@@ -105,9 +105,13 @@ dbTest('blocked claim reads placement/host/env committed while it waited, not th
   await pg.begin(async tx => {
     await tx`SELECT id FROM sandboxes WHERE id = ${id} FOR UPDATE`;
     pending = claimResidentStart(id, claim(id)); pending.catch(() => {});
-    // Wait until the actual UPDATE is blocked; no timing-based dispatch claim.
+    // Wait until the actual UPDATE is blocked; no timing-based dispatch claim. Up to 15 s: the claim
+    // first needs a pool connection, and on a loaded runner 100 polls (~1.2 s) were not enough (main's
+    // Dev deploy of bbf1bd18c, 2026-11-09: "Expected: true, Received: false" after 1219 ms). A passing
+    // run still leaves the loop the moment the UPDATE waits.
     let blocked = false;
-    for (let i = 0; i < 100; i++) {
+    const deadline = Date.now() + 15_000;
+    while (Date.now() < deadline) {
       const [r] = await tx`SELECT EXISTS (SELECT 1 FROM pg_stat_activity WHERE wait_event_type = 'Lock'
         AND query LIKE '%prev_billable_since%' AND pid <> pg_backend_pid()) AS blocked`;
       if (r!.blocked) { blocked = true; break; }
