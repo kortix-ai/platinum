@@ -92,6 +92,7 @@ mock.module('drizzle-orm', () => ({
   sql: Object.assign((strings: TemplateStringsArray, ..._v: any[]) => strings.join(''), { join: () => '' }),
   eq:  () => ({}),
   asc: () => ({}),
+  desc: () => ({}),
   and: () => ({}),
   gt:  () => ({}),
   lt:  () => ({}),

@@ -60,6 +60,7 @@ mock.module('../audit', () => ({
 mock.module('drizzle-orm', () => ({
   sql: Object.assign((strings: TemplateStringsArray, ..._v: any[]) => strings.join(''), { raw: (s: string) => s, join: () => '' }),
   eq: () => ({}), asc: () => ({}), and: () => ({}), gt: () => ({}), lt: () => ({}), ne: () => ({}), or: () => ({}), inArray: () => ({}), isNull: () => ({}),
+  desc: () => ({}),
   // billingFinalize reaches db/pipeline through adminRoute's import graph.
   is: () => false,
   SQL: class {},

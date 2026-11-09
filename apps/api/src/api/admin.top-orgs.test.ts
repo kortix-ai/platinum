@@ -41,6 +41,7 @@ mock.module('drizzle-orm', () => ({
     return out;
   }, { raw: (s: string) => s, join: () => '' }),
   eq: () => ({}), asc: () => ({}), and: () => ({}), gt: () => ({}), lt: () => ({}), ne: () => ({}), or: () => ({}), inArray: () => ({}), isNull: () => ({}),
+  desc: () => ({}),
   // billingFinalize reaches db/pipeline through adminRoute's import graph.
   is: () => false,
   SQL: class {},
