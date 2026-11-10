@@ -3,7 +3,7 @@
   "feature": "get-readiness-probe-bounded",
   "pr": 3213,
   "commit": "04cb8b0080276ef3247573b146d181678cd2de13",
-  "claim": "A GET of a young sandbox whose runtime stalls its health answer returns within 250 ms plus the read instead of 1.2 s, with the verdict written for the next poll.",
+  "claim": "A young sandbox's GET no longer waits 1.2 s on a guest slow to say ready, and the probe now reads the agent's runtime_ready, so ready shows without the 30 s heartbeat.",
   "metrics": [
     {
       "name": "dev_get_ms_runtime_slow_p50",
@@ -31,6 +31,14 @@
       "where": "prod",
       "window": "2026-11-10 10:55-13:55Z",
       "source": "ssh pt-cp journalctl -u 'platinum-control-plane@*' --since -3h: '[req] GET /v1/sandboxes/sbx_* 200 Nms org:org_01KVE121TXMT2H3JW4RAETZ3FV' with N >= 1000: 286 of 25,486 (p50 1,232 ms); on 24 of 352 Kortix starts within 120 s, 2.5 such GETs per start, one box 117 s"
+    },
+    {
+      "name": "dev_runtime_ready_seen_s_after_ready",
+      "unit": "s",
+      "before": 12,
+      "n_before": 12,
+      "where": "dev",
+      "source": "scratchpad readyget/flip.py on Dev (main 145004dfb), pt-base box with the stand-in /kortix/health from checks_readiness.py: after touch /tmp/giga-ready every GET fell from 1,284-1,293 ms to 64-98 ms (the agent reached the ready answer on each ping), yet runtime_ready read null on all 12 polls over 12 s; metadata.agent never got runtimeReady (the CP read runtimeReady, the agent sends runtime_ready). Lane run of #3213 49cb01d1e (merge b9ee63c1f, without this fix): 'runtime_ready true after the runtime answered ready not reached in 15s'."
     }
   ],
   "tests": [
@@ -41,6 +49,14 @@
       "result": "pass",
       "fails_without_change": true,
       "without_change": "With the wait reverted (const p = await probe.verdict): 3 pass, 2 fail, 'does not wait for a guest that takes 1.2 s' Received 1202.03 (Expected < 400) and 'polls of one box share one guest probe' Received 1203.57; restored: 17 pass across both files."
+    },
+    {
+      "id": "apps/api/src/readiness.ping.test.ts",
+      "kind": "unit",
+      "command": "cd apps/api && bun test src/readiness.ping.test.ts src/readiness.freshen.wait.test.ts src/readiness.freshen.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "With readinessFromPing reading only runtimeReady/runtimeReason (the old names): FAIL 'the agent's own field names' (3 pass, 1 fail); restored: 21 pass across the three files."
     },
     {
       "id": "verify/giga/checks_readiness.py::lifecycle.get_answers_while_runtime_slow",
