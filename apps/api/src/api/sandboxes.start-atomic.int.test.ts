@@ -8,6 +8,7 @@ import { setRemoteWakeHook } from '../commandWake';
 import { startVisibilityTimeoutS } from '../hostCommandPolicy';
 import * as policy from '../hostCommandPolicy';
 import * as admission from '../startAdmission';
+import { K, setConfig, resetConfig } from '../config';
 import { sandboxesRoute } from './sandboxes';
 
 const pg = intPg();
@@ -144,6 +145,7 @@ dbTest('route tombstone landing at final handoff releases booking without overwr
 });
 
 dbTest('a slow resident admission discards the early reads and freshly prepares before enqueue', async () => {
+  await setConfig(K.START_ADMISSION_QUEUE, true, guard);
   const id = await fixture('stopped');
   const generation = '1786663000123-0123456789abcdef0123456789abcdef';
   const prefix = `snapshots/vms/${id}/generations/${generation}`;
@@ -168,7 +170,7 @@ dbTest('a slow resident admission discards the early reads and freshly prepares 
     expect((await start(id)).status).toBe(200);
     expect(builds).toEqual([true, false]);
     expect((await facts(id)).commands).toBe(1);
-  } finally { prepSpy.mockRestore(); reserveSpy.mockRestore(); }
+  } finally { prepSpy.mockRestore(); reserveSpy.mockRestore(); await resetConfig(K.START_ADMISSION_QUEUE, guard); }
 });
 
 dbTest('a failed speculative policy read cannot publish a command or leak a booking', async () => {
@@ -187,4 +189,56 @@ dbTest('a failed speculative policy read cannot publish a command or leak a book
     expect((await facts(id)).commands).toBe(0);
     expect((await pg`SELECT cpu_allocated FROM hosts WHERE id = ${host}`)[0]!.cpu_allocated).toBe(base!.cpu_allocated);
   } finally { spy.mockRestore(); }
+});
+
+const ready = async (id: string) => {
+  const [s] = await pg`SELECT metadata, env_version AS "envVersion", host_id AS "hostId", cpu,
+    ram_mb AS "ramMb", disk_gb AS "diskGb", vsock_cid AS "vsockCid" FROM sandboxes WHERE id = ${id}`;
+  return { ...s!, hasLiveSecrets: false, hasVolMounts: false, secretPolicyV: 3, usedCpu: 0, usedRam: '0', usedDisk: 0 } as import('../sandboxStartClaim').ResidentReady;
+};
+const atomicPrepare = async (id: string) => policy.prepareHostCommand({ hostId: host, sandboxId: id, op: 'sandbox.start',
+  payload: { sandboxId: id, runtime: 'microvm', orgId: org } }, { readOnlyStart: true, residentReady: await ready(id) });
+const booking = { cpu: 2, ramMb: 1024, diskGb: 4, minSecretPolicyV: 0 };
+const allocated = async () => Number((await pg`SELECT cpu_allocated FROM hosts WHERE id = ${host}`)[0]!.cpu_allocated);
+dbTest('atomic resident booking publishes command and capacity together; duplicate token cannot book twice', async () => {
+  const id = await fixture(); const f = await facts(id); const base = await allocated();
+  const cmd = await atomicPrepare(id);
+  expect(await cmd.insertStartIfClaim(tokenWhere(f.token), booking)).toBe(true);
+  expect(await allocated()).toBe(base + 2); expect((await facts(id)).commands).toBe(1);
+  expect(await cmd.insertStartIfClaim(tokenWhere(f.token), booking)).toBe(false);
+  expect(await allocated()).toBe(base + 2);
+});
+dbTest('atomic resident INSERT failure rolls back capacity and exact token', async () => {
+  const id = await fixture(); const f = await facts(id); const base = await allocated();
+  await pg.unsafe(`INSERT INTO ${guard} VALUES ($1)`, [id]);
+  await expect((await atomicPrepare(id)).insertStartIfClaim(tokenWhere(f.token), booking)).rejects.toThrow('start atomic insert rejected');
+  expect(await allocated()).toBe(base); expect(await facts(id)).toEqual(f);
+});
+for (const change of ['metadata', 'env', 'shape', 'token', 'delete', 'full', 'heartbeat', 'proxy'] as const) {
+  dbTest(`atomic resident ${change} miss takes no booking and no command`, async () => {
+    const id = await fixture(); const f = await facts(id); const base = await allocated(); const cmd = await atomicPrepare(id);
+    if (change === 'metadata') await pg`UPDATE sandboxes SET metadata = '{"new":"policy"}' WHERE id = ${id}`;
+    if (change === 'env') await pg`UPDATE sandboxes SET env_vars = '{"NEW":"value"}' WHERE id = ${id}`;
+    if (change === 'shape') await pg`UPDATE sandboxes SET cpu = 4 WHERE id = ${id}`;
+    if (change === 'token') await pg`UPDATE sandboxes SET lifecycle_claimed_at = now() WHERE id = ${id}`;
+    if (change === 'delete') await pg`UPDATE sandboxes SET deleted_at = now(), state = 'stopping' WHERE id = ${id}`;
+    if (change === 'full') await pg`UPDATE hosts SET cpu_total = 0 WHERE id = ${host}`;
+    if (change === 'heartbeat') await pg`UPDATE hosts SET last_heartbeat = now() - interval '3 minutes' WHERE id = ${host}`;
+    if (change === 'proxy') await pg`UPDATE hosts SET proxy_reachable = false WHERE id = ${host}`;
+    const before = await facts(id);
+    try {
+      expect(await cmd.insertStartIfClaim(tokenWhere(f.token), booking)).toBe(false);
+      expect(await allocated()).toBe(base); expect(await facts(id)).toEqual(before);
+    } finally { await pg`UPDATE hosts SET cpu_total = 64, last_heartbeat = now(), proxy_reachable = true WHERE id = ${host}`; }
+  });
+}
+dbTest('twenty atomic resident contenders cannot overbook one remaining slot', async () => {
+  const boxes = await Promise.all(Array.from({ length: 20 }, () => fixture()));
+  const base = await allocated(); await setConfig(K.CPU_ALLOC_RATIO, 1, guard); await pg`UPDATE hosts SET cpu_total = 2, cpu_allocated = 0 WHERE id = ${host}`;
+  try {
+    const out = await Promise.all(boxes.map(async id => {
+      const f = await facts(id); return (await atomicPrepare(id)).insertStartIfClaim(tokenWhere(f.token), booking);
+    }));
+    expect(out.filter(Boolean)).toHaveLength(1); expect(await allocated()).toBe(2);
+  } finally { await pg`UPDATE hosts SET cpu_total = 64, cpu_allocated = ${base} WHERE id = ${host}`; await resetConfig(K.CPU_ALLOC_RATIO, guard); }
 });

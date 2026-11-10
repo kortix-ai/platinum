@@ -860,6 +860,8 @@ export function isFreshTapOp(op: string): boolean {
 import { ulid } from 'ulid';
 import { getTableColumns, sql, type SQL } from 'drizzle-orm';
 import { db } from './db/client';
+import type { CapacityReservation } from './scheduler';
+import type { ResidentReady } from './sandboxStartClaim';
 import { inOrder, type PipelinedTx } from './db/pipeline';
 import { hostCommands, sandboxes } from './db/schema';
 import { wakeHost } from './commandWake';
@@ -1250,15 +1252,22 @@ export async function enqueueSpawnAndCommit(
  * enqueueHostCommand; a caller that returns without inserting leaves nothing
  * written and no rejection unhandled.
  */
-export function prepareHostCommand<O extends string>(argsIn: EnqueueIn<O>, opts: { readOnlyStart?: boolean; mountedStart?: boolean } = {}) {
+export function prepareHostCommand<O extends string>(argsIn: EnqueueIn<O>, opts: { readOnlyStart?: boolean; mountedStart?: boolean; residentReady?: ResidentReady } = {}) {
   const args = argsIn as EnqueueArgs;
+  const snapshot = opts.residentReady;
+  if (snapshot && (args.op !== 'sandbox.start' || snapshot.hasLiveSecrets || snapshot.hasVolMounts || snapshot.hostId !== args.hostId)) throw new Error('invalid resident preparation');
+  const buildArgs = snapshot ? { ...args,
+    replayKnown: { ...snapshot, hasLiveSecrets: false, hasVolMounts: false },
+    visibilityTimeoutS: startVisibilityTimeoutS(snapshot.diskGb),
+    payload: withStartShape(args.payload, snapshot),
+  } : args;
   if (opts.readOnlyStart && args.op !== 'sandbox.start') throw new Error('read-only preparation requires sandbox.start');
   if (opts.mountedStart && (opts.readOnlyStart || args.op !== 'sandbox.start' || args.replayKnown || args.createBootSnapshot)) throw new Error('mounted preparation requires a late sandbox.start');
   // Early resident preparation may only READ. A concurrently attached volume
   // defers the entire build to admission rather than moving scratch or mounts
   // while capacity/ownership can still refuse this start.
   let heldStart: import('./vol/mounts').HeldStartRepoints | undefined;
-  const row = commandRow(args, undefined, opts.readOnlyStart, opts.mountedStart, (plan) => { heldStart = plan; });
+  const row = commandRow(buildArgs, undefined, opts.readOnlyStart, opts.mountedStart, (plan) => { heldStart = plan; });
   row.catch(() => {});
   const ready = async () => (await row) ?? (await commandRow(args));
   return {
@@ -1268,7 +1277,7 @@ export function prepareHostCommand<O extends string>(argsIn: EnqueueIn<O>, opts:
       if (heldStart) await db.execute((await import('./vol/mounts')).heldStartRepointSQL(heldStart));
       return insertCommand(args, command);
     },
-    insertStartIfClaim: async (claimWhere: SQL): Promise<boolean> => {
+    insertStartIfClaim: async (claimWhere: SQL, reserve?: CapacityReservation): Promise<boolean> => {
       if (args.op !== 'sandbox.start' || !args.sandboxId) throw new Error('fenced enqueue requires a sandbox.start');
       const command = (await ready())!;
       // The final claim and its command are ONE autocommitted statement. A
@@ -1277,10 +1286,25 @@ export function prepareHostCommand<O extends string>(argsIn: EnqueueIn<O>, opts:
       const heldWrite = heldStart
         ? (await import('./vol/mounts')).heldStartRepointSQL(heldStart, sql`EXISTS (SELECT 1 FROM claimed)`)
         : null;
+      if (reserve && (!snapshot || heldStart)) throw new Error('atomic booking requires unmounted resident snapshot');
+      const booking = reserve ? (await import('./scheduler')).capacityReservationSQL(args.hostId, reserve, sql`EXISTS (SELECT 1 FROM eligible)`) : null;
       const rows = await db.execute(sql`
-        WITH claimed AS (
+        WITH eligible AS (
+          SELECT id FROM ${sandboxes} WHERE id = ${args.sandboxId} AND ${claimWhere}
+          ${reserve ? sql`AND host_id = ${args.hostId}
+            AND metadata IS NOT DISTINCT FROM ${JSON.stringify(snapshot!.metadata)}::jsonb
+            AND env_version = ${snapshot!.envVersion} AND cpu = ${snapshot!.cpu}
+            AND ram_mb = ${snapshot!.ramMb} AND disk_gb = ${snapshot!.diskGb}
+            AND coalesce(gpus, 0) = ${reserve.gpus ?? 0}
+            AND vsock_cid IS NOT DISTINCT FROM ${snapshot!.vsockCid}
+            AND NOT EXISTS (SELECT 1 FROM volume_mounts WHERE sandbox_id = ${args.sandboxId} AND unmounted_at IS NULL)
+            AND NOT EXISTS (SELECT 1 FROM sandbox_secret_bindings WHERE sandbox_id = ${args.sandboxId} AND revoked_at IS NULL)` : sql``}
+          FOR UPDATE
+        )
+        ${reserve ? sql`, booked AS (${booking!})` : sql``}
+        , claimed AS (
           UPDATE ${sandboxes} SET state = 'starting', lifecycle_claimed_at = NOW()
-           WHERE id = ${args.sandboxId} AND ${claimWhere}
+           WHERE id IN (SELECT id FROM eligible) ${reserve ? sql`AND EXISTS (SELECT 1 FROM booked)` : sql``}
           RETURNING id
         )
         ${heldWrite ? sql`, held_repointed AS (${heldWrite})` : sql``}

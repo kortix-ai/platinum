@@ -34,9 +34,41 @@ export type ResidentStartFacts = Awaited<ReturnType<typeof residentStartFacts>>[
 // No application work runs between claim and read. Errors in either statement
 // roll back both; the caller registers its claim guard immediately on return.
 // Pool reads and booking stay AFTER this batch's COMMIT.
-export function claimResidentStart(id: string, claim: SQL): Promise<{ claimed: any[]; facts: ResidentStartFacts | undefined }> {
+export function claimResidentStart(id: string, claim: SQL, afterCommitFacts = false): Promise<{ claimed: any[]; facts: ResidentStartFacts | undefined; ready?: ResidentReady }> {
+  let tail: Promise<PromiseSettledResult<any>[]> | undefined;
+  const token = crypto.randomUUID();
   return pipelinedTransaction(db, async tx => {
+    // The pool MUST be read after COMMIT: two concurrent claims must both be
+    // visible before either evaluates usage. Never put this inside the claim
+    // transaction, even though its other authoritative facts live there.
+    if (afterCommitFacts) tail = tx.setCommitTail(token, [residentReadySQL(id, token)]);
     const [claimed, rows] = await tx.send([claim, residentStartFacts(tx as unknown as typeof db, id)], { commit: true });
-    return { claimed, facts: rows[0] };
+    return { claimed, facts: rows[0] as ResidentStartFacts | undefined };
+  }).then(async result => {
+    const [reply] = tail ? await tail : [];
+    return { ...result, ready: reply?.status === 'fulfilled' ? reply.value[0] as ResidentReady | undefined : undefined };
   });
+}
+
+export type ResidentReady = {
+  metadata: unknown; envVersion: number; hostId: string; cpu: number; ramMb: number; diskGb: number;
+  vsockCid: number | null; hasLiveSecrets: boolean; hasVolMounts: boolean; secretPolicyV: number | null;
+  usedCpu: number; usedRam: string; usedDisk: number;
+};
+// A guarded, read-only tail. A failed COMMIT cannot authorize it; tail read
+// failure only loses the optimization, never the acknowledged claim.
+function residentReadySQL(id: string, token: string): SQL {
+  return sql`SELECT s.metadata, s.env_version AS "envVersion", s.host_id AS "hostId",
+    s.cpu, s.ram_mb AS "ramMb", s.disk_gb AS "diskGb", s.vsock_cid AS "vsockCid",
+    h.secret_policy_v AS "secretPolicyV",
+    EXISTS (SELECT 1 FROM sandbox_secret_bindings b WHERE b.sandbox_id = s.id AND b.revoked_at IS NULL) AS "hasLiveSecrets",
+    EXISTS (SELECT 1 FROM volume_mounts m WHERE m.sandbox_id = s.id AND m.unmounted_at IS NULL) AS "hasVolMounts",
+    (SELECT coalesce(sum(cpu), 0)::int FROM sandboxes WHERE org_id = s.org_id AND id <> s.id
+      AND deleted_at IS NULL AND state NOT IN ('failed-start', 'archived', 'archiving', 'stopped', 'deleted')) AS "usedCpu",
+    (SELECT coalesce(sum(ram_mb), 0)::bigint FROM sandboxes WHERE org_id = s.org_id AND id <> s.id
+      AND deleted_at IS NULL AND state NOT IN ('failed-start', 'archived', 'archiving', 'stopped', 'deleted')) AS "usedRam",
+    (SELECT coalesce(sum(disk_gb), 0)::int FROM sandboxes WHERE org_id = s.org_id AND id <> s.id
+      AND deleted_at IS NULL AND state NOT IN ('failed-start', 'archived', 'archiving', 'stopped', 'deleted')) AS "usedDisk"
+    FROM sandboxes s LEFT JOIN hosts h ON h.id = s.host_id WHERE s.id = ${id}
+      AND current_setting('pt.committed_audit', true) = ${token}`;
 }
