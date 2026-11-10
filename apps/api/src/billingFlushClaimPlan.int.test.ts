@@ -118,7 +118,8 @@ for (const fault of ['accumulate', 'close'] as const) dbTest(`${fault} row-count
   await pg.unsafe(`CREATE TRIGGER ${fn} BEFORE UPDATE ON billing_usage_segments FOR EACH ROW EXECUTE FUNCTION ${fn}()`);
   try { await expect(finalizeInterval(next)).rejects.toThrow(`segment ${fault} touched`); }
   finally { await pg.unsafe(`DROP TRIGGER ${fn} ON billing_usage_segments`); await pg.unsafe(`DROP FUNCTION ${fn}()`); }
-  expect(await pg`SELECT * FROM billing_usage_segments WHERE sandbox_id=${id} ORDER BY id`).toEqual(before);
+  const after = await pg`SELECT * FROM billing_usage_segments WHERE sandbox_id=${id} ORDER BY id`;
+  expect([...after]).toEqual([...before]);
   const [wm] = await pg`SELECT billed_through::text AS at, open_ver FROM sandbox_billing_watermark WHERE sandbox_id=${id}`;
   expect(wm).toEqual(wmBefore);
   expect((await finalizeInterval(next)).billed).toBe(true);
