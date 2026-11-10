@@ -241,3 +241,127 @@ dbTest('legacy host all-held preparation retains ordinary pre-enqueue metadata p
     expect(await p.insertStartIfClaim(fence(f.token))).toBe(true);
   } finally { flush.mockRestore(); await pg`UPDATE hosts SET vol_v = 14 WHERE id = ${host}`; }
 });
+
+// Early preparation uses the same real fixtures with a completed-read barrier.
+async function speculate(id: string) {
+  const real = mounts.volMountsForCommand;
+  let done!: () => void;
+  const seen = new Promise<void>((resolve) => { done = resolve; });
+  const spy = spyOn(mounts, 'volMountsForCommand').mockImplementation(async (...a) => {
+    const result = await real(...a); done(); return result;
+  });
+  try {
+    const p = policy.prepareHostCommand(args(id), { readOnlyStart: true, speculativeHeldStart: true });
+    await seen;
+    return p;
+  } finally { spy.mockRestore(); }
+}
+
+dbTest('speculative held preparation takes no locks or writes and validates in the fenced publication', async () => {
+  const f = await heldFixture(); const before = await heldRow(f.mount);
+  const real = db.execute.bind(db), dialect = new PgDialect(), texts: string[] = [];
+  const spy = spyOn(db, 'execute').mockImplementation(((q: any) => { texts.push(dialect.sqlToQuery(q).sql); return real(q); }) as any);
+  try {
+    const p = await speculate(f.id);
+    expect(await heldRow(f.mount)).toEqual(before);
+    expect(texts.join(' ')).not.toContain('FOR UPDATE');
+    expect(await p.insertStartIfClaim(fence(f.token))).toBe(true);
+    expect(texts.some((t) => t.includes('held_valid'))).toBe(true);
+    expect(texts.filter((t) => t.includes('AS mounts'))).toHaveLength(1);
+    expect((await heldRow(f.mount)).state).toBe('pending');
+    expect((await command(f.id))!.payload.volMounts).toEqual([]);
+  } finally { spy.mockRestore(); }
+});
+
+dbTest('speculative held retry or generation changes trigger late rebuild, not stale publication', async () => {
+  for (const change of [sql`generation = generation + 1`, sql`retry_at = retry_at + interval '1 hour'`]) {
+    const f = await heldFixture(); const p = await speculate(f.id);
+    await db.execute(sql`UPDATE volume_mounts SET ${change} WHERE id = ${f.mount}`);
+    const real = mounts.mountedStartContext, reads: boolean[] = [];
+    const spy = spyOn(mounts, 'mountedStartContext').mockImplementation(async (...a) => { reads.push(!!a[3]); return real(...a); });
+    try { expect(await p.insertStartIfClaim(fence(f.token))).toBe(true); }
+    finally { spy.mockRestore(); }
+    expect(reads).toEqual([false]);
+    expect((await heldRow(f.mount)).state).toBe('pending');
+    expect((await command(f.id))!.payload.volMounts).toEqual([]);
+  }
+});
+
+dbTest('mount acquired a device after speculation is carried by the fresh late build', async () => {
+  const f = await heldFixture(); const p = await speculate(f.id);
+  await pg`UPDATE volume_mounts SET retry_at = NULL WHERE id = ${f.mount}`;
+  expect(await p.insertStartIfClaim(fence(f.token))).toBe(true);
+  expect((await command(f.id))!.payload.volMounts).toHaveLength(1);
+});
+
+dbTest('newly attached mount invalidates complete speculative live set', async () => {
+  const f = await heldFixture(), g = await fixture(); const p = await speculate(f.id);
+  await pg`UPDATE volume_mounts SET sandbox_id = ${f.id}, mount_path = '/new' WHERE id = ${g.mount}`;
+  expect(await p.insertStartIfClaim(fence(f.token))).toBe(true);
+  expect((await command(f.id))!.payload.volMounts).toHaveLength(1);
+  expect((await command(f.id))!.payload.volMounts[0].mountId).toBe(g.mount);
+});
+
+dbTest('detach after speculative read does not resurrect a mount', async () => {
+  const f = await heldFixture(); const p = await speculate(f.id);
+  await pg`UPDATE volume_mounts SET unmounted_at = now(), state = 'unmounted' WHERE id = ${f.mount}`;
+  expect(await p.insertStartIfClaim(fence(f.token))).toBe(true);
+  expect((await heldRow(f.mount)).state).toBe('unmounted');
+  expect((await command(f.id))!.payload.volMounts ?? []).toEqual([]);
+});
+
+dbTest('slow held speculation refreshes context even with unchanged mounts', async () => {
+  const f = await heldFixture(); const p = await speculate(f.id); await Bun.sleep(110);
+  const real = mounts.mountedStartContext, reads: boolean[] = [];
+  const spy = spyOn(mounts, 'mountedStartContext').mockImplementation(async (...a) => { reads.push(!!a[3]); return real(...a); });
+  try { expect(await p.insertStartIfClaim(fence(f.token))).toBe(true); } finally { spy.mockRestore(); }
+  expect(reads).toEqual([false]);
+});
+
+dbTest('lost claim after held speculation writes nothing and does not build late', async () => {
+  const f = await heldFixture(); const p = await speculate(f.id), before = await heldRow(f.mount);
+  await pg`UPDATE sandboxes SET deleted_at = now() WHERE id = ${f.id}`;
+  const spy = spyOn(mounts, 'mountedStartContext');
+  try {
+    expect(await p.insertStartIfClaim(fence(f.token))).toBe(false);
+    expect(spy).not.toHaveBeenCalled();
+    expect(await heldRow(f.mount)).toEqual(before); expect(await command(f.id)).toBeUndefined();
+  } finally { spy.mockRestore(); }
+});
+
+dbTest('twenty speculative same-token enqueues terminate with one winner and one wake', async () => {
+  const f = await heldFixture(); const all = Array.from({ length: 20 }, () => policy.prepareHostCommand(args(f.id), { readOnlyStart: true, speculativeHeldStart: true }));
+  let wakes = 0; setRemoteWakeHook(() => { wakes++; });
+  try {
+    const results = await Promise.all(all.map((p) => p.insertStartIfClaim(fence(f.token))));
+    expect(results.filter(Boolean)).toHaveLength(1); expect(wakes).toBe(1);
+    expect((await pg`SELECT id FROM host_commands WHERE sandbox_id = ${f.id}`).length).toBe(1);
+  } finally { setRemoteWakeHook(null); }
+});
+
+
+dbTest('read-only held context emits no locking clause before capacity admission', async () => {
+  const f = await heldFixture();
+  const real = db.execute.bind(db), dialect = new PgDialect(), texts: string[] = [];
+  const spy = spyOn(db, 'execute').mockImplementation(((q: any) => { texts.push(dialect.sqlToQuery(q).sql); return real(q); }) as any);
+  try {
+    const ctx = await mounts.mountedStartContext(db, f.id, host, true);
+    expect(ctx.data.rows).toHaveLength(1);
+    expect(texts.join(' ')).not.toContain('FOR UPDATE');
+  } finally { spy.mockRestore(); }
+});
+
+
+dbTest('discardable held read does not wait for a concurrent mount writer', async () => {
+  const f = await heldFixture();
+  await pg.begin(async (writer) => {
+    await writer`SELECT id FROM volume_mounts WHERE id = ${f.mount} FOR UPDATE`;
+    // A real concurrent writer holds the row: read-only speculation must see
+    // committed data without waiting. The ordinary late path must still lock.
+    await db.transaction(async (reader) => {
+      await reader.execute(sql`SET LOCAL lock_timeout = '100ms'`);
+      const ctx = await mounts.mountedStartContext(reader, f.id, host, true);
+      expect(ctx.data.rows).toHaveLength(1);
+    });
+  });
+});

@@ -2119,8 +2119,8 @@ const json = <T>(v: unknown): T => (typeof v === 'string' ? JSON.parse(v) : v) a
  * enq_vol against reads of under a millisecond; at a 14 ms round trip, 176 ms
  * cold and 22 ms warm (bootReads.int). One statement is one Parse+Describe.
  */
-export async function bootReads(ex: Tx, sandboxId: string, hostId: string, withStartReplay = false): Promise<{
-  rows: MountRow[]; volV: number; modes: Map<string, MountVolume>; sbx: { disk_gb: number; org_id: string } | undefined; subimages: SubimageMap;
+export async function bootReads(ex: Tx, sandboxId: string, hostId: string, withStartReplay = false, readOnly = false): Promise<{
+  heldSnapshot?: string; rows: MountRow[]; volV: number; modes: Map<string, MountVolume>; sbx: { disk_gb: number; org_id: string } | undefined; subimages: SubimageMap;
   startReplay?: { metadata: unknown; secretPolicyV: number | null; hasLiveSecrets: boolean; hasVolMounts: boolean };
 }> {
   // The boot lists mounts in a fixed order: by when they were made, then by
@@ -2137,7 +2137,7 @@ export async function bootReads(ex: Tx, sandboxId: string, hostId: string, withS
   const [r] = await ex.execute(sql`
     SELECT
       (SELECT COALESCE(json_agg(to_jsonb(m) ORDER BY m.created_at, m.mount_path, m.id), '[]'::json)
-         FROM (SELECT * FROM ${volumeMounts} lk WHERE lk.sandbox_id = ${sandboxId} AND lk.unmounted_at IS NULL FOR UPDATE) m) AS mounts,
+         FROM (SELECT * FROM ${volumeMounts} lk WHERE lk.sandbox_id = ${sandboxId} AND lk.unmounted_at IS NULL ${readOnly ? sql`` : sql`FOR UPDATE`}) m) AS mounts,
       (SELECT h.vol_v FROM ${hosts} h WHERE h.id = ${hostId}) AS vol_v,
       (SELECT COALESCE(json_agg(json_build_object('id', v.id, 'sync_mode', v.sync_mode, 'vol_format', v.vol_format, 'forked', v.forked_from_volume_id IS NOT NULL, 'durability', v.durability,
                                                   'head_commit_id', v.head_commit_id, 'head', CASE WHEN c.id IS NULL THEN NULL ELSE to_jsonb(c) END)), '[]'::json)
@@ -2154,6 +2154,7 @@ export async function bootReads(ex: Tx, sandboxId: string, hostId: string, withS
   `) as Array<Record<string, unknown>>;
   const vols = json<Array<{ id: string; sync_mode: string; vol_format: number | null; forked?: boolean; durability?: string; head_commit_id: string | null; head: Record<string, unknown> | null }>>(r?.vols ?? []);
   return {
+    ...(readOnly ? { heldSnapshot: JSON.stringify(json<unknown[]>(r?.mounts ?? [])) } : {}),
     ...(withStartReplay ? { startReplay: r?.start_replay ? json<NonNullable<Awaited<ReturnType<typeof bootReads>>['startReplay']>>(r.start_replay) : undefined } : {}),
     rows: json<Array<Record<string, unknown>>>(r?.mounts ?? []).map((m) => rowFromJson<MountRow>(volumeMounts, m)),
     volV: Number(r?.vol_v ?? 0),
@@ -2181,8 +2182,29 @@ export type CreateBootSnapshot = {
 export type MountedStartContext = {
   sandboxId: string; hostId: string; data: Awaited<ReturnType<typeof bootReads>>;
 };
-export async function mountedStartContext(ex: Tx, sandboxId: string, hostId: string): Promise<MountedStartContext> {
-  return { sandboxId, hostId, data: await bootReads(ex, sandboxId, hostId, true) };
+export async function mountedStartContext(ex: Tx, sandboxId: string, hostId: string, readOnly = false): Promise<MountedStartContext> {
+  return { sandboxId, hostId, data: await bootReads(ex, sandboxId, hostId, true, readOnly) };
+}
+
+/** A speculative snapshot contains ONLY held optional mounts. No boot descriptor,
+ * scratch move, metadata flush or row lock is allowed before capacity admission. */
+export function canSpeculateHeldStart(ctx: MountedStartContext): boolean {
+  return ctx.data.volV >= VOL_V_INLINE_META && ctx.data.rows.length > 0
+    && ctx.data.rows.every(isHeld) && ctx.data.heldSnapshot !== undefined;
+}
+/** Lock and compare complete live rows (not just state/id). A changed retry,
+ * generation, device/share decision, removed or newly attached mount falls back
+ * to the ordinary late build. Host downgrade also invalidates the snapshot. */
+export function heldStartSnapshotCTE(ctx: MountedStartContext): SQL {
+  return sql`held_locked AS MATERIALIZED (
+    SELECT to_jsonb(m) AS row FROM ${volumeMounts} m
+     WHERE m.sandbox_id = ${ctx.sandboxId} AND m.unmounted_at IS NULL
+       AND EXISTS (SELECT 1 FROM held_owner) FOR UPDATE
+  ), held_valid AS MATERIALIZED (
+    SELECT COALESCE((SELECT jsonb_agg(row ORDER BY row->>'created_at', row->>'mount_path', row->>'id') FROM held_locked), '[]'::jsonb)
+      = ${ctx.data.heldSnapshot!}::jsonb
+      AND (SELECT vol_v FROM ${hosts} WHERE id = ${ctx.hostId}) >= ${VOL_V_INLINE_META} AS ok
+  )`;
 }
 
 /** All-held START rows carry no boot devices. Their ordinary guarded writes may

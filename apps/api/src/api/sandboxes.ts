@@ -8195,7 +8195,8 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
                    // occupied one before it fetches the snapshot from S3.
                    ...(row.internalIp ? { ip: row.internalIp } : {}),
                    ...(startSnapRefs ? { snapRefs: startSnapRefs } : {}) },
-      }, { readOnlyStart, mountedStart: !readOnlyStart && volNeeds.minVolV > 0 });
+      }, { readOnlyStart, mountedStart: !readOnlyStart && volNeeds.minVolV > 0,
+        speculativeHeldStart: readOnlyStart && volNeeds.minVolV > 0 });
     };
     let earlyStart: ReturnType<typeof prepareStart> | undefined;
     let earlyStartAsked = 0;
@@ -8541,6 +8542,8 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       const joinResident = nsm && origAlive && !ipConflict && !wedged && !cpuIncompatibleHere
         && !sbx.worker && refsFresh && immutableRefs;
       if (joinResident) {
+        earlyStartAsked = Date.now();
+        earlyStart = prepareStart(taken ?? sbx, true);
         const joined = await Promise.allSettled([
           nsm.startMountPins(id, sbx.hostId),
           reserveResidentStart(sbx.hostId, {
