@@ -3,7 +3,7 @@
   "feature": "pt-init-env-one-read",
   "pr": 3209,
   "commit": "017b0429b67f3a0fa04ff009e33823dfd60a4f96",
-  "claim": "pt-init parses a 186 KB create-time env in 11 ms instead of 157 ms in a lane guest (same exported env), the step that delayed invm-agent's start by 165 ms on a big-env cold boot.",
+  "claim": "pt-init parses a ~190 KB create env in 9-11 ms instead of 121-161 ms, the step that held invm-agent's start 165 ms on a big-env boot.",
   "metrics": [
     {
       "name": "pt_init_env_parse_ms_186kb_env",
@@ -33,12 +33,23 @@
       "source": "pt-host-ams-1..5 journalctl -u platinum-host-agent '[perf] waitGuestReady=N ms (attempt 1/' joined read-only with sandboxes.env_vars octet_length: Kortix 6c/12G kortix-tpl, env p50 196 KB, 600 ms (min 590); same org 2c/4G kortix-default by env: <16 KB 386 (n=2), 16-64 KB 405 (n=16), 64-160 KB 449 (n=11)"
     },
     {
-      "name": "dev_pt_init_env_parse_ms_190kb_env",
+      "name": "pt_init_env_parse_ms_190kb_env_baked",
       "unit": "ms",
       "before": 121,
       "n_before": 3,
-      "where": "dev",
-      "source": "pt-climb/bin/giga-dev-one on this branch's checkout, check env.large_env_boot_parse: Dev runs main's pt-init, best of 136/121/121 ms on a 187152 B /etc/environment, giga run 20261110T125638-25dccd (FAIL, as expected without the change)"
+      "source": "giga env.large_env_boot_parse, the parse baked into a fresh from-image template's /sbin/pt-init timed on the guest's own ~187 KB /etc/environment, best of 3: before = Dev on main bc1675392, 136/121/121 ms, giga run 20261110T125638-25dccd (FAIL); after = lane with this PR (merge 26384cf81), 9 ms, giga run 20261110T130700-31edcf (PASS)",
+      "after": 9,
+      "n_after": 3,
+      "where_before": "dev",
+      "where_after": "lane"
+    },
+    {
+      "name": "lane_init_to_agent_extra_ms_190kb_env_debian_slim",
+      "unit": "ms",
+      "after": 26,
+      "n_after": 1,
+      "where": "lane",
+      "source": "giga run 20261110T130700-31edcf env.large_env_boot_parse metrics: /init to invm-agent start 81 ms (small env) vs 107 ms (190 KB env), fresh debian:12-slim from-image template built with this PR's pt-init"
     }
   ],
   "tests": [
@@ -53,8 +64,8 @@
     {
       "id": "verify/giga/checks_env.py::env.large_env_boot_parse",
       "kind": "giga",
-      "command": "pr-dynamic lane run of this head (worker runs the evidence's giga checks); Dev: pt-climb/bin/giga-dev-one on this branch's checkout, check env.large_env_boot_parse",
-      "result": "pending",
+      "command": "pr-dynamic lane run of head 7fbc06bd3 (merge 26384cf81 with main bc1675392): giga run 20261110T130700-31edcf on the lane; Dev on main: pt-climb/bin/giga-dev-one on this branch's checkout, check env.large_env_boot_parse",
+      "result": "pass",
       "fails_without_change": true,
       "without_change": "Dev on main bc1675392 (old pt-init): FAIL, the parse baked in /sbin/pt-init takes 121 ms on a 187152 B env (bound 30 ms); every value still reached the agent, giga run 20261110T125638-25dccd."
     }
@@ -65,6 +76,13 @@
       "commit": "017b0429b67f3a0fa04ff009e33823dfd60a4f96",
       "detail": "The committed _pt_export_env_file (code lines identical to the benched fn-new.sh, diffed) parsed a 186806 B Kortix-shaped env in 10-11 ms vs 152-161 ms for main's loop, in pt-base and kortix-twin lane guests under dash, with the same exported env sha in both.",
       "source": "lane-run envparse-manual 2026-11-10T12:50Z, /root/envparse/bootprobe4.py part A, output /root/envparse/out.txt on the bench",
+      "result": "pass"
+    },
+    {
+      "kind": "giga",
+      "commit": "7fbc06bd3843e0973e798578c27be332f649a0cf",
+      "detail": "The pr-dynamic lane run of this head rolled merge 26384cf81 (this PR into main bc1675392) onto the lane, built a fresh debian:12-slim template with its pt-init, and env.large_env_boot_parse passed: all 190 KB of values reached the agent pt-init started, baked parse 9 ms.",
+      "source": "bench /var/lib/giga-pr/runs/pr-3209-7fbc06bd3843-20261110T130054Z/named.jsonl, giga run 20261110T130700-31edcf",
       "result": "pass"
     }
   ],
