@@ -77,12 +77,30 @@ curl -fsS -X POST https://api.example.com/v1/templates/from-build \
 | `default_cpu`, `default_ram_mb`, `default_disk_gb` | no | As in [Size it](#size-it) |
 | `entrypoint`, `region` | no | None |
 
-The upload goes from your machine straight to the object store, so that machine must reach the endpoint in `upload_url`. The bundled store is plain HTTP on the private address (`:9000`). When `:9000` is firewalled or you upload from another network, set `PT_S3_PUBLIC_ENDPOINT` to a public HTTPS name and recreate the two services that read it:
+The upload goes from your machine straight to the object store, so that machine must reach the endpoint in `upload_url`. The URL is signed for `PT_S3_ENDPOINT`, which on the bundled store is a plain-HTTP private address (`:9000`). To build from any other network, or when `:9000` is firewalled, give the store a public name first:
 
-```bash
-# in platinum/infra/compose, after editing .env
-docker compose up -d --force-recreate server caddy
-```
+1. Point a DNS name such as `s3.example.com` at the control plane and set both lines in `infra/compose/.env`:
+
+   ```bash
+   PT_S3_PUBLIC_DOMAIN=s3.example.com
+   PT_S3_PUBLIC_ENDPOINT=https://s3.example.com
+   ```
+
+2. Uncomment the public endpoint block at the end of `infra/compose/Caddyfile`:
+
+   ```
+   {$PT_S3_PUBLIC_DOMAIN} {
+   	import security_headers
+   	reverse_proxy s3:9000
+   }
+   ```
+
+3. Recreate the two services that read it:
+
+   ```bash
+   # in platinum/infra/compose
+   docker compose --profile s3 up -d --force-recreate server caddy
+   ```
 
 See [Let clients upload build contexts](object-storage.md#let-clients-upload-build-contexts).
 
