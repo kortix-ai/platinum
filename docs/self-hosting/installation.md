@@ -61,8 +61,6 @@ The sections below are the same steps by hand.
 
 ## Pick a version
 
-If a pull fails with `401` or `denied`, the images are not readable from this machine: build them from the checkout instead with `./setup.sh --build` (see [Build from source](#build-from-source)). With the one-command install, pass `--build`.
-
 Both images, `ghcr.io/kortix-ai/platinum-api` and `ghcr.io/kortix-ai/platinum-web`, always run at the same tag.
 
 | Tag | Moves? | Use |
@@ -189,7 +187,7 @@ docker builder prune -f
 docker compose build console   # only with --console-domain
 ```
 
-A tree that is not a git checkout, such as a downloaded archive, has no commit to stamp. The one-command install accepts such a tree with `--dir` when it holds `infra/compose/setup.sh`. Pass the commit yourself with `--source-version git:<12 hex>`: the first 12 hex digits of the commit the archive was taken from, as `git rev-parse --short=12 <commit>` prints them. The server serves the host bundle only when the stamp matches the host agent built from the same tree.
+A tree that is not a git checkout, such as a downloaded archive, has no commit to stamp. Pass one yourself: the server serves the host bundle only when the stamp matches the host agent.
 
 ```bash
 ./setup.sh --domain api.example.com --build --source-version git:0123456789ab
