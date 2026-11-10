@@ -131,6 +131,7 @@ import { BUILDER_ORG_ID } from '../seedBaker';
 import { withRetry } from '../db/retry';
 import { isTransientDbConnectionError } from '../dbErrors';
 import { readSandboxStartOpening, consumeSandboxStartOpening } from '../sandboxStartOpening';
+import { consumeSandboxGetOpening } from '../sandboxGetOpening';
 import { createEnvPayload, startEnvPayloadOfRow } from '../hostCommandEnv';
 import { enqueueHostCommand, enqueueDeleteWithTombstone, enqueueSpawnAndCommit, prepareHostCommand, spawnVisibilityTimeoutS, LIVE_BACKUP_CMDS } from '../hostCommandPolicy';
 import { withPolicyApplySlot, PolicyApplyBusyError } from '../policyApplyGate';
@@ -6071,9 +6072,15 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     // database, exactly as the trigger derives env_var_keys, instead of reading
     // env_vars back to take its keys here: prod 2026-11-05, ~1.1 GETs a second of
     // such rows, 19.4 KB of env_vars each, for names a few hundred bytes long.
+    // Authentication may already have read this exact org-scoped row beside
+    // its gates. Never consume for machine or cross-org actors, and only here,
+    // after scope and regional routing have admitted the request.
+    const opening = hostAuth?.role === 'org'
+      ? await consumeSandboxGetOpening(c.req.raw, hostAuth.orgId, c.req.param('id'))
+      : undefined;
     const { sbx } = hostAuth?.role === 'host'
       ? { sbx: (await db.select(SANDBOX_LIST_COLUMNS).from(sandboxes).where(and(eq(sandboxes.id, c.req.param('id')), eq(sandboxes.hostId, hostAuth.hostId ?? '__no_host__'))).limit(1))[0] }
-      : await loadSbxLite(c);
+      : opening ? { sbx: opening.row } : await loadSbxLite(c);
     if (sbx && sbx.envVarKeys == null) {
       const [r] = await db.select({ keys: ENV_VAR_KEYS_DERIVED, odd: ENV_VARS_IF_NOT_OBJECT }).from(sandboxes).where(eq(sandboxes.id, sbx.id)).limit(1);
       // Object.keys of the value, as before, for a value that is not an object.
