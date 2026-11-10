@@ -3,7 +3,7 @@ from core import Fail, check
 from checks_deep_account import Undo, call, expect, mint, mutating
 
 
-@check('sandbox.list_opening_contract', 'sandbox', kind='correctness', cost='medium')
+@check('sandbox.list_opening_contract', 'sandbox', kind='correctness', cost='heavy')
 def list_opening_contract(ctx):
     """A read-only org key sees the same annotated row on first and filtered pages.
 
