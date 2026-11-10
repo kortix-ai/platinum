@@ -1,0 +1,74 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "get-request-opening",
+  "pr": 3212,
+  "commit": "84cc7347d27316f3720808b17f454d9644ee4516",
+  "claim": "Org-authenticated sandbox GET removes 1 critical-path database round trip (3 to 2) by overlapping its lightweight row read with org gates.",
+  "metrics": [
+    {
+      "name": "get_db_rt",
+      "unit": "round trips",
+      "before": 3,
+      "after": 2,
+      "n_before": 1,
+      "n_after": 1,
+      "where": "bench",
+      "source": "bash /workspace/bin/rt; base bc167539270e run 20261110T130815-bc167539270e-12873; candidate 84cc7347d273 run 20261110T132254-84cc7347d273-13932"
+    }
+  ],
+  "tests": [
+    {
+      "id": "validated org key starts GET opening, invalid and machine credentials do not",
+      "kind": "integration",
+      "command": "cd apps/api && . /workspace/bin/env.sh && DATABASE_URL=postgres://platinum:platinum@127.0.0.1:5432/platinum_c_test bun test src/sandboxGetOpening.int.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "Restoring base auth.ts and api/sandboxes.ts failed 2 integration cases: expected sandbox ID, received undefined; expected consume calls 1, received 0. Restoring candidate passed all 12 new tests."
+    },
+    {
+      "id": "verify/giga/checks_get_opening.py::lifecycle.get_opening_fresh_and_private",
+      "kind": "giga",
+      "command": "bench giga-request lifecycle.get_opening_fresh_and_private 84cc7347d27316f3720808b17f454d9644ee4516",
+      "result": "pass",
+      "fails_without_change": false
+    },
+    {
+      "id": "GET and adjacent lifecycle regression tests",
+      "kind": "integration",
+      "command": "cd apps/api && bun test src/sandboxGetOpening.test.ts src/sandboxGetOpening.int.test.ts src/sandboxStartOpening.int.test.ts src/api/sandboxes.byid-prepared.int.test.ts src/api/sandboxes.env-not-served.int.test.ts src/api/sandboxes.delete-late-admission.int.test.ts",
+      "result": "pass",
+      "fails_without_change": false
+    }
+  ],
+  "eval": [
+    {
+      "kind": "bench",
+      "commit": "84cc7347d27316f3720808b17f454d9644ee4516",
+      "detail": "GET 3 to 2; START 4, LIST 2, DELETE 6 unchanged; every measured create and pre-enqueue count unchanged. Host and guest trees identical to base after merging main. Source guards included by rt instrument.",
+      "source": "rt runs 20261110T130815-bc167539270e-12873 and 20261110T132254-84cc7347d273-13932; extra scenarios base 20261110T130724-bc167539270e-2049 / candidate 20261110T133225-84cc7347d273-5418",
+      "result": "pass"
+    },
+    {
+      "kind": "live-dev",
+      "commit": "84cc7347d27316f3720808b17f454d9644ee4516",
+      "detail": "Committed dynamic test PASS on Development main: six GETs reflect rename and stop, retain annotations and env key names, never env values. This validates the test and baseline contract, not candidate deployment or performance.",
+      "source": "bench giga-status lifecycle.get_opening_fresh_and_private 84cc7347d273; PASS 2.8s, giga run 20261110T133100-394018",
+      "result": "pass"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "Candidate release-lane deployment and preprod gate",
+      "why": "No candidate deployment performed; Development runner executes main. Required release-lane CI must validate the candidate before merge."
+    },
+    {
+      "what": "Production client latency",
+      "why": "No production access. Deterministic round-trip reduction measured on isolated bench, not a production latency sample."
+    }
+  ],
+  "rollback": "Revert the GET-opening runtime commit and redeploy the API; no schema changes or persisted state. Existing fallback row reads remain intact.",
+  "links": [
+    "apps/api/src/sandboxGetOpening.ts",
+    "verify/giga/checks_get_opening.py"
+  ]
+}
