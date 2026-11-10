@@ -1,0 +1,37 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "resume-restore-paused",
+  "pr": 3214,
+  "commit": "b6ea0001f5ff774255ec53627472f0417ca78c88",
+  "claim": "A stop-snapshot resume overlaps CH's start-up (58 ms p50 at 12 GiB) with the memory warm (74 ms) instead of running them back to back.",
+  "metrics": [
+    {
+      "name": "prod_kortix_12g_resume_warm_then_api_ms",
+      "unit": "ms",
+      "before": 132,
+      "n_before": 52,
+      "where": "prod",
+      "window": "2026-11-10 12:30-13:30Z",
+      "source": "pt-host-ams-1..5 journalctl -u platinum-host-agent '[resume-timing]' joined read-only with sandboxes (org ETZ3FV, 12288 MB, mode memory_snapshot, outcome success): phase p50 memory_pagecache_warm 74 + hypervisor_api_ready 58 = 132 ms run back to back, total p50 324 ms (p90 807), guest_ready 156; VKMF9C 1 GiB total p50 126.5, warm below its top phases"
+    }
+  ],
+  "tests": [
+    {
+      "id": "hosts/host-agent/cmd/host-agent/resume_paused_test.go",
+      "kind": "unit",
+      "command": "cd hosts/host-agent && go test -count=1 -run 'ResumeRestoreArg|ResumeAfterWarm|CHAPI|Prelaunch|Release|Abort' ./cmd/host-agent (linux; run on the bench as user giga-pr)",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "With the warm wait removed from resumeAfterWarm (mutation of '<-warmDone'): FAIL TestResumeAfterWarmRunsTheGuestOnlyOnceTheWarmIsDone, 'CH saw 1 calls while the warm was still running: the guest would fault a cold image'. The first draft's benign check (any 'Running' in CH's answer) was caught by TestResumeAfterWarmFailsWhenCHRefusesTheResume on 'InvalidStateTransition(Created, Running)'."
+    },
+    {
+      "id": "verify/giga/checks_lifecycle.py::lifecycle.resume_keeps_a_live_process_and_its_memory",
+      "kind": "giga",
+      "command": "pt-climb/bin/giga-dev-one on this branch's checkout, check lifecycle.resume_keeps_a_live_process_and_its_memory (Dev runs main); lane: the pr-dynamic run of this head",
+      "result": "pass",
+      "fails_without_change": false
+    }
+  ],
+  "eval": [],
+  "rollback": "Set PT_RESUME_RESTORE_PAUSED=0 on a host (old order, no rebuild), or revert the commit on main and roll the hosts."
+}
