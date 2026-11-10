@@ -1,0 +1,66 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "list-auth-opening",
+  "pr": 3216,
+  "commit": "1731ff86af64250a9a19784ce1df4ac92158f01d",
+  "claim": "Bounded first-page LIST requests overlap their annotated page with org authentication gates, reducing sequential database round trips from 2 to 1.",
+  "metrics": [
+    {
+      "name": "list_db_rt",
+      "unit": "round trips",
+      "before": 2,
+      "after": 1,
+      "n_before": 1,
+      "n_after": 1,
+      "where": "bench",
+      "source": "bash /workspace/bin/rt: base 145004dfbc8a run 20261110T143112-145004dfbc8a-22656; candidate 1731ff86af64 run 20261110T151203-1731ff86af64-28946; every other scenario/pre-enqueue count held"
+    }
+  ],
+  "tests": [
+    {
+      "id": "apps/api/src/sandboxListOpening.int.test.ts: authenticated first LIST page shares its round trip with the org gate",
+      "kind": "integration",
+      "command": "cd apps/api && bun test src/sandboxListOpening.int.test.ts (local migrated PostgreSQL 15, Bun 1.4.3)",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "Restoring auth.ts and api/sandboxes.ts to base made the regression fail Expected 1 / Received 2: tombstone depth 1 then page depth 2; 3 other tests passed. Restoring candidate wiring passed."
+    },
+    {
+      "id": "verify/giga/checks_list_opening.py::sandbox.list_opening_contract",
+      "kind": "giga",
+      "command": "bench giga-request sandbox.list_opening_contract 1731ff86af64250a9a19784ce1df4ac92158f01d; bench giga-status sandbox.list_opening_contract 1731ff86af64",
+      "result": "pass",
+      "fails_without_change": false
+    },
+    {
+      "id": "apps/api/src/sandboxListOpening.test.ts and sandboxStartOpening.test.ts",
+      "kind": "unit",
+      "command": "cd apps/api && bun test src/sandboxListOpening.test.ts src/sandboxStartOpening.test.ts (21 pass)",
+      "result": "pass",
+      "fails_without_change": false
+    }
+  ],
+  "eval": [
+    {
+      "kind": "bench",
+      "commit": "1731ff86af64250a9a19784ce1df4ac92158f01d",
+      "result": "pass",
+      "detail": "LIST 2 to 1 DB flights; all other default scenario/pre-enqueue counts held, including START 4, mounted START 5 and DELETE 6. Source-guard failures identical on base and candidate.",
+      "source": "bench result 20261110T143112-145004dfbc8a-22656; bench result 20261110T151203-1731ff86af64-28946"
+    },
+    {
+      "kind": "giga",
+      "commit": "1731ff86af64250a9a19784ce1df4ac92158f01d",
+      "result": "pass",
+      "detail": "PASS sandbox.list_opening_contract 2.0s; Development runs main, proving the committed test and public contract rather than candidate deployment.",
+      "source": "bench giga-status sandbox.list_opening_contract 1731ff86af64: giga run 20261110T151645-873c13"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "Candidate-deployed live latency and full pre-production gate",
+      "why": "Development runner tests the committed check against main; deterministic bench round-trip counts establish candidate effect. No candidate deployment or production measurement was performed."
+    }
+  ],
+  "rollback": "Revert 1731ff86af64250a9a19784ce1df4ac92158f01d then 48e8a970d110; no migration or configuration change required."
+}
