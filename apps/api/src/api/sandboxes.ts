@@ -51,7 +51,7 @@ const coldGenWarnAt = new Map<string, number>();
 import { emitCreate, getSandboxUsage } from '../billing';
 import { newLoadFence } from '../loadFence';
 import { retryIdempotentWrite } from '../db/retry';
-import { finalizeInterval, isComputeState, ensureWatermark, noteDeferredSettlement } from '../billingFinalize';
+import { finalizeInterval, isComputeState, ensureWatermark, ensureWatermarkStatement, noteDeferredSettlement } from '../billingFinalize';
 import { closeOpenSegments } from '../billingSegmentWriter';
 import { hasCompleteImmutableResumeRefs, migrateSandbox, snapRefsFreshForCurrentStop, crossHostTransferRefusal, unarchivePayloadFor, unarchiveSnapRefsPayloadFor } from '../migration';
 import { rateAllow, envFloat, envInt, shouldAuditThrottle } from '../rateLimit';
@@ -5034,7 +5034,13 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       // INSERT fails (name collision) that is the error that surfaces, and the
       // transaction rolls the watermark back with it. The early catch only
       // avoids an unhandled rejection.
-      const watermarkWrite = ensureWatermark(sbxId, new Date(), tx);
+      // Optional mount work can enter its child savepoint before replies to
+      // these parent writes. Dispatch the anchor synchronously before that
+      // boundary: the ORM's async execute hop could otherwise send it AFTER
+      // a failing child INSERT and poison the parent with the child's 25P02.
+      const watermarkWrite = !attachSet.length && (preparedMounts.length || heldMounts.some((h) => h.vol))
+        ? inOrder(tx, [ensureWatermarkStatement(sbxId)])[0]!
+        : ensureWatermark(sbxId, new Date(), tx);
       watermarkWrite.catch(() => {});
       // The in-flight admission ends in the SAME commit that makes this row
       // provisioning, so the org's in-flight count never sees both or neither.

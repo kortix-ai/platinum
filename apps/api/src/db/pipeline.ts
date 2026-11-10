@@ -1,5 +1,6 @@
 import { fillPlaceholders, is, SQL } from 'drizzle-orm';
 import * as orm from 'drizzle-orm';
+import { PostgresJsSession, PostgresJsTransaction } from 'drizzle-orm/postgres-js';
 
 // drizzle's own row mapper (drizzle-orm/utils.js), exported at runtime but not typed.
 const mapResultRow = (orm as any).mapResultRow as (fields: unknown, row: unknown[], joins: unknown) => unknown;
@@ -128,5 +129,18 @@ export function pipelinedTransaction<T>(db: any, run: (tx: PipelinedTx) => Promi
       return opts.commit ? rows.slice(0, tail ? -2 : -1) : rows;
     };
     return run(tx);
+  });
+}
+
+/** Opt-in savepoint whose first batch rides behind SAVEPOINT on the same
+ * checkout. The driver retains the child's error scope and joins admission
+ * before success/rollback; never emulate this by manually issuing SAVEPOINT.
+ * Callers must join every query they start before their callback settles. */
+export function pipelinedSavepoint<T>(tx: any, run: (child: any) => Promise<T>): Promise<T> {
+  const parent = tx.session;
+  if (typeof parent?.client?.savepointPipelined !== 'function') throw new Error('postgres pipelined savepoint patch missing');
+  return parent.client.savepointPipelined((client: any) => {
+    const session = new PostgresJsSession(client, tx.dialect, parent.schema, parent.options);
+    return run(new PostgresJsTransaction(tx.dialect, session, parent.schema));
   });
 }

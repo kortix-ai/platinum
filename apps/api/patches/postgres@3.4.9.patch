@@ -1,4 +1,4 @@
-Platinum patch revision 17. Bump this line's number with every change to this file: bun keys its install cache on a hash of the start of the patch, so an edit further down alone leaves a warm cache serving the old patched postgres.
+Platinum patch revision 20. Bump this line's number with every change to this file: bun keys its install cache on a hash of the start of the patch, so an edit further down alone leaves a warm cache serving the old patched postgres.
 diff --git a/src/connection.js b/src/connection.js
 --- a/src/connection.js
 +++ b/src/connection.js
@@ -893,7 +893,7 @@ diff --git a/src/index.js b/src/index.js
        return query
      }
  
-@@ -237,20 +242,102 @@ function Postgres(a, b) {
+@@ -237,45 +242,173 @@ function Postgres(a, b) {
      let savepoints = 0
        , connection
        , prepare = null
@@ -965,9 +965,13 @@ diff --git a/src/index.js b/src/index.js
 +      }
      }
  
-     async function scope(c, fn, name) {
+-    async function scope(c, fn, name) {
++    async function scope(c, fn, name, pipelined = false) {
        const sql = Sql(handler)
        sql.savepoint = savepoint
++      // Opt-in: queue SAVEPOINT before the child body, retaining a distinct
++      // error scope. Ordinary savepoints still await admission as before.
++      sql.savepointPipelined = fn => scope(c, fn, 's' + savepoints++, true)
 +      // Opt-in autocommit tail has a separate error scope, but owns the same
 +      // checkout until fully drained. The caller MUST supply rollback-safe SQL.
 +      if (!name) sql.commitWithTail = build => {
@@ -1001,10 +1005,27 @@ diff --git a/src/index.js b/src/index.js
        sql.prepare = x => prepare = x.replace(/[^a-z0-9$-_. ]/gi)
        let uncaughtError
          , result
-@@ -265,17 +352,51 @@ function Postgres(a, b) {
+ 
+-      name && await sql`savepoint ${ sql(name) }`
++      const admission = name && pipelined
++        ? sql.unsafe('SAVEPOINT "' + name + '"', [], { simple: false, prepare: false, endGroup: true }).execute()
++        : null
++      admission && admission.catch(() => {})
++      name && !pipelined && await sql`savepoint ${ sql(name) }`
+       try {
+         result = await new Promise((resolve, reject) => {
+           const x = fn(sql)
+           Promise.resolve(Array.isArray(x) ? Promise.all(x) : x).then(resolve, reject)
+         })
+ 
++        if (admission) await admission
          if (uncaughtError)
            throw uncaughtError
        } catch (e) {
++        // Join admission even if the callback throws synchronously. A failed
++        // SAVEPOINT owns no child scope to roll back; prefer its SQL error.
++        if (admission) await admission
++
 +        // The tail deliberately retains ownership after COMMIT. Drain it so
 +        // its terminal reply, including failed COMMIT, decides cleanup rather
 +        // than checkout ownership. A skipped COMMIT never sets commitEnded.
@@ -1057,7 +1078,7 @@ diff --git a/src/index.js b/src/index.js
        }
  
        return result
-@@ -290,6 +411,35 @@ function Postgres(a, b) {
+@@ -290,6 +423,35 @@ function Postgres(a, b) {
  
        function handler(q) {
          q.catch(e => uncaughtError || (uncaughtError = e))
@@ -1093,7 +1114,7 @@ diff --git a/src/index.js b/src/index.js
          c.queue === full
            ? queries.push(q)
            : c.execute(q) || move(c, full)
-@@ -299,9 +449,19 @@ function Postgres(a, b) {
+@@ -299,9 +461,19 @@ function Postgres(a, b) {
      function onexecute(c) {
        connection = c
        move(c, reserved)
@@ -1116,7 +1137,7 @@ diff --git a/src/index.js b/src/index.js
      }
    }
  
-@@ -495,7 +655,49 @@ function parseOptions(a, b) {
+@@ -495,7 +667,49 @@ function parseOptions(a, b) {
      socket          : o.socket,
      transform       : parseTransform(o.transform || { undefined: undefined }),
      parameters      : {},
