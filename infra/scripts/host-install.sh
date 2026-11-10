@@ -157,8 +157,13 @@ bash "$REPO_DIR/infra/scripts/ensure-build-userns.sh"
 # The unprivileged user, subordinate range and data-volume image store that a
 # PT_BUILD_ROOTLESS=1 template build runs `podman build` as. Inert until the
 # flag is set; a flag-on build refuses a host where this did not finish.
-bash "$REPO_DIR/infra/scripts/ensure-build-rootless.sh" \
-  || echo "WARN: rootless build provisioning failed; PT_BUILD_ROOTLESS=1 builds will refuse on this host" >&2
+if ! bash "$REPO_DIR/infra/scripts/ensure-build-rootless.sh"; then
+  if [ "${PT_BUILD_ROOTLESS:-}" != 0 ] && { [ "${PT_FLEET_PROFILE:-1}" != 0 ] || [ "${PT_BUILD_ROOTLESS:-}" = 1 ]; }; then
+    echo "FATAL: could not provision the rootless build user, so every template build on this host would be refused. Fix the error above and re-run." >&2
+    exit 1
+  fi
+  echo "WARN: rootless build provisioning failed; PT_BUILD_ROOTLESS=1 builds will refuse on this host" >&2
+fi
 # ── END build-rootless ───────────────────────────────────────────────────────
 
 log "2/7 Cloud Hypervisor — Platinum FORK (kortix-ai/cloud-hypervisor @ v52.0-uffd-resnap-fix)"
@@ -186,7 +191,7 @@ nft list chain inet platinum_filter forward >/dev/null 2>&1 || nft add chain ine
 # The bridge, NAT, metadata guard and forward rules, plus platinum-network.service,
 # which rebuilds them on boot. This step used to build them by hand with no unit,
 # so after a reboot pt-br0 was gone and no sandbox could get a TAP.
-PT_EGRESS_GUARD_MODE="${PT_EGRESS_GUARD_MODE:-counter}" bash "$REPO_DIR/infra/03-network.sh"
+PT_EGRESS_GUARD_MODE="${PT_EGRESS_GUARD_MODE:-reject}" bash "$REPO_DIR/infra/03-network.sh"
 systemctl enable platinum-network.service >/dev/null 2>&1 || true
 
 log "3b/7 I/O scheduler = mq-deadline on NVMe (makes build ionice load-bearing)"
@@ -287,7 +292,7 @@ VSOCK_CERT=/etc/platinum/tls/host-vsock.crt
 VSOCK_KEY=/etc/platinum/tls/host-vsock.key
 if [ "$PT_VSOCK_RPC" = "1" ]; then
   log "4.5/7 vsock-rpc :18048 (cert + firewall) via shared setup-vsock-rpc.sh"
-  PT_VSOCK_RPC_TOKEN="$PT_VSOCK_RPC_TOKEN" PT_CP_IP="$PT_CP_IP" \
+  PT_VSOCK_RPC_TOKEN="$PT_VSOCK_RPC_TOKEN" PT_CP_IP="$PT_CP_IP" PT_API_URL="$PT_API_URL" \
     PUBLIC_IP="${PUBLIC_IP:-}" PT_INTERNAL_IP="${PT_INTERNAL_IP:-}" \
     bash "$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")" && pwd)/setup-vsock-rpc.sh"
 fi

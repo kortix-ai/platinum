@@ -326,6 +326,14 @@ const actualAudit = await import('../audit');
 mock.module('../audit', () => ({
   ...actualAudit,
   audit: async (_c: any, action: string, opts: any = {}) => { audits.push({ action, ...opts }); },
+  // The create route's audit now rides the driver's terminal COMMIT (#3202, createAuditTail). This file's fake
+  // database never drains setCommitTail's replies, so the real tail's finish() waited forever and every create
+  // timed out at 5 s. Model it as sandboxes.idempotency.test.ts does; durability and fallback are exercised
+  // against PostgreSQL in createAuditTail.int.test.ts and db/commitTail.int.test.ts.
+  createAuditTail: () => ({
+    token: 'test-audit-tail', query: {},
+    finish: async () => { audits.push({ action: 'sandbox.create' }); },
+  }),
 }));
 
 const { sandboxesRoute } = await import('./sandboxes');

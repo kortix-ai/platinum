@@ -511,10 +511,27 @@ class PrDynamicTests(unittest.TestCase):
         self.assertIn("on the lane FAIL", md.splitlines()[1])
         self.assertNotIn("merged before PR-level", md)
 
-    def test_a_fix_pr_needs_no_lane_run(self):
+    def test_a_fix_pr_waits_for_its_lane_run_like_a_feature(self):
+        # pr_verdict fails the gate of every PR whose head has no lane pass; #3173 and #3201 read ✅
+        # with their gate red (2026-11-09).
         plain = dict(PR, labels=[{"name": "ready-for-test"}])
         md = pr_report.render(plain, RUN, [job("api-int")], [], generated="g")
+        self.assertTrue(md.splitlines()[1].startswith("## ⏳"), md.splitlines()[1])
+        self.assertIn("on the lane not run yet", md.splitlines()[1])
+        self.assertIn("| Dynamic test on this PR | ⏳ not run yet", md)
+        md = pr_report.render(plain, RUN, [job("api-int")], [], generated="g",
+                              pr_dyn_status=("success", "✅ light suite + lifecycle (no named check) · light 163/163 · lane 2f18bdbad"))
+        self.assertTrue(md.splitlines()[1].startswith("## ✅"), md.splitlines()[1])
+        self.assertIn("on the lane PASS", md.splitlines()[1])
+        md = pr_report.render(plain, RUN, [job("api-int")], [], generated="g",
+                              pr_dyn_status=("failure", "❌ heavy/destructive: 1 failing · light 163/163 · lane 9fb25bf9e"))
+        self.assertTrue(md.splitlines()[1].startswith("## ❌"), md.splitlines()[1])
+
+    def test_a_fix_pr_merged_before_pr_runs_shows_no_lane_row(self):
+        plain = dict(PR, labels=[{"name": "ready-for-test"}], merged_at="2026-11-08T11:00:00Z")
+        md = pr_report.render(plain, RUN, [job("api-int")], [], generated="g")
         self.assertNotIn("Dynamic test on this PR", md)
+        self.assertNotIn("on the lane", md.splitlines()[1])
         self.assertTrue(md.splitlines()[1].startswith("## ✅"), md.splitlines()[1])
 
 

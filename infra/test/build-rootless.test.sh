@@ -33,11 +33,14 @@ for f in scripts/host-install.sh 01-bootstrap.sh deploy-hosts.sh; do
   if printf '%s\n' "$blk" | grep -qE '^[^#]*scripts/ensure-build-rootless\.sh'; then pass "$f runs ensure-build-rootless.sh in its own block"
   else bad "$f has no build-rootless block running ensure-build-rootless.sh"; fi
 done
-# 01-bootstrap chowns all of /var/platinum to platinum; the store must come after.
-chown_ln=$(grep -n '^chown -R platinum:platinum /var/platinum$' 01-bootstrap.sh | cut -d: -f1)
+# 01-bootstrap chowns /var/platinum to platinum; the store must come after, and
+# the chown must leave the store alone (a re-run used to hand it to platinum).
+chown_ln=$(grep -n '^find /var/platinum -path /var/platinum/data/pt-builder -prune -o -exec chown -h platinum:platinum {} +$' 01-bootstrap.sh | cut -d: -f1)
+if grep -qE '^[^#]*chown -R[^|]*/var/platinum([[:space:]]|$)' 01-bootstrap.sh; then bad "01-bootstrap chowns /var/platinum recursively, pt-builder's store included"
+else pass "01-bootstrap's chown of /var/platinum skips pt-builder's store"; fi
 ens_ln=$(grep -n '^[^#]*scripts/ensure-build-rootless\.sh' 01-bootstrap.sh | cut -d: -f1)
-if [ -n "$chown_ln" ] && [ -n "$ens_ln" ] && [ "$ens_ln" -gt "$chown_ln" ]; then pass "01-bootstrap provisions the store after its chown -R of /var/platinum"
-else bad "01-bootstrap: ensure-build-rootless.sh (line ${ens_ln:-?}) must follow chown -R /var/platinum (line ${chown_ln:-?})"; fi
+if [ -n "$chown_ln" ] && [ -n "$ens_ln" ] && [ "$ens_ln" -gt "$chown_ln" ]; then pass "01-bootstrap provisions the store after its chown of /var/platinum"
+else bad "01-bootstrap: ensure-build-rootless.sh (line ${ens_ln:-?}) must follow the chown of /var/platinum (line ${chown_ln:-?})"; fi
 if grep -E '^HOST_CARRY=\$\(carry_keys ' scripts/host-install.sh | grep -qw PT_BUILD_ROOTLESS; then pass "a reinstall carries PT_BUILD_ROOTLESS"
 else bad "PT_BUILD_ROOTLESS missing from host-install.sh HOST_CARRY"; fi
 
@@ -79,11 +82,59 @@ snap > "$T/snap1"
 ensure >/dev/null 2>&1; ensure >/dev/null 2>&1
 snap > "$T/snap2"
 cmp -s "$T/snap1" "$T/snap2" && pass "re-running changes nothing" || bad "a re-run changed the provisioned files"
+grep -qxF "dry: find $T/data/pt-builder -user platinum -exec chown -h pt-builder:pt-builder {} +" "$T/out1" \
+  && pass "it hands back to pt-builder whatever in its store platinum owns, and nothing else" || bad "no store repair: $(cat "$T/out1")"
 printf 'pt-builder:5000000:65536\n' > "$T/etc/subgid"
 cp "$T/etc/subgid" "$T/g.before"
 if ensure >/dev/null 2>&1; then bad "a different pt-builder range was accepted"
 elif cmp -s "$T/etc/subgid" "$T/g.before"; then pass "a different pt-builder range is refused and left alone"
 else bad "a refused run still edited subgid"; fi
+
+# A non-dry run on shimmed tools: a bind mount that no longer is the store gets
+# remounted, a healthy one is left alone, and a failure exits non-zero.
+A="$T/a"; mkdir -p "$A/bin" "$A/data/pt-builder" "$A/old" "$A/s" "$A/etc" "$A/sd" "$A/tf"
+cat > "$A/bin/id" <<'EOF'
+#!/bin/sh
+[ "$1" = -u ] && { echo 0; exit 0; }; exit 0
+EOF
+printf '#!/bin/sh
+exit 0
+' > "$A/bin/chown"; cp "$A/bin/chown" "$A/bin/find"; cp "$A/bin/chown" "$A/bin/systemd-tmpfiles"; cp "$A/bin/chown" "$A/bin/useradd"
+printf '#!/bin/sh
+exit 0
+' > "$A/bin/mountpoint"
+cat > "$A/bin/install" <<'EOF'
+#!/bin/sh
+while [ $# -gt 0 ]; do case "$1" in -d) shift;; -m|-o|-g) shift 2;; *) mkdir "$1" 2>/dev/null || [ -d "$1" ] || { echo "install: cannot create directory '$1'" >&2; exit 1; }; shift;; esac; done
+EOF
+cat > "$A/bin/systemctl" <<EOF
+#!/bin/sh
+echo "\$*" >> "$A/log"
+case "\$*" in restart*) [ "\${FAKE_STUCK:-0}" = 1 ] || { rm -f "$A/home"; ln -s "$A/data/pt-builder" "$A/home"; } ;; esac
+exit 0
+EOF
+chmod +x "$A"/bin/*
+provision() { env PATH="$A/bin:$PATH" PT_SUBID_DIR="$A/etc" PT_ROOTLESS_DATA="$A/data" PT_ROOTLESS_ETC="$A/etc/pt-builder" \
+  PT_ROOTLESS_SYSTEMD="$A/sd" PT_ROOTLESS_TMPFILES="$A/tf" PT_ROOTLESS_HOME="$A/home" "$@" sh "$ENSURE"; }
+ln -s "$A/old" "$A/home"          # a stale bind mount: $home is some other directory
+provision > "$A/out" 2>&1; rc=$?
+if [ "$rc" = 0 ] && grep -q '^restart ' "$A/log" && [ -d "$A/data/pt-builder/storage" ] && [ -d "$A/data/pt-builder/tmp" ]; then
+  pass "a stale store bind mount is remounted, then storage/ and tmp/ are created in the real store"
+else bad "stale bind (rc=$rc): $(cat "$A/out") $(cat "$A/log" 2>/dev/null)"; fi
+rm -f "$A/log"
+provision > "$A/out" 2>&1; rc=$?
+if [ "$rc" = 0 ] && ! grep -q '^restart ' "$A/log"; then pass "a healthy bind mount is never restarted (a normal roll changes nothing)"
+else bad "healthy bind (rc=$rc): $(cat "$A/log" 2>/dev/null)"; fi
+rm -f "$A/home"; ln -s "$A/old" "$A/home"; rm -f "$A/log"
+provision FAKE_STUCK=1 > "$A/out" 2>&1; rc=$?
+[ "$rc" != 0 ] && grep -q 'is mounted but is not' "$A/out" && pass "a bind mount that cannot be fixed fails loudly instead of creating dirs elsewhere" \
+  || bad "stuck bind (rc=$rc): $(cat "$A/out")"
+for f in 01-bootstrap.sh scripts/host-install.sh; do
+  blk=$(sed -n '/BEGIN build-rootless/,/END build-rootless/p' "$f")
+  printf '%s\n' "$blk" | grep -qE '^[[:space:]]+exit 1$' && pass "$f stops the install when provisioning fails" || bad "$f does not exit on a provisioning failure"
+done
+grep -qF 'install -d -m 0700 /var/platinum/data/podman-storage /var/platinum/data/podman-tmp' 01-bootstrap.sh \
+  && pass "01-bootstrap creates the podman dirs on the mounted data volume" || bad "01-bootstrap does not create podman-tmp"
 
 # --- 3. the launcher ----------------------------------------------------------
 S="$T/shims"; mkdir -p "$S"
@@ -184,6 +235,12 @@ refuse "no pt-builder user" FAKE_NOUSER=1
 refuse "store not mounted (it would fill the OS root disk)" FAKE_NOMOUNT=1
 refuse "no subordinate range" PT_SUBID_DIR="$T/nowhere"
 refuse "no config" PT_ROOTLESS_ETC="$T/nowhere"
+cat > "$S/install" <<'EOF'
+#!/bin/sh
+[ "${FAKE_NOINSTALL:-0}" = 1 ] && exit 1; exit 0
+EOF
+chmod +x "$S/install"
+refuse "storage/ and tmp/ cannot be created (a stale bind mount)" FAKE_NOINSTALL=1 PT_ROOTLESS_RUNDIR="$T/l/run"
 chk=$(grep -n 'command -v newuidmap >/dev/null && command -v newgidmap >/dev/null || die' "$LAUNCH" | cut -d: -f1)
 call=$(grep -n 'as_builder' "$LAUNCH" | grep -v 'as_builder() {' | head -1 | cut -d: -f1)
 [ -n "$chk" ] && [ -n "$call" ] && [ "$chk" -lt "$call" ] && pass "refuses before the drop when newuidmap/newgidmap are missing (uidmap is a podman Recommends)" || bad "no newuidmap check before the first as_builder call (check=$chk call=$call)"

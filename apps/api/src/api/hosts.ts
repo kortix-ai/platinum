@@ -116,7 +116,7 @@ const RegisterBody = z.object({
   // not a scheduling capability: it lets a controlled host roll distinguish a
   // real re-register from an ordinary heartbeat on an already-current SHA.
   agentInstanceId: z.string().regex(/^[A-Za-z0-9_-]{16,128}$/).optional(),
-  metadata: z.record(z.unknown()).default({}),
+  metadata: z.record(z.string(), z.unknown()).default({}),
   gpuTotal: z.number().int().default(0),
   // Snapshot-compatibility family — host-agent-computed string that
   // hashes (cpu_vendor, microarch, region) into a stable group. See
@@ -188,7 +188,7 @@ const LeaseBody = z.object({
    * has passed for that sandbox, so asserting an epoch can never be a way to
    * skip a check.
    */
-  have: z.record(z.number().int().nonnegative())
+  have: z.record(z.string(), z.number().int().nonnegative())
     // Bounded for the same reason sandboxIds is: an unbounded map is free CP
     // memory and free JSON parsing for an authenticated machine credential.
     .refine((h) => Object.keys(h).length <= LEASE_MAX_IDS, { message: `have may name at most ${LEASE_MAX_IDS} sandboxes` })
@@ -657,7 +657,7 @@ const HeartbeatBody = z.object({
     extraTcp: z.array(z.string().max(16)).max(256).nullish(),
     skipped: z.array(z.string().max(256)).max(64).nullish(),
     error: z.string().max(512).nullish(),
-    counters: z.record(z.number()).nullish(),
+    counters: z.record(z.string(), z.number()).nullish(),
   }).passthrough().nullable().optional().catch(undefined),
   // In-place agent rolls do not re-register, so the heartbeat is also the
   // authoritative candidate-version receipt used by the host rollout gate.

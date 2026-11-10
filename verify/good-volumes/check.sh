@@ -47,12 +47,10 @@ if curl -fsS -m 5 "$GV_CP/health" >/dev/null 2>&1; then
     no "API key" "not seeded: ./seed.sh"
   fi
   cfg=$(curl -fsS -m 5 -H "Authorization: Bearer $ADMIN" "$GV_CP/internal/admin/config.json" 2>/dev/null || echo '{"config":[]}')
-  for k in flags.volumes_enabled flags.vol_v1_enabled flags.vol_l2_enabled flags.vol_fast_commit_ack; do
+  for k in flags.vol_l2_enabled flags.vol_fast_commit_ack; do
     v=$(echo "$cfg" | jq -r --arg k "$k" '[.config[] | select(.key==$k) | .value] | if length==0 then "absent" else (.[0]|tostring) end')
     case "$k:$v" in
       *:absent) skip "$k" "not registered by this CP build yet" ;;
-      flags.volumes_enabled:true|flags.vol_v1_enabled:true) ok "$k = true" ;;
-      flags.volumes_enabled:*|flags.vol_v1_enabled:*) no "$k" "is $v: ./seed.sh" ;;
       *) ok "$k = $v" ;;
     esac
   done

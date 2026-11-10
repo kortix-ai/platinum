@@ -253,19 +253,22 @@ func TestGuardValidCIDRFamilies(t *testing.T) {
 
 func TestGuardNormalizeMode(t *testing.T) {
 	for in, want := range map[string]string{
-		"":         ModeCounter,
-		"counter":  ModeCounter,
-		"DROP":     ModeDrop,
-		" drop  ":  ModeDrop,
-		"reject":   ModeReject,
-		" REJECT ": ModeReject,
-		"nonsense": ModeCounter,
+		"":          ModeReject,
+		"  ":        ModeReject,
+		"counter":   ModeCounter,
+		" COUNTER ": ModeCounter,
+		"DROP":      ModeDrop,
+		" drop  ":   ModeDrop,
+		"reject":    ModeReject,
+		" REJECT ":  ModeReject,
+		"nonsense":  ModeReject,
+		"enforce":   ModeReject,
 	} {
 		got, ok := NormalizeMode(in)
 		if got != want {
 			t.Errorf("NormalizeMode(%q) = %q, want %q", in, got, want)
 		}
-		if in == "nonsense" && ok {
+		if (in == "nonsense" || in == "enforce") && ok {
 			t.Errorf("NormalizeMode(%q) should report not-understood", in)
 		}
 	}

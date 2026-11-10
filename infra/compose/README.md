@@ -91,14 +91,7 @@ Run the printed `install_command` as root on a fresh Ubuntu 24.04 machine with
 `/dev/kvm`. The host downloads its agents, the volume helper and the guest kernel
 from this control plane, built from the same commit as the server.
 
-Persistent volumes are off by default. With S3 configured, turn them on:
-
-```bash
-for k in flags.volumes_enabled flags.vol_v1_enabled; do
-  curl -s -X PUT "https://api.example.com/internal/admin/config/$k" \
-    -H "Authorization: Bearer $ADMIN_TOKEN" -H 'content-type: application/json' -d '{"value":true}'
-done
-```
+Persistent volumes are on whenever S3 is configured on the control plane. No setting turns them on.
 
 ## Upgrade
 

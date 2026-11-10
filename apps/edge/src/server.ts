@@ -22,6 +22,7 @@ import { isGuestUpstream } from './upstreamPin';
 import { createDirectTcp, type DirectBinding } from './directTcp';
 import { makePeerGate } from './peerGate';
 import { hostBindingOf, parseHostCheckMode, resolveEdgeHostId } from './hostBinding';
+import { parseSandboxHost as parseHost } from './sandboxHost';
 
 // Error tracking. No-op until PT_SENTRY_DSN is set. Fire-and-forget: init now
 // dynamically imports @sentry/bun (gated on the DSN) so it must NOT block — or be
@@ -247,15 +248,6 @@ DB.listen('pt_token_revoked', (payload?: string) => {
 async function verifyHmac(token: string, sandboxId: string, port: number, expectGeneration = 0): Promise<boolean> {
   if (!HMAC_SECRET || revokedTokens.has(token)) return false;
   return verifyPreviewToken(token, HMAC_SECRET, sandboxId, port, expectGeneration);
-}
-
-function parseHost(host: string): { port: number; shortId: string } | null {
-  const first = host.toLowerCase().split('.')[0] ?? '';
-  const m = first.match(/^(\d+)-([a-z0-9]+)$/);
-  if (!m) return null;
-  const port = parseInt(m[1]);
-  if (port < 1 || port > 65535) return null;
-  return { port, shortId: m[2] };
 }
 
 async function notFound(reason: string): Promise<Response> {

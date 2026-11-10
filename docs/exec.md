@@ -48,8 +48,14 @@ For a working directory, use a shell string: `"cd /workspace && make"`.
 
 ### Background processes
 
-`exec` is for one-shot commands. To keep a server, build, or watcher running,
+`exec` is for one-shot commands, and a background job started with `cmd &` ends with the call. To keep a server, build, or watcher running,
 start a [managed process](processes.md) instead.
+
+To detach a job inside one `exec`, give it its own session and drop its output:
+
+```bash
+pt sandbox exec $ID 'setsid nohup python3 -m http.server 8000 >/dev/null 2>&1 &'
+```
 
 ## Run code
 

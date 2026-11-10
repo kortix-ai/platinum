@@ -34,7 +34,7 @@ import { mergeRegionalCapacity, pickRegionalCapacity } from '../adminRegionCapac
 import { loadCapacityPlans } from '../capacitySampler';
 import { allocationHeadroom, rejectionSummary } from '../adminCapacity';
 import { hostHealthGate, ramAllocRatioFor, ramAllocRatioSql, cpuAllocRatio } from '../scheduler';
-import { cellRuntimeEnabled, effectiveConfig, setConfig, resetConfig, patchOrgOverride, volLimitsDetail, orgGrantedRegions, cfgBool, cfgNumber, cfgJson, cfgString, meteringSource, K, REGISTRY, isOperatorKey, isBillingPolicyKey, setBillingMode } from '../config';
+import { cellRuntimeEnabled, effectiveConfig, isSecretKey, redactConfigValue, setConfig, resetConfig, patchOrgOverride, volLimitsDetail, orgGrantedRegions, cfgBool, cfgNumber, cfgJson, cfgString, meteringSource, K, REGISTRY, isOperatorKey, isBillingPolicyKey, setBillingMode } from '../config';
 import { meteringSourceStatus } from '../openmeter/meteringSource';
 import { WIRED_METERS } from '../openmeter/contract';
 import { usageExportDiagnostics } from '../openmeter/runtime';
@@ -2981,16 +2981,23 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       // billing.mode moves several rows at once; the audit row records all of it.
       const change = key === K.BILLING_MODE ? await setBillingMode(body.value, by) : null;
       const { old, value } = change ?? await setConfig(key, body.value, by);
+      // A secret's old and new values are never echoed or audited: only whether each is set.
+      const secret = isSecretKey(key);
+      const shownOld = redactConfigValue(key, old);
+      const shownNew = redactConfigValue(key, value);
       await auditRaw({
         orgId: null, apiKeyId: auth?.apiKeyId ?? null,
         action: 'config.set', resourceType: 'config', resourceId: key,
         actorUserId: auth?.userId ?? null, actorType: 'admin_token', status: 'ok',
         metadata: {
-          old, new: value, actor_role: auth?.role ?? 'unknown',
+          old: shownOld.value, new: shownNew.value,
+          ...(secret ? { secret: true, old_set: shownOld.set, new_set: shownNew.set } : {}),
+          actor_role: auth?.role ?? 'unknown',
           ...(change ? { write_mode: change.writeMode, projected: change.projected, topups_suspended: change.topupsSuspended } : {}),
         },
       }, { sync: true });
-      return c.json({ ok: true, key, old, value, ...(change ? { write_mode: change.writeMode, topups_suspended: change.topupsSuspended } : {}) });
+      return c.json({ ok: true, key, old: shownOld.value, value: shownNew.value,
+        ...(secret ? { secret: true, old_set: shownOld.set, set: shownNew.set } : {}), ...(change ? { write_mode: change.writeMode, topups_suspended: change.topupsSuspended } : {}) });
     } catch (e: any) {
       return c.json({ error: e?.message ?? 'invalid value' }, 400);
     }
@@ -3265,6 +3272,38 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     `);
     return c.json(rows);
   })
+  // POST /internal/admin/admin-emails/confirm {email, password}
+  // Marks a PT_ADMIN_EMAILS account verified and makes it platform admin, for
+  // an install with no email provider (no verification link can arrive). The
+  // account's password must match, so an account someone else registered
+  // under the listed address first is refused. See confirmAdminEmail.
+  .post('/admin-emails/confirm', async (c) => {
+    const auth = c.get('auth');
+    if (auth?.role !== 'admin') return c.json({ error: 'admin only' }, 403);
+    const Body = z.object({ email: z.string().email(), password: z.string().min(1).max(256) });
+    let body: z.infer<typeof Body>;
+    try { body = Body.parse(await c.req.json()); }
+    catch { return c.json({ error: 'body must be {"email": "...", "password": "..."}', code: 'invalid_body' }, 400); }
+    const { confirmAdminEmail } = await import('../auth/index');
+    const res = await confirmAdminEmail(body.email, body.password);
+    if (!res.ok) {
+      const why = {
+        not_listed: [400, 'this address is not in PT_ADMIN_EMAILS'],
+        no_account: [404, 'no account with this address: sign up in the console first'],
+        password_mismatch: [403, 'the password does not match this account. If you did not create it, someone else registered the address: do not confirm it'],
+      } as const;
+      const [status, error] = why[res.code];
+      return c.json({ error, code: res.code }, status);
+    }
+    await auditRaw({
+      orgId: auth.orgId, apiKeyId: auth.apiKeyId, actorUserId: auth.userId ?? null,
+      actorType: 'admin_token', action: 'admin.admin_email_confirmed',
+      resourceType: 'user', resourceId: res.userId, status: 'ok',
+      metadata: { email: res.email },
+    }, { sync: true });
+    return c.json({ email: res.email, role: 'admin' });
+  })
+
   // GET /internal/admin/sandboxes/:id/events — per-sandbox timeline.
   // Useful for "why did this sandbox fail" investigations — joins the
   // failed_start + invm_unreachable + phantom_reaped events in one place.

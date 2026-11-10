@@ -1,0 +1,61 @@
+// `pt sandbox create` with no -t on an org that has no ready template yet (a
+// new install) names no template, so the API builds its default image on that
+// create, instead of refusing before it asks.
+import { describe, test, expect, beforeAll, afterAll } from 'bun:test';
+import { join } from 'node:path';
+
+const MAIN = join(import.meta.dir, '..', 'src', 'main.ts');
+const SBX = 'sbx_01JQXY7Z8Q0000000000000000';
+
+let server: ReturnType<typeof Bun.serve>;
+let apiUrl = '';
+let templates: any[] = [];
+let creates: any[] = [];
+
+beforeAll(() => {
+  server = Bun.serve({
+    port: 0,
+    async fetch(req) {
+      const p = new URL(req.url).pathname;
+      if (p === '/v1/sandboxes' && req.method === 'POST') {
+        creates.push(await req.json());
+        return Response.json({ id: SBX, name: null, state: 'running', host_id: 'host_1' }, { status: 201 });
+      }
+      if (p === '/v1/templates') return Response.json(templates);
+      return Response.json({ error: 'no route', path: p }, { status: 404 });
+    },
+  });
+  apiUrl = `http://127.0.0.1:${server.port}`;
+});
+
+afterAll(() => server?.stop(true));
+
+async function pt(args: string[]): Promise<{ code: number; out: string; err: string }> {
+  const proc = Bun.spawn([process.execPath, MAIN, ...args, '--api-url', apiUrl], {
+    stdin: new TextEncoder().encode(''), stdout: 'pipe', stderr: 'pipe',
+    env: { ...process.env, PLATINUM_API_KEY: 'pt_live_test', NO_COLOR: '1', PLATINUM_OUTPUT: 'table' },
+  });
+  const [out, err, code] = await Promise.all([
+    new Response(proc.stdout).text(), new Response(proc.stderr).text(), proc.exited,
+  ]);
+  if (code !== 0) throw new Error(`pt exited ${code}\n--- stderr ---\n${err}\n--- stdout ---\n${out}`);
+  return { code, out, err };
+}
+
+describe('pt sandbox create, no -t', () => {
+  test('with no ready template it names none, and says the first create builds the default', async () => {
+    templates = [{ id: 'tpl_b', name: 'building-one', state: 'building' }];
+    creates = [];
+    const r = await pt(['sandbox', 'create', '--no-wait']);
+    expect(creates).toHaveLength(1);
+    expect('template' in creates[0]).toBe(false);
+    expect(r.err + r.out).toContain('builds the default one');
+  });
+
+  test('a ready pt-base is still picked by name', async () => {
+    templates = [{ id: 'tpl_1', name: 'other', state: 'ready' }, { id: 'tpl_2', name: 'pt-base', state: 'ready' }];
+    creates = [];
+    await pt(['sandbox', 'create', '--no-wait']);
+    expect(creates[0].template).toBe('pt-base');
+  });
+});

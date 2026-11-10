@@ -289,7 +289,8 @@ jobs:
           set -euo pipefail
           bun install
           bun run db:migrate
-          PORT=3112 bun src/server.ts > "$RUNNER_TEMP/route-cov-boot.log" 2>&1 &
+          # The CP refuses to start without a real ADMIN_TOKEN.
+          ADMIN_TOKEN="$(openssl rand -hex 32)" PORT=3112 bun src/server.ts > "$RUNNER_TEMP/route-cov-boot.log" 2>&1 &
           CP_PID=$!
           cleanup() {
             status=$?

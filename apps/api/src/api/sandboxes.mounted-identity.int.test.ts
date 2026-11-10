@@ -20,6 +20,9 @@ import { flushAudit } from '../audit';
 import { sandboxesRoute } from './sandboxes';
 
 import { __resetBucketsForTest } from '../rateLimit';
+import { objectStorageForFile } from '../test/objectStorage';
+// Volumes follow object storage; a placeholder bucket turns them on.
+objectStorageForFile();
 beforeEach(() => __resetBucketsForTest());
 const pg = intPg();
 let org = '', host = '', tpl = '', seq = 0, role = 'org';
@@ -27,7 +30,7 @@ const actor = `mounted_identity_actor_${process.pid}`;
 let volume = '';
 const fp = 'b'.repeat(64);
 const templateName = `mounted-identity-${process.pid}`;
-const keys = [K.ORG_OVERRIDES, K.SPAWN_SKIP_LOCK_UNLIMITED_ORGS, K.SPAWN_RESERVE_BEFORE_TX, K.COLLAPSE_SPAWN_TX, K.BILLING_ENFORCED, K.VOLUMES_ENABLED, K.VOL_V1_ENABLED, K.VOL_NODE_SHARE];
+const keys = [K.ORG_OVERRIDES, K.SPAWN_SKIP_LOCK_UNLIMITED_ORGS, K.SPAWN_RESERVE_BEFORE_TX, K.COLLAPSE_SPAWN_TX, K.BILLING_ENFORCED, K.VOL_NODE_SHARE];
 let saved: any[] = [];
 const app = new Hono<{ Variables: { auth: any } }>();
 app.use('*', async (c, next) => { c.set('auth', { role, orgId: org, scopes: undefined, apiKeyId: actor }); await next(); });

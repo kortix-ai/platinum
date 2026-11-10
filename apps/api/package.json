@@ -5,7 +5,7 @@
   "type": "module",
   "scripts": {
     "postinstall": "bun install --cwd ../../packages/sdk-ts && bun run --cwd ../../packages/sdk-ts build && bun install --cwd ../../packages/mcp",
-    "dev": "bun --watch src/server.ts",
+    "dev": "NODE_ENV=development bun --watch src/server.ts",
     "dev:dev-env": "dotenvx run --no-armor --no-native --overload -f .env.dev -- bun --watch src/server.ts",
     "dev:staging-env": "dotenvx run --no-armor --no-native --overload -f .env.staging -- bun --watch src/server.ts",
     "dev:prod-env": "dotenvx run --no-armor --no-native --overload -f .env.prod -- bun --watch src/server.ts",
@@ -22,26 +22,27 @@
     "test:isolated": "bash scripts/test-isolated.sh"
   },
   "dependencies": {
-    "@better-auth/oauth-provider": "1.6.24",
+    "@better-auth/oauth-provider": "1.7.10",
     "@bufbuild/protobuf": "^2.12.1",
     "@modelcontextprotocol/sdk": "1.32.0",
     "@sentry/bun": "^10.65.0",
     "aws4fetch": "^1.0.20",
-    "better-auth": "1.6.24",
-    "drizzle-orm": "^0.36.4",
+    "better-auth": "1.7.10",
+    "drizzle-orm": "0.45.2",
     "hono": "^4.6.14",
     "postgres": "^3.4.5",
     "stripe": "^17.5.0",
     "ulid": "^2.3.0",
-    "zod": "^3.23.8"
+    "zod": "^4.6.6"
   },
   "devDependencies": {
     "@dotenvx/dotenvx": "^2.18.0",
     "@types/bun": "latest",
-    "drizzle-kit": "^0.28.1",
+    "drizzle-kit": "^0.31.10",
     "typescript": "^5.7.2"
   },
   "patchedDependencies": {
-    "postgres@3.4.9": "patches/postgres@3.4.9.patch"
+    "postgres@3.4.9": "patches/postgres@3.4.9.patch",
+    "drizzle-orm@0.45.2": "patches/drizzle-orm@0.45.2.patch"
   }
 }

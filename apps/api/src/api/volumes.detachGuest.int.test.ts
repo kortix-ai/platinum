@@ -12,18 +12,18 @@ import { afterAll, beforeAll, expect } from 'bun:test';
 import { Hono } from 'hono';
 import { dbTest, DB_READY, intPg } from '../test/integration';
 import { cleanupOrg, makeHost, makeOrg, makeSandbox, makeTemplate } from '../test/factories';
-import { K, setConfig } from '../config';
 import { newCommitId, newVolumeId } from '../vol/paths';
 import { onVolCommandComplete } from '../vol/hostApi';
 import { sandboxVolumesRoute } from './volumes';
+import { objectStorageForFile } from '../test/objectStorage';
+// Volumes follow object storage; a placeholder bucket turns them on.
+objectStorageForFile();
 
 const pg = intPg();
 const sha = (c: string) => c.repeat(64).slice(0, 64);
 const FP = 'b'.repeat(64);
 let ORG = '', hostId = '', tpl = '', volId = '', volName = '';
 const sbxIds: string[] = [];
-const FLAGS = [K.VOLUMES_ENABLED, K.VOL_V1_ENABLED] as const;
-let flagsBefore: Array<{ key: string; value: unknown }> = [];
 
 const app = new Hono<{ Variables: { auth: any } }>();
 app.use('*', async (c, next) => {
@@ -82,8 +82,6 @@ const unmountsOf = async (sbx: string) => (await pg`SELECT count(*)::int AS n FR
 
 beforeAll(async () => {
   if (!DB_READY) return;
-  flagsBefore = await pg`SELECT key, value FROM app_config WHERE key IN ${pg(FLAGS as unknown as string[])}` as any;
-  for (const k of FLAGS) await setConfig(k, true, 'volumes.detachGuest.int');
   ORG = await makeOrg(pg);
   hostId = await makeHost(pg, { state: 'ready' });
   await pg`UPDATE hosts SET vol_v = 5, vol_config_fingerprint = ${FP} WHERE id = ${hostId}`;
@@ -102,7 +100,6 @@ afterAll(async () => {
   hostRunning = false;
   await hostLoop;
   if (!DB_READY) return;
-  for (const f of flagsBefore) await pg`UPDATE app_config SET value = ${pg.json(f.value as any)} WHERE key = ${f.key}`;
   await pg`DELETE FROM volume_mounts WHERE sandbox_id = ANY(${sbxIds}::text[])`;
   await pg`DELETE FROM host_commands WHERE sandbox_id = ANY(${sbxIds}::text[])`;
   await pg`DELETE FROM sandboxes WHERE id = ANY(${sbxIds}::text[])`;

@@ -8,7 +8,7 @@ A template is the frozen image a sandbox boots from. On your own install, regist
 
 ## Know the default
 
-A create with no template, or with `pt-base`, uses the template named `pt-base` (`PT_DEFAULT_TEMPLATE`). Until one exists, each organization builds `PT_DEFAULT_IMAGE` on its first such create. Compose sets that image to `alpine:3.20`.
+A create with no template, or with `pt-base`, uses the template named `pt-base` (`PT_DEFAULT_TEMPLATE`). Until one exists, each organization builds `PT_DEFAULT_IMAGE` on its first such create. Compose sets that image to `python:3.12-slim`. The auto-built template shows in `pt template list` as `inline-<hash>`, and `-t pt-base` always resolves to it. Set `PT_DEFAULT_IMAGE` in `.env` for a different one.
 
 ## Register pt-base for everyone
 
@@ -41,6 +41,50 @@ To build from the SDKs, the CLI or a spec, see [Templates](../templates.md) and 
 - Pin the tag. `latest`, `lts`, `stable`, `main`, `master`, `edge` and `rolling` return `400 floating_tag_rejected`. A version or an `@sha256:` digest works.
 - A name with no registry resolves to Docker Hub.
 - Without [object storage](object-storage.md), a template exists only on the host that built it, and all its sandboxes land there.
+
+## Build from a Dockerfile
+
+A Dockerfile build uploads the build context straight to the object store through a presigned URL, then registers the template. Make the context a `.tar.gz` with the Dockerfile at its root.
+
+```bash
+tar -czf context.tar.gz -C ./myapp .
+
+# 1. Ask for an upload URL.
+PRESIGN=$(curl -fsS -X POST https://api.example.com/v1/templates/from-build/presign \
+  -H "Authorization: Bearer $PT_TOKEN" -H 'content-type: application/json' -d '{}')
+KEY=$(printf '%s' "$PRESIGN" | jq -r .context_s3_key)
+URL=$(printf '%s' "$PRESIGN" | jq -r .upload_url)
+
+# 2. Upload the context.
+curl -fsS -T context.tar.gz "$URL"
+
+# 3. Register the template and start the build.
+curl -fsS -X POST https://api.example.com/v1/templates/from-build \
+  -H "Authorization: Bearer $PT_TOKEN" -H 'content-type: application/json' \
+  -d "$(jq -n --arg key "$KEY" '{name: "myapp", context_s3_key: $key}')"
+```
+
+`POST /v1/templates/from-build/presign` takes `{}` or `{"region": "eu-west"}` and answers `{"context_s3_key": "build-contexts/<id>.tar.gz", "upload_url": "<presigned PUT>"}`. The URL is valid for one hour. With no object store it answers `503` with `code: "unavailable"`.
+
+`POST /v1/templates/from-build` answers `202` with `{"id": "tpl_…", "name": "myapp", "state": "building", "message": "…"}`. Poll `GET /v1/templates/<id>` until `state` is `ready` or `failed`, and read `buildLogs` from the same response.
+
+| Field | Required | Default |
+|---|---|---|
+| `name` | yes | Lowercase, digits, `.`, `_`, `-` |
+| `context_s3_key` | yes | The key from `presign` |
+| `dockerfile` | no | `Dockerfile`, relative to the context root |
+| `size_mb` | no | `8192` |
+| `default_cpu`, `default_ram_mb`, `default_disk_gb` | no | As in [Size it](#size-it) |
+| `entrypoint`, `region` | no | None |
+
+The upload goes from your machine straight to the object store, so that machine must reach the endpoint in `upload_url`. The bundled store is plain HTTP on the private address (`:9000`). When `:9000` is firewalled or you upload from another network, set `PT_S3_PUBLIC_ENDPOINT` to a public HTTPS name and recreate the two services that read it:
+
+```bash
+# in platinum/infra/compose, after editing .env
+docker compose up -d --force-recreate server caddy
+```
+
+See [Let clients upload build contexts](object-storage.md#let-clients-upload-build-contexts).
 
 ## Size it
 

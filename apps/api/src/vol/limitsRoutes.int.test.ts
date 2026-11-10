@@ -17,6 +17,9 @@ import { afterAll, beforeAll, expect } from 'bun:test';
 import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { objectStorageForFile } from '../test/objectStorage';
+// Volumes follow object storage; a placeholder bucket turns them on.
+objectStorageForFile();
 
 // The gateway port, its CA and the grant signer are read at import time.
 const dir = mkdtempSync(join(tmpdir(), 'pt-vol-limits-'));
@@ -78,7 +81,7 @@ const gateway = Bun.serve({
 
 const pg = intPg();
 const ACTOR = 'vol-limits-int-test';
-const CFG_KEYS = [K.VOLUMES_ENABLED, K.VOL_V1_ENABLED, K.VOL_TRANSFER_VOLUME_INFLIGHT, K.VOL_SUBDIR_MAX_BYTES, K.ORG_OVERRIDES] as const;
+const CFG_KEYS = [K.VOL_TRANSFER_VOLUME_INFLIGHT, K.VOL_SUBDIR_MAX_BYTES, K.ORG_OVERRIDES] as const;
 const sha = (c: string) => c.repeat(64).slice(0, 64);
 const FP = 'e'.repeat(64);
 let snapshot: any[] = [];
@@ -90,8 +93,6 @@ let c1 = '', c2 = '';
 beforeAll(async () => {
   if (!DB_READY) return;
   snapshot = await pg`SELECT key, value, updated_by, updated_at::text AS updated_at FROM app_config WHERE key IN ${pg(CFG_KEYS as unknown as string[])}` as any;
-  await setConfig(K.VOLUMES_ENABLED, true, ACTOR);
-  await setConfig(K.VOL_V1_ENABLED, true, ACTOR);
   await loadConfig();
   orgId = await makeOrg(pg);
   hostId = await makeHost(pg, { state: 'ready', unarchiveRefsV: 1 });

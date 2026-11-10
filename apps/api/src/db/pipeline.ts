@@ -22,8 +22,7 @@ type Builder = PromiseLike<unknown>;
  * Each entry is a drizzle `sql` (answers its rows, as `tx.execute` does) or a
  * query builder (answers what awaiting it would, mapped the same way).
  */
-export function inOrder(tx: any, queries: ReadonlyArray<SQL | Builder>): Promise<any>[] {
-  const client = tx?.session?.client;
+function buildQueries(tx: any, queries: ReadonlyArray<SQL | Builder>, client = tx?.session?.client) {
   if (typeof client?.unsafe !== 'function' || !tx.dialect) throw new Error('inOrder needs a drizzle postgres-js transaction');
   const built = queries.map((q) => {
     if (is(q, SQL)) {
@@ -40,7 +39,11 @@ export function inOrder(tx: any, queries: ReadonlyArray<SQL | Builder>): Promise
         : rows.map((row) => mapResultRow(p.fields, row, p.joinsNotNullableMap)),
     };
   });
-  return built.map(({ query, map }) => {
+  return built;
+}
+
+export function inOrder(tx: any, queries: ReadonlyArray<SQL | Builder>): Promise<any>[] {
+  return buildQueries(tx, queries).map(({ query, map }) => {
     const sent = query.execute();
     return map ? sent.then(map) : sent;
   });
@@ -56,6 +59,10 @@ export type PipelinedTx = {
    * batch ran is kept.
    */
   send(queries: ReadonlyArray<SQL | Builder>, opts?: { commit?: boolean }): Promise<any[]>;
+  /** Guarded autocommit SQL, after the terminal COMMIT on its owned checkout.
+   * No transaction work is permitted after registration. The result cannot
+   * reject an acknowledged COMMIT; the caller judges/falls back after success. */
+  setCommitTail(token: string, queries: ReadonlyArray<SQL>): Promise<PromiseSettledResult<any>[]>;
 };
 
 const COMMIT = orm.sql`COMMIT`;
@@ -93,16 +100,32 @@ export function pipelinedTransaction<T>(db: any, run: (tx: PipelinedTx) => Promi
     // Once COMMIT has gone out, anything sent on this connection would run
     // outside the transaction (autocommit): refuse it instead.
     let ended = false;
+    let tail: { token: string; queries: ReadonlyArray<SQL>; resolve: (r: PromiseSettledResult<any>[]) => void } | undefined;
+    tx.setCommitTail = (token, queries) => {
+      if (ended || tail || !token || !queries.length) throw new Error('invalid terminal tail registration');
+      return new Promise(resolve => { tail = { token, queries, resolve }; });
+    };
     tx.send = async (queries, opts = {}) => {
       if (ended) throw new Error('statement sent after the transaction committed');
       if (opts.commit) ended = true;
-      const promises = inOrder(tx, [...queries, ...(opts.commit ? [COMMIT] : [])]);
+      let promises: Promise<any>[];
+      if (opts.commit && tail) {
+        const client = (tx as any).session.client;
+        if (typeof client.commitWithTail !== 'function') throw new Error('postgres commitWithTail patch missing');
+        promises = inOrder(tx, [...queries, orm.sql`SELECT set_config('pt.committed_audit', ${tail.token}, false)`]);
+        const { commit, done } = client.commitWithTail((client: any) =>
+          buildQueries(tx, tail!.queries, client).map(({ query }) => query));
+        done.then(tail.resolve);
+        promises.push(commit);
+      } else {
+        promises = inOrder(tx, [...queries, ...(opts.commit ? [COMMIT] : [])]);
+      }
       const settled = await Promise.allSettled(promises);
       const failed = settled.find((s) => s.status === 'rejected') as PromiseRejectedResult | undefined;
       if (failed) throw failed.reason;
       const rows = settled.map((s) => (s as PromiseFulfilledResult<any>).value);
       if (opts.commit && rows[rows.length - 1]?.command !== 'COMMIT') throw new Error('the transaction did not commit');
-      return opts.commit ? rows.slice(0, -1) : rows;
+      return opts.commit ? rows.slice(0, tail ? -2 : -1) : rows;
     };
     return run(tx);
   });

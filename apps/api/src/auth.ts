@@ -4,8 +4,8 @@
 //                            Bearer <session-token>) — set by /api/auth/sign-in/*
 //   2. API key header       (`Authorization: Bearer pt_live_…`) — minted
 //                            via the api-keys route (programmatic clients)
-//   3. ADMIN_TOKEN env      — ops super-admin bypass; refuses to use the
-//                            dev default in PT_PRODUCTION mode.
+//   3. ADMIN_TOKEN env      — ops super-admin bypass; the CP refuses to
+//                            start with it unset or a published placeholder.
 //   4. Host bootstrap token (`htok_…`) — single-use, short-lived, lets a
 //                            fresh sandbox host self-register without
 //                            SSH-pasting ADMIN_TOKEN into systemd.
@@ -33,6 +33,7 @@ import { timingSafeEqual } from 'node:crypto';
 import { withAuthSlot, AuthUnavailableError, type AuthLane } from './authSemaphore';
 import { isInfrastructureDbError } from './dbErrors';
 import { oauthIssuer, oauthResource, platinumScopesFromOAuth } from './oauth';
+import { resolveAdminToken } from './bootSecrets';
 
 // Constant-time string compare — avoids leaking how many leading bytes matched
 // via response timing (relevant for the static ADMIN_TOKEN, which is compared
@@ -43,11 +44,9 @@ function ctEq(a: string, b: string): boolean {
   return ba.length === bb.length && timingSafeEqual(ba, bb);
 }
 
-const DEFAULT_ADMIN_TOKEN = 'dev_admin_token_change_me';
-const ADMIN_TOKEN = process.env.ADMIN_TOKEN ?? DEFAULT_ADMIN_TOKEN;
-if (process.env.PT_PRODUCTION === '1' && ADMIN_TOKEN === DEFAULT_ADMIN_TOKEN) {
-  throw new Error('refusing to start: ADMIN_TOKEN is the dev default but PT_PRODUCTION=1 — generate a real token (openssl rand -hex 32) and set it in the systemd unit');
-}
+// Throws (the CP refuses to start) when ADMIN_TOKEN is unset or a published
+// placeholder, except on a local dev/test process (bootSecrets.ts).
+const ADMIN_TOKEN = resolveAdminToken();
 
 // The admin org owns the host-agent's api key (hosts.ts mints it there),
 // every ADMIN_TOKEN-created resource, and the admin-token audit trail — so
@@ -595,7 +594,7 @@ async function authenticateOAuthAccessToken(token: string): Promise<AuthCtx | nu
   if (token.split('.').length !== 3) return null;
   try {
     const { auth } = await import('./auth/index');
-    const verify = oauthProviderResourceClient(auth).getActions().verifyAccessToken;
+    const verify = oauthProviderResourceClient(auth).getActions().verifyBearerToken;
     const resource = oauthResource();
     const payload = await verify(token, {
       jwksUrl: `${oauthIssuer()}/api/auth/jwks`,

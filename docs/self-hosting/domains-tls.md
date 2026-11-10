@@ -16,7 +16,7 @@ Point every name at the control plane, never at a sandbox host.
 | `*.sbx.example.com` | `A` | Preview URLs, if you turn them on |
 | `app.example.com` | `A` | The console, if you turn it on |
 
-A preview hostname is `<port>-<sandbox>.sbx.example.com`: one label under the domain, so one wildcard record covers every sandbox.
+A preview hostname is `<port>-<sandbox>.sbx.example.com`: one label under the domain, so one wildcard record covers every sandbox. Sandbox hosts in any region share it. Setting `PT_REGION` on the server adds the sandbox's region as a second label, `<port>-<sandbox>.<region>.sbx.example.com`, which then needs a `*.<region>.sbx.example.com` record and its own preview site in the `Caddyfile` for each region.
 
 ```bash
 dig +short api.example.com              # the control plane's address
@@ -46,6 +46,8 @@ docker compose up -d
 **On demand** is the default and needs nothing more. Caddy fetches one certificate per preview hostname on its first request, which takes a few seconds. Before each one it asks the server, which says yes only for hostnames of existing sandboxes.
 
 Let's Encrypt allows 50 new certificates per registered domain per week. For many previews, use one **wildcard** certificate instead.
+
+Shared test domains such as `sslip.io` and `nip.io` share those Let's Encrypt limits with everyone who uses them, so certificates there are often refused. Use your own domain for anything real.
 
 ## Use a wildcard certificate
 

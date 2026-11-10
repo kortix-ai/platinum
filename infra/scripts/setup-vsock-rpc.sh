@@ -19,7 +19,9 @@
 # Env:
 #   PT_VSOCK_RPC_TOKEN  (required) shared secret, equals the CP's PT_VSOCK_PROXY_TOKEN
 #   PT_CP_IP            (required) control-plane IP allowed to reach :18048
-#   PT_API_URL          (for auto-trust) control-plane base URL for the cert POST
+#   PT_API_URL          (for auto-trust) control-plane base URL for the cert POST; also
+#                       recorded beside the cert, so enrolling with ANOTHER control
+#                       plane later makes a fresh cert that one can pin
 #   HOST_ID             (for auto-trust) this host's id (host_…)
 #   PT_BOOTSTRAP_TOKEN  (for auto-trust) bootstrap token authenticating the POST
 #   PUBLIC_IP           (optional) this host's public IP for the cert SAN; auto-detected if unset
@@ -46,7 +48,10 @@ TLS_DIR="${PT_VSOCK_TLS_DIR:-/etc/platinum/tls}"
 NFT_CONF="${PT_NFTABLES_CONF:-/etc/nftables.conf}"
 VSOCK_CERT="$TLS_DIR/host-vsock.crt"
 VSOCK_KEY="$TLS_DIR/host-vsock.key"
+# The control plane this cert was set up for (PT_API_URL, no trailing slash).
+VSOCK_CP="$TLS_DIR/host-vsock.control-plane"
 mkdir -p "$TLS_DIR"
+CUR_CP="${PT_API_URL:-}"; CUR_CP="${CUR_CP%/}"
 
 # 1. Cert — idempotent: keep an existing one so re-runs don't churn the CP trust
 # bundle, but ONLY while its SAN still covers every IP the CP might dial :18048 on
@@ -72,22 +77,35 @@ else
   for ip in "${WANT_IPS[@]}"; do
     case "$HAVE_IPS" in *" $ip "*) ;; *) REGEN="${REGEN:+$REGEN, }SAN lacks $ip" ;; esac
   done
+  # Set up for another control plane: that one pinned it, this one never did,
+  # and it may name addresses this one has not registered for the host. A cert
+  # with no record predates it and is kept: a missing file is not a re-home.
+  PREV_CP=$(cat "$VSOCK_CP" 2>/dev/null || true); PREV_CP="${PREV_CP%/}"
+  if [ -n "$PREV_CP" ] && [ -n "$CUR_CP" ] && [ "$PREV_CP" != "$CUR_CP" ]; then
+    REGEN="${REGEN:+$REGEN, }set up for $PREV_CP, now $CUR_CP"
+  fi
 fi
-if [ -n "$REGEN" ]; then
+gen_cert() {
   [ -n "$PUBIP" ] || { echo "setup-vsock-rpc: could not determine public IP for the cert SAN — set PUBLIC_IP"; exit 1; }
-  SAN=""
-  for ip in "${WANT_IPS[@]}"; do SAN="${SAN:+$SAN,}IP:$ip"; done
+  local san="" ip
+  for ip in "${WANT_IPS[@]}"; do san="${san:+$san,}IP:$ip"; done
   openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes \
     -keyout "$VSOCK_KEY" -out "$VSOCK_CERT" \
     -subj '/CN=platinum-host-vsock-proxy' \
     -addext 'basicConstraints=critical,CA:TRUE' \
-    -addext "subjectAltName=$SAN" \
+    -addext "subjectAltName=$san" \
     -days 825
   chmod 600 "$VSOCK_KEY"; chmod 644 "$VSOCK_CERT"
-  echo "setup-vsock-rpc: generated $VSOCK_CERT (CA:TRUE, SAN $SAN; reason: $REGEN)"
+  echo "setup-vsock-rpc: generated $VSOCK_CERT (CA:TRUE, SAN $san; reason: $1)"
+}
+if [ -n "$REGEN" ]; then
+  gen_cert "$REGEN"
 else
   echo "setup-vsock-rpc: keeping existing $VSOCK_CERT (SAN already covers ${WANT_IPS[*]})"
 fi
+# Record the control plane now: from here on this cert is the one for it, and
+# its own host agent republishes it there on every start.
+[ -z "$CUR_CP" ] || { printf '%s\n' "$CUR_CP" > "$VSOCK_CP"; chmod 644 "$VSOCK_CP"; }
 
 # 2. Firewall :18048 to the CP IP only. platinum_filter is built by 01-bootstrap;
 # put the rules in a dedicated chain we flush each run (idempotent even if PT_CP_IP
@@ -220,16 +238,34 @@ nft -c -f "$NFT_CONF" >/dev/null 2>&1 \
 # PEM append, no CP restart (the CP's /vsock-cert endpoint appends it + reloads the
 # in-memory CA). The host serves :18048 only after its post-reboot host-agent start,
 # so the trust lands first and the next probe (≤30 s after boot) flips it schedulable.
+#
+# A 400 is the CP refusing THIS cert, typically a kept cert from an earlier
+# enrollment whose SAN names an address this CP has not registered for the host.
+# Keeping it would leave the host unschedulable for good (its agent republishes
+# the same refused cert on every start), so make a fresh one and post that. Any
+# other refusal is about the request, not the cert: 409 is the same CP declining
+# a bootstrap token for an established host, which then keeps its pinned cert
+# and republishes with its own key.
+post_cert() {
+  curl -sS --retry 3 --retry-delay 2 --max-time 15 -o /dev/null -w '%{http_code}' -X POST \
+    -H "Authorization: Bearer $PT_BOOTSTRAP_TOKEN" \
+    -H "Content-Type: application/x-pem-file" \
+    --data-binary @"$VSOCK_CERT" \
+    "$PT_API_URL/internal/hosts/$HOST_ID/vsock-cert" 2>/dev/null || true
+}
 if [ -n "${PT_API_URL:-}" ] && [ -n "${HOST_ID:-}" ] && [ -n "${PT_BOOTSTRAP_TOKEN:-}" ]; then
-  if curl -fsS --retry 3 --retry-delay 2 --max-time 15 -X POST \
-       -H "Authorization: Bearer $PT_BOOTSTRAP_TOKEN" \
-       -H "Content-Type: application/x-pem-file" \
-       --data-binary @"$VSOCK_CERT" \
-       "$PT_API_URL/internal/hosts/$HOST_ID/vsock-cert" >/dev/null 2>&1; then
-    echo "setup-vsock-rpc: cert registered with CP (auto-trust) — schedulable ~30 s after :18048 is up"
-  else
-    echo "setup-vsock-rpc: WARN cert POST to CP failed — host stays unschedulable until a re-run; check $PT_API_URL reachability"
+  code=$(post_cert)
+  if [ "$code" = 400 ] && [ -z "$REGEN" ]; then
+    echo "setup-vsock-rpc: CP refused the existing cert (400) — generating a fresh one for $CUR_CP"
+    REGEN="refused by $CUR_CP"
+    gen_cert "$REGEN"
+    code=$(post_cert)
   fi
+  case "$code" in
+    2??) echo "setup-vsock-rpc: cert registered with CP (auto-trust) — schedulable ~30 s after :18048 is up" ;;
+    409) echo "setup-vsock-rpc: CP already knows host $HOST_ID (409) — its agent republishes the cert with its own key on start" ;;
+    *)   echo "setup-vsock-rpc: WARN cert POST to CP failed (HTTP ${code:-none}) — host stays unschedulable until a re-run; check $PT_API_URL reachability" ;;
+  esac
 else
   echo "setup-vsock-rpc: PT_API_URL/HOST_ID/PT_BOOTSTRAP_TOKEN unset — skipping CP auto-trust (a manual cert append would be needed)"
 fi

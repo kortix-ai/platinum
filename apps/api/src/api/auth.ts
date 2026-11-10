@@ -32,7 +32,7 @@ import { emailEnabled } from '../email/client';
 import { renderInviteEmail } from '../email/templates/invite';
 import { createInvite, receivedInvitesPredicate, INVITE_TTL_MS } from '../invites';
 import { getOrgSuspension } from '../orgSuspension';
-import { orgLimits, orgSpecLimits, orgPoolLimits, orgMaxSandboxes, rootDiskCapGb, cellRuntimeEnabled, cfgBool, cfgJson, cfgNumber, K, appsEnabled, volV1Enabled, inferenceEnabled, namedInferenceAllowed, ptxpEnabled, signupsPaused } from '../config';
+import { orgLimits, orgSpecLimits, orgPoolLimits, orgMaxSandboxes, rootDiskCapGb, cellRuntimeEnabled, cfgBool, cfgJson, cfgNumber, K, appsEnabled, orgVolumesEnabled, inferenceEnabled, namedInferenceAllowed, ptxpEnabled, signupsPaused } from '../config';
 import { residentialProxyConfigured } from '../residentialProxy';
 import { rateAllow, clientIpFromHeaders } from '../rateLimit';
 
@@ -151,6 +151,8 @@ export const authRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       // shows the copy-link fallback instead of promising "we emailed them".
       emailEnabled: emailEnabled(),
       oauthProviders,
+      // Who to ask for access when signups are closed. Null = the sign-in page names no one.
+      accessEmail: process.env.PT_ACCESS_EMAIL?.trim() || null,
     });
   })
 
@@ -223,10 +225,12 @@ export const authRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       // EXPERIMENTAL on-demand app deployments. Gates the dashboard Apps tab
       // (flags.apps_enabled). Removable with the feature — delete this line.
       appsEnabled: appsEnabled(auth.orgId, auth.role === 'admin'),
-      // Volumes v1 (flags.volumes_enabled + flags.vol_v1_enabled / the org's
-      // volV1 override) — gates the dashboard Volumes tab. The same predicate
-      // every /v1/volumes route answers 404 behind.
-      volV1Enabled: volV1Enabled(auth.orgId),
+      // Volumes: object storage on this control plane and no volV1: false
+      // opt-out for the org. Gates the dashboard Volumes tab; the same
+      // predicate every /v1/volumes route answers behind. volV1Enabled is the
+      // same value under its earlier name, for dashboards built before it.
+      volumes: orgVolumesEnabled(auth.orgId),
+      volV1Enabled: orgVolumesEnabled(auth.orgId),
       // The `cell` runtime (flags.cell_runtime_enabled / the org's `cell`
       // override) — gates the dashboard Workers tab. The SAME predicate the
       // create path refuses on and /v1/workers answers 404 behind, so the tab

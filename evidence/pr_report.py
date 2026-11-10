@@ -735,13 +735,16 @@ def render(pr, run, jobs, evidence, generated=None, release_gates=(), live=None,
     dyn = dynamic_results(docs, gates)
     dyn_bad = [c for c, st, _ in dyn if st is not None and st != "pass"]
     gate_ok = gate_ok and not dyn_bad
-    # This PR's own head on the lane (the PR runner): a feature merges only once it is green. A feature
-    # merged with no status at all merged before PR-level lane runs existed (#3093, 2026-11-08): nothing
-    # will ever run on its head, so it is not outstanding (#3082's report sat at "⏳ on the lane not run
-    # yet" after it shipped). Its dynamic tests ran at the release gate, the row below.
+    # This PR's own head on the lane (the PR runner): every PR merges only once it is green, feature or
+    # not (test_lanes.py pr_verdict, owner 2026-11-09). A fix PR with no status yet rendered ✅ while its
+    # gate was red (#3173, #3201 on 2026-11-09). A PR merged with no status at all merged before PR-level
+    # lane runs existed (#3093, 2026-11-08): nothing will ever run on its head, so it is not outstanding
+    # (#3082's report sat at "⏳ on the lane not run yet" after it shipped). A feature's dynamic tests ran
+    # at the release gate, the row below.
     pdst = (pr_dyn_status or (None, ""))[0]
-    merged_unrun = feature and bool(pr.get("merged_at")) and not pr_dyn_status
-    pr_dyn_needed = (feature and not merged_unrun) or bool(pr_dyn_status)
+    merged_nostatus = bool(pr.get("merged_at")) and not pr_dyn_status
+    merged_unrun = feature and merged_nostatus
+    pr_dyn_needed = not merged_nostatus
     pr_dyn_ok = (not pr_dyn_needed) or pdst == "success"
     ci = (f"{s['ok']}/{s['ran']} CI jobs · {_pl(tt['pass'], 'test')}" if not s["failed"] else
           f"{_pl(len(s['failed']), 'CI job')} failing: {', '.join(_short(n) for n in s['failed'][:3])}")

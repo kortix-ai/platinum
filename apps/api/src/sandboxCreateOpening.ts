@@ -5,7 +5,7 @@ import { lookupFreshTemplate, lookupTemplate } from './templateLookup';
 import { creditGateBlockReason, type GateBlockReason } from './billingGate';
 import { isDefaultTemplateRequest } from './defaultTemplate';
 import { scopeAllows } from './scopes';
-import { cfgBool, cfgNumber, K, volV1Enabled, volLimits } from './config';
+import { cfgBool, cfgNumber, K, orgVolumesEnabled, volLimits } from './config';
 import { rateAllow } from './rateLimit';
 import { db } from './db/client';
 import { sandboxIdempotencyKeys } from './db/schema';
@@ -29,7 +29,7 @@ export async function readCreateMountOpening(orgId: string, specs: MountSpec[]) 
   return { ids, resolved, read };
 }
 function mountedSpecs(raw: any, orgId: string, scopes: string[]): MountSpec[] | undefined {
-  if (raw.root_volume || raw.volume_ids?.length || !volV1Enabled(orgId) || !directoryMatters()) return;
+  if (raw.root_volume || raw.volume_ids?.length || !orgVolumesEnabled(orgId) || !directoryMatters()) return;
   try {
     const specs = parseSandboxVolumes(raw.volumes);
     if (!specs.length || specs.length > 8 || !mountScopeAllowed({ role: 'org', scopes }, specs)
