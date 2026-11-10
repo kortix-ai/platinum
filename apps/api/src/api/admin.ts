@@ -115,6 +115,70 @@ export function startAdminWarmers(): void {
 /** profitability.json: fresh for a minute, served stale up to 15 min while it refreshes. */
 const PROFITABILITY_TTL_MS = 60_000;
 const PROFITABILITY_STALE_MS = 15 * 60_000;
+/** topology.json's per-template usage counts: fresh for 30 s, served stale up to 30 min while it refreshes. */
+const TOPOLOGY_TEMPLATES_TTL_MS = 30_000;
+const TOPOLOGY_TEMPLATES_STALE_MS = 30 * 60_000;
+
+/**
+ * The templates tab's rows (topology.json): every ready or building template
+ * with how many live sandboxes use it, how many ever did, and when the last
+ * one was created. `total_sbx` counts soft-deleted sandboxes too ("0.8.44 had
+ * 5618 sandboxes ever but 0 today" is the deprecation signal).
+ *
+ * `live_sbx` is ONE grouped read over the live set, not a subquery per
+ * template. Prod 2026-11-09 (1,413 templates, 289,745 sandboxes): as a
+ * correlated subquery it was a BitmapAnd per template, 82k of the query's
+ * 106k buffer touches, and cold it took 14.5-17.9 s; this form touches 24k
+ * buffers (5.1 s cold, 355 ms warm). The two per-template subqueries left
+ * are index-only (sbx_template_id_idx, sandboxes_template_created_pool_idx).
+ * Prod read-only comparison of the two forms on the same snapshot: 0 rows
+ * differ.
+ */
+export function topologyTemplatesQuery() {
+  return sql`
+    WITH live AS (
+      SELECT template_id, count(*)::int AS live_sbx
+        FROM sandboxes
+       WHERE deleted_at IS NULL
+         AND state IN ('running','provisioning','stopped','paused')
+       GROUP BY template_id
+    )
+    SELECT t.id, t.org_id, t.name, t.version, t.region, t.state, t.host_id, t.image,
+           t.rootfs_path, t.manifest_s3_key, t.manifest_sha256,
+           t.chunk_size, t.total_size_bytes, t.chunk_count, t.created_at,
+           COALESCE(l.live_sbx, 0) AS live_sbx,
+           (SELECT count(*)::int FROM sandboxes s WHERE s.template_id = t.id) AS total_sbx,
+           (SELECT max(s.created_at) FROM sandboxes s WHERE s.template_id = t.id) AS last_used_at
+      FROM templates t
+      LEFT JOIN live l ON l.template_id = t.id
+     WHERE t.state IN ('ready','building')
+     ORDER BY (t.org_id IS NULL) DESC, t.name, t.created_at DESC`;
+}
+
+/**
+ * The host metadata the templates tab reads, and nothing else
+ * (admin-app.tsx: templatePresenceByHost and TopologyView). A presence entry
+ * counts only when it has a rootfs, so the others are dropped, and so is every
+ * other metadata key. Prod 2026-11-09: hosts.metadata was 804 kB of the 1.85 MB
+ * response (templatePresence 771 kB, 7 hosts × 245-1,286 entries, 788 with a
+ * rootfs). Field names are unchanged, so a panel bundle that is still open
+ * across this deploy reads the same answers from it.
+ */
+export function topologyHostMetadata(metadata: unknown): { templatePresence: Record<string, unknown> | null; warmedTemplates: unknown[] } {
+  const m = metadata && typeof metadata === 'object' ? metadata as Record<string, any> : {};
+  const tp = m.templatePresence && typeof m.templatePresence === 'object' ? m.templatePresence as Record<string, any> : null;
+  return {
+    templatePresence: tp ? {
+      templates: Array.isArray(tp.templates)
+        ? tp.templates.filter((e: any) => e && e.hasRootfs === true).map((e: any) => ({ name: e.name, hasRootfs: true }))
+        : [],
+      kernelPresent: tp.kernelPresent ?? null,
+      casChunksBytes: tp.casChunksBytes ?? null,
+      casChunksCount: tp.casChunksCount ?? null,
+    } : null,
+    warmedTemplates: Array.isArray(m.warmedTemplates) ? m.warmedTemplates : [],
+  };
+}
 
 // Upper bound on rows a pagination total is allowed to touch.
 //
@@ -479,10 +543,21 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
        ${stateFilter ? sql`AND state = ${stateFilter}` : sql``}
        ${q ? sql`AND (lower(id) LIKE ${'%' + q + '%'} OR lower(coalesce(template_id, '')) LIKE ${'%' + q + '%'} OR lower(coalesce(internal_ip, '')) LIKE ${'%' + q + '%'} OR lower(coalesce(org_id, '')) LIKE ${'%' + q + '%'})` : sql``}`;
     // `id` tiebreaks for the same reason as audit.json — see the note there.
-    const rows = await db.execute(sql`SELECT ${sql.raw(SANDBOX_LIST_COLS)} FROM sandboxes WHERE ${filters} ORDER BY created_at DESC, id DESC LIMIT ${limit} OFFSET ${offset}`);
-    const cnt  = await db.execute(sql`SELECT count(*)::int AS count FROM sandboxes WHERE ${filters}`);
-    const total = Number((cnt as any[])[0]?.count ?? 0);
-    return c.json({ rows: camelizeAll(rows as any[]), total, offset, limit, has_more: offset + (rows as any[]).length < total });
+    const { rows, hasMore } = await pageRows(
+      sql`SELECT ${sql.raw(SANDBOX_LIST_COLS)} FROM sandboxes WHERE ${filters} ORDER BY created_at DESC, id DESC`, limit, offset);
+    // The total is bounded like every other admin list (boundedCount). It was an
+    // exact count of every live sandbox: prod 2026-11-09, 70,701 rows, 838 ms
+    // warm and 2.4-7.5 s on a first load, against 41 ms for the page itself.
+    // Unfiltered, the live-set partial index's estimate answers "10,000+" without
+    // reading a row (its reltuples tracks deleted_at IS NULL, unlike the table's,
+    // which counts ~4x more with the deleted rows); a state filter counts up to
+    // the cap; a text search declines, as in templates.json and audit.json.
+    const { total, exact } = await boundedCount(
+      q ? null : sql`SELECT 1 FROM sandboxes WHERE ${filters}`,
+      offset + rows.length + (hasMore ? 1 : 0),
+      stateFilter ? {} : { table: 'sandboxes_org_live_count_idx' },
+    );
+    return c.json({ rows: camelizeAll(rows), total, total_exact: exact, offset, limit, has_more: hasMore });
   })
 
   .get('/templates.json', async (c) => {
@@ -2988,10 +3063,14 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
   //
   // No new persistence — pulls from existing rows. Presence comes from
   // hosts.metadata.templatePresence which the heartbeat handler stamps.
-  // Templates outer-joined with their presence-by-host so the matrix is
-  // "ready to render" with one map lookup per (host, template) cell.
+  //
+  // Every read runs on the admin read pool (adminReadDb.ts), never on the
+  // request pool. The per-template usage counts come from the analytics cache:
+  // prod 2026-11-09, the first open of the templates tab after a quiet minute
+  // took 14.5-17.9 s (5 of 5 cold reads), all of it in that aggregate.
   .get('/topology.json', async (c) => {
-    const hostRows = await db.execute(sql`
+    const read = adminReadDb();
+    const hostRows = await read.execute(sql`
       SELECT id, region, zone, public_ip, internal_ip, state,
              cpu_total, cpu_allocated, ram_total_mb, ram_allocated_mb,
              disk_total_gb, disk_allocated_gb, gpu_total, gpu_allocated,
@@ -3006,28 +3085,12 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
        ORDER BY region, zone, public_ip
     `);
 
-    // Templates with per-template usage stats so the dashboard can sort by
-    // "most-used" and surface "deletable orphans". live_sbx = active sandboxes
-    // (excludes archived/deleted/failed-start). total_sbx = lifetime including
-    // soft-deleted — useful for "kortix-computer 0.8.44 had 5618 sandboxes ever
-    // but 0 today" deprecation context.
-    const tplRows = await db.execute(sql`
-      SELECT t.id, t.org_id, t.name, t.version, t.region, t.state, t.host_id, t.image,
-             t.rootfs_path, t.manifest_s3_key, t.manifest_sha256,
-             t.chunk_size, t.total_size_bytes, t.chunk_count, t.created_at,
-             (SELECT count(*)::int FROM sandboxes s
-                WHERE s.template_id = t.id AND s.deleted_at IS NULL
-                  AND s.state IN ('running','provisioning','stopped','paused')) AS live_sbx,
-             (SELECT count(*)::int FROM sandboxes s WHERE s.template_id = t.id) AS total_sbx,
-             (SELECT max(s.created_at) FROM sandboxes s WHERE s.template_id = t.id) AS last_used_at
-        FROM templates t
-       WHERE t.state IN ('ready','building')
-       ORDER BY (t.org_id IS NULL) DESC, t.name, t.created_at DESC
-    `);
+    const tplRows = await cachedAnalytics('admin:topology:templates', TOPOLOGY_TEMPLATES_TTL_MS,
+      () => read.execute(topologyTemplatesQuery()), { staleMs: TOPOLOGY_TEMPLATES_STALE_MS });
 
     // Activity strip: last 25 interesting host_commands. Filtered to the
     // ops the dashboard surfaces — templates + sandbox lifecycle.
-    const actRows = await db.execute(sql`
+    const actRows = await read.execute(sql`
       SELECT id, host_id, sandbox_id, op, status, error_message,
              created_at, finished_at,
              COALESCE(result->>'templateId', payload->>'templateId') AS template_id
@@ -3040,7 +3103,7 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     `);
 
     return c.json({
-      hosts:     camelizeAll(hostRows as any[]),
+      hosts:     camelizeAll(hostRows as any[]).map((h) => ({ ...h, metadata: topologyHostMetadata(h.metadata) })),
       templates: camelizeAll(tplRows  as any[]),
       activity:  camelizeAll(actRows  as any[]),
       // S3 storage-layer summary: chunk count and bytes are aggregated from
