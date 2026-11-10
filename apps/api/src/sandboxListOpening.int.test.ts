@@ -1,7 +1,7 @@
 // Real authentication and real PostgreSQL: this opening must overlap the org
 // tombstone read, not merely shorten a mocked route or expose an unauthorized page.
 import { beforeAll, afterAll, expect } from 'bun:test';
-import { NoopLogger } from 'drizzle-orm/logger';
+import { NoopLogger, type Logger } from 'drizzle-orm/logger';
 import { Hono } from 'hono';
 import { DB_READY, dbTest, intPg } from './test/integration';
 import { makeOrg, makeTemplate, makeSandbox, cleanupOrg } from './test/factories';
@@ -22,7 +22,7 @@ app.use('*', async (c, next) => {
   c.set('auth' as never, auth as never); await next();
 });
 app.route('/v1/sandboxes', sandboxesRoute);
-const list = (query = '?paginated=true&limit=50&regions=local') => app.request('/v1/sandboxes' + query, { headers: { authorization: `Bearer ${token}` } });
+const list = async (query = '?paginated=true&limit=50&regions=local') => app.request('/v1/sandboxes' + query, { headers: { authorization: `Bearer ${token}` } });
 beforeAll(async () => {
   if (!DB_READY) return;
   pg = intPg(); org = await makeOrg(pg); foreign = await makeOrg(pg); tpl = await makeTemplate(pg);
@@ -63,7 +63,9 @@ dbTest('a tombstoned org never consumes or returns the speculative inventory', a
   finally { await pg`DELETE FROM org_tombstones WHERE org_id=${org}`; __clearAuthCacheForTests(); _resetOrgTombstoneCache(); }
 });
 dbTest('a speculative annotation failure falls back to the ordinary page query', async () => {
-  const logger = NoopLogger.prototype, original = logger.logQuery;
+  // The no-op implementation omits arguments, but drivers call the Logger
+  // interface. Type the interception at that public contract.
+  const logger: Logger = NoopLogger.prototype, original = logger.logQuery;
   let failures = 0;
   logger.logQuery = function(query, params) {
     if (!failures && query.includes('json_agg(annotation)')) {
