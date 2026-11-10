@@ -53,9 +53,14 @@ def eligible(pr, repo):
 
 
 def mode(pr):
-    """'' for a feature (it must name its dynamic test), 'regress' for any other PR."""
+    """'' for a feature (it must name its dynamic test), 'regress' for any other PR, None for a feat or perf
+    title without the `feature` label: pr_rules keeps its gate red until it is labeled, so a lane run proves
+    nothing yet; the `labeled` event submits it. 2026-11-09, the first pass after #3156 queued seven such PRs,
+    1 to 6 weeks old (#1576 … #3029), ahead of every PR that could merge."""
     labels = {l["name"] for l in pr.get("labels", [])}
-    return "" if "feature" in labels or FEATURE_TITLE.match(pr.get("title") or "") else "regress"
+    if "feature" in labels:
+        return ""
+    return None if FEATURE_TITLE.match(pr.get("title") or "") else "regress"
 
 
 # One lane serves PR heads and release gates first come, first served: 27 admitted PRs submitted at once
@@ -322,6 +327,9 @@ def handle(pr, gh, bench, now, log=print, report=post_report, current=False, all
         current = gh.dynamic_state(sha)
     status = bench.status(sha) if current == "pending" else None
     action, state, desc = decide(current, status, now)
+    if action in ("submit", "resubmit") and mode(pr) is None:
+        log(f"#{n} {sha[:12]}: not submitted (a feat or perf title without the feature label)")
+        return "unlabeled"
     if action == "submit" and current is None and not allowed:
         log(f"#{n} {sha[:12]}: held (regress: {REGRESS_INFLIGHT} in flight, or idle over {REGRESS_RECENT_H} h)")
         return "held"

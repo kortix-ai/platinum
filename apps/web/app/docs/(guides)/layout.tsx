@@ -7,6 +7,7 @@ import { RootProvider } from 'fumadocs-ui/provider/next';
 import { ThemeSwitch } from 'fumadocs-ui/layouts/shared/slots/theme-switch';
 import { IBM_Plex_Sans } from 'next/font/google';
 import { source } from '@/lib/source';
+import { AUTOMATION_POLICY } from '@/lib/agent-discovery';
 import { AskAI } from '@/components/ask-ai';
 import PtLogo from '@/components/pt-logo';
 import type { ReactNode } from 'react';
@@ -51,8 +52,8 @@ export default function Layout({ children }: { children: ReactNode }) {
           themeSwitch={{ enabled: false }}
         >
           <aside className="px-6 py-3 text-xs text-fd-muted-foreground" aria-label="Automation guidance">
-            Automated clients: identify your software in User-Agent. Public operator contacts are optional and must be authorized for disclosure;
-            never disclose or look up private account details. <a href="/automation.md" className="underline">Automation guidance</a>.
+            {AUTOMATION_POLICY}{' '}
+            <a href="/automation.md" className="underline">Automation guidance</a>.
           </aside>
           {children}
         </DocsLayout>
