@@ -1044,11 +1044,29 @@ fi
 # (isolated on prod 2026-07-08: KORTIX_COMPILED_AGENT_CONFIG alone reproduced it).
 #
 # Instead parse KEY=VALUE line-by-line with NO shell evaluation: split on the
-# FIRST '=' and export the value verbatim. read -r keeps backslashes literal; the
-# value is only ever assigned, never expanded, so no metacharacter can execute.
+# FIRST '=' and export the value verbatim. The value is only ever assigned,
+# never expanded or globbed, so no metacharacter can execute.
+#
+# The file is read ONCE and split into lines by the shell. A `while read` loop
+# costs dash one read(2) per byte (read must not consume past the newline), and
+# Kortix's 6 vCPU sandboxes carry ~196 KB of env: on prod 2026-11-10 their
+# guests answered 600 ms after boot against 386 ms for the same org's small-env
+# boxes, about +0.75 ms per KB, all of it before invm-agent could start.
+# IFS is a newline only, so spaces and tabs stay in a value; set -f, so no
+# value is globbed; blank lines vanish in the split, as they were skipped
+# before. IFS (which may be unset here) and noglob are put back as found.
+# infra/test/pt-init-env-export.test.sh holds it to the old loop's output.
 _pt_export_env_file() {   # $1 = KEY=VALUE file; export each, no shell eval
   [ -f "$1" ] || return 0
-  while IFS= read -r _line || [ -n "$_line" ]; do
+  if [ -n "${IFS+x}" ]; then _pt_ifs=$IFS; _pt_ifs_set=1; else _pt_ifs_set=; fi
+  case $- in *f*) _pt_noglob=1 ;; *) _pt_noglob= ;; esac
+  set -f
+  IFS='
+'
+  set -- $(cat "$1" 2>/dev/null)
+  if [ -n "$_pt_ifs_set" ]; then IFS=$_pt_ifs; else unset IFS; fi
+  [ -n "$_pt_noglob" ] || set +f
+  for _line in "$@"; do
     case "$_line" in
       ''|'#'*) continue ;;   # skip blanks / comments
       *=*)
@@ -1069,7 +1087,7 @@ _pt_export_env_file() {   # $1 = KEY=VALUE file; export each, no shell eval
         export "$_k=$_v"
         ;;
     esac
-  done < "$1"
+  done
 }
 # Docker env precedence: the image's own Config.Env (baked to /etc/pt-image-env
 # at build time) is the BASE, then the create-time /etc/pt-env vars (landed in
