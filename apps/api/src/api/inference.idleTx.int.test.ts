@@ -12,12 +12,12 @@
 // transaction, so Postgres ends a stalled one, the driver rejects it, and the
 // existing retry loop meters the request again.
 //
-// The stall is made real: before its settlement rows, the transaction pauses
-// longer than the cap (the statement after the INSERT is late), so the backend
-// sits exactly in the prod state for that long. Without the cap it waits out the
-// pause in `idle in transaction`; with it Postgres ends the session, the next
-// statement fails, and the retry loop meters again (4 attempts, then given up
-// loudly, nothing half written).
+// The stall is made real: the first attempt's settlement step (the statement
+// after the INSERT) never settles, which leaves its backend exactly in the prod
+// state. Without the cap it sits there; with it Postgres ends the session after
+// the cap, the driver rejects the transaction (CONNECTION_CLOSED), and the
+// retry loop meters the request again, once. The stalled attempt never resumes,
+// so it can never write on a connection that is someone else's by then.
 //
 // Run:
 //   DATABASE_URL=... bun test src/api/inference.idleTx.int.test.ts
@@ -27,13 +27,16 @@ import { K, setConfig, resetConfig, loadConfig } from '../config';
 import { DB_READY, dbTest, intPg } from '../test/integration';
 import { cleanupOrg, makeOrg } from '../test/factories';
 
-let pauseMs = 0;
-let pauses = 0;
+let stallNext = 0;  // how many of the next settlement steps never settle
+let pauseMs = 0;    // otherwise, a pause before them
+let calls = 0;
 const real = await import('../billingSettlementShip');
 mock.module('../billingSettlementShip', () => ({
   ...real,
   recordSettlementRows: async (tx: any, rows: any[]) => {
-    if (pauseMs) { pauses++; await Bun.sleep(pauseMs); }
+    calls++;
+    if (stallNext > 0) { stallNext--; return new Promise<string[]>(() => {}); }
+    if (pauseMs) await Bun.sleep(pauseMs);
     return real.recordSettlementRows(tx, rows);
   },
 }));
@@ -52,8 +55,9 @@ beforeAll(async () => {
 
 afterAll(async () => {
   if (!pg) return;
-  pauseMs = 0;
-  // Never leave a metering transaction open behind the test (it would hold the org's rows).
+  stallNext = 0; pauseMs = 0;
+  // Never leave a metering transaction open behind the test (without the cap the
+  // stalled one would hold the org's rows and the cleanup below would wait on it).
   await pg`SELECT pg_terminate_backend(pid) FROM pg_stat_activity
             WHERE datname = current_database() AND pid <> pg_backend_pid()
               AND state LIKE 'idle in transaction%' AND query LIKE 'insert into "billing_events"%'`;
@@ -64,11 +68,13 @@ afterAll(async () => {
   await pg.end();
 });
 
-async function stuckMeteringBackends(): Promise<number> {
+/** Metering backends idle in a transaction after their INSERT for longer than `ms`. */
+async function idleLongerThan(ms: number): Promise<number> {
   const [r] = await pg!`
     SELECT count(*)::int AS n FROM pg_stat_activity
-     WHERE state LIKE 'idle in transaction%' AND query LIKE 'insert into "billing_events"%'
-       AND datname = current_database()`;
+     WHERE datname = current_database() AND state LIKE 'idle in transaction%'
+       AND query LIKE 'insert into "billing_events"%'
+       AND now() - state_change > make_interval(secs => ${ms / 1000})`;
   return r.n;
 }
 
@@ -81,36 +87,37 @@ async function withCap<T>(ms: string, fn: () => Promise<T>): Promise<T> {
 }
 
 const line = () => [{ sizeClass: 'input_tokens', quantity: 1000, unitPriceMicros: 300_000 }];
+/** billing_events rows of one test's model (meterLines stores the model as storage_tier). */
+const rowsFor = async (model: string) => (await pg!`
+  SELECT count(*)::int AS n FROM billing_events WHERE org_id = ${ORG} AND storage_tier = ${model}`)[0]!.n as number;
 
-dbTest('a metering transaction idle past its cap after the INSERT is ended by Postgres, retried, and never half written', async () => {
+dbTest('a metering transaction stalled after its INSERT is ended by Postgres and metered once by the retry', async () => {
   await withCap('400', async () => {
-    pauseMs = 1_500;
-    pauses = 0;
+    stallNext = 1; pauseMs = 0; calls = 0;
     const t0 = Date.now();
-    const done = meterLines(ORG, null, 'test-model', line, { test: 'idleTx' });
-    while (pauses === 0 && Date.now() - t0 < 10_000) await Bun.sleep(20);
-    expect(pauses).toBe(1);
-    await Bun.sleep(900);  // past the 400 ms cap, inside the 1,500 ms pause
-    // Prod: this backend sat here 10-27 minutes holding its xid.
-    expect(await stuckMeteringBackends()).toBe(0);
-    await Promise.race([done, Bun.sleep(30_000).then(() => { throw new Error('meterLines never returned'); })]);
-    expect(pauses).toBe(4);  // each attempt was ended and retried; the 4th gives up loudly
-    expect(await stuckMeteringBackends()).toBe(0);
-    const [{ n }] = await pg!`SELECT count(*)::int AS n FROM billing_events WHERE org_id = ${ORG}`;
-    expect(n).toBe(0);  // every ended attempt rolled back whole
+    const done = meterLines(ORG, null, 'idle-tx-stall', line, { test: 'idleTx' });
+    try {
+      while (calls === 0 && Date.now() - t0 < 10_000) await Bun.sleep(20);
+      expect(calls).toBeGreaterThanOrEqual(1);
+      await Bun.sleep(900);  // the stalled attempt is now 900 ms idle; its cap is 400
+      // Prod: this backend sat here 10-27 minutes holding its xid.
+      expect(await idleLongerThan(600)).toBe(0);
+    } finally {
+      await Promise.race([done, Bun.sleep(20_000).then(() => { throw new Error('meterLines never returned'); })]);
+    }
+    expect(calls).toBe(2);              // the stalled attempt, then one retry
+    expect(await rowsFor('idle-tx-stall')).toBe(1);  // metered once: the stalled attempt rolled back whole
+    expect(await idleLongerThan(0)).toBe(0);
   });
-  pauseMs = 0;
-}, 45_000);
+}, 30_000);
 
-dbTest('a metering transaction slower than usual but inside the cap still commits', async () => {
+dbTest('a metering transaction slower than usual but inside the cap still commits on its first attempt', async () => {
   await withCap('400', async () => {
-    pauseMs = 100;
-    pauses = 0;
-    await meterLines(ORG, null, 'test-model', line, { test: 'idleTx-ok' });
-    expect(pauses).toBe(1);
-    const [{ n }] = await pg!`SELECT count(*)::int AS n FROM billing_events WHERE org_id = ${ORG} AND event_type = 'inference.tokens'`;
-    expect(n).toBe(1);
-    expect(await stuckMeteringBackends()).toBe(0);
+    stallNext = 0; pauseMs = 100; calls = 0;
+    try {
+      await meterLines(ORG, null, 'idle-tx-ok', line, { test: 'idleTx-ok' });
+    } finally { pauseMs = 0; }
+    expect(calls).toBe(1);
+    expect(await rowsFor('idle-tx-ok')).toBe(1);
   });
-  pauseMs = 0;
-});
+}, 15_000);
