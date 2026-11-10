@@ -300,6 +300,11 @@ export async function rebuildOpDay(ex: Exec, day: string, generalPool: string): 
 export type RollupState = {
   usage?: { from: string; to: string };
   inference?: { from: string; to: string };
+  /** Backward chunk per kind (ms): halved after a chunk fails, doubled back after one succeeds. */
+  back_ms?: { usage?: number; inference?: number };
+  /** Where a kind's backfill stopped for good (ISO, an hour boundary): the hour before it failed on its own.
+   *  The backfill never goes below it, so <kind>.from is always the oldest covered instant. */
+  back_stop?: { usage?: string; inference?: string };
   /** Version of the inference rows; a bump rebuilds the covered history (INFERENCE_V). */
   inference_v?: number;
   /** Closed days already stored exactly (YYYY-MM-DD), newest first, capped. */
@@ -331,13 +336,34 @@ async function advance(kind: 'usage' | 'inference', st: RollupState, ex: Exec, n
   await rebuild(ex, fwdFromH, fwdTo);
   to = fwdTo; from = Math.min(from, fwdFromH);
   st[kind] = { from: ts(from), to: ts(to) };
-  const floor = floorHour(now - RETAIN_DAYS * DAY_MS);
+  // A backward chunk that fails is not tried again as it was. Prod 2026-11-09 04:06-13:00: the usage chunk
+  // 10-28 12:00..18:00 hit the statement timeout on every tick, 109 times, so the backfill never moved and
+  // each tick spent its ~30 s of reads on a chunk that could not finish. A failed chunk halves for the next
+  // tick (6 -> 3 -> 1 h); a single hour that still fails is where the backfill stops for good. One failure
+  // per tick at most; a success doubles the chunk back toward its size.
+  const stop = st.back_stop?.[kind] ? Date.parse(st.back_stop[kind]!) : -Infinity;
+  const floor = Math.max(floorHour(now - RETAIN_DAYS * DAY_MS), stop);
+  let chunk = Math.min(BACK_CHUNK_MS[kind], Math.max(HOUR_MS, st.back_ms?.[kind] ?? BACK_CHUNK_MS[kind]));
   while (from > floor && Date.now() < deadline) {
-    const f = Math.max(floor, from - BACK_CHUNK_MS[kind]);
-    await rebuild(ex, f, from);
+    const f = Math.max(floor, from - chunk);
+    try {
+      await rebuild(ex, f, from);
+    } catch (e: any) {
+      const why = String(e?.message ?? e).slice(0, 120);
+      if (chunk > HOUR_MS) {
+        chunk = Math.max(HOUR_MS, floorHour(chunk / 2));
+        console.error(`[admin-rollups] ${kind} backfill ${ts(f)}..${ts(from)} failed (${why}); the next tick tries ${chunk / HOUR_MS} h`);
+      } else {
+        st.back_stop = { ...st.back_stop, [kind]: ts(from) };
+        console.error(`[admin-rollups] ${kind} backfill stops at ${ts(from)}: the hour before it fails on its own (${why})`);
+      }
+      break;
+    }
     from = f;
     st[kind] = { from: ts(from), to: ts(to) };
+    chunk = Math.min(BACK_CHUNK_MS[kind], chunk * 2);
   }
+  st.back_ms = { ...st.back_ms, [kind]: chunk };
 }
 
 /**
@@ -365,9 +391,20 @@ export async function adminRollupTick(ex?: Exec, now = Date.now(), opts: { gener
     try { await fn(); } catch (e: any) { console.error(`[admin-rollups] ${name} failed: ${e?.message ?? e}`); }
     await save();
   };
+  // A hand-written stop (prod 2026-11-09 12:57: usage.from set to the 30-day floor to end the stuck backfill,
+  // the true start kept as usage_floor) becomes back_stop, and <kind>.from is the oldest covered instant again:
+  // readers need nothing else.
+  const legacy = (st as RollupState & { usage_floor?: string }).usage_floor;
+  if (legacy) {
+    st.back_stop = { ...st.back_stop, usage: legacy };
+    if (st.usage && Date.parse(st.usage.from) < Date.parse(legacy)) st.usage = { ...st.usage, from: legacy };
+    delete (st as RollupState & { usage_floor?: string }).usage_floor;
+  }
   if ((st.inference_v ?? 1) !== INFERENCE_V) {
     // Rebuild from scratch: the covered range is dropped, the backfill walks it again.
     delete st.inference;
+    if (st.back_ms) delete st.back_ms.inference;
+    if (st.back_stop) delete st.back_stop.inference;
     st.inference_v = INFERENCE_V;
   }
   await step('inference', () => advance('inference', st, run, now, rebuildInference));

@@ -92,3 +92,75 @@ test('hourOf floors to the UTC hour', () => {
   expect(hourOf('2026-11-08T10:59:59.999Z')).toBe('2026-11-08T10:00:00.000Z');
   expect(hourOf(Date.parse('2026-11-08T11:00:00Z'))).toBe('2026-11-08T11:00:00.000Z');
 });
+
+// ── The backward fill never retries a chunk that cannot finish ─────────────────
+// Prod 2026-11-09 04:06-13:00: the usage chunk 10-28 12:00..18:00 hit the statement timeout on every 5-minute
+// tick, 109 times. The backfill never moved, and each tick spent ~30 s of reads on it.
+import { PgDialect } from 'drizzle-orm/pg-core';
+import { adminRollupTick, INFERENCE_V, HOUR_MS, DAY_MS, type RollupState } from './adminRollups';
+
+function timeoutDb(state: RollupState, badHourMs: number) {
+  const dialect = new PgDialect();
+  let current: RollupState = JSON.parse(JSON.stringify(state));
+  const failed: string[] = [];
+  const ex = {
+    execute: async (q: any) => {
+      const { sql: text, params } = dialect.sqlToQuery(q);
+      if (text.includes('SELECT value FROM region_state')) return [{ value: JSON.parse(JSON.stringify(current)) }];
+      if (text.includes('INSERT INTO region_state')) { current = JSON.parse(String(params[1])); return []; }
+      if (text.startsWith('DELETE FROM admin_usage_hourly WHERE bucket >=')) {
+        const [f, t] = params.slice(0, 2).map((p) => Date.parse(String(p)));
+        if (f! <= badHourMs && badHourMs < t!) {
+          failed.push(`${new Date(f!).toISOString().slice(5, 13)}..${new Date(t!).toISOString().slice(5, 13)}`);
+          throw new Error('canceling statement due to statement timeout');
+        }
+      }
+      return [];
+    },
+  };
+  return { ex, failed, state: () => current };
+}
+
+test('a backfill chunk that times out is halved, and the one hour that still fails is where the backfill stops', async () => {
+  const now0 = Date.parse('2026-11-09T13:00:00Z');
+  const bad = Date.parse('2026-10-28T15:00:00Z');
+  const days = Array.from({ length: 30 }, (_, d) => new Date(now0 - d * DAY_MS).toISOString().slice(0, 10));
+  const db = timeoutDb({
+    usage: { from: '2026-10-28T18:00:00.000Z', to: '2026-11-09T12:00:00.000Z' },
+    inference: { from: new Date(Math.floor((now0 - 30 * DAY_MS) / HOUR_MS) * HOUR_MS - HOUR_MS).toISOString(), to: '2026-11-09T12:00:00.000Z' },
+    inference_v: INFERENCE_V, op_days: days, op_today_at: new Date(now0).toISOString(),
+  }, bad);
+  const quiet = console.error;
+  console.error = () => {};
+  try {
+    for (let i = 0; i < 8; i++) {
+      const now = now0 + i * 5 * 60_000;
+      const st = await adminRollupTick(db.ex as any, now, { generalPool: 'general' });
+      expect(st).not.toBeNull();
+    }
+  } finally {
+    console.error = quiet;
+  }
+  // 6 h, then 3 h, then 1 h windows that reach the bad hour; never the same window twice in a row.
+  expect(db.failed).toEqual(['10-28T12..10-28T18', '10-28T15..10-28T18', '10-28T15..10-28T17', '10-28T14..10-28T16', '10-28T15..10-28T16']);
+  expect(db.state().back_stop?.usage).toBe('2026-10-28T16:00:00.000Z');
+  expect(db.state().usage?.from).toBe('2026-10-28T16:00:00.000Z');   // everything after the bad hour is filled
+});
+
+test('a hand-written usage_floor becomes back_stop and usage.from tells the truth again', async () => {
+  const now = Date.parse('2026-11-09T13:30:00Z');
+  const days = Array.from({ length: 30 }, (_, d) => new Date(now - d * DAY_MS).toISOString().slice(0, 10));
+  const floor = new Date(Math.floor((now - 30 * DAY_MS) / HOUR_MS) * HOUR_MS).toISOString();
+  // Prod 2026-11-09 12:57: the stuck backfill was ended by hand with usage.from at the 30-day floor.
+  const db = timeoutDb({
+    usage: { from: floor, to: '2026-11-09T13:00:00.000Z' },
+    inference: { from: floor, to: '2026-11-09T13:00:00.000Z' },
+    inference_v: INFERENCE_V, op_days: days, op_today_at: new Date(now).toISOString(),
+    usage_floor: '2026-10-28T18:00:00.000Z',
+  } as any, Date.parse('2026-10-28T15:00:00Z'));
+  const st = await adminRollupTick(db.ex as any, now, { generalPool: 'general' });
+  expect(st?.back_stop?.usage).toBe('2026-10-28T18:00:00.000Z');
+  expect(db.state().usage?.from).toBe('2026-10-28T18:00:00.000Z');
+  expect((db.state() as any).usage_floor).toBeUndefined();
+  expect(db.failed).toEqual([]);               // no backfill below the stop: nothing retried
+});
