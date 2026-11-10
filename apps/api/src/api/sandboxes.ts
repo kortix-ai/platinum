@@ -131,6 +131,8 @@ import { BUILDER_ORG_ID } from '../seedBaker';
 import { withRetry } from '../db/retry';
 import { isTransientDbConnectionError } from '../dbErrors';
 import { readSandboxStartOpening, consumeSandboxStartOpening } from '../sandboxStartOpening';
+import { SANDBOX_LIST_COLUMNS, sandboxPage, sandboxChildPage } from '../sandboxInventoryPage';
+import { consumeSandboxListOpening } from '../sandboxListOpening';
 import { createEnvPayload, startEnvPayloadOfRow } from '../hostCommandEnv';
 import { enqueueHostCommand, enqueueDeleteWithTombstone, enqueueSpawnAndCommit, prepareHostCommand, spawnVisibilityTimeoutS, LIVE_BACKUP_CMDS } from '../hostCommandPolicy';
 import { withPolicyApplySlot, PolicyApplyBusyError } from '../policyApplyGate';
@@ -143,9 +145,9 @@ import { err } from '../apiError';
 import { drainBeforeRefusal } from '../drainBody';
 import { VolConflict } from '../vol/commits';
 import { withHoldCode as withCode } from '../vol/mountHolds';
-import { homeDiskFor, rootDiskFor, withRootDisks, workDiskFor, pageDiskColumns, rootDisksFromRows, workDisksFromRows, homeDisksFromRows } from '../vol/rootDisk';
+import { homeDiskFor, rootDiskFor, withRootDisks, workDiskFor, rootDisksFromRows, workDisksFromRows, homeDisksFromRows } from '../vol/rootDisk';
 import { publicRestartFields, requestRestart, RestartRefused } from '../boxRestart';
-import { parseScratchCreate, insertScratchRow, ScratchError, withScratchDisks, scratchDiskFor, scratchReserveGb, scratchDisksFromRows, type ScratchPageRow } from '../scratchDisk';
+import { parseScratchCreate, insertScratchRow, ScratchError, withScratchDisks, scratchDiskFor, scratchReserveGb, scratchDisksFromRows } from '../scratchDisk';
 import { VOLUME_ID_RE, VolPathError } from '../vol/paths';
 import { writeCreateMounts, type CreateMounts } from '../vol/createMounts';
 import { settleBootImages, hostMeetsVol, privateMountRefusal, mayWriteVolumes, mountScopeAllowed, mountsBlockingMemoryClone, mountPlacement, mountsHomeElsewhere, resolveMountVolumes, openingVolumeAffinity, type ResolvedVolumes, parseSandboxVolumes, sandboxMountPlacement, prepareMountSet, sandboxMounts, templateVolumeSupport, volumeSupportFromCaps, volHostRefusal, volumeAffinityHosts, holdFor, isOptionalSpec, serializeUnresolvedHold, type HeldMount, type MountSpec, type PreparedMount } from '../vol/mounts';
@@ -355,73 +357,7 @@ export async function freshenReadinessIfPending<T extends Record<string, any>>(s
 // silently drops any column added later, so a new field would go missing from
 // list responses with nothing failing. This way the default is "included" and
 // only env_vars is named.
-export const { envVars: _omitEnvVars, ...SANDBOX_LIST_COLUMNS } = getTableColumns(sandboxes);
-
-// Regional merging must retain PostgreSQL's microseconds. A Date rounds these
-// down to milliseconds, making distinct creation times look tied and allowing
-// an expanding regional prefix to duplicate or omit rows on later offset pages.
-const SANDBOX_INVENTORY_COLUMNS = {
-  ...SANDBOX_LIST_COLUMNS,
-  createdAt: sqlExpr<string>`to_char(${sandboxes.createdAt} AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"')`,
-};
-
-// Correlated projections run only for the returned page IDs, never OFFSET rows.
-// A failed projection retries the original page and independently safe lookups.
-function pageAnnotations() {
-  return {
-    ...pageDiskColumns(),
-    __templateInput: sqlExpr<{ name: string; defaultCpu: number | null; defaultRamMb: number | null } | null>`(
-      SELECT json_build_object('name', t.name, 'defaultCpu', t.default_cpu, 'defaultRamMb', t.default_ram_mb)
-      FROM templates t WHERE t.id = ${sandboxes.templateId})`,
-    __scratchInputs: sqlExpr<ScratchPageRow[]>`(SELECT coalesce(json_agg(d), '[]'::json) FROM (
-      SELECT id, size_gb, allocated_bytes, host_id, state FROM sandbox_scratch_disks
-      WHERE id = "sandboxes"."id" AND "sandboxes"."id" ~ '^sbx_[A-Za-z0-9]+$' AND state <> 'deleted'
-    ) d)`,
-  };
-}
-
-/**
- * One page of an org's sandbox list: the OFFSET walks only the ids (an
- * index-only scan of sandboxes_org_created_idx), and the wide columns are read
- * for the page's rows alone. A plain `SELECT <columns> ... OFFSET n` reads n
- * heap rows to throw them away: prod 2026-11-03, one org with 51,940 live
- * sandboxes paged its list and four requests in 20 min ran into the 30 s
- * statement timeout (503); at offset 5,000 the wide read was 1,666-2,429 ms
- * (3,915 buffers from disk), this shape 3.3 ms (5).
- */
-export function sandboxPage(connection: Pick<typeof db, 'select'>, where: SQL, limit: number, offset: number, withTotal = false, annotated = false) {
-  const page = sqlExpr`(
-    SELECT id FROM sandboxes WHERE ${where}
-     ORDER BY created_at DESC, id DESC
-     LIMIT ${limit} OFFSET ${offset}
-  )`;
-  return connection.select({ ...SANDBOX_INVENTORY_COLUMNS, ...(withTotal ? { listTotal: listTotalColumn(where) } : {}), ...(annotated ? pageAnnotations() : {}) }).from(sandboxes)
-    .where(inArray(sandboxes.id, page))
-    .orderBy(desc(sandboxes.createdAt), desc(sandboxes.id));
-}
-
-/**
- * The paginated list's total as a column of its page statement: an
- * uncorrelated subquery, so Postgres runs it once (an InitPlan), and one
- * statement is one snapshot, so the total and the rows agree without the
- * repeatable-read transaction the two statements needed.
- */
-const listTotalColumn = (where: SQL) => sqlExpr<number>`(SELECT count(*)::int FROM sandboxes WHERE ${where})`.mapWith(Number);
-
-/** Bound child membership before fetching wide rows; avoid scanning newer siblings. */
-export function sandboxChildPage(connection: Pick<typeof db, 'select'>, where: SQL, limit: number, offset: number, withTotal = false, annotated = false) {
-  const page = sqlExpr`(
-    WITH child_keys AS MATERIALIZED (
-      SELECT id, created_at FROM sandboxes WHERE ${where}
-    )
-    SELECT id FROM child_keys ORDER BY created_at DESC, id DESC
-    LIMIT ${limit} OFFSET ${offset}
-  )`;
-  return connection.select({ ...SANDBOX_INVENTORY_COLUMNS, ...(withTotal ? { listTotal: listTotalColumn(where) } : {}), ...(annotated ? pageAnnotations() : {}) }).from(sandboxes)
-    .where(inArray(sandboxes.id, page))
-    .orderBy(desc(sandboxes.createdAt), desc(sandboxes.id));
-}
-
+export { SANDBOX_LIST_COLUMNS, sandboxPage, sandboxChildPage } from '../sandboxInventoryPage';
 /**
  * The region of a fork or clone row. The child is placed on its source's host,
  * so it lives where that host lives: the answer create records (the placed
@@ -5927,7 +5863,10 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     // from: that one keeps the transaction.
     const pageOffset = peers.length ? 0 : offset;
     const readPageWithTotal = async (): Promise<{ rows: any[]; total: number }> => {
-      const rows = await (childPage
+      const opened = annotated && !childPage && pageOffset === 0 && prefix === limit
+        && !isBareAdmin && auth.role === 'org'
+        ? await consumeSandboxListOpening(c.req.raw, orgId, auth.scopes ?? ['*']) : undefined;
+      const rows = opened?.rows ?? await (childPage
         ? sandboxChildPage(db, where!, prefix, pageOffset, true, annotated)
         : sandboxPage(db, where!, prefix, pageOffset, true, annotated)) as any[];
       if (!rows.length && pageOffset === 0) return { rows, total: 0 };
