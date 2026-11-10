@@ -62,8 +62,13 @@ export const GUEST_CONTRACT = 5;
  *  It does reach a guest, but it is a speed-up, not a fix, and with
  *  templates.inline_guest_contract on a bump rebuilds every org's default
  *  template. Named templates get it on their next build; default templates get
- *  it with the next real GUEST_CONTRACT bump. */
-export const GUEST_CONTRACT_SCRIPT_SHA256 = '6377342edcf34c34883bb50049bbeb6806071c634532e5942e3518ca39378eb6';
+ *  it with the next real GUEST_CONTRACT bump.
+ *  Digest-only bump 2026-11-10: pt-init reads the env files in one read
+ *  instead of a dash `read` per byte; it exports exactly what it did before
+ *  (infra/test/pt-init-env-export.test.sh). A speed-up for big envs (Kortix's
+ *  ~196 KB: guest ready 600 vs 386 ms), which rebuild their named templates
+ *  constantly; a default template carries a small env. */
+export const GUEST_CONTRACT_SCRIPT_SHA256 = '1742f5edd8803e81ca0eb4085a19ee7184576114dc5bc3cde2dbd64e327fe432';
 
 /** The cache-key component a contract adds to an inline template's spec hash. */
 export function contractedSpecHash(specHash: string, contract: number): string {
