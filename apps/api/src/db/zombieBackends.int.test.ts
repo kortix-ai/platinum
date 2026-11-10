@@ -212,7 +212,9 @@ run('only backends under the prefix are considered', async () => {
 });
 
 run('a backend idle at the server while its client still waits on it is terminated; a briefly idle one is left alone', async () => {
-  const wedgedApp = `${APP}-wedged`;
+  // Its own prefix: the earlier tests leave idle connections under APP, which idleS=1 would take too.
+  const W = `${APP}-w`;
+  const wedgedApp = `${W}-wedged`;
   const via = new URL(url!); via.hostname = '127.0.0.1'; via.port = String(mute!.port);
   const wedged = postgres(via.toString(), { max: 1, prepare: false, ssl: false, fetch_types: false, onnotice: () => {},
     connection: { application_name: wedgedApp } as any });
@@ -220,7 +222,7 @@ run('a backend idle at the server while its client still waits on it is terminat
   const outcome = wedged`select 1 as v`.then(() => 'resolved', (e: any) => String(e?.code ?? e));
   expect(await until(async () => (await backends(wedgedApp)).some((b) => b.state === 'idle'))).toBe(true);
 
-  const healthyApp = `${APP}-briefly-idle`;
+  const healthyApp = `${W}-briefly-idle`;
   const healthy = postgres(url!, { max: 1, prepare: false, ssl: false, onnotice: () => {},
     connection: { application_name: healthyApp } as any });
   clients.push(healthy);
@@ -228,9 +230,9 @@ run('a backend idle at the server while its client still waits on it is terminat
   await healthy`select 1`;                                  // idle at the server for well under the threshold
 
   // Under the 300 s default, 1.2 s of it is not touched yet.
-  expect(await reapZombieBackends(drizzle(admin!), { clientReadS: 60, idleInTxS: 60, appPrefix: APP, reapIdleInTx: false })).toEqual([]);
+  expect(await reapZombieBackends(drizzle(admin!), { clientReadS: 60, idleInTxS: 60, appPrefix: W, reapIdleInTx: false })).toEqual([]);
   expect((await backends(wedgedApp)).length).toBe(1);
-  const reaped = await reapZombieBackends(drizzle(admin!), { clientReadS: 60, idleInTxS: 60, idleS: 1, appPrefix: APP, reapIdleInTx: false });
+  const reaped = await reapZombieBackends(drizzle(admin!), { clientReadS: 60, idleInTxS: 60, idleS: 1, appPrefix: W, reapIdleInTx: false });
   expect(reaped.map((r) => [r.app, r.state, r.terminated])).toEqual([[wedgedApp, 'idle', true]]);
   expect(await until(async () => (await backends(wedgedApp)).length === 0)).toBe(true);
   // The statement the client was stuck on fails, rather than hanging forever.
