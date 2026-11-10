@@ -37,7 +37,7 @@
 import { db } from './db/client';
 import { pipelinedTransaction } from './db/pipeline';
 import { planSegments, settlementsFromRows, parseBoundaryText, type OpenSegment } from './billingSegments';
-import { applySegmentPlans, closeOpenSegments, closeOpenSegmentsQuery } from './billingSegmentWriter';
+import { applySegmentPlans, closeOpenSegments, closeOpenSegmentsQuery, guardedSegmentPlanQueries } from './billingSegmentWriter';
 import { billingEvents } from './db/schema';
 import { sql } from 'drizzle-orm';
 import { ulid } from 'ulid';
@@ -904,6 +904,7 @@ export async function finalizeInterval(args: {
     const micros = rows.reduce((s, r) => s + r.micros, 0);
 
     let closeKinds: string[] = [];
+    let terminalPlanQueries: ReturnType<typeof guardedSegmentPlanQueries> = [];
     if (accWrite) {
       // A terminal flush closes BOTH resources: after finalized_at is stamped no
       // further interval is ever billed for this sandbox, so a segment left open
@@ -958,7 +959,13 @@ export async function finalizeInterval(args: {
       // accident of which resource stopped first and the question a reader
       // actually asks of a closed segment is whether the sandbox is gone.
       if (terminal) for (const c of plan.close) c.reason = 'delete';
-      await applySegmentPlans(tx, [plan]);
+      if (!args.tx && !sinks.rows) {
+        // The locked claim has won. Server-side count guards make a mismatch
+        // abort before the COMMIT sent behind this plan and its settlement tail.
+        terminalPlanQueries = guardedSegmentPlanQueries([plan]);
+      } else {
+        await applySegmentPlans(tx, [plan]);
+      }
 
       // SETTLE, THEN CLOSE. The plan above folds this flush's final seconds into
       // the segment -- which is right, those seconds were billed -- but the
@@ -1010,8 +1017,8 @@ export async function finalizeInterval(args: {
     // outbox statement, so a caller's SAVEPOINT can roll the whole flush back.
     let keys: string[];
     if (!args.tx) {
-      // Only the transaction OWNER may end it here. All segment-plan checks
-      // have succeeded and no helper queries remain. Prebuild the unchanged
+      // Only the transaction OWNER may end it here. Segment-plan checks have
+      // succeeded or run server-side before COMMIT; no helper queries remain. Prebuild the unchanged
       // final SQL and carry COMMIT in its flight; send drains every answer and
       // refuses an aborted COMMIT. No transaction work may follow this batch.
       const close = closeKinds.length
@@ -1019,7 +1026,7 @@ export async function finalizeInterval(args: {
           { sandboxIds: [spec.sandboxId], kinds: closeKinds }) : null;
       const batch = settlementBatch(owedRows);
       keys = batch.keys;
-      await tx.send([...(close ? [close] : []), ...batch.queries], { commit: true });
+      await tx.send([...terminalPlanQueries, ...(close ? [close] : []), ...batch.queries], { commit: true });
     } else {
       // A caller retains its SAVEPOINT and owns the eventual outer COMMIT,
       // even when its transaction happens to have a send method of its own.
