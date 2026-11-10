@@ -5,16 +5,17 @@ import { Hono } from 'hono';
 import { DB_READY, dbTest, intPg } from '../test/integration';
 import { makeOrg, makeTemplate, makeHost, makeSandbox, cleanupOrg } from '../test/factories';
 import { db } from '../db/client';
-import { hosts, sandboxes, sandboxIdempotencyKeys } from '../db/schema';
+import { hosts, sandboxes, sandboxIdempotencyKeys, volumeMounts } from '../db/schema';
 import { K, setConfig } from '../config';
 import * as scheduler from '../scheduler';
 import * as commands from '../hostCommandPolicy';
 import * as wake from '../commandWake';
 import * as baker from '../seedBaker';
 import * as admission from '../spawnInflightGate';
+import * as sandboxEvents from '../sandboxEvents';
 import * as orm from 'drizzle-orm';
 import { newVolumeId, newCommitId } from '../vol/paths';
-import { GUEST_VOL_CAP } from '../vol/mounts';
+import { GUEST_VOL_CAP, sandboxMounts } from '../vol/mounts';
 import { publishRequestPoolMax, requestPoolMax } from '../db/poolSize';
 import { flushAudit } from '../audit';
 import { sandboxesRoute } from './sandboxes';
@@ -37,7 +38,7 @@ app.use('*', async (c, next) => { c.set('auth', { role, orgId: org, scopes: unde
 app.route('/v1/sandboxes', sandboxesRoute);
 app.onError((e, c) => c.json({ error: String(e) }, 500));
 const name = () => `plain-${process.pid}-${++seq}`;
-const create = (n = name(), extra: Record<string, unknown> = {}, key?: string | null) => app.request('/v1/sandboxes', {
+const create = (n = name(), extra: Record<string, unknown> = {}, key?: string | null, suffix = '') => app.request('/v1/sandboxes' + suffix, {
   method: 'POST', headers: { 'content-type': 'application/json', ...(key === null ? {} : { 'idempotency-key': key ?? n }) },
   body: JSON.stringify({ template: templateName, name: n, cpu: 1, ram_mb: 512, disk_gb: 2, wait: false, volumes: { '/a': { volume }, '/b': { volume } }, ...extra }),
 });
@@ -98,6 +99,7 @@ afterAll(async () => {
   await pg`DELETE FROM sandbox_idempotency_keys WHERE org_id = ${org}`;
   await pg`DELETE FROM sandbox_spawn_admissions WHERE org_id = ${org}`;
   await pg`DELETE FROM sandboxes WHERE org_id = ${org}`;
+  await pg`DELETE FROM volume_billing_intervals WHERE org_id = ${org}`;
   await pg`DELETE FROM volume_commits WHERE org_id = ${org}`;
   await pg`DELETE FROM volumes WHERE org_id = ${org}`;
   await pg`DELETE FROM templates WHERE id = ${tpl}`;
@@ -352,4 +354,73 @@ dbTest('terminal mounted SQL failure rolls back all rows and preserves conservat
     // releasing a possibly committed sandbox's reservation.
     expect((await pg`SELECT cpu_allocated::int AS n FROM hosts WHERE id = ${host}`)[0].n).toBe(capacity.n + 1);
   } finally { enqueue.mockRestore(); signal.mockRestore(); }
+});
+
+// The tail uses the actual live joined read, not the mount inputs or boot snapshot.
+dbTest('nonwaiting mounted response maps committed live rows identically to GET projection', async () => {
+  const r = await create(); expect(r.status, await r.clone().text()).toBe(201);
+  const body = await r.json() as any;
+  expect(body.mounts_unavailable).toBeUndefined();
+  expect(body.volume_mounts).toHaveLength(2);
+  expect(body.volume_mounts).toEqual(await sandboxMounts(body.id));
+  expect(body.volume_mounts[0].created_at).toMatch(/T/);
+  expect((await pg`SELECT count(*)::int AS n FROM audit_events WHERE resource_id = ${body.id} AND action = 'sandbox.create'`)[0].n).toBe(1);
+});
+
+for (const failure of ['decoder', 'sql'] as const) dbTest(`mounted tail ${failure} failure preserves create and durable audit`, async () => {
+  const real = db.transaction.bind(db);
+  let projections = 0;
+  const hook = spyOn(db, 'transaction').mockImplementation(((fn: any, ...rest: any[]) => real(async (tx: any) => {
+    const select = tx.select.bind(tx);
+    tx.select = (projection: any) => {
+      const q = select(projection);
+      if (projection?.m === volumeMounts && projection?.headCommitId) {
+        const from = q.from.bind(q);
+        q.from = (...tables: any[]) => {
+          const built = from(...tables), prepare = built._prepare.bind(built);
+          built._prepare = (...args: any[]) => {
+            projections++;
+            const p = prepare(...args);
+            if (failure === 'sql') p.queryString = p.queryString.replace('where ', 'where 1/0 = 0 AND ');
+            else p.customResultMapper = () => { throw new Error('mount response decoder failed'); };
+            return p;
+          };
+          return built;
+        };
+      }
+      return q;
+    };
+    return fn(tx);
+  }, ...rest)) as any);
+  try {
+    const r = await create(); expect(r.status, await r.clone().text()).toBe(201);
+    const body = await r.json() as any;
+    expect(projections).toBe(1);
+    expect(body.mounts_unavailable).toBe(true); expect(body.volume_mounts).toBeUndefined();
+    expect((await pg`SELECT count(*)::int AS n FROM audit_events WHERE resource_id = ${body.id} AND action = 'sandbox.create'`)[0].n).toBe(1);
+    expect((await pg`SELECT count(*)::int AS n FROM volume_mounts WHERE sandbox_id = ${body.id}`)[0].n).toBe(2);
+  } finally { hook.mockRestore(); }
+});
+
+for (const queryWait of [false, true]) dbTest(`waiting mounted create reads host report after wait query=${queryWait}`, async () => {
+  let waits = 0;
+  const originalName = volume.toLowerCase(), reportedName = `reported-${++seq}`;
+  const wait = spyOn(sandboxEvents, 'waitForSandboxState').mockImplementation(async (id: string) => {
+    waits++;
+    // This is a real postcommit host-side write: it cannot see uncommitted mounts.
+    const rows = await pg`UPDATE volume_mounts SET state = 'mounted', dirty_bytes = 123 WHERE sandbox_id = ${id} RETURNING id`;
+    expect(rows).toHaveLength(2);
+    await pg`UPDATE volumes SET name = ${reportedName} WHERE id = ${volume}`;
+    await pg`UPDATE sandboxes SET state = 'running' WHERE id = ${id}`;
+    return { woken: true, payload: { state: 'running' } };
+  });
+  try {
+    const r = await create(name(), { wait: !queryWait }, undefined, queryWait ? '?wait_for_state=running' : '');
+    expect(r.status, await r.clone().text()).toBe(201);
+    const body = await r.json() as any;
+    expect(waits).toBe(1); expect(body.state).toBe('running');
+    expect(body.volume_mounts).toHaveLength(2);
+    expect(body.volume_mounts.every((m: any) => m.state === 'mounted' && m.dirty_bytes === 123 && m.volume_name === reportedName)).toBe(true);
+    expect(body.volume_mounts).toEqual(await sandboxMounts(body.id));
+  } finally { wait.mockRestore(); await pg`UPDATE volumes SET name = ${originalName} WHERE id = ${volume}`; }
 });
