@@ -261,22 +261,37 @@ export async function rebuildInference(ex: Exec, fromMs: number, toMs: number): 
 export async function rebuildOpDay(ex: Exec, day: string, generalPool: string): Promise<number> {
   return inTx(ex, async (tx) => {
     await tx.execute(sql`DELETE FROM admin_op_latency_daily WHERE day = ${day}`);
+    // The dedicated set is built from the day's own sandboxes, not the whole
+    // table. `SELECT id FROM sandboxes WHERE pool <> general` was 112,974 rows
+    // on prod 2026-11-09 (39% of the table, VULCAN's fast pool), a sequential
+    // scan reading 51k pages (~400 MB) from disk, 4.0 s, on every rebuild of
+    // today (every 15 min). Restricted to the day's ~9k distinct sandboxes it
+    // is primary-key lookups; still hashed once, not joined per command (the
+    // per-row join is what made the 30-day live read 7x slower). Same output:
+    // identical md5 for 2026-11-08 on prod, 16.8k pages read instead of ~68k.
     const r = await tx.execute(sql`
-      WITH ded_sbx AS MATERIALIZED (SELECT id FROM sandboxes WHERE pool <> ${generalPool}),
-           ded_host AS MATERIALIZED (SELECT id FROM hosts WHERE pool <> ${generalPool}),
-      c AS (
-        SELECT hc.op, hc.status,
+      WITH day_cmds AS MATERIALIZED (
+        SELECT hc.op, hc.status, hc.sandbox_id, hc.host_id,
                extract(epoch FROM hc.finished_at - hc.created_at) * 1000 AS total_ms,
                extract(epoch FROM hc.picked_at   - hc.created_at) * 1000 AS queue_ms,
-               extract(epoch FROM hc.finished_at - hc.picked_at)  * 1000 AS run_ms,
-               (ds.id IS NOT NULL OR dh.id IS NOT NULL) AS dedicated
+               extract(epoch FROM hc.finished_at - hc.picked_at)  * 1000 AS run_ms
           FROM host_commands hc
-          LEFT JOIN ded_sbx ds ON ds.id = hc.sandbox_id
-          LEFT JOIN ded_host dh ON dh.id = hc.host_id
          WHERE hc.created_at >= (${day}::date)::timestamp AT TIME ZONE 'UTC'
            AND hc.created_at <  (${day}::date + 1)::timestamp AT TIME ZONE 'UTC'
            AND hc.status IN ('done', 'failed')
            AND hc.finished_at IS NOT NULL
+      ),
+      ded_sbx AS MATERIALIZED (
+        SELECT id FROM sandboxes
+         WHERE pool <> ${generalPool} AND id IN (SELECT sandbox_id FROM day_cmds)
+      ),
+      ded_host AS MATERIALIZED (SELECT id FROM hosts WHERE pool <> ${generalPool}),
+      c AS (
+        SELECT d.op, d.status, d.total_ms, d.queue_ms, d.run_ms,
+               (ds.id IS NOT NULL OR dh.id IS NOT NULL) AS dedicated
+          FROM day_cmds d
+          LEFT JOIN ded_sbx ds ON ds.id = d.sandbox_id
+          LEFT JOIN ded_host dh ON dh.id = d.host_id
       )
       INSERT INTO admin_op_latency_daily (day, op, n, failed, excluded, avg_ms, p99_ms, queue_avg_ms, queue_p99_ms, run_avg_ms, run_p99_ms)
       SELECT ${day}, op,
@@ -458,9 +473,22 @@ export function startAdminRollups(isLeader: () => boolean): void {
   setInterval(tick, 5 * 60_000).unref?.();
 }
 
-/** What the readers need to know about coverage: from/to of a kind, or null before the first tick. */
+/**
+ * What the readers need to know about coverage: the oldest and newest covered
+ * instants of a kind, or null before the first tick. A page whose window starts
+ * before `from` must say so: the missing hours are absent rows, and a sum over
+ * them reads as $0, not as "unknown".
+ *
+ * `<kind>_floor` (usage_floor, written by hand on prod 2026-11-09 12:57 to stop
+ * a backfill that timed out every tick) is honoured until the tick folds it
+ * into `<kind>.from` (#3171); after that `from` alone is the answer.
+ */
 export async function rollupCoverage(ex: Exec, kind: 'usage' | 'inference'): Promise<{ from: number; to: number } | null> {
   const [row] = rows(await ex.execute(sql`SELECT value FROM region_state WHERE key = ${STATE_KEY}`));
-  const c = (row?.value as RollupState | undefined)?.[kind];
-  return c ? { from: new Date(c.from).getTime(), to: new Date(c.to).getTime() } : null;
+  const st = row?.value as (RollupState & Record<string, unknown>) | undefined;
+  const c = st?.[kind];
+  if (!c) return null;
+  const floor = typeof st?.[`${kind}_floor`] === 'string' ? Date.parse(st[`${kind}_floor`] as string) : NaN;
+  const from = new Date(c.from).getTime();
+  return { from: Number.isFinite(floor) ? Math.max(from, floor) : from, to: new Date(c.to).getTime() };
 }

@@ -44,6 +44,7 @@ import { applyCreditAdjustment, getAccount, getLedger, grantLegacyTrialCredits }
 import { billingEnforcedFor } from '../billingGate';
 import { usageWindow, usageSeries, usageMicros } from '../usageSource';
 import { inferencePnl } from './adminInference';
+import { rollupCoverage } from '../adminRollups';
 import { reconcileWallets, reconcileAccruals, reconcilePayments, cashLedgerRows,
          fetchProviderCashTxns, reconcileSegments, COMPARED_KINDS } from '../billingReconcile';
 import { invalidateOrgSuspension } from '../orgSuspension';
@@ -1559,9 +1560,13 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
                COALESCE(lifetime_cost_cents,0)::int AS lifetime_cost_cents
           FROM hosts WHERE state NOT IN ('lost','gone') ORDER BY price_per_hour_cents DESC NULLS LAST, id
       `)) as any[];
+      // The oldest hour the usage rollup holds: a window that starts earlier sums
+      // fewer hours than its label says, and the panel shows that.
+      const usageCov = await rollupCoverage(read, 'usage').catch(() => null);
       return {
         generated_at: new Date().toISOString(),
         window_hours: hours,
+        usage_covered_from: usageCov ? new Date(usageCov.from).toISOString() : null,
         pricing: {
           micros: { competitor: comp, current: cur, target },
           usd_per_hour: { competitor: perHr(comp), current: perHr(cur), target: perHr(target) },
