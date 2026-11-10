@@ -15,9 +15,9 @@ import type postgres from 'postgres';
 import { sql } from 'drizzle-orm';
 import { ulid } from 'ulid';
 import { dbTest, intPg, DB_READY } from './test/integration';
-import { makeOrg, cleanupOrg, makeHost } from './test/factories';
+import { makeOrg, cleanupOrg, makeHost, makeSandbox, makeTemplate } from './test/factories';
 import { db } from './db/client';
-import { HOUR_MS, adminRollupTick, histQuantile, rebuildInference, rebuildOpDay, rebuildUsage, STATE_KEY, utcDay } from './adminRollups';
+import { HOUR_MS, adminRollupTick, histQuantile, rebuildInference, rebuildOpDay, rebuildUsage, rollupCoverage, STATE_KEY, utcDay } from './adminRollups';
 import { opLatencySeries } from './adminMetrics';
 import { usageMicros, usageWindow } from './usageSource';
 import { K, loadConfig } from './config';
@@ -25,6 +25,8 @@ import { K, loadConfig } from './config';
 let pg: ReturnType<typeof postgres> | null = null;
 const ORGS: string[] = [];
 const HOSTS: string[] = [];
+const SBXS: string[] = [];
+const TPLS: string[] = [];
 const RUN = ulid().toLowerCase();
 const H0 = Math.floor(Date.now() / HOUR_MS) * HOUR_MS - 5 * HOUR_MS;   // five whole hours ago
 const at = (h: number, min: number) => new Date(H0 + h * HOUR_MS + min * 60_000);
@@ -34,6 +36,11 @@ afterAll(async () => {
   if (!pg) return;
   await pg`DELETE FROM host_commands WHERE id LIKE ${'cmd_roll_' + RUN + '%'}`;
   await pg`DELETE FROM billing_usage_segments WHERE id LIKE ${'seg_roll_' + RUN + '%'}`;
+  for (const s of SBXS) {
+    await pg`DELETE FROM sandbox_billing_watermark WHERE sandbox_id = ${s}`;
+    await pg`DELETE FROM sandboxes WHERE id = ${s}`;
+  }
+  for (const t of TPLS) await pg`DELETE FROM templates WHERE id = ${t}`;
   for (const o of ORGS) {
     await pg`DELETE FROM admin_usage_hourly WHERE org_id = ${o}`;
     await pg`DELETE FROM admin_inference_hourly WHERE org_id = ${o}`;
@@ -194,6 +201,44 @@ dbTest('op days: the stored day equals the live percentile_cont read of that day
   await pg!`DELETE FROM admin_op_latency_daily WHERE op = ${'test.roll_' + RUN}`;
 });
 
+dbTest('op days: dedicated-pool sandboxes and hosts are left out exactly as the live read leaves them out', async () => {
+  const o = await org();
+  const general = await makeHost(pg!, { state: 'ready', region: 'eu-west' }); HOSTS.push(general);
+  const dedHost = await makeHost(pg!, { state: 'ready', region: 'eu-west' }); HOSTS.push(dedHost);
+  await pg!`UPDATE hosts SET pool = 'fast' WHERE id = ${dedHost}`;
+  const tpl = await makeTemplate(pg!); TPLS.push(tpl);
+  const genSbx = await makeSandbox(pg!, { orgId: o, templateId: tpl, hostId: general }); SBXS.push(genSbx);
+  // Asked for a dedicated pool and spilled onto a general host: still left out.
+  const dedSbx = await makeSandbox(pg!, { orgId: o, templateId: tpl, hostId: general }); SBXS.push(dedSbx);
+  await pg!`UPDATE sandboxes SET pool = 'fast' WHERE id = ${dedSbx}`;
+
+  const op = 'test.ded_' + RUN;
+  const today = utcDay(Date.now());
+  const base = Math.max(Date.parse(`${today}T00:00:00Z`) + 60_000, Date.now() - 30 * 60_000);
+  // 6 on a general sandbox, 3 on the dedicated sandbox, 2 on the dedicated host, 1 with no sandbox.
+  const rows: [string | null, string][] = [
+    ...Array.from({ length: 6 }, (): [string, string] => [genSbx, general]),
+    ...Array.from({ length: 3 }, (): [string, string] => [dedSbx, general]),
+    ...Array.from({ length: 2 }, (): [null, string] => [null, dedHost]),
+    [null, general],
+  ];
+  for (const [i, [sbx, host]] of rows.entries()) {
+    const created = new Date(Math.min(base + i * 1000, Date.now() - 5_000));
+    await pg!`INSERT INTO host_commands (id, host_id, sandbox_id, op, payload, status, created_at, picked_at, finished_at)
+              VALUES (${`cmd_roll_${RUN}_ded_${i}`}, ${host}, ${sbx}, ${op}, '{}'::jsonb, 'done',
+                      ${created}, ${new Date(created.getTime() + 10)}, ${new Date(created.getTime() + 50 + i)})`;
+  }
+  await rebuildOpDay(db, today, 'general');
+  const live = (await opLatencySeries(1)).find((s) => s.op === op)!.points.find((x) => x.day === today)!;
+  const [stored] = await pg!`SELECT * FROM admin_op_latency_daily WHERE day = ${today} AND op = ${op}`;
+  expect(Number(stored.excluded)).toBe(5);
+  expect(Number(stored.n)).toBe(7);
+  expect(Number(stored.excluded)).toBe(live.excluded);
+  expect(Number(stored.n)).toBe(live.n);
+  expect(Math.round(Number(stored.avg_ms))).toBe(live.avgMs!);
+  await pg!`DELETE FROM admin_op_latency_daily WHERE op = ${op}`;
+});
+
 dbTest('the tick covers now, walks back toward 30 days, and saves where it is', async () => {
   const prev = await pg!`SELECT value FROM region_state WHERE key = ${STATE_KEY}`;
   try {
@@ -217,3 +262,19 @@ dbTest('the tick covers now, walks back toward 30 days, and saves where it is', 
     if (prev[0]) await pg!`INSERT INTO region_state (key, value) VALUES (${STATE_KEY}, ${pg!.json(prev[0].value)})`;
   }
 }, 120_000);
+
+dbTest('coverage honours a hand-set floor until the tick folds it into from', async () => {
+  const prev = await pg!`SELECT value FROM region_state WHERE key = ${STATE_KEY}`;
+  try {
+    const st = (floor?: string) => ({ usage: { from: '2026-10-10T00:00:00.000Z', to: '2026-11-09T12:59:40.161Z' }, ...(floor ? { usage_floor: floor } : {}) });
+    await pg!`INSERT INTO region_state (key, value) VALUES (${STATE_KEY}, ${pg!.json(st('2026-10-28T18:00:00.000Z') as any)})
+              ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value`;
+    expect(new Date((await rollupCoverage(db, 'usage'))!.from).toISOString()).toBe('2026-10-28T18:00:00.000Z');
+    await pg!`UPDATE region_state SET value = ${pg!.json(st() as any)} WHERE key = ${STATE_KEY}`;
+    expect(new Date((await rollupCoverage(db, 'usage'))!.from).toISOString()).toBe('2026-10-10T00:00:00.000Z');
+    expect(await rollupCoverage(db, 'inference')).toBeNull();
+  } finally {
+    await pg!`DELETE FROM region_state WHERE key = ${STATE_KEY}`;
+    if (prev[0]) await pg!`INSERT INTO region_state (key, value) VALUES (${STATE_KEY}, ${pg!.json(prev[0].value)})`;
+  }
+});

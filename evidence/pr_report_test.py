@@ -478,6 +478,20 @@ class PrDynamicTests(unittest.TestCase):
         self.assertEqual(pr_report.lifecycle_chart(None), "")
         self.assertEqual(pr_report.lifecycle_rows({"after": None, "before": None}), [])
 
+    def test_the_report_shows_this_prs_heavy_and_destructive_tiers(self):
+        base = {"sha": PR["head"]["sha"], "verdict": "success", "proof": "light 161/161", "at": "t", "checks": {}}
+        ok = dict(base, suite="full", full={"pass": 84, "fail": 0, "skip": 1, "total": 85, "new": [], "known": []})
+        md = self.render(("success", "✅ light 161/161 · heavy+destructive 84/84"), ok)
+        self.assertIn("| Heavy + destructive on this PR | ✅ 84/84 pass |", md)
+        bad = dict(base, suite="full", full={"pass": 82, "fail": 3, "skip": 1, "total": 86,
+                                            "new": ["compat.daytona_ts_sdk", "compat.own_clients_core_flow"], "known": ["x.y"]})
+        md = self.render(("failure", "❌ heavy/destructive: 2 failing"), bad)
+        self.assertIn("❌ 2 failing that pass on the reference: `daytona_ts_sdk`, `own_clients_core_flow` · 1 also failing on the reference (not this PR's)", md)
+        md = self.render(("success", "✅ light 161/161"), dict(base, suite="light"))
+        self.assertIn("— light suite only: no runtime code changed", md)
+        self.assertNotIn("Heavy + destructive", self.render(("success", "✅"), base))     # an older run: no row
+        self.assertEqual(pr_report.pr_dynamic_from(pr_report.pr_dynamic_embed(ok), PR["head"]["sha"])["full"]["pass"], 84)
+
     def test_a_skipped_job_has_no_negative_time(self):
         self.assertEqual(pr_report._dur("2026-11-09T09:00:00Z", "2026-11-09T08:16:45Z"), "—")
         self.assertEqual(pr_report._dur("2026-11-09T09:00:00Z", "2026-11-09T09:07:00Z"), "7m 00s")

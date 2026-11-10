@@ -1,16 +1,44 @@
 // Request-local, read-only opening for small named native creates.
 // Auth calls this only after validating an org API key. This is NOT body or
 // template validation: the route keeps all its existing checks and their order.
-import { lookupTemplate } from './templateLookup';
+import { lookupFreshTemplate, lookupTemplate } from './templateLookup';
 import { creditGateBlockReason, type GateBlockReason } from './billingGate';
 import { isDefaultTemplateRequest } from './defaultTemplate';
 import { scopeAllows } from './scopes';
-import { cfgBool, cfgNumber, K } from './config';
+import { cfgBool, cfgNumber, K, volV1Enabled, volLimits } from './config';
 import { rateAllow } from './rateLimit';
 import { db } from './db/client';
 import { sandboxIdempotencyKeys } from './db/schema';
 import { and, eq } from 'drizzle-orm';
 import { idemKeyInvalid } from './idempotency';
+import { directoryMatters } from './vol/directory';
+import { VOLUME_ID_RE } from './vol/paths';
+import { parseSandboxVolumes, mountScopeAllowed, isOptionalSpec, resolveMountVolumes, openingVolumeAffinity, type MountSpec, type ResolvedVolumes } from './vol/mounts';
+
+const mountIdentity = (specs: MountSpec[]) => JSON.stringify(specs);
+export async function readCreateMountOpening(orgId: string, specs: MountSpec[]) {
+  const required = specs.filter(s => !isOptionalSpec(s));
+  const routing = required.length ? required : specs;
+  const ids = [...new Set(routing.map(s => s.volume))];
+  const resolved: ResolvedVolumes = new Map();
+  const reads = resolveMountVolumes(orgId, routing, resolved, ids);
+  const read = openingVolumeAffinity(orgId, routing, resolved)!;
+  // Even a replay/refusal that never consumes this opening leaves no live
+  // siblings or unhandled errors. The original prepare/routing gates judge.
+  await Promise.allSettled([...reads, read]);
+  return { ids, resolved, read };
+}
+function mountedSpecs(raw: any, orgId: string, scopes: string[]): MountSpec[] | undefined {
+  if (raw.root_volume || raw.volume_ids?.length || !volV1Enabled(orgId) || !directoryMatters()) return;
+  try {
+    const specs = parseSandboxVolumes(raw.volumes);
+    if (!specs.length || specs.length > 8 || !mountScopeAllowed({ role: 'org', scopes }, specs)
+      || specs.some(s => !VOLUME_ID_RE.test(s.volume) || s.ref || s.exclusive)
+      || specs.filter(s => s.share !== 'node').length > volLimits(orgId).volMaxMountsPerSandbox) return;
+    return specs;
+  } catch { return; } // Schema/refusal priority stays in the route.
+}
+
 
 // Advisory only: the handler still locks and rechecks in the spawn transaction.
 export async function readCreateReplayOpening(orgId: string, actorKey: string, key: string): Promise<typeof sandboxIdempotencyKeys.$inferSelect | undefined> {
@@ -72,9 +100,12 @@ export function createCreateOpeningStore(
   wall: () => number = () => Date.now(),
   admit: (orgId: string) => boolean = admitOpening,
   replay: typeof readCreateReplayOpening = readCreateReplayOpening,
+  fresh: typeof lookupFreshTemplate = lookupFreshTemplate,
+  mounts: typeof readCreateMountOpening = readCreateMountOpening,
 ) {
   type Entry = { orgId: string; key: string; asked: number; creditAsked: number;
     actorKey: string | null; idemKey: string | null;
+    mountKey?: string; mounts?: Promise<Answer<Awaited<ReturnType<typeof readCreateMountOpening>>>>;
     replay?: Promise<Answer<Awaited<ReturnType<typeof readCreateReplayOpening>>>>;
     template: Promise<Answer<Awaited<ReturnType<typeof lookupTemplate>>>>;
     credit: Promise<Answer<GateBlockReason | null>> };
@@ -101,8 +132,11 @@ export function createCreateOpeningStore(
         || isDefaultTemplateRequest(raw.template) || now() - start >= CREATE_OPENING_REUSE_MS || !admit(orgId)) return;
       const asked = now(), creditAsked = wall(), key = raw.template;
       const actorKey = idemKey ? apiKeyId! : null;
+      const specs = idemKey && !key.startsWith('tpl_') ? mountedSpecs(raw, orgId, scopes) : undefined;
       return { orgId, key, asked, creditAsked, actorKey, idemKey,
-        template: answer(() => read(key, { role: 'org', orgId, apiKeyId: null })),
+        mountKey: specs ? mountIdentity(specs) : undefined,
+        mounts: specs ? answer(() => mounts(orgId, specs)) : undefined,
+        template: answer(() => (specs ? fresh : read)(key, { role: 'org', orgId, apiKeyId: null })),
         credit: answer(() => credit(orgId)),
         replay: idemKey ? answer(() => replay(orgId, actorKey!, idemKey)) : undefined };
     })().catch(() => undefined));
@@ -116,6 +150,14 @@ export function createCreateOpeningStore(
       || (entry.idemKey && entry.actorKey !== actorKey)
       || now() - entry.asked >= CREATE_OPENING_REUSE_MS) return;
     return { key: entry.key, creditAsked: entry.creditAsked,
+      mounts: entry.mounts ? async (specs: MountSpec[]) => {
+        if (entry.mountKey !== mountIdentity(specs) || now() - entry.asked >= CREATE_OPENING_REUSE_MS) return;
+        const result = await entry.mounts!;
+        // Expired/failed speculation is not authoritative. Retry all original
+        // reads together, never mix an aged routing snapshot with fresh caps.
+        if (!result.ok || now() - entry.asked >= CREATE_OPENING_REUSE_MS) return;
+        return result.value;
+      } : undefined,
       replay: entry.replay ? async () => {
         const result = await entry.replay!;
         // A key may have been committed while auth/validation was waiting.
@@ -127,7 +169,7 @@ export function createCreateOpeningStore(
         const result = await entry.template;
         // A slow reply must not freeze a template result beyond the short
         // opening deadline. Fall back at the route's normal lookup boundary.
-        if (now() - entry.asked >= CREATE_OPENING_REUSE_MS) return read(entry.key, { role: 'org', orgId, apiKeyId: null });
+        if (now() - entry.asked >= CREATE_OPENING_REUSE_MS) return (entry.mounts ? fresh : read)(entry.key, { role: 'org', orgId, apiKeyId: null });
         return unwrap(result);
       },
       credit: async () => unwrap(await entry.credit),

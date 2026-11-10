@@ -22,6 +22,7 @@
 // buffer on every blue-green deploy.
 
 import { db } from './db/client';
+import { sql } from 'drizzle-orm';
 import { dbGlobal, GLOBAL_DB_IS_SEPARATE } from './db/global';
 import { auditEvents, auditOutbox } from './db/schema';
 import { ulid } from 'ulid';
@@ -192,6 +193,60 @@ export async function auditRaw(row: AuditRow, opts?: { sync?: boolean }): Promis
     return;
   }
   enqueue(insert);
+}
+
+/** A synchronous create audit that can follow COMMIT on its owned connection.
+ * The unpredictable marker is set inside the creation transaction. PostgreSQL
+ * rolls it back on every failed/aborted COMMIT; a previous checkout's marker
+ * cannot authorize this row. The same row ID is used by the idempotent fallback.
+ * This never buffers and is only completed by the route AFTER creation commits. */
+export function createAuditTail(c: any, resourceId: string) {
+  const auth = c.get('auth') as AuthCtx;
+  const actor = ctxActor(c);
+  const row = toInsert({
+    orgId: auth.orgId, apiKeyId: auth.apiKeyId, action: 'sandbox.create',
+    resourceType: 'sandbox', resourceId, status: 'ok',
+    metadata: auth.impersonatedBy ? { impersonated_by: auth.impersonatedBy } : {},
+    ip: actor.ip, actorUserId: actor.actorUserId, actorType: actor.actorType, source: actor.source,
+  });
+  const token = crypto.randomUUID();
+  const guard = sql`current_setting('pt.committed_audit', true) = ${token}`;
+  const query = GLOBAL_DB_IS_SEPARATE
+    ? sql`INSERT INTO ${auditOutbox} (id, payload)
+        SELECT ${row.id}, ${JSON.stringify(row)}::jsonb WHERE ${guard}
+        ON CONFLICT (id) DO NOTHING`
+    : sql`INSERT INTO ${auditEvents}
+        (id, org_id, api_key_id, action, resource_type, resource_id, metadata, ip,
+         actor_user_id, actor_type, status, source, created_at)
+        SELECT ${row.id}, ${row.orgId}, ${row.apiKeyId}, ${row.action}, ${row.resourceType},
+          ${row.resourceId}, ${JSON.stringify(row.metadata)}::jsonb, ${row.ip},
+          ${row.actorUserId}, ${row.actorType}, ${row.status}, ${row.source}, ${row.createdAt!.toISOString()}
+        WHERE ${guard} ON CONFLICT (id) DO NOTHING`;
+  return {
+    token, query,
+    async finish(replies: Promise<PromiseSettledResult<any>[]>) {
+      c.set('audited', true);
+      const [reply] = await replies;
+      if (reply?.status === 'fulfilled' && reply.value.count === 1) {
+        if (GLOBAL_DB_IS_SEPARATE) nudgeAuditShipper();
+        return;
+      }
+      // Tail failure does not undo success. Retry exactly the same event ID,
+      // including when its acknowledgement went away after the INSERT landed.
+      if (GLOBAL_DB_IS_SEPARATE) {
+        try {
+          await retryIdempotentWrite(() => db.insert(auditOutbox).values({
+            id: row.id as string, payload: row as unknown as Record<string, unknown>,
+          }).onConflictDoNothing({ target: auditOutbox.id }));
+          nudgeAuditShipper();
+          return;
+        } catch (e: any) { console.warn('[audit] regional outbox write failed, trying the global database:', e?.message); }
+      }
+      try {
+        await retryIdempotentWrite(() => dbGlobal.insert(auditEvents).values(row).onConflictDoNothing({ target: auditEvents.id }));
+      } catch (e: any) { console.warn(`[audit] sync write failed:${connectionAgeFields(e)}`, e?.message); }
+    },
+  };
 }
 
 // Set by auditOutboxShip.startAuditOutboxShipper() so a sync audit can wake the

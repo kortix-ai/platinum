@@ -1,0 +1,95 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "background-sweep-indexes",
+  "pr": 3196,
+  "commit": "9bf2185c6cba070723f411e911a95101949e8c5c",
+  "claim": "The volume sweep walks only a volume's kept commits and the auto-archive probes only a box's wake commands: one volume's walk reads 53 buffers, not 159.",
+  "metrics": [
+    {
+      "name": "buffers to walk one volume's commits (3,000 commits, 475 kept: newest kept, oldest purged, as on prod)",
+      "unit": "buffers",
+      "before": 159,
+      "after": 53,
+      "n": 1,
+      "where": "ci",
+      "source": "api-int, apps/api/src/backgroundSweepIndexes.int.test.ts, EXPLAIN (ANALYZE, BUFFERS) under a generic plan: the old walk statement vs keptCommitsPageSql, LIMIT 3000"
+    },
+    {
+      "name": "rows the volume sweep reads to walk prod volume vol_\u2026P25WEB9T",
+      "unit": "rows",
+      "before": 314000,
+      "after": 256,
+      "n": 1,
+      "where": "prod",
+      "source": "read-only 2026-11-09 19:0x: kept (expired_at IS NULL AND purged_at IS NULL) = 256 exact; all rows ~314,000 from a 1% TABLESAMPLE SYSTEM (3,140 sampled x 100); the old walk read every row of the volume"
+    },
+    {
+      "name": "auto-archive sweep candidate query, one pass",
+      "unit": "ms",
+      "before": 16410,
+      "after": null,
+      "n_before": 1,
+      "where_before": "prod",
+      "source": "read-only EXPLAIN (ANALYZE, BUFFERS) of the sweep's SELECT on prod 2026-11-09 18:2x: 16.4 s for one pass (unarchive probe 2,916 and start probe 450 buffers from disk along host_commands_sbx_idx, 29 boxes); pg_stat_activity samples caught passes 5.5-16.5 s into their run"
+    },
+    {
+      "name": "auto-archive candidate query buffers, 20 stopped boxes of 300 commands",
+      "unit": "buffers",
+      "before": null,
+      "after": 85,
+      "n_after": 1,
+      "where_after": "ci",
+      "source": "api-int backgroundSweepIndexes.int.test.ts: both host_commands probes along host_commands_sbx_wake_idx"
+    }
+  ],
+  "tests": [
+    {
+      "id": "apps/api/src/backgroundSweepIndexes.int.test.ts: pages through exactly the kept commits, oldest first, each once",
+      "kind": "integration",
+      "command": "cd apps/api && bun test src/backgroundSweepIndexes.int.test.ts (api-int, real Postgres)",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "With the page boundary cast as $n::timestamptz (as the walk had it), postgres.js sent the boundary through a JS Date (milliseconds) and the walk read 2 rows twice in 428 over pages of 150 (api-int on 3e540738f: 'Received + 2')."
+    },
+    {
+      "id": "apps/api/src/backgroundSweepIndexes.int.test.ts: the kept-index walk and both archive probes",
+      "kind": "integration",
+      "command": "cd apps/api && bun test src/backgroundSweepIndexes.int.test.ts (api-int, real Postgres)",
+      "result": "pass",
+      "fails_without_change": false,
+      "without_change": "Not run without the migration. Its plan assertions name volume_commits_kept_roots_idx and host_commands_sbx_wake_idx, which only the migration creates; the observed failure without the change is the paging test's above."
+    },
+    {
+      "id": "verify/giga/checks_archive.py::archive.archive_unarchive_keeps_data",
+      "kind": "giga",
+      "command": "python3 verify/giga/giga.py run --target lane --check archive.archive_unarchive_keeps_data",
+      "result": "pass",
+      "fails_without_change": false,
+      "without_change": "Archive and unarchive end to end with the new index in place; it passes on main too. This head's lane run (Benchmaxxer / dynamic) proves the pass and the merge waits for it."
+    },
+    {
+      "id": "verify/giga/checks_deep_volumes.py::volume.deep.retention_reads_only_what_changed",
+      "kind": "giga",
+      "command": "python3 verify/giga/giga.py run --target lane --check volume.deep.retention_reads_only_what_changed",
+      "result": "pass",
+      "fails_without_change": false,
+      "without_change": "Retention marks and expires commits the walk then skips; it passes on main too. This head's lane run proves the pass."
+    }
+  ],
+  "eval": [
+    {
+      "kind": "ci",
+      "commit": "9bf2185c6cba070723f411e911a95101949e8c5c",
+      "result": "pass",
+      "detail": "api-int with the hand-lane migration applied: the four sweep-index tests pass; api-typecheck, api-unit and test-guards pass.",
+      "source": "GitHub Actions run 42679838163 job 129372053209"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "prod effect on DB disk reads and the archive pass time",
+      "why": "needs the hand-lane migration on prod; after it, the IO-wait sample (156 backend-samples for the walk) and the sweep's EXPLAIN give the after numbers"
+    }
+  ],
+  "rollback": "Revert #3196. The two indexes are only read; drop them (DROP INDEX CONCURRENTLY) if wanted. No data change."
+}

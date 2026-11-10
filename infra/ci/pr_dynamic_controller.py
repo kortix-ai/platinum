@@ -53,9 +53,14 @@ def eligible(pr, repo):
 
 
 def mode(pr):
-    """'' for a feature (it must name its dynamic test), 'regress' for any other PR."""
+    """'' for a feature (it must name its dynamic test), 'regress' for any other PR, None for a feat or perf
+    title without the `feature` label: pr_rules keeps its gate red until it is labeled, so a lane run proves
+    nothing yet; the `labeled` event submits it. 2026-11-09, the first pass after #3156 queued seven such PRs,
+    1 to 6 weeks old (#1576 … #3029), ahead of every PR that could merge."""
     labels = {l["name"] for l in pr.get("labels", [])}
-    return "" if "feature" in labels or FEATURE_TITLE.match(pr.get("title") or "") else "regress"
+    if "feature" in labels:
+        return ""
+    return None if FEATURE_TITLE.match(pr.get("title") or "") else "regress"
 
 
 # One lane serves PR heads and release gates first come, first served: 27 admitted PRs submitted at once
@@ -64,7 +69,9 @@ def mode(pr):
 # most 3 are in flight; a feature is always submitted. The head commit's date, not the PR's updated_at: a
 # label, a comment or our own report refresh moves updated_at on a PR nobody pushed.
 REGRESS_RECENT_H = 48
-REGRESS_INFLIGHT = 3
+# 5, not 3: with every admitted PR on the lane, 3 held #3162 for 20 min while newer PRs took each freed slot
+# (2026-11-09). The 48 h head-commit window and the unlabeled feat/perf rule bound a burst on their own.
+REGRESS_INFLIGHT = 5
 
 
 def regress_room(prs, states):
@@ -156,6 +163,13 @@ class GitHub:
                 break
             out += prs
         return out
+
+    def touch_merge(self, number):
+        """Read one PR: GitHub then (re)computes its merge commit, refs/pull/<n>/merge. Best effort."""
+        try:
+            self.call("GET", f"/repos/{self.repo}/pulls/{int(number)}")
+        except Exception:
+            pass
 
     def committed_at(self, sha):
         """The commit's committer date (ISO), or None when unreadable."""
@@ -320,13 +334,28 @@ def handle(pr, gh, bench, now, log=print, report=post_report, current=False, all
         return "skipped"
     if current is False:
         current = gh.dynamic_state(sha)
-    status = bench.status(sha) if current == "pending" else None
+    status = bench.status(sha) if current in ("pending", None) else None
+    # A head the bench already has while GitHub shows no status was put there by hand (bridge submit, or a
+    # head re-queued after a lane flake): follow it as in flight, never hold it as new. 2026-11-09: #3194,
+    # submitted by hand to run first, sat "held" by the regress cap and its result was never read.
+    if current is None and (status or {}).get("state") in ("queued", "running", "success", "failure", "error"):
+        gh.post(sha, "pending", "queued on the load lane (submitted on the bench)")
+        log(f"#{n} {sha[:12]}: on the bench already ({status.get('state')}): followed as in flight -> pending")
+        current = "pending"
     action, state, desc = decide(current, status, now)
+    if action in ("submit", "resubmit") and mode(pr) is None:
+        log(f"#{n} {sha[:12]}: not submitted (a feat or perf title without the feature label)")
+        return "unlabeled"
     if action == "submit" and current is None and not allowed:
         log(f"#{n} {sha[:12]}: held (regress: {REGRESS_INFLIGHT} in flight, or idle over {REGRESS_RECENT_H} h)")
         return "held"
     if action in ("submit", "resubmit"):
         m = mode(pr)
+        # GitHub computes refs/pull/<n>/merge only when the PR itself is read (a listing does not). The bench rolls
+        # that merge (what CI tests) when it is this head's; unread, #3170 sat queued 16 min with none and was
+        # rolled as its bare head, red on a check main had just added. Reading it now has the merge ready.
+        if hasattr(gh, "touch_merge"):
+            gh.touch_merge(n)
         bench.submit(n, sha, m)
         gh.post(sha, state, desc)
         log(f"#{n} {sha[:12]}: {action}{' (regress)' if m else ''} -> pending")
@@ -376,8 +405,9 @@ def main():
                 bad += 1
                 print(f"#{pr['number']}: status unreadable: {type(e).__name__}: {e}")
         room = regress_room(prs, states)
-        # The most recently moved PR gets the room first.
-        for pr in sorted(prs, key=lambda p: p.get("updated_at") or "", reverse=True):
+        # First come, first served: the PR that has waited longest gets a freed slot first. Newest-first starved
+        # a PR that stopped moving (#3162, 2026-11-09, behind three newer PRs for 20 min).
+        for pr in sorted(prs, key=lambda p: p.get("updated_at") or ""):
             sha = pr["head"]["sha"]
             if sha not in states:
                 continue
