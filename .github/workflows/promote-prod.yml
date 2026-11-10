@@ -57,9 +57,10 @@ jobs:
   promote:
     runs-on: ${{ vars.CI_RUNNER_DEPLOY || 'ubuntu-latest' }}
     environment: Production
-    # Two waits for the deploy (a test-only failure is retried once) and the steps around them,
-    # so a CI backlog cannot cancel this job after the branch moved (infra/test/promote-timeout.test.sh).
-    timeout-minutes: 250
+    # Two waits for the deploy (a test-only failure is retried once), the web deploy's wait and the
+    # steps around them, so a CI backlog cannot cancel this job after the branch moved
+    # (infra/test/promote-timeout.test.sh).
+    timeout-minutes: 300
     steps:
       - name: Require the prod workflow ref
         run: |
@@ -269,3 +270,21 @@ jobs:
             gh workflow run ptxp-release.yml --ref "$tag" -f tag="$tag" -f publish=true
           fi
           echo "- ptxp release: \`$tag\` (${after:0:12})" >> "$GITHUB_STEP_SUMMARY"
+      # The web app follows its API, and comes after the ptxp cut so a web
+      # failure cannot skip a release. deploy-web.yml builds apps/web on a runner
+      # and uploads it to Vercel, or skips when prod already serves a CI build of
+      # the same web inputs. Waiting makes a red web deploy a red promotion.
+      - name: Deploy and verify the prod web app on Platinum
+        if: vars.PLATINUM_CI_URL != ''
+        env:
+          PLATINUM_CI_URL: ${{ vars.PLATINUM_CI_URL }}
+          PLATINUM_CI_TOKEN: ${{ secrets.PLATINUM_CI_TOKEN }}
+        run: node infra/ci/dispatch.mjs --workflow deploy-web.yml --ref prod --sha "$(git rev-parse HEAD)" --wait
+      - name: Deploy and verify the prod web app
+        if: vars.PLATINUM_CI_URL == ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          url="$(bash infra/scripts/dispatch-and-wait.sh deploy-web.yml prod "$(git rev-parse HEAD)" 45)"
+          echo "- web: $url" >> "$GITHUB_STEP_SUMMARY"

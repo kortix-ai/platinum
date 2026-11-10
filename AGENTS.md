@@ -86,11 +86,18 @@ The GitHub Environment owns its lane-specific:
 Do not hardcode control-plane hosts or private keys in workflows. Inspect the
 GitHub Environment when infrastructure changes.
 
-The web deployment is branch-bound in Vercel:
+`.github/workflows/deploy-web.yml` is the web deployment source of truth. It
+builds `apps/web` on a CI runner and uploads it to Vercel with
+`vercel deploy --prebuilt`; Vercel only hosts it. `main` deploys on push, and
+the promotions dispatch `staging` and `prod` after their API deploy:
 
-- `main` -> `dev.platinum.dev`
+- `main` -> `dev.platinum.dev`, `preview.platinum.dev`
 - `staging` -> `staging.platinum.dev`
-- `prod` -> `platinum.dev`
+- `prod` -> `platinum.dev`, `www.platinum.dev`
+
+Each GitHub Environment holds a `VERCEL_TOKEN` secret. Keep the Vercel git
+builds on until CI has deployed all three lanes (see the runbook's Web, DNS, and
+TLS section).
 
 Cloudflare owns API and sandbox DNS. The current staging wildcard is
 `*.sbx-staging.platinum.dev`. Keep sandbox wildcards DNS-only because Caddy on
@@ -104,7 +111,8 @@ For a release or infrastructure change, report these states separately:
 2. branch promotion state;
 3. deployment workflow result for the exact SHA;
 4. live public API health, manifest, auth-gate, and authenticated smoke;
-5. web deployment readiness when the web app changed;
+5. web deployment readiness when the web app changed:
+   `bash infra/scripts/web-deploy-status.sh <main|staging|prod>` exits 0;
 6. DNS and TLS proof when routing changed.
 
 Preserve unrelated local edits. Use a clean worktree from current `origin/main`

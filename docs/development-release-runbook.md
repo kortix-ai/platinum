@@ -91,7 +91,9 @@ When an application or deployment change merges, the `main` push starts:
 5. an exact-version check on every configured node;
 6. public and authenticated Development smoke checks.
 
-Vercel separately builds the `main` web commit for `dev.platinum.dev`.
+A `main` push that changes a web input also starts `deploy-web.yml`, which
+builds `apps/web` on a CI runner and uploads it to Vercel for
+`dev.platinum.dev` and `preview.platinum.dev`. See [Web, DNS, and TLS](#web-dns-and-tls).
 
 ### Platinum CI execution
 
@@ -136,14 +138,17 @@ node infra/ci/dispatch.mjs --workflow promote-staging.yml --ref main --input "sh
 
 The workflow checks that the target belongs to `main`, fast-forwards `staging`,
 dispatches `deploy-cp.yml` on `staging`, finds the downstream run for the exact
-SHA, and waits for it. A failed Staging deploy makes the promotion red.
+SHA, and waits for it. Once that run is green it dispatches `deploy-web.yml` on
+`staging` and waits for it too. A failed Staging deploy, API or web, makes the
+promotion red.
 
 Do not continue to Production until:
 
 - the promotion workflow is green;
 - `origin/staging` equals the intended SHA;
 - the linked Staging deploy is green;
-- the Staging API and web app serve the intended build;
+- the Staging API serves the intended build, and
+  `bash infra/scripts/web-deploy-status.sh staging` exits 0;
 - any changed sandbox routing passes wildcard TLS and runtime checks.
 
 ## Promote Staging to Production
@@ -160,7 +165,8 @@ node infra/ci/dispatch.mjs --workflow promote-prod.yml --ref prod --input "sha=$
 The workflow first requires the commit's release proof
 (`infra/scripts/require-release-proof.sh`), then fast-forwards `prod`, dispatches
 `deploy-cp.yml` on `prod`, binds to the exact downstream run, and waits for all
-deployment and smoke gates.
+deployment and smoke gates. It then dispatches `deploy-web.yml` on `prod` and
+waits for the web deploy.
 
 The release proof is mandatory and is checked on the exact commit:
 
@@ -218,17 +224,70 @@ The post-deploy smoke checks:
 
 ## Web, DNS, and TLS
 
-Vercel owns the web deployments:
+CI builds the web app and Vercel hosts it. `.github/workflows/deploy-web.yml`
+builds `apps/web` on a CI runner and uploads the output with
+`vercel deploy --prebuilt` (`infra/scripts/vercel-deploy-prebuilt.sh`). Vercel
+runs no build for these deployments.
 
-| Branch | Domain |
-| --- | --- |
-| `main` | `dev.platinum.dev` |
-| `staging` | `staging.platinum.dev` |
-| `prod` | `platinum.dev` |
+| Branch | GitHub Environment | Started by | Domains |
+| --- | --- | --- | --- |
+| `main` | `Development` | a push that changes a web input | `dev.platinum.dev`, `preview.platinum.dev` |
+| `staging` | `Staging` | `promote-staging.yml`, after the Staging API deploy | `staging.platinum.dev` |
+| `prod` | `Production` | `promote-prod.yml`, after the Production API deploy | `platinum.dev`, `www.platinum.dev` |
+
+The web inputs are `apps/web`, `docs/`, `skills/platinum/SKILL.md`,
+`ptxp/install.sh` and the build recipe (`WEB_INPUTS` in
+`infra/scripts/web-lanes.sh`). A commit that changes none of them builds
+nothing. On `main` the push filter skips it. On a promotion, the workflow skips
+the build when every domain of the lane already serves a CI build of the same
+inputs.
+
+`main` and `staging` build with their branch-scoped Preview values
+(`NEXT_PUBLIC_SITE_URL`, `NEXT_PUBLIC_API_ORIGIN`), pulled with
+`vercel pull --environment=preview --git-branch=<branch>`. `prod` builds with
+the Production values. Each GitHub Environment holds a `VERCEL_TOKEN` secret.
+The build sets the two flags Vercel's own build machines set
+(`NEXT_ENABLE_ADAPTER`, `VERCEL_IMMUTABLE_STATIC_FILES_ENABLED`) and a unique
+Next `deploymentId` for Skew Protection. Before it moves a preview lane's
+domains, the script requests the new deployment's home page and refuses it
+unless the page is prerendered and loads its scripts from
+`/_next/static/immutable/`. `vercel deploy --prod` moves the production domains
+itself, so production gets the same check after the move.
+
+To redeploy a lane without a code change, dispatch `deploy-web.yml` on its
+branch with `force=true`. Roll the web app back like any change: revert on
+`main` and promote the revert.
+
+### Web release check
+
+A lane's web app is current when every domain of the lane serves a READY
+deployment built from a commit with the same web inputs as the branch head:
+
+```bash
+bash infra/scripts/web-deploy-status.sh main
+bash infra/scripts/web-deploy-status.sh staging
+bash infra/scripts/web-deploy-status.sh prod
+```
+
+Each command prints, per domain, the deployment, its commit and what built it,
+and exits 0 only when the lane is current. It needs `vercel login` to the Kortix
+AI Corp team, or `VERCEL_TOKEN`. All three must exit 0 before a release counts
+as done.
+
+### Vercel git builds
+
+The Vercel GitHub integration also builds `main`, `staging` and `prod` until
+CI has deployed all three lanes. The project's Ignored Build Step already skips
+every other branch. While both run, both alias the same domains for the same
+commit, so either may serve. Turn the git builds off only after
+`web-deploy-status.sh` reports `deploy-web.yml` serving every lane. From
+2026-11-08 00:24 to 2026-11-09 03:51 (CET) the git builds of `main` and
+`staging` were cancelled with nothing else deploying them, and
+`dev.platinum.dev` and `staging.platinum.dev` stayed frozen for 27 hours.
 
 Cloudflare owns the public DNS zone. Current routing includes:
 
-- `dev.platinum.dev` and `staging.platinum.dev` to Vercel;
+- `dev.platinum.dev`, `preview.platinum.dev` and `staging.platinum.dev` to Vercel;
 - `api-dev.platinum.dev`, `api-staging.platinum.dev`, and `api.platinum.dev`
   through Cloudflare to their control planes;
 - `*.sbx-staging.platinum.dev` directly to the Staging Scaleway sandbox host.

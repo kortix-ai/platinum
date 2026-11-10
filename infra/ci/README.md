@@ -27,7 +27,8 @@ bash infra/ci/deploy-controller.sh <root-ssh-target>
 readable only by the `platinum` service user. Mirror each configured GitHub
 Environment's variables and matching credentials into `<Environment>.vars.env`
 and `<Environment>.secrets.env`; PR checks receive no lane secrets. Never place
-Production credentials in the Development file. `CI_BRANCHES` controls enabled
+Production credentials in the Development file. Each lane's file also needs
+`VERCEL_TOKEN` for `deploy-web.yml`. `CI_BRANCHES` controls enabled
 release lanes. Set `MAX_CONCURRENT` to at least 2 for promotions: one run waits
 while its exact downstream deployment executes. A shared 8-GiB guest accommodates
 the Go race suite; the reusable template's floor is 4 GiB. Standalone promotions
