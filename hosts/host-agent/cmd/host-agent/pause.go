@@ -2277,10 +2277,13 @@ func loadAndResumeLocked(sandboxID string, egress *egresspolicy.Wire) (resumeIP 
 	// the full 240 s and then degrade to disk-only despite the prefault
 	// having actually finished long before. Resume sessions only; ch.log
 	// rotates per session so the extra verbosity stays contained.
+	// Restored PAUSED (resumeRestorePaused): CH's own start-up overlaps the sync
+	// warm, and the guest runs only once both are done (resumeAfterWarm below).
+	paused := resumeRestorePaused()
 	args := []string{
 		"-v",
 		"--api-socket", apiSock,
-		"--restore", "source_url=file://" + snapDir + ",resume=true,memory_restore_mode=ondemand",
+		"--restore", resumeRestoreArg(snapDir, paused),
 		"--seccomp", "true",
 	}
 	chLog := openLogShared(jailDir, "ch.log")
@@ -2360,10 +2363,15 @@ func loadAndResumeLocked(sandboxID string, egress *egresspolicy.Wire) (resumeIP 
 	// (resume_warm_sync_linux.go). The sync warm started before network_setup
 	// reads the cold image's data within a budget; wait for it here. The async
 	// WILLNEED below covers whatever the budget leaves.
-	timing.begin("memory_pagecache_warm")
-	<-syncWarmDone
-	if !resumeReadaheadAfterReady() {
-		warmStopSnapMemoryAsync(sandboxID, snapDir)
+	afterWarm := func() {
+		if !resumeReadaheadAfterReady() {
+			warmStopSnapMemoryAsync(sandboxID, snapDir)
+		}
+	}
+	if !paused {
+		timing.begin("memory_pagecache_warm")
+		<-syncWarmDone
+		afterWarm()
 	}
 	timing.begin("hypervisor_spawn")
 	var cmd *exec.Cmd
@@ -2415,8 +2423,19 @@ func loadAndResumeLocked(sandboxID string, egress *egresspolicy.Wire) (resumeIP 
 		return "", err
 	}
 	step("api-pingable")
-	timing.begin("hypervisor_resume")
-	if out, err := chAPIRequest(apiSock, 30*time.Second, http.MethodPut, "vm.resume"); err != nil {
+	if paused {
+		// The guest has not run yet. memory_pagecache_warm is now what is left of
+		// the warm after CH's own start-up, which it overlapped.
+		timing.begin("memory_pagecache_warm")
+		err := resumeAfterWarm(apiSock, syncWarmDone, afterWarm, func() { timing.begin("hypervisor_resume") })
+		if err != nil {
+			stopVMKeepDisk(sandboxID)
+			return "", err
+		}
+	} else if out, err := func() ([]byte, error) {
+		timing.begin("hypervisor_resume")
+		return chAPIRequest(apiSock, 30*time.Second, http.MethodPut, "vm.resume")
+	}(); err != nil {
 		// A timeout means the VMM is wedged — fail fast (kill the half-resumed VM)
 		// instead of falling through to a 30s waitForGuestReady that can't succeed
 		// and would strand 'resuming'. A non-timeout "already running / not paused"
@@ -2542,6 +2561,51 @@ func waitForUFFDPrefault(jailDir string, timeout time.Duration) bool {
 // 30.497). The hot set is already cached by the sync warm either way. Off by
 // default until a paired canary shows guest_ready gains and no later-fault cost.
 func resumeReadaheadAfterReady() bool { return os.Getenv("PT_RESUME_READAHEAD_AFTER_READY") == "1" }
+
+// resumeRestorePaused: a stop-snapshot resume restores CH PAUSED and resumes it
+// explicitly once the sync warm is done, instead of letting CH start the vCPUs
+// itself (resume=true) after the warm was joined. CH's start-up (parse the
+// snapshot, map and register guest memory: hypervisor_api_ready, prod
+// 2026-11-10 p50 58 ms at 12 GiB, 24 ms at 1 GiB) then runs beside the warm
+// (memory_pagecache_warm p50 74 ms at 12 GiB) instead of after it, and the
+// guest still never runs on a cold image. The clone path has always restored
+// this way (snapshot.go). PT_RESUME_RESTORE_PAUSED=0 is the old order.
+func resumeRestorePaused() bool { return os.Getenv("PT_RESUME_RESTORE_PAUSED") != "0" }
+
+// resumeRestoreArg is CH's --restore value for a stop-snapshot resume.
+func resumeRestoreArg(snapDir string, paused bool) string {
+	if paused {
+		return "source_url=file://" + snapDir + ",memory_restore_mode=ondemand"
+	}
+	return "source_url=file://" + snapDir + ",resume=true,memory_restore_mode=ondemand"
+}
+
+// vmAlreadyRunning: CH refused a resume because the VM is running already.
+// Only that refusal: "InvalidStateTransition(Created, Running)" also names
+// Running and means the VM never started.
+func vmAlreadyRunning(out string) bool {
+	return strings.Contains(out, "InvalidStateTransition(Running,") || strings.Contains(out, "VM is not Paused")
+}
+
+// resumeAfterWarm releases a guest CH restored paused: it waits for the sync
+// warm (only what is left of it), runs afterWarm (the async WILLNEED for the
+// rest), then resumes the VM. Every error is fatal: a VM restored paused never
+// runs on its own, so a lost resume would only time out as "guest not ready".
+// An answer that the VM is already running is not an error.
+func resumeAfterWarm(apiSock string, warmDone <-chan struct{}, afterWarm, beforeResume func()) error {
+	<-warmDone
+	if afterWarm != nil {
+		afterWarm()
+	}
+	if beforeResume != nil {
+		beforeResume()
+	}
+	out, err := chAPIRequest(apiSock, 30*time.Second, http.MethodPut, "vm.resume")
+	if err == nil || (!strings.Contains(err.Error(), "VMM wedged") && vmAlreadyRunning(string(out))) {
+		return nil
+	}
+	return fmt.Errorf("resume a VM restored paused: %w: %s", err, strings.TrimSpace(string(out)))
+}
 
 // errGuestNotReadyDiskOnly: a disk-only resume's guest did not come ready.
 var errGuestNotReadyDiskOnly = errors.New("guest not ready post-resume (disk-only boot)")

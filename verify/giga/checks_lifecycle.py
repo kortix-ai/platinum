@@ -252,3 +252,49 @@ def events_timeline(ctx):
     code, b, _ = ctx.req("GET", "/v1/sandboxes/sbx_00000000000000000000000000/events", timeout=30)
     if code != 404:
         raise Fail(f"events of a sandbox that is not ours -> {code}, wanted 404")
+
+
+# A live process holding 1 GiB it wrote: its pid and the sha of what it holds, recomputed on SIGUSR1.
+_HOLDER = r'''
+import hashlib, os, signal, time
+buf = bytearray(1 << 30)
+for off in range(0, len(buf), 1 << 20):
+    buf[off:off + (1 << 20)] = os.urandom(1 << 20)
+def dump(path):
+    tmp = path + ".tmp"
+    open(tmp, "w").write(hashlib.sha256(buf).hexdigest())
+    os.rename(tmp, path)
+signal.signal(signal.SIGUSR1, lambda *_: dump("/tmp/giga-hold.sha2"))
+open("/tmp/giga-hold.pid", "w").write(str(os.getpid()))
+dump("/tmp/giga-hold.sha")
+while True:
+    time.sleep(3600)
+'''
+
+
+@check("lifecycle.resume_keeps_a_live_process_and_its_memory", "lifecycle", cost="heavy")
+def resume_keeps_memory(ctx):
+    """A 4 GiB sandbox with a live process holding 1 GiB it wrote is stopped and started: the start
+    restores the memory image (the same pid is alive, not a cold boot) and the 1 GiB reads back with the
+    same sha256. A stop-snapshot resume restores CH paused and lets the guest run only after the image
+    warm (pause.go resumeRestorePaused): a guest let run on a cold image, or one never resumed, fails here."""
+    sid, _ = ctx.create(shape=(2, 4096, 10))
+    if "NOPY" in ctx.exec(sid, "command -v python3 >/dev/null 2>&1 || echo NOPY", check_rc=False)[0]:
+        raise Skip("the target template has no python3 to hold memory")
+    ctx.exec(sid, "cat > /tmp/giga-hold.py <<'PTEOF'\n" + _HOLDER + "\nPTEOF\n"
+                  "setsid python3 /tmp/giga-hold.py </dev/null >/tmp/giga-hold.log 2>&1 &\n"
+                  + g.sh_wait_file("/tmp/giga-hold.sha", tries=1200), timeout_ms=90000)
+    before = ctx.exec(sid, "cat /tmp/giga-hold.pid; echo; cat /tmp/giga-hold.sha", check_rc=False)[0].split()
+    if len(before) != 2 or len(before[1]) != 64:
+        raise Fail(f"the holder did not start: {before} {ctx.exec(sid, 'tail -3 /tmp/giga-hold.log', check_rc=False)[0][:200]!r}")
+    pid, sha = before
+    g.stop(ctx, sid)
+    t0 = clock()
+    g.start(ctx, sid)
+    ctx.time("stop_start_resume", (clock() - t0) * 1000)
+    out = ctx.exec(sid, f"if kill -0 {pid} 2>/dev/null; then kill -USR1 {pid}; {g.sh_wait_file('/tmp/giga-hold.sha2', tries=600)}; "
+                        f"echo ALIVE; cat /tmp/giga-hold.sha2; else echo GONE; fi", check_rc=False, timeout_ms=60000)[0].split()
+    if not out or out[0] != "ALIVE":
+        raise Fail(f"process {pid} is gone after stop/start: the start did not restore the memory image")
+    if len(out) < 2 or out[1] != sha:
+        raise Fail(f"the 1 GiB a live process held reads back different after stop/start: {out[1:2]} vs {sha}")
