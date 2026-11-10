@@ -1,4 +1,4 @@
-Platinum patch revision 17. Bump this line's number with every change to this file: bun keys its install cache on a hash of the start of the patch, so an edit further down alone leaves a warm cache serving the old patched postgres.
+Platinum patch revision 20. Bump this line's number with every change to this file: bun keys its install cache on a hash of the start of the patch, so an edit further down alone leaves a warm cache serving the old patched postgres.
 diff --git a/src/connection.js b/src/connection.js
 --- a/src/connection.js
 +++ b/src/connection.js
@@ -684,7 +684,7 @@ diff --git a/src/connection.js b/src/connection.js
      (
        x === 68 ? DataRow :                   // D
        x === 100 ? CopyData :                 // d
-@@ -533,11 +1037,27 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
+@@ -533,11 +1037,28 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
    }
  
    function ReadyForQuery(x) {
@@ -702,6 +702,7 @@ diff --git a/src/connection.js b/src/connection.js
 +    }
 +
      if (query) {
++      query.options.onready && query.options.onready(x[5])
 +      // A grouped statement is not retried (it would run outside the group),
 +      // but a stale plan is still dropped, so the next run prepares afresh.
 +      errorResponse && query.prepared && query.grouped && retryRoutines.has(errorResponse.routine) && delete statements[query.signature]
@@ -713,7 +714,7 @@ diff --git a/src/connection.js b/src/connection.js
              ? retry(query, errorResponse)
              : errored(errorResponse)
        } else {
-@@ -549,7 +1069,14 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
+@@ -549,7 +1070,14 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
  
      query = results = errorResponse = null
      result = new Result()
@@ -728,7 +729,7 @@ diff --git a/src/connection.js b/src/connection.js
  
      if (initial) {
        if (target_session_attrs) {
-@@ -561,8 +1088,11 @@
+@@ -561,8 +1089,11 @@
  
        if (needsTypes) {
          initial.reserve && (initial = null)
@@ -741,7 +742,7 @@ diff --git a/src/connection.js b/src/connection.js
  
        initial && !initial.reserve && execute(initial)
        options.shared.retries = retries = 0
-@@ -575,6 +1105,15 @@
+@@ -575,6 +1106,15 @@
  
      if (query)
        return // Consider opening if able and sent.length < 50
@@ -757,7 +758,7 @@ diff --git a/src/connection.js b/src/connection.js
  
      connection.reserved
        ? !connection.reserved.release && x[5] === 73 // I
-@@ -600,10 +1139,17 @@
+@@ -600,10 +1140,17 @@
        }
      }
  
@@ -775,7 +776,7 @@ diff --git a/src/connection.js b/src/connection.js
  
      if (query.options.simple)
        return BindComplete()
-@@ -630,6 +1176,7 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
+@@ -630,6 +1177,7 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
        !query.statement.types[i] && (query.statement.types[i] = x.readUInt32BE(7 + i * 4))
  
      query.prepare && (statements[query.signature] = query.statement)
@@ -783,7 +784,7 @@ diff --git a/src/connection.js b/src/connection.js
      query.describeFirst && !query.onlyDescribe && (write(prepared(query)), query.describeFirst = false)
    }
  
-@@ -763,6 +1310,7 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
+@@ -763,6 +1311,7 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
    function BackendKeyData(x) {
      backend.pid = x.readUInt32BE(5)
      backend.secret = x.readUInt32BE(9)
@@ -791,7 +792,7 @@ diff --git a/src/connection.js b/src/connection.js
    }
  
    async function fetchArrayTypes() {
-@@ -810,11 +1358,21 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
+@@ -810,11 +1359,21 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
    }
  
    function ErrorResponse(x) {
@@ -816,7 +817,7 @@ diff --git a/src/connection.js b/src/connection.js
      }
    }
  
-@@ -855,6 +1413,20 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
+@@ -855,6 +1414,20 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
    }
  
    function CopyInResponse() {
@@ -837,7 +838,7 @@ diff --git a/src/connection.js b/src/connection.js
      stream = new Stream.Writable({
        autoDestroy: true,
        write(chunk, encoding, callback) {
-@@ -863,10 +1435,12 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
+@@ -863,10 +1436,12 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
        destroy(error, callback) {
          callback(error)
          socket.write(b().f().str(error + b.N).end())
@@ -850,7 +851,7 @@ diff --git a/src/connection.js b/src/connection.js
          final = callback
          stream = null
        }
-@@ -921,7 +1495,7 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
+@@ -921,7 +1496,7 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
  
    /* c8 ignore next 3 */
    function EmptyQueryResponse() {
@@ -892,7 +893,7 @@ diff --git a/src/index.js b/src/index.js
        return query
      }
  
-@@ -237,20 +242,98 @@ function Postgres(a, b) {
+@@ -237,45 +242,173 @@ function Postgres(a, b) {
      let savepoints = 0
        , connection
        , prepare = null
@@ -904,6 +905,7 @@ diff --git a/src/index.js b/src/index.js
 +      , tailStarted = false
 +      , tailRegistered = false
 +      , commitAcknowledged = false
++      , commitEnded = false
  
      try {
 -      await sql.unsafe('begin ' + options.replace(/[^a-z ]/ig, ''), [], { onexecute }).execute()
@@ -963,9 +965,13 @@ diff --git a/src/index.js b/src/index.js
 +      }
      }
  
-     async function scope(c, fn, name) {
+-    async function scope(c, fn, name) {
++    async function scope(c, fn, name, pipelined = false) {
        const sql = Sql(handler)
        sql.savepoint = savepoint
++      // Opt-in: queue SAVEPOINT before the child body, retaining a distinct
++      // error scope. Ordinary savepoints still await admission as before.
++      sql.savepointPipelined = fn => scope(c, fn, 's' + savepoints++, true)
 +      // Opt-in autocommit tail has a separate error scope, but owns the same
 +      // checkout until fully drained. The caller MUST supply rollback-safe SQL.
 +      if (!name) sql.commitWithTail = build => {
@@ -978,7 +984,10 @@ diff --git a/src/index.js b/src/index.js
 +        ownReserved.release = true
 +        const commit = sql.unsafe('COMMIT', [], {
 +          simple: false, prepare: false, endGroup: true,
-+          oncommand: command => { commitAcknowledged = command === 'COMMIT' }
++          oncommand: command => { commitAcknowledged = command === 'COMMIT' },
++          // COMMIT can end a failed transaction with ROLLBACK or an error
++          // (deferred constraint). Only its own idle reply proves it ended.
++          onready: status => { commitEnded = status === 73 }
 +        }).execute()
 +        const replies = list.map(q => q.execute())
 +        // A serialization failure writes no Sync. Always end with a known
@@ -996,10 +1005,31 @@ diff --git a/src/index.js b/src/index.js
        sql.prepare = x => prepare = x.replace(/[^a-z0-9$-_. ]/gi)
        let uncaughtError
          , result
-@@ -265,17 +348,47 @@ function Postgres(a, b) {
+ 
+-      name && await sql`savepoint ${ sql(name) }`
++      const admission = name && pipelined
++        ? sql.unsafe('SAVEPOINT "' + name + '"', [], { simple: false, prepare: false, endGroup: true }).execute()
++        : null
++      admission && admission.catch(() => {})
++      name && !pipelined && await sql`savepoint ${ sql(name) }`
+       try {
+         result = await new Promise((resolve, reject) => {
+           const x = fn(sql)
+           Promise.resolve(Array.isArray(x) ? Promise.all(x) : x).then(resolve, reject)
+         })
+ 
++        if (admission) await admission
          if (uncaughtError)
            throw uncaughtError
        } catch (e) {
++        // Join admission even if the callback throws synchronously. A failed
++        // SAVEPOINT owns no child scope to roll back; prefer its SQL error.
++        if (admission) await admission
++
++        // The tail deliberately retains ownership after COMMIT. Drain it so
++        // its terminal reply, including failed COMMIT, decides cleanup rather
++        // than checkout ownership. A skipped COMMIT never sets commitEnded.
++        if (!name && tailDrain) await tailDrain
 +        // Platinum: nor is there one to roll back after a COMMIT the body sent,
 +        // once that COMMIT ran: the server answered ReadyForQuery 'I' and the
 +        // pool took the connection back (it may already carry another
@@ -1011,7 +1041,7 @@ diff --git a/src/index.js b/src/index.js
          await (name
            ? sql`rollback to ${ sql(name) }`
 -          : sql`rollback`
-+          : committedByBody && (commitAcknowledged || connection.reserved !== ownReserved) ? null : sql`rollback`
++          : committedByBody && (commitEnded || commitAcknowledged || connection.reserved !== ownReserved) ? null : sql`rollback`
          )
          throw e instanceof PostgresError && e.code === '25P02' && uncaughtError || e
        }
@@ -1048,7 +1078,7 @@ diff --git a/src/index.js b/src/index.js
        }
  
        return result
-@@ -290,6 +403,35 @@ function Postgres(a, b) {
+@@ -290,6 +423,35 @@ function Postgres(a, b) {
  
        function handler(q) {
          q.catch(e => uncaughtError || (uncaughtError = e))
@@ -1084,7 +1114,7 @@ diff --git a/src/index.js b/src/index.js
          c.queue === full
            ? queries.push(q)
            : c.execute(q) || move(c, full)
-@@ -299,9 +441,19 @@ function Postgres(a, b) {
+@@ -299,9 +461,19 @@ function Postgres(a, b) {
      function onexecute(c) {
        connection = c
        move(c, reserved)
@@ -1107,7 +1137,7 @@ diff --git a/src/index.js b/src/index.js
      }
    }
  
-@@ -495,7 +647,49 @@ function parseOptions(a, b) {
+@@ -495,7 +667,49 @@ function parseOptions(a, b) {
      socket          : o.socket,
      transform       : parseTransform(o.transform || { undefined: undefined }),
      parameters      : {},
