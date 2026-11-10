@@ -51,7 +51,7 @@ const coldGenWarnAt = new Map<string, number>();
 import { emitCreate, getSandboxUsage } from '../billing';
 import { newLoadFence } from '../loadFence';
 import { retryIdempotentWrite } from '../db/retry';
-import { finalizeInterval, isComputeState, ensureWatermark, noteDeferredSettlement } from '../billingFinalize';
+import { finalizeInterval, isComputeState, ensureWatermark, ensureWatermarkStatement, noteDeferredSettlement } from '../billingFinalize';
 import { closeOpenSegments } from '../billingSegmentWriter';
 import { hasCompleteImmutableResumeRefs, migrateSandbox, snapRefsFreshForCurrentStop, crossHostTransferRefusal, unarchivePayloadFor, unarchiveSnapRefsPayloadFor } from '../migration';
 import { rateAllow, envFloat, envInt, shouldAuditThrottle } from '../rateLimit';
@@ -5021,7 +5021,16 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       // INSERT fails (name collision) that is the error that surfaces, and the
       // transaction rolls the watermark back with it. The early catch only
       // avoids an unhandled rejection.
-      const watermarkWrite = ensureWatermark(sbxId, new Date(), tx);
+      // Optional mount work can enter its child savepoint before replies to
+      // these parent writes. Dispatch the sandbox THEN its anchor synchronously
+      // before that boundary: the anchor's triggers must see its sandbox, and
+      // the ORM's async execute hop must not send it after a failing child INSERT.
+      const orderedMountedWrites = !attachSet.length && (preparedMounts.length > 0 || heldMounts.some((h) => h.vol));
+      const mountedSandboxWrite = orderedMountedWrites ? inOrder(tx, [sandboxInsert])[0]! : null;
+      const watermarkWrite = orderedMountedWrites
+        ? inOrder(tx, [ensureWatermarkStatement(sbxId)])[0]!
+        : ensureWatermark(sbxId, new Date(), tx);
+      mountedSandboxWrite?.catch(() => {});
       watermarkWrite.catch(() => {});
       // The in-flight admission ends in the SAME commit that makes this row
       // provisioning, so the org's in-flight count never sees both or neither.
@@ -5065,16 +5074,16 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
         first.catch(() => {});
         pendingSpawnWrites = Promise.allSettled(rows).then(() => first);
         pendingSpawnWrites.catch(() => {});
-      } else if (!attachSet.length && (preparedMounts.length || heldMounts.some((h) => h.vol))) {
+      } else if (orderedMountedWrites) {
         // Mount INSERTs must follow the sandbox (their FK) and idempotency row
         // on this connection, not wait for their replies. Lazy builders can be
         // overtaken by mount work's tx.execute, so dispatch these in wire order.
-        // Only the watermark was already sent above. Dispatch the lazy admission
+        // Sandbox and watermark were already sent above. Dispatch the lazy admission
         // DELETE exactly once with the row batch; rows must contain only
         // dispatched promises, since both joins below observe each entry.
         // Drain every reply and prefer row failure to aborted mount queries.
         const t0 = performance.now();
-        const ordered = inOrder(tx, [sandboxInsert, ...(admissionConsume ? [admissionConsume] : []), ...(idemWrite ? [idemWrite] : [])]);
+        const ordered = [mountedSandboxWrite!, ...inOrder(tx, [...(admissionConsume ? [admissionConsume] : []), ...(idemWrite ? [idemWrite] : [])])];
         if (plainIdentity) plainInserted = ordered[0];
         const rows = [ordered[0], watermarkWrite, ...ordered.slice(1)];
         // Timing only: settles never change, and both handlers swallow, so nothing here can

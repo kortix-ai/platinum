@@ -341,12 +341,17 @@ async function insertRows(tx: any, rows: BillRow[], ts: Date, rowWrite: boolean)
  * source — the reconciler's repair sweep (cycle step 3.54) adopts orphans at
  * now(), which forfeits everything they ran before being adopted.
  */
-export async function ensureWatermark(sandboxId: string, at: Date = new Date(), ex: Executor = db): Promise<void> {
-  await ex.execute(sql`
+/** Same anchor statement for a caller dispatching an ordered transaction batch. */
+export function ensureWatermarkStatement(sandboxId: string, at: Date = new Date()) {
+  return sql`
     INSERT INTO sandbox_billing_watermark (sandbox_id, billed_through, storage_billed_through, updated_at)
     VALUES (${sandboxId}, ${at.toISOString()}::timestamptz, ${at.toISOString()}::timestamptz, now())
     ON CONFLICT (sandbox_id) DO NOTHING
-  `);
+  `;
+}
+
+export async function ensureWatermark(sandboxId: string, at: Date = new Date(), ex: Executor = db): Promise<void> {
+  await ex.execute(ensureWatermarkStatement(sandboxId, at));
 }
 
 export type FinalizeResult = {
