@@ -16,6 +16,8 @@ import concurrent.futures as cf
 import hashlib
 import json
 import os
+import re
+import shlex
 import threading
 import time
 import uuid
@@ -855,6 +857,96 @@ def _large_save(ctx, v):
     out = ctx.exec(b, "ls /data/t | wc -l; cat /data/t/f2999; sha256sum /data/big2.bin | cut -d' ' -f1", timeout_ms=120000)[0].split()
     if out != ["4000", "v2-2999", want2]:
         bad.append(f"a second sandbox sees {out!r}")
+    raise_bad(bad)
+
+
+# The host's stored line for one mount commit: vold logs "commit vc_... behind: ... new=N (B) dedup=M" for a
+# save stored after its ack (chunkbehind.go) and "commit vc_... chunked: ... new=N (B) dedup=M" for one
+# stored before it (commit.go).
+STORED_LINE = re.compile(r"commit (vc_\w+) (?:behind|chunked): .*? new=(\d+) \(\d+ B\) dedup=(\d+)")
+# The host's chunk-catalog cache, once a minute while claims run (host-agent vol_chunks.go).
+CACHE_LINE = re.compile(r"vol chunk catalog cache: last minute (\d+) chunks answered here, (\d+) asked of the catalog")
+
+
+def _host_log(ctx, sid, since, grep):
+    return g.host_ssh(f"sudo -n journalctl -u platinum-host-agent --since {shlex.quote(since)} --no-pager -o cat | grep -F -- {shlex.quote(grep)}",
+                      timeout=90, ctx=ctx, sid=sid)
+
+
+def _stored(ctx, sid, since, commit, timeout=240):
+    """(new chunks, deduped chunks) of one mount commit, from the host's stored line."""
+    seen = {}
+
+    def ok():
+        for line in _host_log(ctx, sid, since, f"commit {commit} ").splitlines():
+            m = STORED_LINE.search(line)
+            if m and m.group(1) == commit:
+                seen["v"] = (int(m.group(2)), int(m.group(3)))
+                return True
+        return False
+    g.until(ok, timeout, 3, f"the host's stored line for {commit} (a format 2 volume's chunked save)")
+    return seen["v"]
+
+
+@check("volume.deep.catalog_cache_same_bytes_two_volumes", "volume", cost="heavy")
+def catalog_cache_same_bytes(ctx):
+    """One sandbox mounts two volumes and saves the same 24 MiB of random bytes to each, one after the
+    other. The first save stores them; the second's chunks are answered by the host's chunk-catalog
+    cache (the first save's stored chunks, same org, same host), not asked of the control plane's
+    catalog, and it stores at most a fifth of what the first stored (block edges and file system
+    metadata differ between the two volumes; a missed dedup stores about as much as the first). Both
+    volumes read back byte for byte through the files API and from the guest: a cached chunk ref that
+    pointed anywhere wrong would corrupt the second."""
+    tid, tpl = shared_template(ctx)
+    with _VOL:
+        vols = Vols(ctx)
+        try:
+            va, _ = vols.make("ccache-a")
+            vb, _ = vols.make("ccache-b")
+            _catalog_cache_same_bytes(ctx, va, vb, tpl)
+        finally:
+            vols.cleanup()
+
+
+def _catalog_cache_same_bytes(ctx, va, vb, tpl):
+    bad = []
+    sid, _ = ctx.create(template=tpl, volumes={"/a": {"volume": va}, "/b": {"volume": vb}})
+    ma, mb = mount_of(ctx, sid, "/a"), mount_of(ctx, sid, "/b")
+    if not ma or not mb:
+        raise Fail(f"mounts at create: /a {ma}, /b {mb}")
+    wait_mounted(ctx, sid, ma["id"])
+    wait_mounted(ctx, sid, mb["id"])
+    since = g.host_ssh("date -u '+%Y-%m-%d %H:%M:%S UTC'", timeout=30, ctx=ctx, sid=sid).strip()
+    if not since:
+        raise Fail("the sandbox's host did not answer its clock")
+    want = ctx.exec(sid, "head -c 24M /dev/urandom > /a/blob && sha256sum /a/blob | cut -d' ' -f1", timeout_ms=120000)[0].strip()
+    ca = sandbox_commit(ctx, sid, ma["id"])["commit_id"]
+    new_a, dedup_a = _stored(ctx, sid, since, ca)
+    time.sleep(3)  # the save's reports to the catalog (which fill the host's cache) run just behind its stored line
+    ctx.exec(sid, "cp /a/blob /b/blob && sync", timeout_ms=120000)
+    cb = sandbox_commit(ctx, sid, mb["id"])["commit_id"]
+    new_b, dedup_b = _stored(ctx, sid, since, cb)
+    ctx.note(f"first save {ca}: new={new_a} dedup={dedup_a}; second save {cb}: new={new_b} dedup={dedup_b}")
+    if new_a < 64:
+        bad.append(f"the first save stored {new_a} new chunks for 24 MiB of random bytes: they did not go through the chunk writer")
+    if new_b > max(32, new_a // 5):
+        bad.append(f"the second save stored {new_b} new chunks of the {new_a} the first stored on the same host (dedup {dedup_b})")
+    got = {}
+
+    def cached():
+        got["n"] = sum(int(m.group(1)) for m in map(CACHE_LINE.search, _host_log(ctx, sid, since, "vol chunk catalog cache:").splitlines()) if m)
+        return got["n"] >= new_a // 2
+    try:
+        g.until(cached, 100, 5, "the host's catalog cache answering the second save")  # its line comes once a minute
+    except Fail:
+        bad.append(f"the host's chunk-catalog cache answered {got.get('n', 0)} chunks since {since}; the second save alone "
+                   f"asks about ~{new_a} the first stored (wanted >= {new_a // 2})")
+    for v in (va, vb):
+        code, body, _ = get(ctx, v, "/blob")
+        if code != 200 or sha(body or b"") != want:
+            bad.append(f"files API {v} /blob -> {code}, sha {sha(body or b'')[:12]}, wanted {want[:12]}")
+    if gsha(ctx, sid, "/b/blob") != want:
+        bad.append("the guest reads other bytes at /b/blob")
     raise_bad(bad)
 
 
