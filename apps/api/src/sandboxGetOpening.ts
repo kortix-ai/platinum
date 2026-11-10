@@ -11,15 +11,18 @@ const prepare = () => db.select(columns).from(sandboxes).where(and(
   eq(sandboxes.id, sql.placeholder('id')), eq(sandboxes.orgId, sql.placeholder('orgId')),
 )).limit(1).prepare('sbx_get_opening_org');
 let prepared: ReturnType<typeof prepare> | undefined;
+// Runtime test doubles need the unprepared path. Keep the runtime guard in a
+// predicate so db's PgDatabase declaration does not narrow to never below.
+const canPrepare = () => is(db, PgDatabase);
 export async function readSandboxGetOpening(orgId: string, id: string) {
-  if (!is(db, PgDatabase)) {
+  if (!canPrepare()) {
     const [row] = await db.select(columns).from(sandboxes).where(and(
       eq(sandboxes.id, id), eq(sandboxes.orgId, orgId),
     )).limit(1);
-    return row;
+    return row as typeof row | undefined;
   }
   const [row] = await (prepared ??= prepare()).execute({ orgId, id });
-  return row;
+  return row as typeof row | undefined;
 }
 type Row = Awaited<ReturnType<typeof readSandboxGetOpening>>;
 type Result = { ok: true; row: Row } | { ok: false; error: unknown };
