@@ -48,7 +48,7 @@ Compose derives these, so `.env` stays short. Set one only to override it.
 | `COMPOSE_PROFILES` | `s3` | Optional services: `s3` (bundled store), `console` |
 | `PT_POSTGRES_PORT` | `5432` | Host port Postgres is published on |
 | `PT_HTTP_PORT`, `PT_HTTPS_PORT` | `80`, `443` | Host ports Caddy publishes |
-| `PT_DEFAULT_IMAGE` | `alpine:3.20` | Image a create with no template builds, until `pt-base` exists |
+| `PT_DEFAULT_IMAGE` | `python:3.12-slim` | Image a create with no template builds, until `pt-base` exists |
 
 ## Keep the secrets
 
@@ -107,24 +107,22 @@ Without a provider, the server logs each message's subject and recipient and sen
 | `PT_S3_PORT` | `9000` | Port the bundled store is published on |
 | `PT_CAS_GC_IN_PROCESS` | `1` | Runs the nightly storage garbage collection inside the server |
 
-The installer copies the `PT_S3_*` values to each host. See [Object storage](object-storage.md).
+The installer copies the `PT_S3_*` values to each host. Persistent volumes are on whenever these are set. See [Object storage](object-storage.md).
 
 ## Change runtime settings
 
 Some settings live in the database and change live, with no restart. Set one with the admin token.
 
 ```bash
-curl -s -X PUT https://api.example.com/internal/admin/config/flags.volumes_enabled \
+curl -s -X PUT https://api.example.com/internal/admin/config/overcommit.ram_alloc_ratio \
   -H "Authorization: Bearer $ADMIN_TOKEN" -H 'content-type: application/json' \
-  -d '{"value":true}'
+  -d '{"value":0.9}'
 ```
 
 `DELETE` on the same path returns a key to its default.
 
 | Key | Default | Meaning |
 |---|---|---|
-| `flags.volumes_enabled` | `false` | Persistent volumes. Needs object storage. |
-| `flags.vol_v1_enabled` | `false` | The current volume format. Needs `flags.volumes_enabled`. |
 | `placement.regions` | `eu-west`, `us-east` | Map of public region to the datacenter names hosts register with |
 | `overcommit.ram_alloc_ratio` | `0.8` | Share of a host's RAM that sandboxes may be allocated |
 | `overcommit.host_cpu_refuse_pct` | `85` | No new sandboxes on a host above this measured CPU use |

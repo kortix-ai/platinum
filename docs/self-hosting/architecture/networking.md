@@ -42,9 +42,11 @@ The `guard` chain in `inet platinum_filter` matches guest traffic to link-local 
 
 | `PT_EGRESS_GUARD_MODE` | Effect |
 |---|---|
-| `counter` (default) | Counts matches. Traffic passes. |
+| `reject` (default) | Rejects matches at once, so a probe fails fast. |
 | `drop` | Drops matches. |
-| `reject` | Rejects matches at once, so a probe fails fast. |
+| `counter` | Counts matches. Traffic passes. |
+
+The host's own traffic to its metadata endpoint does not pass this chain.
 
 ## Control egress per sandbox
 
@@ -108,6 +110,6 @@ An exposed port is served by the edge proxy on the sandbox's host, at a hostname
 - Two VMs on one host cannot reach each other over the bridge, even in the same organization.
 - No exec or file path exists over TCP, from the bridge or from the internet.
 - Domain filtering does not decrypt traffic. Only a destination with a transform rule is terminated.
-- Metadata endpoints are not blocked until you set `PT_EGRESS_GUARD_MODE`.
+- Guests cannot reach metadata endpoints unless you set `PT_EGRESS_GUARD_MODE=counter`.
 
 See also: [Security model](security.md) · [Components](components.md)

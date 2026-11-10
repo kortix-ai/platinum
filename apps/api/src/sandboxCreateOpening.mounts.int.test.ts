@@ -2,7 +2,7 @@
 import { beforeAll, afterAll, expect, spyOn } from 'bun:test';
 import { dbTest, intPg, DB_READY } from './test/integration';
 import { makeOrg, makeTemplate, cleanupOrg } from './test/factories';
-import { K, setConfig } from './config';
+import { objectStorageForFile } from './test/objectStorage';
 import * as directory from './vol/directory';
 import { newVolumeId, newCommitId } from './vol/paths';
 import { parseSandboxVolumes, prepareOne, openingVolumeAffinity, volumeAffinityHosts } from './vol/mounts';
@@ -18,7 +18,7 @@ import { __resetBucketsForTest } from './rateLimit';
 const pg = intPg();
 let org = '', other = '', tpl = '', vol = '', head = '', regional: any;
 const name = `complete-opening-${process.pid}`;
-const flags = [K.VOLUMES_ENABLED, K.VOL_V1_ENABLED]; let saved: any[] = [];
+objectStorageForFile();
 const actor = 'key_complete', idem = 'complete-opening-valid-key';
 const body = () => ({ name: 'box', template: name, volumes: { '/data': { volume: vol, read_only: true } } });
 const request = (b: any) => new Request('http://local/v1/sandboxes', { method: 'POST', headers: { 'content-type': 'application/json', 'idempotency-key': idem }, body: JSON.stringify(b) });
@@ -35,8 +35,6 @@ beforeAll(async () => {
   await pg`INSERT INTO volume_commits (id, volume_id, org_id, seq, on_head, kind, author_kind, image_sha, index_sha, size_bytes, s3_written)
     VALUES (${head}, ${vol}, ${org}, 1, true, 'init', 'system', ${'a'.repeat(64)}, ${'b'.repeat(64)}, 1073741824, true)`;
   await pg`UPDATE volumes SET head_commit_id=${head} WHERE id=${vol}`;
-  saved = await pg`SELECT key, value FROM app_config WHERE key=ANY(${flags})`;
-  for (const k of flags) await setConfig(k, true, 'complete-opening-test');
   regional = spyOn(directory, 'directoryMatters').mockReturnValue(true);
 });
 afterAll(async () => {
@@ -48,7 +46,6 @@ afterAll(async () => {
   await pg`DELETE FROM volumes WHERE id=${vol}`;
   await pg`DELETE FROM templates WHERE id=${tpl}`;
   await cleanupOrg(pg, org); await cleanupOrg(pg, other);
-  for (const k of flags) { const r = saved.find(r => r.key === k); if (r) await setConfig(k, r.value, 'complete-opening-restore'); else await pg`DELETE FROM app_config WHERE key=${k}`; }
   await pg.end();
 });
 dbTest('fresh template AND coherent volume snapshot dispatch before any sibling answers', async () => {

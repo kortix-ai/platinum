@@ -13,6 +13,9 @@ import { newCommitId, newVolumeId } from '../vol/paths';
 import { GUEST_NODEFS_CAP, GUEST_VOL_CAP } from '../vol/mounts';
 import { VOL_V_NODE_REPLICA } from '../vol/meta';
 import { sandboxVolumesRoute, volumesRoute } from './volumes';
+import { objectStorageForFile } from '../test/objectStorage';
+// Volumes follow object storage; a placeholder bucket turns them on.
+objectStorageForFile();
 
 const pg = intPg();
 const sha = (c: string) => c.repeat(64).slice(0, 64);
@@ -20,7 +23,7 @@ const FP = 'c'.repeat(64);
 let ORG = '', hostA = '', hostB = '', tpl = '';
 const volIds: string[] = [];
 const sbxIds: string[] = [];
-const FLAGS = [K.VOLUMES_ENABLED, K.VOL_V1_ENABLED, K.VOL_NODE_SHARE, K.VOL_NODE_SHARE_DRAIN, K.VOL_NODE_SHARE_REPLICA_CAP, K.VOL_PREWARM] as const;
+const FLAGS = [K.VOL_NODE_SHARE, K.VOL_NODE_SHARE_DRAIN, K.VOL_NODE_SHARE_REPLICA_CAP, K.VOL_PREWARM] as const;
 let flagsBefore: Array<{ key: string; value: unknown }> = [];
 
 const app = new Hono<{ Variables: { auth: any } }>();
@@ -97,8 +100,6 @@ async function makeVolume(): Promise<{ id: string; name: string; head: string }>
 beforeAll(async () => {
   if (!DB_READY) return;
   flagsBefore = await pg`SELECT key, value FROM app_config WHERE key IN ${pg(FLAGS as unknown as string[])}` as any;
-  await setConfig(K.VOLUMES_ENABLED, true, 'volumes.nodeShare.int');
-  await setConfig(K.VOL_V1_ENABLED, true, 'volumes.nodeShare.int');
   await setConfig(K.VOL_NODE_SHARE, true, 'volumes.nodeShare.int');
   await setConfig(K.VOL_NODE_SHARE_DRAIN, false, 'volumes.nodeShare.int');
   ORG = await makeOrg(pg);

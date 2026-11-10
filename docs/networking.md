@@ -69,6 +69,36 @@ The response carries the preview `url`. For private exposures, it also carries t
 | `public: true` | Drops the token; anyone with the URL can reach the port |
 | Re-expose a port | Mints a fresh token with a new expiry |
 
+## Serve a preview from the default template
+
+`pt-base` has Python, so `http.server` is enough to try a preview. Start it detached, because a background job started with a plain `&` ends with the `exec` call.
+
+```ts
+await sbx.exec(["sh", "-c", "setsid nohup python3 -m http.server 8000 >/dev/null 2>&1 &"]);
+const { url } = await sbx.expose(8000);
+console.log(url);
+```
+
+```python
+sbx.exec(["sh", "-c", "setsid nohup python3 -m http.server 8000 >/dev/null 2>&1 &"])
+res = sbx.expose(8000)
+print(res["url"])
+```
+
+```bash
+pt sandbox exec $ID 'setsid nohup python3 -m http.server 8000 >/dev/null 2>&1 &'
+pt sandbox expose $ID 8000
+```
+
+```curl
+curl -X POST "$PT_API_URL/v1/sandboxes/$ID/exec" -H "Authorization: Bearer $PT_TOKEN" -H "Content-Type: application/json" \
+  -d '{"cmd":["sh","-c","setsid nohup python3 -m http.server 8000 >/dev/null 2>&1 &"]}'
+curl -X POST "$PT_API_URL/v1/sandboxes/$ID/expose" -H "Authorization: Bearer $PT_TOKEN" -H "Content-Type: application/json" \
+  -d '{"port": 8000}'
+```
+
+A private exposure's `url` already includes its token, so open it directly.
+
 ## Use preview URLs
 
 ```

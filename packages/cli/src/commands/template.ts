@@ -41,12 +41,28 @@ export function publicTemplate(t: any): Record<string, unknown> {
   };
 }
 
+const LOG_TAIL_LINES = 40;
+
+/** The API's build log, null when there is none (or it is not yours to read). */
+function buildLogs(t: any): string | null {
+  const logs = String(t?.buildLogs ?? t?.build_logs ?? '').trim();
+  return logs || null;
+}
+
+function logTail(logs: string): string {
+  return logs.split('\n').slice(-LOG_TAIL_LINES).join('\n');
+}
+
 const get = defineCommand({
-  meta: { name: 'get', description: 'Show one template (by id or name).' },
+  meta: { name: 'get', description: 'Show one template (by id or name), with its build logs.' },
   args: { ...GLOBAL_ARGS, id: { type: 'positional', required: true, description: 'Template id or name' } },
   run: handler(async (ctx, args) => {
     const id = await resolveTemplateId(ctx, args.id);
-    render(publicTemplate(await ctx.client.get(`/v1/templates/${id}`)), ctx.output);
+    const t = await ctx.client.get(`/v1/templates/${id}`);
+    const logs = buildLogs(t);
+    if (ctx.output === 'json' || ctx.output === 'yaml') return render({ ...publicTemplate(t), build_logs: logs }, ctx.output);
+    render(publicTemplate(t), ctx.output);
+    if (logs) process.stdout.write(`\nbuild logs (last ${LOG_TAIL_LINES} lines):\n${logTail(logs)}\n`);
   }, { resourceIds: false }),
 });
 
@@ -57,7 +73,10 @@ async function waitReady(ctx: Ctx, id: string, timeoutMs: number): Promise<any> 
     for (;;) {
       const t = await ctx.client.get(`/v1/templates/${id}`);
       if (t.state === 'ready') return t;
-      if (/fail|error/.test(String(t.state))) throw new CliError(`template ${id} build ${t.state}`, 'check the build logs in the dashboard');
+      if (/fail|error/.test(String(t.state))) {
+        const logs = buildLogs(t);
+        throw new CliError(`template ${id} build ${t.state}${logs ? `:\n${logTail(logs)}` : ''}`, `pt template get ${id}`);
+      }
       if (Date.now() > deadline) throw new CliError(`timed out waiting for ${id} to build (last: ${t.state})`, 'raise --timeout');
       sp.update(`building ${id}  (${t.state})`);
       await new Promise((r) => setTimeout(r, 3000));

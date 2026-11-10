@@ -71,7 +71,7 @@ async function register(ip: string, body: Record<string, unknown> = {}) {
   const text = await res.text();
   let json: any = null;
   try { json = JSON.parse(text); } catch {}
-  if (res.status === 200 && json?.client_id) createdClients.push(json.client_id);
+  if (res.status === 201 && json?.client_id) createdClients.push(json.client_id);
   return { status: res.status, headers: res.headers, json, text };
 }
 
@@ -114,7 +114,7 @@ describe('anonymous registration is rate limited', () => {
     const flooder = freshIp();
     for (let i = 0; i < 3; i++) {
       const ok = await register(flooder);
-      expect(ok.status, `registration ${i + 1} of the burst`).toBe(200);
+      expect(ok.status, `registration ${i + 1} of the burst`).toBe(201);
       expect(ok.json.client_id).toBeString();
       expect(ok.json.client_secret).toBeUndefined();
     }
@@ -128,7 +128,7 @@ describe('anonymous registration is rate limited', () => {
 
     // Another agent, elsewhere, is not collateral damage.
     const normal = await register(freshIp(), { client_name: 'Unrelated agent' });
-    expect(normal.status).toBe(200);
+    expect(normal.status).toBe(201);
     expect(normal.json.client_id).toBeString();
   });
 
@@ -137,7 +137,7 @@ describe('anonymous registration is rate limited', () => {
     // (rateLimitIp), so a flooder can make every request a "new IP". The
     // ceiling is what bounds how many rows that writes.
     process.env.PT_OAUTH_REGISTER_GLOBAL_BURST = '4';
-    for (let i = 0; i < 4; i++) expect((await register(freshIp())).status).toBe(200);
+    for (let i = 0; i < 4; i++) expect((await register(freshIp())).status).toBe(201);
     const refused = await register(freshIp());
     expect(refused.status).toBe(429);
     expect(refused.json?.error).toBe('rate_limited');
@@ -149,11 +149,11 @@ describe('anonymous registration is rate limited', () => {
     process.env.PT_OAUTH_REGISTER_IP_BURST = '2';
     process.env.PT_OAUTH_REGISTER_GLOBAL_BURST = '4';
     const flooder = freshIp();
-    for (let i = 0; i < 2; i++) expect((await register(flooder)).status).toBe(200);
+    for (let i = 0; i < 2; i++) expect((await register(flooder)).status).toBe(201);
     for (let i = 0; i < 20; i++) expect((await register(flooder)).status).toBe(429);
     // 2 global tokens spent by the flooder; 2 remain for everybody else.
-    expect((await register(freshIp())).status).toBe(200);
-    expect((await register(freshIp())).status).toBe(200);
+    expect((await register(freshIp())).status).toBe(201);
+    expect((await register(freshIp())).status).toBe(201);
   });
 });
 
@@ -217,7 +217,7 @@ describe('redirect URIs at registration', () => {
   for (const [label, uri] of accepted) {
     dbTest(`accepts ${label}`, async () => {
       const res = await register(freshIp(), { redirect_uris: [uri] });
-      expect(res.status, res.text).toBe(200);
+      expect(res.status, res.text).toBe(201);
       expect(res.json.redirect_uris).toEqual([uri]);
     });
   }
@@ -230,7 +230,7 @@ describe('the consent page shows where the code goes', () => {
       client_name: 'Platinum Official CLI',
       scope: 'openid profile offline_access sandboxes:read',
     });
-    expect(registration.status).toBe(200);
+    expect(registration.status).toBe(201);
     const clientId = registration.json.client_id;
 
     const signup = await fetch(`${base}/api/auth/sign-up/email`, {

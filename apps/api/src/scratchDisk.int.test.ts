@@ -10,6 +10,9 @@ import type postgres from 'postgres';
 import { dbTest, intPg, DB_READY } from './test/integration';
 import { makeOrg, makeTemplate, makeHost, cleanupOrg } from './test/factories';
 import { K, loadConfig, setConfig, SCRATCH_KEEP_STOPPED_MS } from './config';
+import { objectStorageForFile } from './test/objectStorage';
+// Volumes follow object storage; a placeholder bucket turns them on.
+objectStorageForFile();
 
 const ACTOR = 'scratchDisk.int';
 let pg: ReturnType<typeof postgres> | null = null;
@@ -17,7 +20,7 @@ let ORG = '', TPL = '', H1 = '', H2 = '';
 const SBX: string[] = [];
 const RUN = `${process.pid}${Date.now().toString(36)}`.toUpperCase().replace(/[^A-Z0-9]/g, '');
 const CFG_KEYS = [K.BILL_VOLUMES, K.BILLING_WRITE_MODE, K.BILLING_ENFORCED, K.SCRATCH_PRICE, K.ORG_OVERRIDES,
-                  K.VOLUMES_ENABLED, K.VOL_V1_ENABLED, K.VOL_ROOT_VOLUME, K.SCRATCH_DISK] as const;
+                  K.VOL_ROOT_VOLUME, K.SCRATCH_DISK] as const;
 let configSnapshot: Array<{ key: string; value: unknown; updated_by: string }> = [];
 const GIB = 1024 ** 3;
 const HOUR = 3_600_000;
@@ -263,8 +266,6 @@ dbTest('create validation: only with root_volume, only where enabled, scratch_fr
   expect((await fail({ scratch_gb: 10 }))?.code).toBe('bad_request');                 // no root_volume
   await setConfig(K.SCRATCH_DISK, false, ACTOR); await loadConfig();
   expect((await fail({ scratch_gb: 10, root_volume: true }))?.status).toBe(404);     // flag off
-  await setConfig(K.VOLUMES_ENABLED, true, ACTOR);
-  await setConfig(K.VOL_V1_ENABLED, true, ACTOR);
   await setConfig(K.VOL_ROOT_VOLUME, true, ACTOR);
   await setConfig(K.ORG_OVERRIDES, { [ORG]: { scratchDisk: true } }, ACTOR);
   await loadConfig();

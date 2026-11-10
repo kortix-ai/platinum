@@ -41,6 +41,7 @@ import { sql as sqlExpr } from 'drizzle-orm';
 import { connect as bunConnect } from 'bun';
 import { previewRevocationDenial } from './previewRevocation';
 import { extractPreviewToken, verifyPreviewToken } from '../../edge/src/previewToken';
+import { parseSandboxHost } from '../../edge/src/sandboxHost';
 import { isPlatformSetCookie, stripPlatformCookies } from '../../edge/src/platformCookies';
 import { previewTokenSecret } from './hmac';
 import { edgeListenPort } from './edgePort';
@@ -90,19 +91,14 @@ export const sandboxProxyMeteringDiagnostics = () => ({
 
 export function sandboxDomainConfigured(): string { return sbxDomainValue(); }
 
-// Match `Host: <port>-<shortid>.<SBX_DOMAIN>`. Returns parsed parts or null.
+// Match `Host: <port>-<shortid>[.<region>].<SBX_DOMAIN>`. Returns parsed parts or null.
 // `shortid` is the lowercase tail of `sbx_<ulid>` — the same shape the
 // existing edge-proxy uses.
 export function matchSandboxHost(hostHeader: string): { port: number; shortId: string } | null {
   if (!sbxDomainValue()) return null;
   const host = hostHeader.toLowerCase().split(':')[0]; // strip :port if any
   if (!host.endsWith('.' + sbxDomainValue())) return null;
-  const first = host.split('.')[0] ?? '';
-  const m = first.match(/^(\d+)-([a-z0-9]+)$/);
-  if (!m) return null;
-  const port = parseInt(m[1]);
-  if (port < 1 || port > 65535) return null;
-  return { port, shortId: m[2] };
+  return parseSandboxHost(host);
 }
 
 // ── EXPERIMENTAL on-demand apps (flags.apps_enabled) ────────────────────────
@@ -527,7 +523,8 @@ async function privatePortVerdict(req: Request, url: URL, route: RouteRow, port:
   if (cfg.public) return null;
   const token = extractPreviewToken(req.headers, url);
   if (!token) return notFound('token-required');
-  if (!(await verifyPreviewToken(token, previewTokenSecret(), route.sbxId, port, cfg.generation ?? 0))) {
+  const secret = previewTokenSecret();
+  if (!secret || !(await verifyPreviewToken(token, secret, route.sbxId, port, cfg.generation ?? 0))) {
     await new Promise((r) => setTimeout(r, 50)); // the edge's bad-token delay
     return notFound('bad-token');
   }

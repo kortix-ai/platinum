@@ -17,17 +17,17 @@ table inet platinum_filter {
     # Always-on metadata / link-local guard, evaluated before the priority-0
     # forward chain. Destination-only, so a guest cannot spoof its way past it.
     # The host-agent is AUTHORITATIVE for this chain at runtime (it re-applies
-    # it every 60s and can switch it to drop); this declarative copy only covers
-    # boot, before the agent starts. Counter-only here by design.
+    # it every 60s and applies PT_EGRESS_GUARD_MODE); this declarative copy only
+    # covers boot, before the agent starts, and blocks like the agent's default.
     chain guard {
         type filter hook forward priority -10; policy accept;
-        ip daddr 169.254.0.0/16 counter
-        ip6 daddr fe80::/10 counter
-        ip6 daddr 64:ff9b::/96 counter
-        ip6 daddr 2002:a9fe::/32 counter
-        ip6 daddr fd00:ec2::/64 counter
-        ip daddr 192.0.0.192/32 counter
-        ip daddr 127.0.0.0/8 counter
+        ip daddr 169.254.0.0/16 counter reject with icmp port-unreachable
+        ip6 daddr fe80::/10 counter reject with icmpv6 port-unreachable
+        ip6 daddr 64:ff9b::/96 counter reject with icmpv6 port-unreachable
+        ip6 daddr 2002:a9fe::/32 counter reject with icmpv6 port-unreachable
+        ip6 daddr fd00:ec2::/64 counter reject with icmpv6 port-unreachable
+        ip daddr 192.0.0.192/32 counter reject with icmp port-unreachable
+        ip daddr 127.0.0.0/8 counter reject with icmp port-unreachable
         ct state established,related accept
     }
     chain input {

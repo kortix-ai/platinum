@@ -35,6 +35,20 @@ async function readyTemplates(ctx: Ctx): Promise<any[]> {
   return rows.filter((t: any) => t.state === 'ready');
 }
 
+// The template a create names when -t is absent: pt-base or another ready one,
+// else none (undefined), and the API builds its default image on that create.
+async function defaultTemplate(ctx: Ctx, given: string | undefined): Promise<string | undefined> {
+  if (given) return given;
+  const ready = await readyTemplates(ctx);
+  if (!ready.length) {
+    note(ctx, paint.dim('no ready template yet: this first create builds the default one (a few minutes)'));
+    return undefined;
+  }
+  const template = String((ready.find((t) => t.name === 'pt-base') ?? ready[0]).name);
+  note(ctx, paint.dim(`using template ${paint.cyan(template)}  (no -t given; ${ready.length} ready)`));
+  return template;
+}
+
 const COLS: Column[] = [
   { key: 'id' },
   { key: 'name', get: (r) => r.name || paint.dim('-') },
@@ -237,15 +251,11 @@ const create = defineCommand({
   run: handler(async (ctx, args) => {
     // Resolve the template. No --template? Pick a real ready one from the org
     // (prefer pt-base if present, else the first) rather than assuming pt-base
-    // exists — it's org-scoped and often doesn't.
-    let template = args.template as string | undefined;
-    if (!template) {
-      const ready = await readyTemplates(ctx);
-      if (!ready.length) throw new CliError('no ready templates in this org', 'build one with `pt template build <name> --image <image>`, or pass -t <template>');
-      template = String((ready.find((t) => t.name === 'pt-base') ?? ready[0]).name);
-      note(ctx, paint.dim(`using template ${paint.cyan(template)}  (no -t given; ${ready.length} ready)`));
-    }
-    const body: Record<string, unknown> = { template };
+    // exists — it's org-scoped and often doesn't. With none at all, name none:
+    // the API builds its default image into a template on that first create.
+    const template = await defaultTemplate(ctx, args.template as string | undefined);
+    const body: Record<string, unknown> = {};
+    if (template) body.template = template;
     if (args.name) body.name = args.name;
     if (args.cpu) body.cpu = Number(args.cpu);
     if (args.ram) body.ram_mb = Number(args.ram);
@@ -285,7 +295,7 @@ const create = defineCommand({
       // If the template was the problem, show what actually exists in this org.
       if (/template/i.test(String(e?.message ?? e))) {
         const names = (await readyTemplates(ctx).catch(() => [])).map((t) => t.name);
-        throw new CliError(`template "${template}" not usable: ${e?.message ?? e}`,
+        throw new CliError(`template "${template ?? 'default'}" not usable: ${e?.message ?? e}`,
           names.length ? `available in this org: ${names.join(', ')}` : 'no ready templates — build one with `pt template build`');
       }
       throw e;
@@ -1165,14 +1175,10 @@ export const shellCommand = defineCommand({
     timeout: { type: 'string', description: 'Seconds to wait for the sandbox to boot (default 120)' },
   },
   run: handler(async (ctx, args) => {
-    let template = args.template as string | undefined;
-    if (!template) {
-      const ready = await readyTemplates(ctx);
-      if (!ready.length) throw new CliError('no ready templates in this org', 'pass -t <template>');
-      template = String((ready.find((t) => t.name === 'pt-base') ?? ready[0]).name);
-    }
+    const template = await defaultTemplate(ctx, args.template as string | undefined);
     const volumes = volumeFlagsToMap(repeated(args.volume), '/mnt');
-    const body: Record<string, unknown> = { template };
+    const body: Record<string, unknown> = {};
+    if (template) body.template = template;
     if (volumes) body.volumes = volumes;
     if (args.region || ctx.region) body.region = args.region || ctx.region;
     const waitMs = Number(args.timeout || 120) * 1000;

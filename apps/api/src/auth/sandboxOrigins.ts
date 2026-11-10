@@ -1,7 +1,7 @@
 // A SANDBOX PREVIEW IS NEVER A TRUSTED AUTH ORIGIN (M4, 2026-10-22).
 //
-// TRUSTED_ORIGINS carries `https://*.platinum.dev` so the dashboard on every
-// lane and its Vercel preview deployments can sign in (www, app, dev, preview,
+// The hosted lanes' PT_AUTH_TRUSTED_ORIGINS carries `https://*.platinum.dev` so
+// the dashboard on every lane and its Vercel preview deployments can sign in (www, app, dev, preview,
 // staging, platinum-git-<branch>…; trusted-origins.test.ts). better-auth's `*`
 // matches across dots, so the same entry also trusted every sandbox preview:
 // `<port>-<id>.<region>.sbx.platinum.dev`, `<slug>.apps.sbx.platinum.dev` and

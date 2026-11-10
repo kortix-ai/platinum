@@ -33,6 +33,13 @@ test('/install.sh installs pt-volfs, pt-ka and the VM slices', () => {
   expect(SRC.indexOf('bin/pt-ka" /var/platinum')).toBeGreaterThan(SRC.indexOf('PT_HOST_ROLE=sandbox bash infra/01-bootstrap.sh'));
 });
 
+test('/install.sh closes on the console or the admin hosts API, not a page that may not exist', () => {
+  expect(SRC).toContain('`${appOrigin}/admin`');
+  expect(SRC).toContain('/v1/admin/hosts');
+  expect(SRC).toContain('Watch:  ${watchTarget}');
+  expect(SRC).not.toContain('→ topology');
+});
+
 test('host-install.sh builds pt-volfs and pt-ka from source', () => {
   const sh = readFileSync(join(REPO, 'infra', 'scripts', 'host-install.sh'), 'utf8');
   expect(sh).toContain('libext2fs-dev');

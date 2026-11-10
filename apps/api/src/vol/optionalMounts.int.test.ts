@@ -14,6 +14,9 @@ import { afterAll, beforeAll, expect, spyOn } from 'bun:test';
 import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { objectStorageForFile } from '../test/objectStorage';
+// Volumes follow object storage; a placeholder bucket turns them on.
+objectStorageForFile();
 
 // The gateway port, its CA and the grant signer are read at import time.
 const dir = mkdtempSync(join(tmpdir(), 'pt-optional-mounts-'));
@@ -52,7 +55,7 @@ const gateway = Bun.serve({
 const pg = intPg();
 const sha = (c: string) => c.repeat(64).slice(0, 64);
 const FP = 'e'.repeat(64);
-const FLAGS = [K.VOLUMES_ENABLED, K.VOL_V1_ENABLED, K.VOL_NODE_SHARE] as const;
+const FLAGS = [K.VOL_NODE_SHARE] as const;
 let flagsBefore: Array<{ key: string; value: unknown }> = [];
 let ORG = '', HOST = '', TPL = '';
 const OVER_BUDGET = 'volgw: subimage Company/media/voice.wav: volimg: scratch image over budget';
@@ -128,8 +131,6 @@ const running = (sandboxId: string) => pg`UPDATE sandboxes SET state = 'running'
 beforeAll(async () => {
   if (!DB_READY) return;
   flagsBefore = await pg`SELECT key, value FROM app_config WHERE key IN ${pg(FLAGS as unknown as string[])}` as any;
-  await setConfig(K.VOLUMES_ENABLED, true, 'optionalMounts.int');
-  await setConfig(K.VOL_V1_ENABLED, true, 'optionalMounts.int');
   // Node share off: a share "node" request runs private (flag_off), as on a
   // host without node share; the decision path is the same.
   await setConfig(K.VOL_NODE_SHARE, false, 'optionalMounts.int');

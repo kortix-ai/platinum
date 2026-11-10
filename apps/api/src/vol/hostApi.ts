@@ -92,7 +92,7 @@ const CommitBody = IntentBody.extend({
   imageSha: sha, indexSha: sha.or(z.literal('')), sizeBytes: z.number().int().nonnegative(),
   indexPending: z.boolean().optional(),
   logicalBytes: z.number().int().nonnegative().default(0), fileCount: z.number().int().nonnegative().default(0),
-  stats: z.record(z.unknown()).default({}),
+  stats: z.record(z.string(), z.unknown()).default({}),
   // Inline metadata (hosts with vol_v >= VOL_V_INLINE_META): raw bodies,
   // base64. Rehashed and parsed before anything is stored (meta.ts).
   meta: z.array(z.object({
@@ -131,7 +131,7 @@ const CommitBody = IntentBody.extend({
 });
 const CommandBody = z.object({
   ids: z.array(z.string().min(1).max(64)).min(1).max(16),
-  result: z.record(z.unknown()).refine((r) => JSON.stringify(r).length <= COMMAND_RESULT_MAX, 'command result too large'),
+  result: z.record(z.string(), z.unknown()).refine((r) => JSON.stringify(r).length <= COMMAND_RESULT_MAX, 'command result too large'),
 });
 /** CommitBody.command, when it is one this control plane takes. */
 function commandOf(raw: unknown): z.infer<typeof CommandBody> | undefined {
@@ -156,7 +156,7 @@ const MergeBody = z.object({
   imageSha: sha, indexSha: sha, sizeBytes: z.number().int().nonnegative(),
   logicalBytes: z.number().int().nonnegative().default(0), fileCount: z.number().int().nonnegative().default(0),
   jobs: z.array(z.object({ jobId: z.string().min(1).max(64), overwritten: z.array(Report).max(1000).default([]), skipped: z.array(Report).max(1000).default([]) })).min(1).max(64),
-  stats: z.record(z.unknown()).default({}),
+  stats: z.record(z.string(), z.unknown()).default({}),
   unchanged: z.boolean().default(false),
 });
 

@@ -92,7 +92,13 @@ for k in POSTGRES_PASSWORD ADMIN_TOKEN EDGE_HMAC_SECRET PT_BAUTH_SECRET PT_SECRE
   v=$(envv "$k" "$ENVF"); [ -n "$v" ] && printf '%s' "$OUT" | grep -qF "$v" && leak="$leak $k"
 done
 [ -z "$leak" ] && pass "no .env secret appears in the output" || fail "printed:$leak"
+SUMF="$T/platinum-install-summary.txt"
+[ "$(mode "$SUMF")" = 600 ] && grep -q "sudo bash -s -- htok_1" "$SUMF" && grep -q "API       https://api.test.example" "$SUMF" \
+  && ! grep -qF "$PW" "$SUMF" && ! grep -qF "$K1" "$SUMF" && printf '%s' "$OUT" | grep -qF "Saved this summary to $SUMF (root only)" \
+  && pass "the summary is saved root-only with the host command and URLs, no password or key" || fail "summary: $(cat "$SUMF" 2>/dev/null)"
 grep -q "compose up -d --remove-orphans" "$ST/docker.log" && pass "the stack is started" || fail "no compose up"
+grep -qx "compose pull -q" "$ST/docker.log" && ! grep -q "compose build" "$ST/docker.log" \
+  && pass "it pulls the published images and builds nothing" || fail "docker calls: $(tr '\n' '|' < "$ST/docker.log")"
 
 # ── Re-run, nothing passed ────────────────────────────────────────────────
 ADMIN1=$(envv ADMIN_TOKEN "$ENVF"); PG1=$(envv POSTGRES_PASSWORD "$ENVF")
@@ -112,6 +118,36 @@ OUT=$(run); RC=$?
 [ $RC -eq 0 ] && [ "$(envv PT_TOKEN "$CREDS")" = pt_live_key2 ] && printf '%s' "$OUT" | grep -qx "  export PT_TOKEN=pt_live_key2" \
   && ! printf '%s' "$OUT" | grep -qF "$PW" && [ "$(wc -l < "$ST/signups")" -eq 1 ] \
   && pass "a revoked key is replaced by signing in with the saved password, which stays unprinted" || fail "exit $RC: $OUT"
+
+# ── Build from source ─────────────────────────────────────────────────────
+BD="$T/build"; BENV="$BD/infra/compose/.env"; : > "$ST/docker.log"
+brun() { PATH="$BIN:$PATH" bash "$HERE/compose/install.sh" --dir "$BD" --yes "$@" </dev/null 2>&1; }
+OUT=$(brun --build --version edge --domain api.test.example --email me@corp.test --private-ip 10.0.0.5); RC=$?
+MAIN12=$(git -C "$SRC" rev-parse --short=12 main)
+[ $RC -eq 0 ] && grep -qx "compose build" "$ST/docker.log" && ! grep -q "compose pull" "$ST/docker.log" \
+  && pass "--build builds the images instead of pulling them" || fail "exit $RC, docker calls: $(tr '\n' '|' < "$ST/docker.log") $OUT"
+[ "$(envv PLATINUM_VERSION "$BENV")" = local ] && [ "$(envv COMPOSE_FILE "$BENV")" = docker-compose.yml:docker-compose.build.yml ] \
+  && [ "$(envv PT_VERSION "$BENV")" = "git:$MAIN12" ] && [ "$(git -C "$BD" rev-parse --short=12 HEAD)" = "$MAIN12" ] \
+  && pass "--build --version edge checks out main and stamps the images with its commit" || fail "env: $(cat "$BENV")"
+printf '%s' "$OUT" | grep -q "control plane git:$MAIN12 is running" && pass "the summary names the commit it built" || fail "summary: $OUT"
+: > "$ST/docker.log"
+OUT=$(brun); RC=$?
+[ $RC -eq 0 ] && ! grep -qx "compose build" "$ST/docker.log" && printf '%s' "$OUT" | grep -q "skipping the build" \
+  && pass "a re-run with nothing changed does not rebuild the images" || fail "exit $RC, docker calls: $(tr '\n' '|' < "$ST/docker.log") $OUT"
+echo "# a local change" >> "$BD/infra/compose/docker-compose.yml"; : > "$ST/docker.log"
+OUT=$(brun); RC=$?
+[ $RC -eq 0 ] && grep -qx "compose build" "$ST/docker.log" && [ "$(envv PLATINUM_VERSION "$BENV")" = local ] \
+  && [ "$(git -C "$BD" rev-parse --short=12 HEAD)" = "$MAIN12" ] && tail -n1 "$BD/infra/compose/docker-compose.yml" | grep -q "a local change" \
+  && pass "a re-run of a build install, no flags, rebuilds the checkout as it is, local changes included" || fail "exit $RC: $OUT"
+REL12=$(git -C "$SRC" rev-parse --short=12 v1.2.3)
+git -C "$BD" checkout -q -- infra/compose/docker-compose.yml
+OUT=$(brun --version 1.2.3 --source-version "git:abcdef012345"); RC=$?
+[ $RC -eq 0 ] && [ "$(git -C "$BD" rev-parse --short=12 HEAD)" = "$REL12" ] && [ "$(envv PT_VERSION "$BENV")" = git:abcdef012345 ] \
+  && [ "$(envv PLATINUM_VERSION "$BENV")" = local ] \
+  && pass "on a build install --version picks the commit to build and --source-version the stamp" || fail "exit $RC: $OUT"
+OUT=$(brun --source-version nope); RC=$?
+[ $RC -ne 0 ] && printf '%s' "$OUT" | grep -q -- "--source-version: must be git:<12 hex digits>" \
+  && pass "a malformed --source-version is refused" || fail "exit $RC: $OUT"
 
 # ── Refusals ──────────────────────────────────────────────────────────────
 OUT=$(PATH="$BIN:$PATH" bash "$HERE/compose/install.sh" --dir "$T/fresh" --yes --domain api.test.example </dev/null 2>&1); RC=$?

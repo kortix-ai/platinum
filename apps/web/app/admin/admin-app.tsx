@@ -4982,7 +4982,7 @@ const ConfigView = ({ token }) => {
       });
       const j = await r.json().catch(() => ({}));
       if (!r.ok) throw new Error(j.error || ('HTTP ' + r.status));
-      setMsg({ ok: true, text: item.key + ' → ' + JSON.stringify(value)
+      setMsg({ ok: true, text: item.key + ' → ' + (item.secret ? '(secret updated)' : JSON.stringify(value))
         + (j.topups_suspended ? ` · paused ${j.topups_suspended} auto top-up(s) that would have charged at once` : '') });
       setEdits(e => { const n = { ...e }; delete n[item.key]; return n; });
       reload?.();
@@ -4990,7 +4990,7 @@ const ConfigView = ({ token }) => {
     finally { setBusy(null); }
   };
   const reset = async (item) => {
-    if (!(await uiConfirm({ title: 'Revert to default?', subtitle: item.key, body: `Revert ${item.key} to default ${JSON.stringify(item.default)}?`, confirmLabel: 'Revert', tone: 'warn' }))) return;
+    if (!(await uiConfirm({ title: 'Revert to default?', subtitle: item.key, body: item.secret ? `Remove the stored ${item.key} and fall back to the deployment default?` : `Revert ${item.key} to default ${JSON.stringify(item.default)}?`, confirmLabel: 'Revert', tone: 'warn' }))) return;
     setBusy(item.key); setMsg(null);
     try {
       const r = await apiFetch('/internal/admin/config/' + encodeURIComponent(item.key), token, { method: 'DELETE' });
@@ -5117,6 +5117,16 @@ const ConfigView = ({ token }) => {
                               onClick=${() => setEdits(s => { const n = { ...s }; delete n[item.key]; return n; })}>discard edit</button>`}
                           </div>
                         </div>`
+                      : item.secret
+                      ? html`<div class="flex items-center gap-2">
+                          <input type="password" autocomplete="off" spellcheck=${false} value=${changed ? draft : ''}
+                            placeholder=${item.set ? 'set (type to replace)' : 'not set'}
+                            class="input font-mono" style=${{ width: '16rem' }}
+                            onInput=${e => setEdits(s => ({ ...s, [item.key]: e.target.value }))} />
+                          <button class="btn-secondary" style=${{ height: '28px', padding: '0 .6rem', fontSize: '11px' }}
+                            disabled=${!changed || draft === '' || busy === item.key}
+                            onClick=${() => put(item, String(draft))}>save</button>
+                        </div>`
                       : item.type === 'string'
                       ? html`<div class="flex items-center gap-2">
                           <input type="text" spellcheck=${false} value=${cur ?? ''}
@@ -5137,7 +5147,9 @@ const ConfigView = ({ token }) => {
                   </td>
                   <td class=${'px-3 py-2 text-zinc-500 ' + (item.type === 'json' ? 'max-w-[14rem] truncate' : 'whitespace-nowrap')}
                       title=${JSON.stringify(item.default)}>
-                    default ${JSON.stringify(item.default)}${item.min !== undefined ? ' · ' + item.min + '–' + item.max : ''}
+                    ${item.secret
+                      ? (item.set ? 'secret · set' : 'secret · not set')
+                      : `default ${JSON.stringify(item.default)}${item.min !== undefined ? ' · ' + item.min + '–' + item.max : ''}`}
                   </td>
                   <td class="px-3 py-2">
                     <span class=${'badge ' + (item.source === 'db' ? 'b-stop' : 'b-mut')}>${item.source}</span>

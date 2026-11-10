@@ -58,7 +58,7 @@ import { rateAllow, envFloat, envInt, shouldAuditThrottle } from '../rateLimit';
 import { orgMutationRefund } from '../orgMutationLimit';
 import { MAX_REQUEST_BODY_BYTES, MAX_RANGE_READ_BYTES } from '../limits';
 import { acquireBodyTransfer, BodyBudgetExhausted, BODY_BUDGET_WAIT_MS } from '../bodyBudget';
-import { releaseOnSettle, suspendServerIdleTimeout } from '../responseStream';
+import { DRAIN_IDLE_TIMEOUT_S, releaseOnSettle, suspendServerIdleTimeout } from '../responseStream';
 import { FileUploadReceiveTimeout, FileUploadSpoolExhausted, FileUploadTooLarge, FileUploadLengthMismatch, spoolFileUpload, type FileUploadSpool } from '../fileUploadSpool';
 
 /** 503 + Retry-After when the in-memory body budget cannot admit this request in time. */
@@ -90,7 +90,7 @@ import { cpuFeaturesGate, cpuFeaturesMissing, cpuFeaturesOf, type CpuFeatures } 
 import { reserveResidentStart, startAdmissionWaitMs } from '../startAdmission';
 import { hostReportsWedged, wedgedStartDecision, wedgedRefusalBody, WEDGED_RETRY_AFTER_S } from '../wedgedSandbox';
 import { brakeShed, shedRetryAfterSeconds, spreadRetryAfterSeconds } from '../sheddingBrake';
-import { cellRuntimeEnabled, cfgBool, cfgNumber, orgLimits, orgSpecLimits, rootDiskCapGb, orgPoolLimits, shouldSkipSpawnLock, sandboxSpecMin, K, billingSinks, orgMayUseRegion, orgMayUsePool, volLimits, volV1Enabled, rootVolumeEnabled, exclusiveMountsEnabled, scratchDiskEnabled } from '../config';
+import { cellRuntimeEnabled, cfgBool, cfgNumber, orgLimits, orgSpecLimits, rootDiskCapGb, orgPoolLimits, shouldSkipSpawnLock, sandboxSpecMin, K, billingSinks, orgMayUseRegion, orgMayUsePool, volLimits, volumesAvailable, orgVolumesEnabled, VOLUMES_UNAVAILABLE_MESSAGE, rootVolumeEnabled, exclusiveMountsEnabled, scratchDiskEnabled } from '../config';
 import { RUNTIMES, DEFAULT_RUNTIME, knownRuntime, runtimeAvailable } from '../runtimes';
 import { normalizePool, poolFallbackSchema, poolNameSchema, poolPlacementOf, poolTiers } from '../hostPools';
 import { rejectedCellEnvKeys, celldRefusedEnvKeys, cellTemplateRefusal, defaultCellTemplate, storageIsHostManaged, templateRefusesRemovedCelldEnv } from '../cellStorage';
@@ -103,6 +103,7 @@ import { requiredCapability, runtimeRefusal, createCapabilityRefusal } from '../
 import { resolveLogSource, parseTailQuery, tailArgv, parseLogTail, MAX_TAIL, LOG_MISSING_EXIT } from '../sandboxLogs';
 import { EnvKeyError, envArgv, envUnsetKeys, nextEnvUnset } from '../sandboxEnvExec';
 import { regionKeys, isPublicRegion, isKnownDatacenter, normalizeToPublicRegion, publicRegionForDatacenter, apiOriginForRegion, landingRegionFor } from '../regions';
+import { previewHostname, previewRegionLabel } from '../previewHost';
 import { PT_REGION } from '../cpRegion';
 import { exposeReqSchema, pickTcpPublicPort, tcpPublicPortRange, tcpAllocationState, tcpExposuresPerOrg, TCP_EXPOSURES_PER_SANDBOX, TcpPortsExhausted, TcpExposureLimit } from '../tcpExpose';
 import { refreshTcpIngress } from '../tcpIngress';
@@ -567,7 +568,7 @@ const sbxNameSchema = z.string().trim().min(1).max(SBX_NAME_MAX).regex(SBX_NAME_
  * every other variable the sandbox was created with.
  */
 const SandboxEnvPatchBody = z.object({
-  env: z.record(z.string().nullable()),
+  env: z.record(z.string(), z.string().nullable()),
 });
 
 /**
@@ -708,14 +709,14 @@ const CreateBody = z.object({
   // metadata serialized capped at 16 KiB so callers can't slip arbitrary blobs
   // (50 MiB JSON would land in sandboxes.metadata jsonb + pollute listings).
   // Keep it small; upload bulk data with the /files API instead.
-  metadata: z.record(z.unknown()).default({}).refine(
+  metadata: z.record(z.string(), z.unknown()).default({}).refine(
     (m) => JSON.stringify(m).length <= 16 * 1024,
     { message: 'metadata too large (16 KiB max)' },
   ).transform((m) => {
     return stripReservedMetadata(m as Record<string, unknown>);
   }),
-  envVars: z.record(z.string()).default({}),
-  env: z.record(z.string()).optional(),   // E2B-style key
+  envVars: z.record(z.string(), z.string()).default({}),
+  env: z.record(z.string(), z.string()).optional(),   // E2B-style key
   // Parent sandbox. Omit for a root sandbox. Must be a live sandbox in the same
   // org — validated in the handler so an agent driving the API from inside a
   // sandbox can only ever build a subtree under something it already owns.
@@ -726,7 +727,7 @@ const CreateBody = z.object({
   // shorthand, refused explicitly so a caller never silently gets a sandbox
   // without the storage it asked for.
   volume_ids: z.array(z.unknown()).max(32).default([]),
-  volumes: z.union([z.array(z.unknown()).max(32), z.record(z.unknown())]).optional(),
+  volumes: z.union([z.array(z.unknown()).max(32), z.record(z.string(), z.unknown())]).optional(),
   // Boot from a volume instead of a copy of the template: true makes one from
   // the template, {"volume": name} boots an existing one (vol/rootVolume.ts).
   root_volume: z.union([z.boolean(), z.object({ volume: z.union([z.string().min(1), z.literal(true)]), delete_with_sandbox: z.boolean().optional() })]).optional(),
@@ -794,9 +795,9 @@ const CreateBody = z.object({
   // request to a freshly created cell 404'd for ~40 minutes of measurement
   // before the create body turned out to be the cause. Naming the right field
   // costs one line here and saves that hunt.
-  exposed_ports: z.never({ invalid_type_error: PORTS_ALIAS_MSG }).optional(),
-  exposedPorts:  z.never({ invalid_type_error: PORTS_ALIAS_MSG }).optional(),
-  ports:         z.never({ invalid_type_error: PORTS_ALIAS_MSG }).optional(),
+  exposed_ports: z.never({ error: PORTS_ALIAS_MSG }).optional(),
+  exposedPorts:  z.never({ error: PORTS_ALIAS_MSG }).optional(),
+  ports:         z.never({ error: PORTS_ALIAS_MSG }).optional(),
   // Network policy at create time. Deliberately NOT a post-create step: the
   // host applies this to the TAP before cloud-hypervisor starts, so a sandbox
   // created with a locked-down policy never has a route out — not even for the
@@ -1001,7 +1002,7 @@ const ProcStartBody = z.object({
   // Object form, not the guest's KEY=VALUE array: it is the shape `envVars`
   // already uses on create, and an object cannot express the one malformed
   // entry ("FOO", no '=') that an array can. Converted at the call site.
-  env: z.record(z.string()).optional(),
+  env: z.record(z.string(), z.string()).optional(),
   pty: z.boolean().optional(),
   // 1000 is not a terminal size anyone has, it is the point past which the
   // number is certainly a bug; the guest's ioctl takes uint16 either way.
@@ -1905,15 +1906,15 @@ async function startRootVolumeSandbox(c: any, auth: AuthCtx, sbx: typeof sandbox
  */
 const RootForkBody = z.object({
   name: z.string().optional(),
-  metadata: z.record(z.unknown()).optional(),
-  volumes: z.union([z.array(z.unknown()), z.record(z.unknown())]).optional(),
+  metadata: z.record(z.string(), z.unknown()).optional(),
+  volumes: z.union([z.array(z.unknown()), z.record(z.string(), z.unknown())]).optional(),
 });
 type RootForkOpts = z.infer<typeof RootForkBody>;
 
 function parseRootForkBody(c: any, raw: unknown): RootForkOpts | Response {
   const r = RootForkBody.safeParse(raw ?? {});
   if (r.success) return r.data;
-  return err(c, 400, 'bad_request', r.error.errors.map((e) => `${e.path.join('.') || 'body'}: ${e.message}`).join('; '));
+  return err(c, 400, 'bad_request', r.error.issues.map((e) => `${e.path.join('.') || 'body'}: ${e.message}`).join('; '));
 }
 
 /**
@@ -2188,40 +2189,11 @@ async function exposePorts(
   const portSuffix = isStdPort ? '' : `:${publicPort}`;
   const scheme = publicPort === 80 ? 'http' : 'https';
   const shortId = sbxId.replace(/^sbx_/, '').toLowerCase();
-  // Region label: `<port>-<shortid>.<region>.<domain>`.
-  //
-  // The point is that DNS alone routes a preview to the control plane that owns
-  // the sandbox — no lookup, no cross-region proxy hop. Without it, a US preview
-  // arriving at EU DNS has to be resolved and proxied back across the Atlantic
-  // (~87 ms each way), forever, for every URL ever issued in the flat shape.
-  //
-  // PUBLIC region, not the datacenter. sandboxes.region stores the DC (nl-ams);
-  // the public region (eu-west) spans several DCs, so labelling with the DC
-  // would change a sandbox's public URL when it moves between fr-par and nl-ams
-  // inside the same region. Same translation the read path does (see toApi).
-  //
-  // Additive: both matchSandboxHost (sandboxProxy.ts) and the host edge's
-  // parseHost read ONLY the first label, so previously-issued flat URLs keep
-  // resolving and this needs no migration.
-  //
-  // A DNS wildcard matches exactly ONE label, so *.sbx.<dom> does NOT cover
-  // this. Bringing up a new public region REQUIRES its own
-  // `*.<region>.sbx.<dom>` record + Caddy site block, alongside its hosts —
-  // otherwise URLs minted for it resolve nowhere. Falls back to the flat shape
-  // when the sandbox has no region yet, so an unplaced box still gets a URL.
-  // publicRegionForDatacenter PASSES THROUGH an unrecognised datacenter (it
-  // returns the input, so the read path can surface an odd value rather than
-  // hide it). A DNS label cannot do that: `.not-a-real-dc.sbx.<dom>` has no
-  // record and no certificate, so the preview would resolve nowhere. Only label
-  // with a value that is genuinely a public region; anything else degrades to
-  // the flat shape, which always resolves.
-  const regionLabelOf = (region: string | null | undefined): string => {
-    const r = publicRegionForDatacenter(region ?? null);
-    return r && isPublicRegion(r) ? `.${r}` : '';
-  };
-  const hostFor = (port: number, regionLabel: string): string => sbxDomain
-    ? `${port}-${shortId}${regionLabel}.${sbxDomain}`
-    : `${port}-${shortId}.${process.env.PUBLIC_HOST_IP ?? '127.0.0.1'}.nip.io`;
+  // Region label (`<port>-<shortid>.<region>.<domain>`) only on a regional
+  // control plane: see previewRegionLabel for when and why.
+  const regionLabelOf = (region: string | null | undefined): string => previewRegionLabel(region);
+  const hostFor = (port: number, regionLabel: string): string =>
+    previewHostname(port, shortId, regionLabel, sbxDomain, process.env.PUBLIC_HOST_IP ?? '127.0.0.1');
   const httpBaseUrl = (host: string): string => sbxDomain ? `${scheme}://${host}${portSuffix}/` : `http://${host}${portSuffix}/`;
 
   // FAST PATH: a re-expose that changes nothing. Prod 2026-10-16: 12,270
@@ -2981,6 +2953,10 @@ const PROC_STREAM_MAX_FAILURES = 5;
 // Bun aborts an otherwise-idle request at 60s. Keep one blocking wait slice
 // below that edge; SDKs spend longer caller budgets as consecutive slices.
 const PROC_HTTP_WAIT_MAX_MS = 55_000;
+// How long a create waits for its inline-image build: inside the idle timeout
+// the create holds for it (DRAIN_IDLE_TIMEOUT_S, Bun's 255 s cap), so the
+// caller gets an answer instead of a closed socket.
+const INLINE_BUILD_WAIT_MS = (DRAIN_IDLE_TIMEOUT_S - 15) * 1000;
 
 // Guest env is a KEY=VALUE array. NUL is rejected rather than truncated because
 // execve's environ is NUL-terminated: a value containing one would silently
@@ -3478,7 +3454,8 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       || (Array.isArray(raw.volumes) ? raw.volumes.length > 0 : raw.volumes != null && Object.keys(raw.volumes).length > 0);
     let mountSpecs: MountSpec[] = [];
     if (wantsVolumes) {
-      if (!volV1Enabled(auth.orgId)) return err(c, 404, 'not_found', 'volumes are not enabled for this organization');
+      if (!volumesAvailable()) return err(c, 503, 'unavailable', VOLUMES_UNAVAILABLE_MESSAGE);
+      if (!orgVolumesEnabled(auth.orgId)) return err(c, 404, 'not_found', 'volumes are not enabled for this organization');
       if (raw.volume_ids.length > 0) return err(c, 400, 'bad_request', 'volume_ids is not supported; use volumes: {"/mount/path": {"volume": "name"}}');
       try { mountSpecs = parseSandboxVolumes(raw.volumes); }
       catch (e: any) {
@@ -3861,11 +3838,21 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
         }
       }
       const { resolveImageSpecToTemplate } = await import('./templates');
+      // A build that misses the cache (the first default create on a new
+      // install, 66 s p50 / 146 s p90) sends nothing while it runs, and Bun's
+      // 60 s idleTimeout closed the connection mid-build: the caller saw a
+      // dropped socket while the build went on. Hold the request open
+      // for the build, and stop waiting before the held timeout does.
+      const restoreIdle = suspendServerIdleTimeout(c.env, c.req.raw);
       try {
-        const { templateId } = await resolveImageSpecToTemplate({ ...raw.image, region: raw.region }, auth);
+        const { templateId } = await resolveImageSpecToTemplate({ ...raw.image, region: raw.region }, auth,
+          { waitTimeoutMs: INLINE_BUILD_WAIT_MS });
         raw.template = templateId;
       } catch (e) {
         return c.json({ error: defaultedImage ? 'default template build failed' : 'inline-image build failed', detail: (e as Error).message }, 502);
+      } finally {
+        // Re-arms the held timeout from now, for the create that follows.
+        restoreIdle(false);
       }
     }
     if (!raw.template) {
@@ -6132,7 +6119,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     const [tpl, fresh, mounts, rootDisk, scratchDisk, workDisk, homeDisk, [tplMin]] = await Promise.all([
       sbx.templateId ? templateNameById(sbx.templateId) : Promise.resolve(null),
       freshenReadinessIfPending(sbx as any),
-      volV1Enabled(sbx.orgId) ? safeSandboxMounts(sbx.id) : Promise.resolve(null),
+      orgVolumesEnabled(sbx.orgId) ? safeSandboxMounts(sbx.id) : Promise.resolve(null),
       safeRootDisk(sbx.id),
       scratchDiskFor(sbx as any),
       safeWorkDisk(sbx.id),
@@ -6187,7 +6174,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       body = SandboxEnvPatchBody.parse(await c.req.json());
     } catch (e: any) {
       return c.json(
-        { error: 'invalid body', code: 'invalid_env', detail: e?.errors?.[0]?.message ?? 'env must be an object of string or null values' },
+        { error: 'invalid body', code: 'invalid_env', detail: e?.issues?.[0]?.message ?? 'env must be an object of string or null values' },
         400,
       );
     }
@@ -6312,7 +6299,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       try {
         newName = RenameBody.parse({ name: body.name }).name; // trimmed; '' coerced to null
       } catch (e: any) {
-        return c.json({ error: 'invalid body', code: 'invalid_name', detail: e?.errors?.[0]?.message ?? SBX_NAME_MSG }, 400);
+        return c.json({ error: 'invalid body', code: 'invalid_name', detail: e?.issues?.[0]?.message ?? SBX_NAME_MSG }, 400);
       }
     }
     const nameChanges = renames && newName !== (sbx.name ?? null);
@@ -6593,7 +6580,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     const { sbx, auth, id } = t;
     let body: z.infer<typeof ProcStartBody>;
     try { body = ProcStartBody.parse(await c.req.json()); }
-    catch (e: any) { return err(c, 400, 'bad_request', e?.errors?.[0]?.message ?? 'invalid body'); }
+    catch (e: any) { return err(c, 400, 'bad_request', e?.issues?.[0]?.message ?? 'invalid body'); }
 
     // cwd goes through the same sanitiser as the file routes: `..` is refused
     // rather than resolved. The guest is jailed to the VM either way, so this is
@@ -6787,7 +6774,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     if (typeof handle !== 'string') return handle;
     let body: z.infer<typeof ProcStdinBody>;
     try { body = ProcStdinBody.parse(await c.req.json()); }
-    catch (e: any) { return err(c, 400, 'bad_request', e?.errors?.[0]?.message ?? 'invalid body'); }
+    catch (e: any) { return err(c, 400, 'bad_request', e?.issues?.[0]?.message ?? 'invalid body'); }
 
     // Decode BEFORE the size check so the cap is on the bytes that actually
     // reach the pipe, not on their base64 inflation (which would let a 1 MiB
@@ -6819,7 +6806,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     if (typeof handle !== 'string') return handle;
     let body: z.infer<typeof ProcSignalBody>;
     try { body = ProcSignalBody.parse(await c.req.json()); }
-    catch (e: any) { return err(c, 400, 'bad_request', e?.errors?.[0]?.message ?? 'invalid body'); }
+    catch (e: any) { return err(c, 400, 'bad_request', e?.issues?.[0]?.message ?? 'invalid body'); }
 
     let r: Awaited<ReturnType<typeof procSignal>>;
     try { r = await procSignal(t.sbx.id, handle, body.signal, body.group); }
@@ -6837,7 +6824,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     if (typeof handle !== 'string') return handle;
     let body: z.infer<typeof ProcResizeBody>;
     try { body = ProcResizeBody.parse(await c.req.json()); }
-    catch (e: any) { return err(c, 400, 'bad_request', e?.errors?.[0]?.message ?? 'invalid body'); }
+    catch (e: any) { return err(c, 400, 'bad_request', e?.issues?.[0]?.message ?? 'invalid body'); }
 
     let r: Awaited<ReturnType<typeof procResize>>;
     try { r = await procResize(t.sbx.id, handle, body.cols, body.rows); }
