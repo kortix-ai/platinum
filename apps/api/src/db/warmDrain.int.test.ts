@@ -21,8 +21,8 @@ import postgres from 'postgres';
 //
 // Proven through a proxy that delays every server byte by DELAY_MS (so the
 // replies come after the client's write has flushed), one connection
-// recycled by a 1 s idle_timeout, and a warm pad that makes the batch
-// overrun the socket buffer for certain.
+// recycled by a 1 s idle_timeout, and a 1 MiB warm pad that makes the batch
+// overrun the socket buffer.
 
 const url = process.env.DATABASE_URL;
 const DELAY_MS = 30;
@@ -88,9 +88,13 @@ type Warm = { eligible: number; sent: number; ok: number; failed: number; ms: nu
 function client(warms: Warm[]) {
   const sql = postgres(proxied, {
     max: 1, ssl: false, prepare: true, idle_timeout: 1, onnotice: () => {},
-    // 256 KiB of pad in the warm-up's first statement: its write overruns the
-    // socket buffer whatever the statements are, so `drain` fires mid-warm-up.
-    warm_statements: 64, warm_min_per_min: 0, warm_pad_bytes: 262_144, onwarm: (s: Warm) => warms.push(s),
+    // 1 MiB of pad (the most the driver takes) in the warm-up's first
+    // statement, so its write overruns the socket buffer even on loopback and
+    // `drain` fires mid-warm-up: Bun's socket took 256 KiB at once on loopback
+    // (no drain, and this test passed on the old driver); from 512 KiB write()
+    // returned false and drain fired. Prod's batch goes over TLS with a 14 ms
+    // round trip, where far less fills the buffer.
+    warm_statements: 64, warm_min_per_min: 0, warm_pad_bytes: 1_048_576, onwarm: (s: Warm) => warms.push(s),
   } as any);
   (sql as any).options.shared.described = null;
   return sql;
