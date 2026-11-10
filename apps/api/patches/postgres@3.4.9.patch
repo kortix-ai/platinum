@@ -1,4 +1,4 @@
-Platinum patch revision 16. Bump this line's number with every change to this file: bun keys its install cache on a hash of the start of the patch, so an edit further down alone leaves a warm cache serving the old patched postgres.
+Platinum patch revision 17. Bump this line's number with every change to this file: bun keys its install cache on a hash of the start of the patch, so an edit further down alone leaves a warm cache serving the old patched postgres.
 diff --git a/src/connection.js b/src/connection.js
 --- a/src/connection.js
 +++ b/src/connection.js
@@ -79,7 +79,7 @@ diff --git a/src/connection.js b/src/connection.js
      x.on('close', closed)
      x.on('drain', drain)
      return x
-@@ -163,14 +201,37 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
+@@ -163,14 +201,40 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
      if (q.cancelled)
        return
  
@@ -109,6 +109,9 @@ diff --git a/src/connection.js b/src/connection.js
 -      build(q)
 -      return write(toBuffer(q))
 +      q.options.pipelinedBegin && (group = { open: true })
++      // BEGIN may be pipelined behind an ordinary pool read. Its earlier
++      // ReadyForQuery is not the group's Sync, even if endGroup wrote it.
++      q.ptGroup = group
 +      // A post-COMMIT tail must not belong to BEGIN's Flush-only group: its
 +      // own Sync commits the autocommit INSERT and acknowledges durability.
 +      // Close the group on the wire, not a reply barrier, before its COMMIT.
@@ -119,7 +122,7 @@ diff --git a/src/connection.js b/src/connection.js
          && !q.describeFirst
          && !q.cursorFn
          && sent.length < max_pipeline
-@@ -197,6 +258,46 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
+@@ -197,6 +261,46 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
            : unnamed(q)
    }
  
@@ -166,7 +169,7 @@ diff --git a/src/connection.js b/src/connection.js
    function describe(q) {
      return Buffer.concat([
        Parse(q.statement.string, q.parameters, q.statement.types, q.statement.name),
-@@ -235,12 +336,231 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
+@@ -235,12 +339,231 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
      q.onlyDescribe && (delete statements[q.signature])
      q.parameters = q.parameters || parameters
      q.prepared = q.prepare && q.signature in statements
@@ -400,7 +403,7 @@ diff --git a/src/connection.js b/src/connection.js
    }
  
    function write(x, fn) {
-@@ -252,9 +572,25 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
+@@ -252,9 +575,25 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
    }
  
    function nextWrite(fn) {
@@ -426,7 +429,7 @@ diff --git a/src/connection.js b/src/connection.js
      return x
    }
  
-@@ -286,9 +622,17 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
+@@ -286,9 +625,17 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
        Object.assign(options, ssl)
  
      socket.removeAllListeners()
@@ -445,7 +448,7 @@ diff --git a/src/connection.js b/src/connection.js
      socket.on('close', closed)
      socket.on('drain', drain)
    }
-@@ -299,6 +643,7 @@ function Postgres(a, b) {
+@@ -299,6 +646,7 @@ function Postgres(a, b) {
    }
  
    function data(x) {
@@ -453,7 +456,7 @@ diff --git a/src/connection.js b/src/connection.js
      if (incomings) {
        incomings.push(x)
        remaining -= x.length
-@@ -320,6 +665,7 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
+@@ -320,6 +668,7 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
          break
        }
  
@@ -461,7 +464,7 @@ diff --git a/src/connection.js b/src/connection.js
        try {
          handle(incoming.subarray(0, length + 1))
        } catch (e) {
-@@ -330,6 +676,44 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
+@@ -330,6 +679,44 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
        remaining = 0
        incomings = null
      }
@@ -506,7 +509,7 @@ diff --git a/src/connection.js b/src/connection.js
    }
  
    async function connect() {
-@@ -365,9 +749,11 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
+@@ -365,9 +752,11 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
    function connected() {
      try {
        statements = {}
@@ -518,7 +521,7 @@ diff --git a/src/connection.js b/src/connection.js
        lifeTimer.start()
        socket.on('data', data)
        keep_alive && socket.setKeepAlive && socket.setKeepAlive(true, 1000 * keep_alive)
-@@ -378,7 +764,20 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
+@@ -378,7 +767,20 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
      }
    }
  
@@ -539,7 +542,7 @@ diff --git a/src/connection.js b/src/connection.js
      if (connection.queue === queues.connecting && options.host[retries + 1])
        return
  
-@@ -425,6 +824,8 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
+@@ -425,6 +827,8 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
        error(Errors.connection('CONNECTION_DESTROYED', options))
  
      clearImmediate(nextWriteTimer)
@@ -548,7 +551,7 @@ diff --git a/src/connection.js b/src/connection.js
      if (socket) {
        socket.removeListener('data', data)
        socket.removeListener('connect', connected)
-@@ -433,11 +834,105 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
+@@ -433,11 +837,105 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
      ended && (ended(), ending = ended = null)
    }
  
@@ -654,7 +657,7 @@ diff --git a/src/connection.js b/src/connection.js
      socket.removeListener('data', data)
      socket.removeListener('connect', connected)
      idleTimer.cancel()
-@@ -447,10 +942,12 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
+@@ -447,10 +945,12 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
      socket.removeAllListeners()
      socket = null
  
@@ -670,7 +673,7 @@ diff --git a/src/connection.js b/src/connection.js
      closedTime = performance.now()
      hadError && options.shared.retries++
      delay = (typeof backoff === 'function' ? backoff(options.shared.retries) : backoff) * 1000
-@@ -459,6 +956,10 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
+@@ -459,6 +959,10 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
  
    /* Handlers */
    function handle(xs, x = xs[0]) {
@@ -681,7 +684,7 @@ diff --git a/src/connection.js b/src/connection.js
      (
        x === 68 ? DataRow :                   // D
        x === 100 ? CopyData :                 // d
-@@ -533,11 +1034,27 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
+@@ -533,11 +1037,27 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
    }
  
    function ReadyForQuery(x) {
@@ -689,7 +692,7 @@ diff --git a/src/connection.js b/src/connection.js
 +    // Platinum: the group's Sync (see inGroup), unless a simple query in the
 +    // group is in flight: its own ReadyForQuery comes first.
 +    let skipped = null
-+    if (groupZ && !(query && query.synced)) {
++    if (groupZ && (!query || query.ptGroup === group) && !(query && query.synced)) {
 +      groupZ = false
 +      group = null
 +      if (query && !(query.grouped && errorResponse))
@@ -710,7 +713,7 @@ diff --git a/src/connection.js b/src/connection.js
              ? retry(query, errorResponse)
              : errored(errorResponse)
        } else {
-@@ -549,7 +1066,14 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
+@@ -549,7 +1069,14 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
  
      query = results = errorResponse = null
      result = new Result()
@@ -725,7 +728,7 @@ diff --git a/src/connection.js b/src/connection.js
  
      if (initial) {
        if (target_session_attrs) {
-@@ -561,8 +1085,11 @@
+@@ -561,8 +1088,11 @@
  
        if (needsTypes) {
          initial.reserve && (initial = null)
@@ -738,7 +741,7 @@ diff --git a/src/connection.js b/src/connection.js
  
        initial && !initial.reserve && execute(initial)
        options.shared.retries = retries = 0
-@@ -575,6 +1102,15 @@
+@@ -575,6 +1105,15 @@
  
      if (query)
        return // Consider opening if able and sent.length < 50
@@ -754,7 +757,7 @@ diff --git a/src/connection.js b/src/connection.js
  
      connection.reserved
        ? !connection.reserved.release && x[5] === 73 // I
-@@ -600,10 +1136,17 @@
+@@ -600,10 +1139,17 @@
        }
      }
  
@@ -772,7 +775,7 @@ diff --git a/src/connection.js b/src/connection.js
  
      if (query.options.simple)
        return BindComplete()
-@@ -630,6 +1173,7 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
+@@ -630,6 +1176,7 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
        !query.statement.types[i] && (query.statement.types[i] = x.readUInt32BE(7 + i * 4))
  
      query.prepare && (statements[query.signature] = query.statement)
@@ -780,7 +783,7 @@ diff --git a/src/connection.js b/src/connection.js
      query.describeFirst && !query.onlyDescribe && (write(prepared(query)), query.describeFirst = false)
    }
  
-@@ -763,6 +1307,7 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
+@@ -763,6 +1310,7 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
    function BackendKeyData(x) {
      backend.pid = x.readUInt32BE(5)
      backend.secret = x.readUInt32BE(9)
@@ -788,7 +791,7 @@ diff --git a/src/connection.js b/src/connection.js
    }
  
    async function fetchArrayTypes() {
-@@ -810,11 +1355,21 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
+@@ -810,11 +1358,21 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
    }
  
    function ErrorResponse(x) {
@@ -813,7 +816,7 @@ diff --git a/src/connection.js b/src/connection.js
      }
    }
  
-@@ -855,6 +1410,20 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
+@@ -855,6 +1413,20 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
    }
  
    function CopyInResponse() {
@@ -834,7 +837,7 @@ diff --git a/src/connection.js b/src/connection.js
      stream = new Stream.Writable({
        autoDestroy: true,
        write(chunk, encoding, callback) {
-@@ -863,10 +1432,12 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
+@@ -863,10 +1435,12 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
        destroy(error, callback) {
          callback(error)
          socket.write(b().f().str(error + b.N).end())
@@ -847,7 +850,7 @@ diff --git a/src/connection.js b/src/connection.js
          final = callback
          stream = null
        }
-@@ -921,7 +1492,7 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
+@@ -921,7 +1495,7 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
  
    /* c8 ignore next 3 */
    function EmptyQueryResponse() {
