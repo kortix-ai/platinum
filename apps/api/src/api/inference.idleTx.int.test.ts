@@ -31,13 +31,16 @@ let stallNext = 0;  // how many of the next settlement steps never settle
 let pauseMs = 0;    // otherwise, a pause before them
 let calls = 0;
 const real = await import('../billingSettlementShip');
+// Taken before mock.module: it rebinds the module's exports in place, so
+// `real.recordSettlementRows` would be this mock and call itself.
+const realRecord = real.recordSettlementRows;
 mock.module('../billingSettlementShip', () => ({
   ...real,
   recordSettlementRows: async (tx: any, rows: any[]) => {
     calls++;
     if (stallNext > 0) { stallNext--; return new Promise<string[]>(() => {}); }
     if (pauseMs) await Bun.sleep(pauseMs);
-    return real.recordSettlementRows(tx, rows);
+    return realRecord(tx, rows);
   },
 }));
 const { meterLines } = await import('./inference');
