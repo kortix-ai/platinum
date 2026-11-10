@@ -8,7 +8,7 @@ import { pipelinedTransaction } from './pipeline';
 import { withPreparedStatements } from './prepare';
 
 for (const tail of [false, true]) dbTest(`queued checkout survives connection retirement tail=${tail}`, async () => {
-  const pg = postgres(url, { max: 1, max_lifetime: () => .02, prepare: true, onnotice() {} });
+  const pg = postgres(url, { max: 1, max_lifetime: () => .02, prepare: true, onnotice() {} } as any);
   const db = drizzle(withPreparedStatements(pg, true));
   let entered!: () => void;
   const started = new Promise<void>(resolve => entered = resolve);
