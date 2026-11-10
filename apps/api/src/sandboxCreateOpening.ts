@@ -1,4 +1,4 @@
-// Request-local, read-only opening for small named native creates.
+// Request-local, read-only opening for small native creates.
 // Auth calls this only after validating an org API key. This is NOT body or
 // template validation: the route keeps all its existing checks and their order.
 import { lookupFreshTemplate, lookupTemplate } from './templateLookup';
@@ -14,6 +14,17 @@ import { idemKeyInvalid } from './idempotency';
 import { directoryMatters } from './vol/directory';
 import { VOLUME_ID_RE } from './vol/paths';
 import { parseSandboxVolumes, mountScopeAllowed, isOptionalSpec, resolveMountVolumes, openingVolumeAffinity, type MountSpec, type ResolvedVolumes } from './vol/mounts';
+
+// Narrow extension of the named opening: no aliases/defaults, replay or mount
+// prerequisites. Missing is intentional: blank/null/malformed names still take
+// the handler's ordinary schema path. This predicate never validates a create.
+function unnamedExplicitOpening(raw: any, idemKey: string | null): boolean {
+  return raw.name === undefined && !idemKey && typeof raw.template === 'string'
+    && raw.template.startsWith('tpl_') && !raw.root_volume
+    && !raw.volume_ids?.length
+    && (raw.volumes === undefined || (Array.isArray(raw.volumes) ? raw.volumes.length === 0
+      : raw.volumes !== null && typeof raw.volumes === 'object' && Object.keys(raw.volumes).length === 0));
+}
 
 const mountIdentity = (specs: MountSpec[]) => JSON.stringify(specs);
 export async function readCreateMountOpening(orgId: string, specs: MountSpec[]) {
@@ -103,7 +114,7 @@ export function createCreateOpeningStore(
   fresh: typeof lookupFreshTemplate = lookupFreshTemplate,
   mounts: typeof readCreateMountOpening = readCreateMountOpening,
 ) {
-  type Entry = { orgId: string; key: string; asked: number; creditAsked: number;
+  type Entry = { orgId: string; key: string; asked: number; creditAsked: number; unnamed: boolean;
     actorKey: string | null; idemKey: string | null;
     mountKey?: string; mounts?: Promise<Answer<Awaited<ReturnType<typeof readCreateMountOpening>>>>;
     replay?: Promise<Answer<Awaited<ReturnType<typeof readCreateReplayOpening>>>>;
@@ -127,13 +138,14 @@ export function createCreateOpeningStore(
       const raw = await smallBody(req);
       // Avoid alias/default/image rewrites, and limit speculation to the traffic
       // shape this opening serves. The route's schema remains authoritative.
-      if (!raw || typeof raw !== 'object' || Array.isArray(raw) || typeof raw.name !== 'string' || !raw.name
+      if (!raw || typeof raw !== 'object' || Array.isArray(raw)
+        || (!(typeof raw.name === 'string' && raw.name) && !unnamedExplicitOpening(raw, idemKey))
         || typeof raw.template !== 'string' || !raw.template.trim() || raw.image
         || isDefaultTemplateRequest(raw.template) || now() - start >= CREATE_OPENING_REUSE_MS || !admit(orgId)) return;
       const asked = now(), creditAsked = wall(), key = raw.template;
       const actorKey = idemKey ? apiKeyId! : null;
       const specs = idemKey && !key.startsWith('tpl_') ? mountedSpecs(raw, orgId, scopes) : undefined;
-      return { orgId, key, asked, creditAsked, actorKey, idemKey,
+      return { orgId, key, asked, creditAsked, unnamed: raw.name === undefined, actorKey, idemKey,
         mountKey: specs ? mountIdentity(specs) : undefined,
         mounts: specs ? answer(() => mounts(orgId, specs)) : undefined,
         template: answer(() => (specs ? fresh : read)(key, { role: 'org', orgId, apiKeyId: null })),
@@ -145,7 +157,8 @@ export function createCreateOpeningStore(
     const promise = pending.get(req);
     pending.delete(req);
     const entry = await promise;
-    if (!entry || entry.orgId !== orgId || entry.key !== raw.template || !raw.name || raw.image
+    if (!entry || entry.orgId !== orgId || entry.key !== raw.template
+      || (entry.unnamed ? raw.name !== undefined : !raw.name) || raw.image
       || entry.idemKey !== (req.headers.get('idempotency-key')?.trim() || null)
       || (entry.idemKey && entry.actorKey !== actorKey)
       || now() - entry.asked >= CREATE_OPENING_REUSE_MS) return;

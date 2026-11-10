@@ -85,6 +85,57 @@ dbTest('real resolver is org scoped and excludes build bytes; route creates one 
   const rows = await pg`SELECT payload FROM host_commands WHERE sandbox_id = ${id}`;
   expect(rows).toHaveLength(1); expect((await pg`SELECT name, template_id FROM sandboxes WHERE id = ${id}`)[0]).toMatchObject({ name: b.name, template_id: tpl });
 });
+dbTest('unnamed explicit id reuses opening and persists one unnamed sandbox and command', async () => {
+  const b = { template: tpl, cpu: 1, ram_mb: 512, disk_gb: 2, wait: false };
+  const n = templateCalls, credits = creditCalls;
+  const r = await create(b); expect(r.status, await r.clone().text()).toBe(201);
+  expect([templateCalls, creditCalls]).toEqual([n + 1, credits + 1]);
+  const id = (await r.json() as any).id;
+  expect((await pg`SELECT name, template_id FROM sandboxes WHERE id = ${id}`)[0]).toMatchObject({ name: null, template_id: tpl });
+  expect(await pg`SELECT id FROM host_commands WHERE sandbox_id = ${id}`).toHaveLength(1);
+});
+
+dbTest('unnamed opening preserves schema, runtime, template-before-credit and expiry gates', async () => {
+  const b = { template: tpl, wait: false };
+  templateError = new Error('unnamed-template-first'); creditError = new Error('unnamed-credit-second');
+  try {
+    expect((await create({ ...b, cpu: -1 })).status).toBe(400);
+    const runtime = await create({ ...b, runtime: 'invalid-runtime' }); expect(runtime.status).toBe(400);
+    expect(await runtime.text()).not.toContain('unnamed-template-first');
+    const failed = await create(b); expect(failed.status).toBe(500); expect(await failed.text()).toContain('unnamed-template-first');
+    mutate = async () => { clock = opening.CREATE_OPENING_REUSE_MS; };
+    const expired = await create(b); expect(expired.status, await expired.clone().text()).toBe(201);
+  } finally { templateError = creditError = undefined; mutate = async () => {}; }
+});
+
+for (const reason of ['insufficient_credits', 'org_deleted', 'org_suspended'] as const) dbTest(`unnamed credit ${reason} refuses before reservation`, async () => {
+  creditReason = reason;
+  const [{ n: before }] = await pg`SELECT count(*)::int AS n FROM sandboxes WHERE org_id = ${org}`;
+  try {
+    const r = await create({ template: tpl, wait: false });
+    expect(r.status).toBe(reason === 'insufficient_credits' ? 402 : reason === 'org_deleted' ? 410 : 403);
+    expect((await pg`SELECT count(*)::int AS n FROM sandboxes WHERE org_id = ${org}`)[0].n).toBe(before);
+    expect(await pg`SELECT id FROM sandbox_spawn_admissions WHERE org_id = ${org}`).toHaveLength(0);
+  } finally { creditReason = null; }
+});
+
+dbTest('validated org auth launches unnamed opening, invalid or confined credentials do not dispatch', async () => {
+  let reads = 0;
+  const s = opening.createCreateOpeningStore(async (...args) => { reads++; return lookupTemplate(...args); }, async () => null, undefined, undefined, () => true);
+  const pref = spyOn(opening, 'prefetchSandboxCreateOpening').mockImplementation(s.prefetch);
+  try {
+    const r = request({ template: tpl });
+    expect((await authenticate(token, 'user', true, r))?.orgId).toBe(org);
+    expect(await (await s.consume(r, org, { template: tpl }))?.template()).toMatchObject({ id: tpl, orgId: org });
+    expect(reads).toBe(1);
+    const invalid = request({ template: tpl }); expect(await authenticate(token + 'invalid', 'user', true, invalid)).toBeNull();
+    expect(await s.consume(invalid, org, { template: tpl })).toBeUndefined();
+    const confined = await key(['sandboxes:write', 'sandbox:sbx_confined']);
+    const cr = request({ template: tpl }); expect((await authenticate(confined, 'user', true, cr))?.orgId).toBe(org);
+    expect(await s.consume(cr, org, { template: tpl })).toBeUndefined(); expect(reads).toBe(1);
+  } finally { pref.mockRestore(); }
+});
+
 dbTest('handler keeps schema and runtime refusals ahead of unused opening failures', async () => {
   templateError = new Error('unused-template'); creditError = new Error('unused-credit');
   try {
