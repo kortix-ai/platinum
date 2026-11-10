@@ -10,8 +10,11 @@
       "unit": "ms",
       "before": 1275,
       "n_before": 6,
-      "where": "dev",
-      "source": "pt-climb/bin/giga-dev-one on this branch's checkout, check lifecycle.get_answers_while_runtime_slow, giga run 20261110T140033-a84554 (Dev on main bc1675392: FAIL, median 1,275 ms, max 1,305 ms)"
+      "source": "pt-climb/bin/giga-dev-one on this branch's checkout, check lifecycle.get_answers_while_runtime_slow, giga run 20261110T140033-a84554 (Dev on main bc1675392: FAIL, median 1,275 ms, max 1,305 ms); after = lane run of this PR (merge 617d6e73f), GET median 269 ms, max 277 ms, then runtime_ready true after the stand-in answered ready (check PASS), 2026-11-10 17:15Z",
+      "after": 269,
+      "n_after": 6,
+      "where_before": "dev",
+      "where_after": "lane"
     },
     {
       "name": "unit_read_ms_with_1200ms_probe",
@@ -61,12 +64,20 @@
     {
       "id": "verify/giga/checks_readiness.py::lifecycle.get_answers_while_runtime_slow",
       "kind": "giga",
-      "command": "pr-dynamic lane run of this head; Dev: pt-climb/bin/giga-dev-one on this branch's checkout, check lifecycle.get_answers_while_runtime_slow",
-      "result": "pending",
+      "command": "pr-dynamic lane run of head f5f08aff6 (merge 617d6e73f with main 145004dfb), check lifecycle.get_answers_while_runtime_slow; Dev on main: pt-climb/bin/giga-dev-one on this branch's checkout",
+      "result": "pass",
       "fails_without_change": true,
       "without_change": "Dev on main bc1675392: FAIL, 'GET of a young sandbox took 1275 ms (median of 6, max 1305) while its runtime was slow to answer', giga run 20261110T140033-a84554."
     }
   ],
-  "eval": [],
+  "eval": [
+    {
+      "kind": "giga",
+      "commit": "f5f08aff608542b12383656fefcd095e2eda6a13",
+      "detail": "pr-dynamic lane run of head f5f08aff6 (merge 617d6e73f): lifecycle.get_answers_while_runtime_slow PASS (GET median 269 ms, max 277 ms while the stand-in runtime stalls; runtime_ready true once it answers ready), light 164/164, heavy+destructive 89/89.",
+      "source": "bench /var/log/pr-dynamic-worker.log 17:15:55 '#3213 f5f08aff6: success'",
+      "result": "pass"
+    }
+  ],
   "rollback": "Revert the commit on main and promote it: reads wait for the guest's probe again (1.2 s while a runtime stalls), nothing persisted changes shape."
 }
