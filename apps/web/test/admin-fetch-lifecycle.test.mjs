@@ -33,9 +33,17 @@ function rig(apiJSON) {
   window.document.body.append(node);
   const root = createRoot(node);
   let latest;
-  function View({ path = '/items', offset = 0, poll = 0, paginated = false }) {
+  const twins = [];
+  // `copies` mounts more views that read the same URL beside the first one.
+  function Twin({ i, path, poll }) {
+    twins[i] = useFetch(path, 'session', poll);
+    return null;
+  }
+  function View({ path = '/items', offset = 0, poll = 0, paginated = false, copies = 0 }) {
     latest = paginated ? usePaginated(path, 'session', { limit: 25, offset }, poll) : useFetch(path, 'session', poll);
-    return React.createElement('output', null, latest.loading ? 'loading' : JSON.stringify(latest.data));
+    return React.createElement(React.Fragment, null,
+      React.createElement('output', null, latest.loading ? 'loading' : JSON.stringify(latest.data)),
+      ...Array.from({ length: copies }, (_, i) => React.createElement(Twin, { key: i, i, path, poll })));
   }
   const render = async props => act(async () => root.render(React.createElement(View, props)));
   const flush = async ms => act(async () => { await delay(ms); });
@@ -49,7 +57,11 @@ function rig(apiJSON) {
     await window.happyDOM.close();
     Object.assign(globalThis, previous);
   });
-  return { render, flush, visibility, latest: () => latest, text: () => node.textContent };
+  const refresh = async () => act(async () => {
+    window.dispatchEvent(new window.Event('pt:admin-refresh'));
+    await delay(1);
+  });
+  return { render, flush, visibility, refresh, latest: () => latest, twins: () => twins, text: () => node.textContent };
 }
 
 afterEach(async () => { for (const cleanup of active.splice(0).reverse()) await cleanup(); });
@@ -95,4 +107,37 @@ test('hidden tabs stop polling and visible tabs refresh without overlapping slow
   const disabled = calls;
   await r.flush(100);
   expect(calls).toBe(disabled);
+});
+
+test('views that mount on one URL send one request and both read its answer', async () => {
+  const pending = [];
+  const r = rig(path => new Promise(resolve => pending.push({ path, resolve })));
+  await r.render({ copies: 1 });
+  expect(pending.map(p => p.path)).toEqual(['/items']);
+  await act(async () => pending[0].resolve({ n: 1 }));
+  expect(r.latest().data).toEqual({ n: 1 });
+  expect(r.twins()[0].data).toEqual({ n: 1 });
+  expect(r.twins()[0].loading).toBe(false);
+});
+
+test('reload() and the refresh event never take the answer of a request that started before the write', async () => {
+  const pending = [];
+  const r = rig(path => new Promise(resolve => pending.push({ path, resolve })));
+  await r.render({ copies: 1 });
+  expect(pending.length).toBe(1); // both views wait on the pre-write request
+  await act(async () => { void r.latest().reload(); });
+  expect(pending.length).toBe(2);
+  await act(async () => pending[1].resolve({ state: 'after reload' }));
+  await act(async () => pending[0].resolve({ state: 'before' }));
+  expect(r.latest().data).toEqual({ state: 'after reload' });
+  expect(r.twins()[0].data).toEqual({ state: 'before' });
+
+  // A poll that is still running when the refresh arrives started before the write.
+  await act(async () => { void r.twins()[0].reload(); });
+  await r.refresh();
+  expect(pending.length).toBe(5);
+  await act(async () => { for (const p of pending.slice(3)) p.resolve({ state: 'after refresh' }); });
+  await act(async () => pending[2].resolve({ state: 'stale' }));
+  expect(r.latest().data).toEqual({ state: 'after refresh' });
+  expect(r.twins()[0].data).toEqual({ state: 'after refresh' });
 });

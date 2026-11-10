@@ -591,18 +591,37 @@ const useInterval = (fn, ms) => {
     };
   }, [ms]);
 };
+// One GET per token and URL at a time across the whole panel. Two mounted views
+// that read the same URL used to send it twice, 0.3 s apart (prod 2026-11-09:
+// the capacity alert bar and the overview's capacity plan; the sidebar's stuck
+// badge and the commands view). A mount or a poll joins a request for the same
+// key that is already in flight. A refresh or reload() never joins one: it
+// follows a write, and a request that started before the write can answer with
+// the state before it. Joined views share one parsed object: `data` is read-only.
+const sharedGets = new Map();
+const sharedGet = (key, path, token, fresh) => {
+  const running = sharedGets.get(key);
+  if (running && !fresh) return running;
+  const request = apiJSON(path, token);
+  sharedGets.set(key, request);
+  const done = () => { if (sharedGets.get(key) === request) sharedGets.delete(key); };
+  request.then(done, done);
+  return request;
+};
 const useFetch = (path, token, ms) => {
   const key = path ? `${token}:${path}` : null;
   const [result, setResult] = useState({ key: null, data: null, err: null, loading: false });
   const requestRef = useRef(0);
   const inflightRef = useRef(null);
-  const load = useCallback(() => {
+  // `fresh` is any argument: reload(true) or the pt:admin-refresh event. The
+  // mount and the interval call load() bare.
+  const load = useCallback((fresh) => {
     if (!path) return Promise.resolve();
-    if (inflightRef.current) return inflightRef.current;
+    if (inflightRef.current && !fresh) return inflightRef.current;
     const request = ++requestRef.current;
     const pending = (async () => {
     try {
-      const data = await apiJSON(path, token);
+      const data = await sharedGet(key, path, token, !!fresh);
       if (request !== requestRef.current) return;
       setResult({ key, data, err: null, loading: false });
     } catch (e) {
@@ -623,8 +642,9 @@ const useFetch = (path, token, ms) => {
     return () => { requestRef.current++; inflightRef.current = null; window.removeEventListener('pt:admin-refresh', load); };
   }, [load]);
   useInterval(load, path ? ms : 0);
+  const reload = useCallback(() => load(true), [load]);
   const current = result.key === key ? result : { data: null, err: null, loading: !!path };
-  return { data: current.data, err: current.err, loading: current.loading, reload: load };
+  return { data: current.data, err: current.err, loading: current.loading, reload };
 };
 
 // ── shared pager + paginated fetch hook ──────────────────────────────────
@@ -4537,16 +4557,35 @@ const fmtBytes = (n) => {
 //   'warm'   — chunks pre-fetched in cas-chunks/ but no rootfs yet
 //              (~800 ms materialize then sub-second spawn)
 //   'absent' — neither rootfs nor warmed chunks (full S3 fetch on next spawn)
+// One index per topology.json response (keyed by its hosts array), not a scan of
+// every host's presence list for every template on every render. The tab asks
+// three times per template per render (row, classifyTemplate, coverage), and
+// prod 2026-11-09 had 1,413 templates × 7 hosts × up to 1,286 presence entries:
+// ~40M comparisons per render, which the 3 s poll repeated.
+const _presenceIndexes = new WeakMap();
+const presenceIndex = (hosts) => {
+  let index = _presenceIndexes.get(hosts);
+  if (!index) {
+    index = hosts.map(h => {
+      const entries = h?.metadata?.templatePresence?.templates ?? [];
+      const warmed = h?.metadata?.warmedTemplates;
+      return {
+        rootfs: new Set(entries.filter(e => e?.hasRootfs).map(e => e.name)),
+        warm: new Set(Array.isArray(warmed) ? warmed : []),
+      };
+    });
+    _presenceIndexes.set(hosts, index);
+  }
+  return index;
+};
 const templatePresenceByHost = (template, hosts) => {
   const rootfsPath = template.rootfsPath || '';
   const m = rootfsPath.match(/\/templates\/([^/]+)\/rootfs\.ext4$/);
   const dirName = m ? m[1] : null;
-  return hosts.map(h => {
+  return presenceIndex(hosts).map(p => {
     if (!dirName) return 'absent';
-    const entries = h?.metadata?.templatePresence?.templates ?? [];
-    if (entries.some(e => e.name === dirName && e.hasRootfs)) return 'rootfs';
-    const warmed = h?.metadata?.warmedTemplates ?? [];
-    if (Array.isArray(warmed) && warmed.includes(template.id)) return 'warm';
+    if (p.rootfs.has(dirName)) return 'rootfs';
+    if (p.warm.has(template.id)) return 'warm';
     return 'absent';
   });
 };
@@ -4666,7 +4705,10 @@ const TemplateRow = ({ tpl, hosts, token, onAction }) => {
 };
 
 const TopologyView = ({ token, onCreate, navigate }) => {
-  const { data, err, loading } = useFetch('/internal/admin/topology.json', token, 3000);
+  // 30 s, the server's cache TTL for the template counts (TOPOLOGY_TEMPLATES_TTL_MS).
+  // It was 3 s: prod 2026-11-09, one open tab fetched 260 kB (1.85 MB of JSON)
+  // 20 times a minute while template presence changes on a scale of minutes.
+  const { data, err, loading } = useFetch('/internal/admin/topology.json', token, 30000);
   const [toast, setToast] = useState(null);
   const [filter, setFilter] = useState('active'); // active | all | needs-attention
   useEffect(() => {

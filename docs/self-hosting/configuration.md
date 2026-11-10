@@ -64,6 +64,7 @@ Compose derives these, so `.env` stays short. Set one only to override it.
 | `PT_SIG_PRIVATE_KEY` | Signs snapshots. A new key invalidates every snapshot signed with the old one. |
 | `PT_CACHE_GRANT_PRIVATE_KEY`, `PT_CACHE_GRANT_ACTIVE_KID` | Signs volume gateway grants. Unset, `pt vol ls` and `pt vol cp` are refused. |
 | `PT_SECRETS_KEY` | Encrypts stored credentials. |
+| `PT_SECRETS_PREVIOUS_KEY` | Optional, only while rotating `PT_SECRETS_KEY`: the old key. Rows sealed under it still open; `scripts/backfill-webhook-enc.ts` re-seals the webhook secrets under the new key, then remove it. |
 | `PT_SECRETS_ACTIVE_KID`, `PT_SECRETS_KEY_<KID>` | The org-secret keyring. Keep old kids when you rotate. |
 | `PT_VSOCK_PROXY_TOKEN` | Bearer for the control channel to each host's `:18048`. Copied by the installer. |
 

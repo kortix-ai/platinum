@@ -112,9 +112,9 @@ class Handle(unittest.TestCase):
         fix = lambda n, at: dict(pr(labels=("ready-for-test",), title="fix(x): y", number=n, sha=f"{n:040x}"), updated_at=at)
         prs = [fix(1, recent), fix(2, recent), fix(3, recent), fix(4, recent), pr()]
         states = {p["head"]["sha"]: None for p in prs}
-        self.assertEqual(pdc.regress_room(prs, states), 3)
+        self.assertEqual(pdc.regress_room(prs, states), pdc.REGRESS_INFLIGHT)
         states[prs[0]["head"]["sha"]] = states[prs[1]["head"]["sha"]] = "pending"
-        self.assertEqual(pdc.regress_room(prs, states), 1)                 # the feature never counts
+        self.assertEqual(pdc.regress_room(prs, states), pdc.REGRESS_INFLIGHT - 2)   # the feature never counts
         self.assertTrue(pdc.may_submit(fix(5, old), NOW, 1, recent))       # pushed lately, whatever updated_at says
         self.assertFalse(pdc.may_submit(fix(5, recent), NOW, 0, recent))   # no room
         self.assertFalse(pdc.may_submit(fix(5, recent), NOW, 3, old))      # a head weeks old, though the PR was touched
@@ -160,8 +160,31 @@ class Handle(unittest.TestCase):
         self.assertEqual(g.committed_at(SHA), "2026-11-09T11:00:00Z")
         self.assertIsNone(g.committed_at("f" * 40))
 
+    def test_the_pr_that_waited_longest_gets_a_freed_slot_first(self):
+        # 2026-11-09: newest-first held #3162 for 20 min while newer PRs took every freed slot.
+        import inspect
+        src = inspect.getsource(pdc.main)
+        self.assertIn('sorted(prs, key=lambda p: p.get("updated_at") or "")', src)
+        self.assertNotIn("reverse=True", src)
+        self.assertGreaterEqual(pdc.REGRESS_INFLIGHT, 5)
+
+    def test_a_submit_reads_the_pr_first_so_github_computes_its_merge(self):
+        order = []
+        g, b = FakeGitHub(None), FakeBench(None)
+        g.touch_merge = lambda n: order.append(("read", n))
+        orig = b.submit
+        b.submit = lambda pr, sha, mode="": (order.append(("submit", pr)), orig(pr, sha, mode))
+        pdc.handle(pr(labels=("ready-for-test",), title="fix(x): y"), g, b, NOW, log=lambda *_: None)
+        self.assertEqual(order, [("read", 3107), ("submit", 3107)])
+        calls = []
+        gh = pdc.GitHub.__new__(pdc.GitHub)
+        gh.repo = REPO
+        gh.call = lambda m, path, body=None: calls.append((m, path)) or (200, {})
+        gh.touch_merge(3170)
+        self.assertEqual(calls, [("GET", f"/repos/{REPO}/pulls/3170")])
+
     def test_a_feat_or_perf_title_without_the_label_is_never_submitted(self):
-        # 2026-11-09: the first pass after #3156 queued #1576 … #3029, unlabeled feat/perf PRs 1-6 weeks old.
+        # 2026-11-09: the first pass after #3156 queued #1576 … #3029, unlabeled feat/perf PRs whose heads were last committed 10-16 .. 11-06.
         for current, bench in ((None, None), ("pending", {"state": "none"}), ("pending", {"state": "error", "at": "2026-11-08T00:00:00Z"})):
             g, b = FakeGitHub(current), FakeBench(bench)
             got = pdc.handle(pr(labels=("ready-for-test",), title="perf(host-agent): old"), g, b, NOW, log=lambda *_: None,
@@ -216,6 +239,32 @@ class Handle(unittest.TestCase):
 
 
 GOOD = {"sha": SHA, "state": "success", "description": "gate PASS", "report_url": "https://claude.ai/artifact/x", "at": "2026-11-08T17:59:00Z"}
+
+
+class FollowsBenchHeads(unittest.TestCase):
+    """A head submitted on the bench by hand has no status on GitHub: it is followed, never held (#3194)."""
+
+    def fix(self):
+        return dict(pr(labels=("ready-for-test",), title="chore(env): rotate", number=3194, sha=SHA), updated_at="2026-11-08T12:00:00Z")
+
+    def test_a_queued_hand_submitted_head_is_followed_not_held(self):
+        g, b = FakeGitHub(None), FakeBench({"state": "queued"})
+        self.assertEqual(pdc.handle(self.fix(), g, b, NOW, log=lambda *_: None, current=None, allowed=False), "wait")
+        self.assertEqual(b.submitted, [])                       # not queued a second time
+        self.assertEqual([p[1] for p in g.posted], ["pending"])  # GitHub now shows it in flight
+
+    def test_a_settled_hand_submitted_head_gets_its_result_posted(self):
+        g, b = FakeGitHub(None), FakeBench({"state": "success", "description": "light 163/163", "sha": SHA})
+        self.assertEqual(pdc.handle(self.fix(), g, b, NOW, log=lambda *_: None, current=None, allowed=False,
+                                    report=lambda n, r: "ok"), "post")
+        self.assertEqual([p[1] for p in g.posted], ["pending", "success"])
+        self.assertEqual(g.reruns, 1)
+
+    def test_a_head_the_bench_does_not_know_is_still_held_without_room(self):
+        for bench in (None, {"state": "none"}):
+            g, b = FakeGitHub(None), FakeBench(bench)
+            self.assertEqual(pdc.handle(self.fix(), g, b, NOW, log=lambda *_: None, current=None, allowed=False), "held")
+            self.assertEqual((b.submitted, g.posted), ([], []))
 
 
 class DecideGate(unittest.TestCase):

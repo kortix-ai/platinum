@@ -1,0 +1,209 @@
+{
+ "schema": "platinum.feature-evidence/v1",
+ "feature": "admin-screen-reads",
+ "pr": 3198,
+ "commit": "02cf1021fe31cc09092bd4bfcebe0a47ceefa7d4",
+ "claim": "The admin templates tab stops waiting 14.5-17.9 s on a cold aggregate and polling 1.75 MB every 3 s; compute units and inference stop recomputing on each load; views that read one URL send it once.",
+ "metrics": [
+  {
+   "name": "topology.json wall time on the first open of the templates tab after a quiet minute",
+   "unit": "ms",
+   "before": 14536,
+   "n": 5,
+   "where": "prod",
+   "window": "2026-11-09T19:20Z/PT2H",
+   "source": "headless Chrome over the real admin panel (CDP Network timings, scratch measure.mjs) plus curl -w %{time_total} with the admin token; 5 cold opens took 14.5, 10.8, 17.0, 17.9 and 4.7 s"
+  },
+  {
+   "name": "topology.json response size, raw JSON",
+   "unit": "bytes",
+   "before": 1754098,
+   "after": 1068994,
+   "n": 1,
+   "where_before": "prod",
+   "where_after": "local",
+   "source": "curl --compressed https://api.platinum.dev/internal/admin/topology.json, then the same rows through topologyHostMetadata's projection in python3 (same snapshot)"
+  },
+  {
+   "name": "topology.json response size, gzip",
+   "unit": "bytes",
+   "before": 266006,
+   "after": 174480,
+   "n": 1,
+   "where_before": "prod",
+   "where_after": "local",
+   "source": "gzip -6 of the two JSON bodies above"
+  },
+  {
+   "name": "topology.json requests per minute from one open templates tab",
+   "unit": "requests/min",
+   "before": 18.5,
+   "after": 2,
+   "n_before": 20,
+   "n_after": 1,
+   "where_before": "prod",
+   "where_after": "local",
+   "source": "before: 20 topology.json calls in 65 s of one headless templates tab (CDP Network log); after: useFetch interval 30000 ms in admin-app.tsx"
+  },
+  {
+   "name": "templates query buffers touched (live_sbx, total_sbx, last_used_at for 1,413 templates)",
+   "unit": "buffers",
+   "before": 106722,
+   "after": 24412,
+   "n": 1,
+   "where": "prod",
+   "source": "EXPLAIN (ANALYZE, BUFFERS) of the old and new query in one read-only session (default_transaction_read_only=on), warm"
+  },
+  {
+   "name": "templates query execution time, cold",
+   "unit": "ms",
+   "before": 14536,
+   "after": 5118,
+   "n": 1,
+   "where": "prod",
+   "source": "EXPLAIN (ANALYZE, BUFFERS), read-only: old 14.5 s first open (3,637+ pages from disk), new 5,118.6 ms with 3,637 reads"
+  },
+  {
+   "name": "templates tab presence lookup per render (1,413 templates x 7 hosts, 3 lookups per template)",
+   "unit": "ms",
+   "before": 501.2,
+   "after": 3.4,
+   "n": 7,
+   "where": "bench",
+   "source": "node presence-bench.mjs on the prod topology.json payload, median of 7 renders, old templatePresenceByHost vs presenceIndex (0 of 1,413 templates differ)"
+  },
+  {
+   "name": "sandboxes.json total: the exact count of live sandboxes",
+   "unit": "ms",
+   "before": 837.9,
+   "n": 1,
+   "where": "prod",
+   "source": "EXPLAIN (ANALYZE, BUFFERS) SELECT count(*) FROM sandboxes WHERE deleted_at IS NULL AND org_id != 'org_pool_warm_internal' (70,701 rows, read-only); the page itself 41.4 ms"
+  },
+  {
+   "name": "sandboxes.json?limit=50 wall time on a first load",
+   "unit": "ms",
+   "before": 7514,
+   "n": 1,
+   "where": "prod",
+   "source": "headless Chrome over the real admin panel, compute units screen (CDP Network timings)"
+  },
+  {
+   "name": "inference.json?hours=24 wall time on a first load",
+   "unit": "ms",
+   "before": 2083,
+   "n": 1,
+   "where": "prod",
+   "source": "headless Chrome over the real admin panel, inference screen (CDP Network timings)"
+  },
+  {
+   "name": "capacity-plan.json requests when the overview opens (alert bar + capacity plan view)",
+   "unit": "requests",
+   "before": 2,
+   "after": 1,
+   "n_before": 1,
+   "n_after": 1,
+   "where_before": "prod",
+   "where_after": "local",
+   "source": "before: CDP Network log of one headless overview open (calls 278 ms apart); after: apps/web/test/admin-fetch-lifecycle.test.mjs mounts two views on one URL and counts apiJSON calls"
+  }
+ ],
+ "tests": [
+  {
+   "id": "verify/giga/checks_admin_screens.py::admin.screen_reads",
+   "kind": "giga",
+   "command": "GIGA_TARGETS=targets.json python3 verify/giga/giga.py run --target local --check admin.screen_reads (prod and local targets, each with meta.admin_key_file)",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "FAIL on prod (old code): host metadata carries ['agentInstanceId', 'agentInstanceRegisteredAt', 'buildSlots', ...]; FAIL on a local CP at main's admin.ts with the same seed: metadata carries ['agentInstanceId', 'buildSlots', 'diskUsage']"
+  },
+  {
+   "id": "apps/api/src/adminAnalyticsCache.test.ts: topology.json reads its template counts through cachedAnalytics with a stale window, on the admin pool",
+   "kind": "unit",
+   "command": "cd apps/api && bun test src/adminAnalyticsCache.test.ts",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "the topology.json route body has no cachedAnalytics('admin:topology:templates' call (assertion failed)"
+  },
+  {
+   "id": "apps/api/src/adminAnalyticsCache.test.ts: sandboxes.json bounds its total like every other admin list",
+   "kind": "unit",
+   "command": "cd apps/api && bun test src/adminAnalyticsCache.test.ts",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "the route body still contains SELECT count(*)::int AS count FROM sandboxes"
+  },
+  {
+   "id": "apps/api/src/admin-ui-guards.test.ts: the templates tab polls topology.json no faster than its 30 s server cache; template presence comes from a per-response index",
+   "kind": "unit",
+   "command": "cd apps/api && bun test src/admin-ui-guards.test.ts",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "useFetch interval 3000 < 30000, and templatePresenceByHost contains .some("
+  },
+  {
+   "id": "apps/api/src/adminTopology.test.ts (topologyHostMetadata) and src/adminInferenceRoute.test.ts (live state after the cached value)",
+   "kind": "unit",
+   "command": "cd apps/api && bun test src/adminTopology.test.ts src/adminInferenceRoute.test.ts",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "SyntaxError: Export named 'topologyHostMetadata' / 'inferenceLiveState' not found"
+  },
+  {
+   "id": "apps/api/src/adminTopology.int.test.ts: live, lifetime and last-used counts per template; GET topology.json serves the counts and the trimmed host metadata",
+   "kind": "integration",
+   "command": "cd apps/api && DATABASE_URL=postgres://postgres@127.0.0.1:55432/postgres (postgres:16, both migration lanes) bun test src/adminTopology.int.test.ts",
+   "result": "pass",
+   "fails_without_change": false
+  },
+  {
+   "id": "verify/giga/test_admin_screens.py (local oracle tests for admin.screen_reads)",
+   "kind": "unit",
+   "command": "cd verify/giga && python3 -m unittest test_admin_screens",
+   "result": "pass",
+   "fails_without_change": false
+  },
+  {
+   "id": "apps/web/test/admin-fetch-lifecycle.test.mjs: views that mount on one URL send one request; reload() and the refresh event never take a pre-write answer",
+   "kind": "unit",
+   "command": "cd apps/web && bun test test/admin-fetch-lifecycle.test.mjs",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "main's useFetch: 2 requests for one URL (expected 1) in both new tests; a mutant that coalesces but lets reload() join fails the second test (expected 2 requests, received 1)"
+  }
+ ],
+ "eval": [
+  {
+   "kind": "bench",
+   "commit": "7c14081735187acc67ccc4923354131641de46af",
+   "result": "pass",
+   "detail": "templates tab presence lookup 501.2 -> 3.4 ms per render (median of 7) on the prod topology.json payload, identical answers for all 1,413 templates",
+   "source": "node presence-bench.mjs <prod topology.json> with the old and new templatePresenceByHost from admin-app.tsx"
+  },
+  {
+   "kind": "giga",
+   "commit": "7c14081735187acc67ccc4923354131641de46af",
+   "result": "pass",
+   "detail": "admin.screen_reads PASS against a local control plane at this commit (Bun 1.4.2, Postgres 16 with both migration lanes, a seeded host whose raw metadata carries agentInstanceId, buildSlots and a no-rootfs presence entry); the same run at main's admin.ts FAILs",
+   "source": "giga.py run --target local --check admin.screen_reads (runs 20261109T200620-f9925c pass, 20261109T200635-0c3248 fail at main)"
+  }
+ ],
+ "not_measured": [
+  {
+   "what": "admin.screen_reads on Development",
+   "why": "Development deploys from main, so it runs after the merge; recorded then as a live-dev eval"
+  },
+  {
+   "what": "the pre-prod gate on this head",
+   "why": "the change touches admin read paths only (no create, resume or volume path the gate times); a live-dev run follows the merge"
+  },
+  {
+   "what": "after-deploy wall times of topology.json, sandboxes.json and inference.json on prod",
+   "why": "they reach prod with the next promotion; measure with the same headless-panel run over all 24 screens"
+  }
+ ],
+ "rollback": "git revert of the PR's commits (no migration, no config); the routes return to per-request reads and the tab to a 3 s poll",
+ "links": [
+  "https://github.com/kortix-ai/platinum/pull/3198"
+ ]
+}
