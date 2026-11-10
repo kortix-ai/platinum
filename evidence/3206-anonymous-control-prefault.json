@@ -1,7 +1,7 @@
 {
   "schema": "platinum.feature-evidence/v1",
   "feature": "anonymous-control-prefault",
-  "pr": 3205,
+  "pr": 3206,
   "commit": "fc3a34f0504ad4dfa1856c3c8dadbc14977d168d",
   "claim": "Parallel anonymous control-page population reduced guest readiness by 2.7% across three paired twin runs with eager locking retained.",
   "metrics": [
@@ -64,7 +64,7 @@
     {
       "kind": "bench",
       "commit": "fc3a34f0504ad4dfa1856c3c8dadbc14977d168d",
-      "detail": "Three interleaved solo guest pairs kept at readiness gain 2.7% ±1.1%, create host held and failures zero. Candidate cold-load and warm resume each verified 6/6 with zero failures.",
+      "detail": "Three interleaved solo guest pairs kept at readiness gain 2.7% \u00b11.1%, create host held and failures zero. Candidate cold-load and warm resume each verified 6/6 with zero failures.",
       "source": "climb g-reduce-create-guest-boot-2/x6; bench result 20261110T083110-fc3a34f0504a-24640; bench detail 20261110T091944-fc3a34f0504a-2184",
       "result": "pass"
     },
