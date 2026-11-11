@@ -192,6 +192,9 @@ describe('POST /v1/sandboxes with a host pool', () => {
       const res = await create({ template: t });
       expect(res.status, await res.clone().text()).toBe(503);
       const r = await res.json() as any;
+      // Fenced out by pool, not short of anything: no resource is named.
+      expect(r.code).toBe('capacity');
+      expect(r.resource).toBeUndefined();
       expect(r.error).toBe('no capacity');
       expect(r.pinned_host).toBe(FAST_HOST);
       expect(r.excluded_hosts).toBeUndefined();
@@ -213,6 +216,8 @@ describe('POST /v1/sandboxes with a host pool', () => {
     const strict = await create({ template: t, pool: FAST, pool_fallback: 'none' });
     expect(strict.status, await strict.clone().text()).toBe(503);
     const r = await strict.json() as any;
+    expect(r.code).toBe('capacity');
+    expect(r.resource).toBeUndefined();
     expect(r.error).toBe('no capacity');
     expect(r.pool).toBe(FAST);
     expect(r.pool_fallback).toBe('none');

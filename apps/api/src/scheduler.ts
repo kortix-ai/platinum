@@ -349,8 +349,22 @@ export function capacityShortfall(excluded: Array<{ reason: string }>): Capacity
   return best;
 }
 
-/** The human text of a create's capacity 503; every one still starts "no capacity". */
-export function noCapacityMessage(shortfall: CapacityShortfall | null): string {
+/**
+ * The human text of a create's capacity 503; every one still starts "no capacity".
+ * A pinned create (a template that lives on one host) is judged on that host
+ * alone, so "no host has" would overstate it: it names the pinned host instead.
+ */
+export function noCapacityMessage(shortfall: CapacityShortfall | null, pinned = false): string {
+  const pin = 'on the host this template is pinned to';
+  if (pinned) switch (shortfall) {
+    case 'ram': return `no capacity: not enough free memory (RAM) ${pin}`;
+    case 'cpu': return `no capacity: not enough free vCPU ${pin}`;
+    case 'disk': return `no capacity: not enough free disk ${pin}`;
+    case 'gpu': return `no capacity: no free GPU ${pin}`;
+    case 'volume_hosts': return 'no capacity: the host this template is pinned to cannot mount these volumes';
+    case 'hosts_unavailable': return 'no capacity: the host this template is pinned to is not accepting new sandboxes right now';
+    default: return 'no capacity';
+  }
   switch (shortfall) {
     case 'ram': return 'no capacity: no host has enough free memory (RAM) for this sandbox';
     case 'cpu': return 'no capacity: no host has enough free vCPU for this sandbox';

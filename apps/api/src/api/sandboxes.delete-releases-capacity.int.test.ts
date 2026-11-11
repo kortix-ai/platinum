@@ -82,6 +82,7 @@ dbTest('the first create takes the host\'s only slot; the second is refused for 
   const refusal = await second.json() as any;
   expect(refusal.code).toBe('capacity');
   expect(refusal.resource).toBe('ram');
+  expect(refusal.error).toBe('no capacity: no host has enough free memory (RAM) for this sandbox');
   // The caller learns WHAT ran out, not which hosts or their counters.
   expect(refusal.excluded_hosts).toBeUndefined();
   expect(JSON.stringify(refusal)).not.toContain(HOST);

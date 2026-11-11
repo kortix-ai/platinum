@@ -104,7 +104,9 @@ dbTest('a PINNED template whose host is FULL is refused with pinned_host, never 
   const res = await create(PINNED);
   expect(res.status, await res.clone().text()).toBe(503);
   const body = await res.json() as any;
-  expect(body.error).toBe('no capacity');
+  expect(body.code).toBe('capacity');
+  expect(body.resource).toBe('ram');
+  expect(body.error).toBe('no capacity: not enough free memory (RAM) on the host this template is pinned to');
   expect(body.pinned_host).toBe(A);
   const onB = await pg!`SELECT count(*)::int AS n FROM sandboxes WHERE org_id = ${ORG} AND template_id = ${PINNED} AND host_id = ${B}`;
   expect(onB[0].n).toBe(0);
