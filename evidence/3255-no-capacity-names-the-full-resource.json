@@ -60,7 +60,7 @@
     {
       "id": "apps/api/src/api/sandboxes*.int.test.ts, scheduler*.int.test.ts, *pool*.int.test.ts",
       "kind": "integration",
-      "command": "cd apps/api && bun test <file>, one file per process over 79 files: 684 pass, 6 fail; the 6 fail identically with the product change reverted (delete-commit timezone, env-hot-path, two *.full.int tests needing bun 1.4.2 locally)",
+      "command": "cd apps/api && bun test FILE, one file per process, over the 79 files matching src/api/sandboxes*.int.test.ts, src/scheduler*.int.test.ts, src/*pool*.int.test.ts: 684 pass, 6 fail; the 6 fail identically with the product change reverted (delete-commit timezone, env-hot-path, two *.full.int tests needing bun 1.4.2 locally)",
       "result": "pass",
       "fails_without_change": false
     }
@@ -72,8 +72,8 @@
       "why": "not deployed: the owner merges and deploys; a combined rig run with the stacked PR is in progress and is not a run of this commit alone"
     },
     {
-      "what": "dynamic test of the resource field on the lane",
-      "why": "one request cannot provoke a capacity 503 on the lane: the largest allowed shape (65536 MB) fits a lane host and the org pool refuses with 429 first; the fill checks (load, load_cp, load_pressure, account.capacity_predicts_placement) read resource on the stacked branch"
+      "what": "a run of the dynamic test verify/giga/checks_errors.py::errors.capacity_refusal_names_resource",
+      "why": "the check is registered in this PR (a 1-GPU create while /v1/gpu/capacity reports 0 free must be 503 code capacity, resource gpu) but has not run: the lane run is submitted by the bench on its own and has not happened on this head; it skips on an org without GPU access (403 before placement)"
     },
     {
       "what": "how often prod capacity 503s name each resource",
