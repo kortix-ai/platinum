@@ -149,6 +149,15 @@ OUT=$(brun --source-version nope); RC=$?
 [ $RC -ne 0 ] && printf '%s' "$OUT" | grep -q -- "--source-version: must be git:<12 hex digits>" \
   && pass "a malformed --source-version is refused" || fail "exit $RC: $OUT"
 
+# ── A source tree without .git (an extracted tarball) ────────────────────
+NG="$T/nogit"; mkdir -p "$NG"; git -C "$SRC" archive main | tar -x -C "$NG"
+OUT=$(PATH="$BIN:$PATH" bash "$HERE/compose/install.sh" --dir "$NG" --yes --build --source-version git:abcdef012345 --domain api.test.example --email me@corp.test --private-ip 10.0.0.5 </dev/null 2>&1); RC=$?
+[ $RC -eq 0 ] && [ "$(envv PT_VERSION "$NG/infra/compose/.env")" = git:abcdef012345 ] \
+  && pass "a non-git source tree is used as it is" || fail "exit $RC: $OUT"
+NG2="$T/other"; mkdir -p "$NG2"; echo x > "$NG2/file"
+OUT=$(PATH="$BIN:$PATH" bash "$HERE/compose/install.sh" --dir "$NG2" --yes --domain api.test.example --email me@corp.test </dev/null 2>&1); RC=$?
+[ $RC -ne 0 ] && printf '%s' "$OUT" | grep -q "not a Platinum checkout or source tree" && pass "any other non-empty directory is refused" || fail "exit $RC: $OUT"
+
 # ── Refusals ──────────────────────────────────────────────────────────────
 OUT=$(PATH="$BIN:$PATH" bash "$HERE/compose/install.sh" --dir "$T/fresh" --yes --domain api.test.example </dev/null 2>&1); RC=$?
 [ $RC -ne 0 ] && printf '%s' "$OUT" | grep -q -- "--email is required" && pass "a first run without --email is refused" || fail "exit $RC: $OUT"
