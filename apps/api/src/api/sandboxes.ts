@@ -5729,10 +5729,14 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     }
 
     if (outcome.kind === 'no_capacity') {
-      // Say which ready hosts were skipped and why. "no capacity" is the same
-      // answer whether the fleet is full or a healthy host is cordoned, and the
-      // second case sends an operator looking for a resource problem that does
-      // not exist. Best-effort; a diagnostic failure preserves the 503.
+      // Record which ready hosts were skipped and why. "no capacity" is the
+      // same answer whether the fleet is full or a healthy host is cordoned,
+      // and the second case sends an operator looking for a resource problem
+      // that does not exist. Best-effort; a diagnostic failure preserves the
+      // 503. The per-host list goes to the audit record (the admin capacity
+      // view reads it there), never to the caller: it names hosts and carries
+      // their allocation counters, i.e. every tenant's aggregate usage. The
+      // caller gets `resource`, the one answer derived from it.
       const excluded = await placementExclusions(effectiveRegion, db, {
         cpu: body.cpu, ramMb: body.ram_mb, diskGb: placeDiskGb, gpus: body.gpus,
         pinnedHostId: outcome.pinnedHostId,
@@ -5766,7 +5770,6 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
         // pool is full", not as "the fleet is full".
         ...(reqPool ? { pool: reqPool, pool_fallback: reqPoolFallback } : {}),
         ...(mountNeeds.minVolV ? { requires_volume_host: true, ...(mountNeeds.minVolChunkV ? { requires_vol_chunk_v: mountNeeds.minVolChunkV } : {}) } : {}),
-        ...(excluded.length ? { excluded_hosts: excluded } : {}),
       }, 503);
     }
 
