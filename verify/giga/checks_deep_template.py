@@ -355,7 +355,7 @@ def edit_defaults(ctx):
     """PATCH version/defaults on a ready template: the answer and GET reflect it, a sandbox already
     running from it keeps its shape and template, a new defaults-only create gets the new default,
     DELETE refuses while sandboxes use it (template_in_use), bad PATCH bodies are 400; materialize
-    and prepare answer their contracts (repeat materialize reuses the in-flight command)."""
+    and prepare answer their contracts (a repeat while one is in flight queues nothing)."""
     tid, name = shared_template(ctx)
     bad = []
     code, d0, _ = ctx.req("GET", f"/v1/templates/{tid}")
@@ -389,17 +389,23 @@ def edit_defaults(ctx):
             code, b, _ = ctx.req("PATCH", f"/v1/templates/{tid}", body, retry_503=False)
             err_ok(bad, f"PATCH {what}", code, b, {400})
 
-        cmds = []
+        # The contract is `queued`: a repeat while a materialization is in flight queues nothing (0).
+        # Its command_id is NOT stable: templatePrewarm warms the template host by host, one command
+        # at a time, so a repeat may report the next host's in-flight command (lane 2026-11-11 14:46:
+        # cmd_01M75H5V9JB3 then cmd_01M75H5VHSAV on another host, both answers queued=0, and the old
+        # id comparison failed the release gate on a correct API).
+        answers = []
         for i in range(2):
             t0 = clock()
             code, b, _ = ctx.req("POST", f"/v1/templates/{tid}/materialize", {}, timeout=60, retry_503=False)
             ctx.time("materialize_answer", (clock() - t0) * 1000)
             if code not in (200, 202) or (b or {}).get("template_id") != tid or "status" not in (b or {}):
                 bad.append(f"materialize #{i + 1}: {code} {str(b)[:160]}")
-            elif code == 202:
-                cmds.append((b or {}).get("command_id"))
-        if len(cmds) == 2 and cmds[0] and cmds[1] and cmds[0] != cmds[1]:
-            bad.append(f"a repeated materialize queued a second command ({cmds[0]} then {cmds[1]})")
+            else:
+                answers.append((code, (b or {}).get("queued"), (b or {}).get("command_id")))
+        if len(answers) == 2 and answers[0][0] == 202 and answers[1][1] not in (0, None):
+            bad.append(f"a repeated materialize queued another command while one was in flight "
+                       f"({answers[0][2]} queued={answers[0][1]}, then {answers[1][2]} queued={answers[1][1]})")
         code, b, _ = ctx.req("POST", f"/v1/templates/{tid}/prepare", {"region": "eu-west"}, timeout=60, retry_503=False)
         if code == 200:
             if (b or {}).get("template_id") != tid or (b or {}).get("state") != "ready":
