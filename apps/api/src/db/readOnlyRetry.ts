@@ -221,8 +221,9 @@ function hedged<T>(attempt: () => Promise<T>, what: StatementLabel, pure: () => 
 // fails now instead of after the kernel's retransmits.
 //
 // Only when it is provably not working: nothing received on it for HEDGE_MS, the
-// first send still unanswered, and the server reports that backend `idle` or
-// gone. `active` is a slow statement ahead of ours, never ended. No answer from
+// first send still unanswered, and the server reports that backend `idle`, gone,
+// or `active` waiting on Client/ClientRead (mid-statement, waiting for the rest
+// of it from us). Any other `active` is a slow statement ahead of ours, never ended. No answer from
 // the server within SILENT_CHECK_MS, any other state, or a byte arriving
 // meanwhile: left alone.
 //
@@ -262,9 +263,19 @@ export async function recycleSilent(client: any, q: any, since: number, unanswer
     ]);
     if (rows === null) { silentStats.inconclusive++; left('the server did not answer the check'); return; }
     const state = rows[0]?.state;   // no row: the backend is gone
-    if (state !== undefined && state !== 'idle') {
+    const r0 = rows[0] ?? {};
+    // `active` waiting on Client/ClientRead is not a slow statement ahead of ours: the server is in the middle of
+    // a statement and waits for the rest of it from us (the Bind/Execute/Sync after a Describe, or the tail of a
+    // pipelined write) while this side has heard nothing for HEDGE_MS. The bytes are lost one way or the other,
+    // and TCP's retransmit backoff decides when they move again. Prod 2026-11-11 17:50-17:54: backends 1924472
+    // (UPDATE volume_commits) and 1924407 (INSERT billing_events) sat exactly so, quiet 117 s, left alone here,
+    // while 87 GET /v1/sandboxes/:id queued behind them and answered after 40-227 s; the zombie reaper ends the
+    // same state server-side only after 60 s (db/zombieBackends.ts). Ending the socket is safe for the same reason
+    // as an idle one: lostBackends.ts terminates the backend at once, so its statement, uncommitted without its
+    // Sync, rolls back, pure reads re-run elsewhere, and a write fails now instead of minutes from now.
+    const stuckSend = state === 'active' && r0.wait_event_type === 'Client' && r0.wait_event === 'ClientRead';
+    if (state !== undefined && state !== 'idle' && !stuckSend) {
       silentStats.busy++;
-      const r0 = rows[0] ?? {};
       const wait = r0.wait_event ? `, waiting on ${r0.wait_event_type}/${r0.wait_event}` : '';
       const ran = r0.ms != null ? `, ${r0.ms}ms into` : '';
       left(`the server reports it ${state}${wait}${ran}: ${r0.q ?? '?'}`);
@@ -274,7 +285,9 @@ export async function recycleSilent(client: any, q: any, since: number, unanswer
     if (quietFor() < hedge.ms) { silentStats.answered++; left('bytes arrived on it'); return; }
     if (conn.destroySilent()) {
       silentStats.recycled++;
-      console.warn(`[db.silent] backend ${pid} is ${state ?? 'gone'} on the server, and its connection here received ` +
+      const where = stuckSend ? `active on the server waiting for the rest of its statement (Client/ClientRead, ${r0.ms ?? '?'}ms into: ${r0.q ?? '?'})`
+        : `${state ?? 'gone'} on the server`;
+      console.warn(`[db.silent] backend ${pid} is ${where}, and its connection here received ` +
         `nothing for ${Math.round(quietFor())}ms: closed, its statements re-run or failed ` +
         `(checked=${silentStats.checked}, recycled=${silentStats.recycled})`);
     }

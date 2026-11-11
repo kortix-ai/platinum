@@ -561,6 +561,31 @@ describe('a hedge that wins ends the first send\'s connection when the server sa
     expect(lines.join('\n')).toContain('the server reports it active, waiting on Lock/transactionid, 7210ms into: UPDATE sandboxes SET state = $1 WHERE id = $2');
   });
 
+  test('active on the server but waiting on Client/ClientRead: our statement never arrived whole, the socket is ended', async () => {
+    // Prod 2026-11-11 17:52:44: backend 1924472 `active` / ClientRead on an UPDATE volume_commits, its socket quiet
+    // for 117 s, was left alone, and 87 GETs queued behind it answered after 40-227 s.
+    const c = conn(0);
+    const lines: string[] = [];
+    const warn = console.warn; console.warn = (...a: unknown[]) => { lines.push(a.join(' ')); };
+    try {
+      await recycleSilent(checker([{ state: 'active', wait_event_type: 'Client', wait_event: 'ClientRead', ms: 1437,
+        q: 'update "volume_commits" set "meta_flushed" = $1 where "volume_commits"."id" = $2' }]), stuck(c), performance.now());
+    } finally { console.warn = warn; }
+    expect(c.destroyed).toBe(1);
+    expect(silentStats.recycled).toBe(1);
+    expect(silentStats.busy).toBe(0);
+    expect(lines.join('\n')).toContain('active on the server waiting for the rest of its statement (Client/ClientRead, 1437ms into: update "volume_commits"');
+  });
+
+  test('active and waiting on anything else (a lock, ClientWrite): still a statement at work, left alone', async () => {
+    for (const [type, ev] of [['Lock', 'transactionid'], ['Client', 'ClientWrite'], ['IO', 'DataFileRead']]) {
+      const c = conn(0);
+      await quiet(() => recycleSilent(checker([{ state: 'active', wait_event_type: type, wait_event: ev }]), stuck(c), performance.now()));
+      expect(c.destroyed).toBe(0);
+    }
+    expect(silentStats.busy).toBe(3);
+  });
+
   test('active on the server (a slow statement ahead): left alone', async () => {
     const c = conn(0);
     await recycleSilent(checker([{ state: 'active' }]), stuck(c), performance.now());
