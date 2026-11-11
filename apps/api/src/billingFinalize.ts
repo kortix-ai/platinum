@@ -870,7 +870,12 @@ export async function finalizeInterval(args: {
              -- settlement of one watermark in one transaction look exactly like
              -- a build that cannot stamp at all, and the fence refuses it.
              seg_writer_at         = clock_timestamp(),` : sql``;
-    const claimed = await tx.execute(sql`
+    // Only an owning accumulator-only flush can carry the claim with its
+    // terminal batch: no event INSERT or caller SAVEPOINT consumes its reply.
+    // The watermark lock above fixes the next version; a server-side assertion
+    // below MUST abort a refused/altered claim before any speculative plan runs.
+    const batchClaim = !args.tx && accWrite && !sinks.rows;
+    const claimQuery = sql`
       UPDATE sandbox_billing_watermark
          SET billed_through = GREATEST(billed_through, ${newCompute}::timestamptz),
              storage_billed_through = GREATEST(COALESCE(storage_billed_through, billed_through), ${newStorage}::timestamptz),${accSet}
@@ -884,9 +889,11 @@ export async function finalizeInterval(args: {
          AND billed_through = ${String(wm.billed_txt)}::timestamptz
          AND finalized_at IS NULL${accWrite ? sql` AND open_ver = ${observedOpenVer}` : sql``}
        RETURNING sandbox_id, open_ver
-    `) as any[];
-    // Lost the race. Roll back rather than write rows against a stale interval.
-    if (claimed.length === 0) return NONE;
+    `;
+    const claimed = batchClaim ? [] : await tx.execute(claimQuery) as any[];
+    // The batched path asserts its claim on the server before writes/COMMIT.
+    // All other callers retain their historical lost-race behavior.
+    if (!batchClaim && claimed.length === 0) return NONE;
 
     // An events-mode resume still has to close a segment opened by a prior dual
     // generation. The ordinary segment planner is inactive in events mode, and
@@ -946,7 +953,7 @@ export async function finalizeInterval(args: {
           prices: { cpu: prices.cpu, ram: prices.ram, storage: prices.storage },
         }),
         billable,
-        newOpenVer: Number(claimed[0]?.open_ver ?? 0),
+        newOpenVer: batchClaim ? observedOpenVer + 1 : Number(claimed[0]?.open_ver ?? 0),
         // Resolved once, from the same config generation as `sinks` above. A
         // delayed flush -- one whose endAt was captured before the cutover but
         // which settles after it -- must not extend a segment across the
@@ -960,8 +967,8 @@ export async function finalizeInterval(args: {
       // actually asks of a closed segment is whether the sandbox is gone.
       if (terminal) for (const c of plan.close) c.reason = 'delete';
       if (!args.tx && !sinks.rows) {
-        // The locked claim has won. Server-side count guards make a mismatch
-        // abort before the COMMIT sent behind this plan and its settlement tail.
+        // The locked claim leads this same batch when batchClaim is set.
+        // Count/version and plan guards abort before its terminal COMMIT.
         terminalPlanQueries = guardedSegmentPlanQueries([plan]);
       } else {
         await applySegmentPlans(tx, [plan]);
@@ -1017,8 +1024,8 @@ export async function finalizeInterval(args: {
     // outbox statement, so a caller's SAVEPOINT can roll the whole flush back.
     let keys: string[];
     if (!args.tx) {
-      // Only the transaction OWNER may end it here. Segment-plan checks have
-      // succeeded or run server-side before COMMIT; no helper queries remain. Prebuild the unchanged
+      // Only the transaction OWNER may end it here. Claim and segment-plan
+      // checks have succeeded or run server-side before COMMIT. Prebuild the
       // final SQL and carry COMMIT in its flight; send drains every answer and
       // refuses an aborted COMMIT. No transaction work may follow this batch.
       const close = closeKinds.length
@@ -1026,7 +1033,12 @@ export async function finalizeInterval(args: {
           { sandboxIds: [spec.sandboxId], kinds: closeKinds }) : null;
       const batch = settlementBatch(owedRows);
       keys = batch.keys;
-      await tx.send([...terminalPlanQueries, ...(close ? [close] : []), ...batch.queries], { commit: true });
+      const guardedClaim = batchClaim ? [sql`
+        WITH changed AS (${claimQuery})
+        SELECT 1 / CASE WHEN count(*) = 1
+          AND coalesce(bool_and(open_ver = ${observedOpenVer + 1}), false)
+          THEN 1 ELSE 0 END AS checked FROM changed`] : [];
+      await tx.send([...guardedClaim, ...terminalPlanQueries, ...(close ? [close] : []), ...batch.queries], { commit: true });
     } else {
       // A caller retains its SAVEPOINT and owns the eventual outer COMMIT,
       // even when its transaction happens to have a send method of its own.
