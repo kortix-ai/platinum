@@ -41,6 +41,9 @@ describe('format 2 placement', () => {
     expect(noCapacityMessage('volume_hosts')).toBe('no capacity on a host that can mount these volumes');
     expect(capacityShortfall([])).toBeNull();
     expect(noCapacityMessage(null)).toBe('no capacity');
+    // A pinned create was judged on its one host: the message says so.
+    expect(noCapacityMessage('ram', true)).toBe('no capacity: not enough free memory (RAM) on the host this template is pinned to');
+    expect(noCapacityMessage(null, true)).toBe('no capacity');
   });
 });
 
