@@ -48,7 +48,7 @@ jobs:
   gate:
     # A by-hand run always cuts. The gate fails open: if it errors, `cut` runs.
     if: github.event_name != 'workflow_dispatch'
-    runs-on: ubuntu-latest
+    runs-on: ${{ vars.CI_RUNNER_S || 'ubuntu-latest' }}
     timeout-minutes: 5
     permissions:
       contents: read

@@ -30,7 +30,7 @@ jobs:
   # Not named `gate`: tests.yml's `gate` is the main ruleset's required check.
   controller:
     if: vars.PR_DYNAMIC_CONTROLLER == 'on' || vars.RELEASE_GATE_CONTROLLER == 'on'
-    runs-on: ubuntu-latest
+    runs-on: ${{ vars.CI_RUNNER_S || 'ubuntu-latest' }}
     timeout-minutes: 10
     permissions:
       contents: read
