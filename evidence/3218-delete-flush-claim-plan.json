@@ -60,6 +60,10 @@
     {
       "what": "Candidate-deployed live latency and full pre-production gate",
       "why": "Development runner tests committed checks against main. Candidate effect is established by deterministic bench round-trip counts; no production measurement performed."
+    },
+    {
+      "what": "Incremental performance after merging main 12ff816dfaae (PR #3230)",
+      "why": "Main now carries server-guarded segment plans in the settlement COMMIT batch. The merge preserves main billingFinalize.ts byte-for-byte; the original speculative claim/plan implementation and its overlap-specific test are superseded. Above counts and fails-without-change evidence describe b09a2451ace7 only, not a new gain over current main. The retained claim tests cover zero-row claim, guarded batching, rollback, retry and concurrency."
     }
   ],
   "rollback": "Revert b09a2451ace7df6f48427ea4fd8c462c17143191 then 8e4738d7170c20cb093f1f8938e2b24f85d9c592; no migrations or configuration changes."

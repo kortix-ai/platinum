@@ -1,4 +1,4 @@
-// Owned accumulator flushes overlap claim/plan answers, never their commit.
+// Claim fencing remains safe with main's server-guarded terminal plan batch.
 import { beforeAll, afterAll, expect, spyOn } from 'bun:test';
 import type postgres from 'postgres';
 import { dbTest, intPg, DB_READY } from './test/integration';
@@ -48,7 +48,7 @@ function deferred() {
 const isClaim = (text: string) => /UPDATE sandbox_billing_watermark\s+SET billed_through/.test(text);
 const isPlan = (text: string) => /(?:INSERT INTO|UPDATE) billing_usage_segments/.test(text);
 
-dbTest('owned accumulator sends plan before claim answer and drains both before COMMIT', async () => {
+dbTest('owned accumulator waits for claim before sending the guarded terminal plan batch', async () => {
   const args = await fixture(), release = deferred(), claimed = deferred(), planned = deferred();
   const transaction = db.transaction.bind(db);
   let returned = false;
@@ -57,8 +57,11 @@ dbTest('owned accumulator sends plan before claim answer and drains both before 
       if (prop === 'execute') return (q: SQL) => {
         const text = tx.dialect.sqlToQuery(q).sql, run = tx.execute(q);
         if (isClaim(text)) { claimed.resolve(); return run.then(async (r: any) => { await release.promise; return r; }); }
-        if (isPlan(text)) planned.resolve();
         return run;
+      };
+      if (prop === 'send') return (queries: SQL[], opts: any) => {
+        if (opts?.commit && queries.some(q => isPlan(tx.dialect.sqlToQuery(q).sql))) planned.resolve();
+        return target.send(queries, opts);
       };
       const v = Reflect.get(target, prop); return typeof v === 'function' ? v.bind(target) : v;
     },
@@ -68,16 +71,18 @@ dbTest('owned accumulator sends plan before claim answer and drains both before 
     pending = finalizeInterval(args).then(r => { returned = true; return r; });
     await claimed.promise;
     const sent = await Promise.race([planned.promise.then(() => true), Bun.sleep(300).then(() => false)]);
-    expect(sent, 'segment plan waited for claim answer: extra DELETE database round trip').toBe(true);
+    expect(sent, 'a plan must not commit before the watermark claim is known to have won').toBe(false);
     expect(returned).toBe(false);
     const [wm] = await pg`SELECT finalized_at FROM sandbox_billing_watermark WHERE sandbox_id=${args.spec.sandboxId}`;
     expect(wm.finalized_at).toBeNull();
   } finally { release.resolve(); await pending; spy.mockRestore(); }
+  expect(await Promise.race([planned.promise.then(() => true), Bun.sleep(300).then(() => false)]),
+    'the successful claim must send its guarded plan with the terminal batch').toBe(true);
   const [wm] = await pg`SELECT finalized_at FROM sandbox_billing_watermark WHERE sandbox_id=${args.spec.sandboxId}`;
   expect(wm.finalized_at).not.toBeNull();
 });
 
-for (const fault of ['claim', 'plan', 'sql'] as const) dbTest(`owned accumulator ${fault} failure rolls back speculative writes and permits retry`, async () => {
+for (const fault of ['claim', 'plan', 'sql'] as const) dbTest(`owned accumulator ${fault} failure leaves no settlement and permits retry`, async () => {
   const args = await fixture(), id = args.spec.sandboxId;
   const [before] = await pg`SELECT billed_through::text AS at, open_ver FROM sandbox_billing_watermark WHERE sandbox_id=${id}`;
   const table = fault === 'plan' ? 'billing_usage_segments' : 'sandbox_billing_watermark';
@@ -87,13 +92,17 @@ for (const fault of ['claim', 'plan', 'sql'] as const) dbTest(`owned accumulator
     IF NEW.sandbox_id = '${id}' THEN ${fault === 'sql' ? "RAISE EXCEPTION 'claim SQL fault' USING ERRCODE = '22012';" : 'RETURN NULL;'} END IF;
     RETURN NEW; END $$`);
   await pg.unsafe(`CREATE TRIGGER ${fn} BEFORE ${op} ON ${table} FOR EACH ROW EXECUTE FUNCTION ${fn}()`);
-  let error: any;
-  try { await finalizeInterval(args); } catch (e) { error = e; }
+  let error: any, result: any;
+  try { result = await finalizeInterval(args); } catch (e) { error = e; }
   finally { await pg.unsafe(`DROP TRIGGER ${fn} ON ${table}`); await pg.unsafe(`DROP FUNCTION ${fn}()`); }
-  expect(error, 'lost pipelined claim must reject, never commit a speculative plan').toBeDefined();
-  if (fault === 'claim') expect(String(error)).toContain('pipelined flush claim did not win');
-  if (fault === 'plan') expect(String(error)).toContain('segment open touched');
-  if (fault === 'sql') expect(error.cause?.code ?? error.code).toBe('22012');
+  if (fault === 'claim') {
+    // Main defers every plan write until the claim's answer. A zero-row claim
+    // can therefore return NONE safely rather than roll back speculation.
+    expect(error).toBeUndefined(); expect(result.billed).toBe(false);
+    expect(result.settlement).toBeNull();
+  } else {
+    expect(error).toBeDefined(); expect(error.cause?.code ?? error.code).toBe('22012');
+  }
   const [after] = await pg`SELECT finalized_at, billed_through::text AS at, open_ver FROM sandbox_billing_watermark WHERE sandbox_id=${id}`;
   expect(after.at).toBe(before.at); expect(after.open_ver).toBe(before.open_ver); expect(after.finalized_at).toBeNull();
   for (const table of ['billing_usage_segments', 'billing_events', 'billing_settlement_outbox']) {
@@ -116,7 +125,10 @@ for (const fault of ['accumulate', 'close'] as const) dbTest(`${fault} row-count
   await pg.unsafe(`CREATE FUNCTION ${fn}() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN
     IF NEW.sandbox_id = '${id}' AND ${condition} THEN RETURN NULL; END IF; RETURN NEW; END $$`);
   await pg.unsafe(`CREATE TRIGGER ${fn} BEFORE UPDATE ON billing_usage_segments FOR EACH ROW EXECUTE FUNCTION ${fn}()`);
-  try { await expect(finalizeInterval(next)).rejects.toThrow(`segment ${fault} touched`); }
+  try {
+    let error: any; try { await finalizeInterval(next); } catch (e) { error = e; }
+    expect(error).toBeDefined(); expect(error.cause?.code ?? error.code).toBe('22012');
+  }
   finally { await pg.unsafe(`DROP TRIGGER ${fn} ON billing_usage_segments`); await pg.unsafe(`DROP FUNCTION ${fn}()`); }
   const after = await pg`SELECT * FROM billing_usage_segments WHERE sandbox_id=${id} ORDER BY id`;
   expect([...after]).toEqual([...before]);

@@ -37,7 +37,7 @@
 import { db } from './db/client';
 import { pipelinedTransaction } from './db/pipeline';
 import { planSegments, settlementsFromRows, parseBoundaryText, type OpenSegment } from './billingSegments';
-import { applySegmentPlans, closeOpenSegments, closeOpenSegmentsQuery } from './billingSegmentWriter';
+import { applySegmentPlans, closeOpenSegments, closeOpenSegmentsQuery, guardedSegmentPlanQueries } from './billingSegmentWriter';
 import { billingEvents } from './db/schema';
 import { sql } from 'drizzle-orm';
 import { ulid } from 'ulid';
@@ -870,10 +870,42 @@ export async function finalizeInterval(args: {
              -- settlement of one watermark in one transaction look exactly like
              -- a build that cannot stamp at all, and the fence refuses it.
              seg_writer_at         = clock_timestamp(),` : sql``;
-    // The watermark is locked for this whole transaction, so its winning
-    // UPDATE increments open_ver by exactly one. Build the pure plan before
-    // sending any writes; its assertions still have to pass before COMMIT.
-    const segmentPlan = accWrite ? (() => {
+    const claimed = await tx.execute(sql`
+      UPDATE sandbox_billing_watermark
+         SET billed_through = GREATEST(billed_through, ${newCompute}::timestamptz),
+             storage_billed_through = GREATEST(COALESCE(storage_billed_through, billed_through), ${newStorage}::timestamptz),${accSet}
+             -- finalized_at is stamped with now(), NOT endAt: endAt can legitimately
+             -- be an old stopped_at (or epoch when there is no honest interval end),
+             -- and the column records WHEN we closed the sandbox out, not what period
+             -- it covered.
+             finalized_at = ${terminal ? sql`now()` : sql`NULL`},
+             updated_at = now()
+       WHERE sandbox_id = ${spec.sandboxId}
+         AND billed_through = ${String(wm.billed_txt)}::timestamptz
+         AND finalized_at IS NULL${accWrite ? sql` AND open_ver = ${observedOpenVer}` : sql``}
+       RETURNING sandbox_id, open_ver
+    `) as any[];
+    // Lost the race. Roll back rather than write rows against a stale interval.
+    if (claimed.length === 0) return NONE;
+
+    // An events-mode resume still has to close a segment opened by a prior dual
+    // generation. The ordinary segment planner is inactive in events mode, and
+    // the shared generation lock excludes a concurrent transition while this
+    // winner closes it.
+    if (!accWrite && resumeMs != null && (rawComputeBaseMs < resumeMs || rawStorageBaseMs < resumeMs)) {
+      await closeOpenSegments(tx, 'reanchor', { sandboxIds: [spec.sandboxId] });
+    }
+
+    // One period literal for this settlement, shared by the accrual upsert and
+    // the debit update. ISO text plus an explicit cast: a Date bound through
+    // this path is handed to the driver as a value it will not serialise.
+    const period = new Date(periodStartMs(endAt.getTime())).toISOString();
+    await insertRows(tx, rows, endAt, sinks.rows);
+    const micros = rows.reduce((s, r) => s + r.micros, 0);
+
+    let closeKinds: string[] = [];
+    let terminalPlanQueries: ReturnType<typeof guardedSegmentPlanQueries> = [];
+    if (accWrite) {
       // A terminal flush closes BOTH resources: after finalized_at is stamped no
       // further interval is ever billed for this sandbox, so a segment left open
       // would sit there for good, read as still accruing by every windowed
@@ -914,7 +946,7 @@ export async function finalizeInterval(args: {
           prices: { cpu: prices.cpu, ram: prices.ram, storage: prices.storage },
         }),
         billable,
-        newOpenVer: observedOpenVer + 1,
+        newOpenVer: Number(claimed[0]?.open_ver ?? 0),
         // Resolved once, from the same config generation as `sinks` above. A
         // delayed flush -- one whose endAt was captured before the cutover but
         // which settles after it -- must not extend a segment across the
@@ -927,68 +959,25 @@ export async function finalizeInterval(args: {
       // accident of which resource stopped first and the question a reader
       // actually asks of a closed segment is whether the sandbox is gone.
       if (terminal) for (const c of plan.close) c.reason = 'delete';
-      return plan;
-    })() : null;
-    const claimQuery = sql`
-      UPDATE sandbox_billing_watermark
-         SET billed_through = GREATEST(billed_through, ${newCompute}::timestamptz),
-             storage_billed_through = GREATEST(COALESCE(storage_billed_through, billed_through), ${newStorage}::timestamptz),${accSet}
-             -- finalized_at is stamped with now(), NOT endAt: endAt can legitimately
-             -- be an old stopped_at (or epoch when there is no honest interval end),
-             -- and the column records WHEN we closed the sandbox out, not what period
-             -- it covered.
-             finalized_at = ${terminal ? sql`now()` : sql`NULL`},
-             updated_at = now()
-       WHERE sandbox_id = ${spec.sandboxId}
-         AND billed_through = ${String(wm.billed_txt)}::timestamptz
-         AND finalized_at IS NULL${accWrite ? sql` AND open_ver = ${observedOpenVer}` : sql``}
-       RETURNING sandbox_id, open_ver
-    `;
-    let claimed: any[];
-    let planApplied = false;
-    if (!args.tx && accWrite && !sinks.rows) {
-      // Only the owner can guarantee rollback of speculative plan writes.
-      // Send the claim first on this connection; the plan does not need its
-      // answer. Drain BOTH before checking counts or ending the transaction.
-      // A zero-row claim must THROW here, never return NONE and commit a plan
-      // whose compare-and-swap did not win. Dual/events and caller SAVEPOINTs
-      // keep their original answer-dependent sequencing.
-      const [claimResult, planResult] = await Promise.allSettled([
-        tx.execute(claimQuery) as Promise<any[]>, applySegmentPlans(tx, [segmentPlan!]),
-      ]);
-      if (claimResult.status === 'rejected') throw claimResult.reason;
-      if (planResult.status === 'rejected') throw planResult.reason;
-      claimed = claimResult.value;
-      if (claimed.length !== 1 || Number(claimed[0]?.open_ver) !== observedOpenVer + 1) {
-        throw new Error('billing: pipelined flush claim did not win its locked watermark; rolling back plan');
+      if (!args.tx && !sinks.rows) {
+        // The locked claim has won. Server-side count guards make a mismatch
+        // abort before the COMMIT sent behind this plan and its settlement tail.
+        terminalPlanQueries = guardedSegmentPlanQueries([plan]);
+      } else {
+        await applySegmentPlans(tx, [plan]);
       }
-      planApplied = true;
-    } else {
-      claimed = await tx.execute(claimQuery) as any[];
-    }
-    // Lost the race. Roll back rather than write rows against a stale interval.
-    if (claimed.length === 0) return NONE;
 
-    // An events-mode resume still has to close a segment opened by a prior dual
-    // generation. The ordinary segment planner is inactive in events mode, and
-    // the shared generation lock excludes a concurrent transition while this
-    // winner closes it.
-    if (!accWrite && resumeMs != null && (rawComputeBaseMs < resumeMs || rawStorageBaseMs < resumeMs)) {
-      await closeOpenSegments(tx, 'reanchor', { sandboxIds: [spec.sandboxId] });
-    }
-
-    // One period literal for this settlement, shared by the accrual upsert and
-    // the debit update. ISO text plus an explicit cast: a Date bound through
-    // this path is handed to the driver as a value it will not serialise.
-    const period = new Date(periodStartMs(endAt.getTime())).toISOString();
-    await insertRows(tx, rows, endAt, sinks.rows);
-    const micros = rows.reduce((s, r) => s + r.micros, 0);
-
-    let closeKinds: string[] = [];
-    if (segmentPlan) {
-      if (!planApplied) await applySegmentPlans(tx, [segmentPlan]);
-      // SETTLE, THEN CLOSE: a terminal flush closes both resources only after
-      // the final seconds and every plan count assertion have succeeded.
+      // SETTLE, THEN CLOSE. The plan above folds this flush's final seconds into
+      // the segment -- which is right, those seconds were billed -- but the
+      // planner only closes a resource that produced NO settlement. A stop
+      // flush produces one and then compute stops for good, so without this the
+      // compute segment would be left open across the stop, keep its slot in the
+      // partial unique index, and read as still accruing to every windowed
+      // reader (which takes settled_through as the effective end). The same
+      // applies to both resources on a terminal flush.
+      //
+      // Idempotent by construction: it closes only rows that are still open, so
+      // when the planner already closed them this matches nothing.
       closeKinds = terminal ? ['compute', 'storage'] : (computeUntil ? ['compute'] : []);
     }
 
@@ -1028,8 +1017,8 @@ export async function finalizeInterval(args: {
     // outbox statement, so a caller's SAVEPOINT can roll the whole flush back.
     let keys: string[];
     if (!args.tx) {
-      // Only the transaction OWNER may end it here. All segment-plan checks
-      // have succeeded and no helper queries remain. Prebuild the unchanged
+      // Only the transaction OWNER may end it here. Segment-plan checks have
+      // succeeded or run server-side before COMMIT; no helper queries remain. Prebuild the unchanged
       // final SQL and carry COMMIT in its flight; send drains every answer and
       // refuses an aborted COMMIT. No transaction work may follow this batch.
       const close = closeKinds.length
@@ -1037,7 +1026,7 @@ export async function finalizeInterval(args: {
           { sandboxIds: [spec.sandboxId], kinds: closeKinds }) : null;
       const batch = settlementBatch(owedRows);
       keys = batch.keys;
-      await tx.send([...(close ? [close] : []), ...batch.queries], { commit: true });
+      await tx.send([...terminalPlanQueries, ...(close ? [close] : []), ...batch.queries], { commit: true });
     } else {
       // A caller retains its SAVEPOINT and owns the eventual outer COMMIT,
       // even when its transaction happens to have a send method of its own.
