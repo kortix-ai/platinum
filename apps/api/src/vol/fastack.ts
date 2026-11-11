@@ -137,17 +137,35 @@ const forkCopyOf = (commitId: string) => sql`EXISTS (
          SELECT id FROM up))`;
 
 /**
- * The durable_seq a volume should have now: one below the lowest head seq
+ * The lowest head seq a pending block of the volume holds back, or NULL.
+ *
+ * The pending rows collapse to their distinct commits first, and each commit's
+ * seq (or its merge's) is one index probe: every lookup is a scalar subquery,
+ * so there is no join for the planner to turn into a hash over a whole table.
+ * The join this replaces did exactly that on prod 2026-11-10: a Kortix volume
+ * with 75k pending blocks (1,899 commits) made the plan seq-scan all 383k
+ * volume_merge_jobs and probe volume_commits for each, twice per UPDATE; every
+ * flush report then held a request-pool connection ~14 s, they queued on the
+ * volume's row lock (54-74 s transactions, flush reports 503 at 60 s), and
+ * GET /v1/sandboxes/:id went to a p90 of 1.8 s.
+ * volume_merge_jobs.side_commit_id is unique, so the merge lookup is one row.
+ */
+const PENDING_MIN_SEQ_SQL = (volumeId: string) => sql`(SELECT min(p.seq) FROM (
+    SELECT (SELECT COALESCE(c.seq, (SELECT (SELECT mc.seq FROM volume_commits mc WHERE mc.id = j.result_commit_id)
+                                      FROM volume_merge_jobs j WHERE j.side_commit_id = c.id AND j.state = 'done'))
+              FROM volume_commits c WHERE c.id = b.commit_id) AS seq
+      FROM (SELECT DISTINCT commit_id FROM volume_pending_blocks WHERE volume_id = ${volumeId} AND lost_at IS NULL) b) p)`;
+
+/**
+ * Sets the durable_seq a volume should have now: one below the lowest head seq
  * still waiting on a block (an on-head commit's own seq, or the seq of the
  * merge that folded a side commit in), else the head seq. A side commit not
- * merged yet is not on the head and holds nothing back.
+ * merged yet is not on the head and holds nothing back. The pending minimum is
+ * read once: a CTE named twice is materialized.
  */
-export const DURABLE_SEQ_SQL = (volumeId: string) => sql`LEAST(commit_seq, COALESCE((
-  SELECT min(COALESCE(c.seq, mc.seq)) - 1 FROM volume_pending_blocks b
-    JOIN volume_commits c ON c.id = b.commit_id
-    LEFT JOIN volume_merge_jobs j ON j.side_commit_id = c.id AND j.state = 'done'
-    LEFT JOIN volume_commits mc ON mc.id = j.result_commit_id
-   WHERE b.volume_id = ${volumeId} AND b.lost_at IS NULL AND COALESCE(c.seq, mc.seq) IS NOT NULL), commit_seq))`;
+export const durableSeqUpdateSql = (volumeId: string) => sql`WITH p AS (SELECT ${PENDING_MIN_SEQ_SQL(volumeId)} AS seq)
+  UPDATE volumes SET durable_seq = LEAST(commit_seq, COALESCE((SELECT seq FROM p) - 1, commit_seq))
+   WHERE id = ${volumeId} AND durable_seq IS DISTINCT FROM LEAST(commit_seq, COALESCE((SELECT seq FROM p) - 1, commit_seq))`;
 
 export async function recomputeDurableSeq(volumeId: string, ex: Tx = db): Promise<void> {
   // The row lock first: a commit that is inserting its own pending rows holds
@@ -157,12 +175,37 @@ export async function recomputeDurableSeq(volumeId: string, ex: Tx = db): Promis
   // of the volume do not wait on it.
   const run = async (tx: Tx) => {
     await tx.execute(sql`SELECT 1 FROM volumes WHERE id = ${volumeId} FOR NO KEY UPDATE`);
-    await tx.execute(sql`UPDATE volumes SET durable_seq = ${DURABLE_SEQ_SQL(volumeId)}
-      WHERE id = ${volumeId} AND durable_seq IS DISTINCT FROM ${DURABLE_SEQ_SQL(volumeId)}`);
+    await tx.execute(durableSeqUpdateSql(volumeId));
   };
   if (ex === db) await db.transaction(run);
   else await run(ex);
 }
+
+/**
+ * Per key, at most one run in progress and one waiting. A call while a run is
+ * in progress joins the waiting run, which starts after the current one ends,
+ * so it still starts after the caller's own writes; a call while one is
+ * waiting shares it. N reports for one volume cost at most 2 recomputes in a
+ * row, not N queued on its row lock, each holding a pool connection.
+ */
+export function rerunPerKey() {
+  const state = new Map<string, { tail: Promise<void>; next: Promise<void> | null }>();
+  return (key: string, fn: () => Promise<void>): Promise<void> => {
+    let s = state.get(key);
+    if (!s) state.set(key, s = { tail: Promise.resolve(), next: null });
+    if (s.next) return s.next;
+    const st = s;
+    const run: Promise<void> = st.tail.catch(() => {}).then(() => { st.next = null; return fn(); });
+    st.next = run;
+    st.tail = run;
+    run.catch(() => {}).finally(() => { if (st.tail === run && state.get(key) === st) state.delete(key); });
+    return run;
+  };
+}
+
+const durableRecompute = rerunPerKey();
+/** recomputeDurableSeq in its own transaction, coalesced per volume (rerunPerKey). */
+export const recomputeDurableSeqSoon = (volumeId: string) => durableRecompute(volumeId, () => recomputeDurableSeq(volumeId));
 
 /**
  * The durable_seq to store with a head that just moved to `seq`, in the same
@@ -194,7 +237,7 @@ export async function blocksFlushed(hostId: string, shas: string[], commitId?: s
   }
   const vols = [...new Set(deleted.map((d) => d.volumeId))];
   for (const v of vols) {
-    await recomputeDurableSeq(v);
+    await recomputeDurableSeqSoon(v);
     const { dispatchMerge } = await import('./commits');
     void dispatchMerge(v).catch((e) => console.warn(`[vol] merge dispatch ${v}: ${e?.message ?? e}`));
   }
