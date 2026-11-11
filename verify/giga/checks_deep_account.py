@@ -1495,10 +1495,10 @@ def capacity_predicts_placement(ctx):
         return
     after = fits()
     if code == 503 and after:
-        why = sorted({h.get("reason") for h in (b or {}).get("excluded_hosts", []) if isinstance(h, dict)})
+        why = (b or {}).get("resource") or "unknown"
         raise Fail(f"/v1/capacity says one host fits {cpu}c/{ram}MB (ramMb.maxOneHost {before['ramMb']['maxOneHost']} before, "
                    f"{after['ramMb']['maxOneHost']} after) but create was refused 503 {show((b or {}).get('code'))} "
-                   f"(hosts excluded for {why}): capacity ignores the scheduler's allocation ratio")
+                   f"(short on {why}): capacity ignores the scheduler's allocation ratio")
     if code >= 500 or code == 0:
         raise Skip(f"create -> {code} and capacity changed meanwhile")
     raise Fail(f"create {cpu}c/{ram}MB -> {code}: {show(b)}")

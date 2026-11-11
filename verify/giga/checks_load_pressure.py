@@ -232,9 +232,8 @@ def _mk(ctx, lock, template=None, shape=None, metadata=None):
     reason = ""
     if not ok and isinstance(b, dict):
         reason = str(b.get("code") or b.get("error") or "")
-        ex = b.get("excluded_hosts") or []
-        if ex:
-            reason += " (" + ",".join(sorted({str(x.get("reason")) for x in ex})) + ")"
+        if b.get("resource"):
+            reason += f" ({b['resource']})"
     return {"sid": sid, "ms": ms, "code": code, "shed": shed, "outcome": "ok" if ok else f"refused {code} {reason[:100]}"}
 
 
