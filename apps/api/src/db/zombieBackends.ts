@@ -41,6 +41,20 @@
 // closes the socket, which fails whatever the client still waits on there and
 // gives the connection back to the pool.
 //
+// A backend of ours IDLE outside any transaction for minutes is wedged on our
+// side: every pool closes a connection after 30 s idle (idle_timeout), so the
+// only way one stays idle at the server is a client that still counts it busy,
+// waiting on a reply it will never take (the server answered and went idle).
+// Prod 2026-11-10 18:02-19:39: 21 request-pool connections went that way, each
+// right after connecting (idle for exactly its age, 17-96 min), and nothing
+// noticed: no transaction, no lock, so neither rule above sees them, and the
+// silent-read check only covers hedged reads. The pool was down to a few
+// working connections and GET /v1/sandboxes/:id p50 reached 23 s while the
+// database sat idle; ending them took it from 15.7 s to 0.1 s in a minute.
+// Ending such a backend loses nothing (no transaction, nothing held): the
+// client's stuck statement fails and the pool opens a fresh connection. So it
+// is always ended, like an aborted transaction.
+//
 // Runs on the region leader. During a handover two processes can overlap for a
 // pass, which is harmless: terminating a backend is idempotent.
 
@@ -51,6 +65,8 @@ import { cfgBool, K } from '../config';
 export const ZOMBIE_CLIENT_READ_S = 60;
 /** Idle inside an open transaction: a request's statements are capped at 30 s. */
 export const ZOMBIE_IDLE_IN_TX_S = 120;
+/** Idle outside a transaction: 10x the pools' idle_timeout (30 s), past which the client has lost it. */
+export const ZOMBIE_IDLE_S = 300;
 export const ZOMBIE_REAP_EVERY_MS = 30_000;
 
 export type ZombieBackend = { pid: number; app: string; state: string; wait_event: string | null; age_s: number; connection_s: number | null; wrote: boolean; query: string; terminated: boolean };
@@ -59,10 +75,11 @@ type Executor = { execute: (q: ReturnType<typeof sql>) => Promise<unknown> };
 
 export async function reapZombieBackends(
   ex: Executor,
-  opts: { clientReadS?: number; idleInTxS?: number; appPrefix?: string; reapIdleInTx?: boolean } = {},
+  opts: { clientReadS?: number; idleInTxS?: number; idleS?: number; appPrefix?: string; reapIdleInTx?: boolean } = {},
 ): Promise<ZombieBackend[]> {
   const clientReadS = opts.clientReadS ?? ZOMBIE_CLIENT_READ_S;
   const idleInTxS = opts.idleInTxS ?? ZOMBIE_IDLE_IN_TX_S;
+  const idleS = opts.idleS ?? ZOMBIE_IDLE_S;
   const reapIdleInTx = opts.reapIdleInTx ?? cfgBool(K.DB_ZOMBIE_REAP_IDLE_IN_TX);
   const appLike = `${(opts.appPrefix ?? 'platinum-cp').replace(/[%_\\]/g, (c) => `\\${c}`)}%`;
   const rows = await ex.execute(sql`
@@ -71,7 +88,7 @@ export async function reapZombieBackends(
            extract(epoch from now() - backend_start)::int AS connection_s,
            backend_xid IS NOT NULL AS wrote,
            left(regexp_replace(query, '\\s+', ' ', 'g'), 160) AS query,
-           CASE WHEN state IN ('active', 'idle in transaction (aborted)') OR ${reapIdleInTx} THEN pg_terminate_backend(pid) ELSE false END AS terminated
+           CASE WHEN state IN ('active', 'idle', 'idle in transaction (aborted)') OR ${reapIdleInTx} THEN pg_terminate_backend(pid) ELSE false END AS terminated
       FROM pg_stat_activity
      WHERE backend_type = 'client backend'
        AND pid <> pg_backend_pid()
@@ -79,7 +96,9 @@ export async function reapZombieBackends(
        AND ((state = 'active' AND wait_event_type = 'Client' AND wait_event = 'ClientRead'
              AND query_start < now() - make_interval(secs => ${clientReadS}))
          OR (state IN ('idle in transaction', 'idle in transaction (aborted)')
-             AND state_change < now() - make_interval(secs => ${idleInTxS})))
+             AND state_change < now() - make_interval(secs => ${idleInTxS}))
+         OR (state = 'idle' AND backend_xid IS NULL AND backend_xmin IS NULL
+             AND state_change < now() - make_interval(secs => ${idleS})))
   `) as ZombieBackend[];
   for (const r of rows) {
     const verb = r.terminated ? 'terminated' : (r.state === 'idle in transaction' ? 'would terminate (report-only)' : 'could not terminate');

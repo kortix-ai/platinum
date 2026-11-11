@@ -17,6 +17,7 @@
 // create as it always did. A deadlock (40P01) is left for the spawn retry.
 import { sql } from 'drizzle-orm';
 import { startQuery } from '../db/startQuery';
+import { inOrder, pipelinedSavepoint } from '../db/pipeline';
 import { VolConflict } from './commits';
 import { bootReads, holdFor, insertMountRows, specOfPrepared, type CreateBootSnapshot, type HeldMount, type PreparedMount } from './mounts';
 import { scratchForCommand } from '../scratchDisk';
@@ -52,7 +53,7 @@ export async function writeCreateMounts(
   // the timeout is set before the pass's first statement, and the old value
   // is in hand long before restore reads it. Waited for alone it was a round
   // trip inside every create with a mount (prod 2026-11-03).
-  const priorRead = startQuery(tx.execute(sql`SELECT current_setting('lock_timeout') AS v, set_config('lock_timeout', ${`${MOUNT_LOCK_TIMEOUT_MS}ms`}, true)`) as PromiseLike<Array<{ v: string }>>);
+  const [priorRead] = inOrder(tx, [sql`SELECT current_setting('lock_timeout') AS v, set_config('lock_timeout', ${`${MOUNT_LOCK_TIMEOUT_MS}ms`}, true)`]) as [Promise<Array<{ v: string }>>];
   priorRead.catch(() => {}); // a failed set fails the pass's statements behind it: that error is the one reported
   const restore = async () => {
     const [{ v: prior }] = await priorRead;
@@ -104,14 +105,15 @@ export async function writeCreateMounts(
   }
 
   // The pass in a savepoint, so a lock timeout leaves the transaction usable
-  // for the probe below. It must be tx.transaction(), not a SAVEPOINT sent by
-  // hand: postgres.js keeps the first failed statement of a scope and throws
-  // it when the scope ends, even when the caller caught it, so a lock timeout
+  // for the probe below. It must be a driver-owned child scope, not a SAVEPOINT
+  // sent by hand: postgres.js keeps the first failed statement of a scope and
+  // throws it when the scope ends even when the caller caught it. A lock timeout
   // in the spawn's own scope failed the create (optionalMounts.int, "a locked
-  // volume"). Its savepoint goes out right behind the lock_timeout set above
-  // and is answered with it: the two cost one round trip.
+  // volume"). The opt-in child queues admission and the first pass together,
+  // after the parent's writes and timeout set, without waiting for admission's
+  // reply. It still joins admission before success or rollback.
   try {
-    await tx.transaction((sp: Tx) => pass(prepared, held, sp));
+    await pipelinedSavepoint(tx, (sp: Tx) => pass(prepared, held, sp));
     await restore();
     return { prepared, held, ms, bootSnapshot };
   } catch (e) {
