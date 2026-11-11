@@ -2759,9 +2759,15 @@ export function serializeUnresolvedHold(h: HeldMount) {
   };
 }
 
-export async function mountsWithNames(where: any): Promise<Array<ReturnType<typeof serializeMount>>> {
-  const rows = await db.select({ m: volumeMounts, name: volumes.name, headCommitId: volumes.headCommitId }).from(volumeMounts)
+function mountsWithNamesQuery(ex: Tx, where: any) {
+  return ex.select({ m: volumeMounts, name: volumes.name, headCommitId: volumes.headCommitId }).from(volumeMounts)
     .innerJoin(volumes, eq(volumes.id, volumeMounts.volumeId)).where(where).orderBy(volumeMounts.createdAt);
+}
+
+type NamedMountRow = { m: MountRow; name: string; headCommitId: string | null };
+
+/** The shared live projection's rows, including the usual bounded stale lookup. */
+export async function serializeNamedMountRows(rows: NamedMountRow[]): Promise<Array<ReturnType<typeof serializeMount>>> {
   // The joined read already proves these mounts current at its snapshot (the
   // same head exclusions staleProbe uses). Do not spend another round trip on
   // fresh attaches. Unknown/different heads still take the bounded probe/walk;
@@ -2771,9 +2777,18 @@ export async function mountsWithNames(where: any): Promise<Array<ReturnType<type
   return rows.map((r) => serializeMount(r.m, r.name, stale.has(r.m.id)));
 }
 
+export async function mountsWithNames(where: any): Promise<Array<ReturnType<typeof serializeMount>>> {
+  return serializeNamedMountRows(await mountsWithNamesQuery(db, where));
+}
+
+/** The same live joined read as GET, executable after COMMIT on its owned checkout. */
+export function sandboxMountsQuery(ex: Tx, sandboxId: string) {
+  return mountsWithNamesQuery(ex, and(eq(volumeMounts.sandboxId, sandboxId), isNull(volumeMounts.unmountedAt)));
+}
+
 /** Live mounts of a sandbox, for the sandbox response's `volume_mounts`. */
-export function sandboxMounts(sandboxId: string) {
-  return mountsWithNames(and(eq(volumeMounts.sandboxId, sandboxId), isNull(volumeMounts.unmountedAt)));
+export async function sandboxMounts(sandboxId: string) {
+  return serializeNamedMountRows(await sandboxMountsQuery(db, sandboxId));
 }
 
 /** `{mount}` in a URL: a mount id, or an absolute mount path (URL-decoded by the router). */

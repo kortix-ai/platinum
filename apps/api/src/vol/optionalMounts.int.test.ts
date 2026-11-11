@@ -485,11 +485,14 @@ dbTest('a locked volume: a required mount fails fast with 503 volume_locked and 
 dbTest('a failed volume read after the create commits is not a 500', async () => {
   const data = await volume();
   const mounts = await import('./mounts');
-  const spy = spyOn(mounts, 'sandboxMounts').mockRejectedValue(new Error('connection terminated'));
+  // Both the ordinary pool read and the owned post-COMMIT projection share
+  // this completion step. Fail the response lookup, not just one transport.
+  const spy = spyOn(mounts, 'serializeNamedMountRows').mockRejectedValue(new Error('connection terminated'));
   try {
     const res = await quiet(() => create({ '/data': { volume: data.name } }));
     expect(res.status, await res.clone().text()).toBe(201);
     expect((await res.json() as any).mounts_unavailable).toBe(true);
+    expect(spy).toHaveBeenCalledTimes(1);
   } finally { spy.mockRestore(); }
 });
 

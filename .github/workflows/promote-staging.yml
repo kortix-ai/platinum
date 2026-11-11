@@ -22,9 +22,10 @@ permissions:
 jobs:
   promote:
     runs-on: ${{ vars.CI_RUNNER_DEPLOY || 'ubuntu-latest' }}
-    # Two waits for the deploy (a test-only failure is retried once) and the steps around them,
-    # so a CI backlog cannot cancel this job after the branch moved (infra/test/promote-timeout.test.sh).
-    timeout-minutes: 250
+    # Two waits for the deploy (a test-only failure is retried once), the web deploy's wait and the
+    # steps around them, so a CI backlog cannot cancel this job after the branch moved
+    # (infra/test/promote-timeout.test.sh).
+    timeout-minutes: 300
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
@@ -148,3 +149,20 @@ jobs:
             echo "- staging: \`${target:0:12}\`"
             echo "- deploy: $deploy_url"
           } >> "$GITHUB_STEP_SUMMARY"
+      # The web app follows its API. deploy-web.yml builds apps/web on a runner
+      # and uploads it to Vercel, or skips when staging already serves a CI build of
+      # the same web inputs. Waiting makes a red web deploy a red promotion.
+      - name: Deploy and verify the staging web app on Platinum
+        if: vars.PLATINUM_CI_URL != ''
+        env:
+          PLATINUM_CI_URL: ${{ vars.PLATINUM_CI_URL }}
+          PLATINUM_CI_TOKEN: ${{ secrets.PLATINUM_CI_TOKEN }}
+        run: node infra/ci/dispatch.mjs --workflow deploy-web.yml --ref staging --sha "$(git rev-parse HEAD)" --wait
+      - name: Deploy and verify the staging web app
+        if: vars.PLATINUM_CI_URL == ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          url="$(bash infra/scripts/dispatch-and-wait.sh deploy-web.yml staging "$(git rev-parse HEAD)" 45)"
+          echo "- web: $url" >> "$GITHUB_STEP_SUMMARY"
