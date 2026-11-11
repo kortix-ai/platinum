@@ -249,13 +249,16 @@ _rfs_resolve() { # <path in rootfs> <follow the last component: 0|1>
   printf '%s\n' "$cur"
 }
 # rfs_w <path>: the host path to (over)write <path> in the rootfs as a regular
-# file. Its directory is resolved and created; a symlink at <path> itself is
-# removed, so the write replaces the link instead of following it.
+# file, its directory created. A symlink at <path> itself is followed IN-ROOT,
+# the way the guest will see it: `etc/resolv.conf -> ../run/…` keeps writing
+# where it did before, and `etc/hosts -> /root/.ssh/authorized_keys` lands on
+# the rootfs's own /root, never the host's. A result that is still a link
+# (the 40-link cap) is refused.
 rfs_w() {
   local p
-  p=$(_rfs_resolve "$1" 0) || return 1
+  p=$(_rfs_resolve "$1" 1) || return 1
   mkdir -p -- "${p%/*}" || return 1
-  if [ -L "$p" ]; then rm -f -- "$p" || return 1; fi
+  if [ -L "$p" ]; then echo "ERROR: rootfs path $1 does not resolve to a file" >&2; return 1; fi
   printf '%s\n' "$p"
 }
 # rfs_d <path>: the host path of directory <path> in the rootfs (symlinks inside

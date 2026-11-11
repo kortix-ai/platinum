@@ -60,8 +60,8 @@ else bad "a write escaped the rootfs:"; find "$H" -type f | sed 's/^/        /';
 if grep -qx 'sbin=0' "$T/out" && [ "$(cat "$R$H/cron.hourly/pt-app" 2>/dev/null)" = app ]; then
   pass "an absolute /sbin link resolves inside the rootfs (the guest's view), and the write lands there"
 else bad "absolute /sbin: $(cat "$T/out")"; fi
-if grep -qx 'hosts=0' "$T/out" && [ -f "$R/etc/hosts" ] && [ ! -L "$R/etc/hosts" ] && [ "$(cat "$R/etc/hosts")" = hosts ]; then
-  pass "a symlinked /etc/hosts is replaced by a regular file, never written through"
+if grep -qx 'hosts=0' "$T/out" && [ -L "$R/etc/hosts" ] && [ "$(cat "$R$H/pwn" 2>/dev/null)" = hosts ]; then
+  pass "a symlinked /etc/hosts is followed inside the rootfs (the guest's view), never to the host"
 else bad "/etc/hosts: $(ls -l "$R/etc/hosts" 2>&1)"; fi
 if grep -qx 'ssl=0' "$T/out" && [ -f "$R$H/etc/certs/ca.pem" ]; then pass "a directory link in the middle of the path is re-rooted too"
 else bad "mid-path link: $(cat "$T/out")"; fi
