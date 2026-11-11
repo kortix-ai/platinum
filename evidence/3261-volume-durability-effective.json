@@ -29,6 +29,14 @@
       "n": 200,
       "where": "bench",
       "source": "for i in $(seq 1 200); do dd if=/dev/zero of=/vol/f$i bs=4k count=1 conv=fsync status=none; done (108 ms total)"
+    },
+    {
+      "name": "rig mount reads of an fsync volume whose durability differs from what the mount runs at (ordinary, exclusive)",
+      "unit": "reads",
+      "after": 0,
+      "n": 2,
+      "where": "bench",
+      "source": "test rig running volgap/integration at 32235b1ab482: PATCH /v1/volumes/:v {durability: fsync}; POST /v1/sandboxes with the volume mounted normally -> mount durability commit, GET /v1/volumes/:v durability_effective async, reason shared_mount; with org override exclusiveMounts and an exclusive mount -> mount peer, volume fsync"
     }
   ],
   "tests": [
@@ -46,6 +54,13 @@
       "command": "cd apps/api && bun test, each file in its own process (5/5, 2/2, 2/2, 13/13, 11/11)",
       "result": "pass",
       "fails_without_change": false
+    },
+    {
+      "id": "verify/giga/checks_volume_durability.py::volume.durability_fsync_ordinary_mount_reports_effective",
+      "kind": "giga",
+      "command": "GIGA_TARGETS=targets.json python3 verify/giga/giga.py run --target rig --check volume.durability_fsync_ordinary_mount_reports_effective --parallel 1 (1 pass, 0 fail)",
+      "result": "pass",
+      "fails_without_change": false
     }
   ],
   "eval": [
@@ -55,6 +70,13 @@
       "result": "pass",
       "detail": "every test lane of tests.yml passed on the PR head, apps/api integration lane included",
       "source": "gh pr checks 3261"
+    },
+    {
+      "kind": "giga",
+      "commit": "ec7aa2aacf3460ead4f4e1608aae0a9d5e146641",
+      "result": "pass",
+      "detail": "volume.durability_fsync_ordinary_mount_reports_effective: 1 pass, 0 fail on a test rig (control plane plus two hosts, real S3) running branch volgap/integration at 32235b1ab482, which contains this PR's commit ec7aa2aa: the ordinary mount read commit with reason shared_mount, the volume read fsync, effective async.",
+      "source": "python3 verify/giga/giga.py run --target rig --check volume.durability_fsync_ordinary_mount_reports_effective --parallel 1 (check from branch head e9cab45d, run 20261111T232917-e24390)"
     }
   ],
   "not_measured": [
@@ -67,8 +89,8 @@
       "why": "not deployed: the owner merges and deploys; the bench submits the lane run on its own"
     },
     {
-      "what": "run of verify/giga/checks_volume_durability.py on the lane",
-      "why": "the check is registered in this PR; the lane run is submitted by the bench and has not happened on this head"
+      "what": "volume.durability_fsync_ordinary_mount_reports_effective on the load lane",
+      "why": "ran on the test rig (eval above); the lane run of the PR head is submitted by the bench on its own"
     }
   ],
   "rollback": "git revert of the PR's commits (no migration, no config); mount reads go back to durability commit on every mount and volume reads lose durability_effective",
