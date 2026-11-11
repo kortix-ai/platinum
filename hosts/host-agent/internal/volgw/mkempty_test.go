@@ -81,7 +81,9 @@ func TestMkEmptyLargeSizeClasses(t *testing.T) {
 	g, err := New(Config{Store: r.st, Helper: r.helper, ScratchDir: t.TempDir(), Logf: t.Logf})
 	r.must(err)
 	ctx := r.ctx
-	maxStored := map[int]int64{250: 32, 500: 32, 1024: 32}
+	// 25, 28 and 29 blocks on Ubuntu 24.04's mke2fs 1.47.0; 29, 35 and 38
+	// on Debian trixie's 1.47.2, whose default features add orphan_file.
+	maxStored := map[int]int64{250: 64, 500: 64, 1024: 64}
 	for _, gib := range []int{250, 500, 1024} {
 		size := int64(gib) << 30
 		res, err := g.MkEmpty(ctx, gib)
