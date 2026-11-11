@@ -51,8 +51,11 @@ type Sock = net.Socket & { ptKill?: boolean };
 /**
  * A connected TCP socket to the test database whose write() reports
  * backpressure like Bun's TLS socket: false from 64 KiB, 'drain' a tick later.
- * `dieOnWarm`: the next warm-up write closes the socket 3 ms later, before any
- * of the warm-up is answered.
+ * `dieOnWarm`: the next warm-up never reaches the server: from that write on
+ * the socket takes bytes and delivers none, reports backpressure (as Bun's TLS
+ * socket would for a write that size), and closes 20 ms later. A 3 ms timer on
+ * a socket that did deliver lost the race to CI's local Postgres, which had
+ * answered the whole warm-up by then.
  */
 function tlsLike(state: { dieOnWarm: boolean; sockets: number }) {
   const u = new URL(url!);
@@ -66,8 +69,12 @@ function tlsLike(state: { dieOnWarm: boolean; sockets: number }) {
         const b = Buffer.isBuffer(buf) ? buf : Buffer.from(buf);
         if (state.dieOnWarm && b.includes('SET lock_timeout')) {
           state.dieOnWarm = false;
-          setTimeout(() => s.destroy(), 3);
+          (s as any).ptDying = true;
+          setImmediate(() => s.emit('drain'));
+          setTimeout(() => s.destroy(), 20);
+          return false;
         }
+        if ((s as any).ptDying) return true;   // the dying socket swallows what is written to it
         const ok = write(b, ...rest);
         if (b.length >= TLS_LIKE_BACKPRESSURE) {
           setImmediate(() => s.emit('drain'));
