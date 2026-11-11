@@ -107,16 +107,23 @@
       "detail": "Scratch Ubuntu 24.04 box, kernel 6.8, not the load lane: a 1 TiB new-layout image mounted with 0 sectors written in 20 s idle and no ext4lazyinit thread, then 33k inodes over 600 groups and a 200 GiB file, then e2fsck -fn clean.",
       "source": "pt-volfs mkfs --size 1099511627776 --out x/new1t.img; fill.sh x/new1t.img (losetup, mount, /sys/block/loopN/stat, mkdir/tee/fallocate/dd, umount, e2fsck -fn)",
       "result": "pass"
+    },
+    {
+      "kind": "giga",
+      "commit": "b41aef2728dd173d2840cf6e7fe08ea56905c5fa",
+      "result": "pass",
+      "detail": "volume.empty_image_mkfs_sparse: 1 pass, 0 fail on sandbox host allen-metal of a test rig running branch volgap/integration at 32235b1ab482 (host bundle git:32235b1ab482, which contains this PR's commit b41aef27): 100 GiB empty image in 4 MiB of scratch, 800/800 groups zeroed, flex 4096.",
+      "source": "TWIN_HOST=ubuntu@allen-metal TWIN_KEY=~/.ssh/id_ed25519 python3 -c (calls checks_volume_mkfs.empty_image_mkfs_sparse with the target's host access), check as fixed in this commit to run every step under sudo -n"
     }
   ],
   "not_measured": [
     {
-      "what": "volume.empty_image_mkfs_sparse on the load lane",
-      "why": "the bench submits lane runs on its own; the check ran against the scratch host only, as a host-side check (no API call on the lane builds an empty image)"
-    },
-    {
       "what": "live-dev and pre-prod gate eval",
       "why": "not deployed: the owner merges and deploys"
+    },
+    {
+      "what": "volume.empty_image_mkfs_sparse on the load lane",
+      "why": "ran on the scratch host and on a rig sandbox host (evals above); the bench submits lane runs on its own"
     }
   ],
   "rollback": "Revert this PR. Images built with the new options stay valid ext4 that every consumer opens, mounts, grows and merges as before, so no data change is needed."

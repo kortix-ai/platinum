@@ -12,13 +12,15 @@ SIZE_GIB = 100
 MAX_SCRATCH = 64 << 20
 # pt-volfs mkfs on a scratch file of the host's volume data dir, as volgw.MkEmpty does; the
 # allocated bytes, then every group's flags and the flex group size, then the file is removed.
+# Every step runs as root, as the gateway does: on a host whose /var/platinum is closed to the
+# login user (mode 750), a step run as that user cannot reach the scratch dir.
 SCRIPT = (
     "set -e; d=$(sudo -n mktemp -d /var/platinum/data/giga-mkfs.XXXXXX); trap 'sudo -n rm -rf \"$d\"' EXIT; "
-    f"sudo -n chown $(id -u) \"$d\"; /usr/local/bin/pt-volfs mkfs --size {SIZE_GIB * GIB} --out \"$d/img\"; "
-    "echo alloc=$(( $(stat -c %b \"$d/img\") * 512 )); "
-    "echo groups=$(dumpe2fs \"$d/img\" 2>/dev/null | grep -c '^Group [0-9]*: (Blocks '); "
-    "echo zeroed=$(dumpe2fs \"$d/img\" 2>/dev/null | grep '^Group [0-9]*: (Blocks ' | grep -c ITABLE_ZEROED); "
-    "dumpe2fs -h \"$d/img\" 2>/dev/null | grep '^Flex block group size:'"
+    f"sudo -n /usr/local/bin/pt-volfs mkfs --size {SIZE_GIB * GIB} --out \"$d/img\"; "
+    "echo alloc=$(( $(sudo -n stat -c %b \"$d/img\") * 512 )); "
+    "echo groups=$(sudo -n dumpe2fs \"$d/img\" 2>/dev/null | grep -c '^Group [0-9]*: (Blocks '); "
+    "echo zeroed=$(sudo -n dumpe2fs \"$d/img\" 2>/dev/null | grep '^Group [0-9]*: (Blocks ' | grep -c ITABLE_ZEROED); "
+    "sudo -n dumpe2fs -h \"$d/img\" 2>/dev/null | grep '^Flex block group size:'"
 )
 
 
