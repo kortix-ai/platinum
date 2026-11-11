@@ -8606,7 +8606,10 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       const fleetHost = sbx.worker ? await workerFleetHost(db, sbx.orgId, sbx.worker, id) : null;
       if (sbx.worker) timing.mark('worker_fleet');
       const awayFromFleet = fleetHost !== null && fleetHost !== sbx.hostId;
-      if (!wedged && !awayFromFleet && capacityRelocationEligible({
+      // A CPU-incompatible source must relocate even when it has room. Never
+      // book it here: the atomic handoff would return before mustRelocate below,
+      // and the ordinary booking would be stranded when we move to the target.
+      if (!wedged && !awayFromFleet && !cpuIncompatibleHere && capacityRelocationEligible({
         enabled: startRelocateOnCapacity(), origAlive: !!origAlive, ipConflict, refsFresh, immutableRefs,
         volumeMounts: privateMounts, nodeAttachments, nodeMayFollow: !!nsm?.nodeAttachmentsMayFollow(sbx.orgId),
         gpus: sbx.gpus ?? 0,
