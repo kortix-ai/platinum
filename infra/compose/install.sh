@@ -52,7 +52,7 @@ die() { echo "${R}error:${N} $*" >&2; exit 1; }
 # script arrives on stdin, so bash must read all of it before any command (apt,
 # sudo, docker exec) can consume the rest as its own input.
 main() {
-DIR=/opt/platinum VERSION="" REGION=eu-west YES=0 EMAIL="" BUILD=0
+HAVE_SRC_VERSION=0 DIR=/opt/platinum VERSION="" REGION=eu-west YES=0 EMAIL="" BUILD=0
 SETUP_ARGS=()
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -61,7 +61,7 @@ while [ $# -gt 0 ]; do
     --no-s3) SETUP_ARGS+=(--no-s3); shift ;;
     --version) VERSION="${2:?--version needs a value}"; VERSION="${VERSION#v}"; shift 2 ;;
     --build) BUILD=1; shift ;;
-    --source-version) SETUP_ARGS+=(--source-version "${2:?--source-version needs a value}"); shift 2 ;;
+    --source-version) HAVE_SRC_VERSION=1; SETUP_ARGS+=(--source-version "${2:?--source-version needs a value}"); shift 2 ;;
     --region) REGION="${2:?--region needs a value}"; shift 2 ;;
     --dir) DIR="${2:?--dir needs a value}"; shift 2 ;;
     --yes|-y) YES=1; shift ;;
@@ -70,6 +70,17 @@ while [ $# -gt 0 ]; do
   esac
 done
 case "$REGION" in *[!a-z0-9-]*|'') die "--region: lowercase letters, digits and dashes only: $REGION" ;; esac
+
+# --dir may hold a Platinum source tree without .git (an extracted tarball):
+# it is used as it is. Any other non-empty directory is refused here, before
+# anything is installed.
+NOGIT=0
+if [ ! -d "$DIR/.git" ] && [ -n "$(ls -A "$DIR" 2>/dev/null)" ]; then
+  [ -f "$DIR/infra/compose/setup.sh" ] || die "$DIR exists and is not a Platinum checkout or source tree (no infra/compose/setup.sh); pick another --dir"
+  NOGIT=1
+  [ "$BUILD" = 0 ] || [ "$HAVE_SRC_VERSION" = 1 ] || [ -f "$DIR/infra/compose/.env" ] \
+    || die "$DIR is not a git checkout: with --build, pass --source-version git:<12 hex> (the commit the tree was taken from)"
+fi
 
 # ── This machine ──────────────────────────────────────────────────────────
 step "Checking this machine"
@@ -146,7 +157,7 @@ cred_set() {
 installed="$(env_get "$ENV_FILE" PLATINUM_VERSION)"
 if [ "$installed" = local ]; then BUILD=1; installed=""; fi
 KEEP_CHECKOUT=0
-[ "$BUILD" = 0 ] || [ -n "$VERSION" ] || [ ! -d "$DIR/.git" ] || KEEP_CHECKOUT=1
+[ "$BUILD" = 0 ] || [ -n "$VERSION" ] || { [ ! -d "$DIR/.git" ] && [ "$NOGIT" = 0 ]; } || KEEP_CHECKOUT=1
 if [ -z "$VERSION" ]; then VERSION="$installed"; fi
 if [ -z "$VERSION" ] && [ "$KEEP_CHECKOUT" = 0 ]; then
   gh="$(printf '%s' "$REPO_URL" | sed -nE 's#^https://github\.com/([^/]+/[^/.]+)(\.git)?/?$#\1#p')"
@@ -175,7 +186,9 @@ checkout_ref() {
        git -C "$DIR" checkout -q --detach FETCH_HEAD ;;
   esac
 }
-if [ "$KEEP_CHECKOUT" = 1 ]; then
+if [ "$NOGIT" = 1 ]; then
+  step "Using the source tree in $DIR (not a git checkout)"
+elif [ "$KEEP_CHECKOUT" = 1 ]; then
   step "Building the checkout in $DIR as it is (pass --version to fetch another)"
 else
 step "Fetching $REPO_URL at $REF into $DIR"
@@ -192,7 +205,7 @@ else
   checkout_ref
 fi
 fi
-echo "at $(git -C "$DIR" rev-parse --short HEAD)"
+[ "$NOGIT" = 1 ] || echo "at $(git -C "$DIR" rev-parse --short HEAD)"
 [ -x "$COMPOSE_DIR/setup.sh" ] || die "$REF has no infra/compose/setup.sh; pick a newer --version"
 
 # ── .env ──────────────────────────────────────────────────────────────────
@@ -234,12 +247,12 @@ images_built() {
 }
 if [ "$BUILD" = 1 ]; then
   built="$(env_get "$CREDS" PT_BUILT_VERSION)"
-  if git -C "$DIR" diff --quiet HEAD -- && [ "$built" = "$VERSION" ] && images_built; then
+  if [ "$NOGIT" = 0 ] && git -C "$DIR" diff --quiet HEAD -- && [ "$built" = "$VERSION" ] && images_built; then
     step "Images already built at $VERSION; skipping the build"
   else
     step "Building the images from source ($VERSION)"
     dc build || compose_fail "cannot build the images"
-    if git -C "$DIR" diff --quiet HEAD --; then cred_set PT_BUILT_VERSION "$VERSION"; else cred_set PT_BUILT_VERSION ""; fi
+    if [ "$NOGIT" = 0 ] && git -C "$DIR" diff --quiet HEAD --; then cred_set PT_BUILT_VERSION "$VERSION"; else cred_set PT_BUILT_VERSION ""; fi
   fi
 else
   step "Pulling the images"
