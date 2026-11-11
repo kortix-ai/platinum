@@ -292,8 +292,9 @@ const create = defineCommand({
       sb = await ctx.client.post('/v1/sandboxes', body, createWaitQuery(args));
     } catch (e: any) {
       sp.stop();
-      // If the template was the problem, show what actually exists in this org.
-      if (/template/i.test(String(e?.message ?? e))) {
+      // If the template the caller named was the problem, show what exists in
+      // this org. With no template named the server chose, so its error stands.
+      if (template && /template/i.test(String(e?.message ?? e))) {
         const names = (await readyTemplates(ctx).catch(() => [])).map((t) => t.name);
         throw new CliError(`template "${template ?? 'default'}" not usable: ${e?.message ?? e}`,
           names.length ? `available in this org: ${names.join(', ')}` : 'no ready templates — build one with `pt template build`');
