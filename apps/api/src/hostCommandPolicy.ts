@@ -1184,7 +1184,7 @@ export async function enqueueHostCommand<O extends string>(
  * returned pre-transition facts and the command have committed together.
  */
 export async function enqueueDeleteWithTombstone(
-  args: Omit<EnqueueIn<'sandbox.delete'>, 'hostId' | 'phase'> & { sandboxId: string; admission?: SQL },
+  args: Omit<EnqueueIn<'sandbox.delete'>, 'hostId' | 'phase'> & { sandboxId: string; admission?: SQL; billingFacts?: boolean },
   tx: PipelinedTx,
   tombstone: SQL,
 ): Promise<any[]> {
@@ -1213,9 +1213,14 @@ export async function enqueueDeleteWithTombstone(
     SELECT ${command.id}, s.host_id, s.id, ${command.op}, ${payload},
            ${command.status}, ${visibility}, ${command.maxAttempts}
       FROM ${sandboxes} s WHERE s.id = ${args.sandboxId} AND s.host_id IS NOT NULL ${fence}
-  `], { commit: true });
+  `, ...(args.billingFacts ? [sql`
+    SELECT 1 AS ok, billable_since,
+      EXISTS (SELECT 1 FROM volume_mounts m WHERE m.sandbox_id = s.id AND m.mount_path = '/') AS root_volume
+      FROM sandboxes s WHERE s.id = ${args.sandboxId}
+        AND current_setting('pt.delete_admitted', true) = ${args.sandboxId}
+  `] : [])], { commit: true });
   if (!args.admission) return results[0];
-  return [{ ...results[1][0], ...results[0][0] }];
+  return [{ ...results[1][0], ...results[0][0], ...(args.billingFacts ? { billing_alive: results[3] } : {}) }];
 }
 
 /**
