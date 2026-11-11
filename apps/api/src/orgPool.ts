@@ -107,7 +107,11 @@ export async function orgPoolViolation(
        AND state NOT IN ('failed-start', 'archived', 'archiving', 'stopped', 'deleted')
        AND id <> COALESCE(${excludeId ?? null}, '__none__')`) as any;
   const u = (Array.isArray(rows) ? rows : rows?.rows ?? [])[0] ?? { cpu: 0, ram_mb: 0, disk_gb: 0 };
-  const used = { cpu: Number(u.cpu), ramMb: Number(u.ram_mb), diskGb: Number(u.disk_gb) };
+  return poolViolationForUsage(pool, { cpu: Number(u.cpu), ramMb: Number(u.ram_mb), diskGb: Number(u.disk_gb) }, addCpu, addRamMb, addDiskGb);
+}
+
+/** Evaluate an authoritative post-commit usage snapshot with the SAME policy. */
+export function poolViolationForUsage(pool: ReturnType<typeof effectiveOrgPool>, used: { cpu: number; ramMb: number; diskGb: number }, addCpu: number, addRamMb: number, addDiskGb: number): PoolRefusal | null {
   const check = (resource: PoolResource, usedV: number, add: number, cap: number, configured: number, ceiling: number | null): PoolRefusal | null =>
     usedV + add > cap ? { resource, used: usedV, adding: add, cap, configured, share_ceiling: ceiling } : null;
   return check('cpu', used.cpu, addCpu, pool.maxTotalCpu, pool.configured.maxTotalCpu, pool.ceiling.cpu)
