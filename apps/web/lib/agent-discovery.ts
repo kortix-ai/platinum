@@ -244,7 +244,7 @@ Send it as \`Authorization: Bearer pt_live_...\`. Delete the key in the dashboar
 
 ## Discovery
 
-- Required operator-email identification policy: ${SITE_ORIGIN}/automation.md
+- ${AUTOMATION_POLICY} Full policy: ${SITE_ORIGIN}/automation.md
 - OAuth authorization server metadata: ${SITE_ORIGIN}/.well-known/oauth-authorization-server
 - OpenID Connect metadata: ${SITE_ORIGIN}/.well-known/openid-configuration
 - Protected resource metadata: ${SITE_ORIGIN}/.well-known/oauth-protected-resource
