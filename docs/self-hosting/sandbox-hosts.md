@@ -122,7 +122,7 @@ sudo systemctl disable --now platinum-host-agent platinum-edge-proxy platinum-ed
 
 ## Re-enroll a host
 
-To move a host to another control plane, or to reinstall it, mint a new install command and run it on the host. Nothing needs removing first.
+To move a host to another control plane, or to reinstall it, mint a new install command and run it on the host. Nothing needs removing first, not even stale `/etc/fstab` lines: the installer ignores commented-out entries, comments out any loop entry for `/var/platinum/data` whose image file no longer exists, and adds the data mount it needs. If `/var/platinum/data` still cannot be mounted it stops with an error instead of carrying on, so a host never runs on the root filesystem. Fix the `/etc/fstab` line it points to and run the command again.
 
 The control plane pins each host's `:18048` certificate. The installer records which control plane the certificate was set up for:
 
