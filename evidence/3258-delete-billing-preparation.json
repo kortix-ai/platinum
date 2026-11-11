@@ -28,7 +28,7 @@
     {
       "id": "verify/giga/checks_delete_billing_preparation.py::sandbox.delete_billing_preparation_burst",
       "kind": "giga",
-      "command": "bench giga-request sandbox.delete_billing_preparation_burst c5580ef63765cd35fde21c0d99af67ebd904c929; bench giga-status sandbox.delete_billing_preparation_burst c5580ef63765",
+      "command": "bench giga-request sandbox.delete_billing_preparation_burst 027f34e874a497c4552e6d064c5da19e53ae3f35; bench giga-status sandbox.delete_billing_preparation_burst 027f34e874a4",
       "result": "pass",
       "fails_without_change": false
     },
@@ -50,10 +50,10 @@
     },
     {
       "kind": "giga",
-      "commit": "c5580ef63765cd35fde21c0d99af67ebd904c929",
+      "commit": "027f34e874a497c4552e6d064c5da19e53ae3f35",
       "result": "pass",
-      "detail": "PASS sandbox.delete_billing_preparation_burst 3.9s on Development main. This proves the committed dynamic test, not candidate deployed behavior. Check source unchanged on 027f34e8; refreshed request for that head is pending, not reported as passed.",
-      "source": "giga run 20261111T172551-607612; bench giga-status sandbox.delete_billing_preparation_burst c5580ef63765"
+      "detail": "PASS sandbox.delete_billing_preparation_burst on Development main. This proves the committed dynamic test, not candidate deployed behavior; deterministic bench RT counts establish candidate performance.",
+      "source": "giga run 20261111T212508-2f3cc1; bench giga-status sandbox.delete_billing_preparation_burst 027f34e874a4"
     }
   ],
   "not_measured": [
