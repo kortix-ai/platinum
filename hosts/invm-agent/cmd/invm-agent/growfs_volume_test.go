@@ -18,7 +18,10 @@ import (
 // 10 GiB of the old size class, grown to 100 GiB: the journal-credit limit of
 // an online grow (host-agent disk_grow.go onlineGrowJournalBlocker) is about
 // that step, so it is the one exercised. It then grows on to 500 GiB and
-// 1024 GiB, the largest size class an org override can give a fork.
+// 1024 GiB, the largest size class an org override can give a fork. Both
+// lines pt-volfs mkfs has used are grown: the one images were first built
+// with (flex groups of 16, inode tables zeroed by mke2fs) and today's
+// (-G 4096, inode tables left as holes and marked zeroed).
 func TestGrowMountedVolumeFillsABiggerDisk(t *testing.T) {
 	if os.Geteuid() != 0 {
 		t.Skip("needs root (a loop device and a mount)")
@@ -28,6 +31,15 @@ func TestGrowMountedVolumeFillsABiggerDisk(t *testing.T) {
 			t.Skipf("needs %s to build the fixture", tool)
 		}
 	}
+	t.Run("zeroed", func(t *testing.T) {
+		growVolumeFixture(t, "-E", "lazy_itable_init=0,lazy_journal_init=0,nodiscard,root_owner=0:0")
+	})
+	t.Run("prezeroed", func(t *testing.T) {
+		growVolumeFixture(t, "-G", "4096", "-E", "assume_storage_prezeroed=1,nodiscard,root_owner=0:0")
+	})
+}
+
+func growVolumeFixture(t *testing.T, mkfsArgs ...string) {
 	dir := t.TempDir()
 	img := filepath.Join(dir, "vol.img")
 	mnt := filepath.Join(dir, "mnt")
@@ -49,8 +61,13 @@ func TestGrowMountedVolumeFillsABiggerDisk(t *testing.T) {
 		}
 		return strings.TrimSpace(string(out))
 	}
-	run("mke2fs", "-q", "-F", "-t", "ext4", "-b", "4096", "-i", "16384", "-m", "0",
-		"-E", "lazy_itable_init=0,lazy_journal_init=0,nodiscard,root_owner=0:0", img, "10485760k")
+	args := append([]string{"-q", "-F", "-t", "ext4", "-b", "4096", "-i", "16384", "-m", "0"}, mkfsArgs...)
+	if out, err := exec.Command("mke2fs", append(args, img, "10485760k")...).CombinedOutput(); err != nil {
+		if strings.Contains(string(out), "assume_storage_prezeroed") {
+			t.Skipf("this mke2fs predates assume_storage_prezeroed: %s", out)
+		}
+		t.Fatalf("mke2fs %s: %v: %s", strings.Join(mkfsArgs, " "), err, out)
+	}
 	loop, err := exec.Command("losetup", "-f", "--show", img).CombinedOutput()
 	if err != nil {
 		t.Skipf("no loop device: %v: %s", err, loop)

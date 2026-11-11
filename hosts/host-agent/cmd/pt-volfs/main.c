@@ -35,6 +35,7 @@
 #include <sys/random.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
+#include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -2353,6 +2354,60 @@ static int serve(void)
 /* ------------------------------------------------------------------ */
 /* mkfs (canonical empty images; runs on trusted input only)            */
 
+/* The extended options of a new image. Both leave every group's inode table
+ * marked zeroed (ITABLE_ZEROED) with no lazy init for the kernel to do after
+ * the first mount. assume_storage_prezeroed (e2fsprogs 1.47.0) gets there
+ * without writing the zeros: the out file is a fresh sparse file and a hole
+ * reads as zeros, in it and in the volume store, so the tables and the journal
+ * stay holes. lazy_itable_init=0 zero-ranges them instead, which on a 1 TiB
+ * image allocates about 17 GiB of scratch. */
+static const char *const mkfs_ext_prezeroed =
+	"assume_storage_prezeroed=1,nodiscard,root_owner=0:0";
+static const char *const mkfs_ext_zeroing =
+	"lazy_itable_init=0,lazy_journal_init=0,nodiscard,root_owner=0:0";
+
+/* run_mke2fs runs mke2fs over a fresh sparse out file of size bytes, and
+ * returns its exit status (or -1). quiet drops its output. */
+static int run_mke2fs(char **args, const char *out, off_t size, int quiet)
+{
+	int fd = open(out, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+	if (fd < 0 || ftruncate(fd, size) != 0) {
+		perror("pt-volfs mkfs");
+		if (fd >= 0)
+			close(fd);
+		return -1;
+	}
+	close(fd);
+	fflush(NULL);
+	pid_t pid = fork();
+	if (pid < 0) {
+		perror("pt-volfs mkfs: fork");
+		return -1;
+	}
+	if (pid == 0) {
+		if (quiet) {
+			int nul = open("/dev/null", O_WRONLY);
+			if (nul >= 0) {
+				dup2(nul, 1);
+				dup2(nul, 2);
+			}
+		}
+		execvp("mke2fs", args);
+		execv("/usr/sbin/mke2fs", args);
+		execv("/sbin/mke2fs", args);
+		perror("pt-volfs mkfs: exec mke2fs");
+		_exit(127);
+	}
+	int st;
+	while (waitpid(pid, &st, 0) < 0) {
+		if (errno != EINTR) {
+			perror("pt-volfs mkfs: waitpid");
+			return -1;
+		}
+	}
+	return WIFEXITED(st) ? WEXITSTATUS(st) : -1;
+}
+
 static int mkfs(int argc, char **argv)
 {
 	const char *size = NULL, *out = NULL, *uuid = NULL;
@@ -2381,8 +2436,14 @@ static int mkfs(int argc, char **argv)
 	args[n++] = "16384";
 	args[n++] = "-m";
 	args[n++] = "0";
+	/* 4096 groups (16 GiB at -b 4096) share one flex group, so the bitmaps
+	 * and inode tables of up to 16 GiB are packed together: a 1 TiB image
+	 * stores 29 1 MiB blocks of metadata instead of 537. */
+	args[n++] = "-G";
+	args[n++] = "4096";
 	args[n++] = "-E";
-	args[n++] = "lazy_itable_init=0,lazy_journal_init=0,nodiscard,root_owner=0:0";
+	int ext = n;
+	args[n++] = (char *)mkfs_ext_prezeroed;
 	if (uuid) {
 		args[n++] = "-U";
 		args[n++] = (char *)uuid;
@@ -2392,17 +2453,16 @@ static int mkfs(int argc, char **argv)
 	snprintf(blocks, sizeof(blocks), "%lluk", strtoull(size, NULL, 10) / 1024);
 	args[n++] = blocks;
 	args[n] = NULL;
-	int fd = open(out, O_WRONLY | O_CREAT | O_TRUNC, 0600);
-	if (fd < 0 || ftruncate(fd, (off_t)strtoull(size, NULL, 10)) != 0) {
-		perror("pt-volfs mkfs");
-		return 1;
+	off_t bytes = (off_t)strtoull(size, NULL, 10);
+	/* An mke2fs older than 1.47.0 refuses assume_storage_prezeroed and
+	 * writes nothing; the image is then made again with the zeroing options,
+	 * the same filesystem at the cost of the scratch. */
+	int rc = run_mke2fs(args, out, bytes, 1);
+	if (rc != 0) {
+		args[ext] = (char *)mkfs_ext_zeroing;
+		rc = run_mke2fs(args, out, bytes, 0);
 	}
-	close(fd);
-	execvp("mke2fs", args);
-	execv("/usr/sbin/mke2fs", args);
-	execv("/sbin/mke2fs", args);
-	perror("pt-volfs mkfs: exec mke2fs");
-	return 1;
+	return rc == 0 ? 0 : 1;
 }
 
 int main(int argc, char **argv)

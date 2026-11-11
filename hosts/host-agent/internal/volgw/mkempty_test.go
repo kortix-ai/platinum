@@ -4,10 +4,74 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
 	"testing"
+
+	"golang.org/x/sys/unix"
 
 	"github.com/kortix-ai/platinum/hosts/host-agent/internal/volimg"
 )
+
+// pt-volfs mkfs leaves the inode tables and the journal of a new image as
+// holes of its scratch file, marked zeroed, so the kernel has no inode table
+// to zero after the first mount. mke2fs zeroing them instead (an mke2fs
+// before 1.47.0, which lacks assume_storage_prezeroed) took about 17 GiB of
+// gateway scratch at 1024 GiB.
+func TestMkEmptyScratchStaysSparse(t *testing.T) {
+	helper := os.Getenv("PT_VOLFS_TEST_HELPER")
+	if helper == "" {
+		t.Skip("PT_VOLFS_TEST_HELPER is not set")
+	}
+	for _, tool := range []string{"mke2fs", "dumpe2fs"} {
+		if _, err := exec.LookPath(tool); err != nil {
+			t.Skipf("%s is not installed", tool)
+		}
+	}
+	probe := filepath.Join(t.TempDir(), "probe")
+	if err := os.WriteFile(probe, make([]byte, 8<<20), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if out, err := exec.Command("mke2fs", "-q", "-F", "-n", "-t", "ext4", "-E", "assume_storage_prezeroed=1", probe, "8192k").CombinedOutput(); err != nil {
+		t.Skipf("this mke2fs predates assume_storage_prezeroed (pt-volfs mkfs zeroes the inode tables): %v %s", err, out)
+	}
+	for _, gib := range []int64{10, 100, 1024} {
+		img := filepath.Join(t.TempDir(), "img")
+		if out, err := exec.Command(helper, "mkfs", "--size", fmt.Sprint(gib<<30), "--out", img).CombinedOutput(); err != nil {
+			t.Fatalf("mkfs %d GiB: %v %s", gib, err, out)
+		}
+		var st unix.Stat_t
+		if err := unix.Stat(img, &st); err != nil {
+			t.Fatal(err)
+		}
+		alloc := st.Blocks * 512
+		t.Logf("mkfs %d GiB: %d MiB of scratch allocated", gib, alloc>>20)
+		if alloc > 64<<20 {
+			t.Fatalf("mkfs %d GiB: %d MiB of scratch allocated, want at most 64", gib, alloc>>20)
+		}
+		out, err := exec.Command("dumpe2fs", img).CombinedOutput()
+		if err != nil {
+			t.Fatalf("dumpe2fs: %v %s", err, out)
+		}
+		groups, zeroed := 0, 0
+		for _, l := range strings.Split(string(out), "\n") {
+			if strings.HasPrefix(l, "Group ") && strings.Contains(l, ": (Blocks ") {
+				groups++
+				if strings.Contains(l, "ITABLE_ZEROED") {
+					zeroed++
+				}
+			}
+			if strings.HasPrefix(l, "Flex block group size:") && strings.Fields(l)[4] != "4096" {
+				t.Fatalf("mkfs %d GiB: %s", gib, l)
+			}
+		}
+		if groups != int(gib*8) || zeroed != groups {
+			t.Fatalf("mkfs %d GiB: %d of %d groups have their inode table marked zeroed", gib, zeroed, groups)
+		}
+	}
+}
 
 // The 250, 500 and 1024 GiB size classes (control plane VOL_SIZE_CLASSES_GIB) end
 // to end on the real helper: the empty image is built sparse, a volume
@@ -17,6 +81,7 @@ func TestMkEmptyLargeSizeClasses(t *testing.T) {
 	g, err := New(Config{Store: r.st, Helper: r.helper, ScratchDir: t.TempDir(), Logf: t.Logf})
 	r.must(err)
 	ctx := r.ctx
+	maxStored := map[int]int64{250: 32, 500: 32, 1024: 32}
 	for _, gib := range []int{250, 500, 1024} {
 		size := int64(gib) << 30
 		res, err := g.MkEmpty(ctx, gib)
@@ -35,9 +100,11 @@ func TestMkEmptyLargeSizeClasses(t *testing.T) {
 		em, err := volimg.LoadImageAt(ctx, r.st, volimg.PlatformOrg, volimg.EmptyDir(gib), res.ImageSha)
 		r.must(err)
 		// Only metadata is stored: the inode tables and the journal stay
-		// holes, so a bigger class costs no more to build or to fork.
-		if nz := em.Desc.NonZeroBlocks; nz <= 0 || nz > em.NumBlocks()/100 {
-			t.Fatalf("mkempty %d GiB: %d of %d blocks stored", gib, nz, em.NumBlocks())
+		// holes, and flex groups of 4096 pack the bitmaps and the used
+		// inode-table blocks of 16 GiB together (flex groups of 16 stored
+		// 146, 274 and 537 blocks).
+		if nz := em.Desc.NonZeroBlocks; nz <= 0 || nz > maxStored[gib] {
+			t.Fatalf("mkempty %d GiB: %d of %d blocks stored, want at most %d", gib, nz, em.NumBlocks(), maxStored[gib])
 		}
 		t.Logf("mkempty %d GiB: %d of %d blocks stored", gib, em.Desc.NonZeroBlocks, em.NumBlocks())
 
