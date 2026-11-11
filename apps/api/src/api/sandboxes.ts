@@ -292,15 +292,52 @@ export function shouldProbeReadiness(sbx: any, nowMs = Date.now()): boolean {
   return age <= READINESS_PROBE_WINDOW_MS;
 }
 
-export async function freshenReadinessIfPending<T extends Record<string, any>>(sbx: T): Promise<T> {
-  if (!shouldProbeReadiness(sbx)) return sbx;
+// How long a read waits for that probe before it answers from the row.
+//
+// A guest that answers in time (its ping is tens of ms) is used exactly as
+// before. One that does not is not waited for: right after a resume, Kortix's
+// daemon accepts /kortix/health and answers nothing until the in-VM agent's
+// 1.2 s client gives up (invm-agent runtimeProbeClient), so every GET of a young
+// pending box took 1.22 s. Prod 2026-11-10, 3 h: 286 of 25,486 Kortix GETs, on
+// 24 of 352 starts, 2.5 such polls per start, one box polled for 117 s. That is
+// the client waiting to hear "ready", the moment this probe exists to shorten.
+// The probe still finishes and writes its verdict to the row, which the next
+// read returns: the answer is no staler than before, the read is not held up.
+export const READINESS_READ_WAIT_MS = 250;
 
-  const p = await probeReadinessInvm(sbx.id as string);
-  if (!p) return sbx;                                              // unreachable → keep cached view
+type ReadinessVerdict = NonNullable<Awaited<ReturnType<typeof probeReadinessInvm>>>;
+type ReadinessProbe = { verdict: Promise<ReadinessVerdict | null>; recorded: boolean };
 
+// One probe per sandbox at a time. A client polling a pending box every few
+// hundred ms shares the one in flight instead of stacking a guest RPC per read,
+// and its verdict is written once, by whichever read sees it first.
+const readinessProbes = new Map<string, ReadinessProbe>();
+
+function readinessProbeFor(id: string): ReadinessProbe {
+  let probe = readinessProbes.get(id);
+  if (!probe) {
+    const verdict = probeReadinessInvm(id).catch(() => null);
+    probe = { verdict, recorded: false };
+    readinessProbes.set(id, probe);
+    const mine = probe;
+    verdict.finally(() => { if (readinessProbes.get(id) === mine) readinessProbes.delete(id); });
+  }
+  return probe;
+}
+
+/** Test seam: where a verdict is written (the agent key of the row's metadata). */
+export let writeReadinessAgent = (id: string, agent: Record<string, any>): Promise<unknown> => db.execute(sqlExpr`
+    UPDATE ${sandboxes}
+       SET metadata = COALESCE(metadata, '{}'::jsonb) || jsonb_build_object('agent', ${JSON.stringify(agent)}::jsonb)
+     WHERE id = ${id}
+  `);
+export function setReadinessAgentWriter(fn: typeof writeReadinessAgent): void { writeReadinessAgent = fn; }
+
+/** The row's agent sample with this verdict applied. */
+function agentWithVerdict(sbx: Record<string, any>, p: ReadinessVerdict): Record<string, any> {
   const now = new Date().toISOString();
-  const prev = ((sbx as any).metadata?.agent ?? {}) as Record<string, any>;
-  const agent: Record<string, any> = {
+  const prev = (sbx.metadata?.agent ?? {}) as Record<string, any>;
+  return {
     ...prev,
     ready: p.alive,
     misses: p.alive ? 0 : (Number(prev.misses) || 0),
@@ -311,12 +348,33 @@ export async function freshenReadinessIfPending<T extends Record<string, any>>(s
       ? {}
       : { runtimeReady: p.runtimeReady, runtimeReadyAt: now, runtimeReason: p.runtimeReason }),
   };
-  // Merge only the 'agent' key so a concurrent metadata write is not clobbered.
-  db.execute(sqlExpr`
-    UPDATE ${sandboxes}
-       SET metadata = COALESCE(metadata, '{}'::jsonb) || jsonb_build_object('agent', ${JSON.stringify(agent)}::jsonb)
-     WHERE id = ${sbx.id}
-  `).catch(() => {});
+}
+
+/** Write a verdict once per probe. Merges only the 'agent' key so a concurrent
+ *  metadata write is not clobbered; a late one drops the cached row so the next
+ *  read sees it. */
+function recordReadiness(probe: ReadinessProbe, id: string, agent: Record<string, any>, late: boolean): void {
+  if (probe.recorded) return;
+  probe.recorded = true;
+  writeReadinessAgent(id, agent).then(() => { if (late) invalidateSbx(id); }, () => {});
+}
+
+export async function freshenReadinessIfPending<T extends Record<string, any>>(sbx: T, waitMs = READINESS_READ_WAIT_MS): Promise<T> {
+  if (!shouldProbeReadiness(sbx)) return sbx;
+  const id = sbx.id as string;
+  const probe = readinessProbeFor(id);
+  const LATE = Symbol('late');
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const p = await Promise.race([probe.verdict, new Promise<typeof LATE>((r) => { timer = setTimeout(() => r(LATE), waitMs); })]);
+  clearTimeout(timer);
+  if (p === LATE) {
+    // Answer from the row now; the verdict lands in it for the next read.
+    probe.verdict.then((v) => { if (v) recordReadiness(probe, id, agentWithVerdict(sbx, v), true); });
+    return sbx;
+  }
+  if (!p) return sbx;                                              // unreachable → keep cached view
+  const agent = agentWithVerdict(sbx, p);
+  recordReadiness(probe, id, agent, false);
   return { ...sbx, metadata: { ...((sbx as any).metadata ?? {}), agent } } as T;
 }
 

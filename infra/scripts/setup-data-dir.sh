@@ -26,6 +26,34 @@ warn() { printf "\033[33m⚠ %s\033[0m\n" "$*"; }
 #      since RAID1 mirrors it) — reclaiming the mirrored half = reinstall with the (A)
 #      layout. Override the loop size with DATA_DISK_SIZE_GB only to pin smaller.
 mkdir -p /var/platinum/data
+
+# True when an UNCOMMENTED fstab entry mounts device $1 at /var/platinum/data.
+# A commented-out line (an earlier install's, disabled by hand or by
+# fstab-drop-stale.sh) must not count: matching it skipped adding the real
+# entry and left the data dir unmounted.
+fstab_has_data_entry() {
+  awk -v dev="$1" '$1 !~ /^#/ && $1 == dev && $2 == "/var/platinum/data" { f = 1 } END { exit !f }' "${FSTAB:-/etc/fstab}"
+}
+# Comment out uncommented loop-image entries for /var/platinum/data whose file
+# is gone (a previous install's image). They make `mount /var/platinum/data`
+# fail with "failed to setup loop device".
+fstab_drop_missing_data_images() {
+  local f="${FSTAB:-/etc/fstab}" tmp
+  tmp="$(mktemp)"
+  awk '$1 !~ /^#/ && $2 == "/var/platinum/data" && $1 ~ /^\// && $1 !~ /^\/dev\// { if (system("test -e \"" $1 "\"") != 0) { print "# " $0 " # stale: image missing"; next } } { print }' "$f" > "$tmp"
+  if ! cmp -s "$tmp" "$f"; then
+    cp "$f" "$f.pt-bak.$(date +%s)"
+    cat "$tmp" > "$f"
+    warn "commented out $f entries for /var/platinum/data whose image file is missing"
+  fi
+  rm -f "$tmp"
+}
+mount_data_or_die() {
+  if ! mountpoint -q /var/platinum/data; then
+    echo "error: could not mount /var/platinum/data ($1). The host would run on the root filesystem and fail later (no reflink, no builds/invm-agent). Check /etc/fstab for stale /var/platinum/data lines, then run the installer again." >&2
+    exit 1
+  fi
+}
 # (A0) One-command full-disk: if the data drives shipped as FREE partitions (the
 # recommended small-OS layout — see docs/host-disk-layout.md) and pt-data isn't
 # built yet, build it NOW so `curl …/install.sh | sudo bash` (which calls this
@@ -44,8 +72,9 @@ DATA_DEV="$(blkid -L pt-data 2>/dev/null || true)"
 if [ -n "$DATA_DEV" ]; then
   # ── (A) native dedicated data volume — full disk, no loop ──
   blkid "$DATA_DEV" 2>/dev/null | grep -q 'TYPE="xfs"' || { mkfs.xfs -m reflink=1 -f "$DATA_DEV" >/dev/null; ok "Formatted $DATA_DEV (xfs reflink=1)"; }
-  grep -q " /var/platinum/data " /etc/fstab || echo "LABEL=pt-data /var/platinum/data xfs defaults,noatime,nodiratime 0 0" >> /etc/fstab
-  mountpoint -q /var/platinum/data || mount /var/platinum/data
+  fstab_has_data_entry "LABEL=pt-data" || echo "LABEL=pt-data /var/platinum/data xfs defaults,noatime,nodiratime 0 0" >> /etc/fstab
+  mountpoint -q /var/platinum/data || mount /var/platinum/data || true
+  mount_data_or_die "$DATA_DEV"
   ok "/var/platinum/data on NATIVE xfs reflink ($DATA_DEV — full disk)"
 else
   # ── (B) auto-full xfs loop image on the root fs ──
@@ -62,9 +91,11 @@ else
       mkfs.xfs -m reflink=1 -f "$DATA_IMG" >/dev/null
       ok "Created ${DATA_SIZE_GB} GB xfs loop image (reflink=1; no native data vol present)"
     fi
-    grep -q "$DATA_IMG /var/platinum/data " /etc/fstab || \
+    fstab_drop_missing_data_images
+    fstab_has_data_entry "$DATA_IMG" || \
       echo "$DATA_IMG /var/platinum/data xfs loop,defaults,noatime,nodiratime 0 0" >> /etc/fstab
-    mount /var/platinum/data || mount -o loop "$DATA_IMG" /var/platinum/data
+    mount /var/platinum/data 2>/dev/null || mount -o loop "$DATA_IMG" /var/platinum/data || true
+    mount_data_or_die "$DATA_IMG"
     ok "/var/platinum/data mounted (xfs reflink=1 loop, ${DATA_SIZE_GB}G)"
   fi
   # Online auto-grow to the full fs on every re-run.
