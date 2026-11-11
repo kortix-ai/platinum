@@ -359,11 +359,11 @@ export const flows: Flow[] = [
   },
   {
     id: "docs-status-landing",
-    journey: "Browse landing, docs, status and agent discovery, read the mandatory configured-operator-email policy, and retain raw client identifiers",
+    journey: "Browse landing, docs, status and agent discovery, read the optional automation identification guidance, and retain raw client identifiers",
     surfaces: ["web", "rest"], suites: ["web-contract", "api-unit", "user-agents", "user-agents-db"],
-    edgeCases: ["API unavailable at build", "same-origin rewrite", "Next-owned API routes are observed by web, not mistaken for control-plane rewrites", "mobile viewport", "light and dark theme", "404 metadata", "agent discovery negotiation", "operator email is client configuration, not verified account identity", "long and case-distinct raw User-Agent values", "database outage and bounded collector memory", "observations arriving during a flush", "web repeats coalesced without email parsing"],
-    recorder: [{ action: "goto", path: "/", caption: "open Platinum" }, { action: "expect", selector: "main", caption: "landing visible" }, { action: "goto", path: "/automation.md", caption: "read automation identification policy" }, { action: "expect", selector: "body:has-text('User-Agent')", caption: "configured operator email requirement visible" }, { action: "goto", path: "/docs", caption: "open documentation" }, { action: "expect", selector: "body", caption: "documentation visible" }],
-    gap: "Fresh-Claude verification must use a plain homepage-loading task without supplying an email, a policy-compliance prompt, or a User-Agent override. Compliance is nondeterministic; missing configured contact is not evidence of account-email disclosure. Collector durability is best-effort across crashes and database outages. Accessibility and cross-browser visual baselines are not implemented.",
+    edgeCases: ["API unavailable at build", "same-origin rewrite", "Next-owned API routes are observed by web, not mistaken for control-plane rewrites", "mobile viewport", "light and dark theme", "404 metadata", "agent discovery negotiation", "missing or refused contact never gates access", "long and case-distinct raw User-Agent values", "database outage and bounded collector memory", "observations arriving during a flush", "web repeats coalesced without email parsing"],
+    recorder: [{ action: "goto", path: "/", caption: "open Platinum" }, { action: "expect", selector: "main", caption: "landing visible" }, { action: "goto", path: "/automation.md", caption: "read automation identification policy" }, { action: "expect", selector: "body:has-text('User-Agent')", caption: "public contact guidance visible" }, { action: "goto", path: "/docs", caption: "open documentation" }, { action: "expect", selector: "body", caption: "documentation visible" }],
+    gap: "Agent compliance is nondeterministic; a fresh Claude session with a synthetic authorized contact is a smoke check, not a guarantee for every bot. Collector durability is best-effort across crashes and database outages. Accessibility and cross-browser visual baselines are not implemented.",
   },
 ];
 
