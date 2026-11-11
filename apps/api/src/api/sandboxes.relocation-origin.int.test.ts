@@ -61,7 +61,7 @@ async function host(fam: string, o: { full?: boolean; cpuFeatures?: Record<strin
       family = ${fam}, region = 'test-dc', secret_policy_v = 0, proxy_reachable = true, last_heartbeat = now(),
       vol_v = ${o.volFp ? 1 : 0}, vol_config_fingerprint = ${o.volFp ?? null},
       metadata = jsonb_build_object(
-        'cpu_used_pct', 1, 'mem_used_pct', 1, 'load1', 0.1, 's3Configured', true, 'runnerKinds', jsonb_build_array('microvm', 'isolate'),
+        'cpu_used_pct', 1, 'mem_used_pct', 1, 'load1', 0.1, 's3Configured', true, 'volChunkV', 1, 'runnerKinds', jsonb_build_array('microvm', 'isolate'),
         'diskUsage', jsonb_build_object('fsTotalBytes', 10000000000000, 'fsAvailBytes', 9000000000000)
       ) || ${pg!.json(o.cpuFeatures ? { cpuFeatures: o.cpuFeatures, kernelRelease: o.kernel ?? 'test' } : {})}::jsonb
     WHERE id = ${id}`;

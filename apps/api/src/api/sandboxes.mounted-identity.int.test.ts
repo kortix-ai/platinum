@@ -75,7 +75,7 @@ beforeAll(async () => {
   tpl = await makeTemplate(pg, { state: 'ready', hostId: null });
   await pg`UPDATE templates SET org_id = ${org}, name = ${templateName}, manifest_s3_key = ${`templates/${tpl}/manifest.json`} WHERE id = ${tpl}`;
   await pg`UPDATE hosts SET cpu_total = 1000, ram_total_mb = 1048576, disk_total_gb = 100000,
-    proxy_reachable = true, last_heartbeat = now(), metadata = ${pg.json({ s3Configured: true, cpu_used_pct: 1, mem_used_pct: 1, load1: 0, netPolicyV: 0 })} WHERE id = ${host}`;
+    proxy_reachable = true, last_heartbeat = now(), metadata = ${pg.json({ s3Configured: true, cpu_used_pct: 1, mem_used_pct: 1, load1: 0, netPolicyV: 0, volChunkV: 1 })} WHERE id = ${host}`;
   await pg`INSERT INTO api_keys (id, org_id, prefix, hash, scopes, name) VALUES (${actor}, ${org}, ${actor + process.pid}, ${actor + process.pid}, '["*"]'::jsonb, 'overlap')`;
   await pg`UPDATE hosts SET vol_v = 3, vol_config_fingerprint = ${fp} WHERE id = ${host}`;
   await pg`UPDATE templates SET guest_caps = ${pg.json([GUEST_VOL_CAP])}, guest_caps_at = now() WHERE id = ${tpl}`;
