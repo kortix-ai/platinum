@@ -1299,9 +1299,7 @@ export async function scheduleOnHost(
 // two concurrent callers can't both slip past a host that only fits one.
 // Returns true if the reservation was taken, false if the host can't fit it
 // (caller should 503 rather than overcommit). gpus defaults to 0.
-export async function reserveCapacity(
-  hostId: string,
-  req: {
+export type CapacityReservation = {
     cpu: number; ramMb: number; diskGb: number; gpus?: number;
     minSecretPolicyV?: number;
     // See schedule(): volume mounts need vol_v and the volumes' object store.
@@ -1331,13 +1329,13 @@ export async function reserveCapacity(
     // spikes it) and refusing on it turned a storm into a wave of 503s. Allocation
     // limits below still apply. Ignored for new placement.
     residentAdmitted?: boolean;
-  },
-  tx?: DBOrTx,
-): Promise<boolean> {
-  const dbOrTx = tx ?? db;
+  };
+
+/** The exact resident/new-placement gate, shared with atomic START handoff. */
+export function capacityReservationSQL(hostId: string, req: CapacityReservation, guard: SQL = sql`TRUE`): SQL {
   const gpus = req.gpus ?? 0;
   const minSecretPolicyV = Math.max(0, req.minSecretPolicyV ?? 0);
-  const upd = await dbOrTx.execute(sql`
+  return sql`
     UPDATE ${hosts}
        SET cpu_allocated      = cpu_allocated + ${req.cpu},
            ram_allocated_mb   = ram_allocated_mb + ${req.ramMb},
@@ -1395,8 +1393,18 @@ export async function reserveCapacity(
        -- clone or fork can no longer land on a host every other producer of
        -- work has already been told to leave alone.
        AND ${req.newPlacement ? sql`COALESCE(metadata->>'cordoned', '') <> 'true'` : sql`TRUE`}
+       AND ${guard}
      RETURNING id
-  `);
+  `;
+}
+
+export async function reserveCapacity(
+  hostId: string,
+  req: CapacityReservation,
+  tx?: DBOrTx,
+): Promise<boolean> {
+  const dbOrTx = tx ?? db;
+  const upd = await dbOrTx.execute(capacityReservationSQL(hostId, req));
   const reserved = !!(upd as any[])[0];
   // A refusal here surfaces to the user as "host saturated", which is a lie
   // when the host was simply cordoned — and the cordon is a decision the
