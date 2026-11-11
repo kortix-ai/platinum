@@ -2398,3 +2398,29 @@ def test_serialize_network_residential_proxy():
     assert serialize_network({"residential_proxy": True}) == {"residential_proxy": True}
     assert serialize_network({"residentialProxy": {"country": "us"}}) == {"residential_proxy": {"country": "us"}}
     assert "residential_proxy" not in serialize_network({"allow_out": ["1.1.1.1"]})
+
+
+def test_browsers_namespace_routes_and_idempotency_header():
+    seen = []
+
+    def handler(req):
+        seen.append((req.method, req.url.path, req.url.query.decode(), req.content, req.headers.get("idempotency-key")))
+        return httpx.Response(200, json={"id": "brw_1"})
+
+    dn = make_client(handler)
+    dn.browsers.create(name="x", idle_timeout_minutes=5, idempotency_key="key-12345")
+    dn.browsers.list(limit=2, offset=4)
+    dn.browsers.get("brw_1")
+    dn.browsers.pause("brw_1")
+    dn.browsers.resume("brw_1")
+    dn.browsers.cdp_url("brw_1", ttl_seconds=120, rotate=True)
+    dn.browsers.delete("brw_1")
+    assert [(m, p) for m, p, *_ in seen] == [
+        ("POST", "/v1/browsers"), ("GET", "/v1/browsers"), ("GET", "/v1/browsers/brw_1"),
+        ("POST", "/v1/browsers/brw_1/pause"), ("POST", "/v1/browsers/brw_1/resume"),
+        ("POST", "/v1/browsers/brw_1/cdp-url"), ("DELETE", "/v1/browsers/brw_1"),
+    ]
+    assert json.loads(seen[0][3]) == {"name": "x", "idle_timeout_minutes": 5}
+    assert seen[0][4] == "key-12345"
+    assert seen[1][2] == "limit=2&offset=4"
+    assert json.loads(seen[5][3]) == {"ttl_seconds": 120, "rotate": True}
