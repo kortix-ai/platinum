@@ -228,6 +228,109 @@ dbTest('a merge queued under an exclusive mount refuses its commit (retried), ne
   expect(await mergeJobs(v.id)).toBe(1);
 });
 
+// ── a save after the single writer's row ended ────────────────────────────
+
+/** End a mount row, as a delete's completion or the deleted-sandbox reaper does. */
+const endMount = (mount: string) => pg`UPDATE volume_mounts SET state = 'unmounted', unmounted_at = now() WHERE id = ${mount}`;
+const headOf = async (vid: string) => (await pg`SELECT head_commit_id FROM volumes WHERE id = ${vid}`)[0]!.head_commit_id as string;
+const jobOf = async (id: string) => (await pg`SELECT state, superseded_at, error FROM volume_merge_jobs WHERE id = ${id}`)[0] as any;
+
+dbTest('an ended exclusive mount\'s late save lands only as its own fast-forward; any other is kept as a side commit, never merged', async () => {
+  const { submitCommit } = await import('./commits');
+  const { hostMountHead, hostSubmitCommit } = await import('./hostApi');
+  const v = await volume({ syncMode: 'git' });
+  const a = await workSandbox(v.id, v.head, hostA, { generation: 2 });
+  const c1 = await submitCommit(commitArgs(v.id, v.head, { mountId: a.mount, hostId: hostA, generation: 2 }));
+  expect(c1.outcome).toBe('fast');
+  await endMount(a.mount);
+
+  // Nothing holds the volume and the head is still where A left it: A's last
+  // save lands as the fast-forward it would have been.
+  const c2 = await submitCommit(commitArgs(v.id, c1.commitId, { mountId: a.mount, hostId: hostA, generation: 2 }));
+  expect(c2.outcome).toBe('fast');
+  expect(await headOf(v.id)).toBe(c2.commitId);
+
+  // The head moved (the files API wrote it once A was gone): a late save on
+  // the old base is kept, not merged over the newer files.
+  const api = await submitCommit(commitArgs(v.id, c2.commitId, { authorKind: 'api_key' }));
+  expect(api.outcome).toBe('fast');
+  const late = await submitCommit(commitArgs(v.id, c2.commitId, { mountId: a.mount, hostId: hostA, generation: 2 }));
+  expect(late.outcome).toBe('queued');
+  expect(await headOf(v.id)).toBe(api.commitId);
+  const job = await jobOf(late.mergeJobId!);
+  expect([job.state, job.superseded_at !== null]).toEqual(['failed', true]);
+  expect(job.error).toContain('its base is not the head');
+  expect(job.error).toContain('; abandoned: ');
+  const [side] = await pg`SELECT on_head, base_id FROM volume_commits WHERE id = ${late.commitId}`;
+  expect([side!.on_head, side!.base_id]).toEqual([false, c2.commitId]);
+  // The host that follows the job is told it was given up, so it drops it
+  // (its data is that side commit now) instead of resubmitting.
+  const head = await hostMountHead(hostA, a.mount, { afterJob: late.mergeJobId!, waitMs: '0' });
+  expect([head.status, (head.body as any).jobState, (head.body as any).jobGivenUp]).toEqual([200, 'failed', true]);
+  // A retry of the same commit answers what was recorded.
+  const again = await submitCommit({ ...commitArgs(v.id, c2.commitId, { mountId: a.mount, hostId: hostA, generation: 2 }), commitId: late.commitId });
+  expect([again.outcome, again.mergeJobId]).toEqual(['queued', late.mergeJobId]);
+
+  // Another generation of the ended row, on the head: not the writer it was, kept.
+  const stale = await submitCommit(commitArgs(v.id, api.commitId, { mountId: a.mount, hostId: hostA, generation: 1 }));
+  expect(stale.outcome).toBe('queued');
+  expect((await jobOf(stale.mergeJobId!)).error).toContain('is not the one that last held the mount');
+
+  // A new exclusive writer holds the volume: the late save is kept (it used
+  // to be refused as volume_in_use for good, and retried forever), and B's
+  // head is untouched. Without an index too: it is never merged.
+  const b = await workSandbox(v.id, api.commitId, hostB, { generation: 1 });
+  const r = await hostSubmitCommit(hostA, { volumeId: v.id, mountId: a.mount, commitId: newCommitId(), baseCommitId: api.commitId, generation: 2,
+    imageSha: sha('d'), indexSha: '', indexPending: true, sizeBytes: 1073741824 });
+  expect([r.status, (r.body as any).outcome], JSON.stringify(r.body)).toEqual([200, 'queued']);
+  expect((await jobOf((r.body as any).mergeJobId)).error).toContain('another sandbox now holds the volume');
+  expect(await headOf(v.id)).toBe(api.commitId);
+  const mine = await submitCommit(commitArgs(v.id, api.commitId, { mountId: b.mount, hostId: hostB, generation: 1 }));
+  expect(mine.outcome).toBe('fast');
+
+  // None of the kept saves is queued to merge, nor holds a later exclusive mount back.
+  const [{ n }] = await pg`SELECT count(*)::int AS n FROM volume_merge_jobs WHERE volume_id = ${v.id} AND (state IN ('pending', 'running') OR superseded_at IS NULL)`;
+  expect(n).toBe(0);
+});
+
+dbTest('a root disk\'s late save after its mount ended is kept, never merged over a newer head', async () => {
+  const { submitCommit } = await import('./commits');
+  const v = await volume({ syncMode: 'git' });
+  const sbx = await makeSandbox(pg, { orgId, templateId, hostId: hostA }, { state: 'running' });
+  sandboxesMade.push(sbx);
+  const mount = newMountId();
+  await pg`INSERT INTO volume_mounts (id, volume_id, org_id, sandbox_id, host_id, mount_path, sub_path, read_only, generation, base_commit_id, mounted_commit_id, state)
+           VALUES (${mount}, ${v.id}, ${orgId}, ${sbx}, ${hostA}, '/', '', false, 3, ${v.head}, ${v.head}, 'mounted')`;
+  const c1 = await submitCommit(commitArgs(v.id, v.head, { mountId: mount, hostId: hostA, generation: 3 }));
+  expect(c1.outcome).toBe('fast');
+  await pg`UPDATE sandboxes SET deleted_at = now(), state = 'deleted' WHERE id = ${sbx}`;
+  await endMount(mount);
+  // The volume is written once the sandbox is gone (an API write).
+  const api = await submitCommit(commitArgs(v.id, c1.commitId, { authorKind: 'api_key' }));
+  expect(api.outcome).toBe('fast');
+  // Before: the late save was a side commit queued to merge onto the newer head.
+  const late = await submitCommit(commitArgs(v.id, v.head, { mountId: mount, hostId: hostA, generation: 3, sideKind: 'orphan' }));
+  expect(late.outcome).toBe('queued');
+  const job = await jobOf(late.mergeJobId!);
+  expect([job.state, job.superseded_at !== null]).toEqual(['failed', true]);
+  expect(await headOf(v.id)).toBe(api.commitId);
+  const [{ n }] = await pg`SELECT count(*)::int AS n FROM volume_merge_jobs WHERE volume_id = ${v.id} AND state IN ('pending', 'running')`;
+  expect(n).toBe(0);
+});
+
+dbTest('a plain mount\'s save after its row ended still merges, as before', async () => {
+  const { submitCommit } = await import('./commits');
+  const v = await volume({ syncMode: 'git' });
+  const p = await workSandbox(v.id, v.head, hostA, { exclusive: false });
+  await endMount(p.mount);
+  const api = await submitCommit(commitArgs(v.id, v.head, { authorKind: 'api_key' }));
+  const late = await submitCommit(commitArgs(v.id, v.head, { mountId: p.mount, hostId: hostA, generation: 1 }));
+  expect(late.outcome).toBe('queued');
+  const job = await jobOf(late.mergeJobId!);
+  expect(job.superseded_at).toBeNull();
+  expect(String(job.error ?? '')).not.toContain('abandoned');
+});
+
 dbTest('the host an exclusive mount\'s sandbox left gets no authority over it, and a stale generation is fenced at the intent', async () => {
   const { hostSubmitCommit, hostBeginIntent } = await import('./hostApi');
   const v = await volume();
