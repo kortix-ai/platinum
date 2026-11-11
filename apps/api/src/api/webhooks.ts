@@ -46,6 +46,9 @@ export const webhookPatchBody = z.object({
 export const webhooksRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
   .post('/', async (c) => {
     const auth = c.get('auth');
+    // A webhook carries the org's signed event stream to a URL: an owner or admin
+    // decides where it goes (a member repointing one hands the stream to anyone).
+    if (auth.orgRole === 'member') return c.json({ error: 'owner/admin only', code: 'forbidden' }, 403);
     const body = z.object({
       url:    z.string().url(),
       secret: z.string().min(16, 'use a strong secret (>=16 chars)').default(() => crypto.randomUUID()),
@@ -97,6 +100,9 @@ export const webhooksRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
 
   .delete('/:id', async (c) => {
     const auth = c.get('auth');
+    // A webhook carries the org's signed event stream to a URL: an owner or admin
+    // decides where it goes (a member repointing one hands the stream to anyone).
+    if (auth.orgRole === 'member') return c.json({ error: 'owner/admin only', code: 'forbidden' }, 403);
     const id = c.req.param('id');
     const deleted = await dbGlobal.delete(webhooks).where(and(
       eq(webhooks.id, id),
@@ -114,6 +120,9 @@ export const webhooksRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
   // nothing could SET it until this endpoint existed — pausing was unreachable.
   .patch('/:id', async (c) => {
     const auth = c.get('auth');
+    // A webhook carries the org's signed event stream to a URL: an owner or admin
+    // decides where it goes (a member repointing one hands the stream to anyone).
+    if (auth.orgRole === 'member') return c.json({ error: 'owner/admin only', code: 'forbidden' }, 403);
     const id = c.req.param('id');
     const body = webhookPatchBody.parse(await c.req.json());
     if (body.url) {
