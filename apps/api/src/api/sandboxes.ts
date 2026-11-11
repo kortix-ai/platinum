@@ -84,10 +84,10 @@ import {
 import { withSpawnSlot, SpawnBusyError, spawnAdmissionCap } from '../spawnAdmission';
 import { requestPoolMax } from '../db/poolSize';
 import { admitInflight, consumeInflight, releaseInflight } from '../spawnInflightGate';
-import { effectiveOrgPool, orgPoolViolation, poolExceededBody, regionSupply, type PoolRefusal } from '../orgPool';
+import { effectiveOrgPool, orgPoolViolation, poolViolationForUsage, poolExceededBody, regionSupply, type PoolRefusal } from '../orgPool';
 import { capacityRelocationEligible, startRelocateOnCapacity } from '../startCapacityRelocation';
 import { cpuFeaturesGate, cpuFeaturesMissing, cpuFeaturesOf, type CpuFeatures } from '../cpuFeatures';
-import { reserveResidentStart, startAdmissionWaitMs } from '../startAdmission';
+import { reserveResidentStart, startAdmissionEnabled, startAdmissionWaitMs } from '../startAdmission';
 import { hostReportsWedged, wedgedStartDecision, wedgedRefusalBody, WEDGED_RETRY_AFTER_S } from '../wedgedSandbox';
 import { brakeShed, shedRetryAfterSeconds, spreadRetryAfterSeconds } from '../sheddingBrake';
 import { cellRuntimeEnabled, cfgBool, cfgNumber, orgLimits, orgSpecLimits, rootDiskCapGb, orgPoolLimits, shouldSkipSpawnLock, sandboxSpecMin, K, billingSinks, orgMayUseRegion, orgMayUsePool, volLimits, volumesAvailable, orgVolumesEnabled, VOLUMES_UNAVAILABLE_MESSAGE, rootVolumeEnabled, exclusiveMountsEnabled, scratchDiskEnabled } from '../config';
@@ -292,15 +292,52 @@ export function shouldProbeReadiness(sbx: any, nowMs = Date.now()): boolean {
   return age <= READINESS_PROBE_WINDOW_MS;
 }
 
-export async function freshenReadinessIfPending<T extends Record<string, any>>(sbx: T): Promise<T> {
-  if (!shouldProbeReadiness(sbx)) return sbx;
+// How long a read waits for that probe before it answers from the row.
+//
+// A guest that answers in time (its ping is tens of ms) is used exactly as
+// before. One that does not is not waited for: right after a resume, Kortix's
+// daemon accepts /kortix/health and answers nothing until the in-VM agent's
+// 1.2 s client gives up (invm-agent runtimeProbeClient), so every GET of a young
+// pending box took 1.22 s. Prod 2026-11-10, 3 h: 286 of 25,486 Kortix GETs, on
+// 24 of 352 starts, 2.5 such polls per start, one box polled for 117 s. That is
+// the client waiting to hear "ready", the moment this probe exists to shorten.
+// The probe still finishes and writes its verdict to the row, which the next
+// read returns: the answer is no staler than before, the read is not held up.
+export const READINESS_READ_WAIT_MS = 250;
 
-  const p = await probeReadinessInvm(sbx.id as string);
-  if (!p) return sbx;                                              // unreachable → keep cached view
+type ReadinessVerdict = NonNullable<Awaited<ReturnType<typeof probeReadinessInvm>>>;
+type ReadinessProbe = { verdict: Promise<ReadinessVerdict | null>; recorded: boolean };
 
+// One probe per sandbox at a time. A client polling a pending box every few
+// hundred ms shares the one in flight instead of stacking a guest RPC per read,
+// and its verdict is written once, by whichever read sees it first.
+const readinessProbes = new Map<string, ReadinessProbe>();
+
+function readinessProbeFor(id: string): ReadinessProbe {
+  let probe = readinessProbes.get(id);
+  if (!probe) {
+    const verdict = probeReadinessInvm(id).catch(() => null);
+    probe = { verdict, recorded: false };
+    readinessProbes.set(id, probe);
+    const mine = probe;
+    verdict.finally(() => { if (readinessProbes.get(id) === mine) readinessProbes.delete(id); });
+  }
+  return probe;
+}
+
+/** Test seam: where a verdict is written (the agent key of the row's metadata). */
+export let writeReadinessAgent = (id: string, agent: Record<string, any>): Promise<unknown> => db.execute(sqlExpr`
+    UPDATE ${sandboxes}
+       SET metadata = COALESCE(metadata, '{}'::jsonb) || jsonb_build_object('agent', ${JSON.stringify(agent)}::jsonb)
+     WHERE id = ${id}
+  `);
+export function setReadinessAgentWriter(fn: typeof writeReadinessAgent): void { writeReadinessAgent = fn; }
+
+/** The row's agent sample with this verdict applied. */
+function agentWithVerdict(sbx: Record<string, any>, p: ReadinessVerdict): Record<string, any> {
   const now = new Date().toISOString();
-  const prev = ((sbx as any).metadata?.agent ?? {}) as Record<string, any>;
-  const agent: Record<string, any> = {
+  const prev = (sbx.metadata?.agent ?? {}) as Record<string, any>;
+  return {
     ...prev,
     ready: p.alive,
     misses: p.alive ? 0 : (Number(prev.misses) || 0),
@@ -311,12 +348,33 @@ export async function freshenReadinessIfPending<T extends Record<string, any>>(s
       ? {}
       : { runtimeReady: p.runtimeReady, runtimeReadyAt: now, runtimeReason: p.runtimeReason }),
   };
-  // Merge only the 'agent' key so a concurrent metadata write is not clobbered.
-  db.execute(sqlExpr`
-    UPDATE ${sandboxes}
-       SET metadata = COALESCE(metadata, '{}'::jsonb) || jsonb_build_object('agent', ${JSON.stringify(agent)}::jsonb)
-     WHERE id = ${sbx.id}
-  `).catch(() => {});
+}
+
+/** Write a verdict once per probe. Merges only the 'agent' key so a concurrent
+ *  metadata write is not clobbered; a late one drops the cached row so the next
+ *  read sees it. */
+function recordReadiness(probe: ReadinessProbe, id: string, agent: Record<string, any>, late: boolean): void {
+  if (probe.recorded) return;
+  probe.recorded = true;
+  writeReadinessAgent(id, agent).then(() => { if (late) invalidateSbx(id); }, () => {});
+}
+
+export async function freshenReadinessIfPending<T extends Record<string, any>>(sbx: T, waitMs = READINESS_READ_WAIT_MS): Promise<T> {
+  if (!shouldProbeReadiness(sbx)) return sbx;
+  const id = sbx.id as string;
+  const probe = readinessProbeFor(id);
+  const LATE = Symbol('late');
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const p = await Promise.race([probe.verdict, new Promise<typeof LATE>((r) => { timer = setTimeout(() => r(LATE), waitMs); })]);
+  clearTimeout(timer);
+  if (p === LATE) {
+    // Answer from the row now; the verdict lands in it for the next read.
+    probe.verdict.then((v) => { if (v) recordReadiness(probe, id, agentWithVerdict(sbx, v), true); });
+    return sbx;
+  }
+  if (!p) return sbx;                                              // unreachable → keep cached view
+  const agent = agentWithVerdict(sbx, p);
+  recordReadiness(probe, id, agent, false);
   return { ...sbx, metadata: { ...((sbx as any).metadata ?? {}), agent } } as T;
 }
 
@@ -8056,10 +8114,12 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     // Archived starts retain their billing settlement before any placement read.
     // A stopped row can race an archive, so discard the batch facts when the
     // claim actually took an archived row too. Test doubles keep the old path.
+    const readyAt = Date.now();
     const residentBatch = sbx.state !== 'archived' && is(db, PgDatabase)
-      ? await claimResidentStart(id, claimStatement) : undefined;
+      ? await claimResidentStart(id, claimStatement, !startAdmissionEnabled()) : undefined;
     const claimed = residentBatch ? residentBatch.claimed : await db.execute(claimStatement);
     const residentFacts = (claimed as any[])[0]?.state === 'starting' ? residentBatch?.facts : undefined;
+    const residentReady = residentFacts && residentBatch?.ready;
     timing.mark('claim');
     if (!(claimed as any[]).length) {
       // Lost the race to another /start (or the box moved): join the winner.
@@ -8075,7 +8135,13 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     // trip goes out now, beside the reads; a start that waited asks again.
     const poolAsked = { cpu: sbx.cpu, ramMb: sbx.ramMb, diskGb: sbx.diskGb };
     // The org pool applies to every role (orgPool.ts).
-    const poolEarly = poolViolation(db, sbx.orgId, poolAsked.cpu, poolAsked.ramMb, poolAsked.diskGb, id);
+    const poolReady = residentReady && residentReady.cpu === poolAsked.cpu && residentReady.ramMb === poolAsked.ramMb
+      && residentReady.diskGb === poolAsked.diskGb;
+    const poolOrgId = sbx.orgId;
+    const poolEarly = poolReady ? regionSupply().then(supply => poolViolationForUsage(effectiveOrgPool(poolOrgId, supply),
+      { cpu: Number(residentReady.usedCpu), ramMb: Number(residentReady.usedRam), diskGb: Number(residentReady.usedDisk) },
+      poolAsked.cpu, poolAsked.ramMb, poolAsked.diskGb))
+      : poolViolation(db, sbx.orgId, poolAsked.cpu, poolAsked.ramMb, poolAsked.diskGb, id);
     poolEarly?.catch(() => {}); // a refusal before the check never reads it
     // Set by the two branches below that rewrite this row (an unarchive, a
     // relocation): only then is the row re-read before the enqueue. ANY new
@@ -8153,7 +8219,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     }
     if (taken) sbx = { ...sbx, ...taken, state: claim.state === 'unarchiving' ? 'archived' : (sbx.state === 'archived' ? 'stopped' : sbx.state) };
 
-    const prepareStart = (row: typeof taken, readOnlyStart = false) => {
+    const prepareStart = (row: typeof taken, readOnlyStart = false, ready?: NonNullable<typeof residentReady>) => {
       const startRefsFresh = snapRefsFreshForCurrentStop(row);
       if (hasCompleteImmutableResumeRefs(row) && !startRefsFresh) {
         console.log(`[start] ${id}: withholding snap refs (generation ${row.snapRefsGeneration} uploaded before the current stop)`);
@@ -8204,7 +8270,25 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
                    // occupied one before it fetches the snapshot from S3.
                    ...(row.internalIp ? { ip: row.internalIp } : {}),
                    ...(startSnapRefs ? { snapRefs: startSnapRefs } : {}) },
-      }, { readOnlyStart, mountedStart: !readOnlyStart && volNeeds.minVolV > 0 });
+      }, { readOnlyStart, mountedStart: !readOnlyStart && volNeeds.minVolV > 0, residentReady: ready });
+    };
+    const finishStart = async (hostId: string) => {
+      handOffStartClaim(c);
+      invalidateSbx(id);
+      timing.mark('enqueue');
+      // The audit row and the wait need nothing from each other: the row goes in
+      // while the host resumes, and the answer still waits for it.
+      const audited = audit(auth, 'sandbox.start', id, c);
+      audited.catch(() => {}); // awaited below; this only keeps an early rejection handled
+      const seen: WaitSeen = {};
+      const finalState = await maybeWait(c, id, 'starting', undefined, { since: waitSince, seen });
+      timing.mark('wait');
+      await audited;
+      timing.mark('audit');
+      const restore = await startRestoreFields(id, finalState, waitSince, seen);
+      timing.mark('restore_fields');
+      console.log(`[start-timing] ${id} org=${sbx.orgId} host=${hostId} state=${finalState} mw=${middlewareMs} ${timing.line()}`);
+      return waitedLifecycleResponse(c, { id, state: finalState, host_id: hostId, ...restore }, START_JOINABLE_STATES);
     };
     let earlyStart: ReturnType<typeof prepareStart> | undefined;
     let earlyStartAsked = 0;
@@ -8580,13 +8664,39 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       const fleetHost = sbx.worker ? await workerFleetHost(db, sbx.orgId, sbx.worker, id) : null;
       if (sbx.worker) timing.mark('worker_fleet');
       const awayFromFleet = fleetHost !== null && fleetHost !== sbx.hostId;
-      if (!wedged && !awayFromFleet && capacityRelocationEligible({
+      // A CPU-incompatible source must relocate even when it has room. Never
+      // book it here: the atomic handoff would return before mustRelocate below,
+      // and the ordinary booking would be stranded when we move to the target.
+      if (!wedged && !awayFromFleet && !cpuIncompatibleHere && capacityRelocationEligible({
         enabled: startRelocateOnCapacity(), origAlive: !!origAlive, ipConflict, refsFresh, immutableRefs,
         volumeMounts: privateMounts, nodeAttachments, nodeMayFollow: !!nsm?.nodeAttachmentsMayFollow(sbx.orgId),
         gpus: sbx.gpus ?? 0,
       })) {
         // Only read-only preparation overlaps this booking. A mount discovered
         // in its fresh replay read defers its mutating work until final admission.
+        const atomicResident = !!residentReady && !residentReady.hasLiveSecrets && !residentReady.hasVolMounts
+          && !volNeeds.minVolV && !sbx.worker && !startAdmissionEnabled() && !!poolReady
+          && residentReady.hostId === sbx.hostId && residentReady.envVersion === sbx.envVersion
+          && Date.now() - readyAt < 100;
+        if (atomicResident && !(await poolEarly) && Date.now() - readyAt < 100) {
+          const prepared = prepareStart(taken ?? sbx, true, residentReady!);
+          try {
+            const queued = await prepared.insertStartIfClaim(sqlExpr`
+              ${startClaimHeld(claim)} AND deleted_at IS NULL
+              AND extract(epoch from lifecycle_claimed_at)::text = ${claim.token}`, {
+                cpu: sbx.cpu, ramMb: sbx.ramMb, diskGb: sbx.diskGb, gpus: sbx.gpus ?? 0,
+                minSecretPolicyV, ...volNeeds,
+              });
+            if (queued) return finishStart(sbx.hostId);
+            // No booking or command was taken. Capacity/policy/ownership can
+            // change since the facts: retain the original relocation and late
+            // token-fenced handoff instead of turning this miss into a refusal.
+          } catch (e: any) {
+            await dropStartClaim(id, claim).catch(() => false);
+            console.warn(`[start] ${id}: atomic resident enqueue failed: ${e?.message ?? e}`);
+            return c.json({ error: 'failed to queue sandbox start; retry later', code: 'start_enqueue_failed', state: 'stopped' }, 503);
+          }
+        }
         if (!volNeeds.minVolV) {
           earlyStartAsked = Date.now();
           earlyStart = prepareStart(taken ?? sbx, true);
@@ -8836,8 +8946,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     // "read stop-meta: ENOENT" → failed-start whenever the local files were gone.
     // Admission can wait seconds. Do not carry an early policy snapshot across
     // a queued start: refresh after a long booking, as the old path did.
-    const preparedStart = !rowMoved && earlyStart && Date.now() - earlyStartAsked < 100
-      ? earlyStart : prepareStart(fresh!);
+    const preparedStart = !rowMoved && earlyStart && Date.now() - earlyStartAsked < 100 ? earlyStart : prepareStart(fresh!);
     // RE-CHECK THE TOMBSTONE. The claim at the top of this route took
     // `deleted_at IS NULL`, but everything between there and here can WAIT:
     // sandbox.unarchive inline for up to UNARCHIVE_INLINE_WAIT_MS (45 s), and
@@ -8874,9 +8983,9 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     // path that races a delete.
     // Keep the final hand-off explicit as insert(): the wait/claim source
     // guard recognises it, while the prepared command owns the atomic SQL.
-    const startCommand = { insert: () => preparedStart.insertStartIfClaim(sqlExpr`
-      ${startClaimHeld(claim)} AND deleted_at IS NULL
-      AND extract(epoch from lifecycle_claimed_at)::text = ${claim.token}`) };
+    const handoffWhere = sqlExpr`${startClaimHeld(claim)} AND deleted_at IS NULL
+      AND extract(epoch from lifecycle_claimed_at)::text = ${claim.token}`;
+    const startCommand = { insert: () => preparedStart.insertStartIfClaim(handoffWhere) };
     try {
       const queued = await startCommand.insert();
       timing.mark('owned');
@@ -8887,8 +8996,6 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
         return err(c, 404, 'sandbox_not_found', 'sandbox not found');
       }
       handOffStartClaim(c); // atomic claim + command committed; host owns it
-      invalidateSbx(id);
-      timing.mark('enqueue');
     } catch (e: any) {
       // The atomic INSERT failed, so its claim refresh rolled back too. Release
       // only our original token; another lifecycle owner must remain untouched.
@@ -8897,19 +9004,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       console.warn(`[start] ${id}: failed to enqueue start on ${fresh!.hostId}: ${e?.message ?? e}`);
       return c.json({ error: 'failed to queue sandbox start; retry later', code: 'start_enqueue_failed', state: 'stopped' }, 503);
     }
-    // The audit row and the wait need nothing from each other: the row goes in
-    // while the host resumes, and the answer still waits for it.
-    const audited = audit(auth, 'sandbox.start', id, c);
-    audited.catch(() => {}); // awaited below; this only keeps an early rejection handled
-    const seen: WaitSeen = {};
-    const finalState = await maybeWait(c, id, 'starting', undefined, { since: waitSince, seen });
-    timing.mark('wait');
-    await audited;
-    timing.mark('audit');
-    const restore = await startRestoreFields(id, finalState, waitSince, seen);
-    timing.mark('restore_fields');
-    console.log(`[start-timing] ${id} org=${sbx.orgId} host=${fresh!.hostId} state=${finalState} mw=${middlewareMs} ${timing.line()}`);
-    return waitedLifecycleResponse(c, { id, state: finalState, host_id: fresh!.hostId, ...restore }, START_JOINABLE_STATES);
+    return finishStart(fresh!.hostId!);
   }))
 
   // In-place resize: change cpu / ram_mb / disk_gb of a STOPPED sandbox and

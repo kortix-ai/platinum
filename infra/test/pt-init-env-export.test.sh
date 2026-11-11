@@ -11,8 +11,8 @@
 #   1. it exports exactly what the old line loop exported, tricky values included;
 #   2. it leaves IFS (set or unset) and noglob as it found them, so the rest of
 #      pt-init splits and globs as before;
-#   3. it does not read byte by byte: under dash, a 1 MiB env takes under a
-#      quarter of the old loop's time (the old loop itself is ~1:1).
+#   3. it does not read byte by byte: under dash, a 4 MiB env takes under a
+#      quarter of the old loop's time, best of 3 (the old loop itself is ~1:1).
 set -u
 cd "$(dirname "$0")/.."
 fail=0
@@ -105,11 +105,15 @@ done
 
 # 3. Not byte at a time, under dash (Debian/Ubuntu images' /bin/sh).
 if command -v dash >/dev/null 2>&1; then
-  for i in 1 2 3 4 5 6 7 8; do printf 'K%s=%s\n' "$i" "$(big 131072 x)"; done > "$WORK/big"
+  # 4 MiB, best of 3 each: at 1 MiB and one sample the new read's fixed cost (dash start, sourcing) was a
+  # large part of its ~0.07 s, and a busy CI runner read 0.071 s vs 0.194 s (2.7x, refused) on 2026-11-10
+  # (#3224's infra-sh). A byte-at-a-time read scales with the bytes; the fixed cost does not.
+  for i in 1 2 3 4 5 6 7 8; do printf 'K%s=%s\n' "$i" "$(big 524288 x)"; done > "$WORK/big"
   secs() { local TIMEFORMAT=%R; { time dash -c '. "$1"; _pt_export_env_file "$2"' sh "$WORK/$1.sh" "$WORK/big" >/dev/null 2>&1; } 2>&1; }
-  to=$(secs old); tn=$(secs new)
-  if awk -v o="$to" -v n="$tn" 'BEGIN { exit !(n * 4 < o) }'; then pass "dash, 1 MiB env: one read ${tn}s vs the old loop ${to}s"
-  else bad "dash, 1 MiB env: ${tn}s is not under a quarter of the old loop's ${to}s (byte-at-a-time read?)"; fi
+  best() { local m="" t; for _ in 1 2 3; do t=$(secs "$1"); m=$(awk -v a="$m" -v b="$t" 'BEGIN { print (a == "" || b < a) ? b : a }'); done; echo "$m"; }
+  to=$(best old); tn=$(best new)
+  if awk -v o="$to" -v n="$tn" 'BEGIN { exit !(n * 4 < o) }'; then pass "dash, 4 MiB env: one read ${tn}s vs the old loop ${to}s (best of 3)"
+  else bad "dash, 4 MiB env: ${tn}s is not under a quarter of the old loop's ${to}s, best of 3 (byte-at-a-time read?)"; fi
 else
   bad "dash not installed: the speed check needs the shell that was slow"
 fi

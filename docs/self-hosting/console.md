@@ -48,6 +48,18 @@ The address must be in `PT_ADMIN_EMAILS`, and the password must match the accoun
 
 A regular account still creates sandboxes and API keys in its own organization. The `ADMIN_TOKEN` covers operator tasks either way.
 
+## Without the console
+
+The console is optional. To create the account from a terminal, use the API. In `invite-only` mode the address must be in `PT_ADMIN_EMAILS`. The `origin` header must be your API URL (or the console URL).
+
+```bash
+API=https://api.example.com
+curl -fsS -X POST $API/api/auth/sign-up/email -H "origin: $API" -H 'content-type: application/json' \
+  -d '{"email":"you@example.com","password":"…","name":"you"}'
+```
+
+Then confirm the address as in [Without an email provider](#without-an-email-provider) (it needs no console), sign in, and create the key as below.
+
 ## Create an API key
 
 Open **API Keys** in the dashboard and create a key. Then point the SDK or CLI at your API:

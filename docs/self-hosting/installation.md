@@ -15,6 +15,7 @@ To install Docker Engine and the Compose plugin on Ubuntu, run `curl -fsSL https
 | A Linux machine | `linux/amd64`, with Docker Engine and the Compose plugin (the one-command install adds them) |
 | A DNS name for the API | An `A` record such as `api.example.com` pointing at this machine |
 | Open ports | 80 and 443, for the API and the Let's Encrypt HTTP-01 challenge |
+| Disk | About 15 GB free to build from source (`--build`); 8 GB fills up. Pulling the published images needs less. |
 | A private address | The address your sandbox hosts reach this machine on (VPC, VPN or tailnet) |
 
 ## Install with one command
@@ -50,7 +51,7 @@ The account is the first one on the control plane. It becomes platform admin onc
 Do these first when the control plane and your hosts are not on a private network:
 
 1. Firewall Postgres (`:5432`) and the object store (`:9000`) with the `DOCKER-USER` rules in [Firewall the shared ports](#firewall-the-shared-ports).
-2. Set the control plane's address as each host's trusted edge peer in `infra/compose/.env`, then `docker compose up -d`. The installer writes this into every host it enrolls. See [Gate each host's edge proxy](hardening.md#gate-each-hosts-edge-proxy).
+2. Set the control plane's address as each host's trusted edge peer in `infra/compose/.env` (the line is in the generated file, commented out), then `docker compose up -d`. The installer writes this into every host it enrolls. See [Gate each host's edge proxy](hardening.md#gate-each-hosts-edge-proxy).
 
 ```bash
 EDGE_TRUSTED_PEERS=<control-plane-ip>
@@ -122,7 +123,7 @@ Skip this with `--no-s3`. See [Object storage](object-storage.md).
 
 ## Firewall the shared ports
 
-Postgres (`:5432`) and the bundled store (`:9000`) are published on `--private-ip`, because sandbox hosts read both. Allow only your hosts to reach them.
+Postgres (`:5432`) and the bundled store (`:9000`) are published on `--private-ip`, because sandbox hosts read both. Allow only your hosts to reach them. When hosts reach the control plane over the public internet, allow each host's public IP, here and in any cloud firewall: they need `:443` (the API), `:5432`, `:9000`, and the control plane must reach each host's `:18048` and `:80`.
 
 `setup.sh` prints a note when that address is public. Docker-published ports bypass ufw, so filter them in the `DOCKER-USER` chain or keep hosts on a private network. See [Hardening](hardening.md).
 
@@ -178,7 +179,13 @@ docker compose up -d --build
 
 `--build` stamps the images with the checkout's commit, so re-run `setup.sh` after each pull. `--no-build --version X.Y.Z` goes back to the published images. The console build needs about 2 GB of RAM.
 
-Plan on about 12 minutes on 4 vCPU and 8 GB, plus about 1.5 minutes for the first migrations. The build needs about 4 GB of free RAM.
+Plan on about 12 minutes on 4 vCPU and 8 GB, plus about 1.5 minutes for the first migrations. The build needs about 4 GB of free RAM and about 15 GB of free disk. On a small disk, build one image at a time and reclaim space between them:
+
+```bash
+docker compose build server
+docker builder prune -f
+docker compose build console   # only with --console-domain
+```
 
 A tree that is not a git checkout, such as a downloaded archive, has no commit to stamp. Pass one yourself: the server serves the host bundle only when the stamp matches the host agent.
 

@@ -47,8 +47,13 @@ def control_memory_locked_across_resume(ctx):
     after = control_status(ctx, sid)
     ctx.metric("control_locked_after_kib", after["VmLck"])
     ctx.metric("control_rss_after_kib", after["VmRSS"])
-    if after["AgentPid"] != before["AgentPid"] or after["VmLck"] < before["VmLck"]:
-        raise Fail(f"control agent identity or residency changed: {before} -> {after}")
+    # The agent serves the exec that reads its own status, so its locked total includes whatever that exec
+    # maps at the moment: on the lane (2026-11-10) "before" read 4096 KiB above "after" in 2 of 6 runs
+    # (1267684 -> 1263588, RSS equal or higher, same pid), where the other runs read equal. Losing the lock
+    # across resume drops VmLck by hundreds of MiB, so a slack of max(16 MiB, 2%) still catches it.
+    slack = max(16384, before["VmLck"] // 50)
+    if after["AgentPid"] != before["AgentPid"] or after["VmLck"] < before["VmLck"] - slack:
+        raise Fail(f"control agent identity or residency changed: {before} -> {after} (slack {slack} KiB)")
     got = ctx.exec(sid, "sha256sum /dev/shm/control-memory-witness")[0].split()[0]
     if got != want:
         raise Fail("control-memory startup change lost guest RAM across stop/start")

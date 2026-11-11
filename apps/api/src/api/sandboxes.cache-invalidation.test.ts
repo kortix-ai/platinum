@@ -88,12 +88,22 @@ test('the delete route — the exact 2026-07-30 path — invalidates', () => {
   expect(invalidatedWithin(end)).toBe(true);
 });
 
-test('the start hand-off invalidates on both outcomes', () => {
-  // Its state write lives in prepareHostCommand's atomic statement, out of this
-  // scan's reach, so the route that runs it is pinned by name.
-  const at = LINES.findIndex((l) => l.includes('const queued = await startCommand.insert();'));
+test('both start hand-offs invalidate on success, and the fallback invalidates on a lost claim', () => {
+  // Success is shared by the atomic booking and the separately booked fallback.
+  const helperAt = SRC.indexOf('const finishStart = async (hostId: string) => {');
+  expect(helperAt).toBeGreaterThan(-1);
+  const helper = SRC.slice(helperAt, SRC.indexOf('let earlyStart:', helperAt));
+  expect(helper.indexOf('invalidateSbx(id);')).toBeGreaterThan(helper.indexOf('handOffStartClaim(c);'));
+  expect(helper.indexOf('invalidateSbx(id);')).toBeLessThan(helper.indexOf('await maybeWait('));
+  const atomic = SRC.slice(SRC.indexOf('if (atomicResident &&'), SRC.indexOf('if (!volNeeds.minVolV) {', SRC.indexOf('if (atomicResident &&')));
+  expect(atomic).toContain('if (queued) return finishStart(sbx.hostId)');
+  const at = SRC.indexOf('const queued = await startCommand.insert();');
   expect(at).toBeGreaterThan(-1);
-  expect(LINES.slice(at, at + 12).filter((l) => l.includes('invalidateSbx(')).length).toBe(2);
+  const fallback = SRC.slice(at, SRC.indexOf("  .post('/:id/resize'", at));
+  const lost = fallback.slice(fallback.indexOf('if (!queued) {'), fallback.indexOf('handOffStartClaim(c);'));
+  expect(lost).toContain('invalidateSbx(id);');
+  expect(lost).toContain("return err(c, 404, 'sandbox_not_found'");
+  expect(fallback).toContain('return finishStart(fresh!.hostId!);');
 });
 
 test('invalidateSbx sweeps by id across org buckets, never a single guessed key', () => {

@@ -19,7 +19,6 @@ import Faq, { FAQ_ITEMS } from './_landing/faq';
 import { highlight } from './_landing/highlight';
 import { SNIPPETS, type Tab } from './_landing/snippets';
 import { SITE_ORIGIN } from '@/lib/site';
-import { AUTOMATION_POLICY } from '@/lib/agent-discovery';
 
 export default async function Home() {
   // Shiki runs server-side; the client gets pre-rendered token HTML only.
@@ -158,10 +157,6 @@ export default async function Home() {
           <div className="pt-frame" style={{ maxWidth: 760 }}>
             <InstallCode html={codeHtml} />
           </div>
-          <p className="text-[12px] leading-relaxed mt-6" style={{ color: 'var(--pt-300)', maxWidth: 760 }}>
-            {AUTOMATION_POLICY}{' '}
-            <a href="/automation.md" style={{ textDecoration: 'underline' }}>Read the automation guidance</a>.
-          </p>
         </section>
 
         {/* ── USE CASES (what people actually run on Platinum) — leads ──── */}
