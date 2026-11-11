@@ -57,6 +57,8 @@ To detach a job inside one `exec`, give it its own session and drop its output:
 pt sandbox exec $ID 'setsid nohup python3 -m http.server 8000 >/dev/null 2>&1 &'
 ```
 
+Redirect all three streams, or the call waits on the open pipes. To keep the output, send it to a file: `setsid nohup cmd > /tmp/cmd.log 2>&1 < /dev/null &`. Use this form for a server you expose behind a [preview URL](networking.md#use-preview-urls).
+
 ## Run code
 
 `POST /v1/sandboxes/:id/run-code` runs a code snippet in one call. `lang` is `python` (default), `node`, `bash`, or `sh`.

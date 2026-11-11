@@ -246,18 +246,33 @@ export async function probeReadinessInvm(
   timeoutMs = 2500,
 ): Promise<{ alive: boolean; runtimeReady: boolean | null; runtimeReason: string | null } | null> {
   try {
-    const r = await rpcJSON<{ ok: boolean; runtimeReady?: boolean; runtimeReason?: string }>(
-      sandboxId, { op: 'ping' }, timeoutMs,
-    );
-    if (!r?.ok) return { alive: false, runtimeReady: null, runtimeReason: null };
-    return {
-      alive: true,
-      runtimeReady: typeof r.runtimeReady === 'boolean' ? r.runtimeReady : null,
-      runtimeReason: r.runtimeReason ?? null,
-    };
+    const r = await rpcJSON<PingReply>(sandboxId, { op: 'ping' }, timeoutMs);
+    return readinessFromPing(r);
   } catch {
     return null;
   }
+}
+
+type PingReply = { ok?: boolean; runtime_ready?: boolean; runtime_reason?: string; runtimeReady?: boolean; runtimeReason?: string };
+
+/**
+ * The readiness a guest's ping reply carries. The in-VM agent sends
+ * `runtime_ready` / `runtime_reason` (invm-agent main.go resp; the host's
+ * heartbeat probe reads the same names, vsockclient.go), and this read
+ * `runtimeReady`, which no agent sends: the on-demand probe above never
+ * reported a runtime ready, and a box's runtime_ready waited for the 30 s
+ * heartbeat after all. Dev 2026-11-10: a stand-in /kortix/health answering
+ * {"runtimeReady":true} was reached by every ping (reads fell 1.29 s -> 80 ms)
+ * and runtime_ready stayed null for 12 s of polls. camelCase is still read.
+ */
+export function readinessFromPing(r: PingReply | null | undefined): { alive: boolean; runtimeReady: boolean | null; runtimeReason: string | null } {
+  if (!r?.ok) return { alive: false, runtimeReady: null, runtimeReason: null };
+  const ready = r.runtime_ready ?? r.runtimeReady;
+  return {
+    alive: true,
+    runtimeReady: typeof ready === 'boolean' ? ready : null,
+    runtimeReason: r.runtime_reason ?? r.runtimeReason ?? null,
+  };
 }
 
 // FAA bias: when in doubt, return 'host-unreachable'. A false-negative on
