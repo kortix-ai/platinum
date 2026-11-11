@@ -4189,7 +4189,15 @@ function TerminalPane({ sandbox }) {
 
   return h('div', { className: 'flex flex-col h-full min-h-0 ' + (theme === 'light' ? 'bg-white' : 'bg-[#0a0a0c]') },
     failed ? h('div', { role: 'alert', className: 'px-3 py-2 text-[12px] text-red-400 border-b border-zinc-900 shrink-0' }, 'Terminal failed: ' + failed) : null,
-    h('div', { ref: containerRef, className: 'flex-1 p-2 overflow-hidden min-h-0' }),
+    h('div', { className: 'relative flex-1 min-h-0' },
+      h('div', { ref: containerRef, className: 'h-full p-2 overflow-hidden' }),
+      // Screen + scrollback, prompt line kept — Cmd+K in a desktop terminal.
+      failed ? null : h('button', {
+        title: 'Clear terminal', onClick: () => { const t = termRef.current; if (t) { t.clear(); t.focus(); } },
+        className: 'absolute top-2 right-2 z-10 px-2 py-1 text-[10px] uppercase tracking-wider border opacity-40 hover:opacity-100 transition-opacity '
+          + (theme === 'light' ? 'bg-white border-zinc-200 text-zinc-600' : 'bg-[#101013] border-zinc-800 text-zinc-400'),
+      }, '⌫ clear'),
+    ),
   );
 }
 
