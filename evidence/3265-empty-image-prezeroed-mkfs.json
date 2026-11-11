@@ -1,0 +1,115 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "empty-image-prezeroed-mkfs",
+  "pr": 3265,
+  "commit": "b41aef2728dd173d2840cf6e7fe08ea56905c5fa",
+  "claim": "New empty volume images build with 14 MiB of gateway scratch instead of 17 GiB and store 29 blocks instead of 537 at 1024 GiB; existing images are unchanged.",
+  "metrics": [
+    {
+      "name": "stored 1 MiB blocks of the 10 GiB empty image",
+      "unit": "blocks",
+      "before": 19,
+      "after": 15,
+      "n": 1,
+      "where": "local",
+      "source": "pt-volfs-old (base main.c) and pt-volfs (this branch) mkfs --size 10737418240 --out x/img; nzblocks x/img (count of non-zero 1 MiB blocks over SEEK_DATA extents); Ubuntu 24.04, mke2fs 1.47.0"
+    },
+    {
+      "name": "stored 1 MiB blocks of the 100 GiB empty image",
+      "unit": "blocks",
+      "before": 70,
+      "after": 24,
+      "n": 1,
+      "where": "local",
+      "source": "pt-volfs-old and pt-volfs mkfs --size 107374182400 --out x/img; nzblocks x/img; Ubuntu 24.04, mke2fs 1.47.0"
+    },
+    {
+      "name": "stored 1 MiB blocks of the 1024 GiB empty image",
+      "unit": "blocks",
+      "before": 537,
+      "after": 29,
+      "n": 1,
+      "where": "local",
+      "source": "pt-volfs-old and pt-volfs mkfs --size 1099511627776 --out x/img; nzblocks x/img; Ubuntu 24.04, mke2fs 1.47.0"
+    },
+    {
+      "name": "peak scratch allocated building the 10 GiB empty image",
+      "unit": "GiB",
+      "before": 0.22,
+      "after": 0.004,
+      "n": 1,
+      "where": "local",
+      "source": "measure.sh: stat -c %b of the out file sampled every 50 ms while pt-volfs-old / pt-volfs mkfs --size 10737418240 ran, max x 512"
+    },
+    {
+      "name": "peak scratch allocated building the 100 GiB empty image",
+      "unit": "GiB",
+      "before": 2.07,
+      "after": 0.004,
+      "n": 1,
+      "where": "local",
+      "source": "measure.sh: stat -c %b of the out file sampled every 50 ms while pt-volfs-old / pt-volfs mkfs --size 107374182400 ran, max x 512"
+    },
+    {
+      "name": "peak scratch allocated building the 1024 GiB empty image",
+      "unit": "GiB",
+      "before": 17.0,
+      "after": 0.014,
+      "n": 1,
+      "where": "local",
+      "source": "measure.sh: stat -c %b of the out file sampled every 50 ms while pt-volfs-old / pt-volfs mkfs --size 1099511627776 ran, max x 512"
+    }
+  ],
+  "tests": [
+    {
+      "id": "hosts/host-agent/internal/volgw/mkempty_test.go: TestMkEmptyScratchStaysSparse",
+      "kind": "integration",
+      "command": "cd hosts/host-agent && PT_VOLFS_TEST_HELPER=<built pt-volfs> go test -count=1 ./internal/volgw/ -run MkEmpty -v",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "mkempty_test.go:52: mkfs 10 GiB: 228 MiB of scratch allocated, want at most 64 / --- FAIL: TestMkEmptyScratchStaysSparse"
+    },
+    {
+      "id": "hosts/host-agent/internal/volgw/mkempty_test.go: TestMkEmptyLargeSizeClasses",
+      "kind": "integration",
+      "command": "cd hosts/host-agent && PT_VOLFS_TEST_HELPER=<built pt-volfs> go test -count=1 ./internal/volgw/ -run MkEmpty -v",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "mkempty_test.go:107: mkempty 250 GiB: 146 of 256000 blocks stored, want at most 64 / --- FAIL: TestMkEmptyLargeSizeClasses"
+    },
+    {
+      "id": "hosts/invm-agent/cmd/invm-agent/growfs_volume_test.go: TestGrowMountedVolumeFillsABiggerDisk (zeroed and prezeroed layouts, 10 to 1024 GiB online)",
+      "kind": "integration",
+      "command": "cd hosts/invm-agent && sudo -E env PATH=$PATH go test ./cmd/invm-agent/ -run TestGrowMountedVolumeFillsABiggerDisk -v",
+      "result": "pass",
+      "fails_without_change": false
+    },
+    {
+      "id": "volgw, vold and volimg suites against the new helper",
+      "kind": "integration",
+      "command": "cd hosts/host-agent && PT_VOLFS_TEST_HELPER=<built pt-volfs> go test -count=1 -timeout 50m ./internal/volgw/ ./internal/vold/ ./internal/volimg/",
+      "result": "pass",
+      "fails_without_change": false
+    }
+  ],
+  "eval": [
+    {
+      "kind": "bench",
+      "commit": "b41aef2728dd173d2840cf6e7fe08ea56905c5fa",
+      "detail": "Scratch Ubuntu 24.04 box, kernel 6.8, not the load lane: a 1 TiB new-layout image mounted with 0 sectors written in 20 s idle and no ext4lazyinit thread, then 33k inodes over 600 groups and a 200 GiB file, then e2fsck -fn clean.",
+      "source": "pt-volfs mkfs --size 1099511627776 --out x/new1t.img; fill.sh x/new1t.img (losetup, mount, /sys/block/loopN/stat, mkdir/tee/fallocate/dd, umount, e2fsck -fn)",
+      "result": "pass"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "dynamic giga test of building an empty image",
+      "why": "an empty image is built once per store on a host; the lane already holds its classes and 250/500/1024 need an org override, so no API call on the lane builds one"
+    },
+    {
+      "what": "live-dev and pre-prod gate eval",
+      "why": "not deployed: the owner merges and deploys"
+    }
+  ],
+  "rollback": "Revert this PR. Images built with the new options stay valid ext4 that every consumer opens, mounts, grows and merges as before, so no data change is needed."
+}
