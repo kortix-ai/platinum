@@ -287,8 +287,10 @@ genuinely exposed, rotate the **values** too.
 - **Other per-host settings.** Enrollment identity, control-plane URL, region,
   zone, and machine-specific values still come from the bootstrap-token install
   flow.
-- **The web app.** `apps/web` has no secrets. Vercel sets public API and site
-  origins per branch. Add a separate encrypted profile if the web app gains secrets.
+- **The web app.** `apps/web` has no secrets. Vercel holds its public API and
+  site origins per branch, and `deploy-web.yml` pulls them into the CI build.
+  The only credential is the `VERCEL_TOKEN` secret in each GitHub Environment.
+  Add a separate encrypted profile if the web app gains secrets.
 
 ## If a secret leaks
 

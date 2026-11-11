@@ -63,7 +63,7 @@ export type PipelinedTx = {
   /** Guarded autocommit SQL, after the terminal COMMIT on its owned checkout.
    * No transaction work is permitted after registration. The result cannot
    * reject an acknowledged COMMIT; the caller judges/falls back after success. */
-  setCommitTail(token: string, queries: ReadonlyArray<SQL>): Promise<PromiseSettledResult<any>[]>;
+  setCommitTail(token: string, queries: ReadonlyArray<SQL | Builder>): Promise<PromiseSettledResult<any>[]>;
 };
 
 const COMMIT = orm.sql`COMMIT`;
@@ -101,7 +101,7 @@ export function pipelinedTransaction<T>(db: any, run: (tx: PipelinedTx) => Promi
     // Once COMMIT has gone out, anything sent on this connection would run
     // outside the transaction (autocommit): refuse it instead.
     let ended = false;
-    let tail: { token: string; queries: ReadonlyArray<SQL>; resolve: (r: PromiseSettledResult<any>[]) => void } | undefined;
+    let tail: { token: string; queries: ReadonlyArray<SQL | Builder>; resolve: (r: PromiseSettledResult<any>[]) => void } | undefined;
     tx.setCommitTail = (token, queries) => {
       if (ended || tail || !token || !queries.length) throw new Error('invalid terminal tail registration');
       return new Promise(resolve => { tail = { token, queries, resolve }; });
@@ -114,9 +114,19 @@ export function pipelinedTransaction<T>(db: any, run: (tx: PipelinedTx) => Promi
         const client = (tx as any).session.client;
         if (typeof client.commitWithTail !== 'function') throw new Error('postgres commitWithTail patch missing');
         promises = inOrder(tx, [...queries, orm.sql`SELECT set_config('pt.committed_audit', ${tail.token}, false)`]);
-        const { commit, done } = client.commitWithTail((client: any) =>
-          buildQueries(tx, tail!.queries, client).map(({ query }) => query));
-        done.then(tail.resolve);
+        let built: ReturnType<typeof buildQueries>;
+        const { commit, done } = client.commitWithTail((client: any) => {
+          built = buildQueries(tx, tail!.queries, client);
+          return built.map(({ query }) => query);
+        });
+        // Tail builders need the same drizzle mapping as ordinary inOrder reads.
+        // A mapper failure is a tail failure, never a failed acknowledged COMMIT.
+        done.then((results: PromiseSettledResult<any>[]) => Promise.allSettled(results.map((r, i) =>
+          Promise.resolve().then(() => {
+            if (r.status === 'rejected') throw r.reason;
+            return built[i]?.map ? built[i]!.map!(r.value) : r.value;
+          }),
+        ))).then(tail.resolve);
         promises.push(commit);
       } else {
         promises = inOrder(tx, [...queries, ...(opts.commit ? [COMMIT] : [])]);
