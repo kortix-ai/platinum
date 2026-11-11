@@ -4,7 +4,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
-import { CM_EMAIL, CM_ID_RE, CM_LINKS, cmLink, cmMailto } from '../lib/cm-links';
+import { CM_EMAIL, CM_ID_RE, CM_LINKS, cmLink, cmMailto, ensureAnalyticsQueue } from '../lib/cm-links';
 
 const page = readFileSync(resolve(import.meta.dirname, '../app/cm/[id]/page.tsx'), 'utf8');
 const client = readFileSync(resolve(import.meta.dirname, '../app/cm/[id]/cm-client.tsx'), 'utf8');
@@ -43,11 +43,38 @@ test('no personal data in the map: no email addresses, the subject names the com
   }
 });
 
-test('the page is noindex, discloses the unique link, and keeps a fallback', () => {
+test('the page is noindex, names the offer, self-serve first, reply only as a link', () => {
   assert.match(page, /robots: \{ index: false, follow: false \}/);
   assert.match(page, /This link is unique to your card: we record that it was opened, nothing else\./);
-  assert.match(page, /Open the email/);
-  assert.match(page, /platinum\.dev\/dashboard/);
+  assert.match(page, /\{link\.offer\}/);
+  assert.match(page, /className="pt-btn-primary" href="\/dashboard">Start on your own</);
+  assert.match(page, /href=\{mailto\}>Or reply to us</);
   assert.match(client, /track\('qr_scan', \{ id \}\)/);
-  assert.match(client, /OPEN_DELAY_MS = 400/);
+});
+
+test('nothing opens the mail app on its own: no navigation in the client, mailto only as an href', () => {
+  for (const src of [page, client]) {
+    assert.doesNotMatch(src, /location\.(href|assign|replace)|window\.open|setTimeout|router\.push/);
+  }
+  assert.doesNotMatch(client, /mailto/);
+  assert.equal(page.match(/mailto/g)?.length, 2, 'cmMailto(link) once, href={mailto} once');
+});
+
+test('every offer is one line in the reader\'s voice', () => {
+  for (const l of Object.values(CM_LINKS)) {
+    assert.ok(l.offer.length > 10 && l.offer.length < 90 && l.offer.endsWith('.'), l.offer);
+    assert.doesNotMatch(l.offer, /\bour\b|^Let's/, l.offer);
+  }
+});
+
+test('the scan event is queued even before <Analytics /> has loaded', () => {
+  const w: { va?: (...p: unknown[]) => void; vaq?: unknown[][] } = {};
+  ensureAnalyticsQueue(w);
+  w.va!('event', { name: 'qr_scan', data: { id: 'gs9yr6' } });
+  assert.deepEqual(w.vaq, [['event', { name: 'qr_scan', data: { id: 'gs9yr6' } }]]);
+  const mine = () => {};
+  const loaded = { va: mine };
+  ensureAnalyticsQueue(loaded);
+  assert.equal(loaded.va, mine, 'an existing queue is left alone');
+  assert.match(client, /ensureAnalyticsQueue\(window[^)]*\);\s*track\('qr_scan'/);
 });
