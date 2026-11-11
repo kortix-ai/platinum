@@ -75,7 +75,7 @@ import {
   schedule, scheduleOnHost, reserveCapacity, releaseCapacity, residentStartFits,
   requiredSecretPolicyVForSandbox, writeWithVsockCid, isVsockCidCollision,
   hostCpuRefusePct, hostRamRefusePct, placementExclusions,
-  reconcileHostCapacity, newCapacityReconcileDeferral, reserveHost, placeReserved,
+  reconcileHostCapacity, newCapacityReconcileDeferral, reserveHost, reserveHostStatements, placeReserved,
   type CapacityReconcileDeferral,
   templateDirFromRootfsPath, templateLocalityFor,
   resumeHostHops, resumeFlapHostCap,
@@ -4602,6 +4602,15 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     // the finally); one a crash strands is reclaimed by the reconciler, which
     // recomputes every host's allocation from its live sandboxes each cycle.
     const reserveEarly = cfgBool(K.SPAWN_RESERVE_BEFORE_TX) && worker === null && !(tpl.hostId && !tpl.manifestS3Key);
+    // Server-owned terminal gates: no external admission/reservation to release.
+    // Only the existing capability-free first-attempt identity path, one pool.
+    let terminalGates = reserveEarly && skipSpawnLock && !!auth.apiKeyId && !!body.name && !idemKey
+      && runtime === DEFAULT_RUNTIME && cfgBool(K.COLLAPSE_SPAWN_TX) && spawnAdmissionCap() > 0
+      && requestPoolMax() >= 3 && poolTiers({ pool: reqPool, poolFallback: reqPoolFallback }).length === 1
+      && !raw.parent_id && attachSet.length === 0 && !netPolicy && !scratchReq
+      && preparedMounts.length === 0 && heldMounts.length === 0
+      && !snapshotConfigForTemplate(tpl.name, tpl.id);
+    const terminalPool = terminalGates ? effectiveOrgPool(auth.orgId, await regionSupply()) : null;
     let early: { id: string; pool: string } | null | undefined;
     let earlyKept = false;
     // Set once a spawn transaction has begun; see the finally.
@@ -4661,7 +4670,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       if (reserveEarly) timing.mark('reserve');
       return null;
     })();
-    if (!overlapKeyGates) {
+    if (!overlapKeyGates && !terminalGates) {
       const refusal = await acquireGates();
       if (refusal) return refusal;
     }
@@ -4680,7 +4689,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     while (true) {
     // Reconciliation retries need a NEW reservation, including after a null
     // first result; only the first iteration reuses the joined wave above.
-    if (reserveEarly && !firstAttempt) {
+    if (reserveEarly && !terminalGates && !firstAttempt) {
       early = await reserveHost(unpinnedPlacement(undefined, null));
       timing.mark('reserve');
     }
@@ -4712,7 +4721,14 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       spawnBodyDone = true;
       return r;
     };
-    await withSpawnSlot(() => withRetry(() => pipelinedTransaction(db, spawnBody(async (tx: any) => {
+    try { await withSpawnSlot(() => withRetry(async () => {
+      // A classified admission SQL failure can fall back only after its entire
+      // transaction has rolled back, never on a command/row/ambiguous COMMIT error.
+      if (!terminalGates && terminalPool && !gates) {
+        const refusal = await acquireGates();
+        if (refusal) { gateRefusal = refusal; return; }
+      }
+      return pipelinedTransaction(db, spawnBody(async (tx: any) => {
       timing.mark('slot_begin');
       const firstSpawnAttempt = ++spawnAttempts === 1;
       let openingKey: any[] | undefined;
@@ -4768,7 +4784,26 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       // still arbitrates concurrent names, just as on the late-read path.
       // Results belong to this attempt, never a cached host capability claim.
       let earlyPlacement: Promise<PromiseSettledResult<any>[]> | null = null;
+      let terminalPending: Promise<unknown> | undefined;
       try {
+      if (terminalGates) {
+        const pool = terminalPool!;
+        const host = sqlExpr`nullif(current_setting('pt.spawn_host', true), '')`;
+        const attempts = reserveHostStatements(unpinnedPlacement(deferral, null), sqlExpr`TRUE`, true);
+        if (attempts.length !== 1) throw new Error('terminal create requires exactly one pool');
+        const queries = inOrder(tx, [sqlExpr`SELECT sandbox_spawn_terminal_check(
+          ${auth.orgId}, ${orgLimits(auth.orgId).inflight}, ${body.cpu}, ${body.ram_mb}, ${body.disk_gb},
+          ${pool.maxTotalCpu}, ${pool.maxTotalRamMb}, ${pool.maxTotalDiskGb})`,
+          attempts[0]!.statement, sqlExpr`SELECT sandbox_spawn_terminal_host()`]);
+        const first = Promise.all(queries);
+        first.catch(() => {});
+        terminalPending = Promise.allSettled(queries).then(() => first);
+        terminalPending.catch(() => {});
+        // SQL-bound host identity is evaluated by later statements on this same
+        // checkout. It is never serialized into the JSON command payload.
+        early = { id: host as any, pool: attempts[0]!.pool };
+        inflightGated = true;
+      }
       // Per-org, PER-REGION spawn serialization. Released automatically on
       // COMMIT/ROLLBACK. hashtext() collides only across unrelated orgs;
       // collisions cost one extra tx of wait — harmless.
@@ -4927,7 +4962,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       // that read wave: retries retain the ordinary fresh CID allocator and
       // host/name reads. The INSERT below reads region and its existing trigger
       // stamps placed_pool, so neither fact is reused from the reservation.
-      const plainIdentity = !!early && firstSpawnAttempt && (!idemKey || overlapKeyGates)
+      const plainIdentity = !!early && (firstSpawnAttempt || terminalGates) && (!idemKey || overlapKeyGates)
         && skipSpawnLock && inflightGated && cfgBool(K.COLLAPSE_SPAWN_TX)
         && attachSet.length === 0 && !netPolicy && !scratchReq
         && !snapshotConfigForTemplate(tpl.name, tpl.id);
@@ -5069,9 +5104,9 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
         metadata: sbxMetadata,
       });
       const sandboxInsert = plainIdentity
-        ? sandboxInsertBase.returning({ region: sandboxes.region, placedPool: sandboxes.placedPool })
+        ? sandboxInsertBase.returning({ region: sandboxes.region, placedPool: sandboxes.placedPool, hostId: sandboxes.hostId })
         : sandboxInsertBase;
-      let plainInserted: Promise<Array<{ region: string | null; placedPool: string | null }>> | null = null;
+      let plainInserted: Promise<Array<{ region: string | null; placedPool: string | null; hostId: string | null }>> | null = null;
       // The billing anchor, in the SAME transaction as the sandbox row (a
       // sandbox without a watermark is invisible to billing and accrues $0
       // forever — the note that used to sit at its old position below).
@@ -5509,14 +5544,25 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       timing.mark('writes');
 
       const inserted = plainInserted ? (await plainInserted)[0] : null;
-      outcome = { kind: 'cold', sbxId, placement, useRestore, placedPool: inserted?.placedPool ?? hostRow?.pool ?? placement.pool ?? null };
+      outcome = { kind: 'cold', sbxId, placement: terminalGates ? { ...placement, hostId: inserted!.hostId! } : placement, useRestore, placedPool: inserted?.placedPool ?? hostRow?.pool ?? placement.pool ?? null };
       } finally {
         // A replay, refusal or SQL error still drains speculative siblings
         // before the callback exits. Their failure cannot replace an earlier
         // admission outcome; placement judges it only when reached above.
         await earlyPlacement;
+        // Prefer the original gate error to downstream 25P02 failures.
+        if (terminalPending) await terminalPending;
       }
-    })), { alsoRetry: (e) => isVsockCidCollision(e) || (!spawnBodyDone && !spawnCommitDispatched && isTransientDbConnectionError(e)) }));
+    }));
+    }, { alsoRetry: (e) => {
+      if (terminalGates && e?.code === 'PTA01') { terminalGates = false; early = undefined; inflightGated = false; return true; }
+      return isVsockCidCollision(e) || (!spawnBodyDone && !spawnCommitDispatched && isTransientDbConnectionError(e));
+    } })); } catch (e: any) {
+      if (!terminalGates || e?.code !== 'PTA03') throw e;
+      early = undefined;
+      outcome = { kind: 'no_capacity', pinnedHostId: null };
+      deferral.wanted = true;
+    }
     if (gateRefusal) return gateRefusal;
     timing.mark('commit');
     // Committed with the sandbox INSERT, so the admission was deleted with it.
@@ -5524,6 +5570,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     if (outcome?.kind === 'cold') inflightAdmissionConsumed = true;
     // The early reservation became the committed sandbox's allocation; any other
     // outcome committed no sandbox, so it is returned now.
+    if (terminalGates) early = undefined;
     if (outcome?.kind === 'cold') earlyKept = true;
     else if (early) {
       await releaseCapacity(early.id, body.cpu, body.ram_mb, placeDiskGb, body.gpus).catch(() => {});
@@ -5546,6 +5593,17 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       // scope. External gates still decide first, exactly as before overlap.
       if (gateRefusal) return gateRefusal;
       const e: any = (gateError as { error: unknown } | null)?.error ?? caught;
+      if (terminalGates) {
+        early = undefined; // Every terminal reservation ended with this rollback.
+        if (e?.code === 'PTA02') {
+          const refusal = JSON.parse(e.detail);
+          if (refusal.resource === 'inflight') return inflightExceeded(Number(refusal.inflight), orgLimits(auth.orgId).inflight);
+          const resource = refusal.resource as 'cpu' | 'ram_mb' | 'disk_gb';
+          const adding = resource === 'cpu' ? body.cpu : resource === 'ram_mb' ? body.ram_mb : body.disk_gb;
+          auditPoolExceeded(auth, c, resource, { resource, used: Number(refusal.used), adding, cap: Number(refusal.cap) });
+          return poolExceeded(resource, Number(refusal.used), adding, Number(refusal.cap));
+        }
+      }
       // Spawn admission shed. This control plane is already running as many
       // spawn transactions as it can without starving the rest of its database
       // pool. 503 (not 429): nothing about the CALLER is wrong and nothing was

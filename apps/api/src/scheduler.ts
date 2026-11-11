@@ -632,8 +632,7 @@ function volGate(v: VolRequirement) {
     : sql`(${hosts.volV} >= ${v.minVolV}${chunk})`;
 }
 
-async function tryAllocateOnAnyHost(
-  dbOrTx: DBOrTx,
+function allocationStatement(
   req: { cpu: number; ramMb: number; diskGb: number; runtime?: string | null },
   gpus: number,
   datacenters: string[] | null,   // resolved DC codes to place on (region → DCs); null = anywhere
@@ -658,14 +657,16 @@ async function tryAllocateOnAnyHost(
   preferRamLine: number | null = null,
   // A memory resume: the CPU features of the host its snapshot was taken on.
   memoryImageCpuFeatures: CpuFeatures | null = null,
-): Promise<{ id: string } | undefined> {
+  admitted: SQL = sql`TRUE`,
+  rememberHost = false,
+): SQL {
   const exclude = excludeHostIds && excludeHostIds.length ? excludeHostIds : null;
   const polling = pollingHostIds && pollingHostIds.length ? pollingHostIds : null;
   const prefer = preferHostIds && preferHostIds.length ? preferHostIds : null;
-  const result = await dbOrTx.execute(sql`
+  return sql`
     WITH cand AS (
       SELECT id FROM ${hosts}
-      WHERE state = 'ready'
+      WHERE state = 'ready' AND ${admitted}
         -- Host pool fence. Exact match, no default-to-anywhere: an unpooled
         -- request passes 'general' and so never sees a dedicated host.
         AND ${hosts.pool} = ${pool}
@@ -952,9 +953,8 @@ async function tryAllocateOnAnyHost(
        -- An operator moving the host between pools mid-placement loses the race
        -- here rather than landing an unpooled box on a just-dedicated host.
        AND ${hosts.pool} = ${pool}
-     RETURNING id
-  `);
-  return (result as any[])[0];
+     RETURNING id${rememberHost ? sql`, set_config('pt.spawn_host', id, true)` : sql``}
+  `;
 }
 
 /** The on-disk template dir from a template's rootfsPath (".../templates/<dir>/rootfs.ext4"). */
@@ -1081,8 +1081,8 @@ export type ScheduleRequest = {
  * placed on the same host waits for it. See the create path's
  * placement.reserve_before_spawn_tx for why that difference matters.
  */
-export async function reserveHost(req: ScheduleRequest, tx?: DBOrTx): Promise<{ id: string; pool: string } | null> {
-  const dbOrTx = tx ?? db;
+/** Shared placement normalization and SQL, including every ranking and recheck. */
+export function reserveHostStatements(req: ScheduleRequest, admitted?: SQL, rememberHost = false): Array<{ pool: string; statement: SQL }> {
   const gpus = req.gpus ?? 0;
   // Resolve the requested region (public region like 'eu-west', or a legacy raw
   // DC code) to the set of datacenters to place on. Public region → all its DCs
@@ -1110,14 +1110,21 @@ export async function reserveHost(req: ScheduleRequest, tx?: DBOrTx): Promise<{ 
   // every other gate unchanged; the first tier with room wins. Locality and the
   // lottery rank WITHIN a tier, never across: a template-local general host
   // must not out-rank an empty fast host for a request that asked for fast.
-  const tiers = poolTiers(req);
+
+  return poolTiers(req).map(pool => ({ pool, statement: allocationStatement(
+    req, gpus, datacenters, preferTpl, preferTplId, exclude, family, preferSnap,
+    requireS3Configured, requiredVsockCid, minSecretPolicyV, vol, preferHosts,
+    pollingHostIds, pool, guestKernel,
+    req.preferYieldsAtRamLine ? cfgNumber(K.VOLUME_AFFINITY_RAM_LINE_PCT) / 100 : null,
+    req.memoryImageCpuFeatures ?? null, admitted, rememberHost,
+  ) }));
+}
+
+export async function reserveHost(req: ScheduleRequest, tx?: DBOrTx): Promise<{ id: string; pool: string } | null> {
+  const dbOrTx = tx ?? db;
   const tryTiers = async (): Promise<{ id: string; pool: string } | undefined> => {
-    for (const pool of tiers) {
-      const r = await tryAllocateOnAnyHost(
-        dbOrTx, req, gpus, datacenters, preferTpl, preferTplId, exclude, family, preferSnap, requireS3Configured, requiredVsockCid, minSecretPolicyV, vol, preferHosts, pollingHostIds, pool, guestKernel,
-        req.preferYieldsAtRamLine ? cfgNumber(K.VOLUME_AFFINITY_RAM_LINE_PCT) / 100 : null,
-        req.memoryImageCpuFeatures ?? null,
-      );
+    for (const { pool, statement } of reserveHostStatements(req)) {
+      const [r] = await dbOrTx.execute(statement) as any[];
       if (r) return { id: r.id, pool };
     }
     return undefined;
