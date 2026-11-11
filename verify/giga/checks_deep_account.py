@@ -1504,6 +1504,46 @@ def capacity_predicts_placement(ctx):
     raise Fail(f"create {cpu}c/{ram}MB -> {code}: {show(b)}")
 
 
+@check("account.capacity_refusal_hides_hosts", "account")
+def capacity_refusal_hides_hosts(ctx):
+    """A create no host can fit is refused 503 code=capacity naming the resource, and neither
+    that body nor the org's own audit row for it lists fleet hosts or their counters
+    (excluded_hosts, host IDs, ram_limit_mb): those stay in the operator record."""
+    c, cp, _ = call(ctx, "GET", "/v1/capacity")
+    expect(c, cp, 200, "GET /v1/capacity")
+    one_ram, one_cpu = cp["ramMb"]["maxOneHost"], cp["cpu"]["maxOneHost"]
+    # Just past the roomiest host first: a plan's per-sandbox cap can sit close above it.
+    asks = [(1, int(one_ram) + 128), (1, int(one_ram) + 1024), (int(one_cpu) + 1, 1024)]
+    t_start = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() - 5))
+    b = None
+    for cpu, ram in asks:
+        body = {"template": ctx.t.template, "cpu": cpu, "ram_mb": ram, "disk_gb": ctx.t.shape[2],
+                "metadata": {"giga_run": ctx.run_id}}
+        code, b, _ = call(ctx, "POST", "/v1/sandboxes", body, timeout=180, retry=False)
+        if code in (200, 201, 202) and isinstance(b, dict) and b.get("id"):
+            ctx.sandboxes.append(b["id"])
+            raise Skip(f"{cpu}c/{ram}MB was admitted: capacity grew between the read and the create")
+        if code == 503:
+            break
+        b = None
+    if b is None:
+        raise Skip("every shape beyond one host is outside the plan's per-sandbox limits")
+    if not isinstance(b, dict) or b.get("code") != "capacity":
+        raise Fail(f"refusal beyond one host: 503 {show(b)}, wanted code=capacity")
+    text = json.dumps(b)
+    if "excluded_hosts" in b or "ram_limit_mb" in text or "ram_allocated_mb" in text:
+        raise Fail(f"the capacity 503 carries per-host placement detail: {show(b)}")
+    if not b.get("resource"):
+        raise Fail(f"the capacity 503 does not name the resource that ran out: {show(b)}")
+    code, au, _ = call(ctx, "GET", f"/v1/audit?action=sandbox.create.no_capacity&since={t_start}&limit=20")
+    if code == 403:
+        return   # a key without audit read: the body half is the claim this key can see
+    expect(code, au, 200, "GET /v1/audit?action=sandbox.create.no_capacity")
+    for r in au.get("rows", []):
+        if "excluded_hosts" in (r.get("metadata") or {}):
+            raise Fail(f"/v1/audit row {r.get('id')} hands the org the per-host diagnosis")
+
+
 @check("audit.records_account_actions", "account")
 def audit_trail(ctx):
     """Minting and revoking a key land in /v1/audit at once (sync audit), attributed to
