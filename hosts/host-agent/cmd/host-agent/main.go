@@ -4625,8 +4625,12 @@ func handle(ctx context.Context, c hostCommand) {
 			SnapshotID string `json:"snapshotId"`
 		}
 		_ = json.Unmarshal(c.Payload, &p)
-		if p.SandboxID == "" || p.SnapshotID == "" || strings.ContainsAny(p.SandboxID+p.SnapshotID, "/\\") {
-			errMsg = "invalid sandboxId/snapshotId"
+		// validateIdentifier, not a slash check: ".." passed that one and would
+		// have removed dataRoot itself (snapshots/../..).
+		if err := validateIdentifier("sandboxId", p.SandboxID); err != nil {
+			errMsg = "invalid sandboxId/snapshotId: " + err.Error()
+		} else if err := validateIdentifier("snapshotId", p.SnapshotID); err != nil {
+			errMsg = "invalid sandboxId/snapshotId: " + err.Error()
 		} else {
 			snapPath := filepath.Join(dataRoot, "snapshots", p.SandboxID, p.SnapshotID)
 			_ = os.RemoveAll(snapPath)

@@ -333,9 +333,8 @@ func buildTemplateFromImage(templateID, templateName, image, entrypoint string, 
 	args = maybeSudo(append(args, builderUsernsArgs()...))
 	log.Printf("[host-agent] template-build: %s template=%s image=%s", script, templateName, image)
 	cmd := lowPrioBuildCommand(args...)
-	// INVM_AGENT path is normally root-only (/var/platinum/data/builds/...). Forward
-	// the env var so the script picks up a custom location if set.
-	cmd.Env = append(os.Environ(), "INVM_AGENT="+os.Getenv("INVM_AGENT"))
+	// INVM_AGENT path is normally root-only (/var/platinum/data/builds/...); the
+	// build env (buildenv.go) forwards it so the script picks up a custom location.
 	// Stream output live + register the pgroup under templateID so it can be cancelled.
 	out, err := runLowPrioBuildTemplate(templateID, buildLogSink(templateID), cmd)
 	logs := redactSecrets(string(out))
@@ -576,7 +575,6 @@ func finishSpecBuild(templateID, name, dockerfile, work, entrypoint, kernelModul
 	}
 	sargs = maybeSudo(append(append(sargs, builderUsernsArgs()...), builderRootlessArgs()...))
 	scmd := lowPrioBuildCommand(sargs...) // idle I/O class → never starves a guest boot
-	scmd.Env = append(os.Environ(), "INVM_AGENT="+os.Getenv("INVM_AGENT"))
 	sout, serr := runLowPrioBuildTemplate(templateID, sink, scmd)
 	logs += "\n---- template-from-docker.sh ----\n" + redactSecrets(string(sout))
 	if len(logs) > 32*1024 {
@@ -713,7 +711,6 @@ func buildTemplateFromContext(ctx context.Context, templateID, name, contextS3Ke
 	}
 	sargs = maybeSudo(append(append(sargs, builderUsernsArgs()...), builderRootlessArgs()...))
 	scmd := lowPrioBuildCommand(sargs...) // idle I/O class → never starves a guest boot
-	scmd.Env = append(os.Environ(), "INVM_AGENT="+os.Getenv("INVM_AGENT"))
 	sout, serr := runLowPrioBuildTemplate(templateID, sink, scmd)
 	logs += "\n---- template-from-docker.sh ----\n" + redactSecrets(string(sout))
 	if len(logs) > 32*1024 {
@@ -726,6 +723,24 @@ func buildTemplateFromContext(ctx context.Context, templateID, name, contextS3Ke
 		return logs, fmt.Errorf("rootfs missing at %s: %w", rootfsPath, statErr)
 	}
 	return logs, nil
+}
+
+// gitTokenConfigEnv is the environment that makes git send `token` as
+// x-access-token basic auth to repo's origin only (http.<origin>/.extraHeader),
+// without the token ever being in argv or a config file. ok is false when repo
+// is not an http(s) URL (the token is then not sent anywhere).
+func gitTokenConfigEnv(repo, token string) ([]string, bool) {
+	u, err := url.Parse(repo)
+	if err != nil || (u.Scheme != "https" && u.Scheme != "http") || u.Host == "" {
+		return nil, false
+	}
+	origin := u.Scheme + "://" + u.Host + "/"
+	cred := base64.StdEncoding.EncodeToString([]byte("x-access-token:" + token))
+	return []string{
+		"GIT_CONFIG_COUNT=1",
+		"GIT_CONFIG_KEY_0=http." + origin + ".extraHeader",
+		"GIT_CONFIG_VALUE_0=Authorization: Basic " + cred,
+	}, true
 }
 
 // buildTemplateFromGit clones a PUBLIC git repo and builds it into a template.
@@ -748,10 +763,12 @@ func buildTemplateFromGit(ctx context.Context, templateID, name, repo, ref, subd
 	}
 	defer os.RemoveAll(work)
 
-	// PRIVATE repos: inject the token as an x-access-token basic-auth user into
-	// the clone URL. cloneURL carries the secret and must NEVER be logged; we log
-	// only the original `repo`. redact() also scrubs the raw token from git output.
-	cloneURL := repo
+	// PRIVATE repos: the token rides an http.extraHeader scoped to the repo's
+	// origin, passed in the environment (GIT_CONFIG_COUNT/KEY/VALUE, git >= 2.31).
+	// Never argv (/proc/<pid>/cmdline is world-readable on the host, including to
+	// an escaped build and every per-VM CH uid) and never .git/config (it would
+	// land in the build context and the image). The clone URL stays `repo`, so
+	// nothing to scrub afterwards. redact() still scrubs the raw token from output.
 	redact := func(s string) string {
 		s = redactSecrets(s)
 		if token != "" {
@@ -759,10 +776,10 @@ func buildTemplateFromGit(ctx context.Context, templateID, name, repo, ref, subd
 		}
 		return s
 	}
+	cloneEnv := []string{"GIT_TERMINAL_PROMPT=0"}
 	if token != "" {
-		if u, perr := url.Parse(repo); perr == nil && (u.Scheme == "https" || u.Scheme == "http") {
-			u.User = url.UserPassword("x-access-token", token)
-			cloneURL = u.String()
+		if hdr, ok := gitTokenConfigEnv(repo, token); ok {
+			cloneEnv = append(cloneEnv, hdr...)
 		}
 	}
 
@@ -772,20 +789,15 @@ func buildTemplateFromGit(ctx context.Context, templateID, name, repo, ref, subd
 	if ref != "" {
 		cloneArgs = append(cloneArgs, "--branch", ref)
 	}
-	cloneArgs = append(cloneArgs, cloneURL, repoDir)
+	cloneArgs = append(cloneArgs, "--", repo, repoDir)
 	sink := buildLogSink(templateID)
 	// GIT_TERMINAL_PROMPT=0: never hang waiting for credentials on a private repo.
 	ccmd := lowPrioBuildCommand(cloneArgs...)
-	ccmd.Env = append(os.Environ(), "GIT_TERMINAL_PROMPT=0")
+	ccmd.Env = append(ccmd.Env, cloneEnv...)
 	cout, cerr := runLowPrioBuildTemplate(templateID, sink, ccmd)
 	logs := redact("---- git clone (" + repo + ") ----\n" + string(cout))
 	if cerr != nil {
 		return logs, fmt.Errorf("git clone failed (private repo without/with a bad token, or ref missing): %w", cerr)
-	}
-	if token != "" {
-		// Scrub the token from the clone's stored remote so it can't leak into the
-		// build context / image (.git/config would otherwise embed the authed URL).
-		_, _ = runLowPrioBuild(lowPrioBuildCommand("git", "-C", repoDir, "remote", "set-url", "origin", repo))
 	}
 
 	// Build context = repo root, or a subdir for monorepos. Guard against an
@@ -827,15 +839,39 @@ func buildTemplateFromGit(ctx context.Context, templateID, name, repo, ref, subd
 			return logs, fmt.Errorf("no %s found in the repo and nixpacks is not installed on this host", df)
 		}
 		// --out writes .nixpacks/Dockerfile + assets without building (podman does
-		// the actual build below, so no docker/podman conflict).
+		// the actual build below, so no docker/podman conflict). nixpacks runs as
+		// root and writes into the tenant's clone: a committed `.nixpacks` symlink
+		// (to /etc/cron.d, /root/.ssh, …) would send those writes onto the host.
+		// Remove whatever the repo ships under that name first (RemoveAll on a
+		// symlink removes the link, never its target), and resolve the output
+		// path afterwards so nothing outside the clone is ever read or rewritten.
+		if err := os.RemoveAll(filepath.Join(appDir, ".nixpacks")); err != nil {
+			return logs, fmt.Errorf("nixpacks: clear .nixpacks: %w", err)
+		}
 		nout, nxerr := runLowPrioBuildTemplate(templateID, sink, lowPrioBuildCommand(nixpacks, "build", appDir, "--out", appDir))
 		logs += "\n---- nixpacks (framework detect) ----\n" + redactSecrets(string(nout))
 		if nxerr != nil {
 			return logs, fmt.Errorf("nixpacks generate: %w", nxerr)
 		}
-		dfPath = filepath.Join(appDir, ".nixpacks", "Dockerfile")
+		// appDir is resolved (resolveBuildPath) when a subdir was given; compare
+		// against the resolved clone root so the relative path stays inside it.
+		realRepo, rerr := filepath.EvalSymlinks(repoDir)
+		if rerr != nil {
+			return logs, fmt.Errorf("nixpacks output: %w", rerr)
+		}
+		realApp, rerr := filepath.EvalSymlinks(appDir)
+		if rerr != nil {
+			return logs, fmt.Errorf("nixpacks output: %w", rerr)
+		}
+		rel, rerr := filepath.Rel(realRepo, filepath.Join(realApp, ".nixpacks", "Dockerfile"))
+		if rerr != nil {
+			return logs, fmt.Errorf("nixpacks output: %w", rerr)
+		}
+		if dfPath, rerr = resolveBuildPath(repoDir, rel, "nixpacks dockerfile"); rerr != nil {
+			return logs, rerr
+		}
 		buildCtx = appDir
-		if _, e := os.Stat(dfPath); e != nil {
+		if st, e := os.Lstat(dfPath); e != nil || !st.Mode().IsRegular() {
 			return logs, fmt.Errorf("nixpacks produced no Dockerfile")
 		}
 	}
@@ -893,7 +929,6 @@ func buildTemplateFromGit(ctx context.Context, templateID, name, repo, ref, subd
 	}
 	sargs := maybeSudo(append([]string{"bash", script, localTag, name}, append(append(append(sizeFlags(sizeMb, maxSizeMb), "--skip-pull"), builderUsernsArgs()...), builderRootlessArgs()...)...))
 	scmd := lowPrioBuildCommand(sargs...)
-	scmd.Env = append(os.Environ(), "INVM_AGENT="+os.Getenv("INVM_AGENT"))
 	sout, serr := runLowPrioBuildTemplate(templateID, sink, scmd)
 	logs += "\n---- template-from-docker.sh ----\n" + redactSecrets(string(sout))
 	if len(logs) > 32*1024 {
