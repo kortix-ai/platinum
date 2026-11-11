@@ -120,12 +120,17 @@ test('the measured RAM refuse gates NEW placement only, never the pinned-host pa
   const gate = code.slice(code.indexOf('export const hostHealthGate'), code.indexOf('const WORST_CASE_ROOTFS_BYTES'));
   expect(gate).toContain('hostRamRefusePct()');
   // …no hand-inlined copy on scheduleOnHost, the way cpu% has one…
-  const onHost = code.slice(code.indexOf('export async function scheduleOnHost'), code.indexOf('export async function reserveCapacity'));
+  const onHost = code.slice(code.indexOf('export async function scheduleOnHost'), code.indexOf('export type CapacityReservation'));
   expect(onHost.includes('mem_used_pct')).toBe(false);
   expect(onHost.includes('hostCpuRefusePct()')).toBe(true);      // the cpu twin IS there — proves the slice is real
   // …and on reserveCapacity only inside the overcommit extension, behind the raw line
   // (for resident starts and, since 2026-10-17, clone/fork placement alike).
-  const reserve = code.slice(code.indexOf('export async function reserveCapacity'), code.indexOf('export async function releaseCapacity'));
+  const reserve = code.slice(code.indexOf('export function capacityReservationSQL'), code.indexOf('export async function reserveCapacity'));
+  // Both the ordinary reservation and atomic START use this exact gate.
+  const wrapper = code.slice(code.indexOf('export async function reserveCapacity'), code.indexOf('export async function releaseCapacity'));
+  expect(wrapper).toContain('dbOrTx.execute(capacityReservationSQL(hostId, req))');
+  const policy = readFileSync(join(import.meta.dir, 'hostCommandPolicy.ts'), 'utf8');
+  expect(policy).toContain('capacityReservationSQL(');
   expect(reserve).toMatch(/\(ram_total_mb - ram_allocated_mb\) >= \$\{req\.ramMb\}\s*\n\s*OR \(\(ram_total_mb \* \$\{ramAllocRatioSql\(\)\} - ram_allocated_mb\) >= \$\{req\.ramMb\}\s*\n\s*AND COALESCE\(\(metadata->>'mem_used_pct'\)::float, 100\) < \$\{hostRamRefusePct\(\)\}\)\)/);
   expect((reserve.match(/\$\{hostRamRefusePct\(\)\}/g) ?? []).length).toBe(1);
   // residentStartFits is that same rule as a pure function, for /resume's
