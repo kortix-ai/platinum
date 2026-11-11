@@ -51,7 +51,7 @@ const coldGenWarnAt = new Map<string, number>();
 import { emitCreate, getSandboxUsage } from '../billing';
 import { newLoadFence } from '../loadFence';
 import { retryIdempotentWrite } from '../db/retry';
-import { finalizeInterval, isComputeState, ensureWatermark, noteDeferredSettlement } from '../billingFinalize';
+import { finalizeInterval, isComputeState, ensureWatermark, ensureWatermarkStatement, noteDeferredSettlement } from '../billingFinalize';
 import { closeOpenSegments } from '../billingSegmentWriter';
 import { hasCompleteImmutableResumeRefs, migrateSandbox, snapRefsFreshForCurrentStop, crossHostTransferRefusal, unarchivePayloadFor, unarchiveSnapRefsPayloadFor } from '../migration';
 import { rateAllow, envFloat, envInt, shouldAuditThrottle } from '../rateLimit';
@@ -292,15 +292,52 @@ export function shouldProbeReadiness(sbx: any, nowMs = Date.now()): boolean {
   return age <= READINESS_PROBE_WINDOW_MS;
 }
 
-export async function freshenReadinessIfPending<T extends Record<string, any>>(sbx: T): Promise<T> {
-  if (!shouldProbeReadiness(sbx)) return sbx;
+// How long a read waits for that probe before it answers from the row.
+//
+// A guest that answers in time (its ping is tens of ms) is used exactly as
+// before. One that does not is not waited for: right after a resume, Kortix's
+// daemon accepts /kortix/health and answers nothing until the in-VM agent's
+// 1.2 s client gives up (invm-agent runtimeProbeClient), so every GET of a young
+// pending box took 1.22 s. Prod 2026-11-10, 3 h: 286 of 25,486 Kortix GETs, on
+// 24 of 352 starts, 2.5 such polls per start, one box polled for 117 s. That is
+// the client waiting to hear "ready", the moment this probe exists to shorten.
+// The probe still finishes and writes its verdict to the row, which the next
+// read returns: the answer is no staler than before, the read is not held up.
+export const READINESS_READ_WAIT_MS = 250;
 
-  const p = await probeReadinessInvm(sbx.id as string);
-  if (!p) return sbx;                                              // unreachable → keep cached view
+type ReadinessVerdict = NonNullable<Awaited<ReturnType<typeof probeReadinessInvm>>>;
+type ReadinessProbe = { verdict: Promise<ReadinessVerdict | null>; recorded: boolean };
 
+// One probe per sandbox at a time. A client polling a pending box every few
+// hundred ms shares the one in flight instead of stacking a guest RPC per read,
+// and its verdict is written once, by whichever read sees it first.
+const readinessProbes = new Map<string, ReadinessProbe>();
+
+function readinessProbeFor(id: string): ReadinessProbe {
+  let probe = readinessProbes.get(id);
+  if (!probe) {
+    const verdict = probeReadinessInvm(id).catch(() => null);
+    probe = { verdict, recorded: false };
+    readinessProbes.set(id, probe);
+    const mine = probe;
+    verdict.finally(() => { if (readinessProbes.get(id) === mine) readinessProbes.delete(id); });
+  }
+  return probe;
+}
+
+/** Test seam: where a verdict is written (the agent key of the row's metadata). */
+export let writeReadinessAgent = (id: string, agent: Record<string, any>): Promise<unknown> => db.execute(sqlExpr`
+    UPDATE ${sandboxes}
+       SET metadata = COALESCE(metadata, '{}'::jsonb) || jsonb_build_object('agent', ${JSON.stringify(agent)}::jsonb)
+     WHERE id = ${id}
+  `);
+export function setReadinessAgentWriter(fn: typeof writeReadinessAgent): void { writeReadinessAgent = fn; }
+
+/** The row's agent sample with this verdict applied. */
+function agentWithVerdict(sbx: Record<string, any>, p: ReadinessVerdict): Record<string, any> {
   const now = new Date().toISOString();
-  const prev = ((sbx as any).metadata?.agent ?? {}) as Record<string, any>;
-  const agent: Record<string, any> = {
+  const prev = (sbx.metadata?.agent ?? {}) as Record<string, any>;
+  return {
     ...prev,
     ready: p.alive,
     misses: p.alive ? 0 : (Number(prev.misses) || 0),
@@ -311,12 +348,33 @@ export async function freshenReadinessIfPending<T extends Record<string, any>>(s
       ? {}
       : { runtimeReady: p.runtimeReady, runtimeReadyAt: now, runtimeReason: p.runtimeReason }),
   };
-  // Merge only the 'agent' key so a concurrent metadata write is not clobbered.
-  db.execute(sqlExpr`
-    UPDATE ${sandboxes}
-       SET metadata = COALESCE(metadata, '{}'::jsonb) || jsonb_build_object('agent', ${JSON.stringify(agent)}::jsonb)
-     WHERE id = ${sbx.id}
-  `).catch(() => {});
+}
+
+/** Write a verdict once per probe. Merges only the 'agent' key so a concurrent
+ *  metadata write is not clobbered; a late one drops the cached row so the next
+ *  read sees it. */
+function recordReadiness(probe: ReadinessProbe, id: string, agent: Record<string, any>, late: boolean): void {
+  if (probe.recorded) return;
+  probe.recorded = true;
+  writeReadinessAgent(id, agent).then(() => { if (late) invalidateSbx(id); }, () => {});
+}
+
+export async function freshenReadinessIfPending<T extends Record<string, any>>(sbx: T, waitMs = READINESS_READ_WAIT_MS): Promise<T> {
+  if (!shouldProbeReadiness(sbx)) return sbx;
+  const id = sbx.id as string;
+  const probe = readinessProbeFor(id);
+  const LATE = Symbol('late');
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const p = await Promise.race([probe.verdict, new Promise<typeof LATE>((r) => { timer = setTimeout(() => r(LATE), waitMs); })]);
+  clearTimeout(timer);
+  if (p === LATE) {
+    // Answer from the row now; the verdict lands in it for the next read.
+    probe.verdict.then((v) => { if (v) recordReadiness(probe, id, agentWithVerdict(sbx, v), true); });
+    return sbx;
+  }
+  if (!p) return sbx;                                              // unreachable → keep cached view
+  const agent = agentWithVerdict(sbx, p);
+  recordReadiness(probe, id, agent, false);
   return { ...sbx, metadata: { ...((sbx as any).metadata ?? {}), agent } } as T;
 }
 
@@ -5021,7 +5079,16 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       // INSERT fails (name collision) that is the error that surfaces, and the
       // transaction rolls the watermark back with it. The early catch only
       // avoids an unhandled rejection.
-      const watermarkWrite = ensureWatermark(sbxId, new Date(), tx);
+      // Optional mount work can enter its child savepoint before replies to
+      // these parent writes. Dispatch the sandbox THEN its anchor synchronously
+      // before that boundary: the anchor's triggers must see its sandbox, and
+      // the ORM's async execute hop must not send it after a failing child INSERT.
+      const orderedMountedWrites = !attachSet.length && (preparedMounts.length > 0 || heldMounts.some((h) => h.vol));
+      const mountedSandboxWrite = orderedMountedWrites ? inOrder(tx, [sandboxInsert])[0]! : null;
+      const watermarkWrite = orderedMountedWrites
+        ? inOrder(tx, [ensureWatermarkStatement(sbxId)])[0]!
+        : ensureWatermark(sbxId, new Date(), tx);
+      mountedSandboxWrite?.catch(() => {});
       watermarkWrite.catch(() => {});
       // The in-flight admission ends in the SAME commit that makes this row
       // provisioning, so the org's in-flight count never sees both or neither.
@@ -5065,16 +5132,16 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
         first.catch(() => {});
         pendingSpawnWrites = Promise.allSettled(rows).then(() => first);
         pendingSpawnWrites.catch(() => {});
-      } else if (!attachSet.length && (preparedMounts.length || heldMounts.some((h) => h.vol))) {
+      } else if (orderedMountedWrites) {
         // Mount INSERTs must follow the sandbox (their FK) and idempotency row
         // on this connection, not wait for their replies. Lazy builders can be
         // overtaken by mount work's tx.execute, so dispatch these in wire order.
-        // Only the watermark was already sent above. Dispatch the lazy admission
+        // Sandbox and watermark were already sent above. Dispatch the lazy admission
         // DELETE exactly once with the row batch; rows must contain only
         // dispatched promises, since both joins below observe each entry.
         // Drain every reply and prefer row failure to aborted mount queries.
         const t0 = performance.now();
-        const ordered = inOrder(tx, [sandboxInsert, ...(admissionConsume ? [admissionConsume] : []), ...(idemWrite ? [idemWrite] : [])]);
+        const ordered = [mountedSandboxWrite!, ...inOrder(tx, [...(admissionConsume ? [admissionConsume] : []), ...(idemWrite ? [idemWrite] : [])])];
         if (plainIdentity) plainInserted = ordered[0];
         const rows = [ordered[0], watermarkWrite, ...ordered.slice(1)];
         // Timing only: settles never change, and both handlers swallow, so nothing here can

@@ -409,12 +409,31 @@ export function makeClient(dbUrl: string, max: number, applicationName: string):
     max,
     connection: { application_name: applicationName } as any,
   }), dbPrepareFor(dbUrl)), {
-    // A hedge is a second send on another connection. With one connection it
-    // queues behind the read it was meant to beat, cannot win, and then runs that
-    // read a second time: a 15 s aggregate on the admin client costs 30.
-    hedge: max > 1,
+    hedge: hedgesFor(max, applicationName),
   });
   return { sql: s, db: drizzle(s, { schema }) };
+}
+
+/**
+ * Whether a makeClient pool re-sends a read that has not answered in the hedge
+ * window (readOnlyRetry.ts) on another of its connections.
+ *
+ * A hedge is a second send on another connection. With one connection it
+ * queues behind the read it was meant to beat, cannot win, and then runs that
+ * read a second time: a 15 s aggregate on the admin client costs 30.
+ *
+ * The background readers do not hedge either: the billing loops' client
+ * (billingReadDb.ts) and the status page's (status.ts statusDb). Nobody waits on
+ * their reads, and their slow ones are slow because they read a lot from disk,
+ * so a second send only reads it all again beside the first. Prod 2026-11-10,
+ * 6 h: 77 hedges, 39 of them the watermark close-out's candidate scan
+ * (reconciler.ts DELETED_OPEN_WATERMARKS, 6-9 s in DataFileRead, every 5 min),
+ * 13 the status page's volume read and 6 a billing sentinel count; a snapshot of
+ * the database showed both copies of the scan reading at once.
+ */
+const BACKGROUND_READERS = /^platinum-cp-(billing|status)-/;
+export function hedgesFor(max: number, applicationName: string): boolean {
+  return max > 1 && !BACKGROUND_READERS.test(applicationName);
 }
 
 // FAA boot gate. A CP that cannot reach Postgres must fail LOUD — crash-loop under

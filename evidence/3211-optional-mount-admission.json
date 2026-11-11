@@ -1,0 +1,87 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "optional-mount-admission",
+  "pr": 3211,
+  "commit": "15326a4667e62710c35bff680da390a273acaf37",
+  "claim": "Named keyed optional-mounted creates take 5 database round trips instead of 6 by pipelining driver-owned savepoint admission with its first pass.",
+  "metrics": [
+    {
+      "name": "named keyed optional-mounted create sequential database round trips",
+      "unit": "RT",
+      "before": 6,
+      "after": 5,
+      "n": 1,
+      "where": "bench",
+      "source": "Official full13 base 20261110T143112-145004dfbc8a-22656 at145004dfbc8a; candidate20261110T142258-15326a4667e6-111."
+    },
+    {
+      "name": "named keyed optional-mounted create pre-enqueue database round trips",
+      "unit": "RT",
+      "before": 5,
+      "after": 4,
+      "n": 1,
+      "where": "bench",
+      "source": "Official full13 base 20261110T143112-145004dfbc8a-22656 at145004dfbc8a; candidate20261110T142258-15326a4667e6-111. Other10 scenarios unchanged; unnamed optional and subpath8 to7."
+    }
+  ],
+  "tests": [
+    {
+      "id": "apps/api/src/vol/createMountSavepoint.int.test.ts::mount first pass queues SQL before SAVEPOINT admission reply",
+      "kind": "integration",
+      "command": "cd apps/api && bun test src/vol/createMountSavepoint.int.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "Restoring the admission wait in the installed driver before entering the body fails with body waited for admission reply after2000ms. Restored candidate passes all3 tests,29 assertions. /tmp/g23-savepoint-negative.log and /tmp/g23-savepoint-positive.log."
+    },
+    {
+      "id": "verify/giga/checks_create_mount_admission.py::volume.deep.named_keyed_optional_create",
+      "kind": "giga",
+      "command": "bench giga-request volume.deep.named_keyed_optional_create 45480fb54c0d14d2261ceec2464f749cd0af29dd",
+      "result": "pass",
+      "fails_without_change": false,
+      "without_change": "PASS volume.deep.named_keyed_optional_create 28.5s keyed_optional_create=2141ms; giga run20261110T125323-667dd9. Runs Development main with this commit test, proving live test/contracts, not candidate runtime or latency."
+    },
+    {
+      "id": "apps/api/src/api/sandboxes.create-node-fallback.int.test.ts::pipelined row and mount SQL failures keep their original error, drain and roll back",
+      "kind": "integration",
+      "command": "cd apps/api && bun test src/api/sandboxes.create-node-fallback.int.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "Original45480fb candidate10/11; sandbox-before-anchor fix11/11, unchanged existing trigger test. Anchor previously preceded sandbox so its org-scoped trigger could not see sandbox; not a swallowed mount failure. /tmp/g23-ci-local and /tmp/g23-ship-order-fixed."
+    }
+  ],
+  "eval": [
+    {
+      "kind": "bench",
+      "commit": "45480fb54c0d14d2261ceec2464f749cd0af29dd",
+      "result": "pass",
+      "detail": "Explicit full13 official counts: named keyed mounted6 to5/pre5 to4; unnamed optional and subpath mounted8 to7; remaining10 unchanged. Host and infra trees byte-identical to basebc167539270e. Focused104 tests including billing, child errors, failed admission, lock-timeout fallback, rollback, commit tail ownership/retirement, pipeline ordering and prepared wrappers pass against fresh migrated local PostgreSQL15; TypeScript passes.",
+      "source": "bin/rt candidate20261110T125405-45480fb54c0d-14605 base20261110T130724-bc167539270e-2049; /tmp/g23-fresh-*.log and /tmp/g23-ship-tsc.log."
+    },
+    {
+      "kind": "live-dev",
+      "commit": "45480fb54c0d14d2261ceec2464f749cd0af29dd",
+      "result": "pass",
+      "detail": "Development main ran candidate giga test: healthy optional mount bytes and keyed replay succeed, missing optional mount is reported without cancelling create, missing required mount refuses404. This validates contracts/test, not candidate runtime.",
+      "source": "bench giga-status volume.deep.named_keyed_optional_create 45480fb54c0d: PASS volume.deep.named_keyed_optional_create 28.5s; giga run20261110T125323-667dd9."
+    },
+    {
+      "kind": "bench",
+      "commit": "15326a4667e62710c35bff680da390a273acaf37",
+      "result": "pass",
+      "detail": "Post-CI-fix full13 pair retains named keyed optional6 to5/pre5 to4; unnamed optional/subpath8 to7, other10 unchanged. Mounted sandbox now sent before billing anchor, both before child SAVEPOINT; real-DB12 isolated files pass plus tsc. Host/infra identical to fresh main145004df. CI and candidate lane pending.",
+      "source": "Official full13 base 20261110T143112-145004dfbc8a-22656 at145004dfbc8a; candidate20261110T142258-15326a4667e6-111. /tmp/g23-ship-order-fixed.log and /tmp/g23-ship-order-tsc.log."
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "Candidate live runtime and preprod release gate",
+      "why": "The operator Dev runner executes candidate tests against main. Candidate runtime still needs release-lane validation before production promotion."
+    },
+    {
+      "what": "Production wall-clock latency and workload-wide gain",
+      "why": "Official instrument counts sequential database waits; no production timing claimed. Required-only mounts and unmounted paths retain their previous counts."
+    }
+  ],
+  "rollback": "Revert this PR; optional mount first passes wait for savepoint admission again. No migrations or host/guest changes."
+}
