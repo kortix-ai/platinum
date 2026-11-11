@@ -148,6 +148,7 @@ curl -X POST "$PT_API_URL/v1/sandboxes?wait_for_state=running" \
 - **`subdir`** mounts one directory of the volume as the mount's root. It is created if missing.
 - **`read_only`** mounts the volume read-only. Writes inside the sandbox fail, and a pull still brings in new commits.
 - **`required`** (default `true`): `false` makes the mount optional. An optional mount never fails the create. See [Optional mounts](#optional-mounts).
+- **`exclusive`** (default `false`): `true` makes the sandbox the volume's only writer. See [Exclusive mounts](#exclusive-mounts).
 - A mount path is absolute, is not `/`, and does not sit under a system directory (`/bin`, `/boot`, `/dev`, `/etc`, `/lib`, `/lib64`, `/proc`, `/root`, `/run`, `/sbin`, `/sys`, `/usr`, `/var`). Mount paths on one sandbox must not overlap.
 - The same volume can be mounted by many sandboxes at once, and more than once in one sandbox.
 
@@ -207,6 +208,16 @@ The create answers `201`. Each optional mount is in `volume_mounts` with its sta
 | `volume_not_found`, `volume_in_other_region` | failed | No mount: listed in `volume_mount_failures`. |
 
 A request that is wrong on its face still fails with `400` or `403` whatever `required` says: a bad path, overlapping mounts, too many mounts. An exclusive mount is always required. `attach` takes `required: false` too: a mount it cannot prepare answers `202` with the mount held, and a detach of a held mount ends it.
+
+### Exclusive mounts
+
+`exclusive: true` gives a volume one writer: this sandbox. It is available when exclusive mounts are enabled for your organization, on a sandbox that boots from its template and on one with a `root_volume`. The mount is read/write and takes the whole volume (no `subdir`, `ref` or `share: "node"`), in the map form: `{"/workspace": {"volume": "work", "exclusive": true}}`.
+
+- **One writer.** While the sandbox exists, running or stopped, no other mount of the volume is allowed. A create or an attach answers `409 volume_in_use` with the holder's `sandbox_id`. Deleting the sandbox releases the volume: once its host has closed the mount and saved its last writes (seconds), or 10 minutes after the delete when that host is gone. Until then the refusal carries `holder_deleted: true` and `retry_after`. While the old host is still saving, a create waits up to 15 s, then answers `409 volume_flushing` with `retry_after`.
+- **Saves never merge.** Every save moves the volume's head forward from the head it was based on. A save from a session that is no longer the writer never changes the head. One from a deleted sandbox that its host sends late is kept as a separate commit for 30 days: restore, fork or tag it by its id to get it back. One from an old session of a sandbox that started again elsewhere is refused.
+- **A start waits for the last session.** A start or resume waits up to 15 s while the last session is still saving, then answers `409` with `retry_after`: `exclusive_volume_busy` or `exclusive_volume_flushing` (5 s), or `exclusive_volume_unsaved` (60 s) when the last writes are too large to save yet.
+- **A memory resume matches the volume.** A sandbox that boots from its template resumes its memory, which holds the volume as its stop saved it. So the volume cannot be restored while the sandbox exists (`409 volume_in_use`), and a start whose volume moved anyway answers `409 exclusive_volume_moved`: delete the sandbox and create a new one on the volume.
+- **No copies of the session.** A memory snapshot, a restore from a snapshot or a backup, a clone, a fork, a migrate and a move answer `409 exclusive_volume`. A sandbox with a `root_volume` forks instead with a copy of the volume.
 
 ## Attach and detach on a running sandbox
 
