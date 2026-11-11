@@ -156,7 +156,7 @@ installed and still enforcing, just no longer reconciled; remove it with
 - WebSocket upgrade goes through the same auth path.
 
 **Gaps**:
-- No automatic revocation list — token expiry is the only revocation mechanism.
+- Revocation: `POST /:id/expose/revoke` adds one token to a revocation list (matched as an exact string); revoking a port and exposing it again bumps its generation, which retires every older token. Only canonical base64url verifies (`apps/edge/src/previewToken.ts`), so a revoked token cannot come back re-spelled.
 - Tokens currently have a long default TTL (1 day). Should be a per-org policy.
 - No TLS yet (edge proxy is HTTP only). Need a Caddy/nginx fronting layer with Let's Encrypt for production.
 
@@ -235,6 +235,32 @@ installed and still enforcing, just no longer reconciled; remove it with
 - No image signature verification (cosign/sigstore).
 - No content addressing (see GAPS.md N5).
 - Users can't verify which template version their sandbox was built from.
+
+### 8. Same-site previews and the dashboard session
+
+**Threat**: a tenant's preview page (`*.sbx.platinum.dev`) runs in a visitor's browser. It is **same-site** with `api.platinum.dev` (both under `platinum.dev`, which is not on the Public Suffix List), so the browser attaches the `SameSite=Lax` session cookie to the requests it sends to the API.
+
+**Posture**:
+- `/v1` and `/internal` refuse a state-changing, cookie-authenticated request whose Origin is a preview, is `null` (an opaque origin: `referrerPolicy: 'no-referrer'`, a sandboxed iframe), or that the browser marks `Sec-Fetch-Site: same-site|cross-site` from a non-first-party origin (`apps/api/src/auth/previewCsrf.ts`). The dashboard reaches the API through its own origin's rewrite, so it is `same-origin`.
+- The terminal WebSocket upgrade refuses a cookie-authenticated handshake from a preview or an opaque origin (WebSockets are outside CORS).
+- Both proxy hops drop `Set-Cookie: pt.*` from guest responses.
+
+**Gaps**:
+- A preview's script can still set `document.cookie` for `Domain=.platinum.dev` (login CSRF when the visitor has no session) and `Domain=.sbx.platinum.dev` (cookie fixation into other tenants' previews). The fix is serving previews from their own registrable domain, or the sandbox domain on the PSL, and a host-only `__Host-` API session cookie.
+
+### Audit 2026-11-11: known open items
+
+Fixed in the same change: the PTXP link's rename/symlink/case bypasses and its fail-open policy file, the bearer over plain http, `Origin: null` CSRF, terminal WebSocket hijack from a preview, OAuth `*` minting API keys and changing membership, `provision-host` shipping `ADMIN_TOKEN` to hosts, the inference proxy forwarding the session cookie, `scratch_from` escaping a `sandbox:<id>` key, cross-org template-name lookups, GitHub App installation binding by a spoofed id, preview-token re-spelling, and ptxp releases published from a commit not on `prod`.
+
+Still open, by priority:
+- **PTXP releases are not signed.** The updater and `install.sh` check a SHA256 served from the same place as the archive. Sign releases (minisign/cosign) with a key in a protected Environment and verify against a public key compiled in.
+- **The PTXP link defaults** (`exec`, `localhost`, write under `~`) let any process in a box act as the user on their computer. This is the founder's 2026-11-04 decision; with `exec` off, writes still need an allowlist of folders rather than a denylist to be a boundary.
+- **Admin surface**: the admin IP allowlist covers `/internal/admin/*` but not `/v1/admin` (`clusterRoute`, `cacheNodesAdminRoute`), and takes the client IP from the leftmost `X-Forwarded-For`.
+- **Host bootstrap**: `/install.sh` hands a bootstrap-token holder `EDGE_HMAC_SECRET`, fleet S3 keys and (without `PT_EDGE_DATABASE_URL`) the CP's `DATABASE_URL`; the token is reusable until `/register` and accepted as `?token=`.
+- **`PT_SECRETS_KEY` rotation** re-seals webhook secrets only; app secret env, app git tokens, GitHub PATs and cloud-provider credentials stay under the old key.
+- **Org roles**: any member can list and revoke every org API key and manage webhooks.
+- **Fleet trust**: one CP→host bearer (`PT_VSOCK_PROXY_TOKEN`) and one shared, unconstrained trust bundle; root on one host can impersonate others to the CP.
+- **Guest → private networks**: the guard chain blocks metadata, link-local and loopback only; the egress proxy dials as the host and does not refuse the host's own or CGNAT addresses.
 
 ## Cryptographic primitives in use
 

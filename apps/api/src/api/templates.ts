@@ -862,7 +862,16 @@ export const templatesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     }
     // Name collision: callers use content-addressed names (seed-<proj>-<sha>),
     // so an existing ready row under the same name IS the answer — return it.
-    const [collision] = await db.select().from(templates).where(eq(templates.name, body.name)).limit(1);
+    // Only in the org the row would land in (names are unique per org,
+    // 0013_template_name_per_org.sql): a lookup across every org leaked another
+    // org's template id and state for a guessed name, and let a pre-claimed
+    // name hand the victim the claimer's row.
+    const targetScope = resolveTemplateScope(c, auth, body.global);
+    if ('deny' in targetScope) return targetScope.deny;
+    const [collision] = await db.select().from(templates).where(and(
+      eq(templates.name, body.name),
+      targetScope.orgId == null ? isNull(templates.orgId) : eq(templates.orgId, targetScope.orgId),
+    )).limit(1);
     if (collision) {
       return c.json({ id: collision.id, name: collision.name, state: collision.state, existing: true },
                     collision.state === 'ready' ? 200 : 409);

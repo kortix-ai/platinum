@@ -116,7 +116,7 @@ import { sandboxListPeers, regionalSandboxPages, mergeRows } from '../regionFano
 import { regionalCreate } from '../regionalCreate';
 import { directoryMatters, volumeInOtherRegion } from '../vol/directory';
 import { resolveVolume } from '../vol/service';
-import { scopedSandboxIds, confinementRoots, confinedCopyParent } from '../sandboxScope';
+import { scopedSandboxIds, confinementRoots, confinedCopyParent, inScope } from '../sandboxScope';
 import { sweepFailedSandboxes } from '../sweepFailed';
 import { isGuestIpConflict } from '../buildRetry';
 import { scheduleAvoidingGuestIp } from '../guestIpPlacement';
@@ -4462,6 +4462,15 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     // another sandbox (scratch_from, a fork) prefers that sandbox's host, the
     // only place its file can be copied from.
     timing.mark('p_mounts');
+    // A `sandbox:<id>` key reaches only its sandbox and its children (the
+    // parent_id rule above); scratch_from must not reach past that, or code in
+    // a box could copy any org sandbox's scratch disk into a child and read it.
+    if (raw.scratch_from && keyRoots.length && !(await inScope(String(raw.scratch_from), keyRoots))) {
+      return c.json({
+        error: `this API key is scoped to sandbox ${keyRoots.join(', ')} — scratch_from must be that sandbox or one of its children`,
+        code: 'sandbox_out_of_scope',
+      }, 403);
+    }
     let scratchReq: Awaited<ReturnType<typeof parseScratchCreate>> = null;
     try { scratchReq = await parseScratchCreate(auth.orgId, raw); }
     catch (e: any) {
