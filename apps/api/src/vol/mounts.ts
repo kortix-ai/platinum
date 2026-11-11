@@ -624,7 +624,7 @@ export async function assertMountableBeside(
   vol: { id: string; name: string }, exclusive: boolean, ex: Tx = db, opts: { refuseRootUse?: boolean } = {},
 ): Promise<void> {
   const live = await ex.execute(sql`
-    SELECT m.exclusive, m.sandbox_id, m.mount_path, m.exclusive AND ${holderDeletedSql(sql.raw('m'))} AS sandbox_deleted
+    SELECT m.exclusive, m.sandbox_id, m.mount_path, ${exclusiveHolderDeletedSql('m')}::boolean AS sandbox_deleted
       FROM volume_mounts m WHERE m.volume_id = ${vol.id} AND m.unmounted_at IS NULL
   `) as LiveHolder[];
   await assertMountableFromLive(vol, exclusive, live, ex, opts);
@@ -633,8 +633,13 @@ export async function assertMountableBeside(
 /** `sandbox_deleted`: the mount's sandbox is gone or deleted (its row ends with the delete's close). */
 type LiveHolder = { exclusive: boolean; sandbox_id: string; mount_path: string; sandbox_deleted?: boolean };
 
-const holderDeletedSql = (m: SQL) =>
-  sql`NOT EXISTS (SELECT 1 FROM sandboxes hs WHERE hs.id = ${m}.sandbox_id AND hs.deleted_at IS NULL)`;
+/**
+ * SQL, a boolean: the volume_mounts row aliased `m` is exclusive and its
+ * sandbox is gone or deleted. SQL text only (no bind parameter), parenthesised
+ * so a caller's `::boolean` cast covers all of it.
+ */
+const exclusiveHolderDeletedSql = (m: 'm' | 'lm') => sql.raw(
+  `(${m}.exclusive AND NOT EXISTS (SELECT 1 FROM sandboxes hs WHERE hs.id = ${m}.sandbox_id AND hs.deleted_at IS NULL))`);
 
 /** How long a create told that a deleted sandbox still holds the volume exclusively waits before it asks again. */
 export const EXCLUSIVE_RELEASE_RETRY_S = 10;
@@ -1359,7 +1364,7 @@ async function departingAndVolume(orgId: string, volumeId: string, subdir: strin
     subimage$: getTableColumns(volumeSubimages),
     live$: sql<LiveHolder[]>`(SELECT COALESCE(jsonb_agg(jsonb_build_object(
       'exclusive', lm.exclusive, 'sandbox_id', lm.sandbox_id, 'mount_path', lm.mount_path,
-      'sandbox_deleted', lm.exclusive AND ${holderDeletedSql(sql.raw('lm'))})), '[]'::jsonb)
+      'sandbox_deleted', ${exclusiveHolderDeletedSql('lm')}::boolean)), '[]'::jsonb)
       FROM volume_mounts lm WHERE lm.volume_id = ${volumes.id} AND lm.unmounted_at IS NULL)`,
   }).from(volumes)
     .leftJoin(volumeCommits, eq(volumeCommits.id, volumes.headCommitId))
