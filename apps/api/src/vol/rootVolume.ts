@@ -786,6 +786,121 @@ export async function repointExclusiveMounts(tx: Tx, sandboxId: string, hostId: 
   return pre.length;
 }
 
+// ── an exclusive mount of a sandbox that boots from its template ──────────
+//
+// A sandbox with no root volume may mount one volume exclusively too (its
+// work volume). It is fenced like any single writer (commits.ts
+// assertRootWriter), but its boots are not a root-volume start's cold boot of
+// the head:
+//  - /start and /resume resume its memory image. The host reopens the
+//    generation the stop saved, at the commit its final save landed
+//    (host-agent vol_attach.go volPrepareForRestore), and reports that
+//    generation back (mounts.ts reportMount). That device is the writer again
+//    only while the head is still that final save. Nothing else moves the
+//    head of a live exclusive mount (the restore of such a volume is refused,
+//    assertRootRestorable; merges park), but a fast-ack rewind can, and such a
+//    resume would have every save refused: the start is refused instead.
+//  - A memory image from another time (a snapshot restore, a backup restore,
+//    a clone) holds the volume as it was then: never paired with it.
+//  - A cold boot (resize) opens the next generation at head, as a root-volume
+//    start does.
+// Every one of them waits, or is refused, while the last session's device or
+// writes are still held, exactly as repointExclusiveMounts does. The boot
+// checks under the rows' locks (mounts.ts volMountsForCommand); the routes
+// check first (awaitExclusiveResume), before anything is reserved, and wait
+// for a stop's close as a root-volume start does.
+
+/** Boot ops that restore a memory image other than the sandbox's own last stop. */
+const FOREIGN_MEMORY_BOOT_OPS = new Set(['sandbox.restore', 'sandbox.restore_from_backup', 'sandbox.clone']);
+
+/** The refusal of a lifecycle operation that would pair a memory image with a volume mounted exclusively. */
+export function exclusiveMountRefusal(op: string, hint: string, extra: Record<string, unknown> = {}): VolConflict {
+  return new VolConflict(409, 'exclusive_volume', `${op} is not available for a sandbox that mounts a volume exclusively: ${hint}`, extra);
+}
+
+/**
+ * Why a boot (`op`, on `hostId`) of a sandbox without a root volume must not
+ * open this exclusive mount now, or null. `headCommitId` is its volume's head.
+ * A cold boot's own pending row (sandbox.create) is not asked.
+ */
+export function exclusiveBootRefusal(row: {
+  id: string; mountPath: string; state: string; error: string | null; hostId: string | null; dirtyBytes: number | null; baseCommitId: string | null;
+}, headCommitId: string | null | undefined, op: string, hostId: string | null): VolConflict | null {
+  const extra = { mount_id: row.id, mount_path: row.mountPath, host_id: row.hostId };
+  if (FOREIGN_MEMORY_BOOT_OPS.has(op)) {
+    return exclusiveMountRefusal(op, `its memory image holds ${row.mountPath} as it was when the image was taken, and only the last session may write the volume`, extra);
+  }
+  if (['mounted', 'unflushed', 'unmounting'].includes(row.state) && row.error?.startsWith('tree_too_large')) {
+    return new VolConflict(409, 'exclusive_volume_unsaved',
+      `the last session's changes to ${row.mountPath} (${(Number(row.dirtyBytes ?? 0) / 1e9).toFixed(1)} GB) could not be saved yet; ` +
+      `they are kept on host ${row.hostId ?? 'unknown'} and the save keeps retrying; the sandbox starts once they are saved`,
+      { ...extra, retry_after: 60, dirty_bytes: Number(row.dirtyBytes ?? 0), detail: row.error });
+  }
+  // On its own host an unflushed generation is reopened, overlays and all.
+  if (row.state === 'unflushed' && row.hostId !== hostId) {
+    return new VolConflict(409, 'exclusive_volume_flushing', `the last session's writes to ${row.mountPath} are still being saved on host ${row.hostId ?? 'unknown'}; retry shortly`,
+      { ...extra, retry_after: 5, dirty_bytes: Number(row.dirtyBytes ?? 0) });
+  }
+  if ((DEVICE_HELD_STATES as readonly string[]).includes(row.state)) {
+    return new VolConflict(409, 'exclusive_volume_busy', `the last session of this sandbox still holds ${row.mountPath}; retry shortly`, { ...extra, retry_after: 5 });
+  }
+  if (op === 'sandbox.start' && headCommitId && row.baseCommitId !== headCommitId) {
+    return new VolConflict(409, 'exclusive_volume_moved',
+      `the volume at ${row.mountPath} moved past the last save of this sandbox (${row.baseCommitId ?? 'none'}, head ${headCommitId}) while it was stopped; ` +
+      `its memory image holds the older files and could never save again. Delete the sandbox and create a new one on the volume`,
+      { ...extra, base_commit_id: row.baseCommitId, head_commit_id: headCommitId });
+  }
+  return null;
+}
+
+/** How long a start waits for the last session to let go of an exclusive mount (a root-volume start waits as long). */
+export const EXCLUSIVE_START_WAIT_MS = 15_000;
+
+/**
+ * Before a /start or /resume of a sandbox without a root volume reserves
+ * anything: wait while its exclusive mounts are still held by the last session
+ * (settling one a lost close left busy, once, as a root-volume start does),
+ * and throw the refusal when they are not free in time or never will be.
+ * `hostId` is the host the sandbox resumes on, as far as is known: an
+ * unflushed mount reopens there. A no-op for a sandbox with none.
+ */
+export async function awaitExclusiveResume(sandboxId: string, hostId: string | null, opts: { waitMs?: number; pollMs?: number; settle?: SettleOpts } = {}): Promise<void> {
+  const by = Date.now() + (opts.waitMs ?? EXCLUSIVE_START_WAIT_MS);
+  let settled = false;
+  for (;;) {
+    const rows = await db.execute(sql`
+      SELECT m.id, m.mount_path, m.state, m.error, m.host_id, m.dirty_bytes, m.base_commit_id, v.head_commit_id, v.deleted_at
+        FROM volume_mounts m JOIN volumes v ON v.id = m.volume_id
+       WHERE m.sandbox_id = ${sandboxId} AND m.exclusive AND m.unmounted_at IS NULL AND m.mount_path <> ${ROOT_MOUNT_PATH}
+       ORDER BY m.volume_id`) as Array<{ id: string; mount_path: string; state: string; error: string | null; host_id: string | null;
+        dirty_bytes: string | number | null; base_commit_id: string | null; head_commit_id: string | null; deleted_at: Date | null }>;
+    let refusal: VolConflict | null = null;
+    for (const r of rows) {
+      if (r.deleted_at) {
+        refusal = new VolConflict(409, 'volume_deleted', `the volume mounted at ${r.mount_path} was deleted`, { mount_id: r.id, mount_path: r.mount_path });
+        break;
+      }
+      refusal = exclusiveBootRefusal({ id: r.id, mountPath: r.mount_path, state: r.state, error: r.error, hostId: r.host_id,
+        dirtyBytes: r.dirty_bytes == null ? null : Number(r.dirty_bytes), baseCommitId: r.base_commit_id }, r.head_commit_id, 'sandbox.start', hostId);
+      if (refusal) break;
+    }
+    if (!refusal) return;
+    if (!settled && ['exclusive_volume_busy', 'exclusive_volume_flushing', 'exclusive_volume_unsaved'].includes(refusal.code)) {
+      settled = true;
+      if (await settleStrandedExclusiveMounts(sandboxId, opts.settle) === 'released') continue;
+    }
+    if (!['exclusive_volume_busy', 'exclusive_volume_flushing'].includes(refusal.code) || Date.now() >= by) throw refusal;
+    await new Promise((r) => setTimeout(r, opts.pollMs ?? 500));
+  }
+}
+
+/** A live exclusive mount of a sandbox, if any (not its root disk). */
+export async function liveExclusiveMount(sandboxId: string, ex: Tx = db): Promise<{ id: string; mountPath: string; volumeId: string } | null> {
+  const [m] = await ex.select({ id: volumeMounts.id, mountPath: volumeMounts.mountPath, volumeId: volumeMounts.volumeId }).from(volumeMounts)
+    .where(and(eq(volumeMounts.sandboxId, sandboxId), eq(volumeMounts.exclusive, true), isNull(volumeMounts.unmountedAt))).limit(1);
+  return m ?? null;
+}
+
 // ── a fork behind a stop ──────────────────────────────────────────────────
 //
 // A stop answers once the VM is down; the final commit of its root disk (or
@@ -857,8 +972,17 @@ export async function awaitSingleWriterSettled(volumeId: string, opts: { waitMs?
  * next start boots the restored head. While it runs the head belongs to it.
  */
 export async function assertRootRestorable(tx: Tx, volumeId: string): Promise<void> {
-  const [m] = await tx.select({ state: volumeMounts.state, mountPath: volumeMounts.mountPath }).from(volumeMounts)
+  const [m] = await tx.select({ state: volumeMounts.state, mountPath: volumeMounts.mountPath,
+    // Whether the holder boots from a volume (cold, at the head) or from its
+    // template (it resumes a memory image of the head its last stop saved).
+    rootBoot: sql<boolean>`EXISTS (SELECT 1 FROM volume_mounts r WHERE r.sandbox_id = volume_mounts.sandbox_id AND r.mount_path = '/' AND r.unmounted_at IS NULL)` })
+    .from(volumeMounts)
     .where(and(eq(volumeMounts.volumeId, volumeId), or(eq(volumeMounts.mountPath, ROOT_MOUNT_PATH), eq(volumeMounts.exclusive, true)), isNull(volumeMounts.unmountedAt))).limit(1);
+  if (m && m.mountPath !== ROOT_MOUNT_PATH && !m.rootBoot) {
+    // Stopped is not enough: its next start resumes the memory image, which
+    // holds the files as they were, and would never save again (exclusiveBootRefusal).
+    throw new VolConflict(409, 'volume_in_use', 'this volume is mounted exclusively by a sandbox that resumes from memory; delete that sandbox, then restore the volume');
+  }
   if (m && (BUSY_MOUNT_STATES as readonly string[]).includes(m.state) && m.state !== 'parked') {
     if (m.mountPath !== ROOT_MOUNT_PATH) {
       throw new VolConflict(409, 'volume_in_use', 'this volume is mounted exclusively by a running sandbox; stop the sandbox, restore, then start it');

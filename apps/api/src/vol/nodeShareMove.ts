@@ -470,6 +470,11 @@ export async function moveSandbox(sandboxId: string, to: MoveTargetSpec, opts: {
   if (await (await import('./rootVolume')).isRootSandbox(sbx.id)) {
     throw new MoveRefused(409, 'root_volume', 'a sandbox whose root disk is a volume moves by stop and start with ?move=1');
   }
+  // A move carries the memory image across while the source still writes:
+  // never for a volume's one writer (rootVolume.ts exclusiveBootRefusal).
+  if (await (await import('./rootVolume')).liveExclusiveMount(sbx.id)) {
+    throw new MoveRefused(409, 'exclusive_volume', 'a sandbox that mounts a volume exclusively does not move live; stop it, and its start re-places it when its host cannot take it');
+  }
   const { targetHostId, nodeRows } = await planMove(sbx, to);
   const fromHostId = sbx.hostId!;
   const running = sbx.state === 'running';
