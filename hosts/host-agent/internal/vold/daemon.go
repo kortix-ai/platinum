@@ -532,10 +532,10 @@ func (d *Daemon) openGated(ctx context.Context, spec MountSpec, key string, rele
 			return nil, nil, err
 		}
 		// A generation a stop kept open (a memory resume reattaches it)
-		// whose volume was converted meanwhile: it commits format 2 from
-		// its next commit boundary, as a mount opened on the converted
-		// volume would. Off the start's path (a boundary can be a commit
-		// away); on a refusal it stays format 1, which the volume reads.
+		// from before its mounts were sent format 2: it commits format 2
+		// from its next commit boundary, as a freshly opened mount would.
+		// Off the start's path (a boundary can be a commit away); on a
+		// refusal it stays format 1, which the volume reads.
 		if spec.Policy.Format == FormatChunked && old.snapshotState().Policy.Format < FormatChunked {
 			go func() {
 				if _, ferr := old.SetFormat(d.ctx, FormatChunked); ferr != nil {

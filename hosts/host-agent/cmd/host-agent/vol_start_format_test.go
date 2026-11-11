@@ -7,8 +7,8 @@ import (
 )
 
 // A memory resume reopens its mounts from the stop's vol-meta.json; the
-// start's mount set names the volume's format as it is now (converted while
-// the sandbox was stopped).
+// start's mount set names the volume's format as it is now (which may differ
+// from the format the mount was stopped at).
 func TestVolStartFormat(t *testing.T) {
 	volStashStart("sbx_fmt", []vold.VolMount{
 		{MountID: "vm_a", Policy: vold.Policy{Format: 2}},
