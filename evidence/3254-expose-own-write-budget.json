@@ -22,6 +22,14 @@
       "n": 300,
       "where": "local",
       "source": "cd apps/api && bun /tmp/exposemeasure/m.ts, same two runs as above: the expose rate stays the mutation rate"
+    },
+    {
+      "name": "429s of 500 exposes plus one stop sent at once, all bucket org_expose; the stop answered 200",
+      "unit": "refusals",
+      "after": 61,
+      "n": 501,
+      "where": "bench",
+      "source": "test rig running volgap/integration at 32235b1ab482: 500 concurrent POST /v1/sandboxes/:id/expose and one POST /v1/sandboxes/:id/stop with the org API key; count of 429 answers and their bucket field"
     }
   ],
   "tests": [
@@ -46,6 +54,13 @@
       "command": "cd verify/giga && python3 -m pytest -q -x . (708 passed, 5 skipped)",
       "result": "pass",
       "fails_without_change": false
+    },
+    {
+      "id": "verify/giga/checks_network.py::network.expose_burst_leaves_stop_admitted",
+      "kind": "giga",
+      "command": "GIGA_TARGETS=targets.json python3 verify/giga/giga.py run --target rig --check network.expose_burst_leaves_stop_admitted --parallel 1 (1 pass, 0 fail: 80 exposes admitted, 10 refused with bucket org_expose only, stop 200)",
+      "result": "pass",
+      "fails_without_change": false
     }
   ],
   "eval": [
@@ -55,13 +70,16 @@
       "detail": "Tests workflow on PR head b98126b9: every test lane passed; gate red only for the missing bench lane run",
       "source": "gh pr checks 3254",
       "result": "pass"
+    },
+    {
+      "kind": "giga",
+      "commit": "b98126b93b9127fb43f35d6fc4547b658369817b",
+      "result": "pass",
+      "detail": "network.expose_burst_leaves_stop_admitted: 1 pass, 0 fail on a test rig (control plane plus two hosts, real S3) running branch volgap/integration at 32235b1ab482, which contains this PR's commit b98126b9. 90 concurrent exposes: 80 admitted, 10 answered 429 bucket org_expose, the stop right after answered 200.",
+      "source": "python3 verify/giga/giga.py run --target rig --check network.expose_burst_leaves_stop_admitted --parallel 1 (check from branch head 35a5440f, run 20261111T232623-5e1b26)"
     }
   ],
   "not_measured": [
-    {
-      "what": "dynamic test verify/giga/checks_network.py::network.expose_burst_leaves_stop_admitted on the lane",
-      "why": "the check is registered but has not been run yet; the bench submits the lane run for the PR head on its own and it cannot be triggered from here"
-    },
     {
       "what": "live-dev eval and pre-prod gate run of this commit",
       "why": "not deployed: the owner merges and deploys"
@@ -69,6 +87,10 @@
     {
       "what": "prod refusals by bucket before and after",
       "why": "no queryable source for the weekly refusal counts was available here; measure platinum_ratelimit_denied_total by reason after deploy"
+    },
+    {
+      "what": "network.expose_burst_leaves_stop_admitted on the load lane",
+      "why": "ran on the test rig (eval above); the lane run of the PR head is submitted by the bench on its own"
     }
   ],
   "rollback": "git revert the PR's commits (no migration, no config); expose and unexpose go back to drawing from org_mutation",
