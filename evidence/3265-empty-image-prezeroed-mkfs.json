@@ -64,7 +64,7 @@
     {
       "id": "hosts/host-agent/internal/volgw/mkempty_test.go: TestMkEmptyScratchStaysSparse",
       "kind": "integration",
-      "command": "cd hosts/host-agent && PT_VOLFS_TEST_HELPER=<built pt-volfs> go test -count=1 ./internal/volgw/ -run MkEmpty -v",
+      "command": "cd hosts/host-agent && PT_VOLFS_TEST_HELPER=$HOME/volgap-mkfs/pt-volfs go test -count=1 ./internal/volgw/ -run MkEmpty -v",
       "result": "pass",
       "fails_without_change": true,
       "without_change": "mkempty_test.go:52: mkfs 10 GiB: 228 MiB of scratch allocated, want at most 64 / --- FAIL: TestMkEmptyScratchStaysSparse"
@@ -72,7 +72,7 @@
     {
       "id": "hosts/host-agent/internal/volgw/mkempty_test.go: TestMkEmptyLargeSizeClasses",
       "kind": "integration",
-      "command": "cd hosts/host-agent && PT_VOLFS_TEST_HELPER=<built pt-volfs> go test -count=1 ./internal/volgw/ -run MkEmpty -v",
+      "command": "cd hosts/host-agent && PT_VOLFS_TEST_HELPER=$HOME/volgap-mkfs/pt-volfs go test -count=1 ./internal/volgw/ -run MkEmpty -v",
       "result": "pass",
       "fails_without_change": true,
       "without_change": "mkempty_test.go:107: mkempty 250 GiB: 146 of 256000 blocks stored, want at most 64 / --- FAIL: TestMkEmptyLargeSizeClasses"
@@ -85,9 +85,17 @@
       "fails_without_change": false
     },
     {
+      "id": "verify/giga/checks_volume_mkfs.py::volume.empty_image_mkfs_sparse",
+      "kind": "giga",
+      "command": "cd verify/giga && TWIN_HOST=ubuntu@51.159.212.8 TWIN_KEY=~/.ssh/id_ed25519 python3 -c (calls checks_volume_mkfs.empty_image_mkfs_sparse) on the scratch host, with this branch's pt-volfs at /usr/local/bin/pt-volfs and then the base branch's",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "FAIL: 100 GiB empty image took 2117 MiB of host scratch, want at most 64 (mke2fs zeroed the inode tables); with the change: 4 MiB of scratch, 800/800 groups zeroed, flex 4096"
+    },
+    {
       "id": "volgw, vold and volimg suites against the new helper",
       "kind": "integration",
-      "command": "cd hosts/host-agent && PT_VOLFS_TEST_HELPER=<built pt-volfs> go test -count=1 -timeout 50m ./internal/volgw/ ./internal/vold/ ./internal/volimg/",
+      "command": "cd hosts/host-agent && PT_VOLFS_TEST_HELPER=$HOME/volgap-mkfs/pt-volfs go test -count=1 -timeout 50m ./internal/volgw/ ./internal/vold/ ./internal/volimg/",
       "result": "pass",
       "fails_without_change": false
     }
@@ -103,8 +111,8 @@
   ],
   "not_measured": [
     {
-      "what": "dynamic giga test of building an empty image",
-      "why": "an empty image is built once per store on a host; the lane already holds its classes and 250/500/1024 need an org override, so no API call on the lane builds one"
+      "what": "volume.empty_image_mkfs_sparse on the load lane",
+      "why": "the bench submits lane runs on its own; the check ran against the scratch host only, as a host-side check (no API call on the lane builds an empty image)"
     },
     {
       "what": "live-dev and pre-prod gate eval",
