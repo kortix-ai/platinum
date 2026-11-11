@@ -1,0 +1,66 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "resident-start-atomic-admission",
+  "pr": 3235,
+  "commit": "a55edb463806b71eb2b2a763d52f28aa76c2106f",
+  "claim": "Guarded short unmounted resident START atomically books capacity and enqueues: START and pre-enqueue DB round trips 4 to 3, every other default scenario unchanged.",
+  "metrics": [
+    {
+      "name": "start_db_rt",
+      "unit": "round trips",
+      "before": 4,
+      "after": 3,
+      "n_before": 1,
+      "n_after": 1,
+      "where": "bench",
+      "source": "bash /workspace/bin/rt default: base 865679b9bf009b88b589540c5a2b4bfd4338aaf0 run 20261110T222140-865679b9bf00-27919; candidate a55edb463806b71eb2b2a763d52f28aa76c2106f run 20261111T004939-a55edb463806-5226. start_pre_enqueue_db_rt 4 to 3; every other default count unchanged."
+    }
+  ],
+  "tests": [
+    {
+      "id": "apps/api/src/api/sandboxes.start-atomic.int.test.ts: atomic resident booking publishes command and capacity together; duplicate token cannot book twice",
+      "kind": "integration",
+      "command": ". /workspace/bin/env.sh && cd apps/api && bun test src/api/sandboxes.start-atomic.int.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "Replaced hostCommandPolicy.ts with the measured base file, kept the new test, and ran it alone: exit 1, Expected 2 / Received 0 at cpu_allocated assertion. Restoring candidate passes (1 test, 5 assertions). Full suite: 21 pass."
+    },
+    {
+      "id": "verify/giga/checks_resident_atomic_start.py::sandbox.resident_atomic_start_burst",
+      "kind": "giga",
+      "command": "bench giga-request sandbox.resident_atomic_start_burst a55edb463806b71eb2b2a763d52f28aa76c2106f; bench giga-status sandbox.resident_atomic_start_burst a55edb463806",
+      "result": "pass",
+      "fails_without_change": false
+    },
+    {
+      "id": "apps/api: resident claim, lifecycle, capacity relocation and policy regression tests",
+      "kind": "integration",
+      "command": ". /workspace/bin/env.sh && cd apps/api && bunx tsc --noEmit; bun test each of sandboxStartClaim.int.test.ts, api/sandboxes.{start-atomic,start-lifecycle,start-capacity-relocate}.int.test.ts; bun test hostCommandPolicy.start-prepare.test.ts startAdmission.test.ts",
+      "result": "pass",
+      "fails_without_change": false
+    }
+  ],
+  "eval": [
+    {
+      "kind": "bench",
+      "commit": "a55edb463806b71eb2b2a763d52f28aa76c2106f",
+      "result": "pass",
+      "detail": "Ordinary START and pre-enqueue 4 to 3; mounted START 5, DELETE 6, GET 3, LIST 2, every create and every other pre-enqueue count held. Host/guest trees unchanged. Real-DB twenty-contender booking test admits only one slot. Follow-up HEAD repairs three stale structural source guards; all 31 guard tests, package typecheck, and 82 real-DB claim/atomic/lifecycle/relocation tests pass.",
+      "source": "bench result 20261110T222140-865679b9bf00-27919; bench result 20261111T004939-a55edb463806-5226"
+    },
+    {
+      "kind": "giga",
+      "commit": "a55edb463806b71eb2b2a763d52f28aa76c2106f",
+      "result": "pass",
+      "detail": "PASS sandbox.resident_atomic_start_burst 9.4s on Development main; proves registered test public contract, not a deployed candidate effect.",
+      "source": "bench giga-status sandbox.resident_atomic_start_burst a55edb463806; giga run 20261111T005341-198b87"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "Candidate-deployed live latency and full release gate",
+      "why": "Development executes the committed test against main. Deterministic RT establishes candidate effect; release lane and cloud-ships own candidate deployment and merge. No production access."
+    }
+  ],
+  "rollback": "Revert resident START commits a55edb463806b71eb2b2a763d52f28aa76c2106f and 468cbdcf559cf9d71bfc31ae1e9f74a5ad73ca92; no migration or configuration changes."
+}
