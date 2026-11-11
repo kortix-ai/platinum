@@ -860,6 +860,8 @@ export function isFreshTapOp(op: string): boolean {
 import { ulid } from 'ulid';
 import { getTableColumns, sql, type SQL } from 'drizzle-orm';
 import { db } from './db/client';
+import type { CapacityReservation } from './scheduler';
+import type { ResidentReady } from './sandboxStartClaim';
 import { inOrder, type PipelinedTx } from './db/pipeline';
 import { hostCommands, sandboxes } from './db/schema';
 import { wakeHost } from './commandWake';
@@ -1250,8 +1252,15 @@ export async function enqueueSpawnAndCommit(
  * enqueueHostCommand; a caller that returns without inserting leaves nothing
  * written and no rejection unhandled.
  */
-export function prepareHostCommand<O extends string>(argsIn: EnqueueIn<O>, opts: { readOnlyStart?: boolean; mountedStart?: boolean; speculativeHeldStart?: boolean } = {}) {
+export function prepareHostCommand<O extends string>(argsIn: EnqueueIn<O>, opts: { readOnlyStart?: boolean; mountedStart?: boolean; speculativeHeldStart?: boolean; residentReady?: ResidentReady } = {}) {
   const args = argsIn as EnqueueArgs;
+  const snapshot = opts.residentReady;
+  if (snapshot && (args.op !== 'sandbox.start' || snapshot.hasLiveSecrets || snapshot.hasVolMounts || snapshot.hostId !== args.hostId)) throw new Error('invalid resident preparation');
+  const buildArgs = snapshot ? { ...args,
+    replayKnown: { ...snapshot, hasLiveSecrets: false, hasVolMounts: false },
+    visibilityTimeoutS: startVisibilityTimeoutS(snapshot.diskGb),
+    payload: withStartShape(args.payload, snapshot),
+  } : args;
   if (opts.readOnlyStart && args.op !== 'sandbox.start') throw new Error('read-only preparation requires sandbox.start');
   if (opts.mountedStart && (opts.readOnlyStart || args.op !== 'sandbox.start' || args.replayKnown || args.createBootSnapshot)) throw new Error('mounted preparation requires a late sandbox.start');
   if (opts.speculativeHeldStart && (!opts.readOnlyStart || args.op !== 'sandbox.start')) throw new Error('held speculation requires read-only start');
@@ -1259,10 +1268,10 @@ export function prepareHostCommand<O extends string>(argsIn: EnqueueIn<O>, opts:
   // defers the entire build to admission rather than moving scratch or mounts
   // while capacity/ownership can still refuse this start.
   let heldStart: import('./vol/mounts').HeldStartRepoints | undefined;
-  let snapshot: import('./vol/mounts').MountedStartContext | undefined;
+  let heldSnapshot: import('./vol/mounts').MountedStartContext | undefined;
   const preparedAt = Date.now();
-  const row = commandRow(args, undefined, opts.readOnlyStart, opts.mountedStart, (plan) => { heldStart = plan; },
-    opts.speculativeHeldStart ? (ctx) => { snapshot = ctx; } : undefined);
+  const row = commandRow(buildArgs, undefined, opts.readOnlyStart, opts.mountedStart, (plan) => { heldStart = plan; },
+    opts.speculativeHeldStart ? (ctx) => { heldSnapshot = ctx; } : undefined);
   row.catch(() => {});
   const rebuild = () => commandRow(args, undefined, false, !!opts.speculativeHeldStart, (plan) => { heldStart = plan; });
   const ready = async () => (await row) ?? (await rebuild());
@@ -1276,11 +1285,11 @@ export function prepareHostCommand<O extends string>(argsIn: EnqueueIn<O>, opts:
       if (heldStart) await db.execute((await import('./vol/mounts')).heldStartRepointSQL(heldStart));
       return insertCommand(args, command);
     },
-    insertStartIfClaim: async (claimWhere: SQL): Promise<boolean> => {
+    insertStartIfClaim: async (claimWhere: SQL, reserve?: CapacityReservation): Promise<boolean> => {
       if (args.op !== 'sandbox.start' || !args.sandboxId) throw new Error('fenced enqueue requires a sandbox.start');
       let command = (await ready())!;
-      if (snapshot && Date.now() - preparedAt >= 100) {
-        snapshot = undefined; heldStart = undefined;
+      if (heldSnapshot && Date.now() - preparedAt >= 100) {
+        heldSnapshot = undefined; heldStart = undefined;
         command = (await rebuild())!;
       }
       // The final claim and its command are ONE autocommitted statement. A
@@ -1289,27 +1298,43 @@ export function prepareHostCommand<O extends string>(argsIn: EnqueueIn<O>, opts:
       const publish = async (context?: import('./vol/mounts').MountedStartContext) => {
         const mounts = heldStart || context ? await import('./vol/mounts') : null;
         const heldWrite = heldStart ? mounts!.heldStartRepointSQL(heldStart, sql`EXISTS (SELECT 1 FROM claimed)`) : null;
+        if (reserve && (!snapshot || heldStart || context)) throw new Error('atomic booking requires unmounted resident snapshot');
+        const booking = reserve ? (await import('./scheduler')).capacityReservationSQL(args.hostId, reserve, sql`EXISTS (SELECT 1 FROM eligible)`) : null;
         return await db.execute(sql`
-          WITH ${context ? sql`held_owner AS MATERIALIZED (
+        WITH ${context ? sql`held_owner AS MATERIALIZED (
             SELECT id FROM ${sandboxes} WHERE id = ${args.sandboxId} AND ${claimWhere} FOR UPDATE
-          ), ${mounts!.heldStartSnapshotCTE(context)},` : sql``} claimed AS (
-            UPDATE ${sandboxes} SET state = 'starting', lifecycle_claimed_at = NOW()
-             WHERE id = ${args.sandboxId} AND ${claimWhere}
-               ${context ? sql`AND (SELECT ok FROM held_valid)` : sql``}
-            RETURNING id
-          )
-          ${heldWrite ? sql`, held_repointed AS (${heldWrite})` : sql``}, inserted AS (
-            INSERT INTO ${hostCommands} (id, host_id, sandbox_id, op, payload, status, visibility_timeout_s, max_attempts)
-            SELECT ${command.id}, ${command.hostId}, c.id, ${command.op},
-                   ${JSON.stringify(command.payload)}::jsonb, ${command.status},
-                   ${command.visibilityTimeoutS}, ${command.maxAttempts}
-              FROM claimed c
-            RETURNING id
-          ) SELECT id, false AS stale FROM inserted
-          ${context ? sql`UNION ALL SELECT NULL, true WHERE EXISTS (SELECT 1 FROM held_owner) AND NOT (SELECT ok FROM held_valid)` : sql``}
-        `) as Array<{ id: string | null; stale: boolean }>;
+          ), ${mounts!.heldStartSnapshotCTE(context)},` : sql``} eligible AS (
+          SELECT id FROM ${sandboxes} WHERE id = ${args.sandboxId} AND ${claimWhere}
+          ${context ? sql`AND (SELECT ok FROM held_valid)` : sql``}
+          ${reserve ? sql`AND host_id = ${args.hostId}
+            AND metadata IS NOT DISTINCT FROM ${JSON.stringify(snapshot!.metadata)}::jsonb
+            AND env_version = ${snapshot!.envVersion} AND cpu = ${snapshot!.cpu}
+            AND ram_mb = ${snapshot!.ramMb} AND disk_gb = ${snapshot!.diskGb}
+            AND coalesce(gpus, 0) = ${reserve.gpus ?? 0}
+            AND vsock_cid IS NOT DISTINCT FROM ${snapshot!.vsockCid}
+            AND NOT EXISTS (SELECT 1 FROM volume_mounts WHERE sandbox_id = ${args.sandboxId} AND unmounted_at IS NULL)
+            AND NOT EXISTS (SELECT 1 FROM sandbox_secret_bindings WHERE sandbox_id = ${args.sandboxId} AND revoked_at IS NULL)` : sql``}
+          FOR UPDATE
+        )
+        ${reserve ? sql`, booked AS (${booking!})` : sql``}
+        , claimed AS (
+          UPDATE ${sandboxes} SET state = 'starting', lifecycle_claimed_at = NOW()
+           WHERE id IN (SELECT id FROM eligible) ${reserve ? sql`AND EXISTS (SELECT 1 FROM booked)` : sql``}
+          RETURNING id
+        )
+        ${heldWrite ? sql`, held_repointed AS (${heldWrite})` : sql``}
+        , inserted AS (
+        INSERT INTO ${hostCommands} (id, host_id, sandbox_id, op, payload, status, visibility_timeout_s, max_attempts)
+        SELECT ${command.id}, ${command.hostId}, c.id, ${command.op},
+               ${JSON.stringify(command.payload)}::jsonb, ${command.status},
+               ${command.visibilityTimeoutS}, ${command.maxAttempts}
+          FROM claimed c
+        RETURNING id
+        ) SELECT id, false AS stale FROM inserted
+        ${context ? sql`UNION ALL SELECT NULL, true WHERE EXISTS (SELECT 1 FROM held_owner) AND NOT (SELECT ok FROM held_valid)` : sql``}
+      `) as Array<{ id: string | null; stale: boolean }>;
       };
-      let rows = await publish(snapshot);
+      let rows = await publish(heldSnapshot);
       if (rows[0]?.stale) {
         // A read-only snapshot lost its race. No claim, repoint or command was
         // written; rebuild only now, with admission already owned.
