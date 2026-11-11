@@ -112,8 +112,10 @@ if command -v dash >/dev/null 2>&1; then
   secs() { local TIMEFORMAT=%R; { time dash -c '. "$1"; _pt_export_env_file "$2"' sh "$WORK/$1.sh" "$WORK/big" >/dev/null 2>&1; } 2>&1; }
   best() { local m="" t; for _ in 1 2 3; do t=$(secs "$1"); m=$(awk -v a="$m" -v b="$t" 'BEGIN { print (a == "" || b < a) ? b : a }'); done; echo "$m"; }
   to=$(best old); tn=$(best new)
-  if awk -v o="$to" -v n="$tn" 'BEGIN { exit !(n * 4 < o) }'; then pass "dash, 4 MiB env: one read ${tn}s vs the old loop ${to}s (best of 3)"
-  else bad "dash, 4 MiB env: ${tn}s is not under a quarter of the old loop's ${to}s, best of 3 (byte-at-a-time read?)"; fi
+  # Under half, not a quarter: a byte-at-a-time read is ~1x the old loop, so half still tells them apart,
+  # and a shared runner measured 0.279 s vs 0.649 s (2.3x) at 4 MiB on 2026-11-11 (#3248's infra-sh).
+  if awk -v o="$to" -v n="$tn" 'BEGIN { exit !(n * 2 < o) }'; then pass "dash, 4 MiB env: one read ${tn}s vs the old loop ${to}s (best of 3)"
+  else bad "dash, 4 MiB env: ${tn}s is not under half of the old loop's ${to}s, best of 3 (byte-at-a-time read?)"; fi
 else
   bad "dash not installed: the speed check needs the shell that was slow"
 fi
