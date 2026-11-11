@@ -1207,3 +1207,33 @@ def _folder_cap(ctx, v, cap):
     code, b, _ = ctx.req("GET", f"/v1/volumes/{v}/files/usage?path=/held")
     if code != 200 or b.get("mountable") is not True:
         raise Fail(f"files/usage of a folder -> {code}: {str(b)[:200]}")
+
+
+@check("volume.deep.root_volume_goes_with_its_sandbox", "volume", kind="correctness", cost="heavy")
+def root_volume_goes_with_its_sandbox(ctx):
+    """A sandbox whose root disk is a volume is deleted: its root volume reads back while the box
+    lives and is gone (404) within three minutes of the delete, by the delete's own reap or the
+    minute reaper's pass over live sandbox-owned volumes (vol/rootVolume.ts reapRootVolumes). The
+    plan that pass reads with is asserted by stallReadIndexes.int.test.ts; this is what a caller sees."""
+    sid, _ = ctx.create(root_volume=True)
+    code, b, _ = ctx.req("GET", f"/v1/sandboxes/{sid}", timeout=30)
+    roots = [m for m in (b.get("volume_mounts") or []) if m.get("mount_path") == "/"] if code == 200 and isinstance(b, dict) else []
+    if not roots or not roots[0].get("volume_id"):
+        raise Fail(f"no root mount on a root_volume sandbox: HTTP {code} {str(b)[:200]}")
+    vid = roots[0]["volume_id"]
+    code, b, _ = ctx.req("GET", f"/v1/volumes/{vid}", timeout=30)
+    if code != 200:
+        raise Fail(f"the live sandbox's root volume -> {code}: {str(b)[:160]}")
+    t0 = time.time()
+    if ctx.delete(sid) not in (200, 202, 204, 404):
+        raise Fail("delete of the root_volume sandbox did not answer")
+    while True:
+        code, b, _ = ctx.req("GET", f"/v1/volumes/{vid}", timeout=30)
+        if code == 404:
+            break
+        if code != 200:
+            raise Fail(f"root volume read after delete -> {code}: {str(b)[:160]}")
+        if time.time() - t0 > 180:
+            raise Fail(f"the root volume {vid} outlived its deleted sandbox by 180 s")
+        time.sleep(5)
+    ctx.metric("root_volume_reaped_s", round(time.time() - t0, 1))
