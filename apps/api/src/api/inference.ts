@@ -945,8 +945,8 @@ export async function inferenceUsage(orgId: string, hours: number): Promise<{
 
 // ── Audio: /audio/transcriptions, /audio/speech, /audio/voices ──
 // OpenAI-shaped, private models only (inferenceModels.ts AUDIO_MODELS). One
-// upstream each (Groq, Inworld): no chain to fail over to, so an upstream error
-// is the caller's answer, scrubbed of the vendor's name like every other.
+// upstream, Inworld (STT 1, TTS-2): no chain to fail over to, so an upstream
+// error is the caller's answer, scrubbed of the vendor's name like every other.
 
 const modelNotFound = (id: string) =>
   ({ error: { message: `The model ${id.slice(0, 64)} does not exist`, type: 'invalid_request_error', code: 'model_not_found' } });
@@ -1007,9 +1007,91 @@ function noteAudioRefusal(orgId: string, what: string, model: string, status: nu
   console.warn(`[inference] ${what} upstream status=${status} org=${orgId} model=${model}: ${raw.replace(/\s+/g, ' ').slice(0, 200)}`);
 }
 
-// Whisper on Groq. The upstream always answers verbose_json (its `duration` is
-// what is billed: whole seconds, at least the model's minimum, as Groq bills);
-// the caller gets the format it asked for, with `usage` on the JSON ones.
+// Inworld STT takes a transcribeConfig part, then the file: the form's
+// `prompt` (Whisper's comma-separated vocabulary) becomes `prompts`, its
+// `language` the language hint. Built by hand to match Inworld's documented
+// form exactly: a JSON part with no filename, then the audio.
+const INWORLD_PROMPT_REFUSED = /[^\p{L}\p{N} .,'():!?;-]/gu;
+const LANGUAGE_CODE = /^[a-z]{2,3}(-[A-Za-z0-9]{2,8})*$/;
+
+/** Whisper's `prompt` as Inworld `prompts`: one term per comma, only the characters Inworld accepts, at most 100. */
+export function inworldPrompts(prompt: unknown): string[] {
+  if (typeof prompt !== 'string') return [];
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const part of prompt.split(',')) {
+    const term = part.replace(INWORLD_PROMPT_REFUSED, ' ').replace(/\s+/g, ' ').trim().slice(0, 100);
+    if (!term || seen.has(term.toLowerCase())) continue;
+    seen.add(term.toLowerCase());
+    out.push(term);
+    if (out.length === 100) break;
+  }
+  return out;
+}
+
+export function inworldTranscribeBody(form: FormData, modelId: string): { body: Blob; contentType: string } {
+  const language = String(form.get('language') ?? '').trim();
+  const prompts = inworldPrompts(form.get('prompt'));
+  const config = {
+    modelId, audioEncoding: 'AUTO_DETECT', includeWordTimestamps: true,
+    ...(LANGUAGE_CODE.test(language) ? { language } : {}),
+    ...(prompts.length ? { prompts } : {}),
+  };
+  const file = form.get('file') as Blob;
+  const name = (file instanceof File && file.name ? file.name : 'audio').replace(/["\r\n]/g, '');
+  const boundary = `----platinum${crypto.randomUUID().replace(/-/g, '')}`;
+  const body = new Blob([
+    `--${boundary}\r\nContent-Disposition: form-data; name="transcribeConfig"\r\nContent-Type: application/json\r\n\r\n${JSON.stringify(config)}\r\n`,
+    `--${boundary}\r\nContent-Disposition: form-data; name="file"; filename="${name}"\r\nContent-Type: ${file.type || 'application/octet-stream'}\r\n\r\n`,
+    file,
+    `\r\n--${boundary}--\r\n`,
+  ]);
+  return { body, contentType: `multipart/form-data; boundary=${boundary}` };
+}
+
+/** Seconds of audio in a RIFF/WAVE file (its data chunk over its byte rate); undefined for anything else. */
+export function wavSeconds(buf: Uint8Array): number | undefined {
+  const tag = (at: number) => String.fromCharCode(...buf.subarray(at, at + 4));
+  if (buf.length < 44 || tag(0) !== 'RIFF' || tag(8) !== 'WAVE') return undefined;
+  const view = new DataView(buf.buffer, buf.byteOffset, buf.byteLength);
+  const byteRate = view.getUint32(28, true);
+  if (!byteRate) return undefined;
+  for (let at = 12; at + 8 <= buf.length;) {
+    const size = view.getUint32(at + 4, true);
+    if (tag(at) === 'data') return Math.min(size, buf.length - at - 8) / byteRate;
+    at += 8 + size + (size & 1);
+  }
+  return undefined;
+}
+
+/**
+ * Inworld's answer as Whisper's verbose_json: one segment for the whole clip.
+ * Inworld reports no per-segment confidence, so the segment carries neutral
+ * values (no_speech_prob 0, avg_logprob 0, compression_ratio 1); no speech is
+ * an empty transcript and no segment. Duration: what Inworld says it
+ * transcribed, else the WAV header, else the last word's end.
+ */
+export function inworldVerbose(j: Record<string, any>, language: string, audio: Uint8Array): Record<string, unknown> {
+  const text = String(j.transcription?.transcript ?? '').trim();
+  const words = Array.isArray(j.transcription?.wordTimestamps) ? j.transcription.wordTimestamps : [];
+  const lastEnd = Number(words[words.length - 1]?.endTimeMs) || 0;
+  const reported = Number(j.usage?.transcribedAudioMs);
+  const duration = reported > 0 ? reported / 1000 : (wavSeconds(audio) ?? lastEnd / 1000);
+  return {
+    task: 'transcribe',
+    ...(LANGUAGE_CODE.test(language) ? { language } : {}),
+    duration,
+    text,
+    segments: text ? [{ id: 0, seek: 0, start: 0, end: duration, text, tokens: [], temperature: 0,
+      avg_logprob: 0, compression_ratio: 1, no_speech_prob: 0 }] : [],
+    words: words.map((w: any) => ({ word: String(w.word ?? ''), start: (Number(w.startTimeMs) || 0) / 1000, end: (Number(w.endTimeMs) || 0) / 1000 })),
+  };
+}
+
+// Transcription on Inworld STT 1, answered as Whisper's verbose_json
+// (inworldVerbose): `duration` is what is billed, whole seconds, at least the
+// model's minimum. The caller gets the format it asked for, with `usage` on the
+// JSON ones.
 async function transcription(c: any): Promise<Response> {
   const auth = c.get('auth') as AuthCtx;
   let form: FormData;
@@ -1021,14 +1103,11 @@ async function transcription(c: any): Promise<Response> {
   if (!(form.get('file') instanceof Blob)) return c.json(badAudioRequest('`file` is required'), 400);
   const wanted = String(form.get('response_format') ?? 'json');
   if (!['json', 'verbose_json', 'text'].includes(wanted)) return c.json(badAudioRequest('response_format must be json, verbose_json or text'), 400);
-  const out = new FormData();
-  form.forEach((v, k) => { if (k !== 'model' && k !== 'response_format') out.append(k, v); });
-  out.set('model', model.model);
-  out.set('response_format', 'verbose_json');
+  const { body, contentType } = inworldTranscribeBody(form, model.model);
   let res: Response;
   try {
-    res = await fetch(`${access.url}/audio/transcriptions`, {
-      method: 'POST', headers: { authorization: upstreamAuth(model.upstream, access.key) }, body: out,
+    res = await fetch(`${access.url}/stt/v1/transcribe`, {
+      method: 'POST', headers: { authorization: upstreamAuth(model.upstream, access.key), 'content-type': contentType }, body,
       signal: AbortSignal.any([c.req.raw.signal, AbortSignal.timeout(AUDIO_TIMEOUT_MS)]),
     });
   } catch (e) {
@@ -1046,13 +1125,13 @@ async function transcription(c: any): Promise<Response> {
     noteAudioRefusal(auth.orgId, 'transcription', model.id, res.status, `not JSON (${raw.length} bytes)`);
     return new Response(errorBody(502, ''), { status: 502, headers: { 'content-type': 'application/json' } });
   }
+  j = inworldVerbose(j, String(form.get('language') ?? '').trim(), new Uint8Array(await (form.get('file') as Blob).arrayBuffer()));
   const seconds = Math.max(model.minSeconds, Math.ceil(Number(j.duration) || 0));
   meterAudio(auth, model, seconds);
   if (wanted === 'text') return new Response(String(j.text ?? ''), { headers: { 'content-type': 'text/plain; charset=utf-8' } });
   const usage = { type: 'duration', seconds, cost: audioCostUsd(model, seconds) };
   if (wanted === 'json') return c.json({ text: j.text ?? '', usage });
-  const { x_groq: _vendor, ...verbose } = j;
-  return c.json({ ...verbose, usage });
+  return c.json({ ...j, usage });
 }
 
 // Inworld TTS. Its stream is lines of JSON carrying base64 audio; the caller

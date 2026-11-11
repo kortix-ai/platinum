@@ -1,20 +1,21 @@
 // Private inference: models granted per org (limits.org_overrides[org].inferenceModels)
-// and the audio routes, over HTTP against fake Groq and Inworld upstreams. No
+// and the audio routes, over HTTP against fake Morph, Google and Inworld upstreams. No
 // database: config is never loaded, so the meter records nothing and no org has
 // a grant. A plain org stands for an ungranted one; an admin (who bypasses the
 // grant, as every inference check) drives the served paths.
 import { afterAll, beforeAll, beforeEach, expect, test } from 'bun:test';
 import { Hono } from 'hono';
-import { inferenceRoute } from './inference';
+import { inferenceRoute, inworldPrompts, wavSeconds } from './inference';
 import { __resetBreakersForTest } from '../inferenceBreaker';
 import { grantedInferenceModelsFrom, orgMayUseInferenceModel, validateOrgOverrides } from '../config';
 import { AUDIO_MODELS, INFERENCE_MODELS } from '../inferenceModels';
 
 type Hit = { path: string; headers: Headers; json?: any; form?: any };
 let hits: Hit[] = [];
-let groqStatus = 200;
-let groqDelayMs = 0;
-let duration = 2.4;
+let sttStatus = 200;
+let sttDelayMs = 0;
+let sttTranscript = 'Hello there.';
+let sttAudioMs: number | undefined = 2400;
 const servers: ReturnType<typeof Bun.serve>[] = [];
 const PCM = [new Uint8Array([1, 2, 3, 4]), new Uint8Array([5, 6])];
 
@@ -25,24 +26,28 @@ function serve(name: string, fetch: (req: Request) => Promise<Response>) {
   process.env[`PT_INFERENCE_${name}_API_KEY`] = `${name.toLowerCase()}-key`;
 }
 
-// Listed models need a key on their upstream; nothing is ever sent to these two.
-const LISTED_ONLY = ['MORPH', 'OPENROUTER'];
+// Listed models need a key on their upstream; nothing is ever sent to this one.
+const LISTED_ONLY = ['OPENROUTER'];
+
+/** A 16 kHz mono 16-bit WAV of `seconds` of silence, the shape the Kortix voice sends. */
+function wav(seconds: number): Uint8Array {
+  const pcm = Math.round(seconds * 32_000);
+  const buf = new Uint8Array(44 + pcm);
+  const v = new DataView(buf.buffer);
+  const tag = (at: number, t: string) => { for (let i = 0; i < 4; i++) buf[at + i] = t.charCodeAt(i); };
+  tag(0, 'RIFF'); v.setUint32(4, 36 + pcm, true); tag(8, 'WAVE'); tag(12, 'fmt '); v.setUint32(16, 16, true);
+  v.setUint16(20, 1, true); v.setUint16(22, 1, true); v.setUint32(24, 16_000, true); v.setUint32(28, 32_000, true);
+  v.setUint16(32, 2, true); v.setUint16(34, 16, true); tag(36, 'data'); v.setUint32(40, pcm, true);
+  return buf;
+}
 
 beforeAll(() => {
   for (const n of LISTED_ONLY) process.env[`PT_INFERENCE_${n}_API_KEY`] = `${n.toLowerCase()}-key`;
-  serve('GROQ', async (req) => {
-    const path = new URL(req.url).pathname;
-    if (path === '/audio/transcriptions') {
-      const form = await req.formData();
-      hits.push({ path, headers: req.headers, form });
-      if (groqDelayMs) await Bun.sleep(groqDelayMs);
-      if (groqStatus !== 200) return Response.json({ error: { message: 'Groq rejected the file' } }, { status: groqStatus });
-      return Response.json({ task: 'transcribe', language: 'english', duration, text: ' Hello there.', segments: [{ text: ' Hello there.', avg_logprob: -0.2 }], x_groq: { id: 'req_groq_1' } });
-    }
+  serve('MORPH', async (req) => {
     const json = await req.json() as any;
-    hits.push({ path, headers: req.headers, json });
-    return Response.json({ id: 'chatcmpl-groq', model: json.model, choices: [{ message: { content: 'ok' } }],
-      usage: { prompt_tokens: 10, completion_tokens: 2, total_tokens: 12 }, x_groq: { id: 'req_groq_2' } });
+    hits.push({ path: new URL(req.url).pathname, headers: req.headers, json });
+    return Response.json({ id: 'chatcmpl-morph', model: json.model, choices: [{ message: { content: 'ok' } }],
+      usage: { prompt_tokens: 10, completion_tokens: 2, total_tokens: 12 } });
   });
   serve('GOOGLE', async (req) => {
     const json = await req.json() as any;
@@ -52,6 +57,15 @@ beforeAll(() => {
   });
   serve('INWORLD', async (req) => {
     const path = new URL(req.url).pathname;
+    if (path === '/stt/v1/transcribe') {
+      const form = await req.formData();
+      hits.push({ path, headers: req.headers, form });
+      if (sttDelayMs) await Bun.sleep(sttDelayMs);
+      if (sttStatus !== 200) return Response.json({ error: { message: 'Inworld rejected the file' } }, { status: sttStatus });
+      const words = sttTranscript ? [{ word: 'Hello', confidence: 0, startTimeMs: 100, endTimeMs: 500 }, { word: 'there.', confidence: 0, startTimeMs: 500, endTimeMs: 900 }] : [];
+      return Response.json({ transcription: { transcript: sttTranscript, isFinal: true, wordTimestamps: words },
+        ...(sttAudioMs !== undefined ? { usage: { transcribedAudioMs: sttAudioMs, modelId: 'inworld/inworld-stt-1' } } : {}) });
+    }
     if (path === '/tts/v1/voices') {
       hits.push({ path, headers: req.headers });
       return Response.json({ voices: [{ voiceId: 'Ashley', displayName: 'Ashley', description: 'warm female', languages: ['en'], tags: ['calm'] }] });
@@ -64,10 +78,10 @@ beforeAll(() => {
 });
 afterAll(() => {
   for (const s of servers) s.stop(true);
-  for (const n of ['GROQ', 'INWORLD', 'GOOGLE']) { delete process.env[`PT_INFERENCE_${n}_URL`]; delete process.env[`PT_INFERENCE_${n}_API_KEY`]; }
+  for (const n of ['MORPH', 'INWORLD', 'GOOGLE']) { delete process.env[`PT_INFERENCE_${n}_URL`]; delete process.env[`PT_INFERENCE_${n}_API_KEY`]; }
   for (const n of LISTED_ONLY) delete process.env[`PT_INFERENCE_${n}_API_KEY`];
 });
-beforeEach(() => { hits = []; groqStatus = 200; groqDelayMs = 0; duration = 2.4; __resetBreakersForTest(); });
+beforeEach(() => { hits = []; sttStatus = 200; sttDelayMs = 0; sttTranscript = 'Hello there.'; sttAudioMs = 2400; __resetBreakersForTest(); });
 
 const appAs = (role: 'org' | 'admin') => new Hono<{ Variables: { auth: any } }>()
   .use('*', async (c, next) => { c.set('auth', { orgId: 'org_plain', userId: 'u1', role }); await next(); })
@@ -77,14 +91,16 @@ const admin = appAs('admin');
 const PRIVATE_CHAT = INFERENCE_MODELS.filter((m) => m.private).map((m) => m.id);
 const PRIVATE_AUDIO = AUDIO_MODELS.map((m) => m.id);
 
-const chat = (app: Hono<any>, model: string) => app.request('/v1/inference/chat/completions', {
+const chat = (app: Hono<any>, model: string, effort = 'none') => app.request('/v1/inference/chat/completions', {
   method: 'POST', headers: { 'content-type': 'application/json' },
-  body: JSON.stringify({ model, messages: [{ role: 'user', content: 'Say ok.' }], reasoning_effort: 'none', reasoning_format: 'hidden', provider: { only: ['x'] } }),
+  body: JSON.stringify({ model, messages: [{ role: 'user', content: 'Say ok.' }], reasoning_effort: effort, reasoning_format: 'hidden', provider: { only: ['x'] } }),
 });
-const transcribe = (app: Hono<any>, model: string, format?: string) => {
+// The Kortix voice's request (packages/voice/src/speech.ts transcribe): a WAV, the model, its vocabulary, temperature 0.
+const transcribe = (app: Hono<any>, model: string, format?: string, extra: Record<string, string> = {}, file: Uint8Array = wav(1.5)) => {
   const form = new FormData();
-  form.append('file', new Blob([new Uint8Array(64)], { type: 'audio/wav' }), 'turn.wav');
+  form.append('file', new Blob([file], { type: 'audio/wav' }), 'turn.wav');
   form.append('model', model);
+  for (const [k, v] of Object.entries(extra)) form.append(k, v);
   form.append('temperature', '0');
   if (format) form.append('response_format', format);
   return app.request('/v1/inference/audio/transcriptions', { method: 'POST', body: form });
@@ -108,32 +124,47 @@ test('an org without the grant does not see the private models and gets 404 for 
   expect(hits).toEqual([]);
 });
 
-test('/models lists the private models, marked private; Groq ones claim no zero retention', async () => {
+test('/models lists the private models, marked private; none is served by Groq any more', async () => {
   const data = ((await (await admin.request('/v1/inference/models')).json()) as any).data;
   const byId = new Map(data.map((m: any) => [m.id, m]));
   for (const id of [...PRIVATE_CHAT, ...PRIVATE_AUDIO]) expect((byId.get(id) as any)?.private).toBe(true);
-  expect((byId.get('qwen3.8-27b') as any).zdr).toBe(false);
-  expect((byId.get('qwen3.8-27b') as any).data_collection).toBeUndefined();
+  // Morph is zero-retention: the voice's fast models now claim it.
+  expect((byId.get('qwen3.8-27b') as any).zdr).toBe(true);
+  expect((byId.get('qwen3.8-27b') as any).data_collection).toBe('deny');
+  expect((byId.get('qwen3.8-27b') as any).pricing).toMatchObject({ input: 0.3, output: 1.2 });
   expect((byId.get('deepseek-v4.1-flash') as any).private).toBeUndefined();
-  expect((byId.get('whisper-large-v3') as any).pricing).toEqual({ audio_hour: 0.111, min_seconds: 10 });
+  expect((byId.get('whisper-large-v3') as any).pricing).toEqual({ audio_hour: 0.15, min_seconds: 1 });
+  expect((byId.get('whisper-large-v3-turbo') as any).pricing).toEqual({ audio_hour: 0.15, min_seconds: 1 });
+  for (const m of [...INFERENCE_MODELS.flatMap((x) => x.chain), ...AUDIO_MODELS]) expect(m.upstream).not.toBe('groq');
   expect((byId.get('inworld-tts-2') as any).pricing).toEqual({ characters_million: 25 });
   // A token-priced lineup reader (Kortix's managed models) finds no token price on audio.
   expect((byId.get('inworld-tts-2') as any).pricing.input).toBeUndefined();
 });
 
-test('a private chat model is served by Groq under its own id, with OpenRouter fields dropped', async () => {
-  const res = await chat(admin, 'qwen3.8-27b');
+// Groq's key answered 401 on 2026-11-11 and Groq was dropped: the voice's two fast
+// ids are DeepSeek V4.1 Flash on Morph. Reasoning is pinned off: the router asks
+// gpt-oss-20b for `low`, which on DeepSeek spent a 4-token budget reasoning.
+test('the voice fast models are served by Morph under their own ids, reasoning pinned off', async () => {
+  for (const [id, asked] of [['qwen3.8-27b', 'none'], ['gpt-oss-20b', 'low']] as const) {
+    hits = [];
+    const res = await chat(admin, id, asked);
+    expect(res.status).toBe(200);
+    const j = await res.json() as any;
+    expect(hits).toHaveLength(1);
+    expect(hits[0]!.path).toBe('/chat/completions');
+    expect(hits[0]!.json.model).toBe('morph-dsv41flash-1017');
+    expect(hits[0]!.json.reasoning_effort).toBe('none');
+    expect(hits[0]!.headers.get('authorization')).toBe('Bearer morph-key');
+    expect(j.model).toBe(id);
+    // DeepSeek V4.1 Flash's price: $0.30 in / $1.20 out per 1M.
+    expect(j.usage.cost).toBeCloseTo((10 * 0.3 + 2 * 1.2) / 1e6, 12);
+  }
+});
+
+test('a public Morph model keeps the effort its caller asked for', async () => {
+  const res = await chat(admin, 'deepseek-v4.1-flash', 'high');
   expect(res.status).toBe(200);
-  const j = await res.json() as any;
-  expect(hits).toHaveLength(1);
-  expect(hits[0]!.json.model).toBe('qwen/qwen3.8-27b');
-  expect(hits[0]!.json.provider).toBeUndefined();
-  expect(hits[0]!.json.reasoning_effort).toBe('none');
-  expect(hits[0]!.json.reasoning_format).toBe('hidden');
-  expect(hits[0]!.headers.get('authorization')).toBe('Bearer groq-key');
-  expect(j.model).toBe('qwen3.8-27b');
-  // qwen3.8-27b at $0.80 in / $4.00 out per 1M.
-  expect(j.usage.cost).toBeCloseTo((10 * 0.8 + 2 * 4) / 1e6, 12);
+  expect(hits[0]!.json.reasoning_effort).toBe('high');
 });
 
 test("the screen reader is served by Google's own API first, its body OpenAI fields only", async () => {
@@ -150,32 +181,69 @@ test("the screen reader is served by Google's own API first, its body OpenAI fie
   expect(j.usage.cost).toBeCloseTo((1114 * 0.3 + 4 * 2.5) / 1e6, 12);
 });
 
-test('a transcription goes to Groq as verbose_json and bills whole seconds, at least ten', async () => {
-  const res = await transcribe(admin, 'whisper-large-v3-turbo');
+test('a transcription goes to Inworld STT with the voice vocabulary and bills whole seconds', async () => {
+  const res = await transcribe(admin, 'whisper-large-v3-turbo', undefined, { language: 'en', prompt: 'Kortix, Bun, TypeScript, kortix, Ana & Marko' });
   expect(res.status).toBe(200);
   const j = await res.json() as any;
   expect(hits).toHaveLength(1);
-  expect(hits[0]!.form!.get('model')).toBe('whisper-large-v3-turbo');
-  expect(hits[0]!.form!.get('response_format')).toBe('verbose_json');
-  expect(hits[0]!.form!.get('temperature')).toBe('0');
-  expect((hits[0]!.form!.get('file') as File).name).toBe('turn.wav');
-  expect(hits[0]!.headers.get('authorization')).toBe('Bearer groq-key');
-  expect(j).toEqual({ text: ' Hello there.', usage: { type: 'duration', seconds: 10, cost: Math.round(10 * 40_000 / 3600) / 1e6 } });
+  expect(hits[0]!.path).toBe('/stt/v1/transcribe');
+  expect(hits[0]!.headers.get('authorization')).toBe('Basic inworld-key');
+  expect(JSON.parse(hits[0]!.form!.get('transcribeConfig') as string)).toEqual({
+    modelId: 'inworld/inworld-stt-1', audioEncoding: 'AUTO_DETECT', includeWordTimestamps: true,
+    language: 'en', prompts: ['Kortix', 'Bun', 'TypeScript', 'Ana Marko'],
+  });
+  const file = hits[0]!.form!.get('file') as File;
+  expect(file.name).toBe('turn.wav');
+  expect(file.size).toBe(wav(1.5).length);
+  // 2,400 ms transcribed: 3 whole seconds at $0.15 per hour.
+  expect(j).toEqual({ text: 'Hello there.', usage: { type: 'duration', seconds: 3, cost: Math.round(3 * 150_000 / 3600) / 1e6 } });
+  expect(await (await transcribe(admin, 'whisper-large-v3', 'text')).text()).toBe('Hello there.');
+});
 
-  duration = 12.3;
-  const verbose = await (await transcribe(admin, 'whisper-large-v3', 'verbose_json')).json() as any;
-  expect(verbose.usage.seconds).toBe(13);
-  expect(verbose.segments[0].avg_logprob).toBe(-0.2);
-  expect(verbose.x_groq).toBeUndefined();
-  expect(await (await transcribe(admin, 'whisper-large-v3', 'text')).text()).toBe(' Hello there.');
+// What the Kortix voice reads (packages/voice/src/speech.ts transcribe): segments
+// it keeps with heard() (no_speech_prob, avg_logprob, compression_ratio), their
+// text, and the language. Inworld reports no confidence: the values are neutral.
+test('verbose_json keeps Whisper\'s shape: one neutral segment, words, the language asked for', async () => {
+  const v = await (await transcribe(admin, 'whisper-large-v3', 'verbose_json', { language: 'sr' })).json() as any;
+  expect(v.task).toBe('transcribe');
+  expect(v.language).toBe('sr');
+  expect(v.duration).toBe(2.4);
+  expect(v.text).toBe('Hello there.');
+  expect(v.segments).toEqual([{ id: 0, seek: 0, start: 0, end: 2.4, text: 'Hello there.', tokens: [], temperature: 0,
+    avg_logprob: 0, compression_ratio: 1, no_speech_prob: 0 }]);
+  expect(v.words).toEqual([{ word: 'Hello', start: 0.1, end: 0.5 }, { word: 'there.', start: 0.5, end: 0.9 }]);
+  expect(v.usage).toEqual({ type: 'duration', seconds: 3, cost: Math.round(3 * 150_000 / 3600) / 1e6 });
+
+  // No speech: no segment, empty text, still billed the audio heard.
+  sttTranscript = '';
+  sttAudioMs = 1000;
+  const quiet = await (await transcribe(admin, 'whisper-large-v3', 'verbose_json')).json() as any;
+  expect(quiet).toMatchObject({ text: '', segments: [], words: [], duration: 1, usage: { seconds: 1 } });
+  expect(quiet.language).toBeUndefined();
+});
+
+test('without Inworld\'s usage the WAV header gives the duration', async () => {
+  sttAudioMs = undefined;
+  const v = await (await transcribe(admin, 'whisper-large-v3', 'verbose_json', {}, wav(4.2))).json() as any;
+  expect(v.duration).toBeCloseTo(4.2, 6);
+  expect(v.usage.seconds).toBe(5);
+});
+
+test('the vocabulary keeps only what Inworld accepts; the WAV reader reads only WAV', () => {
+  expect(inworldPrompts("Kortix, Bun & Deno, O'Brien, café_au, ćevapi, , Kortix")).toEqual(['Kortix', 'Bun Deno', "O'Brien", 'café au', 'ćevapi']);
+  expect(inworldPrompts(undefined)).toEqual([]);
+  expect(inworldPrompts(Array.from({ length: 150 }, (_, i) => `t${i}`).join(','))).toHaveLength(100);
+  expect(wavSeconds(wav(2))).toBe(2);
+  expect(wavSeconds(new Uint8Array(64))).toBeUndefined();
+  expect(wavSeconds(new TextEncoder().encode('ID3' + ' '.repeat(80)))).toBeUndefined();
 });
 
 test("an upstream's refusal reaches the caller without the vendor's name", async () => {
-  groqStatus = 400;
+  sttStatus = 400;
   const res = await transcribe(admin, 'whisper-large-v3');
   expect(res.status).toBe(400);
   const text = await res.text();
-  expect(text).not.toMatch(/groq/i);
+  expect(text).not.toMatch(/inworld/i);
   expect(text).toContain('the provider rejected the file');
 });
 
@@ -187,8 +255,8 @@ test('an audio call that gets no answer says why in the log, and a caller that l
   const warn = console.warn;
   console.warn = (...a: unknown[]) => { lines.push(a.map(String).join(' ')); };
   try {
-    // The caller closes the request while Groq is still working on it.
-    groqDelayMs = 2_000;
+    // The caller closes the request while Inworld is still working on it.
+    sttDelayMs = 2_000;
     const ac = new AbortController();
     const form = new FormData();
     form.append('file', new Blob([new Uint8Array(64)], { type: 'audio/wav' }), 'turn.wav');
@@ -197,31 +265,31 @@ test('an audio call that gets no answer says why in the log, and a caller that l
     setTimeout(() => ac.abort(), 100);
     expect((await pending).status).toBe(499);
     expect(lines.some((l) => /transcription org=org_plain model=whisper-large-v3: client closed request/.test(l))).toBe(true);
-    groqDelayMs = 0;
+    sttDelayMs = 0;
 
-    // Groq cannot be reached: 502, and the line names the refused connection.
-    const url = process.env.PT_INFERENCE_GROQ_URL;
+    // Inworld cannot be reached: 502, and the line names the refused connection.
+    const url = process.env.PT_INFERENCE_INWORLD_URL;
     const closed = Bun.serve({ port: 0, fetch: () => new Response('') });
     const port = closed.port;
     closed.stop(true);
-    process.env.PT_INFERENCE_GROQ_URL = `http://127.0.0.1:${port}`;
+    process.env.PT_INFERENCE_INWORLD_URL = `http://127.0.0.1:${port}`;
     try {
       lines.length = 0;
       const res = await transcribe(admin, 'whisper-large-v3');
       expect(res.status).toBe(502);
-      expect(await res.text()).not.toMatch(/groq/i);
+      expect(await res.text()).not.toMatch(/inworld/i);
       const line = lines.find((l) => l.includes('[inference] transcription failed org=org_plain model=whisper-large-v3'));
       expect(line, lines.join('\n')).toBeDefined();
       expect(line!).toMatch(/ConnectionRefused|ECONNREFUSED|Unable to connect/i);
     } finally {
-      process.env.PT_INFERENCE_GROQ_URL = url;
+      process.env.PT_INFERENCE_INWORLD_URL = url;
     }
 
-    // Groq answers with an error: passed on as before, and logged with its status and words.
+    // Inworld answers with an error: passed on as before, and logged with its status and words.
     lines.length = 0;
-    groqStatus = 503;
+    sttStatus = 503;
     expect((await transcribe(admin, 'whisper-large-v3')).status).toBe(503);
-    expect(lines.some((l) => l.includes('[inference] transcription upstream status=503 org=org_plain model=whisper-large-v3: {"error":{"message":"Groq rejected the file"}}'))).toBe(true);
+    expect(lines.some((l) => l.includes('[inference] transcription upstream status=503 org=org_plain model=whisper-large-v3: {"error":{"message":"Inworld rejected the file"}}'))).toBe(true);
   } finally {
     console.warn = warn;
   }

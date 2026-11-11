@@ -38,8 +38,11 @@ export type SelfStep = {
 
 export type ChainStep =
   | SelfStep
-  /** Morph direct. `cost` is what Morph charges; it bills from this table. */
-  | { upstream: 'morph'; model: string; cost: TokenPrice }
+  /**
+   * Morph direct. `cost` is what Morph charges; it bills from this table.
+   * `reasoningEffort` pins the effort sent upstream, whatever the caller asked.
+   */
+  | { upstream: 'morph'; model: string; cost: TokenPrice; reasoningEffort?: string }
   /** Groq direct (OpenAI-compatible). `cost` is Groq's list price; it bills from this table. */
   | { upstream: 'groq'; model: string; cost: TokenPrice }
   /** Google's Gemini API through its OpenAI-compatible endpoint. `cost` is Google's list price. */
@@ -146,35 +149,36 @@ export const INFERENCE_MODELS: readonly InferenceModel[] = [
   },
   // ── Private: granted per org (the Kortix voice), absent for everyone else ──
   // A realtime voice makes several small calls per turn before its first word
-  // (end of turn, routing, a quick answer), so time to first token is the
-  // product. Groq's first token: 165 ms median for qwen/qwen3.8-27b and 96 ms
-  // for openai/gpt-oss-20b (n=10 each, from a Platinum box in eu-west,
-  // 2026-11-03); the fastest public model above, deepseek-v4.1-flash: 716 ms
-  // (n=5, prod, from a client in Belgrade, same day). Groq's list prices
-  // (console.groq.com/docs/models; Groq's cache read is half of input).
+  // (end of turn, routing, a quick answer). It asks for them by these two ids.
+  // Groq served both until 2026-11-11, when its key answered 401 and Groq was
+  // dropped as a vendor. Both ids are now DeepSeek V4.1 Flash on Morph, at
+  // DeepSeek V4.1 Flash's price, with reasoning pinned off: a voice step asks
+  // for 4-60 tokens, and `low` spent all 4 of them reasoning (content null,
+  // reasoning_tokens 4). First answer, effort none: 1,700 ms (n=1, Morph
+  // direct, 2026-11-11), slower than Groq's 96-165 ms. The ids stay so the
+  // Kortix voice keeps working without a release; the efforts it sends stay
+  // accepted.
   {
     id: 'qwen3.8-27b',
-    name: 'Qwen3.8 27B',
+    name: 'DeepSeek V4.1 Flash (voice fast lane)',
     contextLength: 131_072,
     maxOutputTokens: 16_384,
     vision: true,
     reasoningEfforts: ['none', 'default', 'low', 'medium', 'high'],
-    price: price(0.8, 0.4, 4),
-    chain: [{ upstream: 'groq', model: 'qwen/qwen3.8-27b', cost: price(0.8, 0.4, 4) }],
+    price: price(0.3, 0.006, 1.2),
+    chain: [{ upstream: 'morph', model: 'morph-dsv41flash-1017', cost: price(0.15, 0.003, 0.6), reasoningEffort: 'none' }],
     private: true,
-    zdr: false,
   },
   {
     id: 'gpt-oss-20b',
-    name: 'gpt-oss 20B',
+    name: 'DeepSeek V4.1 Flash (voice router)',
     contextLength: 131_072,
     maxOutputTokens: 65_536,
     vision: false,
     reasoningEfforts: ['low', 'medium', 'high'],
-    price: price(0.075, 0.0375, 0.3),
-    chain: [{ upstream: 'groq', model: 'openai/gpt-oss-20b', cost: price(0.075, 0.0375, 0.3) }],
+    price: price(0.3, 0.006, 1.2),
+    chain: [{ upstream: 'morph', model: 'morph-dsv41flash-1017', cost: price(0.15, 0.003, 0.6), reasoningEffort: 'none' }],
     private: true,
-    zdr: false,
   },
   // Reads a shared screen. Google's own Gemini API first (it read a slide's
   // churn figure in 0.86-1.13 s, 2026-11-03), then Google's endpoints through
@@ -201,21 +205,25 @@ export const INFERENCE_MODELS: readonly InferenceModel[] = [
 /**
  * Audio models /v1/inference/audio/* serves by name. All private (granted per
  * org, like the private chat models). Transcription is priced per hour of
- * audio with Groq's 10 s minimum per request; speech per 1M input characters.
- * Groq and Inworld list prices (console.groq.com/docs/speech-to-text,
- * inworld.ai/pricing), sold at list like every model here.
+ * audio, whole seconds, at least `minSeconds` per request; speech per 1M input
+ * characters. Inworld list prices (inworld.ai/pricing: STT 1 $0.15/hr, TTS-2
+ * $25/1M chars), sold at list like every model here.
+ *
+ * Both transcription ids are Inworld STT 1 since 2026-11-11: Groq (Whisper)
+ * answered 401 and was dropped as a vendor. The Kortix voice asks for these
+ * ids, so they stay; the answer keeps Whisper's verbose_json shape.
  */
 export type AudioModel =
-  | { id: string; name: string; kind: 'transcription'; upstream: 'groq'; model: string;
+  | { id: string; name: string; kind: 'transcription'; upstream: 'inworld'; model: string;
       /** µ$ per hour of audio. */ pricePerHour: number; minSeconds: number; private: true }
   | { id: string; name: string; kind: 'speech'; upstream: 'inworld'; model: string;
       /** µ$ per 1M input characters. */ pricePerMillionChars: number; private: true };
 
 export const AUDIO_MODELS: readonly AudioModel[] = [
-  { id: 'whisper-large-v3', name: 'Whisper Large v3', kind: 'transcription', upstream: 'groq', model: 'whisper-large-v3',
-    pricePerHour: USD(0.111), minSeconds: 10, private: true },
-  { id: 'whisper-large-v3-turbo', name: 'Whisper Large v3 Turbo', kind: 'transcription', upstream: 'groq', model: 'whisper-large-v3-turbo',
-    pricePerHour: USD(0.04), minSeconds: 10, private: true },
+  { id: 'whisper-large-v3', name: 'Inworld STT 1', kind: 'transcription', upstream: 'inworld', model: 'inworld/inworld-stt-1',
+    pricePerHour: USD(0.15), minSeconds: 1, private: true },
+  { id: 'whisper-large-v3-turbo', name: 'Inworld STT 1', kind: 'transcription', upstream: 'inworld', model: 'inworld/inworld-stt-1',
+    pricePerHour: USD(0.15), minSeconds: 1, private: true },
   { id: 'inworld-tts-2', name: 'Inworld TTS-2', kind: 'speech', upstream: 'inworld', model: 'inworld-tts-2',
     pricePerMillionChars: USD(25), private: true },
   { id: 'inworld-tts-2-flash', name: 'Inworld TTS-2 Flash', kind: 'speech', upstream: 'inworld', model: 'inworld-tts-2-flash',
@@ -432,8 +440,11 @@ export function upstreamRequest(
   const headers: Record<string, string> = { 'content-type': 'application/json', authorization: `Bearer ${access.key}` };
   const url = `${access.url}/chat/completions`;
   switch (step.upstream) {
-    case 'morph':
-      return { upstream: 'morph', step, url, headers, body: { ...body, model: step.model } };
+    case 'morph': {
+      const out: Record<string, unknown> = { ...body, model: step.model };
+      if (step.reasoningEffort) { out.reasoning_effort = step.reasoningEffort; delete out.reasoning; }
+      return { upstream: 'morph', step, url, headers, body: out };
+    }
     case 'groq': {
       // OpenAI fields plus Groq's own (`reasoning_format`); OpenRouter's
       // extensions answer 400 there, as on Zen.
