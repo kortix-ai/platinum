@@ -71,7 +71,7 @@ export async function performLogin(ctx: Ctx, args: any) {
   const wantedOrg = ((args.org as string | undefined) ?? '').trim();
   let token = (args.token as string | undefined)?.trim();
   if (!token) {
-    const canBrowser = !ctx.noInput && !args['no-browser'] && !process.env.SSH_CONNECTION;
+    const canBrowser = !ctx.noInput && !(args['no-browser'] === true || args.browser === false) && !process.env.SSH_CONNECTION;
     if (canBrowser) {
       token = await loopbackLogin(ctx, dash, wantedOrg || undefined);
     } else {

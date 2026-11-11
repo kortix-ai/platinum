@@ -994,7 +994,11 @@ const network = defineCommand({
     if (allowOut) body.allow_out = allowOut;
     if (denyOut) body.deny_out = denyOut;
     if (Object.keys(rules).length) body.rules = rules;
-    if (args['no-internet']) body.allow_internet_access = false;
+    // citty reads `--no-internet` as the negation of an `internet` flag (see
+    // noWait above), so args['no-internet'] was never set: the flag sent `{}`,
+    // and an empty body REPLACES the policy with an open one. A user locking a
+    // sandbox down with --no-internet opened it instead (prod, 2026-10-30).
+    if (args['no-internet'] === true || args.internet === false) body.allow_internet_access = false;
     const residential = residentialFlag(args);
     if (residential !== undefined) body.residential_proxy = residential;
     render(await ctx.client.post(`/v1/sandboxes/${args.id}/network`, body), ctx.output);
