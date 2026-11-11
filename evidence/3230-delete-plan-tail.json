@@ -1,0 +1,66 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "delete-plan-tail",
+  "pr": 3230,
+  "commit": "83f0e2a6defd3e8d67d60385516ef46f1f7046e4",
+  "claim": "Standalone accumulator flushes batch server-guarded segment plans with final close, outbox and COMMIT, reducing DELETE from six to five sequential database round trips.",
+  "metrics": [
+    {
+      "name": "delete_db_rt",
+      "unit": "round trips",
+      "before": 6,
+      "after": 5,
+      "n_before": 1,
+      "n_after": 1,
+      "where": "bench",
+      "source": "bash /workspace/bin/rt: base 00de2e5b2c76fc7b3ceee94365051269562939df run 20261110T181535-00de2e5b2c76-12487; candidate 83f0e2a6defd3e8d67d60385516ef46f1f7046e4 run 20261110T191044-83f0e2a6defd-17356. DELETE 6 -> 5; all other default scenarios and pre-enqueue counts unchanged."
+    }
+  ],
+  "tests": [
+    {
+      "id": "apps/api/src/billingFlushPlanTail.int.test.ts: owned accumulator carries guarded plan, close and outbox in the COMMIT batch",
+      "kind": "integration",
+      "command": "cd apps/api && bun test src/billingFlushPlanTail.int.test.ts (migrated local PostgreSQL; prepared ON and PT_DB_PREPARE=0)",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "Restoring only billingFinalize.ts to base made the batch regression fail: segment plan awaited before final COMMIT batch: extra DELETE flight; Expected true / Received false (exit 1). Restoring candidate passes all seven tests."
+    },
+    {
+      "id": "verify/giga/checks_delete_plan_tail.py::sandbox.delete_plan_tail_burst",
+      "kind": "giga",
+      "command": "bench giga-request sandbox.delete_plan_tail_burst 83f0e2a6defd3e8d67d60385516ef46f1f7046e4; bench giga-status sandbox.delete_plan_tail_burst 83f0e2a6defd",
+      "result": "pass",
+      "fails_without_change": false
+    },
+    {
+      "id": "apps/api: package typecheck and existing billing settlement integration suites",
+      "kind": "integration",
+      "command": "cd apps/api && bunx tsc --noEmit; bun test each of billingFinalize, billingFinalizeCloseOutbox, billingFinalizeTailCommit, billingFlushClampStamp, billingFlushReadPipeline, billingSettlementShip, billingSegments .int.test.ts (50 pass individually)",
+      "result": "pass",
+      "fails_without_change": false
+    }
+  ],
+  "eval": [
+    {
+      "kind": "bench",
+      "commit": "83f0e2a6defd3e8d67d60385516ef46f1f7046e4",
+      "result": "pass",
+      "detail": "Scorecard DELETE 6 -> 5; START 4 and mounted START 5 unchanged. All default scenarios and pre-enqueue counts unchanged.",
+      "source": "bench result 20261110T191044-83f0e2a6defd-17356; base 20261110T181535-00de2e5b2c76-12487"
+    },
+    {
+      "kind": "giga",
+      "commit": "83f0e2a6defd3e8d67d60385516ef46f1f7046e4",
+      "result": "pass",
+      "detail": "PASS sandbox.delete_plan_tail_burst 3.5s against Development main; verifies committed check, not candidate deployment.",
+      "source": "bench giga-status sandbox.delete_plan_tail_burst 83f0e2a6defd: giga run 20261110T192827-aa6dec"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "Candidate-deployed live latency and full pre-production gate",
+      "why": "Development runner tests committed checks against main. Candidate effect is established by deterministic bench round-trip counts; no production measurement performed."
+    }
+  ],
+  "rollback": "Revert the plan-tail implementation e10aa3daf57bc39127f9f989b6cae9cb722236cd and its test follow-up 83f0e2a6defd3e8d67d60385516ef46f1f7046e4; no migrations or configuration changes."
+}
