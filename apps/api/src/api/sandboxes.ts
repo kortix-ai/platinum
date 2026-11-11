@@ -4541,7 +4541,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     const reserveEarly = cfgBool(K.SPAWN_RESERVE_BEFORE_TX) && worker === null && !(tpl.hostId && !tpl.manifestS3Key);
     // Server-owned terminal gates: no external admission/reservation to release.
     // Only the existing capability-free first-attempt identity path, one pool.
-    let terminalGates = reserveEarly && skipSpawnLock && !!auth.apiKeyId && !!body.name && !idemKey
+    let terminalGates = reserveEarly && skipSpawnLock && !!auth.apiKeyId && !!body.name
       && runtime === DEFAULT_RUNTIME && cfgBool(K.COLLAPSE_SPAWN_TX) && spawnAdmissionCap() > 0
       && requestPoolMax() >= 3 && poolTiers({ pool: reqPool, poolFallback: reqPoolFallback }).length === 1
       && !raw.parent_id && attachSet.length === 0 && !netPolicy && !scratchReq
@@ -4669,7 +4669,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       timing.mark('slot_begin');
       const firstSpawnAttempt = ++spawnAttempts === 1;
       let openingKey: any[] | undefined;
-      if (overlapKeyGates) {
+      if (overlapKeyGates && !terminalGates) {
         keyOnlyTransaction = true;
         const [key] = inOrder(tx, [authoritativeKeyQuery(tx)]);
         // A gate refusal/error must win over a speculative key error, but no
@@ -4731,6 +4731,10 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
         const queries = inOrder(tx, [sqlExpr`SELECT sandbox_spawn_terminal_check(
           ${auth.orgId}, ${orgLimits(auth.orgId).inflight}, ${body.cpu}, ${body.ram_mb}, ${body.disk_gb},
           ${pool.maxTotalCpu}, ${pool.maxTotalRamMb}, ${pool.maxTotalDiskGb})`,
+          // Assert only a miss. A hit aborts before booking/writes; after confirmed
+          // rollback the unchanged authoritative lookup resolves replay/mismatch
+          // or deletes a corpse. Never speculate past a hit in this transaction.
+          ...(idemKey ? [sqlExpr`SELECT sandbox_spawn_terminal_key_miss(${auth.orgId}, ${actorKey}, ${idemKey})`] : []),
           attempts[0]!.statement, sqlExpr`SELECT sandbox_spawn_terminal_host()`]);
         const first = Promise.all(queries);
         first.catch(() => {});
@@ -4787,7 +4791,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
         // This check must precede the cap / inflight checks: without it a
         // concurrent duplicate returns 429 (cap or inflight) or 503 (no
         // capacity) before ever reaching the key INSERT below.
-        if (idemKey) {
+        if (idemKey && !terminalGates) {
           const keyQuery = authoritativeKeyQuery(tx);
           // Dispatch the key query first, before the speculative read wave.
           // inOrder hands it to postgres-js synchronously, unlike a lazy
@@ -5492,7 +5496,9 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       }
     }));
     }, { alsoRetry: (e) => {
-      if (terminalGates && e?.code === 'PTA01') { terminalGates = false; early = undefined; inflightGated = false; return true; }
+      if (terminalGates && (e?.code === 'PTA01' || e?.code === 'PTA04')) {
+        terminalGates = false; early = undefined; inflightGated = false; return true;
+      }
       return isVsockCidCollision(e) || (!spawnBodyDone && !spawnCommitDispatched && isTransientDbConnectionError(e));
     } })); } catch (e: any) {
       if (!terminalGates || e?.code !== 'PTA03') throw e;
