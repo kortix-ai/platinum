@@ -11,7 +11,7 @@ the Kortix API sends every managed-model request here with one `pt_live_` key.
 | `POST /v1/inference/chat/completions`, `model` in the registry | routed through the model's chain |
 | `POST /v1/inference/chat/completions`, any other `model` | proxied to the GPU box (`PT_INFERENCE_UPSTREAM_URL`) |
 | `GET /v1/inference/models` | GPU-box models, then named models in order of preference, with `name`, `context_length`, `max_output_tokens`, `pricing` (USD per 1M), `modalities`, `capabilities`, `reasoning_efforts`, `zdr: true`, `data_collection: 'deny'`. The Kortix API builds its managed-model lineup from this list. |
-| `POST /v1/inference/audio/transcriptions`, multipart `file` + `model` | Whisper on Groq; `response_format` `json`, `verbose_json` or `text`; JSON answers carry `usage: {type: 'duration', seconds, cost}` |
+| `POST /v1/inference/audio/transcriptions`, multipart `file` + `model` | Inworld STT 1 (`whisper-large-v3` and `whisper-large-v3-turbo` are its ids); the form's `language` and `prompt` become Inworld's hint and `prompts`; `response_format` `json`, `verbose_json` (Whisper's shape: one segment, neutral confidence, `words`) or `text`; JSON answers carry `usage: {type: 'duration', seconds, cost}`, whole seconds, at least 1 |
 | `POST /v1/inference/audio/speech`, JSON `model`, `input`, `voice` | Inworld TTS, streamed audio: `pcm` (16-bit mono, `sample_rate`, default 24000) or `mp3`; header `x-platinum-cost` |
 | `GET /v1/inference/audio/voices` | the speech models' voices: `id`, `name`, `description`, `languages`, `tags` |
 
@@ -19,8 +19,12 @@ Private models (`private: true` in `inferenceModels.ts`: `qwen3.8-27b`,
 `gpt-oss-20b`, `gemini-3.5-flash-lite` and every audio model) are listed and
 served only for an org granted them; any other org gets 404 `model_not_found`,
 as for a model that does not exist. `/models` marks them `private: true`. The
-audio routes are out of the public OpenAPI spec (`hiddenApiPrefixes`). Groq
-models carry `zdr: false`: Groq's own retention applies.
+audio routes are out of the public OpenAPI spec (`hiddenApiPrefixes`).
+
+Groq is not a vendor since 2026-11-11 (its key answered 401). `qwen3.8-27b` and
+`gpt-oss-20b`, the ids the Kortix voice asks for, are DeepSeek V4.1 Flash on
+Morph at its price, reasoning pinned to `none`; the transcription ids are
+Inworld STT 1.
 
 - Auth: API key with `inference:write` (`inference:read` for `/models`).
 - Optional header `x-platinum-session`: the caller's conversation id. Zen
@@ -124,7 +128,7 @@ upstream that served nothing in that time (`PT_INFERENCE_WARM_MS`, 0 = off).
 - Private models for one org: `PATCH /internal/admin/org-overrides/:orgId` with
   `{"set": {"inferenceModels": ["qwen3.8-27b", "gpt-oss-20b", "gemini-3.5-flash-lite",
   "whisper-large-v3", "whisper-large-v3-turbo", "inworld-tts-2", "inworld-tts-2-flash"]}}`.
-  Keys: `PT_INFERENCE_GROQ_API_KEY` (Groq bearer), `PT_INFERENCE_INWORLD_API_KEY`
+  Keys: `PT_INFERENCE_MORPH_API_KEY` (the fast models), `PT_INFERENCE_INWORLD_API_KEY`
   (Inworld's Basic credential, as the Inworld portal shows it).
 
 ## Add or change a model
