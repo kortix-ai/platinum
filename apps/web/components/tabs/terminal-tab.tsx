@@ -64,6 +64,16 @@ function indexOfBytes(hay: Uint8Array, needle: number[]): number {
   return -1;
 }
 
+// Lucide "Eraser" (MIT), inline — the workspace bundles no icon library.
+function EraserIcon() {
+  return (
+    <svg viewBox="0 0 24 24" width="11" height="11" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+      <path d="M21 21H8a2 2 0 0 1-1.42-.587l-3.994-3.999a2 2 0 0 1 0-2.828l10-10a2 2 0 0 1 2.829 0l5.999 6a2 2 0 0 1 0 2.828L12.834 21" />
+      <path d="m5.082 11.09 8.828 8.828" />
+    </svg>
+  );
+}
+
 const CORNER_BTN = 'border border-[var(--tb-border,#212126)] bg-[var(--tb-panel,#101013)] px-2 py-1 text-[10px] uppercase tracking-wider text-[var(--tb-mut,#6b6b72)] hover:text-[var(--tb-fg,#e4e4e7)]';
 
 export function TerminalTab({ sandboxId, session, active, running, onStart, onSessionGone, user }: Props) {
@@ -613,7 +623,7 @@ export function TerminalTab({ sandboxId, session, active, running, onStart, onSe
       {ready && textView === null && (
         <div className="absolute bottom-2 right-2 z-10 flex gap-1 opacity-40 transition-opacity hover:opacity-100">
           {status === 'open' && (
-            <button onClick={clearTerm} title="Clear terminal — screen and scrollback (⌥K)" className={CORNER_BTN}>⌫ clear</button>
+            <button onClick={clearTerm} title="Clear terminal — screen and scrollback (⌥K)" className={CORNER_BTN + ' flex items-center gap-1'}><EraserIcon /> clear</button>
           )}
           <button onClick={openText} title="Scrollback as selectable text — read history, select & copy" className={CORNER_BTN}>⌗ text</button>
         </div>

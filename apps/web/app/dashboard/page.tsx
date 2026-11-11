@@ -978,6 +978,11 @@ const Ico = {
     h('path', { d: 'M5 16v-3a1 1 0 0 1 1-1h12a1 1 0 0 1 1 1v3' }),
     h('path', { d: 'M12 12V8' }),
   ]),
+  // clear terminal (Lucide "Eraser")
+  eraser: () => _icoSvg([
+    h('path', { d: 'M21 21H8a2 2 0 0 1-1.42-.587l-3.994-3.999a2 2 0 0 1 0-2.828l10-10a2 2 0 0 1 2.829 0l5.999 6a2 2 0 0 1 0 2.828L12.834 21' }),
+    h('path', { d: 'm5.082 11.09 8.828 8.828' }),
+  ]),
   // terminal cursor (Lucide "Terminal")
   shell: () => _icoSvg([
     h('polyline', { points: '4 17 10 11 4 5' }),
@@ -4193,10 +4198,10 @@ function TerminalPane({ sandbox }) {
       h('div', { ref: containerRef, className: 'h-full p-2 overflow-hidden' }),
       // Screen + scrollback, prompt line kept — Cmd+K in a desktop terminal.
       failed ? null : h('button', {
-        title: 'Clear terminal', onClick: () => { const t = termRef.current; if (t) { t.clear(); t.focus(); } },
-        className: 'absolute top-2 right-2 z-10 px-2 py-1 text-[10px] uppercase tracking-wider border opacity-40 hover:opacity-100 transition-opacity '
+        title: 'Clear terminal', 'aria-label': 'Clear terminal', onClick: () => { const t = termRef.current; if (t) { t.clear(); t.focus(); } },
+        className: 'absolute top-2 right-2 z-10 flex h-7 w-7 items-center justify-center border opacity-40 hover:opacity-100 transition-opacity '
           + (theme === 'light' ? 'bg-white border-zinc-200 text-zinc-600' : 'bg-[#101013] border-zinc-800 text-zinc-400'),
-      }, '⌫ clear'),
+      }, Ico.eraser()),
     ),
   );
 }
