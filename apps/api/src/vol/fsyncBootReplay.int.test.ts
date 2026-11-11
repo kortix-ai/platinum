@@ -79,3 +79,33 @@ dbTest('the boot of an async volume, or of a first generation, carries no replay
   expect(vm.policy.durability).toBe('peer');
   expect(vm.replay).toBeUndefined();
 });
+
+dbTest('a mount read reports the level the mount runs at: peer on an exclusive mount, commit with a reason on an ordinary one', async () => {
+  const { mountsWithNames, volumeDurabilityEffective } = await import('./mounts');
+  const { volumeMounts, volumes } = await import('../db/schema');
+  const { db } = await import('../db/client');
+  const { eq } = await import('drizzle-orm');
+  const ex = await exclusiveMount('fsync', 5);
+  const [m] = await mountsWithNames(eq(volumeMounts.id, ex.mountId));
+  expect([m!.durability, m!.durability_fallback_reason]).toEqual(['peer', null]);
+  // The same send the boot makes.
+  expect((await bootPayload(ex.sandboxId, ex.mountId)).policy.durability).toBe('peer');
+  const [exVol] = await db.select().from(volumes).where(eq(volumes.id, m!.volume_id));
+  expect(await volumeDurabilityEffective(exVol!)).toEqual({ durability_effective: 'fsync', durability_fallback_reason: null });
+
+  // An ordinary writable mount of an fsync volume: one of possibly many writers.
+  const shared = await exclusiveMount('fsync', 5);
+  await pg`UPDATE volume_mounts SET exclusive = false, mount_path = '/data' WHERE id = ${shared.mountId}`;
+  const [s] = await mountsWithNames(eq(volumeMounts.id, shared.mountId));
+  expect([s!.durability, s!.durability_fallback_reason]).toEqual(['commit', 'shared_mount']);
+  expect((await bootPayload(shared.sandboxId, shared.mountId)).policy.durability).toBeUndefined();
+  const [sVol] = await db.select().from(volumes).where(eq(volumes.id, s!.volume_id));
+  expect(await volumeDurabilityEffective(sVol!)).toEqual({ durability_effective: 'async', durability_fallback_reason: 'shared_mount' });
+
+  // An async volume names no reason; an fsync volume with no live mount says so.
+  const a = await exclusiveMount('async', 5);
+  const [am] = await mountsWithNames(eq(volumeMounts.id, a.mountId));
+  expect([am!.durability, am!.durability_fallback_reason]).toEqual(['commit', null]);
+  await pg`UPDATE volume_mounts SET unmounted_at = now() WHERE id = ${ex.mountId}`;
+  expect(await volumeDurabilityEffective(exVol!)).toEqual({ durability_effective: null, durability_fallback_reason: 'not_mounted' });
+});
