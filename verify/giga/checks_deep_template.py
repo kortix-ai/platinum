@@ -33,22 +33,37 @@ BASE_IMAGE = "debian:12-slim"
 
 # ---- shared by checks_deep_* ------------------------------------------------------------------
 
-def rq(ctx, method, path, data=None, headers=None, timeout=60, absolute=False):
+def rq(ctx, method, path, data=None, headers=None, timeout=60, absolute=False, retry_429=True):
     """(status, body bytes, lower-cased headers) for a raw request; recorded for coverage unless
-    absolute (a presigned object-store URL carries its own auth and is not the API)."""
+    absolute (a presigned object-store URL carries its own auth and is not the API).
+
+    A 429 is the org write budget (20/s sustained) that the suite's parallel checks share, not the
+    answer under test: it is retried the way ctx.req retries it (core._req: up to 6 tries, 1.5-7.5 s
+    apart, counted as rate-limit wait) unless retry_429=False. Lane 2026-11-11 20:02 (#3217's run):
+    volume.deep.files_api_matrix failed on "PUT -> 429 ... too many write requests for this org"
+    because this helper alone did not retry."""
     url = path if absolute else ctx.t.api + path
     h = {"User-Agent": "giga-eval/1", **(headers or {})}
     if not absolute:
         h["Authorization"] = f"Bearer {ctx.t.key}"
-    r = urllib.request.Request(url, data=data, method=method, headers=h)
-    try:
-        with urllib.request.urlopen(r, timeout=timeout) as resp:
-            code, body, hdrs = resp.status, resp.read(), dict(resp.headers)
-    except urllib.error.HTTPError as e:
-        code, body, hdrs = e.code, e.read(), dict(e.headers or {})
-    except Exception as e:  # noqa: BLE001 — a dropped connection is a result too
-        got = g.early_answer(url, method, data, h, timeout) if data and g.reset_while_sending(e) else None
-        code, body, hdrs = got if got else (0, str(e).encode()[:300], {})
+    for attempt in range(6):
+        r = urllib.request.Request(url, data=data, method=method, headers=h)
+        try:
+            with urllib.request.urlopen(r, timeout=timeout) as resp:
+                code, body, hdrs = resp.status, resp.read(), dict(resp.headers)
+        except urllib.error.HTTPError as e:
+            code, body, hdrs = e.code, e.read(), dict(e.headers or {})
+        except Exception as e:  # noqa: BLE001 — a dropped connection is a result too
+            got = g.early_answer(url, method, data, h, timeout) if data and g.reset_while_sending(e) else None
+            code, body, hdrs = got if got else (0, str(e).encode()[:300], {})
+        if code == 429 and retry_429 and not absolute and attempt < 5:
+            t0 = time.perf_counter()
+            try:
+                core.request_pause(ctx, min(10.0, 1.5 * (attempt + 1)))
+            finally:
+                core._record_rate_limit(ctx, (time.perf_counter() - t0) * 1000.0)
+            continue
+        break
     if not absolute:
         ctx.calls.append((method.upper(), path.split("?")[0], code))
     return code, body, {k.lower(): v for k, v in hdrs.items()}
