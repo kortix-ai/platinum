@@ -21,11 +21,17 @@ def parallel_delete(ctx):
 
 @check("concurrency.parallel_stop_one_sandbox", "concurrency")
 def parallel_stop(ctx):
-    """5 parallel stops of one running sandbox: 200|202|409 only, and it ends stopped (e2e-deep 21)."""
+    """5 parallel stops of one running sandbox: at least one 200|202, the rest 200|202|409|429, never anything
+    else, and it ends stopped (e2e-deep 21).
+
+    429 is the org mutation budget (PT_ORG_MUT_RATE/BURST, 20/s, 60 burst), not the stop path: the suite's other
+    checks share this org, and on the lane (2026-11-11) they spent up to 66 mutations in a second, so 3 of these 5
+    stops were refused cleanly, [200, 409, 429, 429, 429], in 5 of ~18 runs across unrelated PRs. A refused stop
+    still has to leave one that took and the box stopped; a 5xx or any other 4xx still fails."""
     sid, _ = ctx.create()
     codes = g.parallel(5, lambda i: ctx.req("POST", f"/v1/sandboxes/{sid}/stop", {}, retry_503=False, retry_429=False)[0])
     ctx.metric("codes", sorted(codes))
-    if any(c not in (200, 202, 409) for c in codes):
+    if not any(c in (200, 202) for c in codes) or any(c not in (200, 202, 409, 429) for c in codes):
         raise Fail(f"parallel stop codes {sorted(codes)}")
     ctx.wait_state(sid, {"stopped"}, timeout=180)
 
