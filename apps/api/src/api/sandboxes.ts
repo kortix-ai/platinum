@@ -133,6 +133,7 @@ import { isTransientDbConnectionError } from '../dbErrors';
 import { readSandboxStartOpening, consumeSandboxStartOpening } from '../sandboxStartOpening';
 import { SANDBOX_LIST_COLUMNS, sandboxPage, sandboxChildPage } from '../sandboxInventoryPage';
 import { consumeSandboxListOpening } from '../sandboxListOpening';
+import { consumeSandboxGetOpening } from '../sandboxGetOpening';
 import { createEnvPayload, startEnvPayloadOfRow } from '../hostCommandEnv';
 import { enqueueHostCommand, enqueueDeleteWithTombstone, enqueueSpawnAndCommit, prepareHostCommand, spawnVisibilityTimeoutS, LIVE_BACKUP_CMDS } from '../hostCommandPolicy';
 import { withPolicyApplySlot, PolicyApplyBusyError } from '../policyApplyGate';
@@ -150,7 +151,7 @@ import { publicRestartFields, requestRestart, RestartRefused } from '../boxResta
 import { parseScratchCreate, insertScratchRow, ScratchError, withScratchDisks, scratchDiskFor, scratchReserveGb, scratchDisksFromRows } from '../scratchDisk';
 import { VOLUME_ID_RE, VolPathError } from '../vol/paths';
 import { writeCreateMounts, type CreateMounts } from '../vol/createMounts';
-import { settleBootImages, hostMeetsVol, privateMountRefusal, mayWriteVolumes, mountScopeAllowed, mountsBlockingMemoryClone, mountPlacement, mountsHomeElsewhere, resolveMountVolumes, openingVolumeAffinity, type ResolvedVolumes, parseSandboxVolumes, sandboxMountPlacement, prepareMountSet, sandboxMounts, templateVolumeSupport, volumeSupportFromCaps, volHostRefusal, volumeAffinityHosts, holdFor, isOptionalSpec, serializeUnresolvedHold, type HeldMount, type MountSpec, type PreparedMount } from '../vol/mounts';
+import { settleBootImages, hostMeetsVol, privateMountRefusal, mayWriteVolumes, mountScopeAllowed, mountsBlockingMemoryClone, mountPlacement, mountsHomeElsewhere, resolveMountVolumes, openingVolumeAffinity, type ResolvedVolumes, parseSandboxVolumes, sandboxMountPlacement, prepareMountSet, sandboxMounts, sandboxMountsQuery, serializeNamedMountRows, templateVolumeSupport, volumeSupportFromCaps, volHostRefusal, volumeAffinityHosts, holdFor, isOptionalSpec, serializeUnresolvedHold, type HeldMount, type MountSpec, type PreparedMount } from '../vol/mounts';
 // proveBackupObject lives in s3.ts, not here: api/admin.ts's orphan-adopt path
 // needs the same three-valued proof, and importing a 5k-line route module to
 // reach one S3 helper drags the whole sandbox tree into that module's tests.
@@ -4431,6 +4432,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
 
     let outcome!: SpawnOutcome;
     let committedAudit: (() => Promise<void>) | undefined;
+    let committedMountsRead: ReturnType<typeof sandboxMounts> | undefined;
 
     // Slot for the inline capacity recompute the scheduler wanted but must not
     // run from inside this transaction. schedule()/scheduleOnHost() hold the
@@ -4642,6 +4644,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       spawnBodyDone = false;
       spawnCommitDispatched = false;
       committedAudit = undefined;
+      committedMountsRead = undefined;
       const r = await fn(...a);
       spawnBodyDone = true;
       return r;
@@ -5340,8 +5343,22 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       const dispatchingCommit = () => {
         spawnCommitDispatched = true;
         const tail = createAuditTail(c, sbxId);
-        const replies = tx.setCommitTail(tail.token, [tail.query]);
+        // The live response SELECT follows COMMIT, not a precommit snapshot.
+        // Waiting creates still read after their wait and host mount reports.
+        const projectMounts = !body.wait && !c.req.query('wait_for_state')
+          && (preparedMounts.length > 0 || heldMounts.length > 0);
+        const replies = tx.setCommitTail(tail.token, [tail.query,
+          ...(projectMounts ? [sandboxMountsQuery(tx, sbxId)] : [])]);
         committedAudit = () => tail.finish(replies);
+        if (projectMounts) {
+          const read = replies.then((results: PromiseSettledResult<any>[]) => {
+            const reply = results[1];
+            if (!reply || reply.status === 'rejected') throw reply?.reason ?? new Error('missing committed mounts reply');
+            return serializeNamedMountRows(reply.value);
+          });
+          committedMountsRead = read;
+          read.catch(() => {}); // create failure/retry may never consume it
+        }
       };
       const enqueueBoot = pendingSpawnWrites
         ? (args: Parameters<typeof enqueueSpawnAndCommit>[0], t: typeof tx) =>
@@ -5707,8 +5724,8 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     // read is early: createdMounts still handles errors and announces holds at
     // the response below. A waiting create must read AFTER its wait, so the
     // response reflects the host's mount report rather than a pre-boot view.
-    const createMountsRead = !body.wait && !c.req.query('wait_for_state')
-      && (preparedMounts.length || heldMounts.length) ? sandboxMounts(sbxId) : undefined;
+    const createMountsRead = committedMountsRead ?? (!body.wait && !c.req.query('wait_for_state')
+      && (preparedMounts.length || heldMounts.length) ? sandboxMounts(sbxId) : undefined);
     createMountsRead?.catch(() => {}); // judged below, with the same best-effort lookup failure
     if (committedAudit) await committedAudit();
     else await audit(auth, 'sandbox.create', sbxId, c);
@@ -6077,9 +6094,15 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     // database, exactly as the trigger derives env_var_keys, instead of reading
     // env_vars back to take its keys here: prod 2026-11-05, ~1.1 GETs a second of
     // such rows, 19.4 KB of env_vars each, for names a few hundred bytes long.
+    // Authentication may already have read this exact org-scoped row beside
+    // its gates. Never consume for machine or cross-org actors, and only here,
+    // after scope and regional routing have admitted the request.
+    const opening = hostAuth?.role === 'org'
+      ? await consumeSandboxGetOpening(c.req.raw, hostAuth.orgId, c.req.param('id'))
+      : undefined;
     const { sbx } = hostAuth?.role === 'host'
       ? { sbx: (await db.select(SANDBOX_LIST_COLUMNS).from(sandboxes).where(and(eq(sandboxes.id, c.req.param('id')), eq(sandboxes.hostId, hostAuth.hostId ?? '__no_host__'))).limit(1))[0] }
-      : await loadSbxLite(c);
+      : opening ? { sbx: opening.row } : await loadSbxLite(c);
     if (sbx && sbx.envVarKeys == null) {
       const [r] = await db.select({ keys: ENV_VAR_KEYS_DERIVED, odd: ENV_VARS_IF_NOT_OBJECT }).from(sandboxes).where(eq(sandboxes.id, sbx.id)).limit(1);
       // Object.keys of the value, as before, for a value that is not an object.
@@ -8209,7 +8232,8 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
                    // occupied one before it fetches the snapshot from S3.
                    ...(row.internalIp ? { ip: row.internalIp } : {}),
                    ...(startSnapRefs ? { snapRefs: startSnapRefs } : {}) },
-      }, { readOnlyStart, mountedStart: !readOnlyStart && volNeeds.minVolV > 0, residentReady: ready });
+      }, { readOnlyStart, mountedStart: !readOnlyStart && volNeeds.minVolV > 0, residentReady: ready,
+        speculativeHeldStart: readOnlyStart && volNeeds.minVolV > 0 });
     };
     const finishStart = async (hostId: string) => {
       handOffStartClaim(c);
@@ -8573,6 +8597,8 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       const joinResident = nsm && origAlive && !ipConflict && !wedged && !cpuIncompatibleHere
         && !sbx.worker && refsFresh && immutableRefs;
       if (joinResident) {
+        earlyStartAsked = Date.now();
+        earlyStart = prepareStart(taken ?? sbx, true);
         const joined = await Promise.allSettled([
           nsm.startMountPins(id, sbx.hostId),
           reserveResidentStart(sbx.hostId, {

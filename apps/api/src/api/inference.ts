@@ -88,6 +88,8 @@ const price = (key: string): number => Math.max(0, Math.round(cfgNumber(key)));
 // and stops, rather than writing the tokens twice. Only after the last attempt
 // is the usage given up on, loudly.
 const METER_ATTEMPTS = 4;
+/** idle_in_transaction_session_timeout of a metering transaction (ms); PT_INFERENCE_IDLE_TX_MS for tests. */
+const inferenceIdleTxMs = () => Math.max(100, Number(process.env.PT_INFERENCE_IDLE_TX_MS) || 30_000);
 const METER_BACKOFF_MS = [250, 1_000, 4_000];
 export type MeterLine = { sizeClass: string; quantity: number; unitPriceMicros: number };
 
@@ -147,6 +149,16 @@ export async function meterLines(orgId: string, userId: string | null, model: st
           bumpDebited: sinks.accumulators, metadata: { model, ...metadata, period } });
       }
       keys = await db.transaction(async (tx) => {
+        // A transaction that stalls between its statements is ended by Postgres
+        // instead of sitting open: prod 2026-11-10, twice in 45 minutes, a
+        // backend sat `idle in transaction` for 10-27 minutes after this INSERT,
+        // the settlement rows and COMMIT behind it never sent. Its open xid
+        // pinned the vacuum horizon (the 7-row hosts table carried 2,271 dead
+        // versions after an autovacuum) and GET /v1/sandboxes/:id went to a
+        // 3-5 s median until it was terminated by hand. Nothing else bounds a
+        // transaction waiting on its own connection. When this fires the driver
+        // rejects the transaction and the retry loop below meters it again.
+        await tx.execute(sql`SELECT set_config('idle_in_transaction_session_timeout', ${String(inferenceIdleTxMs())}, true)`);
         await tx.insert(billingEvents).values(rows);
         return recordSettlementRows(tx, owed);
       });

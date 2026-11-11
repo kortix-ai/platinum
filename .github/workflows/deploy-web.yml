@@ -1,0 +1,125 @@
+name: Deploy Web
+
+# Builds apps/web on a CI runner and uploads the finished output to Vercel with
+# `vercel deploy --prebuilt` (infra/scripts/vercel-deploy-prebuilt.sh). Vercel
+# only hosts it and runs no build.
+#
+#   main    -> Development -> dev.platinum.dev, preview.platinum.dev   on push
+#   staging -> Staging     -> staging.platinum.dev                     dispatched by promote-staging.yml
+#   prod    -> Production  -> platinum.dev, www.platinum.dev           dispatched by promote-prod.yml
+#
+# The promotions dispatch this after the lane's deploy-cp run is green, so the
+# web app never reaches a lane before its API, and they wait for it, so a green
+# promotion includes the web deploy. Push covers main only: promote-staging
+# pushes with GITHUB_TOKEN, which starts no workflow, and promote-prod's
+# deploy-key push would start a second prod run (deploy-cp.yml has the same split).
+#
+# A build runs only when the web inputs changed. On push, the paths below,
+# which must equal WEB_INPUTS in infra/scripts/web-lanes.sh
+# (infra/test/vercel-deploy-prebuilt.test.sh checks). On a dispatch,
+# web-deploy-status.sh --ci-built skips when every domain of the lane already
+# serves a build this workflow made from the same web inputs. `force` builds anyway.
+#
+# Required config: secret VERCEL_TOKEN in the Development, Staging and
+# Production GitHub Environments (a Vercel token with access to the Kortix AI
+# Corp team). The team and project IDs below are identifiers, not secrets.
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'apps/web/**'
+      - 'docs/**'
+      - 'skills/platinum/SKILL.md'
+      - 'ptxp/install.sh'
+      - 'infra/scripts/web-lanes.sh'
+      - 'infra/scripts/vercel-deploy-prebuilt.sh'
+      - '.github/workflows/deploy-web.yml'
+  workflow_dispatch:
+    inputs:
+      force:
+        description: 'Build and deploy even when the lane already serves a CI build of these web inputs'
+        required: false
+        default: false
+        type: boolean
+
+concurrency:
+  group: deploy-web-${{ github.ref_name }}
+  cancel-in-progress: false # never cut an upload or an alias in half
+
+permissions:
+  contents: read
+
+jobs:
+  deploy:
+    # 4 vCPU / 15 GB; CompanyOS builds its larger web app on the same class.
+    runs-on: ${{ vars.CI_RUNNER_M || 'ubuntu-24.04' }}
+    # The environment's branch policy refuses any ref but its lane's.
+    environment: ${{ github.ref_name == 'prod' && 'Production' || github.ref_name == 'staging' && 'Staging' || 'Development' }}
+    timeout-minutes: 30
+    env:
+      VERCEL_ORG_ID: team_6wPTUrLXccl65xQAtgxIFIt6 # Kortix AI Corp
+      VERCEL_PROJECT_ID: prj_ZmFdUrzELTfwgrqA7JzDElRDwueM # platinum (root directory apps/web)
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          fetch-depth: 0 # web-deploy-status.sh diffs the served commit against this one
+      # The Vercel project's Node.js version, and the bun that Vercel installed
+      # apps/web/bun.lock with.
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with: { node-version: 24 }
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with: { bun-version: 1.3.14 }
+
+      - name: Skip when the lane already serves these web inputs
+        id: plan
+        env:
+          VERCEL_TOKEN: ${{ secrets.VERCEL_TOKEN }}
+          FORCE: ${{ inputs.force }}
+        run: |
+          set -euo pipefail
+          [ -n "${VERCEL_TOKEN:-}" ] || { echo "::error::VERCEL_TOKEN is not set in this GitHub Environment"; exit 1; }
+          if [ "${FORCE:-false}" = true ]; then
+            echo "build=true" >> "$GITHUB_OUTPUT"; exit 0
+          fi
+          rc=0
+          bash infra/scripts/web-deploy-status.sh "$GITHUB_REF_NAME" "$GITHUB_SHA" --ci-built || rc=$?
+          case "$rc" in
+            0)
+              echo "build=false" >> "$GITHUB_OUTPUT"
+              echo "### ${GITHUB_REF_NAME}: already serves a CI build of these web inputs, nothing to deploy" >> "$GITHUB_STEP_SUMMARY" ;;
+            1) echo "build=true" >> "$GITHUB_OUTPUT" ;;
+            *) exit "$rc" ;;
+          esac
+
+      - name: Build on this runner and deploy to Vercel
+        id: deploy
+        if: steps.plan.outputs.build == 'true'
+        env:
+          VERCEL_TOKEN: ${{ secrets.VERCEL_TOKEN }}
+        run: |
+          set -euo pipefail
+          url="$(bash infra/scripts/vercel-deploy-prebuilt.sh "$GITHUB_REF_NAME")"
+          echo "url=$url" >> "$GITHUB_OUTPUT"
+
+      - name: Verify every domain of the lane serves this build
+        if: steps.plan.outputs.build == 'true'
+        env:
+          VERCEL_TOKEN: ${{ secrets.VERCEL_TOKEN }}
+          URL: ${{ steps.deploy.outputs.url }}
+        run: |
+          set -euo pipefail
+          # Not --ci-built: while Vercel git builds are still on, Vercel's build
+          # of this same commit may take a domain after this run aliased it.
+          rc=0
+          status="$(bash infra/scripts/web-deploy-status.sh "$GITHUB_REF_NAME" "$GITHUB_SHA")" || rc=$?
+          echo "$status"
+          {
+            echo "### Deployed the ${GITHUB_REF_NAME} web app"
+            echo "- commit: \`${GITHUB_SHA:0:12}\`"
+            echo "- deployment: ${URL}"
+            echo '```'
+            echo "$status"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+          [ "$rc" = 0 ] || { echo "::error::a ${GITHUB_REF_NAME} web domain does not serve this build"; exit 1; }
