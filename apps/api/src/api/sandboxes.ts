@@ -1,7 +1,6 @@
 // Sandbox lifecycle API.
 // Reference: BUILD.md §8.2.
 
-import { convertRootAtStart, heldWaitMs, ROOT_PRECONVERT_KEY, ROOT_PRECONVERT_MISSES_KEY } from '../vol/convert';
 import { PROC_IO_AUDIT_WINDOW_MS, procIoAuditRowFor } from '../procIoAuditFold';
 import { watchPollScript } from './filesWatch';
 import { guestDeleteErrorResponse, guestFileErrorResponse, guestUnreachableResponse, isGuestRoot, type GuestFileErrorResponse } from './guestFileErrors';
@@ -733,7 +732,7 @@ const RESIZE_CPU_SCHEMA_MAX = 16;
 // liveResize (an open live-resize claim) and liveResizeRange (what the host
 // says the VM can be resized to) are written by liveResize.ts and the heartbeat.
 export function stripReservedMetadata(m: Record<string, unknown>): Record<string, unknown> {
-  const { pool, maintenance, vmDisk, diskGrow, liveResize: _lr, liveResizeRange: _lrr, [LAST_START_KEY]: _ls, [LAST_STOP_KEY]: _lt, [ROOT_PRECONVERT_KEY]: _rp, [ROOT_PRECONVERT_MISSES_KEY]: _rpm, ...rest } = m;
+  const { pool, maintenance, vmDisk, diskGrow, liveResize: _lr, liveResizeRange: _lrr, [LAST_START_KEY]: _ls, [LAST_STOP_KEY]: _lt, ...rest } = m;
   return rest;
 }
 
@@ -1865,16 +1864,9 @@ async function startRootVolumeSandbox(c: any, auth: AuthCtx, sbx: typeof sandbox
   }
   const pin = requestedPin;
   const move = c.req.query('move') === '1';
-  // A verified no-flip conversion of this root disk (vol/convert.ts): the
-  // delta to the stopped head is converted here, inside a bound, so the boot
-  // mounts format 2. Read from the row loaded already: other starts pay nothing.
-  const preconverted = (sbx.metadata as Record<string, any> | null)?.[ROOT_PRECONVERT_KEY];
-  const held = preconverted?.volumeId ? await convertRootAtStart(id, sbx.orgId, String(preconverted.volumeId)) : null;
-  // A flip raises what the mount needs of its host.
-  const volNeeds = held === 'flipped' ? await sandboxMountPlacement(id) : o.volNeeds;
   // Its scratch disk's full size is reserved beside the root disk (scratchDisk.ts).
   const placeDiskGb = sbx.diskGb + await scratchReserveGb(id);
-  const shape = { cpu: sbx.cpu, ramMb: sbx.ramMb, diskGb: placeDiskGb, gpus: sbx.gpus ?? 0, minSecretPolicyV: o.minSecretPolicyV, ...volNeeds,
+  const shape = { cpu: sbx.cpu, ramMb: sbx.ramMb, diskGb: placeDiskGb, gpus: sbx.gpus ?? 0, minSecretPolicyV: o.minSecretPolicyV, ...o.volNeeds,
     // The volume's head was cut from the template's rootfs: same guest kernel (guestKernel.ts).
     guestKernel: tplRow.guestKernel,
     capacityReconcileExcludeSandboxId: id };
@@ -1951,7 +1943,7 @@ async function startRootVolumeSandbox(c: any, auth: AuthCtx, sbx: typeof sandbox
   invalidateSbx(id);
   wakeHost(placement.hostId);
   await audit(auth, o.route === 'start' ? 'sandbox.start' : 'sandbox.resume', id, c);
-  const finalState = await maybeWait(c, id, 'provisioning', undefined, { since: o.waitSince, ...(held ? { maxMs: heldWaitMs(o.waitSince) } : {}) });
+  const finalState = await maybeWait(c, id, 'provisioning', undefined, { since: o.waitSince });
   return waitedLifecycleResponse(c, { id, state: finalState, host_id: placement.hostId }, ['provisioning', ...START_JOINABLE_STATES]);
 }
 
@@ -1987,7 +1979,7 @@ const UNCARRIED_METADATA = new Set([
   'network', 'egress', 'exposures', 'revoked_generations', 'ssh_keys', 'agent', 'envUnset',
   'clonedFrom', 'forkedFrom', 'snapshotId',
   'migratingSince', 'last_start', 'last_stop', 'restore_fallback', 'resize_prev', 'nodeShareMove',
-  'autoRestoredAt', 'restoreFailedHosts', 'bootFailedHosts', ROOT_PRECONVERT_KEY, ROOT_PRECONVERT_MISSES_KEY,
+  'autoRestoredAt', 'restoreFailedHosts', 'bootFailedHosts',
 ]);
 
 function carriedMetadata(meta: unknown): Record<string, unknown> {
@@ -2446,7 +2438,7 @@ export function normalizeWaitTarget(target: string | undefined): string | undefi
 async function maybeWait(c: any, sbxId: string, currentState: string, bodyWait?: boolean, opts: WaitOpts = {}): Promise<string> {
   const target = normalizeWaitTarget(c.req.query('wait_for_state') ?? (bodyWait ? 'running' : undefined));
   if (!target || target === currentState || TERMINAL_FAIL_STATES.has(currentState)) return currentState;
-  const timeoutMs = Math.min(Number.parseInt(c.req.query('wait_timeout_ms') ?? '30000') || 30000, 60000, opts.maxMs ?? 60000);
+  const timeoutMs = Math.min(Number.parseInt(c.req.query('wait_timeout_ms') ?? '30000') || 30000, 60000);
   return waitForSandboxTarget(sbxId, currentState, target, timeoutMs, opts);
 }
 
@@ -2505,7 +2497,7 @@ function createWaitExpired(c: any, bodyWait: boolean | undefined, state: string)
  * read the row otherwise (a backstop read, another control plane's completion).
  */
 type WaitSeen = { state?: string; lastStart?: unknown; lastStop?: unknown };
-type WaitOpts = { since?: number; seen?: WaitSeen; maxMs?: number };
+type WaitOpts = { since?: number; seen?: WaitSeen };
 
 async function waitForSandboxTarget(sbxId: string, currentState: string, target: string, timeoutMs: number, opts: WaitOpts = {}): Promise<string> {
   const deadline = Date.now() + timeoutMs;

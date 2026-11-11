@@ -185,10 +185,6 @@ const POLICIES: Record<string, OpPolicy> = {
   'volume.gateway.merge':         { visibilityTimeoutS: 600,  maxAttempts: 1 },
   'volume.gateway.subimage':      { visibilityTimeoutS: 1800, maxAttempts: 1 },
   'volume.gateway.mkempty':       { visibilityTimeoutS: 600,  maxAttempts: 2 },
-  // Format 1 to 2 (vol/convert.ts): re-chunks a head image, writing no
-  // commit. One attempt: a conversion that died is started again by the
-  // caller and resumes from what the host stored (volgw/convert.go).
-  'volume.gateway.convert':       { visibilityTimeoutS: 14400, maxAttempts: 1 },
   'volume.gateway.mkrootfs':      { visibilityTimeoutS: 1800, maxAttempts: 2 },
   // Copies a silent writer's fast-acked blocks from L2 to S3; the reconciler
   // sends another if this one never finishes.
@@ -204,10 +200,6 @@ const POLICIES: Record<string, OpPolicy> = {
   'volume.index':                 { visibilityTimeoutS: 120,  maxAttempts: 1 },
   // A live mount's bounded RPO changed (vol/rpoOverride.ts): one state write.
   'volume.rpo':                   { visibilityTimeoutS: 60,   maxAttempts: 2 },
-  // A live mount of a volume flipped to format 2 commits format 2 from its
-  // next commit (vol/convert.ts): waits for the commit in flight, then one
-  // state write.
-  'volume.format':                { visibilityTimeoutS: 120,  maxAttempts: 3 },
   // Read-only: does the host still hold a mount (vol/rootVolume.ts
   // settleStrandedRootMount). The caller waits seconds, then decides alone.
   'volume.status':                { visibilityTimeoutS: 60,   maxAttempts: 1 },
@@ -818,7 +810,6 @@ export const OP_TAP_CLASS: Record<string, TapClass> = {
   'volume.gateway.merge':         'no-tap',
   'volume.gateway.subimage':      'no-tap',
   'volume.gateway.mkempty':       'no-tap',
-  'volume.gateway.convert':       'no-tap',
   'volume.gateway.mkrootfs':      'no-tap',
   'volume.flush_l2':              'no-tap',
   'volume.replica.open':          'no-tap',
@@ -828,7 +819,6 @@ export const OP_TAP_CLASS: Record<string, TapClass> = {
   'volume.prewarm':               'no-tap',
   'volume.index':                 'no-tap',
   'volume.rpo':                   'no-tap',
-  'volume.format':                'no-tap',
   'volume.status':                'no-tap',
 };
 

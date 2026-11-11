@@ -44,7 +44,7 @@ async function placeableHost(): Promise<string> {
   const h = await makeHost(pg!, { state: 'ready' });
   await pg!`UPDATE hosts SET pool = 'general', cpu_total = 16, ram_total_mb = 32768, disk_total_gb = 200,
              vol_v = 1, vol_config_fingerprint = ${FP}, internal_ip = '127.0.0.1',
-             metadata = '{"cpu_used_pct":0}'::jsonb, last_heartbeat = now() WHERE id = ${h}`;
+             metadata = '{"cpu_used_pct":0,"volChunkV":1}'::jsonb, last_heartbeat = now() WHERE id = ${h}`;
   return h;
 }
 

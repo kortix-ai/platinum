@@ -30,7 +30,7 @@ import { volS3, volStorageFingerprint, commitDir, deleteObject, isNotFound, plat
 import { pickGatewayHost } from './gateway';
 import { appendHead, commitById, refOf, VolConflict, writeCommitJson, type CommitRecord, type VolumeRecord } from './commits';
 import { DEVICE_HELD_STATES } from './volumeMountState';
-import { assertNewVolumeFormat, BUSY_MOUNT_STATES, copyCommitFiles, deleteVolume, forkVolume, NEW_VOLUME_FORMAT, resolveVolume, type Author } from './service';
+import { BUSY_MOUNT_STATES, copyCommitFiles, deleteVolume, forkVolume, resolveVolume, VOL_FORMAT_CHUNKED, type Author } from './service';
 import { newCommitId, newVolumeId } from './paths';
 import { startQuery } from '../db/startQuery';
 import type { CommitRef } from './format';
@@ -263,15 +263,13 @@ export async function buildRootSeedsForTemplate(templateId: string): Promise<num
  * metadata only, every block shared with the seed. Waits for a seed being
  * built; 503 (retry) only when that takes longer than SEED_WAIT_MS.
  *
- * Format 2, as every new volume (NEW_VOLUME_FORMAT): the seed's blocks stay
- * whole under _platform, and what the guest writes from then on is stored as
- * format 2 stores it. Its gateway must read chunked blocks; with none up it
- * has no gateway yet, and the first call that needs one picks it
+ * The seed's blocks stay whole under _platform, and what the guest writes
+ * from then on is stored chunked. Its gateway must read chunked blocks; with
+ * none up it has no gateway yet, and the first call that needs one picks it
  * (gateway.ts ensureGateway).
  *
- * A format 2 root's save writes its chunks before the ack unless fast ack
- * (the L2 and flags.vol_fast_commit_ack) takes that behind it: without fast
- * ack a large install saves 3-7 times slower than a format 1 root's did.
+ * A root's save writes its chunks before the ack unless fast ack (the L2 and
+ * flags.vol_fast_commit_ack) takes that behind it.
  */
 export async function createRootVolume(orgId: string, tpl: TemplateLike, sizeGiB: number, author: Author): Promise<VolumeRecord> {
   const s3 = volS3();
@@ -282,7 +280,6 @@ export async function createRootVolume(orgId: string, tpl: TemplateLike, sizeGiB
   if (!seed) {
     throw new VolConflict(503, 'unavailable', 'the root volume image for this template is being prepared; retry shortly', { retry_after: 5 });
   }
-  const format = assertNewVolumeFormat(NEW_VOLUME_FORMAT);
   const gw = await pickGatewayHost(fp, null, undefined, 1, false);
   const id = newVolumeId();
   const commitId = newCommitId();
@@ -308,7 +305,7 @@ export async function createRootVolume(orgId: string, tpl: TemplateLike, sizeGiB
       // A root filesystem is never synced into from head: one writer, explicit pulls only.
       syncMode: 'git',
       storageConfigFingerprint: fp, region: gw?.region ?? null, gatewayHostId: gw?.id ?? null,
-      temporary: false, volFormat: format, createdBy: author.userId ?? null, updatedAt: now,
+      temporary: false, volFormat: VOL_FORMAT_CHUNKED, createdBy: author.userId ?? null, updatedAt: now,
     }).returning();
     init = await appendHead(tx, v, {
       id: commitId, kind: 'init', ref: { ...seed, commitId }, logicalBytes: 0, fileCount: 0,

@@ -26,7 +26,7 @@ beforeAll(async () => {
   if (!DB_READY) return;
   orgId = await makeOrg(pg);
   hostId = await makeHost(pg, { state: 'ready' });
-  await pg`UPDATE hosts SET vol_v = 3, vol_config_fingerprint = ${FP}, internal_ip = '127.0.0.1' WHERE id = ${hostId}`;
+  await pg`UPDATE hosts SET metadata = COALESCE(metadata, '{}'::jsonb) || '{"volChunkV":1}'::jsonb, vol_v = 3, vol_config_fingerprint = ${FP}, internal_ip = '127.0.0.1' WHERE id = ${hostId}`;
   tpl = await makeTemplate(pg);
 });
 

@@ -25,7 +25,7 @@ beforeAll(async () => {
   hostA = await makeHost(pg, { state: 'ready' });
   hostB = await makeHost(pg, { state: 'ready' });
   for (const h of [hostA, hostB]) {
-    await pg`UPDATE hosts SET vol_v = 1, vol_config_fingerprint = ${FP}, internal_ip = '127.0.0.1' WHERE id = ${h}`;
+    await pg`UPDATE hosts SET metadata = COALESCE(metadata, '{}'::jsonb) || '{"volChunkV":1}'::jsonb, vol_v = 1, vol_config_fingerprint = ${FP}, internal_ip = '127.0.0.1' WHERE id = ${h}`;
   }
   templateId = await makeTemplate(pg, {});
 });

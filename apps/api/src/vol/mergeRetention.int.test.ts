@@ -27,7 +27,7 @@ beforeAll(async () => {
   (volS3()!.client as any).delete = async () => {};
   orgId = await makeOrg(pg);
   hostId = await makeHost(pg, { state: 'ready' });
-  await pg`UPDATE hosts SET vol_v = 1, vol_config_fingerprint = ${'d'.repeat(64)}, internal_ip = '127.0.0.1' WHERE id = ${hostId}`;
+  await pg`UPDATE hosts SET metadata = COALESCE(metadata, '{}'::jsonb) || '{"volChunkV":1}'::jsonb, vol_v = 1, vol_config_fingerprint = ${'d'.repeat(64)}, internal_ip = '127.0.0.1' WHERE id = ${hostId}`;
 });
 
 afterAll(async () => {

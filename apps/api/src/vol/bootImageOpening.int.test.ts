@@ -91,7 +91,7 @@ beforeAll(async () => {
     cpu_allocated = 0, ram_allocated_mb = 0, disk_allocated_gb = 0, gpu_allocated = 0,
     family = ${`boot_open_${process.pid}`}, region = 'test-dc', vol_v = 14, vol_config_fingerprint = ${FP},
     secret_policy_v = 3, internal_ip = '127.0.0.1', proxy_reachable = true, last_heartbeat = now(),
-    metadata = ${pg.json({ s3Configured: true, cpu_used_pct: 1, mem_used_pct: 1 })} WHERE id = ${host}`;
+    metadata = ${pg.json({ s3Configured: true, cpu_used_pct: 1, mem_used_pct: 1, volChunkV: 1 })} WHERE id = ${host}`;
   await pg`UPDATE templates SET guest_caps = ${pg.json([mounts.GUEST_VOL_CAP])}, guest_caps_at = now() WHERE id = ${tpl}`;
   spies.push(spyOn(opening, 'consumeSandboxStartOpening').mockImplementation(store.consume));
   spies.push(spyOn(mounts, 'settleBootImages').mockImplementation(async (id, _wait, rows) => {

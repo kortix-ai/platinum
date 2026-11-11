@@ -32,7 +32,7 @@ import { VolConflict, commitById, refOf, type CommitRecord, type VolumeRecord } 
 import { GatewayError } from '../vol/gateway';
 import {
   createVolume, parseSyncMode, deleteTag, deleteVolume, forkVolume, history, listLegacyVolumes, listTags, listVolumes, liveMountCounts, putTag,
-  updateVolume, resolveRef, resolveVolume, restorableCommit, restoreVolume, serializeCommit, serializeTag, serializeVolume, splitOverwritten, tagsFor, volumeFormat,
+  updateVolume, resolveRef, resolveVolume, restorableCommit, restoreVolume, serializeCommit, serializeTag, serializeVolume, splitOverwritten, tagsFor,
   type Author,
 } from '../vol/service';
 import { claimCommitObjects } from '../vol/gc';
@@ -1354,7 +1354,7 @@ export const sandboxVolumesRoute = new Hono<Env>()
       const cmd = row.shareEffective === 'node'
         ? await enqueueTx(locked.hostId, sbx.id, SHARE_ATTACH_OP, shareAttachPayload(row), tx)
         : await enqueueTx(locked.hostId, sbx.id, 'volume.mount', { sandboxId: sbx.id, mount: volMountPayload(row, prepared!.commit,
-            locked.hostId === sbx.hostId && hostFacts ? hostFacts.volV : await hostVolV(locked.hostId, tx), prepared!.vol.syncMode, volumeFormat(prepared!.vol), undefined, prepared!.vol.forkedFromVolumeId != null) }, tx);
+            locked.hostId === sbx.hostId && hostFacts ? hostFacts.volV : await hostVolV(locked.hostId, tx), prepared!.vol.syncMode, undefined, prepared!.vol.forkedFromVolumeId != null) }, tx);
       await tx.update(volumeMounts).set({ commandId: cmd }).where(eq(volumeMounts.id, row.id));
       hostId = locked.hostId;
       return { row, cmd: cmd as string | null, replayed: false };

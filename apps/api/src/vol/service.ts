@@ -223,28 +223,13 @@ export type Author = { kind: 'api_key' | 'user' | 'system' | 'sandbox'; id: stri
  */
 export type SyncMode = 'drive' | 'git';
 
-/** Volume format 1 stores each block whole; format 2 as a recipe of chunks (vol/chunks.ts). */
-export const VOL_FORMAT_CHUNKED = 2;
-/** A volume's storage format (a NULL vol_format predates the column: 1). */
-export function volumeFormat(v: { volFormat?: number | null }): number {
-  return Number(v.volFormat ?? 1) >= VOL_FORMAT_CHUNKED ? VOL_FORMAT_CHUNKED : 1;
-}
-
 /**
- * The format of every new volume: a data volume, a temporary one, a root disk
- * and a fork, whatever its source's format. Format 1 is still read and
- * written where it exists (vol/convert.ts turns a format 1 volume into format
- * 2), but no volume is made in it any more.
+ * How every volume is stored: each block as a recipe of deduplicated chunks
+ * (vol/chunks.ts). Sent to a host as a mount's policy.format. Blocks an older
+ * commit stored whole are still read: a read looks for the recipe first and,
+ * finding none, reads the whole block.
  */
-export const NEW_VOLUME_FORMAT = VOL_FORMAT_CHUNKED;
-
-/** Refuses to make a volume in a retired format (anything but NEW_VOLUME_FORMAT). */
-export function assertNewVolumeFormat(format: number): number {
-  if (format !== NEW_VOLUME_FORMAT) {
-    throw new VolConflict(409, 'volume_format_retired', `volume format ${format} is retired: new volumes are format ${NEW_VOLUME_FORMAT}`, { format });
-  }
-  return format;
-}
+export const VOL_FORMAT_CHUNKED = 2;
 
 /** A sync_mode from a request: absent is drive, the default for new volumes. */
 export function parseSyncMode(v: unknown): SyncMode | null {
@@ -266,9 +251,8 @@ export async function createVolume(orgId: string, opts: {
   // The empty-image receipt belongs to the host's object store, but the CP
   // performs the copy. Both must name the SAME store and namespace; accepting
   // any healthy host turned namespace drift into a CopyObject 500.
-  // A format 2 volume's gateway must read chunked blocks: with none, the
-  // create waits for one (503) rather than make a format 1 volume.
-  const format = assertNewVolumeFormat(NEW_VOLUME_FORMAT);
+  // A volume's gateway must read chunked blocks: with none, the create
+  // waits for one (503).
   // Only commands go to this host here (the empty image); a file call later moves the gateway if it cannot be dialled.
   const gw = await pickGatewayHost(volStorageFingerprint(s3.cfg), null, undefined, 1, false);
   if (!gw) throw new VolConflict(503, 'unavailable', 'no volume-capable host matches this control plane\'s object storage configuration; retry shortly', { retry_after: 5 });
@@ -294,7 +278,7 @@ export async function createVolume(orgId: string, opts: {
         id, orgId, name: name!, type: 'vol', driver: 'vold', kind: 'volume', state: 'available',
         sizeGb: sizeGiB, maxBytes: sizeGiB * GIB, backingType: 'local_nvme', mountPath: null, syncMode: opts.syncMode ?? 'drive',
         storageConfigFingerprint: gw.fingerprint, region: gw.region, gatewayHostId: gw.id,
-        temporary, tempHeartbeatAt: temporary ? now : null, volFormat: format, createdBy: opts.author.userId ?? null, updatedAt: now,
+        temporary, tempHeartbeatAt: temporary ? now : null, volFormat: VOL_FORMAT_CHUNKED, createdBy: opts.author.userId ?? null, updatedAt: now,
         createMs: Date.now() - t0,
       }).returning();
       init = await appendHead(tx, v, {
@@ -356,16 +340,12 @@ export async function forkVolume(src: VolumeRecord, at: CommitRecord, name: stri
         id, orgId: src.orgId, name, type: 'vol', driver: 'vold', kind: 'volume', state: 'available',
         sizeGb: gib, maxBytes: ref.sizeBytes, backingType: 'local_nvme', mountPath: opts.root ? '/' : null, syncMode: src.syncMode ?? 'git',
         storageConfigFingerprint: src.storageConfigFingerprint, region: src.region, gatewayHostId: src.gatewayHostId,
-        // Format 2 whatever the source's format. The head shares the
-        // source's blocks: recipes, or a format 1 source's whole blocks,
-        // which have no recipe. A format 2 read looks for the recipe first
-        // and, finding none, reads blocks/<sha> (volimg/store.go S3Store.Get),
-        // so a cold read of such a block costs one extra request; what the
-        // fork writes from then on is chunked. The sweep keeps a chunked
-        // volume's whole blocks live (vol/sweep.ts). Inheriting the
-        // source's format kept every fork of a format 1 volume, and every
-        // fork of that fork, in format 1.
-        forkedFromVolumeId: src.id, forkedFromCommitId: at.id, volFormat: assertNewVolumeFormat(NEW_VOLUME_FORMAT), createdBy: author.userId ?? null, updatedAt: now,
+        // The head shares the source's blocks: recipes, or blocks an older
+        // commit stored whole, which have no recipe. A read looks for the
+        // recipe first and, finding none, reads blocks/<sha> (volimg/store.go
+        // S3Store.Get); what the fork writes from then on is chunked. The
+        // sweep keeps whole blocks live beside recipes (vol/sweep.ts).
+        forkedFromVolumeId: src.id, forkedFromCommitId: at.id, volFormat: VOL_FORMAT_CHUNKED, createdBy: author.userId ?? null, updatedAt: now,
         createMs: Date.now() - t0,
       }).returning();
       head = await appendHead(tx, v, {

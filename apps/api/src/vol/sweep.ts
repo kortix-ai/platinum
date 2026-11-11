@@ -65,7 +65,7 @@ export type SweepVolume = {
   ageKey: string;
   deleted: boolean;
   /**
-   * Format 2 (vol_format >= 2): its blocks may be recipes, whose packs it
+   * Chunked (every volume gc.ts lists): its blocks may be recipes, whose packs it
    * reaches too. A recipe is keyed by its block's sha but a later commit of
    * the same block may store it again with other packs, so a volume's
    * recorded reach holds its blocks, never their packs: the packs are

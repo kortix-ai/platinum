@@ -13,8 +13,8 @@ export function residentStartFacts(tx: typeof db, id: string) {
   return tx.select({
     taken: columns,
     minSecretPolicyV: sql<number>`CASE WHEN EXISTS (SELECT 1 FROM ${sandboxSecretBindings} b WHERE b.sandbox_id = ${sql.raw('"sandboxes"."id"')} AND b.revoked_at IS NULL) THEN ${SECRETS_WIRE_VERSION} ELSE 0 END`.mapWith(Number),
-    placementRows: sql<Array<{ fp: string | null; format: number | null }>>`(SELECT coalesce(json_agg(p), '[]'::json) FROM
-      (SELECT v.storage_config_fingerprint AS fp, v.vol_format AS format FROM ${volumeMounts} m
+    placementRows: sql<Array<{ fp: string | null }>>`(SELECT coalesce(json_agg(p), '[]'::json) FROM
+      (SELECT v.storage_config_fingerprint AS fp FROM ${volumeMounts} m
        JOIN ${volumes} v ON v.id = m.volume_id WHERE m.sandbox_id = ${sql.raw('"sandboxes"."id"')} AND m.unmounted_at IS NULL LIMIT ${MAX_MOUNTS_PER_SANDBOX}) p)`,
     rootSandbox: sql<boolean>`EXISTS (SELECT 1 FROM ${volumeMounts} m WHERE m.sandbox_id = ${sql.raw('"sandboxes"."id"')} AND m.mount_path = '/' AND m.unmounted_at IS NULL)`,
     sourceHost: sql<{ id: string; state: string; lastHeartbeat: string | null; secretPolicyV: number | null; volV: number | null; volConfigFingerprint: string | null; family: string | null; metadata: Record<string, unknown> } | null>`(

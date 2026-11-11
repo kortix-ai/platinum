@@ -53,12 +53,12 @@ afterAll(async () => {
   await pg.end();
 });
 
-async function volume(format: number, gateway: string | null): Promise<string> {
+async function volume(gateway: string | null): Promise<string> {
   const id = newVolumeId();
   vols.push(id);
   await pg`INSERT INTO volumes (id, org_id, name, type, driver, kind, state, size_gb, max_bytes, storage_config_fingerprint,
              gateway_host_id, vol_format, commit_seq)
-           VALUES (${id}, ${orgId}, ${id.toLowerCase()}, 'vol', 'vold', 'volume', 'available', 1, 1073741824, ${FP}, ${gateway}, ${format}, 0)`;
+           VALUES (${id}, ${orgId}, ${id.toLowerCase()}, 'vol', 'vold', 'volume', 'available', 1, 1073741824, ${FP}, ${gateway}, 2, 0)`;
   return id;
 }
 
@@ -261,16 +261,14 @@ dbTest('pending claims past their end of life are reaped; stored rows stay', asy
   expect(rows.map((r: any) => r.sha)).toEqual([kept]);
 });
 
-dbTest('only a host that commits a format 2 volume may use its catalog', async () => {
+dbTest('only a host that holds a volume may use its catalog', async () => {
   const { hostClaimChunks, hostChunksStored } = await import('./hostApi');
-  const v2 = await volume(2, hostA);
-  const v1 = await volume(1, hostA);
+  const v2 = await volume(hostA);
   const body = (volumeId: string) => ({ volumeId, upload: newCommitId(), chunks: [{ sha: sha(`route-${volumeId}`), raw: 4096 }], gone: [] });
   const ok = await hostClaimChunks(hostA, body(v2));
   expect(ok.status).toBe(200);
   expect((ok.body.chunks as any[])[0].state).toBe('mine');
   expect((await hostClaimChunks(hostB, body(v2))).status).toBe(403);
-  expect((await hostClaimChunks(hostA, body(v1))).status).toBe(409);
   expect((await hostClaimChunks(hostA, { volumeId: v2, upload: 'x', chunks: [{ sha: 'nothex', raw: 1 }] })).status).toBe(400);
   // A mount on another host makes that host an authority too.
   const sbxMount = `vm_${randomBytes(8).toString('hex')}`;
@@ -293,12 +291,9 @@ dbTest('only a host that commits a format 2 volume may use its catalog', async (
   expect((await hostClaimChunks(hostB, body(v2))).status).toBe(403);
 });
 
-dbTest('a format 2 volume needs a reader host', async () => {
-  const { volumeFormat } = await import('./service');
+dbTest('a volume needs a reader host', async () => {
   const { pickGatewayHost } = await import('./gateway');
-  expect(volumeFormat({ volFormat: null })).toBe(1);
-  expect(volumeFormat({ volFormat: 2 })).toBe(2);
-  // Only hostA reads chunked blocks (volChunkV 2): a format 2 gateway is never hostB.
+  // Only hostA reads chunked blocks (volChunkV 2): a gateway is never hostB.
   for (let i = 0; i < 12; i++) {
     const gw = await pickGatewayHost(FP, null, undefined, 1);
     expect(gw?.id).toBe(hostA);

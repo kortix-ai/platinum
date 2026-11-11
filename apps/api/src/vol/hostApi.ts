@@ -24,7 +24,7 @@ import { hostReportedMetaFlushed, loadMetaBody, MetaRejected, META_INLINE_MAX_BY
 import { blocksFlushed, blocksFlushedUnscoped, onFlushL2Complete, PENDING_BLOCKS_MAX } from './fastack';
 import { clearSubCurrent, scheduleFolderSync, scheduleMountSync } from './driveSync';
 import { isReplicaId, NODE_SHARE_OPS, onNodeShareCommandComplete, releaseReplicasOf, replicaById } from './nodeReplicas';
-import { ChunkClaimBody, ChunkRefused, ChunkStoredBody, chunksStored, claimChunks, CLOSED_MOUNT_CATALOG_GRACE_MIN, hostConverting } from './chunks';
+import { ChunkClaimBody, ChunkRefused, ChunkStoredBody, chunksStored, claimChunks, CLOSED_MOUNT_CATALOG_GRACE_MIN } from './chunks';
 import { withVolumeWriteSlot } from './writeSlots';
 import { volS3, commitDir, getObject, statObject } from './s3';
 
@@ -922,14 +922,14 @@ export async function hostGetMeta(hostId: string, kind: string, shaHex: string, 
 /**
  * The org a host may use the chunk catalog for: the volume's, when the host
  * mounts it, holds a node replica of it or is its gateway (the hosts that
- * commit it). Only format 2 volumes write chunks.
+ * commit it).
  */
 async function chunkAuthority(hostId: string, volumeId: string): Promise<{ orgId: string } | HostReply> {
   // The mount read goes out with the volume's (one round trip, not two): a
   // committing mount's host is the usual caller, and the gateway's answer
   // just does not use it.
   const [[vol], [m]] = await Promise.all([
-    db.select({ orgId: volumes.orgId, gw: volumes.gatewayHostId, format: volumes.volFormat, deletedAt: volumes.deletedAt }).from(volumes).where(eq(volumes.id, volumeId)).limit(1),
+    db.select({ orgId: volumes.orgId, gw: volumes.gatewayHostId, deletedAt: volumes.deletedAt }).from(volumes).where(and(eq(volumes.id, volumeId), eq(volumes.driver, 'vold'))).limit(1),
     // A mount closed within the grace still counts (chunks.ts CLOSED_MOUNT_CATALOG_GRACE_MIN):
     // its host may still be storing the chunks of the save it acked last.
     db.select({ id: volumeMounts.id, open: sql<boolean>`${volumeMounts.unmountedAt} IS NULL` }).from(volumeMounts)
@@ -938,22 +938,14 @@ async function chunkAuthority(hostId: string, volumeId: string): Promise<{ orgId
       .orderBy(sql`${volumeMounts.unmountedAt} IS NULL DESC`).limit(1),
   ]);
   if (!vol) return { status: 404, body: { error: 'volume not found', code: 'volume_not_found' } };
-  // A conversion of the volume running on this host writes its recipes
-  // through the catalog while the volume is still format 1 (chunks.ts
-  // convertingSql): let in, asked only when the answer would be a refusal.
-  let converting: boolean | null = null;
-  const isConverting = async () => (converting ??= await hostConverting(hostId, volumeId));
   // A closed mount's grace is for a volume that still exists (holdsSql).
   const mounts = !!m && (m.open || !vol.deletedAt);
   if (vol.gw !== hostId) {
-    if (!mounts && !(await hostHasReplica(hostId, volumeId)) && !(await isConverting())) return deny('this host neither mounts that volume nor is its gateway');
+    if (!mounts && !(await hostHasReplica(hostId, volumeId))) return deny('this host neither mounts that volume nor is its gateway');
   }
-  if (Number(vol.format ?? 1) < 2 && !(await isConverting())) return formatOne;
   rememberVolumeOrg(volumeId, vol.orgId);
   return { orgId: vol.orgId };
 }
-
-const formatOne: HostReply = { status: 409, body: { error: 'the volume stores whole blocks (format 1)', code: 'conflict' } };
 
 /**
  * The org of a volume a host has asked the catalog about: a volume's org never
@@ -970,10 +962,9 @@ function rememberVolumeOrg(volumeId: string, orgId: string): void {
 }
 
 /** The answer for a host the catalog refused: what chunkAuthority would have said. */
-function chunkRefusal(why: 'missing' | 'denied' | 'format'): HostReply {
+function chunkRefusal(why: 'missing' | 'denied'): HostReply {
   if (why === 'missing') return { status: 404, body: { error: 'volume not found', code: 'volume_not_found' } };
-  if (why === 'denied') return deny('this host neither mounts that volume nor is its gateway');
-  return formatOne;
+  return deny('this host neither mounts that volume nor is its gateway');
 }
 
 /**
@@ -1314,7 +1305,7 @@ export function volUnflushedList(raw: unknown[], prev?: unknown, now: Date = new
 // ── command completion ────────────────────────────────────────────────────
 
 /** Ops that run inside the agent process and cannot outlive it. */
-const DIES_WITH_AGENT = ['volume.gateway.merge', 'volume.sync', 'volume.logapply', 'volume.gateway.subimage', 'volume.gateway.convert', 'volume.unmount'];
+const DIES_WITH_AGENT = ['volume.gateway.merge', 'volume.sync', 'volume.logapply', 'volume.gateway.subimage', 'volume.unmount'];
 
 /**
  * How many times a detach whose agent died under it is sent again. Each one is
@@ -1667,12 +1658,6 @@ export async function onVolCommandComplete(cmd: Cmd | undefined, body: Completio
         // the jobs of a failed (or hand-off-less) command need requeueing.
         await onMergeCommandFailed(cmd.id, body.status === 'failed' ? (body.errorMessage ?? 'merge failed') : 'merge finished without a hand-off', body.result);
         return;
-      case 'volume.gateway.convert': {
-        // The format flip rests on the host's verified result (vol/convert.ts).
-        const { onConvertCommandComplete } = await import('./convert');
-        await onConvertCommandComplete(cmd, body.status, r, body.errorMessage ?? null);
-        return;
-      }
       case 'volume.gateway.subimage':
         if (body.status === 'done' && r.imageSha && r.indexSha && p.volumeId && p.commit?.commitId) {
           await recordSubimage(p.volumeId, p.commit.commitId, p.subPath ?? '', r);

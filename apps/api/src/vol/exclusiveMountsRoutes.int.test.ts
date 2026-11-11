@@ -114,7 +114,7 @@ beforeAll(async () => {
   ORG = await makeOrg(pg);
   HOST = await makeHost(pg, { state: 'ready' });
   await pg`UPDATE hosts SET cpu_total = 64, ram_total_mb = 131072, disk_total_gb = 2048, last_heartbeat = now(),
-                            metadata = ${pg.json({ cpu_used_pct: 1 })},
+                            metadata = ${pg.json({ cpu_used_pct: 1, volChunkV: 1 })},
                             vol_v = 1, vol_config_fingerprint = ${FP}, internal_ip = '127.0.0.1', proxy_reachable = true
            WHERE id = ${HOST}`;
   TPL = await makeTemplate(pg);

@@ -44,17 +44,13 @@ describe('the bounded RPO is on by default', () => {
   });
 
   test('a root disk and a work volume carry the target on a vol_v 12+ host', () => {
-    for (const p of [mountPolicy(ORG, 14, true, 1), mountPolicy(ORG, 14, false, 1, true)]) {
+    for (const p of [mountPolicy(ORG, 14, true), mountPolicy(ORG, 14, false, true)]) {
       expect([p.rpoTargetS, p.rpoAlertS, p.reportSave]).toEqual([60, 60, true]);
       // The older hosts' cliff still goes, for hosts that predate the target.
       expect(p.backpressureS).toBeGreaterThan(0);
+      // The cut is below the filesystem: the target needs no async index.
+      expect(p.asyncIndex).toBe(undefined);
     }
-  });
-
-  test('so does a chunked work volume (the cut is below the filesystem)', () => {
-    const p = mountPolicy(ORG, 14, false, 2, true);
-    expect(p.rpoTargetS).toBe(60);
-    expect(p.asyncIndex).toBe(undefined);
   });
 
   test('a writable home (drive) mount carries it, without the older cliff; a read-only view does not', () => {
@@ -65,7 +61,7 @@ describe('the bounded RPO is on by default', () => {
   });
 
   test('a host older than vol_v 12 gets none of it', () => {
-    expect(mountPolicy(ORG, 11, true, 1).rpoTargetS).toBe(undefined);
+    expect(mountPolicy(ORG, 11, true).rpoTargetS).toBe(undefined);
     expect(volMountPayload(row({}), ref, 11, 'drive').policy.rpoTargetS).toBe(undefined);
   });
 
@@ -74,7 +70,7 @@ describe('the bounded RPO is on by default', () => {
     try {
       expect(volMountPayload(row({}), ref, 14, 'drive').policy.rpoTargetS).toBe(-1);
       expect(volMountPayload(row({ mountPath: '/' }), ref, 14, 'git').policy.rpoTargetS).toBe(-1);
-      expect(mountPolicy(ORG, 14, true, 1).reportSave).toBe(undefined);
+      expect(mountPolicy(ORG, 14, true).reportSave).toBe(undefined);
     } finally {
       await seed();
     }

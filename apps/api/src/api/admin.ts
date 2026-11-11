@@ -2603,7 +2603,7 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
 
   // POST /internal/admin/vol/storage {volumes, org_id?, sweep?}
   // What a set of volumes stores (P5, docs/internal/volume-node-share-plan.md):
-  // each one's storage format, logical bytes and billed unique bytes (each
+  // each one's logical bytes and billed unique bytes (each
   // object charged once, to the oldest volume that reaches it, as the block
   // sweep measures them). sweep: run the org's block sweep first, so the
   // numbers are current (it reclaims only what the trash window allows).
@@ -2617,14 +2617,14 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const auth = c.get('auth');
     const orgId = body.data.org_id ?? auth?.orgId;
     if (!orgId) return c.json({ error: 'org_id required', code: 'bad_request' }, 400);
-    const { resolveVolume, volumeFormat } = await import('../vol/service');
+    const { resolveVolume } = await import('../vol/service');
     const sweep = body.data.sweep ? await (await import('../vol/gc')).sweepOrgHoldingLease(orgId) : null;
     if (body.data.sweep && !sweep) return c.json({ error: 'block sweep running: try again when it ends', code: 'conflict' }, 409);
     const out: Array<Record<string, unknown>> = [];
     for (const name of body.data.volumes) {
       const v = await resolveVolume(orgId, name);
       if (!v) return c.json({ error: `volume ${name} not found in ${orgId}`, code: 'not_found' }, 404);
-      out.push({ id: v.id, name: v.name, format: volumeFormat(v), logical_bytes: Number(v.logicalBytes), unique_bytes: Number(v.uniqueBytes),
+      out.push({ id: v.id, name: v.name, logical_bytes: Number(v.logicalBytes), unique_bytes: Number(v.uniqueBytes),
         file_count: Number(v.fileCount), head_commit_id: v.headCommitId, swept_at: v.sweptAt ? new Date(v.sweptAt).toISOString() : null });
     }
     const logical = out.reduce((a, v) => a + Number(v.logical_bytes), 0);
@@ -2713,7 +2713,7 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     if (!commit) return c.json({ error: 'ref not found', code: 'not_found' }, 404);
     const pw = await import('../vol/prewarm');
     if (!(await pw.hostTakesPrewarm(body.data.host_id))) return c.json({ error: 'the host does not run volume.prewarm (heartbeat volPrewarmV)', code: 'conflict' }, 409);
-    const id = await pw.prewarmVolumeOnHost({ hostId: body.data.host_id, orgId, volumeId: vol.id, commit: refOf(commit), format: Number(vol.volFormat ?? 1) },
+    const id = await pw.prewarmVolumeOnHost({ hostId: body.data.host_id, orgId, volumeId: vol.id, commit: refOf(commit) },
       { force: true, drop: body.data.drop, maxBytes: body.data.max_bytes });
     if (!id) return c.json({ error: 'could not queue volume.prewarm', code: 'unavailable' }, 503);
     await auditRaw({
@@ -2750,58 +2750,6 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       metadata: { target_s: target, effective_s: res.target, host_id: res.hostId, command_id: res.commandId, actor_role: auth?.role ?? 'unknown' },
     }, { sync: true });
     return c.json({ mount_id: res.mountId, override_s: res.override, target_s: res.target, host_id: res.hostId, command_id: res.commandId });
-  })
-
-  // POST /internal/admin/vol/convert {volume, org_id?, host_id?, wait?, verify_only?,
-  // allow_root?, batch_blocks?, parallel?} (vol/convert.ts): convert one format 1
-  // volume to format 2. A host writes recipes and packs for the head image and
-  // verifies every block byte for byte; the control plane then flips vol_format
-  // in one guarded statement (head unchanged, no mount). Idempotent: a converted
-  // volume answers state=converted, a running conversion is joined, a verified
-  // one that was never flipped is flipped. wait returns the host's result (with
-  // the flip's outcome in volume.vol_format). A volume held by anything but
-  // live writers the flip can move, a root disk (unless allow_root) and a
-  // head not yet durable are refused. finish: convert a format 2 volume's
-  // head again (the last step of a live conversion; leaves stored recipes
-  // as they are, verifies every block, flips nothing).
-  .post('/vol/convert', async (c) => {
-    const body = z.object({
-      volume: z.string().min(1).max(128), org_id: z.string().min(1).max(64).optional(), host_id: z.string().min(1).max(64).optional(),
-      wait: z.boolean().default(false), verify_only: z.boolean().default(false), allow_root: z.boolean().default(false),
-      batch_blocks: z.number().int().min(1).max(4096).optional(), parallel: z.number().int().min(1).max(8).optional(),
-      finish: z.boolean().default(false),
-    }).safeParse(await c.req.json().catch(() => ({})));
-    if (!body.success) return c.json({ error: body.error.issues.map((i) => `${i.path.join('.')}: ${i.message}`).join('; '), code: 'bad_request' }, 400);
-    const auth = c.get('auth');
-    const orgId = body.data.org_id ?? auth?.orgId;
-    if (!orgId) return c.json({ error: 'org_id required', code: 'bad_request' }, 400);
-    const { resolveVolume } = await import('../vol/service');
-    const vol = await resolveVolume(orgId, body.data.volume);
-    if (!vol) return c.json({ error: 'volume not found', code: 'not_found' }, 404);
-    const cv = await import('../vol/convert');
-    const started = await cv.startConversion(vol, {
-      hostId: body.data.host_id ?? null, verifyOnly: body.data.verify_only, allowRoot: body.data.allow_root,
-      batchBlocks: body.data.batch_blocks, parallel: body.data.parallel, finish: body.data.finish,
-    });
-    if (!started.ok) return c.json({ error: started.refusal.error, code: started.refusal.code }, started.refusal.status);
-    if (started.state === 'converted' || started.state === 'flipped') {
-      return c.json({ state: started.state, vol_format: started.volFormat, volume_id: vol.id });
-    }
-    await auditRaw({
-      orgId, apiKeyId: auth?.apiKeyId ?? null, action: 'volume.convert.request', resourceType: 'volume', resourceId: vol.id,
-      actorUserId: auth?.userId ?? null, actorType: 'admin_token', status: 'ok',
-      metadata: { host_id: started.hostId, command_id: started.commandId, commit_id: started.commitId, verify_only: body.data.verify_only, finish: body.data.finish, actor_role: auth?.role ?? 'unknown' },
-    }, { sync: true });
-    const base = { volume_id: vol.id, command_id: started.commandId, host_id: started.hostId, commit_id: started.commitId };
-    if (!body.data.wait) return c.json({ ...base, state: started.state }, 202);
-    const { waitForCommand } = await import('./_helpers');
-    const done = await waitForCommand(started.commandId, 600_000);
-    if (!done) return c.json({ ...base, state: 'running' }, 202);
-    // The completion flipped the volume (or did not) before it answered us.
-    const { volumes } = await import('../db/schema');
-    const [after] = await db.select({ f: volumes.volFormat, head: volumes.headCommitId }).from(volumes).where(eq(volumes.id, vol.id)).limit(1);
-    return c.json({ ...base, state: done.status, vol_format: Number(after?.f ?? 1), head_commit_id: after?.head ?? null,
-      ...(done.errorMessage ? { error: done.errorMessage } : {}), result: done.result ?? null }, done.status === 'done' ? 200 : 502);
   })
 
   .get('/vol/legacy', async (c) => {

@@ -231,27 +231,9 @@ export async function withinBudget<T>(upload: string, fallback: T, run: (tx: any
  * is not served.
  */
 export type ChunkServes = { hostId: string; volumeId: string };
-/** Why a host may not ask: the volume is gone, it neither mounts nor gateways it, it is format 1, or its org is not the one the caller expected. */
+/** Why a host may not ask: the volume is gone, it neither mounts nor gateways it, or its org is not the one the caller expected. */
 export class ChunkRefused extends Error {
-  constructor(readonly why: 'missing' | 'denied' | 'format' | 'stale') { super(`chunk catalog refused: ${why}`); }
-}
-
-/**
- * A conversion of the volume running on this host (vol/convert.ts, op
- * volume.gateway.convert): it writes the volume's recipes while the volume is
- * still format 1, through the catalog like any format 2 writer, so its calls
- * are let in (and dedupe against the org's chunks). One probe of
- * host_commands_volume_idx, made only when the volume is not already served
- * as format 2.
- */
-const convertingSql = (s: ChunkServes) => dsql`EXISTS (SELECT 1 FROM host_commands hc
-  WHERE (hc.payload->>'volumeId') = ${s.volumeId} AND hc.op = 'volume.gateway.convert' AND hc.host_id = ${s.hostId}
-    AND hc.status IN ('pending', 'in_progress') AND hc.finished_at IS NULL)`;
-
-/** Whether a conversion of the volume runs on this host (convertingSql). */
-export async function hostConverting(hostId: string, volumeId: string): Promise<boolean> {
-  const [r] = await db.execute(dsql`SELECT ${convertingSql({ hostId, volumeId })} AS ok`) as unknown as Array<{ ok: boolean }>;
-  return !!r?.ok;
+  constructor(readonly why: 'missing' | 'denied' | 'stale') { super(`chunk catalog refused: ${why}`); }
 }
 
 /**
@@ -274,26 +256,23 @@ const holdsSql = (s: ChunkServes) => dsql`(v.gateway_host_id = ${s.hostId}
 
 const servedSql = (orgId: string, s: ChunkServes) => dsql`EXISTS (
   SELECT 1 FROM volumes v WHERE v.id = ${s.volumeId} AND v.org_id = ${orgId}
-     AND CASE WHEN COALESCE(v.vol_format, 1) >= 2 AND ${holdsSql(s)} THEN true ELSE ${convertingSql(s)} END)`;
+     AND v.driver = 'vold' AND ${holdsSql(s)})`;
 
 /** What judgeServed decides from: the volume row, if any, and how this host stands to it. */
-const standingSql = (s: ChunkServes) => dsql`SELECT v.org_id AS org,
-  (CASE WHEN COALESCE(v.vol_format, 1) >= 2 THEN COALESCE(v.vol_format, 1) WHEN ${convertingSql(s)} THEN 2 ELSE 1 END)::int AS format,
-  CASE WHEN ${holdsSql(s)} THEN true ELSE ${convertingSql(s)} END AS served
-  FROM volumes v WHERE v.id = ${s.volumeId}`;
+const standingSql = (s: ChunkServes) => dsql`SELECT v.org_id AS org, ${holdsSql(s)} AS served
+  FROM volumes v WHERE v.id = ${s.volumeId} AND v.driver = 'vold'`;
 
 /** Throws ChunkRefused unless the standing row says this host may ask of this org's volume. */
-function judgeServed(orgId: string, rows: Array<{ org: string; format: number; served: boolean }>): void {
+function judgeServed(orgId: string, rows: Array<{ org: string; served: boolean }>): void {
   const r = rows[0];
   if (!r) throw new ChunkRefused('missing');
   if (!r.served) throw new ChunkRefused('denied');
-  if (r.format < 2) throw new ChunkRefused('format');
   if (r.org !== orgId) throw new ChunkRefused('stale');
 }
 
 /** The check on its own, for a call that has no statement of its own to carry it. */
 async function assertServed(orgId: string, s: ChunkServes): Promise<void> {
-  judgeServed(orgId, await db.execute(standingSql(s)) as unknown as Array<{ org: string; format: number; served: boolean }>);
+  judgeServed(orgId, await db.execute(standingSql(s)) as unknown as Array<{ org: string; served: boolean }>);
 }
 
 export const ChunkClaimBody = z.object({
@@ -547,7 +526,7 @@ const REPORT_FAIL_PAUSE_MS = 200;
  * so the report is not taken, as a report past its budget never was.
  */
 async function standsToReport(orgId: string, s: ChunkServes): Promise<boolean> {
-  const rows = await catalogCall<Array<{ org: string; format: number; served: boolean }> | null>(null, async (_tx, send) => (await send([standingSql(s)]))[0], { callMs: CATALOG_CALL_MS });
+  const rows = await catalogCall<Array<{ org: string; served: boolean }> | null>(null, async (_tx, send) => (await send([standingSql(s)]))[0], { callMs: CATALOG_CALL_MS });
   if (!rows) return false;
   judgeServed(orgId, rows);
   return true;
