@@ -25,6 +25,7 @@ import { restoreFieldsFromRecord, startRestoreFromResult } from '../startRestore
 import { db } from '../db/client';
 import { sandboxes } from '../db/schema';
 import { notifySandbox } from '../sandboxEvents';
+import * as hostCommandPolicy from '../hostCommandPolicy';
 
 let pg: ReturnType<typeof postgres> | null = null;
 let orgId = '';
@@ -200,6 +201,39 @@ describe('the host-reported restore', () => {
     const res = await resP;
     expect(res.status).toBe(200);
     expect(await res.json()).toMatchObject({ id: sandboxId, state: 'running', restore: 'disk_only', ram_restored: false });
+  });
+
+  dbTest('unmounted resident start keeps host disk-only outcome with published memory refs and never speculates held mounts', async () => {
+    // Same control-plane shape as lifecycle.cold_start_reports_ram_lost:
+    // no mounts, current published RAM refs, but the HOST's local snapshot
+    // was downgraded to disk-only. The API cannot read stop-meta.json and
+    // must not invent a memory outcome from those published refs.
+    const sandboxId = await stoppedBox();
+    const generation = '1786663000123-0123456789abcdef0123456789abcdef';
+    const prefix = `snapshots/vms/${sandboxId}/generations/${generation}`;
+    await pg!`UPDATE sandboxes SET
+      snap_refs_bucket = 'platinum-test',
+      snap_refs_rootfs_key = ${`${prefix}/rootfs.manifest`}, snap_refs_rootfs_size = ${2 * 1024 ** 3},
+      snap_refs_mem_key = ${`${prefix}/memory.manifest`}, snap_refs_mem_size = ${512 * 1024 ** 2},
+      snap_refs_sidecar_key = ${`${prefix}/sidecar.tar`}, snap_refs_sidecar_size = 4096,
+      snap_refs_descriptor_key = ${`${prefix}/resume-v2.json`}, snap_refs_descriptor_etag = 'descriptor-etag',
+      snap_refs_generation = ${generation}, snap_refs_uploaded_at = now()
+      WHERE id = ${sandboxId}`;
+    const realPrepare = hostCommandPolicy.prepareHostCommand;
+    const prepare = spyOn(hostCommandPolicy, 'prepareHostCommand').mockImplementation(realPrepare);
+    try {
+      const resP = post(`${sandboxId}/start?wait_for_state=running&wait_timeout_ms=5000`);
+      await hostCompletesStart(sandboxId, { ok: true, restore: 'disk_only', ramRestored: false });
+      const res = await resP;
+      expect(res.status).toBe(200);
+      expect(await res.json()).toMatchObject({ id: sandboxId, state: 'running', restore: 'disk_only', ram_restored: false });
+      expect(prepare).toHaveBeenCalledTimes(1);
+      expect((prepare.mock.calls[0]![1] as { speculativeHeldStart?: boolean } | undefined)?.speculativeHeldStart).not.toBe(true);
+      const [cmd] = await pg!`SELECT payload FROM host_commands WHERE sandbox_id = ${sandboxId} AND op = 'sandbox.start'`;
+      expect(cmd!.payload.snapRefs).toMatchObject({ generation, memManifestKey: `${prefix}/memory.manifest` });
+      expect(cmd!.payload.volMounts ?? []).toEqual([]);
+      expect(await lastStart(sandboxId)).toMatchObject({ restore: 'disk_only', ram_restored: false });
+    } finally { prepare.mockRestore(); }
   });
 
   dbTest('/start does not repeat an earlier start\'s restore', async () => {
