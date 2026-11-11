@@ -20,7 +20,6 @@ import { Platinum } from "@platinum-dev/sdk";
 const client = new Platinum({ url: process.env.PT_API_URL, token: process.env.PT_TOKEN });
 const browser = await client.browsers.create({
   name: "checkout-bot",
-  idle_timeout_minutes: 15, // 0 = never auto-pause
   idempotencyKey: "checkout-bot-2026-11-11",
 });
 console.log(browser.id, browser.cdp_url);
@@ -32,20 +31,19 @@ from platinum import Platinum
 client = Platinum(token=os.environ["PT_TOKEN"], api_url=os.environ["PT_API_URL"])
 browser = client.browsers.create(
     name="checkout-bot",
-    idle_timeout_minutes=15,  # 0 = never auto-pause
     idempotency_key="checkout-bot-2026-11-11",
 )
 print(browser["id"], browser["cdp_url"])
 ```
 ```bash
 # The CLI prints only the CDP URL. It has no idempotency flag.
-pt browser create --name checkout-bot --idle-timeout 15
+pt browser create --name checkout-bot
 ```
 ```curl
 curl -X POST "$PT_API_URL/v1/browsers" -H "Authorization: Bearer $PT_TOKEN" \
   -H "Idempotency-Key: checkout-bot-2026-11-11" \
   -H "Content-Type: application/json" \
-  -d '{"name": "checkout-bot", "idle_timeout_minutes": 15}'
+  -d '{"name": "checkout-bot"}'
 ```
 
 A browser has a fixed size: 2 vCPU, 2048 MB of memory, and 10 GB of disk.
@@ -124,7 +122,11 @@ curl -X POST "$PT_API_URL/v1/browsers/$BROWSER_ID/pause" -H "Authorization: Bear
 curl -X POST "$PT_API_URL/v1/browsers/$BROWSER_ID/resume" -H "Authorization: Bearer $PT_TOKEN"
 ```
 
-A browser with `idle_timeout_minutes` above 0 pauses itself after that many idle minutes.
+### Idle timeout
+
+A browser never pauses by itself by default. It runs, and its sandbox is billed, until you pause or delete it. Pause browsers you are not using.
+
+`idle_timeout_minutes` above 0 pauses the browser after that many idle minutes. The idle timer counts new connections and HTTP requests only. Messages on a CDP connection that is already open do not reset it. A browser in active use over one long connection therefore still pauses when the timer ends, and the connection closes. Connect again with a CDP URL to wake it.
 
 ### What a pause keeps
 

@@ -1342,6 +1342,18 @@ const EaArt = {
     );
     return eaVoxelSvg(cells, 118, [face], 6);
   },
+  // browsers — a globe in the cube's line style: the sphere, its equator and
+  // two parallels, one meridian, and a second meridian edged purple with the
+  // accent dot where it crosses the equator.
+  browser: () => h('svg', { width: 140, height: 96, viewBox: '0 0 140 96', fill: 'none' },
+    h('circle', { cx: 70, cy: 46, r: 38, style: _eaStyle('--ea-left', '--ea-line', 1.5) }),
+    h('path', { d: 'M38 26 Q70 37 102 26', strokeLinecap: 'round', style: _eaStyle(null, '--ea-line-dim', 1.5) }),
+    h('path', { d: 'M32 46 Q70 59 108 46', strokeLinecap: 'round', style: _eaStyle(null, '--ea-line', 1.5) }),
+    h('path', { d: 'M38 66 Q70 77 102 66', strokeLinecap: 'round', style: _eaStyle(null, '--ea-line-dim', 1.5) }),
+    h('ellipse', { cx: 70, cy: 46, rx: 32, ry: 38, style: _eaStyle(null, '--ea-line-dim', 1.5) }),
+    h('ellipse', { cx: 70, cy: 46, rx: 15, ry: 38, style: _eaStyle(null, '--ea-p-line', 1.5) }),
+    h('circle', { cx: 85, cy: 51, r: 3, style: _eaStyle('--ea-accent') }),
+  ),
   // invoices — a receipt slip from the card's half-height slab: line items,
   // a tear line, the total and the accent dot engraved on its top face.
   receipt: () => {
@@ -2045,10 +2057,10 @@ function Sidebar({ tab, onTab, onLogout, me, onSwitchOrg, onCreateOrg, theme, on
     ['Compute', [
       ['sandboxes', 'Sandboxes', 'box'],
       ['templates', 'Templates',     'layers'],
-      ...(me?.features?.browsersEnabled ? [['browsers', 'Browsers', 'globe']] : []),
       // Volumes only when this org has them (me.features.volumes: object storage
       // on the control plane, the same check every /v1/volumes route answers behind).
       ...(volumesOn(me) ? [['volumes', 'Volumes', 'disk']] : []),
+      ...(me?.features?.browsersEnabled ? [['browsers', 'Browsers', 'globe']] : []),
     ]],
     // EXPERIMENTAL apps — its OWN section directly below Compute so it reads as a
     // distinct thing from sandboxes. (At the arch level an app IS just a persistent
