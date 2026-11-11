@@ -22,6 +22,14 @@
       "n": 1,
       "where": "local",
       "source": "same test file, first case: GET /v1/audit?action=sandbox.create.no_capacity&limit=1 as an org owner, before = apps/api/src/api/audit.ts at ebd712ec9"
+    },
+    {
+      "name": "excluded host entries in a rig capacity 503 body (body names resource ram)",
+      "unit": "entries",
+      "after": 0,
+      "n": 1,
+      "where": "bench",
+      "source": "test rig running volgap/integration at 32235b1ab482: POST /v1/sandboxes with ram_mb past every host's free RAM, org API key; the 503 body carried \"resource\":\"ram\" and no excluded_hosts field"
     }
   ],
   "tests": [
@@ -56,6 +64,13 @@
       "result": "pass",
       "detail": "1 pass, 0 fail, 0 skip: a 1c/1766MB create past the one host's 1638 MB limit got 503 code=capacity resource=hosts_unavailable with no host IDs or counters",
       "source": "giga.py run --target localcap --check account.capacity_refusal_hides_hosts, run 20261111T231528-c8140b, local CP built from this commit's apps/api"
+    },
+    {
+      "kind": "giga",
+      "commit": "5d89e39f55916ec01207a5633d58c63c20bbb4b9",
+      "result": "pass",
+      "detail": "account.capacity_refusal_hides_hosts: 1 pass, 0 fail on a test rig (control plane plus two hosts, real S3) running branch volgap/integration at 32235b1ab482, which contains this PR's commits through 5b61695d: a create just past the roomiest host's RAM answered 503 code capacity with a resource, and neither it nor /v1/audit listed hosts.",
+      "source": "PATCH /internal/admin/org-overrides/$ORG {\"set\":{\"tier\":\"t3\"}} (the free per-sandbox cap is below one host); python3 verify/giga/giga.py run --target rig --check account.capacity_refusal_hides_hosts --parallel 1 (run 20261111T233743-7c2997); tier unset after"
     }
   ],
   "not_measured": [
