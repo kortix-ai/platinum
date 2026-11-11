@@ -99,6 +99,8 @@ curl -X POST "$PT_API_URL/v1/sandboxes/$ID/expose" -H "Authorization: Bearer $PT
 
 A private exposure's `url` already includes its token, so open it directly.
 
+Any server behind a preview URL needs the same treatment: `setsid nohup cmd > /tmp/cmd.log 2>&1 < /dev/null &`. Without `setsid` and the redirects it dies when the `exec` call ends.
+
 ## Use preview URLs
 
 ```
