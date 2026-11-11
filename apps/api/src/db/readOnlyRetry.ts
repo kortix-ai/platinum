@@ -274,7 +274,12 @@ export async function recycleSilent(client: any, q: any, since: number, unanswer
     // as an idle one: lostBackends.ts terminates the backend at once, so its statement, uncommitted without its
     // Sync, rolls back, pure reads re-run elsewhere, and a write fails now instead of minutes from now.
     const stuckSend = state === 'active' && r0.wait_event_type === 'Client' && r0.wait_event === 'ClientRead';
-    if (state !== undefined && state !== 'idle' && !stuckSend) {
+    // `idle in transaction` while a statement of that transaction waits here for its answer: the server is done
+    // and waits for us; the statement or its reply was lost (watchTransaction below asks for this check). Prod
+    // 2026-11-11 17:22-18:51: four backends sat so for 220-456 s, two holding row locks, one blocking a request,
+    // and nothing ended them (db.zombie_reap_idle_in_tx is report-only).
+    const idleInTx = state === 'idle in transaction' || state === 'idle in transaction (aborted)';
+    if (state !== undefined && state !== 'idle' && !idleInTx && !stuckSend) {
       silentStats.busy++;
       const wait = r0.wait_event ? `, waiting on ${r0.wait_event_type}/${r0.wait_event}` : '';
       const ran = r0.ms != null ? `, ${r0.ms}ms into` : '';
@@ -528,6 +533,69 @@ function retryingQuery(make: () => any, what: StatementLabel, text?: () => strin
 const READ_ONLY_TX = /\bread\s+only\b/i;
 
 /**
+ * Every statement of a transaction body, watched for an answer that never comes.
+ *
+ * The hedge covers only top-level pure reads, so a statement inside a transaction
+ * whose bytes or reply are lost waited for TCP's retransmit backoff while its
+ * backend sat `idle in transaction` holding what it locked. Prod 2026-11-11
+ * 17:22-18:51, during bursts of packet loss toward the database: four backends
+ * sat so for 220-456 s, two holding row locks, one blocking a request for
+ * volumes, and nothing ended them (db.zombie_reap_idle_in_tx is report-only,
+ * because from the server alone a transaction awaiting S3 looks the same).
+ *
+ * This side knows the difference: only a statement it is awaiting gets checked.
+ * HEDGE_MS after `then`, if it has no answer, recycleSilent runs its usual check
+ * (connection quiet for HEDGE_MS, server reports the backend idle, idle in
+ * transaction, gone, or waiting for the rest of a statement) and ends the socket;
+ * lostBackends.ts then terminates the backend, the transaction rolls back, and
+ * the body's await fails now instead of minutes from now. A slow statement is
+ * `active` on the server and left alone. Armed on `then` only (await uses it):
+ * a `.catch()`-only caller is not watched, rather than watched without knowing
+ * when the statement answered.
+ */
+export function watchTransaction(tx: any, recycle: (q: any, since: number, unanswered: () => boolean) => void): any {
+  const watch = (q: any): any => {
+    if (!q || typeof q.then !== 'function') return q;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let done = false;
+    const settle = () => { done = true; clearTimeout(timer); };
+    const arm = () => {
+      if (timer !== undefined || done) return;
+      const since = performance.now();
+      timer = setTimeout(() => { if (!done) recycle(q, since, () => !done); }, hedge.ms);
+      (timer as any).unref?.();
+    };
+    const p: any = new Proxy(q, {
+      get(target, prop) {
+        const v = Reflect.get(target, prop, target);
+        if (typeof v !== 'function') return v;
+        if (prop === 'then') {
+          return (onOk?: (x: any) => any, onErr?: (e: any) => any) => {
+            arm();
+            return v.call(target, (x: any) => { settle(); return onOk ? onOk(x) : x; },
+              (e: any) => { settle(); if (onErr) return onErr(e); throw e; });
+          };
+        }
+        // .values()/.raw()/... return the query itself: keep handing out the watched one.
+        return (...a: any[]) => { const r = v.apply(target, a); return r === target ? p : r; };
+      },
+    });
+    return p;
+  };
+  return new Proxy(tx, {
+    apply(target, thisArg, args) {
+      const r = Reflect.apply(target, thisArg, args);
+      const [strings] = args;
+      return strings && Array.isArray((strings as any).raw) ? watch(r) : r;
+    },
+    get(target, prop, recv) {
+      if (prop === 'unsafe') return (...a: any[]) => watch(target.unsafe(...a));
+      return Reflect.get(target, prop, recv);
+    },
+  });
+}
+
+/**
  * The transaction's client, watched for its FIRST statement only: when that is
  * `set transaction ... read only` (how drizzle applies accessMode), every
  * statement after it runs read-only. Anything else first, and the transaction
@@ -619,7 +687,8 @@ export function withReadOnlyRetry<T extends Sql<any>>(client: T, opts: { hedge?:
           let readOnly = declared;
           const body = (tx: any, ...a: any[]) => {
             entered = true;
-            return fn(declared ? tx : watchFirstStatement(tx, () => { readOnly = true; }), ...a);
+            const watched = hedges ? watchTransaction(tx, recycle) : tx;
+            return fn(declared ? watched : watchFirstStatement(watched, () => { readOnly = true; }), ...a);
           };
           const call = () => {
             entered = false;

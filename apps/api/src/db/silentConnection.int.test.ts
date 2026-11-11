@@ -125,3 +125,37 @@ dbTest('a connection busy with a slow statement is not ended: the read behind it
     await pg.end({ timeout: 1 });
   }
 }, 15_000);
+
+dbTest('a transaction whose socket goes silent mid-body fails in seconds instead of waiting on TCP, and its backend is not left idle in transaction', async () => {
+  // Prod 2026-11-11 17:22-18:51: four backends idle in transaction for 220-456 s during packet loss toward the
+  // database, two holding row locks; the hedge covers only top-level reads, so nothing ended them.
+  _setHedgeForTests({ ms: 300, maxInFlight: 4, perMinute: 30, checkMs: 2000 });
+  const app = `txsilent-${process.pid}`;
+  const { pg, sockets } = silenceablePool(app, 2);
+  const sql: any = withReadOnlyRetry(pg);
+  try {
+    await Promise.all([sql`SELECT pg_sleep(0.05)`, sql`SELECT pg_sleep(0.05)`]);   // both connections open
+    const t0 = Date.now();
+    let pid = 0;
+    const outcome = quiet(() => sql.begin(async (tx: any) => {
+      const [r] = await tx`SELECT pg_backend_pid() AS pid`;
+      pid = r.pid;
+      for (const s of sockets) s.silent = true;          // whichever socket the transaction holds goes quiet
+      await tx`SELECT 1`;                                 // never reaches the server: it sits idle in transaction
+      return 'committed';
+    })).then((v: unknown) => v, (e: any) => `failed: ${e?.code ?? e?.message ?? e}`);
+    // The check runs on the pool's other connection: let it through once the statement is stuck.
+    await Bun.sleep(150);
+    const held = sockets.find((s) => s.writes > 0 && s.silent);
+    for (const s of sockets) if (s !== held) s.silent = false;
+    const out = await Promise.race([outcome, Bun.sleep(8000).then(() => 'hung' as const)]);
+    expect(out).not.toBe('hung');
+    expect(String(out)).toMatch(/^failed:/);
+    expect(Date.now() - t0).toBeLessThan(5000);
+    expect(silentStats.recycled).toBeGreaterThanOrEqual(1);
+    expect(pid).toBeGreaterThan(0);
+  } finally {
+    _setHedgeForTests(null);
+    await pg.end({ timeout: 1 });
+  }
+}, 20_000);
