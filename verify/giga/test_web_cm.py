@@ -1,0 +1,80 @@
+"""Local oracle tests for checks_web_cm; they do not replace the live check."""
+import pathlib
+import re
+import unittest
+from unittest.mock import Mock, patch
+
+import checks_web_cm as c
+from core import Fail, REGISTRY, Skip
+
+LIB = pathlib.Path(__file__).resolve().parents[2] / "apps/web/lib/cm-links.ts"
+GOOD = ('<meta name="robots" content="noindex, nofollow"/><p>Move the AI Assistant&#x27;s sandboxes to Platinum and compare the cost.</p>'
+        '<a class="pt-btn-primary" href="/dashboard">Start on your own</a>'
+        '<a class="pt-cm-alt" href="mailto:hello@platinum.dev?subject=n8n%20%C3%97%20Platinum&amp;body=x">Or reply to us</a>'
+        '<p>This link is unique to your card: we record that it was opened, nothing else. Privacy</p>')
+
+
+def web(page=(200, {}, GOOD), unknown=(404, {}, "")):
+    def get(url, timeout=30):
+        code, hdrs, body = unknown if url.endswith("/" + c.UNKNOWN_ID) else page
+        return code, hdrs, body, 12.0
+    return get
+
+
+class WebCmQrLink(unittest.TestCase):
+    def run_check(self, api="https://api.platinum.dev", **kw):
+        ctx = Mock(); ctx.t.api = api
+        with patch.object(c, "_get", side_effect=web(**kw)):
+            c.web_cm_qr_link(ctx)
+        return ctx
+
+    def test_registered_as_light_correctness(self):
+        self.assertEqual(REGISTRY["web.cm_qr_link"].kind, "correctness")
+        self.assertEqual(REGISTRY["web.cm_qr_link"].cost, "light")
+
+    def test_the_page_passes_and_records_its_time(self):
+        ctx = self.run_check()
+        ctx.metric.assert_called_with("cm_page_ms", 12.0)
+
+    def test_origin_per_target_and_lane_skips(self):
+        self.assertEqual(c.web_origin("https://api-dev.platinum.dev"), "https://dev.platinum.dev")
+        self.assertEqual(c.web_origin("https://api-staging.platinum.dev"), "https://staging.platinum.dev")
+        with self.assertRaises(Skip):
+            self.run_check(api="https://78.232.61.154")
+
+    def test_the_apex_to_www_hop_is_followed(self):
+        calls = []
+        def get(url, timeout=30):
+            calls.append(url)
+            if url.startswith("https://platinum.dev/"):
+                return 307, {"location": url.replace("https://platinum.dev", "https://www.platinum.dev")}, "", 5.0
+            return (404, {}, "", 5.0) if url.endswith("/" + c.UNKNOWN_ID) else (200, {}, GOOD, 7.0)
+        ctx = Mock(); ctx.t.api = "https://api.platinum.dev"
+        with patch.object(c, "_get", side_effect=get):
+            c.web_cm_qr_link(ctx)
+        self.assertIn("https://www.platinum.dev/cm/" + c.CARD_ID, calls)
+        ctx.metric.assert_called_with("cm_page_ms", 12.0)
+
+    def test_sso_wall_skips(self):
+        with self.assertRaises(Skip):
+            self.run_check(api="https://api-dev.platinum.dev", page=(302, {"location": "https://vercel.com/sso-api?url=x"}, ""))
+
+    def test_a_missing_route_or_an_auto_open_fails(self):
+        with self.assertRaises(Fail):
+            self.run_check(page=(404, {}, ""))
+        with self.assertRaises(Fail):
+            self.run_check(page=(200, {}, GOOD.replace("Start on your own", "Open the email")))
+        with self.assertRaises(Fail):
+            self.run_check(page=(200, {}, GOOD + '<meta http-equiv="refresh" content="0;url=mailto:x">'))
+        with self.assertRaises(Fail):
+            self.run_check(unknown=(200, {}, GOOD))
+
+    def test_card_id_and_offer_match_the_web_app(self):
+        src = LIB.read_text()
+        m = re.search(rf'{c.CARD_ID}: \{{ label: "([^"]+)", offer: "([^"]+)"', src)
+        self.assertIsNotNone(m, f"{c.CARD_ID} is not in {LIB}")
+        self.assertIn(c.MUST[0], m.group(2))
+
+
+if __name__ == "__main__":
+    unittest.main()
