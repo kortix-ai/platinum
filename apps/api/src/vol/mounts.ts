@@ -1575,11 +1575,6 @@ export function mountPlacementForRows(rows: Array<{ fp: string | null; format: n
   return { minVolV: 1, volFingerprint: rows[0]!.fp ?? null, ...(minChunkV ? { minVolChunkV: minChunkV } : {}) };
 }
 
-/** Why a sandbox with these mounts found no host: the create's 503 message. */
-export function volHostRefusal(): string {
-  return 'no capacity on a host that can mount these volumes';
-}
-
 /** Does an already-chosen host satisfy a sandbox's mount requirement? */
 export function hostMeetsVol(host: { volV?: number | null; volConfigFingerprint?: string | null; metadata?: unknown } | null | undefined, needs: VolNeeds): boolean {
   if (needs.minVolV <= 0) return true;
