@@ -49,6 +49,10 @@ Alert-cron (CP `/etc/platinum/alert.env`, `0600`):
 | `PT_ALERT_FAILED_WINDOW_MIN` / `PT_ALERT_FAILED_COUNT` | `5` / `5` | ≥N failed commands in the window → warning |
 | `PT_ALERT_DISK_FULL_PCT` | `90` | `ready` host at ≥N% disk allocation → warning |
 | `PT_ONFAILURE_URL` | lane profile (`/etc/platinum.env`); `alert.env` may override | Optional extra Slack/webhook for the alert-cron or cas-gc unit entering `failed`; Better Stack gets it through `PT_SENTRY_DSN` either way. Never leave an empty line in `alert.env`: it loads later and blanks the profile's value |
+| `PT_ALERT_CHECK_BUDGET_MS` | `40000` | every check must answer within this share of `TimeoutStartSec=60`; a check still running is cancelled |
+| `PT_ALERT_CHECK_CONCURRENCY` | `4` | checks run this many at a time, one connection each, so a slow check delays only itself (#3290) |
+| `PT_ALERT_LAST_GOOD_MAX_AGE_MS` | `900000` | a check that did not answer keeps its last good value this long, so its alert neither vanishes nor pages again |
+| `PT_ALERT_BLIND_RUNS` | `2` | runs in a row with a check that did not answer before `alert_checks_blind` (warning) fires |
 
 ### "Nothing is wrong" vs "nothing was measured"
 
@@ -64,6 +68,24 @@ external monitor (Better Stack) at `https://api.<domain>/health` on a short
 interval and page on non-200 or timeout. The two are complementary, not
 redundant. Do not point the monitor at `PT_HEALTH_PORT`: that endpoint binds
 `127.0.0.1` and is externally unreachable by design.
+
+### "Measured" vs "measured in time" (#3290)
+
+The checks share one 40 s budget. They used to run one at a time on one
+connection, so one slow query delayed every check after it, and the deadline
+cancelled the tail of the list: on prod 2026-11-12, 1 run in 10 lost up to 38 of
+68 checks. A cancelled check read 0, so its alert vanished for a run and paged
+again on the next. Nothing said the checks were blind.
+
+Now:
+- checks run `PT_ALERT_CHECK_CONCURRENCY` at a time;
+- a check that did not answer keeps its last good value for up to 15 min;
+- after 2 runs in a row with a check that did not answer, `alert_checks_blind`
+  (warning) names those checks and the run's slowest ones.
+
+Every run logs `[alert-cron] checks took N s of 40 s, 4 at a time; slowest: …`.
+A check that is slow every run needs its query fixed (`EXPLAIN ANALYZE` it on that
+database), not a bigger budget.
 
 ## Multi-host: it auto-provisions
 
