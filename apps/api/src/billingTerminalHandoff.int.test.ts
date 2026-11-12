@@ -1,7 +1,7 @@
 // Research only: joins the authorized COMMIT handoff to the read-only planner.
 // No financial mutation, route hook, persistent function or production caller.
-// Narrow running/hostless fixture only: fixed end/prices, no root or parked
-// floor. Unsupported modes/resume epochs produce NULL for future fallback;
+// Read-only transition-end/root/floor observation, still fixed test prices.
+// Unsupported generations produce NULL or a failed read for future fallback;
 // missing/finalized watermarks are NOT implementations of their write paths.
 import { beforeAll, afterAll, beforeEach, expect } from 'bun:test';
 import postgres from 'postgres';
@@ -14,9 +14,13 @@ import { withPreparedStatements } from './db/prepare';
 import { terminalReadPlanSQL } from './test/terminalReadPlan';
 import { makeOrg, makeTemplate, makeSandbox, cleanupOrg } from './test/factories';
 import { K, BILLING_CONFIG_LOCK } from './config';
+import { isComputeState } from './billingFinalize';
+import { BILLABLE_COMPUTE_STATES } from './sandboxState';
+import { BUILDER_ORG_ID } from './seedBaker';
 
 let admin: ReturnType<typeof intPg>, org = '', tpl = '';
 let saved: any[] = [];
+let volume = '';
 const ids: string[] = [];
 const keys = [K.BILLING_WRITE_MODE, K.BILLING_RESUME_AT, K.COMPACT_READ_FROM];
 const ending = Date.parse('2026-11-01T00:00:00.000Z');
@@ -25,6 +29,9 @@ beforeAll(async () => {
   if (!isDisposableTestDatabaseUrl(url)) throw new Error('research handoff requires disposable PostgreSQL');
   admin = intPg(4); org = await makeOrg(admin); tpl = await makeTemplate(admin);
   saved = await admin`SELECT * FROM app_config WHERE key=ANY(${keys})`;
+  volume=`research_handoff_${process.pid}`;
+  await admin`INSERT INTO volumes(id,org_id,name,type,driver,kind,state,size_gb,max_bytes,storage_config_fingerprint)
+    VALUES(${volume},${org},${volume},'vol','vold','volume','available',1,1073741824,${'a'.repeat(64)})`;
 });
 beforeEach(async () => {
   if (!admin) return;
@@ -36,6 +43,9 @@ afterAll(async () => {
   await admin`DELETE FROM app_config WHERE key=ANY(${keys})`;
   for (const r of saved) await admin`INSERT INTO app_config(key,value,updated_by,updated_at)
     VALUES (${r.key},${admin.json(r.value)},${r.updated_by},${r.updated_at})`;
+  await admin`DELETE FROM volume_mounts WHERE volume_id=${volume}`;
+  await admin`DELETE FROM volume_billing_intervals WHERE org_id=${org}`;
+  await admin`DELETE FROM volumes WHERE id=${volume}`;
   await admin`DELETE FROM sandbox_billing_watermark WHERE sandbox_id=ANY(${ids})`;
   await admin`DELETE FROM sandboxes WHERE id=ANY(${ids})`;
   await admin`DELETE FROM templates WHERE id=${tpl}`;
@@ -60,18 +70,25 @@ function observedInput(id: string, token: string) {
       'settledThroughMs',trunc(extract(epoch FROM g.settled_through)*1000)))
       FROM billing_usage_segments g WHERE g.sandbox_id=w.sandbox_id AND g.ended_at IS NULL),'[]'::jsonb),
     'boundary',(SELECT value #>> '{}' FROM app_config WHERE key=${K.COMPACT_READ_FROM}),
-    'resumeMs',null
+    'resumeMs',CASE WHEN coalesce((SELECT value #>> '{}' FROM app_config WHERE key=${K.BILLING_RESUME_AT}),'')='' THEN NULL
+      ELSE trunc(extract(epoch FROM (SELECT trim(both '"' FROM value #>> '{}')::timestamptz
+        FROM app_config WHERE key=${K.BILLING_RESUME_AT}))*1000)::bigint END,
+    'sinceMs',trunc(extract(epoch FROM s.billable_since)*1000)::bigint,
+    'rootVolume',EXISTS(SELECT 1 FROM volume_mounts m WHERE m.sandbox_id=w.sandbox_id AND m.mount_path='/')
   ) || current_setting('pt.research_terminal_facts',true)::jsonb
-  FROM sandbox_billing_watermark w WHERE w.sandbox_id=${id} AND w.finalized_at IS NULL
+  FROM sandbox_billing_watermark w JOIN sandboxes s ON s.id=w.sandbox_id WHERE w.sandbox_id=${id} AND w.finalized_at IS NULL
     AND current_setting('pt.committed_audit',true)=${token}
     AND current_setting('pt.research_terminal_lock',true)='true'
     AND current_setting('pt.research_terminal_facts',true)<>''
     AND (SELECT value #>> '{}' FROM app_config WHERE key=${K.BILLING_WRITE_MODE})='accumulators'
-    -- Unsupported generations are classified for fallback, not guessed.
-    AND NOT EXISTS (SELECT 1 FROM app_config WHERE key=${K.BILLING_RESUME_AT})
+    -- Narrow resume parser: invalid calendar dates still fail the read and
+    -- MUST fall back. This is not production Date.parse compatibility.
+    AND (NOT EXISTS (SELECT 1 FROM app_config WHERE key=${K.BILLING_RESUME_AT})
+      OR (SELECT trim(both '"' FROM value #>> '{}') FROM app_config WHERE key=${K.BILLING_RESUME_AT})=''
+      OR (SELECT trim(both '"' FROM value #>> '{}') FROM app_config WHERE key=${K.BILLING_RESUME_AT}) ~ '^20[0-9]{2}-[0-9]{2}-[0-9]{2}T')
     AND EXISTS (SELECT 1 FROM sandboxes WHERE id=${id} AND org_id=${org}))`;
 }
-async function run(db: any, id: string, opts: { refused?: boolean; bodyError?: boolean; tailError?: boolean } = {}) {
+async function run(db: any, id: string, opts: { refused?: boolean; bodyError?: boolean; tailError?: boolean; actualFacts?: boolean } = {}) {
   const token = crypto.randomUUID();
   let done!: Promise<PromiseSettledResult<any>[]>;
   let bodyError: any;
@@ -94,13 +111,23 @@ async function run(db: any, id: string, opts: { refused?: boolean; bodyError?: b
         sql`SELECT set_config('pt.research_terminal_facts','',false)`,
         sql`WITH prev AS MATERIALIZED (SELECT * FROM sandboxes WHERE id=${id} AND org_id=${org}),
           deleted AS (UPDATE sandboxes SET state='deleted',deleted_at=now() WHERE id=${id}
-            AND org_id=${org} AND NOT ${!!opts.refused} RETURNING id)
-          SELECT set_config('pt.research_terminal_facts',jsonb_build_object(
+            AND org_id=${org} AND NOT ${!!opts.refused} RETURNING id,deleted_at)
+          SELECT set_config('pt.research_terminal_facts',(jsonb_build_object(
             'shape',jsonb_build_object('sandboxId',p.id,'orgId',p.org_id,'userId',p.created_by,
               'cpu',p.cpu,'ramMb',p.ram_mb,'diskGb',p.disk_gb),
-            'computeUntil',p.state IN ('running','starting','stopping','resizing'),
-            'endMs',${ending}::bigint,'sinceMs',null,'rootVolume',false,'billStorage',true,'cap',86400,
-            'prices',jsonb_build_object('cpu',7,'ram',3,'storage',11))::text,false)
+            'computeUntil',CASE WHEN ${!!opts.actualFacts} THEN p.state IN (${sql.join(BILLABLE_COMPUTE_STATES.map(state=>sql`${state}`),sql`,`)})
+              AND coalesce(p.metadata->>'pool','')<>'true' AND p.org_id<>${BUILDER_ORG_ID}
+              ELSE p.state IN (${sql.join(BILLABLE_COMPUTE_STATES.map(state=>sql`${state}`),sql`,`)}) END,
+            'endMs',CASE WHEN NOT ${!!opts.actualFacts} THEN ${ending}::bigint
+              WHEN coalesce(p.metadata->>'pool','')='true' OR p.org_id=${BUILDER_ORG_ID} THEN 0
+              WHEN p.state IN (${sql.join(BILLABLE_COMPUTE_STATES.map(state=>sql`${state}`),sql`,`)}) OR p.state IN ('stopped','archived')
+                THEN trunc(extract(epoch FROM d.deleted_at)*1000)::bigint
+              ELSE coalesce(trunc(extract(epoch FROM p.stopped_at)*1000)::bigint,0) END,
+            'billStorage',true,'cap',86400,
+            'prices',jsonb_build_object('cpu',7,'ram',3,'storage',11))
+            || CASE WHEN ${!!opts.actualFacts} THEN CASE WHEN p.state='archived'
+              THEN jsonb_build_object('sinceMs',trunc(extract(epoch FROM p.billable_since)*1000)::bigint) ELSE '{}'::jsonb END
+              ELSE jsonb_build_object('sinceMs',null,'rootVolume',false) END)::text,false)
           FROM prev p JOIN deleted d ON p.id=d.id`,
         ...(opts.bodyError ? [sql`SELECT 1/0`] : []),
       ], { commit: true });
@@ -148,6 +175,44 @@ for (const prepare of [false,true]) {
       await peer.begin(async tx=>{ expect((await tx`SELECT 42 AS n`)[0].n).toBe(42); });
     }));
   }
+  for(const state of ['running','stopping','starting','resizing','stopped','archived','failed-start'] as const) {
+    dbTest(`research terminal handoff: actual ${state} end/floor semantics, prepare=${prepare}`,async()=>fixture(prepare,async db=>{
+      const id=await seed();
+      const stopped=new Date(Date.now()-25000);
+      await admin`UPDATE sandboxes SET state=${state},stopped_at=${stopped},billable_since=now()-interval '20 seconds' WHERE id=${id}`;
+      const [before]=await admin`SELECT * FROM sandboxes WHERE id=${id}`;
+      const r=await run(db,id,{actualFacts:true});
+      expect(r.bodyError).toBeUndefined();
+      expect(r.replies.every(x=>x.status==='fulfilled')).toBe(true);
+      expect(r.input.computeUntil).toBe(isComputeState(state));
+      const [after]=await admin`SELECT deleted_at,billable_since FROM sandboxes WHERE id=${id}`;
+      expect(r.input.endMs).toBe(isComputeState(state)||state==='stopped'||state==='archived'
+        ? after.deleted_at.getTime():stopped.getTime());
+      expect(r.input.sinceMs).toBe((state==='archived'?before.billable_since:after.billable_since)?.getTime()??null);
+      expect(r.plan[0].secs>0).toBe(isComputeState(state));
+    }));
+  }
+  for(const ended of [false,true]) dbTest(`research terminal handoff: root mount excludes disk even ended=${ended}, prepare=${prepare}`,async()=>fixture(prepare,async db=>{
+    const id=await seed();
+    await admin`INSERT INTO volume_mounts(id,volume_id,org_id,sandbox_id,mount_path,unmounted_at)
+      VALUES(${`research_root_${id}`},${volume},${org},${id},'/',${ended?new Date():null})`;
+    const r=await run(db,id,{actualFacts:true});
+    expect(r.input.rootVolume).toBe(true); expect(r.plan[1].diskQty).toBe(0);
+  }));
+  dbTest(`research terminal handoff: pool closes without invented billable interval, prepare=${prepare}`,async()=>fixture(prepare,async db=>{
+    const id=await seed(); await admin`UPDATE sandboxes SET metadata='{"pool":true}'::jsonb WHERE id=${id}`;
+    const r=await run(db,id,{actualFacts:true});
+    expect(r.input.endMs).toBe(0); expect(r.input.computeUntil).toBe(false);
+    expect(r.plan.map(p=>p.secs)).toEqual([0,0]);
+  }));
+  for(const quoted of [false,true]) dbTest(`research terminal handoff: locked resume floor quoted=${quoted}, prepare=${prepare}`,async()=>fixture(prepare,async db=>{
+    const id=await seed();
+    const resume=new Date(ending-15000).toISOString();
+    await admin`INSERT INTO app_config(key,value,updated_by) VALUES(${K.BILLING_RESUME_AT},${admin.json(quoted?JSON.stringify(resume):resume)},'research-handoff')`;
+    const r=await run(db,id);
+    expect(r.replies.every(x=>x.status==='fulfilled')).toBe(true);
+    expect(r.input.resumeMs).toBe(ending-15000); expect(r.plan.map(p=>p.secs)).toEqual([15,15]);
+  }));
   dbTest(`research terminal handoff: twenty queued attempts drain one checkout, prepare=${prepare}`, async () => fixture(prepare, async (db,peer) => {
     const fixtures=await Promise.all(Array.from({length:20},()=>seed()));
     const replies=await Promise.all(fixtures.map(id=>run(db,id)));
