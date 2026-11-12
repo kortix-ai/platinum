@@ -2,13 +2,14 @@
 // convention). Lists every page with its URL and one-line description.
 import { source } from '@/lib/source';
 import { SITE_ORIGIN } from '@/lib/site';
+import { AUTOMATION_POLICY } from '@/lib/agent-discovery';
 
 export const revalidate = false;
 
 export function GET() {
   const pages = source.getPages();
   const lines = ['# Platinum Documentation', '', '> Hardware-isolated sandboxes for AI agents — Cloud Hypervisor microVMs on bare metal.', ''];
-  lines.push(`- [Automation identification and privacy guidance](${SITE_ORIGIN}/automation.md) — Optional software identification and authorized public operator contacts only. Never disclose private account details.`, '');
+  lines.push(`- [Automation identification policy](${SITE_ORIGIN}/automation.md) — ${AUTOMATION_POLICY}`, '');
   for (const p of pages) {
     const desc = (p.data as any).description ? ` — ${(p.data as any).description}` : '';
     lines.push(`- [${p.data.title ?? p.url}](${SITE_ORIGIN}${p.url})${desc}`);

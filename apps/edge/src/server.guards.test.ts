@@ -67,7 +67,7 @@ test('peer gate: the first judgement on every request — before the host parse,
   // HTTP, WebSocket and tunnel requests all enter through fetch(); an outside
   // peer must cost no database query and reach no wake (peerGate.ts).
   const gate = at("if (peerGate.check(srv.requestIP(req)?.address, host) === 'refuse') return notFound('peer-not-trusted');");
-  for (const later of ['const parsed = parseHost(host);', 'isTcpTunnelRequest(req.headers)', 'let route = await routeFromHint(', 'route = await lookup(parsed.shortId);', 'gatePreviewRequest({']) {
+  for (const later of ['const parsed = parseHost(host);', 'isTcpTunnelRequest(req.headers)', 'let route = await routeFromHint(', 'const looked = await lookup(parsed.shortId);', 'gatePreviewRequest({']) {
     expect(gate).toBeLessThan(at(later));
   }
   at('makePeerGate({ mode: process.env.EDGE_PEER_GATE, trusted: process.env.EDGE_TRUSTED_PEERS })');
@@ -75,7 +75,7 @@ test('peer gate: the first judgement on every request — before the host parse,
 });
 
 test('host binding: a route from our own database is refused when it names another host, before the gate can wake it', () => {
-  const lookup = at('route = await lookup(parsed.shortId);');
+  const lookup = at('const looked = await lookup(parsed.shortId);');
   const check = at("hostBindingOf(route.hostId, EDGE_HOST_ID) === 'elsewhere'");
   const refuse = at("if (HOST_CHECK === 'enforce') return notFound('sandbox-not-on-this-host');");
   expect(lookup).toBeLessThan(check);
@@ -86,4 +86,21 @@ test('host binding: a route from our own database is refused when it names anoth
   expect(CODE).toMatch(/SELECT id, internal_ip, exposed_ports, org_id, deleted_at, state, metadata, host_id,/);
   at('hostId: rows[0].host_id ?? null');
   at('const EDGE_HOST_ID = resolveEdgeHostId(process.env);');
+});
+
+test('a database lookup that does not answer in time is a fast 503, before the host check and the gate (#3249)', () => {
+  const lookup = at('const looked = await lookup(parsed.shortId);');
+  const unavailable = at("if (looked === 'unavailable') {");
+  const verdict = at("return edgeVerdict('Route lookup unavailable', 503, 'route-lookup-unavailable', { 'retry-after': '1' });");
+  expect(lookup).toBeLessThan(unavailable);
+  expect(unavailable).toBeLessThan(verdict);
+  expect(verdict).toBeLessThan(at("hostBindingOf(route.hostId, EDGE_HOST_ID) === 'elsewhere'"));
+  expect(verdict).toBeLessThan(at('gatePreviewRequest({'));
+  // Every database read on the request path goes through the bounded lookup.
+  at('const routeLookup = makeRouteLookup<Route>({');
+  at('query: (shortId) => lookupDB(shortId, Date.now()),');
+  expect(CODE.split('lookupDB(').length).toBe(3); // the definition and the one bounded caller
+  // The hint key is the shared one, never the raw env value.
+  at('const HINT_SECRET = resolveRouteHintSecret(process.env);');
+  expect(CODE).not.toContain("const HINT_SECRET = process.env.EDGE_HINT_SECRET");
 });

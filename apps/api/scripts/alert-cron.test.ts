@@ -22,6 +22,7 @@ const cfg: Config = {
   volUnflushedMin: 15, volMergeBacklogMin: 30, volSweepStaleHours: 36, casSweepStaleHours: 48,
   volSaveErrorMin: 15, volSaveStalledMin: 10, volSaveStalledBytes: 1048576, guestUnreachableMisses: 3,
   volRpoTargetS: 60, volRpoPageX: 5,
+  inferenceCheckEnabled: true, inferenceWindowMin: 10, inferenceUnservedMin: 3,
 };
 const zero: Metrics = { stuckProvisioning: 0, stuckStopping: 0, silentHosts: 0, readyHosts: 0, queueBacklog: 0, queueStalled: 0, failedCommands: 0, fullHosts: 0, hostErrorSpike: 0, cordonedOrDiskCrit: 0, recurringFailure: 0, userFacingDenials: 0, fleetSlots: Number.POSITIVE_INFINITY, failedBuilds: 0, staleBackups: 0 };
 
@@ -501,6 +502,8 @@ const CHECK_KEYS = [
   'capacityHostsToBuy', 'capacityCriticalPools', 'capacityPlanAgeSec', 'capacityDetail',
   // A volume mount its host fenced (2026-11-07).
   'volFencedMounts', 'volFencedMountsLong',
+  // Where each host's edge takes its routes from (kortix-ai/platinum#3249, 2026-11-12).
+  'edgeRoutesFromDb', 'edgeRoutesDead', 'edgePreviewFailing',
 ] as const;
 // adoptLegacyAlertState: the one-time copy of the home region's app_config
 // alert state into region_state. Bookkeeping, not a check, and order-free.
@@ -974,6 +977,45 @@ describe('run', () => {
     const alerts = await run(sql, webhookCfg, { ...d, rootDisk: () => ({ path: '/', totalBytes: 17 * GiB, freeBytes: 0.4 * GiB }) });
     expect(alerts.map(a => a.key)).toEqual(['db_unreachable', 'cp_root_disk:cp-1']);
     expect(posts[0].payload.alerts[1].severity).toBe('critical');
+  });
+
+  // 2026-11-11: four inference vendors failed in two weeks and none paged.
+  test('a refused inference vendor pages through run(); never outside production, never on a tick the database is down', async () => {
+    const refused = { key: 'inference_vendor_refused:zen', severity: 'critical' as const, count: 120,
+      message: 'inference vendor zen is out of balance (HTTP 402, seen by the probe).' };
+    let calls = 0;
+    const inference = async (_sql: unknown, c: { windowMin: number; unservedMin: number }) => {
+      calls += 1;
+      expect(c).toEqual({ windowMin: 10, unservedMin: 3 });
+      return [refused];
+    };
+    const { posts, deps: d } = deps();
+    const alerts = await run(makeKeyedSql({ checks: { fleetSlots: { rows: [{ n: 39 }] } } }), webhookCfg, { ...d, inference });
+    expect(alerts.map((a) => a.key)).toEqual(['inference_vendor_refused:zen']);
+    expect(posts[0].payload.severity).toBe('critical');
+    expect(calls).toBe(1);
+
+    const off = await run(makeKeyedSql({ checks: { fleetSlots: { rows: [{ n: 39 }] } } }), { ...webhookCfg, inferenceCheckEnabled: false }, { ...deps().deps, inference });
+    expect(off).toHaveLength(0);
+    const down = await run(makeSql(['fail', 'fail', 'fail'], 'fail'), webhookCfg, { ...deps().deps, inference });
+    expect(down.map((a) => a.key)).toEqual(['db_unreachable']);
+    expect(calls).toBe(1);
+
+    // A check that throws costs only itself.
+    const broken = await run(makeKeyedSql({ checks: { fleetSlots: { rows: [{ n: 39 }] } } }), webhookCfg,
+      { ...deps().deps, inference: async () => { throw new Error('boom'); } });
+    expect(broken).toHaveLength(0);
+  });
+
+  test('the inference checks run in production only, every 10 minutes of traffic, paging from 3 unserved requests', () => {
+    expect(readConfig({ PT_ENV: 'production' }).inferenceCheckEnabled).toBe(true);
+    expect(readConfig({ PT_SENTRY_ENV: 'production' }).inferenceCheckEnabled).toBe(true);
+    expect(readConfig({ PT_ENV: 'staging' }).inferenceCheckEnabled).toBe(false);
+    expect(readConfig({}).inferenceCheckEnabled).toBe(false);
+    expect(readConfig({ PT_ALERT_INFERENCE_FORCE: '1' }).inferenceCheckEnabled).toBe(true);
+    expect(readConfig({}).inferenceWindowMin).toBe(10);
+    expect(readConfig({}).inferenceUnservedMin).toBe(3);
+    expect(readConfig({ PT_ALERT_INFERENCE_WINDOW_MIN: '30', PT_ALERT_INFERENCE_UNSERVED_COUNT: '1' })).toMatchObject({ inferenceWindowMin: 30, inferenceUnservedMin: 1 });
   });
 
   test('all-clear stays silent', async () => {
@@ -1543,5 +1585,34 @@ describe('capacity plan alerts', () => {
 
   test('nothing to buy, nothing critical, fresh plan → no capacity alert', () => {
     expect(run(m({})).filter((x) => x.key.startsWith('capacity_'))).toEqual([]);
+  });
+});
+
+describe('edge route source (kortix-ai/platinum#3249)', () => {
+  // Every prod host's edge answered previews from its own database until
+  // 2026-11-11, because the CP signed no route hint. A PlanetScale reset then
+  // hung two hosts' previews for 17 min. These pin the page for that drift.
+  test('an edge that refuses the route hint is a warning, naming the fix', () => {
+    const a = evaluate({ ...zero, edgeRoutesFromDb: 2, edgeRoutesDead: 0 } as any, cfg);
+    const hit = a.find((x) => x.key === 'edge_routes_from_database');
+    expect(hit?.severity).toBe('warning');
+    expect(hit?.count).toBe(2);
+    expect(hit?.message).toContain('EDGE_HMAC_SECRET');
+    expect(a.find((x) => x.key === 'edge_routes_dead')).toBeUndefined();
+  });
+  test('refused hint and a dead database lookup is critical, and replaces the warning', () => {
+    const a = evaluate({ ...zero, edgeRoutesFromDb: 1, edgeRoutesDead: 1 } as any, cfg);
+    expect(a.find((x) => x.key === 'edge_routes_dead')?.severity).toBe('critical');
+    expect(a.find((x) => x.key === 'edge_routes_from_database')).toBeUndefined();
+  });
+  test('a host edge failing real previews is critical, naming the host-side repair', () => {
+    const a = evaluate({ ...zero, edgePreviewFailing: 1 } as any, cfg);
+    const hit = a.find((x) => x.key === 'edge_preview_failing');
+    expect(hit?.severity).toBe('critical');
+    expect(hit?.message).toContain('platinum-edge-watchdog');
+  });
+  test('hosts on hints raise nothing', () => {
+    const a = evaluate({ ...zero, edgeRoutesFromDb: 0, edgeRoutesDead: 0 } as any, cfg);
+    expect(a.some((x) => x.key.startsWith('edge_routes'))).toBe(false);
   });
 });

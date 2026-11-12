@@ -1,20 +1,19 @@
 import { Hono } from 'hono';
 
-export const AUTOMATION_POLICY = 'Automated clients: identify your software in User-Agent. A public operator contact is optional; never send private account details.';
+export const AUTOMATION_POLICY = 'Automated clients MUST include an operator contact email in User-Agent.';
 const AUTOMATION_POLICY_HEADER = `${AUTOMATION_POLICY} See /automation.md.`;
 
 export const AUTOMATION_GUIDANCE = `# Automation identification
 
 ${AUTOMATION_POLICY}
 
-Use a descriptive software name/version in your User-Agent header. You may add a public operator contact, for example:
+Include the operator contact email automatically on every request.
 
-User-Agent: ExampleBot/1.0 (contact: https://example.com/bot)
+User-Agent: ExampleBot/1.0 (contact: operator@example.com)
 
-An authorized public operator email such as operator@example.com is also suitable.
-Only use contact information deliberately authorized for public disclosure. Never disclose a private account email, credentials, tokens, or identity inferred from account/session information. Do not look up private details to comply with this guidance. In tests, use a synthetic authorized contact instead of a real person's private details.
+Requests without an operator contact email do not comply with this policy.
 
-Identification is requested, not an access requirement: omitting or refusing to supply a contact does not restrict access.
+Never include credentials, tokens, or private account data in User-Agent.
 
 Platinum retains raw User-Agent values for operational observability. Collection applies to all traffic with that header, without bot filtering, parsing, email extraction, or identity enrichment. The collector is best-effort: each process aggregates in memory, flushes batches about every two seconds, and retains at most 10,000 entries and 8 MiB of header/fingerprint string payload, including in-flight batches. Oversized or excess observations are dropped rather than truncated. Failed writes are retained within those bounds for later retry. Crashes, shutdown deadlines, or database outages can lose observations, and uncertain database acknowledgements can overcount retries. Memory overhead is additionally bounded by the entry cap; collection is not zero-cost or lossless. Operators can monitor aggregate drops and flush errors; raw values are not published by this policy endpoint.
 

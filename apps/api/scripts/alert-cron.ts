@@ -28,6 +28,7 @@ import { HOST_HEALTH_KINDS } from '../src/hostHealthKinds';
 import { SAMPLE_CEILING } from '../src/billingSamplerCounters';
 import { ARCHIVED_SETTLE_SECS } from '../src/billingMeter';
 import { BACKUP_ELIGIBLE_RUNTIMES } from '../src/runtimes';
+import { inferenceVendorCheck } from '../src/inferenceVendorHealth';
 
 export type Severity = 'critical' | 'warning';
 
@@ -98,6 +99,12 @@ export interface Config {
   /** vol_rpo_breach: the bounded RPO (vol.rpo_target_s, M0); warn past it, page past volRpoPageX times it. */
   volRpoTargetS: number;
   volRpoPageX: number;
+  /** Inference vendors (src/inferenceVendorHealth.ts): production only, like the fleet check. */
+  inferenceCheckEnabled: boolean;
+  /** Minutes of inference_requests the refusal and unserved checks read. */
+  inferenceWindowMin: number;
+  /** Unserved requests for one model in the window at which inference_unserved pages. */
+  inferenceUnservedMin: number;
   webhookUrl: string;
 }
 
@@ -173,6 +180,18 @@ export function readConfig(env: Record<string, string | undefined> = process.env
     fleetCheckEnabled:
       (env.PT_SENTRY_ENV || env.PT_ENV || env.NODE_ENV || 'dev') === 'production'
       || env.PT_ALERT_FLEET_FORCE === '1',
+    // Inference vendors: production only. Kortix (dev and prod) and every
+    // customer run on prod; the dev and staging CPs hold test keys or none,
+    // which would warn inference_redundancy_lost forever.
+    inferenceCheckEnabled:
+      (env.PT_SENTRY_ENV || env.PT_ENV || env.NODE_ENV || 'dev') === 'production'
+      || env.PT_ALERT_INFERENCE_FORCE === '1',
+    // 10 min: five ticks, so one refused request pages within a tick and a
+    // vendor that recovered stops paging within ten minutes.
+    inferenceWindowMin: num('PT_ALERT_INFERENCE_WINDOW_MIN', 10),
+    // 3: one failed request can be a caller's odd payload on the last vendor;
+    // three for one model in ten minutes is customers seeing 5xx.
+    inferenceUnservedMin: num('PT_ALERT_INFERENCE_UNSERVED_COUNT', 3),
     buildWindowMin: num('PT_ALERT_BUILD_WINDOW_MIN', 30),
     // 1, for the same reason as denials: a failed build is a customer blocked.
     buildFailThreshold: num('PT_ALERT_BUILD_FAIL_COUNT', 1),
@@ -259,6 +278,9 @@ export interface Metrics {
   // Added after the 2026-07-21 archive storm (invisible for 90 min):
   hostErrorSpike: number;   // max error host_events on ANY single host in 5 min
   cordonedOrDiskCrit: number; // hosts CORDONED (disk is now its own metric below)
+  edgeRoutesFromDb: number;   // ready hosts whose edge refused the CP's route hint and asks its own database (#3249)
+  edgeRoutesDead: number;     // ...and whose database lookup gave no answer either: every preview there fails
+  edgePreviewFailing: number; // hosts whose edge failed real previews across several sandboxes in the last 5 min (sandboxProxy edgeFailureWatch)
   diskCritical: number;       // hosts actually >92% disk-used
   // Added 2026-07-25: the SLOW-BLEED shape the spike check structurally cannot
   // see. 684 identical "transfer: Permission denied (publickey)" failures ran
@@ -1826,10 +1848,25 @@ export async function gather(sql: postgres.Sql, cfg: Config, budgetMs = CHECK_BU
           AND h.last_heartbeat > now() - interval '5 minutes' AND e->>'fenced' = 'true'
           AND e->>'fencedSince' IS NOT NULL
           AND (e->>'fencedSince')::timestamptz < now() - make_interval(mins => ${VOL_FENCED_CRIT_MIN})`],
+    // Appended last (CHECK_KEYS in alert-cron.test.ts is positional).
+    // Where each host's edge takes its routes from, as the CP's edge probe saw it
+    // (hostHealth.ts reconcileEdgeRouteSource). `db`: the edge refused this CP's
+    // signed route hint and asked its own database, so every preview on the host
+    // waits on that database. That was every prod host until 2026-11-11, when a
+    // PlanetScale connection reset hung two edges for 17 min (kortix-ai/platinum#3249).
+    ['edgeRoutesFromDb', sql`SELECT count(*)::int AS n FROM hosts
+        WHERE state = 'ready' AND (metadata->>'edgeRouteSource') IN ('db', 'db-unavailable')`],
+    ['edgeRoutesDead', sql`SELECT count(*)::int AS n FROM hosts
+        WHERE state = 'ready' AND (metadata->>'edgeRouteSource') = 'db-unavailable'`],
+    // What users got: a host edge that failed real previews for several
+    // sandboxes in a minute (no response head, or route-lookup-unavailable).
+    // The #3249 outage ran 17 min and was found by a user report.
+    ['edgePreviewFailing', sql`SELECT count(DISTINCT host_id)::int AS n FROM host_events
+        WHERE kind = 'edge_preview_failing' AND ts > now() - interval '5 minutes'`],
   ];
   // fleetSlots defaults to Infinity (inverted metric): a failed/malformed check
   // must degrade to "no capacity alert", never to a false critical.
-  const m: Metrics = { casSweepStaleSec: 0, stuckProvisioning: 0, stuckStopping: 0, silentHosts: 0, cpSamplerStaleSec: 0, queueBacklog: 0, queueStalled: 0, failedCommands: 0, fullHosts: 0, ourDbConns: 0, hostErrorSpike: 0, cordonedOrDiskCrit: 0, diskCritical: 0, recurringFailure: 0, readyHosts: 0, hostVmLoss: 0, userFacingDenials: 0, fleetSlots: Number.POSITIVE_INFINITY, failedBuilds: 0, staleBackups: 0, restorableDestroyed: 0, diskDaysToValve: Number.POSITIVE_INFINITY, cutoverUncoveredRows: 0, cutoverStraddling: 0, segmentInvariantBreaches: 0, writerFenceHits: 0, fenceMissing: 0, billingSampleCeilingPct: 0, billingUnsettledSec: 0, spendGateStaleSec: 0, usageExportRetentionLagSec: 0, usageExportUnprunedAgeSec: 0, volUnflushedStale: 0, volMergeFailed: 0, volMergeBacklogAgeSec: 0, volSweepStaleSec: 0, volSweepStallSec: 0, volSweepVolumes: 0, volSweepPausedSec: 0, volCommitJsonLag: 0, volSweepAborted: 0, volMetaFlushLag: 0, volFastAckPendingStale: 0, volFastAckLost: 0, heavyStalledHosts: 0, casGcStuckHosts: 0, walSlotRetainedMb: 0, walSlotInactiveMin: 0, volLiveSaveStalled: 0, guestUnreachable: 0, chStuckExits: 0, capacityHostsToBuy: 0, capacityCriticalPools: 0, capacityPlanAgeSec: 0 };
+  const m: Metrics = { casSweepStaleSec: 0, stuckProvisioning: 0, stuckStopping: 0, silentHosts: 0, cpSamplerStaleSec: 0, queueBacklog: 0, queueStalled: 0, failedCommands: 0, fullHosts: 0, ourDbConns: 0, hostErrorSpike: 0, cordonedOrDiskCrit: 0, edgeRoutesFromDb: 0, edgeRoutesDead: 0, edgePreviewFailing: 0, diskCritical: 0, recurringFailure: 0, readyHosts: 0, hostVmLoss: 0, userFacingDenials: 0, fleetSlots: Number.POSITIVE_INFINITY, failedBuilds: 0, staleBackups: 0, restorableDestroyed: 0, diskDaysToValve: Number.POSITIVE_INFINITY, cutoverUncoveredRows: 0, cutoverStraddling: 0, segmentInvariantBreaches: 0, writerFenceHits: 0, fenceMissing: 0, billingSampleCeilingPct: 0, billingUnsettledSec: 0, spendGateStaleSec: 0, usageExportRetentionLagSec: 0, usageExportUnprunedAgeSec: 0, volUnflushedStale: 0, volMergeFailed: 0, volMergeBacklogAgeSec: 0, volSweepStaleSec: 0, volSweepStallSec: 0, volSweepVolumes: 0, volSweepPausedSec: 0, volCommitJsonLag: 0, volSweepAborted: 0, volMetaFlushLag: 0, volFastAckPendingStale: 0, volFastAckLost: 0, heavyStalledHosts: 0, casGcStuckHosts: 0, walSlotRetainedMb: 0, walSlotInactiveMin: 0, volLiveSaveStalled: 0, guestUnreachable: 0, chStuckExits: 0, capacityHostsToBuy: 0, capacityCriticalPools: 0, capacityPlanAgeSec: 0 };
   let diskDet = '';
   const failed: CheckKey[] = [];
   let detail = '', destroyed = '', staleBk = '', sweepPaused = '', sweepAborted = '', capDetail = '';
@@ -2196,6 +2233,18 @@ export function evaluate(m: Metrics, cfg: Config, fleetStreak: number = Number.M
   if (m.recurringFailure >= cfg.recurringFailureCount)
     alerts.push({ key: 'recurring_failure', severity: 'warning', count: m.recurringFailure,
       message: `one error class repeated ${m.recurringFailure}× in the last hour fleet-wide — a slow bleed the 5m spike check cannot see; run: SELECT left(message,60), count(*) FROM host_events WHERE severity='error' AND ts > now() - interval '1 hour' GROUP BY 1 ORDER BY 2 DESC LIMIT 5` });
+  if (m.edgePreviewFailing > 0)
+    alerts.push({ key: 'edge_preview_failing', severity: 'critical', count: m.edgePreviewFailing,
+      message: `${m.edgePreviewFailing} host edge(s) failing real previews across several sandboxes in the last 5 min (no response head, or 503 route-lookup-unavailable). `
+        + `The host's edge watchdog restarts a hung edge on its own; if this repeats: journalctl -u platinum-edge-proxy -u platinum-edge-watchdog on the host, then infra/restart-edge-proxy.sh. host_events kind=edge_preview_failing names the host` });
+  if (m.edgeRoutesDead > 0)
+    alerts.push({ key: 'edge_routes_dead', severity: 'critical', count: m.edgeRoutesDead,
+      message: `${m.edgeRoutesDead} host(s): the edge refuses the CP's route hint AND its database lookup gives no answer — every preview there answers 503 route-lookup-unavailable. `
+        + `Check host_events kind=edge_hints_refused; compare EDGE_HMAC_SECRET (and EDGE_HINT_SECRET) between the CP and /etc/platinum/edge-proxy.env` });
+  else if (m.edgeRoutesFromDb > 0)
+    alerts.push({ key: 'edge_routes_from_database', severity: 'warning', count: m.edgeRoutesFromDb,
+      message: `${m.edgeRoutesFromDb} host(s): the edge refuses the CP's route hint, so every preview there waits on a database query from the host (the #3249 outage shape). `
+        + `Compare EDGE_HMAC_SECRET (and EDGE_HINT_SECRET) between the CP and /etc/platinum/edge-proxy.env, then roll the host's edge` });
   if (m.cordonedOrDiskCrit > 0)
     alerts.push({ key: 'host_cordoned', severity: 'critical', count: m.cordonedOrDiskCrit,
       message: `${m.cordonedOrDiskCrit} host(s) cordoned — not taking new work: ${cordonedDetail || 'reason unavailable'}`
@@ -2663,6 +2712,8 @@ export interface RunDeps {
   sleep?: (ms: number) => Promise<void>;
   /** This node's root disk (main() passes statfs('/')); unset = not checked. */
   rootDisk?: () => RootDisk | null;
+  /** The inference vendor checks (main() passes inferenceVendorCheck); unset = not checked. */
+  inference?: (sql: postgres.Sql, cfg: { windowMin: number; unservedMin: number }) => Promise<Alert[]>;
 }
 
 /** Stamp cordonAlertedAt on every ready+cordoned host that has not been
@@ -2904,6 +2955,16 @@ export async function run(sql: postgres.Sql, cfg: Config, deps: RunDeps): Promis
   }
   // The node's own disk, whatever the database said.
   alerts.push(...cpRootDiskAlerts(deps.rootDisk?.() ?? null, (deps.host ?? (() => os.hostname()))()));
+  // Inference vendors (2026-11-11: four vendors failed in two weeks and none
+  // paged). Needs the database for the traffic checks, so only on a tick where
+  // it answered. Never throws: each part degrades on its own.
+  if (deps.inference && cfg.inferenceCheckEnabled && !alerts.some((a) => a.key === 'db_unreachable')) {
+    try {
+      alerts.push(...await deps.inference(sql, { windowMin: cfg.inferenceWindowMin, unservedMin: cfg.inferenceUnservedMin }));
+    } catch (e) {
+      console.error('[alert-cron] inference vendor check failed:', (e as Error)?.message ?? e);
+    }
+  }
   if (alerts.length === 0) return alerts;
 
   // The re-notify gate. db_unreachable bypasses it deliberately: if the DB is
@@ -3042,7 +3103,7 @@ async function main() {
   // main already ignores. The event looked like a live queue fault, and nothing
   // in it pointed at the stale box.
   initObservability({ release: alertCronRelease(process.env.PT_SOURCE_VERSION) });
-  try { await run(sql, cfg, { post: postAlerts, raise: raiseAlerts, rootDisk: () => readRootDisk('/') }); }
+  try { await run(sql, cfg, { post: postAlerts, raise: raiseAlerts, rootDisk: () => readRootDisk('/'), inference: inferenceVendorCheck }); }
   // A throw from sql.end() must not discard a successful run's result.
   finally { try { await sql.end({ timeout: 5 }); } catch {} }
 }
