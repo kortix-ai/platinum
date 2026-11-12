@@ -172,6 +172,9 @@ type UploadOptions struct {
 	// own memory image was gone from the cache 26-57 s after its stop (12 GB
 	// cached -> 4 MB) and every resume past ~10 min read it back from disk.
 	DropReadCache bool
+	// CloneSourceCache enables SHA-verified source-range cache reflinks for
+	// staged memory uploads only. All clone errors retain byte-write fallback.
+	CloneSourceCache bool
 }
 
 // ChunkAndUpload reads localPath, splits it into 1 MiB chunks, uploads
@@ -262,7 +265,7 @@ func ChunkAndUpload(ctx context.Context, s3 S3Uploader, localPath, templateID st
 		producerFills.Add(1)
 	}
 	var primeWG sync.WaitGroup
-	primeSourceCache := func(sha string, data []byte) {
+	primeSourceCache := func(sha string, data []byte, offset int64) {
 		primeWG.Add(1)
 		go func() {
 			defer primeWG.Done()
@@ -279,6 +282,9 @@ func ChunkAndUpload(ctx context.Context, s3 S3Uploader, localPath, templateID st
 			}
 			defer func() { <-primeSlots }()
 			if ctx.Err() != nil {
+				return
+			}
+			if opts.CloneSourceCache && opts.Class == chunkclass.SnapMem && primeSourceRange(sha, data, f, offset) {
 				return
 			}
 			primeLocal(sha, data)
@@ -413,7 +419,7 @@ func ChunkAndUpload(ctx context.Context, s3 S3Uploader, localPath, templateID st
 					// dedupRefreshMaxAge: the HEAD below would hit and skip the
 					// refresh. Same outcome, no round trip. See knownChunks.
 					knownSkips.Add(1)
-					primeSourceCache(sha, data)
+					primeSourceCache(sha, data, int64(idx)*int64(ChunkSize))
 					return
 				}
 				heads.Add(1)
@@ -515,7 +521,7 @@ func ChunkAndUpload(ctx context.Context, s3 S3Uploader, localPath, templateID st
 					// the next round of S3 PUTs). The separate wait group
 					// releases that slot immediately while still ensuring
 					// no cache writer survives ChunkAndUpload's return.
-					primeSourceCache(sha, data)
+					primeSourceCache(sha, data, int64(idx)*int64(ChunkSize))
 					return // already exists
 				}
 			}
@@ -545,7 +551,7 @@ func ChunkAndUpload(ctx context.Context, s3 S3Uploader, localPath, templateID st
 			// This preserves S3 as the only durability and authorization origin.
 			fillProducerCache(sha, body)
 			// Same tracked asynchronous primer for newly-uploaded chunks.
-			primeSourceCache(sha, data)
+			primeSourceCache(sha, data, int64(idx)*int64(ChunkSize))
 		}(i, shaHex, chunk)
 	}
 
