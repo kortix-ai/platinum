@@ -61,6 +61,11 @@ n=20 each): Zen p50 392 ms, 1/20 over 2.5 s; Morph p50 761 ms, 6/20 over 2.5 s
   (`PT_INFERENCE_STREAM_HEADER_TIMEOUT_MS`), on every step but the last;
 - a request, streamed or not, with no response headers in the model's
   `failoverAfterMs` (the voice ids: 2.5 s), on every step but the last.
+- a 400/422 that names a field the vendor does not take ("Extra inputs are
+  not permitted", "unrecognized request argument", …), on every step but the
+  last: that is the vendor's schema, not the caller's request. Zen refused
+  Groq's `reasoning_format` (sent by every Kortix voice step) that Morph
+  ignores; strict vendors (Zen, Google) now get it stripped too.
 
 Other 4xx (400 `context_length_exceeded`, 413, 422) return to the caller at
 once. When every upstream fails, the caller gets the last status with
