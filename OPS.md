@@ -234,13 +234,46 @@ and no minted credential.
 | `SNAPSHOT_SIGNING_SEED_B64` | required for signed snapshots | Ed25519 seed |
 | `PT_SIG_REQUIRED` | 0 | 1 = restore refuses unsigned snapshots |
 | `EDGE_HMAC_SECRET` | required for exposed ports | HMAC for preview-URL tokens |
-| `EDGE_HINT_SECRET` | optional | signs CP→edge route hint (skip-DB fast path) |
+| `EDGE_HINT_SECRET` | derived | signs CP→edge route hints. Unset, both ends derive the key from `EDGE_HMAC_SECRET` (`apps/edge/src/routeHint.ts` `resolveRouteHintSecret`), so hints are on wherever the preview secret is real. Do not set it on a running CP to turn hints on: it also roots every app's git webhook secret (`bootSecrets.ts` `resolveAppsRootSecret`). `PT_EDGE_ROUTE_HINTS=off` on the CP stops signing. |
+| `EDGE_DB_LOOKUP_TIMEOUT_MS` / `EDGE_DB_BREAKER_MS` | 1500 / 5000 | host edge: the longest a database route lookup may take, then how long every lookup answers `503 route-lookup-unavailable` at once while a fresh pool replaces the old one (`apps/edge/src/routeLookup.ts`, #3249) |
 | `PT_HOST_CPU_REFUSE_PCT` | 85 | scheduler refuses new placements on hosts whose host-agent-reported `cpu_used_pct` exceeds this. Hard failsafe distinct from the 20× ticket ceiling — protects users when sold-tickets math allows what the actual CPU can't. Fail-open: hosts without a recent `cpu_used_pct` (old agents, stale heartbeats) are NOT refused. |
 
 ### host edge (`/etc/platinum/edge-proxy.env`)
 
 `render-edge-env.sh` keeps keys it does not own, so a value set here survives
 every roll. Restart the edge after a change (`infra/restart-edge-proxy.sh`).
+
+**Edge watchdog (`platinum-edge-watchdog.timer`).** Every 20 s the host asks
+its own edge, on loopback, to route a sandbox that can never exist
+(`Host: 8000-00000000000000000000000000.…`). That request goes through the
+whole route path: peer gate, Host parse, hint, lookup. Any HTTP answer is
+healthy (`404 no-such-sandbox`, or `503 route-lookup-unavailable` while the
+database is down). No answer within 3 s counts as a failed sample.
+- 3 consecutive failed samples: `infra/scripts/edge-watchdog.sh` restarts
+  `platinum-edge-proxy`. It logs `[edge-watchdog] … restarting`, with the count
+  of established database connections on the host, and alerts through
+  `onfailure-alert.sh` (Better Stack / `PT_ONFAILURE_URL`) as
+  `platinum-edge-watchdog`.
+- It skips an edge unit that is not active (stopped on purpose, or a roll is
+  restarting it) and one that started less than 60 s ago.
+- It restarts at most 3 times in 30 min. Past that it only alerts, every
+  10 min: a fault a restart does not clear needs a person, and a restart loop
+  would hide it.
+
+No control plane and no database are involved, so it still works when both
+are the problem. Every roll, `host-install.sh` and the one-command installer
+install the units and arm the timer.
+
+Why it exists: on 2026-11-11 (#3249) the edge on two eu-west hosts hung every
+routed request for 15 min while its unit stayed active and `GET /` still
+answered. Nothing restarted it until a person did.
+
+Read it with `journalctl -u platinum-edge-watchdog`. A healthy run writes
+nothing (`LogLevelMax=notice`). To pause it during hands-on edge work, run
+`systemctl stop platinum-edge-watchdog.timer`; the next roll re-arms it.
+`host-diagnostics.yml` collects the edge's journal and the watchdog's: the unit
+state, forwarded requests per minute (a hang shows as a gap) and every
+non-request line, redacted.
 
 | Env | Default | What |
 |---|---|---|

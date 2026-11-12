@@ -175,7 +175,7 @@ unaffected. Keys that belong there, and only these:
 | `PT_PUBLIC_API_URL` | `https://us-east.api.platinum.dev` | the origin hosts in this region are told to poll |
 | `PT_CP_PEER_ORIGINS` | `eu-west=https://api.platinum.dev,us-east=https://us-east.api.platinum.dev` | where a wake for a foreign host is sent |
 | `PT_VSOCK_PROXY_CA`, `PT_VSOCK_PROXY_TOKEN` | regional host trust configuration | preserve the local trust bundle and host RPC identity |
-| `EDGE_HINT_SECRET` | matching CP/host regional hint secret | authenticate regional edge route hints |
+| `EDGE_HINT_SECRET` | matching CP/host regional hint secret, or unset (derived from `EDGE_HMAC_SECRET` on both ends) | authenticate regional edge route hints |
 | `PT_SIG_RETIRED_KEYS` | prior public verification keys | preserve old snapshot verification when adopting the canonical signing identity |
 
 Do not set `PT_SENTRY_ENV` per node. It names the lane (`production` in every

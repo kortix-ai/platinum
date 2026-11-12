@@ -502,6 +502,8 @@ const CHECK_KEYS = [
   'capacityHostsToBuy', 'capacityCriticalPools', 'capacityPlanAgeSec', 'capacityDetail',
   // A volume mount its host fenced (2026-11-07).
   'volFencedMounts', 'volFencedMountsLong',
+  // Where each host's edge takes its routes from (kortix-ai/platinum#3249, 2026-11-12).
+  'edgeRoutesFromDb', 'edgeRoutesDead', 'edgePreviewFailing',
 ] as const;
 // adoptLegacyAlertState: the one-time copy of the home region's app_config
 // alert state into region_state. Bookkeeping, not a check, and order-free.
@@ -1583,5 +1585,34 @@ describe('capacity plan alerts', () => {
 
   test('nothing to buy, nothing critical, fresh plan → no capacity alert', () => {
     expect(run(m({})).filter((x) => x.key.startsWith('capacity_'))).toEqual([]);
+  });
+});
+
+describe('edge route source (kortix-ai/platinum#3249)', () => {
+  // Every prod host's edge answered previews from its own database until
+  // 2026-11-11, because the CP signed no route hint. A PlanetScale reset then
+  // hung two hosts' previews for 17 min. These pin the page for that drift.
+  test('an edge that refuses the route hint is a warning, naming the fix', () => {
+    const a = evaluate({ ...zero, edgeRoutesFromDb: 2, edgeRoutesDead: 0 } as any, cfg);
+    const hit = a.find((x) => x.key === 'edge_routes_from_database');
+    expect(hit?.severity).toBe('warning');
+    expect(hit?.count).toBe(2);
+    expect(hit?.message).toContain('EDGE_HMAC_SECRET');
+    expect(a.find((x) => x.key === 'edge_routes_dead')).toBeUndefined();
+  });
+  test('refused hint and a dead database lookup is critical, and replaces the warning', () => {
+    const a = evaluate({ ...zero, edgeRoutesFromDb: 1, edgeRoutesDead: 1 } as any, cfg);
+    expect(a.find((x) => x.key === 'edge_routes_dead')?.severity).toBe('critical');
+    expect(a.find((x) => x.key === 'edge_routes_from_database')).toBeUndefined();
+  });
+  test('a host edge failing real previews is critical, naming the host-side repair', () => {
+    const a = evaluate({ ...zero, edgePreviewFailing: 1 } as any, cfg);
+    const hit = a.find((x) => x.key === 'edge_preview_failing');
+    expect(hit?.severity).toBe('critical');
+    expect(hit?.message).toContain('platinum-edge-watchdog');
+  });
+  test('hosts on hints raise nothing', () => {
+    const a = evaluate({ ...zero, edgeRoutesFromDb: 0, edgeRoutesDead: 0 } as any, cfg);
+    expect(a.some((x) => x.key.startsWith('edge_routes'))).toBe(false);
   });
 });
