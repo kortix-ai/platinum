@@ -132,7 +132,7 @@
     },
     {
       "what": "a real Slack post from production",
-      "why": "CM_SCAN_WEBHOOK_URL (the owner's Slack incoming webhook) is not set for any deployment yet; until it is, a scan logs '[cm-scan] <id> <line>' in the function log and still sends the Vercel Analytics event"
+      "why": "CM_SCAN_WEBHOOK_URL (the owner's Slack incoming webhook) is not set for any deployment yet; until it is, a scan logs one '[cm-scan] gs9yr6 n8n card scanned ...' line in the function log and still sends the Vercel Analytics event"
     }
   ],
   "rollback": "Revert the squash commit; every /cm link then 404s. Once cards are printed, edit the CM_LINKS entry instead of reverting, so a scanned card never lands on a 404.",
