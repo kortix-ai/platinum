@@ -5,12 +5,22 @@ import { and, eq, getTableColumns, is, sql } from 'drizzle-orm';
 import { PgDatabase } from 'drizzle-orm/pg-core';
 import { db } from './db/client';
 import { sandboxes } from './db/schema';
+import { pageAnnotations } from './sandboxInventoryPage';
 
 const { envVars: _env, ...columns } = getTableColumns(sandboxes);
 const prepare = () => db.select(columns).from(sandboxes).where(and(
   eq(sandboxes.id, sql.placeholder('id')), eq(sandboxes.orgId, sql.placeholder('orgId')),
 )).limit(1).prepare('sbx_get_opening_org');
+const prepareAnnotated = () => db.select({ ...columns, ...pageAnnotations() }).from(sandboxes).where(and(
+  eq(sandboxes.id, sql.placeholder('id')), eq(sandboxes.orgId, sql.placeholder('orgId')),
+)).limit(1).prepare('sbx_get_opening_annotations_org');
 let prepared: ReturnType<typeof prepare> | undefined;
+let annotated: ReturnType<typeof prepareAnnotated> | undefined;
+// Weakly associate inputs with the exact source object: never expose projection
+// keys through serializers, and never turn them into a cross-request cache.
+type OpeningAnnotations = Omit<Awaited<ReturnType<ReturnType<typeof prepareAnnotated>['execute']>>[number], keyof typeof columns>;
+const inputs = new WeakMap<object, OpeningAnnotations>();
+export const sandboxGetAnnotations = (row: object) => inputs.get(row);
 // Runtime test doubles need the unprepared path. Keep the runtime guard in a
 // predicate so db's PgDatabase declaration does not narrow to never below.
 const canPrepare = () => is(db, PgDatabase);
@@ -21,8 +31,19 @@ export async function readSandboxGetOpening(orgId: string, id: string) {
     )).limit(1);
     return row as typeof row | undefined;
   }
-  const [row] = await (prepared ??= prepare()).execute({ orgId, id });
-  return row as typeof row | undefined;
+  try {
+    const [answer] = await (annotated ??= prepareAnnotated()).execute({ orgId, id });
+    if (!answer) return undefined;
+    const { __rootInputs, __workInputs, __homeInputs, __scratchInputs, __templateInput, ...row } = answer;
+    inputs.set(row, { __rootInputs, __workInputs, __homeInputs, __scratchInputs, __templateInput });
+    return row;
+  } catch (e) {
+    // A projection failure must not hide the sandbox. The handler's existing
+    // safe, independent lookups still isolate each annotation failure.
+    console.warn('[sandbox_get] annotation opening failed; retrying plain row', (e as Error)?.message);
+    const [row] = await (prepared ??= prepare()).execute({ orgId, id });
+    return row as typeof row | undefined;
+  }
 }
 type Row = Awaited<ReturnType<typeof readSandboxGetOpening>>;
 type Result = { ok: true; row: Row } | { ok: false; error: unknown };
