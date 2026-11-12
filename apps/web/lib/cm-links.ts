@@ -15,24 +15,23 @@
 // headline: the card's own front headline, so the page reads as the card opening (absent for ids with no card yet).
 export type CmLink = { label: string; headline?: string; offer: string; subject: string; body: string };
 
-// "Book a call": the owner's booking page, https only, tagged with the card id so a booking is attributable.
-// CM_BOOKING comes from abm/mail/copy.md (cmlinks.py); the CM_BOOKING_URL env var overrides it. Empty: the page
-// offers the email alone, and nothing reads "or".
-export function cmBookingUrl(id: string, raw: string | undefined = process.env.CM_BOOKING_URL || CM_BOOKING): string | null {
-  return bookingUrl({ utm_source: 'card', utm_content: `cm_${id}` }, raw);
+// "Book a call": the owner's booking page, CM_BOOKING (generated from abm/mail/copy.md by cmlinks.py: the owner's
+// Cal.com "Platinum intro"), overridden by the deployment's CM_BOOKING_URL; never per card. https only, no
+// credentials in it; empty or anything else: no booking link, and the page offers the email alone. Tagged so a
+// booking says where it came from: a card (utm_source=card, utm_content=cm_<id>, like ref=cm_<id> on the dashboard
+// link) or /contact (utm_source=site). A tag the configured URL already carries is kept.
+export function bookingUrl(tags: Record<string, string>, raw: string | undefined = process.env.CM_BOOKING_URL || CM_BOOKING): string | null {
+  const v = (raw ?? '').trim();
+  if (!v) return null;
+  let u: URL;
+  try { u = new URL(v); } catch { return null; }
+  if (u.protocol !== 'https:' || !u.hostname || u.username || u.password) return null;
+  for (const [k, val] of Object.entries(tags)) if (!u.searchParams.has(k)) u.searchParams.set(k, val);
+  return u.toString();
 }
 
-// The same booking page for any other entry point (/contact: utm_source=site), tagged so a booking says where it
-// came from. https only; null when no booking page is configured.
-export function bookingUrl(tags: Record<string, string>, raw: string | undefined = process.env.CM_BOOKING_URL || CM_BOOKING): string | null {
-  if (!raw || !/^https:\/\//.test(raw)) return null;
-  try {
-    const u = new URL(raw);
-    for (const [k, v] of Object.entries(tags)) u.searchParams.set(k, v);
-    return u.toString();
-  } catch {
-    return null;
-  }
+export function cmBookingUrl(id: string, raw: string | undefined = process.env.CM_BOOKING_URL || CM_BOOKING): string | null {
+  return bookingUrl({ utm_source: 'card', utm_content: `cm_${id}` }, raw);
 }
 
 export const CM_EMAIL = 'hello@platinum.dev';
