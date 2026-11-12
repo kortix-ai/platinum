@@ -7,6 +7,7 @@ import (
 	"crypto/sha256"
 	"encoding/binary"
 	"errors"
+	"slices"
 	"sort"
 	"sync"
 	"sync/atomic"
@@ -334,15 +335,27 @@ func groupMembers(n int, at func(int) [32]byte, gi int) []SHA {
 // i'th, holes zero), so that a read of one of them can take its recipe from
 // the bundle of its group. It returns the store's hint generation: hints are
 // dropped when there are too many, and an image hints again when the
-// generation has moved (BundleGen). Cheap: one hash per group.
+// generation has moved (BundleGen). Cheap: one hash per group that holds a
+// block, and a group of holes keeps nothing (a mostly empty image of 64 TiB
+// allocated 2 KiB for each of its million groups).
 func (s *S3Store) HintImage(org string, n int, at func(int) [32]byte) uint64 {
 	type hint struct {
 		k knownKey
 		g *bundleGroup
 	}
-	hints := make([]hint, 0, min(n, 1<<16))
+	var hints []hint
+	var scratch [BundleBlocks]SHA
 	for gi := 0; gi*BundleBlocks < n && len(hints) < bundleHintMax; gi++ {
-		members := groupMembers(n, at, gi)
+		lo, hi := gi*BundleBlocks, min((gi+1)*BundleBlocks, n)
+		present := false
+		for i := lo; i < hi; i++ {
+			scratch[i-lo] = SHA(at(i))
+			present = present || !scratch[i-lo].IsZero()
+		}
+		if !present {
+			continue // no block of the group to hint
+		}
+		members := slices.Clone(scratch[:hi-lo])
 		var g *bundleGroup
 		for _, m := range members {
 			if m.IsZero() {

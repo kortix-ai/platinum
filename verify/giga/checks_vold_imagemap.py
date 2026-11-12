@@ -283,3 +283,52 @@ def base_bin_streamed(ctx):
                     raise Fail("; ".join(bad))
         finally:
             vols.cleanup()
+
+
+def mount_format(ctx, sid, mount_id):
+    """The storage format of the mount's newest generation (its state.json policy; 1 when unset).
+    vold writes state.json indented (json.MarshalIndent), so the field reads `"format": 2`. The pattern
+    holds no quote characters of its own: the script runs inside sh -c '...', where a single quote would
+    end the script and a bare double quote would be dropped."""
+    script = (f"d=$(ls -d {MOUNTS}/{mount_id}/g* 2>/dev/null | sort -V | tail -1); "
+              "grep -oE \"format.: *[0-9]+\" \"$d/state.json\" | head -1")
+    out = g.host_ssh(f"sudo -n sh -c '{script}'", timeout=30, ctx=ctx, sid=sid)
+    m = re.search(r"format.:\s*(\d+)", out)
+    return int(m.group(1)) if m else 1
+
+
+@check("volume.recipe_hints_cold_read", "volume", kind="correctness", cost="heavy")
+def recipe_hints_cold_read(ctx):
+    """A format 2 volume of the 1024 GiB class read cold: 64 files written and committed by one sandbox read
+    back byte for byte in a second, whose mount names the image's blocks to the store (recipe-bundle hints,
+    one group of 64 blocks at a time; a group of holes keeps nothing) before its first read. The volume
+    daemon's peak RSS over the cold read is recorded."""
+    with _VOL:
+        vols = Vols(ctx)
+        try:
+            with TibVolume(ctx, vols, "hints") as tv:
+                sid, _ = ctx.create(volumes={"/data": {"volume": tv.vol}})
+                g.until(lambda: (mount_of(ctx, sid, "/data") or {}).get("state") == "mounted", 120, 1, "/data mounted")
+                mount = mount_of(ctx, sid, "/data")
+                fmt = mount_format(ctx, sid, mount["id"])
+                if fmt != 2:
+                    raise Skip(f"the new volume is format {fmt}; recipe-bundle hints are format 2's")
+                ctx.exec(sid, "mkdir -p /data/h && for i in $(seq 1 64); do head -c 1048576 /dev/urandom > /data/h/f$i; done; "
+                         "cd /data/h && ls | sort | xargs sha256sum | sha256sum | cut -d' ' -f1 > /root/h.sum; sync", timeout_ms=180000)
+                want = ctx.exec(sid, "cat /root/h.sum")[0].strip()
+                code, b, _ = ctx.req("POST", f"/v1/sandboxes/{sid}/volumes/%2Fdata/commit", {"wait": True}, timeout=180)
+                if code != 200:
+                    raise Fail(f"commit -> {code}: {str(b)[:160]}")
+                ctx.delete(sid)
+                rd, _ = ctx.create(volumes={"/data": {"volume": tv.vol, "read_only": True}})
+                g.until(lambda: (mount_of(ctx, rd, "/data") or {}).get("state") == "mounted", 120, 1, "/data mounted read-only")
+                g.host_ssh("sudo -n sh -c 'echo 5 > /proc/$(pgrep -of \"host-agent __vold\")/clear_refs'", timeout=30, ctx=ctx, sid=rd)
+                rss0, _ = vold_rss_kib(ctx, rd)
+                got = ctx.exec(rd, "cd /data/h && ls | sort | xargs sha256sum | sha256sum | cut -d' ' -f1", timeout_ms=180000)[0].strip()
+                _, hwm = vold_rss_kib(ctx, rd)
+                ctx.metric("vold_peak_growth_mib_cold_read_1tib", round((hwm - rss0) / 1024, 1))
+                ctx.note(f"cold read of 64 MiB on a {tv.size >> 30} GiB format 2 volume: vold RSS {rss0 >> 10} MiB, peak {hwm >> 10} MiB")
+                if got != want:
+                    raise Fail(f"the cold mount reads other bytes (wrote {want[:12]}, read {got[:12]})")
+        finally:
+            vols.cleanup()

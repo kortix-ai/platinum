@@ -1,0 +1,106 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "volimg-hint-skip-holes",
+  "pr": 3276,
+  "commit": "8c12e983518069e5dd6986a9da56b9a51a773a59",
+  "claim": "Recipe-bundle hints keep nothing for a group of holes: hinting a 64 TiB image with two blocks per 4 GiB allocates 79 MiB instead of 2058 MiB, and 0 instead of 2052 MiB when empty.",
+  "metrics": [
+    {
+      "name": "allocated by HintImage, 1 TiB image, all holes",
+      "unit": "MiB",
+      "before": 35.52,
+      "after": 0.0,
+      "n": 1,
+      "where": "local",
+      "source": "~/volgap-exp3/final-measure.sh on a scratch Ubuntu 24.04 host: VOLIMG_HINTSCALE_GIB=1024 ./fh-pr3.test and ./fh-pr4.test -test.run ^TestHintImageScale$ (pr3 = e425850fae72, #3275's volimg; pr4 = this commit); HINTSCALE alloc, TotalAlloc delta of one S3Store.HintImage"
+    },
+    {
+      "name": "allocated by HintImage, 1 TiB image with two blocks per 4 GiB segment (512 blocks)",
+      "unit": "MiB",
+      "before": 35.59,
+      "after": 1.16,
+      "n": 1,
+      "where": "local",
+      "source": "VOLIMG_HINTSCALE_GIB=1024 ./fh-pr3.test and ./fh-pr4.test -test.run ^TestHintImageScale$; fill=ext4 alloc"
+    },
+    {
+      "name": "allocated by HintImage, 64 TiB image, all holes",
+      "unit": "MiB",
+      "before": 2051.52,
+      "after": 0.0,
+      "n": 1,
+      "where": "local",
+      "source": "VOLIMG_HINTSCALE_GIB=65536 ./fh-pr3.test and ./fh-pr4.test -test.run ^TestHintImageScale$; fill=empty alloc"
+    },
+    {
+      "name": "allocated by HintImage, 64 TiB image with two blocks per 4 GiB segment (32768 blocks)",
+      "unit": "MiB",
+      "before": 2057.5,
+      "after": 79.35,
+      "n": 1,
+      "where": "local",
+      "source": "VOLIMG_HINTSCALE_GIB=65536 ./fh-pr3.test and ./fh-pr4.test -test.run ^TestHintImageScale$; fill=ext4 alloc"
+    },
+    {
+      "name": "time of one HintImage, 64 TiB image, all holes",
+      "unit": "ms",
+      "before": 1589.4,
+      "after": 762.2,
+      "n": 1,
+      "where": "local",
+      "source": "VOLIMG_HINTSCALE_GIB=65536 ./fh-pr3.test and ./fh-pr4.test -test.run ^TestHintImageScale$; fill=empty time (the loop still asks for every block once: 67 M at() calls)"
+    }
+  ],
+  "tests": [
+    {
+      "id": "hosts/host-agent/internal/volimg/bundlehint_test.go::TestHintImageHoleGroupsKeepNothing",
+      "kind": "unit",
+      "command": "cd ~/volgap-exp3/pr4/hosts/host-agent && go test -count=1 -run '^TestHintImageHoleGroupsKeepNothing$' -v ./internal/volimg/ (and the same test copied into pr3, #3275)",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "On #3275 (e425850fae72): bundlehint_test.go:56: hinting a 1 TiB image of 512 blocks allocated 35.6 MiB, want under 2 / --- FAIL: TestHintImageHoleGroupsKeepNothing. With the change: PASS (1.2 MiB)."
+    },
+    {
+      "id": "hosts/host-agent/internal/volimg (the package's suite under -race, as the go-volimg lane runs it)",
+      "kind": "integration",
+      "command": "cd ~/volgap-exp3/pr4/hosts/host-agent && GOMAXPROCS=4 go test -count=1 -race -timeout 18m ./internal/volimg/ (ok in 998 s)",
+      "result": "pass",
+      "fails_without_change": false
+    },
+    {
+      "id": "verify/giga/checks_vold_imagemap.py::volume.recipe_hints_cold_read",
+      "kind": "giga",
+      "command": "on the rig control plane, with both sandbox hosts running this branch and the target's admin token: GIGA_TARGETS=targets.json python3 verify/giga/giga.py run --target rig --check volume.recipe_hints_cold_read --parallel 1",
+      "result": "pending",
+      "fails_without_change": false
+    }
+  ],
+  "eval": [
+    {
+      "kind": "ci",
+      "commit": "eae39582ff003277fa5344ababa2a621fa08d896",
+      "result": "pass",
+      "detail": "The Tests workflow on this PR's head: the three go-volimg jobs (bundle, chunk, rest) ran internal/volimg under -race and passed, and go (hosts/host-agent) passed.",
+      "source": "gh pr checks 3276 --repo kortix-ai/platinum (Tests run 43185441989 on eae39582f: go-volimg bundle, chunk and rest, go (hosts/host-agent), infra-sh and test-guards success)"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "volume.recipe_hints_cold_read on the test rig",
+      "why": "the rig's sandbox hosts run a combined build without this branch; the check runs once the rig is rolled to a build that has it"
+    },
+    {
+      "what": "the giga check against a host without the change",
+      "why": "it checks a cold read's bytes, the same on either build; the allocation it records is measured locally by TestHintImageScale"
+    },
+    {
+      "what": "live-dev eval and the pre-prod gate run",
+      "why": "not deployed: the owner merges and deploys"
+    }
+  ],
+  "rollback": "Revert this PR. Nothing persisted changes: hints live in the store's memory, and the groups that hold blocks are hinted as before.",
+  "links": [
+    "https://github.com/kortix-ai/platinum/pull/3276",
+    "hosts/host-agent/internal/volimg/bundle.go"
+  ]
+}
