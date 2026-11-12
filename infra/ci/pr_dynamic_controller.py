@@ -81,9 +81,32 @@ REGRESS_RECENT_H = 48
 REGRESS_INFLIGHT = 5
 
 
-def regress_room(prs, states):
-    """How many more regress heads may be submitted now: REGRESS_INFLIGHT less those pending on the lane."""
-    return REGRESS_INFLIGHT - sum(1 for p in prs if mode(p) == "regress" and states.get(p["head"]["sha"]) == "pending")
+def regress_room(prs, states, bench_state=None):
+    """How many more regress heads may be submitted now: REGRESS_INFLIGHT less those pending on the lane.
+    bench_state(sha), when given, narrows "pending" to heads the bench is actually queuing or running: a head whose
+    run ended in an error waits for its re-submit and holds no lane slot. 2026-11-12 17:17-19:10: heads looping on a
+    stale merge (each run an error, each re-submit the same merge) kept room at 0, and every new regress head,
+    #3293 #3296 #3297 among them, sat "held" behind them. An unreadable bench state counts as in flight, as before."""
+    def holds(p):
+        if mode(p) != "regress" or states.get(p["head"]["sha"]) != "pending":
+            return False
+        return bench_state is None or bench_state(p["head"]["sha"]) in ("queued", "running", None)
+    return REGRESS_INFLIGHT - sum(1 for p in prs if holds(p))
+
+
+class MemoBench:
+    """The bench with status() read once per pass: the room count and handle() ask about the same heads."""
+
+    def __init__(self, bench):
+        self._bench, self._status = bench, {}
+
+    def status(self, sha):
+        if sha not in self._status:
+            self._status[sha] = self._bench.status(sha)
+        return self._status[sha]
+
+    def __getattr__(self, name):
+        return getattr(self._bench, name)
 
 
 def may_submit(pr, now, room, committed_at=None):
@@ -766,7 +789,13 @@ def main():
             except Exception as e:
                 bad += 1
                 print(f"#{pr['number']}: status unreadable: {type(e).__name__}: {e}")
-        room = regress_room(prs, states)
+        bench = MemoBench(bench)
+        def bench_state(sha):
+            try:
+                return (bench.status(sha) or {}).get("state")
+            except Exception:
+                return None  # unreadable: counted as in flight
+        room = regress_room(prs, states, bench_state)
         # First come, first served: the PR that has waited longest gets a freed slot first. Newest-first starved
         # a PR that stopped moving (#3162, 2026-11-09, behind three newer PRs for 20 min).
         for pr in sorted(prs, key=lambda p: p.get("updated_at") or ""):

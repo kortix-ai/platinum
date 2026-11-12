@@ -267,6 +267,39 @@ class FollowsBenchHeads(unittest.TestCase):
             self.assertEqual((b.submitted, g.posted), ([], []))
 
 
+class RegressRoomBenchAware(unittest.TestCase):
+    """2026-11-12: heads looping on a stale merge (bench error, waiting for re-submit) held every regress slot."""
+
+    def prs(self, n):
+        return [{"number": i, "title": "fix(x): y", "labels": [{"name": "ready-for-test"}], "head": {"sha": f"{i:040x}"}}
+                for i in range(1, n + 1)]
+
+    def test_an_error_head_holds_no_slot(self):
+        prs = self.prs(5)
+        states = {p["head"]["sha"]: "pending" for p in prs}
+        self.assertEqual(pdc.regress_room(prs, states), 0)                          # the old count
+        bench = {p["head"]["sha"]: ("error" if i < 3 else "running") for i, p in enumerate(prs)}
+        self.assertEqual(pdc.regress_room(prs, states, bench.get), pdc.REGRESS_INFLIGHT - 2)
+
+    def test_queued_running_and_unreadable_still_hold(self):
+        prs = self.prs(3)
+        states = {p["head"]["sha"]: "pending" for p in prs}
+        bench = dict(zip([p["head"]["sha"] for p in prs], ["queued", "running", None]))
+        self.assertEqual(pdc.regress_room(prs, states, bench.get), pdc.REGRESS_INFLIGHT - 3)
+
+    def test_memo_bench_reads_each_status_once(self):
+        calls = []
+        class B:
+            def status(self, sha):
+                calls.append(sha); return {"state": "queued"}
+            def submit(self, *a):
+                return "ok"
+        m = pdc.MemoBench(B())
+        m.status("a"); m.status("a"); m.status("b")
+        self.assertEqual(calls, ["a", "b"])
+        self.assertEqual(m.submit(1), "ok")
+
+
 class DecideGate(unittest.TestCase):
     def test_no_status_submits(self):
         self.assertEqual(pdc.decide_gate(None, None, SHA, NOW)[:2], ("submit", "pending"))
