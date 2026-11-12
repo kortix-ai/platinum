@@ -41,7 +41,7 @@ const paramCount = (sql: string) => Math.max(0, ...[...sql.matchAll(/\$(\d+)/g)]
  */
 export function startFakePostgres(
   answer: (sql: string, params: (string | null)[]) => Answer,
-  opts: { hangIf?: (sql: string, params: (string | null)[]) => boolean } = {},
+  opts: { hangIf?: (sql: string, params: (string | null)[]) => boolean; port?: number } = {},
 ): { port: number; queries: { sql: string; params: (string | null)[] }[]; hung: () => number; stop: () => void } {
   let hungConns = 0;
   const queries: { sql: string; params: (string | null)[] }[] = [];
@@ -98,7 +98,7 @@ export function startFakePostgres(
     }
   };
   const listener: TCPSocketListener<St> = Bun.listen<St>({
-    hostname: '127.0.0.1', port: 0,
+    hostname: '127.0.0.1', port: opts.port ?? 0,   // a fixed port: verify/edge-fakepg.ts stands in for a host edge's database
     socket: {
       open(s) { s.data = { buf: new Uint8Array(), started: false, sql: '', params: [] }; },
       data(s, chunk) {

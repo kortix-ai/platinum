@@ -669,6 +669,11 @@ export interface GatherResult {
    *  check silently re-points every later value at the wrong metric and the
    *  suite keeps passing while asserting nonsense. */
   keys: CheckKey[];
+  /** Each check's own time in ms, from the moment it got a connection to the
+   *  moment it settled (or was cancelled). 0 for a check that never started. */
+  checkMs: Partial<Record<CheckKey, number>>;
+  /** Wall time of the whole gather, ms. */
+  elapsedMs: number;
 }
 
 // SEGMENT_CHECK_WINDOW: the billing-segment checks (cutoverStraddling,
@@ -692,6 +697,71 @@ export function withinBudget<T>(q: Promise<T> & { cancel?: () => unknown }, dead
     }, Math.max(0, deadlineAt - Date.now()));
     q.then((v) => { clearTimeout(timer); resolve(v); }, (e) => { clearTimeout(timer); reject(e); });
   });
+}
+
+/** How many checks run at once, each on its own connection (kortix-ai/platinum#3290).
+ *
+ *  It was 1. Every check then queued behind the one before it, so ONE slow query
+ *  delayed every check after it, and the run's deadline cancelled the tail of the
+ *  list. On prod 2026-11-12 one gather took 42.2 s against the 40 s budget:
+ *  billingUnsettledSec alone took 11-28 s, I/O bound on ~18k page reads.
+ *  1 run in 10 then cancelled up to 38 checks, the edge checks among them, which
+ *  broke the rule this file is built on: a bad check degrades only ITSELF.
+ *  With 4, a slow check holds one connection and the others keep moving. */
+export const CHECK_CONCURRENCY = Math.max(1, Math.floor(Number(process.env.PT_ALERT_CHECK_CONCURRENCY ?? 4)) || 4);
+
+/** Run `checks` at most `concurrency` at a time, in order, all inside one
+ *  deadline. A check starts only when a slot frees, and postgres.js sends a query
+ *  only when it is first awaited, so a check that never starts never reaches the
+ *  database. Returns each settlement and each check's own time.
+ *
+ *  A check still waiting for a slot at the deadline is failed without being sent.
+ *  If it is a plain promise (already running, as in tests), its result is
+ *  swallowed so a late rejection is never unhandled. */
+export async function settleChecks<T>(
+  checks: [string, Promise<T> & { cancel?: () => unknown }][],
+  deadlineAt: number,
+  concurrency: number = CHECK_CONCURRENCY,
+  now: () => number = Date.now,
+): Promise<{ settled: PromiseSettledResult<T>[]; ms: number[] }> {
+  const settled: PromiseSettledResult<T>[] = new Array(checks.length);
+  const ms: number[] = new Array(checks.length).fill(0);
+  // A plain promise is already running and may reject while it waits for a slot.
+  // Mark it handled now, in this tick: Bun treats an unhandled rejection as fatal,
+  // which would end the run with zero alerts (see run()'s ordering note). Never
+  // do this to a postgres.js query: .catch() would send it at once.
+  for (const [, q] of checks) if (typeof (q as any).execute !== 'function') Promise.resolve(q).catch(() => {});
+  let next = 0;
+  const worker = async () => {
+    for (;;) {
+      const i = next++;
+      if (i >= checks.length) return;
+      const [key, q] = checks[i];
+      if (now() >= deadlineAt) {
+        settled[i] = { status: 'rejected', reason: new Error(`check ${key} never got a connection before the run's check deadline (not sent)`) };
+        continue;
+      }
+      const t0 = now();
+      try {
+        settled[i] = { status: 'fulfilled', value: await withinBudget(q, deadlineAt, key) };
+      } catch (e) {
+        settled[i] = { status: 'rejected', reason: e };
+      }
+      ms[i] = now() - t0;
+    }
+  };
+  await Promise.all(Array.from({ length: Math.max(1, Math.min(concurrency, checks.length)) }, worker));
+  return { settled, ms };
+}
+
+/** The `n` slowest checks of a run, slowest first, as 'key=12.3s'. */
+export function slowestChecks(checkMs: Partial<Record<string, number>>, n = 5): string {
+  return Object.entries(checkMs)
+    .filter(([, v]) => typeof v === 'number' && v > 0)
+    .sort((a, b) => (b[1] as number) - (a[1] as number))
+    .slice(0, n)
+    .map(([k, v]) => `${k}=${((v as number) / 1000).toFixed(1)}s`)
+    .join(' ');
 }
 
 export async function gather(sql: postgres.Sql, cfg: Config, budgetMs = CHECK_BUDGET_MS): Promise<GatherResult> {
@@ -1870,11 +1940,16 @@ export async function gather(sql: postgres.Sql, cfg: Config, budgetMs = CHECK_BU
   let diskDet = '';
   const failed: CheckKey[] = [];
   let detail = '', destroyed = '', staleBk = '', sweepPaused = '', sweepAborted = '', capDetail = '';
-  // Every check shares one run budget, attached in this same tick (see run()'s
+  // Every check shares one run budget, settled in this same tick (see run()'s
   // ordering note): a check still unanswered at the deadline is cancelled and
-  // counted failed, so the rest of the run still evaluates and delivers.
-  const deadlineAt = Date.now() + budgetMs;
-  const settled = await Promise.allSettled(checks.map(([key, q]) => withinBudget(q, deadlineAt, key)));
+  // counted failed, so the rest of the run still evaluates and delivers. They
+  // run CHECK_CONCURRENCY at a time, so one slow check delays only itself (#3290).
+  const startedAt = Date.now();
+  const deadlineAt = startedAt + budgetMs;
+  const { settled, ms } = await settleChecks(checks, deadlineAt);
+  const elapsedMs = Date.now() - startedAt;
+  const checkMs: Partial<Record<CheckKey, number>> = {};
+  checks.forEach(([key], i) => { checkMs[key] = ms[i]; });
   settled.forEach((r, i) => {
     const key = checks[i][0];
     if (r.status === 'fulfilled') {
@@ -1906,7 +1981,7 @@ export async function gather(sql: postgres.Sql, cfg: Config, budgetMs = CHECK_BU
       console.error(`[alert-cron] check ${key} failed:`, (r.reason as any)?.message ?? r.reason);
     }
   });
-  return { metrics: m, failed, total: checks.length, cordonedDetail: detail, destroyedDetail: destroyed, staleBackupDetail: staleBk, diskTrendDetail: diskDet, volSweepPausedDetail: sweepPaused, volSweepAbortedDetail: sweepAborted, capacityDetail: capDetail, keys: checks.map((c) => c[0]) };
+  return { metrics: m, failed, total: checks.length, cordonedDetail: detail, destroyedDetail: destroyed, staleBackupDetail: staleBk, diskTrendDetail: diskDet, volSweepPausedDetail: sweepPaused, volSweepAbortedDetail: sweepAborted, capacityDetail: capDetail, keys: checks.map((c) => c[0]), checkMs, elapsedMs };
 }
 
 // Where alert-cron keeps its own bookkeeping, and why it moved.
@@ -1978,6 +2053,113 @@ export async function bumpFleetStreak(sql: postgres.Sql, breached: boolean, cfg:
     console.error('[alert-cron] fleet streak state failed:', (e as any)?.message ?? e);
     return cfg.fleetBreachTicks;
   }
+}
+
+// ── A check that did not answer (kortix-ai/platinum#3290) ──────────────────────
+//
+// A failed check used to read as its default, 0 for most metrics. So for one run
+// its alert vanished, the re-notify gate (decideDeliveries) forgot it, and the
+// next run paged it again as new: edge_routes_from_database paged twice on
+// 2026-11-12 14:18 → 14:22 that way. Worse, nothing said the checks were blind:
+// gather() logged `failed=38/68` and no alert fired.
+//
+// Now a check that did not answer keeps its own last good value for up to
+// LAST_GOOD_MAX_AGE_MS, so its alert stays exactly as it was. Past that it reads
+// its default again, and by then alert_checks_blind has said which checks are
+// blind and why.
+
+/** How long a check's last good value may stand in for a run it did not answer. */
+export const LAST_GOOD_MAX_AGE_MS = Number(process.env.PT_ALERT_LAST_GOOD_MAX_AGE_MS ?? 15 * 60_000);
+/** Consecutive runs with a check that did not answer before alert_checks_blind fires.
+ *  2, not 1: a control-plane deploy swaps the process mid-run and blinds one run. */
+export const BLIND_RUNS = Math.max(1, Number(process.env.PT_ALERT_BLIND_RUNS ?? 2) || 2);
+
+export type LastGood = Partial<Record<keyof Metrics, { v: number; at: number }>>;
+
+/** Pure. For each failed numeric check with a last good value younger than
+ *  maxAgeMs, write that value into `metrics`. Returns the keys it filled. A
+ *  non-finite value (fleetSlots, diskDaysToValve default to Infinity) is never
+ *  stored, so those keep their safe default. */
+export function fillFromLastGood(metrics: Metrics, failed: string[], last: LastGood, nowMs: number,
+                                 maxAgeMs: number = LAST_GOOD_MAX_AGE_MS): string[] {
+  const filled: string[] = [];
+  for (const k of failed) {
+    if (!(k in metrics)) continue;                       // a detail string, not a metric
+    const e = last[k as keyof Metrics];
+    if (!e || typeof e.v !== 'number' || !Number.isFinite(e.v) || nowMs - e.at > maxAgeMs) continue;
+    (metrics as any)[k] = e.v;
+    filled.push(k);
+  }
+  return filled;
+}
+
+/** Pure. The next last-good map: every numeric check that answered this run, at nowMs. */
+export function nextLastGood(metrics: Metrics, failed: string[], prev: LastGood, nowMs: number): LastGood {
+  const out: LastGood = { ...prev };
+  const bad = new Set(failed);
+  for (const [k, v] of Object.entries(metrics)) {
+    if (bad.has(k) || typeof v !== 'number' || !Number.isFinite(v)) continue;
+    out[k as keyof Metrics] = { v, at: nowMs };
+  }
+  return out;
+}
+
+export async function loadLastGood(sql: postgres.Sql): Promise<LastGood> {
+  try {
+    const rows = await sql`SELECT value FROM region_state WHERE key = 'alert.last_good_metrics'`;
+    const v = (rows as any)?.[0]?.value;
+    return v && typeof v === 'object' ? v : {};
+  } catch (e) {
+    console.error('[alert-cron] last-good metrics unreadable, failed checks read their default:', (e as Error)?.message ?? e);
+    return {};
+  }
+}
+
+export async function saveLastGood(sql: postgres.Sql, state: LastGood): Promise<void> {
+  try {
+    await sql`INSERT INTO region_state (key, value, updated_by)
+      VALUES ('alert.last_good_metrics', ${sql.json(state as any)}, 'alert-cron')
+      ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = now(), updated_by = 'alert-cron'`;
+  } catch (e) {
+    console.error('[alert-cron] could not persist last-good metrics:', (e as Error)?.message ?? e);
+  }
+}
+
+/** Consecutive runs with at least one check that did not answer. Same upsert as
+ *  bumpFleetStreak; on a state failure returns BLIND_RUNS, toward alerting. */
+export async function bumpBlindStreak(sql: postgres.Sql, blind: boolean): Promise<number> {
+  try {
+    const rows = await sql`INSERT INTO region_state (key, value, updated_by)
+      VALUES ('alert.checks_blind_streak', jsonb_build_object('streak', ${blind ? 1 : 0}::int), 'alert-cron')
+      ON CONFLICT (key) DO UPDATE
+        SET value = jsonb_build_object('streak',
+              CASE WHEN ${blind} THEN COALESCE((region_state.value->>'streak')::int, 0) + 1 ELSE 0 END),
+            updated_at = now(), updated_by = 'alert-cron'
+      RETURNING (value->>'streak')::int AS n`;
+    const n = (rows as any)?.[0]?.n;
+    return typeof n === 'number' ? n : BLIND_RUNS;
+  } catch (e) {
+    console.error('[alert-cron] blind streak state failed:', (e as any)?.message ?? e);
+    return BLIND_RUNS;
+  }
+}
+
+/** Pure. alert_checks_blind once `streak` consecutive runs had a check that did
+ *  not answer. Names the blind checks and the run's slowest checks, because the
+ *  slow one is usually the cause and the page must say where to look. */
+export function checksBlindAlert(failed: string[], total: number, streak: number, slowest: string, filled: string[],
+                                 budgetMs: number = CHECK_BUDGET_MS, concurrency: number = CHECK_CONCURRENCY,
+                                 runs: number = BLIND_RUNS): Alert[] {
+  if (failed.length === 0 || streak < runs) return [];
+  const names = failed.slice(0, 8).join(', ') + (failed.length > 8 ? `, +${failed.length - 8} more` : '');
+  return [{
+    key: 'alert_checks_blind', severity: 'warning', count: failed.length,
+    message: `alert-cron: ${failed.length} of ${total} checks did not answer on ${streak} runs in a row (${names}). `
+      + `${filled.length} of them stand in with their last good value (up to ${Math.round(LAST_GOOD_MAX_AGE_MS / 60_000)} min old); `
+      + `past that they read 0 and their alerts go quiet. Slowest checks this run: ${slowest || 'none recorded'}. `
+      + `Budget ${Math.round(budgetMs / 1000)} s, ${concurrency} checks at a time (PT_ALERT_CHECK_BUDGET_MS, PT_ALERT_CHECK_CONCURRENCY). `
+      + `A check that is slow every run needs its query fixed (EXPLAIN ANALYZE it on this database), not a bigger budget.`,
+  }];
 }
 
 // Pure: metrics + config → the alerts that should fire. fleetStreak = how many
@@ -2920,18 +3102,21 @@ export async function run(sql: postgres.Sql, cfg: Config, deps: RunDeps): Promis
   let alerts: Alert[];
   const probe = () => (deps.sleep ? probeDbWithRetry(sql, 3, 2000, deps.sleep) : probeDbWithRetry(sql));
   // Probe FIRST, strictly BEFORE the checks array is built. The ordering is
-  // load-bearing: checks[] holds 7 live `sql` tagged templates, and they are
-  // constructed and handed to Promise.allSettled in the SAME tick. If an await
-  // (the probe or a retry sleep) were ever inserted between construction and
-  // allSettled, those rejections would be unhandled for a tick, Bun would treat
+  // load-bearing: checks[] holds live `sql` tagged templates, and they are
+  // constructed and handed to settleChecks in the SAME tick. If an await (the
+  // probe or a retry sleep) were ever inserted between construction and
+  // settleChecks, a rejection could be unhandled for a tick, Bun would treat
   // that as fatal, and the run would die with exit 1 and zero alerts: strictly
-  // worse than the bug being fixed. Never reorder these.
+  // worse than the bug being fixed. Never reorder these. (settleChecks marks
+  // every plain promise handled in that tick and sends a postgres.js query only
+  // when a slot frees, so a waiting query cannot reject at all.)
   if (!(await probe())) {
     alerts = [dbUnreachableAlert('select 1 failed on 3 attempts over ~4s')];
   } else {
     const adopted = await adoptLegacyAlertState(sql, deps.home ?? alertRegion().home);
     if (adopted.length) console.log(`[alert-cron] adopted legacy alert state from app_config: ${adopted.join(', ')}`);
-    const { metrics, failed, total, cordonedDetail, destroyedDetail, staleBackupDetail, diskTrendDetail, volSweepPausedDetail, volSweepAbortedDetail, capacityDetail } = await gather(sql, cfg);
+    const { metrics, failed, total, cordonedDetail, destroyedDetail, staleBackupDetail, diskTrendDetail, volSweepPausedDetail, volSweepAbortedDetail, capacityDetail, checkMs, elapsedMs } = await gather(sql, cfg);
+    const slowest = slowestChecks(checkMs);
     // Unconditional, and BEFORE any early return: the anchor has to be written
     // on the very first tick or no slope is ever computable, and it must keep
     // rolling on ticks that raise nothing — which is most of them. Placing it
@@ -2941,16 +3126,28 @@ export async function run(sql: postgres.Sql, cfg: Config, deps: RunDeps): Promis
       console.log(`[alert-cron] disk anchor re-based (slope is measured over >=${DISK_ANCHOR_MIN_H}h)`);
     }
     console.log(`[alert-cron] metrics=${JSON.stringify(metrics)} failed=${failed.length}/${total}`);
+    // Every run, so the next slow query has a name before it blinds anything (#3290).
+    console.log(`[alert-cron] checks took ${(elapsedMs / 1000).toFixed(1)} s of ${(CHECK_BUDGET_MS / 1000).toFixed(0)} s, `
+      + `${CHECK_CONCURRENCY} at a time; slowest: ${slowest || 'none'}`);
     if (failed.length > 0 && !(await probe())) {
-      // The DB died / failed over MID-RUN: max:1 serializes the 7 checks on one
-      // connection, so the first N fulfil and the rest reject. A count-based
-      // "all 7 failed" test would misclassify this as a partial degrade.
+      // The DB died / failed over MID-RUN: the checks in flight reject and the
+      // ones still waiting are never sent. A count-based "all failed" test would
+      // misclassify this as a partial degrade.
       alerts = [dbUnreachableAlert(`${failed.length}/${total} checks rejected and the DB is no longer answering`)];
     } else {
+      const nowMs = (deps.now ?? (() => new Date()))().getTime();
+      // A check that did not answer keeps its last good value (bounded), so its
+      // alert neither vanishes nor pages again on the next run. See fillFromLastGood.
+      const lastGood = await loadLastGood(sql);
+      const filled = fillFromLastGood(metrics, failed, lastGood, nowMs);
+      if (filled.length) console.log(`[alert-cron] ${filled.length} check(s) did not answer; their last good value stands in: ${filled.join(', ')}`);
+      await saveLastGood(sql, nextLastGood(metrics, failed, lastGood, nowMs));
+      const blindStreak = await bumpBlindStreak(sql, failed.length > 0);
       const streak = await bumpFleetStreak(sql, metrics.fleetSlots < cfg.fleetSlotsWarn, cfg);
-      const guestDisk = await trackGuestDiskFull(sql, cfg, (deps.now ?? (() => new Date()))().getTime());
+      const guestDisk = await trackGuestDiskFull(sql, cfg, nowMs);
       metrics.guestDiskFull = guestDisk.count;
       alerts = evaluate(metrics, cfg, streak, cordonedDetail, destroyedDetail, staleBackupDetail, diskTrendDetail, guestDisk.detail, volSweepPausedDetail, volSweepAbortedDetail, capacityDetail);
+      alerts.push(...checksBlindAlert(failed, total, blindStreak, slowest, filled));
     }
   }
   // The node's own disk, whatever the database said.
@@ -3087,7 +3284,8 @@ async function main() {
     // here because the CI guard only scanned db/client.ts + db/migrate.ts.
     // Per-query caps belong server-side (`ALTER ROLE … SET statement_timeout`);
     // this script is read-only counting queries with a connect timeout anyway.
-    sql = postgres(dbUrl, { max: 1, prepare: false, connect_timeout: 5, idle_timeout: 5,
+    // max = CHECK_CONCURRENCY: one connection per check slot (#3290).
+    sql = postgres(dbUrl, { max: CHECK_CONCURRENCY, prepare: false, connect_timeout: 5, idle_timeout: 5,
                             connection: { application_name: 'platinum-alert-cron' } as any });
   } catch (e: any) {
     // postgres() was OUTSIDE the try before: a malformed DATABASE_URL threw

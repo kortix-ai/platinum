@@ -55,7 +55,7 @@ import { finalizeInterval, prepareDeleteInterval, isComputeState, ensureWatermar
 import { closeOpenSegments } from '../billingSegmentWriter';
 import { hasCompleteImmutableResumeRefs, migrateSandbox, snapRefsFreshForCurrentStop, crossHostTransferRefusal, unarchivePayloadFor, unarchiveSnapRefsPayloadFor } from '../migration';
 import { rateAllow, envFloat, envInt, shouldAuditThrottle } from '../rateLimit';
-import { orgMutationRefund } from '../orgMutationLimit';
+import { orgExposeRefund } from '../writeLimit';
 import { MAX_REQUEST_BODY_BYTES, MAX_RANGE_READ_BYTES } from '../limits';
 import { acquireBodyTransfer, BodyBudgetExhausted, BODY_BUDGET_WAIT_MS } from '../bodyBudget';
 import { DRAIN_IDLE_TIMEOUT_S, releaseOnSettle, suspendServerIdleTimeout } from '../responseStream';
@@ -4551,7 +4551,9 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
         && !p.exclusive && p.mountPath !== '/' && p.vol.deleteWithSandbox === false);
     // Server-owned terminal gates: no external admission/reservation to release.
     // Only the existing capability-free first-attempt identity path, one pool.
-    let terminalGates = reserveEarly && skipSpawnLock && !!auth.apiKeyId && !!body.name
+    // A name is not an admission or host-identity input. Keep unnamed keyed
+    // creates on the ordinary lookup path; unnamed unkeyed needs no name probe.
+    let terminalGates = reserveEarly && skipSpawnLock && !!auth.apiKeyId && (!idemKey || !!body.name)
       && runtime === DEFAULT_RUNTIME && cfgBool(K.COLLAPSE_SPAWN_TX) && spawnAdmissionCap() > 0
       && requestPoolMax() >= 3 && poolTiers({ pool: reqPool, poolFallback: reqPoolFallback }).length === 1
       && !raw.parent_id && attachSet.length === 0 && !netPolicy && !scratchReq
@@ -10903,9 +10905,9 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     // the safety net never turns the skip into an unaudited_mutation row (#1712).
     if (unchanged) {
       c.set('audited' as any, true);
-      // A re-expose that changed nothing gives its org write token back, so a client's
-      // periodic re-expose sweep cannot starve that org's real writes (orgMutationLimit.ts).
-      if (c.get('orgMutCharged' as any) && auth.orgId) orgMutationRefund(auth.orgId, id);
+      // A re-expose that changed nothing gives its org expose token back, so a client's
+      // periodic re-expose sweep cannot starve that org's real exposes (writeLimit.ts).
+      if (c.get('orgExposeCharged' as any) && auth.orgId) orgExposeRefund(auth.orgId, id);
     } else fireForget('audit', audit(auth, 'sandbox.expose', id, c));
     if (out.protocol === 'tcp') refreshTcpIngress();
     return c.json({ ...out, sandbox_id: id });
