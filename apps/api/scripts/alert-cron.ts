@@ -28,6 +28,7 @@ import { HOST_HEALTH_KINDS } from '../src/hostHealthKinds';
 import { SAMPLE_CEILING } from '../src/billingSamplerCounters';
 import { ARCHIVED_SETTLE_SECS } from '../src/billingMeter';
 import { BACKUP_ELIGIBLE_RUNTIMES } from '../src/runtimes';
+import { inferenceVendorCheck } from '../src/inferenceVendorHealth';
 
 export type Severity = 'critical' | 'warning';
 
@@ -98,6 +99,12 @@ export interface Config {
   /** vol_rpo_breach: the bounded RPO (vol.rpo_target_s, M0); warn past it, page past volRpoPageX times it. */
   volRpoTargetS: number;
   volRpoPageX: number;
+  /** Inference vendors (src/inferenceVendorHealth.ts): production only, like the fleet check. */
+  inferenceCheckEnabled: boolean;
+  /** Minutes of inference_requests the refusal and unserved checks read. */
+  inferenceWindowMin: number;
+  /** Unserved requests for one model in the window at which inference_unserved pages. */
+  inferenceUnservedMin: number;
   webhookUrl: string;
 }
 
@@ -173,6 +180,18 @@ export function readConfig(env: Record<string, string | undefined> = process.env
     fleetCheckEnabled:
       (env.PT_SENTRY_ENV || env.PT_ENV || env.NODE_ENV || 'dev') === 'production'
       || env.PT_ALERT_FLEET_FORCE === '1',
+    // Inference vendors: production only. Kortix (dev and prod) and every
+    // customer run on prod; the dev and staging CPs hold test keys or none,
+    // which would warn inference_redundancy_lost forever.
+    inferenceCheckEnabled:
+      (env.PT_SENTRY_ENV || env.PT_ENV || env.NODE_ENV || 'dev') === 'production'
+      || env.PT_ALERT_INFERENCE_FORCE === '1',
+    // 10 min: five ticks, so one refused request pages within a tick and a
+    // vendor that recovered stops paging within ten minutes.
+    inferenceWindowMin: num('PT_ALERT_INFERENCE_WINDOW_MIN', 10),
+    // 3: one failed request can be a caller's odd payload on the last vendor;
+    // three for one model in ten minutes is customers seeing 5xx.
+    inferenceUnservedMin: num('PT_ALERT_INFERENCE_UNSERVED_COUNT', 3),
     buildWindowMin: num('PT_ALERT_BUILD_WINDOW_MIN', 30),
     // 1, for the same reason as denials: a failed build is a customer blocked.
     buildFailThreshold: num('PT_ALERT_BUILD_FAIL_COUNT', 1),
@@ -2663,6 +2682,8 @@ export interface RunDeps {
   sleep?: (ms: number) => Promise<void>;
   /** This node's root disk (main() passes statfs('/')); unset = not checked. */
   rootDisk?: () => RootDisk | null;
+  /** The inference vendor checks (main() passes inferenceVendorCheck); unset = not checked. */
+  inference?: (sql: postgres.Sql, cfg: { windowMin: number; unservedMin: number }) => Promise<Alert[]>;
 }
 
 /** Stamp cordonAlertedAt on every ready+cordoned host that has not been
@@ -2904,6 +2925,16 @@ export async function run(sql: postgres.Sql, cfg: Config, deps: RunDeps): Promis
   }
   // The node's own disk, whatever the database said.
   alerts.push(...cpRootDiskAlerts(deps.rootDisk?.() ?? null, (deps.host ?? (() => os.hostname()))()));
+  // Inference vendors (2026-11-11: four vendors failed in two weeks and none
+  // paged). Needs the database for the traffic checks, so only on a tick where
+  // it answered. Never throws: each part degrades on its own.
+  if (deps.inference && cfg.inferenceCheckEnabled && !alerts.some((a) => a.key === 'db_unreachable')) {
+    try {
+      alerts.push(...await deps.inference(sql, { windowMin: cfg.inferenceWindowMin, unservedMin: cfg.inferenceUnservedMin }));
+    } catch (e) {
+      console.error('[alert-cron] inference vendor check failed:', (e as Error)?.message ?? e);
+    }
+  }
   if (alerts.length === 0) return alerts;
 
   // The re-notify gate. db_unreachable bypasses it deliberately: if the DB is
@@ -3042,7 +3073,7 @@ async function main() {
   // main already ignores. The event looked like a live queue fault, and nothing
   // in it pointed at the stale box.
   initObservability({ release: alertCronRelease(process.env.PT_SOURCE_VERSION) });
-  try { await run(sql, cfg, { post: postAlerts, raise: raiseAlerts, rootDisk: () => readRootDisk('/') }); }
+  try { await run(sql, cfg, { post: postAlerts, raise: raiseAlerts, rootDisk: () => readRootDisk('/'), inference: inferenceVendorCheck }); }
   // A throw from sql.end() must not discard a successful run's result.
   finally { try { await sql.end({ timeout: 5 }); } catch {} }
 }

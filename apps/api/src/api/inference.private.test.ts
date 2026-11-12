@@ -1,11 +1,12 @@
 // Private inference: models granted per org (limits.org_overrides[org].inferenceModels)
-// and the audio routes, over HTTP against fake Morph, Google and Inworld upstreams. No
+// and the audio routes, over HTTP against fake Zen, Morph, Google and Inworld upstreams. No
 // database: config is never loaded, so the meter records nothing and no org has
 // a grant. A plain org stands for an ungranted one; an admin (who bypasses the
 // grant, as every inference check) drives the served paths.
 import { afterAll, beforeAll, beforeEach, expect, test } from 'bun:test';
 import { Hono } from 'hono';
-import { inferenceRoute, inworldPrompts, wavSeconds } from './inference';
+import { audioFormatOf, geminiTranscribeBody, geminiVerbose, geminiVoiceFor, headerDeadlineMs, inferenceRoute, inworldPrompts,
+  rememberVoiceGenders, SILENT_RMS, wavRms, wavSeconds } from './inference';
 import { __resetBreakersForTest } from '../inferenceBreaker';
 import { grantedInferenceModelsFrom, orgMayUseInferenceModel, validateOrgOverrides } from '../config';
 import { AUDIO_MODELS, INFERENCE_MODELS } from '../inferenceModels';
@@ -16,6 +17,13 @@ let sttStatus = 200;
 let sttDelayMs = 0;
 let sttTranscript = 'Hello there.';
 let sttAudioMs: number | undefined = 2400;
+let ttsStatus = 200;
+let ttsErrorFirst = false;
+let zenStatus = 200;
+let zenDelayMs = 0;
+let googleStatus = 200;
+let googleTranscript: unknown = { speech: true, transcript: 'Hello from the fallback.', language: 'en' };
+const GEMINI_PCM = [new Uint8Array([7, 8, 9, 10]), new Uint8Array([11, 12])];
 const servers: ReturnType<typeof Bun.serve>[] = [];
 const PCM = [new Uint8Array([1, 2, 3, 4]), new Uint8Array([5, 6])];
 
@@ -41,8 +49,26 @@ function wav(seconds: number): Uint8Array {
   return buf;
 }
 
+/** The same WAV with a 440 Hz tone at `amplitude` (RMS = amplitude / sqrt 2): a clip with sound in it. */
+function tone(seconds: number, amplitude = 3_000): Uint8Array {
+  const buf = wav(seconds);
+  const v = new DataView(buf.buffer);
+  for (let i = 0; 44 + i * 2 + 1 < buf.length; i++) v.setInt16(44 + i * 2, Math.round(amplitude * Math.sin(2 * Math.PI * 440 * i / 16_000)), true);
+  return buf;
+}
+
 beforeAll(() => {
   for (const n of LISTED_ONLY) process.env[`PT_INFERENCE_${n}_API_KEY`] = `${n.toLowerCase()}-key`;
+  // The Inworld catalog as GET /audio/voices teaches it; also keeps the 6-hourly refresh from firing mid-test.
+  rememberVoiceGenders([{ voiceId: 'Ashley', description: 'warm female' }, { voiceId: 'Dennis', description: 'Deep, calm middle-aged male voice' }]);
+  serve('ZEN', async (req) => {
+    const json = await req.json() as any;
+    hits.push({ path: new URL(req.url).pathname, headers: req.headers, json });
+    if (zenDelayMs) await Bun.sleep(zenDelayMs);
+    if (zenStatus !== 200) return Response.json({ error: { message: 'Insufficient balance' } }, { status: zenStatus });
+    return Response.json({ id: 'chatcmpl-zen', model: json.model, choices: [{ message: { content: 'zen ok' } }],
+      usage: { prompt_tokens: 10, completion_tokens: 2, total_tokens: 12 } });
+  });
   serve('MORPH', async (req) => {
     const json = await req.json() as any;
     hits.push({ path: new URL(req.url).pathname, headers: req.headers, json });
@@ -51,8 +77,16 @@ beforeAll(() => {
   });
   serve('GOOGLE', async (req) => {
     const json = await req.json() as any;
-    hits.push({ path: new URL(req.url).pathname, headers: req.headers, json });
-    return Response.json({ id: 'chatcmpl-google', model: json.model, choices: [{ message: { content: '2.7%' } }],
+    const path = new URL(req.url).pathname;
+    hits.push({ path, headers: req.headers, json });
+    if (googleStatus !== 200) return Response.json([{ error: { code: googleStatus, message: 'Google is down' } }], { status: googleStatus });
+    if (path.endsWith(':streamGenerateContent')) {
+      const events = GEMINI_PCM.map((b) => `data: ${JSON.stringify({ candidates: [{ content: { parts: [{ inlineData: { mimeType: 'audio/l16; rate=24000; channels=1', data: Buffer.from(b).toString('base64') } }] } }] })}\r\n\r\n`);
+      return new Response(events.join(''), { headers: { 'content-type': 'text/event-stream' } });
+    }
+    const audio = (json.messages?.[0]?.content ?? []).some?.((p: any) => p?.type === 'input_audio');
+    const content = audio ? (typeof googleTranscript === 'string' ? googleTranscript : JSON.stringify(googleTranscript)) : '2.7%';
+    return Response.json({ id: 'chatcmpl-google', model: json.model, choices: [{ message: { content } }],
       usage: { prompt_tokens: 1114, completion_tokens: 4, total_tokens: 1118 } });
   });
   serve('INWORLD', async (req) => {
@@ -72,16 +106,23 @@ beforeAll(() => {
     }
     const json = await req.json() as any;
     hits.push({ path, headers: req.headers, json });
+    if (ttsStatus !== 200) return Response.json({ error: { message: 'Inworld is down' } }, { status: ttsStatus });
+    if (ttsErrorFirst) return new Response(`${JSON.stringify({ error: { message: 'Inworld voice engine failed' } })}\n`, { headers: { 'content-type': 'application/x-ndjson' } });
     const lines = PCM.map((b) => JSON.stringify({ result: { audioContent: Buffer.from(b).toString('base64') } }));
     return new Response(`${lines.join('\n')}\n`, { headers: { 'content-type': 'application/x-ndjson' } });
   });
 });
 afterAll(() => {
   for (const s of servers) s.stop(true);
-  for (const n of ['MORPH', 'INWORLD', 'GOOGLE']) { delete process.env[`PT_INFERENCE_${n}_URL`]; delete process.env[`PT_INFERENCE_${n}_API_KEY`]; }
+  for (const n of ['ZEN', 'MORPH', 'INWORLD', 'GOOGLE']) { delete process.env[`PT_INFERENCE_${n}_URL`]; delete process.env[`PT_INFERENCE_${n}_API_KEY`]; }
   for (const n of LISTED_ONLY) delete process.env[`PT_INFERENCE_${n}_API_KEY`];
 });
-beforeEach(() => { hits = []; sttStatus = 200; sttDelayMs = 0; sttTranscript = 'Hello there.'; sttAudioMs = 2400; __resetBreakersForTest(); });
+beforeEach(() => {
+  hits = []; sttStatus = 200; sttDelayMs = 0; sttTranscript = 'Hello there.'; sttAudioMs = 2400;
+  ttsStatus = 200; ttsErrorFirst = false; zenStatus = 200; zenDelayMs = 0; googleStatus = 200;
+  googleTranscript = { speech: true, transcript: 'Hello from the fallback.', language: 'en' };
+  __resetBreakersForTest();
+});
 
 const appAs = (role: 'org' | 'admin') => new Hono<{ Variables: { auth: any } }>()
   .use('*', async (c, next) => { c.set('auth', { orgId: 'org_plain', userId: 'u1', role }); await next(); })
@@ -96,7 +137,7 @@ const chat = (app: Hono<any>, model: string, effort = 'none') => app.request('/v
   body: JSON.stringify({ model, messages: [{ role: 'user', content: 'Say ok.' }], reasoning_effort: effort, reasoning_format: 'hidden', provider: { only: ['x'] } }),
 });
 // The Kortix voice's request (packages/voice/src/speech.ts transcribe): a WAV, the model, its vocabulary, temperature 0.
-const transcribe = (app: Hono<any>, model: string, format?: string, extra: Record<string, string> = {}, file: Uint8Array = wav(1.5)) => {
+const transcribe = (app: Hono<any>, model: string, format?: string, extra: Record<string, string> = {}, file: Uint8Array = tone(1.5)) => {
   const form = new FormData();
   form.append('file', new Blob([file], { type: 'audio/wav' }), 'turn.wav');
   form.append('model', model);
@@ -142,9 +183,11 @@ test('/models lists the private models, marked private; none is served by Groq a
 });
 
 // Groq's key answered 401 on 2026-11-11 and Groq was dropped: the voice's two fast
-// ids are DeepSeek V4.1 Flash on Morph. Reasoning is pinned off: the router asks
-// gpt-oss-20b for `low`, which on DeepSeek spent a 4-token budget reasoning.
-test('the voice fast models are served by Morph under their own ids, reasoning pinned off', async () => {
+// ids are DeepSeek V4.1 Flash, Zen first and Morph second, so one vendor's dead
+// key or empty balance never silences a call. Reasoning is pinned off on both:
+// the router asks gpt-oss-20b for `low`, which on DeepSeek spent a 4-token
+// budget reasoning.
+test('the voice fast models are served by Zen under their own ids, as DeepSeek V4.1 Flash, reasoning pinned off', async () => {
   for (const [id, asked] of [['qwen3.8-27b', 'none'], ['gpt-oss-20b', 'low']] as const) {
     hits = [];
     const res = await chat(admin, id, asked);
@@ -152,13 +195,50 @@ test('the voice fast models are served by Morph under their own ids, reasoning p
     const j = await res.json() as any;
     expect(hits).toHaveLength(1);
     expect(hits[0]!.path).toBe('/chat/completions');
-    expect(hits[0]!.json.model).toBe('morph-dsv41flash-1017');
+    expect(hits[0]!.json.model).toBe('deepseek-v4.1-flash');
     expect(hits[0]!.json.reasoning_effort).toBe('none');
-    expect(hits[0]!.headers.get('authorization')).toBe('Bearer morph-key');
+    // Zen is strict OpenAI: OpenRouter's `provider` never reaches it.
+    expect(hits[0]!.json.provider).toBeUndefined();
+    expect(hits[0]!.headers.get('authorization')).toBe('Bearer zen-key');
+    expect(hits[0]!.headers.get('x-opencode-session')).toBeTruthy();
     expect(j.model).toBe(id);
     // DeepSeek V4.1 Flash's price: $0.30 in / $1.20 out per 1M.
     expect(j.usage.cost).toBeCloseTo((10 * 0.3 + 2 * 1.2) / 1e6, 12);
   }
+});
+
+test('Zen out of balance: the voice fast model is served by Morph, reasoning still pinned off', async () => {
+  zenStatus = 402;
+  const res = await chat(admin, 'gpt-oss-20b', 'low');
+  expect(res.status).toBe(200);
+  expect(hits.map((h) => h.headers.get('authorization'))).toEqual(['Bearer zen-key', 'Bearer morph-key']);
+  expect(hits[1]!.json.model).toBe('morph-dsv41flash-1017');
+  expect(hits[1]!.json.reasoning_effort).toBe('none');
+  expect(((await res.json()) as any).model).toBe('gpt-oss-20b');
+});
+
+// Morph took over 10 s on 6 of 20 voice-sized requests (2026-11-11). A voice step
+// is not streamed, so before failoverAfterMs a stalled vendor held the call
+// until the caller gave up; now the next vendor answers after 2.5 s.
+test('a voice fast model abandons a vendor that has not answered in 2.5 s, streamed or not', async () => {
+  zenDelayMs = 4_000;
+  const t = Date.now();
+  const res = await chat(admin, 'qwen3.8-27b');
+  const took = Date.now() - t;
+  expect(res.status).toBe(200);
+  expect(((await res.json()) as any).choices[0].message.content).toBe('ok');
+  expect(hits.map((h) => h.headers.get('authorization'))).toEqual(['Bearer zen-key', 'Bearer morph-key']);
+  expect(took).toBeGreaterThanOrEqual(2_400);
+  expect(took).toBeLessThan(3_900);
+}, 10_000);
+
+test('the header deadline: the stream limit, the model\'s own when shorter, none for an unstreamed request without one', () => {
+  expect(headerDeadlineMs(true)).toBe(30_000);
+  expect(headerDeadlineMs(true, 2_500)).toBe(2_500);
+  expect(headerDeadlineMs(true, 60_000)).toBe(30_000);
+  expect(headerDeadlineMs(false, 2_500)).toBe(2_500);
+  expect(headerDeadlineMs(false)).toBeUndefined();
+  expect(headerDeadlineMs(false, 0)).toBeUndefined();
 });
 
 test('a public Morph model keeps the effort its caller asked for', async () => {
@@ -267,7 +347,8 @@ test('an audio call that gets no answer says why in the log, and a caller that l
     expect(lines.some((l) => /transcription org=org_plain model=whisper-large-v3: client closed request/.test(l))).toBe(true);
     sttDelayMs = 0;
 
-    // Inworld cannot be reached: 502, and the line names the refused connection.
+    // Inworld cannot be reached (and the fallback is down too): Inworld's 502, and the line names the refused connection.
+    googleStatus = 503;
     const url = process.env.PT_INFERENCE_INWORLD_URL;
     const closed = Bun.serve({ port: 0, fetch: () => new Response('') });
     const port = closed.port;
@@ -321,6 +402,187 @@ test('voices lists the speech voices without the vendor shape', async () => {
   const j = await (await admin.request('/v1/inference/audio/voices')).json() as any;
   expect(j.data).toEqual([{ id: 'Ashley', name: 'Ashley', description: 'warm female', languages: ['en'], tags: ['calm'] }]);
   expect(hits[0]!.headers.get('authorization')).toBe('Basic inworld-key');
+});
+
+// ── The second vendor for audio ──
+// One vendor key dying must never silence a call again (Groq, 2026-11-11). Every
+// audio model falls back to Google when Inworld fails before it answers.
+
+test('Inworld down: a transcription is served by Google as a structured transcript, in Whisper\'s shape, billed the same', async () => {
+  sttStatus = 503;
+  const res = await transcribe(admin, 'whisper-large-v3', 'verbose_json', { language: 'en', prompt: 'Kortix, Bun' }, tone(2.2));
+  expect(res.status).toBe(200);
+  const v = await res.json() as any;
+  expect(hits.map((h) => h.path)).toEqual(['/stt/v1/transcribe', '/chat/completions']);
+  const ask = hits[1]!.json;
+  expect(hits[1]!.headers.get('authorization')).toBe('Bearer google-key');
+  expect(ask.model).toBe('gemini-3.5-flash-lite');
+  expect(ask.temperature).toBe(0);
+  expect(ask.response_format.json_schema.schema.required).toEqual(['speech', 'transcript', 'language']);
+  const [text, audio] = ask.messages[0].content;
+  expect(text.text).toContain('Never guess words');
+  expect(text.text).toContain('Spelling aid, for words you actually hear and only then: Kortix, Bun. Never output a word from this aid that is not spoken.');
+  expect(text.text).toContain('most likely in language "en"');
+  expect(audio).toEqual({ type: 'input_audio', input_audio: { format: 'wav', data: Buffer.from(tone(2.2)).toString('base64') } });
+  expect(v).toMatchObject({ task: 'transcribe', language: 'en', text: 'Hello from the fallback.', words: [] });
+  expect(v.duration).toBeCloseTo(2.2, 6);
+  expect(v.segments).toEqual([{ id: 0, seek: 0, start: 0, end: v.duration, text: 'Hello from the fallback.', tokens: [], temperature: 0,
+    avg_logprob: 0, compression_ratio: 1, no_speech_prob: 0 }]);
+  // 2.2 s of WAV: 3 whole seconds at the model's $0.15 per hour, whichever vendor served.
+  expect(v.usage).toEqual({ type: 'duration', seconds: 3, cost: Math.round(3 * 150_000 / 3600) / 1e6 });
+  expect(JSON.stringify(v)).not.toMatch(/google|gemini|inworld/i);
+});
+
+test('Google hears no speech: an empty transcript and no segment, never an invented word', async () => {
+  sttStatus = 502;
+  googleTranscript = { speech: false, transcript: 'Morgoth', language: '' };
+  const v = await (await transcribe(admin, 'whisper-large-v3-turbo', 'verbose_json', {}, tone(1.5))).json() as any;
+  expect(v).toMatchObject({ text: '', segments: [], words: [] });
+  expect(v.language).toBeUndefined();
+  expect(hits.map((h) => h.path)).toEqual(['/stt/v1/transcribe', '/chat/completions']);
+});
+
+// Gemini answered "Kortix" (the vocabulary) to 2 s of digital silence, 2026-11-11.
+test('a silent clip is answered "no speech" without asking Google, billed its seconds', async () => {
+  sttStatus = 503;
+  googleTranscript = { speech: true, transcript: 'Kortix', language: 'en' };
+  const v = await (await transcribe(admin, 'whisper-large-v3', 'verbose_json', { prompt: 'Kortix' }, wav(2))).json() as any;
+  expect(v).toMatchObject({ text: '', segments: [], words: [], duration: 2, usage: { seconds: 2 } });
+  expect(hits.map((h) => h.path)).toEqual(['/stt/v1/transcribe']);
+  // A quiet speaker (RMS well under speech's ~3,000, over the gate) is still sent.
+  hits = [];
+  const quiet = await (await transcribe(admin, 'whisper-large-v3', 'verbose_json', {}, tone(1, 300))).json() as any;
+  expect(quiet.text).toBe('Kortix');
+  expect(hits).toHaveLength(2);
+});
+
+test('wavRms reads 16-bit PCM WAV only', () => {
+  expect(wavRms(wav(1))).toBe(0);
+  expect(wavRms(tone(1, 3_000))).toBeCloseTo(3_000 / Math.SQRT2, -1);
+  expect(wavRms(tone(1, 100))! < SILENT_RMS).toBe(true);
+  expect(wavRms(tone(1, 300))! > SILENT_RMS).toBe(true);
+  const float = wav(1);
+  new DataView(float.buffer).setUint16(20, 3, true);
+  expect(wavRms(float)).toBeUndefined();
+  expect(wavRms(new Uint8Array(64))).toBeUndefined();
+});
+
+test('the transcription fallback: on each Inworld failure Platinum owns; never on the caller\'s request error', async () => {
+  for (const status of [401, 402, 403, 429, 500]) {
+    hits = []; sttStatus = status;
+    const res = await transcribe(admin, 'whisper-large-v3');
+    expect(res.status).toBe(200);
+    expect(((await res.json()) as any).text).toBe('Hello from the fallback.');
+    expect(hits).toHaveLength(2);
+  }
+  hits = []; sttStatus = 400;
+  expect((await transcribe(admin, 'whisper-large-v3')).status).toBe(400);
+  expect(hits.map((h) => h.path)).toEqual(['/stt/v1/transcribe']);
+});
+
+test('both vendors down: the caller gets 503 for Inworld\'s dead key, never a 401 as if the key were theirs', async () => {
+  sttStatus = 401;
+  googleStatus = 503;
+  const res = await transcribe(admin, 'whisper-large-v3');
+  expect(res.status).toBe(503);
+  expect(await res.text()).not.toMatch(/inworld|google|gemini/i);
+  expect(hits).toHaveLength(2);
+  // An answer that is not the structured transcript is not served either.
+  hits = []; googleStatus = 200; googleTranscript = 'Morgoth';
+  expect((await transcribe(admin, 'whisper-large-v3')).status).toBe(503);
+});
+
+test('no Inworld key: Google serves alone; audio Gemini cannot read (not WAV or MP3) keeps Inworld\'s answer', async () => {
+  const key = process.env.PT_INFERENCE_INWORLD_API_KEY;
+  delete process.env.PT_INFERENCE_INWORLD_API_KEY;
+  try {
+    const res = await transcribe(admin, 'whisper-large-v3');
+    expect(res.status).toBe(200);
+    expect(hits.map((h) => h.path)).toEqual(['/chat/completions']);
+    // Still listed: the fallback serves it.
+    const ids = ((await (await admin.request('/v1/inference/models')).json()) as any).data.map((m: any) => m.id);
+    expect(ids).toContain('whisper-large-v3');
+  } finally {
+    process.env.PT_INFERENCE_INWORLD_API_KEY = key;
+  }
+  hits = []; sttStatus = 503;
+  const webm = new Uint8Array([0x1a, 0x45, 0xdf, 0xa3, 0, 0, 0, 0, 0, 0, 0, 0]);
+  const form = new FormData();
+  form.append('file', new Blob([webm], { type: 'audio/webm' }), 'turn.webm');
+  form.append('model', 'whisper-large-v3');
+  const res = await admin.request('/v1/inference/audio/transcriptions', { method: 'POST', body: form });
+  expect(res.status).toBe(503);
+  expect(hits.map((h) => h.path)).toEqual(['/stt/v1/transcribe']);
+});
+
+test('the Gemini transcription helpers: container by magic bytes, hints, Whisper\'s shape', () => {
+  expect(audioFormatOf(wav(1))).toBe('wav');
+  expect(audioFormatOf(new TextEncoder().encode('ID3\u0004xxxx'))).toBe('mp3');
+  expect(audioFormatOf(new Uint8Array([0xff, 0xfb, 0x90, 0x64]))).toBe('mp3');
+  expect(audioFormatOf(new Uint8Array([0x1a, 0x45, 0xdf, 0xa3]), 'audio/webm')).toBeNull();
+  const body = geminiTranscribeBody('gemini-3.5-flash-lite', wav(0.1), 'wav', 'not a code', []) as any;
+  expect(body.messages[0].content[0].text).not.toContain('likely in language');
+  expect(body.messages[0].content[0].text).not.toContain('Words that may occur');
+  expect(geminiVerbose('{"speech":true,"transcript":" Zdravo. ","language":"sr"}', 'en', wav(1), 'wav'))
+    .toMatchObject({ text: 'Zdravo.', language: 'sr', duration: 1 });
+  expect(geminiVerbose('{"speech":true,"transcript":"x","language":"??"}', 'de', wav(1), 'wav')).toMatchObject({ language: 'de' });
+  // 16,000 bytes of MP3 at 128 kbit/s: 1 s.
+  expect(geminiVerbose('{"speech":false,"transcript":"","language":""}', '', new Uint8Array(16_000), 'mp3')).toMatchObject({ duration: 1, segments: [] });
+  expect(geminiVerbose('not json', 'en', wav(1), 'wav')).toBeNull();
+  expect(geminiVerbose('{"transcript":"no speech flag"}', 'en', wav(1), 'wav')).toBeNull();
+  expect(geminiVerbose(undefined, 'en', wav(1), 'wav')).toBeNull();
+});
+
+test('Inworld down: speech streams Gemini TTS (24 kHz PCM) in the nearest voice, priced the same', async () => {
+  ttsStatus = 503;
+  const res = await speak(admin, { model: 'inworld-tts-2', input: 'One hundred and thirty-two.', voice: 'Dennis' });
+  expect(res.status).toBe(200);
+  expect(res.headers.get('content-type')).toBe('audio/pcm');
+  expect(res.headers.get('x-sample-rate')).toBe('24000');
+  expect(Number(res.headers.get('x-platinum-cost'))).toBeCloseTo(27 * 25 / 1e6, 12);
+  expect([...new Uint8Array(await res.arrayBuffer())]).toEqual([7, 8, 9, 10, 11, 12]);
+  expect(hits.map((h) => h.path)).toEqual(['/tts/v1/voice:stream', '/models/gemini-3.8-flash-lite-tts:streamGenerateContent']);
+  expect(hits[1]!.headers.get('x-goog-api-key')).toBe('google-key');
+  expect(hits[1]!.json).toEqual({
+    contents: [{ role: 'user', parts: [{ text: 'One hundred and thirty-two.' }] }],
+    generationConfig: { responseModalities: ['AUDIO'], speechConfig: { voiceConfig: { prebuiltVoiceConfig: { voiceName: 'Puck' } } } },
+  });
+});
+
+test('an Inworld stream that errors before its first audio is replaced; nothing reaches the caller until audio comes', async () => {
+  ttsErrorFirst = true;
+  const res = await speak(admin, { model: 'inworld-tts-2-flash', input: 'Hi.', voice: 'Ashley' });
+  expect(res.status).toBe(200);
+  expect([...new Uint8Array(await res.arrayBuffer())]).toEqual([7, 8, 9, 10, 11, 12]);
+  expect(hits[1]!.json.generationConfig.speechConfig.voiceConfig.prebuiltVoiceConfig.voiceName).toBe('Kore');
+});
+
+test('speech falls back only where Gemini can answer the same bytes: pcm at 24000 Hz', async () => {
+  ttsStatus = 503;
+  const mp3 = await speak(admin, { model: 'inworld-tts-2', input: 'Hi.', voice: 'Ashley', response_format: 'mp3' });
+  expect(mp3.status).toBe(503);
+  expect(await mp3.text()).not.toMatch(/inworld/i);
+  const slow = await speak(admin, { model: 'inworld-tts-2', input: 'Hi.', voice: 'Ashley', sample_rate: 16000 });
+  expect(slow.status).toBe(503);
+  expect(hits.every((h) => h.path === '/tts/v1/voice:stream')).toBe(true);
+  // Both down: Inworld's 503.
+  hits = []; googleStatus = 500;
+  expect((await speak(admin, { model: 'inworld-tts-2', input: 'Hi.', voice: 'Ashley' })).status).toBe(503);
+  expect(hits).toHaveLength(2);
+});
+
+test('the fallback voice follows the Inworld catalog\'s described gender; unknown is the default female voice', () => {
+  expect(geminiVoiceFor('Dennis')).toBe('Puck');
+  expect(geminiVoiceFor('ashley')).toBe('Kore');
+  expect(geminiVoiceFor('Unknown')).toBe('Kore');
+  rememberVoiceGenders([{ voiceId: 'Reed', description: 'Clear, professional American male voice' }, { voiceId: 'Saanvi', description: 'Crisp Indian female voice' }]);
+  expect(geminiVoiceFor('Reed')).toBe('Puck');
+  expect(geminiVoiceFor('Saanvi')).toBe('Kore');
+});
+
+test('every model and audio model has a second vendor', () => {
+  for (const m of INFERENCE_MODELS) expect(new Set(m.chain.map((x) => x.upstream)).size, m.id).toBeGreaterThanOrEqual(2);
+  for (const m of AUDIO_MODELS) expect(m.fallback.upstream, m.id).not.toBe(m.upstream);
 });
 
 test('the grant: a list of model ids per org; a public model needs none', () => {

@@ -11,8 +11,8 @@ the Kortix API sends every managed-model request here with one `pt_live_` key.
 | `POST /v1/inference/chat/completions`, `model` in the registry | routed through the model's chain |
 | `POST /v1/inference/chat/completions`, any other `model` | proxied to the GPU box (`PT_INFERENCE_UPSTREAM_URL`) |
 | `GET /v1/inference/models` | GPU-box models, then named models in order of preference, with `name`, `context_length`, `max_output_tokens`, `pricing` (USD per 1M), `modalities`, `capabilities`, `reasoning_efforts`, `zdr: true`, `data_collection: 'deny'`. The Kortix API builds its managed-model lineup from this list. |
-| `POST /v1/inference/audio/transcriptions`, multipart `file` + `model` | Inworld STT 1 (`whisper-large-v3` and `whisper-large-v3-turbo` are its ids); the form's `language` and `prompt` become Inworld's hint and `prompts`; `response_format` `json`, `verbose_json` (Whisper's shape: one segment, neutral confidence, `words`) or `text`; JSON answers carry `usage: {type: 'duration', seconds, cost}`, whole seconds, at least 1 |
-| `POST /v1/inference/audio/speech`, JSON `model`, `input`, `voice` | Inworld TTS, streamed audio: `pcm` (16-bit mono, `sample_rate`, default 24000) or `mp3`; header `x-platinum-cost` |
+| `POST /v1/inference/audio/transcriptions`, multipart `file` + `model` | Inworld STT 1 (`whisper-large-v3` and `whisper-large-v3-turbo` are its ids), else Google (see Audio failover); the form's `language` and `prompt` become Inworld's hint and `prompts`; `response_format` `json`, `verbose_json` (Whisper's shape: one segment, neutral confidence, `words`) or `text`; JSON answers carry `usage: {type: 'duration', seconds, cost}`, whole seconds, at least 1 |
+| `POST /v1/inference/audio/speech`, JSON `model`, `input`, `voice` | Inworld TTS, else Gemini TTS for `pcm` at 24000 Hz (see Audio failover), streamed audio: `pcm` (16-bit mono, `sample_rate`, default 24000) or `mp3`; header `x-platinum-cost` |
 | `GET /v1/inference/audio/voices` | the speech models' voices: `id`, `name`, `description`, `languages`, `tags` |
 
 Private models (`private: true` in `inferenceModels.ts`: `qwen3.8-27b`,
@@ -21,10 +21,12 @@ served only for an org granted them; any other org gets 404 `model_not_found`,
 as for a model that does not exist. `/models` marks them `private: true`. The
 audio routes are out of the public OpenAPI spec (`hiddenApiPrefixes`).
 
-Groq is not a vendor since 2026-11-11 (its key answered 401). `qwen3.8-27b` and
+Groq is not a vendor since 2026-11-11 (its key answered 401), and OpenRouter's
+account is gone (401 "User not found" since about 2026-10-28): both keys are
+blank in `.env.prod`, so their steps are skipped. `qwen3.8-27b` and
 `gpt-oss-20b`, the ids the Kortix voice asks for, are DeepSeek V4.1 Flash on
-Morph at its price, reasoning pinned to `none`; the transcription ids are
-Inworld STT 1.
+Zen, then on Morph, at its price, reasoning pinned to `none`; the
+transcription ids are Inworld STT 1, then Google.
 
 - Auth: API key with `inference:write` (`inference:read` for `/models`).
 - Optional header `x-platinum-session`: the caller's conversation id. Zen
@@ -34,14 +36,31 @@ Inworld STT 1.
 
 ## Chain and failover (`apps/api/src/inferenceModels.ts`)
 
-DeepSeek V4.1 Flash: Morph direct → OpenCode Zen → OpenRouter. GLM 5.3 Flash: OpenCode Zen → Morph direct → OpenRouter (benchmark 2026-10-22: Morph's GLM reasoned through the whole budget on short tasks and slowed to 27 tok/s at 32 concurrent; Zen held 154 tok/s). The router moves to
-the next upstream on:
+Every model and every audio model has at least two vendors
+(`MIN_VENDORS_PER_MODEL`, enforced by `inference.private.test.ts` and
+`inferenceVendorHealth.test.ts`). One vendor's dead key or empty balance must
+never take a model down.
+
+| Model | Chain |
+|---|---|
+| `deepseek-v4.1-flash` | Morph → Zen → OpenRouter |
+| `glm-5.3-flash` | Zen → Morph → OpenRouter (benchmark 2026-10-22: Morph's GLM reasoned through the whole budget on short tasks and slowed to 27 tok/s at 32 concurrent; Zen held 154 tok/s) |
+| `qwen3.8-27b`, `gpt-oss-20b` (voice) | Zen (`deepseek-v4.1-flash`) → Morph (`morph-dsv41flash-1017`), effort `none` on both, `failoverAfterMs` 2,500 |
+| `gemini-3.5-flash-lite` | Google → Zen (same model) → OpenRouter |
+| transcription ids | Inworld STT 1 → Google `gemini-3.5-flash-lite` |
+| speech ids | Inworld TTS → Google `gemini-3.8-flash-lite-tts` (pcm 24000 Hz only) |
+
+Voice order, measured 2026-11-11 (voice-sized JSON requests, effort `none`,
+n=20 each): Zen p50 392 ms, 1/20 over 2.5 s; Morph p50 761 ms, 6/20 over 2.5 s
+(up to 13.7 s). The router moves to the next upstream on:
 
 - a network error;
 - HTTP 401, 402, 403, 404, 408, 409, 425, 429 or any 5xx;
 - an error object as the first SSE `data:` frame (read for at most 10 s);
 - a streamed request with no response headers in 30 s
-  (`PT_INFERENCE_STREAM_HEADER_TIMEOUT_MS`), on every step but the last.
+  (`PT_INFERENCE_STREAM_HEADER_TIMEOUT_MS`), on every step but the last;
+- a request, streamed or not, with no response headers in the model's
+  `failoverAfterMs` (the voice ids: 2.5 s), on every step but the last.
 
 Other 4xx (400 `context_length_exceeded`, 413, 422) return to the caller at
 once. When every upstream fails, the caller gets the last status with
@@ -51,6 +70,34 @@ no usable step answers `503 model_unavailable`.
 OpenRouter is confined to a zero-data-retention endpoint pool (`only`,
 `zdr: true`, `data_collection: 'deny'`, `max_price`). A pool member with `from`
 is used only from that date: the end of its subprocessor notice.
+
+### Audio failover (`apps/api/src/api/inference.ts`)
+
+Each audio model names a `fallback` vendor (Google). It is tried when Inworld
+fails before it answers: unreachable, a 60 s timeout, a failover status, an
+unreadable answer, or a speech stream that ends or errors before its first
+audio. A 400/413/422 is the caller's and returns at once; a caller that left
+gets 499 and nothing is retried.
+
+- **Transcription:** `gemini-3.5-flash-lite` through Google's OpenAI-compatible
+  endpoint, the audio as `input_audio` (WAV or MP3 only; another container
+  keeps Inworld's answer), asked for a strict JSON schema
+  `{speech, transcript, language}`. Asked for free text it answered "Morgoth"
+  to 2 s of silence; with the schema, silence and noise came back
+  `speech: false` (4/4, 2026-11-11). The answer is Whisper's verbose_json, one
+  neutral segment, no `words`. 0.8–1.3 s for a 2–3 s clip.
+- **Speech:** Gemini TTS (`streamGenerateContent?alt=sse`, `x-goog-api-key`),
+  24 kHz 16-bit mono PCM, first audio in 582 ms. Only a `pcm` request at
+  24000 Hz can fall back (the Kortix voice asks exactly that). The voice is
+  `Puck` for an Inworld voice the catalog describes as male, else `Kore`; the
+  catalog is learned from `GET /audio/voices` and refreshed every 6 h.
+- Nothing is answered until the first audio, so a vendor that fails first can
+  still be replaced. The caller pays the model's list price either way.
+- When both fail, the caller gets Inworld's failure. A failover status from a
+  vendor (401/402/403/404/408/409/425) answers 503: it is Platinum's account,
+  never the caller's.
+- Audio requests are rows in `inference_requests` (model id, upstream, trail),
+  like chat requests.
 
 ### Circuit breakers (`apps/api/src/inferenceBreaker.ts`)
 
@@ -124,12 +171,19 @@ upstream that served nothing in that time (`PT_INFERENCE_WARM_MS`, 0 = off).
 - One org: `PATCH /internal/admin/org-overrides/:orgId` with `{"inference": true}`
   (`false` turns one org off while the flag is on).
 - Keys: `PT_INFERENCE_MORPH_API_KEY`, `PT_INFERENCE_ZEN_API_KEY`,
-  `PT_INFERENCE_OPENROUTER_API_KEY` in the lane's dotenvx profile.
+  `PT_INFERENCE_GOOGLE_API_KEY`, `PT_INFERENCE_INWORLD_API_KEY` in the lane's
+  dotenvx profile (`PT_INFERENCE_OPENROUTER_API_KEY` and
+  `PT_INFERENCE_GROQ_API_KEY` are blank on prod: a blank key skips its steps).
+  Remove a key by blanking it (`bun run env:set prod KEY ""`): deleting the
+  line makes `infra/env.sh render` refuse every deploy ("keys exist on the box
+  but not in the profile").
 - Private models for one org: `PATCH /internal/admin/org-overrides/:orgId` with
   `{"set": {"inferenceModels": ["qwen3.8-27b", "gpt-oss-20b", "gemini-3.5-flash-lite",
   "whisper-large-v3", "whisper-large-v3-turbo", "inworld-tts-2", "inworld-tts-2-flash"]}}`.
-  Keys: `PT_INFERENCE_MORPH_API_KEY` (the fast models), `PT_INFERENCE_INWORLD_API_KEY`
-  (Inworld's Basic credential, as the Inworld portal shows it).
+  Keys: `PT_INFERENCE_ZEN_API_KEY` and `PT_INFERENCE_MORPH_API_KEY` (the fast
+  models), `PT_INFERENCE_INWORLD_API_KEY` (Inworld's Basic credential, as the
+  Inworld portal shows it), `PT_INFERENCE_GOOGLE_API_KEY` (the screen reader and
+  the audio fallback).
 
 ## Add or change a model
 
@@ -211,3 +265,36 @@ for 1h / 24h / 7d / 30d:
 - failover reasons, error classes, top orgs.
 
 Upstream names appear only here. No caller-facing response ever carries them.
+
+## Vendor alerts (`apps/api/src/inferenceVendorHealth.ts`, `scripts/alert-cron.ts`)
+
+Between 2026-10-28 and 2026-11-11 four vendors failed on prod and none paged:
+OpenRouter's account was deleted (401), Morph and then Zen ran out of balance
+(402), and Groq stopped answering (401). Failover hid three of them; Groq was
+the only vendor behind the Kortix voice, and calls went silent for days.
+
+alert-cron (every 2 min, each control plane, production only) now runs:
+
+| Alert | Severity | Fires when |
+|---|---|---|
+| `inference_vendor_refused:<vendor>` | critical | the probe (a 4-token completion on the model Platinum routes to the vendor; Inworld: its voice list) gets 401/402/403/404, or Google 400 `API_KEY_INVALID`; or real requests in the last 10 min met 401/402/403 from it |
+| `inference_unserved:<model>` | critical | ≥3 requests for the model in the last 10 min got no answer from any vendor |
+| `inference_redundancy_lost` | warning | a model is left with fewer than 2 usable vendors (refused or no key) |
+
+The probe runs even with no traffic: a fallback nobody is using is the one
+that is dead when it is needed. Tunables: `PT_ALERT_INFERENCE_WINDOW_MIN` (10),
+`PT_ALERT_INFERENCE_UNSERVED_COUNT` (3), `PT_ALERT_INFERENCE_FORCE=1` (run
+outside production).
+
+### A vendor refuses Platinum
+
+1. Read the alert: the vendor, the status, and the models it backs.
+2. 402: top up the vendor (Zen: opencode.ai console; Morph: morphllm.com
+   dashboard). 401/403: the key was revoked or the account is gone; rotate it
+   (`bun run env:set prod PT_INFERENCE_<VENDOR>_API_KEY <key>`, commit, deploy).
+   404: the vendor retired the model; change the step's `model`.
+3. A vendor that is gone for good: blank its key (never delete the line), and
+   check that every model it backed still has two vendors
+   (`inference_redundancy_lost` clears).
+4. Confirm: `/admin` → inference shows the vendor serving again, and the alert
+   stops within one 10-minute window.
