@@ -2192,6 +2192,22 @@ export function canSpeculateHeldStart(ctx: MountedStartContext): boolean {
   return ctx.data.volV >= VOL_V_INLINE_META && ctx.data.rows.length > 0
     && ctx.data.rows.every(isHeld) && ctx.data.heldSnapshot !== undefined;
 }
+/** The claim's guarded post-COMMIT tail can supply the same read-only held
+ * snapshot. No volume/commit lookup is needed: these mounts boot no devices. */
+export function residentHeldStartContext(sandboxId: string, ready: import('../sandboxStartClaim').ResidentReady): MountedStartContext | undefined {
+  if (ready.hasLiveSecrets || !ready.hasVolMounts || !Array.isArray(ready.heldMountRows)) return;
+  const ctx: MountedStartContext = { sandboxId, hostId: ready.hostId, data: {
+    rows: ready.heldMountRows.map(r => rowFromJson<MountRow>(volumeMounts, r)),
+    heldSnapshot: JSON.stringify(ready.heldMountRows), volV: Number(ready.volV ?? 0),
+    modes: new Map(), sbx: undefined, subimages: new Map(),
+  } };
+  return canSpeculateHeldStart(ctx) ? ctx : undefined;
+}
+export function heldStartRepoints(ctx: MountedStartContext): HeldStartRepoints | undefined {
+  const rows = ctx.data.rows.filter(r => (r.state !== 'pending' && r.state !== 'failed') || r.hostId !== ctx.hostId)
+    .map(r => ({ id: r.id, state: r.state, resetRetry: r.state !== 'pending' && r.state !== 'failed' }));
+  return rows.length ? { sandboxId: ctx.sandboxId, hostId: ctx.hostId, at: new Date(), rows } : undefined;
+}
 /** Lock and compare complete live rows (not just state/id). A changed retry,
  * generation, device/share decision, removed or newly attached mount falls back
  * to the ordinary late build. Host downgrade also invalidates the snapshot. */
@@ -2263,9 +2279,8 @@ export async function volMountsForCommand(ex: Tx, sandboxId: string, hostId: str
   if (!rows.length) return { volMounts: null, hasRw: false };
   const hasRw = rows.some((r) => r.readOnly !== true);
   if (deferHeldStart && startContext && op === 'sandbox.start' && volV >= VOL_V_INLINE_META && rows.every(isHeld)) {
-    const writes = rows.filter((r) => (r.state !== 'pending' && r.state !== 'failed') || r.hostId !== hostId)
-      .map((r) => ({ id: r.id, state: r.state, resetRetry: r.state !== 'pending' && r.state !== 'failed' }));
-    if (writes.length) deferHeldStart({ sandboxId, hostId, at: new Date(), rows: writes });
+    const plan = heldStartRepoints(startContext);
+    if (plan) deferHeldStart(plan);
     return { volMounts: [], hasRw };
   }
   // A host from before VOL_V_RESTORE_MOUNTS ignores a restore's mounts:

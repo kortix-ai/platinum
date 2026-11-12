@@ -54,13 +54,16 @@ export type ResidentReady = {
   metadata: unknown; envVersion: number; hostId: string; cpu: number; ramMb: number; diskGb: number;
   vsockCid: number | null; hasLiveSecrets: boolean; hasVolMounts: boolean; secretPolicyV: number | null;
   usedCpu: number; usedRam: string; usedDisk: number;
+  heldMountRows?: Record<string, unknown>[]; volV?: number;
 };
 // A guarded, read-only tail. A failed COMMIT cannot authorize it; tail read
 // failure only loses the optimization, never the acknowledged claim.
 function residentReadySQL(id: string, token: string): SQL {
   return sql`SELECT s.metadata, s.env_version AS "envVersion", s.host_id AS "hostId",
     s.cpu, s.ram_mb AS "ramMb", s.disk_gb AS "diskGb", s.vsock_cid AS "vsockCid",
-    h.secret_policy_v AS "secretPolicyV",
+    h.secret_policy_v AS "secretPolicyV", h.vol_v AS "volV",
+    (SELECT coalesce(jsonb_agg(to_jsonb(m) ORDER BY m.created_at, m.mount_path, m.id), '[]'::jsonb)
+       FROM volume_mounts m WHERE m.sandbox_id = s.id AND m.unmounted_at IS NULL) AS "heldMountRows",
     EXISTS (SELECT 1 FROM sandbox_secret_bindings b WHERE b.sandbox_id = s.id AND b.revoked_at IS NULL) AS "hasLiveSecrets",
     EXISTS (SELECT 1 FROM volume_mounts m WHERE m.sandbox_id = s.id AND m.unmounted_at IS NULL) AS "hasVolMounts",
     (SELECT coalesce(sum(cpu), 0)::int FROM sandboxes WHERE org_id = s.org_id AND id <> s.id

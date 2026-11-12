@@ -151,7 +151,7 @@ import { publicRestartFields, requestRestart, RestartRefused } from '../boxResta
 import { parseScratchCreate, insertScratchRow, ScratchError, withScratchDisks, scratchDiskFor, scratchReserveGb, scratchDisksFromRows } from '../scratchDisk';
 import { VOLUME_ID_RE, VolPathError } from '../vol/paths';
 import { writeCreateMounts, type CreateMounts } from '../vol/createMounts';
-import { settleBootImages, hostMeetsVol, privateMountRefusal, mayWriteVolumes, mountScopeAllowed, mountsBlockingMemoryClone, mountPlacement, mountsHomeElsewhere, resolveMountVolumes, openingVolumeAffinity, type ResolvedVolumes, parseSandboxVolumes, sandboxMountPlacement, prepareMountSet, sandboxMounts, sandboxMountsQuery, serializeNamedMountRows, templateVolumeSupport, volumeSupportFromCaps, volHostRefusal, volumeAffinityHosts, holdFor, isOptionalSpec, serializeUnresolvedHold, type HeldMount, type MountSpec, type PreparedMount } from '../vol/mounts';
+import { settleBootImages, residentHeldStartContext, hostMeetsVol, privateMountRefusal, mayWriteVolumes, mountScopeAllowed, mountsBlockingMemoryClone, mountPlacement, mountsHomeElsewhere, resolveMountVolumes, openingVolumeAffinity, type ResolvedVolumes, parseSandboxVolumes, sandboxMountPlacement, prepareMountSet, sandboxMounts, sandboxMountsQuery, serializeNamedMountRows, templateVolumeSupport, volumeSupportFromCaps, volHostRefusal, volumeAffinityHosts, holdFor, isOptionalSpec, serializeUnresolvedHold, type HeldMount, type MountSpec, type PreparedMount } from '../vol/mounts';
 // proveBackupObject lives in s3.ts, not here: api/admin.ts's orphan-adopt path
 // needs the same three-valued proof, and importing a 5k-line route module to
 // reach one S3 helper drags the whole sandbox tree into that module's tests.
@@ -8292,7 +8292,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
                    // occupied one before it fetches the snapshot from S3.
                    ...(row.internalIp ? { ip: row.internalIp } : {}),
                    ...(startSnapRefs ? { snapRefs: startSnapRefs } : {}) },
-      }, { readOnlyStart, mountedStart: !readOnlyStart && volNeeds.minVolV > 0, residentReady: ready,
+      }, { readOnlyStart, mountedStart: !readOnlyStart && volNeeds.minVolV > 0, residentReady: ready, residentHeld: ready ? residentHeldStartContext(id, ready) : undefined,
         speculativeHeldStart: readOnlyStart && volNeeds.minVolV > 0 });
     };
     const finishStart = async (hostId: string) => {
@@ -8656,6 +8656,27 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       let pins = { nodeAttachments: 0, privateMounts: 0 };
       const joinResident = nsm && origAlive && !ipConflict && !wedged && !cpuIncompatibleHere
         && !sbx.worker && refsFresh && immutableRefs;
+      // All-held mounts boot no devices. Their post-COMMIT claim snapshot can
+      // take the same atomic capacity + publication path as an unmounted box.
+      // Pins authorize relocation only after a refused booking; the fallback
+      // below still reads them freshly and retains its queued-admission rules.
+      if (joinResident && residentReady && !startAdmissionEnabled() && poolReady
+          && residentReady.hostId === sbx.hostId && residentReady.envVersion === sbx.envVersion
+          && residentHeldStartContext(id, residentReady) && Date.now() - readyAt < 100
+          && !(await poolEarly) && Date.now() - readyAt < 100) {
+        const prepared = prepareStart(taken ?? sbx, true, residentReady);
+        try {
+          if (await prepared.insertStartIfClaim(sqlExpr`${startClaimHeld(claim)} AND deleted_at IS NULL
+              AND extract(epoch from lifecycle_claimed_at)::text = ${claim.token}`, {
+            cpu: sbx.cpu, ramMb: sbx.ramMb, diskGb: sbx.diskGb, gpus: sbx.gpus ?? 0,
+            minSecretPolicyV, ...volNeeds,
+          })) return finishStart(sbx.hostId);
+        } catch (e: any) {
+          await dropStartClaim(id, claim).catch(() => false);
+          console.warn(`[start] ${id}: atomic held resident enqueue failed: ${e?.message ?? e}`);
+          return c.json({ error: 'failed to queue sandbox start; retry later', code: 'start_enqueue_failed', state: 'stopped' }, 503);
+        }
+      }
       if (joinResident) {
         earlyStartAsked = Date.now();
         earlyStart = prepareStart(taken ?? sbx, true);

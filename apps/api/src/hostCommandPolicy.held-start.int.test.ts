@@ -11,6 +11,8 @@ import * as policy from './hostCommandPolicy';
 import { newCommitId, newMountId, newVolumeId } from './vol/paths';
 import { setRemoteWakeHook } from './commandWake';
 import { sandboxesRoute } from './api/sandboxes';
+import { claimResidentStart } from './sandboxStartClaim';
+import { VOL_FLUSH_EXTRA_S, startVisibilityTimeoutS } from './hostCommandPolicy';
 
 const pg = intPg();
 let org = '', host = '', tpl = '';
@@ -49,7 +51,7 @@ const command = async (id: string) => (await pg`SELECT payload, visibility_timeo
 const mountRow = async (id: string) => (await pg`SELECT state, generation, unmounted_at FROM volume_mounts WHERE id = ${id}`)[0]!;
 beforeAll(async () => {
   if (!DB_READY) return;
-  org = await makeOrg(pg); host = await makeHost(pg, { state: 'ready' }); tpl = await makeTemplate(pg);
+  org = await makeOrg(pg, { internal: true }); host = await makeHost(pg, { state: 'ready' }); tpl = await makeTemplate(pg);
   await pg`UPDATE hosts SET cpu_total = 64, ram_total_mb = 262144, disk_total_gb = 2000,
     cpu_allocated = 0, ram_allocated_mb = 0, disk_allocated_gb = 0, gpu_allocated = 0,
     family = ${`mounted_start_${process.pid}`}, region = 'test-dc', secret_policy_v = 3, vol_v = 14,
@@ -365,3 +367,156 @@ dbTest('discardable held read does not wait for a concurrent mount writer', asyn
     });
   });
 });
+
+// Reuse the exact post-COMMIT tail consumed by the resident route, not a
+// fabricated projection; the claim and terminal booking remain separate.
+async function atomicHeld(f: Awaited<ReturnType<typeof heldFixture>>) {
+  const batch = await claimResidentStart(f.id, sql`UPDATE sandboxes SET lifecycle_claimed_at = now()
+    WHERE id = ${f.id} RETURNING id, extract(epoch from lifecycle_claimed_at)::text AS claim_token`, true);
+  const ctx = mounts.residentHeldStartContext(f.id, batch.ready!);
+  expect(ctx).toBeDefined();
+  return { token: batch.claimed[0].claim_token as string,
+    p: policy.prepareHostCommand(args(f.id), { readOnlyStart: true, speculativeHeldStart: true,
+      residentReady: batch.ready!, residentHeld: ctx }) };
+}
+const booking = { cpu: 2, ramMb: 1024, diskGb: 4, minSecretPolicyV: 0,
+  minVolV: 1, volFingerprint: 'd'.repeat(64) };
+const allocation = async () => Number((await pg`SELECT cpu_allocated FROM hosts WHERE id = ${host}`)[0]!.cpu_allocated);
+
+dbTest('post-COMMIT held snapshot books, repoints and publishes together without preparation reads', async () => {
+  const f = await heldFixture(); const before = await heldRow(f.mount), base = await allocation();
+  const { token, p } = await atomicHeld(f);
+  const spy = spyOn(mounts, 'mountedStartContext');
+  try {
+    expect(await heldRow(f.mount)).toEqual(before); expect(await allocation()).toBe(base);
+    expect(await p.insertStartIfClaim(fence(token), booking)).toBe(true);
+    expect(spy).not.toHaveBeenCalled();
+    expect(await allocation()).toBe(base + 2); expect((await heldRow(f.mount)).state).toBe('pending');
+    const c = await command(f.id);
+    expect(c!.payload).toMatchObject({ volMounts: [], volReportsInDone: true, cpu: 2, ramMb: 1024, envVars: { A: 'B' }, egress: expect.anything() });
+    expect(c!.visibility_timeout_s).toBe(startVisibilityTimeoutS(4) + VOL_FLUSH_EXTRA_S);
+    expect(await p.insertStartIfClaim(fence(token), booking)).toBe(false);
+    expect(await allocation()).toBe(base + 2);
+  } finally { spy.mockRestore(); }
+});
+
+for (const change of ['generation', 'retry', 'detach', 'new-device', 'metadata', 'env', 'shape', 'token', 'delete', 'full', 'legacy', 'secret', 'slow'] as const) {
+  dbTest(`atomic held ${change} miss leaves booking, mount and command untouched`, async () => {
+    const f = await heldFixture(); const { token, p } = await atomicHeld(f); const base = await allocation();
+    if (change === 'generation') await pg`UPDATE volume_mounts SET generation = generation + 1 WHERE id = ${f.mount}`;
+    if (change === 'retry') await pg`UPDATE volume_mounts SET retry_at = retry_at + interval '1 hour' WHERE id = ${f.mount}`;
+    if (change === 'detach') await pg`UPDATE volume_mounts SET unmounted_at = now() WHERE id = ${f.mount}`;
+    if (change === 'new-device') await pg`UPDATE volume_mounts SET retry_at = NULL WHERE id = ${f.mount}`;
+    if (change === 'metadata') await pg`UPDATE sandboxes SET metadata = '{}' WHERE id = ${f.id}`;
+    if (change === 'env') await pg`UPDATE sandboxes SET env_vars = '{"NEW":"value"}' WHERE id = ${f.id}`;
+    if (change === 'shape') await pg`UPDATE sandboxes SET cpu = 4 WHERE id = ${f.id}`;
+    if (change === 'token') await pg`UPDATE sandboxes SET lifecycle_claimed_at = now() WHERE id = ${f.id}`;
+    if (change === 'delete') await pg`UPDATE sandboxes SET deleted_at = now(), state = 'stopping' WHERE id = ${f.id}`;
+    if (change === 'full') await pg`UPDATE hosts SET cpu_total = 0 WHERE id = ${host}`;
+    if (change === 'legacy') await pg`UPDATE hosts SET vol_v = 0 WHERE id = ${host}`;
+    if (change === 'secret') {
+      const sid = `sec_atomic_held_${ids.length}`;
+      await pg`INSERT INTO org_secrets (id, org_id, name) VALUES (${sid}, ${org}, ${sid})`;
+      await pg`INSERT INTO sandbox_secret_bindings (id, sandbox_id, org_id, secret_id, env_name, placeholder)
+        VALUES (${`sb_${sid}`}, ${f.id}, ${org}, ${sid}, 'TOKEN', ${`pt_secret_${sid}`})`;
+    }
+    if (change === 'slow') await Bun.sleep(110);
+    const before = await heldRow(f.mount);
+    try {
+      expect(await p.insertStartIfClaim(fence(token), booking)).toBe(false);
+      expect(await allocation()).toBe(base); expect(await heldRow(f.mount)).toEqual(before);
+      expect(await command(f.id)).toBeUndefined();
+    } finally { await pg`UPDATE hosts SET cpu_total = 64, vol_v = 14 WHERE id = ${host}`; }
+  });
+}
+
+dbTest('atomic held INSERT failure rolls back capacity, mount repoints and original claim', async () => {
+  const f = await heldFixture(); const { token, p } = await atomicHeld(f), before = await heldRow(f.mount), base = await allocation();
+  const trigger = `atomic_held_fail_${process.pid}`;
+  await pg.unsafe(`CREATE FUNCTION ${trigger}() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN IF NEW.sandbox_id = '${f.id}' THEN RAISE EXCEPTION 'atomic held insert failed'; END IF; RETURN NEW; END $$`);
+  await pg.unsafe(`CREATE TRIGGER ${trigger} BEFORE INSERT ON host_commands FOR EACH ROW EXECUTE FUNCTION ${trigger}()`);
+  try {
+    await expect(p.insertStartIfClaim(fence(token), booking)).rejects.toThrow('atomic held insert failed');
+    expect(await allocation()).toBe(base); expect(await heldRow(f.mount)).toEqual(before); expect(await command(f.id)).toBeUndefined();
+    expect((await pg`SELECT extract(epoch from lifecycle_claimed_at)::text AS token FROM sandboxes WHERE id = ${f.id}`)[0]!.token).toBe(token);
+  } finally {
+    await pg.unsafe(`DROP TRIGGER ${trigger} ON host_commands`); await pg.unsafe(`DROP FUNCTION ${trigger}()`);
+  }
+});
+
+dbTest('twenty atomic held contenders with one claim book and wake exactly once', async () => {
+  const f = await heldFixture(); const batch = await claimResidentStart(f.id, sql`UPDATE sandboxes SET lifecycle_claimed_at = now()
+    WHERE id = ${f.id} RETURNING id, extract(epoch from lifecycle_claimed_at)::text AS claim_token`, true);
+  const token = batch.claimed[0].claim_token as string, base = await allocation();
+  const all = Array.from({ length: 20 }, () => policy.prepareHostCommand(args(f.id), {
+    readOnlyStart: true, speculativeHeldStart: true, residentReady: batch.ready!,
+    residentHeld: mounts.residentHeldStartContext(f.id, batch.ready!) }));
+  let wakes = 0; setRemoteWakeHook(() => { wakes++; });
+  try {
+    const results = await Promise.all(all.map(p => p.insertStartIfClaim(fence(token), booking)));
+    expect(results.filter(Boolean)).toHaveLength(1); expect(wakes).toBe(1);
+    expect(await allocation()).toBe(base + 2);
+    expect((await pg`SELECT id FROM host_commands WHERE sandbox_id = ${f.id}`)).toHaveLength(1);
+  } finally { setRemoteWakeHook(null); }
+});
+
+dbTest('atomic held UPDATE error rolls back capacity, token and command', async () => {
+  const f = await heldFixture(); const { token, p } = await atomicHeld(f), before = await heldRow(f.mount), base = await allocation();
+  const trigger = `atomic_held_update_fail_${process.pid}`;
+  await pg.unsafe(`CREATE FUNCTION ${trigger}() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN IF NEW.id = '${f.mount}' THEN RAISE EXCEPTION 'atomic held update failed'; END IF; RETURN NEW; END $$`);
+  await pg.unsafe(`CREATE TRIGGER ${trigger} BEFORE UPDATE ON volume_mounts FOR EACH ROW EXECUTE FUNCTION ${trigger}()`);
+  try {
+    await expect(p.insertStartIfClaim(fence(token), booking)).rejects.toThrow('atomic held update failed');
+    expect(await allocation()).toBe(base); expect(await heldRow(f.mount)).toEqual(before); expect(await command(f.id)).toBeUndefined();
+    expect((await pg`SELECT extract(epoch from lifecycle_claimed_at)::text AS token FROM sandboxes WHERE id = ${f.id}`)[0]!.token).toBe(token);
+  } finally {
+    await pg.unsafe(`DROP TRIGGER ${trigger} ON volume_mounts`); await pg.unsafe(`DROP FUNCTION ${trigger}()`);
+  }
+});
+
+async function residentFixture() {
+  await pg`UPDATE sandboxes SET state = 'stopped' WHERE org_id = ${org}`;
+  const f = await heldFixture();
+  const generation = '1786663000123-0123456789abcdef0123456789abcdef';
+  const prefix = `snapshots/vms/${f.id}/generations/${generation}`;
+  await pg`UPDATE sandboxes SET state = 'stopped', snap_refs_bucket = 'platinum-test',
+    snap_refs_rootfs_key = ${`${prefix}/rootfs.manifest`}, snap_refs_rootfs_size = 4096,
+    snap_refs_mem_key = ${`${prefix}/memory.manifest`}, snap_refs_mem_size = 8192,
+    snap_refs_sidecar_key = ${`${prefix}/sidecar.tar`}, snap_refs_sidecar_size = 1024,
+    snap_refs_descriptor_key = ${`${prefix}/resume-v2.json`}, snap_refs_descriptor_etag = 'etag',
+    snap_refs_generation = ${generation}, snap_refs_uploaded_at = now() WHERE id = ${f.id}`;
+  return f;
+}
+for (const mode of ['success', 'stale', 'error'] as const) {
+  dbTest(`resident held route ${mode} uses atomic booking or safe ordinary fallback`, async () => {
+    const f = await residentFixture(), base = await allocation(), before = await heldRow(f.mount);
+    const real = policy.prepareHostCommand;
+    let attempts = 0;
+    const spy = spyOn(policy, 'prepareHostCommand').mockImplementation(((a: any, opts: any) => {
+      const p = real(a, opts);
+      if (a.sandboxId !== f.id || !opts?.residentHeld) return p;
+      return { ...p, insertStartIfClaim: async (where: any, reserve: any) => {
+        attempts++; expect(reserve).toBeDefined();
+        expect(await allocation()).toBe(base); expect(await heldRow(f.mount)).toEqual(before);
+        if (mode === 'stale') await pg`UPDATE volume_mounts SET generation = generation + 1 WHERE id = ${f.mount}`;
+        if (mode === 'error') throw new Error('atomic held route error');
+        return p.insertStartIfClaim(where, reserve);
+      } };
+    }) as typeof real);
+    try {
+      const r = await start(f.id);
+      expect(attempts).toBe(1);
+      expect(r.status).toBe(mode === 'error' ? 503 : 200);
+      expect(await allocation()).toBe(base + (mode === 'error' ? 0 : 2));
+      if (mode === 'error') {
+        expect(await command(f.id)).toBeUndefined(); expect(await heldRow(f.mount)).toEqual(before);
+        expect((await pg`SELECT state FROM sandboxes WHERE id = ${f.id}`)[0]!.state).toBe('stopped');
+      } else {
+        expect((await command(f.id))!.payload.volMounts).toEqual([]);
+        expect((await heldRow(f.mount)).state).toBe('pending');
+        expect((await heldRow(f.mount)).generation).toBe(mode === 'stale' ? 2 : 1);
+        expect((await pg`SELECT id FROM host_commands WHERE sandbox_id = ${f.id}`)).toHaveLength(1);
+      }
+    } finally { spy.mockRestore(); }
+  });
+}

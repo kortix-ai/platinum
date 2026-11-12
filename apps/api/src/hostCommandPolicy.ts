@@ -1257,14 +1257,19 @@ export async function enqueueSpawnAndCommit(
  * enqueueHostCommand; a caller that returns without inserting leaves nothing
  * written and no rejection unhandled.
  */
-export function prepareHostCommand<O extends string>(argsIn: EnqueueIn<O>, opts: { readOnlyStart?: boolean; mountedStart?: boolean; speculativeHeldStart?: boolean; residentReady?: ResidentReady } = {}) {
+export function prepareHostCommand<O extends string>(argsIn: EnqueueIn<O>, opts: { readOnlyStart?: boolean; mountedStart?: boolean; speculativeHeldStart?: boolean; residentReady?: ResidentReady; residentHeld?: import('./vol/mounts').MountedStartContext } = {}) {
   const args = argsIn as EnqueueArgs;
   const snapshot = opts.residentReady;
-  if (snapshot && (args.op !== 'sandbox.start' || snapshot.hasLiveSecrets || snapshot.hasVolMounts || snapshot.hostId !== args.hostId)) throw new Error('invalid resident preparation');
+  const residentHeld = opts.residentHeld;
+  if (residentHeld && (!opts.readOnlyStart || !opts.speculativeHeldStart || !snapshot?.hasVolMounts || residentHeld.sandboxId !== args.sandboxId || residentHeld.hostId !== args.hostId
+      || !residentHeld.data.rows.length || !residentHeld.data.rows.every(r => r.retryAt != null))) throw new Error('invalid resident held context');
+  if (snapshot && (args.op !== 'sandbox.start' || snapshot.hasLiveSecrets || (snapshot.hasVolMounts && !residentHeld) || snapshot.hostId !== args.hostId)) throw new Error('invalid resident preparation');
   const buildArgs = snapshot ? { ...args,
     replayKnown: { ...snapshot, hasLiveSecrets: false, hasVolMounts: false },
-    visibilityTimeoutS: startVisibilityTimeoutS(snapshot.diskGb),
-    payload: withStartShape(args.payload, snapshot),
+    visibilityTimeoutS: startVisibilityTimeoutS(snapshot.diskGb)
+      + (residentHeld?.data.rows.some(r => r.readOnly !== true) ? VOL_FLUSH_EXTRA_S : 0),
+    payload: withStartShape(residentHeld
+      ? { ...(args.payload as Record<string, unknown>), volMounts: [], volReportsInDone: true } : args.payload, snapshot),
   } : args;
   if (opts.readOnlyStart && args.op !== 'sandbox.start') throw new Error('read-only preparation requires sandbox.start');
   if (opts.mountedStart && (opts.readOnlyStart || args.op !== 'sandbox.start' || args.replayKnown || args.createBootSnapshot)) throw new Error('mounted preparation requires a late sandbox.start');
@@ -1273,10 +1278,10 @@ export function prepareHostCommand<O extends string>(argsIn: EnqueueIn<O>, opts:
   // defers the entire build to admission rather than moving scratch or mounts
   // while capacity/ownership can still refuse this start.
   let heldStart: import('./vol/mounts').HeldStartRepoints | undefined;
-  let heldSnapshot: import('./vol/mounts').MountedStartContext | undefined;
+  let heldSnapshot: import('./vol/mounts').MountedStartContext | undefined = residentHeld;
   const preparedAt = Date.now();
-  const row = commandRow(buildArgs, undefined, opts.readOnlyStart, opts.mountedStart, (plan) => { heldStart = plan; },
-    opts.speculativeHeldStart ? (ctx) => { heldSnapshot = ctx; } : undefined);
+  const row = (residentHeld ? import('./vol/mounts').then(m => { heldStart = m.heldStartRepoints(residentHeld); }) : Promise.resolve()).then(() => commandRow(buildArgs, undefined, opts.readOnlyStart, opts.mountedStart, (plan) => { heldStart = plan; },
+    opts.speculativeHeldStart && !residentHeld ? (ctx) => { heldSnapshot = ctx; } : undefined));
   row.catch(() => {});
   const rebuild = () => commandRow(args, undefined, false, !!opts.speculativeHeldStart, (plan) => { heldStart = plan; });
   const ready = async () => (await row) ?? (await rebuild());
@@ -1294,6 +1299,7 @@ export function prepareHostCommand<O extends string>(argsIn: EnqueueIn<O>, opts:
       if (args.op !== 'sandbox.start' || !args.sandboxId) throw new Error('fenced enqueue requires a sandbox.start');
       let command = (await ready())!;
       if (heldSnapshot && Date.now() - preparedAt >= 100) {
+        if (reserve) return false; // no admission yet: caller takes the ordinary path
         heldSnapshot = undefined; heldStart = undefined;
         command = (await rebuild())!;
       }
@@ -1303,7 +1309,7 @@ export function prepareHostCommand<O extends string>(argsIn: EnqueueIn<O>, opts:
       const publish = async (context?: import('./vol/mounts').MountedStartContext) => {
         const mounts = heldStart || context ? await import('./vol/mounts') : null;
         const heldWrite = heldStart ? mounts!.heldStartRepointSQL(heldStart, sql`EXISTS (SELECT 1 FROM claimed)`) : null;
-        if (reserve && (!snapshot || heldStart || context)) throw new Error('atomic booking requires unmounted resident snapshot');
+        if (reserve && (!snapshot || ((heldStart || context) && context !== residentHeld))) throw new Error('atomic booking requires validated resident snapshot');
         const booking = reserve ? (await import('./scheduler')).capacityReservationSQL(args.hostId, reserve, sql`EXISTS (SELECT 1 FROM eligible)`) : null;
         return await db.execute(sql`
         WITH ${context ? sql`held_owner AS MATERIALIZED (
@@ -1317,7 +1323,7 @@ export function prepareHostCommand<O extends string>(argsIn: EnqueueIn<O>, opts:
             AND ram_mb = ${snapshot!.ramMb} AND disk_gb = ${snapshot!.diskGb}
             AND coalesce(gpus, 0) = ${reserve.gpus ?? 0}
             AND vsock_cid IS NOT DISTINCT FROM ${snapshot!.vsockCid}
-            AND NOT EXISTS (SELECT 1 FROM volume_mounts WHERE sandbox_id = ${args.sandboxId} AND unmounted_at IS NULL)
+            ${context ? sql`` : sql`AND NOT EXISTS (SELECT 1 FROM volume_mounts WHERE sandbox_id = ${args.sandboxId} AND unmounted_at IS NULL)`}
             AND NOT EXISTS (SELECT 1 FROM sandbox_secret_bindings WHERE sandbox_id = ${args.sandboxId} AND revoked_at IS NULL)` : sql``}
           FOR UPDATE
         )
@@ -1341,6 +1347,7 @@ export function prepareHostCommand<O extends string>(argsIn: EnqueueIn<O>, opts:
       };
       let rows = await publish(heldSnapshot);
       if (rows[0]?.stale) {
+        if (reserve) return false; // no booking, repoint or command was written
         // A read-only snapshot lost its race. No claim, repoint or command was
         // written; rebuild only now, with admission already owned.
         heldStart = undefined;

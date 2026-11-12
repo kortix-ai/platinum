@@ -41,7 +41,7 @@ const prepare = (id: string) => policy.prepareHostCommand({ hostId: host, sandbo
   payload: { sandboxId: id, runtime: 'microvm', orgId: org, envVars: { A: 'B' } } }, { readOnlyStart: true });
 beforeAll(async () => {
   if (!DB_READY) return;
-  org = await makeOrg(pg); host = await makeHost(pg, { state: 'ready' }); tpl = await makeTemplate(pg);
+  org = await makeOrg(pg, { internal: true }); host = await makeHost(pg, { state: 'ready' }); tpl = await makeTemplate(pg);
   await pg`UPDATE hosts SET cpu_total = 64, ram_total_mb = 262144, disk_total_gb = 2000,
     cpu_allocated = 0, ram_allocated_mb = 0, disk_allocated_gb = 0, gpu_allocated = 0,
     family = ${guard}, region = 'test-dc', secret_policy_v = 3, proxy_reachable = true, last_heartbeat = now(),
