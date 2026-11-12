@@ -863,7 +863,8 @@ import { db } from './db/client';
 import type { CapacityReservation } from './scheduler';
 import type { ResidentReady } from './sandboxStartClaim';
 import { inOrder, type PipelinedTx } from './db/pipeline';
-import { hostCommands, sandboxes } from './db/schema';
+import { hostCommands, sandboxes, hosts } from './db/schema';
+import { VOL_V_CHUNK_BEHIND } from './vol/meta';
 import { wakeHost } from './commandWake';
 import { egressPayload } from './api/network';
 import { SECRETS_WIRE_VERSION } from './orgSecrets/lease';
@@ -975,6 +976,7 @@ export interface EnqueueArgs {
   // status page's create time includes, host_commands.created_at being its
   // start).
   createBootSnapshot?: import('./vol/mounts').CreateBootSnapshot;
+  terminalMountPlan?: import('./vol/terminalCreateMounts').TerminalCreateMountPlan;
   replayKnown?: { metadata: unknown; hasLiveSecrets: boolean; hasVolMounts: boolean; secretPolicyV: number | null };
   // Told how long each read and the INSERT took (ms), so the create path can
   // break its enqueue down in [create-timing] (createPhaseClock charge()):
@@ -1235,11 +1237,26 @@ export async function enqueueSpawnAndCommit(
   tx: PipelinedTx,
   dispatchingCommit: () => void,
 ): Promise<string> {
-  const command = await commandRow(args as EnqueueArgs, tx);
-  const insert = tx.insert(hostCommands).values(command);
+  const plan = args.terminalMountPlan;
+  if (plan && (args.op !== 'sandbox.create' || plan.sandboxId !== args.sandboxId || !args.replayKnown
+    || args.replayKnown.hasLiveSecrets || args.createBootSnapshot)) throw new Error('invalid terminal mount command');
+  // The plan has no scratch and no secret replay. Its SQL validator is already
+  // queued on this checkout; capability and concrete host are selected below.
+  const command = await commandRow(plan ? { ...args, replayKnown: { ...args.replayKnown!, hasVolMounts: false } } : args as EnqueueArgs, tx);
+  const insert = plan ? sql`
+    INSERT INTO ${hostCommands} (id, host_id, sandbox_id, op, payload, status, visibility_timeout_s, max_attempts)
+    SELECT ${command.id}, s.host_id, s.id, ${command.op},
+      ${JSON.stringify(command.payload)}::jsonb || jsonb_build_object('volMounts',
+        ${JSON.stringify(plan.variants)}::jsonb -> least(h.vol_v, ${VOL_V_CHUNK_BEHIND})::text, 'volReportsInDone', true),
+      ${command.status}, ${command.visibilityTimeoutS}, ${command.maxAttempts}
+    FROM ${sandboxes} s JOIN ${hosts} h ON h.id = s.host_id
+    WHERE s.id = ${args.sandboxId} AND current_setting('pt.mount_plan', true) = s.id
+    RETURNING id
+  ` : tx.insert(hostCommands).values(command);
   const t = performance.now();
   dispatchingCommit();
-  await tx.send([insert], { commit: true });
+  const results = await tx.send([insert], { commit: true });
+  if (plan && results[0].length !== 1) throw new Error('terminal mount command not inserted');
   // The create clock's insert phase now includes the overlapped COMMIT.
   // The only caller supplies a synchronous in-memory timing accumulator.
   args.phase?.('enq_insert', performance.now() - t);

@@ -151,6 +151,7 @@ import { publicRestartFields, requestRestart, RestartRefused } from '../boxResta
 import { parseScratchCreate, insertScratchRow, ScratchError, withScratchDisks, scratchDiskFor, scratchReserveGb, scratchDisksFromRows } from '../scratchDisk';
 import { VOLUME_ID_RE, VolPathError } from '../vol/paths';
 import { writeCreateMounts, type CreateMounts } from '../vol/createMounts';
+import { terminalCreateMountPlan, writeTerminalCreateMounts } from '../vol/terminalCreateMounts';
 import { platformOffShareColumns } from '../vol/nodeShare';
 import { settleBootImages, hostMeetsVol, privateMountRefusal, mayWriteVolumes, mountScopeAllowed, mountsBlockingMemoryClone, mountPlacement, mountsHomeElsewhere, resolveMountVolumes, openingVolumeAffinity, type ResolvedVolumes, parseSandboxVolumes, sandboxMountPlacement, prepareMountSet, sandboxMounts, sandboxMountsQuery, serializeNamedMountRows, templateVolumeSupport, volumeSupportFromCaps, volHostRefusal, volumeAffinityHosts, holdFor, isOptionalSpec, serializeUnresolvedHold, type HeldMount, type MountSpec, type PreparedMount } from '../vol/mounts';
 // proveBackupObject lives in s3.ts, not here: api/admin.ts's orphan-adopt path
@@ -4563,6 +4564,8 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     // Set once a spawn transaction has begun; see the finally.
     let spawnTxBegan = false;
     let plainIdentityAttempt = false;
+    let optimisticMounts = true;
+    let optimisticMountAttempt = false;
     let keyOnlyTransaction = false;
     let gateRefusal: Response | null = null;
     let gateError: { error: unknown } | null = null;
@@ -4693,6 +4696,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       keyOnlyTransaction = false;
       spawnTxBegan = true;
       plainIdentityAttempt = false;
+      optimisticMountAttempt = false;
       let tm: CreateMounts = { prepared: preparedMounts, held: heldMounts };
       cm = tm;
       // The placed host's row and the name-collision check are independent, so
@@ -4993,6 +4997,10 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
         return;
       }
       const sbxId = `sbx_${ulid()}`;
+      const terminalMountPlan = terminalGates && terminalPrivateMounts && optimisticMounts
+        ? terminalCreateMountPlan(sbxId, auth.orgId, placement.hostId, preparedMounts) : null;
+      optimisticMountAttempt = !!terminalMountPlan;
+      let pendingTerminalMounts: Promise<void> | null = null;
 
       // Name uniqueness pre-check. The per-org advisory lock above (non-admins)
       // serializes same-org spawns, so this read-then-insert can't race within
@@ -5347,7 +5355,10 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       if (preparedMounts.length || heldMounts.some((h) => h.vol)) {
         // Short lock_timeout, optional mounts isolated (vol/createMounts.ts); per attempt.
         const passAt = spawnAt ? performance.now() - spawnAt.t0 : null;
-        tm = await writeCreateMounts(tx, sbxId, auth.orgId, placement.hostId, preparedMounts, tpl.id, heldMounts, mayWriteVolumes(auth));
+        if (terminalMountPlan) {
+          pendingTerminalMounts = writeTerminalCreateMounts(tx, terminalMountPlan);
+          pendingTerminalMounts.catch(() => {});
+        } else tm = await writeCreateMounts(tx, sbxId, auth.orgId, placement.hostId, preparedMounts, tpl.id, heldMounts, mayWriteVolumes(auth));
         cm = tm;
         if (tm.ms) {
           timing.charge('wm_insert', tm.ms.insert); timing.charge('wm_writer', tm.ms.writer);
@@ -5365,9 +5376,9 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
         // Also on a snapshot/read/check failure before the mount pass finishes:
         // no row query outlives its transaction callback, and the first row
         // failure remains authoritative rather than a later 25P02.
-        if (pendingMountRows) await pendingMountRows;
+        if (pendingMountRows && !terminalMountPlan) await pendingMountRows;
       }
-      if (terminalGates && terminalPrivateMounts) {
+      if (terminalGates && terminalPrivateMounts && !terminalMountPlan) {
         // Mount SQL above used the transaction-local host expression. Its pass
         // (including optional-savepoint recovery) and every row reply are now
         // joined, so RETURNING is already in hand, without another read flight.
@@ -5481,6 +5492,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
               // holds it, and starts empty otherwise.
               ...(scratchReq?.from ? { scratch: { sizeGb: scratchReq.sizeGb, from: scratchReq.from } } : {}) },
         createBootSnapshot: tm.bootSnapshot,
+        ...(terminalMountPlan ? { terminalMountPlan } : {}),
         replayKnown: { metadata: sbxMetadata, hasLiveSecrets: attachSet.length > 0,
           hasVolMounts: tm.prepared.length > 0, secretPolicyV: hostRow?.secretPolicyV ?? null },
         // Breaks the enqueue's wait (below, before 'writes') into its reads.
@@ -5495,6 +5507,8 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       enqueueWrite.catch(() => {}); // observed below, even on a row failure
       try {
         if (pendingSpawnWrites) { await pendingSpawnWrites; timing.mark('w_pending'); }
+        if (pendingMountRows && terminalMountPlan) await pendingMountRows;
+        if (pendingTerminalMounts) await pendingTerminalMounts;
       } catch (e) {
         // A failed row aborts the transaction; wait for the terminal batch's
         // failure too before its connection is released or the body is retried.
@@ -5516,6 +5530,11 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       }
     }));
     }, { alsoRetry: (e) => {
+      // A server SQLSTATE plus the completed transaction rejection proves a
+      // whole rollback. Never retry a lost COMMIT acknowledgement here.
+      if (optimisticMountAttempt && (e?.code === 'PTA05' || e?.code === '55P03')) {
+        optimisticMounts = false; early = undefined; return true;
+      }
       if (terminalGates && (e?.code === 'PTA01' || e?.code === 'PTA04')) {
         terminalGates = false; early = undefined; inflightGated = false; return true;
       }
