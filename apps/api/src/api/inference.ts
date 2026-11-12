@@ -350,6 +350,10 @@ export const STREAM_COMMIT_MS = 10_000;
  */
 const streamHeaderTimeoutMs = () => Number(process.env.PT_INFERENCE_STREAM_HEADER_TIMEOUT_MS) || 30_000;
 
+/** A 400/422 whose message says the vendor does not accept a field of the request (its schema, not the caller's error). */
+export const unsupportedField = (status: number, text: string) => (status === 400 || status === 422)
+  && /extra inputs are not permitted|unrecognized request argument|unknown (field|parameter|argument)|unsupported (parameter|field)|additional properties are not allowed/i.test(text);
+
 /**
  * How long a step that is not the last waits for response headers before the
  * next step is tried: the stream limit for a streamed request, the model's own
@@ -742,6 +746,15 @@ async function routeModel(c: any, auth: AuthCtx, model: InferenceModel, body: Re
     if (!res.ok) {
       const text = await res.text().catch(() => '');
       fail('status', res.status);
+      // A 400 that names a field the vendor does not take is that vendor's
+      // schema, not the caller's request: the next step may take it (Zen
+      // refused `reasoning_format` that Morph ignores, 2026-11-12). Only on a
+      // step that is not the last; the last step's answer is the caller's.
+      if (!lastStep && unsupportedField(res.status, text)) {
+        last = { status: res.status, body: text };
+        console.warn(`[inference] ${model.id} upstream=${req.upstream} refused a field (${text.replace(/\s+/g, ' ').slice(0, 160)}), failing over`);
+        continue;
+      }
       if (!FAILOVER_STATUS(res.status)) {
         record('request_error', res.status);
         return new Response(errorBody(res.status, text, true), { status: res.status, headers: { 'content-type': 'application/json' } });

@@ -317,9 +317,12 @@ export function upstreamAccess(name: UpstreamName): { url: string; key: string }
   return { url, key };
 }
 
-// OpenRouter extensions a strict OpenAI-schema upstream (OpenCode Zen) answers
-// with 400 "Extra inputs are not permitted".
-const NON_OPENAI_BODY_FIELDS = ['reasoning', 'usage', 'provider', 'transforms', 'verbosity', 'modalities', 'safety_identifier'];
+// OpenRouter extensions, and Groq's `reasoning_format`, that a strict
+// OpenAI-schema upstream (OpenCode Zen) answers with 400 "Extra inputs are not
+// permitted". Prod 2026-11-12: every Kortix voice step that sends
+// `reasoning_format: 'hidden'` (the fast lane, routing, bridge, deep, offer)
+// got 400 from Zen once Zen served the voice ids (#3266); Morph ignores it.
+const NON_OPENAI_BODY_FIELDS = ['reasoning', 'usage', 'provider', 'transforms', 'verbosity', 'modalities', 'safety_identifier', 'reasoning_format'];
 
 /** A request body Zen accepts: OpenAI fields only, prior reasoning as `reasoning_content`. */
 export function toStrictChat(body: Record<string, any>): Record<string, unknown> {
@@ -502,6 +505,7 @@ export function upstreamRequest(
       // extensions answer 400 there, as on Zen.
       const out: Record<string, unknown> = { ...body, model: step.model };
       for (const field of NON_OPENAI_BODY_FIELDS) delete out[field];
+      if (body.reasoning_format !== undefined) out.reasoning_format = body.reasoning_format;
       return { upstream: 'groq', step, url, headers, body: out };
     }
     case 'google': {

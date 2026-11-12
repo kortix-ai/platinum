@@ -6,7 +6,7 @@
 import { afterAll, beforeAll, beforeEach, expect, test } from 'bun:test';
 import { Hono } from 'hono';
 import { audioFormatOf, geminiTranscribeBody, geminiVerbose, geminiVoiceFor, headerDeadlineMs, inferenceRoute, inworldPrompts,
-  rememberVoiceGenders, SILENT_RMS, wavRms, wavSeconds } from './inference';
+  rememberVoiceGenders, SILENT_RMS, unsupportedField, wavRms, wavSeconds } from './inference';
 import { __resetBreakersForTest } from '../inferenceBreaker';
 import { grantedInferenceModelsFrom, orgMayUseInferenceModel, validateOrgOverrides } from '../config';
 import { AUDIO_MODELS, INFERENCE_MODELS } from '../inferenceModels';
@@ -21,6 +21,7 @@ let ttsStatus = 200;
 let ttsErrorFirst = false;
 let zenStatus = 200;
 let zenDelayMs = 0;
+let zenRejects: string | undefined;
 let googleStatus = 200;
 let googleTranscript: unknown = { speech: true, transcript: 'Hello from the fallback.', language: 'en' };
 const GEMINI_PCM = [new Uint8Array([7, 8, 9, 10]), new Uint8Array([11, 12])];
@@ -65,6 +66,9 @@ beforeAll(() => {
     const json = await req.json() as any;
     hits.push({ path: new URL(req.url).pathname, headers: req.headers, json });
     if (zenDelayMs) await Bun.sleep(zenDelayMs);
+    // Zen is strict OpenAI: an unknown field is a 400 (prod 2026-11-12: `reasoning_format`).
+    const extra = zenRejects ?? Object.keys(json).find((k) => k === 'reasoning_format');
+    if (extra) return Response.json({ error: { message: `[invalid_request_error] Extra inputs are not permitted, field: '${extra}'`, type: 'invalid_request_error' } }, { status: 400 });
     if (zenStatus !== 200) return Response.json({ error: { message: 'Insufficient balance' } }, { status: zenStatus });
     return Response.json({ id: 'chatcmpl-zen', model: json.model, choices: [{ message: { content: 'zen ok' } }],
       usage: { prompt_tokens: 10, completion_tokens: 2, total_tokens: 12 } });
@@ -119,7 +123,7 @@ afterAll(() => {
 });
 beforeEach(() => {
   hits = []; sttStatus = 200; sttDelayMs = 0; sttTranscript = 'Hello there.'; sttAudioMs = 2400;
-  ttsStatus = 200; ttsErrorFirst = false; zenStatus = 200; zenDelayMs = 0; googleStatus = 200;
+  ttsStatus = 200; ttsErrorFirst = false; zenStatus = 200; zenDelayMs = 0; zenRejects = undefined; googleStatus = 200;
   googleTranscript = { speech: true, transcript: 'Hello from the fallback.', language: 'en' };
   __resetBreakersForTest();
 });
@@ -197,14 +201,38 @@ test('the voice fast models are served by Zen under their own ids, as DeepSeek V
     expect(hits[0]!.path).toBe('/chat/completions');
     expect(hits[0]!.json.model).toBe('deepseek-v4.1-flash');
     expect(hits[0]!.json.reasoning_effort).toBe('none');
-    // Zen is strict OpenAI: OpenRouter's `provider` never reaches it.
+    // Zen is strict OpenAI: OpenRouter's `provider` and Groq's `reasoning_format` (sent by every Kortix voice step) never reach it.
     expect(hits[0]!.json.provider).toBeUndefined();
+    expect(hits[0]!.json.reasoning_format).toBeUndefined();
     expect(hits[0]!.headers.get('authorization')).toBe('Bearer zen-key');
     expect(hits[0]!.headers.get('x-opencode-session')).toBeTruthy();
     expect(j.model).toBe(id);
     // DeepSeek V4.1 Flash's price: $0.30 in / $1.20 out per 1M.
     expect(j.usage.cost).toBeCloseTo((10 * 0.3 + 2 * 1.2) / 1e6, 12);
   }
+});
+
+// Prod 2026-11-12: Zen answered 400 "Extra inputs are not permitted" to a field
+// Morph ignores, and the router handed the 400 to the voice as its own error.
+test('a 400 naming a field the vendor does not take fails over to the next vendor; the last vendor\'s 400 is the caller\'s', async () => {
+  zenRejects = 'logit_bias';
+  const res = await chat(admin, 'qwen3.8-27b');
+  expect(res.status).toBe(200);
+  expect(hits.map((h) => h.headers.get('authorization'))).toEqual(['Bearer zen-key', 'Bearer morph-key']);
+  expect(((await res.json()) as any).model).toBe('qwen3.8-27b');
+  // GLM: Zen, then Morph, then OpenRouter (no fake: unreachable). Zen's schema 400 still fails over.
+  hits = [];
+  const glm = await chat(admin, 'glm-5.3-flash', 'low');
+  expect(glm.status).toBe(200);
+  expect(hits.map((h) => h.headers.get('authorization'))).toEqual(['Bearer zen-key', 'Bearer morph-key']);
+});
+
+test('unsupportedField: only a 400/422 that names a refused field', () => {
+  expect(unsupportedField(400, "Upstream request failed: [invalid_request_error] Extra inputs are not permitted, field: 'reasoning_format'")).toBe(true);
+  expect(unsupportedField(400, 'Unrecognized request argument supplied: foo')).toBe(true);
+  expect(unsupportedField(422, 'unknown field `bar`')).toBe(true);
+  expect(unsupportedField(400, "This model's maximum context length is 131072 tokens")).toBe(false);
+  expect(unsupportedField(503, 'Extra inputs are not permitted')).toBe(false);
 });
 
 test('Zen out of balance: the voice fast model is served by Morph, reasoning still pinned off', async () => {
