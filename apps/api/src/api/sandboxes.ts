@@ -51,7 +51,7 @@ const coldGenWarnAt = new Map<string, number>();
 import { emitCreate, getSandboxUsage } from '../billing';
 import { newLoadFence } from '../loadFence';
 import { retryIdempotentWrite } from '../db/retry';
-import { finalizeInterval, isComputeState, ensureWatermark, ensureWatermarkStatement, noteDeferredSettlement } from '../billingFinalize';
+import { finalizeInterval, prepareDeleteInterval, isComputeState, ensureWatermark, ensureWatermarkStatement, noteDeferredSettlement } from '../billingFinalize';
 import { closeOpenSegments } from '../billingSegmentWriter';
 import { hasCompleteImmutableResumeRefs, migrateSandbox, snapRefsFreshForCurrentStop, crossHostTransferRefusal, unarchivePayloadFor, unarchiveSnapRefsPayloadFor } from '../migration';
 import { rateAllow, envFloat, envInt, shouldAuditThrottle } from '../rateLimit';
@@ -11052,123 +11052,139 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
                AND NOT ${scopeRoots.includes(id)} AND jsonb_array_length((SELECT ids FROM children)) = 0
               THEN ${id} ELSE '' END, true) AS admitted
         `;
-    const [prev] = await pipelinedTransaction(db, async (tx) => {
-      const tombstone = sqlExpr`
-        WITH revoked AS (
-          UPDATE ${sandboxSecretBindings}
-             SET revoked_at = now()
-           WHERE sandbox_id = ${id} AND revoked_at IS NULL
-             AND current_setting('pt.delete_admitted', true) = ${id}
-          RETURNING id
-        ), prev AS (
-          SELECT state, stopped_at, billable_since FROM ${sandboxes} WHERE id = ${id}
-        )
-        UPDATE ${sandboxes}
-           -- DESTROY(user-delete-sandbox): the owner asked for this one.
-           -- A row with no host goes straight to 'deleted': see below.
-           SET state = CASE WHEN host_id IS NULL THEN 'deleted' ELSE 'stopping' END, deleted_at = now(),
-               secrets_epoch = secrets_epoch + CASE WHEN EXISTS (SELECT 1 FROM revoked) THEN 1 ELSE 0 END
-         WHERE id = ${id} AND current_setting('pt.delete_admitted', true) = ${id}
-        RETURNING (SELECT state      FROM prev) AS prev_state,
-                  (SELECT stopped_at FROM prev) AS prev_stopped_at,
-                  (SELECT billable_since FROM prev) AS prev_billable_since,
-                  deleted_at,
-                  host_id
-      `;
-      // Keep the tombstone and command as separate ordered statements, so the
-      // command reads live mounts and the authoritative host only AFTER the
-      // tombstone. Hostless rows insert no command. Both carry one COMMIT, and
-      // any failure rolls the whole admission back before returning its facts.
-      return enqueueDeleteWithTombstone({
-        destroys: 'user-delete-sandbox',
-        sandboxId: id,
-        op: 'sandbox.delete',
-        payload: { sandboxId: id },
-        admission,
-      }, tx, tombstone);
-    });
-    const sbx = prev?.sandbox;
-    const children: string[] = prev?.children ?? [];
-    if (!sbx || sbx.deletedAt) return err(c, 404, 'sandbox_not_found', 'sandbox not found');
-    // Exact historical precedence: absence, scope root, then live children.
-    if (scopeRoots.includes(id)) return c.json({
-      error: 'this API key is scoped to this sandbox and cannot delete it',
-      code: 'cannot_delete_scope_root',
-      detail: 'a sandbox-scoped key may delete its children, never the sandbox it is scoped to',
-    }, 403);
-    if (children.length) return c.json({
-      error: 'sandbox has children', code: 'sandbox_has_children',
-      detail: `${children.length} live child sandbox(es) must be deleted first`, children,
-    }, 409);
-    // Wake only after the terminal batch made tombstone and command durable.
-    const hostId: string | null = prev?.host_id ?? null;
-    if (hostId) wakeHost(hostId);
-    invalidateSbx(id);   // the 2026-07-30 case — see invalidateSbx()
-    // The audit row and the terminal flush below need nothing from each other: the row goes in
-    // beside the flush, and the answer still waits for it (as /start does). One round trip fewer.
-    const audited = audit(auth, 'sandbox.delete', id, c);
-    audited.catch(() => {}); // awaited below; this only keeps an early rejection handled
-    // Terminal flush: bills the outstanding interval and stamps the watermark
-    // finalized, so no later sampler cycle can bill this sandbox again. Compute
-    // ends at the delete; a box that was not running bills no compute at all.
-    const wasCompute = isComputeState(prev?.prev_state ?? sbx.state);
-    // A STOPPED or ARCHIVED box held its disk until the delete, and the sampler
-    // settles it only every cycle (or every ARCHIVED_SETTLE_SECS), so ending at
-    // stopped_at would forfeit everything since the last settlement. An archived
-    // one is billed at the archived price.
-    const wasArchived = (prev?.prev_state ?? sbx.state) === 'archived';
-    const heldDisk = wasArchived || (prev?.prev_state ?? sbx.state) === 'stopped';
-    const endAt = wasCompute
-      ? new Date()
-      : heldDisk && prev?.deleted_at ? new Date(prev.deleted_at)
-      : (prev?.prev_stopped_at ? new Date(prev.prev_stopped_at) : (sbx.stoppedAt ? new Date(sbx.stoppedAt) : null));
-    // AWAITED, and its outcome is read. Fire-and-forget threw the result away,
-    // which is how a metered-but-never-charged interval went unnoticed: the
-    // debit now commits inside the same transaction as the claim, so "billed"
-    // and "charged" cannot diverge. A failure leaves the watermark OPEN (the
-    // transaction rolls back whole) and the reconciler's close-out sweep bills
-    // the residual on a later cycle — so it is logged, not swallowed, and the
-    // delete itself still succeeds.
+    let billingPreparation: ReturnType<typeof prepareDeleteInterval> | undefined;
+    const billingAttempts: ReturnType<typeof prepareDeleteInterval>[] = [];
     try {
-      // Pool VMs are the platform's own pre-warmed sandboxes, owned by the builder
-      // org. The sampler and the reconciler's close-out both skip them, so the
-      // delete flush has to as well or deleting one books up to MAX_SAMPLE_SECS
-      // against our own internal org. Nobody real is billed either way; this just
-      // keeps the internal ledger free of noise. The watermark is still CLOSED, so
-      // no later cycle can pick the sandbox up.
-      const isPoolVm = String((sbx.metadata as any)?.pool ?? '') === 'true'
-        || sbx.orgId === BUILDER_ORG_ID;
-      const flush = await finalizeInterval({
-        spec: { sandboxId: id, orgId: sbx.orgId, userId: sbx.createdBy ?? null,
-                cpu: sbx.cpu, ramMb: sbx.ramMb, diskGb: sbx.diskGb },
-        // A non-running box with no stopped_at has no honest interval end; bill
-        // nothing rather than inventing now() (that was the original over-bill).
-        // A pool VM gets the same treatment: close the meter, bill nothing.
-        endAt: isPoolVm ? new Date(0) : (endAt ?? new Date(0)),
-        computeUntil: isPoolVm ? false : wasCompute,
-        terminal: true,
-        ...(wasArchived && !isPoolVm ? { fromArchived: {
-          since: prev?.prev_billable_since ? new Date(prev.prev_billable_since) : null } } : {}),
-        shipLater: true,   // the response is 'stopping' either way; keep the home-database round trip off it
+      const [prev] = await pipelinedTransaction(db, async (tx) => {
+        const tombstone = sqlExpr`
+          WITH revoked AS (
+            UPDATE ${sandboxSecretBindings}
+               SET revoked_at = now()
+             WHERE sandbox_id = ${id} AND revoked_at IS NULL
+               AND current_setting('pt.delete_admitted', true) = ${id}
+            RETURNING id
+          ), prev AS (
+            SELECT state, stopped_at, billable_since FROM ${sandboxes} WHERE id = ${id}
+          )
+          UPDATE ${sandboxes}
+             -- DESTROY(user-delete-sandbox): the owner asked for this one.
+             -- A row with no host goes straight to 'deleted': see below.
+             SET state = CASE WHEN host_id IS NULL THEN 'deleted' ELSE 'stopping' END, deleted_at = now(),
+                 secrets_epoch = secrets_epoch + CASE WHEN EXISTS (SELECT 1 FROM revoked) THEN 1 ELSE 0 END
+           WHERE id = ${id} AND current_setting('pt.delete_admitted', true) = ${id}
+          RETURNING (SELECT state      FROM prev) AS prev_state,
+                    (SELECT stopped_at FROM prev) AS prev_stopped_at,
+                    (SELECT billable_since FROM prev) AS prev_billable_since,
+                    deleted_at,
+                    host_id
+        `;
+        // Keep the tombstone and command as separate ordered statements, so the
+        // command reads live mounts and the authoritative host only AFTER the
+        // tombstone. Hostless rows insert no command. Both carry one COMMIT, and
+        // any failure rolls the whole admission back before returning its facts.
+        // Do not await a second checkout while holding DELETE's connection.
+        // A backend retry cancels its earlier speculative owner before replacing it.
+        if (billingPreparation) void billingPreparation.cancel();
+        billingPreparation = auth.orgId && !isCrossOrgActor(auth) ? prepareDeleteInterval(id, auth.orgId) : undefined;
+        if (billingPreparation) billingAttempts.push(billingPreparation);
+        return enqueueDeleteWithTombstone({
+          billingFacts: !!billingPreparation,
+          destroys: 'user-delete-sandbox',
+          sandboxId: id,
+          op: 'sandbox.delete',
+          payload: { sandboxId: id },
+          admission,
+        }, tx, tombstone);
       });
-      // A deferral does not stamp finalized_at either, so the watermark is left
-      // OPEN on a tombstoned sandbox: the reconciler close-out is the only thing
-      // that can still bill it, and only for RESIDUAL_BILL_MAX_AGE_HOURS. Loud
-      // and counted, because a silent one reads exactly like "nothing owed".
-      if (flush.deferred) {
-        noteDeferredSettlement(id, 'delete');
-      } else if (flush.billed) {
-        console.log(`[billing] delete flush ${id} compute=${flush.computeSecs}s storage=${flush.storageSecs}s ` +
-                    `micros=${Math.round(flush.micros)} debited=${flush.debitedMicros}`);
+      const sbx = prev?.sandbox;
+      const children: string[] = prev?.children ?? [];
+      if (!sbx || sbx.deletedAt) return err(c, 404, 'sandbox_not_found', 'sandbox not found');
+      // Exact historical precedence: absence, scope root, then live children.
+      if (scopeRoots.includes(id)) return c.json({
+        error: 'this API key is scoped to this sandbox and cannot delete it',
+        code: 'cannot_delete_scope_root',
+        detail: 'a sandbox-scoped key may delete its children, never the sandbox it is scoped to',
+      }, 403);
+      if (children.length) return c.json({
+        error: 'sandbox has children', code: 'sandbox_has_children',
+        detail: `${children.length} live child sandbox(es) must be deleted first`, children,
+      }, 409);
+      // Wake only after the terminal batch made tombstone and command durable.
+      const hostId: string | null = prev?.host_id ?? null;
+      if (hostId) wakeHost(hostId);
+      invalidateSbx(id);   // the 2026-07-30 case — see invalidateSbx()
+      // The audit row and the terminal flush below need nothing from each other: the row goes in
+      // beside the flush, and the answer still waits for it (as /start does). One round trip fewer.
+      const audited = audit(auth, 'sandbox.delete', id, c);
+      audited.catch(() => {}); // awaited below; this only keeps an early rejection handled
+      // Terminal flush: bills the outstanding interval and stamps the watermark
+      // finalized, so no later sampler cycle can bill this sandbox again. Compute
+      // ends at the delete; a box that was not running bills no compute at all.
+      const wasCompute = isComputeState(prev?.prev_state ?? sbx.state);
+      // A STOPPED or ARCHIVED box held its disk until the delete, and the sampler
+      // settles it only every cycle (or every ARCHIVED_SETTLE_SECS), so ending at
+      // stopped_at would forfeit everything since the last settlement. An archived
+      // one is billed at the archived price.
+      const wasArchived = (prev?.prev_state ?? sbx.state) === 'archived';
+      const heldDisk = wasArchived || (prev?.prev_state ?? sbx.state) === 'stopped';
+      const endAt = wasCompute
+        ? new Date()
+        : heldDisk && prev?.deleted_at ? new Date(prev.deleted_at)
+        : (prev?.prev_stopped_at ? new Date(prev.prev_stopped_at) : (sbx.stoppedAt ? new Date(sbx.stoppedAt) : null));
+      // AWAITED, and its outcome is read. Fire-and-forget threw the result away,
+      // which is how a metered-but-never-charged interval went unnoticed: the
+      // debit now commits inside the same transaction as the claim, so "billed"
+      // and "charged" cannot diverge. A failure leaves the watermark OPEN (the
+      // transaction rolls back whole) and the reconciler's close-out sweep bills
+      // the residual on a later cycle — so it is logged, not swallowed, and the
+      // delete itself still succeeds.
+      try {
+        // Pool VMs are the platform's own pre-warmed sandboxes, owned by the builder
+        // org. The sampler and the reconciler's close-out both skip them, so the
+        // delete flush has to as well or deleting one books up to MAX_SAMPLE_SECS
+        // against our own internal org. Nobody real is billed either way; this just
+        // keeps the internal ledger free of noise. The watermark is still CLOSED, so
+        // no later cycle can pick the sandbox up.
+        const isPoolVm = String((sbx.metadata as any)?.pool ?? '') === 'true'
+          || sbx.orgId === BUILDER_ORG_ID;
+        const finish = (args: Parameters<typeof finalizeInterval>[0]) => billingPreparation
+          ? billingPreparation.finish(args, prev?.billing_alive ?? []) : finalizeInterval(args);
+        const flush = await finish({
+          spec: { sandboxId: id, orgId: sbx.orgId, userId: sbx.createdBy ?? null,
+                  cpu: sbx.cpu, ramMb: sbx.ramMb, diskGb: sbx.diskGb },
+          // A non-running box with no stopped_at has no honest interval end; bill
+          // nothing rather than inventing now() (that was the original over-bill).
+          // A pool VM gets the same treatment: close the meter, bill nothing.
+          endAt: isPoolVm ? new Date(0) : (endAt ?? new Date(0)),
+          computeUntil: isPoolVm ? false : wasCompute,
+          terminal: true,
+          ...(wasArchived && !isPoolVm ? { fromArchived: {
+            since: prev?.prev_billable_since ? new Date(prev.prev_billable_since) : null } } : {}),
+          shipLater: true,   // the response is 'stopping' either way; keep the home-database round trip off it
+        });
+        // A deferral does not stamp finalized_at either, so the watermark is left
+        // OPEN on a tombstoned sandbox: the reconciler close-out is the only thing
+        // that can still bill it, and only for RESIDUAL_BILL_MAX_AGE_HOURS. Loud
+        // and counted, because a silent one reads exactly like "nothing owed".
+        if (flush.deferred) {
+          noteDeferredSettlement(id, 'delete');
+        } else if (flush.billed) {
+          console.log(`[billing] delete flush ${id} compute=${flush.computeSecs}s storage=${flush.storageSecs}s ` +
+                      `micros=${Math.round(flush.micros)} debited=${flush.debitedMicros}`);
+        }
+      } catch (e: any) {
+        console.error(`[billing] delete flush FAILED for ${id} — residual left open for the reconciler: ${e?.message ?? e}`);
       }
-    } catch (e: any) {
-      console.error(`[billing] delete flush FAILED for ${id} — residual left open for the reconciler: ${e?.message ?? e}`);
+      await audited;
+      import('../webhookEmitter').then(({ fireWebhook }) => fireWebhook(sbx.orgId, 'sandbox.deleted', {
+        sandbox_id: id, host_id: sbx.hostId,
+      })).catch(() => {});
+      return c.json({ id, state: hostId ? 'stopping' : 'deleted' });
+    } finally {
+      // Every refusal, failed/ambiguous COMMIT, audit error or successful flush
+      // releases/drains the speculative owner. Never leak a billing lock.
+      await Promise.all(billingAttempts.map(p => p.cancel()));
     }
-    await audited;
-    import('../webhookEmitter').then(({ fireWebhook }) => fireWebhook(sbx.orgId, 'sandbox.deleted', {
-      sandbox_id: id, host_id: sbx.hostId,
-    })).catch(() => {});
-    return c.json({ id, state: hostId ? 'stopping' : 'deleted' });
   })
 
   // Sweep failed-start rows in ONE org. Surfaced as a "Clear failed" button in
