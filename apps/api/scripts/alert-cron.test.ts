@@ -1047,7 +1047,10 @@ describe('run', () => {
     } });
     const { posts, deps: d } = deps();
     const alerts = await run(sql, webhookCfg, d);
-    expect(alerts.map(a => a.key)).toEqual(['host_silent']);
+    // This mock has no region_state, so the blind streak cannot be read and
+    // fails toward alerting (#3290): the run also says a check did not answer.
+    expect(alerts.map(a => a.key)).toEqual(['host_silent', 'alert_checks_blind']);
+    expect(alerts[1].message).toContain('stuckProvisioning');
     expect(posts).toHaveLength(1);
   });
 
