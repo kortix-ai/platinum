@@ -538,12 +538,17 @@ install -m 0644 infra/systemd/platinum-edge-proxy.service /etc/systemd/system/
 # platinum-edge-proxy.service's OnFailure=; must be present or the crash-loop
 # alert silently does nothing. No-op unless PT_ONFAILURE_URL is in host.env.
 install -m 0644 infra/systemd/platinum-edge-proxy-alert.service /etc/systemd/system/
+# Edge watchdog (infra/scripts/edge-watchdog.sh, #3249): restarts an edge that
+# stops answering routed requests. Armed below, once the edge is on :80.
+install -m 0644 infra/systemd/platinum-edge-watchdog.service infra/systemd/platinum-edge-watchdog.timer /etc/systemd/system/
 systemctl daemon-reload
 systemctl enable platinum-edge-proxy
 systemctl restart platinum-edge-proxy
 sleep 2
 if grep -qE ':80 ' <<<"$(ss -ltn 2>/dev/null)"; then
   log "edge-proxy active on :80 ✓"
+  systemctl enable --now platinum-edge-watchdog.timer \
+    || echo "[!] platinum-edge-watchdog.timer not enabled: a hung edge on this host will not be restarted"
 else
   echo "[!] edge-proxy did NOT bind :80 — this host would 502 every sandbox. Aborting bring-up."
   journalctl -u platinum-edge-proxy --no-pager -n 20 | tail -20
