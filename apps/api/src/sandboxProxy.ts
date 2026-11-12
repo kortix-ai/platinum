@@ -45,6 +45,7 @@ import { parseSandboxHost } from '../../edge/src/sandboxHost';
 import { resolveRouteHintSecret } from '../../edge/src/routeHint';
 import { classifyEdgeResponse, makeEdgeFailureWatch } from './edgeFailureWatch';
 import { recordHostEvent } from './hostEvents';
+import { capabilityLost } from './capabilityLoss';
 import { hosts as hostsT } from './db/schema';
 import { isPlatformSetCookie, stripPlatformCookies } from '../../edge/src/platformCookies';
 import { previewTokenSecret } from './hmac';
@@ -441,6 +442,16 @@ export function touchActivity(sbxId: string): void {
 // it signed nothing and every preview was a Postgres lookup on the host.
 // PT_EDGE_ROUTE_HINTS=off stops signing (the edge then uses its database).
 const HINT_SECRET = process.env.PT_EDGE_ROUTE_HINTS === 'off' ? '' : resolveRouteHintSecret(process.env);
+// Hints off is a silent degradation: every preview still works, through a
+// database query on the host. That is how prod ran for four months before a
+// database reset hung two hosts (#3249). A production CP says so at boot.
+if (!HINT_SECRET && process.env.PT_PRODUCTION === '1') {
+  capabilityLost('edge.route_hints_off',
+    'This control plane signs no route hints (PT_EDGE_ROUTE_HINTS=off, or no EDGE_HINT_SECRET and no real EDGE_HMAC_SECRET). '
+    + 'Every preview request is a Postgres lookup on the sandbox host, so a database stall stalls previews on every host '
+    + '(bounded to a fast 503 by the edge since #3278, but every preview still fails while it lasts).',
+    { routeHints: process.env.PT_EDGE_ROUTE_HINTS === 'off' ? 'off by switch' : 'no key' });
+}
 let hintKeyPromise: Promise<CryptoKey> | null = null;
 function hintKey(): Promise<CryptoKey> {
   if (!hintKeyPromise) {

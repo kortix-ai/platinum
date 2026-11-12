@@ -333,3 +333,10 @@ bash infra/install-git-hooks.sh
 
 `infra/env.sh check` also refuses any tracked `.env*` outside the allow-list,
 and it needs no key, so CI enforces it on every PR.
+
+`infra/env.sh check` also fails when the Staging profile has a key the Production
+profile lacks, unless `infra/env-profile-exceptions` names the key with the reason
+Production is right without it. A listed key that Production now has, or Staging
+dropped, fails as stale. Why: Staging got `EDGE_HINT_SECRET` in July and Production
+never did; nothing compared the two, and the drift hung two hosts' previews on
+2026-11-11 (kortix-ai/platinum#3249). The check reads key names only, so it needs no key.
