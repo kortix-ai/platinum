@@ -90,6 +90,16 @@ test('a new colour replaces the saved result with its own load, and saves that',
   expect(await staleWhileRevalidate('t', timedOut, path)()).toEqual({ v: 2 });
 });
 
+test('a result saved before a quiet night is still served by the next colour', async () => {
+  // Prod 2026-11-12 01:59: no visitor since 23:36, so the old colour never refreshed it.
+  setSystemTime(T0);
+  const path = join(dir, 'night.json');
+  await staleWhileRevalidate('t', async () => ({ v: 1 }), path)();
+
+  setSystemTime(T0 + 150 * 60_000);
+  expect(await staleWhileRevalidate('t', timedOut, path)()).toEqual({ v: 1 });
+});
+
 test('a saved result past the age limit is not served', async () => {
   setSystemTime(T0);
   const path = join(dir, 'old.json');
