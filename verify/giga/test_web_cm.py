@@ -8,8 +8,8 @@ import checks_web_cm as c
 from core import Fail, REGISTRY, Skip
 
 LIB = pathlib.Path(__file__).resolve().parents[2] / "apps/web/lib/cm-links.ts"
-GOOD = ('<meta name="robots" content="noindex, nofollow"/><p>Move the AI Assistant&#x27;s sandboxes to Platinum and compare the cost.</p>'
-        '<a class="pt-btn-primary" href="/dashboard">Start on your own</a>'
+GOOD = ('<meta name="robots" content="noindex, nofollow"/><p>Move the AI Assistant&#x27;s sandboxes to Platinum. You won&#x27;t pay twice while you switch.</p>'
+        '<a class="pt-btn-primary" href="/dashboard?ref=cm_gs9yr6">Start on your own</a>'
         '<a class="pt-cm-alt" href="mailto:hello@platinum.dev?subject=n8n%20%C3%97%20Platinum&amp;body=x">Or reply to us</a>'
         '<p>This link is unique to your card: we record that it was opened, nothing else. Privacy</p>')
 

@@ -47,7 +47,7 @@ test('the page is noindex, names the offer, self-serve first, reply only as a li
   assert.match(page, /robots: \{ index: false, follow: false \}/);
   assert.match(page, /This link is unique to your card: we record that it was opened, nothing else\./);
   assert.match(page, /\{link\.offer\}/);
-  assert.match(page, /className="pt-btn-primary" href="\/dashboard">Start on your own</);
+  assert.match(page, /className="pt-btn-primary" href=\{`\/dashboard\?ref=cm_\$\{id\}`\}>Start on your own</);
   assert.match(page, /href=\{mailto\}>Or reply to us</);
   assert.match(client, /track\('qr_scan', \{ id \}\)/);
 });

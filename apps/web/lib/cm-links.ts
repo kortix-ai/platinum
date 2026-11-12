@@ -20,13 +20,23 @@ export const CM_EMAIL = 'hello@platinum.dev';
 export const CM_ID_RE = /^[a-km-np-z2-9]{6}$/;
 
 export const CM_LINKS: Readonly<Record<string, CmLink>> = {
-  gs9yr6: { label: "n8n", offer: "Move the AI Assistant's sandboxes to Platinum and compare the cost.", subject: "n8n × Platinum", body: "Let's move the AI Assistant's sandboxes to Platinum and compare the cost." },
-  tu432t: { label: "Macaly", offer: "Port one preview path to Platinum.", subject: "Macaly × Platinum", body: "Let's port one preview path to Platinum." },
+  gs9yr6: { label: "n8n", offer: "Move the AI Assistant's sandboxes to Platinum. You won't pay twice while you switch.", subject: "n8n × Platinum", body: "Let's move the AI Assistant's sandboxes to Platinum." },
+  tu432t: { label: "Macaly", offer: "Move one preview path to Platinum. You won't pay twice while you switch.", subject: "Macaly × Platinum", body: "Let's move one preview path to Platinum." },
   w95esh: { label: "Dust", offer: "Run one long Dust task on Platinum.", subject: "Dust × Platinum", body: "Let's run one long Dust task on Platinum." },
   c7xaxq: { label: "Langdock", offer: "Bring Langdock Code's first workload up on Platinum.", subject: "Langdock × Platinum", body: "Let's bring Langdock Code's first workload up on Platinum." },
-  zmn6r4: { label: "Snorkel AI", offer: "Run one of your environment sets on Platinum.", subject: "Snorkel AI × Platinum", body: "Let's run one of our environment sets on Platinum." },
-  p7u725: { label: "Tembo", offer: "Run the head-to-head against your fleet.", subject: "Tembo × Platinum", body: "Let's run the head-to-head against our fleet." },
-  cc8rsr: { label: "Base44", offer: "Port one app path to Platinum.", subject: "Base44 × Platinum", body: "Let's port one app path to Platinum." },
+  zmn6r4: { label: "Snorkel AI", offer: "Move one of your environment sets to Platinum. You won't pay twice while you switch.", subject: "Snorkel AI × Platinum", body: "Let's move one of our environment sets to Platinum." },
+  p7u725: { label: "Tembo", offer: "Run a head-to-head against your fleet.", subject: "Tembo × Platinum", body: "Let's run the head-to-head against our fleet." },
+  cc8rsr: { label: "Base44", offer: "Move one app path to Platinum. You won't pay twice while you switch.", subject: "Base44 × Platinum", body: "Let's move one app path to Platinum." },
+  "3fcusk": { label: "Applied Compute", offer: "Try one of your workloads on Platinum.", subject: "Applied Compute × Platinum", body: "Let's try one of our workloads on Platinum." },
+  j5ydse: { label: "Sim", offer: "Try one of your workloads on Platinum.", subject: "Sim × Platinum", body: "Let's try one of our workloads on Platinum." },
+  fkhsx2: { label: "ZenML GmbH", offer: "Try one of your workloads on Platinum.", subject: "ZenML GmbH × Platinum", body: "Let's try one of our workloads on Platinum." },
+  vdpq2c: { label: "Collinear", offer: "Try one of your workloads on Platinum.", subject: "Collinear × Platinum", body: "Let's try one of our workloads on Platinum." },
+  "8y9arp": { label: "Zo Computer", offer: "Try one of your workloads on Platinum.", subject: "Zo Computer × Platinum", body: "Let's try one of our workloads on Platinum." },
+  fvxrz8: { label: "Chakra Labs", offer: "Try one of your workloads on Platinum.", subject: "Chakra Labs × Platinum", body: "Let's try one of our workloads on Platinum." },
+  vamyce: { label: "Emergent", offer: "Try one of your workloads on Platinum.", subject: "Emergent × Platinum", body: "Let's try one of our workloads on Platinum." },
+  nrvxfd: { label: "Escape", offer: "Try one of your workloads on Platinum.", subject: "Escape × Platinum", body: "Let's try one of our workloads on Platinum." },
+  wpqpxx: { label: "H Company", offer: "Try one of your workloads on Platinum.", subject: "H Company × Platinum", body: "Let's try one of our workloads on Platinum." },
+  "6732ac": { label: "Pylon", offer: "Try one of your workloads on Platinum.", subject: "Pylon × Platinum", body: "Let's try one of our workloads on Platinum." },
 };
 
 export function cmLink(id: string): CmLink | null {
