@@ -54,10 +54,10 @@
       "name": "card ids served",
       "unit": "ids",
       "before": 7,
-      "after": 17,
-      "n": 17,
+      "after": 40,
+      "n": 40,
       "where": "local",
-      "source": "CM_LINKS from abm/mail/cmlinks.py (copy.md + qr_ids.json + data/src/test_wave_qr.json): 7 ABM cards + 10 test-wave cards; unknown id /cm/zzzzzz answers 404"
+      "source": "CM_LINKS from abm/mail/cmlinks.py (copy.md + qr_ids.json + data/src/test_wave_qr.json): 7 ABM cards + 10 test-1 + 23 mail-2 cards; unknown id /cm/zzzzzz answers 404"
     }
   ],
   "tests": [
