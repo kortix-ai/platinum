@@ -671,8 +671,8 @@ def full_suite_part(pr_dyn):
         return "heavy+destructive not finished, or the light suite failed first"
     ran = (f.get("total") or 0) - (f.get("skip") or 0)
     new = [str(c) for c in f.get("new") or []]
-    known = len(f.get("known") or [])
-    tail = f" · {known} also failing on the reference (not this PR's)" if known else ""
+    known = [str(c) for c in f.get("known") or []]
+    tail = (f" · also failing on the reference, not this PR's: " + _more(known, 3, lambda c: f"`{_cell(c, 60)}`")) if known else ""
     if new:
         names = _more(new, 6, lambda c: f"`{_cell(c.rsplit('.', 1)[-1], 40)}`")
         return f"heavy+destructive: {len(new)} failing that pass on the reference: {names}{tail}"
@@ -693,7 +693,32 @@ def lane_parts(desc):
     parts = [p.strip() for p in str(desc or "").split(" · ")]
     if parts:
         parts[0] = parts[0].lstrip("✅❌⏳⚠️ ")
-    return [p for p in parts if p and "(no named check)" not in p]
+    return [p for p in parts if p and "(no named check)" not in p and not p.startswith("your change:")]
+
+
+def tested_change_cell(pr_dyn):
+    """The checks in the categories this PR's diff touches, re-run on the lane (the runner's 'relevant': which word
+    matched, each check's passes over its runs). None for a runner that did not record it. Informational: a failure
+    here is shown, it does not block. 2026-11-12: #3287's race fix passed one lane run and nothing said whether a
+    check had exercised its change."""
+    rel = (pr_dyn or {}).get("relevant") if isinstance(pr_dyn, dict) else None
+    if not isinstance(rel, dict):
+        return None
+    cats = [str(c) for c in rel.get("categories") or []]
+    if not cats:
+        return "— no check category matches this diff (docs, CI or tooling): only the suite above ran"
+    matched = rel.get("matched") or {}
+    why = ", ".join(f"{c} ({'/'.join(map(str, matched.get(c) or []))})" for c in cats)
+    checks = rel.get("checks") or {}
+    if not checks:
+        return f"⚠️ matched {why}, but no check ran"
+    p, n = int(rel.get("pass") or 0), int(rel.get("runs") or 0)
+    bad = sorted(c for c, v in checks.items() if v and v[0] < v[1])
+    icon = "✅" if not bad else "⚠️"
+    shown = bad + [c for c in sorted(checks) if c not in bad]
+    rows = _more(shown, 4, lambda c: f"`{_cell(c.split('.', 1)[-1], 40)}` {checks[c][0]}/{checks[c][1]}")
+    head = f"{icon} {p}/{n} runs pass across {len(checks)} check(s) in {why}"
+    return head + f" · {rows}" + (" · informational: a failure here does not block (yet)" if bad else "")
 
 
 def lane_cell(pdst, desc, pr_dyn):
@@ -912,6 +937,9 @@ def render(pr, run, jobs, evidence, generated=None, release_gates=(), live=None,
         L += ["| Lane (this PR) | — merged before PR-level lane runs; the release gate ran its dynamic tests |"]
     if pr_dyn_needed:
         L += [f"| Lane (this PR) | {lane_cell(pdst, pdesc, pr_dyn)} |"]
+        tc = tested_change_cell(pr_dyn)
+        if tc:
+            L += [f"| Tested your change | {tc} |"]
     # This PR's own dynamic tests, as the release gate ran them on the lane: the stage that blocks the release.
     if dyn:
         icon_of = {"pass": "✅ PASS", "fail": "❌ FAIL", "error": "❌ ERROR", "skip": "❌ SKIPPED", "not run": "❌ NOT RUN", None: "⏳ runs at the release gate"}
