@@ -175,7 +175,7 @@ unaffected. Keys that belong there, and only these:
 | `PT_PUBLIC_API_URL` | `https://us-east.api.platinum.dev` | the origin hosts in this region are told to poll |
 | `PT_CP_PEER_ORIGINS` | `eu-west=https://api.platinum.dev,us-east=https://us-east.api.platinum.dev` | where a wake for a foreign host is sent |
 | `PT_VSOCK_PROXY_CA`, `PT_VSOCK_PROXY_TOKEN` | regional host trust configuration | preserve the local trust bundle and host RPC identity |
-| `EDGE_HINT_SECRET` | matching CP/host regional hint secret | authenticate regional edge route hints |
+| `EDGE_HINT_SECRET` | matching CP/host regional hint secret, or unset (derived from `EDGE_HMAC_SECRET` on both ends) | authenticate regional edge route hints |
 | `PT_SIG_RETIRED_KEYS` | prior public verification keys | preserve old snapshot verification when adopting the canonical signing identity |
 
 Do not set `PT_SENTRY_ENV` per node. It names the lane (`production` in every
@@ -333,3 +333,10 @@ bash infra/install-git-hooks.sh
 
 `infra/env.sh check` also refuses any tracked `.env*` outside the allow-list,
 and it needs no key, so CI enforces it on every PR.
+
+`infra/env.sh check` also fails when the Staging profile has a key the Production
+profile lacks, unless `infra/env-profile-exceptions` names the key with the reason
+Production is right without it. A listed key that Production now has, or Staging
+dropped, fails as stale. Why: Staging got `EDGE_HINT_SECRET` in July and Production
+never did; nothing compared the two, and the drift hung two hosts' previews on
+2026-11-11 (kortix-ai/platinum#3249). The check reads key names only, so it needs no key.

@@ -221,8 +221,9 @@ function hedged<T>(attempt: () => Promise<T>, what: StatementLabel, pure: () => 
 // fails now instead of after the kernel's retransmits.
 //
 // Only when it is provably not working: nothing received on it for HEDGE_MS, the
-// first send still unanswered, and the server reports that backend `idle` or
-// gone. `active` is a slow statement ahead of ours, never ended. No answer from
+// first send still unanswered, and the server reports that backend `idle`, gone,
+// or `active` waiting on Client/ClientRead (mid-statement, waiting for the rest
+// of it from us). Any other `active` is a slow statement ahead of ours, never ended. No answer from
 // the server within SILENT_CHECK_MS, any other state, or a byte arriving
 // meanwhile: left alone.
 //
@@ -262,9 +263,24 @@ export async function recycleSilent(client: any, q: any, since: number, unanswer
     ]);
     if (rows === null) { silentStats.inconclusive++; left('the server did not answer the check'); return; }
     const state = rows[0]?.state;   // no row: the backend is gone
-    if (state !== undefined && state !== 'idle') {
+    const r0 = rows[0] ?? {};
+    // `active` waiting on Client/ClientRead is not a slow statement ahead of ours: the server is in the middle of
+    // a statement and waits for the rest of it from us (the Bind/Execute/Sync after a Describe, or the tail of a
+    // pipelined write) while this side has heard nothing for HEDGE_MS. The bytes are lost one way or the other,
+    // and TCP's retransmit backoff decides when they move again. Prod 2026-11-11 17:50-17:54: backends 1924472
+    // (UPDATE volume_commits) and 1924407 (INSERT billing_events) sat exactly so, quiet 117 s, left alone here,
+    // while 87 GET /v1/sandboxes/:id queued behind them and answered after 40-227 s; the zombie reaper ends the
+    // same state server-side only after 60 s (db/zombieBackends.ts). Ending the socket is safe for the same reason
+    // as an idle one: lostBackends.ts terminates the backend at once, so its statement, uncommitted without its
+    // Sync, rolls back, pure reads re-run elsewhere, and a write fails now instead of minutes from now.
+    const stuckSend = state === 'active' && r0.wait_event_type === 'Client' && r0.wait_event === 'ClientRead';
+    // `idle in transaction` while a statement of that transaction waits here for its answer: the server is done
+    // and waits for us; the statement or its reply was lost (watchTransaction below asks for this check). Prod
+    // 2026-11-11 17:22-18:51: four backends sat so for 220-456 s, two holding row locks, one blocking a request,
+    // and nothing ended them (db.zombie_reap_idle_in_tx is report-only).
+    const idleInTx = state === 'idle in transaction' || state === 'idle in transaction (aborted)';
+    if (state !== undefined && state !== 'idle' && !idleInTx && !stuckSend) {
       silentStats.busy++;
-      const r0 = rows[0] ?? {};
       const wait = r0.wait_event ? `, waiting on ${r0.wait_event_type}/${r0.wait_event}` : '';
       const ran = r0.ms != null ? `, ${r0.ms}ms into` : '';
       left(`the server reports it ${state}${wait}${ran}: ${r0.q ?? '?'}`);
@@ -274,7 +290,9 @@ export async function recycleSilent(client: any, q: any, since: number, unanswer
     if (quietFor() < hedge.ms) { silentStats.answered++; left('bytes arrived on it'); return; }
     if (conn.destroySilent()) {
       silentStats.recycled++;
-      console.warn(`[db.silent] backend ${pid} is ${state ?? 'gone'} on the server, and its connection here received ` +
+      const where = stuckSend ? `active on the server waiting for the rest of its statement (Client/ClientRead, ${r0.ms ?? '?'}ms into: ${r0.q ?? '?'})`
+        : `${state ?? 'gone'} on the server`;
+      console.warn(`[db.silent] backend ${pid} is ${where}, and its connection here received ` +
         `nothing for ${Math.round(quietFor())}ms: closed, its statements re-run or failed ` +
         `(checked=${silentStats.checked}, recycled=${silentStats.recycled})`);
     }
@@ -515,6 +533,69 @@ function retryingQuery(make: () => any, what: StatementLabel, text?: () => strin
 const READ_ONLY_TX = /\bread\s+only\b/i;
 
 /**
+ * Every statement of a transaction body, watched for an answer that never comes.
+ *
+ * The hedge covers only top-level pure reads, so a statement inside a transaction
+ * whose bytes or reply are lost waited for TCP's retransmit backoff while its
+ * backend sat `idle in transaction` holding what it locked. Prod 2026-11-11
+ * 17:22-18:51, during bursts of packet loss toward the database: four backends
+ * sat so for 220-456 s, two holding row locks, one blocking a request for
+ * volumes, and nothing ended them (db.zombie_reap_idle_in_tx is report-only,
+ * because from the server alone a transaction awaiting S3 looks the same).
+ *
+ * This side knows the difference: only a statement it is awaiting gets checked.
+ * HEDGE_MS after `then`, if it has no answer, recycleSilent runs its usual check
+ * (connection quiet for HEDGE_MS, server reports the backend idle, idle in
+ * transaction, gone, or waiting for the rest of a statement) and ends the socket;
+ * lostBackends.ts then terminates the backend, the transaction rolls back, and
+ * the body's await fails now instead of minutes from now. A slow statement is
+ * `active` on the server and left alone. Armed on `then` only (await uses it):
+ * a `.catch()`-only caller is not watched, rather than watched without knowing
+ * when the statement answered.
+ */
+export function watchTransaction(tx: any, recycle: (q: any, since: number, unanswered: () => boolean) => void): any {
+  const watch = (q: any): any => {
+    if (!q || typeof q.then !== 'function') return q;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let done = false;
+    const settle = () => { done = true; clearTimeout(timer); };
+    const arm = () => {
+      if (timer !== undefined || done) return;
+      const since = performance.now();
+      timer = setTimeout(() => { if (!done) recycle(q, since, () => !done); }, hedge.ms);
+      (timer as any).unref?.();
+    };
+    const p: any = new Proxy(q, {
+      get(target, prop) {
+        const v = Reflect.get(target, prop, target);
+        if (typeof v !== 'function') return v;
+        if (prop === 'then') {
+          return (onOk?: (x: any) => any, onErr?: (e: any) => any) => {
+            arm();
+            return v.call(target, (x: any) => { settle(); return onOk ? onOk(x) : x; },
+              (e: any) => { settle(); if (onErr) return onErr(e); throw e; });
+          };
+        }
+        // .values()/.raw()/... return the query itself: keep handing out the watched one.
+        return (...a: any[]) => { const r = v.apply(target, a); return r === target ? p : r; };
+      },
+    });
+    return p;
+  };
+  return new Proxy(tx, {
+    apply(target, thisArg, args) {
+      const r = Reflect.apply(target, thisArg, args);
+      const [strings] = args;
+      return strings && Array.isArray((strings as any).raw) ? watch(r) : r;
+    },
+    get(target, prop, recv) {
+      if (prop === 'unsafe') return (...a: any[]) => watch(target.unsafe(...a));
+      return Reflect.get(target, prop, recv);
+    },
+  });
+}
+
+/**
  * The transaction's client, watched for its FIRST statement only: when that is
  * `set transaction ... read only` (how drizzle applies accessMode), every
  * statement after it runs read-only. Anything else first, and the transaction
@@ -606,7 +687,8 @@ export function withReadOnlyRetry<T extends Sql<any>>(client: T, opts: { hedge?:
           let readOnly = declared;
           const body = (tx: any, ...a: any[]) => {
             entered = true;
-            return fn(declared ? tx : watchFirstStatement(tx, () => { readOnly = true; }), ...a);
+            const watched = hedges ? watchTransaction(tx, recycle) : tx;
+            return fn(declared ? watched : watchFirstStatement(watched, () => { readOnly = true; }), ...a);
           };
           const call = () => {
             entered = false;

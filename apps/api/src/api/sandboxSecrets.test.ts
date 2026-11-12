@@ -319,6 +319,7 @@ const actualBilling = await import('../billing');
 mock.module('../billing', () => ({ ...actualBilling, emitCreate: async () => undefined }));
 mock.module('../webhookEmitter', () => ({ fireWebhook: async () => undefined }));
 mock.module('../billingFinalize', () => ({
+  prepareDeleteInterval: () => ({ cancel: async () => {}, finish: async () => ({ billed: false }) }),
   ensureWatermark: async () => undefined, finalizeInterval: async () => undefined, isComputeState: () => true,
 }));
 const audits: Array<{ action: string; metadata?: Row }> = [];

@@ -61,6 +61,10 @@ on:
       - 'infra/env.sh'
       - 'infra/scripts/apply-host-cas-env.sh'
       - 'infra/scripts/render-edge-env.sh'   # the edge proxy's env is rendered on every host deploy
+      - 'infra/scripts/edge-watchdog.sh'     # restarts a hung edge (#3249); the roll installs and arms it
+      - 'infra/systemd/platinum-edge-watchdog.service'
+      - 'infra/systemd/platinum-edge-watchdog.timer'
+      - 'infra/test/edge-watchdog.test.sh'
       - 'infra/scripts/verify-control-plane-manifest.sh'
       - 'infra/scripts/verify-host-agent-readback.sh'
       - 'infra/scripts/select-cp-targets.py'
