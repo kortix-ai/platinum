@@ -288,6 +288,32 @@ jobs:
             | grep -vE '^platinum-host-agent\.service:|^Triggered OnFailure=' \
             | tail -n 80 || true
 
+          # The host edge (apps/edge, :80) serves every preview URL and exposed
+          # port, and this read none of its journal. Prod 2026-11-11 (#3249): the
+          # edge on two hosts hung every routed request for 15 min while its unit
+          # stayed active; its journal showed it at once (no forwarded request
+          # for 8 min, then ~1,700 completing together after 490 s). So: the
+          # unit, the watchdog's verdicts, forwarded requests per minute (a hang
+          # is a gap, a burst of 5xx is a failing guest) and every line that is
+          # not a request. Within the window, else the last 30 minutes.
+          edge_win=(--since -30min)
+          [ ${#window[@]} -eq 0 ] || edge_win=("${window[@]}")
+          redact() { sed -E 's#(postgres(ql)?://)[^ @]+@#\1REDACTED@#g; s#(Bearer )[A-Za-z0-9._-]+#\1REDACTED#g'; }
+          echo "edge_proxy_unit:"
+          sudo timeout 10 systemctl show platinum-edge-proxy -p ActiveState -p SubState -p ActiveEnterTimestamp -p NRestarts -p Result --no-pager 2>/dev/null || true
+          echo "edge_watchdog_timer: $(sudo timeout 10 systemctl is-active platinum-edge-watchdog.timer 2>/dev/null || true)"
+          echo "edge_watchdog_journal ${edge_win[*]}:"
+          sudo timeout 30 journalctl -u platinum-edge-watchdog "${edge_win[@]}" -o short-iso --no-pager 2>/dev/null \
+            | grep -F '[edge-watchdog]' | tail -n 60 || true
+          echo "edge_proxy_requests_per_minute ${edge_win[*]} (minute forwarded 5xx):"
+          sudo timeout 60 journalctl -u platinum-edge-proxy "${edge_win[@]}" -o short-iso --no-pager 2>/dev/null \
+            | awk '/\[edge\] [A-Z]+ /{m=substr($1,1,16); n[m]++; if ($0 ~ / 5[0-9][0-9] [0-9.]+ms$/) e[m]++} END{for (k in n) print k, n[k], e[k]+0}' \
+            | sort | tail -n 180 || true
+          echo "edge_proxy_other_lines ${edge_win[*]}:"
+          sudo timeout 60 journalctl -u platinum-edge-proxy "${edge_win[@]}" -o short-iso --no-pager 2>/dev/null \
+            | grep -vE '\[edge\] [A-Z]+ .* [0-9]{3} [0-9.]+ms$|untrusted peer' \
+            | redact | tail -n 200 | cut -c1-400 || true
+
           # One sandbox's trail: why a box the host reported started never
           # answered (the reconciler's "stuck starting, guest dead" records no
           # host event). The host-agent names the sandbox on every line it logs
