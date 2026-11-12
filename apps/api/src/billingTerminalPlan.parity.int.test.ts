@@ -35,6 +35,7 @@ function open(kind: 'compute' | 'storage', patch: Partial<OpenSegment> = {}): Op
 }
 const fixtures: Fixture[] = [
   base,
+  { ...base, name: 'user attribution', shape: { ...spec, userId: 'terminal-user' } },
   { ...base, name: 'ordinary continuation', open: [open('compute'), open('storage')] },
   { ...base, name: 'compute ignores storage-only fields', open: [open('compute', { diskGb: 99, storagePriceMicros: 99 })] },
   { ...base, name: 'storage ignores compute-only fields', open: [open('storage', { cpu: 99, ramMb: 99, cpuPriceMicros: 99, ramPriceMicros: 99 })] },
@@ -130,13 +131,34 @@ async function serverPlan(f: Fixture) {
             (cur->>'diskGb')::numeric IS DISTINCT FROM shape_disk
             OR (cur->>'storagePriceMicros')::numeric IS DISTINCT FROM price_disk))
         ) AS replace FROM previous
+    ), payloads AS (
+      SELECT *,
+        CASE WHEN billed AND cur IS NOT NULL AND NOT replace THEN jsonb_build_object(
+          'id', cur->>'id', 'cpuSecs', cpu_qty, 'ramGibSecs', ram_qty, 'storageGibSecs', disk_qty,
+          'micros', micros, 'secs', secs, 'settledThroughMs', ending) ELSE NULL END AS accumulation,
+        CASE WHEN cur IS NOT NULL AND (NOT billed OR replace) THEN jsonb_build_object(
+          'id', cur->>'id', 'endedAtMs', settled,
+          -- finalizeOwnedInterval overrides every planned close to delete.
+          'reason', 'delete') ELSE NULL END AS closure,
+        CASE WHEN billed AND (cur IS NULL OR replace) THEN jsonb_build_object(
+          'sandboxId', v->'shape'->>'sandboxId', 'orgId', v->'shape'->>'orgId', 'userId', v->'shape'->'userId',
+          'kind', kind, 'startedAtMs', base, 'settledThroughMs', ending,
+          'periodStartMs', extract(epoch FROM period)*1000,
+          'endedAtMs', CASE WHEN isolated OR crossing THEN ending ELSE NULL END,
+          'closeReason', CASE WHEN isolated THEN 'cap' WHEN crossing THEN 'cutover' ELSE NULL END,
+          'cpu', shape_cpu, 'ramMb', shape_ram, 'diskGb', shape_disk,
+          'cpuPriceMicros', price_cpu, 'ramPriceMicros', price_ram, 'storagePriceMicros', price_disk,
+          'cpuSecs', cpu_qty, 'ramGibSecs', ram_qty, 'storageGibSecs', disk_qty, 'micros', micros,
+          'billedSecs', secs, 'segmentVersion', (v->>'version')::int*2+CASE WHEN kind='storage' THEN 1 ELSE 0 END
+        ) ELSE NULL END AS opening FROM decision
     ) SELECT kind, secs::float8, base::float8, cpu_qty::float8 AS "cpuQty", ram_qty::float8 AS "ramQty", disk_qty::float8 AS "diskQty", micros::float8,
       CASE WHEN NOT billed THEN CASE WHEN cur IS NULL THEN 'none' ELSE 'close' END
         WHEN cur IS NULL THEN 'open' WHEN replace THEN 'replace' ELSE 'accumulate' END AS action,
       CASE WHEN billed AND (cur IS NULL OR replace) THEN
         CASE WHEN isolated THEN 'cap' WHEN crossing THEN 'cutover' ELSE NULL END ELSE NULL END AS "openReason",
-      CASE WHEN billed AND (cur IS NULL OR replace) THEN (v->>'version')::int*2+CASE WHEN kind='storage' THEN 1 ELSE 0 END ELSE NULL END AS version
-      FROM decision ORDER BY kind
+      CASE WHEN billed AND (cur IS NULL OR replace) THEN (v->>'version')::int*2+CASE WHEN kind='storage' THEN 1 ELSE 0 END ELSE NULL END AS version,
+      accumulation, closure, opening
+      FROM payloads ORDER BY kind
   `;
 }
 function clientPlan(f: Fixture) {
@@ -148,15 +170,18 @@ function clientPlan(f: Fixture) {
   const rows = buildRows(shape, { computeSecs: cs, storageSecs: ss, prices: f.prices, computeToMs: f.endMs, storageToMs: f.endMs });
   const settlements = settlementsFromRows({ rows, computeFromMs: cb, computeSecs: cs, storageFromMs: sb, storageSecs: ss,
     toMs: f.endMs, computeTruncated: settlementTruncated(cb, f.endMs, cs), storageTruncated: settlementTruncated(sb, f.endMs, ss), shape, prices: f.prices });
-  const plan = planSegments({ sandboxId: spec.sandboxId, orgId: spec.orgId, userId: null, open: f.open, settlements,
+  const plan = planSegments({ sandboxId: f.shape.sandboxId, orgId: f.shape.orgId, userId: f.shape.userId, open: f.open, settlements,
     billable: { compute: false, storage: false }, newOpenVer: f.version, boundaryMs: writerBoundaryMs(f.boundary) });
+  for (const c of plan.close) c.reason = 'delete';
   return (['compute', 'storage'] as const).map(kind => {
     const cur = f.open.find(o => o.kind === kind), s = settlements.find(s => s.kind === kind);
     const opened = plan.open.find(o => o.kind === kind), accumulated = cur && plan.accumulate.some(a => a.id === cur.id);
     return { kind, secs: kind === 'compute' ? cs : ss, base: kind === 'compute' ? cb : sb,
       cpuQty: s?.cpuSecs ?? 0, ramQty: s?.ramGibSecs ?? 0, diskQty: s?.storageGibSecs ?? 0, micros: s?.micros ?? 0,
       action: accumulated ? 'accumulate' : opened ? cur ? 'replace' : 'open' : cur ? 'close' : 'none',
-      openReason: opened?.closeReason ?? null, version: opened?.segmentVersion ?? null };
+      openReason: opened?.closeReason ?? null, version: opened?.segmentVersion ?? null,
+      accumulation: cur ? plan.accumulate.find(a => a.id === cur.id) ?? null : null,
+      closure: cur ? plan.close.find(c => c.id === cur.id) ?? null : null, opening: opened ?? null };
   });
 }
 for (const f of fixtures) dbTest(`terminal SQL planning parity: ${f.name}`, async () => {
@@ -165,7 +190,13 @@ for (const f of fixtures) dbTest(`terminal SQL planning parity: ${f.name}`, asyn
   for (let i = 0; i < expected.length; i++) {
     // JS's IEEE money calculation and SQL numeric differ only below the eventual
     // integer debit rounding; compare the decision/quantity fields exactly.
-    expect({ ...actual[i], micros: 0 }).toEqual({ ...expected[i], micros: 0 });
+    const withoutMoney = (r: any) => ({ ...r, micros: 0,
+      accumulation: r.accumulation ? { ...r.accumulation, micros: 0 } : null,
+      opening: r.opening ? { ...r.opening, micros: 0 } : null });
+    expect(withoutMoney(actual[i])).toEqual(withoutMoney(expected[i]));
+    for (const field of ['accumulation', 'opening'] as const) {
+      if (expected[i][field]) expect(actual[i][field].micros).toBeCloseTo(expected[i][field]!.micros, 7);
+    }
     expect(actual[i].micros).toBeCloseTo(expected[i].micros, 7);
     expect(Math.round(actual[i].micros)).toBe(Math.round(expected[i].micros));
   }
