@@ -288,8 +288,18 @@ class DecideGate(unittest.TestCase):
         self.assertEqual(pdc.decide_gate("pending", old, SHA, NOW)[:2], ("resubmit", "pending"))
 
     def test_settled_is_left_alone(self):
-        for s in ("success", "failure"):
-            self.assertEqual(pdc.decide_gate(s, GOOD, SHA, NOW)[0], "settled")
+        self.assertEqual(pdc.decide_gate("success", GOOD, SHA, NOW)[0], "settled")
+        bad = dict(GOOD, state="failure", description="gate FAIL")
+        self.assertEqual(pdc.decide_gate("failure", bad, SHA, NOW)[0], "settled")
+        self.assertEqual(pdc.decide_gate("failure", None, SHA, NOW)[0], "settled")
+
+    def test_a_regate_pass_replaces_a_posted_failure(self):
+        # 2026-11-12 1539d03a1: FAIL posted at 15:34, re-gate PASS on the bench at 16:48, never posted.
+        self.assertEqual(pdc.decide_gate("failure", GOOD, SHA, NOW), ("post", "success", "gate PASS", "https://claude.ai/artifact/x"))
+        # Only for this exact commit, as any other post.
+        self.assertEqual(pdc.decide_gate("failure", dict(GOOD, sha="f" * 40), SHA, NOW)[0], "wait")
+        # A bench still running the re-gate leaves the failure as it is.
+        self.assertEqual(pdc.decide_gate("failure", dict(GOOD, state="running"), SHA, NOW)[0], "settled")
 
 
 class FakeGateGitHub(FakeGitHub):
@@ -330,6 +340,17 @@ class ReleaseGatePass(unittest.TestCase):
         g, b = FakeGateGitHub("pending"), FakeGateBench(GOOD)
         pdc.release_gate_pass(g, b, NOW, log=lambda *_: None)
         self.assertEqual(g.posted, [(SHA, "success", "gate PASS", "https://claude.ai/artifact/x")])
+
+    def test_a_posted_failure_is_read_again_and_a_regate_pass_is_posted(self):
+        g, b = FakeGateGitHub("failure"), FakeGateBench(GOOD)
+        pdc.release_gate_pass(g, b, NOW, log=lambda *_: None)
+        self.assertEqual(g.posted, [(SHA, "success", "gate PASS", "https://claude.ai/artifact/x")])
+        self.assertEqual(b.submitted, [])
+
+    def test_a_posted_failure_with_a_failing_bench_result_stays(self):
+        g, b = FakeGateGitHub("failure"), FakeGateBench(dict(GOOD, state="failure", description="gate FAIL"))
+        pdc.release_gate_pass(g, b, NOW, log=lambda *_: None)
+        self.assertEqual((g.posted, b.submitted), ([], []))
 
     def test_undeployed_staging_head_is_not_submitted(self):
         g, b = FakeGateGitHub(None), FakeGateBench(None)

@@ -267,6 +267,14 @@ def decide_gate(current, result, sha, now):
     it names this exact commit, and an infra error never becomes a final `error` (it would block promotion)."""
     if result is not None and result.get("state") in FINAL and result.get("sha") != sha:
         return ("wait", None, None, None)  # a result for another commit is never posted on this one
+    # A re-gate: someone moved the bench's failed result aside and queued the commit again (a lane change, a
+    # harness fix), and it passed. The posted failure is otherwise "settled" for ever: 2026-11-12 1539d03a1
+    # failed at 15:34 on a check the lane change had just exposed, passed its re-gate at 16:48, and the
+    # success reached GitHub only when someone posted it by hand at 16:50, so prod could not be promoted.
+    if current == "failure" and result is not None and result.get("state") == "success":
+        url = result.get("report_url") or ""
+        return ("post", "success", ((result.get("description") or "").strip() or "pre-prod gate passed (re-gate)")[:139],
+                url if url.startswith("https://") else None)
     action, state, desc = decide(current, result, now)
     if action == "post" and result.get("state") == "error":  # decide() maps error to resubmit; belt and braces
         return ("wait", None, None, None)
@@ -290,7 +298,8 @@ def release_gate_pass(gh, bench, now, log=print):
         # The gate runs against the deployed staging lane: a head whose staging deploy is not green (still running,
         # or red like 9c4748aea, which predates the #3123 test fix) would sit "pending" for ever. Wait for it.
         return log(f"release gate {sha[:12]}: staging deploy not green yet, not submitted")
-    result = bench.gate_status(sha) if current == "pending" else None
+    # A posted failure is read again too, so a re-gate's pass reaches GitHub (decide_gate).
+    result = bench.gate_status(sha) if current in ("pending", "failure") else None
     action, state, desc, target = decide_gate(current, result, sha, now)
     if action in ("submit", "resubmit"):
         bench.gate_submit(sha)
