@@ -118,7 +118,7 @@ See [managed processes](../processes.md) for when to use this API and the
 
 ## Work with files
 
-Keep `write` bodies under 16 MiB. For bulk data, fetch it inside the guest with `exec`, or use a [volume](#volumes).
+Keep `write` bodies under 128 MiB (a larger one is refused with `413 payload_too_large`). For bulk data, fetch it inside the guest with `exec`, or use a [volume](#volumes).
 
 ```ts
 await sbx.files.write("/app/config.json", JSON.stringify({ debug: true }));

@@ -10,7 +10,7 @@ All paths are absolute paths inside the sandbox.
 
 ## Read and write
 
-The API caps writes at 16 MiB and reads at 256 MiB. See [Limits](#limits) for larger files.
+The API caps writes at 128 MiB and reads at 256 MiB. See [Limits](#limits) for larger files.
 
 ```ts
 await sbx.files.write("/workspace/app.py", "print('hello')");
@@ -156,7 +156,7 @@ curl -N "$PT_API_URL/v1/sandboxes/$ID/files/watch?path=/workspace&interval_ms=10
 
 | Limit | Value |
 |---|---|
-| Upload (`PUT /files`) | 16 MiB per request |
+| Upload (`PUT /files`) | 128 MiB per request (134,213,632 bytes: 128 MiB less 4 KiB of framing). One byte more is refused with `413 payload_too_large`, and the body's `max_bytes` gives the limit. A self-hosted control plane defaults to 16 MiB unless `PT_VSOCK_RPC_PROXY_MAX_REQUEST_BYTES` raises it. |
 | Download (`GET /files`) | 256 MiB per request |
 | RPC replies (stat, list, find, grep) | 16 MiB per call |
 

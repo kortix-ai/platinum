@@ -172,9 +172,10 @@ API-key management, audit-log queries, billing.
 
 ## Limits worth knowing
 
-- **`files.write` bodies must stay ≤ 16 MiB** — larger writes currently truncate and
-  fail through the vsock path. Split big files into ≤ 16 MiB chunks, or fetch them
-  directly inside the sandbox (`exec` with `wget`).
+- **`files.write` bodies are capped at 128 MiB** (16 MiB on a self-hosted control plane
+  by default). A larger write is refused whole with `413 payload_too_large`, whose body
+  carries `max_bytes`; nothing is written. Fetch bigger files inside the sandbox
+  (`exec` with `wget`), or use a volume.
 - **`exec`/`run_code` are buffered**, not streaming — output arrives after the command
   exits (default timeout 30 s via `timeout_ms`). `run_code` source is capped at 1 MiB.
 - **Template names and minimums are per-deployment.** `pt-base` (busybox — no
