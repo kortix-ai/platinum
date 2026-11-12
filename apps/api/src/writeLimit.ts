@@ -19,7 +19,7 @@
 //
 // THE CONTRACT NOW.
 //
-//   mutation    — every other write: create/start/stop/expose/delete/env/files…
+//   mutation    — every other write: create/start/stop/delete/env/files…
 //                 Unchanged: PT_ORG_MUT_RATE / PT_ORG_MUT_BURST (20 / 60).
 //   process I/O — POST /v1/sandboxes/:id/processes/:handle/{stdin,resize,signal}.
 //                 Governed per sandbox by the guest-RPC guard (execFlood,
@@ -34,12 +34,27 @@
 //                 auditProcIo), so the ceiling only has to stop a leaked key
 //                 fanning out across sandboxes; the per-sandbox guard (50/s)
 //                 still bounds each guest. `0` disables.
+//   expose      — POST /v1/sandboxes/:id/expose, DELETE /v1/sandboxes/:id/expose/:port.
+//                 Its own per-org bucket at the SAME rate and burst as mutation
+//                 (PT_ORG_MUT_RATE / PT_ORG_MUT_BURST; `0` disables both). Over
+//                 one week (2026-11) one org had 1,365 writes refused, 654 of them
+//                 exposes and 589 stops: a batch of sessions starting together
+//                 exposes its ports in the same second, and those cheap calls
+//                 drained the tokens the stops needed. An expose is one row
+//                 UPDATE and an audit row (a no-op re-expose is a cached read
+//                 and hands its token back, orgExposeRefund), so it does not need
+//                 a looser ceiling than lifecycle writes, only a separate one.
+//                 Deriving it from the mutation knobs adds no new setting and
+//                 keeps one dial for an operator: an org's worst-case write load
+//                 is now 2x the mutation rate, still bounded. Token revoke
+//                 (POST …/expose/revoke) stays a mutation: an expose flood must
+//                 never delay revoking a leaked preview token.
 //
 // Process READS (the stream, logs, list) are GETs and were never in either org
 // budget; they stay under the per-sandbox guard only.
 
-import { envInt, rateCheck } from './rateLimit';
-import { orgMutationCheck } from './orgMutationLimit';
+import { envInt, rateAllow, rateCheck, rateRefund } from './rateLimit';
+import { orgMutationCheck, orgMutRatePerS, orgMutBurst } from './orgMutationLimit';
 
 /** Documented in OPS.md. */
 const DEFAULT_PROC_IO_RATE = 1000;
@@ -53,20 +68,27 @@ export const orgProcIoBurst = (): number => envInt('PT_ORG_PROC_IO_BURST', DEFAU
 // handle is opaque to the control plane.
 const PROC_IO_RE = /^\/v1\/sandboxes\/[^/]+\/processes\/[^/]+\/(stdin|resize|signal)\/?$/;
 
-export type WriteClass = 'proc_io' | 'mutation' | 'none';
+// `/expose` exactly, and `/expose/:port` for the DELETE, so `/expose/revoke`
+// (a POST) never matches either.
+const EXPOSE_RE = /^\/v1\/sandboxes\/[^/]+\/expose\/?$/;
+const UNEXPOSE_RE = /^\/v1\/sandboxes\/[^/]+\/expose\/[^/]+\/?$/;
+
+export type WriteClass = 'proc_io' | 'expose' | 'mutation' | 'none';
 
 export function writeClass(method: string, path: string): WriteClass {
   const m = method.toUpperCase();
   if (m !== 'POST' && m !== 'PUT' && m !== 'PATCH' && m !== 'DELETE') return 'none';
   if (m === 'POST' && PROC_IO_RE.test(path)) return 'proc_io';
+  if ((m === 'POST' && EXPOSE_RE.test(path)) || (m === 'DELETE' && UNEXPOSE_RE.test(path))) return 'expose';
   return 'mutation';
 }
 
 let procIoDenied = 0;
+let exposeDenied = 0;
 
 export type WriteDecision =
   | { ok: true; class: WriteClass }
-  | { ok: false; class: 'proc_io' | 'mutation'; ratePerS: number; burst: number; retryAfterS: number };
+  | { ok: false; class: 'proc_io' | 'expose' | 'mutation'; ratePerS: number; burst: number; retryAfterS: number };
 
 /**
  * The org-wide write decision for one request. The caller keeps the exemptions
@@ -78,6 +100,15 @@ export function orgWriteDecision(orgId: string, method: string, path: string, no
   if (cls === 'mutation') {
     const d = orgMutationCheck(orgId, now);
     return d.ok ? { ok: true, class: cls } : { ok: false, class: cls, ratePerS: d.ratePerS, burst: d.burst, retryAfterS: d.retryAfterS };
+  }
+  if (cls === 'expose') {
+    const ratePerS = orgMutRatePerS();
+    const burst = orgMutBurst();
+    if (ratePerS <= 0) return { ok: true, class: cls };
+    const r = rateCheck(`orgexpose:${orgId}`, ratePerS, burst, now);
+    if (r.ok) return { ok: true, class: cls };
+    exposeDenied += 1;
+    return { ok: false, class: cls, ratePerS, burst, retryAfterS: r.retryAfterS };
   }
   const ratePerS = orgProcIoRatePerS();
   const burst = orgProcIoBurst();
@@ -93,6 +124,27 @@ export function orgProcIoCounters(): { ratePerS: number; burst: number; denied: 
   return { ratePerS: orgProcIoRatePerS(), burst: orgProcIoBurst(), denied: procIoDenied };
 }
 
+/**
+ * Return the expose token a request was charged when the expose changed nothing.
+ *
+ * A periodic client re-exposes every sandbox's ports: prod 2026-11-04, one org
+ * sent up to 92 POST /expose in one second, nearly all no-ops. A no-op costs one
+ * cached read, so it should not spend the budget a real expose needs. Bounded
+ * per sandbox (1/s, burst 5) so refunds cannot turn repeated no-ops on one box
+ * into an unlimited expose budget.
+ */
+export function orgExposeRefund(orgId: string, sandboxId: string, now: number = Date.now()): void {
+  if (orgMutRatePerS() <= 0) return;
+  if (!rateAllow(`orgexposerefund:${sandboxId}`, 1, 5, now)) return;
+  rateRefund(`orgexpose:${orgId}`, orgMutBurst());
+}
+
+/** Refusals from the expose bucket, for /metrics. Its rate and burst are the mutation gauges. */
+export function orgExposeDenied(): number {
+  return exposeDenied;
+}
+
 export function __resetWriteLimitForTest(): void {
   procIoDenied = 0;
+  exposeDenied = 0;
 }

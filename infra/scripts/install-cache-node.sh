@@ -1849,8 +1849,14 @@ write_enroll_onfailure_alert_script() {
 # Optional $1 = the failed unit's name (e.g. platinum-edge-proxy). Defaults to
 # platinum-host-agent so the original host-agent alert (which calls this with no
 # argument) is unchanged. This lets one script serve every OnFailure= unit.
+#
+# Optional $2 = the message, for a unit that is not reporting its own failure
+# (platinum-edge-watchdog reports a hung edge it restarted). Quotes and
+# backslashes are dropped so it cannot break the JSON. Default: "<unit> entered
+# failed state on <host>", as before.
 unit="${1:-platinum-host-agent}"
 h=$(hostname)
+msg=$(printf '%s' "${2:-${unit} entered failed state on ${h}}" | tr -d '"\\' | tr '\n' ' ')
 
 if [ -n "${PT_SENTRY_DSN:-}" ]; then
   # https://<key>@<host>/<project>. curl reads the URL and the auth header from
@@ -1863,7 +1869,7 @@ if [ -n "${PT_SENTRY_DSN:-}" ]; then
   # Grouped per unit and host: a crash loop is one issue, not one a minute.
   event="{\"event_id\":\"${id}\",\"timestamp\":$(date -u +%s),\"platform\":\"other\",\"level\":\"error\""
   event="${event},\"logger\":\"onfailure-alert\",\"server_name\":\"${h}\",\"environment\":\"${PT_SENTRY_ENV:-production}\""
-  event="${event},\"message\":\"${unit} entered failed state on ${h}\""
+  event="${event},\"message\":\"${msg}\""
   event="${event},\"tags\":{\"unit\":\"${unit}\",\"source\":\"onfailure-alert\"}"
   event="${event},\"fingerprint\":[\"onfailure-alert\",\"${unit}\",\"${h}\"]}"
   printf 'url = "%s://%s/api/%s/envelope/"\nheader = "X-Sentry-Auth: Sentry sentry_version=7, sentry_client=platinum-onfailure/1, sentry_key=%s"\nheader = "Content-Type: application/x-sentry-envelope"\n' \
@@ -1876,7 +1882,7 @@ fi
 if [ -n "${PT_ONFAILURE_URL:-}" ]; then
   curl -fsS --max-time 10 -X POST "$PT_ONFAILURE_URL" \
     -H 'Content-Type: application/json' \
-    -d "{\"text\":\"🚨 ${unit} entered failed state on ${h}\",\"host\":\"${h}\",\"unit\":\"${unit}\",\"state\":\"failed\"}" \
+    -d "{\"text\":\"🚨 ${msg}\",\"host\":\"${h}\",\"unit\":\"${unit}\",\"state\":\"failed\"}" \
     || true
 fi
 SCRIPT
