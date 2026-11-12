@@ -54,12 +54,17 @@ export type ResidentReady = {
   metadata: unknown; envVersion: number; hostId: string; cpu: number; ramMb: number; diskGb: number;
   vsockCid: number | null; hasLiveSecrets: boolean; hasVolMounts: boolean; secretPolicyV: number | null;
   usedCpu: number; usedRam: string; usedDisk: number;
+  heldMounts: unknown; noScratch: boolean; secretsEpoch: number; gpus: number;
 };
 // A guarded, read-only tail. A failed COMMIT cannot authorize it; tail read
 // failure only loses the optimization, never the acknowledged claim.
 function residentReadySQL(id: string, token: string): SQL {
   return sql`SELECT s.metadata, s.env_version AS "envVersion", s.host_id AS "hostId",
     s.cpu, s.ram_mb AS "ramMb", s.disk_gb AS "diskGb", s.vsock_cid AS "vsockCid",
+    s.secrets_epoch AS "secretsEpoch", coalesce(s.gpus, 0) AS gpus,
+    NOT EXISTS (SELECT 1 FROM sandbox_scratch_disks d WHERE d.id = s.id AND d.state <> 'deleted') AS "noScratch",
+    (SELECT coalesce(jsonb_agg(to_jsonb(m) ORDER BY m.created_at, m.mount_path, m.id), '[]'::jsonb)
+       FROM volume_mounts m WHERE m.sandbox_id = s.id AND m.unmounted_at IS NULL) AS "heldMounts",
     h.secret_policy_v AS "secretPolicyV",
     EXISTS (SELECT 1 FROM sandbox_secret_bindings b WHERE b.sandbox_id = s.id AND b.revoked_at IS NULL) AS "hasLiveSecrets",
     EXISTS (SELECT 1 FROM volume_mounts m WHERE m.sandbox_id = s.id AND m.unmounted_at IS NULL) AS "hasVolMounts",

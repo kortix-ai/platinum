@@ -2186,6 +2186,20 @@ export async function mountedStartContext(ex: Tx, sandboxId: string, hostId: str
   return { sandboxId, hostId, data: await bootReads(ex, sandboxId, hostId, true, readOnly) };
 }
 
+/** Only held mounts have no boot devices/head descriptors. The read-only
+ * post-COMMIT tail can carry them without running bootReads or moving scratch.
+ * Other shapes must use the ordinary late preparation. */
+export function residentHeldStartContext(sandboxId: string, ready: import('../sandboxStartClaim').ResidentReady): MountedStartContext | undefined {
+  if (!ready.noScratch || ready.hasLiveSecrets || !ready.hasVolMounts) return;
+  const raw = json<Array<Record<string, unknown>>>(ready.heldMounts ?? []);
+  const rows = raw.map((m) => rowFromJson<MountRow>(volumeMounts, m));
+  if (!rows.length || !rows.every((m) => isHeld(m) && m.required === false && m.mountPath !== '/')) return;
+  return { sandboxId, hostId: ready.hostId, data: {
+    rows, heldSnapshot: JSON.stringify(raw), volV: VOL_V_INLINE_META,
+    modes: new Map(), subimages: new Map(), sbx: undefined,
+  } };
+}
+
 /** A speculative snapshot contains ONLY held optional mounts. No boot descriptor,
  * scratch move, metadata flush or row lock is allowed before capacity admission. */
 export function canSpeculateHeldStart(ctx: MountedStartContext): boolean {
@@ -2195,11 +2209,11 @@ export function canSpeculateHeldStart(ctx: MountedStartContext): boolean {
 /** Lock and compare complete live rows (not just state/id). A changed retry,
  * generation, device/share decision, removed or newly attached mount falls back
  * to the ordinary late build. Host downgrade also invalidates the snapshot. */
-export function heldStartSnapshotCTE(ctx: MountedStartContext): SQL {
+export function heldStartSnapshotCTE(ctx: MountedStartContext, noWait = false): SQL {
   return sql`held_locked AS MATERIALIZED (
     SELECT to_jsonb(m) AS row FROM ${volumeMounts} m
      WHERE m.sandbox_id = ${ctx.sandboxId} AND m.unmounted_at IS NULL
-       AND EXISTS (SELECT 1 FROM held_owner) FOR UPDATE
+       AND EXISTS (SELECT 1 FROM held_owner) FOR UPDATE ${noWait ? sql`NOWAIT` : sql``}
   ), held_valid AS MATERIALIZED (
     SELECT COALESCE((SELECT jsonb_agg(row ORDER BY row->>'created_at', row->>'mount_path', row->>'id') FROM held_locked), '[]'::jsonb)
       = ${ctx.data.heldSnapshot!}::jsonb

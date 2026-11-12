@@ -8239,7 +8239,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     }
     if (taken) sbx = { ...sbx, ...taken, state: claim.state === 'unarchiving' ? 'archived' : (sbx.state === 'archived' ? 'stopped' : sbx.state) };
 
-    const prepareStart = (row: typeof taken, readOnlyStart = false, ready?: NonNullable<typeof residentReady>) => {
+    const prepareStart = (row: typeof taken, readOnlyStart = false, ready?: NonNullable<typeof residentReady>, heldReady?: NonNullable<typeof residentReady>) => {
       const startRefsFresh = snapRefsFreshForCurrentStop(row);
       if (hasCompleteImmutableResumeRefs(row) && !startRefsFresh) {
         console.log(`[start] ${id}: withholding snap refs (generation ${row.snapRefsGeneration} uploaded before the current stop)`);
@@ -8290,7 +8290,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
                    // occupied one before it fetches the snapshot from S3.
                    ...(row.internalIp ? { ip: row.internalIp } : {}),
                    ...(startSnapRefs ? { snapRefs: startSnapRefs } : {}) },
-      }, { readOnlyStart, mountedStart: !readOnlyStart && volNeeds.minVolV > 0, residentReady: ready,
+      }, { readOnlyStart, mountedStart: !readOnlyStart && volNeeds.minVolV > 0, residentReady: ready, heldReady,
         speculativeHeldStart: readOnlyStart && volNeeds.minVolV > 0 });
     };
     const finishStart = async (hostId: string) => {
@@ -8654,6 +8654,27 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       let pins = { nodeAttachments: 0, privateMounts: 0 };
       const joinResident = nsm && origAlive && !ipConflict && !wedged && !cpuIncompatibleHere
         && !sbx.worker && refsFresh && immutableRefs;
+      if (joinResident && residentReady && poolReady && !startAdmissionEnabled()
+          && residentReady.hostId === sbx.hostId && residentReady.envVersion === sbx.envVersion
+          && nsm && (await import('../vol/mounts')).residentHeldStartContext(id, residentReady)
+          && !(await poolEarly)) {
+        // Read-only post-COMMIT context; booking, held-row repoints and the
+        // exact token-fenced command either all commit here or all do nothing.
+        const prepared = prepareStart(taken ?? sbx, true, undefined, residentReady);
+        try {
+          const queued = await prepared.insertStartIfClaim(sqlExpr`
+            ${startClaimHeld(claim)} AND deleted_at IS NULL
+            AND extract(epoch from lifecycle_claimed_at)::text = ${claim.token}`, {
+              cpu: sbx.cpu, ramMb: sbx.ramMb, diskGb: sbx.diskGb, gpus: sbx.gpus ?? 0,
+              minSecretPolicyV, ...volNeeds,
+            });
+          if (queued) return finishStart(sbx.hostId);
+        } catch (e: any) {
+          await dropStartClaim(id, claim).catch(() => false);
+          console.warn(`[start] ${id}: atomic held enqueue failed: ${e?.message ?? e}`);
+          return c.json({ error: 'failed to queue sandbox start; retry later', code: 'start_enqueue_failed', state: 'stopped' }, 503);
+        }
+      }
       if (joinResident) {
         earlyStartAsked = Date.now();
         earlyStart = prepareStart(taken ?? sbx, true);
