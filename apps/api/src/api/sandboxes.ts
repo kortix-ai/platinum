@@ -4541,7 +4541,9 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     const reserveEarly = cfgBool(K.SPAWN_RESERVE_BEFORE_TX) && worker === null && !(tpl.hostId && !tpl.manifestS3Key);
     // Server-owned terminal gates: no external admission/reservation to release.
     // Only the existing capability-free first-attempt identity path, one pool.
-    let terminalGates = reserveEarly && skipSpawnLock && !!auth.apiKeyId && !!body.name && !idemKey
+    // A name is not an admission/placement input: unkeyed unnamed creates use
+    // the same SQL-bound host identity. Keyed creates retain their lookup path.
+    let terminalGates = reserveEarly && skipSpawnLock && !!auth.apiKeyId && !idemKey
       && runtime === DEFAULT_RUNTIME && cfgBool(K.COLLAPSE_SPAWN_TX) && spawnAdmissionCap() > 0
       && requestPoolMax() >= 3 && poolTiers({ pool: reqPool, poolFallback: reqPoolFallback }).length === 1
       && !raw.parent_id && attachSet.length === 0 && !netPolicy && !scratchReq

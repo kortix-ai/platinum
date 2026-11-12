@@ -332,3 +332,79 @@ dbTest('checker snapshot after a blocked org lock sees the just-committed sandbo
     expect(r.admitted).toBe(false); expect(r.inflight).toBe(1); expect(r.resource).toBe('inflight');
   } finally { release(); await owner; await checked; }
 });
+
+// Missing name is a supported CREATE shape, not a different admission policy.
+const createUnnamed = (key?: string) => create(name(), { name: undefined }, key);
+dbTest('unnamed terminal create persists NULL name and real host before one wake', async () => {
+  await resetUsage(); const before = await counts();
+  const reserve = spyOn(scheduler, 'reserveHost'), reads = observeReads();
+  const signal = spyOn(wake, 'wakeHost').mockImplementation(() => {});
+  try {
+    const r = await createUnnamed(); expect(r.status, await r.clone().text()).toBe(201);
+    const id = (await r.json() as any).id;
+    expect(reserve).not.toHaveBeenCalled(); expect(reads.facts()).toBe(0);
+    const [row] = await pg`SELECT s.name, s.host_id, s.region, c.payload FROM sandboxes s
+      JOIN sandbox_billing_watermark w ON w.sandbox_id=s.id JOIN host_commands c ON c.sandbox_id=s.id WHERE s.id=${id}`;
+    expect(row.name).toBeNull(); expect(row.host_id).toBe(host); expect(row.region).toBe('fr-par');
+    expect(row.payload.sandboxId).toBe(id); expect(signal).toHaveBeenCalledTimes(1); expect(signal).toHaveBeenCalledWith(host);
+    expect(await counts()).toEqual({ boxes: before.boxes+1, anchors: before.anchors+1, commands: before.commands+1, admissions: 0 });
+  } finally { reserve.mockRestore(); reads.spy.mockRestore(); signal.mockRestore(); }
+});
+for (const table of ['host_commands', 'sandbox_billing_watermark']) dbTest(`unnamed ${table} failure rolls back booking and all writes`, async () => {
+  await resetUsage(); const before = await counts();
+  await pg.unsafe(`CREATE FUNCTION terminal_test_refuse() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'injected terminal write'; END $$`);
+  await pg.unsafe(`CREATE TRIGGER terminal_test_refuse BEFORE INSERT ON ${table} FOR EACH ROW EXECUTE FUNCTION terminal_test_refuse()`);
+  try {
+    const r = await createUnnamed(); expect(r.status).toBe(500); expect(await counts()).toEqual(before);
+    expect((await pg`SELECT cpu_allocated FROM hosts WHERE id=${host}`)[0].cpu_allocated).toBe(0);
+  } finally { await pg.unsafe(`DROP TRIGGER terminal_test_refuse ON ${table}`); await pg.unsafe('DROP FUNCTION terminal_test_refuse()'); }
+});
+dbTest('unnamed CID collision retries fresh identity without leaking terminal allocation', async () => {
+  await resetUsage(); const winner = await makeSandbox(pg, { orgId: org, templateId: tpl, hostId: host });
+  await pg`UPDATE sandboxes SET state='stopped', vsock_cid=350100 WHERE id=${winner}`;
+  const before = await counts(), random = spyOn(Math, 'random').mockReturnValue(0.85).mockReturnValueOnce(0.35);
+  try {
+    const r = await createUnnamed(); expect(r.status, await r.clone().text()).toBe(201);
+    const id = (await r.json() as any).id;
+    expect((await pg`SELECT vsock_cid FROM sandboxes WHERE id=${id}`)[0].vsock_cid).toBe(850100);
+    expect((await pg`SELECT cpu_allocated FROM hosts WHERE id=${host}`)[0].cpu_allocated).toBe(1);
+    expect(await counts()).toEqual({ boxes: before.boxes+1, anchors: before.anchors+1, commands: before.commands+1, admissions: 0 });
+  } finally { random.mockRestore(); }
+});
+for (const boundary of ['inflight', 'maxTotalCpu', 'maxTotalRamMb', 'maxTotalDiskGb']) dbTest(`unnamed terminal and legacy keyed share ${boundary} boundary`, async () => {
+  await resetUsage();
+  const limit = boundary === 'maxTotalRamMb' ? 512 : boundary === 'maxTotalDiskGb' ? 2 : 1;
+  await setConfig(K.ORG_OVERRIDES, { [org]: { tier: 'enterprise', inflight: 1000, [boundary]: limit } }, 'terminal-test');
+  const before = await counts();
+  const rs = await Promise.all(Array.from({ length: 6 }, (_, i) => createUnnamed(i % 2 ? `unnamed-mixed-${boundary}-${process.pid}-${i}` : undefined)));
+  expect(rs.filter(r => r.status === 201)).toHaveLength(1); expect(rs.filter(r => r.status === 429)).toHaveLength(5);
+  expect(await counts()).toEqual({ boxes: before.boxes+1, anchors: before.anchors+1, commands: before.commands+1, admissions: 0 });
+  expect((await pg`SELECT cpu_allocated FROM hosts WHERE id=${host}`)[0].cpu_allocated).toBe(1);
+});
+dbTest('unnamed keyed replay retains external reservation and one set of writes', async () => {
+  await resetUsage(); const before = await counts(), reserve = spyOn(scheduler, 'reserveHost');
+  try {
+    const key = `unnamed-replay-${process.pid}`;
+    const r = await createUnnamed(key); expect(r.status, await r.clone().text()).toBe(201);
+    expect(reserve).toHaveBeenCalledTimes(1);
+    const first = await r.json() as any, replay = await createUnnamed(key);
+    expect(replay.status).toBe(200); expect((await replay.json() as any).id).toBe(first.id);
+    expect(await counts()).toEqual({ boxes: before.boxes+1, anchors: before.anchors+1, commands: before.commands+1, admissions: 0 });
+  } finally { reserve.mockRestore(); }
+});
+for (const landed of [false, true]) dbTest(`unnamed lost COMMIT acknowledgement landed=${landed} never retries or wakes`, async () => {
+  await resetUsage(); const before = await counts(), real = commands.enqueueHostCommand; let calls = 0;
+  const enqueue = spyOn(commands, 'enqueueHostCommand').mockImplementation(async (args, tx, dispatch) => {
+    calls++; const send = tx!.send.bind(tx);
+    tx!.send = async (queries: any, opts: any) => {
+      expect(opts?.commit).toBe(true); if (landed) await send(queries, opts);
+      throw Object.assign(new Error('commit acknowledgement lost'), { code: 'CONNECTION_CLOSED' });
+    };
+    return real(args, tx, dispatch);
+  });
+  const signal = spyOn(wake, 'wakeHost').mockImplementation(() => {});
+  try {
+    const r = await createUnnamed(); expect(r.status).toBe(500); expect(calls).toBe(1); expect(signal).not.toHaveBeenCalled();
+    expect(await counts()).toEqual({ boxes: before.boxes+Number(landed), anchors: before.anchors+Number(landed), commands: before.commands+Number(landed), admissions: 0 });
+  } finally { enqueue.mockRestore(); signal.mockRestore(); }
+});
