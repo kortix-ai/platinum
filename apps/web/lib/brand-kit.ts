@@ -68,10 +68,9 @@ export const WALLPAPERS: Wallpaper[] = [
   { id: 'paper', name: 'Paper', note: 'The ink square on paper.', files: wp('paper', 'png') },
 ];
 
-/** The violet grounds with no square on them (1600 px), for laying the wordmark or a swatch on the field. */
+/** The violet field with no square on it (1600 px), for laying the wordmark or a swatch on the field. */
 export const GROUNDS = {
   field: `${BRAND_DIR}/wallpapers/preview/platinum-ground-field.jpg`,
-  quiet: `${BRAND_DIR}/wallpapers/preview/platinum-ground-quiet.jpg`,
 } as const;
 
 /** The violet field: app/_landing/journey-noise-bg.tsx's GrainGradient palette, darkest last, on its back colour. */

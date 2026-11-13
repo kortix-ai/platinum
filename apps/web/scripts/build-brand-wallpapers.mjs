@@ -50,7 +50,7 @@ try {
         await page.context().close();
         ground = sharp(shot);
         // The bare field, no square: the page's hero and the violet swatch lay their own content on it.
-        if (kind === 'desktop') {
+        if (kind === 'desktop' && g.id === 'field') {
           await sharp(shot).resize({ width: 1600 }).jpeg({ quality: 82, mozjpeg: true }).toFile(join(out, 'preview', `platinum-ground-${g.id}.jpg`));
         }
       }

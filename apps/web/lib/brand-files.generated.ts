@@ -24,7 +24,6 @@ export const BRAND_BYTES: Record<string, number> = {
   "/brand/wallpapers/platinum-wallpaper-quiet-desktop-3840x2160.jpg": 2690700,
   "/brand/wallpapers/platinum-wallpaper-quiet-phone-1290x2796.jpg": 1102751,
   "/brand/wallpapers/preview/platinum-ground-field.jpg": 92901,
-  "/brand/wallpapers/preview/platinum-ground-quiet.jpg": 68474,
   "/brand/wallpapers/preview/platinum-wallpaper-field-desktop-3840x2160.jpg": 93083,
   "/brand/wallpapers/preview/platinum-wallpaper-field-phone-1290x2796.jpg": 41317,
   "/brand/wallpapers/preview/platinum-wallpaper-ink-desktop-3840x2160.jpg": 4899,
