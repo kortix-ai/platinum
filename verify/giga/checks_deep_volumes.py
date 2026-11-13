@@ -651,6 +651,67 @@ def _history(ctx, vols, v):
     raise_bad(bad)
 
 
+@check("volume.deep.fork_refused_over_quota", "volume", needs=("fleet",))
+def fork_over_quota(ctx):
+    """A fork at the org's volume-count limit is refused 403 quota_exceeded (limit volumes, max,
+    used, requested 1), alone and ten at once, with no volume left behind; a fork onto a taken name
+    409 volume_exists. Times a fork that lands and the refused ones: a refusal is answered before
+    any object-storage copy, so it is cheaper than the fork."""
+    with _VOL:
+        vols = Vols(ctx)
+        try:
+            _fork_over_quota(ctx, vols)
+        finally:
+            vols.cleanup()
+
+
+def _fork_over_quota(ctx, vols):
+    bad = []
+    v, _ = vols.make("fq")
+    at = must_put(ctx, v, "/f.txt", b"fork-quota")["commit_id"]
+    code, lim, _ = ctx.req("GET", "/v1/volumes/limits")
+    mx, used = (lim or {}).get("max_volumes"), (lim or {}).get("used_volumes")
+    if not (isinstance(mx, int) and isinstance(used, int)) or mx - used > 3:
+        raise Skip(f"volume-count quota too far to reach (max {mx}, used {used})")
+    if mx - used < 1:
+        raise Skip(f"no room for the fork that lands (max {mx}, used {used})")
+    t0 = clock()
+    code, f, _ = ctx.req("POST", f"/v1/volumes/{v}/fork", {"name": f"giga-fq-ok-{uuid.uuid4().hex[:8]}", "at": at})
+    ctx.time("volume_fork_landed", (clock() - t0) * 1000)
+    if code != 201:
+        raise Fail(f"fork within the limit -> {code} {str(f)[:120]}")
+    vols.names.append(f["id"])
+    code, b, _ = ctx.req("POST", f"/v1/volumes/{v}/fork", {"name": f["name"].upper(), "at": at}, retry_503=False)
+    err_ok(bad, "fork onto a taken name", code, b, {409}, {"volume_exists"})
+    for _ in range(mx - used - 1):
+        vols.make("fq-fill")
+
+    def over(i):
+        t = clock()
+        c, body, _ = ctx.req("POST", f"/v1/volumes/{v}/fork", {"name": f"giga-fq-over-{i}-{uuid.uuid4().hex[:6]}", "at": at}, retry_503=False)
+        return c, body, (clock() - t) * 1000
+
+    code, b, ms = over(0)
+    ctx.time("volume_fork_refused", ms)
+    err_ok(bad, f"fork past max_volumes={mx}", code, b, {403}, {"quota_exceeded"})
+    if code == 403 and {k: (b or {}).get(k) for k in ("limit", "max", "used", "requested")} != {"limit": "volumes", "max": mx, "used": mx, "requested": 1}:
+        bad.append(f"quota_exceeded body {str(b)[:160]}")
+    with cf.ThreadPoolExecutor(10) as ex:
+        for code, b, ms in ex.map(over, range(1, 11)):
+            ctx.time("volume_fork_refused_parallel", ms)
+            err_ok(bad, "one of ten parallel forks past the limit", code, b, {403}, {"quota_exceeded"})
+            if code == 201:
+                vols.names.append((b or {}).get("id"))
+    code, page, _ = ctx.req("GET", "/v1/volumes?limit=200")
+    left = [x.get("name") for x in (page or {}).get("volumes") or [] if str(x.get("name", "")).startswith("giga-fq-over-")]
+    if left:
+        bad.append(f"refused forks left volumes behind: {left[:3]}")
+    code, lim, _ = ctx.req("GET", "/v1/volumes/limits")
+    if (lim or {}).get("used_volumes") != mx:
+        bad.append(f"used_volumes {str((lim or {}).get('used_volumes'))[:20]} after the refusals, wanted {mx}")
+    raise_bad(bad)
+
+
 # ---- with sandboxes ---------------------------------------------------------------------------
 
 @check("volume.deep.mounts_rw_ro_two_sandboxes", "volume", cost="heavy", needs=("fleet",))
