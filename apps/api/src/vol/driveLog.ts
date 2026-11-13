@@ -82,6 +82,7 @@ import { enqueueHostCommand, policyFor } from '../hostCommandPolicy';
 import { startQuery } from '../db/startQuery';
 import { ulid } from 'ulid';
 import { wakeHost } from '../commandWake';
+import { eachPage, FAN_OUT_PAGE } from './driveSync';
 import { commitById } from './commits';
 import { hostVolV } from './fastack';
 import { VOL_V_DRIVE_LOG, VOL_V_DRIVE_LOG_INLINE, VOL_V_DRIVE_LOG_SUBDIR, VOL_V_DRIVE_LOG_VIEW, VOL_V_REPLICA_SYNC, VOL_V_SEQ_STREAM } from './meta';
@@ -755,91 +756,113 @@ export async function fanOutFresh(volumeId: string, orgId: string, writerMountId
   try {
     const policy = policyFor('volume.logapply');
     const carried = entries ? JSON.stringify(entries) : '[]';
-    const carriers = entries ? Math.floor(LOG_APPLY_INLINE_TOTAL_MAX / Math.max(1, carried.length)) : 0;
-    const rows = await db.execute(sql`
-      WITH lc AS (
-        -- Where head took the commit: its seq on head, or the seq of the
-        -- merge that landed it (as commitsHeadHeld). Null: not on head yet.
-        SELECT COALESCE(CASE WHEN c.on_head THEN c.seq END,
-                        (SELECT r.seq FROM volume_merge_jobs j JOIN volume_commits r ON r.id = j.result_commit_id AND r.on_head
-                          WHERE j.side_commit_id = c.id AND j.state = 'done' ORDER BY r.seq LIMIT 1)) AS seq
-          FROM volume_commits c
-         WHERE ${commitId} <> '' AND c.id = ${commitId} AND c.volume_id = ${volumeId}),
-      tm AS (
-        SELECT m.id, m.sandbox_id, m.host_id, h.vol_v, 0 AS epoch, NULL::bigint AS applied_seq, false AS replica,
-               EXISTS (SELECT 1 FROM host_commands c
-                        WHERE c.sandbox_id = m.sandbox_id AND c.op = 'volume.logapply' AND c.status = 'in_progress'
-                          AND c.payload->>'mountId' = m.id) AS busy,
-               COALESCE((SELECT lc.seq FROM lc) <= GREATEST(
-                 (SELECT mc.seq FROM volume_commits mc WHERE mc.id = m.mounted_commit_id AND mc.on_head), m.synced_head_seq), false) AS held
-          FROM volume_mounts m
-          JOIN volumes v ON v.id = m.volume_id
-          JOIN hosts h ON h.id = m.host_id
-          JOIN sandboxes s ON s.id = m.sandbox_id AND s.deleted_at IS NULL AND s.state = 'running'
-         WHERE m.volume_id = ${volumeId} AND m.id <> ${writerMountId}
-           AND m.unmounted_at IS NULL AND m.state = 'mounted'
-           AND m.sub_path = '' AND m.mount_path <> '/'
-           AND m.share_effective IS DISTINCT FROM 'node'
-           AND v.sync_mode = 'drive' AND v.deleted_at IS NULL
-           AND h.vol_v >= ${DRIVE_LOG_MIN_VOL_V}
-           AND (NOT m.read_only OR h.vol_v >= ${VOL_V_DRIVE_LOG_VIEW})
-           AND NOT EXISTS (
-             SELECT 1 FROM host_commands c
-              WHERE c.sandbox_id = m.sandbox_id AND c.op = 'volume.logapply' AND c.status = 'pending'
-                AND c.payload->>'mountId' = m.id)
-         LIMIT 500),
-      tr AS (
-        SELECT r.id, NULL::text AS sandbox_id, r.host_id, h.vol_v, r.epoch, r.applied_seq, true AS replica,
-               EXISTS (SELECT 1 FROM host_commands c
-                        WHERE c.host_id = r.host_id AND c.op = 'volume.logapply' AND c.status = 'in_progress'
-                          AND c.payload->>'mountId' = r.id) AS busy,
-               false AS held
-          FROM volume_node_replicas r
-          JOIN volumes v ON v.id = r.volume_id
-          JOIN hosts h ON h.id = r.host_id
-         WHERE ${volNodeShareXnode(orgId)}::boolean AND r.volume_id = ${volumeId} AND r.id <> ${writerMountId}
-           AND r.closed_at IS NULL AND r.state = 'open'
-           AND v.sync_mode = 'drive' AND v.deleted_at IS NULL
-           AND h.vol_v >= ${VOL_V_REPLICA_SYNC}
-           AND NOT EXISTS (
-             SELECT 1 FROM host_commands c
-              WHERE c.host_id = r.host_id AND c.op = 'volume.logapply' AND c.status = 'pending'
-                AND c.payload->>'mountId' = r.id)
-         LIMIT 200),
-      t AS (SELECT x.*, row_number() OVER () AS n FROM (SELECT * FROM tm UNION ALL SELECT * FROM tr) x),
-      go AS (SELECT t.*, t.vol_v >= ${VOL_V_DRIVE_LOG_INLINE} AND NOT t.busy AND NOT t.held AND t.n <= ${carriers}::int AS inl FROM t),
-      ins AS (
-        INSERT INTO host_commands (id, host_id, sandbox_id, op, payload, status, visibility_timeout_s, max_attempts)
-        SELECT 'cmd_' || ${ulid().slice(0, 24)} || substr(${CROCKFORD}, (go.n / 32)::int + 1, 1) || substr(${CROCKFORD}, (go.n % 32)::int + 1, 1),
-               go.host_id, go.sandbox_id, 'volume.logapply',
-               CASE WHEN go.replica
-                    THEN jsonb_build_object('replicaId', go.id, 'mountId', go.id, 'epoch', go.epoch, 'from', ${from}::bigint)
-                         || CASE WHEN coalesce(go.applied_seq, 0) > 0 THEN jsonb_build_object('cursor', go.applied_seq) ELSE '{}'::jsonb END
-                    ELSE jsonb_build_object('sandboxId', go.sandbox_id, 'mountId', go.id, 'from', ${from}::bigint) END
-               || CASE WHEN go.inl THEN jsonb_build_object('prev', ${from - 1}::bigint, 'last', ${last}::bigint, 'entries', ${carried}::jsonb)
-                       ELSE '{}'::jsonb END,
-               'pending', ${policy.visibilityTimeoutS}::int, ${policy.maxAttempts}::int
-          FROM go
-        RETURNING host_id),
-      -- Handed over: the hand-over mark of each receiver whose command
-      -- carries the rows moves to last, as a log read's would (before the
-      -- host has them). Left behind, a copy the guest removes was not one
-      -- its commit could take out of head (commits.ts givenRemovedCopies):
-      -- the host reads after the carried rows, and that read is empty.
-      mk AS (
-        UPDATE volume_mounts m SET drive_log_read_seq = ${last}::bigint FROM go
-         WHERE go.inl AND NOT go.replica AND m.id = go.id
-           AND (m.drive_log_read_seq IS NULL OR m.drive_log_read_seq < ${last}::bigint)
-        RETURNING 1),
-      rk AS (
-        UPDATE volume_node_replicas r SET drive_log_read_seq = ${last}::bigint FROM go
-         WHERE go.inl AND go.replica AND r.id = go.id AND r.closed_at IS NULL AND r.epoch = go.epoch
-           AND (r.drive_log_read_seq IS NULL OR r.drive_log_read_seq < ${last}::bigint)
-        RETURNING 1)
-      SELECT host_id FROM ins
-    `) as Array<{ host_id: string }>;
-    for (const h of new Set(rows.map((x) => x.host_id))) wakeHost(h);
-    return rows.length;
+    let carriers = entries ? Math.floor(LOG_APPLY_INLINE_TOTAL_MAX / Math.max(1, carried.length)) : 0;
+    // A page of mounts and one of replicas per statement, in id order, until
+    // both run out: every receiver gets its command, and the carried rows go
+    // to the first `carriers` of them over all pages.
+    let mAfter = '';
+    let rAfter = '';
+    let mDone = false;
+    let rDone = false;
+    let sent = 0;
+    while (!mDone || !rDone) {
+      const rows = await db.execute(sql`
+        WITH lc AS (
+          -- Where head took the commit: its seq on head, or the seq of the
+          -- merge that landed it (as commitsHeadHeld). Null: not on head yet.
+          SELECT COALESCE(CASE WHEN c.on_head THEN c.seq END,
+                          (SELECT r.seq FROM volume_merge_jobs j JOIN volume_commits r ON r.id = j.result_commit_id AND r.on_head
+                            WHERE j.side_commit_id = c.id AND j.state = 'done' ORDER BY r.seq LIMIT 1)) AS seq
+            FROM volume_commits c
+           WHERE ${commitId} <> '' AND c.id = ${commitId} AND c.volume_id = ${volumeId}),
+        tm AS (
+          SELECT m.id, m.sandbox_id, m.host_id, h.vol_v, 0 AS epoch, NULL::bigint AS applied_seq, false AS replica,
+                 EXISTS (SELECT 1 FROM host_commands c
+                          WHERE c.sandbox_id = m.sandbox_id AND c.op = 'volume.logapply' AND c.status = 'in_progress'
+                            AND c.payload->>'mountId' = m.id) AS busy,
+                 COALESCE((SELECT lc.seq FROM lc) <= GREATEST(
+                   (SELECT mc.seq FROM volume_commits mc WHERE mc.id = m.mounted_commit_id AND mc.on_head), m.synced_head_seq), false) AS held
+            FROM volume_mounts m
+            JOIN volumes v ON v.id = m.volume_id
+            JOIN hosts h ON h.id = m.host_id
+            JOIN sandboxes s ON s.id = m.sandbox_id AND s.deleted_at IS NULL AND s.state = 'running'
+           WHERE NOT ${mDone}::boolean AND m.volume_id = ${volumeId} AND m.id <> ${writerMountId} AND m.id > ${mAfter}
+             AND m.unmounted_at IS NULL AND m.state = 'mounted'
+             AND m.sub_path = '' AND m.mount_path <> '/'
+             AND m.share_effective IS DISTINCT FROM 'node'
+             AND v.sync_mode = 'drive' AND v.deleted_at IS NULL
+             AND h.vol_v >= ${DRIVE_LOG_MIN_VOL_V}
+             AND (NOT m.read_only OR h.vol_v >= ${VOL_V_DRIVE_LOG_VIEW})
+             AND NOT EXISTS (
+               SELECT 1 FROM host_commands c
+                WHERE c.sandbox_id = m.sandbox_id AND c.op = 'volume.logapply' AND c.status = 'pending'
+                  AND c.payload->>'mountId' = m.id)
+           ORDER BY m.id LIMIT ${FAN_OUT_PAGE}),
+        tr AS (
+          SELECT r.id, NULL::text AS sandbox_id, r.host_id, h.vol_v, r.epoch, r.applied_seq, true AS replica,
+                 EXISTS (SELECT 1 FROM host_commands c
+                          WHERE c.host_id = r.host_id AND c.op = 'volume.logapply' AND c.status = 'in_progress'
+                            AND c.payload->>'mountId' = r.id) AS busy,
+                 false AS held
+            FROM volume_node_replicas r
+            JOIN volumes v ON v.id = r.volume_id
+            JOIN hosts h ON h.id = r.host_id
+           WHERE NOT ${rDone}::boolean AND ${volNodeShareXnode(orgId)}::boolean AND r.volume_id = ${volumeId} AND r.id <> ${writerMountId} AND r.id > ${rAfter}
+             AND r.closed_at IS NULL AND r.state = 'open'
+             AND v.sync_mode = 'drive' AND v.deleted_at IS NULL
+             AND h.vol_v >= ${VOL_V_REPLICA_SYNC}
+             AND NOT EXISTS (
+               SELECT 1 FROM host_commands c
+                WHERE c.host_id = r.host_id AND c.op = 'volume.logapply' AND c.status = 'pending'
+                  AND c.payload->>'mountId' = r.id)
+           ORDER BY r.id LIMIT ${FAN_OUT_PAGE}),
+        t AS (SELECT x.*, row_number() OVER () AS n FROM (SELECT * FROM tm UNION ALL SELECT * FROM tr) x),
+        go AS (SELECT t.*, t.vol_v >= ${VOL_V_DRIVE_LOG_INLINE} AND NOT t.busy AND NOT t.held AND t.n <= ${carriers}::int AS inl FROM t),
+        -- Ids: a fresh ulid prefix per statement, then n in two base-32 digits
+        -- (n <= 2 * FAN_OUT_PAGE < 1024).
+        ins AS (
+          INSERT INTO host_commands (id, host_id, sandbox_id, op, payload, status, visibility_timeout_s, max_attempts)
+          SELECT 'cmd_' || ${ulid().slice(0, 24)} || substr(${CROCKFORD}, (go.n / 32)::int + 1, 1) || substr(${CROCKFORD}, (go.n % 32)::int + 1, 1),
+                 go.host_id, go.sandbox_id, 'volume.logapply',
+                 CASE WHEN go.replica
+                      THEN jsonb_build_object('replicaId', go.id, 'mountId', go.id, 'epoch', go.epoch, 'from', ${from}::bigint)
+                           || CASE WHEN coalesce(go.applied_seq, 0) > 0 THEN jsonb_build_object('cursor', go.applied_seq) ELSE '{}'::jsonb END
+                      ELSE jsonb_build_object('sandboxId', go.sandbox_id, 'mountId', go.id, 'from', ${from}::bigint) END
+                 || CASE WHEN go.inl THEN jsonb_build_object('prev', ${from - 1}::bigint, 'last', ${last}::bigint, 'entries', ${carried}::jsonb)
+                         ELSE '{}'::jsonb END,
+                 'pending', ${policy.visibilityTimeoutS}::int, ${policy.maxAttempts}::int
+            FROM go
+          RETURNING host_id),
+        -- Handed over: the hand-over mark of each receiver whose command
+        -- carries the rows moves to last, as a log read's would (before the
+        -- host has them). Left behind, a copy the guest removes was not one
+        -- its commit could take out of head (commits.ts givenRemovedCopies):
+        -- the host reads after the carried rows, and that read is empty.
+        mk AS (
+          UPDATE volume_mounts m SET drive_log_read_seq = ${last}::bigint FROM go
+           WHERE go.inl AND NOT go.replica AND m.id = go.id
+             AND (m.drive_log_read_seq IS NULL OR m.drive_log_read_seq < ${last}::bigint)
+          RETURNING 1),
+        rk AS (
+          UPDATE volume_node_replicas r SET drive_log_read_seq = ${last}::bigint FROM go
+           WHERE go.inl AND go.replica AND r.id = go.id AND r.closed_at IS NULL AND r.epoch = go.epoch
+             AND (r.drive_log_read_seq IS NULL OR r.drive_log_read_seq < ${last}::bigint)
+          RETURNING 1)
+        -- What went in (ins runs whether or not it is read), and where each
+        -- page ended, in the database's own order of ids.
+        SELECT go.host_id, go.inl, (SELECT count(*) FROM tm)::int AS m_n, (SELECT max(id) FROM tm) AS m_last,
+               (SELECT count(*) FROM tr)::int AS r_n, (SELECT max(id) FROM tr) AS r_last FROM go
+      `) as Array<{ host_id: string; inl: boolean; m_n: number; m_last: string | null; r_n: number; r_last: string | null }>;
+      for (const h of new Set(rows.map((x) => x.host_id))) wakeHost(h);
+      sent += rows.length;
+      carriers = Math.max(0, carriers - rows.filter((x) => x.inl).length);
+      const page = rows[0];
+      mDone ||= !page || Number(page.m_n) < FAN_OUT_PAGE;
+      rDone ||= !page || Number(page.r_n) < FAN_OUT_PAGE;
+      if (page?.m_last) mAfter = page.m_last;
+      if (page?.r_last) rAfter = page.r_last;
+    }
+    return sent;
   } catch (e: any) {
     console.warn(`[vol] drive log fan-out (inline) for ${volumeId}: ${e?.message ?? e}`);
     return fanOutLogApply(volumeId, writerMountId, from);
@@ -961,6 +984,13 @@ export async function maxSeq(volumeId: string, ex: Tx = db): Promise<number> {
   return Number(r?.s ?? 0);
 }
 
+/** Every row of a keyset read (`read(after)`: id > after, ORDER BY id, LIMIT FAN_OUT_PAGE), page by page. */
+async function allPages<R extends { id: string }>(read: (after: string) => SQL): Promise<R[]> {
+  const out: R[] = [];
+  await eachPage<R>(FAN_OUT_PAGE, (after) => db.execute(read(after)) as Promise<R[]>, async (rows) => { out.push(...rows); });
+  return out;
+}
+
 /**
  * Every other live whole-volume drive mount gets a volume.logapply: the
  * writable ones, and the read-only ones (views) on hosts that apply the log
@@ -975,12 +1005,12 @@ export async function fanOutLogApply(volumeId: string, writerMountId: string, fr
     // Both target reads at once, then every command at once, each host woken
     // as soon as its command is in: a receiver's wake waits for no other's.
     const [rows, targets] = await Promise.all([
-      db.execute(sql`
+      allPages<{ id: string; sandbox_id: string; host_id: string }>((after) => sql`
       SELECT m.id, m.sandbox_id, m.host_id FROM volume_mounts m
         JOIN volumes v ON v.id = m.volume_id
         JOIN hosts h ON h.id = m.host_id
         JOIN sandboxes s ON s.id = m.sandbox_id AND s.deleted_at IS NULL AND s.state = 'running'
-       WHERE m.volume_id = ${volumeId} AND m.id <> ${writerMountId}
+       WHERE m.volume_id = ${volumeId} AND m.id <> ${writerMountId} AND m.id > ${after}
          AND m.unmounted_at IS NULL AND m.state = 'mounted'
          AND m.sub_path = '' AND m.mount_path <> '/'
          AND m.share_effective IS DISTINCT FROM 'node'
@@ -991,15 +1021,15 @@ export async function fanOutLogApply(volumeId: string, writerMountId: string, fr
            SELECT 1 FROM host_commands c
             WHERE c.sandbox_id = m.sandbox_id AND c.op = 'volume.logapply' AND c.status = 'pending'
               AND c.payload->>'mountId' = m.id)
-       LIMIT 500
-    `) as Promise<any[]>,
+       ORDER BY m.id LIMIT ${FAN_OUT_PAGE}
+    `),
       replicaLogTargets(volumeId, writerMountId),
     ]);
     // Entries from the sequencer stream reach the streaming replicas by
     // push (vol/seqPump.ts); every other participant reads them as usual.
     const replicas = targets.filter((r) => !opts.streamOnly || !r.streams);
     await queueLogApplies([
-      ...rows.map((r: any) => ({ hostId: r.host_id as string, sandboxId: r.sandbox_id as string, payload: { sandboxId: r.sandbox_id, mountId: r.id, from } })),
+      ...rows.map((r) => ({ hostId: r.host_id as string, sandboxId: r.sandbox_id as string, payload: { sandboxId: r.sandbox_id, mountId: r.id, from } })),
       ...replicas.map((r) => ({ hostId: r.hostId, sandboxId: null, payload: replicaLogApplyPayload(r, from) })),
     ]);
     return rows.length + replicas.length;
@@ -1027,12 +1057,12 @@ export const DRIVE_LOG_DRAIN_AFTER_S = 30;
  */
 export async function drainDriveLog(): Promise<number> {
   try {
-    const rows = await db.execute(sql`
+    const rows = await allPages<{ id: string; sandbox_id: string; host_id: string; drive_log_read_seq: string }>((after) => sql`
       SELECT m.id, m.sandbox_id, m.host_id, m.drive_log_read_seq FROM volume_mounts m
         JOIN volumes v ON v.id = m.volume_id
         JOIN hosts h ON h.id = m.host_id
         JOIN sandboxes s ON s.id = m.sandbox_id AND s.deleted_at IS NULL AND s.state = 'running'
-       WHERE m.unmounted_at IS NULL AND m.state = 'mounted' AND m.drive_log_read_seq IS NOT NULL
+       WHERE m.id > ${after} AND m.unmounted_at IS NULL AND m.state = 'mounted' AND m.drive_log_read_seq IS NOT NULL
          AND m.sub_path = '' AND m.mount_path <> '/'
          AND m.share_effective IS DISTINCT FROM 'node'
          AND v.sync_mode = 'drive' AND v.deleted_at IS NULL
@@ -1046,9 +1076,9 @@ export async function drainDriveLog(): Promise<number> {
            SELECT 1 FROM host_commands c
             WHERE c.sandbox_id = m.sandbox_id AND c.op = 'volume.logapply' AND c.status IN ('pending', 'in_progress')
               AND c.payload->>'mountId' = m.id)
-       LIMIT 500
-    `) as any[];
-    await queueLogApplies(rows.map((r: any) => ({
+       ORDER BY m.id LIMIT ${FAN_OUT_PAGE}
+    `);
+    await queueLogApplies(rows.map((r) => ({
       hostId: r.host_id as string, sandboxId: r.sandbox_id as string,
       payload: { sandboxId: r.sandbox_id, mountId: r.id, from: Number(r.drive_log_read_seq) + 1 },
     })));
@@ -1094,11 +1124,13 @@ export type ReplicaTarget = { id: string; hostId: string; orgId: string; epoch: 
  * volNodeShareXnode, and with none already waiting.
  */
 export async function replicaLogTargets(volumeId: string, writerMountId: string): Promise<ReplicaTarget[]> {
-  const rows = await db.execute(sql`
+  // One volume, so one org: its rule is applied to the rows, and no other
+  // org's rows can take a page's place.
+  const rows = await allPages<any>((after) => sql`
     SELECT r.id, r.host_id, r.org_id, r.epoch, r.applied_seq, h.vol_v FROM volume_node_replicas r
       JOIN volumes v ON v.id = r.volume_id
       JOIN hosts h ON h.id = r.host_id
-     WHERE r.volume_id = ${volumeId} AND r.id <> ${writerMountId}
+     WHERE r.volume_id = ${volumeId} AND r.id <> ${writerMountId} AND r.id > ${after}
        AND r.closed_at IS NULL AND r.state = 'open'
        AND v.sync_mode = 'drive' AND v.deleted_at IS NULL
        AND h.vol_v >= ${VOL_V_REPLICA_SYNC}
@@ -1106,8 +1138,8 @@ export async function replicaLogTargets(volumeId: string, writerMountId: string)
          SELECT 1 FROM host_commands c
           WHERE c.host_id = r.host_id AND c.op = 'volume.logapply' AND c.status = 'pending'
             AND c.payload->>'mountId' = r.id)
-     LIMIT 200
-  `) as any[];
+     ORDER BY r.id LIMIT ${FAN_OUT_PAGE}
+  `);
   return rows.filter((r) => volNodeShareXnode(r.org_id))
     .map((r) => ({
       id: r.id, hostId: r.host_id, orgId: r.org_id, epoch: Number(r.epoch), appliedSeq: r.applied_seq == null ? null : Number(r.applied_seq),

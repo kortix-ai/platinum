@@ -55,6 +55,7 @@ import {
   Fenced, ancestorsOf, applyServed, entryPaths, fanOutLogApply, fenceDecision, insertLogRows, lockedWriter, maxSeq, pathKeyCost, planAppend, recordLogHanded,
   servedAt, validLogPath, type DriveLogEntryIn, type PathState,
 } from './driveLog';
+import { eachPage, inOrgs, replicaOrgs } from './driveSync';
 import type { HostReply } from './hostApi';
 
 type Tx = any;
@@ -394,6 +395,9 @@ export type HandTo = { id: string; volumeId: string; epoch: number };
 /** A replica of a streaming volume, as the pump reaches it. */
 export type StreamReplica = { id: string; volumeId: string; orgId: string; hostId: string; epoch: number; ip: string };
 
+/** Replicas read per statement by streamReplicas. */
+const STREAM_REPLICAS_PAGE = 5000;
+
 /**
  * The open replicas of every streaming volume in this control plane's
  * reach: a drive volume whose org has volSeqStream and whose every open
@@ -402,20 +406,28 @@ export type StreamReplica = { id: string; volumeId: string; orgId: string; hostI
  * hosts' (null: all).
  */
 export async function streamReplicas(hostIds: string[] | null = null): Promise<StreamReplica[]> {
-  const rows = await db.execute(sql`
+  // The orgs and hosts are filtered in the statement, and every page is
+  // read: a fleet-wide LIMIT with the org rule applied after it let other
+  // orgs' replicas fill the answer and drop whole streaming volumes.
+  const orgs = await replicaOrgs(sql`true`, volSeqStream);
+  if (!orgs.length || (hostIds && !hostIds.length)) return [];
+  const hosts = hostIds ? sql`AND r.host_id = ANY(string_to_array(${hostIds.join(',')}::text, ','))` : sql``;
+  const out: StreamReplica[] = [];
+  await eachPage<any>(STREAM_REPLICAS_PAGE, (after) => db.execute(sql`
     SELECT r.id, r.volume_id, r.org_id, r.host_id, r.epoch, COALESCE(NULLIF(h.internal_ip, ''), h.public_ip) AS ip
       FROM volume_node_replicas r
       JOIN volumes v ON v.id = r.volume_id
       JOIN hosts h ON h.id = r.host_id
-     WHERE r.closed_at IS NULL AND r.state = 'open'
+     WHERE r.closed_at IS NULL AND r.state = 'open' AND r.id > ${after}
+       AND ${inOrgs(sql`r.org_id`, orgs)} ${hosts}
        AND v.sync_mode = 'drive' AND v.deleted_at IS NULL
        AND h.vol_v >= ${VOL_V_SEQ_STREAM}
        AND NOT EXISTS (
          SELECT 1 FROM volume_node_replicas o JOIN hosts oh ON oh.id = o.host_id
           WHERE o.volume_id = r.volume_id AND o.closed_at IS NULL AND oh.vol_v < ${VOL_V_SEQ_STREAM})
-     LIMIT 5000
-  `) as any[];
-  return rows
-    .filter((r) => volSeqStream(r.org_id) && (!hostIds || hostIds.includes(r.host_id)))
-    .map((r) => ({ id: r.id, volumeId: r.volume_id, orgId: r.org_id, hostId: r.host_id, epoch: Number(r.epoch), ip: String(r.ip ?? '') }));
+     ORDER BY r.id LIMIT ${STREAM_REPLICAS_PAGE}
+  `) as Promise<any[]>, async (rows) => {
+    for (const r of rows) out.push({ id: r.id, volumeId: r.volume_id, orgId: r.org_id, hostId: r.host_id, epoch: Number(r.epoch), ip: String(r.ip ?? '') });
+  });
+  return out;
 }

@@ -1207,3 +1207,47 @@ def _folder_cap(ctx, v, cap):
     code, b, _ = ctx.req("GET", f"/v1/volumes/{v}/files/usage?path=/held")
     if code != 200 or b.get("mountable") is not True:
         raise Fail(f"files/usage of a folder -> {code}: {str(b)[:200]}")
+
+
+@check("volume.deep.drive_change_reaches_every_mount", "volume", kind="correctness", cost="heavy", needs=("fleet",))
+def drive_change_reaches_every_mount(ctx):
+    """A drive volume mounted read/write in several sandboxes: a file one of them writes and commits
+    shows in every other mount on its own, with no pull, within 90 s. The change's fan-out (the drive
+    log append, the head move's syncs) reaches each receiver page by page, not the first page only
+    (vol/driveLog.ts fanOutFresh, vol/driveSync.ts enqueueStale); the many-receiver bound is asserted
+    by fanOutEveryReceiver.int.test.ts, this is what a caller sees."""
+    tid, tpl = shared_template(ctx)
+    with _VOL:
+        vols = Vols(ctx)
+        try:
+            v, _ = vols.make("fanout", sync_mode="drive")
+            _drive_change_reaches_every_mount(ctx, v, tpl, readers=3)
+        finally:
+            vols.cleanup()
+
+
+def _drive_change_reaches_every_mount(ctx, v, tpl, readers):
+    boxes = []
+    for _ in range(readers + 1):
+        sid, _ = ctx.create(template=tpl, volumes={"/data": {"volume": v}})
+        m = mount_of(ctx, sid, "/data")
+        if not m:
+            raise Fail(f"no /data mount on {sid}")
+        wait_mounted(ctx, sid, m["id"])
+        boxes.append((sid, m["id"]))
+    (wsid, wmid), others = boxes[0], boxes[1:]
+    token = uuid.uuid4().hex
+    ctx.exec(wsid, f"echo {token} > /data/fanout.txt")
+    t0 = clock()
+    sandbox_commit(ctx, wsid, wmid)
+    waiting = {sid for sid, _ in others}
+    while waiting:
+        for sid in list(waiting):
+            out, rc, _ = ctx.exec(sid, "cat /data/fanout.txt 2>/dev/null", check_rc=False)
+            if rc == 0 and out.strip() == token:
+                waiting.discard(sid)
+        if waiting and clock() - t0 > 90:
+            raise Fail(f"{len(waiting)} of {readers} other mounts never showed the committed file in 90 s: {sorted(waiting)}")
+        if waiting:
+            time.sleep(1)
+    ctx.metric("drive_change_last_reader_s", round(clock() - t0, 1))

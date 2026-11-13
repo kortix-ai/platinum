@@ -42,6 +42,45 @@ import { VOL_V_REPLICA_SYNC } from './meta';
 /** Hosts from this vol_v on run volume.sync. */
 export const DRIVE_SYNC_MIN_VOL_V = 3;
 
+/** Receivers read per statement by a fan-out: a page, never the whole answer. */
+export const FAN_OUT_PAGE = 500;
+
+/**
+ * Every row of a read in id order, `size` per statement, each page handed to
+ * `on` before the next is read: a fan-out reaches every receiver, not just
+ * the first page of them (a bare LIMIT left the rest to the minute
+ * reconcile, and with no ORDER BY the same ones each time). `read` returns
+ * at most `size` rows with id > after, ordered by id. Returns the rows read.
+ */
+export async function eachPage<R extends { id: string }>(size: number, read: (after: string) => Promise<R[]>, on: (rows: R[]) => Promise<void>): Promise<number> {
+  let after = '';
+  let n = 0;
+  for (;;) {
+    const rows = await read(after);
+    if (rows.length) await on(rows);
+    n += rows.length;
+    if (rows.length < size) return n;
+    after = rows[rows.length - 1].id;
+  }
+}
+
+/**
+ * The orgs of the open node replicas `where` (over r) picks for which `on`
+ * holds. The org rule is config, not a column: a replica read takes this
+ * list as a SQL filter, so rows of orgs it rules out never fill a page.
+ */
+export async function replicaOrgs(where: SQL, on: (orgId: string) => boolean): Promise<string[]> {
+  const rows = await db.execute(sql`
+    SELECT DISTINCT r.org_id FROM volume_node_replicas r WHERE ${where} AND r.closed_at IS NULL AND r.state = 'open'
+  `) as Array<{ org_id: string }>;
+  return rows.map((r) => r.org_id).filter(on);
+}
+
+/** `col = ANY(orgs)` as one parameter, whatever the list's length. */
+export function inOrgs(col: SQL, orgs: string[]): SQL {
+  return sql`${col} = ANY(string_to_array(${orgs.join(',')}::text, ','))`;
+}
+
 /**
  * Sync the live drive mounts `where` picks that are behind head. `holdInFlight`
  * (a volume-wide fan-out): a mount whose own commit still waits for its merge
@@ -57,7 +96,8 @@ async function enqueueStale(where: ReturnType<typeof sql>, replicaWhere: SQL | n
          SELECT 1 FROM volume_merge_jobs j JOIN volume_commits s ON s.id = j.side_commit_id
           WHERE j.volume_id = m.volume_id AND j.state IN ('pending', 'running') AND s.mount_id = m.id)`
     : sql``;
-  const rows = await db.execute(sql`
+  const woken = new Set<string>();
+  const mounts = await eachPage(FAN_OUT_PAGE, (after) => db.execute(sql`
     SELECT m.id, m.sandbox_id, m.host_id FROM volume_mounts m
       JOIN volumes v ON v.id = m.volume_id
       JOIN hosts h ON h.id = m.host_id
@@ -65,7 +105,7 @@ async function enqueueStale(where: ReturnType<typeof sql>, replicaWhere: SQL | n
       -- closed by that transition, which commits what it holds, and its next
       -- start mounts at head.
       JOIN sandboxes s ON s.id = m.sandbox_id AND s.deleted_at IS NULL AND s.state = 'running'
-     WHERE ${where}
+     WHERE ${where} AND m.id > ${after}
        AND m.unmounted_at IS NULL AND m.state = 'mounted'
        -- A node attachment has no device of its own to catch up: it shows its replica.
        AND m.share_effective IS DISTINCT FROM 'node'
@@ -80,34 +120,37 @@ async function enqueueStale(where: ReturnType<typeof sql>, replicaWhere: SQL | n
           WHERE c.sandbox_id = m.sandbox_id AND c.op = 'volume.sync' AND c.status = 'pending'
             AND c.payload->>'mountId' = m.id)
        ${inFlight}
-     LIMIT 500
-  `) as any[];
-  const woken = new Set<string>();
-  for (const r of rows) {
-    await enqueueHostCommand({ hostId: r.host_id, sandboxId: r.sandbox_id, op: 'volume.sync', payload: { sandboxId: r.sandbox_id, mountId: r.id } });
-    woken.add(r.host_id);
-  }
-  const replicas = replicaWhere ? await staleReplicas(replicaWhere) : [];
-  for (const r of replicas) {
-    await enqueueHostCommand({ hostId: r.host_id, sandboxId: null, op: 'volume.sync', payload: { replicaId: r.id, mountId: r.id, epoch: Number(r.epoch) } });
-    woken.add(r.host_id);
-  }
+     ORDER BY m.id LIMIT ${FAN_OUT_PAGE}
+  `) as Promise<any[]>, async (rows) => {
+    for (const r of rows) {
+      await enqueueHostCommand({ hostId: r.host_id, sandboxId: r.sandbox_id, op: 'volume.sync', payload: { sandboxId: r.sandbox_id, mountId: r.id } });
+      woken.add(r.host_id);
+    }
+  });
+  const replicas = replicaWhere ? await staleReplicas(replicaWhere, async (rows) => {
+    for (const r of rows) {
+      await enqueueHostCommand({ hostId: r.host_id, sandboxId: null, op: 'volume.sync', payload: { replicaId: r.id, mountId: r.id, epoch: Number(r.epoch) } });
+      woken.add(r.host_id);
+    }
+  }) : 0;
   for (const h of woken) wakeHost(h);
-  return rows.length + replicas.length;
+  return mounts + replicas;
 }
 
 /**
  * The open node replicas behind their drive volume's head that are sync
  * participants (P2: host at VOL_V_REPLICA_SYNC, org with volNodeShareXnode),
- * none with a sync already waiting. A replica whose own commit is head is at
- * head, as a mount is.
+ * none with a sync already waiting, a page at a time to `on`. A replica
+ * whose own commit is head is at head, as a mount is. Returns the count.
  */
-async function staleReplicas(where: SQL): Promise<Array<{ id: string; host_id: string; epoch: number }>> {
-  const rows = await db.execute(sql`
-    SELECT r.id, r.host_id, r.epoch, r.org_id FROM volume_node_replicas r
+async function staleReplicas(where: SQL, on: (rows: Array<{ id: string; host_id: string; epoch: number }>) => Promise<void>): Promise<number> {
+  const orgs = await replicaOrgs(where, volNodeShareXnode);
+  if (!orgs.length) return 0;
+  return eachPage(FAN_OUT_PAGE, (after) => db.execute(sql`
+    SELECT r.id, r.host_id, r.epoch FROM volume_node_replicas r
       JOIN volumes v ON v.id = r.volume_id
       JOIN hosts h ON h.id = r.host_id
-     WHERE ${where}
+     WHERE ${where} AND ${inOrgs(sql`r.org_id`, orgs)} AND r.id > ${after}
        AND r.closed_at IS NULL AND r.state = 'open'
        AND v.sync_mode = 'drive' AND v.deleted_at IS NULL AND v.head_commit_id IS NOT NULL
        AND h.vol_v >= ${VOL_V_REPLICA_SYNC}
@@ -117,9 +160,8 @@ async function staleReplicas(where: SQL): Promise<Array<{ id: string; host_id: s
          SELECT 1 FROM host_commands c
           WHERE c.host_id = r.host_id AND c.op = 'volume.sync' AND c.status = 'pending'
             AND c.payload->>'mountId' = r.id)
-     LIMIT 200
-  `) as any[];
-  return rows.filter((r) => volNodeShareXnode(r.org_id));
+     ORDER BY r.id LIMIT ${FAN_OUT_PAGE}
+  `) as Promise<any[]>, on);
 }
 
 /**

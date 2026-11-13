@@ -1489,17 +1489,21 @@ export function replicaHostCap(): number {
   return Number.isFinite(n) && n >= 1 ? n : 64;
 }
 
-// Same 64-replica bound, ordering, per-replica attachment cap and last-host
+// Same replica set, ordering, per-replica attachment cap and last-host
 // fallback as volumeAffinityHosts, in the opening statement's snapshot. Filter
 // the requested IDs by tenant/live driver before any placement facts are read.
-function affinitySnapshot(orgId: string, ids: string[]): SQL<VolumeAffinity> {
+// Every live replica is read: there is at most one per (volume, host)
+// (volume_node_replicas_live_volume_host_uq), so the set is bounded by the
+// hosts of the fleet, and a bound below it left the hosts past it never
+// preferred and never seen as full.
+export function affinitySnapshot(orgId: string, ids: string[]): SQL<VolumeAffinity> {
   return sql<VolumeAffinity>`(WITH eligible AS (
     SELECT id FROM volumes WHERE org_id = ${orgId} AND driver = 'vold' AND deleted_at IS NULL
       AND id = ANY(string_to_array(${ids.join(',')}::text, ','))
   ), live AS (
     SELECT r.id, r.host_id, r.updated_at FROM volume_node_replicas r
      WHERE r.volume_id IN (SELECT id FROM eligible) AND r.state IN ('opening', 'open') AND r.closed_at IS NULL
-     ORDER BY r.updated_at DESC LIMIT 64
+     ORDER BY r.updated_at DESC, r.id
   ), counted AS (
     SELECT l.*, (SELECT count(*) FROM volume_mounts m WHERE m.replica_id = l.id AND m.unmounted_at IS NULL) AS n
       FROM live l
@@ -1511,7 +1515,7 @@ function affinitySnapshot(orgId: string, ids: string[]): SQL<VolumeAffinity> {
   ) SELECT jsonb_build_object(
     'fullReplicaHostIds', COALESCE((SELECT jsonb_agg(host_id) FROM full_hosts), '[]'::jsonb),
     'preferHostIds', CASE WHEN EXISTS (SELECT 1 FROM preferred)
-      THEN (SELECT jsonb_agg(host_id ORDER BY newest DESC) FROM preferred)
+      THEN (SELECT jsonb_agg(host_id ORDER BY newest DESC, host_id) FROM preferred)
       ELSE COALESCE((SELECT jsonb_build_array(m.host_id) FROM volume_mounts m
         WHERE m.volume_id IN (SELECT id FROM eligible) AND m.host_id IS NOT NULL
           AND m.host_id NOT IN (SELECT host_id FROM full_hosts)
@@ -1536,7 +1540,7 @@ export async function volumeAffinityHosts(prepared: Array<{ vol: { id: string } 
   lastAnyHost.catch(() => {});
   const live: Array<{ id: string; hostId: string }> = await ex.select({ id: volumeNodeReplicas.id, hostId: volumeNodeReplicas.hostId }).from(volumeNodeReplicas)
     .where(and(inArray(volumeNodeReplicas.volumeId, ids), inArray(volumeNodeReplicas.state, ['opening', 'open']), isNull(volumeNodeReplicas.closedAt)))
-    .orderBy(desc(volumeNodeReplicas.updatedAt)).limit(64);
+    .orderBy(desc(volumeNodeReplicas.updatedAt), volumeNodeReplicas.id);
   // Live attachments per replica, counted apart: a correlated count inside
   // the select above bound its columns to the inner volume_mounts row.
   const counts = new Map<string, number>();
