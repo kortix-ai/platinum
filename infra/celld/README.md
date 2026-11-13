@@ -6,7 +6,10 @@ inside it are one tenant's own cells, which already trust each other. celld's do
 explicit that it is *"not safe for hostile multi-tenant use"* — so **never put two orgs
 on one celld node.**
 
-Runs **celld v0.6.2**. Measured on dev's cloud-hypervisor hosts 2026-10-19 with
+Runs **celld v0.6.3** (since 2026-11-13: a rustls TLS fix, GHSA-2mjx-qc3c-rqvc, the
+compromised eMudhra CAs distrusted, and a node that refuses to start a cell empty when
+its `own.json` is lost; a rolling upgrade from v0.6.2 per its release notes). The
+measurements below were taken on **v0.6.2**. Measured on dev's cloud-hypervisor hosts 2026-10-19 with
 `verify/workers-parity` — one Worker exercising every binding and runtime API
 celld ships (KV incl. >1 MiB values, R2 incl. multipart and ranges, D1, Durable
 Objects incl. SQL, RPC, alarms, facets and hibernating WebSockets through the
@@ -349,9 +352,9 @@ Every one of these was a real failure during the spike.
 
 ## The celld version is pinned, and that is load-bearing
 
-`pt-celld.spec.json` installs **celld v0.6.2**, verified by sha256 of the
-extracted binary (`0c9ef440…`, the `.gz` matches GitHub's published asset
-digest) and asserted again from the binary's own `--version`. All three fail
+`pt-celld.spec.json` installs **celld v0.6.3**, verified by sha256 of the
+extracted binary (`eb0a8158…`; the `.gz` matches GitHub's published asset
+digest `sha256:5084a083…`) and asserted again from the binary's own `--version`. All three fail
 the BUILD rather than surfacing later. `test/boot_test.sh` fails if the pin,
 the checksum or the assertion is removed.
 
