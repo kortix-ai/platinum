@@ -84,6 +84,8 @@ export const CM_LINKS: Readonly<Record<string, CmLink>> = {
   buz5u8: { label: "Plivo", offer: "Try one of your workloads on Platinum.", subject: "Plivo × Platinum", body: "Let's try one of our workloads on Platinum." },
   tbympc: { label: "Julius AI", headline: "MicroVM isolation, without building it.", offer: "Each analysis in a microVM with its own kernel, built from your own image, keeping its memory where it can between turns. Try one shard as overflow.", subject: "Julius AI × Platinum", body: "Let's test one shard of Julius analyses on Platinum." },
   awmdj6: { label: "Ellipsis", headline: "Your environments, 35% less per hour.", offer: "Each environment in a microVM with its own kernel, $0.108 per 2 vCPU / 4 GiB hour instead of $0.166, keeping memory where it can. Try one environment type.", subject: "Ellipsis × Platinum", body: "Let's run one Ellipsis environment type on Platinum." },
+  w5n7ak: { label: "Apollo Research", headline: "Each eval agent in its own microVM.", offer: "Each eval agent in a microVM with its own kernel, built from your eval image, in an EU region. Run one eval next to your current sandboxes.", subject: "Apollo Research × Platinum", body: "Let's run one Apollo eval on Platinum." },
+  bdg2hs: { label: "SambaNova", headline: "Deep research on Daytona. 35% less per hour.", offer: "Each sandbox in its own microVM, for 35% less than Daytona’s on-demand list: $0.108 instead of $0.166 per 2 vCPU / 4 GiB hour. Try one workload.", subject: "SambaNova × Platinum", body: "Let's run one SambaNova benchmarking workload on Platinum." },
 };
 
 export function cmLink(id: string): CmLink | null {
