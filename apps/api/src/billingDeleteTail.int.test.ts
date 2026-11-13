@@ -18,7 +18,7 @@ import { withPreparedStatements } from './db/prepare';
 import { periodStartMs } from './billingAccumulator';
 let pg: ReturnType<typeof intPg>, org='', tpl='';
 let saved:any[]=[];
-const ids:string[]=[], keys=[K.BILLING_ENFORCED,K.BILL_STORAGE,K.BILLING_WRITE_MODE,K.COMPACT_READ_FROM,K.BILLING_RESUME_AT,K.MAX_ARREARS_SECS];
+const ids:string[]=[], orgs:string[]=[], keys=[K.BILLING_ENFORCED,K.BILL_STORAGE,K.BILLING_WRITE_MODE,K.COMPACT_READ_FROM,K.BILLING_RESUME_AT,K.MAX_ARREARS_SECS];
 const end=new Date('2026-11-01T00:00:00Z'), base=new Date(end.getTime()-60_000);
 const prices={cpu:7,ram:3,storage:11,requests:0};
 async function configure(key:string,value:any) {
@@ -28,10 +28,14 @@ async function configure(key:string,value:any) {
 beforeAll(async()=>{
   if(!DB_READY) return;
   if(!isDisposableTestDatabaseUrl(url)) throw new Error('terminal writer requires disposable PostgreSQL');
-  pg=intPg(4);org=await makeOrg(pg);tpl=await makeTemplate(pg);
+  pg=intPg(4);tpl=await makeTemplate(pg);
   saved=await pg`SELECT * FROM app_config WHERE key=ANY(${keys})`;
 });
 beforeEach(async()=>{
+  if(!DB_READY)return;
+  // Scope caching in the ordinary finalizer is intentionally per organization.
+  // Never reuse its cached debit answer across different internal-org fixtures.
+  org=await makeOrg(pg);orgs.push(org);
   await pg`DELETE FROM app_config WHERE key=ANY(${keys})`;
   for(const [k,v] of [[K.BILLING_ENFORCED,false],[K.BILL_STORAGE,true],[K.BILLING_WRITE_MODE,'accumulators'],
     [K.COMPACT_READ_FROM,new Date(0).toISOString()],[K.MAX_ARREARS_SECS,86400]] as const) await configure(k,v);
@@ -45,7 +49,9 @@ afterAll(async()=>{
   await loadConfig();
   for(const table of ['billing_writer_fence_hits','billing_settlement_outbox','billing_usage_segments','billing_events','sandbox_billing_watermark','sandboxes'])
     await pg.unsafe(`DELETE FROM ${table} WHERE ${table==='sandboxes'?'id':'sandbox_id'}=ANY($1)`,[ids]);
-  await pg`DELETE FROM templates WHERE id=${tpl}`;await cleanupOrg(pg,org);await pg.end();
+  await pg`DELETE FROM templates WHERE id=${tpl}`;
+  for(const id of orgs)await cleanupOrg(pg,id);
+  await pg.end();
 });
 type Fixture={state?:string;open?:boolean;replace?:boolean;micro?:boolean;since?:boolean;cap?:boolean;zero?:boolean;user?:boolean;storageOff?:boolean;enforced?:boolean;internal?:boolean;resume?:boolean;pool?:boolean};
 async function seed(f:Fixture={}) {
