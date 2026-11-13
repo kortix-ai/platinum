@@ -4452,7 +4452,6 @@ export async function recreateHostManagedReaped(): Promise<void> {
       continue;
     }
     const minSecretPolicyV = await requiredSecretPolicyVForSandbox(sbxId, db);
-    const pools = await poolPlacementForSandbox(sbxId, db);
     const shape = {
       cpu: row.cpu, ramMb: row.ram_mb, diskGb: row.disk_gb, gpus: row.gpus ?? 0,
       runtime: row.runtime,
@@ -4469,10 +4468,10 @@ export async function recreateHostManagedReaped(): Promise<void> {
     // Re-place onto a host that can RUN this runtime, not merely fit it — the
     // runner-kind gate is what keeps a cell off a host with no isolate runner.
     const sched = fleetHost
-      ? await scheduleOnHost(fleetHost, { ...shape, pools: poolTiers(pools) })
+      ? await scheduleOnHost(fleetHost, { ...shape, pools: poolTiers(await poolPlacementForSandbox(sbxId, db)) })
       : await schedule({
         // Same host pool as before (src/hostPools.ts).
-        ...pools,
+        ...(await poolPlacementForSandbox(sbxId, db)),
         ...shape,
         region: normalizeToPublicRegion(row.region) ?? undefined,
       });
