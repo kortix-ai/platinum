@@ -1,0 +1,94 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "vol-fanout-no-silent-clipping",
+  "pr": 3308,
+  "commit": "c29fa949a68b42074ef93c67afb6a4040ce46388",
+  "claim": "Every drive change fan-out and placement read reaches all receivers: at 10,000 mounts and 100 replicas one call sends 10,099 commands, not 600.",
+  "metrics": [
+    {
+      "name": "drive log append fan-out receivers per call (fanOutFresh)",
+      "unit": "commands",
+      "before": 600,
+      "after": 10099,
+      "n": 1,
+      "where": "local",
+      "source": "bun test src/vol/fanOutEveryReceiver.int.test.ts on a throwaway DB migrated through both lanes: 100 hosts, one drive volume with 10,000 mounts and 100 open replicas, 6,000 open replicas of another org; pending volume.logapply rows after one fanOutFresh call (before: 500 mounts + 100 replicas)"
+    },
+    {
+      "name": "head-move sync receivers per call (scheduleDriveSync)",
+      "unit": "commands",
+      "before": 600,
+      "after": 10100,
+      "n": 1,
+      "where": "local",
+      "source": "Same test and data: pending volume.sync rows after one scheduleDriveSync call (before: 500 mounts + 100 replicas)"
+    },
+    {
+      "name": "replicas of the volume reached by one minute reconcile beside 6,000 other-org replicas",
+      "unit": "replicas",
+      "before": 5,
+      "after": 100,
+      "n": 1,
+      "where": "local",
+      "source": "Same test and data: replica volume.sync rows of the volume after one reconcileDriveSync call (before: LIMIT 200 fleet-wide, org rule applied after it); mounts reached 500 before, 10,000 after"
+    },
+    {
+      "name": "replicas of a streaming volume in the stream list beside 6,000 non-streaming replicas",
+      "unit": "replicas",
+      "before": 0,
+      "after": 100,
+      "n": 1,
+      "where": "local",
+      "source": "Same test and data: streamReplicas() rows of the volume (before: LIMIT 5000 fleet-wide, org rule applied after it)"
+    },
+    {
+      "name": "replica hosts placement prefers for a volume on 100 hosts",
+      "unit": "hosts",
+      "before": 64,
+      "after": 99,
+      "n": 1,
+      "where": "local",
+      "source": "Same test and data: volumeAffinityHosts preferHostIds length; the 100th (oldest, at the 64-attachment cap) is in fullReplicaHostIds after, absent before"
+    }
+  ],
+  "tests": [
+    {
+      "id": "apps/api/src/vol/fanOutEveryReceiver.int.test.ts (7 tests: append fan-out, fallback fan-out, drain, head-move sync, minute reconcile, stream list, placement)",
+      "kind": "integration",
+      "command": "cd apps/api && DATABASE_URL=postgres://.../vol10k_fanout_NNNNN bun test src/vol/fanOutEveryReceiver.int.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "Code files at origin/main (affinitySnapshot exported for the test): 0 pass, 7 fail. Expected 10099 received 600 (fallback), expected 10100 received 600 (head move), drain reached 500 of 9,999 mounts, reconcile 500 mounts and 5 of 100 replicas, stream 0 of 100 replicas, placement 64 preferred hosts and no full host. With the change: 7 pass in 25 s."
+    },
+    {
+      "id": "apps/api: driveSync, driveLog, driveLogFresh, driveLogDrain, seqStream, scheduler affinity, node share and xnode integration and unit tests",
+      "kind": "integration",
+      "command": "cd apps/api && bun test src/vol/driveSync.int.test.ts src/vol/driveLog.int.test.ts src/vol/driveLogFresh.int.test.ts src/vol/driveLogDrain.int.test.ts src/vol/seqStream.int.test.ts src/vol/seqStream.fresh.int.test.ts src/vol/driveLog.test.ts src/vol/seqStream.test.ts src/scheduler.volaffinity.int.test.ts src/api/volumes.nodeShare.int.test.ts src/api/volumes.nodeShareXnode.int.test.ts",
+      "result": "pass",
+      "fails_without_change": false
+    }
+  ],
+  "eval": [
+    {
+      "kind": "ci",
+      "commit": "c29fa949a68b42074ef93c67afb6a4040ce46388",
+      "result": "pass",
+      "detail": "Local run of what CI runs for the touched files: the new and existing volume integration tests against a throwaway Postgres migrated through both lanes, and bunx tsc --noEmit with no error in the touched files.",
+      "source": "bun test (files listed in tests[]); bunx tsc --noEmit -p apps/api"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "giga run of volume.deep.drive_change_reaches_every_mount",
+      "why": "The rig is not running this branch and its giga runner cannot reach the hosts; the check is registered and parses, its pass is not claimed."
+    },
+    {
+      "what": "live-dev eval and pre-prod gate run",
+      "why": "Not deployed: the owner merges and deploys."
+    }
+  ],
+  "rollback": "Revert the PR; no schema change.",
+  "links": [
+    "apps/api/src/vol/fanOutEveryReceiver.int.test.ts"
+  ]
+}
