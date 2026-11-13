@@ -361,7 +361,15 @@ const PERF_CACHE_MS = 10 * 60_000;
 // /status.json served `performance: null` until that read landed. The deploy's
 // smoke failed on it with both control planes already live, which stopped the
 // host roll. A section older than this is not served.
-export const STATUS_SNAPSHOT_MAX_AGE_MS = 60 * 60_000;
+//
+// 12 hours, not one: the old colour refreshes a section only when someone opens
+// /status.json, so on a quiet night the last good result ages without anyone
+// asking. Prod 2026-11-12 01:59: the snapshot was from 23:36 (2.5 h, past the old
+// 60-minute limit), the new colour's first performance read hit the 30 s
+// statement_timeout again, and the deploy's smoke failed on `performance: null`
+// with prod live; the next read landed 11 minutes later. The section is a 7-day
+// chart in 3-hour buckets: hours of age cost its newest bucket, not its truth.
+export const STATUS_SNAPSHOT_MAX_AGE_MS = 12 * 60 * 60_000;
 
 /** Where a section's last good result is kept: $STATE_DIRECTORY/status-<name>.json, else nowhere. */
 export function statusSnapshotPath(name: string, env: Record<string, string | undefined> = process.env): string | null {

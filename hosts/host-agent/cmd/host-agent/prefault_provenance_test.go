@@ -64,8 +64,16 @@ func TestStartVMResetsOndemandProvenanceBeforeLaunchingCH(t *testing.T) {
 // its RAM must still say so. A fix that stopped the marker ever being written
 // would make this test's sibling pass and silently disable the gate.
 func TestOndemandResumeStillRecordsItsProvenance(t *testing.T) {
-	body := funcBody(t, readSource(t, "pause.go"), "func loadAndResumeLocked(")
-	if !strings.Contains(body, "memory_restore_mode=ondemand") {
+	src := readSource(t, "pause.go")
+	body := funcBody(t, src, "func loadAndResumeLocked(")
+	// The restore argument is built by resumeRestoreArg (#3214: paused or not),
+	// so the ondemand mode is checked where it is written, in both of its forms.
+	ondemand := strings.Contains(body, "memory_restore_mode=ondemand")
+	if !ondemand && strings.Contains(body, "resumeRestoreArg(") {
+		arg := funcBody(t, src, "func resumeRestoreArg(")
+		ondemand = strings.Count(arg, "memory_restore_mode=ondemand") == 2
+	}
+	if !ondemand {
 		t.Fatal("loadAndResume no longer restores with memory_restore_mode=ondemand — stale test")
 	}
 	if !strings.Contains(body, "os.WriteFile(ondemandMarkerPath(jailDir)") {

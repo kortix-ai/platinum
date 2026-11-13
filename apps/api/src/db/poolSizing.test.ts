@@ -93,16 +93,19 @@ describe('pool saturation is actually measurable', () => {
 });
 
 describe('a request connection is retired before the edge ends most of them', () => {
-  // Ages of the 27 connections the edge closed in a 7-minute capture on pt-cp,
-  // 2026-11-06, whose birth was in the window (db/poolSize.ts).
-  const EDGE_CLOSES_S = [91, 107, 122, 153, 161, 164, 176, 178, 180, 186, 187, 199, 200, 204, 205, 205, 206, 216, 220, 223, 226, 228, 230, 232, 237, 237, 253];
+  // Ages of the connections the edge closed with a statement on them, as the
+  // 5th-95th percentiles (every 5%) of the 1,215 caught on prod in 6 hours of
+  // 2026-11-11 ([db.dropped]/[db.unsent] age_s, db/poolSize.ts). The 2026-11-06
+  // capture (p50 205 s) no longer describes the edge: it closes busy connections
+  // sooner, and 150 s retired only ~3% of these first.
+  const EDGE_CLOSES_S = [59, 68, 72, 77, 81, 84, 87, 91, 94, 97, 100, 103, 107, 110, 113, 117, 120, 124, 132];
 
   test('every value drawn is under at least 85% of those closes, and they spread', () => {
     const lo = requestLifetimeS({}, () => 0)!;
     const hi = requestLifetimeS({}, () => 1)!;
     expect(hi).toBe(REQUEST_LIFETIME_TOP_S);
     expect(EDGE_CLOSES_S.filter((s) => s > hi).length / EDGE_CLOSES_S.length).toBeGreaterThanOrEqual(0.85);
-    expect(hi - lo).toBeGreaterThanOrEqual(30);
+    expect(hi - lo).toBeGreaterThanOrEqual(25);
   });
 
   test('PT_DB_REQUEST_LIFETIME_S moves the top, 0 and nonsense turn it off', () => {

@@ -135,9 +135,10 @@ API-key management, audit-log queries, billing.
 
 ## Limits worth knowing (honest edition)
 
-- **`files.write` bodies must stay ≤ 16 MiB** — larger writes currently truncate and
-  fail through the vsock path. Split anything bigger into ≤ 16 MiB chunks: write
-  sequential parts, then concatenate them in-guest with `exec` (`cat part.* > out`).
+- **One `files.write` body is at most 128 MiB less 4 KiB** (134,213,632 bytes). A larger
+  body is refused whole with `413 payload_too_large`, and its `max_bytes` field holds the
+  limit; nothing is written. Split anything bigger into parts under the limit, then
+  concatenate them in-guest with `exec` (`cat part.* > out`).
 - **`exec`/`runCode` are buffered**, not streaming: output arrives after the command
   exits. Default timeout 30 s — pass `timeoutMs` for longer runs. `runCode` source is
   capped at 1 MiB.

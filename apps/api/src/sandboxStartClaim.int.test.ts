@@ -177,3 +177,15 @@ dbTest('facts SELECT failure after a successful UPDATE rolls everything back', a
   expect(row!.state).toBe('stopped'); expect(row!.lifecycle_claimed_at).toBeNull();
   expect((await claimResidentStart(id, claim(id))).claimed).toHaveLength(1);
 });
+
+dbTest('post-COMMIT tail returns committed pool usage and matching preparation facts', async () => {
+  const id = await fixture();
+  const out = await claimResidentStart(id, claim(id), true);
+  expect(out.claimed).toHaveLength(1); expect(out.ready!.hostId).toBe(host);
+  expect(out.ready!.cpu).toBe(out.facts!.taken.cpu);
+  expect(out.ready!.envVersion).toBe(out.facts!.taken.envVersion);
+  const [usage] = await pg`SELECT coalesce(sum(cpu), 0)::int AS cpu FROM sandboxes
+    WHERE org_id = ${org} AND id <> ${id} AND deleted_at IS NULL
+      AND state NOT IN ('failed-start', 'archived', 'archiving', 'stopped', 'deleted')`;
+  expect(out.ready!.usedCpu).toBe(usage!.cpu);
+});
