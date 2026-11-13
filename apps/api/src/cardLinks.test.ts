@@ -77,7 +77,7 @@ test('both tables are global and the scan table has no IP, User-Agent or cookie 
   expect(ownerOf('card_links')).toBe('global');
   expect(ownerOf('card_link_scans')).toBe('global');
   expect(GLOBAL_TABLES.has('billing_promotions')).toBe(true);
-  const migration = readFileSync(join(import.meta.dir, '..', 'drizzle/migrations/0186_card_links.sql'), 'utf8');
+  const migration = readFileSync(join(import.meta.dir, '..', 'drizzle/migrations/0187_card_links.sql'), 'utf8');
   const scans = migration.slice(migration.indexOf('CREATE TABLE "card_link_scans"'), migration.indexOf(');'));
   expect(scans).toContain('"device" text NOT NULL');
   expect(scans).not.toMatch(/"ip|addr|user_agent|ua"|cookie|session|org_id|user_id/i);
