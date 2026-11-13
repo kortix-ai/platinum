@@ -109,6 +109,14 @@ in the database (see `apps/api/migrations/2026-09-09-watermark-hot-updates.sql`)
 A reused value keeps the time it was measured. Each reuse is logged:
 `[alert-cron] slow checks not sent, measured every 300 s: billingUnsettledStorageSec=104 (121 s old), …`.
 
+The load lane proves it on every release: giga `ops.alert_cron_reuses_slow_checks`
+(`verify/giga/checks_alert_cron.py`) runs the CP's deployed `alert-cron.ts` twice
+in a row, with the webhook, Sentry and inference probes off. It fails when any
+check does not answer on the release's schema (`failed` > 0), when run 2 sends a
+slow check again, or when a reused value changes its measured time. It restores
+the CP's `alert.*` rows in `region_state` afterwards, and it never runs against
+a `platinum.dev` CP.
+
 ## Multi-host: it auto-provisions
 
 Set `PT_SENTRY_DSN` (and optionally `PT_HEARTBEAT_URL` / `PT_ONFAILURE_URL`)
