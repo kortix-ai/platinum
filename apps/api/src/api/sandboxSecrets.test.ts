@@ -312,6 +312,7 @@ mock.module('./_helpers', () => ({
   },
 }));
 mock.module('../billingGate', () => ({
+  liveFlags: () => ({ enforced: false, allowlist: [] }),
   creditGateBlockReason: async () => null, creditGateBlocked: async () => false, billingEnforcedFor: async () => false,
   orgIsPostpaid: async () => false,
 }));
@@ -319,6 +320,7 @@ const actualBilling = await import('../billing');
 mock.module('../billing', () => ({ ...actualBilling, emitCreate: async () => undefined }));
 mock.module('../webhookEmitter', () => ({ fireWebhook: async () => undefined }));
 mock.module('../billingFinalize', () => ({
+  livePrices: () => ({ cpu: 0, ram: 0, storage: 0, requests: 0 }),
   prepareDeleteInterval: () => ({ cancel: async () => {}, finish: async () => ({ billed: false }) }),
   ensureWatermark: async () => undefined, finalizeInterval: async () => undefined, isComputeState: () => true,
 }));
@@ -331,6 +333,9 @@ mock.module('../audit', () => ({
   // database never drains setCommitTail's replies, so the real tail's finish() waited forever and every create
   // timed out at 5 s. Model it as sandboxes.idempotency.test.ts does; durability and fallback are exercised
   // against PostgreSQL in createAuditTail.int.test.ts and db/commitTail.int.test.ts.
+  deleteAuditTail: () => ({
+    token: 'delete-audit-test', query: {} as any, finish: async () => {},
+  }),
   createAuditTail: () => ({
     token: 'test-audit-tail', query: {},
     finish: async () => { audits.push({ action: 'sandbox.create' }); },
