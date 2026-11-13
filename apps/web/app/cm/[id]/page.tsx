@@ -76,8 +76,7 @@ export default async function CmPage({ params }: { params: Promise<{ id: string 
             <p className="pt-cm-line text-[15px] leading-relaxed" style={{ color: 'var(--pt-300)', maxWidth: 660 }}>
               {facts(link.offer)}
             </p>
-            {/* One choice among three (owner: "calendly or start your own or email"): book, email, or the
-                quickstart right under the row. */}
+            {/* Two choices, then the quickstart always open under them (owner: no separate button for it). */}
             <div className="pt-cm-actions">
               {booking ? (
                 <a data-cm-choice="book" className="pt-cm-act primary" href={booking}>
@@ -87,17 +86,14 @@ export default async function CmPage({ params }: { params: Promise<{ id: string 
               ) : null}
               <a data-cm-choice="email" className={booking ? 'pt-cm-act' : 'pt-cm-act primary'} href={mailto}>
                 <span className="pt-cm-act-t">Email us <span aria-hidden>→</span></span>
-                <span className="pt-cm-act-s">Already written · {CM_EMAIL}</span>
-              </a>
-              <a data-cm-choice="self" className="pt-cm-act" href="#start">
-                <span className="pt-cm-act-t">Start on your own <span aria-hidden>↓</span></span>
-                <span className="pt-cm-act-s">CLI · TypeScript · Python</span>
+                <span className="pt-cm-act-s">Already written<span className="pt-cm-addr"> · {CM_EMAIL}</span></span>
               </a>
             </div>
-            <div id="start" className="pt-frame pt-cm-start">
+            <p className="pt-label pt-cm-or">Or start on your own</p>
+            <div className="pt-frame">
               <InstallCode html={codeHtml} />
             </div>
-            <a className="pt-cta-quiet pt-cm-dash" href={`/dashboard?ref=cm_${id}`}>Open the dashboard →</a>
+            <a data-cm-choice="self" className="pt-cta-quiet pt-cm-dash" href={`/dashboard?ref=cm_${id}`}>Open the dashboard →</a>
           </div>
           {/* The card's own photo, in the card's portrait crop (desktop only). */}
           <figure className="pt-cm-photo" aria-hidden>

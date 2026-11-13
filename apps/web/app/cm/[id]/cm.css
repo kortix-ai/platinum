@@ -1,6 +1,6 @@
 /* platinum.dev/cm/<id>: a card's page in the landing's own language (README band, h1, body, code block, tokens
    --pt-*, --pt-hair; square like the rest of the site), on one quiet column: owner, "nothing distracting".
-   The three choices sit together with the quickstart right under them (owner: "flow"); the card's photo on desktop.
+   Two choices with the quickstart right under them (owner: "flow"); the card's photo on desktop.
    Only the column, the action cells and the footer are styled here. */
 .landing-root.pt-cm { min-height: 100svh; display: flex; flex-direction: column; background: var(--pt-950); }
 .landing-root .pt-cm-top, .landing-root .pt-cm-col, .landing-root .pt-cm-foot {
@@ -14,13 +14,14 @@
 /* page line -> 32 px -> the three choices -> 24 px -> the quickstart -> Open the dashboard: one flow. */
 .landing-root .pt-cm-line { margin: -24px 0 32px; }
 /* One column up to 1023 px (720 px wide, photo hidden); from 1024 px a 560 px column with the card's photo on
-   the right, its top on the h1's top. The three choices stay stacked: three across do not fit 560 px. */
+   the right, its top on the h1's top. Book and Email side by side from 768 px, the quickstart always open below. */
 .landing-root .pt-cm-grid { display: grid; grid-template-columns: minmax(0, 720px); }
 .landing-root .pt-cm-photo { display: none; margin: 0; }
 @media (min-width: 1024px) {
   .landing-root .pt-cm-grid { grid-template-columns: minmax(0, 560px) minmax(0, 1fr); gap: 72px; align-items: start; }
   .landing-root .pt-cm-h1, .landing-root .pt-cm-h1.long { font-size: clamp(32px, 3.1vw, 44px); }
   .landing-root .pt-cm-photo { display: grid; gap: 12px; justify-items: end; }
+  .landing-root .pt-cm-addr { display: none; }   /* two even cells in 560 px: the address stays in the drafted email */
   .landing-root .pt-cm-photo img {
     display: block; width: 100%; max-width: 480px; height: auto; aspect-ratio: 1320 / 1580; object-fit: cover;
     border: var(--pt-hair); filter: grayscale(1) contrast(1.05);
@@ -31,7 +32,8 @@
     font-size: 10px; letter-spacing: .22em; text-transform: uppercase; color: var(--pt-500);
   }
 }
-.landing-root .pt-cm-start { margin-top: 24px; scroll-margin-top: 24px; }
+.landing-root .pt-cm-or { margin: 28px 0 12px; }
+@media (min-width: 768px) { .landing-root .pt-cm-actions:has(> :nth-child(2)) { grid-template-columns: 1fr 1fr; } }
 .landing-root .pt-cm-act {
   display: grid; gap: 8px; align-content: center; min-height: 72px; padding: 16px 18px;
   border: var(--pt-hair); color: var(--pt-100); background: transparent; text-decoration: none;
