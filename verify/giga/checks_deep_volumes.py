@@ -1207,3 +1207,41 @@ def _folder_cap(ctx, v, cap):
     code, b, _ = ctx.req("GET", f"/v1/volumes/{v}/files/usage?path=/held")
     if code != 200 or b.get("mountable") is not True:
         raise Fail(f"files/usage of a folder -> {code}: {str(b)[:200]}")
+
+
+@check("volume.deep.head_move_syncs_every_mount", "volume", kind="correctness", cost="heavy", needs=("fleet",))
+def head_move_syncs_every_mount(ctx):
+    """A drive volume mounted read/write in several sandboxes: a file written through the files API
+    (a head move, with no writer mount of its own) shows in every mount on its own, with no pull,
+    within 90 s. The head move's volume.sync commands go in one statement for all of them
+    (vol/driveSync.ts queueSyncs); the statement count is asserted by driveSyncBatched.int.test.ts,
+    this is what a caller sees."""
+    tid, tpl = shared_template(ctx)
+    with _VOL:
+        vols = Vols(ctx)
+        try:
+            v, _ = vols.make("headsync", sync_mode="drive")
+            boxes = []
+            for _ in range(4):
+                sid, _ = ctx.create(template=tpl, volumes={"/data": {"volume": v}})
+                m = mount_of(ctx, sid, "/data")
+                if not m:
+                    raise Fail(f"no /data mount on {sid}")
+                wait_mounted(ctx, sid, m["id"])
+                boxes.append(sid)
+            token = uuid.uuid4().hex.encode()
+            t0 = clock()
+            must_put(ctx, v, "/headsync.txt", token)
+            waiting = set(boxes)
+            while waiting:
+                for sid in list(waiting):
+                    out, rc, _ = ctx.exec(sid, "cat /data/headsync.txt 2>/dev/null", check_rc=False)
+                    if rc == 0 and out.strip().encode() == token:
+                        waiting.discard(sid)
+                if waiting and clock() - t0 > 90:
+                    raise Fail(f"{len(waiting)} of {len(boxes)} mounts never showed the head's new file in 90 s: {sorted(waiting)}")
+                if waiting:
+                    time.sleep(1)
+            ctx.metric("head_move_last_mount_s", round(clock() - t0, 1))
+        finally:
+            vols.cleanup()
