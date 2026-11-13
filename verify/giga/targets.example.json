@@ -15,6 +15,18 @@
     "template": "pt-base",
     "budget_sandboxes": 60
   },
+  "staging": {
+    "api": "https://api-staging.platinum.dev",
+    "key_file": "/etc/giga/staging.key",
+    "allow": ["light"],
+    "template": "pt-base",
+    "budget_sandboxes": 0,
+    "meta": {
+      "fleet": "none: staging is a control plane with no hosts; sandbox checks run on the lane",
+      "token_scope": "org",
+      "compat": false
+    }
+  },
   "prod": {
     "api": "https://api.platinum.dev",
     "key_file": "/etc/giga/prod.key",
