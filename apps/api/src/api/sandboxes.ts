@@ -4491,6 +4491,12 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     // host, this keeps spawns landing on the warm hosts instead of playing
     // the lottery. Resource shape must match the snapshot's, same gate the
     // restore path applies below.
+    //
+    // Read ONCE per request: every later gate uses this value, never a fresh
+    // lookup. The resolver's maps change under a running request (a derive
+    // publishes a stateful template's config from its background capture), and
+    // a create that admitted terminally with no config then found one inside its
+    // spawn transaction committed the sandbox and answered 500 (2026-11-13).
     const poolPref = snapshotConfigForTemplate(tpl.name, tpl.id);
     const preferSnapshotName =
       poolPref?.stateful && cfgBool(K.STATEFUL_TEMPLATES)
@@ -4558,7 +4564,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       && requestPoolMax() >= 3 && poolTiers({ pool: reqPool, poolFallback: reqPoolFallback }).length === 1
       && !raw.parent_id && attachSet.length === 0 && !netPolicy && !scratchReq
       && ((preparedMounts.length === 0 && heldMounts.length === 0) || terminalPrivateMounts)
-      && !snapshotConfigForTemplate(tpl.name, tpl.id);
+      && !poolPref;
     const terminalPool = terminalGates ? effectiveOrgPool(auth.orgId, await regionSupply()) : null;
     let early: { id: string; pool: string } | null | undefined;
     let earlyKept = false;
@@ -4585,7 +4591,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     const overlapKeyGates = !!idemKey && !!auth.apiKeyId && !!body.name && reserveEarly && skipSpawnLock
       && cfgBool(K.COLLAPSE_SPAWN_TX) && spawnAdmissionCap() > 0 && requestPoolMax() >= 3
       && attachSet.length === 0 && !netPolicy && !scratchReq
-      && !snapshotConfigForTemplate(tpl.name, tpl.id);
+      && !poolPref;
     let gates: Promise<Response | null> | undefined;
     // Owned by the request, not a transaction callback: read-only backend and
     // connection retries must never acquire a second admission/reservation.
@@ -4915,10 +4921,14 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       // that read wave: retries retain the ordinary fresh CID allocator and
       // host/name reads. The INSERT below reads region and its existing trigger
       // stamps placed_pool, so neither fact is reused from the reservation.
-      const plainIdentity = !!early && (firstSpawnAttempt || terminalGates) && (!idemKey || overlapKeyGates)
+      // The terminal path decided every one of these inputs at admission and
+      // books its host by SQL identity alone, so it always takes plain identity:
+      // re-deriving them here from config or caches that moved since would leave
+      // the terminal writes without their placed host.
+      const plainIdentity = terminalGates || (!!early && firstSpawnAttempt && (!idemKey || overlapKeyGates)
         && skipSpawnLock && inflightGated && cfgBool(K.COLLAPSE_SPAWN_TX)
         && attachSet.length === 0 && !netPolicy && !scratchReq
-        && !snapshotConfigForTemplate(tpl.name, tpl.id);
+        && !poolPref);
       plainIdentityAttempt = plainIdentity;
       let placement: Awaited<ReturnType<typeof schedule>>;
       let placed: Awaited<ReturnType<typeof placedReads>>;
@@ -5098,7 +5108,9 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       // waits on this row with host locks held (see the 23505 handling below).
       // Every create of Kortix's org carries a key, so half of them, the ones
       // with no mounts, paid that round trip for nothing until this went in.
-      const collapseSpawnWrites = cfgBool(K.COLLAPSE_SPAWN_TX)
+      // plainIdentity already required the flag; a flip since must not drop its
+      // writes onto a path that never reads the inserted row back.
+      const collapseSpawnWrites = (plainIdentity || cfgBool(K.COLLAPSE_SPAWN_TX))
         && attachSet.length === 0 && preparedMounts.length === 0 && heldMounts.length === 0;
       const idemWrite = idemKey ? tx.insert(sandboxIdempotencyKeys).values({
         orgId: auth.orgId, actorKey, key: idemKey, sandboxId: sbxId, requestHash,
@@ -5244,7 +5256,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       // this restore path IS the spawn fast-path. Require an exact resource match:
       // the snapshot was built at cfg.cpu/ram/disk; restoring it at a different
       // shape would mismatch the guest, so fall back to cold-boot in that case.
-      const poolCfg = snapshotConfigForTemplate(tpl.name, tpl.id);
+      const poolCfg = poolPref;
       // Defense in depth against a cross-org snapshot restore. A stateful
       // snapshot (snapshotName stateful-<id>) is one template's rootfs + guest
       // RAM + baked captureEnv; restoring one whose owning template id ≠ the
