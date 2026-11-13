@@ -8,11 +8,11 @@ import checks_web_cm as c
 from core import Fail, REGISTRY, Skip
 
 LIB = pathlib.Path(__file__).resolve().parents[2] / "apps/web/lib/cm-links.ts"
-GOOD = ('<meta name="robots" content="noindex, nofollow"/><h1>Your AI Assistant&#x27;s sandboxes. 35% less per hour.</h1>'
-        '<p>Move the AI Assistant&#x27;s sandboxes to Platinum. You won&#x27;t pay twice while you switch.</p>'
-        '<a class="pt-cm-choice" href="mailto:hello@platinum.dev?subject=n8n%20%C3%97%20Platinum&amp;body=x"><b>Email us</b></a>'
-        '<a class="pt-cm-own" href="/dashboard?ref=cm_gs9yr6">Or start on your own →</a>'
-        '<p>This link is unique to your card: we record that it was opened, nothing else. Privacy</p>')
+GOOD = ('<meta name="robots" content="noindex, nofollow"/><h1><span>Your AI Assistant’s sandboxes.</span><span>35% less per hour.</span></h1>'
+        '<p>The sandbox your AI Assistant runs on Daytona, for 35% less than Daytona’s on-demand list. Two environment variables and one template to try it.</p>'
+        '<a data-cm-choice="email" class="pt-cm-btn" href="mailto:hello@platinum.dev?subject=n8n%20%C3%97%20Platinum&amp;body=x"><span class="pt-cm-btn-t">Email us</span></a>'
+        '<a data-cm-choice="self" class="pt-cm-dash" href="/dashboard?ref=cm_gs9yr6">Open the dashboard →</a>'
+        '<footer><a href="/privacy">Privacy</a></footer>')
 
 
 def web(page=(200, {}, GOOD), unknown=(404, {}, "")):
@@ -89,7 +89,7 @@ class WebCmQrLink(unittest.TestCase):
         with self.assertRaises(Fail):
             self.run_check(page=(404, {}, ""))
         with self.assertRaises(Fail):
-            self.run_check(page=(200, {}, GOOD.replace("Or start on your own", "Open the email")))
+            self.run_check(page=(200, {}, GOOD.replace("Open the dashboard", "Open the email")))
         with self.assertRaises(Fail):
             self.run_check(page=(200, {}, GOOD + '<meta http-equiv="refresh" content="0;url=mailto:x">'))
         with self.assertRaises(Fail):

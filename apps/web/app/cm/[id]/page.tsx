@@ -6,14 +6,19 @@
 // Built on the landing design system (.landing-root), dark only, like the claim page.
 
 import { headers } from 'next/headers';
+import Image from 'next/image';
 import { notFound } from 'next/navigation';
 import { after } from 'next/server';
 import '../../_landing/landing.css';
 import './cm.css';
 import PtLogo from '@/components/pt-logo';
-import { cmBookingUrl, cmLink, cmMailto } from '@/lib/cm-links';
+import { CM_EMAIL, cmBookingUrl, cmLink, cmMailto } from '@/lib/cm-links';
 import { isRealOpen, scanMessage, sendScanPing } from '@/lib/cm-scan';
 import CmClient from './cm-client';
+import CopyCommands from './copy-commands';
+
+// The magnet's commands (the pop-out card on every CLI card).
+const CLI = ['npm i -g @platinum-dev/cli', 'pt init', 'pt sandbox create'];
 
 export async function generateMetadata({ params }: { params: Promise<{ id: string }> }) {
   const { id } = await params;
@@ -39,39 +44,59 @@ export default async function CmPage({ params }: { params: Promise<{ id: string 
     });
   }
 
+  const lines = (link.headline ?? link.offer).split(/(?<=[.?!])\s+/);   // one sentence per line, as on the card
+
   return (
     <div className="landing-root pt-cm">
       <header className="pt-cm-top">
-        <a href="/" style={{ color: '#f4f4f7' }} aria-label="Platinum home">
+        <a href="/" className="pt-cm-home" aria-label="Platinum home">
           <PtLogo />
         </a>
+        <span className="pt-cm-for">for {link.label}</span>
       </header>
-      <main className="pt-cm-main">
-        <p className="pt-cm-for">{link.label} × Platinum</p>
-        <h1 className="pt-cm-h1">{link.headline ?? link.offer}</h1>
-        {link.headline ? <p className="pt-cm-lede">{link.offer}</p> : null}
-        <div className={booking ? 'pt-cm-choices two' : 'pt-cm-choices'}>
-          {booking ? (
-            <a className="pt-cm-choice" href={booking}>
-              <b>Book a 20-min call</b>
-              <span>Pick a time with our engineers.</span>
+      <div className="pt-cm-grid">
+        <main className="pt-cm-main">
+          <h1 className={(link.headline ?? link.offer).length > 36 ? 'pt-cm-h1 long' : 'pt-cm-h1'}>
+            {lines.map((l, i) => <span key={i}>{l}</span>)}
+          </h1>
+          {link.headline ? <p className="pt-cm-lede">{link.offer}</p> : null}
+          <div className="pt-cm-actions">
+            {booking ? (
+              <a data-cm-choice="book" className="pt-cm-btn primary" href={booking}>
+                <span className="pt-cm-btn-t">Book a 20-min call</span>
+                <span className="pt-cm-btn-s">Google Meet · pick a time</span>
+                <span className="pt-cm-btn-a" aria-hidden>→</span>
+              </a>
+            ) : null}
+            <a data-cm-choice="email" className={booking ? 'pt-cm-btn' : 'pt-cm-btn primary'} href={mailto}>
+              <span className="pt-cm-btn-t">Email us</span>
+              <span className="pt-cm-btn-s">Already written · {CM_EMAIL}</span>
+              <span className="pt-cm-btn-a" aria-hidden>→</span>
             </a>
-          ) : null}
-          <a className="pt-cm-choice" href={mailto}>
-            <b>Email us</b>
-            <span>Your email is already written. Just press send.</span>
-          </a>
-        </div>
-        <div className="pt-cm-self">
-          <a className="pt-cm-own" href={`/dashboard?ref=cm_${id}`}>Or start on your own →</a>
-          <pre className="pt-cm-cli">{'$ npm i -g @platinum-dev/cli\n$ pt init\n$ pt sandbox create'}</pre>
-        </div>
-        <p className="pt-cm-fine">
-          This link is unique to your card: we record that it was opened, nothing else.{' '}
-          Privacy: <a href="/privacy">platinum.dev/privacy</a>.
-        </p>
-        <CmClient id={id} />
-      </main>
+          </div>
+          <section className="pt-cm-own" aria-label="Start on your own">
+            <p className="pt-cm-own-h">Or start on your own</p>
+            <div className="pt-cm-pop">
+              <div className="pt-cm-pop-row">
+                <PtLogo />
+                <CopyCommands text={CLI.join('\n')} />
+              </div>
+              <pre className="pt-cm-pop-cli">{CLI.map((c) => `$ ${c}`).join('\n')}</pre>
+              <p className="pt-cm-pop-url">platinum.dev/docs/quickstart</p>
+            </div>
+            <a data-cm-choice="self" className="pt-cm-dash" href={`/dashboard?ref=cm_${id}`}>Open the dashboard →</a>
+          </section>
+        </main>
+        <figure className="pt-cm-photo" aria-hidden>
+          <Image src="/cm/ibm704.webp" alt="" width={880} height={1053} sizes="(min-width: 1024px) 40vw, 1px" loading="lazy" />
+          <figcaption>IBM 704 · NACA Langley · 1957</figcaption>
+        </figure>
+      </div>
+      <footer className="pt-cm-foot">
+        <a href="/privacy">Privacy</a>
+        <span>by Kortix</span>
+      </footer>
+      <CmClient id={id} />
     </div>
   );
 }

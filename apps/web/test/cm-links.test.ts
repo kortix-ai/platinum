@@ -43,14 +43,14 @@ test('no personal data in the map: no email addresses, the subject names the com
   }
 });
 
-test('the page is noindex, names the offer, self-serve first, reply only as a link', () => {
+test('the page is noindex, opens on the card\'s headline, offers call or email, then the dashboard', () => {
   assert.match(page, /robots: \{ index: false, follow: false \}/);
-  assert.match(page, /This link is unique to your card: we record that it was opened, nothing else\./);
+  assert.match(page, /<a href="\/privacy">Privacy<\/a>/);                   // owner: a Privacy link, no notice sentence
   assert.match(page, /\{link\.offer\}/);
-  assert.match(page, /\{link\.headline \?\? link\.offer\}/);                       // the card's own headline
-  assert.match(page, /href=\{mailto\}>\s*<b>Email us<\/b>/);                          // email is always a choice
-  assert.match(page, /\{booking \? \(\s*<a className="pt-cm-choice" href=\{booking\}>/);  // a call only with a booking link
-  assert.match(page, /href=\{`\/dashboard\?ref=cm_\$\{id\}`\}>Or start on your own →</);
+  assert.match(page, /\(link\.headline \?\? link\.offer\)\.split/);                 // the card's own headline, a line per sentence
+  assert.match(page, /href=\{mailto\}>\s*<span className="pt-cm-btn-t">Email us<\/span>/);  // email is always a choice
+  assert.match(page, /\{booking \? \(\s*<a data-cm-choice="book" className="pt-cm-btn primary" href=\{booking\}>/);  // call only with a booking link
+  assert.match(page, /href=\{`\/dashboard\?ref=cm_\$\{id\}`\}>Open the dashboard →</);
   assert.match(client, /track\('qr_scan', \{ id \}\)/);
 });
 
@@ -62,9 +62,9 @@ test('nothing opens the mail app on its own: no navigation in the client, mailto
   assert.equal(page.match(/mailto/g)?.length, 2, 'cmMailto(link) once, href={mailto} once');
 });
 
-test('every offer is one line in the reader\'s voice', () => {
+test('every page line is short and in the reader\'s voice', () => {
   for (const l of Object.values(CM_LINKS)) {
-    assert.ok(l.offer.length > 10 && l.offer.length < 90 && l.offer.endsWith('.'), l.offer);
+    assert.ok(l.offer.length > 10 && l.offer.length <= 160 && l.offer.endsWith('.'), l.offer);
     assert.doesNotMatch(l.offer, /\bour\b|^Let's/, l.offer);
   }
 });

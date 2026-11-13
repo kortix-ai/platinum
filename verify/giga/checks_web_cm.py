@@ -31,12 +31,12 @@ WEB = {
 # One printed id and what its page must show (apps/web/lib/cm-links.ts; test_web_cm.py keeps them in step).
 CARD_ID = "gs9yr6"
 MUST = (
-    "sandboxes to Platinum. You won",                           # the card's offer, one line (React escapes the apostrophe)
+    "for 35% less than Daytona",                                 # the card's page line (copy.md "page line")
     "35% less per hour.",                                        # the card's own front headline (the card opening)
-    'href="/dashboard?ref=cm_gs9yr6">Or start on your own',      # self-serve stays one click away (ref: a sign-up from a card)
+    'href="/dashboard?ref=cm_gs9yr6">Open the dashboard',        # self-serve stays one click away (ref: a sign-up from a card)
     'href="mailto:hello@platinum.dev?subject=n8n%20%C3%97%20Platinum',   # the reply is a plain link
-    "<b>Email us</b>",                                          # email is always one of the choices
-    "This link is unique to your card: we record that it was opened, nothing else.",
+    ">Email us</span>",                                          # email is always one of the choices
+    'href="/privacy">Privacy</a>',                               # the privacy link (owner: a link, no notice sentence)
     'content="noindex, nofollow"',
 )
 NEVER = ('http-equiv="refresh"',)   # the page must not navigate anywhere on its own
