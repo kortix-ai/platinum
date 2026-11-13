@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"os"
 	"os/exec"
 	"strconv"
@@ -222,6 +223,15 @@ func StartVolfs(ctx context.Context, opts VolfsOptions, img ImageIO) (*Volfs, er
 	helper := opts.Helper
 	if helper == "" {
 		helper = DefaultHelper
+	}
+	// Refused before the helper replays or reads anything: libext2fs opens
+	// these features, and the replay and the index would then misread them.
+	sb := make([]byte, 1024)
+	if n, _ := img.ReadAt(sb, 1024); n == len(sb) {
+		if err := CheckExt4Features(sb); err != nil {
+			log.Printf("[volfs] refused image: %v", err)
+			return nil, fmt.Errorf("volfs: %w", err)
+		}
 	}
 	fds, err := unix.Socketpair(unix.AF_UNIX, unix.SOCK_STREAM|unix.SOCK_CLOEXEC, 0)
 	if err != nil {
