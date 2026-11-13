@@ -82,7 +82,8 @@ test('the scan event is queued even before <Analytics /> has loaded', () => {
 });
 
 test('the booking link is https only, tagged with the card id; unset means email alone', () => {
-  assert.equal(cmBookingUrl('gs9yr6', undefined), null);
+  assert.equal(cmBookingUrl('gs9yr6', ''), null);
+  assert.ok(cmBookingUrl('gs9yr6')!.startsWith('https://cal.com/'), 'the copy.md booking link is the default');
   assert.equal(cmBookingUrl('gs9yr6', 'http://cal.com/x'), null);
   const u = new URL(cmBookingUrl('gs9yr6', 'https://cal.com/platinum/intro?month=12')!);
   assert.equal(u.searchParams.get('utm_content'), 'cm_gs9yr6');

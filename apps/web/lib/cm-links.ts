@@ -15,9 +15,10 @@
 // headline: the card's own front headline, so the page reads as the card opening (absent for ids with no card yet).
 export type CmLink = { label: string; headline?: string; offer: string; subject: string; body: string };
 
-// "Book a call": the owner's booking page (CM_BOOKING_URL, https only), tagged with the card id so a booking is
-// attributable. Unset: the page offers the email alone, and nothing reads "or".
-export function cmBookingUrl(id: string, raw: string | undefined = process.env.CM_BOOKING_URL): string | null {
+// "Book a call": the owner's booking page, https only, tagged with the card id so a booking is attributable.
+// CM_BOOKING comes from abm/mail/copy.md (cmlinks.py); the CM_BOOKING_URL env var overrides it. Empty: the page
+// offers the email alone, and nothing reads "or".
+export function cmBookingUrl(id: string, raw: string | undefined = process.env.CM_BOOKING_URL || CM_BOOKING): string | null {
   if (!raw || !/^https:\/\//.test(raw)) return null;
   try {
     const u = new URL(raw);
@@ -33,6 +34,8 @@ export const CM_EMAIL = 'hello@platinum.dev';
 
 // 6 characters from a-z and 2-9 without 0/o/1/l (easy to read aloud and to type).
 export const CM_ID_RE = /^[a-km-np-z2-9]{6}$/;
+
+export const CM_BOOKING: string = "https://cal.com/vukasin-kubet-zyw2ws/platinum-intro";
 
 export const CM_LINKS: Readonly<Record<string, CmLink>> = {
   gs9yr6: { label: "n8n", headline: "Your AI Assistant's sandboxes. 35% less per hour.", offer: "Move the AI Assistant's sandboxes to Platinum. You won't pay twice while you switch.", subject: "n8n × Platinum", body: "Let's move the AI Assistant's sandboxes to Platinum." },
