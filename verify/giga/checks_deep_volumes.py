@@ -1207,3 +1207,54 @@ def _folder_cap(ctx, v, cap):
     code, b, _ = ctx.req("GET", f"/v1/volumes/{v}/files/usage?path=/held")
     if code != 200 or b.get("mountable") is not True:
         raise Fail(f"files/usage of a folder -> {code}: {str(b)[:200]}")
+
+
+@check("volume.deep.node_share_publish_commits_each_replica_once", "volume", kind="correctness", cost="heavy", needs=("fleet",))
+def node_share_publish_commits_each_replica_once(ctx):
+    """POST /v1/volumes/:v/commit on a node-shared volume commits each host's replica once: three
+    sandboxes sharing it answer 200 with one entry per replica (replica_id, host_id; no entry per
+    sandbox, none repeats a host), and a file written before the commit reads back at its id.
+    Before, the publish sent one commit per sandbox, each failed mount_gone, and it answered 404."""
+    tid, tpl = shared_template(ctx)
+    with _VOL:
+        vols = Vols(ctx)
+        try:
+            v, _ = vols.make("nodecommit", sync_mode="drive")
+            _node_share_publish(ctx, v, tpl)
+        finally:
+            vols.cleanup()
+
+
+def _node_share_publish(ctx, v, tpl):
+    sids = []
+    for _ in range(3):
+        sid, _ = ctx.create(template=tpl, volumes={"/shared": {"volume": v, "share": "node"}})
+        sids.append(sid)
+    for sid in sids:
+        m = mount_of(ctx, sid, "/shared")
+        if not m:
+            raise Fail(f"{sid} has no /shared mount")
+        if m.get("share_effective") != "node":
+            raise Skip(f"node share is not on for this org on {ctx.t.name} (share_effective {m.get('share_effective')!r})")
+        wait_mounted(ctx, sid, m["id"])
+    stamp = uuid.uuid4().hex.encode()
+    ctx.exec(sids[0], f"printf %s {stamp.decode()} > /shared/publish.txt")
+    t0 = clock()
+    code, b, _ = ctx.req("POST", f"/v1/volumes/{v}/commit", {}, timeout=90)
+    ctx.time("node_share_publish", (clock() - t0) * 1000)
+    if code != 200 or not isinstance(b, dict) or not b.get("commit_id"):
+        raise Fail(f"publish of a node-shared volume -> {code}: {str(b)[:240]}")
+    commits = b.get("commits") or []
+    bad = []
+    if not commits:
+        bad.append(f"no commit for {len(sids)} sandboxes: {str(b)[:240]}")
+    if any(not c.get("replica_id") or not c.get("host_id") or c.get("mount_id") for c in commits):
+        bad.append(f"an entry is not a replica's: {str(commits)[:240]}")
+    hosts = [c.get("host_id") for c in commits]
+    if len(set(hosts)) != len(hosts):
+        bad.append(f"a host's replica was committed twice: {hosts}")
+    ctx.metric("node_share_publish_commits", len(commits))
+    got = get(ctx, v, "/publish.txt", at=b["commit_id"])
+    if got[0] != 200 or got[1] != stamp:
+        bad.append(f"the file written before the publish reads {got[0]} {got[1][:60]!r} at {b['commit_id']}")
+    raise_bad(bad)
