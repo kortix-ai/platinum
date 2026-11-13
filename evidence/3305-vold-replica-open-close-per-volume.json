@@ -49,9 +49,9 @@
       "fails_without_change": false
     },
     {
-      "id": "hosts/host-agent/internal/vold: every TestReplica test under the race detector",
+      "id": "hosts/host-agent/internal/vold: the whole package suite under the race detector",
       "kind": "unit",
-      "command": "cd hosts/host-agent && go test -race -count=1 -run TestReplica ./internal/vold/",
+      "command": "cd hosts/host-agent && systemd-run -p CPUQuota=200% -p MemoryMax=6G go test -race -count=1 -parallel 2 -run '^Test[A-F]' (then G-M, N-R, S-Z) ./internal/vold/ (unprivileged: ublk, loop and real host-mount tests skip; one run of the whole package exceeds 6G under -race)",
       "result": "pass",
       "fails_without_change": false
     },
@@ -68,18 +68,14 @@
       "kind": "ci",
       "commit": "18f447236d50e51d4d1c96f5ab4ee2ed3c09b46c",
       "result": "pass",
-      "detail": "GOOS=linux GOARCH=amd64 go build ./... and go vet ./internal/vold/ in hosts/host-agent; every TestReplica test with -race on a Linux x86_64 box, and the whole vold suite with -race reported 0 data races.",
-      "source": "hosts/host-agent: GOOS=linux GOARCH=amd64 go build ./... && go vet ./internal/vold/; go test -race -count=1 ./internal/vold/ (CPUQuota=300%)"
+      "detail": "Tests workflow on the PR head: go (hosts/host-agent) in 17m29s, go-quality, go-volfs-trixie and go-volimg pass; the vold package under -race in four chunks passes with 0 data races on a Linux x86_64 box.",
+      "source": "gh pr checks 3305; https://github.com/kortix-ai/platinum/actions/runs/43376590701"
     }
   ],
   "not_measured": [
     {
       "what": "replica open and close against real ublk devices and ext4 host mounts",
       "why": "The scratch box allows no block-device experiments; the tests drive the daemon's fake devices and fake host filesystem, and TestReplicaRealHostMount skips there."
-    },
-    {
-      "what": "a clean whole-package vold run on the scratch box",
-      "why": "The shared box ran at load 60-140 and was rebooted: three L2 and staging timing tests that open no replica failed there (two passed on a rerun); the CI Go lane runs the whole package."
     },
     {
       "what": "live-dev eval and pre-prod gate run",
