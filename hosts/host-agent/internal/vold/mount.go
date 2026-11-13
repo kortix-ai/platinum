@@ -754,6 +754,13 @@ func (m *Mount) handle(r *ublk.Request) (res int32) {
 	if m.wedged.Load() {
 		return -int32(syscall.EIO)
 	}
+	// A fenced generation can never save a write again, at any durability
+	// level: acknowledging one (or a flush, which under commit was answered
+	// at once) told the guest data was kept that is dropped. Reads go on, so
+	// the guest can still read what it has and shut down.
+	if r.Op != ublk.OpRead && m.fenced.Load() {
+		return -int32(syscall.EIO)
+	}
 	switch r.Op {
 	case ublk.OpRead:
 		m.reads.Add(1)

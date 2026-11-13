@@ -43,6 +43,7 @@ import { flushPendingMeta, heldMetaShas, loadMetaBody, readWithMetaFallback, MET
 import { healStalePending, pendingBlockShas, reapLostPendingBlocks, reconcileFastAck } from './fastack';
 import { directoryPass } from './directory';
 import { PRECONVERT_KEEP_DAYS } from './convert';
+import { fencedDrops } from './fencedDrops';
 
 const HOUR = 3_600_000;
 const DAY = 24 * HOUR;
@@ -2554,6 +2555,8 @@ export async function volumeMetricsLines(): Promise<string[]> {
     ...counter('aec_vol_subimage_derive_enqueued_total', 'sub_path image derivations enqueued (this process)', subimageDerives.enqueued),
     ...counter('aec_vol_subimage_derive_coalesced_total', 'Head reads that waited on a derivation of the folder already in flight instead of enqueuing one (this process)', subimageDerives.coalesced),
     ...counter('aec_vol_sync_subimage_behind_total', 'Drive syncs of sub_path mounts that caught up to an earlier head\'s image while the head\'s was derived (this process)', syncSubimageServed.behind),
+    ...counter('aec_vol_mount_fenced_drops_total', 'Mount generations a takeover fenced that reported dropping unsaved writes (this process)', fencedDrops.reports),
+    ...counter('aec_vol_mount_fenced_dropped_bytes_total', 'Unsaved bytes those fenced generations dropped (this process)', fencedDrops.bytes),
     ...rpo,
   ];
 }

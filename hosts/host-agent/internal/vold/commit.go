@@ -4788,12 +4788,24 @@ func (m *Mount) loop() {
 			// root disk started on another host while this one was cut
 			// off, a sandbox restored or migrated away and then moved
 			// again). Nothing this generation holds can ever land: stop
-			// committing. Once the device is closed (the stale reap kills
-			// the VM and closes it) the overlays go.
+			// committing, and fail the guest's writes and flushes from
+			// here on (handle). Once the device is closed (the stale reap
+			// kills the VM and closes it) the overlays go; the control
+			// plane is told what went with them, for the volume's owner.
 			if m.markFenced() {
 				st := m.snapshotState()
-				m.d.alert("vold.mount_fenced", fmt.Errorf("mount %s generation %d of volume %s was fenced; its unsaved writes are dropped: %w", st.MountID, st.Generation, st.VolumeID, err),
+				bytes, blocks := m.unsavedFootprint()
+				since := st.LastCommitID
+				if since == "" {
+					since = st.BaseCommitID
+				}
+				m.d.alert("vold.mount_fenced", fmt.Errorf("mount %s generation %d of volume %s was fenced; %d bytes in %d blocks unsaved since commit %s are dropped: %w", st.MountID, st.Generation, st.VolumeID, bytes, blocks, since, err),
 					map[string]string{"mountId": st.MountID, "volumeId": st.VolumeID, "generation": fmt.Sprint(st.Generation)})
+				go m.d.reportEnd(st.MountID, st.Generation, MountReport{
+					State: "lost", Code: "mount_fenced", Generation: st.Generation,
+					DirtyBytes: bytes, DroppedBlocks: blocks, LastCommitID: since,
+					Error: fmt.Sprintf("generation %d was fenced: %v", st.Generation, err),
+				})
 			}
 			if m.closed.Load() {
 				m.closeStop()
@@ -4976,6 +4988,43 @@ func (m *Mount) markFenced() bool {
 	}
 	m.stMu.Unlock()
 	return true
+}
+
+// unsavedFootprint is what this mount holds that no commit took: the bytes
+// (4 KiB units written or zeroed) and the 1 MiB blocks of its open and frozen
+// epochs, each counted once however many epochs wrote it.
+func (m *Mount) unsavedFootprint() (bytes, blocks int64) {
+	ls := m.acquire()
+	defer m.release(ls)
+	eps := append([]*epoch(nil), ls.frozen...)
+	if ls.active != nil {
+		eps = append(eps, ls.active)
+	}
+	var words int
+	var nBlocks int64
+	for _, e := range eps {
+		words = max(words, len(e.bm.written))
+		nBlocks = max(nBlocks, e.bm.nBlocks)
+	}
+	var units int64
+	for w := 0; w < words; w++ {
+		var v uint64
+		for _, e := range eps {
+			if w < len(e.bm.written) {
+				v |= atomic.LoadUint64(&e.bm.written[w]) | atomic.LoadUint64(&e.bm.zeros[w])
+			}
+		}
+		units += int64(popcount(v))
+	}
+	for blk := int64(0); blk < nBlocks; blk++ {
+		for _, e := range eps {
+			if blk < e.bm.nBlocks && e.bm.blockTouched(blk) {
+				blocks++
+				break
+			}
+		}
+	}
+	return units * UnitSize, blocks
 }
 
 // unwritable is why a flush or a commit of this mount must not run: a
