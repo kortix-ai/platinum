@@ -60,8 +60,8 @@
     {
       "id": "verify/giga/checks_deep_volumes.py::volume.deep.many_writers_one_file_keep_every_version",
       "kind": "giga",
-      "command": "python3 verify/giga/giga.py run --target rig --check volume.deep.many_writers_one_file_keep_every_version --parallel 1",
-      "result": "not_run",
+      "command": "The PR's load-lane dynamic test (Benchmaxxer / dynamic) on head 83c25e34e18d: python3 verify/giga/giga.py run --check volume.deep.many_writers_one_file_keep_every_version",
+      "result": "pass",
       "fails_without_change": false
     }
   ],
@@ -72,13 +72,16 @@
       "result": "pass",
       "detail": "volimg and volgw merge, drive, fold, resubmit and SQLite tests on linux/amd64 with pt-volfs, CPU-capped, as a non-root user, plus GOOS=linux go build and go vet of hosts/host-agent.",
       "source": "go test -count=1 ./internal/volimg/ ./internal/volgw/ ./cmd/host-agent/ -run 'Merge|Drive|Conflict|Sync|Fold|Resubmit|SQLite|Sqlite' on the scratch box; GOOS=linux GOARCH=amd64 go vet ./..."
+    },
+    {
+      "kind": "giga",
+      "commit": "83c25e34e18d7fc45725fee2ed0456e078bed6b8",
+      "result": "pass",
+      "detail": "volume.deep.many_writers_one_file_keep_every_version passed on the load lane against this PR's head 83c25e34e18d (six drive-mode writers of one file; all_versions_settled_s 0.3), with the light suite 168/168 and heavy+destructive 102/102.",
+      "source": "Benchmaxxer / dynamic commit status on 83c25e34e18d7fc45725fee2ed0456e078bed6b8, posted 2026-11-13T18:06:05Z"
     }
   ],
   "not_measured": [
-    {
-      "what": "dynamic test on the rig",
-      "why": "The giga check volume.deep.many_writers_one_file_keep_every_version needs a rig whose hosts run this branch's host agent; the rig runs another branch."
-    },
     {
       "what": "live-dev eval and pre-prod gate run",
       "why": "Not deployed: the owner merges and deploys."
