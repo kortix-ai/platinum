@@ -55,8 +55,36 @@ export async function claimResidentStart(id: string, claim: SQL, afterCommitFact
   }).then(async result => {
     const replies = tail ? await tail : [];
     const reply = afterCommitFacts ? replies[0] : undefined;
+    let published = publication ? replies[afterCommitFacts ? 1 : 0] : undefined;
+    // NOWAIT can lose to a competing claim UPDATE that ultimately changes no
+    // row. Its autocommit publication rolled back, but our claim is durable.
+    // Retry once with an exact-owner lock, THEN a fresh statement snapshot:
+    // waiting inside the publication itself would reuse pre-lock side reads.
+    // A fresh random marker cannot borrow any prior checkout's session state.
+    if (publication && result.claimed.length && published?.status === 'rejected'
+        && published.reason?.code === '55P03') {
+      const retryToken = crypto.randomUUID();
+      try {
+        const retrySQL = await publication(retryToken);
+        const rows = await pipelinedTransaction(db, async tx => {
+          const answers = await tx.send([
+            sql`SET LOCAL lock_timeout = '100ms'`,
+            sql`WITH owned AS MATERIALIZED (SELECT id, lifecycle_claimed_at FROM sandboxes
+              WHERE id = ${id} AND state = 'starting' AND deleted_at IS NULL
+                AND extract(epoch from lifecycle_claimed_at)::text = ${result.claimed[0].claim_token}
+              FOR UPDATE)
+              SELECT set_config('pt.committed_audit', ${retryToken}, true),
+                set_config('pt.start_claim', ${retryToken} || ':' || extract(epoch from lifecycle_claimed_at)::text, true)
+              FROM owned`,
+            retrySQL,
+          ], { commit: true });
+          return answers[2];
+        });
+        published = { status: 'fulfilled', value: rows };
+      } catch (reason) { published = { status: 'rejected', reason }; }
+    }
     return { ...result, ready: reply?.status === 'fulfilled' ? reply.value[0] as ResidentReady | undefined : undefined,
-      publication: publication ? replies[afterCommitFacts ? 1 : 0] : undefined };
+      publication: published };
   });
 }
 
