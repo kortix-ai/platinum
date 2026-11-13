@@ -24,14 +24,21 @@ The same controller drives the bench's RELEASE gate on staging's head (RELEASE_G
 verbs gate-submit <sha40> / gate-status <sha40>, status context `preprod-gate`, the prod-promotion authority
 (infra/scripts/require-release-proof.sh). It posts a verdict only when the result names that exact commit, and
 an infra error is re-submitted, never posted as a final `error`.
+
+It also runs the release train (RELEASE_TRAIN_CONTROLLER = "on"; see release_train_pass): on each scheduled
+pass, at most one of promote prod, roll the Production hosts, promote staging, each by a workflow_dispatch of
+the workflow that already does it, and only when that workflow's own proof holds. It never touches the bench.
 """
+import base64
 import datetime as dt
 import json
 import os
+import re
 import subprocess
 import sys
 import tempfile
 import urllib.error
+import urllib.parse
 import urllib.request
 
 CONTEXT = "Benchmaxxer / dynamic"
@@ -74,9 +81,32 @@ REGRESS_RECENT_H = 48
 REGRESS_INFLIGHT = 5
 
 
-def regress_room(prs, states):
-    """How many more regress heads may be submitted now: REGRESS_INFLIGHT less those pending on the lane."""
-    return REGRESS_INFLIGHT - sum(1 for p in prs if mode(p) == "regress" and states.get(p["head"]["sha"]) == "pending")
+def regress_room(prs, states, bench_state=None):
+    """How many more regress heads may be submitted now: REGRESS_INFLIGHT less those pending on the lane.
+    bench_state(sha), when given, narrows "pending" to heads the bench is actually queuing or running: a head whose
+    run ended in an error waits for its re-submit and holds no lane slot. 2026-11-12 17:17-19:10: heads looping on a
+    stale merge (each run an error, each re-submit the same merge) kept room at 0, and every new regress head,
+    #3293 #3296 #3297 among them, sat "held" behind them. An unreadable bench state counts as in flight, as before."""
+    def holds(p):
+        if mode(p) != "regress" or states.get(p["head"]["sha"]) != "pending":
+            return False
+        return bench_state is None or bench_state(p["head"]["sha"]) in ("queued", "running", None)
+    return REGRESS_INFLIGHT - sum(1 for p in prs if holds(p))
+
+
+class MemoBench:
+    """The bench with status() read once per pass: the room count and handle() ask about the same heads."""
+
+    def __init__(self, bench):
+        self._bench, self._status = bench, {}
+
+    def status(self, sha):
+        if sha not in self._status:
+            self._status[sha] = self._bench.status(sha)
+        return self._status[sha]
+
+    def __getattr__(self, name):
+        return getattr(self._bench, name)
 
 
 def may_submit(pr, now, room, committed_at=None):
@@ -200,6 +230,52 @@ class GitHub:
         st, _ = self.call("POST", f"/repos/{self.repo}/statuses/{sha}", body)
         return st == 201
 
+    # The release train's reads and its one write. A read that fails raises: an empty answer would read as
+    # "nothing in flight" or "no change", and the train must never act on a question it could not ask.
+    def runs(self, workflow, **query):
+        """Runs of `workflow`, newest first, filtered by GitHub (branch, event, status, head_sha, per_page)."""
+        qs = urllib.parse.urlencode({k: v for k, v in query.items() if v is not None})
+        st, r = self.call("GET", f"/repos/{self.repo}/actions/workflows/{workflow}/runs?{qs}")
+        if st != 200:
+            raise RuntimeError(f"cannot list {workflow} runs (HTTP {st})")
+        return sorted((r or {}).get("workflow_runs") or [], key=lambda x: x.get("id", 0), reverse=True)
+
+    def deploy_succeeded(self, sha, branch):
+        """Some deploy-cp run of `sha` on `branch` succeeded: require-release-proof.sh's test (any run, not only
+        the newest, so a later failed re-dispatch does not hide the green one the proof accepts)."""
+        return any(r.get("status") == "completed" and r.get("conclusion") == "success"
+                   for r in self.runs("deploy-cp.yml", branch=branch, head_sha=sha, per_page=20))
+
+    def compare(self, base, head):
+        """(status, files, complete) of base...head. status: ahead (base is an ancestor of head), identical, behind
+        (head is an ancestor of base) or diverged. files: every changed path, a rename's old path too. complete:
+        False when GitHub listed its maximum (COMPARE_FILES_CAP entries), so more may be hidden."""
+        st, c = self.call("GET", f"/repos/{self.repo}/compare/{base}...{head}")
+        if st != 200 or not isinstance(c, dict):
+            raise RuntimeError(f"cannot compare {base[:12]}...{head[:12]} (HTTP {st})")
+        entries = c.get("files") or []
+        files = [p for f in entries for p in (f.get("filename"), f.get("previous_filename")) if p]
+        return c.get("status"), files, len(entries) < COMPARE_FILES_CAP
+
+    def file_at(self, path, ref):
+        """The text of `path` at commit `ref`, or None when unreadable."""
+        st, c = self.call("GET", f"/repos/{self.repo}/contents/{path}?ref={ref}")
+        if st != 200 or not isinstance(c, dict) or c.get("encoding") != "base64":
+            return None
+        return base64.b64decode(c.get("content") or "").decode("utf-8", "replace")
+
+    def run_jobs(self, run_id):
+        st, j = self.call("GET", f"/repos/{self.repo}/actions/runs/{int(run_id)}/jobs?per_page=100")
+        if st != 200:
+            raise RuntimeError(f"cannot read the jobs of run {run_id} (HTTP {st})")
+        return (j or {}).get("jobs") or []
+
+    def dispatch(self, workflow, ref, inputs):
+        """workflow_dispatch `workflow` on `ref`. A GITHUB_TOKEN push starts no workflow; its dispatch does."""
+        st, _ = self.call("POST", f"/repos/{self.repo}/actions/workflows/{workflow}/dispatches",
+                          {"ref": ref, "inputs": inputs})
+        return st in (200, 204)
+
     def rerun_gate(self, sha):
         st, runs = self.call("GET", f"/repos/{self.repo}/actions/workflows/tests.yml/runs?head_sha={sha}&per_page=20")
         if st != 200 or not runs or not runs.get("workflow_runs"):
@@ -267,6 +343,14 @@ def decide_gate(current, result, sha, now):
     it names this exact commit, and an infra error never becomes a final `error` (it would block promotion)."""
     if result is not None and result.get("state") in FINAL and result.get("sha") != sha:
         return ("wait", None, None, None)  # a result for another commit is never posted on this one
+    # A re-gate: someone moved the bench's failed result aside and queued the commit again (a lane change, a
+    # harness fix), and it passed. The posted failure is otherwise "settled" for ever: 2026-11-12 1539d03a1
+    # failed at 15:34 on a check the lane change had just exposed, passed its re-gate at 16:48, and the
+    # success reached GitHub only when someone posted it by hand at 16:50, so prod could not be promoted.
+    if current == "failure" and result is not None and result.get("state") == "success":
+        url = result.get("report_url") or ""
+        return ("post", "success", ((result.get("description") or "").strip() or "pre-prod gate passed (re-gate)")[:139],
+                url if url.startswith("https://") else None)
     action, state, desc = decide(current, result, now)
     if action == "post" and result.get("state") == "error":  # decide() maps error to resubmit; belt and braces
         return ("wait", None, None, None)
@@ -290,7 +374,8 @@ def release_gate_pass(gh, bench, now, log=print):
         # The gate runs against the deployed staging lane: a head whose staging deploy is not green (still running,
         # or red like 9c4748aea, which predates the #3123 test fix) would sit "pending" for ever. Wait for it.
         return log(f"release gate {sha[:12]}: staging deploy not green yet, not submitted")
-    result = bench.gate_status(sha) if current == "pending" else None
+    # A posted failure is read again too, so a re-gate's pass reaches GitHub (decide_gate).
+    result = bench.gate_status(sha) if current in ("pending", "failure") else None
     action, state, desc, target = decide_gate(current, result, sha, now)
     if action in ("submit", "resubmit"):
         bench.gate_submit(sha)
@@ -301,6 +386,302 @@ def release_gate_pass(gh, bench, now, log=print):
         log(f"release gate {sha[:12]}: {state} posted ({desc})")
     else:
         log(f"release gate {sha[:12]}: {action} (status {current}, bench {(result or {}).get('state')})")
+
+
+# ------------------------------------------------------------------ the release train (main -> staging -> prod)
+# On 2026-11-12 the owner's laptop, which ran the promotions and the Production host roll as bash scripts,
+# filled its disk at 18:10 and lost its link: nothing could be promoted or rolled, while the PR lane runs and
+# the release gate went on from here. The train dispatches the same workflows the laptop did; each keeps its
+# own checks (promote-prod.yml still runs require-release-proof.sh). One action per pass, the first that applies:
+#   1. promote prod     staging's head S has preprod-gate success and a green staging deploy, prod P is an
+#                       ancestor of S, P..S changes no release workflow, no promote-prod run is in flight
+#   2. roll the hosts   P's prod deploy is green, P differs from the last successful Production roll H, H..P
+#                       changes a deploy-hosts path, Development rolled that host code, and no deploy-hosts or
+#                       promote-prod run is in flight
+#   3. promote staging  main's head M has a green Development deploy, S is an ancestor of M, S's gate is not
+#                       running, no promote-staging run is in flight
+# A dispatch that ended other than success from the same head is not repeated (failed_from): the owner looks.
+TRAIN_EVENTS = ("schedule", "workflow_dispatch")  # never a pull_request_target pass: the train moves on its tick
+# The owner promotes changes to the release workflows by hand (2026-11-12).
+TRAIN_GUARDED = (".github/workflows/promote-prod.yml", ".github/workflows/promote-staging.yml",
+                 ".github/workflows/deploy-web.yml", ".github/workflows/deploy-cp.yml")
+HOSTS_WORKFLOW = "deploy-hosts.yml"
+COMPARE_FILES_CAP = 300  # GitHub's compare lists at most 300 files
+# release_gate_pass submits staging's head on its first pass after that head's staging deploy is green, and
+# GitHub starts scheduled passes 5-10 min late: a head with no gate status this long after its deploy ended is
+# not about to be gated.
+GATE_SETTLE_MIN = 30
+
+
+def is_sha40(s):
+    return isinstance(s, str) and len(s) == 40 and all(c in "0123456789abcdef" for c in s)
+
+
+def in_flight(runs):
+    """Runs not completed: queued, in_progress, waiting (an environment approval), pending or requested."""
+    return [r for r in runs if r.get("status") != "completed"]
+
+
+def failed_from(runs, branch, head):
+    """The newest run dispatched on `branch` while it stood at `head`, when it ended other than success. The same
+    dispatch from the same state would fail the same way, or ask again for an approval someone declined, every
+    5 min. It is held until the branch moves (the owner promotes or rolls by hand)."""
+    mine = [r for r in runs if r.get("head_branch") == branch and r.get("head_sha") == head]
+    if not mine:
+        return None
+    last = max(mine, key=lambda r: r.get("id", 0))
+    return last if last.get("status") == "completed" and last.get("conclusion") != "success" else None
+
+
+def describe(run):
+    return f"run {run.get('id')} ({run.get('head_branch')}, {run.get('status')}/{run.get('conclusion')})"
+
+
+def glob_regex(pattern):
+    """A GitHub Actions paths filter pattern as a regex. ** is any characters and **/ zero or more directories,
+    * any characters but /, ? zero or one of the preceding character, + one or more of it, [..] a class."""
+    out, i = [], 0
+    while i < len(pattern):
+        c = pattern[i]
+        if pattern.startswith("**/", i):
+            out.append("(?:.*/)?")
+            i += 3
+        elif pattern.startswith("**", i):
+            out.append(".*")
+            i += 2
+        elif c == "*":
+            out.append("[^/]*")
+            i += 1
+        elif c in "?+" and out:
+            out[-1] = f"(?:{out[-1]}){c}"
+            i += 1
+        elif c == "[" and "]" in pattern[i + 2:]:
+            j = pattern.index("]", i + 2)
+            out.append("[" + pattern[i + 1:j].replace("\\", "\\\\") + "]")
+            i = j + 1
+        else:
+            out.append(re.escape(c))
+            i += 1
+    return re.compile("".join(out))
+
+
+def paths_match(patterns, path):
+    """GitHub's paths filter: patterns in order, a later `!pattern` excluding what an earlier one included."""
+    hit = False
+    for p in patterns:
+        neg = p.startswith("!")
+        if glob_regex(p[1:] if neg else p).fullmatch(path):
+            hit = not neg
+    return hit
+
+
+def _yaml_scalar(s):
+    s = s.strip()
+    if s[:1] in ("'", '"') and s[0] in s[1:]:
+        return s[1:s.index(s[0], 1)]
+    return re.split(r"\s+#", s, maxsplit=1)[0].strip()
+
+
+def push_paths(text):
+    """on.push.paths of a workflow, in order, or [] when it has none. A reader for the block style the workflows
+    use (comments, quotes, a flow list); infra/scripts/host-roll-superseded.sh reads the same list."""
+    keys, path, out = ("on", "push", "paths"), [], []
+    for raw in text.splitlines():
+        s = raw.strip()
+        if not s or s.startswith("#"):
+            continue
+        ind = len(raw) - len(raw.lstrip(" "))
+        if len(path) == len(keys) and ind >= path[-1]:  # inside on.push.paths (YAML allows `- x` at its indent)
+            if s.startswith("- "):
+                out.append(_yaml_scalar(s[2:]))
+                continue
+            if ind > path[-1]:
+                continue
+        while path and ind <= path[-1]:
+            path.pop()
+        if out:
+            break  # left the list
+        key, _, rest = s.partition(":")
+        if _yaml_scalar(key) == keys[len(path)] and (path or ind == 0):
+            rest = re.split(r"\s+#", rest, maxsplit=1)[0].strip()
+            if len(path) == len(keys) - 1 and rest.startswith("[") and rest.endswith("]"):
+                return [_yaml_scalar(x) for x in rest[1:-1].split(",") if x.strip()]
+            path.append(ind)
+    return out
+
+
+def gate_holds_staging(gate, deploys, now):
+    """Why staging may not move while the newest preprod-gate status on its head is `gate` (None: missing), or
+    None when it may. deploys: the head's staging deploy-cp runs, read only when the status is missing.
+    - pending: the gate runs on that head; a promotion would deploy another commit under it.
+    - success, failure (or a hand-posted error): settled.
+    - missing: release_gate_pass submits a head once its staging deploy is green, so a missing status becomes
+      pending soon after that deploy ends. Hold while the head's newest staging deploy runs and for
+      GATE_SETTLE_MIN after it ended (green or red; a red one may be rerun). After that nothing is about to gate
+      it (the gate controller is off, or the deploy was red, which it never gates): missing is not pending. No
+      staging deploy run of the head at all is an anomaly the train does not guess about: hold."""
+    if gate == "pending":
+        return "preprod-gate is pending (the gate runs on it)"
+    if gate is not None:
+        return None
+    if not deploys:
+        return "no preprod-gate and no staging deploy-cp run of it: cannot tell whether a gate will run"
+    newest = max(deploys, key=lambda r: r.get("id", 0))
+    if newest.get("status") != "completed":
+        return "no preprod-gate yet and its staging deploy is still running (the gate is submitted once it is green)"
+    ended = parse_at(newest.get("updated_at"))
+    if ended is None:
+        return "no preprod-gate yet and its staging deploy has no end time"
+    age = (now - ended).total_seconds() / 60
+    if age < GATE_SETTLE_MIN:
+        return (f"no preprod-gate yet, its staging deploy ended {age:.0f} min ago "
+                f"(under {GATE_SETTLE_MIN}: the gate controller may still submit it)")
+    return None
+
+
+def promote_prod_rule(gh, s, p):
+    """Rule 1. Returns (dispatch, why): dispatch is (workflow, ref, inputs) when it acts, else None."""
+    if s == p:
+        return None, f"prod is staging's head ({s[:12]}): nothing to promote"
+    gate = gh.dynamic_state(s, GATE_CONTEXT)
+    if gate != "success":
+        return None, f"staging {s[:12]}: preprod-gate is {gate or 'missing'}, not success"
+    status, files, complete = gh.compare(p, s)
+    if status != "ahead":
+        return None, f"prod {p[:12]} is not an ancestor of staging {s[:12]} (compare: {status})"
+    if not gh.deploy_succeeded(s, GATE_BRANCH):
+        return None, f"staging {s[:12]}: no successful staging deploy-cp run"
+    touched = sorted(set(files) & set(TRAIN_GUARDED))
+    if touched:
+        return None, f"workflow change in range: the owner promotes it ({p[:12]}..{s[:12]} changes {', '.join(touched)})"
+    if not complete:
+        return None, (f"{p[:12]}..{s[:12]} lists GitHub's maximum of {COMPARE_FILES_CAP} files, so a workflow "
+                      "change cannot be ruled out: the owner promotes it")
+    runs = gh.runs("promote-prod.yml", per_page=20)
+    busy = in_flight(runs)
+    if busy:
+        return None, f"promote-prod {describe(busy[0])} is in flight"
+    failed = failed_from(runs, "prod", p)
+    if failed:
+        return None, f"promote-prod {describe(failed)} from prod {p[:12]} did not succeed: the owner looks before another try"
+    return (("promote-prod.yml", "prod", {"sha": s}),
+            f"prod {p[:12]} -> staging {s[:12]} (preprod-gate success, staging deploy green)")
+
+
+def dev_rolled(gh, p, patterns, scan=5):
+    """The commit of a successful Development roll that deployed P's host code, or None: a commit that contains
+    P (P's host code and maybe newer), or one P contains with no deploy-hosts path changed since (the same host
+    code; P is often past main's last host change, and no later Development roll need ever contain it). A push
+    run whose freshness job found it superseded skipped `roll` and still concluded success: it proves nothing."""
+    for r in gh.runs(HOSTS_WORKFLOW, branch="main", status="success", per_page=scan):
+        d = r.get("head_sha")
+        if not is_sha40(d):
+            continue
+        status, files, complete = gh.compare(d, p)
+        if status == "ahead":  # d is an ancestor of p: the same host code only if nothing host-side changed since
+            if not complete or any(paths_match(patterns, f) for f in files):
+                continue
+        elif status not in ("behind", "identical"):
+            continue
+        if any(j.get("name") == "roll" and j.get("conclusion") == "success" for j in gh.run_jobs(r["id"])):
+            return d
+    return None
+
+
+def host_roll_rule(gh, p):
+    """Rule 2: roll the Production hosts once prod carries host code they do not run yet."""
+    if not gh.deploy_succeeded(p, "prod"):
+        return None, f"prod {p[:12]}: no successful prod deploy-cp run yet"
+    last = gh.runs(HOSTS_WORKFLOW, branch="prod", event="workflow_dispatch", status="success", per_page=1)
+    h = last[0].get("head_sha") if last else None
+    if not is_sha40(h):
+        return None, "no successful Production deploy-hosts run to measure from: the owner rolls the first"
+    if h == p:
+        return None, f"Production hosts last rolled prod's head ({p[:12]}): nothing to roll"
+    patterns = push_paths(gh.file_at(".github/workflows/" + HOSTS_WORKFLOW, p) or "")
+    if not patterns:
+        return None, f"cannot read deploy-hosts.yml on.push.paths at {p[:12]}: not rolled"
+    status, files, complete = gh.compare(h, p)
+    if status != "ahead":
+        return None, f"last Production roll {h[:12]} is not an ancestor of prod {p[:12]} (compare: {status})"
+    host = [f for f in files if paths_match(patterns, f)]
+    if not host:
+        if not complete:
+            return None, (f"{h[:12]}..{p[:12]} lists GitHub's maximum of {COMPARE_FILES_CAP} files and none is a "
+                          "host path: cannot tell, the owner rolls it")
+        return None, f"{h[:12]}..{p[:12]} changes no deploy-hosts path: no roll"
+    # deploy-hosts on ref prod rolls prod's head when its run starts; while a promotion runs, that head can move
+    # to a commit whose Production deploy has not passed.
+    busy = in_flight(gh.runs("promote-prod.yml", per_page=20))
+    if busy:
+        return None, f"promote-prod {describe(busy[0])} is in flight: prod's head can move under a roll"
+    # Its concurrency group (deploy-hosts-Production) cancels a pending run when another is queued.
+    busy = in_flight(gh.runs(HOSTS_WORKFLOW, per_page=100))
+    if busy:
+        return None, f"deploy-hosts {describe(busy[0])} is in flight: a second one would cancel a pending roll"
+    failed = failed_from(gh.runs(HOSTS_WORKFLOW, branch="prod", head_sha=p, per_page=10), "prod", p)
+    if failed:
+        return None, f"deploy-hosts {describe(failed)} on prod {p[:12]} did not succeed: the owner looks before another roll"
+    d = dev_rolled(gh, p, patterns)
+    if d is None:
+        return None, f"Development has not rolled prod {p[:12]}'s host code yet ({host[0]} changed since {h[:12]})"
+    return (("deploy-hosts.yml", "prod", {"environment": "Production", "hosts": ""}),
+            f"{h[:12]}..{p[:12]} changes {len(host)} host path(s) ({host[0]}); Development rolled it at {d[:12]}")
+
+
+def promote_staging_rule(gh, m, s, now):
+    """Rule 3: move staging to main's head once Development deployed it and staging's gate is not running."""
+    if m == s:
+        return None, f"staging is main's head ({m[:12]}): nothing to promote"
+    status, _, _ = gh.compare(s, m)
+    if status != "ahead":
+        return None, f"staging {s[:12]} is not an ancestor of main {m[:12]} (compare: {status})"
+    if not gh.deploy_succeeded(m, "main"):
+        return None, f"main {m[:12]}: no successful Development deploy-cp run yet"
+    gate = gh.dynamic_state(s, GATE_CONTEXT)
+    deploys = gh.runs("deploy-cp.yml", branch=GATE_BRANCH, head_sha=s, per_page=5) if gate is None else []
+    held = gate_holds_staging(gate, deploys, now)
+    if held:
+        return None, f"staging {s[:12]}: {held}"
+    runs = gh.runs("promote-staging.yml", per_page=20)
+    busy = in_flight(runs)
+    if busy:
+        return None, f"promote-staging {describe(busy[0])} is in flight"
+    failed = failed_from(runs, "main", m)
+    if failed:
+        return None, f"promote-staging {describe(failed)} from main {m[:12]} did not succeed: the owner looks before another try"
+    return (("promote-staging.yml", "main", {"sha": m}),
+            f"staging {s[:12]} -> main {m[:12]} (Development deploy green, staging preprod-gate {gate or 'missing'})")
+
+
+def release_train_pass(gh, now, log=print):
+    """One pass: every rule logs one line, and at most one dispatch. Returns the rule that dispatched, or None."""
+    heads = {b: gh.branch_head(b) for b in ("main", GATE_BRANCH, "prod")}
+    bad = [b for b, sha in heads.items() if not is_sha40(sha)]
+    if bad:
+        log(f"release train: no usable {', '.join(bad)} head: nothing promoted or rolled")
+        return None
+    m, s, p = heads["main"], heads[GATE_BRANCH], heads["prod"]
+    rules = (("promote prod", lambda: promote_prod_rule(gh, s, p)),
+             ("roll Production hosts", lambda: host_roll_rule(gh, p)),
+             ("promote staging", lambda: promote_staging_rule(gh, m, s, now)))
+    for i, (name, rule) in enumerate(rules):
+        action, why = rule()
+        if action is None:
+            log(f"release train: {name}: no, {why}")
+            continue
+        workflow, ref, inputs = action
+        args = " ".join(f"{k}={v}" for k, v in inputs.items())
+        if not gh.dispatch(workflow, ref, inputs):
+            raise RuntimeError(f"{name}: dispatch of {workflow} on {ref} ({args}) refused; {why}")
+        log(f"release train: {name}: dispatched {workflow} on {ref} ({args}): {why}")
+        later = [n for n, _ in rules[i + 1:]]
+        if later:
+            log(f"release train: {', '.join(later)}: next pass (one action per pass)")
+        return name
+    return None
+
+
 # ------------------------------------------------------------------ the PR report's lane panel
 def post_report(pr_number, result, log=print, script="evidence/pr_report.py"):
     """Refresh the PR's report comment with this head's lane result (evidence/pr_report.py --pr-dynamic): its
@@ -370,8 +751,10 @@ def handle(pr, gh, bench, now, log=print, report=post_report, current=False, all
 def main():
     prs_on = os.environ.get("PR_DYNAMIC_CONTROLLER") == "on"
     gate_on = os.environ.get("RELEASE_GATE_CONTROLLER") == "on"
-    if not prs_on and not gate_on:
-        print("pr-dynamic and release-gate controllers are off (repo variables PR_DYNAMIC_CONTROLLER, RELEASE_GATE_CONTROLLER)")
+    train_on = os.environ.get("RELEASE_TRAIN_CONTROLLER") == "on"
+    if not prs_on and not gate_on and not train_on:
+        print("pr-dynamic, release-gate and release-train controllers are off "
+              "(repo variables PR_DYNAMIC_CONTROLLER, RELEASE_GATE_CONTROLLER, RELEASE_TRAIN_CONTROLLER)")
         return 0
     repo = os.environ["GITHUB_REPOSITORY"]
     gh = GitHub(repo, os.environ["GITHUB_TOKEN"])
@@ -385,6 +768,17 @@ def main():
             print(f"release gate: {type(e).__name__}: {e}")
         finally:
             bench.close()
+    # After the gate pass, so the train reads the gate status this pass may just have posted.
+    if train_on:
+        event = os.environ.get("GITHUB_EVENT_NAME", "")
+        if event in TRAIN_EVENTS:
+            try:
+                release_train_pass(gh, dt.datetime.now(dt.timezone.utc))
+            except Exception as e:
+                bad += 1
+                print(f"release train: {type(e).__name__}: {e}")
+        else:
+            print(f"release train: runs on the schedule or a dispatch, not on {event or 'an unnamed event'}")
     if not prs_on:
         return 1 if bad else 0
     # Every run sweeps every eligible PR, not only the one whose event fired it: a result the bench finished
@@ -404,7 +798,13 @@ def main():
             except Exception as e:
                 bad += 1
                 print(f"#{pr['number']}: status unreadable: {type(e).__name__}: {e}")
-        room = regress_room(prs, states)
+        bench = MemoBench(bench)
+        def bench_state(sha):
+            try:
+                return (bench.status(sha) or {}).get("state")
+            except Exception:
+                return None  # unreadable: counted as in flight
+        room = regress_room(prs, states, bench_state)
         # First come, first served: the PR that has waited longest gets a freed slot first. Newest-first starved
         # a PR that stopped moving (#3162, 2026-11-09, behind three newer PRs for 20 min).
         for pr in sorted(prs, key=lambda p: p.get("updated_at") or ""):

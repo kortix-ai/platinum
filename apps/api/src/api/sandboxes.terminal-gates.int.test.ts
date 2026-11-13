@@ -185,14 +185,14 @@ dbTest('terminal checker leaves synchronous_commit on; legacy admission still co
   expect(admission.admitted).toBe(false); expect(admission.resource).toBe('inflight');
 });
 
-dbTest('non API-key and keyed creates retain external reservation', async () => {
+dbTest('non API-key retains external reservation; plain keyed miss books terminally', async () => {
   await resetUsage(); const reserve = spyOn(scheduler, 'reserveHost');
   try {
     apiKey = '';
     let r = await create(); expect(r.status).toBe(201); expect(reserve).toHaveBeenCalledTimes(1);
     apiKey = 'key-terminal';
     r = await create(name(), {}, `terminal-key-${process.pid}`); expect(r.status).toBe(201);
-    expect(reserve).toHaveBeenCalledTimes(2);
+    expect(reserve).toHaveBeenCalledTimes(1);
   } finally { apiKey = 'key-terminal'; reserve.mockRestore(); }
 });
 
@@ -292,7 +292,8 @@ dbTest('mixed terminal and legacy keyed contenders never exceed one shared pool'
   await setConfig(K.ORG_OVERRIDES, { [org]: { tier: 'enterprise', inflight: 1000, maxTotalCpu: 3 } }, 'terminal-test');
   const before = await counts();
   const rs = await Promise.all(Array.from({ length: 10 }, (_, i) =>
-    create(name(), {}, i % 2 ? `terminal-mixed-${process.pid}-${i}` : undefined)));
+    // Unnamed keyed requests deliberately retain legacy admission/reservation.
+    create(name(), i % 2 ? { name: undefined } : {}, i % 2 ? `terminal-mixed-${process.pid}-${i}` : undefined)));
   expect(rs.filter(r => r.status === 201)).toHaveLength(3);
   expect(rs.filter(r => r.status === 429)).toHaveLength(7);
   expect(await counts()).toEqual({ boxes: before.boxes + 3, anchors: before.anchors + 3, commands: before.commands + 3, admissions: 0 });
@@ -407,4 +408,100 @@ for (const landed of [false, true]) dbTest(`unnamed lost COMMIT acknowledgement 
     const r = await createUnnamed(); expect(r.status).toBe(500); expect(calls).toBe(1); expect(signal).not.toHaveBeenCalled();
     expect(await counts()).toEqual({ boxes: before.boxes+Number(landed), anchors: before.anchors+Number(landed), commands: before.commands+Number(landed), admissions: 0 });
   } finally { enqueue.mockRestore(); signal.mockRestore(); }
+});
+
+for (const verdict of ['replay', 'mismatch', 'corpse'] as const) dbTest(`terminal keyed ${verdict} after optimistic miss rolls back then resolves authoritatively`, async () => {
+  await resetUsage();
+  const n = name(), key = `terminal-hit-${n}`;
+  const first = await create(n, {}, key); expect(first.status).toBe(201);
+  const id = (await first.json() as any).id;
+  const [savedKey] = await pg`DELETE FROM sandbox_idempotency_keys WHERE org_id=${org} AND key=${key} RETURNING *`;
+  if (verdict === 'corpse') await pg`UPDATE sandboxes SET state='deleted', deleted_at=now() WHERE id=${id}`;
+  const real = db.transaction.bind(db); let injected = false, attempts = 0;
+  const wrapper = spyOn(db, 'transaction').mockImplementation((async (...args: any[]) => {
+    attempts++;
+    if (!injected) {
+      injected = true;
+      await pg`INSERT INTO sandbox_idempotency_keys (org_id, actor_key, key, sandbox_id, request_hash, response)
+        VALUES (${org}, ${savedKey.actor_key}, ${key}, ${id}, ${verdict === 'mismatch' ? 'wrong-hash' : savedKey.request_hash}, ${pg.json(savedKey.response)})`;
+    }
+    return (real as any)(...args);
+  }) as any);
+  const before = await counts(), [capacity] = await pg`SELECT cpu_allocated FROM hosts WHERE id=${host}`;
+  try {
+    const r = await create(n, {}, key);
+    expect(r.status, await r.clone().text()).toBe(verdict === 'mismatch' ? 422 : verdict === 'replay' ? 200 : 201);
+    const b = await r.json() as any;
+    if (verdict === 'replay') expect(b.id).toBe(id);
+    if (verdict === 'corpse') expect(b.id).not.toBe(id);
+    expect(attempts).toBe(2);
+    expect(await counts()).toEqual({ boxes:before.boxes+Number(verdict==='corpse'), anchors:before.anchors+Number(verdict==='corpse'), commands:before.commands+Number(verdict==='corpse'), admissions:0 });
+    expect((await pg`SELECT cpu_allocated FROM hosts WHERE id=${host}`)[0].cpu_allocated).toBe(capacity.cpu_allocated+Number(verdict==='corpse'));
+  } finally { wrapper.mockRestore(); }
+});
+
+dbTest('concurrent terminal keyed duplicate leaves one booking, command, watermark and key', async () => {
+  await resetUsage(); const n=name(), before=await counts();
+  const rs=await Promise.all(Array.from({length:8},()=>create(n,{},n)));
+  expect(rs.filter(r=>r.status===201)).toHaveLength(1); expect(rs.filter(r=>r.status===200)).toHaveLength(7);
+  const bodies=await Promise.all(rs.map(r=>r.json() as any)); expect(new Set(bodies.map(b=>b.id)).size).toBe(1);
+  expect(await counts()).toEqual({boxes:before.boxes+1,anchors:before.anchors+1,commands:before.commands+1,admissions:0});
+  expect((await pg`SELECT count(*)::int AS n FROM sandbox_idempotency_keys WHERE org_id=${org} AND key=${n}`)[0].n).toBe(1);
+  expect((await pg`SELECT cpu_allocated FROM hosts WHERE id=${host}`)[0].cpu_allocated).toBe(1);
+});
+
+for (const landed of [false,true]) dbTest(`terminal keyed ambiguous COMMIT landed=${landed} is never retried or released`,async()=>{
+  await resetUsage(); const before=await counts(), n=name(); let calls=0;
+  const original=commands.enqueueHostCommand;
+  const wrapper=spyOn(commands,'enqueueHostCommand').mockImplementation(async(args,tx,dispatch)=>{
+    calls++; const send=tx!.send.bind(tx);
+    tx!.send=async(queries:any,opts:any)=>{ if(landed) await send(queries,opts); throw Object.assign(new Error('keyed commit acknowledgement lost'),{code:'CONNECTION_CLOSED'}); };
+    return original(args,tx,dispatch);
+  });
+  const signal=spyOn(wake,'wakeHost').mockImplementation(()=>{});
+  try{
+    const r=await create(n,{},n); expect(r.status).toBe(500); expect(calls).toBe(1); expect(signal).not.toHaveBeenCalled();
+    expect(await counts()).toEqual({boxes:before.boxes+Number(landed),anchors:before.anchors+Number(landed),commands:before.commands+Number(landed),admissions:0});
+    expect((await pg`SELECT count(*)::int AS n FROM sandbox_idempotency_keys WHERE org_id=${org} AND key=${n}`)[0].n).toBe(Number(landed));
+    expect((await pg`SELECT cpu_allocated FROM hosts WHERE id=${host}`)[0].cpu_allocated).toBe(Number(landed));
+  }finally{signal.mockRestore();wrapper.mockRestore();}
+});
+
+dbTest('terminal miss assertion is actor-scoped, not a global key guard',async()=>{
+  await resetUsage(); const key=name();
+  expect((await create(name(),{},key)).status).toBe(201);
+  try { apiKey='key-terminal-other'; expect((await create(name(),{},key)).status).toBe(201); }
+  finally { apiKey='key-terminal'; }
+  expect((await pg`SELECT count(*)::int AS n FROM sandbox_idempotency_keys WHERE org_id=${org} AND key=${key}`)[0].n).toBe(2);
+});
+
+for (const retryable of [false,true]) dbTest(`terminal keyed downstream SQL failure retryable=${retryable} remains atomic`,async()=>{
+  await resetUsage(); const before=await counts(), n=name(); let calls=0;
+  const original=commands.enqueueHostCommand;
+  const wrapper=spyOn(commands,'enqueueHostCommand').mockImplementation(async(args,tx,dispatch)=>{
+    if(++calls===1) await tx!.execute((await import('drizzle-orm')).sql.raw(`DO $$ BEGIN RAISE EXCEPTION 'keyed terminal failure' USING ERRCODE='${retryable?'40001':'22012'}'; END $$`));
+    return original(args,tx,dispatch);
+  });
+  try{
+    const r=await create(n,{},n); expect(r.status,await r.clone().text()).toBe(retryable?201:500); expect(calls).toBe(retryable?2:1);
+    expect(await counts()).toEqual({boxes:before.boxes+Number(retryable),anchors:before.anchors+Number(retryable),commands:before.commands+Number(retryable),admissions:0});
+    expect((await pg`SELECT count(*)::int AS n FROM sandbox_idempotency_keys WHERE org_id=${org} AND key=${n}`)[0].n).toBe(Number(retryable));
+    expect((await pg`SELECT cpu_allocated FROM hosts WHERE id=${host}`)[0].cpu_allocated).toBe(Number(retryable));
+  }finally{wrapper.mockRestore();}
+});
+
+dbTest('terminal keyed CID collision rolls back key and booking before a fresh terminal attempt',async()=>{
+  await resetUsage();
+  const winner=await makeSandbox(pg,{orgId:org,templateId:tpl,hostId:host});
+  await pg`UPDATE sandboxes SET state='stopped',vsock_cid=260100 WHERE id=${winner}`;
+  const before=await counts(), n=name();
+  const random=spyOn(Math,'random').mockReturnValue(0.76).mockReturnValueOnce(0.26), reserve=spyOn(scheduler,'reserveHost');
+  try{
+    const r=await create(n,{},n); expect(r.status,await r.clone().text()).toBe(201); const id=(await r.json() as any).id;
+    expect(reserve).not.toHaveBeenCalled();
+    expect((await pg`SELECT vsock_cid FROM sandboxes WHERE id=${id}`)[0].vsock_cid).toBe(760100);
+    expect((await pg`SELECT cpu_allocated FROM hosts WHERE id=${host}`)[0].cpu_allocated).toBe(1);
+    expect((await pg`SELECT count(*)::int AS n FROM sandbox_idempotency_keys WHERE org_id=${org} AND key=${n}`)[0].n).toBe(1);
+    expect(await counts()).toEqual({boxes:before.boxes+1,anchors:before.anchors+1,commands:before.commands+1,admissions:0});
+  }finally{random.mockRestore();reserve.mockRestore();}
 });

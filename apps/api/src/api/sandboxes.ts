@@ -152,6 +152,7 @@ import { publicRestartFields, requestRestart, RestartRefused } from '../boxResta
 import { parseScratchCreate, insertScratchRow, ScratchError, withScratchDisks, scratchDiskFor, scratchReserveGb, scratchDisksFromRows } from '../scratchDisk';
 import { VOLUME_ID_RE, VolPathError } from '../vol/paths';
 import { writeCreateMounts, type CreateMounts } from '../vol/createMounts';
+import { platformOffShareColumns } from '../vol/nodeShare';
 import { settleBootImages, hostMeetsVol, privateMountRefusal, mayWriteVolumes, mountScopeAllowed, mountsBlockingMemoryClone, mountPlacement, mountsHomeElsewhere, resolveMountVolumes, openingVolumeAffinity, type ResolvedVolumes, parseSandboxVolumes, sandboxMountPlacement, prepareMountSet, sandboxMounts, sandboxMountsQuery, serializeNamedMountRows, templateVolumeSupport, volumeSupportFromCaps, volHostRefusal, volumeAffinityHosts, holdFor, isOptionalSpec, serializeUnresolvedHold, type HeldMount, type MountSpec, type PreparedMount } from '../vol/mounts';
 // proveBackupObject lives in s3.ts, not here: api/admin.ts's orphan-adopt path
 // needs the same three-valued proof, and importing a 5k-line route module to
@@ -4540,15 +4541,24 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     // the finally); one a crash strands is reclaimed by the reconciler, which
     // recomputes every host's allocation from its live sandboxes each cycle.
     const reserveEarly = cfgBool(K.SPAWN_RESERVE_BEFORE_TX) && worker === null && !(tpl.hostId && !tpl.manifestS3Key);
+    // Platform-off optional node requests run private without consulting the
+    // placed host (including the share fallback decision). The unchanged pass
+    // still owns its child scope, timeout probes, writer locks and boot reads.
+    // Actual node placement, explicit refusal, ownership transfers and initial
+    // holds retain concrete-host external gates. No command precedes success.
+    const terminalPrivateMounts = preparedMounts.length > 0 && heldMounts.length === 0
+      && preparedMounts.every((p) => p.share === 'node' && p.optional && p.shareFallback !== 'refuse'
+        && platformOffShareColumns(auth.orgId, p.share) !== null
+        && !p.exclusive && p.mountPath !== '/' && p.vol.deleteWithSandbox === false);
     // Server-owned terminal gates: no external admission/reservation to release.
     // Only the existing capability-free first-attempt identity path, one pool.
-    // A name is not an admission/placement input: unkeyed unnamed creates use
-    // the same SQL-bound host identity. Keyed creates retain their lookup path.
-    let terminalGates = reserveEarly && skipSpawnLock && !!auth.apiKeyId && !idemKey
+    // A name is not an admission or host-identity input. Keep unnamed keyed
+    // creates on the ordinary lookup path; unnamed unkeyed needs no name probe.
+    let terminalGates = reserveEarly && skipSpawnLock && !!auth.apiKeyId && (!idemKey || !!body.name)
       && runtime === DEFAULT_RUNTIME && cfgBool(K.COLLAPSE_SPAWN_TX) && spawnAdmissionCap() > 0
       && requestPoolMax() >= 3 && poolTiers({ pool: reqPool, poolFallback: reqPoolFallback }).length === 1
       && !raw.parent_id && attachSet.length === 0 && !netPolicy && !scratchReq
-      && preparedMounts.length === 0 && heldMounts.length === 0
+      && ((preparedMounts.length === 0 && heldMounts.length === 0) || terminalPrivateMounts)
       && !snapshotConfigForTemplate(tpl.name, tpl.id);
     const terminalPool = terminalGates ? effectiveOrgPool(auth.orgId, await regionSupply()) : null;
     let early: { id: string; pool: string } | null | undefined;
@@ -4672,7 +4682,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       timing.mark('slot_begin');
       const firstSpawnAttempt = ++spawnAttempts === 1;
       let openingKey: any[] | undefined;
-      if (overlapKeyGates) {
+      if (overlapKeyGates && !terminalGates) {
         keyOnlyTransaction = true;
         const [key] = inOrder(tx, [authoritativeKeyQuery(tx)]);
         // A gate refusal/error must win over a speculative key error, but no
@@ -4734,6 +4744,10 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
         const queries = inOrder(tx, [sqlExpr`SELECT sandbox_spawn_terminal_check(
           ${auth.orgId}, ${orgLimits(auth.orgId).inflight}, ${body.cpu}, ${body.ram_mb}, ${body.disk_gb},
           ${pool.maxTotalCpu}, ${pool.maxTotalRamMb}, ${pool.maxTotalDiskGb})`,
+          // Assert only a miss. A hit aborts before booking/writes; after confirmed
+          // rollback the unchanged authoritative lookup resolves replay/mismatch
+          // or deletes a corpse. Never speculate past a hit in this transaction.
+          ...(idemKey ? [sqlExpr`SELECT sandbox_spawn_terminal_key_miss(${auth.orgId}, ${actorKey}, ${idemKey})`] : []),
           attempts[0]!.statement, sqlExpr`SELECT sandbox_spawn_terminal_host()`]);
         const first = Promise.all(queries);
         first.catch(() => {});
@@ -4790,7 +4804,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
         // This check must precede the cap / inflight checks: without it a
         // concurrent duplicate returns 429 (cap or inflight) or 503 (no
         // capacity) before ever reaching the key INSERT below.
-        if (idemKey) {
+        if (idemKey && !terminalGates) {
           const keyQuery = authoritativeKeyQuery(tx);
           // Dispatch the key query first, before the speculative read wave.
           // inOrder hands it to postgres-js synchronously, unlike a lazy
@@ -5356,6 +5370,16 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
         // failure remains authoritative rather than a later 25P02.
         if (pendingMountRows) await pendingMountRows;
       }
+      if (terminalGates && terminalPrivateMounts) {
+        // Mount SQL above used the transaction-local host expression. Its pass
+        // (including optional-savepoint recovery) and every row reply are now
+        // joined, so RETURNING is already in hand, without another read flight.
+        // Resolve identity before building any JS payload or comparing row hosts.
+        const inserted = plainInserted ? (await plainInserted)[0] : undefined;
+        if (!inserted?.hostId) throw new Error('terminal mounted create has no placed host');
+        placement = { ...placement, hostId: inserted.hostId };
+        if (tm.bootSnapshot) tm.bootSnapshot = { ...tm.bootSnapshot, hostId: inserted.hostId };
+      }
       // The scratch disk's row, on this host. enqueueHostCommand reads it back
       // (same transaction) into the boot payload's `scratch`.
       if (scratchReq) await insertScratchRow(tx, { sandboxId: sbxId, orgId: auth.orgId, createdBy: auth.userId ?? null, sizeGb: scratchReq.sizeGb, hostId: placement.hostId });
@@ -5495,7 +5519,9 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       }
     }));
     }, { alsoRetry: (e) => {
-      if (terminalGates && e?.code === 'PTA01') { terminalGates = false; early = undefined; inflightGated = false; return true; }
+      if (terminalGates && (e?.code === 'PTA01' || e?.code === 'PTA04')) {
+        terminalGates = false; early = undefined; inflightGated = false; return true;
+      }
       return isVsockCidCollision(e) || (!spawnBodyDone && !spawnCommitDispatched && isTransientDbConnectionError(e));
     } })); } catch (e: any) {
       if (!terminalGates || e?.code !== 'PTA03') throw e;
