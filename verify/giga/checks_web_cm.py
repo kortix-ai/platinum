@@ -115,6 +115,22 @@ def _bun() -> str:
     return b
 
 
+def _node_env(top: pathlib.Path) -> dict:
+    """The build's environment. The web app's scripts call `node` (sync-docs.mjs), and a nested `bun run` does not
+    keep `bun --bun`'s node alias: on a host without node (the bench, 2026-11-13) the build died at
+    "node: command not found". There, a `node` that is bun goes first on PATH."""
+    env = dict(os.environ, NEXT_TELEMETRY_DISABLED="1", CI="1")
+    if shutil.which("node", path=env.get("PATH")):
+        return env
+    shim = top / ".bin"
+    shim.mkdir(parents=True, exist_ok=True)
+    node = shim / "node"
+    if not os.path.lexists(node):
+        node.symlink_to(_bun())
+    env["PATH"] = f"{shim}{os.pathsep}{env.get('PATH', '')}"
+    return env
+
+
 def _built(repo: pathlib.Path) -> pathlib.Path:
     """A built copy of apps/web in the cache, in the repo's layout (one kept); installs and builds on a miss."""
     root = pathlib.Path(os.environ.get("XDG_CACHE_HOME") or pathlib.Path.home() / ".cache") / "giga-web"
@@ -131,7 +147,7 @@ def _built(repo: pathlib.Path) -> pathlib.Path:
             (top / d).parent.mkdir(parents=True, exist_ok=True); shutil.copy2(s, top / d)
         elif s.exists():
             shutil.copytree(s, top / d, ignore=shutil.ignore_patterns(*SKIP_DIRS))
-    env = dict(os.environ, NEXT_TELEMETRY_DISABLED="1", CI="1")
+    env = _node_env(top)
     for cmd, limit in (([_bun(), "install", "--frozen-lockfile"], 600), ([_bun(), "--bun", "run", "build"], 900)):
         r = subprocess.run(cmd, cwd=web, env=env, capture_output=True, text=True, timeout=limit)
         if r.returncode != 0:
@@ -150,7 +166,7 @@ def _local_origin():
     with socket.socket() as s:
         s.bind(("127.0.0.1", 0)); port = s.getsockname()[1]
     proc = subprocess.Popen([_bun(), "--bun", "node_modules/.bin/next", "start", "-p", str(port), "-H", "127.0.0.1"],
-                            cwd=dst, env=dict(os.environ, NEXT_TELEMETRY_DISABLED="1"),
+                            cwd=dst, env=_node_env(dst.parent.parent),
                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
     origin = f"http://127.0.0.1:{port}"
     try:

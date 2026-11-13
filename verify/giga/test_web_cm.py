@@ -95,6 +95,22 @@ class WebCmQrLink(unittest.TestCase):
         with self.assertRaises(Fail):
             self.run_check(unknown=(200, {}, GOOD))
 
+    def test_a_host_without_node_builds_with_bun_as_node(self):
+        import os, tempfile
+        with tempfile.TemporaryDirectory() as d, patch.dict(os.environ, {"PATH": d}), \
+                patch.object(c, "_bun", return_value="/usr/local/bin/bun"):
+            env = c._node_env(pathlib.Path(d) / "top")
+            first = env["PATH"].split(os.pathsep)[0]
+            self.assertEqual(os.readlink(os.path.join(first, "node")), "/usr/local/bin/bun")
+            self.assertEqual(c._node_env(pathlib.Path(d) / "top")["PATH"].count(".bin"), 1)   # idempotent
+
+    def test_a_host_with_node_keeps_its_path(self):
+        import os, tempfile
+        with tempfile.TemporaryDirectory() as d:
+            n = pathlib.Path(d) / "node"; n.write_text("#!/bin/sh\n"); n.chmod(0o755)
+            with patch.dict(os.environ, {"PATH": d}):
+                self.assertEqual(c._node_env(pathlib.Path(d) / "top")["PATH"], d)
+
     def test_card_id_and_offer_match_the_web_app(self):
         src = LIB.read_text()
         m = re.search(rf'{c.CARD_ID}: \{{ label: "([^"]+)", (?:headline: "[^"]+", )?offer: "([^"]+)"', src)
