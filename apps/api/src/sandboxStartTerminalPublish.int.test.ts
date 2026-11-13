@@ -8,6 +8,7 @@ import { makeOrg, makeHost, makeTemplate, makeSandbox, cleanupOrg } from './test
 import { readSandboxStartOpening } from './sandboxStartOpening';
 import { prepareResidentTerminal } from './sandboxStartTerminal';
 import { claimResidentStart } from './sandboxStartClaim';
+import { flushAudit } from './audit';
 const pg = intPg();
 let org = '', host = '', tpl = '';
 const ids: string[] = [];
@@ -77,6 +78,29 @@ for (const change of ['env', 'snapshot', 'secret_epoch', 'full', 'wedged', 'neig
     expect((await pg`SELECT cpu_allocated FROM hosts WHERE id = ${host}`)[0]!.cpu_allocated).toBe(before!.cpu_allocated);
   } finally { await pg`UPDATE hosts SET cpu_total = 64, metadata = '{"cpu_used_pct":1,"mem_used_pct":1}' WHERE id = ${host}`; }
 });
+
+function routeApp() {
+  const app = new Hono<{ Variables: { auth: any } }>();
+  app.use('*', async (c, next) => {
+    c.set('auth', { role: 'user', orgId: org, orgRole: 'owner', apiKeyId: null, userId: null });
+    await next();
+  });
+  app.route('/v1/sandboxes', sandboxesRoute);
+  return app;
+}
+
+dbTest('real START route drains a twenty-request resident burst with exactly one command', async () => {
+  const { id } = await fixture();
+  const app = routeApp();
+  const replies = await Promise.all(Array.from({ length: 20 }, () =>
+    app.request(`/v1/sandboxes/${id}/start`, { method: 'POST' })));
+  for (const reply of replies) expect([200, 202, 409]).toContain(reply.status);
+  expect(replies.some(reply => reply.status === 200)).toBe(true);
+  expect(await commands(id)).toHaveLength(1);
+  expect((await pg`SELECT state FROM sandboxes WHERE id = ${id}`)[0]!.state).toBe('starting');
+  await flushAudit();
+  expect((await pg`SELECT count(*)::int AS n FROM audit_events WHERE action = 'sandbox.start' AND resource_id = ${id}`)[0]!.n).toBe(1);
+}, 30_000);
 
 dbTest('real START route publishes the terminal candidate and retains its response/audit contract', async () => {
   const { id } = await fixture();
