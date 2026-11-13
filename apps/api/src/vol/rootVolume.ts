@@ -932,6 +932,11 @@ export async function reapRootVolumes(opts: { volumeIds?: string[] } = {}): Prom
   if (opts.volumeIds && !opts.volumeIds.length) return 0;
   // One text parameter: drizzle spreads a JS array into a row constructor.
   const only = opts.volumeIds ? sql`AND v.id = ANY(string_to_array(${opts.volumeIds.join(',')}::text, ','))` : sql``;
+  // In volumes_vold_owned_live_idx order (migrations/2026-11-12-volumes-reaper-live-indexes.sql),
+  // so the minute pass reads the live owned volumes only. Unordered, the planner
+  // took a sequential scan of every volume ever made: it judges live and root
+  // apart, and most root volumes are deleted ones, so it expects ten times the
+  // rows the index holds and a LIMIT it would meet early in the heap.
   const rows = await db.execute(sql`
     SELECT v.* FROM volumes v
       LEFT JOIN sandboxes s ON s.id = v.attached_to
@@ -939,6 +944,7 @@ export async function reapRootVolumes(opts: { volumeIds?: string[] } = {}): Prom
        AND (s.deleted_at IS NOT NULL
             OR (v.attached_to IS NULL AND v.created_at < now() - interval '15 minutes'))
        AND NOT EXISTS (SELECT 1 FROM volume_mounts m WHERE m.volume_id = v.id AND m.unmounted_at IS NULL)
+     ORDER BY v.attached_to
      LIMIT 200
   `) as any[];
   let n = 0;

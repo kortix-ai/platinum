@@ -16,12 +16,24 @@ package main
 // Loopback cannot be the boundary, so the IDENTITY is:
 //
 //	per-sandbox access key + secret, minted at spawn, never shared;
-//	the key id resolves to a sandbox, which resolves to an ORG;
-//	the org decides the prefix, and the prefix is applied here, not asked for;
+//	the key id resolves to a sandbox, which resolves to ONE celld FLEET —
+//	its org AND its Worker, both from the sandbox row;
+//	the fleet decides the prefix, and the prefix is applied here, not asked for;
 //	the guest's source address must match the one the CP assigned that sandbox.
 //
 // A guest that has no identity gets 403 with no information. A guest that has
-// one can address exactly one prefix, and cannot discover that any other exists.
+// one can address exactly one fleet's folder, and cannot discover that any
+// other exists — not another org's, and not another Worker's in its own org.
+//
+// THE FLEET IS THE BOUNDARY, NOT THE ORG. celld's own security model says so
+// (docs/security.md at v0.6.2, "Protect the fleet bucket"): the fleet bucket is
+// the root of authority — deployments, cell state, ownership leases and the
+// shared peer-auth secret — "a holder of the bucket credentials controls the
+// fleet. Give each credential access to one fleet bucket only." An org-wide
+// fence handed every cell the credential to every other Worker in its org:
+// read its Durable Objects, overwrite its deploy/current.json (code execution
+// in that fleet on its next boot), and take fleet/peer-auth.json, the HMAC its
+// nodes authenticate each other with.
 
 import (
 	"crypto/hmac"
@@ -42,8 +54,14 @@ import (
 
 // The prefix every cell's keys land under. One segment per org, so a failed
 // celld ensemble formation cannot poison another org's prefix either — see the
-// operational rule in infra/celld/PEERING.md.
+// operational rule in infra/celld/PEERING.md. A fleet is a folder below it
+// (cellS3WorkersDir), and the folder is what the fence admits.
 const cellS3OrgPrefixRoot = "orgs"
+
+// The org-relative directory every Worker's folder lives in. The CP's
+// /v1/worker-storage writes the same layout (apps/api/src/workerStorage.ts
+// workerRoot), so a deploy lands exactly where the fleet reads.
+const cellS3WorkersDir = "workers"
 
 // Access keys are prefixed so a leaked one is identifiable on sight, and so a
 // provider credential can never be mistaken for a gateway credential in a log.
@@ -56,6 +74,9 @@ const cellS3AccessKeyPrefix = "PTCELL"
 type cellS3Identity struct {
 	SandboxID string
 	OrgID     string
+	// Worker is the fleet inside the org: its folder is the ONLY part of the
+	// bucket this credential reaches. Never empty for a minted identity.
+	Worker    string
 	AccessKey string
 	SecretKey string
 	// GuestIP binds the credential to the address the CP assigned this sandbox.
@@ -79,17 +100,28 @@ var (
 // Idempotent per sandbox: a re-spawn or a recovery pass must not invalidate a
 // credential the guest is already using, and must not mint a second one that
 // then leaks when only the first is revoked.
-func mintCellS3Identity(sandboxID, orgID, guestIP string) (*cellS3Identity, error) {
-	if sandboxID == "" || orgID == "" {
-		return nil, fmt.Errorf("cell s3: sandbox and org are both required")
+//
+// A WORKER IS REQUIRED. Without one the only prefix left to fence is the org
+// root, and the org root CONTAINS every Worker's folder — an identity scoped
+// there is the cross-fleet credential this gateway exists not to issue. The CP
+// has refused worker-less cells since 2026-09-05 (worker_required), and on
+// 2026-11-13 prod and Dev held none, so nothing legitimate is refused here.
+func mintCellS3Identity(sandboxID, orgID, worker, guestIP string) (*cellS3Identity, error) {
+	if sandboxID == "" {
+		return nil, fmt.Errorf("cell s3: sandbox is required")
+	}
+	if err := (cellS3Fleet{Org: orgID, Worker: worker}).validate(); err != nil {
+		return nil, fmt.Errorf("cell s3: sandbox %s: %w", sandboxID, err)
 	}
 	cellS3Mu.Lock()
 	defer cellS3Mu.Unlock()
 	if existing, ok := cellS3BySandbox[sandboxID]; ok {
-		// The org is not allowed to change under an existing credential. If it
-		// somehow did, the prefix this key can reach would change with it.
-		if existing.OrgID != orgID {
-			return nil, fmt.Errorf("cell s3: sandbox %s already bound to org %s", sandboxID, existing.OrgID)
+		// The fleet is not allowed to change under an existing credential. If it
+		// somehow did, the prefix this key can reach would change with it — the
+		// same credential, suddenly inside another Worker's folder.
+		if existing.OrgID != orgID || existing.Worker != worker {
+			return nil, fmt.Errorf("cell s3: sandbox %s already bound to fleet %s, refusing %s",
+				sandboxID, existing.fleet(), cellS3Fleet{Org: orgID, Worker: worker})
 		}
 		existing.GuestIP = guestIP
 		snapshot := *existing
@@ -102,6 +134,7 @@ func mintCellS3Identity(sandboxID, orgID, guestIP string) (*cellS3Identity, erro
 	id := &cellS3Identity{
 		SandboxID: sandboxID,
 		OrgID:     orgID,
+		Worker:    worker,
 		AccessKey: ak,
 		SecretKey: sk,
 		GuestIP:   guestIP,
@@ -167,11 +200,17 @@ func releaseCellS3Identity(sandboxID string) {
 		return
 	}
 	cellS3Mu.Lock()
-	defer cellS3Mu.Unlock()
 	if id, ok := cellS3BySandbox[sandboxID]; ok {
 		delete(cellS3ByAccessKey, id.AccessKey)
 		delete(cellS3BySandbox, sandboxID)
 	}
+	cellS3Mu.Unlock()
+	// The record recovery would re-mint from goes with the credential: it lives
+	// outside the jail now (cellFleetMarkerPath), so the jail's deletion no
+	// longer takes it along. Every caller is a point after which this sandbox
+	// has no business holding storage — a stop or a delete — and the next start
+	// writes it again.
+	removeCellFleetMarker(sandboxID)
 }
 
 // lookupCellS3Identity resolves an access key id. Returns nil for unknown keys
@@ -310,14 +349,53 @@ func cellS3SecretWasGenerated() bool {
 // The prefix fence
 // ---------------------------------------------------------------------------
 
-// cellS3Prefix is the one place an org's storage namespace is decided. It is
-// derived from the sandbox row's org, never from anything the guest sends.
-//
-// Callers that build a FENCE from this must validate the id first
-// (validCellS3OrgID); cellS3ScopeKey does.
-func cellS3Prefix(orgID string) string {
-	return cellS3OrgPrefixRoot + "/" + orgID + "/"
+// cellS3Fleet is one celld fleet: an org and a Worker in it. It is what an
+// identity is scoped to, and it comes from the sandbox row, never from the guest.
+type cellS3Fleet struct {
+	Org    string
+	Worker string
 }
+
+func (f cellS3Fleet) String() string { return f.Org + "/" + cellS3WorkersDir + "/" + f.Worker }
+
+func (id *cellS3Identity) fleet() cellS3Fleet {
+	return cellS3Fleet{Org: id.OrgID, Worker: id.Worker}
+}
+
+// validate is the precondition for building a fence from f. Both halves are
+// interpolated straight into a key prefix, so a separator or a `..` in either
+// would build a prefix that is not a fence at all. They come from the sandbox
+// row and not from the guest, so this is defence in depth; it is here because
+// the cost of checking is nothing and the cost of being wrong is the boundary.
+func (f cellS3Fleet) validate() error {
+	if !validCellS3OrgID(f.Org) {
+		return fmt.Errorf("org id is not usable as a storage prefix")
+	}
+	if f.Worker == "" {
+		return fmt.Errorf("no worker: a cell's storage is its Worker's folder, and the org root holds every Worker's")
+	}
+	if !validCellWorkerName(f.Worker) {
+		return fmt.Errorf("worker name is not usable as a storage prefix")
+	}
+	return nil
+}
+
+// orgRoot is the namespace TRANSLATION — what the gateway adds on the way out
+// and removes on the way back. It is not the fence.
+func (f cellS3Fleet) orgRoot() string { return cellS3OrgPrefixRoot + "/" + f.Org + "/" }
+
+// guestRoot is the fleet's folder as the GUEST spells it: CELLD_BUCKET is
+// s3://<bucket>/workers/<name>, so every key celld sends starts with this.
+func (f cellS3Fleet) guestRoot() string { return cellS3WorkersDir + "/" + f.Worker + "/" }
+
+// cellS3Prefix is the FENCE: the one place a fleet's storage namespace is
+// decided. Every key the gateway forwards is under it, every key it returns
+// must be, and nothing else in the bucket is reachable — not another org's
+// prefix, and not a sibling Worker's folder in the same org.
+//
+// Callers that build a fence from this must validate f first; cellS3ScopeKey
+// and cellS3CleanPrefixArg do.
+func cellS3Prefix(f cellS3Fleet) string { return f.orgRoot() + f.guestRoot() }
 
 // validCellS3OrgID accepts exactly one path segment of the characters a
 // Platinum org id is made of. Deliberately an ALLOWLIST: a denylist of
@@ -338,8 +416,7 @@ func validCellS3OrgID(orgID string) bool {
 	return true
 }
 
-// cellS3ScopeKey maps a key the guest asked for onto the key it is allowed to
-// touch, or refuses.
+// cellS3NormalizeKey is the one normalisation both fences share.
 //
 // REFUSES rather than resolves. `a/../../b` could be normalised to `b` and then
 // prefixed safely, and that is what most path handling does — but "most path
@@ -351,17 +428,7 @@ func validCellS3OrgID(orgID string) bool {
 // Empty segments and `.` are dropped rather than refused: `a//b` and `a/./b`
 // address the same object as `a/b` at every S3 implementation, so refusing them
 // would reject requests that are not attempts at anything.
-func cellS3ScopeKey(orgID, raw string) (string, error) {
-	if !validCellS3OrgID(orgID) {
-		// The org id is interpolated straight into the prefix, so an id
-		// containing a separator or a `..` would build a prefix that is not a
-		// fence at all — every key under it would already be outside the
-		// namespace it is supposed to confine. The id comes from the sandbox
-		// row and not from the guest, so this is defence in depth; it is here
-		// because the cost of checking is nothing and the cost of being wrong
-		// is the whole boundary.
-		return "", fmt.Errorf("org id is not usable as a storage prefix")
-	}
+func cellS3NormalizeKey(raw string) (string, error) {
 	if strings.ContainsRune(raw, 0) {
 		return "", fmt.Errorf("key contains NUL")
 	}
@@ -377,42 +444,86 @@ func cellS3ScopeKey(orgID, raw string) (string, error) {
 			out = append(out, s)
 		}
 	}
-	return cellS3Prefix(orgID) + strings.Join(out, "/"), nil
+	return strings.Join(out, "/"), nil
+}
+
+// cellS3ScopeKey maps a key the guest asked for onto the key it is allowed to
+// touch, or refuses.
+//
+// The guest addresses keys from its bucket root, and its bucket root is its
+// fleet's folder (`workers/<name>/…`). A key that normalises to anything else —
+// `deploy/current.json` at the org root, `workers/<sibling>/fleet/peer-auth.json`
+// — is refused, not re-rooted: re-rooting would make a guest's typo land
+// somewhere, and a refusal makes it land nowhere.
+func cellS3ScopeKey(f cellS3Fleet, raw string) (string, error) {
+	if err := f.validate(); err != nil {
+		return "", err
+	}
+	key, err := cellS3NormalizeKey(raw)
+	if err != nil {
+		return "", err
+	}
+	// Strictly INSIDE the folder: the folder's own name (`workers/<name>`, no
+	// trailing separator) is not under the fence prefix, so a LIST of the fleet
+	// would never show it and the return path would refuse it.
+	if !strings.HasPrefix(key, f.guestRoot()) || len(key) == len(f.guestRoot()) {
+		return "", fmt.Errorf("key is outside the cell's fleet %s", f)
+	}
+	return f.orgRoot() + key, nil
 }
 
 // cellS3UnscopeKey is the return direction: a key the provider reported, with
 // the org's prefix removed so the guest sees the namespace it thinks it has.
 //
-// A key that is NOT under the prefix is a bug on the forward path, and it is
-// reported as one rather than passed through — a listing that leaked a
+// A key that is NOT under the fleet's fence is a bug on the forward path, and
+// it is reported as one rather than passed through — a listing that leaked a
 // neighbour's key would be the exact failure this gateway exists to prevent.
-func cellS3UnscopeKey(orgID, full string) (string, bool) {
-	p := cellS3Prefix(orgID)
-	if !strings.HasPrefix(full, p) {
+func cellS3UnscopeKey(f cellS3Fleet, full string) (string, bool) {
+	if f.validate() != nil || !strings.HasPrefix(full, cellS3Prefix(f)) {
 		return "", false
 	}
-	return strings.TrimPrefix(full, p), true
+	return strings.TrimPrefix(full, f.orgRoot()), true
 }
 
-// cellS3CleanPrefixArg scopes a LIST prefix argument. An empty prefix is the
-// org's whole namespace, which is exactly right — it is not the bucket root,
-// because the scoping happens here and not in the guest.
-func cellS3CleanPrefixArg(orgID, raw string) (string, error) {
-	if raw == "" {
-		return cellS3Prefix(orgID), nil
+// cellS3CleanPrefixArg scopes a LIST prefix argument (and the key-valued LIST
+// markers, which are whole keys and so a special case of a prefix).
+//
+// A prefix, unlike a key, may end in a separator and may name a partial
+// segment ("logs/2026-08-2"), so the directory part is normalised and the
+// partial tail kept. Then exactly one of three things is true of it:
+//
+//   - it is inside the fleet's folder: forwarded as asked;
+//   - it is an ANCESTOR of the folder — "", "w", "workers/", or "workers/pi"
+//     when the Worker is pi-agent. Every key this guest can see that matches
+//     it is in its own folder, so the folder is the exact answer. Forwarding it
+//     as asked would list the siblings: `workers/pi` matches `workers/pi-agent/`
+//     AND `workers/pi/` — a partial segment is how a prefix fence leaks;
+//   - anything else names a part of the bucket the guest has no view of, and is
+//     refused.
+func cellS3CleanPrefixArg(f cellS3Fleet, raw string) (string, error) {
+	if err := f.validate(); err != nil {
+		return "", err
 	}
-	// A prefix, unlike a key, may end in a separator and may name a partial
-	// segment ("logs/2026-08-2"). Scope the directory part and re-attach the
-	// partial tail, so the caller keeps the semantics it asked for.
+	if strings.ContainsRune(raw, 0) {
+		return "", fmt.Errorf("prefix contains NUL")
+	}
 	dir, tail := path.Split(raw)
-	scoped, err := cellS3ScopeKey(orgID, dir)
+	d, err := cellS3NormalizeKey(dir)
 	if err != nil {
 		return "", err
 	}
-	if !strings.HasSuffix(scoped, "/") {
-		scoped += "/"
+	if d != "" {
+		d += "/"
 	}
-	return scoped + tail, nil
+	p := d + tail
+	switch {
+	case strings.HasPrefix(p, f.guestRoot()):
+		return f.orgRoot() + p, nil
+	case strings.HasPrefix(f.guestRoot(), p):
+		return cellS3Prefix(f), nil
+	default:
+		return "", fmt.Errorf("prefix is outside the cell's fleet %s", f)
+	}
 }
 
 // ---------------------------------------------------------------------------

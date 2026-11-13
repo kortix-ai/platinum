@@ -6,6 +6,18 @@ inside it are one tenant's own cells, which already trust each other. celld's do
 explicit that it is *"not safe for hostile multi-tenant use"* — so **never put two orgs
 on one celld node.**
 
+**The isolation unit is the celld FLEET (one Worker), not the org.** celld's
+`docs/security.md` says "one fleet runs one application" and that the fleet bucket is
+the root of authority. So each of the two external boundaries celld depends on is
+drawn per Worker:
+
+| celld depends on | Platinum enforces it per Worker with |
+| --- | --- |
+| object-storage credentials control the fleet | the host gateway fences every key at `orgs/<org>/workers/<worker>/` (`cell_s3_gateway.go` `cellS3Prefix`); a sibling Worker's folder and the org root are refused. See [CREDENTIALS.md](CREDENTIALS.md). |
+| a trusted private network protects the internal listener (`:8090`, mostly unauthenticated) | nftables peer pairs per (org, Worker) (`src/peerGroups.ts` `peerFleetKey`); every other guest-to-guest packet is dropped. See [PEERING.md](PEERING.md). |
+
+Two Workers of the same org are therefore as isolated from each other as two orgs.
+
 Runs **celld v0.6.2**. Measured on dev's cloud-hypervisor hosts 2026-10-19 with
 `verify/workers-parity` — one Worker exercising every binding and runtime API
 celld ships (KV incl. >1 MiB values, R2 incl. multipart and ranges, D1, Durable

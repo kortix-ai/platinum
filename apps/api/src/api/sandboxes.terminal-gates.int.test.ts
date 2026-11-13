@@ -5,10 +5,12 @@ import { DB_READY, dbTest, intPg } from '../test/integration';
 import { makeOrg, makeTemplate, makeHost, makeSandbox, cleanupOrg } from '../test/factories';
 import { db } from '../db/client';
 import { hosts, sandboxes } from '../db/schema';
+import * as config from '../config';
 import { K, setConfig } from '../config';
 import * as scheduler from '../scheduler';
 import * as commands from '../hostCommandPolicy';
 import * as wake from '../commandWake';
+import * as seedBaker from '../seedBaker';
 import { __resetBucketsForTest } from '../rateLimit';
 import { flushAudit } from '../audit';
 import { sandboxesRoute } from './sandboxes';
@@ -111,6 +113,54 @@ dbTest('terminal path skips external gates and commits real host, watermark, com
     expect(signal).toHaveBeenCalledTimes(1); expect(signal).toHaveBeenCalledWith(host);
     expect((await counts()).admissions).toBe(0);
   } finally { signal.mockRestore(); reserve.mockRestore(); reads.spy.mockRestore(); }
+});
+
+// 2026-11-13 12:19:04Z prod (org 9SXKPT): POST /templates/:id/derive made a
+// capture=stateful template and started its warm capture in the background,
+// which publishes the template's snapshot config (statefulResolved.set). The
+// create sent right after admitted terminally with no config, then read the
+// config again inside the spawn transaction, found it, dropped plain identity,
+// committed the sandbox and answered 500 "null is not an object (evaluating
+// 'inserted.hostId')". The client got an error for a box that was running.
+dbTest('a snapshot config published mid-create does not split the terminal path', async () => {
+  await resetUsage(); const before = await counts();
+  const real = seedBaker.snapshotConfigForTemplate;
+  let inTx = false;
+  const realTx = db.transaction.bind(db);
+  const tx = spyOn(db, 'transaction').mockImplementation(((fn: any, ...rest: any[]) => { inTx = true; return realTx(fn, ...rest); }) as any);
+  const cfg = spyOn(seedBaker, 'snapshotConfigForTemplate').mockImplementation(((name: string, id?: string) =>
+    inTx && id === tpl
+      ? { template: templateName, cpu: 1, ramMb: 512, diskGb: 2, snapshotName: `stateful-${tpl}`, stateful: true, templateId: tpl } as any
+      : real(name, id)) as any);
+  const signal = spyOn(wake, 'wakeHost').mockImplementation(() => {});
+  try {
+    const r = await create(); expect(r.status, await r.clone().text()).toBe(201);
+    const id = (await r.json() as any).id;
+    const [s] = await pg`SELECT host_id FROM sandboxes WHERE id = ${id}`;
+    expect(s.host_id).toBe(host);
+    expect(await counts()).toEqual({ boxes: before.boxes + 1, anchors: before.anchors + 1, commands: before.commands + 1, admissions: 0 });
+  } finally { signal.mockRestore(); cfg.mockRestore(); tx.mockRestore(); }
+});
+
+// Same class: any admission input re-read later can move. An operator turning
+// COLLAPSE_SPAWN_TX off while a terminal create is inside its transaction must
+// not move its writes onto a path that never reads the placed host back.
+dbTest('a spawn flag flipped mid-create does not split the terminal path', async () => {
+  await resetUsage(); const before = await counts();
+  const real = config.cfgBool;
+  let inTx = false;
+  const realTx = db.transaction.bind(db);
+  const tx = spyOn(db, 'transaction').mockImplementation(((fn: any, ...rest: any[]) => { inTx = true; return realTx(fn, ...rest); }) as any);
+  const flag = spyOn(config, 'cfgBool').mockImplementation(((key: string) =>
+    inTx && key === K.COLLAPSE_SPAWN_TX ? false : real(key)) as any);
+  const signal = spyOn(wake, 'wakeHost').mockImplementation(() => {});
+  try {
+    const r = await create(); expect(r.status, await r.clone().text()).toBe(201);
+    const id = (await r.json() as any).id;
+    const [s] = await pg`SELECT host_id FROM sandboxes WHERE id = ${id}`;
+    expect(s.host_id).toBe(host);
+    expect(await counts()).toEqual({ boxes: before.boxes + 1, anchors: before.anchors + 1, commands: before.commands + 1, admissions: 0 });
+  } finally { signal.mockRestore(); flag.mockRestore(); tx.mockRestore(); }
 });
 
 dbTest('same-name race rolls back allocation, watermark, command and audit loser', async () => {
