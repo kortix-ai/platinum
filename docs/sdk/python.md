@@ -253,7 +253,7 @@ print(r["commit_id"], r["overwritten"])
 
 ## Browsers
 
-`client.browsers` manages headless Chromium browsers with persistent profiles. `create` and `resume` wait until CDP is ready, so they allow up to 120 seconds. The async client has the same methods, awaited. See [browsers](../browsers.md).
+`client.browsers` manages headless Chromium browsers with persistent profiles. `create` and `resume` wait until CDP is ready, so they allow up to 260 seconds, or the client timeout if that is longer. The async client has the same methods, awaited. See [browsers](../browsers.md).
 
 ```python
 browser = client.browsers.create(name="checkout-bot", idempotency_key="checkout-bot-1")

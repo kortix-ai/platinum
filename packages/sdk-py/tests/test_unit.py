@@ -2400,6 +2400,27 @@ def test_serialize_network_residential_proxy():
     assert "residential_proxy" not in serialize_network({"allow_out": ["1.1.1.1"]})
 
 
+def test_browser_create_pause_resume_wait_out_the_server():
+    # The server may take ~120 s for the sandbox plus ~90 s for CDP, inside its
+    # 255 s request cap; a client deadline under that turns a slow success into an error.
+    for client_s, want in ((60.0, 260.0), (600.0, 600.0)):
+        dn = Platinum(token="tok", api_url="http://t", timeout=client_s,
+                      transport=httpx.MockTransport(lambda req: httpx.Response(200, json={})))
+        seen = []
+        real = dn.request
+
+        def spy(method, path, *a, timeout=None, **kw):
+            seen.append(timeout)
+            return {}
+
+        dn.request = spy
+        dn.browsers.create()
+        dn.browsers.pause("brw_1")
+        dn.browsers.resume("brw_1")
+        dn.request = real
+        assert seen == [want, want, want]
+
+
 def test_browsers_namespace_routes_and_idempotency_header():
     seen = []
 

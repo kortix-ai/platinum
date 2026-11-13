@@ -394,8 +394,14 @@ def _pinnable_origin(configured: str, candidate: Any) -> Optional[str]:
     return o if host == parent or host.endswith("." + parent) else None
 
 
-# Create and resume wait server-side until CDP is ready.
-_BROWSER_WAIT_S = 120.0
+# Browser create and resume wait server-side for the sandbox (up to 120 s) and
+# then for CDP (up to 90 s), inside the API's 255 s request cap. The client waits
+# past that cap, or longer when its own timeout is longer.
+_BROWSER_WAIT_S = 260.0
+
+
+def _browser_wait(client: Any) -> float:
+    return max(_BROWSER_WAIT_S, float(getattr(client, "_timeout", 0) or 0))
 
 
 class Platinum:
@@ -1260,7 +1266,7 @@ class _Browsers:
             "POST", "/v1/browsers",
             json=_compact({"name": name, "idle_timeout_minutes": idle_timeout_minutes, "region": region}),
             headers={"idempotency-key": idempotency_key} if idempotency_key else None,
-            timeout=_BROWSER_WAIT_S))
+            timeout=_browser_wait(self._c)))
 
     def list(self, limit: Optional[int] = None, offset: Optional[int] = None) -> dict[str, Any]:
         return cast("dict[str, Any]", self._c.request("GET", "/v1/browsers", query={"limit": limit, "offset": offset}))
@@ -1271,12 +1277,12 @@ class _Browsers:
     def pause(self, browser_id: str) -> dict[str, Any]:
         """Closes every CDP WebSocket."""
         return cast("dict[str, Any]", self._c.request(
-            "POST", f"/v1/browsers/{_resource_id_segment(browser_id, 'browser id')}/pause", json={}, timeout=_BROWSER_WAIT_S))
+            "POST", f"/v1/browsers/{_resource_id_segment(browser_id, 'browser id')}/pause", json={}, timeout=_browser_wait(self._c)))
 
     def resume(self, browser_id: str) -> dict[str, Any]:
         """Returns once CDP is ready again, with a fresh ``cdp_url``."""
         return cast("dict[str, Any]", self._c.request(
-            "POST", f"/v1/browsers/{_resource_id_segment(browser_id, 'browser id')}/resume", json={}, timeout=_BROWSER_WAIT_S))
+            "POST", f"/v1/browsers/{_resource_id_segment(browser_id, 'browser id')}/resume", json={}, timeout=_browser_wait(self._c)))
 
     def delete(self, browser_id: str) -> dict[str, Any]:
         """Deletes the profile permanently."""

@@ -41,7 +41,7 @@ from . import (
     _atomic_route_missing,
     _attach_idempotency_key,
     _compact,
-    _BROWSER_WAIT_S,
+    _browser_wait,
     serialize_network,
     _error_from_response,
     _DEFAULT_TIMEOUT,
@@ -561,7 +561,7 @@ class _AsyncBrowsers:
             "POST", "/v1/browsers",
             json=_compact({"name": name, "idle_timeout_minutes": idle_timeout_minutes, "region": region}),
             headers={"idempotency-key": idempotency_key} if idempotency_key else None,
-            timeout=_BROWSER_WAIT_S))
+            timeout=_browser_wait(self._c)))
 
     async def list(self, limit: Optional[int] = None, offset: Optional[int] = None) -> dict[str, Any]:
         return cast("dict[str, Any]", await self._c.request("GET", "/v1/browsers", query={"limit": limit, "offset": offset}))
@@ -572,12 +572,12 @@ class _AsyncBrowsers:
     async def pause(self, browser_id: str) -> dict[str, Any]:
         """Closes every CDP WebSocket."""
         return cast("dict[str, Any]", await self._c.request(
-            "POST", f"/v1/browsers/{_resource_id_segment(browser_id, 'browser id')}/pause", json={}, timeout=_BROWSER_WAIT_S))
+            "POST", f"/v1/browsers/{_resource_id_segment(browser_id, 'browser id')}/pause", json={}, timeout=_browser_wait(self._c)))
 
     async def resume(self, browser_id: str) -> dict[str, Any]:
         """Returns once CDP is ready again, with a fresh ``cdp_url``."""
         return cast("dict[str, Any]", await self._c.request(
-            "POST", f"/v1/browsers/{_resource_id_segment(browser_id, 'browser id')}/resume", json={}, timeout=_BROWSER_WAIT_S))
+            "POST", f"/v1/browsers/{_resource_id_segment(browser_id, 'browser id')}/resume", json={}, timeout=_browser_wait(self._c)))
 
     async def delete(self, browser_id: str) -> dict[str, Any]:
         """Deletes the profile permanently."""

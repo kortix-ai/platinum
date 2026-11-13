@@ -1166,6 +1166,20 @@ test('events sends limit and before as query params and omits them when unset', 
   expect(calls[1].url.search).toBe('');
 });
 
+test('browser create, pause and resume wait out the server, or longer when the client allows it', async () => {
+  // The server may take ~120 s for the sandbox plus ~90 s for CDP, inside its
+  // 255 s request cap; a client deadline under that turns a slow success into an error.
+  for (const [clientMs, want] of [[60_000, 260_000], [600_000, 600_000]] as const) {
+    const dn = new Platinum({ token: 't', apiUrl: 'http://t', timeoutMs: clientMs });
+    const seen: (number | undefined)[] = [];
+    (dn as any).request = async (_m: string, _p: string, _b: unknown, o?: { timeoutMs?: number }) => { seen.push(o?.timeoutMs); return {}; };
+    await dn.browsers.create();
+    await dn.browsers.pause('brw_1');
+    await dn.browsers.resume('brw_1');
+    expect(seen).toEqual([want, want, want]);
+  }
+});
+
 test('browsers namespace sends method, path, body and the idempotency header', async () => {
   const b = { id: 'brw_1', name: 'x', status: 'running', cdp_url: 'wss://u/?t=k', cdp_url_expires_at: 'z' };
   const { dn, calls } = client(() => json(200, b));
