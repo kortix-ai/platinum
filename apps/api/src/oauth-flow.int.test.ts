@@ -97,7 +97,7 @@ describe('agent OAuth flow', () => {
         scope: 'openid profile offline_access sandboxes:read',
       }),
     });
-    expect(registration.status).toBe(200);
+    expect(registration.status).toBe(201);
     const registered = await registration.json() as any;
     expect(registered.client_id).toBeString();
     expect(registered.client_secret).toBeUndefined();

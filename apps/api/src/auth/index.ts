@@ -9,7 +9,7 @@
 // No external SaaS dependency — the Better-Auth.com dashboard is OPTIONAL
 // (it's an analytics overlay; the library runs fully standalone).
 
-import { configuredTrustedOrigins } from '../publicUrl';
+import { baseTrustedOrigins, configuredTrustedOrigins } from '../publicUrl';
 import { betterAuth } from 'better-auth';
 import { drizzleAdapter } from 'better-auth/adapters/drizzle';
 import { organization, admin, bearer, jwt } from 'better-auth/plugins';
@@ -76,36 +76,16 @@ const SECRET = process.env.PT_BAUTH_SECRET
         ? (() => { throw new Error('PT_BAUTH_SECRET unset in production'); })()
         : 'dev_bauth_secret_change_me_in_prod_please_xxxxxxxxxxxxxxxxxxxx');
 
-// Trusted origins — browser apps that may call /api/auth/* and receive
-// the session cookie. Add new dashboard hosts here.
-export const TRUSTED_ORIGINS = [
-  'https://platinum.dev',
-  'https://api.platinum.dev',
-  // Every platinum.dev subdomain, which is what makes PREVIEW deployments able
-  // to sign in. Better Auth ≥1.6 matches a pattern containing '*' via
-  // wildcardMatch (see auth/trusted-origins.mjs), so this is one entry rather
-  // than a list someone has to extend per preview.
-  //
-  // Scoped to OUR apex on purpose. The tempting fix when a preview shows
-  // "Invalid origin" is to trust the host it happens to be on — but a preview
-  // lives on a Vercel-assigned domain, and trusting that pattern would trust
-  // every app on it. A single '*' too far here hands any site on that domain a
-  // session cookie.
-  //
-  // NOTE this is necessary but not sufficient: PT_COOKIE_DOMAIN is
-  // '.platinum.dev', so a preview served from any OTHER apex cannot hold the
-  // session cookie no matter what is trusted here. Previews must be served
-  // from a platinum.dev subdomain.
-  //
-  // EXCEPT sandbox previews (M4): `*` matches across dots, so this entry also
-  // covered <port>-<id>.<region>.sbx.platinum.dev and <slug>.apps.sbx…, which
-  // serve tenant code. They are taken back out per request, never by editing
-  // this pattern (sandboxOrigins.ts, wired in below as trustedOrigins).
-  'https://*.platinum.dev',
-  'http://localhost:3000',
-  'http://localhost:5173',
-  ...(process.env.PT_AUTH_TRUSTED_ORIGINS?.split(',').map(s => s.trim()).filter(Boolean) ?? []),
-];
+// Trusted origins: browser apps that may call /api/auth/* and receive the
+// session cookie. Local dev servers, PT_AUTH_TRUSTED_ORIGINS, and this control
+// plane's own public URLs. No deployment's domain is built in.
+//
+// A '*' pattern is allowed (Better Auth >=1.6 matches it with wildcardMatch).
+// Scope one to an apex you control: trusting a shared hosting domain hands every
+// app on it a session. `*` matches across dots, so a wildcard also covers sandbox
+// previews on that apex; those serve tenant code and are taken back out per
+// request (sandboxOrigins.ts, wired in below as trustedOrigins).
+export const TRUSTED_ORIGINS = baseTrustedOrigins();
 // A self-hosted control plane's own app and API origins, when not already listed.
 TRUSTED_ORIGINS.push(...configuredTrustedOrigins(TRUSTED_ORIGINS));
 
@@ -348,6 +328,9 @@ export const auth = betterAuth({
       oauthAccessToken:  schema.bauthOAuthAccessToken,
       oauthConsent:      schema.bauthOAuthConsent,
       jwks:              schema.bauthJwks,
+      oauthResource:        schema.bauthOAuthResource,
+      oauthClientResource:  schema.bauthOAuthClientResource,
+      oauthClientAssertion: schema.bauthOAuthClientAssertion,
     },
   })),
 
@@ -1050,12 +1033,21 @@ export const auth = betterAuth({
       loginPage: `${BASE_URL}/oauth/login`,
       consentPage: `${BASE_URL}/oauth/consent`,
       scopes: [...OAUTH_SUPPORTED_SCOPES],
-      validAudiences: [oauthResource(), `${oauthResource()}/mcp`],
+      // The two audiences a token may name. Seeded into bauth_oauth_resource
+      // at boot (insert-only). Every client may request either, as before:
+      // per-client resource links are not kept, so enforcement stays off.
+      resources: [oauthResource(), `${oauthResource()}/mcp`],
+      enforcePerClientResources: false,
       grantTypes: ['authorization_code', 'refresh_token'],
       accessTokenExpiresIn: 15 * 60,
       refreshTokenExpiresIn: 30 * 24 * 60 * 60,
       allowDynamicClientRegistration: true,
       allowUnauthenticatedClientRegistration: true,
+      // Agents register without application_type and with a loopback http or
+      // custom-scheme callback (RFC 8252). The provider's default reads a
+      // missing type as `web`, which accepts only https and refuses them;
+      // `infer` registers those as `native`. A type the client sends is kept.
+      clientRegistrationDefaultApplicationType: 'infer',
       clientRegistrationDefaultScopes: ['openid', 'profile', 'email'],
       clientRegistrationAllowedScopes: [...OAUTH_SUPPORTED_SCOPES],
       storeClientSecret: 'hashed',
@@ -1085,8 +1077,8 @@ export const auth = betterAuth({
           return orgId;
         },
       },
-      customAccessTokenClaims: async ({ user, referenceId, resource }) => {
-        if (!resource) return {};
+      customAccessTokenClaims: async ({ user, referenceId, resources }) => {
+        if (!resources?.length) return {};
         if (!user?.id || !referenceId) {
           throw new APIError('FORBIDDEN', { message: 'API access requires an active organization.' });
         }
@@ -1102,10 +1094,6 @@ export const auth = betterAuth({
       advertisedMetadata: {
         scopes_supported: [...OAUTH_SUPPORTED_SCOPES],
         claims_supported: ['sub', 'iss', 'aud', 'exp', 'iat', 'sid', 'scope', 'azp', 'org_id'],
-      },
-      silenceWarnings: {
-        oauthAuthServerConfig: true,
-        openidConfig: true,
       },
     }),
 
@@ -1247,6 +1235,40 @@ export async function reconcileAdminEmails(): Promise<void> {
   } catch (e: any) {
     console.warn('[bauth] reconcileAdminEmails failed:', e?.message);
   }
+}
+
+export type ConfirmAdminResult =
+  | { ok: true; email: string; userId: string }
+  | { ok: false; code: 'not_listed' | 'no_account' | 'password_mismatch' };
+
+// Operator path to a proven admin address when no mail can prove it: an install
+// with no email provider and no Google sign-in has no verification link to
+// follow, so its listed address could never become admin.
+//
+// The caller (POST /internal/admin/admin-emails/confirm) already holds operator
+// credentials. Listing alone is not enough: anyone may register a listed
+// address, so whoever signed up first would win. The account's own password is
+// what ties it to the operator: a squatter's account was made with another
+// password and is refused. Only PT_ADMIN_EMAILS addresses qualify, so this can
+// never mint an admin the env did not name. The role itself still comes from
+// reconcileAdminEmails, the same rule every other path uses.
+export async function confirmAdminEmail(rawEmail: string, password: string): Promise<ConfirmAdminResult> {
+  const email = rawEmail.trim().toLowerCase();
+  const listed = (process.env.PT_ADMIN_EMAILS ?? '')
+    .toLowerCase().split(',').map((s) => s.trim()).filter(Boolean);
+  if (!email || !listed.includes(email)) return { ok: false, code: 'not_listed' };
+  const [user] = await dbGlobal.select({ id: schema.bauthUser.id }).from(schema.bauthUser)
+    .where(eq(sql`lower(${schema.bauthUser.email})`, email)).limit(1);
+  if (!user) return { ok: false, code: 'no_account' };
+  const [acct] = await dbGlobal.select({ password: schema.bauthAccount.password }).from(schema.bauthAccount)
+    .where(and(eq(schema.bauthAccount.userId, user.id), eq(schema.bauthAccount.providerId, 'credential')))
+    .limit(1);
+  // @ts-ignore — Bun-only API
+  const match = !!acct?.password && await Bun.password.verify(password, acct.password).catch(() => false);
+  if (!match) return { ok: false, code: 'password_mismatch' };
+  await dbGlobal.update(schema.bauthUser).set({ emailVerified: true }).where(eq(schema.bauthUser.id, user.id));
+  await reconcileAdminEmails();
+  return { ok: true, email, userId: user.id };
 }
 
 export type Auth = typeof auth;

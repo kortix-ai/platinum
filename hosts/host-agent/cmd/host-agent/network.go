@@ -467,6 +467,12 @@ func clearEgressZombie(tapName string) {
 	// referenced chain (it fails silently), which would leak both the jump and the
 	// chain and let a recycled IP inherit a dead sandbox's egress policy.
 	chain := egressChainName(tapName)
+	if tryEgressChainAbsent(chain) {
+		// The kernel cannot have live jumps to a nonexistent chain. Stop has
+		// normally already removed it; still release any independent proxy state.
+		releaseEgressProxyStateByTap(tapName)
+		return
+	}
 	removeEgressJumps(chain)
 	// `nft delete chain` commits a ruleset transaction (~13 ms) even for an absent
 	// chain, which is every TAP without an egress policy and every resume (the

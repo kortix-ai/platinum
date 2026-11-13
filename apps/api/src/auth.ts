@@ -4,8 +4,8 @@
 //                            Bearer <session-token>) — set by /api/auth/sign-in/*
 //   2. API key header       (`Authorization: Bearer pt_live_…`) — minted
 //                            via the api-keys route (programmatic clients)
-//   3. ADMIN_TOKEN env      — ops super-admin bypass; refuses to use the
-//                            dev default in PT_PRODUCTION mode.
+//   3. ADMIN_TOKEN env      — ops super-admin bypass; the CP refuses to
+//                            start with it unset or a published placeholder.
 //   4. Host bootstrap token (`htok_…`) — single-use, short-lived, lets a
 //                            fresh sandbox host self-register without
 //                            SSH-pasting ADMIN_TOKEN into systemd.
@@ -26,6 +26,8 @@ import { isOrgTombstoned } from './orgTombstone';
 import { getOrgSuspension } from './orgSuspension';
 import { prefetchSandboxRegion } from './crossRegionProxy';
 import { prefetchSandboxStartOpening } from './sandboxStartOpening';
+import { prefetchSandboxListOpening } from './sandboxListOpening';
+import { prefetchSandboxGetOpening } from './sandboxGetOpening';
 import { prefetchSandboxCreateOpening } from './sandboxCreateOpening';
 import { cached, cachedPositive, evict, evictPrefix, authCacheKey, TTL_SESSION_MS, SESSION_CACHE_ENABLED } from './authCache';
 import { ulid } from 'ulid';
@@ -34,6 +36,7 @@ import { withAuthSlot, AuthUnavailableError, type AuthLane } from './authSemapho
 import { isInfrastructureDbError } from './dbErrors';
 import { oauthIssuer, oauthResource, platinumScopesFromOAuth } from './oauth';
 import { clientIp } from './rateLimit';
+import { resolveAdminToken } from './bootSecrets';
 
 // Constant-time string compare — avoids leaking how many leading bytes matched
 // via response timing (relevant for the static ADMIN_TOKEN, which is compared
@@ -44,11 +47,9 @@ function ctEq(a: string, b: string): boolean {
   return ba.length === bb.length && timingSafeEqual(ba, bb);
 }
 
-const DEFAULT_ADMIN_TOKEN = 'dev_admin_token_change_me';
-const ADMIN_TOKEN = process.env.ADMIN_TOKEN ?? DEFAULT_ADMIN_TOKEN;
-if (process.env.PT_PRODUCTION === '1' && ADMIN_TOKEN === DEFAULT_ADMIN_TOKEN) {
-  throw new Error('refusing to start: ADMIN_TOKEN is the dev default but PT_PRODUCTION=1 — generate a real token (openssl rand -hex 32) and set it in the systemd unit');
-}
+// Throws (the CP refuses to start) when ADMIN_TOKEN is unset or a published
+// placeholder, except on a local dev/test process (bootSecrets.ts).
+const ADMIN_TOKEN = resolveAdminToken();
 
 // The admin org owns the host-agent's api key (hosts.ts mints it there),
 // every ADMIN_TOKEN-created resource, and the admin-token audit trail — so
@@ -490,6 +491,8 @@ async function authenticateInner(token: string, lane: AuthLane, write = false, r
       if (req) {
         prefetchSandboxRegion(req);
         prefetchSandboxStartOpening(req, key.orgId);
+        prefetchSandboxListOpening(req, key.orgId, scopes.length ? scopes : ['*']);
+        prefetchSandboxGetOpening(req, key.orgId);
         prefetchSandboxCreateOpening(req, key.orgId, scopes.length ? scopes : ['*'], key.id);
       }
       const [tombstoned] = await Promise.all([isOrgTombstoned(key.orgId), write ? getOrgSuspension(key.orgId) : null]);
@@ -593,7 +596,7 @@ async function authenticateOAuthAccessToken(token: string): Promise<AuthCtx | nu
   if (token.split('.').length !== 3) return null;
   try {
     const { auth } = await import('./auth/index');
-    const verify = oauthProviderResourceClient(auth).getActions().verifyAccessToken;
+    const verify = oauthProviderResourceClient(auth).getActions().verifyBearerToken;
     const resource = oauthResource();
     const payload = await verify(token, {
       jwksUrl: `${oauthIssuer()}/api/auth/jwks`,

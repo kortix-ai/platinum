@@ -6,7 +6,7 @@ import { test, expect, describe, afterEach } from 'bun:test';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import {
-  configuredTrustedOrigins, discoveryApiUrl, publicApiUrl, publicApiUrlForHost, publicAppOrigin,
+  baseTrustedOrigins, configuredTrustedOrigins, discoveryApiUrl, publicApiUrl, publicApiUrlForHost, publicAppOrigin,
 } from './publicUrl';
 import { oauthIssuer, oauthResource } from './oauth';
 
@@ -34,6 +34,17 @@ describe('env unset: today\'s exact strings', () => {
     env({ PT_PRODUCTION: '1' });
     expect(oauthIssuer()).toBe('https://api.platinum.dev');
     expect(oauthResource()).toBe('https://api.platinum.dev');
+  });
+});
+
+describe('baseTrustedOrigins', () => {
+  test('no deployment\'s domain is built in', () => {
+    expect(baseTrustedOrigins({})).toEqual(['http://localhost:3000', 'http://localhost:5173']);
+  });
+
+  test('PT_AUTH_TRUSTED_ORIGINS is split and trimmed, wildcards kept', () => {
+    expect(baseTrustedOrigins({ PT_AUTH_TRUSTED_ORIGINS: 'https://a.example, https://*.b.example,' }))
+      .toEqual(['http://localhost:3000', 'http://localhost:5173', 'https://a.example', 'https://*.b.example']);
   });
 });
 

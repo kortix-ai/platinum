@@ -12,6 +12,9 @@ import { K, setConfig } from '../config';
 import { newCommitId, newVolumeId } from './paths';
 import { newReplicaId } from './nodeReplicas';
 import { VOL_V_REPLICA_SYNC, VOL_V_SEQ_STREAM } from './meta';
+import { objectStorageForFile } from '../test/objectStorage';
+// Volumes follow object storage; a placeholder bucket turns them on.
+objectStorageForFile();
 
 const pg = intPg();
 const FP = 'e'.repeat(64);
@@ -19,7 +22,7 @@ const sha = (c: string) => c.repeat(64).slice(0, 64);
 let ORG = '', hostA = '', hostB = '', hostC = '', tpl = '';
 const volIds: string[] = [];
 const sbxIds: string[] = [];
-const FLAGS = [K.VOLUMES_ENABLED, K.VOL_V1_ENABLED, K.VOL_NODE_SHARE, K.VOL_NODE_SHARE_XNODE, K.VOL_SEQ_STREAM] as const;
+const FLAGS = [K.VOL_NODE_SHARE, K.VOL_NODE_SHARE_XNODE, K.VOL_SEQ_STREAM] as const;
 let flagsBefore: Array<{ key: string; value: unknown }> = [];
 
 let n = 0;

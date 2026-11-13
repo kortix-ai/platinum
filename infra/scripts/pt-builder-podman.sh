@@ -70,6 +70,10 @@ mountpoint -q "$home" || die "$home is not mounted (its image store would land o
 command -v newuidmap >/dev/null && command -v newgidmap >/dev/null || die "no newuidmap/newgidmap (apt-get install uidmap)"
 # /run is a tmpfs: tmpfiles.d recreates this at boot; recreate it here too.
 [ -d "$rundir" ] || install -d -m 0700 -o "$user" -g "$user" "$rundir"
+# rootless_storage_path and TMPDIR: podman stats both before it does anything.
+{ [ -d "$home/storage" ] && [ -d "$home/tmp" ]; } \
+  || install -d -m 0700 -o "$user" -g "$user" "$home/storage" "$home/tmp" \
+  || die "cannot create $home/storage and $home/tmp"
 # podman re-execs itself into its user namespace and fails if it cannot chdir
 # back to a cwd pt-builder may not enter (root's, a 0750 home). Every path the
 # callers pass is absolute.

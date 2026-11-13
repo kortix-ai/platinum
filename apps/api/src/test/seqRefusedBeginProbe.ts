@@ -48,7 +48,7 @@ const { newVolumeId } = await import('../vol/paths');
 const { newReplicaId } = await import('../vol/nodeReplicas');
 const { createSeqPump } = await import('../vol/seqPump');
 
-for (const k of [K.VOLUMES_ENABLED, K.VOL_V1_ENABLED, K.VOL_NODE_SHARE, K.VOL_NODE_SHARE_XNODE, K.VOL_SEQ_STREAM]) await setConfig(k, true, 'seqRefusedBeginProbe');
+for (const k of [K.VOL_NODE_SHARE, K.VOL_NODE_SHARE_XNODE, K.VOL_SEQ_STREAM]) await setConfig(k, true, 'seqRefusedBeginProbe');
 const ORG = await makeOrg(pg);
 const hostA = await makeHost(pg, { state: 'ready', unarchiveRefsV: 1 });
 const hostB = await makeHost(pg, { state: 'ready', unarchiveRefsV: 1 });

@@ -27,12 +27,13 @@ const ChainName = "guard"
 // chain, so the guard is always evaluated first.
 const Priority = -10
 
-// ModeCounter observes without blocking: rules carry a counter and no verdict,
-// so traffic falls through to the chain's accept policy. ModeDrop enforces by
-// discarding. ModeReject enforces too, but answers at once with ICMP port
-// unreachable: a tenant SDK probing a metadata address (boto3's credential
-// chain, the GCP client) then fails in microseconds instead of waiting out its
-// connect timeout, so enforcing adds no start-up latency to a guest.
+// ModeReject is the default: it blocks and answers at once with ICMP port
+// unreachable, so a tenant SDK probing a metadata address (boto3's credential
+// chain, the GCP client) fails in microseconds instead of waiting out its
+// connect timeout, and enforcing adds no start-up latency to a guest. ModeDrop
+// blocks by discarding. ModeCounter observes without blocking (rules carry a
+// counter and no verdict, so traffic falls through to the chain's accept
+// policy); it is an explicit operator opt-out, never a fallback.
 const (
 	ModeCounter = "counter"
 	ModeDrop    = "drop"
@@ -59,18 +60,19 @@ var (
 )
 
 // NormalizeMode maps an operator-supplied mode string onto ModeCounter,
-// ModeDrop or ModeReject. Anything unrecognised (including empty) is
-// ModeCounter, and ok is false so the caller can log it once.
+// ModeDrop or ModeReject. Empty is ModeReject. Anything unrecognised is
+// ModeReject too (a typo must not open the guard), and ok is false so the
+// caller can log it once.
 func NormalizeMode(s string) (mode string, ok bool) {
 	switch strings.ToLower(strings.TrimSpace(s)) {
 	case ModeDrop:
 		return ModeDrop, true
-	case ModeReject:
-		return ModeReject, true
-	case "", ModeCounter:
+	case ModeCounter:
 		return ModeCounter, true
+	case "", ModeReject:
+		return ModeReject, true
 	default:
-		return ModeCounter, false
+		return ModeReject, false
 	}
 }
 

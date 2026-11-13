@@ -42,9 +42,11 @@ The `guard` chain in `inet platinum_filter` matches guest traffic to link-local 
 
 | `PT_EGRESS_GUARD_MODE` | Effect |
 |---|---|
-| `counter` (default) | Counts matches. Traffic passes. |
+| `reject` (default) | Rejects matches at once, so a probe fails fast. |
 | `drop` | Drops matches. |
-| `reject` | Rejects matches at once, so a probe fails fast. |
+| `counter` | Counts matches. Traffic passes. |
+
+The host's own traffic to its metadata endpoint does not pass this chain.
 
 ## Control egress per sandbox
 
@@ -88,11 +90,11 @@ Each host publishes its certificate to `POST /internal/hosts/:id/vsock-cert` at 
 An exposed port is served by the edge proxy on the sandbox's host, at a hostname of the form `<port>-<short sandbox id>.<preview domain>`.
 
 - **Token.** Private ports need an HMAC token signed with `EDGE_HMAC_SECRET`. It is sent as `?t=`, or in the `x-pt-preview-token` or `x-pt-token` header.
-- **Route hint.** The control plane can attach a route hint signed with `EDGE_HINT_SECRET`, which lets the edge skip a database lookup.
+- **Route hint.** The control plane attaches a route hint signed with `EDGE_HINT_SECRET`, or, when that is unset, with a key both ends derive from `EDGE_HMAC_SECRET`. A valid hint lets the edge skip its database lookup. Without one, the edge looks the route up in Postgres, and a lookup that takes longer than `EDGE_DB_LOOKUP_TIMEOUT_MS` (1.5 s) answers `503` with `x-pt-edge-verdict: route-lookup-unavailable`.
 - **Revocation.** The edge proxy polls revoked tokens from Postgres every 30 seconds.
 - **Peer gate.** `EDGE_PEER_GATE=enforce` refuses peers outside `EDGE_TRUSTED_PEERS`. Unset, any peer may reach port `80`.
 
-`EDGE_HMAC_SECRET` and `EDGE_HINT_SECRET` must match on the control plane and every edge proxy.
+`EDGE_HMAC_SECRET` and `EDGE_HINT_SECRET` (when set) must match on the control plane and every edge proxy. The control plane's edge probe reports an edge that refuses its hints as the host event `edge_hints_refused`.
 
 ## Ports
 
@@ -108,6 +110,6 @@ An exposed port is served by the edge proxy on the sandbox's host, at a hostname
 - Two VMs on one host cannot reach each other over the bridge, even in the same organization.
 - No exec or file path exists over TCP, from the bridge or from the internet.
 - Domain filtering does not decrypt traffic. Only a destination with a transform rule is terminated.
-- Metadata endpoints are not blocked until you set `PT_EGRESS_GUARD_MODE`.
+- Guests cannot reach metadata endpoints unless you set `PT_EGRESS_GUARD_MODE=counter`.
 
 See also: [Security model](security.md) · [Components](components.md)

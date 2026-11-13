@@ -143,6 +143,12 @@ process.env.PT_DB_POOL_MONITOR ??= '0';
 // two of three full runs at 60 ms on the bench (2026-11-09). Recycling guards
 // prod's plan cache and write-dead backends; a count needs neither.
 process.env.PT_DB_REQUEST_LIFETIME_S ??= '3600';
+// Volumes follow object storage, as on prod. A placeholder bucket: the counted
+// routes make no object call, and a stray one fails at once.
+process.env.PT_S3_BUCKET ??= 'cprt';
+process.env.PT_S3_ENDPOINT ??= 'http://127.0.0.1:1';
+process.env.PT_S3_ACCESS_KEY ??= 'cprt';
+process.env.PT_S3_SECRET_KEY ??= 'cprt';
 const HOST_DC = process.env.CPRT_HOST_DC ?? 'fr-par';
 
 // A stand-in volume gateway for sub_path mounts. A create stats each mount's
@@ -399,8 +405,6 @@ const PROD_APP_CONFIG: Record<string, unknown> = {
   'flags.webhook_secret_aad': true,
   'flags.cell_runtime_enabled': true,
   'flags.tier_auto_upgrade': true,
-  'flags.volumes_enabled': true,
-  'flags.vol_v1_enabled': true,
   'flags.vol_root_volume_enabled': true,
   'flags.shared_volumes_enabled': true,
   'flags.shared_volume_creation_enabled': true,

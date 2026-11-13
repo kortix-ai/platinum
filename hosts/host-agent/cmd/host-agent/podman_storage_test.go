@@ -43,4 +43,13 @@ func TestEnsurePodmanStorage(t *testing.T) {
 	if dropIn, _ := os.ReadFile(podmanTmpDirDropIn); string(dropIn) != podmanTmpDirDropInBody() {
 		t.Fatalf("stale staging drop-in was not rewritten:\n%s", dropIn)
 	}
+
+	// A re-created data volume under an unchanged drop-in: the dir comes back.
+	if err := os.RemoveAll(podmanTmpDirPath()); err != nil {
+		t.Fatal(err)
+	}
+	ensurePodmanStorage()
+	if st, err := os.Stat(podmanTmpDirPath()); err != nil || !st.IsDir() {
+		t.Fatalf("podman-tmp not recreated: %v", err)
+	}
 }

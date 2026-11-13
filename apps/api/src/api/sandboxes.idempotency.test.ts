@@ -116,6 +116,15 @@ const actualAudit = await import('../audit');
 mock.module('../audit', () => ({
   ...actualAudit,
   audit: async (_c: any, action: string) => { auditActions.push(action); },
+  // enqueueSpawnAndCommit above models dispatch, not the driver's terminal
+  // send/Sync. Its stub never drains setCommitTail's replies. Model the audit
+  // collaborator here too, retaining every route-level action/count assertion.
+  // Real durability, fallback and replay/duplicate audit behavior are exercised
+  // against PostgreSQL in createAuditTail.int.test.ts and db/commitTail.int.test.ts.
+  createAuditTail: () => ({
+    token: 'test-audit-tail', query: {},
+    finish: async () => { auditActions.push('sandbox.create'); },
+  }),
 }));
 
 let createEnabled = true;

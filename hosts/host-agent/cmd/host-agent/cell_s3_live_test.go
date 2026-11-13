@@ -21,14 +21,17 @@ package main
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"encoding/xml"
 	"fmt"
 	"io"
+	stdlog "log"
 	"net"
 	"net/http"
 	"net/url"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"sort"
 	"strings"
 	"sync"
@@ -58,7 +61,7 @@ func TestCellS3LiveThroughRealCelld(t *testing.T) {
 	if org == "" {
 		org = liveOrg(t, cfg, fmt.Sprintf("live_%d", time.Now().UnixNano()))
 	}
-	t.Logf("org prefix under test: %s", cellS3Prefix(org))
+	t.Logf("org prefix under test: %s", cellS3Prefix(tf(org)))
 
 	resetCellS3(t)
 	g := &cellS3Gateway{config: cfg, client: &http.Client{Timeout: 2 * time.Minute}}
@@ -72,7 +75,7 @@ func TestCellS3LiveThroughRealCelld(t *testing.T) {
 	endpoint := "http://" + ln.Addr().String()
 
 	// No source binding: celld connects over loopback here, not from a guest.
-	id, err := mintCellS3Identity("sbx_live", org, "")
+	id, err := mintCellS3Identity("sbx_live", org, testCellWorker, "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -86,7 +89,7 @@ func TestCellS3LiveThroughRealCelld(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, celldBin,
-		"--bucket", "s3://"+cfg.Bucket,
+		"--bucket", cellWorkerBucket(cfg.Bucket, tf(org)),
 		"--endpoint", endpoint,
 		"--region", cfg.Region,
 		"--listen", "127.0.0.1:18099")
@@ -108,7 +111,12 @@ func TestCellS3LiveThroughRealCelld(t *testing.T) {
 	// Reaching a missing deployment is SUCCESS for this probe: it means the
 	// storage probe passed, credentials resolved, and the only thing absent is
 	// an application — which this test never deploys.
-	ok := strings.Contains(log, "deploy/current.json") ||
+	//
+	// celld 0.6 does not exit there: it logs `awaiting_initial_deployment` and
+	// waits for `celld deploy`, so the run ends at the context deadline. The
+	// line is the success signal; v0.3.0's markers stay for an older binary.
+	ok := strings.Contains(log, "awaiting_initial_deployment") ||
+		strings.Contains(log, "deploy/current.json") ||
 		strings.Contains(log, "no such key") ||
 		strings.Contains(log, "listening")
 	if !ok {
@@ -138,7 +146,7 @@ func TestCellS3LiveLatencyOverhead(t *testing.T) {
 		fmt.Sscanf(v, "%d", &n)
 	}
 	org := liveOrg(t, cfg, fmt.Sprintf("lat_%d", time.Now().UnixNano()))
-	t.Cleanup(func() { t.Logf("prefix to clean: %s", cellS3Prefix(org)) })
+	t.Cleanup(func() { t.Logf("prefix to clean: %s", cellS3Prefix(tf(org))) })
 
 	resetCellS3(t)
 	g := &cellS3Gateway{config: cfg, client: &http.Client{Timeout: 2 * time.Minute}}
@@ -149,7 +157,7 @@ func TestCellS3LiveLatencyOverhead(t *testing.T) {
 	srv := &http.Server{Handler: g, ReadHeaderTimeout: 5 * time.Second}
 	go func() { _ = srv.Serve(ln) }()
 	t.Cleanup(func() { _ = srv.Shutdown(context.Background()) })
-	id, err := mintCellS3Identity("sbx_lat", org, "")
+	id, err := mintCellS3Identity("sbx_lat", org, testCellWorker, "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -162,10 +170,10 @@ func TestCellS3LiveLatencyOverhead(t *testing.T) {
 	}
 
 	direct := runLatencySamples(t, n, func(i int) (int, error) {
-		return putDirectToProvider(cfg, fmt.Sprintf("%slat/direct-%d", cellS3Prefix(org), i), payload)
+		return putDirectToProvider(cfg, fmt.Sprintf("%slat/direct-%d", cellS3Prefix(tf(org)), i), payload)
 	})
 	viaGw := runLatencySamples(t, n, func(i int) (int, error) {
-		return putThroughGateway(t, ln.Addr().String(), id, cfg, fmt.Sprintf("lat/gw-%d", i), payload)
+		return putThroughGateway(t, ln.Addr().String(), id, cfg, gk(fmt.Sprintf("lat/gw-%d", i)), payload)
 	})
 
 	t.Logf("PUT %d KiB x %d", len(payload)>>10, n)
@@ -258,7 +266,10 @@ func putThroughGateway(t *testing.T, addr string, id *cellS3Identity, cfg cellS3
 // to go away.
 func liveOrg(t *testing.T, cfg cellS3Config, name string) string {
 	t.Helper()
-	t.Cleanup(func() { livePurgePrefix(t, cfg, cellS3Prefix(name)) })
+	// The whole ORG prefix, not one fleet folder: a test may run several
+	// Workers under one live org (TestCellS3LiveFleetFence does), and every one
+	// of their folders is under it.
+	t.Cleanup(func() { livePurgePrefix(t, cfg, cellS3OrgPrefixRoot+"/"+name+"/") })
 	return name
 }
 
@@ -362,14 +373,14 @@ func TestCellS3LiveDeleteObjects(t *testing.T) {
 	srv := &http.Server{Handler: g, ReadHeaderTimeout: 5 * time.Second}
 	go func() { _ = srv.Serve(ln) }()
 	t.Cleanup(func() { _ = srv.Shutdown(context.Background()) })
-	id, err := mintCellS3Identity("sbx_del", org, "")
+	id, err := mintCellS3Identity("sbx_del", org, testCellWorker, "")
 	if err != nil {
 		t.Fatal(err)
 	}
 	addr := ln.Addr().String()
 
 	// The shape a Worker folder gives the keys: workers/<name>/r2/<bucket>/...
-	keys := []string{"workers/w1/r2/parity-r2/one", "workers/w1/r2/parity-r2/two"}
+	keys := []string{gk("r2/parity-r2/one"), gk("r2/parity-r2/two")}
 	for _, k := range keys {
 		if code, err := putThroughGateway(t, addr, id, cfg, k, []byte("x")); err != nil || code != 200 {
 			t.Fatalf("PUT %q: %d %v", k, code, err)
@@ -425,7 +436,7 @@ func TestCellS3LiveDeleteObjects(t *testing.T) {
 		if !strings.HasPrefix(u, "http") {
 			u = "https://" + u
 		}
-		scoped, _ := cellS3ScopeKey(org, k)
+		scoped, _ := cellS3ScopeKey(tf(org), k)
 		hr, _ := http.NewRequest(http.MethodHead, u+"/"+cfg.Bucket+"/"+(&url.URL{Path: scoped}).EscapedPath(), nil)
 		hr.Header.Set("X-Amz-Content-Sha256", "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855")
 		signer.SignV4(*hr, cfg.AccessKey, cfg.SecretKey, "", cfg.Region)
@@ -472,7 +483,7 @@ func TestCellS3LiveThroughputOverhead(t *testing.T) {
 	srv := &http.Server{Handler: g, ReadHeaderTimeout: 5 * time.Second}
 	go func() { _ = srv.Serve(ln) }()
 	t.Cleanup(func() { _ = srv.Shutdown(context.Background()) })
-	id, err := mintCellS3Identity("sbx_thr", org, "")
+	id, err := mintCellS3Identity("sbx_thr", org, testCellWorker, "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -517,9 +528,414 @@ func TestCellS3LiveThroughputOverhead(t *testing.T) {
 		}
 	}
 	run("direct", func(i int) (int, error) {
-		return putDirectToProvider(cfg, fmt.Sprintf("%sthr/direct-%d", cellS3Prefix(org), i), part)
+		return putDirectToProvider(cfg, fmt.Sprintf("%sthr/direct-%d", cellS3Prefix(tf(org)), i), part)
 	})
 	run("gateway", func(i int) (int, error) {
-		return putThroughGateway(t, ln.Addr().String(), id, cfg, fmt.Sprintf("thr/gw-%d", i), part)
+		return putThroughGateway(t, ln.Addr().String(), id, cfg, gk(fmt.Sprintf("thr/gw-%d", i)), part)
 	})
+}
+
+// liveGuestDo sends one request through the gateway signed as a guest would
+// sign it, and returns the status and body.
+func liveGuestDo(t *testing.T, addr string, id *cellS3Identity, cfg cellS3Config, method, pathAndQuery string, body []byte) (int, string) {
+	t.Helper()
+	req, err := http.NewRequest(method, "http://"+addr+"/"+cfg.Bucket+pathAndQuery, bytes.NewReader(body))
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.ContentLength = int64(len(body))
+	if method == http.MethodPost {
+		req.Header.Set("Content-Type", "application/xml")
+	}
+	req.Header.Set("X-Amz-Content-Sha256", "UNSIGNED-PAYLOAD")
+	signer.SignV4(*req, id.AccessKey, id.SecretKey, "", cfg.Region)
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	b, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	return resp.StatusCode, string(b)
+}
+
+// liveProviderStatus HEADs a key straight at the provider with the host's own
+// credential — the ground truth the gateway cannot fake.
+func liveProviderStatus(t *testing.T, cfg cellS3Config, key string) int {
+	t.Helper()
+	u := strings.TrimRight(cfg.Endpoint, "/")
+	if !strings.HasPrefix(u, "http") {
+		u = "https://" + u
+	}
+	hr, _ := http.NewRequest(http.MethodHead, u+"/"+cfg.Bucket+"/"+(&url.URL{Path: key}).EscapedPath(), nil)
+	hr.Header.Set("X-Amz-Content-Sha256", "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855")
+	signer.SignV4(*hr, cfg.AccessKey, cfg.SecretKey, "", cfg.Region)
+	r, err := http.DefaultClient.Do(hr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r.Body.Close()
+	return r.StatusCode
+}
+
+// TestCellS3LiveFleetFence: two Workers of ONE org, against the real provider.
+// Worker B's cell holds a valid credential of its own and goes after every part
+// of Worker A's fleet that celld's security model calls the root of authority:
+// the peer-auth secret, the deploy pointer, the listing, deletes. Nothing may
+// reach the provider, and the provider is then asked directly whether A's
+// objects are intact and B's write never landed.
+func TestCellS3LiveFleetFence(t *testing.T) {
+	if os.Getenv("PT_CELL_LIVE") != "1" {
+		t.Skip("live probe: set PT_CELL_LIVE=1 with PT_S3_* in the environment")
+	}
+	cfg := cellS3ConfigFromEnv()
+	if cfg.Bucket == "" || cfg.AccessKey == "" {
+		t.Fatal("PT_S3_* required")
+	}
+	org := liveOrg(t, cfg, fmt.Sprintf("fence_%d", time.Now().UnixNano()))
+	resetCellS3(t)
+	g := &cellS3Gateway{config: cfg, client: &http.Client{Timeout: 2 * time.Minute}}
+	ln, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := &http.Server{Handler: g, ReadHeaderTimeout: 5 * time.Second}
+	go func() { _ = srv.Serve(ln) }()
+	t.Cleanup(func() { _ = srv.Shutdown(context.Background()) })
+	addr := ln.Addr().String()
+
+	a, err := mintCellS3Identity("sbx_fence_a", org, "shop", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, err := mintCellS3Identity("sbx_fence_b", org, "shop-evil", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// A writes its fleet secret, as celld does on first start.
+	if code, body := liveGuestDo(t, addr, a, cfg, http.MethodPut, "/workers/shop/fleet/peer-auth.json", []byte("secret-A")); code != 200 {
+		t.Fatalf("A could not write its own fleet secret: %d %s", code, body)
+	}
+
+	for _, tc := range []struct{ method, target, body string }{
+		{http.MethodGet, "/workers/shop/fleet/peer-auth.json", ""},
+		{http.MethodHead, "/workers/shop/fleet/peer-auth.json", ""},
+		{http.MethodGet, "/workers/shop-evil/../shop/fleet/peer-auth.json", ""},
+		{http.MethodGet, "/fleet/peer-auth.json", ""},
+		{http.MethodPut, "/workers/shop/deploy/current.json", `{"version":"evil"}`},
+		{http.MethodDelete, "/workers/shop/fleet/peer-auth.json", ""},
+		{http.MethodGet, "/?list-type=2&prefix=workers%2Fshop%2F", ""},
+		{http.MethodGet, "/?list-type=2&prefix=workers%2Fshop", ""}, // partial segment that matches shop-evil too: clamped
+		{http.MethodPost, "/?delete", `<Delete><Object><Key>workers/shop/fleet/peer-auth.json</Key></Object></Delete>`},
+	} {
+		code, body := liveGuestDo(t, addr, b, cfg, tc.method, tc.target, []byte(tc.body))
+		if strings.Contains(tc.target, "prefix=workers%2Fshop&") || strings.HasSuffix(tc.target, "prefix=workers%2Fshop") {
+			// `workers/shop` is a prefix of B's own `workers/shop-evil/`: an
+			// ancestor, answered from B's folder alone.
+			if code != 200 || strings.Contains(body, "workers/shop/") {
+				t.Errorf("B's partial-segment listing: %d, and it must not name A's folder:\n%s", code, body)
+			}
+			continue
+		}
+		if code != http.StatusForbidden {
+			t.Errorf("B %s %s answered %d, want 403: %s", tc.method, tc.target, code, body)
+		}
+	}
+
+	if st := liveProviderStatus(t, cfg, cellS3Prefix(cellS3Fleet{Org: org, Worker: "shop"})+"fleet/peer-auth.json"); st != 200 {
+		t.Fatalf("A's fleet secret is gone at the provider (HEAD %d)", st)
+	}
+	if st := liveProviderStatus(t, cfg, cellS3Prefix(cellS3Fleet{Org: org, Worker: "shop"})+"deploy/current.json"); st != 404 {
+		t.Fatalf("B's deploy write reached A's folder at the provider (HEAD %d)", st)
+	}
+	if code, body := liveGuestDo(t, addr, a, cfg, http.MethodGet, "/workers/shop/fleet/peer-auth.json", nil); code != 200 || body != "secret-A" {
+		t.Fatalf("A can no longer read its own secret: %d %q", code, body)
+	}
+	t.Logf("PASS: a sibling Worker's cell reached nothing of %s's fleet; the provider confirms it", "shop")
+}
+
+// liveProviderKeys lists every key under a prefix straight at the provider,
+// with the host's own credential.
+func liveProviderKeys(t *testing.T, cfg cellS3Config, prefix string) []string {
+	t.Helper()
+	base := strings.TrimRight(cfg.Endpoint, "/")
+	if !strings.HasPrefix(base, "http") {
+		base = "https://" + base
+	}
+	var keys []string
+	token := ""
+	for page := 0; page < 100; page++ {
+		q := url.Values{"list-type": {"2"}, "prefix": {prefix}}
+		if token != "" {
+			q.Set("continuation-token", token)
+		}
+		req, _ := http.NewRequest(http.MethodGet, base+"/"+cfg.Bucket+"?"+q.Encode(), nil)
+		req.Header.Set("X-Amz-Content-Sha256", "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855")
+		signer.SignV4(*req, cfg.AccessKey, cfg.SecretKey, "", cfg.Region)
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		raw, _ := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		var res struct {
+			Contents              []struct{ Key string }
+			IsTruncated           bool
+			NextContinuationToken string
+		}
+		if err := xml.Unmarshal(raw, &res); err != nil {
+			t.Fatalf("provider listing: %v", err)
+		}
+		for _, c := range res.Contents {
+			keys = append(keys, c.Key)
+		}
+		if !res.IsTruncated {
+			break
+		}
+		token = res.NextContinuationToken
+	}
+	return keys
+}
+
+// liveCelldNode runs one celld node through the gateway until the test ends or
+// stop is called. Its combined output is readable while it runs.
+type liveCelldNode struct {
+	cmd  *exec.Cmd
+	mu   sync.Mutex
+	out  bytes.Buffer
+	done chan struct{}
+}
+
+func (n *liveCelldNode) Write(p []byte) (int, error) {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	return n.out.Write(p)
+}
+
+func (n *liveCelldNode) log() string {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	return n.out.String()
+}
+
+func (n *liveCelldNode) stop(t *testing.T) {
+	t.Helper()
+	_ = n.cmd.Process.Signal(os.Interrupt)
+	select {
+	case <-n.done:
+	case <-time.After(45 * time.Second):
+		_ = n.cmd.Process.Kill()
+		<-n.done
+		t.Errorf("celld did not stop on SIGINT within 45 s; killed. Its log:\n%s", n.log())
+	}
+}
+
+func startLiveCelldNode(t *testing.T, bin string, env []string, args ...string) *liveCelldNode {
+	t.Helper()
+	n := &liveCelldNode{done: make(chan struct{})}
+	n.cmd = exec.Command(bin, args...)
+	n.cmd.Env = env
+	n.cmd.Stdout, n.cmd.Stderr = n, n
+	if err := n.cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	go func() { _ = n.cmd.Wait(); close(n.done) }()
+	t.Cleanup(func() {
+		select {
+		case <-n.done:
+		default:
+			_ = n.cmd.Process.Kill()
+			<-n.done
+		}
+	})
+	return n
+}
+
+func freeLoopbackPort(t *testing.T) int {
+	t.Helper()
+	ln, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	return ln.Addr().(*net.TCPAddr).Port
+}
+
+// TestCellS3LiveWorkerInsideTheFleetFence is the whole runtime, inside the fence,
+// against the real provider: real celld boots through the gateway with its
+// bucket rooted at its Worker's folder, a real `celld deploy` publishes a
+// Worker through the same gateway, a Durable Object takes three increments, the
+// node stops, a FRESH node with a new id reads the count back from the bucket,
+// and then the provider is listed directly. Every key celld wrote — deploy,
+// fleet, node leases, cell state, LTX — must be inside
+// orgs/<org>/workers/<worker>/, and the gateway must have refused nothing:
+// celld never needs to leave its fleet's folder, so a fleet fence costs a
+// legitimate Worker nothing.
+//
+// Needs PT_CELLD_BIN (the pinned celld) and esbuild on PATH (for celld deploy).
+func TestCellS3LiveWorkerInsideTheFleetFence(t *testing.T) {
+	if os.Getenv("PT_CELL_LIVE") != "1" {
+		t.Skip("live probe: set PT_CELL_LIVE=1 with PT_S3_* in the environment")
+	}
+	cfg := cellS3ConfigFromEnv()
+	if cfg.Bucket == "" || cfg.AccessKey == "" || cfg.SecretKey == "" || cfg.Endpoint == "" {
+		t.Fatal("PT_S3_* required")
+	}
+	bin := os.Getenv("PT_CELLD_BIN")
+	if bin == "" {
+		bin = "/usr/local/bin/celld"
+	}
+	if _, err := os.Stat(bin); err != nil {
+		t.Skipf("no celld at %s (set PT_CELLD_BIN)", bin)
+	}
+	if _, err := exec.LookPath("esbuild"); err != nil {
+		t.Skip("celld deploy needs esbuild on PATH")
+	}
+
+	// Capture the gateway's own log: a refusal of anything celld sent would
+	// mean the fence costs a legitimate Worker something.
+	var gwLog bytes.Buffer
+	var gwMu sync.Mutex
+	logWriter := writerFunc(func(p []byte) (int, error) { gwMu.Lock(); defer gwMu.Unlock(); return gwLog.Write(p) })
+	restoreLog := swapStdLog(logWriter)
+	t.Cleanup(restoreLog)
+
+	org := liveOrg(t, cfg, fmt.Sprintf("e2e_%d", time.Now().UnixNano()))
+	fleet := cellS3Fleet{Org: org, Worker: "ptcell"}
+	resetCellS3(t)
+	g := &cellS3Gateway{config: cfg, client: &http.Client{Timeout: 2 * time.Minute, Transport: cellS3Transport()}}
+	ln, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := &http.Server{Handler: g, ReadHeaderTimeout: 5 * time.Second}
+	go func() { _ = srv.Serve(ln) }()
+	t.Cleanup(func() { _ = srv.Shutdown(context.Background()) })
+	endpoint := "http://" + ln.Addr().String()
+
+	id, err := mintCellS3Identity("sbx_e2e", org, fleet.Worker, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	bucket := cellWorkerBucket(cfg.Bucket, fleet)
+	base := []string{
+		"PATH=" + os.Getenv("PATH"),
+		"HOME=" + t.TempDir(),
+		"AWS_ACCESS_KEY_ID=" + id.AccessKey,
+		"AWS_SECRET_ACCESS_KEY=" + id.SecretKey,
+		"AWS_REGION=" + cfg.Region,
+	}
+	storage := []string{"--bucket", bucket, "--endpoint", endpoint, "--region", cfg.Region}
+
+	waitFor := func(what string, n *liveCelldNode, d time.Duration, ok func() bool) {
+		t.Helper()
+		deadline := time.Now().Add(d)
+		for time.Now().Before(deadline) {
+			if ok() {
+				return
+			}
+			select {
+			case <-n.done:
+				t.Fatalf("celld exited while waiting for %s:\n%s", what, n.log())
+			case <-time.After(250 * time.Millisecond):
+			}
+		}
+		t.Fatalf("timed out after %s waiting for %s:\n%s", d, what, n.log())
+	}
+	get := func(port int, path string) (int, int) {
+		resp, err := http.Get(fmt.Sprintf("http://127.0.0.1:%d%s", port, path))
+		if err != nil {
+			return 0, -1
+		}
+		defer resp.Body.Close()
+		var v struct{ N int }
+		_ = json.NewDecoder(resp.Body).Decode(&v)
+		return resp.StatusCode, v.N
+	}
+
+	// 1. A node boots through the fence and waits for a deployment.
+	port1 := freeLoopbackPort(t)
+	node1 := startLiveCelldNode(t, bin, append(base, "CELLD_NODE=e2e-a"),
+		append(append([]string{}, storage...), "--listen", fmt.Sprintf("127.0.0.1:%d", port1))...)
+	waitFor("awaiting_initial_deployment", node1, 60*time.Second, func() bool {
+		return strings.Contains(node1.log(), "awaiting_initial_deployment")
+	})
+
+	// 2. A real deploy, through the same gateway, of a copy of the test Worker.
+	proj := t.TempDir()
+	for _, f := range []string{"index.js", "wrangler.json"} {
+		b, err := os.ReadFile(filepath.Join("..", "..", "..", "..", "infra", "celld", "testdata", "worker", f))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(proj, f), b, 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	dep := exec.Command(bin, append([]string{"deploy", proj}, storage...)...)
+	dep.Env = base
+	if out, err := dep.CombinedOutput(); err != nil {
+		t.Fatalf("celld deploy through the gateway failed: %v\n%s", err, out)
+	}
+
+	// 3. The running node adopts it; a Durable Object takes three increments.
+	waitFor("the deployment to serve", node1, 90*time.Second, func() bool {
+		code, _ := get(port1, "/?c=fence")
+		return code == 200
+	})
+	for i := 1; i <= 3; i++ {
+		if code, n := get(port1, "/inc?c=fence"); code != 200 || n != i {
+			t.Fatalf("increment %d: status %d, n=%d\n%s", i, code, n, node1.log())
+		}
+	}
+	node1.stop(t)
+
+	// 4. A fresh node — new id, new process — reads the state back from the
+	//    bucket. Nothing local survives between them.
+	port2 := freeLoopbackPort(t)
+	node2 := startLiveCelldNode(t, bin, append(base, "CELLD_NODE=e2e-b"),
+		append(append([]string{}, storage...), "--listen", fmt.Sprintf("127.0.0.1:%d", port2))...)
+	var got int
+	waitFor("the restored Durable Object", node2, 90*time.Second, func() bool {
+		code, n := get(port2, "/?c=fence")
+		got = n
+		return code == 200 && n == 3
+	})
+	node2.stop(t)
+	t.Logf("Durable Object state survived a node replacement through the fence: n=%d", got)
+
+	// 5. Ground truth at the provider: everything celld wrote is in the folder.
+	keys := liveProviderKeys(t, cfg, cellS3OrgPrefixRoot+"/"+org+"/")
+	if len(keys) == 0 {
+		t.Fatal("the provider holds nothing for this org; the run wrote through some other path")
+	}
+	fence := cellS3Prefix(fleet)
+	var outside []string
+	for _, k := range keys {
+		if !strings.HasPrefix(k, fence) {
+			outside = append(outside, k)
+		}
+	}
+	if len(outside) > 0 {
+		t.Fatalf("%d of %d keys are outside the fleet's folder %s: %v", len(outside), len(keys), fence, outside)
+	}
+	gwMu.Lock()
+	refusals := strings.Count(gwLog.String(), "[cell-s3] refused")
+	gwMu.Unlock()
+	if refusals > 0 {
+		t.Fatalf("the gateway refused %d of celld's own requests — the fence costs a real Worker something:\n%s", refusals, gwLog.String())
+	}
+	t.Logf("PASS: %d keys, every one under %s; the gateway refused nothing celld sent", len(keys), fence)
+}
+
+type writerFunc func([]byte) (int, error)
+
+func (f writerFunc) Write(p []byte) (int, error) { return f(p) }
+
+// swapStdLog tees the process log (where the gateway writes its refusals) into
+// w until the returned function restores it.
+func swapStdLog(w io.Writer) func() {
+	old := stdlog.Writer()
+	stdlog.SetOutput(io.MultiWriter(old, w))
+	return func() { stdlog.SetOutput(old) }
 }

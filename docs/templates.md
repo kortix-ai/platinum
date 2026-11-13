@@ -104,7 +104,7 @@ When the **apps** feature is enabled for your org, `POST /v1/templates/from-git`
 
 ## List and get
 
-`get` returns the template's current `state` and, after a build finishes, its `buildLogs`.
+`get` returns the template's current `state` and, after a build finishes, its `buildLogs`. `pt template get` prints the last lines of the logs, and `pt template build --wait` prints them when a build fails.
 
 ```ts
 const all = await client.templates.list();

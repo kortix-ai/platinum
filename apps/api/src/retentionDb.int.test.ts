@@ -48,3 +48,14 @@ test('the org growth snapshot reads on that client too, not the request pool', (
   expect(body).toContain('await retentionDb().execute(sql`');
   expect(body).not.toContain('await db.execute(');
 });
+
+test('the fast-ack reconciler reads on that client too, not the request pool', () => {
+  // Prod 2026-11-09 16:40: its scan of volume_pending_blocks took 2,350 ms on a request connection, and
+  // the statements pipelined behind it hit the 5 s hedge (22 Kortix GETs at 5-9.6 s).
+  const src = readFileSync(join(import.meta.dir, 'vol', 'fastack.ts'), 'utf8');
+  const at = src.indexOf('export async function reconcileFastAck(');
+  const body = src.slice(at, src.indexOf('export async function onFlushL2Complete(', at));
+  expect(body).toContain('const bg = retentionDb();');
+  expect(body).toContain('const groups = await bg.execute(sql`');
+  expect(body).not.toMatch(/\bdb\.(execute|select|selectDistinct)\(/);
+});

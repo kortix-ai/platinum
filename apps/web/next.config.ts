@@ -1,6 +1,6 @@
 import type { NextConfig } from "next";
 import { createMDX } from "fumadocs-mdx/next";
-import { AGENT_LINK_HEADER, AUTOMATION_POLICY } from "./lib/agent-discovery";
+import { AGENT_LINK_HEADER, AUTOMATION_POLICY_HEADER } from "./lib/agent-discovery";
 import { SECURITY_HEADERS } from "./lib/security-headers";
 import { apiRewrites } from "./lib/api-proxy";
 
@@ -17,6 +17,11 @@ const nextConfig: NextConfig = {
   // so we only override the turbopack root in local dev.
   ...(process.env.VERCEL ? {} : { turbopack: { root: __dirname } }),
 
+  // Skew Protection on Vercel. CI builds this app and uploads the output
+  // (infra/scripts/vercel-deploy-prebuilt.sh); Vercel supplies a deployment ID
+  // only to builds it runs, so that script sets a unique one. Unset elsewhere.
+  deploymentId: process.env.PLATINUM_VERCEL_DEPLOYMENT_ID || undefined,
+
   // The dashboard + admin pages are 1:1 ports from apps/web/*.html and are
   // marked @ts-nocheck on purpose — strict types come in the redesign pass.
   // We typecheck the rest of the app via `bun run typecheck` separately, so
@@ -32,7 +37,7 @@ const nextConfig: NextConfig = {
       // (security review M3/LM3). Why each one, and why there is no
       // script-src or HSTS here: lib/security-headers.ts.
       source: "/:path*",
-      headers: [...SECURITY_HEADERS, { key: "X-Automation-Policy", value: AUTOMATION_POLICY }],
+      headers: [...SECURITY_HEADERS, { key: "X-Automation-Policy", value: AUTOMATION_POLICY_HEADER }],
     }, {
       source: "/",
       headers: [

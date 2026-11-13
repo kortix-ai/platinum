@@ -121,7 +121,7 @@ cat > /etc/containers/registries.conf.d/00-platinum-unqualified.conf <<'REGEOF'
 unqualified-search-registries = ["docker.io"]
 REGEOF
 chmod 0644 /etc/containers/registries.conf.d/00-platinum-unqualified.conf
-podman info --format '{{.Registries}}' | grep -q 'docker.io' \
+grep -q 'docker.io' <<<"$(podman info --format '{{.Registries}}')" \
   || { echo "FATAL: podman still has no unqualified-search registry — short-name builds would fail" >&2; exit 1; }
 
 # podman's image store (/var/lib/containers/storage) and the dir it stages each
@@ -157,8 +157,13 @@ bash "$REPO_DIR/infra/scripts/ensure-build-userns.sh"
 # The unprivileged user, subordinate range and data-volume image store that a
 # PT_BUILD_ROOTLESS=1 template build runs `podman build` as. Inert until the
 # flag is set; a flag-on build refuses a host where this did not finish.
-bash "$REPO_DIR/infra/scripts/ensure-build-rootless.sh" \
-  || echo "WARN: rootless build provisioning failed; PT_BUILD_ROOTLESS=1 builds will refuse on this host" >&2
+if ! bash "$REPO_DIR/infra/scripts/ensure-build-rootless.sh"; then
+  if [ "${PT_BUILD_ROOTLESS:-}" != 0 ] && { [ "${PT_FLEET_PROFILE:-1}" != 0 ] || [ "${PT_BUILD_ROOTLESS:-}" = 1 ]; }; then
+    echo "FATAL: could not provision the rootless build user, so every template build on this host would be refused. Fix the error above and re-run." >&2
+    exit 1
+  fi
+  echo "WARN: rootless build provisioning failed; PT_BUILD_ROOTLESS=1 builds will refuse on this host" >&2
+fi
 # ── END build-rootless ───────────────────────────────────────────────────────
 
 log "2/7 Cloud Hypervisor — Platinum FORK (kortix-ai/cloud-hypervisor @ v52.0-uffd-resnap-fix)"
@@ -172,7 +177,7 @@ log "2/7 Cloud Hypervisor — Platinum FORK (kortix-ai/cloud-hypervisor @ v52.0-
 # after installing OUR fork. We rebuild only if that marker is missing or CH isn't v52
 # — so a host can never silently keep an un-forked CH (the fork reports plain v52.0.0,
 # indistinguishable from upstream by --version, which is exactly why we use a marker).
-if [ ! -f /var/platinum/data/builds/.ch-fork ] || ! /usr/local/bin/cloud-hypervisor --version 2>&1 | grep -q v52; then
+if [ ! -f /var/platinum/data/builds/.ch-fork ] || ! grep -q v52 <<<"$(/usr/local/bin/cloud-hypervisor --version 2>&1)"; then
   bash "$REPO_DIR/infra/ch/install.sh"
 fi
 cloud-hypervisor --version
@@ -186,7 +191,7 @@ nft list chain inet platinum_filter forward >/dev/null 2>&1 || nft add chain ine
 # The bridge, NAT, metadata guard and forward rules, plus platinum-network.service,
 # which rebuilds them on boot. This step used to build them by hand with no unit,
 # so after a reboot pt-br0 was gone and no sandbox could get a TAP.
-PT_EGRESS_GUARD_MODE="${PT_EGRESS_GUARD_MODE:-counter}" bash "$REPO_DIR/infra/03-network.sh"
+PT_EGRESS_GUARD_MODE="${PT_EGRESS_GUARD_MODE:-reject}" bash "$REPO_DIR/infra/03-network.sh"
 systemctl enable platinum-network.service >/dev/null 2>&1 || true
 
 log "3b/7 I/O scheduler = mq-deadline on NVMe (makes build ionice load-bearing)"
@@ -287,7 +292,7 @@ VSOCK_CERT=/etc/platinum/tls/host-vsock.crt
 VSOCK_KEY=/etc/platinum/tls/host-vsock.key
 if [ "$PT_VSOCK_RPC" = "1" ]; then
   log "4.5/7 vsock-rpc :18048 (cert + firewall) via shared setup-vsock-rpc.sh"
-  PT_VSOCK_RPC_TOKEN="$PT_VSOCK_RPC_TOKEN" PT_CP_IP="$PT_CP_IP" \
+  PT_VSOCK_RPC_TOKEN="$PT_VSOCK_RPC_TOKEN" PT_CP_IP="$PT_CP_IP" PT_API_URL="$PT_API_URL" \
     PUBLIC_IP="${PUBLIC_IP:-}" PT_INTERNAL_IP="${PT_INTERNAL_IP:-}" \
     bash "$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")" && pwd)/setup-vsock-rpc.sh"
 fi
@@ -369,11 +374,13 @@ EDGE_CARRY=$(carry_keys /etc/platinum/edge-proxy.env EDGE_PEER_GATE EDGE_TRUSTED
 # these, so a host installed with it ran with S3 off (no volumes, no CAS
 # templates, no backups) although the runbook passes them. The installer env
 # wins (a rotated key), else the host keeps its current value on a reinstall.
-# The endpoint is host[:port] with no scheme, as the host-agent's client wants.
-S3_CARRY=$(for _k in PT_S3_ENDPOINT PT_S3_REGION PT_S3_BUCKET PT_S3_ACCESS_KEY PT_S3_SECRET_KEY PT_S3_PREFIX; do
+# The endpoint keeps its scheme: the host-agent accepts host[:port] or
+# http(s)://host[:port] and an explicit scheme decides TLS, so stripping it
+# would turn a plain-HTTP store into an HTTPS dial. A bare host is unchanged.
+S3_CARRY=$(for _k in PT_S3_ENDPOINT PT_S3_REGION PT_S3_BUCKET PT_S3_ACCESS_KEY PT_S3_SECRET_KEY PT_S3_PREFIX PT_S3_USE_SSL; do
   _v=$(printenv "$_k" || true)
   if [ -z "$_v" ] && [ -r /etc/platinum/host.env ]; then _v=$(sed -n "s/^$_k=//p" /etc/platinum/host.env | tail -1); fi
-  [ "$_k" = PT_S3_ENDPOINT ] && _v=$(printf %s "$_v" | sed -e 's#^https\{0,1\}://##' -e 's#/*$##')
+  [ "$_k" = PT_S3_ENDPOINT ] && _v=$(printf %s "$_v" | sed -e 's#/*$##')
   _v=$(printf %s "$_v" | tr -d '\r\n')
   if [ -n "$_v" ]; then printf '%s=%s\n' "$_k" "$_v"; fi
 done)
@@ -393,7 +400,7 @@ PT_L2_ISOLATION=enforce
 HOSTENV
 [ -z "$HOST_CARRY" ] || printf '%s\n' "$HOST_CARRY" >> /etc/platinum/host.env
 [ -z "$S3_CARRY" ] || printf '%s\n' "$S3_CARRY" >> /etc/platinum/host.env
-printf '%s\n' "$S3_CARRY" | grep -q '^PT_S3_BUCKET=' || echo "  [!] no PT_S3_* given: this host runs with object storage off (no volumes, no CAS templates, no backups)"
+grep -q '^PT_S3_BUCKET=' <<<"$S3_CARRY" || echo "  [!] no PT_S3_* given: this host runs with object storage off (no volumes, no CAS templates, no backups)"
 
 # Private-network IP (optional). Reported on register; the CP prefers it for the
 # :18048 control-plane RPC (lower latency, no public egress, isolated). Empty = the
@@ -531,12 +538,17 @@ install -m 0644 infra/systemd/platinum-edge-proxy.service /etc/systemd/system/
 # platinum-edge-proxy.service's OnFailure=; must be present or the crash-loop
 # alert silently does nothing. No-op unless PT_ONFAILURE_URL is in host.env.
 install -m 0644 infra/systemd/platinum-edge-proxy-alert.service /etc/systemd/system/
+# Edge watchdog (infra/scripts/edge-watchdog.sh, #3249): restarts an edge that
+# stops answering routed requests. Armed below, once the edge is on :80.
+install -m 0644 infra/systemd/platinum-edge-watchdog.service infra/systemd/platinum-edge-watchdog.timer /etc/systemd/system/
 systemctl daemon-reload
 systemctl enable platinum-edge-proxy
 systemctl restart platinum-edge-proxy
 sleep 2
-if ss -ltn 2>/dev/null | grep -qE ':80 '; then
+if grep -qE ':80 ' <<<"$(ss -ltn 2>/dev/null)"; then
   log "edge-proxy active on :80 ✓"
+  systemctl enable --now platinum-edge-watchdog.timer \
+    || echo "[!] platinum-edge-watchdog.timer not enabled: a hung edge on this host will not be restarted"
 else
   echo "[!] edge-proxy did NOT bind :80 — this host would 502 every sandbox. Aborting bring-up."
   journalctl -u platinum-edge-proxy --no-pager -n 20 | tail -20

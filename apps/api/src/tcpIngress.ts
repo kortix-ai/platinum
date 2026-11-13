@@ -142,6 +142,7 @@ export function createTcpIngress(deps: TcpIngressDeps) {
     // missing claim, not an unhandled rejection out of connect().
     const [claim, tunnelClaim] = await (async () => {
       const secret = deps.proxyClaimSecret ?? previewTokenSecret(), edgeHost = u.headers.host ?? new URL(u.url).host;
+      if (!secret) return [null, null] as const;
       return Promise.all([
         signProxyClaim(secret, edgeHost, client, dst).catch(() => null),
         signTcpClaim(secret, edgeHost, client, dst).catch(() => null),

@@ -16,7 +16,7 @@ An install has two parts, on separate machines.
 | Installed with | Docker Compose, from `infra/compose` | The install command the control plane prints |
 | Count | One | One or more |
 
-Running both on one machine is not supported.
+For evaluation or a small install, both can run on one KVM machine: see [One machine](single-server.md).
 
 ## Check the requirements
 
@@ -32,7 +32,7 @@ Object storage is optional for one host and needed for more. See [Object storage
 ## Set up
 
 1. [Installation](installation.md): start the control plane.
-2. [Sandbox hosts](sandbox-hosts.md): enroll a KVM machine.
+2. [Sandbox hosts](sandbox-hosts.md): enroll a KVM machine, or [the same machine](single-server.md).
 3. [Console](console.md): create the first account and an API key.
 
 ## Reference

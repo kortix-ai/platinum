@@ -5,7 +5,6 @@ import { DB_READY, dbTest, intPg } from '../test/integration';
 import { makeOrg, makeTemplate, makeSandbox, cleanupOrg } from '../test/factories';
 import { db } from '../db/client';
 import { templates } from '../db/schema';
-import { K, setConfig } from '../config';
 import { __resetBucketsForTest } from '../rateLimit';
 import { newVolumeId } from '../vol/paths';
 import * as service from '../vol/service';
@@ -13,10 +12,11 @@ import * as directory from '../vol/directory';
 import * as mounts from '../vol/mounts';
 import * as idem from '../idempotency';
 import { sandboxesRoute } from './sandboxes';
+import { objectStorageForFile } from '../test/objectStorage';
+// Volumes follow object storage; a placeholder bucket turns them on.
+objectStorageForFile();
 const pg = intPg();
 let org = '', tpl = '', name = '', seq = 0;
-let oldFlags: any[] = [];
-const flags = [K.VOLUMES_ENABLED, K.VOL_V1_ENABLED];
 const app = new Hono<{ Variables: { auth: any } }>();
 app.use('*', async (c, next) => { c.set('auth', { role: 'org', orgId: org, scopes: undefined }); await next(); });
 app.route('/v1/sandboxes', sandboxesRoute);
@@ -32,8 +32,6 @@ beforeAll(async () => {
   if (!DB_READY) return;
   org = await makeOrg(pg); tpl = await makeTemplate(pg); name = `named-opening-${process.pid}-${Date.now()}`;
   await pg`UPDATE templates SET org_id = ${org}, name = ${name}, default_cpu = 2 WHERE id = ${tpl}`;
-  oldFlags = await pg`SELECT key, value FROM app_config WHERE key = ANY(${flags})`;
-  for (const k of flags) await setConfig(k, true, 'named-opening.test');
 });
 afterAll(async () => {
   if (!DB_READY) return pg.end();
@@ -41,7 +39,6 @@ afterAll(async () => {
   await pg`DELETE FROM sandboxes WHERE org_id = ${org}`;
   await pg`DELETE FROM templates WHERE id = ${tpl}`;
   await cleanupOrg(pg, org);
-  for (const k of flags) { const row = oldFlags.find((r) => r.key === k); if (row) await setConfig(k, row.value, 'named-opening.restore'); else await pg`DELETE FROM app_config WHERE key = ${k}`; }
   await pg.end();
 });
 

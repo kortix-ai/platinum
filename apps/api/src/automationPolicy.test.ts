@@ -1,6 +1,6 @@
 import { describe, expect, test } from 'bun:test';
 import { Hono } from 'hono';
-import { AUTOMATION_POLICY, automationIngress, automationRoute } from './automationPolicy';
+import { automationIngress, automationRoute } from './automationPolicy';
 import { createUserAgentCollector, type UserAgentObservation } from './userAgents';
 
 describe('automation ingress and public routes', () => {
@@ -20,7 +20,7 @@ describe('automation ingress and public routes', () => {
     for (const [path, status] of [['/private/x', 401], ['/error', 500], ['/missing', 404], ['/proxy', 403]] as const) {
       const response = await handle(new Request(`http://api.test${path}`, { headers: { 'user-agent': `Fixture ${path}` } }), undefined);
       expect(response?.status).toBe(status);
-      expect(response?.headers.get('X-Automation-Policy')).toBe(AUTOMATION_POLICY);
+      expect(response?.headers.get('X-Automation-Policy')).toContain('/automation.md');
     }
     expect(rows).toHaveLength(0);
     await collector.flush();
@@ -42,7 +42,7 @@ describe('automation ingress and public routes', () => {
     expect(response?.status).toBe(204);
     expect(await response!.text()).toBe('');
     expect(request.bodyUsed).toBe(false);
-    expect(response?.headers.get('X-Automation-Policy')).toBe(AUTOMATION_POLICY);
+    expect(response?.headers.get('X-Automation-Policy')).toContain('/automation.md');
     await collector.flush();
     expect(rows).toHaveLength(1);
     expect(rows[0].rawUserAgent).toBe(raw);
@@ -68,7 +68,7 @@ describe('automation ingress and public routes', () => {
     const immutable = automationIngress((raw) => { collected.push(raw); }, (_request: Request, _server: undefined) => upstream);
     const response = await immutable(new Request('http://api.test/'), undefined);
     expect(response?.status).toBe(200);
-    expect(response?.headers.get('X-Automation-Policy')).toBe(AUTOMATION_POLICY);
+    expect(response?.headers.get('X-Automation-Policy')).toContain('/automation.md');
     expect(await response!.text()).toBe('upstream');
     const upgrade = automationIngress((raw) => { collected.push(raw); }, (_request: Request, _server: undefined) => undefined);
     expect(await upgrade(new Request('http://api.test/socket', { headers: { 'user-agent': 'SocketBot/1' } }), undefined)).toBeUndefined();

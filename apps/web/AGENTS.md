@@ -1,7 +1,11 @@
 <!-- BEGIN:nextjs-agent-rules -->
-# This is NOT the Next.js you know
 
-This version has breaking changes — APIs, conventions, and file structure may all differ from your training data. Read the relevant guide in `node_modules/next/dist/docs/` before writing any code. Heed deprecation notices.
+## This is NOT the Next.js you know
+
+This version has breaking changes — APIs, conventions, and file structure may all differ from your training data. Read the relevant guide in `node_modules/next/dist/docs/` (resolved from this file's directory; in monorepos the `next` package may not be visible from the repo root) before writing any code. Heed deprecation notices.
+
+This block is written and re-added by `next dev` — verify at `node_modules/next/dist/server/lib/generate-agent-files.js`. Removing it from a diff only re-creates the uncommitted change; committing it with your work keeps the tree clean.
+
 <!-- END:nextjs-agent-rules -->
 
 # Platinum web — orientation for agents
@@ -19,6 +23,7 @@ Migration target for the old static `apps/web/` (index/dashboard/admin/docs HTML
 | `/docs` | `app/docs/page.tsx` | Scalar API reference. Server-builds the live `/openapi.json` + repo `docs/*.md` guides into one document (`_docs/build-spec.ts`), themed platinum via `customCss` (`_docs/theme.ts`). Try-it rides the same-origin `/` proxy |
 | `/dashboard` | `app/dashboard/page.tsx` | Full SPA, ~3400 LOC, **@ts-nocheck** — lifted verbatim from `apps/web/dashboard.html` |
 | `/_admin` | rewritten to `/admin` → `app/admin/page.tsx` | **@ts-nocheck**, uses htm + xterm + lucide |
+| `/cm/<id>` | `app/cm/[id]/page.tsx` | A mailed card's QR. Card from `GET /v1/public/card-links/:id` (admin-made in `/_admin` → orgs → card links), else the printed `lib/cm-links.ts` table, else 404. Records opens via `POST /v1/public/card-links/:id/scan`. Server env, both optional: `CM_SCAN_WEBHOOK_URL` (Slack line per open), `CM_BOOKING_URL` (https; adds "Book a call" + "Email us" and the `/cm/<id>/choice` click record) |
 | any unmatched URL | `app/not-found.tsx` | 404. Server component on `.landing-root` (both themes); hero is `NotFoundArt`. `export const metadata` DOES work here (verified) |
 
 ## API proxying

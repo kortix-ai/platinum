@@ -1,6 +1,6 @@
 // Platinum control plane — Bun + Hono entry.
 
-import { discoveryApiUrl, publicApiUrlForHost } from './publicUrl';
+import { configuredPublicAppOrigin, discoveryApiUrl, publicApiUrlForHost } from './publicUrl';
 import { capabilityLost } from './capabilityLoss';
 import { ensureVsockCaFile } from './vsockCa';
 import { assertSupportedBunRuntime } from './bunRuntime';
@@ -32,7 +32,7 @@ import { spawnAdmissionCounters } from './spawnAdmission';
 import { brakeShed, shedRetryAfterSeconds, spreadRetryAfterSeconds, shedBrakeCounters } from './sheddingBrake';
 import { memoryShedEngaged, isShedableWrite, countMemoryShed, memoryAdmissionCounters } from './memoryAdmission';
 import { orgMutationCounters } from './orgMutationLimit';
-import { orgWriteDecision, orgProcIoCounters } from './writeLimit';
+import { orgWriteDecision, orgProcIoCounters, orgExposeDenied } from './writeLimit';
 import { dashboardCors } from './dashboardOrigins';
 import { auth as betterAuth, reconcileAdminEmails } from './auth/index';
 import {
@@ -60,6 +60,7 @@ import { hostsRoute } from './api/hosts';
 import { templatesRoute } from './api/templates';
 import { adminRoute, startAdminWarmers } from './api/admin';
 import { promotionsAdminRoute } from './api/promotionsAdmin';
+import { cardLinksAdminRoute, cardLinksPublicRoute } from './api/cardLinksAdmin';
 import { tierAdminRoute } from './api/tierAdmin';
 import { PTXP_ADMIN_PATH, ptxpAdminRoute } from './api/ptxpAdmin';
 import { PTXP_LINK_PATH, ptxpAgentLinkCheck, ptxpAgentLinkRoute } from './api/ptxpAgentLink';
@@ -144,6 +145,7 @@ import {
   resolveSandboxWebSocketUpgrade, openSandboxProxyUpstream, forwardSandboxProxyMessage, closeSandboxProxyUpstream,
   touchActivity,
 } from './sandboxProxy';
+import { edgeListenPort, edgeAuthority } from './edgePort';
 import { tlsAsk } from './tlsAsk';
 import { workersRoute } from './api/workers';
 import { handleWorkerStorage, WORKER_STORAGE_PATH, workerStorageServeOptions } from './api/workerStorage';
@@ -674,6 +676,12 @@ app.get('/install.sh', async (c) => {
   // The CP's own private addresses: a host with an internal_ip is probed on it, from
   // one of these (cpPrivateIps.ts). Validated IPv4s only, so safe inside the quotes.
   const cpPrivateIps = vsockToken ? cpPrivateIpv4s().filter((ip) => ip !== cpIp).join(' ') : '';
+  // The edge proxy's port (PT_EDGE_PORT, default 80): the port this control plane
+  // dials for previews, so the host's edge listens there. Not 80 only when :80 is
+  // taken on the host (the Compose control plane's Caddy on the same machine); then
+  // setup-vsock-rpc.sh also firewalls it to the control plane, like :18048. At 80
+  // the script below is byte-for-byte what it was.
+  const edgePort = edgeListenPort();
   if (vsockToken && !vsockEnabled) {
     // A host that installs, registers, heartbeats and is then NEVER scheduled is
     // indistinguishable from a healthy idle host on every dashboard we have. The
@@ -693,7 +701,7 @@ app.get('/install.sh', async (c) => {
 # with || so a vsock hiccup never aborts the install — the host still reboots +
 # registers (worst case: unschedulable until a re-run).
 stage "5c/10 vsock-rpc :18048 (cert + firewall + CP auto-trust)"
-PT_VSOCK_RPC_TOKEN='${vsockToken}' PT_CP_IP='${cpIp}' PT_CP_PRIVATE_IPS='${cpPrivateIps}' PT_API_URL="\$API_URL" \\
+PT_VSOCK_RPC_TOKEN='${vsockToken}' PT_CP_IP='${cpIp}' PT_CP_PRIVATE_IPS='${cpPrivateIps}'${edgePort === 80 ? '' : ` PT_EDGE_PORT='${edgePort}'`} PT_API_URL="\$API_URL" \\
   HOST_ID="\$HOST_ID" PT_BOOTSTRAP_TOKEN="\$TOKEN" PUBLIC_IP="\$(detect_public_ip)" \\
   PT_INTERNAL_IP="\${PT_HOST_IP:-\${PT_INTERNAL_IP:-}}" \\
   bash infra/scripts/setup-vsock-rpc.sh \\
@@ -755,7 +763,7 @@ PT_VSOCK_RPC_TOKEN=${vsockToken}
 # already holds (EDGE_HMAC_SECRET MUST equal the CP's or every signed hint is
 # rejected), then a loopback gate that FAILS THE INSTALL before the host-agent
 # unit is ever enabled — a broken edge must never reach 'ready'.
-stage "6c/10 edge-proxy (Bun) on :80"
+stage "6c/10 edge-proxy (Bun) on :${edgePort}"
 id platinum >/dev/null 2>&1 || useradd --system --shell /bin/bash --home /var/platinum --create-home platinum
 bash infra/scripts/install-host-bun.sh
 install -d -o platinum -g platinum "$INSTALL_DIR/apps/edge/node_modules"
@@ -765,7 +773,7 @@ umask 077
 cat > /etc/platinum/edge-proxy.env <<EOF
 DATABASE_URL=${heredocLiteral(edgeDbUrl)}
 EDGE_HMAC_SECRET=${heredocLiteral(edgeHmac)}
-${edgeHint ? `EDGE_HINT_SECRET=${heredocLiteral(edgeHint)}\n` : ''}${edgeTrustedPeers ? `EDGE_TRUSTED_PEERS=${heredocLiteral(edgeTrustedPeers)}\nEDGE_PEER_GATE=enforce\n` : ''}EDGE_PORT=80
+${edgeHint ? `EDGE_HINT_SECRET=${heredocLiteral(edgeHint)}\n` : ''}${edgeTrustedPeers ? `EDGE_TRUSTED_PEERS=${heredocLiteral(edgeTrustedPeers)}\nEDGE_PEER_GATE=enforce\n` : ''}EDGE_PORT=${edgePort}
 ${onFailureUrl ? `PT_ONFAILURE_URL=${heredocLiteral(onFailureUrl)}\n` : ''}EOF
 chmod 0600 /etc/platinum/edge-proxy.env
 umask 022
@@ -778,20 +786,26 @@ install -m 0644 \\
   infra/systemd/platinum-edge-proxy.service \\
   infra/systemd/platinum-edge-proxy-alert.service \\
   infra/systemd/platinum-edge-env-sync.service \\
+  infra/systemd/platinum-edge-watchdog.service \\
+  infra/systemd/platinum-edge-watchdog.timer \\
   /etc/systemd/system/
 systemctl daemon-reload
 systemctl enable platinum-edge-proxy platinum-edge-env-sync
 systemctl restart platinum-edge-proxy
 for _i in \$(seq 1 30); do
-  systemctl is-active --quiet platinum-edge-proxy && ss -ltn | grep -qE ':80[[:space:]]' && break
+  systemctl is-active --quiet platinum-edge-proxy && ss -ltn | grep -qE ':${edgePort}[[:space:]]' && break
   sleep 1
 done
-if ! systemctl is-active --quiet platinum-edge-proxy || ! ss -ltn | grep -qE ':80[[:space:]]'; then
+if ! systemctl is-active --quiet platinum-edge-proxy || ! ss -ltn | grep -qE ':${edgePort}[[:space:]]'; then
   systemctl status platinum-edge-proxy --no-pager --full || true
-  echo "[install] FATAL: edge-proxy is not active and listening on :80 — refusing to enable the host-agent (a registered host with a dead :80 502s every preview)" >&2
+  echo "[install] FATAL: edge-proxy is not active and listening on :${edgePort} — refusing to enable the host-agent (a registered host with a dead :${edgePort} 502s every preview)" >&2
   exit 15
 fi
-echo "[install] edge-proxy active on :80 (loopback HTTP \$(curl -sS -o /dev/null -w '%{http_code}' --connect-timeout 2 http://127.0.0.1/ || echo 000))"
+echo "[install] edge-proxy active on :${edgePort} (loopback HTTP \$(curl -sS -o /dev/null -w '%{http_code}' --connect-timeout 2 http://${edgeAuthority('127.0.0.1', edgePort)}/ || echo 000))"
+# Edge watchdog (infra/scripts/edge-watchdog.sh, #3249): restarts an edge that
+# stops answering routed requests. Armed only once the edge is up.
+systemctl enable --now platinum-edge-watchdog.timer \\
+  || echo "[install] WARN platinum-edge-watchdog.timer not enabled: a hung edge on this host will not be restarted"
 
 ` : '';
   const deployKeyStage = hostDeployKeyStage(process.env.PT_HOST_DEPLOY_PUBKEY);
@@ -828,6 +842,13 @@ fi
   // The region the bootstrap token was minted for: the installer's fallback
   // when the operator passes none (installRegion.ts).
   const tokenRegion = await bootstrapTokenRegion(readBootstrapToken(c));
+  // The closing line of the installer: the console when this install has one
+  // (PT_PUBLIC_APP_ORIGIN), otherwise the admin hosts API. Validated because it
+  // is written into a shell echo.
+  const appOrigin = configuredPublicAppOrigin()?.trim().replace(/\/+$/, '');
+  const watchTarget = appOrigin && /^https?:\/\/[A-Za-z0-9.:\[\]-]+$/.test(appOrigin)
+    ? `${appOrigin}/admin`
+    : `curl -H 'Authorization: Bearer <ADMIN_TOKEN>' $API_URL/v1/admin/hosts`;
   const body = `#!/usr/bin/env bash
 # Platinum host installer. Idempotent. Tested on Ubuntu 24.04 + 26.04 bare metal.
 # Usage:  curl -fsSL -H "Authorization: Bearer <BOOTSTRAP_TOKEN>" ${apiUrl}/install.sh \\
@@ -1115,7 +1136,9 @@ if [ -s "$INSTALL_DIR/bin/vmlinux" ]; then
     # FLEET_KVER, and only if it is a module tree. A host's own differing bundle
     # of that name is kept aside, never overwritten in place.
     MB="$INSTALL_DIR/bin/modules-$FLEET_KVER.tar.zst"
-    if [ -s "$MB" ] && tar -tf "$MB" 2>/dev/null | grep -Eq '(^|/)modules\\.dep$'; then
+    # grep -c, not -q: -q exits on the first match, tar dies of SIGPIPE (141) and
+    # pipefail turns a real module tree into a false negative.
+    if [ -s "$MB" ] && tar -tf "$MB" 2>/dev/null | grep -Ec '(^|/)modules\\.dep$' >/dev/null; then
       if [ -f "$K/modules-$FLEET_KVER.tar.zst" ] && ! cmp -s "$MB" "$K/modules-$FLEET_KVER.tar.zst"; then
         mv "$K/modules-$FLEET_KVER.tar.zst" "$K/modules-$FLEET_KVER.tar.zst.prev-\$(date -u +%Y%m%dT%H%M%SZ)"
         echo "[install] kept this host's previous modules-$FLEET_KVER.tar.zst aside (.prev-<time>)"
@@ -1240,7 +1263,7 @@ fi
 FLEET_ENV=\$(bash infra/scripts/fleet-profile-env.sh) || FLEET_ENV=""
 # PT_CH_UID names a user 01-bootstrap.sh creates; the agent refuses to start if
 # it is missing, so drop the flag rather than leave a host that never boots.
-if printf '%s\\n' "\$FLEET_ENV" | grep -q '^PT_CH_UID=' && ! id platinum-vmm >/dev/null 2>&1; then
+if grep -q '^PT_CH_UID=' <<<"\$FLEET_ENV" && ! id platinum-vmm >/dev/null 2>&1; then
   echo "[install] WARNING: no platinum-vmm user, so Cloud Hypervisor keeps running as root"
   FLEET_ENV=\$(printf '%s\\n' "\$FLEET_ENV" | grep -v '^PT_CH_UID=')
 fi
@@ -1282,14 +1305,7 @@ if [ "\${PT_INSTALL_REBOOT:-1}" = "1" ]; then
   echo " ✅ Bundle installed, GRUB updated. Rebooting in 8 s to apply hardening."
   echo "    After reboot, platinum-host-agent will start automatically and"
   echo "    register with $API_URL."
-  # Only the production api.<domain> form maps to a dashboard origin by stripping
-  # the api. host; anything else (an IP, a tunnel, a staging URL) is already the
-  # origin. Unconditionally prefixing https:// printed "https://http://127.0.0.1:3002/admin".
-  case "$API_URL" in
-    https://api.*) PT_DASH_URL="https://\${API_URL#https://api.}" ;;
-    *)             PT_DASH_URL="$API_URL" ;;
-  esac
-  echo "    Watch:  \$PT_DASH_URL/admin → topology"
+  echo "    Watch:  ${watchTarget}"
   echo "═══════════════════════════════════════════════════════════════════════"
   sleep 8
   systemctl reboot
@@ -1738,6 +1754,12 @@ app.get('/v1/apps/github/callback', handleGithubCallback);
 // endpoints above. Abuse-bounded by its own per-IP token bucket in the route.
 app.route('/v1/contact', contactRoute);
 
+// QR card links (platinum.dev/cm/<id>) — PUBLIC, registered BEFORE the /v1/*
+// authMiddleware like the contact form: the web server reads a card signed out
+// and records each open. Per-IP token buckets in the route; the scan record
+// has its own per-card-per-minute cap in the DB write (api/cardLinksAdmin.ts).
+app.route('/v1/public/card-links', cardLinksPublicRoute);
+
 // PTXP agent links — the check is PUBLIC (the web gate holds only the link,
 // verified by its HMAC and the org's PTXP flag), so it sits before the /v1/*
 // authMiddleware. Minting a link is authenticated (mounted below).
@@ -1811,15 +1833,19 @@ app.use('/v1/*', async (c: any, next: any) => {
   // OWN org budget, not this one: 99.3% of prod's refusals over a week were stdin
   // keystrokes competing with creates for the same 20 tokens. See writeLimit.ts.
   //
+  // Expose / unexpose draw from their own org bucket too (same rate as this one):
+  // a batch of sessions exposing ports in the same second was starving that org's
+  // stops. See writeLimit.ts.
+  //
   // Inference requests are exempt too: each is a priced, metered model call
   // behind the spend gate, and one agent fleet sends far more than 20/s.
   if (auth && auth.role !== 'admin' && (method === 'POST' || method === 'PUT' || method === 'PATCH' || method === 'DELETE')
     && !(method === 'PUT' && VOL_UPLOAD_BLOCK_RE.test(c.req.path))
     && !c.req.path.startsWith('/v1/inference/')) {
     const d = orgWriteDecision(auth.orgId, method, c.req.path);
-    // A handler that finds its write changed nothing may hand this token back
-    // (orgMutationRefund); only a request that was actually charged may.
-    if (d.ok && d.class === 'mutation') c.set('orgMutCharged' as any, true);
+    // An expose that finds it changed nothing may hand this token back
+    // (orgExposeRefund); only a request that was actually charged may.
+    if (d.ok && d.class === 'expose') c.set('orgExposeCharged' as any, true);
     if (!d.ok) {
       await brakeShed('ratelimit');
       c.header('Retry-After', String(spreadRetryAfterSeconds(d.retryAfterS)));
@@ -1827,6 +1853,10 @@ app.use('/v1/*', async (c: any, next: any) => {
         error: `too many process I/O requests for this org (${d.ratePerS}/s sustained) — retry shortly`,
         code: 'rate_limited',
         bucket: 'org_proc_io',
+      } : d.class === 'expose' ? {
+        error: `too many expose requests for this org (${d.ratePerS}/s sustained) — retry shortly`,
+        code: 'rate_limited',
+        bucket: 'org_expose',
       } : {
         error: `too many write requests for this org (${d.ratePerS}/s sustained) — retry shortly`,
         code: 'rate_limited',
@@ -2813,6 +2843,7 @@ app.get('/metrics', async (c) => {
     `# TYPE platinum_org_proc_io_burst gauge`,
     `platinum_org_proc_io_burst ${orgProcIoCounters().burst}`,
     `platinum_ratelimit_denied_total{reason="org_proc_io"} ${orgProcIoCounters().denied}`,
+    `platinum_ratelimit_denied_total{reason="org_expose"} ${orgExposeDenied()}`,
     // THIS PROCESS'S OWN MEMORY, with the peak beside the instantaneous value.
     // An instantaneous rss is a fair answer to "what is it now" and a false
     // answer to "what has this process done" — `rss=0.17 GB level=ok` was
@@ -2993,6 +3024,7 @@ app.route('/internal/admin', adminRoute);
 app.route('/internal/admin', providersRoute);
 app.route('/internal/admin', adminInferenceRoute);
 app.route('/internal/admin/promotions', promotionsAdminRoute);
+app.route('/internal/admin/card-links', cardLinksAdminRoute);
 app.route('/internal/admin/tiers', tierAdminRoute);
 app.route(PTXP_ADMIN_PATH, ptxpAdminRoute);
 app.route(PTXP_LINK_PATH, ptxpAgentLinkRoute);
@@ -3042,9 +3074,6 @@ const hiddenApiPrefixes = (): string[] => [
   // from-git is gated on the same apps flag (see the /v1/templates/from-git use()
   // above) — hide the single op from the spec + generated SDKs when apps is off.
   ...(cfgBool(K.APPS_ENABLED) ? [] : ['/v1/apps', '/v1/templates/from-git']),
-  // Volumes: per-org gated at runtime; the spec hides the namespace unless the
-  // switch and the v1 implementation are on globally.
-  ...(cfgBool(K.VOLUMES_ENABLED) && cfgBool(K.VOL_V1_ENABLED) ? [] : ['/v1/volumes']),
   // Workers: per org at runtime (cellRuntimeEnabled), so the spec hides the
   // namespace unless the runtime is on for everyone.
   ...(cfgBool(K.CELL_RUNTIME) ? [] : ['/v1/workers']),

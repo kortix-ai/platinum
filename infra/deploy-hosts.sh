@@ -362,6 +362,8 @@ for H in "${HOSTS[@]}"; do
       /opt/platinum/infra/systemd/platinum-host-agent-alert.service \
       /opt/platinum/infra/systemd/platinum-edge-proxy.service \
       /opt/platinum/infra/systemd/platinum-edge-proxy-alert.service \
+      /opt/platinum/infra/systemd/platinum-edge-watchdog.service \
+      /opt/platinum/infra/systemd/platinum-edge-watchdog.timer \
       /etc/systemd/system/
     sudo systemctl daemon-reload
     # Migration rsync forced-command guard. SAME class of gap as the systemd
@@ -431,6 +433,11 @@ for H in "${HOSTS[@]}"; do
       *) echo \"    GATE FAIL: edge loopback returned HTTP \$edge_code\"; exit 16;;
     esac
     echo \"    edge gate: active, listening on :80, loopback HTTP \$edge_code\"
+    # The edge watchdog (infra/scripts/edge-watchdog.sh, #3249) restarts an edge
+    # that stops answering routed requests. Armed only after the gate above, so
+    # a roll never points it at an edge that did not come up.
+    sudo systemctl enable --now platinum-edge-watchdog.timer \
+      || echo \"    WARN: platinum-edge-watchdog.timer not enabled: a hung edge on this host will not be restarted\"
 
     # Repair incomplete running-kernel module packages before the first agent
     # restart. The restart installs audit-mode counters with the current binary.

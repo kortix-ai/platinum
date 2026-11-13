@@ -120,7 +120,8 @@ jobs:
         working-directory: apps/api
         run: |
           set -euo pipefail
-          PORT=3111 bun src/server.ts > "$RUNNER_TEMP/cp-boot.log" 2>&1 &
+          # The CP refuses to start without a real ADMIN_TOKEN.
+          ADMIN_TOKEN="$(openssl rand -hex 32)" PORT=3111 bun src/server.ts > "$RUNNER_TEMP/cp-boot.log" 2>&1 &
           CP_PID=$!
           echo "CP_PID=$CP_PID" >> "$GITHUB_ENV"
           echo "booted CP pid=$CP_PID, waiting for /health..."

@@ -25,6 +25,31 @@ test('capacity.json keeps its history reads cached with a stale window', () => {
   expect(body.match(/staleMs: CAPACITY_HISTORY_STALE_MS/g)?.length).toBe(3);
 });
 
+// Prod 2026-11-09: the templates tab's first open after a quiet minute took
+// 14.5-17.9 s, all of it the per-template usage aggregate on the request pool.
+test('topology.json reads its template counts through cachedAnalytics with a stale window, on the admin pool', () => {
+  const body = route('/topology.json');
+  expect(body).toContain("cachedAnalytics('admin:topology:templates', TOPOLOGY_TEMPLATES_TTL_MS");
+  expect(body).toContain('{ staleMs: TOPOLOGY_TEMPLATES_STALE_MS }');
+  expect(body).toContain('const read = adminReadDb();');
+  expect(body).not.toContain('db.execute(');
+  // live_sbx is one grouped read, not a correlated subquery per template.
+  const query = src.slice(src.indexOf('export function topologyTemplatesQuery'), src.indexOf('export function topologyHostMetadata'));
+  expect(query).toContain('WITH live AS (');
+  expect(query).not.toMatch(/SELECT count\(\*\)::int FROM sandboxes s\s+WHERE s\.template_id = t\.id AND s\.deleted_at IS NULL/);
+});
+
+// Prod 2026-11-09: the exact count of 70,701 live sandboxes took 838 ms warm and
+// 2.4-7.5 s on a first load; the page of 50 rows took 41 ms.
+test('sandboxes.json bounds its total like every other admin list', () => {
+  const body = route('/sandboxes.json');
+  expect(body).not.toContain('SELECT count(*)::int AS count FROM sandboxes');
+  expect(body).toContain('await pageRows(');
+  expect(body).toContain('await boundedCount(');
+  expect(body).toContain("{ table: 'sandboxes_org_live_count_idx' }");
+  expect(body).toContain('total_exact: exact');
+});
+
 test('the top-orgs warmer fills the SAME cache entry the route reads', () => {
   const warmer = src.slice(src.indexOf('export function startAdminWarmers'), src.indexOf('export function startAdminWarmers') + 900);
   const body = route('/top-orgs.json');

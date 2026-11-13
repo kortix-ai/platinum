@@ -15,10 +15,10 @@
 //
 //  3. The callbackURL contract, asserted against the INSTALLED better-auth
 //     source rather than from memory. better-auth redirects with the
-//     callbackURL VERBATIM in the Location header, and its relative-path
-//     allowlist regex has no room for a `#` fragment. Both facts decide what
-//     the dashboard is allowed to send, so a library upgrade that changes
-//     either one reds this file instead of quietly breaking the round trip.
+//     callbackURL VERBATIM in the Location header, and (since 1.7.2) its
+//     relative-path check accepts a `#` fragment. Both facts decide what the
+//     dashboard is allowed to send, so a library upgrade that changes either
+//     one reds this file instead of quietly breaking the round trip.
 
 import { test, expect, mock, describe, beforeEach } from 'bun:test';
 import { readFileSync } from 'node:fs';
@@ -53,6 +53,7 @@ mock.module('./email/client', () => ({
   appBaseUrl: () => 'http://localhost:3001',
 }));
 
+process.env.PT_AUTH_TRUSTED_ORIGINS = 'https://platinum.dev,https://api.platinum.dev,https://*.platinum.dev';
 const { auth, pinCallbackToAppOrigin } = await import('./auth/index');
 const { renderVerifyEmail } = await import('./email/templates/verify');
 
@@ -246,11 +247,12 @@ describe('the installed better-auth still behaves the way this flow assumes', ()
   });
 
   test('the failure leg appends error=<CODE> to the callbackURL', () => {
-    // This is the exact param the dashboard reads on the return leg. Note the
-    // `?` vs `&` branch: better-auth appends blindly, with no awareness of a
-    // fragment already sitting on the URL.
-    expect(EV_SRC).toContain('if (ctx.query.callbackURL.includes("?")) throw ctx.redirect(`${ctx.query.callbackURL}&error=${error.code}`)');
-    expect(EV_SRC).toContain('throw ctx.redirect(`${ctx.query.callbackURL}?error=${error.code}`)');
+    // This is the exact param the dashboard reads on the return leg. Since
+    // 1.7 the param is added to the URL's query (appendQueryParams), so it
+    // lands before a fragment rather than inside it.
+    expect(EV_SRC).toContain('const params = new URLSearchParams({ error: error.code });');
+    expect(EV_SRC).toContain('const redirectURL = appendQueryParams(ctx.query.callbackURL, params);');
+    expect(EV_SRC).toContain('throw ctx.redirect(redirectURL);');
     expect(EV_SRC).toContain('redirectOnError(BASE_ERROR_CODES.TOKEN_EXPIRED)');
     expect(EV_SRC).toContain('redirectOnError(BASE_ERROR_CODES.INVALID_TOKEN)');
   });
@@ -329,12 +331,12 @@ describe('what the dashboard is allowed to send as callbackURL', () => {
     expect(typeof matches).toBe('function');
   });
 
-  test('a relative path carrying a # fragment is REFUSED outright', () => {
-    // The allowlist regex for relative paths has no `#` in either character
-    // class, so `/dashboard?verified=1#billing` is a 403 INVALID_CALLBACK_URL
-    // at POST /send-verification-email, before any mail is rendered.
-    expect(trusted('/dashboard?verified=1#billing')).toBe(false);
+  test('a relative path may carry a # fragment, a protocol-relative one may not', () => {
+    // better-auth 1.7.2 accepts standard path, query and fragment syntax on a
+    // relative callbackURL; the open-redirect guard still refuses `//host`.
+    expect(trusted('/dashboard?verified=1#billing')).toBe(true);
     expect(trusted('/dashboard?verified=1')).toBe(true);
+    expect(trusted('//evil.example/dashboard')).toBe(false);
   });
 
   test('the absolute app-origin form is accepted, foreign origins are not', () => {

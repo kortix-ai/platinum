@@ -232,6 +232,8 @@ Store the finished header value, scheme prefix and all: the proxy writes it verb
 | `pt sandbox create --secret <name>` | Attach a secret at create. Repeatable; the egress it needs is applied before the VM boots. |
 | `pt sandbox secrets <id>` | What that sandbox carries, and whether each credential is `armed` / `arming` / `unavailable`. |
 
+A secret name matches `^[a-z][a-z0-9_-]{0,63}$`: lowercase, starting with a letter, up to 64 characters. `create` needs `--allow` and `--header`, and `bind` needs `--sandbox` and `--alias`. The value comes from a hidden prompt or stdin, never a flag.
+
 Editing a secret's allowed hosts has no dedicated command, and needs the `secrets:use` scope as well as `secrets:write`: `pt api PATCH /v1/secrets/<id> -d '{"allow":["api.example.com"]}'`.
 
 ## View billing and audit

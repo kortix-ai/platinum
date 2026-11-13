@@ -71,6 +71,21 @@ async function vsockProxyURLFor(sandboxId: string): Promise<string> {
      WHERE s.id = ${sandboxId}
      LIMIT 1
   `) as Array<{ public_ip: string; internal_ip: string | null; region: string | null; host_alive: boolean }>;
+  return cacheProxyRow(sandboxId, rows[0], now);
+}
+
+export type ReadinessProxyRow = { public_ip: string; internal_ip: string | null; region: string | null; host_alive: boolean };
+
+/** GET's org-scoped opening may carry the very same host inputs as the dial's
+ * lookup. Only the admitted handler supplies them, and normal region/private-IP/
+ * liveness checks still run. Never replace an unexpired routing cache entry. */
+export function primeReadinessProxy(sandboxId: string, row: ReadinessProxyRow | null): void {
+  const now = Date.now();
+  if (!row || (_proxyCache.get(sandboxId)?.until ?? 0) > now) return;
+  cacheProxyRow(sandboxId, row, now);
+}
+
+function cacheProxyRow(sandboxId: string, row: ReadinessProxyRow | undefined, now: number): string {
   // A CP dials ONLY hosts in its own region. Refuse loudly rather than build a
   // URL we should never open.
   //
@@ -85,7 +100,7 @@ async function vsockProxyURLFor(sandboxId: string): Promise<string> {
   // No-op in a single-region fleet: myDatacenters() is null until PT_REGION is
   // set, so this cannot fire today.
   const dcs = myDatacenters();
-  const hostRegion = rows[0]?.region ?? null;
+  const hostRegion = row?.region ?? null;
   if (dcs && hostRegion && !dcs.includes(hostRegion)) {
     throw new CrossRegionDialError(
       `sandbox ${sandboxId} lives on a host in '${hostRegion}', which this control plane ` +
@@ -96,8 +111,8 @@ async function vsockProxyURLFor(sandboxId: string): Promise<string> {
   // Prefer the host's private-network IP when present (lower latency, no public
   // egress, traffic isolated off the public internet). Falls back to public_ip
   // when no private network is configured, so non-PN deployments are unchanged.
-  const hostIp = rows[0]?.internal_ip || rows[0]?.public_ip;
-  if (rows.length === 0 || !hostIp) {
+  const hostIp = row?.internal_ip || row?.public_ip;
+  if (!row || !hostIp) {
     // Fall back to the legacy single-host env. Useful before the sandbox row
     // exists (rare race) or in single-host dev setups.
     if (VSOCK_PROXY_URL) return VSOCK_PROXY_URL;
@@ -107,7 +122,7 @@ async function vsockProxyURLFor(sandboxId: string): Promise<string> {
   // Fail OPEN: only a definite false disables the restart retry. An absent or
   // unexpected value means we did not learn anything about the host, and the
   // retry — which is safe on this error by construction — is the right default.
-  _proxyCache.set(sandboxId, { url, hostHeartbeating: rows[0].host_alive !== false, until: now + PROXY_CACHE_TTL_MS });
+  _proxyCache.set(sandboxId, { url, hostHeartbeating: row.host_alive !== false, until: now + PROXY_CACHE_TTL_MS });
   return url;
 }
 
@@ -246,18 +261,33 @@ export async function probeReadinessInvm(
   timeoutMs = 2500,
 ): Promise<{ alive: boolean; runtimeReady: boolean | null; runtimeReason: string | null } | null> {
   try {
-    const r = await rpcJSON<{ ok: boolean; runtimeReady?: boolean; runtimeReason?: string }>(
-      sandboxId, { op: 'ping' }, timeoutMs,
-    );
-    if (!r?.ok) return { alive: false, runtimeReady: null, runtimeReason: null };
-    return {
-      alive: true,
-      runtimeReady: typeof r.runtimeReady === 'boolean' ? r.runtimeReady : null,
-      runtimeReason: r.runtimeReason ?? null,
-    };
+    const r = await rpcJSON<PingReply>(sandboxId, { op: 'ping' }, timeoutMs);
+    return readinessFromPing(r);
   } catch {
     return null;
   }
+}
+
+type PingReply = { ok?: boolean; runtime_ready?: boolean; runtime_reason?: string; runtimeReady?: boolean; runtimeReason?: string };
+
+/**
+ * The readiness a guest's ping reply carries. The in-VM agent sends
+ * `runtime_ready` / `runtime_reason` (invm-agent main.go resp; the host's
+ * heartbeat probe reads the same names, vsockclient.go), and this read
+ * `runtimeReady`, which no agent sends: the on-demand probe above never
+ * reported a runtime ready, and a box's runtime_ready waited for the 30 s
+ * heartbeat after all. Dev 2026-11-10: a stand-in /kortix/health answering
+ * {"runtimeReady":true} was reached by every ping (reads fell 1.29 s -> 80 ms)
+ * and runtime_ready stayed null for 12 s of polls. camelCase is still read.
+ */
+export function readinessFromPing(r: PingReply | null | undefined): { alive: boolean; runtimeReady: boolean | null; runtimeReason: string | null } {
+  if (!r?.ok) return { alive: false, runtimeReady: null, runtimeReason: null };
+  const ready = r.runtime_ready ?? r.runtimeReady;
+  return {
+    alive: true,
+    runtimeReady: typeof ready === 'boolean' ? ready : null,
+    runtimeReason: r.runtime_reason ?? r.runtimeReason ?? null,
+  };
 }
 
 // FAA bias: when in doubt, return 'host-unreachable'. A false-negative on

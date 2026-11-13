@@ -3,6 +3,9 @@
 ## Unreleased
 
 ### Fixed
+- `pt sandbox create` and `pt sandbox shell` with no `-t`, in an organization with no ready
+  template yet, create from the API's default instead of refusing: the first one builds the
+  default template.
 - `pt sandbox wait` on a stopped or archived sandbox fails at once (start it first) instead of
   spinning to `--timeout`, as the SDK's `waitState` does. `--state paused` waits for the `stopped`
   the API reports, and an unknown `--state` is refused with the list of states.

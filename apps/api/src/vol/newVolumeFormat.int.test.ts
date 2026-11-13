@@ -10,6 +10,9 @@ process.env.PT_S3_SECRET_KEY ??= 'test';
 import { afterAll, beforeAll, expect } from 'bun:test';
 import { dbTest, intPg, DB_READY } from '../test/integration';
 import { cleanupOrg, makeHost, makeOrg, makeTemplate } from '../test/factories';
+import { objectStorageForFile } from '../test/objectStorage';
+// Volumes follow object storage; a placeholder bucket turns them on.
+objectStorageForFile();
 
 const pg = intPg();
 const GIB = 1024 ** 3;
@@ -43,8 +46,7 @@ beforeAll(async () => {
   await pg`INSERT INTO region_state (key, value, updated_by)
            VALUES (${`vol.rootfs.${fp}.${seedKey}`}, ${pg.json({ imageSha: sha('1'), indexSha: sha('2'), sizeBytes: 2 * GIB })}, ${reader})`;
   const { K, setConfig, patchOrgOverride, volLimits } = await import('../config');
-  await setConfig(K.VOLUMES_ENABLED, true, 'newVolumeFormat.int');
-  await patchOrgOverride(orgId, { set: { volV1: true, volMaxCount: 500 } }, 'newVolumeFormat.int');
+  await patchOrgOverride(orgId, { set: { volMaxCount: 500 } }, 'newVolumeFormat.int');
   // A fork keeps its source's size: no image to grow in a stubbed store.
   await setConfig(K.VOL_FORK_GROW, false, 'newVolumeFormat.int');
   const { recordEmptyImage } = await import('./service');
@@ -58,7 +60,7 @@ afterAll(async () => {
   const { __setVolCopyImpl } = await import('./s3');
   __setVolCopyImpl(null);
   const { patchOrgOverride, setConfig, K } = await import('../config');
-  await patchOrgOverride(orgId, { unset: ['volChunked', 'volV1', 'volMaxCount'] }, 'newVolumeFormat.int').catch(() => {});
+  await patchOrgOverride(orgId, { unset: ['volChunked', 'volMaxCount'] }, 'newVolumeFormat.int').catch(() => {});
   await pg`DELETE FROM app_config WHERE key = ${K.VOL_FORK_GROW}`.catch(() => {});
   await setConfig(K.VOL_L2_ENABLED, false, 'newVolumeFormat.int').catch(() => {});
   await setConfig(K.VOL_FAST_COMMIT_ACK, false, 'newVolumeFormat.int').catch(() => {});

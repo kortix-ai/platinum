@@ -449,7 +449,7 @@ const CreateBody = z.object({
   // Capture-builder env (capture=stateful): bakes per-project state (cloned
   // repo, tokens) into the warm snapshot. INHERITED BY EVERY FORK of the
   // template — scope secrets accordingly.
-  captureEnv: z.record(z.string()).optional(),
+  captureEnv: z.record(z.string(), z.string()).optional(),
 });
 
 // Shape callers pass when they want a template materialized from a spec.
@@ -848,7 +848,7 @@ export const templatesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       }).optional(),
       // INHERITED BY EVERY FORK of the derived template — scope secrets to the
       // project the seed serves.
-      capture_env: z.record(z.string()).optional(),
+      capture_env: z.record(z.string(), z.string()).optional(),
       default_cpu:     z.number().int().min(1).max(16).optional(),
       default_ram_mb:  z.number().int().min(128).max(32768).optional(),
       default_disk_gb: z.number().int().min(1).max(100).optional(),
@@ -956,7 +956,7 @@ export const templatesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         cmd: z.string().optional(),
         timeoutSec: z.number().int().optional(),
       }).optional(),
-      capture_env:    z.record(z.string()).optional(),
+      capture_env:    z.record(z.string(), z.string()).optional(),
     }).parse(await c.req.json());
     // Resolve the registry now so the stored image == the one we pull (podman
     // on the hosts won't auto-qualify a bare `oven/bun` or `python`).
@@ -1198,7 +1198,7 @@ export const templatesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         cmd: z.string().optional(),
         timeoutSec: z.number().int().optional(),
       }).optional(),
-      capture_env: z.record(z.string()).optional(),
+      capture_env: z.record(z.string(), z.string()).optional(),
     }).parse(await c.req.json());
 
     // sizeMb 0 when omitted → the host auto-sizes; pickBuildHost's cap check is

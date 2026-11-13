@@ -11,7 +11,7 @@ Object storage lets every sandbox host share templates and keep sandbox data off
 | Feature | Without object storage |
 |---|---|
 | More than one sandbox host | A template exists only on the host that built it, so its sandboxes all land there. |
-| Volumes | Unavailable. They are also off by default: see [Turn on volumes](#turn-on-volumes). |
+| Volumes | Unavailable: every volume route answers `503 unavailable`. With it, volumes are on. |
 | Snapshot and template offload | Stays on the host's local disk. |
 | Backups and cross-host restore | Unavailable. |
 
@@ -82,18 +82,9 @@ sudo journalctl -u platinum-host-agent -b | grep 'host-agent\] s3:'
 | `s3: DEGRADED … CANNOT READ: <error>` | Keys are set, but the store refused them or is unreachable |
 | `s3: disabled` | `PT_S3_ENDPOINT`, `PT_S3_BUCKET` or `PT_S3_ACCESS_KEY` is missing from `host.env` |
 
-## Turn on volumes
+## Volumes
 
-Volumes are off by default. With object storage working, turn them on with the admin token:
-
-```bash
-for k in flags.volumes_enabled flags.vol_v1_enabled; do
-  curl -s -X PUT "https://api.example.com/internal/admin/config/$k" \
-    -H "Authorization: Bearer $ADMIN_TOKEN" -H 'content-type: application/json' -d '{"value":true}'
-done
-```
-
-The change is live with no restart. See [Volumes](../volumes.md) for using them.
+Volumes are on whenever the control plane has object storage. No setting turns them on. Without `PT_S3_*` on the control plane, every volume route answers `503 unavailable` and the dashboard hides the Volumes tab. See [Volumes](../volumes.md) for using them.
 
 ## Keep the bucket safe
 

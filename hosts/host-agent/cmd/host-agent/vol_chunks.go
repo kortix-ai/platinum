@@ -8,6 +8,7 @@ import (
 	"log"
 	"net"
 	"sort"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -81,7 +82,10 @@ func (c volChunker) WriteChunked(ctx context.Context, r vold.ChunkedReq) (vold.C
 	r.Files = nil
 	var cat volimg.ChunkCatalog
 	if c.cat != nil {
-		cat = c.cat(r.VolumeID)
+		// The host's catalog cache in front: a burst of near-identical boxes asks the catalog only
+		// about what is new to this host (volimg/catalogcache.go says why that is safe).
+		cat = hostCatalogCache.Wrap(c.cat(r.VolumeID))
+		volCatalogCacheLogStart.Do(func() { go volCatalogCacheLog() })
 	}
 	logf := func(format string, a ...any) {
 		log.Printf("[vold] chunked %s/%s: "+format, append([]any{r.VolumeID, r.CommitID}, a...)...)
@@ -266,6 +270,28 @@ func volIsTimeout(err error) bool {
 
 // volCatalogStoredMax: refs per Stored report (a pack holds ~500).
 const volCatalogStoredMax = 512
+
+// hostCatalogCache: one per host-agent process, shared by every commit and upload on the host. 100k refs
+// (292 B each with the list and map, 27.8 MiB for 100k: measured with runtime.MemStats on the bench) for
+// 30 minutes, against a pack trash window of at least 48 h (vol/gc.ts trashMs).
+var hostCatalogCache = volimg.NewCatalogCache(100_000, 30*time.Minute)
+
+var volCatalogCacheLogStart sync.Once
+
+// volCatalogCacheLog logs, once a minute while claims run, how many chunks the cache answered and how many
+// it passed on to the control plane's catalog.
+func volCatalogCacheLog() {
+	var lastHits, lastAsked, lastNothing int64
+	for range time.Tick(time.Minute) {
+		hits, asked, nothing := hostCatalogCache.Counts()
+		if hits == lastHits && asked == lastAsked && nothing == lastNothing {
+			continue
+		}
+		log.Printf("[host-agent] vol chunk catalog cache: last minute %d chunks answered here, %d asked of the catalog, %d claims it answered nothing (busy, or an upload's budget spent); %d refs held",
+			hits-lastHits, asked-lastAsked, nothing-lastNothing, hostCatalogCache.Len())
+		lastHits, lastAsked, lastNothing = hits, asked, nothing
+	}
+}
 
 func (c volCatalog) Claim(ctx context.Context, org, volumeID, upload string, chunks []volimg.CatalogChunk, gone []volimg.SHA) ([]volimg.CatalogEntry, error) {
 	body := struct {

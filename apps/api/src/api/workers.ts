@@ -45,7 +45,7 @@ const Manifest = z.object({
     .refine((v) => !RESERVED_MODULE_NAMES.has(v), { message: 'main_module cannot be manifest.json, "." or ".." — those are not the bundle' }),
   do_classes: z.array(z.string()).default([]),
   sqlite_classes: z.array(z.string()).default([]),
-  raw_metadata: z.record(z.unknown()).default({}),
+  raw_metadata: z.record(z.string(), z.unknown()).default({}),
 }).strip();
 
 const root = (orgId: string, name: string) => `orgs/${orgId}/workers/${name}/`;

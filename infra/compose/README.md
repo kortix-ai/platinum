@@ -6,7 +6,8 @@ and the web console. Nothing is compiled.
 
 **Topology.** The control plane runs in Docker. Sandboxes do not: each sandbox is
 a micro-VM on a separate Linux machine with KVM (`/dev/kvm`), enrolled with the
-installer the control plane serves. Running both on one machine is not supported.
+installer the control plane serves. To run both on one machine, add
+`docker-compose.single-server.yml` to `COMPOSE_FILE` (docs/self-hosting/single-server.md).
 
 | Image | What it is |
 | --- | --- |
@@ -29,7 +30,17 @@ and that commit's `sha-` tag are the same image.
 
 ## Install
 
-On a Linux machine with Docker Engine and the Compose plugin, with DNS for your
+One command on a fresh Ubuntu machine installs Docker, checks out this repository
+in `/opt/platinum`, runs `setup.sh`, starts the stack, creates the bucket, your
+account and an API key, and prints a host enrollment command. Re-running it keeps
+everything; `--version X.Y.Z` upgrades. `install.sh --help` lists the options.
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/kortix-ai/platinum/main/infra/compose/install.sh \
+  | bash -s -- --domain api.example.com --email you@example.com
+```
+
+By hand, on a Linux machine with Docker Engine and the Compose plugin, with DNS for your
 API hostname pointing at it and ports 80/443 open:
 
 ```bash
@@ -80,14 +91,7 @@ Run the printed `install_command` as root on a fresh Ubuntu 24.04 machine with
 `/dev/kvm`. The host downloads its agents, the volume helper and the guest kernel
 from this control plane, built from the same commit as the server.
 
-Persistent volumes are off by default. With S3 configured, turn them on:
-
-```bash
-for k in flags.volumes_enabled flags.vol_v1_enabled; do
-  curl -s -X PUT "https://api.example.com/internal/admin/config/$k" \
-    -H "Authorization: Bearer $ADMIN_TOKEN" -H 'content-type: application/json' -d '{"value":true}'
-done
-```
+Persistent volumes are on whenever S3 is configured on the control plane. No setting turns them on.
 
 ## Upgrade
 

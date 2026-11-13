@@ -31,6 +31,7 @@ import { creditGateBlockReason } from '../billingGate';
 import { isOverLimit } from '../spendLimits';
 import { isUserOverLimit } from '../userSpendLimits';
 import type { AuthCtx } from '../auth';
+import { resolveAppsRootSecret } from '../bootSecrets';
 
 // ── source union. image requires a PINNED ref (no :latest etc.); the template
 // build rejects floating tags too, but we surface it as a clean app error. ──
@@ -76,7 +77,7 @@ function maskConnection(c: typeof gitConnections.$inferSelect) {
 }
 
 // Signed CSRF state binding a GitHub App install to the initiating org.
-const CONNECT_SECRET = process.env.EDGE_HINT_SECRET || process.env.ADMIN_TOKEN || 'pt-app-connect-dev';
+const CONNECT_SECRET = resolveAppsRootSecret();
 function signState(orgId: string): string {
   return `${orgId}.${createHmac('sha256', CONNECT_SECRET).update('gh-connect:' + orgId).digest('hex').slice(0, 24)}`;
 }
@@ -118,7 +119,7 @@ export async function handleGithubCallback(c: any): Promise<Response> {
 
 // runtime_env / build_env input: {KEY: {value} | {secret: true, value}}. Secret
 // values are encrypted at rest; build_env is plain (travels the build channel).
-const EnvInZ = z.record(z.object({ value: z.string(), secret: z.boolean().optional() }));
+const EnvInZ = z.record(z.string(), z.object({ value: z.string(), secret: z.boolean().optional() }));
 
 function isPinned(image: string): boolean {
   if (image.includes('@sha256:')) return true;
@@ -174,9 +175,9 @@ async function audit(auth: AuthCtx, action: string, resourceId: string, c: any) 
 // ── git push-to-deploy webhook (Vercel/Qovery style) ────────────────────────
 // Per-app secret DERIVED (no storage/migration) from a server root secret + the
 // app id. The user pastes it into their GitHub repo's webhook; GitHub signs each
-// push with it and we verify the HMAC over the raw body. Reuses EDGE_HINT_SECRET
-// as the root (already set wherever apps run); ADMIN_TOKEN is a dev fallback.
-const WEBHOOK_ROOT = process.env.EDGE_HINT_SECRET || process.env.ADMIN_TOKEN || 'pt-app-webhook-dev';
+// push with it and we verify the HMAC over the raw body. Root: EDGE_HINT_SECRET,
+// else ADMIN_TOKEN; never a published literal.
+const WEBHOOK_ROOT = resolveAppsRootSecret();
 function gitWebhookSecret(appId: string): string {
   return createHmac('sha256', WEBHOOK_ROOT).update('app-git-webhook:' + appId).digest('hex').slice(0, 32);
 }

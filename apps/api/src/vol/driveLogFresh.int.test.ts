@@ -10,6 +10,9 @@ import { K, setConfig } from '../config';
 import { newCommitId, newMountId, newVolumeId } from './paths';
 import { newReplicaId } from './nodeReplicas';
 import { VOL_V_DRIVE_LOG_INLINE, VOL_V_DRIVE_LOG_SUBDIR } from './meta';
+import { objectStorageForFile } from '../test/objectStorage';
+// Volumes follow object storage; a placeholder bucket turns them on.
+objectStorageForFile();
 
 const pg = intPg();
 const FP = 'f'.repeat(64);
@@ -18,7 +21,7 @@ const b64 = (s: string) => Buffer.from(s).toString('base64');
 let orgId = '', hostA = '', hostB = '', hostC = '', templateId = '';
 const volIds: string[] = [];
 const sandboxIds: string[] = [];
-const FLAGS = [K.VOLUMES_ENABLED, K.VOL_V1_ENABLED, K.VOL_NODE_SHARE, K.VOL_NODE_SHARE_XNODE] as const;
+const FLAGS = [K.VOL_NODE_SHARE, K.VOL_NODE_SHARE_XNODE] as const;
 let flagsBefore: Array<{ key: string; value: unknown }> = [];
 
 let n = 0;

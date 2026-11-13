@@ -125,6 +125,8 @@ dbTest('the effective unit cost is HIGHER than the nominal one', async () => {
   await demand(h, 2, 4096, 5);
   const res = await app.request('/a/profitability.json?hours=24');
   const j = (await res.json()) as any;
+  // The oldest hour the usage rollup holds rides along (null before the first tick).
+  expect('usage_covered_from' in j).toBe(true);
   // The whole point: dividing by nominal vCPU understates what a sellable vCPU costs.
   expect(j.cost.capacity_shape.cost_per_sellable_vcpu_hr)
     .toBeGreaterThan(j.cost.cost_per_vcpu_hour_usd);

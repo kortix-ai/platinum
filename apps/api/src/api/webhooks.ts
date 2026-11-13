@@ -27,9 +27,21 @@ import type { AuthCtx } from '../auth';
 // Subscription events: the canonical lifecycle names plus '*' (all). Validated
 // at create/update so a typo'd event is a 400 instead of a subscription that
 // silently never fires.
-const eventsSchema = z.array(z.enum([...WEBHOOK_EVENTS, '*'] as [string, ...string[]]))
-  .min(1, 'subscribe to at least one event (or ["*"])')
-  .default(['*']);
+const eventsList = z.array(z.enum([...WEBHOOK_EVENTS, '*'] as [string, ...string[]]))
+  .min(1, 'subscribe to at least one event (or ["*"])');
+// A new webhook with no events listed gets every event; an update never does.
+// zod 4 (#3186) applies an inner .default() under .optional(), unlike zod 3:
+// with the default shared, PATCH {} answered 200 and set events to ["*"]
+// (webhooks.create_validation, 2026-11-10), and PATCH {enabled: false}
+// re-subscribed a paused webhook to every event.
+const eventsSchema = eventsList.default(['*']);
+
+/** PATCH /v1/webhooks/:id body: only the fields sent change. */
+export const webhookPatchBody = z.object({
+  enabled: z.boolean().optional(),
+  url:     z.string().url().optional(),
+  events:  eventsList.optional(),
+});
 
 export const webhooksRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
   .post('/', async (c) => {
@@ -103,11 +115,7 @@ export const webhooksRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
   .patch('/:id', async (c) => {
     const auth = c.get('auth');
     const id = c.req.param('id');
-    const body = z.object({
-      enabled: z.boolean().optional(),
-      url:     z.string().url().optional(),
-      events:  eventsSchema.optional(),
-    }).parse(await c.req.json());
+    const body = webhookPatchBody.parse(await c.req.json());
     if (body.url) {
       try { await assertDeliverableUrl(body.url); }
       catch (e: any) { return c.json({ error: String(e?.message ?? e) }, 400); }

@@ -32,6 +32,7 @@ import { sha256Hex } from '../crypto';
 import { encryptJson, decryptJson } from '../secrets';
 import type { AuthCtx } from '../auth';
 import { audit } from '../audit';
+import { resolveAdminToken } from '../bootSecrets';
 
 // Per-kind credential schemas — strict so a typo in a key name fails at POST
 // time, not silently inside the provider script.
@@ -126,7 +127,7 @@ export const providersRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     if (!region) return c.json({ error: 'no region — supply body.region or set provider.default_region' }, 400);
 
     const apiUrl = publicApiUrlForHost(c.req.header('host'));
-    const adminToken = process.env.ADMIN_TOKEN ?? 'dev_admin_token_change_me';
+    const adminToken = resolveAdminToken();
 
     // Mint a bootstrap token first so we can pass it to the script that
     // runs host-install.sh on the new box. install.sh consumes the bootstrap

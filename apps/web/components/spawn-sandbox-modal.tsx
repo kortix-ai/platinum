@@ -76,7 +76,7 @@ export interface SpawnSandboxModalProps {
   /** The deployment offers network.residential_proxy (GET /v1/auth/me features). */
   residentialProxyEnabled?: boolean;
   templatesLoaded?: boolean;  // false while the caller's /v1/templates fetch is in flight
-  /** GET /v1/volumes. The Volumes block renders only when volumesEnabled (me.features.volV1Enabled). */
+  /** GET /v1/volumes. The Volumes block renders only when volumesEnabled (me.features.volumes). */
   volumes?: VolumeOption[];
   volumesEnabled?: boolean;
 }

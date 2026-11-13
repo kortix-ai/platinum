@@ -79,7 +79,7 @@ services:
       PT_PUBLIC_APP_ORIGIN: ${PT_PUBLIC_APP_ORIGIN:-${PT_CONSOLE_DOMAIN:+https://${PT_CONSOLE_DOMAIN}}}
       # A create with no template, or with `pt-base`, boots this image unless a
       # template named pt-base is registered. It is built on the first such create.
-      PT_DEFAULT_IMAGE: ${PT_DEFAULT_IMAGE:-alpine:3.20}
+      PT_DEFAULT_IMAGE: ${PT_DEFAULT_IMAGE:-python:3.12-slim}
       # Sandbox hosts allow the control channel (:18048) from this address.
       PT_CP_ADVERTISE_IP: ${PT_CP_ADVERTISE_IP:-${PT_PRIVATE_IP:-}}
       # The database URL the installer gives each host's edge proxy.

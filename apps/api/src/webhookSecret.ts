@@ -47,7 +47,7 @@
 // older build fails every delivery to a v2 webhook with "no usable signing
 // secret" (it never signs with an empty key).
 
-import { decrypt, decryptWithAad, encrypt, encryptWithAad, type EncryptedSecret, type EncryptedSecretV2 } from './secrets';
+import { decrypt, decryptWithAad, encrypt, encryptWithAad, sealedUnder, type EncryptedSecret, type EncryptedSecretV2 } from './secrets';
 
 export type StoredWebhookSecret = EncryptedSecret | EncryptedSecretV2;
 export type WebhookSecretCtx = { orgId: string; webhookId: string };
@@ -105,5 +105,18 @@ export function openWebhookSecret(enc: unknown, ctx: Partial<WebhookSecretCtx>):
     case 1: return decrypt(enc as EncryptedSecret);
     case 2: assertCtx(ctx); return decryptWithAad(enc as EncryptedSecretV2, webhookSecretAad(ctx));
     default: throw new Error('webhook secret: unrecognised stored format');
+  }
+}
+
+/**
+ * Which key opens the stored secret of the row named by `ctx`: PT_SECRETS_KEY
+ * ('current'), PT_SECRETS_PREVIOUS_KEY during a rotation ('previous'), or
+ * neither (null, which includes an unknown format and another row's v2).
+ */
+export function webhookSecretKey(enc: unknown, ctx: Partial<WebhookSecretCtx>): 'current' | 'previous' | null {
+  switch (webhookSecretVersion(enc)) {
+    case 1: return sealedUnder(enc as EncryptedSecret, null);
+    case 2: assertCtx(ctx); return sealedUnder(enc as EncryptedSecretV2, webhookSecretAad(ctx));
+    default: return null;
   }
 }

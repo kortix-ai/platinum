@@ -8,6 +8,9 @@ import { afterAll, beforeAll, expect } from 'bun:test';
 import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { objectStorageForFile } from '../test/objectStorage';
+// Volumes follow object storage; a placeholder bucket turns them on.
+objectStorageForFile();
 
 // The gateway port, its CA and the grant signer are read at import time.
 const dir = mkdtempSync(join(tmpdir(), 'pt-vol-diff-'));
@@ -26,7 +29,7 @@ process.env.PT_CACHE_GRANT_PRIVATE_KEY = Buffer.alloc(32, 43).toString('base64ur
 const { dbTest, intPg, DB_READY } = await import('../test/integration');
 const { cleanupOrg, makeHost, makeOrg } = await import('../test/factories');
 const { newCommitId, newVolumeId } = await import('./paths');
-const { K, loadConfig, setConfig } = await import('../config');
+const { loadConfig } = await import('../config');
 
 const seen: URLSearchParams[] = [];
 const gateway = Bun.serve({
@@ -54,11 +57,8 @@ const gateway = Bun.serve({
 });
 
 const pg = intPg();
-const ACTOR = 'vol-diff-int-test';
-const CFG_KEYS = [K.VOLUMES_ENABLED, K.VOL_V1_ENABLED] as const;
 const sha = (c: string) => c.repeat(64).slice(0, 64);
 const FP = 'd'.repeat(64);
-let snapshot: any[] = [];
 let orgId = '';
 let hostId = '';
 let volId = '';
@@ -66,9 +66,6 @@ let c1 = '', c2 = '', c3 = '', side = '';
 
 beforeAll(async () => {
   if (!DB_READY) return;
-  snapshot = await pg`SELECT key, value, updated_by, updated_at::text AS updated_at FROM app_config WHERE key IN ${pg(CFG_KEYS as unknown as string[])}` as any;
-  await setConfig(K.VOLUMES_ENABLED, true, ACTOR);
-  await setConfig(K.VOL_V1_ENABLED, true, ACTOR);
   await loadConfig();
   orgId = await makeOrg(pg);
   hostId = await makeHost(pg, { state: 'ready', unarchiveRefsV: 1 });
@@ -96,10 +93,6 @@ afterAll(async () => {
   await pg`DELETE FROM volumes WHERE id = ${volId}`;
   await pg`DELETE FROM hosts WHERE id = ${hostId}`;
   await cleanupOrg(pg, orgId);
-  await pg`DELETE FROM app_config WHERE key IN ${pg(CFG_KEYS as unknown as string[])}`;
-  for (const r of snapshot) {
-    await pg`INSERT INTO app_config (key, value, updated_by, updated_at) VALUES (${r.key}, ${pg.json(r.value)}, ${r.updated_by}, ${r.updated_at}::timestamptz)`;
-  }
   await loadConfig();
   await pg.end();
 }, 60_000);

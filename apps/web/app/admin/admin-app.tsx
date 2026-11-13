@@ -44,6 +44,7 @@ import { patchOrgOverride } from './org-override-client';
 import { PANEL_BACKOFF_MS, tripsPanelBackoff } from './admin-backoff';
 import { ptxpStartInstructions, searchPtxpOrgs, setPtxpOrg } from './ptxp-beta-client';
 import UserAgentsView from './admin-user-agents';
+import CardLinksView from './admin-card-links';
 
 // Heavy tools are fetched only when their view or dialog is opened.
 const LazyTerminalModal = React.lazy(() => import('./admin-terminal'));
@@ -591,18 +592,37 @@ const useInterval = (fn, ms) => {
     };
   }, [ms]);
 };
+// One GET per token and URL at a time across the whole panel. Two mounted views
+// that read the same URL used to send it twice, 0.3 s apart (prod 2026-11-09:
+// the capacity alert bar and the overview's capacity plan; the sidebar's stuck
+// badge and the commands view). A mount or a poll joins a request for the same
+// key that is already in flight. A refresh or reload() never joins one: it
+// follows a write, and a request that started before the write can answer with
+// the state before it. Joined views share one parsed object: `data` is read-only.
+const sharedGets = new Map();
+const sharedGet = (key, path, token, fresh) => {
+  const running = sharedGets.get(key);
+  if (running && !fresh) return running;
+  const request = apiJSON(path, token);
+  sharedGets.set(key, request);
+  const done = () => { if (sharedGets.get(key) === request) sharedGets.delete(key); };
+  request.then(done, done);
+  return request;
+};
 const useFetch = (path, token, ms) => {
   const key = path ? `${token}:${path}` : null;
   const [result, setResult] = useState({ key: null, data: null, err: null, loading: false });
   const requestRef = useRef(0);
   const inflightRef = useRef(null);
-  const load = useCallback(() => {
+  // `fresh` is any argument: reload(true) or the pt:admin-refresh event. The
+  // mount and the interval call load() bare.
+  const load = useCallback((fresh) => {
     if (!path) return Promise.resolve();
-    if (inflightRef.current) return inflightRef.current;
+    if (inflightRef.current && !fresh) return inflightRef.current;
     const request = ++requestRef.current;
     const pending = (async () => {
     try {
-      const data = await apiJSON(path, token);
+      const data = await sharedGet(key, path, token, !!fresh);
       if (request !== requestRef.current) return;
       setResult({ key, data, err: null, loading: false });
     } catch (e) {
@@ -623,8 +643,9 @@ const useFetch = (path, token, ms) => {
     return () => { requestRef.current++; inflightRef.current = null; window.removeEventListener('pt:admin-refresh', load); };
   }, [load]);
   useInterval(load, path ? ms : 0);
+  const reload = useCallback(() => load(true), [load]);
   const current = result.key === key ? result : { data: null, err: null, loading: !!path };
-  return { data: current.data, err: current.err, loading: current.loading, reload: load };
+  return { data: current.data, err: current.err, loading: current.loading, reload };
 };
 
 // ── shared pager + paginated fetch hook ──────────────────────────────────
@@ -4537,16 +4558,35 @@ const fmtBytes = (n) => {
 //   'warm'   — chunks pre-fetched in cas-chunks/ but no rootfs yet
 //              (~800 ms materialize then sub-second spawn)
 //   'absent' — neither rootfs nor warmed chunks (full S3 fetch on next spawn)
+// One index per topology.json response (keyed by its hosts array), not a scan of
+// every host's presence list for every template on every render. The tab asks
+// three times per template per render (row, classifyTemplate, coverage), and
+// prod 2026-11-09 had 1,413 templates × 7 hosts × up to 1,286 presence entries:
+// ~40M comparisons per render, which the 3 s poll repeated.
+const _presenceIndexes = new WeakMap();
+const presenceIndex = (hosts) => {
+  let index = _presenceIndexes.get(hosts);
+  if (!index) {
+    index = hosts.map(h => {
+      const entries = h?.metadata?.templatePresence?.templates ?? [];
+      const warmed = h?.metadata?.warmedTemplates;
+      return {
+        rootfs: new Set(entries.filter(e => e?.hasRootfs).map(e => e.name)),
+        warm: new Set(Array.isArray(warmed) ? warmed : []),
+      };
+    });
+    _presenceIndexes.set(hosts, index);
+  }
+  return index;
+};
 const templatePresenceByHost = (template, hosts) => {
   const rootfsPath = template.rootfsPath || '';
   const m = rootfsPath.match(/\/templates\/([^/]+)\/rootfs\.ext4$/);
   const dirName = m ? m[1] : null;
-  return hosts.map(h => {
+  return presenceIndex(hosts).map(p => {
     if (!dirName) return 'absent';
-    const entries = h?.metadata?.templatePresence?.templates ?? [];
-    if (entries.some(e => e.name === dirName && e.hasRootfs)) return 'rootfs';
-    const warmed = h?.metadata?.warmedTemplates ?? [];
-    if (Array.isArray(warmed) && warmed.includes(template.id)) return 'warm';
+    if (p.rootfs.has(dirName)) return 'rootfs';
+    if (p.warm.has(template.id)) return 'warm';
     return 'absent';
   });
 };
@@ -4666,7 +4706,10 @@ const TemplateRow = ({ tpl, hosts, token, onAction }) => {
 };
 
 const TopologyView = ({ token, onCreate, navigate }) => {
-  const { data, err, loading } = useFetch('/internal/admin/topology.json', token, 3000);
+  // 30 s, the server's cache TTL for the template counts (TOPOLOGY_TEMPLATES_TTL_MS).
+  // It was 3 s: prod 2026-11-09, one open tab fetched 260 kB (1.85 MB of JSON)
+  // 20 times a minute while template presence changes on a scale of minutes.
+  const { data, err, loading } = useFetch('/internal/admin/topology.json', token, 30000);
   const [toast, setToast] = useState(null);
   const [filter, setFilter] = useState('active'); // active | all | needs-attention
   useEffect(() => {
@@ -4940,7 +4983,7 @@ const ConfigView = ({ token }) => {
       });
       const j = await r.json().catch(() => ({}));
       if (!r.ok) throw new Error(j.error || ('HTTP ' + r.status));
-      setMsg({ ok: true, text: item.key + ' → ' + JSON.stringify(value)
+      setMsg({ ok: true, text: item.key + ' → ' + (item.secret ? '(secret updated)' : JSON.stringify(value))
         + (j.topups_suspended ? ` · paused ${j.topups_suspended} auto top-up(s) that would have charged at once` : '') });
       setEdits(e => { const n = { ...e }; delete n[item.key]; return n; });
       reload?.();
@@ -4948,7 +4991,7 @@ const ConfigView = ({ token }) => {
     finally { setBusy(null); }
   };
   const reset = async (item) => {
-    if (!(await uiConfirm({ title: 'Revert to default?', subtitle: item.key, body: `Revert ${item.key} to default ${JSON.stringify(item.default)}?`, confirmLabel: 'Revert', tone: 'warn' }))) return;
+    if (!(await uiConfirm({ title: 'Revert to default?', subtitle: item.key, body: item.secret ? `Remove the stored ${item.key} and fall back to the deployment default?` : `Revert ${item.key} to default ${JSON.stringify(item.default)}?`, confirmLabel: 'Revert', tone: 'warn' }))) return;
     setBusy(item.key); setMsg(null);
     try {
       const r = await apiFetch('/internal/admin/config/' + encodeURIComponent(item.key), token, { method: 'DELETE' });
@@ -5075,6 +5118,16 @@ const ConfigView = ({ token }) => {
                               onClick=${() => setEdits(s => { const n = { ...s }; delete n[item.key]; return n; })}>discard edit</button>`}
                           </div>
                         </div>`
+                      : item.secret
+                      ? html`<div class="flex items-center gap-2">
+                          <input type="password" autocomplete="off" spellcheck=${false} value=${changed ? draft : ''}
+                            placeholder=${item.set ? 'set (type to replace)' : 'not set'}
+                            class="input font-mono" style=${{ width: '16rem' }}
+                            onInput=${e => setEdits(s => ({ ...s, [item.key]: e.target.value }))} />
+                          <button class="btn-secondary" style=${{ height: '28px', padding: '0 .6rem', fontSize: '11px' }}
+                            disabled=${!changed || draft === '' || busy === item.key}
+                            onClick=${() => put(item, String(draft))}>save</button>
+                        </div>`
                       : item.type === 'string'
                       ? html`<div class="flex items-center gap-2">
                           <input type="text" spellcheck=${false} value=${cur ?? ''}
@@ -5095,7 +5148,9 @@ const ConfigView = ({ token }) => {
                   </td>
                   <td class=${'px-3 py-2 text-zinc-500 ' + (item.type === 'json' ? 'max-w-[14rem] truncate' : 'whitespace-nowrap')}
                       title=${JSON.stringify(item.default)}>
-                    default ${JSON.stringify(item.default)}${item.min !== undefined ? ' · ' + item.min + '–' + item.max : ''}
+                    ${item.secret
+                      ? (item.set ? 'secret · set' : 'secret · not set')
+                      : `default ${JSON.stringify(item.default)}${item.min !== undefined ? ' · ' + item.min + '–' + item.max : ''}`}
                   </td>
                   <td class="px-3 py-2">
                     <span class=${'badge ' + (item.source === 'db' ? 'b-stop' : 'b-mut')}>${item.source}</span>
@@ -6374,6 +6429,9 @@ const ProfitabilityView = ({ token }) => {
     <div class="space-y-6">
       <div class="flex flex-wrap items-center gap-x-3 gap-y-2">
         ${seg([[24, '24h'], [168, '7d'], [720, '30d']], hours, setHours)}
+        ${data.usage_covered_from && new Date(data.usage_covered_from).getTime() > Date.now() - servedHours * 3600_000 + 3600_000
+          ? html`<span class="sm:ml-auto text-[11px] text-amber-400/80 tabular-nums">usage history starts ${new Date(data.usage_covered_from).toISOString().slice(0, 10)}: this window sums fewer hours than its label</span>`
+          : ''}
       </div>
 
       <div class="frame bg-zinc-950/40 p-4 sm:p-5 flex flex-wrap items-baseline gap-4">
@@ -7358,6 +7416,7 @@ const NAV = [
     { id: 'credits',     label: 'credits · enforcement' },
     { id: 'payments',    label: 'payments · refunds' },
     { id: 'promotions',  label: 'promotions' },
+    { id: 'card-links',  label: 'card links' },
     { id: 'ptxp',        label: 'internal beta · ptxp' },
     // NOTE: id is 'tier-grants', not 'tiers' — 'tiers' is already taken by the
     // manual per-org tier/limits editor above (OrgTiersView, label 'tiers ·
@@ -7509,6 +7568,7 @@ const Shell = ({ token, onLogout, theme, onSetTheme }) => {
         if (activeSub === 'credits') return html`<${Card} title="credits · enforcement blast radius + per-org adjustments"><${BillingCreditsView} token=${token} /><//>`;
         if (activeSub === 'payments') return html`<${Card} title="payments · every inbound charge, refundable in place"><${PaymentsView} token=${token} /><//>`;
         if (activeSub === 'promotions') return html`<${Card} title="promotions · campaign codes"><${PromotionsView} token=${token} /><//>`;
+        if (activeSub === 'card-links') return html`<${Card} title="card links · QR cards and who opened them"><${CardLinksView} token=${token} apiFetch=${apiFetch} uiConfirm=${uiConfirm} /><//>`;
         if (activeSub === 'ptxp') return html`<${Card} title="internal beta · PTXP"><${PtxpBetaView} token=${token} /><//>`;
         if (activeSub === 'tier-grants') return html`<${Card} title="orgs · automatic tier upgrade grants"><${TiersView} token=${token} /><//>`;
         return html`<${Card} title="orgs · most-active first"><${TopOrgsView} token=${token} /><//>`;

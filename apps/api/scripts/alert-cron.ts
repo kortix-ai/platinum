@@ -28,6 +28,7 @@ import { HOST_HEALTH_KINDS } from '../src/hostHealthKinds';
 import { SAMPLE_CEILING } from '../src/billingSamplerCounters';
 import { ARCHIVED_SETTLE_SECS } from '../src/billingMeter';
 import { BACKUP_ELIGIBLE_RUNTIMES } from '../src/runtimes';
+import { inferenceVendorCheck } from '../src/inferenceVendorHealth';
 
 export type Severity = 'critical' | 'warning';
 
@@ -98,6 +99,12 @@ export interface Config {
   /** vol_rpo_breach: the bounded RPO (vol.rpo_target_s, M0); warn past it, page past volRpoPageX times it. */
   volRpoTargetS: number;
   volRpoPageX: number;
+  /** Inference vendors (src/inferenceVendorHealth.ts): production only, like the fleet check. */
+  inferenceCheckEnabled: boolean;
+  /** Minutes of inference_requests the refusal and unserved checks read. */
+  inferenceWindowMin: number;
+  /** Unserved requests for one model in the window at which inference_unserved pages. */
+  inferenceUnservedMin: number;
   webhookUrl: string;
 }
 
@@ -173,6 +180,18 @@ export function readConfig(env: Record<string, string | undefined> = process.env
     fleetCheckEnabled:
       (env.PT_SENTRY_ENV || env.PT_ENV || env.NODE_ENV || 'dev') === 'production'
       || env.PT_ALERT_FLEET_FORCE === '1',
+    // Inference vendors: production only. Kortix (dev and prod) and every
+    // customer run on prod; the dev and staging CPs hold test keys or none,
+    // which would warn inference_redundancy_lost forever.
+    inferenceCheckEnabled:
+      (env.PT_SENTRY_ENV || env.PT_ENV || env.NODE_ENV || 'dev') === 'production'
+      || env.PT_ALERT_INFERENCE_FORCE === '1',
+    // 10 min: five ticks, so one refused request pages within a tick and a
+    // vendor that recovered stops paging within ten minutes.
+    inferenceWindowMin: num('PT_ALERT_INFERENCE_WINDOW_MIN', 10),
+    // 3: one failed request can be a caller's odd payload on the last vendor;
+    // three for one model in ten minutes is customers seeing 5xx.
+    inferenceUnservedMin: num('PT_ALERT_INFERENCE_UNSERVED_COUNT', 3),
     buildWindowMin: num('PT_ALERT_BUILD_WINDOW_MIN', 30),
     // 1, for the same reason as denials: a failed build is a customer blocked.
     buildFailThreshold: num('PT_ALERT_BUILD_FAIL_COUNT', 1),
@@ -259,6 +278,9 @@ export interface Metrics {
   // Added after the 2026-07-21 archive storm (invisible for 90 min):
   hostErrorSpike: number;   // max error host_events on ANY single host in 5 min
   cordonedOrDiskCrit: number; // hosts CORDONED (disk is now its own metric below)
+  edgeRoutesFromDb: number;   // ready hosts whose edge refused the CP's route hint and asks its own database (#3249)
+  edgeRoutesDead: number;     // ...and whose database lookup gave no answer either: every preview there fails
+  edgePreviewFailing: number; // hosts whose edge failed real previews across several sandboxes in the last 5 min (sandboxProxy edgeFailureWatch)
   diskCritical: number;       // hosts actually >92% disk-used
   // Added 2026-07-25: the SLOW-BLEED shape the spike check structurally cannot
   // see. 684 identical "transfer: Permission denied (publickey)" failures ran
@@ -371,8 +393,14 @@ export interface Metrics {
   // second fires for a sampler that is merely dead as well.
   /** Billable candidates as a percentage of one cycle's scan budget. */
   billingSampleCeilingPct: number;
-  /** Age in seconds of the oldest unsettled BILLABLE watermark, either resource. */
+  /** Age in seconds of the oldest unsettled BILLABLE watermark, either resource:
+   *  max(billingUnsettledComputeSec, billingUnsettledStorageSec), set by foldDerived. */
   billingUnsettledSec: number;
+  /** The compute arm: running/stopping boxes with a cpu/ram shape. One index walk, ~60 ms. */
+  billingUnsettledComputeSec: number;
+  /** The storage arm: every box with a disk under flags.bill_storage, archived ones included
+   *  (71,744 rows on prod 2026-11-12, 7.8 s). A SLOW_CHECKS member. */
+  billingUnsettledStorageSec: number;
   /**
    * Seconds since the spend-limit evaluator last completed a full sweep, or 0
    * when it has never run on this fleet (a deployment with no limits set, and
@@ -624,6 +652,9 @@ export interface GatherResult {
   metrics: Metrics;
   failed: CheckKey[];
   total: number;
+  /** SLOW_CHECKS this run did not send because their last good value is fresh (#3290).
+   *  run() fills them from it; they are not failed and not blind. */
+  skipped: CheckKey[];
   cordonedDetail: string;
   /** 'sbx_… (org_…, cause)' for each sandbox in restorableDestroyed. Same role
    *  as cordonedDetail: the page must name what it is talking about. */
@@ -647,6 +678,11 @@ export interface GatherResult {
    *  check silently re-points every later value at the wrong metric and the
    *  suite keeps passing while asserting nonsense. */
   keys: CheckKey[];
+  /** Each check's own time in ms, from the moment it got a connection to the
+   *  moment it settled (or was cancelled). 0 for a check that never started. */
+  checkMs: Partial<Record<CheckKey, number>>;
+  /** Wall time of the whole gather, ms. */
+  elapsedMs: number;
 }
 
 // SEGMENT_CHECK_WINDOW: the billing-segment checks (cutoverStraddling,
@@ -672,11 +708,117 @@ export function withinBudget<T>(q: Promise<T> & { cancel?: () => unknown }, dead
   });
 }
 
-export async function gather(sql: postgres.Sql, cfg: Config, budgetMs = CHECK_BUDGET_MS): Promise<GatherResult> {
+/** How many checks run at once, each on its own connection (kortix-ai/platinum#3290).
+ *
+ *  It was 1. Every check then queued behind the one before it, so ONE slow query
+ *  delayed every check after it, and the run's deadline cancelled the tail of the
+ *  list. On prod 2026-11-12 one gather took 42.2 s against the 40 s budget:
+ *  billingUnsettledSec alone took 11-28 s, I/O bound on ~18k page reads.
+ *  1 run in 10 then cancelled up to 38 checks, the edge checks among them, which
+ *  broke the rule this file is built on: a bad check degrades only ITSELF.
+ *  With 4, a slow check holds one connection and the others keep moving. */
+export const CHECK_CONCURRENCY = Math.max(1, Math.floor(Number(process.env.PT_ALERT_CHECK_CONCURRENCY ?? 4)) || 4);
+
+/** Run `checks` at most `concurrency` at a time, in order, all inside one
+ *  deadline. A check starts only when a slot frees, and postgres.js sends a query
+ *  only when it is first awaited, so a check that never starts never reaches the
+ *  database. Returns each settlement and each check's own time.
+ *
+ *  A check still waiting for a slot at the deadline is failed without being sent.
+ *  If it is a plain promise (already running, as in tests), its result is
+ *  swallowed so a late rejection is never unhandled. */
+export async function settleChecks<T>(
+  checks: [string, Promise<T> & { cancel?: () => unknown }][],
+  deadlineAt: number,
+  concurrency: number = CHECK_CONCURRENCY,
+  now: () => number = Date.now,
+): Promise<{ settled: PromiseSettledResult<T>[]; ms: number[] }> {
+  const settled: PromiseSettledResult<T>[] = new Array(checks.length);
+  const ms: number[] = new Array(checks.length).fill(0);
+  // A plain promise is already running and may reject while it waits for a slot.
+  // Mark it handled now, in this tick: Bun treats an unhandled rejection as fatal,
+  // which would end the run with zero alerts (see run()'s ordering note). Never
+  // do this to a postgres.js query: .catch() would send it at once.
+  for (const [, q] of checks) if (typeof (q as any).execute !== 'function') Promise.resolve(q).catch(() => {});
+  let next = 0;
+  const worker = async () => {
+    for (;;) {
+      const i = next++;
+      if (i >= checks.length) return;
+      const [key, q] = checks[i];
+      if (now() >= deadlineAt) {
+        settled[i] = { status: 'rejected', reason: new Error(`check ${key} never got a connection before the run's check deadline (not sent)`) };
+        continue;
+      }
+      const t0 = now();
+      try {
+        settled[i] = { status: 'fulfilled', value: await withinBudget(q, deadlineAt, key) };
+      } catch (e) {
+        settled[i] = { status: 'rejected', reason: e };
+      }
+      ms[i] = now() - t0;
+    }
+  };
+  await Promise.all(Array.from({ length: Math.max(1, Math.min(concurrency, checks.length)) }, worker));
+  return { settled, ms };
+}
+
+/** Metrics computed from other metrics, never queried. Run after gather() and
+ *  again after run() fills checks from their last good values. */
+export function foldDerived(m: Metrics): void {
+  m.billingUnsettledSec = Math.max(m.billingUnsettledComputeSec, m.billingUnsettledStorageSec);
+}
+
+/** Checks too expensive to send every run (kortix-ai/platinum#3290). Measured on
+ *  prod 2026-11-12 (EU, read-only EXPLAIN ANALYZE and the per-check log):
+ *  - billingUnsettledStorageSec: 71,744 open watermarks (70,589 archived boxes)
+ *    joined one by one, 15,129 pages from disk, 7.8 s; 6-14 s per run, 30 s once.
+ *  - billingSampleCeilingPct: 2-11 s. segmentInvariantBreaches: 3-10 s.
+ *  Every 2 min that was 10-25 s of disk reads on the region's database, the one
+ *  whose stall took preview routing down in #3249. Each signal here moves over
+ *  tens of minutes (billing_unsettled_age warns at 15 min, pages at 60 min), so a
+ *  value up to SLOW_CHECK_EVERY_MS old changes no alert's outcome by more than
+ *  that delay. A covering index was rejected: billed_through in an index makes
+ *  every settlement UPDATE non-HOT on the busiest table in the database. */
+export const SLOW_CHECKS = ['billingUnsettledStorageSec', 'billingSampleCeilingPct', 'segmentInvariantBreaches'] as const;
+
+/** A SLOW_CHECKS member is sent when its last good value is at least this old.
+ *  300 s with a 2-min timer sends each one every 3rd run (~6 min). 0 sends them
+ *  every run, as before #3290. */
+export const SLOW_CHECK_EVERY_MS = (() => {
+  const v = Number(process.env.PT_ALERT_SLOW_CHECK_EVERY_SEC ?? 300);
+  return Number.isFinite(v) && v > 0 ? v * 1000 : 0;
+})();
+
+/** Pure. The SLOW_CHECKS whose last good value is younger than everyMs, so this
+ *  run reuses it instead of sending the query. A missing, non-finite or
+ *  future-dated value (clock step) is never reused: that check is sent. */
+export function slowChecksToReuse(last: LastGood, nowMs: number, everyMs: number = SLOW_CHECK_EVERY_MS): CheckKey[] {
+  if (!(everyMs > 0)) return [];
+  return SLOW_CHECKS.filter((k) => {
+    const e = last[k];
+    if (!e || typeof e.v !== 'number' || !Number.isFinite(e.v) || typeof e.at !== 'number') return false;
+    const age = nowMs - e.at;
+    return age >= 0 && age < everyMs;
+  });
+}
+
+/** The `n` slowest checks of a run, slowest first, as 'key=12.3s'. */
+export function slowestChecks(checkMs: Partial<Record<string, number>>, n = 5): string {
+  return Object.entries(checkMs)
+    .filter(([, v]) => typeof v === 'number' && v > 0)
+    .sort((a, b) => (b[1] as number) - (a[1] as number))
+    .slice(0, n)
+    .map(([k, v]) => `${k}=${((v as number) / 1000).toFixed(1)}s`)
+    .join(' ');
+}
+
+export async function gather(sql: postgres.Sql, cfg: Config, budgetMs = CHECK_BUDGET_MS,
+                             reuse: ReadonlySet<string> = new Set()): Promise<GatherResult> {
   // Each check runs independently (allSettled): a single failing query degrades
   // just THAT metric to 0 (logged) instead of silencing every alert for the run
   // — a broken query must never hide an unrelated host_silent critical.
-  const checks: [CheckKey, Promise<{ n: number | string }[]>][] = [
+  const all: [CheckKey, Promise<{ n: number | string }[]>][] = [
     // Only 'provisioning': created_at is the state-entry time for a fresh spawn.
     // 'starting' (resume/resize/unarchive) carries the row's OLD created_at, so
     // keying on it would false-critical every routine resume — excluded.
@@ -1533,15 +1675,14 @@ export async function gather(sql: postgres.Sql, cfg: Config, budgetMs = CHECK_BU
     // THE CONSEQUENCE, and the check that also covers a sampler which is simply
     // not running. MAX(age) rather than MIN(watermark) so one number covers both
     // resources; storage includes 'stopped', which the compute side must not.
-    ['billingUnsettledSec', sql`
-      WITH f AS (
-        SELECT COALESCE(btrim(btrim(COALESCE(value #>> '{}', ''), '"')), 'false') = 'true' AS bill_storage
-          FROM app_config WHERE key = 'flags.bill_storage'
-      )
-      SELECT COALESCE(GREATEST(
-        -- GREATEST with billable_since: settlement bills a sandbox that just
-        -- left a parked state from that instant, so its frozen watermark is not
-        -- a backlog and must not page.
+    // Two checks, so the cheap compute arm runs every time and only the storage
+    // arm is a SLOW_CHECKS member (#3290). foldDerived takes their max as
+    // billingUnsettledSec, which the alert and every reader keep using.
+    // GREATEST with billable_since: settlement bills a sandbox that just
+    // left a parked state from that instant, so its frozen watermark is not
+    // a backlog and must not page.
+    ['billingUnsettledComputeSec', sql`
+      SELECT COALESCE(
         (SELECT EXTRACT(EPOCH FROM (now() - MIN(GREATEST(w.billed_through, COALESCE(s.billable_since, w.billed_through)))))::int
            FROM sandbox_billing_watermark w
            JOIN sandboxes s ON s.id = w.sandbox_id
@@ -1552,8 +1693,15 @@ export async function gather(sql: postgres.Sql, cfg: Config, budgetMs = CHECK_BU
             -- with the pool VM's age on a fleet whose settlement is healthy.
             AND (s.metadata->>'pool')::text IS DISTINCT FROM 'true'
             AND (COALESCE(s.cpu, 0) > 0 OR COALESCE(s.ram_mb, 0) > 0)),
-        -- An archived box is settled every ARCHIVED_SETTLE_SECS, so it is
-        -- credited that long before it counts as behind.
+      0)::int AS n`],
+    // An archived box is settled every ARCHIVED_SETTLE_SECS, so it is
+    // credited that long before it counts as behind.
+    ['billingUnsettledStorageSec', sql`
+      WITH f AS (
+        SELECT COALESCE(btrim(btrim(COALESCE(value #>> '{}', ''), '"')), 'false') = 'true' AS bill_storage
+          FROM app_config WHERE key = 'flags.bill_storage'
+      )
+      SELECT COALESCE(
         (SELECT EXTRACT(EPOCH FROM (now() - MIN(GREATEST(COALESCE(w.storage_billed_through, w.billed_through),
                                                          COALESCE(s.billable_since, w.storage_billed_through, w.billed_through))
                                                 + CASE WHEN s.state = 'archived'
@@ -1564,8 +1712,8 @@ export async function gather(sql: postgres.Sql, cfg: Config, budgetMs = CHECK_BU
           WHERE f.bill_storage AND w.finalized_at IS NULL AND s.deleted_at IS NULL
             AND s.state IN ('running', 'stopping', 'stopped', 'archived')
             AND (s.metadata->>'pool')::text IS DISTINCT FROM 'true'
-            AND COALESCE(s.disk_gb, 0) > 0)
-      ), 0)::int AS n`],
+            AND COALESCE(s.disk_gb, 0) > 0),
+      0)::int AS n`],
     // The evaluator's own heartbeat. 0 when the key has never been written —
     // a fleet with no spend limits configured never runs the sweep's notify
     // half, and that is not an incident.
@@ -1826,18 +1974,48 @@ export async function gather(sql: postgres.Sql, cfg: Config, budgetMs = CHECK_BU
           AND h.last_heartbeat > now() - interval '5 minutes' AND e->>'fenced' = 'true'
           AND e->>'fencedSince' IS NOT NULL
           AND (e->>'fencedSince')::timestamptz < now() - make_interval(mins => ${VOL_FENCED_CRIT_MIN})`],
+    // Appended last (CHECK_KEYS in alert-cron.test.ts is positional).
+    // Where each host's edge takes its routes from, as the CP's edge probe saw it
+    // (hostHealth.ts reconcileEdgeRouteSource). `db`: the edge refused this CP's
+    // signed route hint and asked its own database, so every preview on the host
+    // waits on that database. That was every prod host until 2026-11-11, when a
+    // PlanetScale connection reset hung two edges for 17 min (kortix-ai/platinum#3249).
+    ['edgeRoutesFromDb', sql`SELECT count(*)::int AS n FROM hosts
+        WHERE state = 'ready' AND (metadata->>'edgeRouteSource') IN ('db', 'db-unavailable')`],
+    ['edgeRoutesDead', sql`SELECT count(*)::int AS n FROM hosts
+        WHERE state = 'ready' AND (metadata->>'edgeRouteSource') = 'db-unavailable'`],
+    // What users got: a host edge that failed real previews for several
+    // sandboxes in a minute (no response head, or route-lookup-unavailable).
+    // The #3249 outage ran 17 min and was found by a user report.
+    ['edgePreviewFailing', sql`SELECT count(DISTINCT host_id)::int AS n FROM host_events
+        WHERE kind = 'edge_preview_failing' AND ts > now() - interval '5 minutes'`],
   ];
   // fleetSlots defaults to Infinity (inverted metric): a failed/malformed check
   // must degrade to "no capacity alert", never to a false critical.
-  const m: Metrics = { casSweepStaleSec: 0, stuckProvisioning: 0, stuckStopping: 0, silentHosts: 0, cpSamplerStaleSec: 0, queueBacklog: 0, queueStalled: 0, failedCommands: 0, fullHosts: 0, ourDbConns: 0, hostErrorSpike: 0, cordonedOrDiskCrit: 0, diskCritical: 0, recurringFailure: 0, readyHosts: 0, hostVmLoss: 0, userFacingDenials: 0, fleetSlots: Number.POSITIVE_INFINITY, failedBuilds: 0, staleBackups: 0, restorableDestroyed: 0, diskDaysToValve: Number.POSITIVE_INFINITY, cutoverUncoveredRows: 0, cutoverStraddling: 0, segmentInvariantBreaches: 0, writerFenceHits: 0, fenceMissing: 0, billingSampleCeilingPct: 0, billingUnsettledSec: 0, spendGateStaleSec: 0, usageExportRetentionLagSec: 0, usageExportUnprunedAgeSec: 0, volUnflushedStale: 0, volMergeFailed: 0, volMergeBacklogAgeSec: 0, volSweepStaleSec: 0, volSweepStallSec: 0, volSweepVolumes: 0, volSweepPausedSec: 0, volCommitJsonLag: 0, volSweepAborted: 0, volMetaFlushLag: 0, volFastAckPendingStale: 0, volFastAckLost: 0, heavyStalledHosts: 0, casGcStuckHosts: 0, walSlotRetainedMb: 0, walSlotInactiveMin: 0, volLiveSaveStalled: 0, guestUnreachable: 0, chStuckExits: 0, capacityHostsToBuy: 0, capacityCriticalPools: 0, capacityPlanAgeSec: 0 };
+  const m: Metrics = { casSweepStaleSec: 0, stuckProvisioning: 0, stuckStopping: 0, silentHosts: 0, cpSamplerStaleSec: 0, queueBacklog: 0, queueStalled: 0, failedCommands: 0, fullHosts: 0, ourDbConns: 0, hostErrorSpike: 0, cordonedOrDiskCrit: 0, edgeRoutesFromDb: 0, edgeRoutesDead: 0, edgePreviewFailing: 0, diskCritical: 0, recurringFailure: 0, readyHosts: 0, hostVmLoss: 0, userFacingDenials: 0, fleetSlots: Number.POSITIVE_INFINITY, failedBuilds: 0, staleBackups: 0, restorableDestroyed: 0, diskDaysToValve: Number.POSITIVE_INFINITY, cutoverUncoveredRows: 0, cutoverStraddling: 0, segmentInvariantBreaches: 0, writerFenceHits: 0, fenceMissing: 0, billingSampleCeilingPct: 0, billingUnsettledSec: 0, billingUnsettledComputeSec: 0, billingUnsettledStorageSec: 0, spendGateStaleSec: 0, usageExportRetentionLagSec: 0, usageExportUnprunedAgeSec: 0, volUnflushedStale: 0, volMergeFailed: 0, volMergeBacklogAgeSec: 0, volSweepStaleSec: 0, volSweepStallSec: 0, volSweepVolumes: 0, volSweepPausedSec: 0, volCommitJsonLag: 0, volSweepAborted: 0, volMetaFlushLag: 0, volFastAckPendingStale: 0, volFastAckLost: 0, heavyStalledHosts: 0, casGcStuckHosts: 0, walSlotRetainedMb: 0, walSlotInactiveMin: 0, volLiveSaveStalled: 0, guestUnreachable: 0, chStuckExits: 0, capacityHostsToBuy: 0, capacityCriticalPools: 0, capacityPlanAgeSec: 0 };
   let diskDet = '';
   const failed: CheckKey[] = [];
   let detail = '', destroyed = '', staleBk = '', sweepPaused = '', sweepAborted = '', capDetail = '';
-  // Every check shares one run budget, attached in this same tick (see run()'s
+  // Every check shares one run budget, settled in this same tick (see run()'s
   // ordering note): a check still unanswered at the deadline is cancelled and
-  // counted failed, so the rest of the run still evaluates and delivers.
-  const deadlineAt = Date.now() + budgetMs;
-  const settled = await Promise.allSettled(checks.map(([key, q]) => withinBudget(q, deadlineAt, key)));
+  // counted failed, so the rest of the run still evaluates and delivers. They
+  // run CHECK_CONCURRENCY at a time, so one slow check delays only itself (#3290).
+  // A reused SLOW_CHECKS member is built with the rest (construction order is the
+  // test mock's key binding) and then never sent: postgres.js sends a query only
+  // when it is awaited. A plain promise (tests) is marked handled in this tick.
+  const skipped: CheckKey[] = [];
+  const checks = all.filter(([key, q]) => {
+    if (!reuse.has(key)) return true;
+    skipped.push(key);
+    if (typeof (q as any).execute !== 'function') Promise.resolve(q).catch(() => {});
+    return false;
+  });
+  const startedAt = Date.now();
+  const deadlineAt = startedAt + budgetMs;
+  const { settled, ms } = await settleChecks(checks, deadlineAt);
+  const elapsedMs = Date.now() - startedAt;
+  const checkMs: Partial<Record<CheckKey, number>> = {};
+  checks.forEach(([key], i) => { checkMs[key] = ms[i]; });
   settled.forEach((r, i) => {
     const key = checks[i][0];
     if (r.status === 'fulfilled') {
@@ -1869,7 +2047,8 @@ export async function gather(sql: postgres.Sql, cfg: Config, budgetMs = CHECK_BU
       console.error(`[alert-cron] check ${key} failed:`, (r.reason as any)?.message ?? r.reason);
     }
   });
-  return { metrics: m, failed, total: checks.length, cordonedDetail: detail, destroyedDetail: destroyed, staleBackupDetail: staleBk, diskTrendDetail: diskDet, volSweepPausedDetail: sweepPaused, volSweepAbortedDetail: sweepAborted, capacityDetail: capDetail, keys: checks.map((c) => c[0]) };
+  foldDerived(m);
+  return { metrics: m, failed, total: all.length, skipped, cordonedDetail: detail, destroyedDetail: destroyed, staleBackupDetail: staleBk, diskTrendDetail: diskDet, volSweepPausedDetail: sweepPaused, volSweepAbortedDetail: sweepAborted, capacityDetail: capDetail, keys: all.map((c) => c[0]), checkMs, elapsedMs };
 }
 
 // Where alert-cron keeps its own bookkeeping, and why it moved.
@@ -1941,6 +2120,113 @@ export async function bumpFleetStreak(sql: postgres.Sql, breached: boolean, cfg:
     console.error('[alert-cron] fleet streak state failed:', (e as any)?.message ?? e);
     return cfg.fleetBreachTicks;
   }
+}
+
+// ── A check that did not answer (kortix-ai/platinum#3290) ──────────────────────
+//
+// A failed check used to read as its default, 0 for most metrics. So for one run
+// its alert vanished, the re-notify gate (decideDeliveries) forgot it, and the
+// next run paged it again as new: edge_routes_from_database paged twice on
+// 2026-11-12 14:18 → 14:22 that way. Worse, nothing said the checks were blind:
+// gather() logged `failed=38/68` and no alert fired.
+//
+// Now a check that did not answer keeps its own last good value for up to
+// LAST_GOOD_MAX_AGE_MS, so its alert stays exactly as it was. Past that it reads
+// its default again, and by then alert_checks_blind has said which checks are
+// blind and why.
+
+/** How long a check's last good value may stand in for a run it did not answer. */
+export const LAST_GOOD_MAX_AGE_MS = Number(process.env.PT_ALERT_LAST_GOOD_MAX_AGE_MS ?? 15 * 60_000);
+/** Consecutive runs with a check that did not answer before alert_checks_blind fires.
+ *  2, not 1: a control-plane deploy swaps the process mid-run and blinds one run. */
+export const BLIND_RUNS = Math.max(1, Number(process.env.PT_ALERT_BLIND_RUNS ?? 2) || 2);
+
+export type LastGood = Partial<Record<keyof Metrics, { v: number; at: number }>>;
+
+/** Pure. For each failed numeric check with a last good value younger than
+ *  maxAgeMs, write that value into `metrics`. Returns the keys it filled. A
+ *  non-finite value (fleetSlots, diskDaysToValve default to Infinity) is never
+ *  stored, so those keep their safe default. */
+export function fillFromLastGood(metrics: Metrics, failed: string[], last: LastGood, nowMs: number,
+                                 maxAgeMs: number = LAST_GOOD_MAX_AGE_MS): string[] {
+  const filled: string[] = [];
+  for (const k of failed) {
+    if (!(k in metrics)) continue;                       // a detail string, not a metric
+    const e = last[k as keyof Metrics];
+    if (!e || typeof e.v !== 'number' || !Number.isFinite(e.v) || nowMs - e.at > maxAgeMs) continue;
+    (metrics as any)[k] = e.v;
+    filled.push(k);
+  }
+  return filled;
+}
+
+/** Pure. The next last-good map: every numeric check that answered this run, at nowMs. */
+export function nextLastGood(metrics: Metrics, failed: string[], prev: LastGood, nowMs: number): LastGood {
+  const out: LastGood = { ...prev };
+  const bad = new Set(failed);
+  for (const [k, v] of Object.entries(metrics)) {
+    if (bad.has(k) || typeof v !== 'number' || !Number.isFinite(v)) continue;
+    out[k as keyof Metrics] = { v, at: nowMs };
+  }
+  return out;
+}
+
+export async function loadLastGood(sql: postgres.Sql): Promise<LastGood> {
+  try {
+    const rows = await sql`SELECT value FROM region_state WHERE key = 'alert.last_good_metrics'`;
+    const v = (rows as any)?.[0]?.value;
+    return v && typeof v === 'object' ? v : {};
+  } catch (e) {
+    console.error('[alert-cron] last-good metrics unreadable, failed checks read their default:', (e as Error)?.message ?? e);
+    return {};
+  }
+}
+
+export async function saveLastGood(sql: postgres.Sql, state: LastGood): Promise<void> {
+  try {
+    await sql`INSERT INTO region_state (key, value, updated_by)
+      VALUES ('alert.last_good_metrics', ${sql.json(state as any)}, 'alert-cron')
+      ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = now(), updated_by = 'alert-cron'`;
+  } catch (e) {
+    console.error('[alert-cron] could not persist last-good metrics:', (e as Error)?.message ?? e);
+  }
+}
+
+/** Consecutive runs with at least one check that did not answer. Same upsert as
+ *  bumpFleetStreak; on a state failure returns BLIND_RUNS, toward alerting. */
+export async function bumpBlindStreak(sql: postgres.Sql, blind: boolean): Promise<number> {
+  try {
+    const rows = await sql`INSERT INTO region_state (key, value, updated_by)
+      VALUES ('alert.checks_blind_streak', jsonb_build_object('streak', ${blind ? 1 : 0}::int), 'alert-cron')
+      ON CONFLICT (key) DO UPDATE
+        SET value = jsonb_build_object('streak',
+              CASE WHEN ${blind} THEN COALESCE((region_state.value->>'streak')::int, 0) + 1 ELSE 0 END),
+            updated_at = now(), updated_by = 'alert-cron'
+      RETURNING (value->>'streak')::int AS n`;
+    const n = (rows as any)?.[0]?.n;
+    return typeof n === 'number' ? n : BLIND_RUNS;
+  } catch (e) {
+    console.error('[alert-cron] blind streak state failed:', (e as any)?.message ?? e);
+    return BLIND_RUNS;
+  }
+}
+
+/** Pure. alert_checks_blind once `streak` consecutive runs had a check that did
+ *  not answer. Names the blind checks and the run's slowest checks, because the
+ *  slow one is usually the cause and the page must say where to look. */
+export function checksBlindAlert(failed: string[], total: number, streak: number, slowest: string, filled: string[],
+                                 budgetMs: number = CHECK_BUDGET_MS, concurrency: number = CHECK_CONCURRENCY,
+                                 runs: number = BLIND_RUNS): Alert[] {
+  if (failed.length === 0 || streak < runs) return [];
+  const names = failed.slice(0, 8).join(', ') + (failed.length > 8 ? `, +${failed.length - 8} more` : '');
+  return [{
+    key: 'alert_checks_blind', severity: 'warning', count: failed.length,
+    message: `alert-cron: ${failed.length} of ${total} checks did not answer on ${streak} runs in a row (${names}). `
+      + `${filled.length} of them stand in with their last good value (up to ${Math.round(LAST_GOOD_MAX_AGE_MS / 60_000)} min old); `
+      + `past that they read 0 and their alerts go quiet. Slowest checks this run: ${slowest || 'none recorded'}. `
+      + `Budget ${Math.round(budgetMs / 1000)} s, ${concurrency} checks at a time (PT_ALERT_CHECK_BUDGET_MS, PT_ALERT_CHECK_CONCURRENCY). `
+      + `A check that is slow every run needs its query fixed (EXPLAIN ANALYZE it on this database), not a bigger budget.`,
+  }];
 }
 
 // Pure: metrics + config → the alerts that should fire. fleetStreak = how many
@@ -2196,6 +2482,18 @@ export function evaluate(m: Metrics, cfg: Config, fleetStreak: number = Number.M
   if (m.recurringFailure >= cfg.recurringFailureCount)
     alerts.push({ key: 'recurring_failure', severity: 'warning', count: m.recurringFailure,
       message: `one error class repeated ${m.recurringFailure}× in the last hour fleet-wide — a slow bleed the 5m spike check cannot see; run: SELECT left(message,60), count(*) FROM host_events WHERE severity='error' AND ts > now() - interval '1 hour' GROUP BY 1 ORDER BY 2 DESC LIMIT 5` });
+  if (m.edgePreviewFailing > 0)
+    alerts.push({ key: 'edge_preview_failing', severity: 'critical', count: m.edgePreviewFailing,
+      message: `${m.edgePreviewFailing} host edge(s) failing real previews across several sandboxes in the last 5 min (no response head, or 503 route-lookup-unavailable). `
+        + `The host's edge watchdog restarts a hung edge on its own; if this repeats: journalctl -u platinum-edge-proxy -u platinum-edge-watchdog on the host, then infra/restart-edge-proxy.sh. host_events kind=edge_preview_failing names the host` });
+  if (m.edgeRoutesDead > 0)
+    alerts.push({ key: 'edge_routes_dead', severity: 'critical', count: m.edgeRoutesDead,
+      message: `${m.edgeRoutesDead} host(s): the edge refuses the CP's route hint AND its database lookup gives no answer — every preview there answers 503 route-lookup-unavailable. `
+        + `Check host_events kind=edge_hints_refused; compare EDGE_HMAC_SECRET (and EDGE_HINT_SECRET) between the CP and /etc/platinum/edge-proxy.env` });
+  else if (m.edgeRoutesFromDb > 0)
+    alerts.push({ key: 'edge_routes_from_database', severity: 'warning', count: m.edgeRoutesFromDb,
+      message: `${m.edgeRoutesFromDb} host(s): the edge refuses the CP's route hint, so every preview there waits on a database query from the host (the #3249 outage shape). `
+        + `Compare EDGE_HMAC_SECRET (and EDGE_HINT_SECRET) between the CP and /etc/platinum/edge-proxy.env, then roll the host's edge` });
   if (m.cordonedOrDiskCrit > 0)
     alerts.push({ key: 'host_cordoned', severity: 'critical', count: m.cordonedOrDiskCrit,
       message: `${m.cordonedOrDiskCrit} host(s) cordoned — not taking new work: ${cordonedDetail || 'reason unavailable'}`
@@ -2663,6 +2961,8 @@ export interface RunDeps {
   sleep?: (ms: number) => Promise<void>;
   /** This node's root disk (main() passes statfs('/')); unset = not checked. */
   rootDisk?: () => RootDisk | null;
+  /** The inference vendor checks (main() passes inferenceVendorCheck); unset = not checked. */
+  inference?: (sql: postgres.Sql, cfg: { windowMin: number; unservedMin: number }) => Promise<Alert[]>;
 }
 
 /** Stamp cordonAlertedAt on every ready+cordoned host that has not been
@@ -2869,18 +3169,26 @@ export async function run(sql: postgres.Sql, cfg: Config, deps: RunDeps): Promis
   let alerts: Alert[];
   const probe = () => (deps.sleep ? probeDbWithRetry(sql, 3, 2000, deps.sleep) : probeDbWithRetry(sql));
   // Probe FIRST, strictly BEFORE the checks array is built. The ordering is
-  // load-bearing: checks[] holds 7 live `sql` tagged templates, and they are
-  // constructed and handed to Promise.allSettled in the SAME tick. If an await
-  // (the probe or a retry sleep) were ever inserted between construction and
-  // allSettled, those rejections would be unhandled for a tick, Bun would treat
+  // load-bearing: checks[] holds live `sql` tagged templates, and they are
+  // constructed and handed to settleChecks in the SAME tick. If an await (the
+  // probe or a retry sleep) were ever inserted between construction and
+  // settleChecks, a rejection could be unhandled for a tick, Bun would treat
   // that as fatal, and the run would die with exit 1 and zero alerts: strictly
-  // worse than the bug being fixed. Never reorder these.
+  // worse than the bug being fixed. Never reorder these. (settleChecks marks
+  // every plain promise handled in that tick and sends a postgres.js query only
+  // when a slot frees, so a waiting query cannot reject at all.)
   if (!(await probe())) {
     alerts = [dbUnreachableAlert('select 1 failed on 3 attempts over ~4s')];
   } else {
     const adopted = await adoptLegacyAlertState(sql, deps.home ?? alertRegion().home);
     if (adopted.length) console.log(`[alert-cron] adopted legacy alert state from app_config: ${adopted.join(', ')}`);
-    const { metrics, failed, total, cordonedDetail, destroyedDetail, staleBackupDetail, diskTrendDetail, volSweepPausedDetail, volSweepAbortedDetail, capacityDetail } = await gather(sql, cfg);
+    // Read before gather(): it decides which SLOW_CHECKS this run reuses (#3290).
+    // gather() builds and settles its checks in its own tick, so this await sits
+    // outside the ordering constraint above. Unreadable state reuses nothing.
+    const lastGood = await loadLastGood(sql);
+    const reuse = slowChecksToReuse(lastGood, (deps.now ?? (() => new Date()))().getTime());
+    const { metrics, failed, total, skipped, cordonedDetail, destroyedDetail, staleBackupDetail, diskTrendDetail, volSweepPausedDetail, volSweepAbortedDetail, capacityDetail, checkMs, elapsedMs } = await gather(sql, cfg, CHECK_BUDGET_MS, new Set(reuse));
+    const slowest = slowestChecks(checkMs);
     // Unconditional, and BEFORE any early return: the anchor has to be written
     // on the very first tick or no slope is ever computable, and it must keep
     // rolling on ticks that raise nothing — which is most of them. Placing it
@@ -2890,20 +3198,46 @@ export async function run(sql: postgres.Sql, cfg: Config, deps: RunDeps): Promis
       console.log(`[alert-cron] disk anchor re-based (slope is measured over >=${DISK_ANCHOR_MIN_H}h)`);
     }
     console.log(`[alert-cron] metrics=${JSON.stringify(metrics)} failed=${failed.length}/${total}`);
+    // Every run, so the next slow query has a name before it blinds anything (#3290).
+    console.log(`[alert-cron] checks took ${(elapsedMs / 1000).toFixed(1)} s of ${(CHECK_BUDGET_MS / 1000).toFixed(0)} s, `
+      + `${CHECK_CONCURRENCY} at a time, ${skipped.length} slow check(s) reused; slowest: ${slowest || 'none'}`);
     if (failed.length > 0 && !(await probe())) {
-      // The DB died / failed over MID-RUN: max:1 serializes the 7 checks on one
-      // connection, so the first N fulfil and the rest reject. A count-based
-      // "all 7 failed" test would misclassify this as a partial degrade.
+      // The DB died / failed over MID-RUN: the checks in flight reject and the
+      // ones still waiting are never sent. A count-based "all failed" test would
+      // misclassify this as a partial degrade.
       alerts = [dbUnreachableAlert(`${failed.length}/${total} checks rejected and the DB is no longer answering`)];
     } else {
+      const nowMs = (deps.now ?? (() => new Date()))().getTime();
+      // A check that did not answer keeps its last good value (bounded), so its
+      // alert neither vanishes nor pages again on the next run. See fillFromLastGood.
+      const reused = fillFromLastGood(metrics, skipped, lastGood, nowMs);
+      if (reused.length) console.log(`[alert-cron] slow checks not sent, measured every ${SLOW_CHECK_EVERY_MS / 1000} s: `
+        + reused.map((k) => `${k}=${metrics[k as keyof Metrics]} (${Math.round((nowMs - (lastGood[k as keyof Metrics]?.at ?? nowMs)) / 1000)} s old)`).join(', '));
+      const filled = fillFromLastGood(metrics, failed, lastGood, nowMs);
+      if (filled.length) console.log(`[alert-cron] ${filled.length} check(s) did not answer; their last good value stands in: ${filled.join(', ')}`);
+      foldDerived(metrics);
+      // A reused value keeps the time it was measured, or it would never be sent again.
+      await saveLastGood(sql, nextLastGood(metrics, [...failed, ...skipped], lastGood, nowMs));
+      const blindStreak = await bumpBlindStreak(sql, failed.length > 0);
       const streak = await bumpFleetStreak(sql, metrics.fleetSlots < cfg.fleetSlotsWarn, cfg);
-      const guestDisk = await trackGuestDiskFull(sql, cfg, (deps.now ?? (() => new Date()))().getTime());
+      const guestDisk = await trackGuestDiskFull(sql, cfg, nowMs);
       metrics.guestDiskFull = guestDisk.count;
       alerts = evaluate(metrics, cfg, streak, cordonedDetail, destroyedDetail, staleBackupDetail, diskTrendDetail, guestDisk.detail, volSweepPausedDetail, volSweepAbortedDetail, capacityDetail);
+      alerts.push(...checksBlindAlert(failed, total, blindStreak, slowest, filled));
     }
   }
   // The node's own disk, whatever the database said.
   alerts.push(...cpRootDiskAlerts(deps.rootDisk?.() ?? null, (deps.host ?? (() => os.hostname()))()));
+  // Inference vendors (2026-11-11: four vendors failed in two weeks and none
+  // paged). Needs the database for the traffic checks, so only on a tick where
+  // it answered. Never throws: each part degrades on its own.
+  if (deps.inference && cfg.inferenceCheckEnabled && !alerts.some((a) => a.key === 'db_unreachable')) {
+    try {
+      alerts.push(...await deps.inference(sql, { windowMin: cfg.inferenceWindowMin, unservedMin: cfg.inferenceUnservedMin }));
+    } catch (e) {
+      console.error('[alert-cron] inference vendor check failed:', (e as Error)?.message ?? e);
+    }
+  }
   if (alerts.length === 0) return alerts;
 
   // The re-notify gate. db_unreachable bypasses it deliberately: if the DB is
@@ -3026,7 +3360,8 @@ async function main() {
     // here because the CI guard only scanned db/client.ts + db/migrate.ts.
     // Per-query caps belong server-side (`ALTER ROLE … SET statement_timeout`);
     // this script is read-only counting queries with a connect timeout anyway.
-    sql = postgres(dbUrl, { max: 1, prepare: false, connect_timeout: 5, idle_timeout: 5,
+    // max = CHECK_CONCURRENCY: one connection per check slot (#3290).
+    sql = postgres(dbUrl, { max: CHECK_CONCURRENCY, prepare: false, connect_timeout: 5, idle_timeout: 5,
                             connection: { application_name: 'platinum-alert-cron' } as any });
   } catch (e: any) {
     // postgres() was OUTSIDE the try before: a malformed DATABASE_URL threw
@@ -3042,7 +3377,7 @@ async function main() {
   // main already ignores. The event looked like a live queue fault, and nothing
   // in it pointed at the stale box.
   initObservability({ release: alertCronRelease(process.env.PT_SOURCE_VERSION) });
-  try { await run(sql, cfg, { post: postAlerts, raise: raiseAlerts, rootDisk: () => readRootDisk('/') }); }
+  try { await run(sql, cfg, { post: postAlerts, raise: raiseAlerts, rootDisk: () => readRootDisk('/'), inference: inferenceVendorCheck }); }
   // A throw from sql.end() must not discard a successful run's result.
   finally { try { await sql.end({ timeout: 5 }); } catch {} }
 }

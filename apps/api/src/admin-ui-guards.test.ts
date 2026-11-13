@@ -153,3 +153,20 @@ test('admin surfaces measured host memory against the LIVE refuse threshold', ()
   expect(/realMem >= memGate/.test(webNext),
     'the "refused" state must compare against the resolved live regional threshold').toBe(true);
 });
+
+// The templates tab (2026-11-09): it polled topology.json every 3 s, 260 kB
+// gzipped each time, and answered each template's per-host presence by scanning
+// every host's presence list three times per render (~40M comparisons with 1,413
+// templates × 7 hosts × up to 1,286 entries).
+test('the templates tab polls topology.json no faster than its 30 s server cache', () => {
+  const m = webNext.match(/useFetch\('\/internal\/admin\/topology\.json', token, (\d+)\)/);
+  expect(m, 'TopologyView must fetch topology.json through useFetch').not.toBeNull();
+  expect(Number(m![1])).toBeGreaterThanOrEqual(30000);
+});
+
+test('template presence comes from a per-response index, not a scan per template and host', () => {
+  const fn = webNext.slice(webNext.indexOf('const templatePresenceByHost'), webNext.indexOf('const ageStr2'));
+  expect(fn).toContain('presenceIndex(hosts)');
+  expect(fn).not.toContain('.some(');
+  expect(webNext).toContain('const _presenceIndexes = new WeakMap();');
+});

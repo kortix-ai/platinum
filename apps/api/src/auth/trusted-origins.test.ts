@@ -28,7 +28,10 @@ import { test, expect, describe, beforeAll } from 'bun:test';
 // @ts-expect-error — no .d.ts for this internal path; the runtime export is
 // what we are asserting against.
 import { matchesOriginPattern } from '../../node_modules/better-auth/dist/auth/trusted-origins.mjs';
-import { auth, TRUSTED_ORIGINS } from './index';
+
+// What the hosted lanes set in apps/api/.env.{dev,staging,prod}.
+process.env.PT_AUTH_TRUSTED_ORIGINS = 'https://platinum.dev,https://api.platinum.dev,https://*.platinum.dev';
+const { auth, TRUSTED_ORIGINS } = await import('./index');
 
 // The trustedOrigins the server was configured with, evaluated for a POST from
 // a page on `url` — exactly the list better-auth's validateOrigin matches the

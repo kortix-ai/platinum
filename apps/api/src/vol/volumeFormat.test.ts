@@ -1,6 +1,9 @@
 // Volume format selection and mount policy. No
 // Postgres: loadConfig() is fed in-memory app_config rows.
 import { test, expect, describe, mock, beforeAll, afterAll } from 'bun:test';
+import { objectStorageForFile } from '../test/objectStorage';
+// Volumes follow object storage; a placeholder bucket turns them on.
+objectStorageForFile();
 
 let cfgRows: Array<{ key: string; value: unknown }> = [];
 mock.module('../db/client', () => {
@@ -13,9 +16,7 @@ const { mountPolicy, volMountPayload } = await import('./mounts');
 const { VOL_V_CHUNK_BEHIND } = await import('./meta');
 const { loadConfig, K } = await import('../config');
 
-// Volumes v1 must be on for the org before volChunked is consulted.
-const VOLS_ON = (): Array<{ key: string; value: unknown }> => [{ key: K.VOLUMES_ENABLED, value: true }, { key: K.VOL_V1_ENABLED, value: true }];
-async function seed(rows: Array<{ key: string; value: unknown }>) { cfgRows = [...VOLS_ON(), ...rows]; await loadConfig(); }
+async function seed(rows: Array<{ key: string; value: unknown }>) { cfgRows = rows; await loadConfig(); }
 const ORG = 'org_fmt';
 
 beforeAll(async () => { await seed([]); });

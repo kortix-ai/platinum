@@ -365,7 +365,7 @@ curl -X POST "$PT_API_URL/v1/sandboxes/$SBX/stop?wait_for_state=stopped" -H "Aut
 curl -X POST "$PT_API_URL/v1/sandboxes/$SBX/start?wait_for_state=running" -H "Authorization: Bearer $PT_TOKEN"
 ```
 
-`POST /start` and `POST /resume` are idempotent. Call them again whenever you want the sandbox running:
+See [What a stop saved](#what-a-stop-saved) for whether memory came back. `POST /start` and `POST /resume` are idempotent. Call them again whenever you want the sandbox running:
 
 | Sandbox state | Answer |
 | --- | --- |
@@ -412,6 +412,8 @@ curl -sS -X POST "$PT_API_URL/v1/sandboxes/$SBX/stop?wait_for_state=stopped" -H 
 # {"id":"sbx_01K…","state":"stopped","memory_saved":false}
 # memory_saved=false: the next start cold-boots; plan to restart what the sandbox runs
 ```
+
+On a self-hosted host running the official Cloud Hypervisor binary, a sandbox that was already resumed once stops disk-only every time. See [Troubleshooting](self-hosting/troubleshooting.md#fix-memory-that-is-not-kept-across-stop).
 
 ### What a start restored
 

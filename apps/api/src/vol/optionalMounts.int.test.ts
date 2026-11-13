@@ -14,6 +14,9 @@ import { afterAll, beforeAll, expect, spyOn } from 'bun:test';
 import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { objectStorageForFile } from '../test/objectStorage';
+// Volumes follow object storage; a placeholder bucket turns them on.
+objectStorageForFile();
 
 // The gateway port, its CA and the grant signer are read at import time.
 const dir = mkdtempSync(join(tmpdir(), 'pt-optional-mounts-'));
@@ -52,7 +55,7 @@ const gateway = Bun.serve({
 const pg = intPg();
 const sha = (c: string) => c.repeat(64).slice(0, 64);
 const FP = 'e'.repeat(64);
-const FLAGS = [K.VOLUMES_ENABLED, K.VOL_V1_ENABLED, K.VOL_NODE_SHARE] as const;
+const FLAGS = [K.VOL_NODE_SHARE] as const;
 let flagsBefore: Array<{ key: string; value: unknown }> = [];
 let ORG = '', HOST = '', TPL = '';
 const OVER_BUDGET = 'volgw: subimage Company/media/voice.wav: volimg: scratch image over budget';
@@ -128,8 +131,6 @@ const running = (sandboxId: string) => pg`UPDATE sandboxes SET state = 'running'
 beforeAll(async () => {
   if (!DB_READY) return;
   flagsBefore = await pg`SELECT key, value FROM app_config WHERE key IN ${pg(FLAGS as unknown as string[])}` as any;
-  await setConfig(K.VOLUMES_ENABLED, true, 'optionalMounts.int');
-  await setConfig(K.VOL_V1_ENABLED, true, 'optionalMounts.int');
   // Node share off: a share "node" request runs private (flag_off), as on a
   // host without node share; the decision path is the same.
   await setConfig(K.VOL_NODE_SHARE, false, 'optionalMounts.int');
@@ -254,6 +255,32 @@ dbTest('required must be a boolean, and an exclusive mount cannot be optional', 
   const bad = await create({ '/data': { volume: data.name, required: 'no' } });
   expect(bad.status).toBe(400);
   expect((await bad.json() as any).error).toContain('required must be a boolean');
+});
+
+dbTest('mounted create dispatches its parent billing anchor before the optional child scope', async () => {
+  const { dirname } = await import('node:path');
+  const { Query } = await import(join(dirname(Bun.resolveSync('postgres', import.meta.dir)), 'query.js'));
+  const handle = Query.prototype.handle;
+  const sent: string[] = [];
+  Query.prototype.handle = function(this: any) {
+    if (!this.executed) sent.push(String(this.strings?.[0] ?? ''));
+    return handle.call(this);
+  };
+  try {
+    const data = await volume();
+    const res = await create({ '/data': { volume: data.name, required: false } });
+    expect(res.status, await res.clone().text()).toBe(201);
+    const sbx = (await res.json() as any).id;
+    const anchor = sent.findIndex(q => /INSERT INTO sandbox_billing_watermark/i.test(q));
+    const child = sent.findIndex(q => /^SAVEPOINT/i.test(q));
+    const mount = sent.findIndex(q => /insert into "volume_mounts"/i.test(q));
+    expect(anchor).toBeGreaterThanOrEqual(0);
+    expect(child).toBeGreaterThan(anchor);
+    expect(mount).toBeGreaterThan(child);
+    expect(sent.filter(q => /INSERT INTO sandbox_billing_watermark/i.test(q))).toHaveLength(1);
+    expect(Number((await pg`SELECT count(*)::int AS n FROM sandbox_billing_watermark WHERE sandbox_id = ${sbx}`)[0]!.n)).toBe(1);
+    await running(sbx);
+  } finally { Query.prototype.handle = handle; }
 });
 
 // ── the retry loop ────────────────────────────────────────────────────────
@@ -458,11 +485,14 @@ dbTest('a locked volume: a required mount fails fast with 503 volume_locked and 
 dbTest('a failed volume read after the create commits is not a 500', async () => {
   const data = await volume();
   const mounts = await import('./mounts');
-  const spy = spyOn(mounts, 'sandboxMounts').mockRejectedValue(new Error('connection terminated'));
+  // Both the ordinary pool read and the owned post-COMMIT projection share
+  // this completion step. Fail the response lookup, not just one transport.
+  const spy = spyOn(mounts, 'serializeNamedMountRows').mockRejectedValue(new Error('connection terminated'));
   try {
     const res = await quiet(() => create({ '/data': { volume: data.name } }));
     expect(res.status, await res.clone().text()).toBe(201);
     expect((await res.json() as any).mounts_unavailable).toBe(true);
+    expect(spy).toHaveBeenCalledTimes(1);
   } finally { spy.mockRestore(); }
 });
 

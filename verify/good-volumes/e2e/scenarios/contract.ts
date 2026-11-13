@@ -408,7 +408,7 @@ const flags: Scenario = {
       await ctx.until('override applied', async () => ctx.api.limits().then(() => false, (e) => e.status === 404), 30_000, 1000);
       await expectError(() => ctx.api.listVolumes(), 404, 'not_found');
     } finally {
-      await ctx.admin.orgOverride(ctx.rig.orgId, { volV1: true });
+      await ctx.admin.orgOverride(ctx.rig.orgId, {}, ['volV1']);
     }
     await ctx.until('override lifted', async () => ctx.api.limits().then(() => true, () => false), 30_000, 1000);
     const hosts = await ctx.admin.hosts();
