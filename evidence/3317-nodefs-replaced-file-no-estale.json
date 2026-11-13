@@ -1,0 +1,82 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "nodefs-replaced-file-no-estale",
+  "pr": 3317,
+  "commit": "9591325e423aa9fecc733ffee13d10209ca24013",
+  "claim": "A guest's fstat of a node-share file renamed over on the host answers from its open fd: 0 ESTALE in 3,000 open+fstat+read, 62 before.",
+  "metrics": [
+    {
+      "name": "ESTALE from open+fstat+read of a file the host renames over every 20 ms",
+      "unit": "errors",
+      "before": 62,
+      "after": 0,
+      "n": 3000,
+      "where": "local",
+      "source": "sudo go test -race (compiled) -run TestAReaderOfAFileTheHostKeepsReplacingNeverSeesESTALE -v ./internal/nodefs/ on the scratch box (root, /dev/fuse); before = origin/main node_linux.go (0 from open, 62 from fstat); after: 0 in each of 3 runs"
+    },
+    {
+      "name": "ESTALE from open() on a cross-host reader of rewritten files (rig, before the change)",
+      "unit": "errors",
+      "before": 5,
+      "n_before": 2330,
+      "where_before": "bench",
+      "source": "shared-fs-lab vol10k step 2 run s2c on the two-host test rig at origin/main: 5 open() ESTALE (1 overwrite, 4 rename) across the cross-host reader's overwrite and rename sightings"
+    }
+  ],
+  "tests": [
+    {
+      "id": "hosts/host-agent/internal/nodefs/replaced_linux_test.go::TestAFileReplacedWhileOpenKeepsItsHandle",
+      "kind": "unit",
+      "command": "cd hosts/host-agent/internal/nodefs && sudo go test -race -count=1 -run TestAFileReplacedWhileOpenKeepsItsHandle -v .",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "origin/main node_linux.go: both subtests (host rename-over, peer rename-over) fail with 'fstat of the open file after it was replaced: stale file handle'."
+    },
+    {
+      "id": "hosts/host-agent/internal/nodefs/replaced_linux_test.go::TestAReaderOfAFileTheHostKeepsReplacingNeverSeesESTALE",
+      "kind": "unit",
+      "command": "cd hosts/host-agent/internal/nodefs && sudo go test -race -count=1 -run TestAReaderOfAFileTheHostKeepsReplacingNeverSeesESTALE -v .",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "origin/main: 'of 3000 open+fstat+read: 0 ESTALE from open, 62 from fstat, 0 other failures'."
+    },
+    {
+      "id": "hosts/host-agent/internal/nodefs/replaced_linux_test.go: TestAFileReplacedBetweenLookupAndOpenOpensTheNewOne, TestAFileOverwrittenInPlaceWhileOpen; coherence_linux_test.go TestAFileDeletedByAPeerWhileOpen, TestRenameOverIsVisibleToThePeerAtOnce",
+      "kind": "unit",
+      "command": "cd hosts/host-agent/internal/nodefs && sudo go test -race -count=1 -v .",
+      "result": "pass",
+      "fails_without_change": false
+    },
+    {
+      "id": "verify/giga/checks_nodefs_replaced.py::volume.node_share_replaced_file_never_estale",
+      "kind": "giga",
+      "command": "python3 verify/giga/giga.py run --target rig --check volume.node_share_replaced_file_never_estale --parallel 1 (needs node share on for the org)",
+      "result": "not_run",
+      "fails_without_change": false
+    }
+  ],
+  "eval": [
+    {
+      "kind": "ci",
+      "commit": "9591325e423aa9fecc733ffee13d10209ca24013",
+      "result": "pass",
+      "detail": "The whole internal/nodefs package as root with /dev/fuse and -race on the scratch box (FUSE tests run, not skipped); GOOS=linux go vet clean.",
+      "source": "scratch box ~/vol10k/seq-hot/estale"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "dynamic test on the lane or the rig",
+      "why": "The rig is not running this branch; a cross-host reader on the rig is the step-2 probe, which needs two hosts and the seq stream on, not a giga check yet."
+    },
+    {
+      "what": "live-dev eval and pre-prod gate run",
+      "why": "Not deployed: the owner merges and deploys."
+    }
+  ],
+  "rollback": "Revert the PR. No schema, protocol or flag change.",
+  "links": [
+    "hosts/host-agent/internal/nodefs/node_linux.go",
+    "hosts/host-agent/internal/nodefs/replaced_linux_test.go"
+  ]
+}
