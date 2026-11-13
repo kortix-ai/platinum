@@ -60,22 +60,22 @@ export function deleteTerminalTail(id: string, orgId: string, token: string,
   const observe = sql`SELECT set_config('pt.delete_terminal_input',coalesce((
     SELECT (jsonb_build_object(
       'compute',w.billed_through::text,'storage',coalesce(w.storage_billed_through,w.billed_through)::text,
-      'version',w.open_ver+1,'computeUntil',${compute},'endMs',${ending},
+      'version',w.open_ver+1,'computeUntil',(${compute})::boolean,'endMs',(${ending})::bigint,
       'shape',jsonb_build_object('sandboxId',s.id,'orgId',s.org_id,
-        'userId',${facts}->'sandbox'->'createdBy',
-        'cpu',${facts}->'sandbox'->'cpu','ramMb',${facts}->'sandbox'->'ramMb','diskGb',${facts}->'sandbox'->'diskGb'),
+        'userId',${facts}::jsonb->'sandbox'->'createdBy',
+        'cpu',${facts}::jsonb->'sandbox'->'cpu','ramMb',${facts}::jsonb->'sandbox'->'ramMb','diskGb',${facts}::jsonb->'sandbox'->'diskGb'),
       'open',coalesce((SELECT jsonb_agg(jsonb_build_object('id',g.id,'kind',g.bill_state,
         'cpu',g.cpu,'ramMb',g.ram_mb,'diskGb',g.disk_gb,'cpuPriceMicros',g.cpu_price_micros,
         'ramPriceMicros',g.ram_price_micros,'storagePriceMicros',g.storage_price_micros,
         'periodStartMs',trunc(extract(epoch FROM g.period_start)*1000),
         'settledThroughMs',trunc(extract(epoch FROM g.settled_through)*1000)))
         FROM billing_usage_segments g WHERE g.sandbox_id=w.sandbox_id AND g.ended_at IS NULL),'[]'::jsonb),
-      'boundary',${boundary},'resumeMs',CASE WHEN ${resume}='' THEN NULL ELSE trunc(extract(epoch FROM ${resume}::timestamptz)*1000)::bigint END,
+      'boundary',(${boundary})::text,'resumeMs',CASE WHEN ${resume}='' THEN NULL ELSE trunc(extract(epoch FROM ${resume}::timestamptz)*1000)::bigint END,
       'sinceMs',trunc(extract(epoch FROM CASE WHEN ${state}='archived'
         THEN (${facts}->'sandbox'->>'billableSince')::timestamptz ELSE s.billable_since END)*1000)::bigint,
       'rootVolume',EXISTS(SELECT 1 FROM volume_mounts m WHERE m.sandbox_id=s.id AND m.mount_path='/'),
       'billStorage',${opts.billStorage}::boolean,'cap',${opts.cap}::bigint,'prices',${JSON.stringify(opts.prices)}::jsonb,
-      'enforced',${enforce} AND coalesce((SELECT metadata->>'internal' FROM bauth_organization WHERE id=${orgId}),'')<>'true',
+      'enforced',${enforce}::boolean AND coalesce((SELECT metadata->>'internal' FROM bauth_organization WHERE id=${orgId}),'')<>'true',
       'billedTxt',w.billed_through::text,'storageTxt',coalesce(w.storage_billed_through,w.billed_through)::text))::text
     FROM sandbox_billing_watermark w JOIN sandboxes s ON s.id=w.sandbox_id AND s.org_id=${orgId}
     WHERE w.sandbox_id=${id} AND w.finalized_at IS NULL AND s.deleted_at IS NOT NULL AND ${allowed}

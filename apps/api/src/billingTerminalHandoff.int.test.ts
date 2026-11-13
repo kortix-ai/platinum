@@ -115,17 +115,17 @@ async function run(db: any, id: string, opts: { refused?: boolean; bodyError?: b
           SELECT set_config('pt.research_terminal_facts',(jsonb_build_object(
             'shape',jsonb_build_object('sandboxId',p.id,'orgId',p.org_id,'userId',p.created_by,
               'cpu',p.cpu,'ramMb',p.ram_mb,'diskGb',p.disk_gb),
-            'computeUntil',CASE WHEN ${!!opts.actualFacts} THEN p.state IN (${sql.join(BILLABLE_COMPUTE_STATES.map(state=>sql`${state}`),sql`,`)})
-              AND coalesce(p.metadata->>'pool','')<>'true' AND p.org_id<>${BUILDER_ORG_ID}
+            'computeUntil',CASE WHEN ${!!opts.actualFacts}::boolean THEN p.state IN (${sql.join(BILLABLE_COMPUTE_STATES.map(state=>sql`${state}`),sql`,`)})
+              AND coalesce(p.metadata->>'pool','')<>'true' AND p.org_id<>${BUILDER_ORG_ID}::text
               ELSE p.state IN (${sql.join(BILLABLE_COMPUTE_STATES.map(state=>sql`${state}`),sql`,`)}) END,
-            'endMs',CASE WHEN NOT ${!!opts.actualFacts} THEN ${ending}::bigint
-              WHEN coalesce(p.metadata->>'pool','')='true' OR p.org_id=${BUILDER_ORG_ID} THEN 0
+            'endMs',CASE WHEN NOT ${!!opts.actualFacts}::boolean THEN ${ending}::bigint
+              WHEN coalesce(p.metadata->>'pool','')='true' OR p.org_id=${BUILDER_ORG_ID}::text THEN 0
               WHEN p.state IN (${sql.join(BILLABLE_COMPUTE_STATES.map(state=>sql`${state}`),sql`,`)}) OR p.state IN ('stopped','archived')
                 THEN trunc(extract(epoch FROM d.deleted_at)*1000)::bigint
               ELSE coalesce(trunc(extract(epoch FROM p.stopped_at)*1000)::bigint,0) END,
             'billStorage',true,'cap',86400,
             'prices',jsonb_build_object('cpu',7,'ram',3,'storage',11))
-            || CASE WHEN ${!!opts.actualFacts} THEN CASE WHEN p.state='archived'
+            || CASE WHEN ${!!opts.actualFacts}::boolean THEN CASE WHEN p.state='archived'
               THEN jsonb_build_object('sinceMs',trunc(extract(epoch FROM p.billable_since)*1000)::bigint) ELSE '{}'::jsonb END
               ELSE jsonb_build_object('sinceMs',null,'rootVolume',false) END)::text,false)
           FROM prev p JOIN deleted d ON p.id=d.id`,
