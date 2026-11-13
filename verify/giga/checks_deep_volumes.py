@@ -1207,3 +1207,48 @@ def _folder_cap(ctx, v, cap):
     code, b, _ = ctx.req("GET", f"/v1/volumes/{v}/files/usage?path=/held")
     if code != 200 or b.get("mountable") is not True:
         raise Fail(f"files/usage of a folder -> {code}: {str(b)[:200]}")
+
+
+@check("volume.deep.node_share_open_beside_a_closing_replica", "volume", kind="correctness", cost="heavy")
+def node_share_open_beside_a_closing_replica(ctx):
+    """A node-shared volume's last box goes with 256 MiB uncommitted, so its host closes the
+    replica with a long final commit upload. Boxes created at that moment, each sharing another
+    volume at node level, run and read their volume without waiting for that upload: a host opens
+    and closes the replicas of different volumes side by side (vold replica.go lockVolume), and only
+    an open of the closing volume itself waits for it."""
+    _, tpl = shared_template(ctx)
+    n = 3
+    with _VOL:
+        vols = Vols(ctx)
+        try:
+            slow, _ = vols.make("closing")
+            others = []
+            for i in range(n):
+                v, _ = vols.make(f"beside{i}")
+                must_put(ctx, v, "/seed.txt", f"seed {i}".encode())
+                others.append(v)
+            x, _ = ctx.create(template=tpl, volumes={"/data": {"volume": slow, "share": "node"}})
+            ctx.wait_state(x, {"running"}, timeout=180)
+            ctx.exec(x, "dd if=/dev/urandom of=/data/big bs=1M count=256 status=none && sync", timeout_ms=180000)
+            if ctx.delete(x) not in (200, 202, 204, 404):
+                raise Fail("delete of the box holding the closing replica did not answer")
+            t0 = clock()
+
+            def one(i):
+                sid, _ = ctx.create(template=tpl, volumes={"/data": {"volume": others[i], "share": "node"}})
+                ctx.wait_state(sid, {"running"}, timeout=180)
+                out, _, _ = ctx.exec(sid, "cat /data/seed.txt")
+                if out.strip() != f"seed {i}":
+                    raise Fail(f"box {sid} reads {out.strip()!r} from its node-shared volume")
+                return clock() - t0
+
+            with cf.ThreadPoolExecutor(n) as ex:
+                took = list(ex.map(one, range(n)))
+            for s in took:
+                ctx.time("open_beside_closing_replica", s * 1000)
+            worst = max(took)
+            ctx.metric("open_beside_closing_replica_max_s", round(worst, 1))
+            if worst > 90:
+                raise Fail(f"a box sharing another volume took {worst:.1f} s to run beside the closing replica")
+        finally:
+            vols.cleanup()
