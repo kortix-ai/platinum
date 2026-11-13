@@ -17,6 +17,7 @@ import re
 import shutil
 import socket
 import subprocess
+import re
 import time
 import urllib.error
 import urllib.parse
@@ -190,8 +191,8 @@ def _local_origin():
 
 @check("web.cm_qr_link", "web", kind="correctness", cost="light")
 def web_cm_qr_link(ctx):
-    """A printed card's /cm/<id> answers 200 with its offer, self-serve first, the reply only as a
-    mailto link, the unique-link notice and noindex; an unknown id is the site's 404."""
+    """A printed card's /cm/<id> answers 200 with its offer, the reply only as a mailto link, the dashboard,
+    the privacy link and noindex, styled (every linked stylesheet loads); an unknown id is the site's 404."""
     origin = web_origin(ctx.t.api)
     if not origin:   # the lane: serve this checkout's web app and test the real page there
         with _local_origin() as local:
@@ -213,6 +214,18 @@ def _assert_page(ctx, origin: str):
     found = [n for n in NEVER if n in body]
     if found:
         raise Fail(f"/cm/{CARD_ID} navigates on its own: {found}")
+    # The text alone is not the page: a build whose stylesheets 404 renders unstyled (Times, blue links, browser
+    # buttons) with every string above in place. Each stylesheet the page links must load as CSS.
+    sheets = sorted(set(re.findall(r'<link rel="stylesheet" href="([^"]+)"', body)))
+    if not sheets:
+        raise Fail(f"/cm/{CARD_ID} links no stylesheet: it would render unstyled")
+    broken = []
+    for href in sheets:
+        scode, shdrs, sbody, _ = _fetch(urllib.parse.urljoin(f"{origin}/cm/{CARD_ID}", href))   # prod: apex -> www
+        if scode != 200 or "css" not in shdrs.get("content-type", "") or not sbody.strip():
+            broken.append(f"{href} -> {scode} {shdrs.get('content-type', '')}".strip())
+    if broken:
+        raise Fail(f"/cm/{CARD_ID} stylesheets do not load: {broken}")
     code, hdrs, _, _ = _fetch(f"{origin}/cm/{UNKNOWN_ID}")
     if _behind_sso(code, hdrs):
         raise Skip(f"{origin} is behind Vercel SSO for anonymous visitors ({code})")

@@ -8,16 +8,20 @@ import checks_web_cm as c
 from core import Fail, REGISTRY, Skip
 
 LIB = pathlib.Path(__file__).resolve().parents[2] / "apps/web/lib/cm-links.ts"
-GOOD = ('<meta name="robots" content="noindex, nofollow"/><h1><span>Your AI Assistant’s sandboxes.</span><span>35% less per hour.</span></h1>'
+GOOD = ('<link rel="stylesheet" href="/_next/static/chunks/a1.css" data-precedence="next"/>'
+        '<meta name="robots" content="noindex, nofollow"/><h1><span>Your AI Assistant’s sandboxes.</span><span>35% less per hour.</span></h1>'
         '<p>The sandbox your AI Assistant runs on Daytona, for <strong>35%</strong> less than Daytona’s on-demand list. Two environment variables and one template to try it.</p>'
         '<a data-cm-choice="email" class="pt-cm-act" href="mailto:hello@platinum.dev?subject=n8n%20%C3%97%20Platinum&amp;body=x"><span class="pt-cm-act-t">Email us <span aria-hidden="true">→</span></span></a>'
         '<a data-cm-choice="self" class="pt-cm-dash" href="/dashboard?ref=cm_gs9yr6">Open the dashboard →</a>'
         '<footer><a href="/privacy">Privacy</a></footer>')
 
 
-def web(page=(200, {}, GOOD), unknown=(404, {}, "")):
+CSS = (200, {"content-type": "text/css; charset=utf-8"}, ".pt-cm{display:flex}")
+
+
+def web(page=(200, {}, GOOD), unknown=(404, {}, ""), css=CSS):
     def get(url, timeout=30):
-        code, hdrs, body = unknown if url.endswith("/" + c.UNKNOWN_ID) else page
+        code, hdrs, body = css if url.endswith(".css") else unknown if url.endswith("/" + c.UNKNOWN_ID) else page
         return code, hdrs, body, 12.0
     return get
 
@@ -74,6 +78,8 @@ class WebCmQrLink(unittest.TestCase):
             calls.append(url)
             if url.startswith("https://platinum.dev/"):
                 return 307, {"location": url.replace("https://platinum.dev", "https://www.platinum.dev")}, "", 5.0
+            if url.endswith(".css"):
+                return (*CSS, 3.0)
             return (404, {}, "", 5.0) if url.endswith("/" + c.UNKNOWN_ID) else (200, {}, GOOD, 7.0)
         ctx = Mock(); ctx.t.api = "https://api.platinum.dev"
         with patch.object(c, "_get", side_effect=get):
@@ -110,6 +116,13 @@ class WebCmQrLink(unittest.TestCase):
             n = pathlib.Path(d) / "node"; n.write_text("#!/bin/sh\n"); n.chmod(0o755)
             with patch.dict(os.environ, {"PATH": d}):
                 self.assertEqual(c._node_env(pathlib.Path(d) / "top")["PATH"], d)
+    def test_an_unstyled_page_fails(self):
+        with self.assertRaises(Fail):   # the stylesheet 404s: every string is there, the page is unstyled
+            self.run_check(css=(404, {"content-type": "text/html"}, "<h1>404</h1>"))
+        with self.assertRaises(Fail):   # served, but not CSS
+            self.run_check(css=(200, {"content-type": "text/html"}, "<html>"))
+        with self.assertRaises(Fail):   # no stylesheet linked at all
+            self.run_check(page=(200, {}, GOOD.split("/>", 1)[1]))
 
     def test_card_id_and_offer_match_the_web_app(self):
         src = LIB.read_text()
