@@ -56,7 +56,7 @@ dbTest('terminal START wave publishes only after its own durable claim and drain
   const out = await terminalClaim(id, claim(id), false, publication(id, cmd));
   expect(out.claimed).toHaveLength(1);
   expect(out.publication?.status).toBe('fulfilled');
-  expect(await commands(id)).toEqual([expect.objectContaining({ id: cmd })]);
+  expect([...(await commands(id))]).toEqual([expect.objectContaining({ id: cmd })]);
   expect((await db.execute(sql`SELECT 1 AS clean`))[0]).toMatchObject({ clean: 1 });
 });
 
