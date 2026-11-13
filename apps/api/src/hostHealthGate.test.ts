@@ -277,7 +277,9 @@ test('scheduler diskOverProvisionGate caps committed rootfs vs real disk (fail-o
 test('scheduler wires the over-provision guard into NEW placement only, not resume', () => {
   const SRC = readFileSync(join(import.meta.dir, 'scheduler.ts'), 'utf8');
   // Embedded in the candidate WHERE of the anywhere-placement query …
-  const cand = SRC.slice(SRC.indexOf('async function tryAllocateOnAnyHost'), SRC.indexOf('export async function schedule('));
+  const start = SRC.indexOf('function allocationStatement(');
+  expect(start).toBeGreaterThanOrEqual(0);
+  const cand = SRC.slice(start, SRC.indexOf('/** The on-disk template dir', start));
   // Match the CALL, not its exact argument text — asserting the literal
   // `diskOverProvisionGate()` is how this test broke when the incoming box
   // started being sized instead of charged a flat constant.

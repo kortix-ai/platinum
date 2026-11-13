@@ -186,6 +186,52 @@ Never merge an unrelated commit directly to `prod`. Never release a candidate
 because it is merely the latest commit. Confirm the candidate contains the
 requested feature, fix, or exact pull request.
 
+## The release train in GitHub Actions
+
+The promotions and the Production host roll used to run as scripts on the
+owner's laptop. On 2026-11-12 its disk filled at 18:10 and its link dropped, and
+nothing could be promoted or rolled. With the repository variable
+`RELEASE_TRAIN_CONTROLLER=on`, the scheduled `pr-dynamic.yml` pass (every
+5 minutes) runs the train in `infra/ci/pr_dynamic_controller.py`
+(`release_train_pass`). PR events never run it. Each pass reads the heads of
+`main` (M), `staging` (S) and `prod` (P), dispatches at most one workflow, and
+logs one line per rule with its reason:
+
+| Order | Action | Every condition |
+| --- | --- | --- |
+| 1 | `promote-prod.yml` on `prod`, `sha=S` | S differs from P and P is an ancestor of S; the newest `preprod-gate` on S is `success`; a staging `deploy-cp` run on S succeeded; no `promote-prod` run is queued, waiting or running; P..S changes none of `promote-prod.yml`, `promote-staging.yml`, `deploy-web.yml`, `deploy-cp.yml` |
+| 2 | `deploy-hosts.yml` on `prod`, `environment=Production`, blank `hosts` | P's prod `deploy-cp` run succeeded; the last successful Production `deploy-hosts` dispatch rolled H, not P; H..P changes a path in `deploy-hosts.yml`'s `on.push.paths` (read at P); a successful Development roll deployed P's host code, either on a commit that contains P or on one that P contains with no host path changed since; no `deploy-hosts` or `promote-prod` run is queued, waiting or running |
+| 3 | `promote-staging.yml` on `main`, `sha=M` | M differs from S and S is an ancestor of M; a main `deploy-cp` run on M succeeded; S's gate is not running; no `promote-staging` run is queued, waiting or running |
+
+Guards that apply to every rule:
+
+- A head that is not 40 lowercase hex characters stops the pass.
+- A GitHub read that fails stops the pass. An unreadable answer never counts as
+  "nothing in flight" or "no change".
+- A dispatch that ended other than success from the same branch head is not
+  repeated. That covers a failed run, a cancelled run and a declined
+  Production approval. The rule waits until the branch moves, which happens
+  when the owner promotes or rolls by hand.
+- If P..S changes a release workflow, the train logs `workflow change in range:
+  the owner promotes it` and leaves prod alone. It does the same when GitHub
+  lists its maximum of 300 files for the range, because a workflow change could
+  be hidden past that limit.
+- A missing `preprod-gate` on S counts as "not running" only after S's newest
+  staging deploy has been finished for 30 minutes. `release_gate_pass` submits
+  the gate as soon as that deploy is green, so a missing status usually becomes
+  pending within one pass. With no staging deploy run of S at all, staging does
+  not move.
+
+The dispatched workflows keep their own checks. For example, `promote-prod.yml`
+still runs `require-release-proof.sh`. A Production environment approval still
+applies.
+
+To stop the train, set `RELEASE_TRAIN_CONTROLLER` to any value other than `on`,
+or delete it. The next pass dispatches nothing. Runs that were already
+dispatched continue; cancel them in Actions if needed. Read a pass's decisions
+in the `Submit heads and publish verdicts` step of the latest `pr-dynamic.yml`
+run. Every line starts with `release train:`.
+
 ## What the deploy workflow guarantees
 
 `.github/workflows/deploy-cp.yml` maps:
@@ -276,14 +322,18 @@ as done.
 
 ### Vercel git builds
 
-The Vercel GitHub integration also builds `main`, `staging` and `prod` until
-CI has deployed all three lanes. The project's Ignored Build Step already skips
-every other branch. While both run, both alias the same domains for the same
-commit, so either may serve. Turn the git builds off only after
-`web-deploy-status.sh` reports `deploy-web.yml` serving every lane. From
-2026-11-08 00:24 to 2026-11-09 03:51 (CET) the git builds of `main` and
-`staging` were cancelled with nothing else deploying them, and
-`dev.platinum.dev` and `staging.platinum.dev` stayed frozen for 27 hours.
+Off since 2026-11-11, after `deploy-web.yml` had deployed all three lanes. The
+project's Ignored Build Step exits 0 for every branch, so a push still appears
+in Vercel, as a CANCELED deployment that builds nothing and costs nothing. The
+GitHub integration stays connected.
+
+`deploy-web.yml` is now the only thing that deploys the web app. When it is red,
+the lane keeps serving its previous deployment. Do not disable it without a
+replacement: from 2026-11-08 00:24 to 2026-11-09 03:51 (CET) the git builds of
+`main` and `staging` were cancelled with nothing else deploying them, and
+`dev.platinum.dev` and `staging.platinum.dev` stayed frozen for 27 hours. To
+bring the git builds back, set the Ignored Build Step (project Settings → Git)
+to `exit 1`.
 
 Cloudflare owns the public DNS zone. Current routing includes:
 

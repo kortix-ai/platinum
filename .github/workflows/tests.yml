@@ -156,12 +156,18 @@ jobs:
         run: bun test infra/compute-market/test
       - name: Independent CI expiration guards
         run: python3 -m unittest discover -s infra/ci -p '*_test.py'
+      - name: PR-dynamic and release-gate controller (infra/ci/test_pr_dynamic_controller.py)
+        # Named test_*.py, so the *_test.py discovery above never ran it: the controller that posts every PR's
+        # lane verdict and staging's preprod-gate (the prod-promotion authority) merged untested until 2026-11-12.
+        run: python3 -m unittest discover -s infra/ci -p 'test_pr_dynamic_controller.py'
       - name: Feature evidence (evidence/README.md)
         # The validator's own tests, then every committed evidence file. A PR
         # labelled `feature` must also carry its own file (feature-evidence job).
         run: |
           python3 -m unittest discover -s evidence -p '*_test.py'
           python3 evidence/check.py
+      - name: Prod / load-lane configuration parity checker (verify/env-parity)
+        run: python3 -m unittest discover -s verify/env-parity -p 'test_*.py'
       - name: Giga benchmark evidence guards
         run: |
           python3 - <<'PY'

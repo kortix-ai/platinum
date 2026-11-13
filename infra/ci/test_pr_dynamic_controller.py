@@ -267,6 +267,39 @@ class FollowsBenchHeads(unittest.TestCase):
             self.assertEqual((b.submitted, g.posted), ([], []))
 
 
+class RegressRoomBenchAware(unittest.TestCase):
+    """2026-11-12: heads looping on a stale merge (bench error, waiting for re-submit) held every regress slot."""
+
+    def prs(self, n):
+        return [{"number": i, "title": "fix(x): y", "labels": [{"name": "ready-for-test"}], "head": {"sha": f"{i:040x}"}}
+                for i in range(1, n + 1)]
+
+    def test_an_error_head_holds_no_slot(self):
+        prs = self.prs(5)
+        states = {p["head"]["sha"]: "pending" for p in prs}
+        self.assertEqual(pdc.regress_room(prs, states), 0)                          # the old count
+        bench = {p["head"]["sha"]: ("error" if i < 3 else "running") for i, p in enumerate(prs)}
+        self.assertEqual(pdc.regress_room(prs, states, bench.get), pdc.REGRESS_INFLIGHT - 2)
+
+    def test_queued_running_and_unreadable_still_hold(self):
+        prs = self.prs(3)
+        states = {p["head"]["sha"]: "pending" for p in prs}
+        bench = dict(zip([p["head"]["sha"] for p in prs], ["queued", "running", None]))
+        self.assertEqual(pdc.regress_room(prs, states, bench.get), pdc.REGRESS_INFLIGHT - 3)
+
+    def test_memo_bench_reads_each_status_once(self):
+        calls = []
+        class B:
+            def status(self, sha):
+                calls.append(sha); return {"state": "queued"}
+            def submit(self, *a):
+                return "ok"
+        m = pdc.MemoBench(B())
+        m.status("a"); m.status("a"); m.status("b")
+        self.assertEqual(calls, ["a", "b"])
+        self.assertEqual(m.submit(1), "ok")
+
+
 class DecideGate(unittest.TestCase):
     def test_no_status_submits(self):
         self.assertEqual(pdc.decide_gate(None, None, SHA, NOW)[:2], ("submit", "pending"))
@@ -288,8 +321,18 @@ class DecideGate(unittest.TestCase):
         self.assertEqual(pdc.decide_gate("pending", old, SHA, NOW)[:2], ("resubmit", "pending"))
 
     def test_settled_is_left_alone(self):
-        for s in ("success", "failure"):
-            self.assertEqual(pdc.decide_gate(s, GOOD, SHA, NOW)[0], "settled")
+        self.assertEqual(pdc.decide_gate("success", GOOD, SHA, NOW)[0], "settled")
+        bad = dict(GOOD, state="failure", description="gate FAIL")
+        self.assertEqual(pdc.decide_gate("failure", bad, SHA, NOW)[0], "settled")
+        self.assertEqual(pdc.decide_gate("failure", None, SHA, NOW)[0], "settled")
+
+    def test_a_regate_pass_replaces_a_posted_failure(self):
+        # 2026-11-12 1539d03a1: FAIL posted at 15:34, re-gate PASS on the bench at 16:48, never posted.
+        self.assertEqual(pdc.decide_gate("failure", GOOD, SHA, NOW), ("post", "success", "gate PASS", "https://claude.ai/artifact/x"))
+        # Only for this exact commit, as any other post.
+        self.assertEqual(pdc.decide_gate("failure", dict(GOOD, sha="f" * 40), SHA, NOW)[0], "wait")
+        # A bench still running the re-gate leaves the failure as it is.
+        self.assertEqual(pdc.decide_gate("failure", dict(GOOD, state="running"), SHA, NOW)[0], "settled")
 
 
 class FakeGateGitHub(FakeGitHub):
@@ -331,6 +374,17 @@ class ReleaseGatePass(unittest.TestCase):
         pdc.release_gate_pass(g, b, NOW, log=lambda *_: None)
         self.assertEqual(g.posted, [(SHA, "success", "gate PASS", "https://claude.ai/artifact/x")])
 
+    def test_a_posted_failure_is_read_again_and_a_regate_pass_is_posted(self):
+        g, b = FakeGateGitHub("failure"), FakeGateBench(GOOD)
+        pdc.release_gate_pass(g, b, NOW, log=lambda *_: None)
+        self.assertEqual(g.posted, [(SHA, "success", "gate PASS", "https://claude.ai/artifact/x")])
+        self.assertEqual(b.submitted, [])
+
+    def test_a_posted_failure_with_a_failing_bench_result_stays(self):
+        g, b = FakeGateGitHub("failure"), FakeGateBench(dict(GOOD, state="failure", description="gate FAIL"))
+        pdc.release_gate_pass(g, b, NOW, log=lambda *_: None)
+        self.assertEqual((g.posted, b.submitted), ([], []))
+
     def test_undeployed_staging_head_is_not_submitted(self):
         g, b = FakeGateGitHub(None), FakeGateBench(None)
         g.deployed = False
@@ -343,15 +397,581 @@ class ReleaseGatePass(unittest.TestCase):
         self.assertEqual((g.posted, b.submitted), ([], []))
 
 
+# ------------------------------------------------------------------ the release train
+def c(n):
+    return f"{n:040x}"
+
+
+# deploy-hosts.yml's shape: comments (one with an apostrophe), a list under on.push.paths, and another `paths`
+# key elsewhere that is not the push filter.
+HOSTS_YML = """name: Deploy Hosts
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'hosts/**'
+      - 'apps/edge/**'
+      # apps/api/src/api/sandboxes.ts is DELIBERATELY NOT HERE.
+      - 'infra/deploy-hosts.sh'
+      - 'infra/scripts/render-edge-env.sh'   # the edge proxy's env is rendered on every host deploy
+      - '.github/workflows/deploy-hosts.yml'
+  workflow_dispatch:
+    inputs:
+      paths:
+        description: 'not the push filter'
+"""
+
+
+class FakeTrainGitHub:
+    """A linear history (oldest first, each commit with the files it changes), branch heads, preprod-gate
+    statuses and workflow runs. It answers the train's reads as GitHub does and records every dispatch."""
+
+    deploy_succeeded = pdc.GitHub.deploy_succeeded  # the real rule, over the fake run list
+
+    def __init__(self, history, main, staging, prod):
+        self.history, self.heads = history, {"main": main, "staging": staging, "prod": prod}
+        self.gates, self.all_runs, self.jobs, self.dispatched = {}, [], {}, []
+        self.dispatch_ok, self.workflow_text, self.cap = True, HOSTS_YML, pdc.COMPARE_FILES_CAP
+
+    def branch_head(self, branch):
+        return self.heads.get(branch)
+
+    def dynamic_state(self, sha, context=None):
+        assert context == "preprod-gate"
+        return self.gates.get(sha)
+
+    def compare(self, base, head):
+        order = [s for s, _ in self.history]
+        if base not in order or head not in order:
+            return "diverged", [], True
+        b, h = order.index(base), order.index(head)
+        files = [f for _, fs in self.history[b + 1:h + 1] for f in fs]  # empty unless head is ahead
+        return ("identical" if b == h else "ahead" if b < h else "behind"), files, len(files) < self.cap
+
+    def runs(self, workflow, branch=None, event=None, status=None, head_sha=None, per_page=30):
+        out = [r for r in self.all_runs if r["workflow"] == workflow
+               and branch in (None, r["head_branch"]) and event in (None, r["event"])
+               and head_sha in (None, r["head_sha"]) and status in (None, r["status"], r["conclusion"])]
+        return sorted(out, key=lambda r: r["id"], reverse=True)[:per_page]
+
+    def file_at(self, path, ref):
+        return self.workflow_text if path == ".github/workflows/deploy-hosts.yml" else None
+
+    def run_jobs(self, run_id):
+        return self.jobs.get(run_id, [])
+
+    def dispatch(self, workflow, ref, inputs):
+        self.dispatched.append((workflow, ref, inputs))
+        return self.dispatch_ok
+
+    def run(self, workflow, branch, sha, conclusion="success", status="completed", event="push",
+            ended="2026-11-08T17:00:00Z", roll="success"):
+        rid = 1000 + len(self.all_runs)
+        r = {"id": rid, "workflow": workflow, "head_branch": branch, "head_sha": sha, "event": event,
+             "status": status, "conclusion": conclusion if status == "completed" else None, "updated_at": ended}
+        self.all_runs.append(r)
+        if workflow == "deploy-hosts.yml":
+            self.jobs[rid] = [{"name": "tests / changes", "conclusion": "success"}, {"name": "roll", "conclusion": roll}]
+        return r
+
+    def workflows(self):
+        return [w for w, _, _ in self.dispatched]
+
+
+def world():
+    """Every rule could act: prod c3 -> staging c5 (gated, deployed); c2's host change is on prod but not on the
+    Production hosts (last rolled c1) and Development rolled it (at c2); main c6 is deployed on Development."""
+    hist = [(c(1), ["docs/a.md"]), (c(2), ["hosts/agent/main.go"]), (c(3), ["apps/api/src/a.ts"]),
+            (c(4), ["apps/api/src/b.ts"]), (c(5), ["apps/api/src/c.ts"]), (c(6), ["apps/web/x.tsx"])]
+    w = FakeTrainGitHub(hist, main=c(6), staging=c(5), prod=c(3))
+    w.gates[c(5)] = "success"
+    w.run("deploy-cp.yml", "staging", c(5), event="workflow_dispatch")
+    w.run("deploy-cp.yml", "prod", c(3), event="workflow_dispatch")
+    w.run("deploy-cp.yml", "main", c(6))
+    w.run("deploy-hosts.yml", "prod", c(1), event="workflow_dispatch")  # the last Production roll
+    w.run("deploy-hosts.yml", "main", c(2))                             # Development rolled c2's host change
+    return w
+
+
+def text(path):
+    with open(path) as f:
+        return f.read()
+
+
+def train(w, now=NOW):
+    lines = []
+    acted = pdc.release_train_pass(w, now, log=lines.append)
+    return acted, lines
+
+
+class ReleaseTrainPromoteProd(unittest.TestCase):
+    def test_a_gated_and_deployed_staging_head_is_promoted_to_prod(self):
+        w = world()
+        acted, lines = train(w)
+        self.assertEqual(acted, "promote prod")
+        self.assertEqual(w.dispatched, [("promote-prod.yml", "prod", {"sha": c(5)})])
+        self.assertIn("next pass (one action per pass)", lines[-1])
+
+    def test_never_without_a_gate_success_on_the_exact_staging_head(self):
+        for gate in ("pending", "failure", "error", None):
+            w = world()
+            w.gates[c(5)] = gate
+            _, lines = train(w)
+            self.assertNotIn("promote-prod.yml", w.workflows(), gate)
+            self.assertIn(f"preprod-gate is {gate or 'missing'}, not success", lines[0])
+        w = world()
+        w.gates = {c(4): "success"}  # an older commit's PASS proves nothing about staging's head
+        train(w)
+        self.assertNotIn("promote-prod.yml", w.workflows())
+
+    def test_never_when_prod_is_not_an_ancestor_of_staging(self):
+        w = world()
+        w.heads["prod"] = "e" * 40  # off staging's history
+        _, lines = train(w)
+        self.assertNotIn("promote-prod.yml", w.workflows())
+        self.assertIn("is not an ancestor of staging", lines[0])
+
+    def test_never_when_the_staging_deploy_is_red_or_still_running(self):
+        for status, conclusion in (("completed", "failure"), ("in_progress", None), ("completed", "cancelled")):
+            w = world()
+            w.all_runs = [r for r in w.all_runs if not (r["workflow"] == "deploy-cp.yml" and r["head_branch"] == "staging")]
+            w.run("deploy-cp.yml", "staging", c(5), conclusion=conclusion, status=status, event="workflow_dispatch")
+            _, lines = train(w)
+            self.assertNotIn("promote-prod.yml", w.workflows(), (status, conclusion))
+            self.assertIn("no successful staging deploy-cp run", lines[0])
+
+    def test_a_later_failed_redeploy_does_not_hide_the_green_one_the_release_proof_accepts(self):
+        w = world()
+        w.run("deploy-cp.yml", "staging", c(5), conclusion="failure", event="workflow_dispatch")
+        train(w)
+        self.assertEqual(w.workflows(), ["promote-prod.yml"])
+
+    def test_never_while_a_promotion_is_in_flight(self):
+        for status in ("queued", "in_progress", "waiting", "pending", "requested"):
+            w = world()
+            w.run("promote-prod.yml", "prod", c(3), status=status, event="workflow_dispatch")
+            _, lines = train(w)
+            self.assertNotIn("promote-prod.yml", w.workflows(), status)
+            self.assertIn("is in flight", lines[0])
+
+    def test_a_release_workflow_change_in_range_is_left_to_the_owner(self):
+        for wf in pdc.TRAIN_GUARDED:
+            w = world()
+            w.history[3] = (c(4), ["apps/api/src/b.ts", wf])
+            _, lines = train(w)
+            self.assertNotIn("promote-prod.yml", w.workflows(), wf)
+            self.assertIn("workflow change in range: the owner promotes it", lines[0])
+            self.assertIn(wf, lines[0])
+        w = world()
+        w.history[3] = (c(4), [".github/workflows/tests.yml"])  # not a release workflow
+        train(w)
+        self.assertEqual(w.workflows(), ["promote-prod.yml"])
+        w = world()
+        w.history[2] = (c(3), [".github/workflows/promote-prod.yml"])  # on prod already: not in P..S
+        train(w)
+        self.assertEqual(w.workflows(), ["promote-prod.yml"])
+
+    def test_a_range_too_big_to_list_is_left_to_the_owner(self):
+        w = world()
+        w.cap = 1  # GitHub listed its maximum: a workflow change may be hidden
+        _, lines = train(w)
+        self.assertNotIn("promote-prod.yml", w.workflows())
+        self.assertIn("cannot be ruled out", lines[0])
+
+    def test_a_promotion_that_failed_from_this_prod_head_is_not_retried(self):
+        for conclusion in ("failure", "cancelled"):
+            w = world()
+            w.run("promote-prod.yml", "prod", c(3), conclusion=conclusion, event="workflow_dispatch")
+            _, lines = train(w)
+            self.assertNotIn("promote-prod.yml", w.workflows(), conclusion)
+            self.assertIn("did not succeed: the owner looks", lines[0])
+        w = world()
+        w.run("promote-prod.yml", "prod", c(2), conclusion="failure", event="workflow_dispatch")  # from an older prod
+        train(w)
+        self.assertEqual(w.workflows(), ["promote-prod.yml"])
+
+
+def roll_world():
+    """Prod is staging's head (rule 1 idle); c2's host change is on prod (c3), not on the Production hosts."""
+    w = world()
+    w.heads["staging"] = c(3)
+    w.gates = {c(3): "success"}
+    w.run("deploy-cp.yml", "staging", c(3), event="workflow_dispatch")
+    return w
+
+
+ROLL = ("deploy-hosts.yml", "prod", {"environment": "Production", "hosts": ""})
+
+
+class ReleaseTrainHostRoll(unittest.TestCase):
+    def test_the_production_hosts_roll_once_prod_carries_host_code_development_rolled(self):
+        w = roll_world()
+        acted, lines = train(w)
+        self.assertEqual((acted, w.dispatched), ("roll Production hosts", [ROLL]))
+        self.assertIn("hosts/agent/main.go", lines[1])
+        self.assertIn("promote staging: next pass", lines[-1])
+
+    def test_no_roll_without_a_host_path_change(self):
+        for files in (["apps/api/src/api/sandboxes.ts"], ["infra/deploy-cp.sh"], ["hostsfoo/x"], ["apps/edgeless/y"]):
+            w = roll_world()
+            w.history[1] = (c(2), files)
+            _, lines = train(w)
+            self.assertNotIn("deploy-hosts.yml", w.workflows(), files)
+            self.assertIn("changes no deploy-hosts path: no roll", lines[1])
+        for files in (["apps/edge/proxy/main.go"], ["infra/scripts/render-edge-env.sh"], [".github/workflows/deploy-hosts.yml"]):
+            w = roll_world()
+            w.history[1] = (c(2), files)
+            train(w)
+            self.assertEqual(w.dispatched, [ROLL], files)
+
+    def test_a_deleted_or_renamed_host_file_counts(self):
+        w = roll_world()
+        w.history[1] = (c(2), ["infra/new-place.sh", "infra/deploy-hosts.sh"])  # compare lists a rename's old path
+        train(w)
+        self.assertEqual(w.dispatched, [ROLL])
+
+    def test_no_roll_until_development_rolled_that_host_code(self):
+        w = roll_world()
+        w.all_runs = [r for r in w.all_runs if not (r["workflow"] == "deploy-hosts.yml" and r["head_branch"] == "main")]
+        _, lines = train(w)
+        self.assertNotIn("deploy-hosts.yml", w.workflows())
+        self.assertIn("Development has not rolled", lines[1])
+        w.run("deploy-hosts.yml", "main", c(1))                           # before the host change
+        w.run("deploy-hosts.yml", "main", c(2), conclusion="failure")     # red
+        w.run("deploy-hosts.yml", "main", c(2), roll="skipped")           # superseded: its roll job never ran
+        train(w)
+        self.assertNotIn("deploy-hosts.yml", w.workflows())
+
+    def test_a_development_roll_of_a_commit_that_contains_prod_counts(self):
+        w = roll_world()
+        w.all_runs = [r for r in w.all_runs if not (r["workflow"] == "deploy-hosts.yml" and r["head_branch"] == "main")]
+        w.run("deploy-hosts.yml", "main", c(5), event="workflow_dispatch")
+        train(w)
+        self.assertEqual(w.dispatched, [ROLL])
+
+    def test_a_development_roll_older_than_prod_counts_only_with_the_same_host_code(self):
+        w = roll_world()
+        w.heads["prod"] = w.heads["staging"] = c(5)
+        w.gates = {c(5): "success"}
+        w.run("deploy-cp.yml", "prod", c(5), event="workflow_dispatch")
+        train(w)  # Development rolled c2; c3..c5 change no host path
+        self.assertEqual(w.dispatched, [ROLL])
+        w = roll_world()
+        w.heads["prod"] = w.heads["staging"] = c(5)
+        w.gates = {c(5): "success"}
+        w.run("deploy-cp.yml", "prod", c(5), event="workflow_dispatch")
+        w.history[3] = (c(4), ["hosts/agent/vm.go"])  # a host change Development never rolled
+        _, lines = train(w)
+        self.assertNotIn("deploy-hosts.yml", w.workflows())
+        self.assertIn("Development has not rolled", lines[1])
+
+    def test_never_while_a_roll_is_pending_or_running(self):
+        # deploy-hosts-Production cancels a pending run when another is queued.
+        for branch, status in (("prod", "queued"), ("prod", "waiting"), ("prod", "in_progress"), ("main", "in_progress")):
+            w = roll_world()
+            w.run("deploy-hosts.yml", branch, c(3) if branch == "prod" else c(6), status=status,
+                  event="workflow_dispatch" if branch == "prod" else "push")
+            _, lines = train(w)
+            self.assertNotIn("deploy-hosts.yml", w.workflows(), (branch, status))
+            self.assertIn("is in flight", lines[1])
+
+    def test_never_while_a_prod_promotion_runs(self):
+        w = roll_world()
+        w.run("promote-prod.yml", "prod", c(3), status="in_progress", event="workflow_dispatch")
+        _, lines = train(w)
+        self.assertNotIn("deploy-hosts.yml", w.workflows())
+        self.assertIn("prod's head can move under a roll", lines[1])
+
+    def test_never_before_prod_is_deployed(self):
+        w = roll_world()
+        w.all_runs = [r for r in w.all_runs if not (r["workflow"] == "deploy-cp.yml" and r["head_branch"] == "prod")]
+        w.run("deploy-cp.yml", "prod", c(3), status="in_progress", event="workflow_dispatch")
+        _, lines = train(w)
+        self.assertNotIn("deploy-hosts.yml", w.workflows())
+        self.assertIn("no successful prod deploy-cp run", lines[1])
+
+    def test_hosts_already_on_prod_or_never_rolled_are_left_alone(self):
+        w = roll_world()
+        w.run("deploy-hosts.yml", "prod", c(3), event="workflow_dispatch")  # any hosts input: H = P
+        _, lines = train(w)
+        self.assertNotIn("deploy-hosts.yml", w.workflows())
+        self.assertIn("nothing to roll", lines[1])
+        w = roll_world()
+        w.all_runs = [r for r in w.all_runs if not (r["workflow"] == "deploy-hosts.yml" and r["head_branch"] == "prod")]
+        _, lines = train(w)
+        self.assertNotIn("deploy-hosts.yml", w.workflows())
+        self.assertIn("the owner rolls the first", lines[1])
+
+    def test_a_roll_that_failed_on_this_prod_head_is_not_retried(self):
+        w = roll_world()
+        w.run("deploy-hosts.yml", "prod", c(3), conclusion="failure", event="workflow_dispatch")
+        _, lines = train(w)
+        self.assertNotIn("deploy-hosts.yml", w.workflows())
+        self.assertIn("did not succeed: the owner looks before another roll", lines[1])
+
+    def test_an_unreadable_workflow_never_rolls(self):
+        w = roll_world()
+        w.workflow_text = "name: Deploy Hosts\non:\n  workflow_dispatch:\n"
+        _, lines = train(w)
+        self.assertNotIn("deploy-hosts.yml", w.workflows())
+        self.assertIn("cannot read deploy-hosts.yml on.push.paths", lines[1])
+
+
+def staging_world():
+    """Prod is staging's head c5 and the Production hosts run it: only main c6 is ahead."""
+    w = world()
+    w.heads["prod"] = c(5)
+    w.run("deploy-cp.yml", "prod", c(5), event="workflow_dispatch")
+    w.run("deploy-hosts.yml", "prod", c(5), event="workflow_dispatch")
+    return w
+
+
+PROMOTE_STAGING = ("promote-staging.yml", "main", {"sha": c(6)})
+
+
+class ReleaseTrainPromoteStaging(unittest.TestCase):
+    def test_a_deployed_main_head_is_promoted_to_staging(self):
+        w = staging_world()
+        acted, lines = train(w)
+        self.assertEqual((acted, w.dispatched), ("promote staging", [PROMOTE_STAGING]))
+        self.assertEqual(len(lines), 3)
+
+    def test_never_while_the_staging_gate_runs(self):
+        w = staging_world()
+        w.gates[c(5)] = "pending"
+        _, lines = train(w)
+        self.assertEqual(w.dispatched, [])
+        self.assertIn("preprod-gate is pending (the gate runs on it)", lines[2])
+
+    def test_a_settled_gate_lets_staging_move(self):
+        for gate in ("failure", "success"):
+            w = staging_world()
+            w.gates[c(5)] = gate
+            train(w)
+            self.assertEqual(w.dispatched, [PROMOTE_STAGING], gate)
+
+    def test_a_missing_gate_waits_while_the_gate_controller_may_still_submit_it(self):
+        def missing(status="completed", conclusion="success", ended="2026-11-08T17:00:00Z", deployed=True):
+            w = staging_world()
+            w.gates = {}
+            w.all_runs = [r for r in w.all_runs if not (r["workflow"] == "deploy-cp.yml" and r["head_branch"] == "staging")]
+            if deployed:
+                w.run("deploy-cp.yml", "staging", c(5), status=status, conclusion=conclusion, ended=ended, event="workflow_dispatch")
+            _, lines = train(w)
+            return w.dispatched, lines[2]
+        self.assertEqual(missing()[0], [PROMOTE_STAGING])                          # deploy ended 60 min ago
+        self.assertEqual(missing(conclusion="failure")[0], [PROMOTE_STAGING])      # red 60 min ago: never gated
+        got, why = missing(ended="2026-11-08T17:50:00Z")                           # 10 min ago
+        self.assertEqual(got, [])
+        self.assertIn("ended 10 min ago", why)
+        got, why = missing(status="in_progress")
+        self.assertEqual(got, [])
+        self.assertIn("still running", why)
+        got, why = missing(deployed=False)
+        self.assertEqual(got, [])
+        self.assertIn("cannot tell whether a gate will run", why)
+
+    def test_never_before_main_is_deployed_on_development(self):
+        for status, conclusion in (("completed", "failure"), ("in_progress", None)):
+            w = staging_world()
+            w.all_runs = [r for r in w.all_runs if not (r["workflow"] == "deploy-cp.yml" and r["head_branch"] == "main")]
+            w.run("deploy-cp.yml", "main", c(6), status=status, conclusion=conclusion)
+            _, lines = train(w)
+            self.assertEqual(w.dispatched, [], (status, conclusion))
+            self.assertIn("no successful Development deploy-cp run", lines[2])
+
+    def test_never_while_a_staging_promotion_is_in_flight(self):
+        w = staging_world()
+        w.run("promote-staging.yml", "main", c(6), status="queued", event="workflow_dispatch")
+        _, lines = train(w)
+        self.assertEqual(w.dispatched, [])
+        self.assertIn("is in flight", lines[2])
+
+    def test_never_when_staging_is_not_an_ancestor_of_main(self):
+        w = staging_world()
+        w.heads["staging"] = "d" * 40
+        _, lines = train(w)
+        self.assertEqual(w.dispatched, [])
+        self.assertIn("is not an ancestor of main", lines[2])
+
+    def test_a_promotion_that_failed_from_this_main_head_is_not_retried(self):
+        w = staging_world()
+        w.run("promote-staging.yml", "main", c(6), conclusion="failure", event="workflow_dispatch")
+        _, lines = train(w)
+        self.assertEqual(w.dispatched, [])
+        self.assertIn("did not succeed", lines[2])
+        w.history.append((c(7), ["apps/api/src/d.ts"]))  # main moved: a new promotion
+        w.heads["main"] = c(7)
+        w.run("deploy-cp.yml", "main", c(7))
+        train(w)
+        self.assertEqual(w.dispatched, [("promote-staging.yml", "main", {"sha": c(7)})])
+
+
+class ReleaseTrainPass(unittest.TestCase):
+    def test_one_action_per_pass_the_first_that_applies(self):
+        w = world()  # all three rules apply
+        train(w)
+        self.assertEqual(w.workflows(), ["promote-prod.yml"])
+        w = world()
+        w.gates[c(5)] = "failure"  # rule 1 off; rules 2 and 3 apply
+        train(w)
+        self.assertEqual(w.workflows(), ["deploy-hosts.yml"])
+        w = world()
+        w.gates[c(5)] = "failure"
+        w.all_runs = [r for r in w.all_runs if not (r["workflow"] == "deploy-hosts.yml" and r["head_branch"] == "main")]
+        train(w)
+        self.assertEqual(w.workflows(), ["promote-staging.yml"])
+
+    def test_every_rule_logs_one_line_when_nothing_acts(self):
+        w = staging_world()
+        w.heads["main"] = c(5)
+        acted, lines = train(w)
+        self.assertIsNone(acted)
+        self.assertEqual([l.split(":")[1].strip() for l in lines], ["promote prod", "roll Production hosts", "promote staging"])
+        self.assertTrue(all(": no, " in l for l in lines), lines)
+
+    def test_a_malformed_head_does_nothing(self):
+        for bad in ("main; rm -rf /", None, c(5)[:39], "F" * 40, c(5) + "\n"):
+            w = world()
+            w.heads["staging"] = bad
+            acted, lines = train(w)
+            self.assertEqual((acted, w.dispatched), (None, []), bad)
+            self.assertEqual(len(lines), 1)
+            self.assertIn("no usable staging head", lines[0])
+
+    def test_a_refused_dispatch_fails_the_pass_and_tries_nothing_else(self):
+        w = world()
+        w.dispatch_ok = False
+        with self.assertRaises(RuntimeError):
+            train(w)
+        self.assertEqual(w.workflows(), ["promote-prod.yml"])
+
+
+class ReleaseTrainReading(unittest.TestCase):
+    def test_push_paths_reads_the_real_workflow_as_host_roll_superseded_does(self):
+        root = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..")
+        wf = os.path.join(root, ".github", "workflows", "deploy-hosts.yml")
+        if not os.path.exists(wf):
+            self.skipTest("no checkout of .github")
+        mine = pdc.push_paths(text(wf))
+        import subprocess
+        awk = subprocess.run(["bash", os.path.join(root, "infra", "scripts", "host-roll-superseded.sh"), "--paths", wf],
+                             capture_output=True, text=True).stdout.split()
+        self.assertGreater(len(mine), 10)
+        self.assertEqual([p[:-3] if p.endswith("/**") else p for p in mine], awk)  # the script drops a trailing /**
+        self.assertNotIn("apps/api/src/api/sandboxes.ts", mine)
+
+    def test_push_paths_reads_only_the_push_filter(self):
+        self.assertEqual(pdc.push_paths(HOSTS_YML), ["hosts/**", "apps/edge/**", "infra/deploy-hosts.sh",
+                                                     "infra/scripts/render-edge-env.sh", ".github/workflows/deploy-hosts.yml"])
+        self.assertEqual(pdc.push_paths("on:\n  push:\n    paths:\n    - a/**\n    - \"b.sh\"\njobs:\n"), ["a/**", "b.sh"])
+        self.assertEqual(pdc.push_paths("on:\n  push:\n    paths: ['a/**', b.sh]  # flow\n"), ["a/**", "b.sh"])
+        self.assertEqual(pdc.push_paths("on:\n  pull_request:\n    paths:\n      - a\n"), [])
+        self.assertEqual(pdc.push_paths(""), [])
+
+    def test_github_paths_filter_globs(self):
+        m = pdc.paths_match
+        self.assertTrue(m(["hosts/**"], "hosts/agent/vm/pause.go"))
+        self.assertFalse(m(["hosts/**"], "hostsx/a.go"))
+        self.assertFalse(m(["infra/*.sh"], "infra/scripts/x.sh"))   # * stops at /
+        self.assertTrue(m(["infra/*.sh"], "infra/env.sh"))
+        self.assertTrue(m(["docs/**/*.md"], "docs/a.md"))           # **/ is zero or more directories
+        self.assertTrue(m(["docs/**/*.md"], "docs/x/y/a.md"))
+        self.assertTrue(m(["**/Dockerfile"], "Dockerfile"))
+        self.assertFalse(m(["infra/env.sh"], "infra/env.shx"))      # a plain path is exact
+        self.assertTrue(m(["*.jsx?"], "a.js") and m(["*.jsx?"], "a.jsx"))
+        self.assertTrue(m(["v[12].txt"], "v2.txt") and not m(["v[12].txt"], "v3.txt"))
+        self.assertFalse(m(["hosts/**", "!hosts/**/*.md"], "hosts/README.md"))  # a later ! excludes
+        self.assertTrue(m(["hosts/**", "!hosts/**/*.md", "hosts/keep.md"], "hosts/keep.md"))
+
+    def client(self, answer):
+        calls = []
+        g = pdc.GitHub.__new__(pdc.GitHub)
+        g.repo = REPO
+        g.call = lambda method, path, body=None: calls.append((method, path, body)) or answer(method, path)
+        return g, calls
+
+    def test_compare_lists_a_renames_old_path_and_flags_a_full_page(self):
+        g, calls = self.client(lambda m, p: (200, {"status": "ahead", "files": [
+            {"filename": "infra/moved.yml", "previous_filename": ".github/workflows/promote-prod.yml"}, {"filename": "a"}]}))
+        self.assertEqual(g.compare(c(1), c(2)), ("ahead", ["infra/moved.yml", ".github/workflows/promote-prod.yml", "a"], True))
+        self.assertEqual(calls[0][1], f"/repos/{REPO}/compare/{c(1)}...{c(2)}")
+        g, _ = self.client(lambda m, p: (200, {"status": "ahead", "files": [{"filename": f"f{i}"} for i in range(300)]}))
+        self.assertFalse(g.compare(c(1), c(2))[2])
+
+    def test_an_unreadable_answer_raises_instead_of_reading_as_nothing(self):
+        g, _ = self.client(lambda m, p: (502, None))
+        for read in (lambda: g.runs("promote-prod.yml", per_page=20), lambda: g.compare(c(1), c(2)), lambda: g.run_jobs(7),
+                     lambda: g.deploy_succeeded(c(1), "staging")):
+            with self.assertRaises(RuntimeError):
+                read()
+
+    def test_runs_are_filtered_by_github_and_read_newest_first(self):
+        g, calls = self.client(lambda m, p: (200, {"workflow_runs": [{"id": 1}, {"id": 3}, {"id": 2}]}))
+        self.assertEqual([r["id"] for r in g.runs("deploy-hosts.yml", branch="prod", event="workflow_dispatch",
+                                                   status="success", per_page=1)], [3, 2, 1])
+        self.assertEqual(calls[0][1], f"/repos/{REPO}/actions/workflows/deploy-hosts.yml/runs"
+                                      "?branch=prod&event=workflow_dispatch&status=success&per_page=1")
+
+    def test_dispatch_sends_the_ref_and_inputs(self):
+        g, calls = self.client(lambda m, p: (204, None))
+        self.assertTrue(g.dispatch("promote-prod.yml", "prod", {"sha": c(5)}))
+        self.assertEqual(calls, [("POST", f"/repos/{REPO}/actions/workflows/promote-prod.yml/dispatches",
+                                  {"ref": "prod", "inputs": {"sha": c(5)}})])
+        g, _ = self.client(lambda m, p: (422, None))
+        self.assertFalse(g.dispatch("promote-prod.yml", "prod", {"sha": c(5)}))
+
+    def test_file_at_reads_the_file_at_that_commit(self):
+        import base64
+        g, calls = self.client(lambda m, p: (200, {"encoding": "base64", "content": base64.b64encode(HOSTS_YML.encode()).decode()}))
+        self.assertEqual(g.file_at(".github/workflows/deploy-hosts.yml", c(3)), HOSTS_YML)
+        self.assertEqual(calls[0][1], f"/repos/{REPO}/contents/.github/workflows/deploy-hosts.yml?ref={c(3)}")
+
+    def test_the_workflows_inputs_are_the_ones_the_train_sends(self):
+        root = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", ".github", "workflows")
+        if not os.path.isdir(root):
+            self.skipTest("no checkout of .github")
+        read = lambda f: text(os.path.join(root, f))
+        for wf in ("promote-prod.yml", "promote-staging.yml"):
+            self.assertRegex(read(wf), r"workflow_dispatch:\n    inputs:\n      sha:\n")
+        self.assertRegex(read("deploy-hosts.yml"), r"\n      environment:\n(.*\n)*?        options: \[Development, Staging, Production\]")
+        self.assertIn("\n      hosts:\n", read("deploy-hosts.yml"))
+        ctl = read("pr-dynamic.yml")
+        self.assertIn("RELEASE_TRAIN_CONTROLLER: ${{ vars.RELEASE_TRAIN_CONTROLLER }}", ctl)
+        self.assertIn("vars.RELEASE_TRAIN_CONTROLLER == 'on'", ctl)
+        self.assertIn("actions: write", ctl)
+
+
+CONTROLLER_VARS = ("PR_DYNAMIC_CONTROLLER", "RELEASE_GATE_CONTROLLER", "RELEASE_TRAIN_CONTROLLER", "GITHUB_EVENT_NAME",
+                   "GITHUB_REPOSITORY", "GITHUB_TOKEN")
+
+
 class Off(unittest.TestCase):
+    def setUp(self):
+        self.saved = {k: os.environ.pop(k, None) for k in CONTROLLER_VARS}
+        self.orig = (pdc.GitHub, pdc.release_train_pass)
+
+    def tearDown(self):
+        pdc.GitHub, pdc.release_train_pass = self.orig
+        for k in CONTROLLER_VARS:
+            os.environ.pop(k, None)
+            if self.saved[k] is not None:
+                os.environ[k] = self.saved[k]
+
     def test_off_unless_a_variable_says_on(self):
-        saved = {k: os.environ.pop(k, None) for k in ("PR_DYNAMIC_CONTROLLER", "RELEASE_GATE_CONTROLLER")}
-        try:
-            self.assertEqual(pdc.main(), 0)  # returns before reading any credential
-        finally:
-            for k, v in saved.items():
-                if v is not None:
-                    os.environ[k] = v
+        self.assertEqual(pdc.main(), 0)  # returns before reading any credential
+
+    def test_the_train_runs_only_when_its_variable_is_on_and_only_on_its_tick(self):
+        passes = []
+        pdc.GitHub = lambda repo, token: "gh"
+        pdc.release_train_pass = lambda gh, now, log=print: passes.append(gh)
+        os.environ.update(GITHUB_REPOSITORY=REPO, GITHUB_TOKEN="x")
+        for value, event, runs in (("on", "schedule", 1), ("on", "workflow_dispatch", 1), ("on", "pull_request_target", 0),
+                                   ("On", "schedule", 0), ("true", "schedule", 0), ("", "schedule", 0), ("off", "schedule", 0)):
+            passes.clear()
+            os.environ.update(RELEASE_TRAIN_CONTROLLER=value, GITHUB_EVENT_NAME=event)
+            self.assertEqual(pdc.main(), 0, (value, event))
+            self.assertEqual(len(passes), runs, (value, event))
 
 
 if __name__ == "__main__":
