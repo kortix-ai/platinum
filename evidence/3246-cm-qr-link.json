@@ -58,13 +58,22 @@
       "n": 40,
       "where": "local",
       "source": "CM_LINKS from abm/mail/cmlinks.py (copy.md + qr_ids.json + data/src/test_wave_qr.json): 7 ABM cards + 10 test-1 + 23 mail-2 cards; unknown id /cm/zzzzzz answers 404"
+    },
+    {
+      "name": "web.cm_qr_link on a lane-style target (no public web): status",
+      "unit": "status",
+      "before": "skip",
+      "after": "pass",
+      "n": 3,
+      "where": "local",
+      "source": "giga.py run --target <api http://78.232.61.154:3000, no web origin> --check web.cm_qr_link under env -i with bun only (no node): before this commit SKIP 'no public web origin' (the 2026-11-13 08:43Z lane verdict); after it the check builds this checkout's apps/web into ~/.cache/giga-web/<content key> and serves it on 127.0.0.1: PASS cold 34.5 s, warm 3.4-3.5 s; next start stopped after the check"
     }
   ],
   "tests": [
     {
       "id": "verify/giga/checks_web_cm.py::web.cm_qr_link",
       "kind": "giga",
-      "command": "cd verify/giga && python3 -m unittest test_web_cm; live: web_cm_qr_link(ctx) with ctx.t.api = https://api.platinum.dev, and against bun run dev:lite -p 4317 on this head",
+      "command": "cd verify/giga && python3 -m pytest -q test_web_cm.py (9 pass); live: python3 -I giga.py run --target <lane-style target> --check web.cm_qr_link (local next start of this checkout: PASS cold 34.5 s, warm 3.4 s), and against platinum.dev on prod",
       "result": "pass",
       "fails_without_change": true,
       "without_change": "against prod today (no route) GET https://platinum.dev/cm/gs9yr6 follows the 307 to www and answers 404: Fail; against this head on dev:lite: pass, cm_page_ms 47.0; Dev web skips (Vercel SSO 302), the lane skips (no web origin)"
@@ -118,10 +127,6 @@
     }
   ],
   "not_measured": [
-    {
-      "what": "web.cm_qr_link on the load lane and on Dev or Staging",
-      "why": "the lane has no web app and Dev/Staging web sit behind Vercel SSO, so the check skips there; it runs where the page is public, prod, from the first release that carries it"
-    },
     {
       "what": "scan counts in the Vercel Web Analytics dashboard",
       "why": "they exist only after the route is on platinum.dev and a printed card is scanned; dev mode sends nothing to the server"

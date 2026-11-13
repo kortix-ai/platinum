@@ -36,11 +36,36 @@ class WebCmQrLink(unittest.TestCase):
         ctx = self.run_check()
         ctx.metric.assert_called_with("cm_page_ms", 12.0)
 
-    def test_origin_per_target_and_lane_skips(self):
-        self.assertEqual(c.web_origin("https://api-dev.platinum.dev"), "https://dev.platinum.dev")
+    def test_origin_per_target_and_lane_serves_its_own_web(self):
         self.assertEqual(c.web_origin("https://api-staging.platinum.dev"), "https://staging.platinum.dev")
-        with self.assertRaises(Skip):
-            self.run_check(api="https://78.232.61.154")
+        self.assertIsNone(c.web_origin("https://78.232.61.154"))
+        seen = []
+
+        @c.contextlib.contextmanager
+        def local():
+            seen.append(1); yield "http://127.0.0.1:1"
+        with patch.object(c, "_local_origin", local):
+            ctx = self.run_check(api="https://78.232.61.154")
+        self.assertEqual(seen, [1])                       # the lane served this checkout's web app
+        ctx.metric.assert_any_call("cm_page_ms", 12.0)    # and the real page was checked there
+
+    def test_no_web_app_in_the_checkout_skips(self):
+        with patch.object(c, "WEB_SRC", c.pathlib.Path("/nonexistent/apps/web")):
+            with self.assertRaises(Skip):
+                with c._local_origin():
+                    pass
+
+    def test_build_key_follows_web_sources_only(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as d:
+            src = c.pathlib.Path(d)
+            (src / "app").mkdir(); (src / "app" / "page.tsx").write_text("a")
+            (src / "node_modules").mkdir(); (src / "node_modules" / "x.js").write_text("1")
+            k1 = c._web_key(src)
+            (src / "node_modules" / "x.js").write_text("2")   # dependencies and build output do not change the key
+            self.assertEqual(c._web_key(src), k1)
+            (src / "app" / "page.tsx").write_text("b")         # a source change does
+            self.assertNotEqual(c._web_key(src), k1)
 
     def test_the_apex_to_www_hop_is_followed(self):
         calls = []

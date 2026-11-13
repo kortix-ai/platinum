@@ -1,12 +1,21 @@
 """platinum.dev/cm/<id>: the QR printed on a mailed card (apps/web/app/cm/[id], PR #3246).
 
 The web origin is the target's: api.platinum.dev -> platinum.dev, api-staging -> staging,
-api-dev -> dev. A target with no public web (the load lane) skips, and so does a web that
-answers with Vercel's SSO wall (Dev and Staging previews are behind it). Read-only, no key:
+api-dev -> dev. A target with no public web (the load lane) serves THIS checkout's apps/web
+itself: bun install + next build into a cache keyed by the apps/web content (rebuilt only when
+the web app changes, one build kept), then next start on 127.0.0.1 for the duration of the
+check. A web behind Vercel's SSO wall (Dev and Staging previews) skips. Read-only, no key:
 anonymous GETs exactly as a phone that scanned the card makes them. Safe on prod.
 """
 from __future__ import annotations
 
+import contextlib
+import hashlib
+import os
+import pathlib
+import shutil
+import socket
+import subprocess
 import time
 import urllib.error
 import urllib.parse
@@ -75,13 +84,105 @@ def _behind_sso(code: int, hdrs: dict) -> bool:
     return code in (401, 403) or (300 <= code < 400 and ("vercel.com" in loc or "sso" in loc.lower()))
 
 
+REPO = pathlib.Path(__file__).resolve().parents[2]
+WEB_SRC = REPO / "apps" / "web"
+# What `bun run build` reads: the web app, plus what it reads from the repo root (sync-docs.mjs: docs/ and the
+# skill page; the /ptxp routes: ptxp/docs, ptxp/prompts, ptxp/install.sh, reports/experience/numbers.json).
+BUILD_INPUTS = ("apps/web", "docs", "skills/platinum", "ptxp/docs", "ptxp/prompts", "ptxp/install.sh", "reports/experience")
+SKIP_DIRS = {"node_modules", ".next", ".source", ".vercel", ".turbo"}
+
+
+def _files(src: pathlib.Path):
+    return sorted(p for p in src.rglob("*") if p.is_file() and not (set(p.relative_to(src).parts) & SKIP_DIRS))
+
+
+def _web_key(src: pathlib.Path) -> str:
+    """Content hash of the build inputs (sources only): a build is reused until one of them changes.
+    src is the repo root, or (tests) any single directory."""
+    h = hashlib.sha256()
+    paths = [src / d for d in BUILD_INPUTS if (src / d).exists()] or [src]
+    for d in paths:
+        for f in ([d] if d.is_file() else _files(d)):
+            h.update(str(f.relative_to(src)).encode()); h.update(f.read_bytes())
+    return h.hexdigest()[:16]
+
+
+def _bun() -> str:
+    b = shutil.which("bun") or "/usr/local/bin/bun"
+    if not os.path.exists(b):
+        raise Skip("no bun to serve the web app locally")
+    return b
+
+
+def _built(repo: pathlib.Path) -> pathlib.Path:
+    """A built copy of apps/web in the cache, in the repo's layout (one kept); installs and builds on a miss."""
+    root = pathlib.Path(os.environ.get("XDG_CACHE_HOME") or pathlib.Path.home() / ".cache") / "giga-web"
+    top = root / _web_key(repo)
+    web = top / "apps" / "web"
+    if (web / ".next" / "BUILD_ID").exists():
+        return web
+    root.mkdir(parents=True, exist_ok=True)
+    for old in root.iterdir():   # one build only: the bench disk is shared by every lane run
+        shutil.rmtree(old, ignore_errors=True)
+    for d in BUILD_INPUTS:
+        s = repo / d
+        if s.is_file():
+            (top / d).parent.mkdir(parents=True, exist_ok=True); shutil.copy2(s, top / d)
+        elif s.exists():
+            shutil.copytree(s, top / d, ignore=shutil.ignore_patterns(*SKIP_DIRS))
+    env = dict(os.environ, NEXT_TELEMETRY_DISABLED="1", CI="1")
+    for cmd, limit in (([_bun(), "install", "--frozen-lockfile"], 600), ([_bun(), "--bun", "run", "build"], 900)):
+        r = subprocess.run(cmd, cwd=web, env=env, capture_output=True, text=True, timeout=limit)
+        if r.returncode != 0:
+            shutil.rmtree(top, ignore_errors=True)
+            raise Fail(f"local web build failed at {' '.join(cmd[1:])}: {(r.stdout + r.stderr)[-300:]}")
+    shutil.rmtree(web / ".next" / "cache", ignore_errors=True)   # build-only cache; next start does not read it
+    return web
+
+
+@contextlib.contextmanager
+def _local_origin():
+    """This checkout's web app on 127.0.0.1 (the lane has no public web)."""
+    if not (WEB_SRC / "package.json").exists():
+        raise Skip(f"no apps/web in this checkout ({WEB_SRC})")
+    dst = _built(REPO)
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0)); port = s.getsockname()[1]
+    proc = subprocess.Popen([_bun(), "--bun", "node_modules/.bin/next", "start", "-p", str(port), "-H", "127.0.0.1"],
+                            cwd=dst, env=dict(os.environ, NEXT_TELEMETRY_DISABLED="1"),
+                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+    origin = f"http://127.0.0.1:{port}"
+    try:
+        for _ in range(120):
+            try:
+                if _get(f"{origin}/cm/{CARD_ID}", timeout=5)[0] in (200, 404):
+                    break
+            except OSError:
+                pass
+            time.sleep(0.5)
+        else:
+            raise Fail("the local web app never answered on 127.0.0.1")
+        yield origin
+    finally:
+        with contextlib.suppress(ProcessLookupError):
+            os.killpg(proc.pid, 15)
+        with contextlib.suppress(Exception):
+            proc.wait(timeout=10)
+
+
 @check("web.cm_qr_link", "web", kind="correctness", cost="light")
 def web_cm_qr_link(ctx):
     """A printed card's /cm/<id> answers 200 with its offer, self-serve first, the reply only as a
     mailto link, the unique-link notice and noindex; an unknown id is the site's 404."""
     origin = web_origin(ctx.t.api)
-    if not origin:
-        raise Skip(f"no public web origin for {ctx.t.api} (the card page lives on the web app)")
+    if not origin:   # the lane: serve this checkout's web app and test the real page there
+        with _local_origin() as local:
+            ctx.note("cm page served by this checkout: local next start (no public web on this target)")
+            return _assert_page(ctx, local)
+    return _assert_page(ctx, origin)
+
+
+def _assert_page(ctx, origin: str):
     code, hdrs, body, ms = _fetch(f"{origin}/cm/{CARD_ID}")
     if _behind_sso(code, hdrs):
         raise Skip(f"{origin} is behind Vercel SSO for anonymous visitors ({code})")
