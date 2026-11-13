@@ -543,19 +543,32 @@ def _measured(row):
     return " · ".join(f"{k} {_n(round(v, 1) if isinstance(v, float) else v)}" for k, v in nums[:4])
 
 
-def dynamic_results(docs, gates):
+LANE_ONLY_NOTE = "on this PR's lane run; the release gate did not re-run it"
+
+
+def dynamic_results(docs, gates, pr_dyn=None):
     """This PR's dynamic tests and what the release gate saw for each: [(check, status, measured)].
-    status: pass/fail/error/skip, 'not run' (the gate carried the PR and never ran it), or None (no gate yet)."""
+    status: pass/fail/error/skip, 'not run' (the gate carried the PR and never ran it), or None (no gate yet).
+    A check the gate carried but never ran, which this PR's own lane run did run, takes that run's result and says
+    so: 2026-11-13 #3246's web.cm_qr_link passed on its lane run, but the re-gate of its release ran no feature PR
+    (prod already had it), and the shipped PR's report read "Blocked — dynamic test: web.cm_qr_link NOT RUN"."""
     checks = next((g.get("checks") for g in gates if g.get("checks") is not None), None)
+    lane = ((pr_dyn or {}).get("checks") or {}) if isinstance(pr_dyn, dict) else {}
     out = []
     for _, d, _ in docs:
         for t in d.get("tests") or []:
             m = GIGA_ID.search(str(t.get("id", ""))) if isinstance(t, dict) and t.get("kind") == "giga" else None
             if not m:
                 continue
-            row = (checks or {}).get(m.group(1))
-            status = None if checks is None else (row.get("status") if row else "not run")
-            out.append((m.group(1), status, _measured(row) if row else ""))
+            c = m.group(1)
+            row = (checks or {}).get(c)
+            if row:
+                out.append((c, row.get("status"), _measured(row)))
+            elif checks is not None and isinstance(lane.get(c), dict) and lane[c].get("status"):
+                meas = _measured(lane[c])
+                out.append((c, lane[c]["status"], (meas + " · " if meas else "") + LANE_ONLY_NOTE))
+            else:
+                out.append((c, None if checks is None else "not run", ""))
     return out
 
 
@@ -817,7 +830,7 @@ def render(pr, run, jobs, evidence, generated=None, release_gates=(), live=None,
     gate_name = lambda g: "release gate" if g.get("release") else "pre-prod gate"
     feature = any(l["name"] == "feature" for l in pr.get("labels") or [])
     problems = sum(len(probs) for _, _, probs in docs)
-    dyn = dynamic_results(docs, gates)
+    dyn = dynamic_results(docs, gates, pr_dyn)
     dyn_bad = [(c, st) for c, st, _ in dyn if st is not None and st != "pass"]
     # This PR's own head on the lane (the PR runner): every PR merges only once it is green, feature or
     # not (test_lanes.py pr_verdict, owner 2026-11-09). A fix PR with no status yet rendered ✅ while its

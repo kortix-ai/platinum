@@ -607,6 +607,29 @@ class ReleaseGateTests(unittest.TestCase):
         md = pr_report.render(PR, RUN, [job("api-int")], [("evidence/x.json", doc, [])], generated="g")
         self.assertIn("⏳ runs at the release gate", md)
 
+    def test_a_check_the_gate_never_ran_takes_this_prs_lane_result(self):
+        # 2026-11-13 #3246: its web.cm_qr_link passed on its own lane run; the re-gate of its release ran no feature
+        # PR (prod already had it), and the shipped PR's report read "Blocked — dynamic test: … NOT RUN".
+        doc = {k: v for k, v in DOC.items() if k != "eval"}
+        doc["tests"] = list(doc.get("tests") or []) + [{"id": "verify/giga/checks_web_cm.py::web.cm_qr_link", "kind": "giga"}]
+        g = pr_report.gate_eval(GATE_METRICS)
+        g["checks"] = {}                                                    # the gate carried the PR and never ran it
+        lane_ok = {"sha": PR["head"]["sha"], "checks": {"web.cm_qr_link": {"status": "pass", "metrics": {"cm_page_ms": 63.1}}}}
+        md = pr_report.render(PR, RUN, [job("api-int")], [("evidence/x.json", doc, [])], generated="g", release_gates=[g],
+                              pr_dyn=lane_ok, pr_dyn_status=("success", "✅ cm_qr_link PASS (cm_page_ms 63.1) · light 167/167 · lane 639b78845"))
+        self.assertEqual(md.splitlines()[1], "## ✅ Ready — CI, evidence, lane, dynamic test and release gate passed")
+        self.assertIn("| Dynamic test | ✅ PASS `web.cm_qr_link` · cm_page_ms 63.1 · " + pr_report.LANE_ONLY_NOTE + " |", md)
+        # a lane run that failed the check still blocks, and says where the result came from
+        lane_bad = {"sha": PR["head"]["sha"], "checks": {"web.cm_qr_link": {"status": "fail"}}}
+        md = pr_report.render(PR, RUN, [job("api-int")], [("evidence/x.json", doc, [])], generated="g", release_gates=[g], pr_dyn=lane_bad)
+        self.assertTrue(md.splitlines()[1].startswith("## ❌ Blocked — dynamic test: web.cm_qr_link FAIL"), md.splitlines()[1])
+        self.assertIn(pr_report.LANE_ONLY_NOTE, md)
+        # with no lane result either, it stays NOT RUN; before any gate, it still waits for the gate
+        md = pr_report.render(PR, RUN, [job("api-int")], [("evidence/x.json", doc, [])], generated="g", release_gates=[g])
+        self.assertIn("❌ NOT RUN `web.cm_qr_link`", md)
+        md = pr_report.render(PR, RUN, [job("api-int")], [("evidence/x.json", doc, [])], generated="g", pr_dyn=lane_ok)
+        self.assertIn("⏳ runs at the release gate", md)
+
     def test_the_panel_draws_the_prs_dynamic_tests_from_the_release_gate(self):
         # The panel image of the PR's own dynamic tests: each check's timings (median ms) as the
         # release gate measured them on the lane, or its wall time when it records none.
