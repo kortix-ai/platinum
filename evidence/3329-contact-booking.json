@@ -1,0 +1,89 @@
+{
+ "schema": "platinum.feature-evidence/v1",
+ "feature": "contact-booking",
+ "pr": 3329,
+ "commit": "ae24791c0db1ae9849250bdfd8295ba2be1801e6",
+ "claim": "platinum.dev/contact offers a 20-minute call booking (the owner's Cal.com page, tagged utm_source=site&utm_content=contact) and a direct email beside the inquiry form, in the site's square style.",
+ "metrics": [
+  {
+   "name": "booking links on /contact",
+   "unit": "links",
+   "before": 0,
+   "after": 1,
+   "n": 2,
+   "where": "prod",
+   "source": "curl -A 'curl/8.5' https://platinum.dev/contact (before, prod 639a6e22e) and http://127.0.0.1:3127/contact (after: bun run build && next start of this head), count of href=\"https://cal.com/...\""
+  },
+  {
+   "name": "direct contact choices on /contact (book, email)",
+   "unit": "choices",
+   "before": 0,
+   "after": 2,
+   "n": 2,
+   "where": "local",
+   "source": "same two fetches, count of data-ct-choice=\"book|email\" (before: the page was the form only)"
+  },
+  {
+   "name": "web.contact_booking problems on the page",
+   "unit": "problems",
+   "before": 5,
+   "after": 0,
+   "n": 2,
+   "where": "local",
+   "source": "cd verify/giga && python3 -c 'checks_web_cm.contact_problems(body)' on the prod body (5: no booking link, no Book a 20-min call, no mailto, no Privacy link, title) and on this head's body (0)"
+  }
+ ],
+ "tests": [
+  {
+   "id": "verify/giga/checks_web_cm.py::web.contact_booking",
+   "kind": "giga",
+   "command": "cd verify/giga && python3 -m pytest -q test_web_cm.py (17 pass); live: contact_problems() on https://platinum.dev/contact and on next start of this head",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "against prod today (the old form-only page) the check fails with 5 problems, first 'missing Book a 20-min call' and 'no booking link tagged utm_source=site&utm_content=contact'; against this head it passes with 0"
+  },
+  {
+   "id": "apps/web/test/contact-page.test.ts::the booking link is built on the server from the shared helper, tagged as the site",
+   "kind": "unit",
+   "command": "cd apps/web && bun test test/contact-page.test.ts",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "with gh/main's app/contact/page.tsx swapped back in, 2 of 4 tests fail: this one (the old page is 'use client' with no bookingUrl) and 'email is always a choice'"
+  },
+  {
+   "id": "apps/web/test/cm-links.test.ts::bookingUrl tags any entry point; cmBookingUrl is the card case of it",
+   "kind": "unit",
+   "command": "cd apps/web && bun test test/cm-links.test.ts",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "on gh/main lib/cm-links.ts exports no bookingUrl: the dynamic import yields undefined and the call throws"
+  },
+  {
+   "id": "headless render of /contact at 390 px @2x and 1440 px",
+   "kind": "visual",
+   "command": "bun run build && next start -p 3127; abm tools/pageshot.py (Playwright Chromium, curl UA) http://127.0.0.1:3127/contact",
+   "result": "pass",
+   "fails_without_change": false
+  }
+ ],
+ "eval": [
+  {
+   "kind": "ci",
+   "commit": "ae24791c0db1ae9849250bdfd8295ba2be1801e6",
+   "result": "pass",
+   "detail": "local: bun run typecheck pass; bun run build pass (/contact prerendered static); eslint app/contact lib/cm-links.ts clean; bun test contact-page + cm-links 15/15; pytest test_web_cm.py 17/17; contact_problems on next start of this head = []",
+   "source": "worktree feat/contact-cal on the PTXP box, bun 1.3.14"
+  }
+ ],
+ "not_measured": [
+  {
+   "what": "bookings made from /contact",
+   "why": "the page is not live yet; Cal.com attributes each booking by utm_content=contact once it is"
+  }
+ ],
+ "rollback": "revert this PR on main and promote: /contact returns to the form-only page; cm-links.ts returns to the previous headlines (cards already mailed would then show their old page text).",
+ "links": [
+  "https://github.com/kortix-ai/platinum/pull/3329",
+  "https://github.com/kortix-ai/platinum/pull/3246"
+ ]
+}

@@ -141,7 +141,7 @@ func TestACellStateChangeAsksForABeatNow(t *testing.T) {
 	}
 
 	// Started: the host minted the cell's storage identity at boot.
-	if _, err := mintCellS3Identity("sbx_STARTED", "org_1", "10.42.0.31"); err != nil {
+	if _, err := mintCellS3Identity("sbx_STARTED", "org_1", testCellWorker, "10.42.0.31"); err != nil {
 		t.Fatal(err)
 	}
 	if !beatEarlyForCell("sbx_STARTED") || !drainHeartbeatWake() {
