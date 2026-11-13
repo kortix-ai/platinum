@@ -2,8 +2,8 @@
   "schema": "platinum.feature-evidence/v1",
   "feature": "volume-durability-effective",
   "pr": 3261,
-  "commit": "ec7aa2aacf3460ead4f4e1608aae0a9d5e146641",
-  "claim": "Mount and volume reads now report the durability a mount actually gets: 0 of 3 mount reads disagree with the flush level sent to the host, down from 1 of 3.",
+  "commit": "d67d92933dbd5f26de357d51c30cba4e6e88563e",
+  "claim": "Mount and volume reads report the durability a mount runs at, also after a setting change under a live mount: 0 of 3 mount reads disagree with the level sent to the host, down from 1 of 3.",
   "metrics": [
     {
       "name": "mount reads whose durability differs from the flush level the boot sends the host",
@@ -41,12 +41,20 @@
   ],
   "tests": [
     {
-      "id": "apps/api/src/vol/fsyncBootReplay.int.test.ts: a mount read reports the level the mount runs at: peer on an exclusive mount, commit with a reason on an ordinary one",
+      "id": "apps/api/src/vol/fsyncBootReplay.int.test.ts: a mount read reports the level the mount was opened with: peer on an exclusive mount, commit with a reason on an ordinary one",
       "kind": "integration",
       "command": "cd apps/api && bun test src/vol/fsyncBootReplay.int.test.ts (throwaway Postgres, CI migration recipe)",
       "result": "pass",
       "fails_without_change": true,
       "without_change": "expect([m.durability, m.durability_fallback_reason]).toEqual(['peer', null]) received ['commit', undefined] for the exclusive mount of an fsync volume; 2 pass, 1 fail"
+    },
+    {
+      "id": "apps/api/src/vol/fsyncBootReplay.int.test.ts: after the durability setting changes under a live mount, the reported level stays the running one until the mount restarts",
+      "kind": "integration",
+      "command": "cd apps/api && bun test src/vol/fsyncBootReplay.int.test.ts (throwaway Postgres migrated with db:migrate plus apps/api/migrations/*.sql); fsync to async and async to fsync under a mounted exclusive mount, PATCH through updateVolume, restart through a re-point and boot",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with apps/api/src/vol/mounts.ts at d5fb1e408 (the reads derived from the setting): 2 pass, 2 fail; this test and the opened-with test fail. With the change: 4 pass."
     },
     {
       "id": "apps/api/src/vol/fsyncPolicy.test.ts, vol/bootReads.int.test.ts, vol/directory.int.test.ts, api/volumes.shareFallback.int.test.ts, api/sandboxes.create-node-fallback.int.test.ts",
@@ -64,6 +72,13 @@
     }
   ],
   "eval": [
+    {
+      "kind": "ci",
+      "commit": "d67d92933dbd5f26de357d51c30cba4e6e88563e",
+      "result": "pass",
+      "detail": "locally: fsyncBootReplay.int.test.ts 4/4 and stallReadIndexes.int.test.ts 12/12 against a throwaway database migrated through both lanes (including drizzle 0188); fsyncPolicy, volumeFormat and chunksPlacement unit tests 28/28; tsc --noEmit for apps/api clean; openapi.codegen.json, sdk-ts and sdk-py models regenerated.",
+      "source": "createdb; bun run db:migrate; psql -f apps/api/migrations/*.sql (bauth_cutover.sql skipped as in CI); bun test per file; bunx tsc --noEmit -p apps/api"
+    },
     {
       "kind": "ci",
       "commit": "ec7aa2aacf3460ead4f4e1608aae0a9d5e146641",
