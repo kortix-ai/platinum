@@ -195,25 +195,34 @@ func BenchmarkIndexCacheReplay(b *testing.B) {
 		{"bytes", func() *countLRU[[]Entry] { return newWeightedLRU(pageCacheBytes, entriesBytes) },
 			func() *countLRU[*Index] { return newWeightedLRU(rootCacheBytes, (*Index).heldBytes) }},
 	} {
-		b.Run(cfg.name, func(b *testing.B) {
-			prevP, prevR := pageCache, rootCache
-			defer func() { pageCache, rootCache = prevP, prevR }()
-			for n := 0; n < b.N; n++ {
-				pageCache, rootCache = cfg.pages(), cfg.roots()
-				pages, pageMiss, roots, rootMiss, heap := replay(b)
-				b.ReportMetric(100*float64(pages-pageMiss)/float64(pages), "page-hit-%")
-				b.ReportMetric(100*float64(roots-rootMiss)/float64(roots), "root-hit-%")
-				b.ReportMetric(float64(heap>>20), "cache-MiB")
-			}
-		})
+		// The rig's shape (200 volumes, one hot one of 50,000 files), and a
+		// host of the fleet with a thousand volumes and no hot one.
+		for _, shape := range []struct {
+			name                   string
+			vols, minFiles, spread int
+		}{{"rig", 200, 2000, 8000}, {"fleet", 1000, 1000, 3000}} {
+			b.Run(cfg.name+"/"+shape.name, func(b *testing.B) {
+				prevP, prevR := pageCache, rootCache
+				defer func() { pageCache, rootCache = prevP, prevR }()
+				for n := 0; n < b.N; n++ {
+					pageCache, rootCache = cfg.pages(), cfg.roots()
+					pages, pageMiss, roots, rootMiss, heap := replay(b, shape.vols, shape.minFiles, shape.spread)
+					b.ReportMetric(100*float64(pages-pageMiss)/float64(pages), "page-hit-%")
+					b.ReportMetric(100*float64(roots-rootMiss)/float64(roots), "root-hit-%")
+					b.ReportMetric(float64(heap>>20), "cache-MiB")
+					b.ReportMetric(float64(pageMiss), "page-misses")
+					b.ReportMetric(float64(pages), "page-reads")
+				}
+			})
+		}
 	}
 }
 
-func replay(b *testing.B) (pages, pageMiss, roots, rootMiss int64, heap uint64) {
+func replay(b *testing.B, vols, minFiles, spread int) (pages, pageMiss, roots, rootMiss int64, heap uint64) {
 	ctx := context.Background()
 	st := &countStore{MemStore: NewMemStore()}
 	rng := rand.New(rand.NewPCG(1, 2))
-	const org, vols = "org_r", 200
+	const org = "org_r"
 	type vol struct {
 		id    string
 		head  *Index
@@ -237,8 +246,8 @@ func replay(b *testing.B) (pages, pageMiss, roots, rootMiss int64, heap uint64) 
 		v.head = x
 	}
 	for i := range vs {
-		v := &vol{id: fmt.Sprintf("vol_%03d", i), files: 2000 + rng.IntN(8000)}
-		if i == 0 {
+		v := &vol{id: fmt.Sprintf("vol_%04d", i), files: minFiles + rng.IntN(spread)}
+		if i == 0 && vols < 1000 {
 			v.files = 50000 // the shared volume the rig's writers filled
 		}
 		ops := make([]EntryOp, v.files)
@@ -272,24 +281,28 @@ func replay(b *testing.B) (pages, pageMiss, roots, rootMiss int64, heap uint64) 
 	}
 	pages, roots = 0, 0
 	pageMiss, rootMiss = 0, 0
-	for step := 0; step < 6000; step++ {
+	for step := 0; step < 2000; step++ {
 		v := vs[0]
-		if step%2 == 1 {
+		if step%2 == 1 || vols >= 1000 {
 			v = vs[1+rng.IntN(vols-1)]
 		}
 		base := v.head
-		// A commit: 20 new files and 5 rewrites, merged onto its base.
+		// A commit: one writer's 20 new files and 5 rewrites anywhere, merged
+		// onto its base.
 		var ops []EntryOp
 		var changed []string
+		w := rng.IntN(23)
 		for k := 0; k < 25; k++ {
+			p := fmt.Sprintf("w%02d/new-%06d.txt", w, step*25+k)
 			j := v.files
 			if k >= 20 {
 				j = rng.IntN(v.files)
+				p = path(j)
 			} else {
 				v.files++
 			}
-			ops = append(ops, EntryOp{Entry: entry(path(j), j)})
-			changed = append(changed, path(j))
+			ops = append(ops, EntryOp{Entry: entry(p, j)})
+			changed = append(changed, p)
 		}
 		x, err := WriteIndex(ctx, st, org, base, ops)
 		if err != nil {
@@ -310,15 +323,16 @@ func replay(b *testing.B) (pages, pageMiss, roots, rootMiss int64, heap uint64) 
 			}
 		}
 		// The stream's base lookups: recent paths of the committed index.
-		for k := 0; k < 10; k++ {
-			look(v.head, path(max(0, v.files-1-rng.IntN(200))))
+		for _, p := range changed[:10] {
+			look(v.head, p)
 		}
 	}
-	base := liveHeap()
-	pageCache, rootCache = newCountLRU[[]Entry](1), newCountLRU[*Index](1)
-	freed := liveHeap()
-	if base > freed {
-		heap = base - freed
+	// What the two caches hold at the end, weighed as the byte bound weighs.
+	for e := pageCache.ll.Front(); e != nil; e = e.Next() {
+		heap += uint64(entriesBytes(e.Value.(countItem[[]Entry]).v))
+	}
+	for e := rootCache.ll.Front(); e != nil; e = e.Next() {
+		heap += uint64(e.Value.(countItem[*Index]).v.heldBytes())
 	}
 	return
 }
