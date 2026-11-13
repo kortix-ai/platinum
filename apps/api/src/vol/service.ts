@@ -813,6 +813,14 @@ const GROWTH_MAX_AGE_MS = 30 * 60_000;
 type GrowthSnap = { cutoff: string; swept: number; total: number; byVolume: Map<string, number>; at: number };
 const growthSnaps = new Map<string, GrowthSnap>();
 const growthReads = new Map<string, Promise<GrowthSnap | null>>();
+// A snapshot read that failed (statement timeout: prod 2026-11-13, Kortix's sweep frozen since 11-10, the read
+// failed 14 times 14:11-19:01, re-run on the next volume call each time) is not asked again for this long.
+const GROWTH_FAIL_BACKOFF_MS = 10 * 60_000;
+const growthFailedAt = new Map<string, number>();
+const growthBackingOff = (orgId: string) => {
+  const f = growthFailedAt.get(orgId);
+  return f !== undefined && Date.now() - f < GROWTH_FAIL_BACKOFF_MS;
+};
 /**
  * The reads run one at a time, process-wide. Each holds a request-pool connection for as long as it
  * reads (seconds for an org with thousands of volumes), and nobody waits on one: orgStoredBound
@@ -905,7 +913,7 @@ export const uploadsAfterCutoff = (orgId: string, cutoff: string, except: string
 
 /** Tests only: forget every snapshot. */
 export function resetOrgGrowthForTests(): void {
-  growthSnaps.clear(); growthReads.clear(); growthLoaded = false; growthChain = Promise.resolve();
+  growthSnaps.clear(); growthReads.clear(); growthFailedAt.clear(); growthLoaded = false; growthChain = Promise.resolve();
   if (growthSaveTimer) { clearTimeout(growthSaveTimer); growthSaveTimer = null; }
 }
 /** Tests only: wait for the snapshot reads in flight. */
@@ -940,9 +948,10 @@ function readGrowthSnap(orgId: string): Promise<GrowthSnap | null> {
     const snap: GrowthSnap = { cutoff: String(r.cutoff), swept: Number(r.swept ?? 0), total, byVolume, at: Date.now() };
     if (growthSnaps.size >= 10_000 && !growthSnaps.has(orgId)) growthSnaps.clear();
     growthSnaps.set(orgId, snap);
+    growthFailedAt.delete(orgId);
     saveOrgGrowthSoon();
     return snap;
-  }).catch((e) => { console.warn(`[vol] stored-bytes snapshot of ${orgId} failed: ${e?.message ?? e}`); return null; })
+  }).catch((e) => { growthFailedAt.set(orgId, Date.now()); console.warn(`[vol] stored-bytes snapshot of ${orgId} failed: ${e?.message ?? e}`); return null; })
     .finally(() => growthReads.delete(orgId));
   growthChain = read;   // never rejects (caught above): the next read starts when this one ends
   growthReads.set(orgId, read);
@@ -959,7 +968,7 @@ async function orgStoredBound(orgId: string, except: string | null, ex: Tx): Pro
   loadGrowthSnaps();
   const snap = growthSnaps.get(orgId) ?? null;
   const age = snap ? Date.now() - snap.at : Infinity;
-  if (age > growthRetakeMs(orgId)) void readGrowthSnap(orgId);
+  if (age > growthRetakeMs(orgId) && !growthBackingOff(orgId)) void readGrowthSnap(orgId);
   // Never awaited: assertStoredBudget holds the org's budget lock in a
   // transaction, and a read on another pooled connection could queue behind
   // the org's other writes, each holding a connection while it waits on that
@@ -974,7 +983,7 @@ async function orgStoredBound(orgId: string, except: string | null, ex: Tx): Pro
   // A sweep or a delete since the snapshot: its numbers no longer add up. A
   // cutoff older than the window (a CP clock far behind the DB's): the window
   // would drop uploads the snapshot does not hold.
-  if (Number(o?.swept ?? 0) !== snap.swept || o?.fresh !== true) { void readGrowthSnap(orgId); return null; }
+  if (Number(o?.swept ?? 0) !== snap.swept || o?.fresh !== true) { if (!growthBackingOff(orgId)) void readGrowthSnap(orgId); return null; }
   const growth = snap.total - (except ? snap.byVolume.get(except) ?? 0 : 0) + Number(o?.since ?? 0);
   return snap.swept - Number(o?.own ?? 0) + growth + Number(o?.p ?? 0);
 }
