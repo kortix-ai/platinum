@@ -2,8 +2,8 @@
  "schema": "platinum.feature-evidence/v1",
  "feature": "design-system",
  "pr": 3339,
- "commit": "089b5855ce89cff8f06b7d379520e45f95bf6b52",
- "claim": "platinum.dev/design-system gives anyone the Platinum logo files, 8 wallpapers, both themes' 19 colour tokens read from the served CSS, live components and a right-click brand menu; /brand 308s to it.",
+ "commit": "a7bf4b6d1af50bfc53c0294ac2426c1d9a816f49",
+ "claim": "platinum.dev/design-system offers the logo files, 8 wallpapers, 19 colour tokens per theme read from the served CSS, live components and a brand menu on 7 headers; /brand 308s to it.",
  "metrics": [
   {
    "name": "sections answering at /design-system",
@@ -50,10 +50,10 @@
    "name": "pages whose header logo opens the brand menu on right-click",
    "unit": "pages",
    "before": 0,
-   "after": 3,
-   "n": 3,
+   "after": 7,
+   "n": 7,
    "where": "local",
-   "source": "Playwright right-click on a.pt-brand-link at /, /contact, /design-system (next start of this head): menu opens with 4 items, Copy wordmark as SVG puts the 401x48 SVG (fill #fafafb) on the clipboard, Escape returns focus to the logo"
+   "source": "next start of this head: curl of /, /contact, /design-system, /privacy, /terms, /cm/gs9yr6 finds a.pt-brand-link once each; the 404 renders it client-side (Playwright: 1 link, menu opens). Playwright on /contact: Copy wordmark as SVG puts the 401x48 SVG (fill #fafafb) on the clipboard; clicking a field during the 700 ms 'Copied' state keeps focus in the field; a menu reopened then stays open; Tab closes it; Escape returns focus to the logo"
   },
   {
    "name": "logo kit zip size",
@@ -88,7 +88,7 @@
    "command": "cd apps/web && bun test test/brand-kit.test.ts",
    "result": "pass",
    "fails_without_change": true,
-   "without_change": "with the landing header put back to <a href=\"/\"><PtLogo /></a> the test fails, 10 pass 1 fail"
+   "without_change": "with the landing header put back to <a href=\"/\"><PtLogo /></a> the test fails, 10 pass 1 fail; it now covers all 6 files with the PtLogo header"
   },
   {
    "id": "apps/web/test/brand-kit.test.ts::the generated manifest matches public/brand: sizes and SVG markup",
@@ -109,14 +109,14 @@
  "eval": [
   {
    "kind": "giga",
-   "commit": "089b5855ce89cff8f06b7d379520e45f95bf6b52",
+   "commit": "a7bf4b6d1af50bfc53c0294ac2426c1d9a816f49",
    "result": "pass",
-   "detail": "lanesim run 20261113T205642-159385: web.design_system PASS, 38 colours and 32 files checked, page 21.1 ms; prodweb run 20261113T205248-cc82ba on platinum.dev: FAIL 404 (no page before this PR)",
+   "detail": "lanesim run 20261113T210944-81eae7 at this commit: web.design_system PASS, 38 colours and 32 files checked, page 24.8 ms; web.cm_qr_link and web.contact_booking PASS on the same build (the card and contact headers now carry the menu); prodweb run 20261113T205248-cc82ba on platinum.dev: FAIL 404 (no page before this PR)",
    "source": "verify/giga/giga.py run on the PTXP box, worktree kubet/brand-kit, XDG_CACHE_HOME build cache"
   },
   {
    "kind": "ci",
-   "commit": "089b5855ce89cff8f06b7d379520e45f95bf6b52",
+   "commit": "a7bf4b6d1af50bfc53c0294ac2426c1d9a816f49",
    "result": "pass",
    "detail": "bun run typecheck pass; bun run build pass, /design-system prerendered static with no Turbopack tracing warning; eslint clean on changed files; bun test test 318 pass; pytest test_web_brand.py test_web_cm.py 33 pass",
    "source": "worktree kubet/brand-kit on the PTXP box, bun 1.3"
