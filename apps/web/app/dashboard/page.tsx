@@ -330,7 +330,7 @@ function Modal({ title, subtitle, onClose, children, footer, wide = false }) {
 // is entirely CSS's; this handles the exit (slide out, THEN unmount) so the parent
 // just mounts/unmounts <Drawer> on an `open` flag; `onClose` fires after the
 // slide-out finishes. Esc + backdrop-click close; body scroll locked while open.
-function Drawer({ title, subtitle, onClose, children, footer, width, flush }) {
+function Drawer({ title, subtitle, onClose, children, footer, width, flush, actions }) {
   // Only the EXIT is state-driven. A mounted panel is already in its open
   // position (see .drawer-panel in globals.css) and animates itself in, so
   // nothing about reaching the drawer depends on a frame being scheduled.
@@ -363,7 +363,10 @@ function Drawer({ title, subtitle, onClose, children, footer, width, flush }) {
           h('div', { className: 'text-zinc-100 text-[16px] font-medium' }, title),
           subtitle && h('div', { className: 'text-zinc-500 text-[12px] mt-0.5' }, subtitle),
         ),
-        h('button', { onClick: close, className: 'drawer-x', 'aria-label': 'close' }, '×'),
+        // actions: optional icon buttons that sit left of the close button
+        actions ? h('div', { className: 'flex items-center gap-1' }, actions,
+          h('button', { onClick: close, className: 'drawer-x', 'aria-label': 'close' }, '×'))
+          : h('button', { onClick: close, className: 'drawer-x', 'aria-label': 'close' }, '×'),
       ),
       h('div', { className: flush ? 'drawer-body-flush' : 'drawer-body' }, children),
       footer && h('div', { className: 'drawer-foot' }, footer),
