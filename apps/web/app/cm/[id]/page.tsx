@@ -3,11 +3,13 @@
 // reply link second; anything else is the site's 404. The page never opens the mail
 // app on its own: the drafted email is an ordinary link, used only on a click.
 //
-// Built on the landing design system (.landing-root), dark only, like the claim page.
+// Built on the landing design system (.landing-root: square, hairlines), dark only. Desktop puts the card's own
+// photo beside the column (owner: "like we had with image one").
 
 import { headers } from 'next/headers';
 import { notFound } from 'next/navigation';
 import { after } from 'next/server';
+import Image from 'next/image';
 import '../../_landing/landing.css';
 import './cm.css';
 import PtLogo from '@/components/pt-logo';
@@ -63,39 +65,46 @@ export default async function CmPage({ params }: { params: Promise<{ id: string 
         </a>
       </header>
       <main className="pt-cm-col">
-        <section className="pt-cm-sec">
-          <div className="pt-band">
-            <span className="pt-label">For {link.label}</span>
-          </div>
-          <h1 className={(link.headline ?? link.offer).length > 36 ? 'pt-hero-h1 pt-cm-h1 long' : 'pt-hero-h1 pt-cm-h1'}>
-            {lines.map((l, i) => <span key={i} style={{ display: 'block', color: 'var(--pt-100)' }}>{l}</span>)}
-          </h1>
-          <p className="pt-cm-line text-[15px] leading-relaxed" style={{ color: 'var(--pt-300)', maxWidth: 660 }}>
-            {facts(link.offer)}
-          </p>
-          {/* One choice among three (owner: "calendly or start your own or email"): book, email, or the
-              quickstart right under the row. */}
-          <div className="pt-cm-actions">
-            {booking ? (
-              <a data-cm-choice="book" className="pt-cm-act primary" href={booking}>
-                <span className="pt-cm-act-t">Book a 20-min call <span aria-hidden>→</span></span>
-                <span className="pt-cm-act-s">Google Meet · 20 min</span>
+        <div className="pt-band">
+          <span className="pt-label">For {link.label}</span>
+        </div>
+        <div className="pt-cm-grid">
+          <div className="pt-cm-main">
+            <h1 className={(link.headline ?? link.offer).length > 36 ? 'pt-hero-h1 pt-cm-h1 long' : 'pt-hero-h1 pt-cm-h1'}>
+              {lines.map((l, i) => <span key={i} style={{ display: 'block', color: 'var(--pt-100)' }}>{l}</span>)}
+            </h1>
+            <p className="pt-cm-line text-[15px] leading-relaxed" style={{ color: 'var(--pt-300)', maxWidth: 660 }}>
+              {facts(link.offer)}
+            </p>
+            {/* One choice among three (owner: "calendly or start your own or email"): book, email, or the
+                quickstart right under the row. */}
+            <div className="pt-cm-actions">
+              {booking ? (
+                <a data-cm-choice="book" className="pt-cm-act primary" href={booking}>
+                  <span className="pt-cm-act-t">Book a 20-min call <span aria-hidden>→</span></span>
+                  <span className="pt-cm-act-s">Google Meet · 20 min</span>
+                </a>
+              ) : null}
+              <a data-cm-choice="email" className={booking ? 'pt-cm-act' : 'pt-cm-act primary'} href={mailto}>
+                <span className="pt-cm-act-t">Email us <span aria-hidden>→</span></span>
+                <span className="pt-cm-act-s">Already written · {CM_EMAIL}</span>
               </a>
-            ) : null}
-            <a data-cm-choice="email" className={booking ? 'pt-cm-act' : 'pt-cm-act primary'} href={mailto}>
-              <span className="pt-cm-act-t">Email us <span aria-hidden>→</span></span>
-              <span className="pt-cm-act-s">Already written<span className="pt-cm-addr"> · {CM_EMAIL}</span></span>
-            </a>
-            <a data-cm-choice="self" className="pt-cm-act" href="#start">
-              <span className="pt-cm-act-t">Start on your own <span aria-hidden>↓</span></span>
-              <span className="pt-cm-act-s">CLI · TypeScript · Python</span>
-            </a>
+              <a data-cm-choice="self" className="pt-cm-act" href="#start">
+                <span className="pt-cm-act-t">Start on your own <span aria-hidden>↓</span></span>
+                <span className="pt-cm-act-s">CLI · TypeScript · Python</span>
+              </a>
+            </div>
+            <div id="start" className="pt-frame pt-cm-start">
+              <InstallCode html={codeHtml} />
+            </div>
+            <a className="pt-cta-quiet pt-cm-dash" href={`/dashboard?ref=cm_${id}`}>Open the dashboard →</a>
           </div>
-          <div id="start" className="pt-frame pt-cm-start">
-            <InstallCode html={codeHtml} />
-          </div>
-          <a className="pt-cta-quiet pt-cm-dash" href={`/dashboard?ref=cm_${id}`}>Open the dashboard →</a>
-        </section>
+          {/* The card's own photo, in the card's portrait crop (desktop only). */}
+          <figure className="pt-cm-photo" aria-hidden>
+            <Image src="/cm/ibm704.webp" alt="" width={880} height={1053} sizes="(min-width: 1024px) 480px, 1px" priority={false} />
+            <figcaption>IBM 704 · NACA Langley · 1957</figcaption>
+          </figure>
+        </div>
       </main>
       <footer className="pt-cm-foot">
         <a href="/privacy">Privacy</a>
