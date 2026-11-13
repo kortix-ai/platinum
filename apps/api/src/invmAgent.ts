@@ -71,6 +71,21 @@ async function vsockProxyURLFor(sandboxId: string): Promise<string> {
      WHERE s.id = ${sandboxId}
      LIMIT 1
   `) as Array<{ public_ip: string; internal_ip: string | null; region: string | null; host_alive: boolean }>;
+  return cacheProxyRow(sandboxId, rows[0], now);
+}
+
+export type ReadinessProxyRow = { public_ip: string; internal_ip: string | null; region: string | null; host_alive: boolean };
+
+/** GET's org-scoped opening may carry the very same host inputs as the dial's
+ * lookup. Only the admitted handler supplies them, and normal region/private-IP/
+ * liveness checks still run. Never replace an unexpired routing cache entry. */
+export function primeReadinessProxy(sandboxId: string, row: ReadinessProxyRow | null): void {
+  const now = Date.now();
+  if (!row || (_proxyCache.get(sandboxId)?.until ?? 0) > now) return;
+  cacheProxyRow(sandboxId, row, now);
+}
+
+function cacheProxyRow(sandboxId: string, row: ReadinessProxyRow | undefined, now: number): string {
   // A CP dials ONLY hosts in its own region. Refuse loudly rather than build a
   // URL we should never open.
   //
@@ -85,7 +100,7 @@ async function vsockProxyURLFor(sandboxId: string): Promise<string> {
   // No-op in a single-region fleet: myDatacenters() is null until PT_REGION is
   // set, so this cannot fire today.
   const dcs = myDatacenters();
-  const hostRegion = rows[0]?.region ?? null;
+  const hostRegion = row?.region ?? null;
   if (dcs && hostRegion && !dcs.includes(hostRegion)) {
     throw new CrossRegionDialError(
       `sandbox ${sandboxId} lives on a host in '${hostRegion}', which this control plane ` +
@@ -96,8 +111,8 @@ async function vsockProxyURLFor(sandboxId: string): Promise<string> {
   // Prefer the host's private-network IP when present (lower latency, no public
   // egress, traffic isolated off the public internet). Falls back to public_ip
   // when no private network is configured, so non-PN deployments are unchanged.
-  const hostIp = rows[0]?.internal_ip || rows[0]?.public_ip;
-  if (rows.length === 0 || !hostIp) {
+  const hostIp = row?.internal_ip || row?.public_ip;
+  if (!row || !hostIp) {
     // Fall back to the legacy single-host env. Useful before the sandbox row
     // exists (rare race) or in single-host dev setups.
     if (VSOCK_PROXY_URL) return VSOCK_PROXY_URL;
@@ -107,7 +122,7 @@ async function vsockProxyURLFor(sandboxId: string): Promise<string> {
   // Fail OPEN: only a definite false disables the restart retry. An absent or
   // unexpected value means we did not learn anything about the host, and the
   // retry — which is safe on this error by construction — is the right default.
-  _proxyCache.set(sandboxId, { url, hostHeartbeating: rows[0].host_alive !== false, until: now + PROXY_CACHE_TTL_MS });
+  _proxyCache.set(sandboxId, { url, hostHeartbeating: row.host_alive !== false, until: now + PROXY_CACHE_TTL_MS });
   return url;
 }
 

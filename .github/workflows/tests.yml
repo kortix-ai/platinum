@@ -162,6 +162,8 @@ jobs:
         run: |
           python3 -m unittest discover -s evidence -p '*_test.py'
           python3 evidence/check.py
+      - name: Prod / load-lane configuration parity checker (verify/env-parity)
+        run: python3 -m unittest discover -s verify/env-parity -p 'test_*.py'
       - name: Giga benchmark evidence guards
         run: |
           python3 - <<'PY'

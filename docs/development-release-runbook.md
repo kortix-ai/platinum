@@ -276,14 +276,18 @@ as done.
 
 ### Vercel git builds
 
-The Vercel GitHub integration also builds `main`, `staging` and `prod` until
-CI has deployed all three lanes. The project's Ignored Build Step already skips
-every other branch. While both run, both alias the same domains for the same
-commit, so either may serve. Turn the git builds off only after
-`web-deploy-status.sh` reports `deploy-web.yml` serving every lane. From
-2026-11-08 00:24 to 2026-11-09 03:51 (CET) the git builds of `main` and
-`staging` were cancelled with nothing else deploying them, and
-`dev.platinum.dev` and `staging.platinum.dev` stayed frozen for 27 hours.
+Off since 2026-11-11, after `deploy-web.yml` had deployed all three lanes. The
+project's Ignored Build Step exits 0 for every branch, so a push still appears
+in Vercel, as a CANCELED deployment that builds nothing and costs nothing. The
+GitHub integration stays connected.
+
+`deploy-web.yml` is now the only thing that deploys the web app. When it is red,
+the lane keeps serving its previous deployment. Do not disable it without a
+replacement: from 2026-11-08 00:24 to 2026-11-09 03:51 (CET) the git builds of
+`main` and `staging` were cancelled with nothing else deploying them, and
+`dev.platinum.dev` and `staging.platinum.dev` stayed frozen for 27 hours. To
+bring the git builds back, set the Ignored Build Step (project Settings → Git)
+to `exit 1`.
 
 Cloudflare owns the public DNS zone. Current routing includes:
 
