@@ -1207,3 +1207,67 @@ def _folder_cap(ctx, v, cap):
     code, b, _ = ctx.req("GET", f"/v1/volumes/{v}/files/usage?path=/held")
     if code != 200 or b.get("mountable") is not True:
         raise Fail(f"files/usage of a folder -> {code}: {str(b)[:200]}")
+
+
+@check("volume.deep.node_share_attachments_come_and_go", "volume", kind="correctness", cost="heavy", needs=("fleet",))
+def node_share_attachments_come_and_go(ctx):
+    """Two sandboxes mount one volume with share "node" and read the same file from the host's
+    replica; each detach ends only its own mount (the other still reads), and after both are gone
+    a third sandbox mounts it node-shared again. Placement counts a replica's attachments, every
+    detach asks whether any is left, and the idle reaper closes a replica with none: all read a
+    replica's live attachments (replicaMountsIndex.int.test.ts asserts the plans). Skips when
+    node share is not serving this org."""
+    tid, tpl = shared_template(ctx)
+    with _VOL:
+        vols = Vols(ctx)
+        try:
+            v, _ = vols.make("nodeshare")
+            _node_share_come_and_go(ctx, v, tpl)
+        finally:
+            vols.cleanup()
+
+
+def _node_share_come_and_go(ctx, v, tpl):
+    bad = []
+    seed = os.urandom(MIB)
+    must_put(ctx, v, "/seed.bin", seed)
+    want = sha(seed)
+    node = {"volume": v, "share": "node", "share_fallback": "private"}
+
+    def mounted(sid):
+        m = mount_of(ctx, sid, "/data")
+        if not m:
+            raise Fail(f"{sid} has no /data mount")
+        wait_mounted(ctx, sid, m["id"])
+        code, one, _ = ctx.req("GET", f"/v1/sandboxes/{sid}/volumes/{m['id']}")
+        return m["id"], (one or {}) if code == 200 else {}
+
+    a, _ = ctx.create(template=tpl, volumes={"/data": node})
+    ma, info = mounted(a)
+    if info.get("share_effective") != "node":
+        raise Skip(f"node share is not serving this org here: share_effective={info.get('share_effective')!r} "
+                   f"reason={info.get('share_fallback_reason')!r}")
+    b, _ = ctx.create(template=tpl, volumes={"/data": node})
+    mb, info = mounted(b)
+    if info.get("share_effective") != "node":
+        ctx.note(f"B ran {info.get('share_effective')!r} ({info.get('share_fallback_reason')!r}): placed off A's replica host")
+    for who, sid in (("A", a), ("B", b)):
+        if gsha(ctx, sid, "/data/seed.bin") != want:
+            bad.append(f"{who} does not read the volume's file through its node mount")
+    for who, sid, mid, other in (("B", b, mb, a), ("A", a, ma, None)):
+        code, r, _ = ctx.req("DELETE", f"/v1/sandboxes/{sid}/volumes/{mid}", timeout=90)
+        if code not in (200, 202):
+            bad.append(f"detach {who} -> {code} {str(r)[:100]}")
+            continue
+        g.until(lambda: ctx.req("GET", f"/v1/sandboxes/{sid}/volumes/{mid}", retry_503=False)[0] == 404, 90, 2, f"{who}'s mount gone")
+        if other and gsha(ctx, other, "/data/seed.bin") != want:
+            bad.append(f"A lost its node mount when {who} detached")
+    t0 = clock()
+    c, _ = ctx.create(template=tpl, volumes={"/data": node})
+    mc, info = mounted(c)
+    ctx.time("node_mount_after_last_detach", (clock() - t0) * 1000)
+    if info.get("share_effective") != "node":
+        bad.append(f"a node mount after the last detach ran {info.get('share_effective')!r} ({info.get('share_fallback_reason')!r})")
+    if gsha(ctx, c, "/data/seed.bin") != want:
+        bad.append("the third sandbox does not read the volume's file")
+    raise_bad(bad)
