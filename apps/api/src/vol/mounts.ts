@@ -2441,6 +2441,7 @@ export async function volMountsForCommand(ex: Tx, sandboxId: string, hostId: str
   await Promise.all(repoints);
   // A slot whose row moved before its re-point landed has no mount.
   for (let i = out.length - 1; i >= 0; i--) if (!out[i]) out.splice(i, 1);
+  await recordOpenedDurability(ex, out, rows);
   const sbx = sbxRow;
   if (sbx) {
     for (const m of out) {
@@ -2629,38 +2630,69 @@ export type MountDurability = 'commit' | 'node' | 'peer';
  * whose commits are merged; a start replays the flush chain over the
  * mount's own previous generation, which only a writer whose commits
  * fast-forward the head can lay back (withReplay). no_host / host_too_old:
- * its host is unknown, or below VOL_V_FSYNC.
+ * its host is unknown, or below VOL_V_FSYNC. restart_pending: it would get
+ * `peer` now, but it was opened before the volume asked for `fsync`; its next
+ * start gives it `peer`.
  */
-export type DurabilityFallback = 'read_only' | 'sub_path' | 'shared_mount' | 'no_host' | 'host_too_old';
+export type DurabilityFallback = 'read_only' | 'sub_path' | 'shared_mount' | 'no_host' | 'host_too_old' | 'restart_pending';
 export type MountDurabilityInputs = { durability?: string | null; syncMode?: string | null; hostVolV?: number | null };
 
 /**
- * The level a mount runs at under its volume's durability, and why a mount of
- * an `fsync` volume does not get `peer`: the rule volMountPayload applies at
- * the mount's start. A change to the volume's durability reaches a running
- * mount at its next start.
+ * The level a mount runs at: what the control plane sent its current
+ * generation (opened_durability, stamped by recordOpenedDurability), never
+ * the volume's setting, which reaches a running mount only at its next
+ * start. With the reason, when its volume asks for `fsync`, that it runs
+ * `commit`: the rule volMountPayload applies at a start (fsyncMount), or
+ * restart_pending when that rule would give it `peer` now.
  */
-export function mountDurability(m: Pick<MountRow, 'mountPath' | 'readOnly' | 'subPath' | 'exclusive' | 'shareEffective' | 'hostId'>, v: MountDurabilityInputs): { durability: MountDurability; reason: DurabilityFallback | null } {
+export function mountDurability(m: Pick<MountRow, 'mountPath' | 'readOnly' | 'subPath' | 'exclusive' | 'shareEffective' | 'hostId' | 'openedDurability'>, v: MountDurabilityInputs): { durability: MountDurability; reason: DurabilityFallback | null } {
+  if (m.openedDurability === 'peer') return { durability: 'peer', reason: null };
   if (v.durability !== 'fsync') return { durability: 'commit', reason: null };
   const node = m.shareEffective === 'node';
-  if (!node && fsyncMount(m, v.syncMode, v.durability, Number(v.hostVolV ?? 0))) return { durability: 'peer', reason: null };
+  if (!node && fsyncMount(m, v.syncMode, v.durability, Number(v.hostVolV ?? 0))) return { durability: 'commit', reason: 'restart_pending' };
   const reason: DurabilityFallback = m.readOnly ? 'read_only' : m.subPath ? 'sub_path'
     : node || !singleWriterMount(m, v.syncMode) ? 'shared_mount' : !m.hostId ? 'no_host' : 'host_too_old';
   return { durability: 'commit', reason };
 }
 
 /**
+ * Stamps each private mount a boot sends with the level sent to it
+ * (volume_mounts.opened_durability), guarded on the generation sent so a row
+ * a later boot re-pointed is left to that boot. Only a row whose stamp
+ * changes is written: a mount of an `async` volume, which never ran `peer`,
+ * costs no statement.
+ */
+export async function recordOpenedDurability(ex: Tx, sent: Array<VolMount | VolShareMount>, rows: ReadonlyArray<Pick<MountRow, 'id' | 'openedDurability'>>): Promise<void> {
+  const had = new Map(rows.map((r) => [r.id, r.openedDurability ?? null]));
+  const changed: Array<{ id: string; generation: number; level: string | null }> = [];
+  for (const vm of sent) {
+    if (!vm.mountId) continue;
+    // A node share runs on its replica's host at commit.
+    const level = 'policy' in vm && vm.policy.durability === 'peer' ? 'peer' : null;
+    if ((had.get(vm.mountId) ?? null) !== level) changed.push({ id: vm.mountId, generation: vm.generation, level });
+  }
+  if (!changed.length) return;
+  const values = sql.join(changed.map((c) => sql`(${c.id}::text, ${c.generation}::int, ${c.level}::text)`), sql`, `);
+  await ex.execute(sql`UPDATE volume_mounts m SET opened_durability = v.level
+    FROM (VALUES ${values}) AS v(id, generation, level)
+    WHERE m.id = v.id AND m.generation = v.generation`);
+}
+
+/**
  * What a volume's durability gets on its live writable mounts, for the
  * volume's own reads (GET and PATCH /v1/volumes/{v}): `fsync` when every one
  * runs `peer`; `async`, with the first such mount's reason, when any runs
- * `commit`; null with `not_mounted` when an `fsync` volume has none.
+ * `commit`; for an `fsync` volume with none, null with `not_mounted`. It is
+ * what the mounts run now: after a change to the setting, the level they
+ * were opened with until each restarts.
  */
 export async function volumeDurabilityEffective(vol: Pick<VolumeRecord, 'id' | 'durability' | 'syncMode'>, ex: Tx = db): Promise<{ durability_effective: 'async' | 'fsync' | null; durability_fallback_reason: DurabilityFallback | 'not_mounted' | null }> {
-  if ((vol.durability ?? 'async') !== 'fsync') return { durability_effective: 'async', durability_fallback_reason: null };
   const rows = await ex.select({ m: volumeMounts, hostVolV: hosts.volV }).from(volumeMounts)
     .leftJoin(hosts, eq(hosts.id, volumeMounts.hostId))
     .where(and(eq(volumeMounts.volumeId, vol.id), isNull(volumeMounts.unmountedAt), eq(volumeMounts.readOnly, false))) as Array<{ m: MountRow; hostVolV: number | null }>;
-  if (!rows.length) return { durability_effective: null, durability_fallback_reason: 'not_mounted' };
+  if (!rows.length) {
+    return (vol.durability ?? 'async') === 'fsync' ? { durability_effective: null, durability_fallback_reason: 'not_mounted' } : { durability_effective: 'async', durability_fallback_reason: null };
+  }
   for (const r of rows) {
     const d = mountDurability(r.m, { durability: vol.durability, syncMode: vol.syncMode, hostVolV: r.hostVolV });
     if (d.durability !== 'peer') return { durability_effective: 'async', durability_fallback_reason: d.reason };

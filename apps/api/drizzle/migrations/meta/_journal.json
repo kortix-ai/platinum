@@ -1254,6 +1254,13 @@
       "when": 1794520521402,
       "tag": "0187_card_links",
       "breakpoints": true
+    },
+    {
+      "idx": 188,
+      "version": "7",
+      "when": 1794610003903,
+      "tag": "0188_volume_mounts_opened_durability",
+      "breakpoints": true
     }
   ]
 }

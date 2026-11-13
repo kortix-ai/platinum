@@ -243,7 +243,9 @@ export interface VolumeMount {
   /**
    * Why a mount of an `'fsync'` volume runs `'commit'`: `'read_only'`,
    * `'sub_path'`, `'shared_mount'` (only a root disk or an exclusive mount is
-   * the volume's single writer), `'no_host'`, `'host_too_old'`. null otherwise.
+   * the volume's single writer), `'no_host'`, `'host_too_old'`,
+   * `'restart_pending'` (opened before the volume asked for `'fsync'`; its
+   * next start runs `'peer'`). null otherwise.
    */
   durability_fallback_reason?: string | null;
   /**

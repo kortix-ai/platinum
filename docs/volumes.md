@@ -318,13 +318,14 @@ A volume's own `durability` is a setting that asks for `peer`:
 | `read_only` | The mount writes nothing. |
 | `host_too_old` | The sandbox's host does not support it yet. |
 | `no_host` | The mount has no host now. |
+| `restart_pending` | The mount was opened before the volume asked for `fsync`; its next start runs `peer`. |
 
 ```bash
 curl -X PATCH "$PT_API_URL/v1/volumes/$VOL" -H "Authorization: Bearer $PT_TOKEN" \
   -H "Content-Type: application/json" -d '{"durability":"fsync"}'
 ```
 
-The change applies from each mount's next start; until then a running mount keeps the level it started with, while its `durability` already reads the new setting's level. The answer, and `GET /v1/volumes/{v}`, also carry `durability_effective`: `fsync` when every live writable mount runs `peer`, `async` when any runs `commit` (with that mount's `durability_fallback_reason`), and `null` with `not_mounted` while nothing writes to the volume. A setting of `fsync` on a volume you only mount as an ordinary mount reads back as `durability_effective: "async"`, `durability_fallback_reason: "shared_mount"`.
+The change applies from each mount's next start. Until then a running mount keeps the level it was opened with, and its `durability` says so: after a switch to `fsync` an exclusive mount reads `commit` with `restart_pending` until it restarts. The answer, and `GET /v1/volumes/{v}`, also carry `durability_effective`, what the live writable mounts run now: `fsync` when every one runs `peer`, `async` when any runs `commit` (with that mount's `durability_fallback_reason`), and `null` with `not_mounted` while nothing writes to an `fsync` volume. A setting of `fsync` on a volume you only mount as an ordinary mount reads back as `durability_effective: "async"`, `durability_fallback_reason: "shared_mount"`.
 
 ### When two sandboxes change the same files
 
