@@ -16,6 +16,11 @@
 }
 .pt-cm-h1 span { display: block; }
 .pt-cm-h1.long { font-size: clamp(32px, 7.4vw, 52px); }   /* a long card line stays at three or four lines */
+.pt-cm-lede { text-wrap: pretty; }
+@media (max-width: 767px) {   /* phones, where every scan lands: no widow in the page line, a long headline in 3 lines */
+  .pt-cm-lede { font-size: 17px; line-height: 1.5; }
+  .pt-cm-h1.long { font-size: clamp(28px, 7.4vw, 34px); }
+}
 .pt-cm-lede { margin: 20px 0 0; max-width: 44ch; font-size: clamp(18px, 2.2vw, 20px); line-height: 1.5; color: var(--t2); }
 .pt-cm-actions { display: grid; grid-template-columns: 1fr; gap: 12px; margin-top: 40px; }
 @media (min-width: 768px) { .pt-cm-actions:has(> :nth-child(2)) { grid-template-columns: 1fr 1fr; } }
