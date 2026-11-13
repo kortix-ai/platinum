@@ -34,19 +34,29 @@ export type ResidentStartFacts = Awaited<ReturnType<typeof residentStartFacts>>[
 // No application work runs between claim and read. Errors in either statement
 // roll back both; the caller registers its claim guard immediately on return.
 // Pool reads and booking stay AFTER this batch's COMMIT.
-export function claimResidentStart(id: string, claim: SQL, afterCommitFacts = false): Promise<{ claimed: any[]; facts: ResidentStartFacts | undefined; ready?: ResidentReady }> {
+export async function claimResidentStart(id: string, claim: SQL, afterCommitFacts = false, publication?: (token: string) => SQL | Promise<SQL>): Promise<{ claimed: any[]; facts: ResidentStartFacts | undefined; ready?: ResidentReady; publication?: PromiseSettledResult<any[]> }> {
   let tail: Promise<PromiseSettledResult<any>[]> | undefined;
   const token = crypto.randomUUID();
+  const publicationSQL = publication ? await publication(token) : undefined;
   return pipelinedTransaction(db, async tx => {
     // The pool MUST be read after COMMIT: two concurrent claims must both be
     // visible before either evaluates usage. Never put this inside the claim
     // transaction, even though its other authoritative facts live there.
-    if (afterCommitFacts) tail = tx.setCommitTail(token, [residentReadySQL(id, token)]);
-    const [claimed, rows] = await tx.send([claim, residentStartFacts(tx as unknown as typeof db, id)], { commit: true });
+    if (afterCommitFacts || publication) tail = tx.setCommitTail(token, [
+      ...(afterCommitFacts ? [residentReadySQL(id, token)] : []),
+      ...(publicationSQL ? [publicationSQL] : []),
+    ]);
+    // Set ownership only from the rows THIS claim actually changed. A losing
+    // claim cannot borrow a prior request's session marker, even on pool reuse.
+    const ownedClaim = publication ? sql`WITH start_owned AS (${claim}) SELECT *,
+      set_config('pt.start_claim', ${token} || ':' || claim_token, false) FROM start_owned` : claim;
+    const [claimed, rows] = await tx.send([ownedClaim, residentStartFacts(tx as unknown as typeof db, id)], { commit: true });
     return { claimed, facts: rows[0] as ResidentStartFacts | undefined };
   }).then(async result => {
-    const [reply] = tail ? await tail : [];
-    return { ...result, ready: reply?.status === 'fulfilled' ? reply.value[0] as ResidentReady | undefined : undefined };
+    const replies = tail ? await tail : [];
+    const reply = afterCommitFacts ? replies[0] : undefined;
+    return { ...result, ready: reply?.status === 'fulfilled' ? reply.value[0] as ResidentReady | undefined : undefined,
+      publication: publication ? replies[afterCommitFacts ? 1 : 0] : undefined };
   });
 }
 

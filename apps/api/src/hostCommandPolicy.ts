@@ -1296,7 +1296,55 @@ export function prepareHostCommand<O extends string>(argsIn: EnqueueIn<O>, opts:
   row.catch(() => {});
   const rebuild = () => commandRow(args, undefined, false, !!opts.speculativeHeldStart, (plan) => { heldStart = plan; });
   const ready = async () => (await row) ?? (await rebuild());
+  const publicationSQL = async (command: CommandRow, claimWhere: SQL, reserve?: CapacityReservation, context?: import('./vol/mounts').MountedStartContext, prefix?: SQL): Promise<SQL> => {
+  const mounts = heldStart || context ? await import('./vol/mounts') : null;
+  const heldWrite = heldStart ? mounts!.heldStartRepointSQL(heldStart, sql`EXISTS (SELECT 1 FROM claimed)`) : null;
+  if (reserve && (!snapshot || ((heldStart || context) && !atomicHeld))) throw new Error('atomic booking requires validated resident snapshot');
+  const booking = reserve ? (await import('./scheduler')).capacityReservationSQL(args.hostId, atomicHeld ? { ...reserve, minVolV: Math.max(reserve.minVolV ?? 0, (await import('./vol/meta')).VOL_V_INLINE_META) } : reserve, sql`EXISTS (SELECT 1 FROM eligible)`) : null;
+  return sql`
+  WITH ${prefix ? sql`${prefix},` : sql``} ${context ? sql`held_owner AS MATERIALIZED (
+      SELECT ${atomicHeld ? sql`*` : sql`id`} FROM ${sandboxes} WHERE id = ${args.sandboxId} AND ${claimWhere} FOR UPDATE ${atomicHeld ? sql`NOWAIT` : sql``}
+    ), ${mounts!.heldStartSnapshotCTE(context, !!atomicHeld)},` : sql``} eligible AS (
+    SELECT id FROM ${atomicHeld ? sql`held_owner` : sql`${sandboxes}`} WHERE id = ${args.sandboxId} AND ${claimWhere}
+    ${context ? sql`AND (SELECT ok FROM held_valid)` : sql``}
+    ${reserve ? sql`AND host_id = ${args.hostId}
+      AND metadata IS NOT DISTINCT FROM ${JSON.stringify(snapshot!.metadata)}::jsonb
+      ${atomicHeld ? sql`AND secrets_epoch = ${atomicHeld.secretsEpoch}
+        AND NOT EXISTS (SELECT 1 FROM sandbox_scratch_disks WHERE id = ${args.sandboxId} AND state <> 'deleted')` : sql``}
+      AND env_version = ${snapshot!.envVersion} AND cpu = ${snapshot!.cpu}
+      AND ram_mb = ${snapshot!.ramMb} AND disk_gb = ${snapshot!.diskGb}
+      AND coalesce(gpus, 0) = ${reserve.gpus ?? 0}
+      AND vsock_cid IS NOT DISTINCT FROM ${snapshot!.vsockCid}
+      ${atomicHeld ? sql`` : sql`AND NOT EXISTS (SELECT 1 FROM volume_mounts WHERE sandbox_id = ${args.sandboxId} AND unmounted_at IS NULL)`}
+      AND NOT EXISTS (SELECT 1 FROM sandbox_secret_bindings WHERE sandbox_id = ${args.sandboxId} AND revoked_at IS NULL)` : sql``}
+    ${atomicHeld ? sql`` : sql`FOR UPDATE`}
+  )
+  ${reserve ? sql`, booked AS (${booking!})` : sql``}
+  , claimed AS (
+    UPDATE ${sandboxes} SET state = 'starting', lifecycle_claimed_at = NOW()
+     WHERE id IN (SELECT id FROM eligible) ${reserve ? sql`AND EXISTS (SELECT 1 FROM booked)` : sql``}
+    RETURNING id
+  )
+  ${heldWrite ? sql`, held_repointed AS (${heldWrite})` : sql``}
+  , inserted AS (
+  INSERT INTO ${hostCommands} (id, host_id, sandbox_id, op, payload, status, visibility_timeout_s, max_attempts)
+  SELECT ${command.id}, ${command.hostId}, c.id, ${command.op},
+         ${JSON.stringify(command.payload)}::jsonb, ${command.status},
+         ${command.visibilityTimeoutS}, ${command.maxAttempts}
+    FROM claimed c
+  RETURNING id
+  ) SELECT id, false AS stale FROM inserted
+  ${context ? sql`UNION ALL SELECT NULL, true WHERE EXISTS (SELECT 1 FROM held_owner) AND NOT (SELECT ok FROM held_valid)` : sql``}
+`;
+};
   return {
+    // Only the no-mount resident path may pipeline this autocommit statement.
+    // Its caller supplies the post-COMMIT owner/pool/input guards. Building it
+    // performs the identical read-only preparation as insertStartIfClaim.
+    terminalStartSQL: async (claimWhere: SQL, reserve: CapacityReservation, prefix?: SQL): Promise<SQL> => {
+      if (!snapshot || atomicHeld || !opts.readOnlyStart || args.op !== 'sandbox.start') throw new Error('invalid terminal START');
+      return publicationSQL((await ready())!, claimWhere, reserve, undefined, prefix);
+    },
     insert: async () => {
       if (atomicHeld) throw new Error('atomic held preparation requires booking and claim');
       // Unfenced callers cannot use a speculative snapshot.
@@ -1318,47 +1366,8 @@ export function prepareHostCommand<O extends string>(argsIn: EnqueueIn<O>, opts:
       // The final claim and its command are ONE autocommitted statement. A
       // stale token or tombstone produces no command; an INSERT failure also
       // rolls back the claim refresh. No retry and no wake before durability.
-      const publish = async (context?: import('./vol/mounts').MountedStartContext) => {
-        const mounts = heldStart || context ? await import('./vol/mounts') : null;
-        const heldWrite = heldStart ? mounts!.heldStartRepointSQL(heldStart, sql`EXISTS (SELECT 1 FROM claimed)`) : null;
-        if (reserve && (!snapshot || ((heldStart || context) && !atomicHeld))) throw new Error('atomic booking requires validated resident snapshot');
-        const booking = reserve ? (await import('./scheduler')).capacityReservationSQL(args.hostId, atomicHeld ? { ...reserve, minVolV: Math.max(reserve.minVolV ?? 0, (await import('./vol/meta')).VOL_V_INLINE_META) } : reserve, sql`EXISTS (SELECT 1 FROM eligible)`) : null;
-        return await db.execute(sql`
-        WITH ${context ? sql`held_owner AS MATERIALIZED (
-            SELECT ${atomicHeld ? sql`*` : sql`id`} FROM ${sandboxes} WHERE id = ${args.sandboxId} AND ${claimWhere} FOR UPDATE ${atomicHeld ? sql`NOWAIT` : sql``}
-          ), ${mounts!.heldStartSnapshotCTE(context, !!atomicHeld)},` : sql``} eligible AS (
-          SELECT id FROM ${atomicHeld ? sql`held_owner` : sql`${sandboxes}`} WHERE id = ${args.sandboxId} AND ${claimWhere}
-          ${context ? sql`AND (SELECT ok FROM held_valid)` : sql``}
-          ${reserve ? sql`AND host_id = ${args.hostId}
-            AND metadata IS NOT DISTINCT FROM ${JSON.stringify(snapshot!.metadata)}::jsonb
-            ${atomicHeld ? sql`AND secrets_epoch = ${atomicHeld.secretsEpoch}
-              AND NOT EXISTS (SELECT 1 FROM sandbox_scratch_disks WHERE id = ${args.sandboxId} AND state <> 'deleted')` : sql``}
-            AND env_version = ${snapshot!.envVersion} AND cpu = ${snapshot!.cpu}
-            AND ram_mb = ${snapshot!.ramMb} AND disk_gb = ${snapshot!.diskGb}
-            AND coalesce(gpus, 0) = ${reserve.gpus ?? 0}
-            AND vsock_cid IS NOT DISTINCT FROM ${snapshot!.vsockCid}
-            ${atomicHeld ? sql`` : sql`AND NOT EXISTS (SELECT 1 FROM volume_mounts WHERE sandbox_id = ${args.sandboxId} AND unmounted_at IS NULL)`}
-            AND NOT EXISTS (SELECT 1 FROM sandbox_secret_bindings WHERE sandbox_id = ${args.sandboxId} AND revoked_at IS NULL)` : sql``}
-          ${atomicHeld ? sql`` : sql`FOR UPDATE`}
-        )
-        ${reserve ? sql`, booked AS (${booking!})` : sql``}
-        , claimed AS (
-          UPDATE ${sandboxes} SET state = 'starting', lifecycle_claimed_at = NOW()
-           WHERE id IN (SELECT id FROM eligible) ${reserve ? sql`AND EXISTS (SELECT 1 FROM booked)` : sql``}
-          RETURNING id
-        )
-        ${heldWrite ? sql`, held_repointed AS (${heldWrite})` : sql``}
-        , inserted AS (
-        INSERT INTO ${hostCommands} (id, host_id, sandbox_id, op, payload, status, visibility_timeout_s, max_attempts)
-        SELECT ${command.id}, ${command.hostId}, c.id, ${command.op},
-               ${JSON.stringify(command.payload)}::jsonb, ${command.status},
-               ${command.visibilityTimeoutS}, ${command.maxAttempts}
-          FROM claimed c
-        RETURNING id
-        ) SELECT id, false AS stale FROM inserted
-        ${context ? sql`UNION ALL SELECT NULL, true WHERE EXISTS (SELECT 1 FROM held_owner) AND NOT (SELECT ok FROM held_valid)` : sql``}
-      `) as Array<{ id: string | null; stale: boolean }>;
-      };
+      const publish = async (context?: import('./vol/mounts').MountedStartContext) =>
+        await db.execute(await publicationSQL(command, claimWhere, reserve, context)) as Array<{ id: string | null; stale: boolean }>;
       let rows: Array<{ id: string | null; stale: boolean }>;
       try { rows = await publish(heldSnapshot); }
       catch (e: any) {

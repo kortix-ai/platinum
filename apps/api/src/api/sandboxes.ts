@@ -26,6 +26,7 @@ import { residentialProxyEnabled, residentialProxyPaidFor } from '../residential
 import { db } from '../db/client';
 import { inOrder, pipelinedTransaction } from '../db/pipeline';
 import { claimResidentStart } from '../sandboxStartClaim';
+import { prepareResidentTerminal } from '../sandboxStartTerminal';
 import { mountPlacementForRows } from '../vol/mounts';
 import { PUBLIC_EVENT_KINDS, SANDBOX_EVENTS_MAX, publicSandboxEvent, sandboxEventRows } from '../sandboxTimeline';
 import { isLifecycleRequest, pinWarm } from '../db/warmOnOpen';
@@ -8156,9 +8157,28 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     // Archived starts retain their billing settlement before any placement read.
     // A stopped row can race an archive, so discard the batch facts when the
     // claim actually took an archived row too. Test doubles keep the old path.
+    const finishStart = async (hostId: string) => {
+      handOffStartClaim(c);
+      invalidateSbx(id);
+      timing.mark('enqueue');
+      // The audit row and the wait need nothing from each other: the row goes in
+      // while the host resumes, and the answer still waits for it.
+      const audited = audit(auth, 'sandbox.start', id, c);
+      audited.catch(() => {}); // awaited below; this only keeps an early rejection handled
+      const seen: WaitSeen = {};
+      const finalState = await maybeWait(c, id, 'starting', undefined, { since: waitSince, seen });
+      timing.mark('wait');
+      await audited;
+      timing.mark('audit');
+      const restore = await startRestoreFields(id, finalState, waitSince, seen);
+      timing.mark('restore_fields');
+      console.log(`[start-timing] ${id} org=${sbx!.orgId} host=${hostId} state=${finalState} mw=${middlewareMs} ${timing.line()}`);
+      return waitedLifecycleResponse(c, { id, state: finalState, host_id: hostId, ...restore }, START_JOINABLE_STATES);
+    };
+    const terminal = is(db, PgDatabase) ? await prepareResidentTerminal(sbx).catch(() => undefined) : undefined;
     const readyAt = Date.now();
     const residentBatch = sbx.state !== 'archived' && is(db, PgDatabase)
-      ? await claimResidentStart(id, claimStatement, !startAdmissionEnabled()) : undefined;
+      ? await claimResidentStart(id, claimStatement, !startAdmissionEnabled(), terminal) : undefined;
     const claimed = residentBatch ? residentBatch.claimed : await db.execute(claimStatement);
     const residentFacts = (claimed as any[])[0]?.state === 'starting' ? residentBatch?.facts : undefined;
     const residentReady = residentFacts && residentBatch?.ready;
@@ -8170,7 +8190,11 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     }
     invalidateSbx(id);   // the claim moved the row — see invalidateSbx()
     let claim: StartClaim = { state: (claimed as any[])[0].state, token: (claimed as any[])[0].claim_token };
-    holdStartClaim(c, id, claim);
+    if (!(residentBatch?.publication?.status === 'fulfilled' && residentBatch.publication.value.length)) holdStartClaim(c, id, claim);
+    if (residentBatch?.publication?.status === 'fulfilled' && residentBatch.publication.value.length) {
+      wakeHost(sbx.hostId!);
+      return finishStart(sbx.hostId!);
+    }
     // The org pool check below reads the org's running sum, which counts this box
     // from the claim above on. Nothing between here and the check changes it
     // unless the start waits inline (an unarchive or an S3 fetch), so its round
@@ -8314,24 +8338,6 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
                    ...(startSnapRefs ? { snapRefs: startSnapRefs } : {}) },
       }, { readOnlyStart, mountedStart: !readOnlyStart && volNeeds.minVolV > 0, residentReady: ready, heldReady,
         speculativeHeldStart: readOnlyStart && volNeeds.minVolV > 0 });
-    };
-    const finishStart = async (hostId: string) => {
-      handOffStartClaim(c);
-      invalidateSbx(id);
-      timing.mark('enqueue');
-      // The audit row and the wait need nothing from each other: the row goes in
-      // while the host resumes, and the answer still waits for it.
-      const audited = audit(auth, 'sandbox.start', id, c);
-      audited.catch(() => {}); // awaited below; this only keeps an early rejection handled
-      const seen: WaitSeen = {};
-      const finalState = await maybeWait(c, id, 'starting', undefined, { since: waitSince, seen });
-      timing.mark('wait');
-      await audited;
-      timing.mark('audit');
-      const restore = await startRestoreFields(id, finalState, waitSince, seen);
-      timing.mark('restore_fields');
-      console.log(`[start-timing] ${id} org=${sbx.orgId} host=${hostId} state=${finalState} mw=${middlewareMs} ${timing.line()}`);
-      return waitedLifecycleResponse(c, { id, state: finalState, host_id: hostId, ...restore }, START_JOINABLE_STATES);
     };
     let earlyStart: ReturnType<typeof prepareStart> | undefined;
     let earlyStartAsked = 0;
