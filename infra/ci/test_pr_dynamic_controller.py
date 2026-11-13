@@ -267,6 +267,18 @@ class FollowsBenchHeads(unittest.TestCase):
             self.assertEqual((b.submitted, g.posted), ([], []))
 
 
+class RegressCapLeavesRoomForAQueue(unittest.TestCase):
+    """2026-11-13: twelve regress heads queued on a ~27 min lane held room at 0 for hours; #3334 (a release-gate
+    fix) and five more fix PRs were submitted only by hand. Room is left for a full day's fixes."""
+
+    def test_a_dozen_queued_regress_heads_still_leave_room(self):
+        prs = [{"number": i, "title": "fix(x): y", "labels": [{"name": "ready-for-test"}], "head": {"sha": f"{i:040x}"}}
+               for i in range(1, 13)]
+        states = {p["head"]["sha"]: "pending" for p in prs}
+        bench = {p["head"]["sha"]: "queued" for p in prs}
+        self.assertGreater(pdc.regress_room(prs, states, bench.get), 0)
+
+
 class RegressRoomBenchAware(unittest.TestCase):
     """2026-11-12: heads looping on a stale merge (bench error, waiting for re-submit) held every regress slot."""
 
@@ -275,11 +287,11 @@ class RegressRoomBenchAware(unittest.TestCase):
                 for i in range(1, n + 1)]
 
     def test_an_error_head_holds_no_slot(self):
-        prs = self.prs(5)
+        prs = self.prs(pdc.REGRESS_INFLIGHT)
         states = {p["head"]["sha"]: "pending" for p in prs}
         self.assertEqual(pdc.regress_room(prs, states), 0)                          # the old count
         bench = {p["head"]["sha"]: ("error" if i < 3 else "running") for i, p in enumerate(prs)}
-        self.assertEqual(pdc.regress_room(prs, states, bench.get), pdc.REGRESS_INFLIGHT - 2)
+        self.assertEqual(pdc.regress_room(prs, states, bench.get), 3)
 
     def test_queued_running_and_unreadable_still_hold(self):
         prs = self.prs(3)

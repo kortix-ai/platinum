@@ -70,15 +70,18 @@ def mode(pr):
     return None if FEATURE_TITLE.match(pr.get("title") or "") else "regress"
 
 
-# One lane serves PR heads and release gates first come, first served: 27 admitted PRs submitted at once
-# (2026-11-09, most idle for weeks) would hold a release gate ~4.5 h. A regress head is submitted only when
-# its commit is under 48 h old (an idle PR is submitted once it is pushed or its branch updated), and at
-# most 3 are in flight; a feature is always submitted. The head commit's date, not the PR's updated_at: a
-# label, a comment or our own report refresh moves updated_at on a PR nobody pushed.
+# A regress head is submitted only when its commit is under 48 h old (an idle PR is submitted once it is pushed
+# or its branch updated), and at most REGRESS_INFLIGHT are in flight; a feature is always submitted. The head
+# commit's date, not the PR's updated_at: a label, a comment or our own report refresh moves updated_at on a PR
+# nobody pushed. 2026-11-09 the cap was there for the release gate (27 admitted PRs submitted at once would hold a
+# gate ~4.5 h, first come first served); the bench worker has since taken that job: gates and PR runs take turns
+# and features go before regress heads (pr-dynamic-worker.py one_pass), so a queued regress head delays neither.
 REGRESS_RECENT_H = 48
-# 5, not 3: with every admitted PR on the lane, 3 held #3162 for 20 min while newer PRs took each freed slot
-# (2026-11-09). The 48 h head-commit window and the unlabeled feat/perf rule bound a burst on their own.
-REGRESS_INFLIGHT = 5
+# 15, not 5: on 2026-11-13 twelve regress heads sat queued (the lane runs ~27 min each), so room stayed 0 for
+# hours and every new fix PR was "held": #3334, the fix for the web-check race that failed a release gate,
+# waited until someone queued it by hand, and so did #3299, #3326, #3328, #3331 and #3336. The 48 h head-commit
+# window and the unlabeled feat/perf rule still bound a burst.
+REGRESS_INFLIGHT = 15
 
 
 def regress_room(prs, states, bench_state=None):
