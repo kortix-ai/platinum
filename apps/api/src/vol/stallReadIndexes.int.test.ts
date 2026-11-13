@@ -192,7 +192,8 @@ dbTest('a billing flush finds a root mount, ended or not, in volume_mounts_sandb
   const src = await Bun.file(new URL('../billingFinalize.ts', import.meta.url)).text();
   const m = src.match(/tx\.execute\(sql`(\s*SELECT 1 AS ok, billable_since,[\s\S]*?)`\)/);
   expect(m, 'billingFinalize no longer reads root_volume').not.toBeNull();
-  const statement = m![1].replace('${spec.sandboxId}', "'sbx_plan_probe'");
+  // The id is interpolated as ${sandboxId} (or ${spec.sandboxId} before #3258).
+  const statement = m![1].replace(/\$\{(?:spec\.)?sandboxId\}/, "'sbx_plan_probe'");
   expect(statement).not.toContain('${');
   const plan = await planOf(statement);
   expect(plan).toContain('volume_mounts_sandbox_path_idx');
