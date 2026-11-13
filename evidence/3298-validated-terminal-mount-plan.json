@@ -2,8 +2,8 @@
   "schema": "platinum.feature-evidence/v1",
   "feature": "validated-terminal-mount-plan",
   "pr": 3298,
-  "commit": "f4cdb8ffb3b7044a8a4c7c4786b1755ef310bb98",
-  "claim": "Named keyed optional platform-off mounted CREATE takes 2 instead of 3 database round trips against main2ad5440e; other14 unchanged. Nine plan-specific regressions pass.",
+  "commit": "689caa3bfe5b0dd0954d937e63472bc1e6e682b0",
+  "claim": "Named keyed optional platform-off mounted CREATE takes 2 instead of 3 database round trips against main fd8e494f; other14 unchanged. Nine plan-specific and14 existing mounted regressions pass.",
   "metrics": [
     {
       "name": "named keyed mounted create database round trips",
@@ -12,7 +12,7 @@
       "after": 2,
       "n": 1,
       "where": "bench",
-      "source": "Official default15 main2ad5440e run20261113T104855-2ad5440e5e7e-2856 versus exact f4cdb8ff run20261113T120952-f4cdb8ffb3b7-19907; all other14 scenarios unchanged. Five source-guard failures identical on both."
+      "source": "Official default15 main fd8e494f run20261113T142050-fd8e494feae4-742 versus measured PR head689caa3b run20261113T135628-689caa3bfe5b-19016; other14 scenarios unchanged. Both report the same five source-guard failures (admin-ui, config.policy, dashboard-ui, exec.timeoutcap, sweepChunkedReach)."
     }
   ],
   "tests": [
@@ -58,10 +58,10 @@
     },
     {
       "kind": "bench",
-      "commit": "f4cdb8ffb3b7044a8a4c7c4786b1755ef310bb98",
+      "commit": "689caa3bfe5b0dd0954d937e63472bc1e6e682b0",
       "result": "pass",
-      "detail": "Exact current-main merged head: mounted named keyed3to2 against main2ad5440e, other14 unchanged; same five source-guard failures. New plan-specific plus existing mounted suites23pass0fail97 assertions; typecheck pass. Host, guest and infra identical to base.",
-      "source": "Official20261113T120952-f4cdb8ffb3b7-19907 vs20261113T104855-2ad5440e5e7e-2856; /tmp/a3298-f4c-local.log; /tmp/a3298-f4c-tsc.log."
+      "detail": "Post-main-merge measured head: mounted named keyed3to2 against main fd8e494f, other14 unchanged; identical five source-guard failures on both sides. Fresh local migrated-loopback-PG plan-specific and existing mounted suites23pass0fail97 assertions; typecheck pass. Host, guest and infra identical to base. Exact-head CI report8/8 jobs green13533pass0fail; candidate load lane and dynamic release checks remain queued, NOT passed.",
+      "source": "Official20261113T135628-689caa3bfe5b-19016 vs20261113T142050-fd8e494feae4-742; /tmp/a3298-689c-release-refresh-tests.log and /tmp/a3298-689c-release-refresh-tsc.log. GitHub PR report2026-11-13T14:04:44Z."
     }
   ],
   "not_measured": [
