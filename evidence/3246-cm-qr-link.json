@@ -60,20 +60,29 @@
       "source": "CM_LINKS from abm/mail/cmlinks.py (copy.md + qr_ids.json + data/src/test_wave_qr.json): 7 ABM cards + 10 test-1 + 23 mail-2 cards; unknown id /cm/zzzzzz answers 404"
     },
     {
-      "name": "web.cm_qr_link on a lane-style target (no public web): status",
-      "unit": "status",
-      "before": "skip",
-      "after": "pass",
+      "name": "web.cm_qr_link on a lane-style target (no public web): checks that pass",
+      "unit": "checks",
+      "before": 0,
+      "after": 1,
       "n": 3,
       "where": "local",
-      "source": "giga.py run --target <api http://78.232.61.154:3000, no web origin> --check web.cm_qr_link under env -i with bun only (no node): before this commit SKIP 'no public web origin' (the 2026-11-13 08:43Z lane verdict); after it the check builds this checkout's apps/web into ~/.cache/giga-web/<content key> and serves it on 127.0.0.1: PASS cold 34.5 s, warm 3.4-3.5 s; next start stopped after the check"
+      "source": "giga.py run --target lanesim (api http://78.232.61.154:3000, no web origin) --check web.cm_qr_link under env -i with bun only (no node): before this commit 0 pass (SKIP 'no public web origin', the 2026-11-13 08:43Z lane verdict); after it 1 pass: the check builds this checkout's apps/web into ~/.cache/giga-web/abff0144cb2e2066 and serves it on 127.0.0.1, cold 34.5 s, warm 3.4 s; next start stopped after the check"
+    },
+    {
+      "name": "web.cm_qr_link wall time on a lane-style target, warm cache",
+      "unit": "s",
+      "before": null,
+      "after": 3.4,
+      "n": 2,
+      "where": "local",
+      "source": "same run, second and third time: the content-keyed build is reused, only next start + 2 GETs (cold first run 34.5 s on 16 vCPU)"
     }
   ],
   "tests": [
     {
       "id": "verify/giga/checks_web_cm.py::web.cm_qr_link",
       "kind": "giga",
-      "command": "cd verify/giga && python3 -m pytest -q test_web_cm.py (9 pass); live: python3 -I giga.py run --target <lane-style target> --check web.cm_qr_link (local next start of this checkout: PASS cold 34.5 s, warm 3.4 s), and against platinum.dev on prod",
+      "command": "cd verify/giga && python3 -m pytest -q test_web_cm.py (9 pass); live: python3 -I giga.py run --target lanesim --check web.cm_qr_link (local next start of this checkout: PASS cold 34.5 s, warm 3.4 s), and against platinum.dev on prod",
       "result": "pass",
       "fails_without_change": true,
       "without_change": "against prod today (no route) GET https://platinum.dev/cm/gs9yr6 follows the 307 to www and answers 404: Fail; against this head on dev:lite: pass, cm_page_ms 47.0; Dev web skips (Vercel SSO 302), the lane skips (no web origin)"
