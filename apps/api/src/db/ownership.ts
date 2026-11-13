@@ -57,6 +57,10 @@ export const GLOBAL_TABLES: ReadonlySet<string> = new Set([
   'billing_payment_methods', 'billing_promotions', 'billing_promotion_redemptions',
   'billing_refund_requests', 'billing_tier_grants', 'billing_milestone_claims',
   'billing_notifications', 'stripe_webhook_events', 'topup_attempts',
+  // QR card links (platinum.dev/cm/<id>) and their scan records, beside the
+  // printed promo codes: made in the admin surface, and every scan record is
+  // written through dbGlobal (api/cardLinksAdmin.ts), so one list holds them all
+  'card_links', 'card_link_scans',
   // month-to-date usage per org/user is what invoices read: one copy, written by
   // the settlement path through dbGlobal
   'billing_usage_period_org', 'billing_usage_period_user',

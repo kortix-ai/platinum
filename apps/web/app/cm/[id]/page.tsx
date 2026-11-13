@@ -1,7 +1,10 @@
-// platinum.dev/cm/<id> — the QR on a mailed card. A known id records the scan
-// (cm-client.tsx: a Vercel Analytics event; lib/cm-scan.ts: a server-side Slack ping) and shows what the card offered, the self-serve path first and a
-// reply link second; anything else is the site's 404. The page never opens the mail
-// app on its own: the drafted email is an ordinary link, used only on a click.
+// platinum.dev/cm/<id> — the QR on a mailed card. The card comes from the API (cards an admin made in
+// /_admin → card links) or, when the API has none or cannot answer, the printed table (lib/cm-api.ts), so a
+// printed card never 404s. A known id records the scan (cm-client.tsx: a Vercel Analytics event; lib/cm-scan.ts:
+// a server-side Slack ping and, for a card the API knows, a scan record) and shows what the card offered; anything
+// else is the site's 404. "Book a call" (with a booking page), "Email us" and "Open the dashboard" are recorded
+// when clicked (cm-client.tsx → /cm/<id>/choice; the privacy page says so).
+// The page never opens the mail app on its own: the drafted email is an ordinary link, used only on a click.
 //
 // Built on the landing design system (.landing-root: square, hairlines), dark only. Desktop puts the card's own
 // photo beside the column (owner: "like we had with image one").
@@ -9,6 +12,7 @@
 import { headers } from 'next/headers';
 import { notFound } from 'next/navigation';
 import { after } from 'next/server';
+import { cache } from 'react';
 import Image from 'next/image';
 import '../../_landing/landing.css';
 import './cm.css';
@@ -16,8 +20,9 @@ import PtLogo from '@/components/pt-logo';
 import InstallCode from '../../_landing/install-code';
 import { highlight } from '../../_landing/highlight';
 import { SNIPPETS, type Tab } from '../../_landing/snippets';
-import { CM_EMAIL, cmBookingUrl, cmLink, cmMailto } from '@/lib/cm-links';
-import { isRealOpen, scanMessage, sendScanPing } from '@/lib/cm-scan';
+import { CM_EMAIL, cmBookingUrl, cmMailto } from '@/lib/cm-links';
+import { API_ORIGIN, resolveCmLink } from '@/lib/cm-api';
+import { isRealOpen, recordScan, scanMessage, scanRecord, sendScanPing } from '@/lib/cm-scan';
 import CmClient from './cm-client';
 
 // The page line's key facts in white, like the site's README ("They boot in 400 ms"): numbers, prices, times and
@@ -28,27 +33,39 @@ function facts(line: string) {
     i % 2 ? <strong key={i} style={{ color: 'var(--pt-100)', fontWeight: 500 }}>{part}</strong> : part);
 }
 
+// One API read per request, shared by generateMetadata and the page.
+const card = cache((id: string) => resolveCmLink(id));
+
 export async function generateMetadata({ params }: { params: Promise<{ id: string }> }) {
   const { id } = await params;
-  if (!cmLink(id)) return { title: 'Page not found' };
+  if (!(await card(id))) return { title: 'Page not found' };
   return { title: 'Platinum', robots: { index: false, follow: false } };
 }
 
 export default async function CmPage({ params }: { params: Promise<{ id: string }> }) {
   const { id } = await params;
-  const link = cmLink(id);
+  const found = await card(id);
+  const link = found?.link;
   if (!link) notFound();
+  const recorded = found?.source === 'api';   // only a card the API knows has scan records
   const mailto = cmMailto(link);
   const booking = cmBookingUrl(id);
 
   // The scan ping (lib/cm-scan.ts): read the request now (headers() also keeps this page per-request, never
-  // cached), send to Slack after the response so the reader never waits. A person only: no prefetch, no bot.
+  // cached), send to Slack and record the scan after the response so the reader never waits. A person only:
+  // no prefetch, no bot.
   const h = await headers();
   if (isRealOpen(h)) {
-    const text = scanMessage(link.label, h.get('user-agent') || '', h.get('x-vercel-ip-city'), h.get('x-vercel-ip-country'));
+    const ua = h.get('user-agent') || '';
+    const city = h.get('x-vercel-ip-city');
+    const country = h.get('x-vercel-ip-country');
+    const text = scanMessage(link.label, ua, city, country);
     after(async () => {
       console.log(`[cm-scan] ${id} ${text}`);
-      await sendScanPing(text);
+      await Promise.all([
+        sendScanPing(text),
+        recorded ? recordScan(id, scanRecord(ua, city, country), API_ORIGIN) : null,
+      ]);
     });
   }
 
@@ -73,9 +90,12 @@ export default async function CmPage({ params }: { params: Promise<{ id: string 
             <h1 className={(link.headline ?? link.offer).length > 36 ? 'pt-hero-h1 pt-cm-h1 long' : 'pt-hero-h1 pt-cm-h1'}>
               {lines.map((l, i) => <span key={i} style={{ display: 'block', color: 'var(--pt-100)' }}>{l}</span>)}
             </h1>
-            <p className="pt-cm-line text-[15px] leading-relaxed" style={{ color: 'var(--pt-300)', maxWidth: 660 }}>
-              {facts(link.offer)}
-            </p>
+            {/* A card with no headline (made in the admin panel) shows its offer as the h1, once. */}
+            {link.headline ? (
+              <p className="pt-cm-line text-[15px] leading-relaxed" style={{ color: 'var(--pt-300)', maxWidth: 660 }}>
+                {facts(link.offer)}
+              </p>
+            ) : null}
             {/* Two choices, then the quickstart always open under them (owner: no separate button for it). */}
             <div className="pt-cm-actions">
               {booking ? (

@@ -127,6 +127,13 @@ export interface SweepIO {
   trashKey(kind: ObjKind, sha: string): string;
   stat(key: string): Promise<{ mtimeMs: number } | null>;
   copy(src: string, dst: string): Promise<void>;
+  /**
+   * True when the store lists `key` with a size but cannot return its bytes (HEAD answers, every GET breaks
+   * off empty). Asked only after a quarantine copy failed. Scaleway lost a CAS chunk's bytes this way on
+   * 2026-10-15 and a Kortix index page's (idx/d62a460b…) on 2026-11-09: its CopyObject answered 500 and the
+   * org's sweep aborted on it every night after.
+   */
+  unreadable?(key: string): Promise<boolean>;
   del(key: string): Promise<void>;
   loadProgress(): Promise<SweepProgress | null>;
   saveProgress(p: SweepProgress): Promise<void>;
@@ -166,7 +173,7 @@ export type SweepProgress = {
   /** A sample of the objects the measured heads reach, for the census's at-head split (HeadObjs). */
   headObjs?: { level: number; keys: string[] };
 };
-export type SweepCounters = { live: number; listed: number; quarantined: number; skippedRelive: number; trashDeleted: number; trashRestored: number; deletedMissing: number };
+export type SweepCounters = { live: number; listed: number; quarantined: number; skippedRelive: number; trashDeleted: number; trashRestored: number; deletedMissing: number; unreadable?: number };
 
 export type SweepOpts = {
   now: number;
@@ -1248,6 +1255,8 @@ async function resolvePacks(
 }
 
 const zero = (): SweepCounters => ({ live: 0, listed: 0, quarantined: 0, skippedRelive: 0, trashDeleted: 0, trashRestored: 0, deletedMissing: 0 });
+/** Lost-bytes candidates one run leaves in place before it treats them as a store failure and aborts. */
+export const UNREADABLE_MAX = 25;
 
 /** One org's sweep, shard by shard. Throws on abort; what finished before it is kept in progress. */
 export async function sweepSharded(io: SweepIO, opts: SweepOpts): Promise<SweepOutcome> {
@@ -1742,7 +1751,19 @@ export async function sweepSharded(io: SweepIO, opts: SweepOpts): Promise<SweepO
         const justQuarantined = new Set<string>();
         const quarantine = async (c: { key: string; kind: ObjKind; sha: string; mtimeMs: number }) => {
           const tk = io.trashKey(c.kind, c.sha);
-          await io.copy(c.key, tk);
+          try {
+            await io.copy(c.key, tk);
+          } catch (e) {
+            // A candidate is unreferenced, and nothing is deleted without its copy in trash, so an object
+            // whose bytes the store lost is left where it is and counted: one such object used to abort the
+            // org's whole pass, every night, its bill unrefreshed and nothing reclaimed. Any other copy
+            // failure still aborts, and so do more than UNREADABLE_MAX of these (that is the store, not one object).
+            if (!io.unreadable || !(await io.unreadable(c.key).catch(() => false))) throw e;
+            counters.unreadable = (counters.unreadable ?? 0) + 1;
+            console.warn(`[vol-gc] sweep ${label}: ${c.key} is listed but its bytes do not come back (copy: ${(e as Error)?.message ?? e}); left in place`);
+            if (counters.unreadable > UNREADABLE_MAX) throw new Error(`${counters.unreadable} candidates listed but unreadable in one run: the object store, not one object`);
+            return;
+          }
           const st = await io.stat(c.key);
           if (st && st.mtimeMs !== c.mtimeMs) {
             // Claimed by a deduping writer since it was listed: withdraw the copy.

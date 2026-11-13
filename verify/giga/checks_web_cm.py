@@ -10,6 +10,7 @@ anonymous GETs exactly as a phone that scanned the card makes them. Safe on prod
 from __future__ import annotations
 
 import contextlib
+import fcntl
 import hashlib
 import os
 import pathlib
@@ -17,6 +18,7 @@ import re
 import shutil
 import socket
 import subprocess
+import re
 import time
 import urllib.error
 import urllib.parse
@@ -140,22 +142,29 @@ def _built(repo: pathlib.Path) -> pathlib.Path:
     if (web / ".next" / "BUILD_ID").exists():
         return web
     root.mkdir(parents=True, exist_ok=True)
-    for old in root.iterdir():   # one build only: the bench disk is shared by every lane run
-        shutil.rmtree(old, ignore_errors=True)
-    for d in BUILD_INPUTS:
-        s = repo / d
-        if s.is_file():
-            (top / d).parent.mkdir(parents=True, exist_ok=True); shutil.copy2(s, top / d)
-        elif s.exists():
-            shutil.copytree(s, top / d, ignore=shutil.ignore_patterns(*SKIP_DIRS))
-    env = _node_env(top)
-    for cmd, limit in (([_bun(), "install", "--frozen-lockfile"], 600), ([_bun(), "--bun", "run", "build"], 900)):
-        r = subprocess.run(cmd, cwd=web, env=env, capture_output=True, text=True, timeout=limit)
-        if r.returncode != 0:
-            shutil.rmtree(top, ignore_errors=True)
-            raise Fail(f"local web build failed at {' '.join(cmd[1:])}: {(r.stdout + r.stderr)[-300:]}")
-    shutil.rmtree(web / ".next" / "cache", ignore_errors=True)   # build-only cache; next start does not read it
-    return web
+    # One build at a time: the release gate runs light checks two wide, and web.cm_qr_link and web.contact_booking
+    # both land here on a miss. 2026-11-13 (gate on c9ba0e394): both copied into the same dir and the second died
+    # "FileExistsError: ... giga-web/<key>/apps/web". The lock sits outside root, whose entries are pruned below.
+    with open(root.parent / "giga-web.lock", "w") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        if (web / ".next" / "BUILD_ID").exists():   # built by the check that held the lock first
+            return web
+        for old in root.iterdir():   # one build only: the bench disk is shared by every lane run
+            shutil.rmtree(old, ignore_errors=True)
+        for d in BUILD_INPUTS:
+            s = repo / d
+            if s.is_file():
+                (top / d).parent.mkdir(parents=True, exist_ok=True); shutil.copy2(s, top / d)
+            elif s.exists():
+                shutil.copytree(s, top / d, ignore=shutil.ignore_patterns(*SKIP_DIRS))
+        env = _node_env(top)
+        for cmd, limit in (([_bun(), "install", "--frozen-lockfile"], 600), ([_bun(), "--bun", "run", "build"], 900)):
+            r = subprocess.run(cmd, cwd=web, env=env, capture_output=True, text=True, timeout=limit)
+            if r.returncode != 0:
+                shutil.rmtree(top, ignore_errors=True)
+                raise Fail(f"local web build failed at {' '.join(cmd[1:])}: {(r.stdout + r.stderr)[-300:]}")
+        shutil.rmtree(web / ".next" / "cache", ignore_errors=True)   # build-only cache; next start does not read it
+        return web
 
 
 @contextlib.contextmanager
@@ -190,8 +199,8 @@ def _local_origin():
 
 @check("web.cm_qr_link", "web", kind="correctness", cost="light")
 def web_cm_qr_link(ctx):
-    """A printed card's /cm/<id> answers 200 with its offer, self-serve first, the reply only as a
-    mailto link, the unique-link notice and noindex; an unknown id is the site's 404."""
+    """A printed card's /cm/<id> answers 200 with its offer, the reply only as a mailto link, the dashboard,
+    the privacy link and noindex, styled (every linked stylesheet loads); an unknown id is the site's 404."""
     origin = web_origin(ctx.t.api)
     if not origin:   # the lane: serve this checkout's web app and test the real page there
         with _local_origin() as local:
@@ -213,6 +222,18 @@ def _assert_page(ctx, origin: str):
     found = [n for n in NEVER if n in body]
     if found:
         raise Fail(f"/cm/{CARD_ID} navigates on its own: {found}")
+    # The text alone is not the page: a build whose stylesheets 404 renders unstyled (Times, blue links, browser
+    # buttons) with every string above in place. Each stylesheet the page links must load as CSS.
+    sheets = sorted(set(re.findall(r'<link rel="stylesheet" href="([^"]+)"', body)))
+    if not sheets:
+        raise Fail(f"/cm/{CARD_ID} links no stylesheet: it would render unstyled")
+    broken = []
+    for href in sheets:
+        scode, shdrs, sbody, _ = _fetch(urllib.parse.urljoin(f"{origin}/cm/{CARD_ID}", href))   # prod: apex -> www
+        if scode != 200 or "css" not in shdrs.get("content-type", "") or not sbody.strip():
+            broken.append(f"{href} -> {scode} {shdrs.get('content-type', '')}".strip())
+    if broken:
+        raise Fail(f"/cm/{CARD_ID} stylesheets do not load: {broken}")
     code, hdrs, _, _ = _fetch(f"{origin}/cm/{UNKNOWN_ID}")
     if _behind_sso(code, hdrs):
         raise Skip(f"{origin} is behind Vercel SSO for anonymous visitors ({code})")
