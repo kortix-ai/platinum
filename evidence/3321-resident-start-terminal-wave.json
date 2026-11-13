@@ -54,6 +54,14 @@
       "result": "pass",
       "fails_without_change": false,
       "without_change": "Passes4tests/11assertions both in working checkout and clean detached450b00bd worktree with frozen dependency install. Official bench guard report still red; local pass is not an override."
+    },
+    {
+      "id": "exact-rt-archive-source-guards",
+      "kind": "unit",
+      "command": "git archive HEAD apps/api apps/edge packages hosts infra .github/workflows/tests.yml tests; pinned Bun1.4.2 install --frozen-lockfile; unchanged /workspace/bench/bridge/guards.sh (P3, second try, typecheck)",
+      "result": "pass",
+      "fails_without_change": false,
+      "without_change": "Full batch172guards reproduces baseline five known failures only; typecheckOK. Official ownership/sweep additional failures do not reproduce locally. Full checkout batch has only sweepChunkedReach red: four other baseline failures arise from intentionally omitted archive paths. This is parity replay, not an all-green result and not an official override."
     }
   ],
   "eval": [
@@ -79,7 +87,7 @@
     },
     {
       "what": "All-source-guard clean baseline",
-      "why": "Candidate official ownership.lint guard fails in addition to five shared failures; local pinned1.4.2 passes. Gate must refuse until independently cleared."
+      "why": "Official450b00bd ownership and source-identicalfeea2f75 sweep failures remain authoritative until a clean official recount. Exact archive/P3/frozen1.4.2 replay gives baseline five failures; no source guard weakened."
     }
   ],
   "rollback": "Revert this PR squash commit; removes resident terminal publication and bounded55P03 retry. No schema or configuration changes.",
