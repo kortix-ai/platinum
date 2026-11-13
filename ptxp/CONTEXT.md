@@ -183,8 +183,10 @@ Each is a rule now; the PR that encodes it is the source of truth.
 1. Alert delivery: confirm Better Stack pages a person for critical
    `[alert:*]` events, or set `PT_ALERT_WEBHOOK_URL` as an environment secret.
 2. Private downloads: set `PTXP_RELEASES_GITHUB_TOKEN` (read-only contents of
-   `kortix-ai/platinum`) on the production Vercel project; until then the
-   installer and `ptxp update` cannot download.
+   `kortix-ai/platinum`) on the production Vercel project; until then
+   `/ptxp/releases` answers 503. Still unset on 2026-11-11: the installer, box
+   setup and `ptxp update` now fall back to a signed-in `gh`, so members with
+   GitHub access can install, but nobody else can.
 3. Ordinary (non-root-volume) sandboxes: autogrow is off by default
    (`limits.disk_autogrow_max_gb = 0`) because their disks bill by size.
    Recommendation: opt-in plus a "disk almost full" warning; founder to decide.

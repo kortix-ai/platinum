@@ -50,7 +50,7 @@ and credentials; their dev servers reachable on `localhost`.
 ```bash
 # PTXP is private: platinum.dev serves the installer and releases only to a key
 # of an org with PTXP, read from PLATINUM_API_KEY (never type it into a command).
-command -v ptxp || curl -fsSL -H "Authorization: Bearer $PLATINUM_API_KEY" https://platinum.dev/ptxp/install.sh | sh
+command -v ptxp || curl -fsSL -H "Authorization: Bearer $PLATINUM_API_KEY" https://www.platinum.dev/ptxp/install.sh | sh
 export PATH="$HOME/.local/bin:$PATH"   # this session only; the installer told the user's shell already
 ptxp --version
 ```

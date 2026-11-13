@@ -1,6 +1,6 @@
 // /ptxp/move.md — the move runbook (ptxp/prompts/move-work.md, `ptxp docs
 // move`) for a coding agent that was handed an AGENT LINK: "Move this project
-// to PTXP: https://platinum.dev/ptxp/move.md?k=ptxpl_…". proxy.ts lets the
+// to PTXP: https://www.platinum.dev/ptxp/move.md?k=ptxpl_…". proxy.ts lets the
 // request through only with a valid link (or a signed-in caller of an org with
 // PTXP); everyone else gets the site's 404. The runbook's install line names
 // the link as PTXP_AGENT_LINK, filled in here so the agent can install ptxp
@@ -16,7 +16,8 @@ const RUNBOOK = readFileSync(join(process.cwd(), '..', '..', 'ptxp', 'prompts', 
 /** The runbook as this caller gets it: their link and this site's origin filled in. */
 export function runbookFor(url: URL, headers: Headers): string {
   const link = linkToken(url, headers);
-  let text = RUNBOOK.replaceAll('https://platinum.dev', url.origin);
+  // The runbook names production's canonical origin; each lane serves its own.
+  let text = RUNBOOK.replaceAll('https://www.platinum.dev', url.origin);
   if (link) text = text.replaceAll('PTXP_AGENT_LINK', link);
   return text;
 }

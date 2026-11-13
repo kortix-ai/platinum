@@ -19,7 +19,7 @@ Paste one sentence into any coding agent on this computer:
 - Set up your computer on Platinum: `Set me up on PTXP: run ptxp migrate --print and follow it`
 - Move one project with everything it needs: **Copy for your agent** on the docs or in the app, then paste:
 
-> Move this project to PTXP: https://platinum.dev/ptxp/move.md?k=…
+> Move this project to PTXP: https://www.platinum.dev/ptxp/move.md?k=…
 
 - The same with `ptxp` installed:
 

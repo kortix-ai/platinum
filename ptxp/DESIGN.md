@@ -250,7 +250,7 @@ within one tick of any wait.
    downgrade). Else, when the sha differs: `setup::linux_binary(target)` —
    `PTXP_LINUX_BIN` (a file), else `PTXP_LINUX_BIN_DIR/ptxp-<target>` (e.g.
    `ptxp/dist`), else a build of this commit beside this one, else
-   `<PTXP_RELEASE_BASE or PTXP_DOWNLOAD_BASE or https://platinum.dev/ptxp/releases>/ptxp-v<version>/ptxp-<target>.tar.gz`
+   `<PTXP_RELEASE_BASE or PTXP_DOWNLOAD_BASE or https://www.platinum.dev/ptxp/releases>/ptxp-v<version>/ptxp-<target>.tar.gz`
    with its `.sha256` and the binary's build stamp checked — gzipped
    (7.4 MB → 3.5 MB, cached by sha in `~/.cache/ptxp`) to
    `/usr/local/bin/.ptxp.gz` through the files API, or as is when the box has
@@ -297,7 +297,7 @@ per-org feature flag.
 targets: aarch64-apple-darwin x86_64-apple-darwin x86_64-unknown-linux-musl aarch64-unknown-linux-musl
 ```
 
-`<base>` is `https://platinum.dev/ptxp/releases` (apps/web
+`<base>` is `https://www.platinum.dev/ptxp/releases` (apps/web
 `app/ptxp/releases/[...path]`: only for a request with a Platinum key
 (`authorization: Bearer`) that the API accepts and whose org has PTXP
 (`/v1/auth/me` `features.ptxpEnabled`); the GitHub release assets of the

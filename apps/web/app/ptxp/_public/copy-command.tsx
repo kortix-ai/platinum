@@ -9,7 +9,7 @@ import { useEffect, useRef, useState } from 'react';
 // PTXP is private (lib/ptxp-access.ts): the installer, the releases and the
 // migration prompt answer only a key of an org with PTXP, so the install sends
 // PLATINUM_API_KEY (exported) and the agent reads the prompt from the binary.
-export const INSTALL = 'curl -fsSL -H "Authorization: Bearer $PLATINUM_API_KEY" https://platinum.dev/ptxp/install.sh | sh && ptxp';
+export const INSTALL = 'curl -fsSL -H "Authorization: Bearer $PLATINUM_API_KEY" https://www.platinum.dev/ptxp/install.sh | sh && ptxp';
 /** The whole onboarding, as the spec has it: one sentence to your coding agent. */
 export const AGENT = 'Set me up on PTXP: run `ptxp migrate --print` and follow it';
 

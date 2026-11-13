@@ -525,13 +525,13 @@ Code in a real window.
 
 **The entry point is one sentence** pasted into the user's coding agent:
 
-> Set me up on PTXP: follow https://platinum.dev/ptxp/migrate.md
+> Set me up on PTXP: follow https://www.platinum.dev/ptxp/migrate.md
 
 The agent fetches the migration prompt (served by apps/web from
 `ptxp/prompts/migrate.md`), installs `ptxp` (`curl … | sh`), runs `ptxp login`
 (the user clicks Authorize in the browser — their only action besides the one
 yes), migrates, sets up, and proves it. The public page leads with this
-sentence and a copy button; `curl -fsSL https://platinum.dev/ptxp/install.sh | sh && ptxp`
+sentence and a copy button; `curl -fsSL https://www.platinum.dev/ptxp/install.sh | sh && ptxp`
 is the second option for people without an agent.
 
 **AI-first by default.** When a coding agent is installed (Claude Code, Codex,
@@ -1004,9 +1004,9 @@ moved but verify left items (`user_actions` in its JSON).
 
 - macOS (arm64, x86_64) and Linux (x86_64, arm64, static musl) binaries. The
   box runs the same binary (`/usr/local/bin/ptxp`, placed by box setup).
-- Install: `curl -fsSL https://platinum.dev/ptxp/install.sh | sh`. The script
+- Install: `curl -fsSL https://www.platinum.dev/ptxp/install.sh | sh`. The script
   is served by apps/web from `ptxp/install.sh`, downloads the release archive
-  for the platform from `https://platinum.dev/ptxp/releases` (apps/web passes
+  for the platform from `https://www.platinum.dev/ptxp/releases` (apps/web passes
   the private repository's release assets through with a server-side token),
   verifies its SHA256, installs to `~/.local/bin/ptxp`. Its band is the
   binary's own (`brand::installer_frames`, kept equal by a test).

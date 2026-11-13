@@ -1,6 +1,6 @@
 // /ptxp/migrate.md — the migration prompt. The whole onboarding is one sentence
 // pasted into the user's coding agent: "Set me up on PTXP: follow
-// https://platinum.dev/ptxp/migrate.md". Served verbatim from the repo's
+// https://www.platinum.dev/ptxp/migrate.md". Served verbatim from the repo's
 // ptxp/prompts/migrate.md (the same text the binary embeds for `ptxp migrate`),
 // read once at prerender like ../install.sh/route.ts.
 import { readFileSync } from 'node:fs';

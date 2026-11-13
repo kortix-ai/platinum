@@ -13,8 +13,8 @@
 # 5. with a Development key (PTXP_SMOKE_DEV_TOKEN): the installed ptxp brings a throwaway box up on Development,
 #    the box runs this build, and the box and its home volume are deleted.
 #
-# Environment: PTXP_DOWNLOAD_BASE (default https://platinum.dev/ptxp/releases),
-# PTXP_INSTALL_URL (default https://platinum.dev/ptxp/install.sh),
+# Environment: PTXP_DOWNLOAD_BASE (default https://www.platinum.dev/ptxp/releases),
+# PTXP_INSTALL_URL (default https://www.platinum.dev/ptxp/install.sh),
 # PTXP_SMOKE_WAIT (seconds to wait for `latest`, default 720).
 # Keys are read from the environment only; never printed or passed as an
 # argument (curl reads the header from a 0600 file). Without PTXP_SMOKE_TOKEN
@@ -27,9 +27,9 @@ fi
 
 ver="${1:?usage: $0 <version> <sha>}"
 sha="${2:?usage: $0 <version> <sha>}"
-base="${PTXP_DOWNLOAD_BASE:-https://platinum.dev/ptxp/releases}"
+base="${PTXP_DOWNLOAD_BASE:-https://www.platinum.dev/ptxp/releases}"
 base="${base%/}"
-installer="${PTXP_INSTALL_URL:-https://platinum.dev/ptxp/install.sh}"
+installer="${PTXP_INSTALL_URL:-https://www.platinum.dev/ptxp/install.sh}"
 wait_s="${PTXP_SMOKE_WAIT:-720}"
 work="$(mktemp -d)"
 box="" vol=""

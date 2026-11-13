@@ -149,7 +149,7 @@ export default function PtxpPage() {
         applicationCategory: 'DeveloperApplication',
         operatingSystem: 'macOS, Linux',
         description: DESCRIPTION,
-        installUrl: 'https://platinum.dev/ptxp/install.sh',
+        installUrl: 'https://www.platinum.dev/ptxp/install.sh',
         url: `${SITE_ORIGIN}/ptxp`,
         publisher: { '@type': 'Organization', name: 'Platinum', url: SITE_ORIGIN },
       },

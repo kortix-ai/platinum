@@ -44,7 +44,7 @@ pub fn topic(name: &str) -> Option<&'static str> {
 
 /// The topics, one per line: `  slug  title`.
 pub fn list() -> String {
-    let mut s = String::from("Topics (ptxp docs <topic>; also at https://platinum.dev/ptxp/docs):\n");
+    let mut s = String::from("Topics (ptxp docs <topic>; also at https://www.platinum.dev/ptxp/docs):\n");
     for p in PAGES {
         s.push_str(&format!("  {:<16} {}\n", p.slug, title(p.text)));
     }

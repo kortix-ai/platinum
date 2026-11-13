@@ -543,6 +543,66 @@ async fn a_source_gone_since_the_walk_is_left_out() {
     assert_eq!(m.count("POST", "/files/upload"), 0, "nothing planned");
 }
 
+/// A file rewritten between its hashing and its upload (a live session log,
+/// a config saved again) is hashed again and goes up as it is now: the upload
+/// does not die on it (2026-11-11: every onboarding with a live Claude or
+/// Codex session failed with "hash mismatch").
+#[tokio::test]
+async fn a_file_rewritten_after_hashing_goes_up_as_it_is_now() {
+    let d = tempfile::tempdir().unwrap();
+    let live = d.path().join("live.jsonl");
+    std::fs::write(&live, b"first").unwrap();
+    let st = Arc::new(Mutex::new(Store::default()));
+    let inner = volume_server(st.clone());
+    let (path, plans) = (live.clone(), Arc::new(std::sync::atomic::AtomicU32::new(0)));
+    let seen = plans.clone();
+    let m = Mock::start(move |r: &Req| {
+        if r.method == "POST" && r.path.ends_with("/files/upload") && seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
+            std::fs::write(&path, b"second, and longer").unwrap();
+        }
+        inner(r)
+    })
+    .await;
+    let vol = Volume::open(&client(&m), "home-e2e-mock").await.unwrap();
+    let mut up = Uploader::new();
+    up.files.push(crate::volumes::Planned { dst: "/live.jsonl".into(), size: 5, mode: 0o644, mtime_ms: 0, source: Source::Path { path: live, nofollow: true } });
+    let r = vol.upload(up, UploadOpts::default(), &ptxp_ui::Quiet).await.unwrap();
+    assert!(r.vanished.is_empty(), "{:?}", r.vanished);
+    assert_eq!(st.lock().unwrap().files.get("/live.jsonl").map(Vec::as_slice), Some(&b"second, and longer"[..]));
+    assert_eq!(plans.load(std::sync::atomic::Ordering::SeqCst), 2, "planned again once, with the new hashes");
+}
+
+/// A file that changes every time it is read is left out after a few
+/// tries, like a vanished one, and the rest of the upload goes through.
+#[tokio::test]
+async fn a_file_that_never_holds_still_is_left_out_and_the_rest_goes_up() {
+    let d = tempfile::tempdir().unwrap();
+    let (live, calm) = (d.path().join("live.log"), d.path().join("calm.txt"));
+    std::fs::write(&live, b"0").unwrap();
+    std::fs::write(&calm, b"steady").unwrap();
+    let st = Arc::new(Mutex::new(Store::default()));
+    let inner = volume_server(st.clone());
+    let (path, n) = (live.clone(), Arc::new(std::sync::atomic::AtomicU32::new(0)));
+    let m = Mock::start(move |r: &Req| {
+        if r.method == "POST" && r.path.ends_with("/files/upload") {
+            let k = n.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+            std::fs::write(&path, format!("write {k}")).unwrap();
+        }
+        inner(r)
+    })
+    .await;
+    let vol = Volume::open(&client(&m), "home-e2e-mock").await.unwrap();
+    let mut up = Uploader::new();
+    let planned = |dst: &str, path: &std::path::Path, size: u64| crate::volumes::Planned { dst: dst.into(), size, mode: 0o644, mtime_ms: 0, source: Source::Path { path: path.into(), nofollow: true } };
+    up.files.push(planned("/live.log", &live, 1));
+    up.files.push(planned("/calm.txt", &calm, 6));
+    let r = vol.upload(up, UploadOpts::default(), &ptxp_ui::Quiet).await.unwrap();
+    assert_eq!(r.vanished, ["/live.log"]);
+    let s = st.lock().unwrap();
+    assert_eq!(s.files.get("/calm.txt").map(Vec::as_slice), Some(&b"steady"[..]));
+    assert!(!s.files.contains_key("/live.log"));
+}
+
 /// A window looking for a running box reads the mounts and the running
 /// boxes only; a full listing reads the cache's other ids too, and names the
 /// gone ones (forgotten by the caller).

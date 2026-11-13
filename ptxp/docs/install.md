@@ -13,7 +13,7 @@ in `PLATINUM_API_KEY`. Keep the key out of command arguments; this sends it on
 stdin:
 
 ```bash
-printf 'Authorization: Bearer %s\n' "$PLATINUM_API_KEY" | curl -fsSL -H @- https://platinum.dev/ptxp/install.sh | sh
+printf 'Authorization: Bearer %s\n' "$PLATINUM_API_KEY" | curl -fsSL -H @- https://www.platinum.dev/ptxp/install.sh | sh
 ptxp --version
 ```
 
@@ -55,5 +55,5 @@ private downloads are not available to your account yet: ask an admin.
 ptxp hook uninstall     # the hook out of your rc files (ptxp hook off keeps it, switched off)
 ptxp skill uninstall    # the ptxp skill, from your coding agents
 ptxp logout             # revokes this computer's key
-printf 'Authorization: Bearer %s\n' "$PLATINUM_API_KEY" | curl -fsSL -H @- https://platinum.dev/ptxp/install.sh | sh -s -- --uninstall
+printf 'Authorization: Bearer %s\n' "$PLATINUM_API_KEY" | curl -fsSL -H @- https://www.platinum.dev/ptxp/install.sh | sh -s -- --uninstall
 ```

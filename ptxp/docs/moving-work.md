@@ -12,7 +12,7 @@ Click **Copy for your agent** at the top of these pages (or in `ptxp open`),
 and paste the sentence into any coding agent (Claude Code, Codex, Cursor,
 opencode, pi) started in the project:
 
-> Move this project to PTXP: https://platinum.dev/ptxp/move.md?k=…
+> Move this project to PTXP: https://www.platinum.dev/ptxp/move.md?k=…
 
 The link opens the move runbook for that agent with no sign-in of its own. It
 works for a day, for your organization only, and opens nothing else: no

@@ -8,7 +8,7 @@ name: ptxp release
 #   each with .sha256, and SHA256SUMS over all four
 #
 # Nothing is public: PTXP is a per-org feature flag. The repository and its
-# releases are private, and https://platinum.dev/ptxp/releases passes them
+# releases are private, and https://www.platinum.dev/ptxp/releases passes them
 # only to a signed-in caller whose org has PTXP (apps/web
 # app/ptxp/releases: the caller's key checked by the API, the assets read
 # with the deployment's PTXP_RELEASES_GITHUB_TOKEN).
@@ -165,7 +165,7 @@ jobs:
             # "Latest"; the installer asks platinum.dev for the newest.
             gh release create "$TAG" -R "$GITHUB_REPOSITORY" --verify-tag --latest=false \
               --title "ptxp $VERSION" \
-              --notes "Commit $SHA. Install: \`curl -fsSL https://platinum.dev/ptxp/install.sh | sh -s -- --version $VERSION\`" \
+              --notes "Commit $SHA. Install: \`curl -fsSL https://www.platinum.dev/ptxp/install.sh | sh -s -- --version $VERSION\`" \
               "${files[@]}"
           fi
           echo "→ published $TAG: $(printf '%s ' "${files[@]##*/}")"

@@ -69,17 +69,9 @@ pub async fn latest_with_source(auth: &ptxp_api::Secret) -> anyhow::Result<(Stri
 
 async fn latest_platinum(auth: &ptxp_api::Secret) -> anyhow::Result<String> {
     let base = crate::setup::releases();
-    let http = reqwest::Client::builder()
-        .timeout(Duration::from_secs(20))
-        .connect_timeout(Duration::from_secs(10))
-        .user_agent(concat!("ptxp/", env!("CARGO_PKG_VERSION")))
-        .build()?;
-    let r = http
-        .get(format!("{base}/latest"))
-        .bearer_auth(auth.expose())
-        .send()
-        .await?
-        .error_for_status()?;
+    let http = crate::setup::keyed_client(Duration::from_secs(20))?;
+    let bearer = format!("Bearer {}", auth.expose());
+    let r = crate::setup::get_keyed(&http, &format!("{base}/latest"), Some(&bearer)).await?;
     let v = r
         .text()
         .await?
@@ -157,7 +149,7 @@ fn latest_gh() -> anyhow::Result<String> {
 
 /// Release `ver`'s `ptxp` for `target` through `gh`, its archive checked
 /// against the release's SHA256SUMS.
-fn fetch_gh(ver: &str, target: &str) -> anyhow::Result<Vec<u8>> {
+pub(crate) fn fetch_gh(ver: &str, target: &str) -> anyhow::Result<Vec<u8>> {
     anyhow::ensure!(gh_ready(), "gh is not installed or not signed in");
     let dir = ptxp_api::util::ScratchDir::new("ptxp-gh")
         .context("a temporary folder for the download")?;
@@ -271,7 +263,7 @@ fn installed_exe() -> anyhow::Result<PathBuf> {
         .any(|a| a.file_name().is_some_and(|n| n == "target"))
     {
         anyhow::bail!(CliError::new(format!("{} is a build in a checkout: update installs over an installed ptxp", exe.display()))
-            .hint("curl -fsSL -H \"Authorization: Bearer $PLATINUM_API_KEY\" https://platinum.dev/ptxp/install.sh | sh"));
+            .hint("curl -fsSL -H \"Authorization: Bearer $PLATINUM_API_KEY\" https://www.platinum.dev/ptxp/install.sh | sh"));
     }
     Ok(exe)
 }

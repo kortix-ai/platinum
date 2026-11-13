@@ -23,7 +23,7 @@ sleeps when you are idle, and keeps your work through restarts.
    any coding agent started in that project. It reads like this, with a link
    that works for a day for your organization only:
 
-> Move this project to PTXP: https://platinum.dev/ptxp/move.md?k=…
+> Move this project to PTXP: https://www.platinum.dev/ptxp/move.md?k=…
 
    With `ptxp` installed, this sentence works too:
 
@@ -38,4 +38,4 @@ sleeps when you are idle, and keeps your work through restarts.
 - `ptxp docs troubleshooting`: when something does not work.
 - `ptxp docs move`: the runbook a coding agent follows to move a project.
 
-The same pages are at `https://platinum.dev/ptxp/docs` once you are signed in.
+The same pages are at `https://www.platinum.dev/ptxp/docs` once you are signed in.

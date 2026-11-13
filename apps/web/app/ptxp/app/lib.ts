@@ -16,7 +16,7 @@ export const LINK_PORT = 47000;
 /** The installer (served by apps/web from ptxp/install.sh), then bare `ptxp`, which onboards.
  *  PTXP is private: the installer and the releases it fetches answer only a key
  *  of an org with PTXP, so the command sends PLATINUM_API_KEY (exported). */
-export const INSTALL_CMD = 'curl -fsSL -H "Authorization: Bearer $PLATINUM_API_KEY" https://platinum.dev/ptxp/install.sh | sh && ptxp';
+export const INSTALL_CMD = 'curl -fsSL -H "Authorization: Bearer $PLATINUM_API_KEY" https://www.platinum.dev/ptxp/install.sh | sh && ptxp';
 /** The org volume every client appends its timed events to (R16). */
 export const METRICS_VOLUME = 'ptxp-metrics';
 

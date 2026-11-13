@@ -69,7 +69,7 @@ export default function OgImage() {
         <div style={{ display: 'flex', flexDirection: 'column', padding: '0 78px 66px', marginTop: 'auto' }}>
           <div style={{ display: 'flex', fontSize: 50, letterSpacing: '-1.5px', lineHeight: 1.1 }}>Your whole dev machine, in the cloud.</div>
           <div style={{ display: 'flex', marginTop: 18, fontSize: 24, color: '#9a9aa1', letterSpacing: '1px' }}>
-            {'curl -fsSL https://platinum.dev/ptxp/install.sh | sh'}
+            {'curl -fsSL https://www.platinum.dev/ptxp/install.sh | sh'}
           </div>
         </div>
       </div>

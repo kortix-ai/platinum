@@ -46,7 +46,7 @@ export const CHAPTERS: Chapter[] = [
     title: '~ — zsh',
     idle: local,
     ops: [
-      { k: 'type', prompt: local, text: 'curl -fsSL https://platinum.dev/ptxp/install.sh | sh' },
+      { k: 'type', prompt: local, text: 'curl -fsSL https://www.platinum.dev/ptxp/install.sh | sh' },
       {
         k: 'tasks',
         stagger: 0,

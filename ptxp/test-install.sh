@@ -53,9 +53,11 @@ fresh_home() {
 }
 
 # run [args…]: the installer, plain (stderr is a file), on the fixture HOME.
+# GH names the gh it may fall back to; none by default (a runner's own gh,
+# signed in, must never reach the real releases).
 run() {
   HOME="$work/home" PATH="/usr/bin:/bin:/usr/sbin:/sbin:${EXTRA_PATH:-}" SHELL=/bin/zsh \
-    PTXP_DOWNLOAD_BASE="${BASE:-file://$work/rel}" ${SH:-sh} "$installer" "$@" 2>"$work/err"
+    PTXP_DOWNLOAD_BASE="${BASE:-file://$work/rel}" PTXP_GH="${GH:-$work/no-gh}" ${SH:-sh} "$installer" "$@" 2>"$work/err"
 }
 
 installed() { HOME="$work/home" "$work/home/.local/bin/ptxp" --version </dev/null; }
@@ -146,6 +148,56 @@ echo '[{"tag_name":"platinum-cli-v1.0.0","prerelease":false}]' > "$work/none.jso
 if (PTXP_RELEASES_API="file://$work/none.json" run); then die "no ptxp release fails"; fi
 has "no ptxp release is published yet"
 ok "GitHub listing: skips prereleases and other tags, pretty and compact"
+
+# ── GitHub through gh, when platinum.dev cannot serve ────────────────────────
+# A fake gh: signed in, lists ptxp-v0.2.0 as the newest, downloads from the
+# fixture releases. It logs each call, so a case can tell whether it ran.
+mkdir -p "$work/ghbin"
+cat > "$work/ghbin/gh" <<EOF
+#!/bin/sh
+echo "\$*" >> "$work/gh.log"
+case "\$1 \$2" in
+  "auth token") echo gho_fake ;;
+  "release list") echo ptxp-v0.2.0 ;;
+  "release download")
+    tag=\$3; d=""; shift 3
+    while [ \$# -gt 0 ]; do [ "\$1" = -D ] && d=\$2; shift; done
+    cp "$work/rel/\$tag/"* "\$d/" ;;
+  *) exit 1 ;;
+esac
+EOF
+chmod +x "$work/ghbin/gh"
+printf '#!/bin/sh\nexit 1\n' > "$work/ghbin/gh-signed-out"
+chmod +x "$work/ghbin/gh-signed-out"
+
+run --version 0.1.0 >/dev/null || die "back to 0.1.0 before the gh cases"
+: > "$work/gh.log"
+(BASE="file://$work/nowhere" GH="$work/ghbin/gh" run) || die "latest through gh exits 0"
+[ "$(installed)" = "ptxp 0.2.0" ] || die "gh installs the newest release"
+has "ptxp 0.2.0 - latest, from GitHub"
+has "GitHub" "the download says where it came from"
+grep -q "release download ptxp-v0.2.0" "$work/gh.log" || die "gh downloaded the release"
+ok "base without a latest: the newest release through gh, checksum checked"
+
+(BASE="file://$work/nowhere" GH="$work/ghbin/gh" run --version 0.1.0) || die "a pin through gh exits 0"
+[ "$(installed)" = "ptxp 0.1.0" ] || die "a pinned version through gh"
+ok "base without the archive: a pinned version through gh"
+
+cp "$work/rel/ptxp-v0.2.0/SHA256SUMS" "$work/sums.gh"
+sed 's/^[0-9a-f]\{4\}/0000/' "$work/sums.gh" > "$work/rel/ptxp-v0.2.0/SHA256SUMS"
+if (BASE="file://$work/nowhere" GH="$work/ghbin/gh" run --version 0.2.0); then die "a gh download with a bad checksum fails"; fi
+has "checksum mismatch"
+[ "$(installed)" = "ptxp 0.1.0" ] || die "a bad gh download keeps the binary"
+cp "$work/sums.gh" "$work/rel/ptxp-v0.2.0/SHA256SUMS"
+ok "gh download: SHA256SUMS still checked"
+
+if (BASE="file://$work/nowhere" GH="$work/ghbin/gh-signed-out" run); then die "no base and gh signed out fails"; fi
+has "could not read"
+has "gh auth login"
+: > "$work/gh.log"
+(GH="$work/ghbin/gh" run --version 0.2.0) >/dev/null || die "a working base exits 0"
+[ ! -s "$work/gh.log" ] || die "a working base never calls gh"
+ok "gh signed out: the base's error and how to sign in; a working base never calls gh"
 
 # ── failures keep the installed binary ───────────────────────────────────────
 run --version 0.1.0 >/dev/null || die "back to 0.1.0"

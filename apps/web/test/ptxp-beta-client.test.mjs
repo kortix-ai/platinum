@@ -63,9 +63,9 @@ test('list and search read the admin endpoints; an empty search asks nothing', a
 });
 
 test('the start instructions use the panel origin and the tester\'s own key, never a value', () => {
-  const how = ptxpStartInstructions('https://platinum.dev/');
-  assert.equal(how.page, 'https://platinum.dev/ptxp');
-  assert.equal(how.install, 'curl -fsSL -H "Authorization: Bearer $PLATINUM_API_KEY" https://platinum.dev/ptxp/install.sh | sh && ptxp');
+  const how = ptxpStartInstructions('https://www.platinum.dev/');
+  assert.equal(how.page, 'https://www.platinum.dev/ptxp');
+  assert.equal(how.install, 'curl -fsSL -H "Authorization: Bearer $PLATINUM_API_KEY" https://www.platinum.dev/ptxp/install.sh | sh && ptxp');
   // Same command the private /ptxp page shows.
   const page = readFileSync(new URL('../app/ptxp/_public/copy-command.tsx', import.meta.url), 'utf8');
   assert.ok(page.includes(how.install));

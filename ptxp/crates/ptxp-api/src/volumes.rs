@@ -414,7 +414,7 @@ impl Volume {
         for d in &up.dirs {
             abs_path(d, "dst")?;
         }
-        let files = Arc::new(up.files);
+        let mut files = Arc::new(up.files);
         let concurrency = opts.concurrency.max(1);
         let pacer = Shared::new(concurrency);
         let cache = Arc::new(Mutex::new(opts.hash_cache.as_deref().map(HashCache::load).unwrap_or_default()));
@@ -427,6 +427,10 @@ impl Volume {
         let ranges = batches(&files);
         let n_batches = ranges.len();
         let gone: Mutex<HashSet<usize>> = Mutex::new(HashSet::new());
+        // Files whose bytes no longer match the hashes they were planned with,
+        // and how often each was hashed again.
+        let changed: Mutex<HashSet<usize>> = Mutex::new(HashSet::new());
+        let mut rehashed: HashMap<usize, u32> = HashMap::new();
 
         for (i, range) in ranges.into_iter().enumerate() {
             let t0 = Instant::now();
@@ -434,7 +438,7 @@ impl Volume {
             if n > 0 {
                 sink.status(&if n_batches > 1 { format!("hashing {n} files ({}/{n_batches})", i + 1) } else { format!("hashing {n} files") });
             }
-            let hashes = {
+            let mut hashes = {
                 let files = files.clone();
                 let cache = cache.clone();
                 let range = range.clone();
@@ -454,7 +458,7 @@ impl Volume {
 
             // The plan without the files that vanished; where each block's
             // bytes live, so a missing sha can be read back.
-            let build = |gone: &HashSet<usize>| {
+            let build = |files: &[Planned], hashes: &[Option<Vec<String>>], gone: &HashSet<usize>| {
                 let mut where_: HashMap<String, (usize, u64, usize)> = HashMap::new();
                 let mut plan_files = Vec::with_capacity(n);
                 for (k, blocks) in hashes.iter().enumerate() {
@@ -475,7 +479,7 @@ impl Volume {
                 (body, Arc::new(where_))
             };
             let mut gone_at = gone.lock().unwrap_or_else(|e| e.into_inner()).len();
-            let (mut plan_body, mut where_) = build(&gone.lock().unwrap_or_else(|e| e.into_inner()));
+            let (mut plan_body, mut where_) = build(&files[..], &hashes[..], &gone.lock().unwrap_or_else(|e| e.into_inner()));
             let mut replans = 0u32;
             // Everything in this batch vanished: nothing to plan.
             if plan_body["files"].as_array().is_some_and(|f| f.is_empty()) && (i > 0 || up.dirs.is_empty()) {
@@ -508,7 +512,7 @@ impl Volume {
 
                 let attempt: Result<CommitResult> = async {
                     let tb = Instant::now();
-                    self.put_blocks(&base, &upload_id, &missing, &files, &where_, &pacer, &sent_blocks, &sent_bytes, &wire, missing_total, &gone, sink).await?;
+                    self.put_blocks(&base, &upload_id, &missing, &files, &where_, &pacer, &sent_blocks, &sent_bytes, &wire, missing_total, &gone, &changed, sink).await?;
                     t_blocks += tb.elapsed();
                     let tc = Instant::now();
                     let mut resent = 0;
@@ -532,7 +536,7 @@ impl Volume {
                                     break Err(e);
                                 }
                                 resent += 1;
-                                self.put_blocks(&base, &upload_id, &again, &files, &where_, &pacer, &sent_blocks, &sent_bytes, &wire, missing_total, &gone, sink).await?;
+                                self.put_blocks(&base, &upload_id, &again, &files, &where_, &pacer, &sent_blocks, &sent_bytes, &wire, missing_total, &gone, &changed, sink).await?;
                             }
                             Err(e) => break Err(e),
                         }
@@ -552,12 +556,46 @@ impl Volume {
                         if !released {
                             self.cancel_upload(&upload_id).await;
                         }
+                        // A file changed between its hashing and its upload (a live
+                        // home: session logs, databases and configs rewritten while
+                        // they are read; 2026-11-11 every onboarding died on one):
+                        // hash it again and plan it as it is now. One that keeps
+                        // changing is left out like a vanished one.
+                        let now_changed: Vec<usize> = changed.lock().unwrap_or_else(|e| e.into_inner()).drain().filter(|i| range.contains(i)).collect();
+                        if !now_changed.is_empty() && replans < 8 {
+                            replans += 1;
+                            let mut fresh = (*files).clone();
+                            for idx in now_changed {
+                                let tries = rehashed.entry(idx).or_insert(0);
+                                *tries += 1;
+                                let again = if *tries > CHANGED_RETRIES {
+                                    None
+                                } else {
+                                    let p = fresh[idx].clone();
+                                    tokio::task::spawn_blocking(move || rehash(&p)).await.ok().flatten()
+                                };
+                                match again {
+                                    Some((p, blocks)) => {
+                                        fresh[idx] = p;
+                                        hashes[idx - range.start] = Some(blocks);
+                                    }
+                                    None => {
+                                        gone.lock().unwrap_or_else(|e| e.into_inner()).insert(idx);
+                                    }
+                                }
+                            }
+                            files = Arc::new(fresh);
+                            gone_at = gone.lock().unwrap_or_else(|e| e.into_inner()).len();
+                            (plan_body, where_) = build(&files[..], &hashes[..], &gone.lock().unwrap_or_else(|e| e.into_inner()));
+                            left = usize::MAX;
+                            continue;
+                        }
                         // A file vanished while its blocks went up: plan again without it.
                         let now_gone = gone.lock().unwrap_or_else(|e| e.into_inner()).len();
                         if now_gone > gone_at && replans < 8 {
                             replans += 1;
                             gone_at = now_gone;
-                            (plan_body, where_) = build(&gone.lock().unwrap_or_else(|e| e.into_inner()));
+                            (plan_body, where_) = build(&files[..], &hashes[..], &gone.lock().unwrap_or_else(|e| e.into_inner()));
                             left = usize::MAX;
                             continue;
                         }
@@ -611,6 +649,7 @@ impl Volume {
         wire: &Wire,
         total: u64,
         gone: &Mutex<HashSet<usize>>,
+        changed: &Mutex<HashSet<usize>>,
         sink: &dyn Sink,
     ) -> Result<()> {
         let mut uniq = HashSet::new();
@@ -626,7 +665,7 @@ impl Volume {
                 let failed = &failed;
                 let first = &first;
                 async move {
-                    if let Err(e) = self.put_block(base, upload_id, sha, files, where_, pacer, sent_blocks, sent_bytes, wire, total, gone, sink).await {
+                    if let Err(e) = self.put_block(base, upload_id, sha, files, where_, pacer, sent_blocks, sent_bytes, wire, total, gone, changed, sink).await {
                         failed.store(true, Ordering::Relaxed);
                         first.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert(e);
                     }
@@ -653,6 +692,7 @@ impl Volume {
         wire: &Wire,
         total: u64,
         gone: &Mutex<HashSet<usize>>,
+        changed: &Mutex<HashSet<usize>>,
         sink: &dyn Sink,
     ) -> Result<()> {
         let &(idx, off, len) = where_.get(sha).ok_or_else(|| ApiError::Invalid(format!("server asked for block {sha} that is not in this upload")))?;
@@ -671,10 +711,16 @@ impl Volume {
             let r: Result<bool> = async {
                 let src = files[idx].source.clone();
                 let is_path = matches!(src, Source::Path { .. });
-                let (bytes, packed) = match tokio::task::spawn_blocking(move || {
+                let want = sha.to_string();
+                let (bytes, packed, same) = match tokio::task::spawn_blocking(move || {
+                    use sha2::{Digest, Sha256};
                     let b = read_slice(&src, off, len)?;
-                    let p = if deflate { deflate_if_smaller(&b) } else { None };
-                    Ok::<_, std::io::Error>((b, p))
+                    // The bytes read now are what goes up: a file rewritten since
+                    // it was hashed would be sent under a name its bytes do not
+                    // have, and the gateway refuses that block (400).
+                    let same = super::util::hex(&Sha256::digest(&b)) == want;
+                    let p = if deflate && same { deflate_if_smaller(&b) } else { None };
+                    Ok::<_, std::io::Error>((b, p, same))
                 })
                 .await
                 .map_err(|e| ApiError::Invalid(e.to_string()))?
@@ -687,6 +733,10 @@ impl Volume {
                         return Err(ApiError::Invalid(e.to_string()));
                     }
                 };
+                if !same {
+                    changed.lock().unwrap_or_else(|e| e.into_inner()).insert(idx);
+                    return Err(ApiError::Invalid(format!("{} changed while it was uploading", files[idx].dst)));
+                }
                 let Some(p) = packed else {
                     bulk.put(&route).bytes(bytes).timeout(timeout).no_retry().send_unit().await?;
                     wire.bytes.fetch_add(len as u64, Ordering::Relaxed);
@@ -880,8 +930,9 @@ pub struct UploadResult {
     pub commits: Vec<CommitResult>,
     pub head_commit_id: String,
     /// Files that disappeared or shrank between the walk and their upload (a
-    /// live home: Claude Code rotates its snapshots while it runs). Left
-    /// out, the rest uploaded.
+    /// live home: Claude Code rotates its snapshots while it runs), or kept
+    /// changing every time they were read. Left out, the rest uploaded. A
+    /// file that changed once is hashed again and goes up as it is now.
     pub vanished: Vec<String>,
 }
 
@@ -1024,6 +1075,24 @@ pub fn hash_blocks(src: &Source, size: u64) -> std::io::Result<Vec<String>> {
 /// A walked file that is gone, or shorter than planned, by the time it is read.
 fn vanished(e: &std::io::Error) -> bool {
     matches!(e.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::UnexpectedEof)
+}
+
+/// How often a file that changed mid-upload is hashed again before it is left
+/// out (a log written every second never holds still long enough).
+const CHANGED_RETRIES: u32 = 3;
+
+/// A file that changed since it was planned, statted and hashed again: its
+/// size, mtime and blocks as they are now. None when it is gone, no longer a
+/// file, or not read from disk (bytes in memory do not change).
+fn rehash(p: &Planned) -> Option<(Planned, Vec<String>)> {
+    let Source::Path { path, nofollow } = &p.source else { return None };
+    let m = if *nofollow { std::fs::symlink_metadata(path) } else { std::fs::metadata(path) }.ok()?;
+    if !m.is_file() {
+        return None;
+    }
+    let fresh = Planned { size: m.len(), mtime_ms: mtime_ms(&m), ..p.clone() };
+    let blocks = hash_blocks(&fresh.source, fresh.size).ok()?;
+    Some((fresh, blocks))
 }
 
 /// Hash every file on every core; cached hashes for unchanged paths. None

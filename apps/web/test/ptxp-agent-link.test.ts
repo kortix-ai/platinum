@@ -84,13 +84,13 @@ test('only the three link paths; only ptxpl_ tokens', () => {
 
 test('the runbook it serves: the repo file, with this link and this site filled in, private', async () => {
   const src = readFileSync(join(resolve(import.meta.dirname, '..', '..', '..'), 'ptxp', 'prompts', 'move-work.md'), 'utf8');
-  assert.ok(src.includes('PTXP_AGENT_LINK') && src.includes('https://platinum.dev/ptxp/install.sh'));
+  assert.ok(src.includes('PTXP_AGENT_LINK') && src.includes('https://www.platinum.dev/ptxp/install.sh'));
   const res = GET(new Request(`https://dev.platinum.dev/ptxp/move.md?k=${GOOD}`));
   const body = await res.text();
   assert.equal(res.headers.get('cache-control'), 'private, no-store');
   assert.equal(res.headers.get('x-robots-tag'), 'noindex, nofollow');
   assert.ok(body.includes(`https://dev.platinum.dev/ptxp/install.sh?k=${GOOD}`) && !body.includes('PTXP_AGENT_LINK'));
-  assert.equal(runbookFor(new URL('https://platinum.dev/ptxp/move.md'), new Headers()), src);
+  assert.equal(runbookFor(new URL('https://www.platinum.dev/ptxp/move.md'), new Headers()), src);
 });
 
 test('the copied sentence', () => {

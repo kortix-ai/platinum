@@ -1,7 +1,7 @@
 #!/bin/sh
 # shellcheck disable=SC2088  # a ~ in a message is for reading, not expanding
 # ptxp installer (private: only for a key of an org with PTXP, PLATINUM_API_KEY):
-#   curl -fsSL -H "Authorization: Bearer $PLATINUM_API_KEY" https://platinum.dev/ptxp/install.sh | sh
+#   curl -fsSL -H "Authorization: Bearer $PLATINUM_API_KEY" https://www.platinum.dev/ptxp/install.sh | sh
 #
 # Downloads the release archive for this computer, checks it against the
 # release's SHA256SUMS, and installs ptxp to ~/.local/bin/ptxp. Served
@@ -10,15 +10,19 @@
 # zsh's sh and busybox.
 #
 #   sh install.sh [--version X.Y.Z] [--force] [--uninstall]
-#   curl -fsSL https://platinum.dev/ptxp/install.sh | sh -s -- --version 0.1.0
+#   curl -fsSL https://www.platinum.dev/ptxp/install.sh | sh -s -- --version 0.1.0
 #
 # Environment:
 #   PTXP_VERSION         the version to install (default: the latest release)
 #   PTXP_DOWNLOAD_BASE   where releases live: <base>/ptxp-v<version>/<asset>
-#                        (default: https://platinum.dev/ptxp/releases). A base
+#                        (default: https://www.platinum.dev/ptxp/releases). A base
 #                        names its latest release in <base>/latest; the GitHub
-#                        base is looked up in the releases listing.
+#                        base is looked up in the releases listing. When the
+#                        default base cannot serve a release (no key, or a
+#                        deployment without its GitHub token answers 503), a
+#                        signed-in `gh` downloads it from GitHub instead.
 #   PTXP_RELEASES_API    a GitHub releases listing to find the latest in
+#   PTXP_GH              the gh binary for that fallback (default: gh)
 #   PTXP_INSTALL_DIR     default ~/.local/bin
 #   PLATINUM_API_KEY     your Platinum key: platinum.dev serves releases only
 #                        to signed-in users of orgs with PTXP
@@ -39,9 +43,12 @@ set -u
 PTXP_REPO="kortix-ai/platinum"
 PTXP_GITHUB_BASE="https://github.com/$PTXP_REPO/releases/download"
 # Where releases are served by default: platinum.dev (apps/web
-# app/ptxp/releases), public, with `latest` naming the newest. GitHub is an
-# override (PTXP_DOWNLOAD_BASE=$PTXP_GITHUB_BASE): the repository is private.
-PTXP_DEFAULT_BASE="https://platinum.dev/ptxp/releases"
+# app/ptxp/releases), with `latest` naming the newest. The www host: the apex
+# redirects there, and curl drops the Authorization header on a redirect to
+# another host, so an apex base answers every keyed request with the 404 of a
+# signed-out caller. GitHub is an override (PTXP_DOWNLOAD_BASE=$PTXP_GITHUB_BASE)
+# and, through a signed-in gh, the fallback: the repository is private.
+PTXP_DEFAULT_BASE="https://www.platinum.dev/ptxp/releases"
 
 # The band's frames, from ptxp-ui brand::installer_frames (a test keeps them equal).
 # >>> ptxp brand frames >>>
@@ -270,8 +277,8 @@ usage() {
   cat <<'EOF'
 Install ptxp, the Platinum Experience: cloud-first development on Platinum.
 
-  curl -fsSL https://platinum.dev/ptxp/install.sh | sh
-  curl -fsSL https://platinum.dev/ptxp/install.sh | sh -s -- [options]
+  curl -fsSL https://www.platinum.dev/ptxp/install.sh | sh
+  curl -fsSL https://www.platinum.dev/ptxp/install.sh | sh -s -- [options]
 
 Options:
   --version X.Y.Z   install this version (default: the latest release)
@@ -280,7 +287,10 @@ Options:
   -h, --help        this help
 
 Environment: PTXP_VERSION, PTXP_INSTALL_DIR (default ~/.local/bin),
-PTXP_DOWNLOAD_BASE, NO_COLOR, PTXP_NO_ANIM.
+PTXP_DOWNLOAD_BASE, PTXP_GH, NO_COLOR, PTXP_NO_ANIM.
+
+When platinum.dev cannot serve the release, a signed-in gh (gh auth login)
+downloads it from GitHub; its SHA256SUMS is checked the same way.
 EOF
 }
 
@@ -644,7 +654,7 @@ detect_target() {
       target="$arch-unknown-linux-musl"
       platform="Linux $arch" ;;
     MINGW* | MSYS* | CYGWIN*)
-      step "Platform"; fail "Windows is not supported" "run this in WSL: wsl -- sh -c 'curl -fsSL https://platinum.dev/ptxp/install.sh | sh'" ;;
+      step "Platform"; fail "Windows is not supported" "run this in WSL: wsl -- sh -c 'curl -fsSL https://www.platinum.dev/ptxp/install.sh | sh'" ;;
     *) step "Platform"; fail "no ptxp build for $os" "ptxp ships for macOS and Linux" ;;
   esac
 }
@@ -692,6 +702,31 @@ fetch_error() {
   printf '%s' "${fe:-download failed}"
 }
 
+# gh, installed and signed in (`gh auth token` reads its own config, no
+# network; the token goes nowhere). The fallback when platinum.dev cannot
+# serve a release; $gh_bin is PTXP_GH or gh.
+gh_ready() {
+  command -v "$gh_bin" >/dev/null 2>&1 && "$gh_bin" auth token </dev/null >/dev/null 2>&1
+}
+
+# The newest ptxp release on GitHub into $version, through gh.
+gh_latest() {
+  gh_ready || return 1
+  version="$("$gh_bin" release list -R "$PTXP_REPO" --limit 100 --json tagName,isDraft,isPrerelease \
+    -q '[.[] | select((.isDraft | not) and (.isPrerelease | not)) | .tagName | select(startswith("ptxp-v"))][0] // ""' \
+    </dev/null 2>"$tmp/gh.err")" || return 1
+  [ -n "$version" ]
+}
+
+# $tag's $asset and SHA256SUMS from GitHub into $tmp/dl and $tmp/SHA256SUMS.
+gh_download() {
+  gh_ready || return 1
+  rm -rf "$tmp/gh" && mkdir -p "$tmp/gh" &&
+    "$gh_bin" release download "$tag" -R "$PTXP_REPO" -p "$asset" -p SHA256SUMS -D "$tmp/gh" --clobber \
+      </dev/null >/dev/null 2>"$tmp/gh.err" &&
+    mv -f "$tmp/gh/$asset" "$tmp/dl" && mv -f "$tmp/gh/SHA256SUMS" "$tmp/SHA256SUMS"
+}
+
 # The version to install: --version, PTXP_VERSION, else the latest release.
 resolve_version() {
   step "Release"
@@ -709,11 +744,14 @@ resolve_version() {
       /"prerelease"[ ]*:[ ]*false/ { if (tag ~ /^ptxp-v/) { print tag; exit } }')"
     [ -n "$version" ] || fail "no ptxp release is published yet" "pick one: sh -s -- --version X.Y.Z"
     release_note="latest"
-  else
-    fetch "$base/latest" "$tmp/latest" ||
-      fail "could not read $base/latest: $(fetch_error "$tmp/latest")" "pick one: sh -s -- --version X.Y.Z"
+  elif fetch "$base/latest" "$tmp/latest"; then
     version="$(tr -d ' \r\n\t' < "$tmp/latest")"
     release_note="latest"
+  elif gh_latest; then
+    via_gh=1
+    release_note="latest, from GitHub"
+  else
+    fail "could not read $base/latest: $(fetch_error "$tmp/latest")" "pick one: sh -s -- --version X.Y.Z, or sign in to gh (gh auth login) to install from GitHub"
   fi
   version="${version#ptxp-v}"
   version="${version#v}"
@@ -752,6 +790,12 @@ sha256_of() {
 # per 10 % once a download runs past a second.
 download() {
   step "Download" "$asset" dl
+  if [ "$via_gh" = 1 ]; then
+    gh_download || fail "could not download $tag from GitHub: $(tail -n 1 "$tmp/gh.err" 2>/dev/null)" "check gh auth status, or pick another --version"
+    dl_bytes="$(wc -c < "$tmp/dl" | tr -d ' ')"
+    ok "Downloaded" "$asset $SEP $(fmt_size "$dl_bytes") $SEP GitHub"
+    return 0
+  fi
   fetch "$base/$tag/SHA256SUMS" "$tmp/SHA256SUMS" &
   sums_pid=$!
   fetch "$1" "$tmp/dl" "$tmp/dl.h" &
@@ -778,6 +822,13 @@ download() {
   wait "$sums_pid"
   sums_rc=$?
   sums_pid=""
+  # platinum.dev could not serve it (no key, a deployment without its GitHub
+  # token): GitHub through a signed-in gh, else the error platinum.dev gave.
+  if { [ "$dl_rc" != 0 ] || [ "$sums_rc" != 0 ]; } && gh_download; then
+    dl_bytes="$(wc -c < "$tmp/dl" | tr -d ' ')"
+    ok "Downloaded" "$asset $SEP $(fmt_size "$dl_bytes") $SEP GitHub"
+    return 0
+  fi
   if [ "$dl_rc" != 0 ]; then
     case "$(fetch_error "$tmp/dl")" in
       *404* | *"open file"* | *"No such file"*)
@@ -974,6 +1025,8 @@ main() {
   dir="${PTXP_INSTALL_DIR:-$HOME/.local/bin}"
   base="${PTXP_DOWNLOAD_BASE:-$PTXP_DEFAULT_BASE}"
   base="${base%/}"
+  gh_bin="${PTXP_GH:-gh}"
+  via_gh=0
   dl_pid="" sums_pid="" stage=""
   tmp="$(mktemp -d "${TMPDIR:-/tmp}/ptxp-install.XXXXXX")" || { echo "install.sh: cannot create a temp dir" >&2; exit 1; }
   ui_init

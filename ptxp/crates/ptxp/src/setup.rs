@@ -40,8 +40,10 @@ use std::time::{Duration, Instant};
 
 /// Release archives: `<base>/ptxp-v<version>/ptxp-<target>.tar.gz` and
 /// `.sha256` (DESIGN.md "Releases"). `PTXP_RELEASE_BASE` or
-/// `PTXP_DOWNLOAD_BASE` (the installer's) point at a mirror.
-pub const RELEASE_BASE: &str = "https://platinum.dev/ptxp/releases";
+/// `PTXP_DOWNLOAD_BASE` (the installer's) point at a mirror. The www host:
+/// the apex redirects there, and a redirect to another host drops the key
+/// ([`get_keyed`] keeps it between platinum.dev hosts either way).
+pub const RELEASE_BASE: &str = "https://www.platinum.dev/ptxp/releases";
 /// The files API takes a single PUT below this.
 pub const MAX_BINARY: usize = 16 << 20;
 /// Hosts are amd64 (docs "The box image"): the first guess, so a current
@@ -701,7 +703,23 @@ async fn download(target: &str, auth: Option<&ptxp_api::Secret>) -> anyhow::Resu
             return Ok(b);
         }
     }
-    let bin = fetch_release(&ver, target, auth).await?;
+    // platinum.dev cannot serve it (a deployment without its GitHub token
+    // answers 503): GitHub through a signed-in gh, as `ptxp update` does.
+    let bin = match fetch_release(&ver, target, auth).await {
+        Ok(b) => b,
+        Err(e) => {
+            let (v, t) = (ver.clone(), target.to_string());
+            match tokio::task::spawn_blocking(move || crate::update::fetch_gh(&v, &t)).await? {
+                Ok(b) => b,
+                Err(g) => anyhow::bail!(CliError::new(format!(
+                    "no ptxp {ver} build for {target}: platinum.dev did not serve it ({}), and GitHub did not either ({})",
+                    first_line(&e),
+                    first_line(&g)
+                ))
+                .hint("sign in to gh (gh auth login) to fetch it from GitHub, or set PTXP_LINUX_BIN_DIR to a folder with ptxp-<target> (ptxp/build.sh linux makes them)")),
+            }
+        }
+    };
     if !is_this_build(&bin) {
         let got = Build::of_binary(&bin).map(|b| b.label()).unwrap_or_else(|| "a build without a stamp".into());
         anyhow::bail!(CliError::new(format!("the release ptxp-v{ver} for {target} is {got}, not this build {}", me.label()))
@@ -725,21 +743,13 @@ pub fn releases() -> String {
 pub async fn fetch_release(ver: &str, target: &str, auth: Option<&ptxp_api::Secret>) -> anyhow::Result<Vec<u8>> {
     let base = release_base();
     let url = format!("{base}/ptxp-v{ver}/ptxp-{target}.tar.gz");
-    let http = reqwest::Client::builder()
-        .timeout(Duration::from_secs(300))
-        .connect_timeout(Duration::from_secs(15))
-        .user_agent(concat!("ptxp/", env!("CARGO_PKG_VERSION")))
-        .build()?;
+    let http = keyed_client(Duration::from_secs(300))?;
     let bearer = auth.map(|s| format!("Bearer {}", s.expose()));
     let get = |u: String| {
         let http = http.clone();
         let bearer = bearer.clone();
         async move {
-            let mut rq = http.get(&u);
-            if let Some(b) = bearer {
-                rq = rq.header(reqwest::header::AUTHORIZATION, b);
-            }
-            let r = rq.send().await?.error_for_status()?;
+            let r = get_keyed(&http, &u, bearer.as_deref()).await?;
             anyhow::Ok(r.bytes().await?)
         }
     };
@@ -751,6 +761,60 @@ pub async fn fetch_release(ver: &str, target: &str, auth: Option<&ptxp_api::Secr
     anyhow::ensure!(sha_hex(&tgz) == want, "the ptxp archive for {target} does not match its sha256");
     let bin = tokio::task::spawn_blocking(move || untar_ptxp(&tgz)).await??;
     Ok(bin)
+}
+
+/// A client for keyed release requests: it follows no redirect itself, so
+/// [`get_keyed`] decides where the key goes.
+pub(crate) fn keyed_client(timeout: Duration) -> anyhow::Result<reqwest::Client> {
+    Ok(reqwest::Client::builder()
+        .timeout(timeout)
+        .connect_timeout(Duration::from_secs(15))
+        .user_agent(concat!("ptxp/", env!("CARGO_PKG_VERSION")))
+        .redirect(reqwest::redirect::Policy::none())
+        .build()?)
+}
+
+/// GET `url` with `bearer`, following up to five redirects. reqwest drops the
+/// key on a redirect to another host, and platinum.dev sends every path to
+/// www.platinum.dev, so a keyed release request came back as the 404 of a
+/// signed-out caller (2026-11-11). The key stays on a redirect within one
+/// origin or between platinum.dev hosts over https; any other redirect is
+/// followed without it, and none leaves https.
+pub(crate) async fn get_keyed(http: &reqwest::Client, url: &str, bearer: Option<&str>) -> anyhow::Result<reqwest::Response> {
+    let mut u = reqwest::Url::parse(url).with_context(|| format!("not a URL: {url}"))?;
+    let mut keyed = bearer.is_some();
+    for _ in 0..=5 {
+        let mut rq = http.get(u.clone());
+        if let (true, Some(b)) = (keyed, bearer) {
+            rq = rq.header(reqwest::header::AUTHORIZATION, b);
+        }
+        let r = rq.send().await?;
+        if !r.status().is_redirection() {
+            return Ok(r.error_for_status()?);
+        }
+        let next = r
+            .headers()
+            .get(reqwest::header::LOCATION)
+            .and_then(|l| l.to_str().ok())
+            .and_then(|l| u.join(l).ok())
+            .with_context(|| format!("{u} answered {} without a usable Location", r.status()))?;
+        anyhow::ensure!(!(u.scheme() == "https" && next.scheme() != "https"), "{u} redirects off https, to {next}");
+        keyed = keyed && keeps_key(&u, &next);
+        u = next;
+    }
+    anyhow::bail!("{url}: more than five redirects")
+}
+
+/// Whether a redirect from `from` to `to` may carry the key: the same
+/// origin, or two platinum.dev hosts over https.
+fn keeps_key(from: &reqwest::Url, to: &reqwest::Url) -> bool {
+    let platinum = |u: &reqwest::Url| u.scheme() == "https" && u.host_str().is_some_and(|h| h == "platinum.dev" || h.ends_with(".platinum.dev"));
+    from.origin() == to.origin() || (platinum(from) && platinum(to))
+}
+
+/// The first line of an error, for a one-line summary of two.
+fn first_line(e: &anyhow::Error) -> String {
+    crate::diagnose(e).map(|d| d.0).unwrap_or_else(|| format!("{e:#}").lines().next().unwrap_or("").to_string())
 }
 
 /// `ptxp` out of a release archive (tar, bounded: a broken archive never
@@ -780,6 +844,20 @@ pub fn untar_ptxp(tgz: &[u8]) -> anyhow::Result<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The key follows the apex-to-www redirect and nothing that leaves
+    /// platinum.dev or https.
+    #[test]
+    fn a_redirect_keeps_the_key_only_between_platinum_hosts() {
+        let u = |s: &str| reqwest::Url::parse(s).unwrap();
+        assert!(keeps_key(&u("https://platinum.dev/ptxp/releases/latest"), &u("https://www.platinum.dev/ptxp/releases/latest")));
+        assert!(keeps_key(&u("https://www.platinum.dev/a"), &u("https://platinum.dev/b")));
+        assert!(keeps_key(&u("http://127.0.0.1:9/a"), &u("http://127.0.0.1:9/b")), "one origin");
+        assert!(!keeps_key(&u("http://127.0.0.1:9/a"), &u("http://127.0.0.1:10/b")), "another port is another origin");
+        assert!(!keeps_key(&u("https://platinum.dev/a"), &u("https://objects.githubusercontent.com/x")));
+        assert!(!keeps_key(&u("https://platinum.dev/a"), &u("https://evilplatinum.dev/a")));
+        assert!(!keeps_key(&u("https://platinum.dev/a"), &u("http://www.platinum.dev/a")), "never off https");
+    }
 
     #[test]
     fn a_failed_setup_says_what_became_of_the_box() {

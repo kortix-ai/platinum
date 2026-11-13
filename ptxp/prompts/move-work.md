@@ -2,7 +2,7 @@
 
 The user said something like "move this project to PTXP" (or "move this work to
 my PTXP box") and gave you this runbook: as a link
-(`https://platinum.dev/ptxp/move.md?k=…`), or through `ptxp docs move`. Follow
+(`https://www.platinum.dev/ptxp/move.md?k=…`), or through `ptxp docs move`. Follow
 it from start to finish. Ask only where it says to ask.
 
 PTXP (the Platinum Experience, a private beta of Platinum) is the user's
@@ -54,12 +54,12 @@ If `ptxp` is missing, install it with the link this runbook came from (the
 installer checks the download's SHA256; the link opens only ptxp downloads):
 
 ```bash
-curl -fsSL "https://platinum.dev/ptxp/install.sh?k=PTXP_AGENT_LINK" | PLATINUM_API_KEY="PTXP_AGENT_LINK" sh
+curl -fsSL "https://www.platinum.dev/ptxp/install.sh?k=PTXP_AGENT_LINK" | PLATINUM_API_KEY="PTXP_AGENT_LINK" sh
 export PATH="$HOME/.local/bin:$PATH"
 ```
 
 (`PTXP_AGENT_LINK` is the `k=` value of the link you were given. Without a
-link, send the user to `https://platinum.dev/ptxp/docs/install` and stop.)
+link, send the user to `https://www.platinum.dev/ptxp/docs/install` and stop.)
 
 ```bash
 ptxp --version
