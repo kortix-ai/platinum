@@ -1,0 +1,108 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "vol-seq-hot-file-streams",
+  "pr": 3316,
+  "commit": "bfc6434082d7f5c8a61038fc493c5369df124cae",
+  "claim": "A node-share file rewritten every 50 ms reaches the other replica within 57 ms at worst, where it stayed at its first version for the whole 10 s burst before.",
+  "metrics": [
+    {
+      "name": "worst lag of the other replica behind a file rewritten in place every 50 ms",
+      "unit": "ms",
+      "before": 12002,
+      "after": 25,
+      "n": 200,
+      "where": "local",
+      "source": "VOLSEQ_HOT=10s go test -race -count=1 -run TestAHotFileKeepsReachingTheOtherReplica -v ./internal/volseq/ on the scratch box (8 vCPU, CPUQuota=300%); before = the change-log relabel forgetting the stream record as origin/main's volSeqHostNoted does; overwrite subtest 'max'"
+    },
+    {
+      "name": "versions of a hot file seen on the other replica during a 10 s burst of 200 rewrites (tmp + rename)",
+      "unit": "versions",
+      "before": 0,
+      "after": 200,
+      "n": 200,
+      "where": "local",
+      "source": "same run, rename subtest: 'seen on the other replica' minus the initial version (before: 1 seen = only version 0; after: 201)"
+    },
+    {
+      "name": "time from the close of a file held open 1 s to its version on the other replica",
+      "unit": "ms",
+      "after": 3,
+      "n": 1,
+      "where": "local",
+      "source": "go test -race -run TestAFileHeldOpenPastTheGiveUpStreamsAtItsClose -v ./internal/volseq/ (before, with origin/main producer.go: not there 2 s after the close, still at version 0)"
+    },
+    {
+      "name": "cross-host lag of a file rewritten in place every 50 ms, 1 writer (rig baseline before the change)",
+      "unit": "ms",
+      "before": 26352,
+      "n_before": 1000,
+      "where_before": "bench",
+      "source": "shared-fs-lab vol10k step 2 propagation probe on the two-host test rig at origin/main (overwrite, W=1: p50 26,352 / max 51,302 ms, 1 direct sighting of 1,000)"
+    }
+  ],
+  "tests": [
+    {
+      "id": "hosts/host-agent/internal/volseq/hotfile_linux_test.go::TestAHotFileKeepsReachingTheOtherReplica",
+      "kind": "unit",
+      "command": "cd hosts/host-agent && VOLSEQ_HOT=10s go test -race -count=1 -run TestAHotFileKeepsReachingTheOtherReplica -v ./internal/volseq/",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "With the relabel forgetting the record (origin/main behaviour): all three subtests fail, 1 version seen of 201, behind p50 6.03 s max 12.0 s, 'the last version (200) is not on the other replica (0)'. With the change: overwrite max 25 ms, rename max 10 ms, gitref max 57 ms, 0 torn reads, last version there at once."
+    },
+    {
+      "id": "hosts/host-agent/cmd/host-agent/vol_seq_test.go::TestVolSeqAChangeLogRelabelKeepsTheStreamChain",
+      "kind": "unit",
+      "command": "cd hosts/host-agent && go test -race -count=1 -run TestVolSeqAChangeLogRelabelKeepsTheStreamChain -v ./cmd/host-agent/",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "volLogNoteRelabels calling volLogNote as origin/main's relabel branch did: 'the next stream change after a relabel was left to the merge: {Cursor:3 Applied:0 There:0 Kept:1}'."
+    },
+    {
+      "id": "hosts/host-agent/internal/volseq/hotfile_linux_test.go::TestAFileHeldOpenPastTheGiveUpStreamsAtItsClose",
+      "kind": "unit",
+      "command": "cd hosts/host-agent && go test -race -count=1 -run TestAFileHeldOpenPastTheGiveUpStreamsAtItsClose -v ./internal/volseq/",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "With origin/main producer.go only: 'the version closed is not on the other replica 2s after the close (it holds 0)'."
+    },
+    {
+      "id": "hosts/host-agent/internal/volseq/hotfile_linux_test.go::TestAHotFileDoesNotStarveTheOthers",
+      "kind": "unit",
+      "command": "cd hosts/host-agent && go test -race -count=1 -run TestAHotFileDoesNotStarveTheOthers -v ./internal/volseq/",
+      "result": "pass",
+      "fails_without_change": false
+    },
+    {
+      "id": "verify/giga/checks_vol_seq_hot.py::volume.node_share_hot_file_crosses_hosts",
+      "kind": "giga",
+      "command": "python3 verify/giga/giga.py run --target rig --check volume.node_share_hot_file_crosses_hosts --parallel 1 (needs node share and the seq stream on for the org, two hosts, admin token)",
+      "result": "not_run",
+      "fails_without_change": false
+    }
+  ],
+  "eval": [
+    {
+      "kind": "ci",
+      "commit": "bfc6434082d7f5c8a61038fc493c5369df124cae",
+      "result": "pass",
+      "detail": "go test -race on the scratch box: ./cmd/host-agent ok 530 s, ./internal/volseq ok 10 s, ./internal/nodefs ok (as a non-root user, so its FUSE tests skip); GOOS=linux go build and go vet of hosts/host-agent clean.",
+      "source": "scratch box ~/vol10k/seq-hot/full.log"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "the giga check volume.node_share_hot_file_crosses_hosts on a rig running this branch",
+      "why": "The rig is not running this branch and its giga runner cannot reach the hosts; the check was validated locally (list, compile, writer and reader scripts run against a local directory), not run against a live API."
+    },
+    {
+      "what": "live-dev eval and pre-prod gate run",
+      "why": "Not deployed: the owner merges and deploys."
+    }
+  ],
+  "rollback": "Revert the PR. No schema, protocol or flag change; hosts roll in any order.",
+  "links": [
+    "hosts/host-agent/cmd/host-agent/vol_logapply.go",
+    "hosts/host-agent/internal/volseq/versions.go",
+    "hosts/host-agent/internal/volseq/producer.go"
+  ]
+}
