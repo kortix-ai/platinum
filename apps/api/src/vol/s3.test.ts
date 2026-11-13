@@ -1,5 +1,5 @@
 import { expect, test } from 'bun:test';
-import { S3Transient, listObjects, withS3Retry, volStorageFingerprint, type VolS3 } from './s3';
+import { S3Transient, listObjects, objectBytesLost, withS3Retry, volStorageFingerprint, type VolS3 } from './s3';
 
 test('storage identity agrees with host-agent and distinguishes every placement dimension', () => {
   const cfg = { endpoint: 's3.fr-par.scw.cloud', region: 'fr-par', bucket: 'daytonah', prefix: 'prod', access: 'test', secret: 'test' };
@@ -57,3 +57,19 @@ test('a listing truncated without a continuation token throws rather than ending
   const got: string[] = [];
   await expect((async () => { for await (const o of listObjects(s3, 'o/recipes/ab')) got.push(o.key); })()).rejects.toThrow('no continuation token');
 });
+
+
+test('objectBytesLost: listed with a size but no bytes come back; absent, empty or readable is not lost', async () => {
+  // Bun's client on Kortix's idx/d62a460b… (2026-11-13): stat {size: 25412}, every read S3Error ConnectionClosed.
+  const s3 = (o: { stat: () => Promise<any>; read: () => Promise<ArrayBuffer> }) => ({
+    cfg: {} as any,
+    client: { file: () => ({ stat: o.stat, slice: () => ({ arrayBuffer: o.read }) }) },
+  }) as unknown as VolS3;
+  const stat = async () => ({ size: 25412, lastModified: '2026-11-09T00:00:52Z' });
+  const broken = async (): Promise<ArrayBuffer> => { throw Object.assign(new Error('an unexpected error has occurred'), { code: 'ConnectionClosed' }); };
+  expect(await objectBytesLost(s3({ stat, read: broken }), 'k')).toBe(true);
+  expect(await objectBytesLost(s3({ stat, read: async () => new ArrayBuffer(1) }), 'k')).toBe(false);
+  expect(await objectBytesLost(s3({ stat: async () => ({ size: 0, lastModified: 0 }), read: broken }), 'k')).toBe(false);
+  const absent = async () => { throw Object.assign(new Error('not found'), { code: 'NoSuchKey' }); };
+  expect(await objectBytesLost(s3({ stat: absent, read: broken }), 'k')).toBe(false);
+}, 30_000);
