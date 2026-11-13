@@ -1227,7 +1227,7 @@ const SAVE_STUCK = ['tree_too_large', 'scratch image over budget'] as const;
  *   children/a/ changes nothing a mount of children/b/ will ever read.
  * - `among`: only these, so a wait follows the departures it started with.
  */
-async function departingWriterIds(volumeId: string, opts: { subdir?: string; among?: Departing } = {}): Promise<Departing> {
+export async function departingWriterIds(volumeId: string, opts: { subdir?: string; among?: Departing } = {}): Promise<Departing> {
   const c = departingColumns(volumeId, opts);
   const [r] = await db.execute(sql`SELECT ${c.mounts} AS mounts, ${c.stuck} AS stuck, ${c.replicas} AS replicas, ${c.merges} AS merges`) as any[];
   return departingOf(r);
@@ -1283,13 +1283,24 @@ function departingColumns(volumeId: string, opts: { subdir?: string; among?: Dep
                     AND hc.status IN ('pending', 'in_progress')
                     AND COALESCE(hc.picked_at, hc.created_at) > now() - make_interval(secs => hc.visibility_timeout_s)))))`;
   const stuck = sql`(m.error LIKE ${SAVE_STUCK[0] + '%'} OR m.error LIKE ${'%' + SAVE_STUCK[1] + '%'})`;
+  // Only the volume's live writers can be departing ones: the mount-only
+  // half of `departing`, read first and once (MATERIALIZED), from
+  // volume_mounts_live_writer_idx (migrations/2026-11-13-volume-mounts-live-writer-index.sql),
+  // then joined to their sandboxes and hosts. In one plan with those joins
+  // the planner walked every host's live mounts, or every live mount of the
+  // volume: its readers too, 20,000 rows for a volume 10,000 sandboxes read.
+  // `departing` still applies in full to what it reads.
+  const fromWriters = (keep: SQL) => sql`(WITH m AS MATERIALIZED (
+        SELECT m.id, m.volume_id, m.sandbox_id, m.host_id, m.state, m.sub_path, m.error, m.unmounted_at, m.read_only,
+               m.share_effective, m.retry_at
+          FROM volume_mounts m WHERE m.volume_id = ${volumeId} AND m.unmounted_at IS NULL
+           AND m.read_only = false AND m.share_effective IS DISTINCT FROM 'node' AND m.retry_at IS NULL)
+      SELECT COALESCE(array_agg(m.id), '{}') FROM m LEFT JOIN sandboxes s ON s.id = m.sandbox_id
+         JOIN hosts h ON h.id = m.host_id
+        WHERE ${departing} AND ${keep})`;
   return {
-    mounts: sql`(SELECT COALESCE(array_agg(m.id), '{}') FROM volume_mounts m LEFT JOIN sandboxes s ON s.id = m.sandbox_id
-         JOIN hosts h ON h.id = m.host_id
-        WHERE ${departing} AND NOT COALESCE(${stuck}, false))`,
-    stuck: sql`(SELECT COALESCE(array_agg(m.id), '{}') FROM volume_mounts m LEFT JOIN sandboxes s ON s.id = m.sandbox_id
-         JOIN hosts h ON h.id = m.host_id
-        WHERE ${departing} AND COALESCE(${stuck}, false))`,
+    mounts: fromWriters(sql`NOT COALESCE(${stuck}, false)`),
+    stuck: fromWriters(sql`COALESCE(${stuck}, false)`),
     // A node replica closing (its last attachment left): its final commit
     // is a whole-volume writer's last data.
     replicas: sql`(SELECT COALESCE(array_agg(r.id), '{}') FROM volume_node_replicas r
