@@ -1,0 +1,82 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "resident-start-terminal-wave",
+  "pr": 3321,
+  "commit": "ab4c866ee2b2f0d26c8248e4a45d8dc2068c367b",
+  "claim": "Unmounted resident START publishes behind its durable claim: database and pre-enqueue round trips 3 to 2; all other default scenarios hold.",
+  "metrics": [
+    {
+      "name": "start_db_rt",
+      "unit": "round trips",
+      "before": 3,
+      "after": 2,
+      "n_before": 1,
+      "n_after": 1,
+      "where": "bench",
+      "source": "bash /workspace/bin/rt default: base 2ad5440e5e7ecd36d6c1b02984b1adeb5008856d run 20261113T104855-2ad5440e5e7e-2856; candidate ab4c866ee2b2f0d26c8248e4a45d8dc2068c367b run 20261113T103714-ab4c866ee2b2-13934. start_pre_enqueue_db_rt also 3 to 2; all other default/pre-enqueue counts unchanged."
+    }
+  ],
+  "tests": [
+    {
+      "id": "apps/api/src/sandboxStartTerminal.int.test.ts",
+      "kind": "integration",
+      "command": "cd apps/api && . /workspace/bin/env.sh && PGHOST=/var/run/postgresql PGUSER=kortix DATABASE_URL=postgres:///c_claim_tail_proof PT_DB_PREPARE=0 bun test src/sandboxStartTerminal.int.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "Copied the unchanged regression into base2ad5440e and ran it against real PostgreSQL: 1 pass, 4 fail. Expected fulfilled/rejected but Received undefined; command assertions Expected1/Received0. Candidate5pass including twenty same-box contenders."
+    },
+    {
+      "id": "apps/api/src/sandboxStartTerminalRetry.int.test.ts",
+      "kind": "integration",
+      "command": "cd apps/api && . /workspace/bin/env.sh && PGHOST=/var/run/postgresql PGUSER=kortix DATABASE_URL=postgres:///c_claim_tail_proof PT_DB_PREPARE=0 bun test src/sandboxStartTerminalRetry.int.test.ts src/sandboxStartTerminalRetrySafety.int.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "At3fda4b4b the deterministic one-shot55P03 regression failed Expected fulfilled/Received rejected; same frozen test passes after bounded retry3ddfa29a. Safety cases refuse changed claim token, deletion or policy; second lock refusal is bounded."
+    },
+    {
+      "id": "verify/giga/checks_resident_start.py::lifecycle.resident_terminal_start_cycles",
+      "kind": "giga",
+      "command": "bench giga-request lifecycle.resident_terminal_start_cycles ab4c866ee2b2f0d26c8248e4a45d8dc2068c367b; bench giga-status lifecycle.resident_terminal_start_cycles ab4c866ee2b2",
+      "result": "pass",
+      "fails_without_change": false
+    },
+    {
+      "id": "apps/api resident START claim/publication/atomic/held ownership suites and wake/phase source guards",
+      "kind": "integration",
+      "command": "cd apps/api && . /workspace/bin/env.sh && bunx tsc --noEmit; bun test src/sandboxStartClaim.int.test.ts src/sandboxStartTerminal.int.test.ts src/sandboxStartTerminalPublish.int.test.ts src/api/sandboxes.start-atomic.int.test.ts src/hostCommandPolicy.atomic-held-tail.int.test.ts src/commandWakeCoverage.test.ts src/createPhaseClock.test.ts",
+      "result": "pass",
+      "fails_without_change": false
+    }
+  ],
+  "eval": [
+    {
+      "kind": "bench",
+      "commit": "ab4c866ee2b2f0d26c8248e4a45d8dc2068c367b",
+      "result": "pass",
+      "detail": "Full-default official RT: START3 to2, mountedSTART3, GET1, LIST1, DELETE3 unchanged; all CREATE/default pre-enqueue counts unchanged. Real-PG matrix73pass per pool1/2 x preparedON/OFF on3ddfa29a. After main merge84pass400assertions and typecheck pass. Base and candidate both report identical five unrelated source-guard failures; no added failures. Host/guest trees unchanged.",
+      "source": "bench log 20261113T104855-2ad5440e5e7e-2856; bench log 20261113T103714-ab4c866ee2b2-13934"
+    },
+    {
+      "kind": "giga",
+      "commit": "ab4c866ee2b2f0d26c8248e4a45d8dc2068c367b",
+      "result": "pass",
+      "detail": "Development lifecycle.resident_terminal_start_cycles PASS14.0s. Two stopped resident cycles preserve durable bytes, frozen guest, response identity and GET state. Dev runs main, so this proves the committed test/public contract, not candidate deployment.",
+      "source": "bench giga-status lifecycle.resident_terminal_start_cycles ab4c866ee2b2; giga run 20261113T104010-cbd2bf"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "Candidate-deployed live latency and full release gate",
+      "why": "Development runs main; deterministic RT measures candidate dependency count. Cloud-ships and release lane own candidate deployment and merge; no production access."
+    },
+    {
+      "what": "All-source-guard clean baseline",
+      "why": "Base and candidate both fail admin-ui/config.policy/dashboard-ui/exec.timeoutcap/sweepChunkedReach. Fresh official full-default runs reproduce the same five failures; no START-attributable guard regression."
+    }
+  ],
+  "rollback": "Revert this PR squash commit; removes resident terminal publication and bounded55P03 retry. No schema or configuration changes.",
+  "links": [
+    "verify/giga/checks_resident_start.py",
+    "apps/api/src/sandboxStartTerminalRetrySafety.int.test.ts"
+  ]
+}
