@@ -90,7 +90,7 @@ test('the create transaction opts into vsock-collision retries', () => {
   // pre-COMMIT connection failures remain retryable after that classification.
   const retry = SBX.match(/alsoRetry: \(e\) => \{([\s\S]*?)\n    \} \}/)?.[1];
   expect(retry).toBeDefined();
-  expect(retry!).toContain("terminalGates && e?.code === 'PTA01'");
+  expect(retry!).toContain("terminalGates && (e?.code === 'PTA01' || e?.code === 'PTA04')");
   expect(retry!).toContain('return isVsockCidCollision(e) || (!spawnBodyDone && !spawnCommitDispatched && isTransientDbConnectionError(e))');
 });
 
