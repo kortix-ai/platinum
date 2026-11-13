@@ -93,7 +93,7 @@ import { brakeShed, shedRetryAfterSeconds, spreadRetryAfterSeconds } from '../sh
 import { cellRuntimeEnabled, cfgBool, cfgNumber, orgLimits, orgSpecLimits, rootDiskCapGb, orgPoolLimits, shouldSkipSpawnLock, sandboxSpecMin, K, billingSinks, orgMayUseRegion, orgMayUsePool, volLimits, volumesAvailable, orgVolumesEnabled, VOLUMES_UNAVAILABLE_MESSAGE, rootVolumeEnabled, exclusiveMountsEnabled, scratchDiskEnabled } from '../config';
 import { RUNTIMES, DEFAULT_RUNTIME, knownRuntime, runtimeAvailable } from '../runtimes';
 import { normalizePool, poolFallbackSchema, poolNameSchema, poolPlacementOf, poolTiers } from '../hostPools';
-import { rejectedCellEnvKeys, celldRefusedEnvKeys, cellTemplateRefusal, defaultCellTemplate, storageIsHostManaged, templateRefusesRemovedCelldEnv } from '../cellStorage';
+import { rejectedCellEnvKeys, celldRefusedEnvKeys, cellTemplateRefusal, defaultCellTemplate, storageIsHostManaged, templateRefusesRemovedCelldEnv, celldInternalPortRefusal, CELLD_INTERNAL_PORTS } from '../cellStorage';
 import { defaultImageSpec, defaultTemplateName, isDefaultTemplateRequest } from '../defaultTemplate';
 import { lookupTemplate } from '../templateLookup';
 import { lookupFreshTemplate, hasFreshTemplateObservation } from '../templateLookup';
@@ -3752,6 +3752,10 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     if (worker !== null && !storageIsHostManaged(runtime)) {
       return c.json({ error: `worker is only meaningful for runtimes that manage their own storage; runtime '${runtime}' does not`, code: 'worker_requires_cell', runtime }, 400);
     }
+    // Before anything is created: an inline expose of celld's internal
+    // listener is refused exactly as POST /:id/expose refuses it.
+    const internalPort = celldInternalPortRefusal(runtime, (raw.expose ?? []).map((e) => e.port));
+    if (internalPort) return c.json({ error: internalPort, code: 'celld_internal_port', runtime }, 400);
     // A runtime whose storage the HOST manages will not take storage settings
     // from the caller. Not a style rule: the runner reads its configuration
     // from the environment, so one of these entries is an instruction to ignore
@@ -10938,6 +10942,14 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     const sbx = await sandboxRunningRowById(auth, id);
     if (!sbx || sbx.deletedAt) return err(c, 404, 'sandbox_not_found', 'sandbox not found');
     if (sbx.state !== 'running') return c.json({ error: 'sandbox not running', code: 'sandbox_not_running' }, 409);
+    // celld's internal listener on a cell is never published. The runtime is
+    // read only for those two ports, so the narrow row every re-expose reads
+    // (~10/s on prod, pinned by expose.egress.int.test.ts) stays as it is.
+    if (CELLD_INTERNAL_PORTS.has(body.port)) {
+      const [rt] = await db.select({ runtime: sandboxes.runtime }).from(sandboxes).where(eq(sandboxes.id, id)).limit(1);
+      const internalPort = celldInternalPortRefusal(rt?.runtime, [body.port]);
+      if (internalPort) return err(c, 400, 'celld_internal_port', internalPort);
+    }
 
     let out: ExposedPort;
     let unchanged: boolean;
