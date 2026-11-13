@@ -10,8 +10,7 @@ import { notFound } from 'next/navigation';
 import { after } from 'next/server';
 import '../../_landing/landing.css';
 import './cm.css';
-import LandingAside from '../../_landing/landing-aside';
-import RightPane from '../../_landing/right-pane';
+import PtLogo from '@/components/pt-logo';
 import InstallCode from '../../_landing/install-code';
 import { highlight } from '../../_landing/highlight';
 import { SNIPPETS, type Tab } from '../../_landing/snippets';
@@ -57,12 +56,14 @@ export default async function CmPage({ params }: { params: Promise<{ id: string 
   ) as Record<Tab, string>;
 
   return (
-    <div className="landing-root pt-cm" style={{ display: 'flex', height: '100vh', overflow: 'hidden' }}>
-      <LandingAside />
-      <RightPane
-        tabs={[{ id: 'card', label: `For ${link.label}` }, { id: 'start', label: 'Start' }, { id: 'docs', label: 'Docs', href: '/docs' }]}
-      >
-        <section id="card" className="px-6 sm:px-10 lg:px-14 py-16" style={{ scrollMarginTop: 60 }}>
+    <div className="landing-root pt-cm">
+      <header className="pt-cm-top">
+        <a href="/" style={{ color: 'var(--pt-100)' }} aria-label="Platinum home">
+          <PtLogo />
+        </a>
+      </header>
+      <main className="pt-cm-col">
+        <section className="pt-cm-sec">
           <div className="pt-band">
             <span className="pt-label">For {link.label}</span>
           </div>
@@ -86,21 +87,20 @@ export default async function CmPage({ params }: { params: Promise<{ id: string 
           </div>
         </section>
 
-        <section id="start" className="px-6 sm:px-10 lg:px-14 py-16 pt-frame-t" style={{ scrollMarginTop: 60 }}>
+        <section className="pt-cm-sec">
           <div className="pt-band">
             <span className="pt-label">Start on your own</span>
           </div>
-          <div className="pt-frame" style={{ maxWidth: 760 }}>
+          <div className="pt-frame">
             <InstallCode html={codeHtml} />
           </div>
           <a data-cm-choice="self" className="pt-cta-quiet pt-cm-dash" href={`/dashboard?ref=cm_${id}`}>Open the dashboard →</a>
         </section>
-
-        <footer className="px-6 sm:px-10 lg:px-14 py-8 pt-frame-t pt-cm-foot">
-          <a href="/privacy">Privacy</a>
-          <span>by Kortix</span>
-        </footer>
-      </RightPane>
+      </main>
+      <footer className="pt-cm-foot">
+        <a href="/privacy">Privacy</a>
+        <span>by Kortix</span>
+      </footer>
       <CmClient id={id} />
     </div>
   );

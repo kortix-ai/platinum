@@ -50,7 +50,7 @@ test('the page is noindex, opens on the card\'s headline, offers call or email, 
   assert.match(page, /\(link\.headline \?\? link\.offer\)\.split/);                 // the card's own headline, a line per sentence
   assert.match(page, /href=\{mailto\}>\s*<span className="pt-cm-act-t">Email us /);              // email is always a choice
   assert.match(page, /\{booking \? \(\s*<a data-cm-choice="book" className="pt-cm-act primary" href=\{booking\}>/);  // call only with a booking link
-  assert.match(page, /<LandingAside \/>/);                                                  // the homepage's own art panel
+  assert.doesNotMatch(page, /LandingAside|RightPane/);                                     // owner: one quiet column, nothing distracting
   assert.match(page, /<InstallCode html=\{codeHtml\} \/>/);                                 // the homepage's own quickstart block
   assert.match(page, /href=\{`\/dashboard\?ref=cm_\$\{id\}`\}>Open the dashboard →</);
   assert.match(client, /track\('qr_scan', \{ id \}\)/);

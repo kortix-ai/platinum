@@ -61,7 +61,7 @@ export default function InstallCode({ html }: { html: Record<Tab, string> }) {
           <button
             key={t.id}
             onClick={() => { setActive(t.id); setCopied(false); }}
-            className="px-4 py-2.5 text-[11px] tracking-[0.16em] uppercase transition-colors inline-flex items-center gap-2"
+            className="pt-code-tab px-4 py-2.5 text-[11px] tracking-[0.16em] uppercase transition-colors inline-flex items-center gap-2"
             style={{
               color: active === t.id ? 'var(--pt-100)' : 'var(--pt-500)',
               borderBottom: active === t.id ? '1px solid var(--pt-100)' : '1px solid transparent',

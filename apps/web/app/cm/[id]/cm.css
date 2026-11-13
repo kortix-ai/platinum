@@ -1,9 +1,16 @@
-/* platinum.dev/cm/<id>: a card's page in the landing's own language: the homepage's art panel (landing-aside.tsx),
-   its right pane, README band, h1, body and code block. Only the action cells and the footer are styled here, from
-   the landing tokens (--pt-*, --pt-hair). Square, like the rest of the site. */
+/* platinum.dev/cm/<id>: a card's page in the landing's own language (README band, h1, body, code block, tokens
+   --pt-*, --pt-hair; square like the rest of the site), on one quiet column: owner, "nothing distracting".
+   Only the column, the action cells and the footer are styled here. */
+.landing-root.pt-cm { min-height: 100svh; display: flex; flex-direction: column; background: var(--pt-950); }
+.landing-root .pt-cm-top, .landing-root .pt-cm-col, .landing-root .pt-cm-foot {
+  width: 100%; max-width: 768px; margin: 0 auto; padding-left: 24px; padding-right: 24px;
+}
+.landing-root .pt-cm-top { height: 60px; display: flex; align-items: center; }
+.landing-root .pt-cm-col { flex: 1 0 auto; padding-top: 48px; padding-bottom: 32px; }
+.landing-root .pt-cm-sec + .pt-cm-sec { margin-top: 72px; }
 .landing-root .pt-cm-h1 span { text-wrap: balance; }   /* "Your longest / Function call.", never a lone "call." */
 .landing-root .pt-cm-h1.long { font-size: clamp(30px, 4.2vw, 52px); }
-.landing-root .pt-cm-actions { display: grid; grid-template-columns: 1fr; gap: 12px; max-width: 760px; }
+.landing-root .pt-cm-actions { display: grid; grid-template-columns: 1fr; gap: 12px; }
 @media (min-width: 768px) { .landing-root .pt-cm-actions:has(> :nth-child(2)) { grid-template-columns: 1fr 1fr; } }
 .landing-root .pt-cm-act {
   display: grid; gap: 8px; align-content: center; min-height: 72px; padding: 16px 22px;
@@ -25,7 +32,8 @@
 }
 .landing-root .pt-cm-dash { display: inline-block; margin-top: 24px; }
 .landing-root .pt-cm-foot {
-  display: flex; align-items: center; justify-content: space-between; gap: 16px;
+  display: flex; align-items: center; justify-content: space-between; gap: 16px; padding-top: 24px; padding-bottom: 32px;
+  border-top: var(--pt-hair);
   font-family: var(--font-mono), 'JetBrains Mono', ui-monospace, Menlo, monospace;
   font-size: 11px; letter-spacing: .18em; text-transform: uppercase; color: var(--pt-400);
 }
