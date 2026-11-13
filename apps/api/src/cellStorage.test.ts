@@ -121,7 +121,7 @@ test('the removed list matches the pinned celld exactly', async () => {
 
 test('the refusal follows the celld the template pins: 0.3.0 still reads CELLD_VAR_*, 0.5+ stops on it', async () => {
   const spec = await Bun.file(new URL('../../../infra/celld/pt-celld.spec.json', import.meta.url)).json();
-  expect(templateCelldVersion(spec)).toEqual([0, 6, 2]);
+  expect(templateCelldVersion(spec)).toEqual([0, 6, 3]);
   expect(templateRefusesRemovedCelldEnv(spec)).toBe(true);
   // The v0.3.0 spec as dev's kortix-pi-cell cells were built from it.
   const old = { steps: [{ op: 'run', cmd: 'set -eu; V=v0.3.0; SHA=25385ab5; curl …; celld --version | grep -qx "celld 0.3.0"' }] };
