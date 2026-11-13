@@ -11,7 +11,7 @@ LIB = pathlib.Path(__file__).resolve().parents[2] / "apps/web/lib/cm-links.ts"
 GOOD = ('<meta name="robots" content="noindex, nofollow"/><h1><span>Your AI Assistant’s sandboxes.</span><span>35% less per hour.</span></h1>'
         '<p>The sandbox your AI Assistant runs on Daytona, for <strong>35%</strong> less than Daytona’s on-demand list. Two environment variables and one template to try it.</p>'
         '<a data-cm-choice="email" class="pt-cm-act" href="mailto:hello@platinum.dev?subject=n8n%20%C3%97%20Platinum&amp;body=x"><span class="pt-cm-act-t">Email us <span aria-hidden="true">→</span></span></a>'
-        '<a data-cm-choice="self" class="pt-cm-dash" href="/dashboard?ref=cm_gs9yr6">Open the dashboard →</a>'
+        '<a class="pt-cm-dash" href="/dashboard?ref=cm_gs9yr6">Open the dashboard →</a>'
         '<footer><a href="/privacy">Privacy</a></footer>')
 
 
