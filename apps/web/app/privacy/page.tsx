@@ -1,5 +1,6 @@
 import type { Metadata } from 'next';
 import { LegalShell } from '../_legal/legal-shell';
+import { AUTOMATION_POLICY } from '@/lib/agent-discovery';
 
 export const metadata: Metadata = {
   title: 'Privacy Policy — Platinum',
@@ -26,7 +27,7 @@ export default function PrivacyPage() {
       <ul>
         <li><strong>Usage &amp; API logs</strong> — requests to the Service, including timestamps, endpoints, sandbox and resource identifiers, and outcomes.</li>
         <li><strong>Device &amp; connection</strong> — IP address, browser/agent, and similar technical data.</li>
-        <li><strong>Raw User-Agent headers</strong> — we retain the complete User-Agent request header from website page/public-resource and API traffic for operational observability, not just traffic identified as automated. Identical website headers may be coalesced within a short interval; these observations are not a total request counter. Framework static bundles and image optimization requests are excluded from website reporting. Website collection sends only that header to our API, without the request's cookies, authorization, URL, or IP address. Any public operator contact you voluntarily include is retained as part of the raw header; no email extraction is performed. Identification and contact disclosure are optional. Include only public contact information you are authorized to share, never private account details. See our <a href="/automation.md">automation guidance</a>.</li>
+        <li><strong>Raw User-Agent headers</strong> — we retain the complete User-Agent request header from website page/public-resource and API traffic for operational observability, not just traffic identified as automated. Identical website headers may be coalesced within a short interval; these observations are not a total request counter. Framework static bundles and image optimization requests are excluded from website reporting. Website collection sends only that header to our API, without the request's cookies, authorization, URL, or IP address. Operator contact details in the header are retained as part of the raw value; no email extraction is performed. {AUTOMATION_POLICY} See our <a href="/automation.md">automation policy</a>. Never include credentials, tokens, or private account data in this header.</li>
         <li><strong>Audit events</strong> — security-relevant actions (for example, key creation, sign-ins, and administrative changes) recorded to operate and secure the Service.</li>
         <li><strong>Analytics</strong> — aggregate, privacy-preserving website analytics.</li>
       </ul>

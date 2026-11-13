@@ -120,13 +120,24 @@ export function requestPoolMax(): number {
  * the pool first and finishes what it has in flight, so nothing is lost
  * (db/lifetimeRetire.int.test.ts).
  *
+ * The edge closes busy connections SOONER now, and sooner the busier they are:
+ * on 2026-11-11 the connections under the 1,215 statements it caught in 6 hours
+ * ([db.dropped]/[db.unsent] age_s) were p10 68 s, p50 97 s, p90 124 s old, 85%
+ * of them before this client's old 120-150 s retirement, and by hour p50 fell
+ * from 114-119 s at night to 90-93 s at the 10-11Z peak (373 caught an hour).
+ * A volume limit, not an age: a retirement must come before most busy
+ * connections reach it. 42-70 s puts 87% of those closes past it.
+ *
  * Each slot draws its own value, so a pool born in one burst does not retire in
- * one burst. PT_DB_REQUEST_LIFETIME_S sets the top of the range; 0 turns it off.
- * This churn replaces the edge's: 120 s across every pool fragmented the allocator
- * in August (client.ts), but on 2026-11-06 rss peaked at 0.92 GB with these
- * connections already living about 200 s and the driver opening 16 a minute.
+ * one burst (a 28 s spread). PT_DB_REQUEST_LIFETIME_S sets the top of the range;
+ * 0 turns it off. This churn replaces the edge's: 120 s across every pool
+ * fragmented the allocator in August (client.ts), but on 2026-11-06 rss peaked at
+ * 0.92 GB with these connections already living about 200 s and the driver
+ * opening 16 a minute, and on 2026-11-11 the edge's own closes already added
+ * 10-20 opens a minute at the peak: retiring first changes how they end, abruptly
+ * with statements on the wire or after draining, more than how many there are.
  */
-export const REQUEST_LIFETIME_TOP_S = 150;
+export const REQUEST_LIFETIME_TOP_S = 70;
 export function requestLifetimeS(
   env: Record<string, string | undefined> = process.env,
   random: () => number = Math.random,
@@ -134,5 +145,5 @@ export function requestLifetimeS(
   const raw = env.PT_DB_REQUEST_LIFETIME_S;
   const top = raw === undefined || raw.trim() === '' ? REQUEST_LIFETIME_TOP_S : Number(raw);
   if (!Number.isFinite(top) || top <= 0) return null;
-  return top * (0.8 + 0.2 * random());
+  return top * (0.6 + 0.4 * random());
 }

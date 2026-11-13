@@ -1,0 +1,102 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "expose-own-write-budget",
+  "pr": 3254,
+  "commit": "7b1a720ebf2d9b92f95e547b864f432a6d46187e",
+  "claim": "Expose and unexpose draw from their own per-org bucket: after 5 s of exposes at 60/s an org still gets 60 of 60 stops admitted, up from 1 of 60.",
+  "metrics": [
+    {
+      "name": "stops admitted right after 300 exposes at 60/s for 5 s, one org, default 20/s burst 60",
+      "unit": "stops",
+      "before": 1,
+      "after": 60,
+      "n": 60,
+      "where": "local",
+      "source": "cd apps/api && bun /tmp/exposemeasure/m.ts (drives orgWriteDecision: 300 POST /v1/sandboxes/sbx_x/expose at 60/s, then 60 POST /stop at t+5 s); before = same script with the `return 'expose'` line of writeClass removed"
+    },
+    {
+      "name": "exposes refused in the same 300-expose run",
+      "unit": "requests",
+      "before": 141,
+      "after": 141,
+      "n": 300,
+      "where": "local",
+      "source": "cd apps/api && bun /tmp/exposemeasure/m.ts, same two runs as above: the expose rate stays the mutation rate"
+    },
+    {
+      "name": "429s of 500 exposes plus one stop sent at once, all bucket org_expose; the stop answered 200",
+      "unit": "refusals",
+      "after": 61,
+      "n": 501,
+      "where": "bench",
+      "source": "test rig running volgap/integration at 32235b1ab482: 500 concurrent POST /v1/sandboxes/:id/expose and one POST /v1/sandboxes/:id/stop with the org API key; count of 429 answers and their bucket field"
+    }
+  ],
+  "tests": [
+    {
+      "id": "apps/api/src/writeLimit.test.ts: an expose burst no longer starves stops, and exposes keep the mutation rate",
+      "kind": "unit",
+      "command": "cd apps/api && bun test src/writeLimit.test.ts src/orgMutationLimit.test.ts (22 pass, 0 fail)",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with the `return 'expose'` line of writeClass removed: expect(orgExposeDenied()).toBe(refused) failed, Expected: 141, Received: 0, because every expose drew from the org_mutation bucket"
+    },
+    {
+      "id": "apps/api/src/audit.test.ts",
+      "kind": "unit",
+      "command": "cd apps/api && bun test src/audit.test.ts (27 pass, 0 fail)",
+      "result": "pass",
+      "fails_without_change": false
+    },
+    {
+      "id": "verify/giga unit suite (checks registry imports the new check)",
+      "kind": "unit",
+      "command": "cd verify/giga && python3 -m pytest -q -x . (708 passed, 5 skipped)",
+      "result": "pass",
+      "fails_without_change": false
+    },
+    {
+      "id": "verify/giga/checks_network.py::network.expose_burst_leaves_stop_admitted",
+      "kind": "giga",
+      "command": "GIGA_TARGETS=targets.json python3 verify/giga/giga.py run --target rig --check network.expose_burst_leaves_stop_admitted --parallel 1 (1 pass, 0 fail: 80 exposes admitted, 10 refused with bucket org_expose only, stop 200)",
+      "result": "pass",
+      "fails_without_change": false
+    }
+  ],
+  "eval": [
+    {
+      "kind": "ci",
+      "commit": "b98126b93b9127fb43f35d6fc4547b658369817b",
+      "detail": "Tests workflow on PR head b98126b9: every test lane passed; gate red only for the missing bench lane run",
+      "source": "gh pr checks 3254",
+      "result": "pass"
+    },
+    {
+      "kind": "giga",
+      "commit": "b98126b93b9127fb43f35d6fc4547b658369817b",
+      "result": "pass",
+      "detail": "network.expose_burst_leaves_stop_admitted: 1 pass, 0 fail on a test rig (control plane plus two hosts, real S3) running branch volgap/integration at 32235b1ab482, which contains this PR's commit b98126b9. 90 concurrent exposes: 80 admitted, 10 answered 429 bucket org_expose, the stop right after answered 200.",
+      "source": "python3 verify/giga/giga.py run --target rig --check network.expose_burst_leaves_stop_admitted --parallel 1 (check from branch head 35a5440f, run 20261111T232623-5e1b26)"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "live-dev eval and pre-prod gate run of this commit",
+      "why": "not deployed: the owner merges and deploys"
+    },
+    {
+      "what": "prod refusals by bucket before and after",
+      "why": "no queryable source for the weekly refusal counts was available here; measure platinum_ratelimit_denied_total by reason after deploy"
+    },
+    {
+      "what": "network.expose_burst_leaves_stop_admitted on the load lane",
+      "why": "ran on the test rig (eval above); the lane run of the PR head is submitted by the bench on its own"
+    }
+  ],
+  "rollback": "git revert the PR's commits (no migration, no config); expose and unexpose go back to drawing from org_mutation",
+  "links": [
+    "https://github.com/kortix-ai/platinum/pull/3254",
+    "apps/api/src/writeLimit.ts",
+    "verify/giga/checks_network.py"
+  ]
+}

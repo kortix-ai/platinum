@@ -83,3 +83,7 @@ file, where every scanner that does not read this config would find them.
 condition = "AND"
 commits = ["62b8d1940c24f555028086455280173c01436177"]
 regexes = ['''^-----BEGIN PRIVATE KEY-----\n[A-Za-z0-9+/=\n]+\n-----END PRIVATE KEY-----$''']
+
+[[allowlists]]
+description = "The public domain-separation label the edge's route-hint key is derived under (apps/edge/src/routeHint.ts ROUTE_HINT_LABEL, #3249). A fixed, published string, not a credential: the key is HMAC-SHA256 of this label keyed by EDGE_HMAC_SECRET."
+regexes = ['''^platinum-route-hint-v1$''']

@@ -1184,7 +1184,7 @@ export async function enqueueHostCommand<O extends string>(
  * returned pre-transition facts and the command have committed together.
  */
 export async function enqueueDeleteWithTombstone(
-  args: Omit<EnqueueIn<'sandbox.delete'>, 'hostId' | 'phase'> & { sandboxId: string; admission?: SQL },
+  args: Omit<EnqueueIn<'sandbox.delete'>, 'hostId' | 'phase'> & { sandboxId: string; admission?: SQL; billingFacts?: boolean },
   tx: PipelinedTx,
   tombstone: SQL,
 ): Promise<any[]> {
@@ -1213,9 +1213,14 @@ export async function enqueueDeleteWithTombstone(
     SELECT ${command.id}, s.host_id, s.id, ${command.op}, ${payload},
            ${command.status}, ${visibility}, ${command.maxAttempts}
       FROM ${sandboxes} s WHERE s.id = ${args.sandboxId} AND s.host_id IS NOT NULL ${fence}
-  `], { commit: true });
+  `, ...(args.billingFacts ? [sql`
+    SELECT 1 AS ok, billable_since,
+      EXISTS (SELECT 1 FROM volume_mounts m WHERE m.sandbox_id = s.id AND m.mount_path = '/') AS root_volume
+      FROM sandboxes s WHERE s.id = ${args.sandboxId}
+        AND current_setting('pt.delete_admitted', true) = ${args.sandboxId}
+  `] : [])], { commit: true });
   if (!args.admission) return results[0];
-  return [{ ...results[1][0], ...results[0][0] }];
+  return [{ ...results[1][0], ...results[0][0], ...(args.billingFacts ? { billing_alive: results[3] } : {}) }];
 }
 
 /**
@@ -1252,10 +1257,13 @@ export async function enqueueSpawnAndCommit(
  * enqueueHostCommand; a caller that returns without inserting leaves nothing
  * written and no rejection unhandled.
  */
-export function prepareHostCommand<O extends string>(argsIn: EnqueueIn<O>, opts: { readOnlyStart?: boolean; mountedStart?: boolean; residentReady?: ResidentReady } = {}) {
+export function prepareHostCommand<O extends string>(argsIn: EnqueueIn<O>, opts: { readOnlyStart?: boolean; mountedStart?: boolean; speculativeHeldStart?: boolean; residentReady?: ResidentReady; heldReady?: ResidentReady } = {}) {
   const args = argsIn as EnqueueArgs;
-  const snapshot = opts.residentReady;
-  if (snapshot && (args.op !== 'sandbox.start' || snapshot.hasLiveSecrets || snapshot.hasVolMounts || snapshot.hostId !== args.hostId)) throw new Error('invalid resident preparation');
+  const snapshot = opts.residentReady ?? opts.heldReady;
+  const atomicHeld = opts.heldReady;
+  if (atomicHeld && (opts.residentReady || !opts.readOnlyStart || args.visibilityTimeoutS !== undefined
+      || !args.payload || typeof args.payload !== 'object' || 'volMounts' in args.payload)) throw new Error('invalid atomic held caller');
+  if (snapshot && (args.op !== 'sandbox.start' || snapshot.hasLiveSecrets || (snapshot.hasVolMounts && !atomicHeld) || snapshot.hostId !== args.hostId)) throw new Error('invalid resident preparation');
   const buildArgs = snapshot ? { ...args,
     replayKnown: { ...snapshot, hasLiveSecrets: false, hasVolMounts: false },
     visibilityTimeoutS: startVisibilityTimeoutS(snapshot.diskGb),
@@ -1263,43 +1271,75 @@ export function prepareHostCommand<O extends string>(argsIn: EnqueueIn<O>, opts:
   } : args;
   if (opts.readOnlyStart && args.op !== 'sandbox.start') throw new Error('read-only preparation requires sandbox.start');
   if (opts.mountedStart && (opts.readOnlyStart || args.op !== 'sandbox.start' || args.replayKnown || args.createBootSnapshot)) throw new Error('mounted preparation requires a late sandbox.start');
+  if (opts.speculativeHeldStart && (!opts.readOnlyStart || args.op !== 'sandbox.start')) throw new Error('held speculation requires read-only start');
   // Early resident preparation may only READ. A concurrently attached volume
   // defers the entire build to admission rather than moving scratch or mounts
   // while capacity/ownership can still refuse this start.
   let heldStart: import('./vol/mounts').HeldStartRepoints | undefined;
-  const row = commandRow(buildArgs, undefined, opts.readOnlyStart, opts.mountedStart, (plan) => { heldStart = plan; });
+  let heldSnapshot: import('./vol/mounts').MountedStartContext | undefined;
+  const preparedAt = Date.now();
+  const row = atomicHeld ? (async (): Promise<CommandRow> => {
+    const mounts = await import('./vol/mounts');
+    const ctx = mounts.residentHeldStartContext(args.sandboxId!, atomicHeld);
+    if (!ctx) throw new Error('invalid held resident preparation');
+    heldSnapshot = ctx;
+    // All rows are held: no device descriptor, scratch write or metadata flush.
+    const vol = await mounts.volMountsForCommand(db, args.sandboxId!, args.hostId, args.op, true,
+      undefined, ctx, plan => { heldStart = plan; });
+    const replay = await withEgressReplay(db, buildArgs);
+    return { id: `cmd_${ulid()}`, hostId: args.hostId, sandboxId: args.sandboxId!, op: args.op,
+      payload: { ...(replay.payload as Record<string, unknown>), volMounts: [], volReportsInDone: true },
+      visibilityTimeoutS: startVisibilityTimeoutS(atomicHeld.diskGb) + (vol.hasRw ? VOL_FLUSH_EXTRA_S : 0),
+      status: 'pending', maxAttempts: args.maxAttempts ?? policyFor(args.op).maxAttempts };
+  })() : commandRow(buildArgs, undefined, opts.readOnlyStart, opts.mountedStart, (plan) => { heldStart = plan; },
+    opts.speculativeHeldStart ? (ctx) => { heldSnapshot = ctx; } : undefined);
   row.catch(() => {});
-  const ready = async () => (await row) ?? (await commandRow(args));
+  const rebuild = () => commandRow(args, undefined, false, !!opts.speculativeHeldStart, (plan) => { heldStart = plan; });
+  const ready = async () => (await row) ?? (await rebuild());
   return {
     insert: async () => {
-      const command = (await ready())!;
+      if (atomicHeld) throw new Error('atomic held preparation requires booking and claim');
+      // Unfenced callers cannot use a speculative snapshot.
+      await row;
+      if (opts.speculativeHeldStart) heldStart = undefined;
+      const command = opts.speculativeHeldStart ? await commandRow(args) : (await ready())!;
       // Ordinary prepared insert retains the pre-enqueue repoint contract.
       if (heldStart) await db.execute((await import('./vol/mounts')).heldStartRepointSQL(heldStart));
       return insertCommand(args, command);
     },
     insertStartIfClaim: async (claimWhere: SQL, reserve?: CapacityReservation): Promise<boolean> => {
       if (args.op !== 'sandbox.start' || !args.sandboxId) throw new Error('fenced enqueue requires a sandbox.start');
-      const command = (await ready())!;
+      if (atomicHeld && !reserve) throw new Error('atomic held preparation requires booking');
+      let command = (await ready())!;
+      if (heldSnapshot && !atomicHeld && Date.now() - preparedAt >= 100) {
+        heldSnapshot = undefined; heldStart = undefined;
+        command = (await rebuild())!;
+      }
       // The final claim and its command are ONE autocommitted statement. A
       // stale token or tombstone produces no command; an INSERT failure also
       // rolls back the claim refresh. No retry and no wake before durability.
-      const heldWrite = heldStart
-        ? (await import('./vol/mounts')).heldStartRepointSQL(heldStart, sql`EXISTS (SELECT 1 FROM claimed)`)
-        : null;
-      if (reserve && (!snapshot || heldStart)) throw new Error('atomic booking requires unmounted resident snapshot');
-      const booking = reserve ? (await import('./scheduler')).capacityReservationSQL(args.hostId, reserve, sql`EXISTS (SELECT 1 FROM eligible)`) : null;
-      const rows = await db.execute(sql`
-        WITH eligible AS (
-          SELECT id FROM ${sandboxes} WHERE id = ${args.sandboxId} AND ${claimWhere}
+      const publish = async (context?: import('./vol/mounts').MountedStartContext) => {
+        const mounts = heldStart || context ? await import('./vol/mounts') : null;
+        const heldWrite = heldStart ? mounts!.heldStartRepointSQL(heldStart, sql`EXISTS (SELECT 1 FROM claimed)`) : null;
+        if (reserve && (!snapshot || ((heldStart || context) && !atomicHeld))) throw new Error('atomic booking requires validated resident snapshot');
+        const booking = reserve ? (await import('./scheduler')).capacityReservationSQL(args.hostId, atomicHeld ? { ...reserve, minVolV: Math.max(reserve.minVolV ?? 0, (await import('./vol/meta')).VOL_V_INLINE_META) } : reserve, sql`EXISTS (SELECT 1 FROM eligible)`) : null;
+        return await db.execute(sql`
+        WITH ${context ? sql`held_owner AS MATERIALIZED (
+            SELECT ${atomicHeld ? sql`*` : sql`id`} FROM ${sandboxes} WHERE id = ${args.sandboxId} AND ${claimWhere} FOR UPDATE ${atomicHeld ? sql`NOWAIT` : sql``}
+          ), ${mounts!.heldStartSnapshotCTE(context, !!atomicHeld)},` : sql``} eligible AS (
+          SELECT id FROM ${atomicHeld ? sql`held_owner` : sql`${sandboxes}`} WHERE id = ${args.sandboxId} AND ${claimWhere}
+          ${context ? sql`AND (SELECT ok FROM held_valid)` : sql``}
           ${reserve ? sql`AND host_id = ${args.hostId}
             AND metadata IS NOT DISTINCT FROM ${JSON.stringify(snapshot!.metadata)}::jsonb
+            ${atomicHeld ? sql`AND secrets_epoch = ${atomicHeld.secretsEpoch}
+              AND NOT EXISTS (SELECT 1 FROM sandbox_scratch_disks WHERE id = ${args.sandboxId} AND state <> 'deleted')` : sql``}
             AND env_version = ${snapshot!.envVersion} AND cpu = ${snapshot!.cpu}
             AND ram_mb = ${snapshot!.ramMb} AND disk_gb = ${snapshot!.diskGb}
             AND coalesce(gpus, 0) = ${reserve.gpus ?? 0}
             AND vsock_cid IS NOT DISTINCT FROM ${snapshot!.vsockCid}
-            AND NOT EXISTS (SELECT 1 FROM volume_mounts WHERE sandbox_id = ${args.sandboxId} AND unmounted_at IS NULL)
+            ${atomicHeld ? sql`` : sql`AND NOT EXISTS (SELECT 1 FROM volume_mounts WHERE sandbox_id = ${args.sandboxId} AND unmounted_at IS NULL)`}
             AND NOT EXISTS (SELECT 1 FROM sandbox_secret_bindings WHERE sandbox_id = ${args.sandboxId} AND revoked_at IS NULL)` : sql``}
-          FOR UPDATE
+          ${atomicHeld ? sql`` : sql`FOR UPDATE`}
         )
         ${reserve ? sql`, booked AS (${booking!})` : sql``}
         , claimed AS (
@@ -1308,13 +1348,34 @@ export function prepareHostCommand<O extends string>(argsIn: EnqueueIn<O>, opts:
           RETURNING id
         )
         ${heldWrite ? sql`, held_repointed AS (${heldWrite})` : sql``}
+        , inserted AS (
         INSERT INTO ${hostCommands} (id, host_id, sandbox_id, op, payload, status, visibility_timeout_s, max_attempts)
         SELECT ${command.id}, ${command.hostId}, c.id, ${command.op},
                ${JSON.stringify(command.payload)}::jsonb, ${command.status},
                ${command.visibilityTimeoutS}, ${command.maxAttempts}
           FROM claimed c
         RETURNING id
-      `) as Array<{ id: string }>;
+        ) SELECT id, false AS stale FROM inserted
+        ${context ? sql`UNION ALL SELECT NULL, true WHERE EXISTS (SELECT 1 FROM held_owner) AND NOT (SELECT ok FROM held_valid)` : sql``}
+      `) as Array<{ id: string | null; stale: boolean }>;
+      };
+      let rows: Array<{ id: string | null; stale: boolean }>;
+      try { rows = await publish(heldSnapshot); }
+      catch (e: any) {
+        // A blocked owner/mount could leave the statement snapshot behind a
+        // newly committed attach/policy edit. Never wait and reuse it. NOWAIT
+        // loses only this optimization; the ordinary ordered path retries.
+        if (atomicHeld && e?.code === '55P03') return false;
+        throw e;
+      }
+      if (atomicHeld && (!rows.length || rows[0]?.stale)) return false;
+      if (rows[0]?.stale) {
+        // A read-only snapshot lost its race. No claim, repoint or command was
+        // written; rebuild only now, with admission already owned.
+        heldStart = undefined;
+        command = (await commandRow(args, undefined, false, true, (plan) => { heldStart = plan; }))!;
+        rows = await publish();
+      }
       if (!rows.length) return false;
       wakeHost(args.hostId);
       return true;
@@ -1326,8 +1387,8 @@ type CommandRow = { id: string; hostId: string; sandboxId: string | null; op: st
 
 /** The row enqueueHostCommand inserts, with the reads it takes to build it. */
 async function commandRow(args: EnqueueArgs, tx?: any): Promise<CommandRow>;
-async function commandRow(args: EnqueueArgs, tx: any, readOnlyStart: boolean | undefined, mountedStart?: boolean, deferHeldStart?: (plan: import('./vol/mounts').HeldStartRepoints) => void): Promise<CommandRow | null>;
-async function commandRow(args: EnqueueArgs, tx?: any, readOnlyStart = false, mountedStart = false, deferHeldStart?: (plan: import('./vol/mounts').HeldStartRepoints) => void): Promise<CommandRow | null> {
+async function commandRow(args: EnqueueArgs, tx: any, readOnlyStart: boolean | undefined, mountedStart?: boolean, deferHeldStart?: (plan: import('./vol/mounts').HeldStartRepoints) => void, speculativeHeld?: (ctx: import('./vol/mounts').MountedStartContext) => void): Promise<CommandRow | null>;
+async function commandRow(args: EnqueueArgs, tx?: any, readOnlyStart = false, mountedStart = false, deferHeldStart?: (plan: import('./vol/mounts').HeldStartRepoints) => void, speculativeHeld?: (ctx: import('./vol/mounts').MountedStartContext) => void): Promise<CommandRow | null> {
   const id = `cmd_${ulid()}`;
   const policy = policyFor(args.op);
   const dbOrTx = tx ?? db;
@@ -1346,16 +1407,21 @@ async function commandRow(args: EnqueueArgs, tx?: any, readOnlyStart = false, mo
     const t = performance.now();
     return p.then((v) => { args.phase!(name, performance.now() - t); return v; });
   };
-  // Only a late mounted START may combine replay with the lock-taking boot
-  // read. Never run this while capacity/admission can still discard it.
-  const startContextP = mountedStart && args.sandboxId
-    ? import('./vol/mounts').then((m) => m.mountedStartContext(dbOrTx, args.sandboxId!, args.hostId)) : null;
+  // Late mounted START takes the ordinary boot locks. Early held speculation
+  // shares its read but explicitly disables locks and rejects device work.
+  const startContextP = (mountedStart || speculativeHeld) && args.sandboxId
+    ? import('./vol/mounts').then((m) => m.mountedStartContext(dbOrTx, args.sandboxId!, args.hostId, !!speculativeHeld)) : null;
   const replayP = startContextP
     ? startContextP.then((ctx) => withEgressReplay(dbOrTx, args, { row: ctx.data.startReplay }))
     : withEgressReplay(dbOrTx, args);
   const sizedEarly = sizeNeeded && !tx ? sizeAwareVisibilityS(dbOrTx, args.sandboxId!, args.op) : null;
   const replay = await replayP;
-  if (readOnlyStart && replay.volMounts) return null;
+  if (readOnlyStart && replay.volMounts) {
+    if (!speculativeHeld || !startContextP) return null;
+    const ctx = await startContextP;
+    if (!(await import('./vol/mounts')).canSpeculateHeldStart(ctx)) return null;
+    speculativeHeld(ctx);
+  }
   args.phase?.('enq_replay', performance.now() - t0);
   // Scratch disk (scratchDisk.ts): a boot of a sandbox that has one carries
   // `scratch: {sizeGb}` so the host makes (or keeps) the file and attaches it,

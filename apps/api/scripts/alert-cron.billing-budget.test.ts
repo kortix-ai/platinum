@@ -21,7 +21,7 @@ const zero = {
   fleetSlots: Number.POSITIVE_INFINITY, failedBuilds: 0, staleBackups: 0, restorableDestroyed: 0,
   diskDaysToValve: Number.POSITIVE_INFINITY, cutoverUncoveredRows: 0, cutoverStraddling: 0,
   segmentInvariantBreaches: 0, writerFenceHits: 0, fenceMissing: 0,
-  billingSampleCeilingPct: 0, billingUnsettledSec: 0,
+  billingSampleCeilingPct: 0, billingUnsettledSec: 0, billingUnsettledComputeSec: 0, billingUnsettledStorageSec: 0,
 } as unknown as Metrics;
 
 const keys = (m: Partial<Metrics>) => evaluate({ ...zero, ...m } as Metrics, cfg).map((a) => a.key);
