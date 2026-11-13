@@ -1,5 +1,5 @@
 // platinum.dev/cm/<id>, rendered: where the card comes from (the API, else the printed
-// table, else the 404), what the page offers with and without CM_BOOKING_URL, and the
+// table, else the 404), what the page offers (and how CM_BOOKING_URL changes it), and the
 // scan record it sends after the response. The page runs for real; only the request
 // (next/headers), after() (next/server) and the network (fetch) are stand-ins.
 import { afterEach, beforeEach, expect, mock, test } from 'bun:test';
@@ -50,44 +50,53 @@ afterEach(() => {
   }
 });
 
+// A server render has no window; another test file in the same run may leave a DOM global behind, and
+// next/image then resolves its src against that window's location.
 async function render(id) {
-  const html = renderToStaticMarkup(await CmPage({ params: Promise.resolve({ id }) }));
+  const w = globalThis.window;
+  delete globalThis.window;
+  let html;
+  try {
+    html = renderToStaticMarkup(await CmPage({ params: Promise.resolve({ id }) }));
+  } finally {
+    if (w !== undefined) globalThis.window = w;
+  }
   await Promise.all(later.splice(0).map((fn) => fn()));
   return html;
 }
 const scans = () => calls.filter((c) => c.method === 'POST' && c.url.endsWith('/scan'));
 const notFound = (p) => p.then(() => 'rendered', (e) => String(e?.digest ?? e?.message));
 
-test('env unset: the page is exactly as before, self-serve first and the reply link second', async () => {
+test('a printed card: its headline and line, Book a call and Email us, then the quickstart and the dashboard', async () => {
   const html = await render(PRINTED);
-  expect(html).toContain(CM_LINKS[PRINTED].offer.replace(/'/g, '&#x27;'));
-  expect(html).toContain('<a class="pt-btn-primary" href="/dashboard?ref=cm_gs9yr6">Start on your own</a>');
-  expect(html).toContain('href="mailto:hello@platinum.dev?subject=n8n%20%C3%97%20Platinum');
-  expect(html).toContain('>Or reply to us</a>');
-  expect(html).toContain('This link is unique to your card: we record that it was opened, nothing else.');
-  expect(html).not.toContain('Book a call');
-  expect(html).not.toContain('data-cm-choice');
+  expect(html).toContain('>For n8n</span>');
+  expect(html).toContain('Your AI Assistant’s sandboxes.</span>');
+  expect(html).toContain('less than Daytona’s on-demand list');
+  // The booking page comes from copy.md (lib/cm-links.ts CM_BOOKING) when CM_BOOKING_URL is unset.
+  expect(html).toContain('<a data-cm-choice="book" class="pt-cm-act primary" href="https://cal.com/vukasin-kubet-zyw2ws/platinum-intro?utm_source=card&amp;utm_content=cm_gs9yr6">');
+  expect(html).toContain('<a data-cm-choice="email" class="pt-cm-act" href="mailto:hello@platinum.dev?subject=n8n%20%C3%97%20Platinum');
+  expect(html).toContain('>Or start on your own</p><div class="pt-frame">');
+  expect(html).toContain('<a data-cm-choice="self" class="pt-cta-quiet pt-cm-dash" href="/dashboard?ref=cm_gs9yr6">Open the dashboard →</a>');
+  expect(html).toContain('<a href="/privacy">Privacy</a>');
+  expect(html).not.toContain('This link is unique');
+  expect(html).not.toContain('http-equiv="refresh"');
+  const at = (s) => html.indexOf(s);
+  expect(at('data-cm-choice="book"')).toBeLessThan(at('data-cm-choice="email"'));
+  expect(at('data-cm-choice="email"')).toBeLessThan(at('Or start on your own'));
+  expect(at('Or start on your own')).toBeLessThan(at('Open the dashboard'));
 });
 
-test('env set: two clear choices, Book a call and Email us, and Start on your own quieter below', async () => {
+test('CM_BOOKING_URL overrides the printed booking page', async () => {
   process.env.CM_BOOKING_URL = BOOKING;
   const html = await render(PRINTED);
-  expect(html).toContain(`<a data-cm-choice="book" class="pt-btn-primary" href="${BOOKING}?utm_content=cm_gs9yr6">Book a call</a>`);
-  expect(html).toMatch(/<a data-cm-choice="email" class="pt-btn-secondary" href="mailto:hello@platinum\.dev\?subject=n8n%20%C3%97%20Platinum&amp;body=[^"]+">Email us<\/a>/);
-  expect(html).toContain('<a data-cm-choice="self" class="pt-cm-alt" href="/dashboard?ref=cm_gs9yr6">Start on your own</a>');
-  expect(html).toContain('we record that it was opened and which option you picked, nothing else.');
-  expect(html).not.toContain('Or reply to us');
-  expect(html).not.toContain('pt-btn-primary" href="/dashboard');
-  // The booking link comes first, then the reply, then self-serve.
-  expect(html.indexOf('Book a call')).toBeLessThan(html.indexOf('Email us'));
-  expect(html.indexOf('Email us')).toBeLessThan(html.indexOf('Start on your own'));
+  expect(html).toContain(`<a data-cm-choice="book" class="pt-cm-act primary" href="${BOOKING}?utm_source=card&amp;utm_content=cm_gs9yr6">`);
 });
 
-test('a booking URL that is not https is ignored: the page renders as with env unset', async () => {
+test('a booking URL that is not https is ignored: no call cell, Email us becomes the filled one', async () => {
   for (const bad of ['http://calendly.com/x', 'javascript:alert(1)', 'calendly.com/x', '   ', 'https://user:pw@calendly.com/x']) {
     process.env.CM_BOOKING_URL = bad;
     const html = await render(PRINTED);
-    expect(`${bad} ${html.includes('Book a call')} ${html.includes('>Or reply to us</a>')}`).toBe(`${bad} false true`);
+    expect(`${bad} ${html.includes('data-cm-choice="book"')} ${html.includes('class="pt-cm-act primary" href="mailto:')}`).toBe(`${bad} false true`);
   }
 });
 
@@ -116,7 +125,7 @@ test('a printed card the API has no row for, or cannot answer, falls back to the
   ]) {
     api = down;
     const html = await render(PRINTED);
-    expect(html).toContain('>Start on your own</a>');
+    expect(html).toContain('>Open the dashboard →</a>');
     expect(html).toContain('subject=n8n%20%C3%97%20Platinum');
   }
   // The printed card is not in the API, so its opens are not recorded there.

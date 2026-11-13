@@ -47,7 +47,8 @@ export async function fetchCardLink(id: string, opts: Opts = {}): Promise<CmLink
 export async function resolveCmLink(id: string, opts: Opts = {}): Promise<ResolvedCard | null> {
   if (!CM_ID_RE.test(id)) return null;
   const api = await fetchCardLink(id, opts);
-  if (api) return { link: api, source: 'api' };
   const printed = cmLink(id);
+  // The API row has no headline: a printed card keeps the headline its front carries (lib/cm-links.ts).
+  if (api) return { link: printed?.headline ? { ...api, headline: printed.headline } : api, source: 'api' };
   return printed ? { link: printed, source: 'printed' } : null;
 }

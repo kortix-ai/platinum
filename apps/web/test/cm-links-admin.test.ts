@@ -16,14 +16,13 @@ const IPHONE = 'Mozilla/5.0 (iPhone; CPU iPhone OS 18_1 like Mac OS X) AppleWebK
 const stub = (r: () => Response) => (async () => r()) as unknown as typeof fetch;
 
 test('the booking link is https only, from config, and carries the card id', () => {
-  assert.equal(cmBookingUrl('gs9yr6', undefined), null);
   assert.equal(cmBookingUrl('gs9yr6', ''), null);
   assert.equal(cmBookingUrl('gs9yr6', 'http://calendly.com/x'), null);
   assert.equal(cmBookingUrl('gs9yr6', 'javascript:alert(1)'), null);
   assert.equal(cmBookingUrl('gs9yr6', 'not a url'), null);
-  assert.equal(cmBookingUrl('gs9yr6', 'https://calendly.com/pt/intro'), 'https://calendly.com/pt/intro?utm_content=cm_gs9yr6');
-  assert.equal(cmBookingUrl('gs9yr6', 'https://calendly.com/pt/intro?month=2026-12'), 'https://calendly.com/pt/intro?month=2026-12&utm_content=cm_gs9yr6');
-  assert.equal(cmBookingUrl('gs9yr6', 'https://calendly.com/pt/intro?utm_content=x'), 'https://calendly.com/pt/intro?utm_content=x');
+  assert.equal(cmBookingUrl('gs9yr6', 'https://calendly.com/pt/intro'), 'https://calendly.com/pt/intro?utm_source=card&utm_content=cm_gs9yr6');
+  assert.equal(cmBookingUrl('gs9yr6', 'https://calendly.com/pt/intro?month=2026-12'), 'https://calendly.com/pt/intro?month=2026-12&utm_source=card&utm_content=cm_gs9yr6');
+  assert.equal(cmBookingUrl('gs9yr6', 'https://calendly.com/pt/intro?utm_content=x'), 'https://calendly.com/pt/intro?utm_content=x&utm_source=card');
 });
 
 test('the API read: a card, none (404), or no answer (anything else)', async () => {
@@ -78,7 +77,8 @@ test('the import carries every printed card with its exact text', () => {
   assert.equal(links.length, Object.keys(CM_LINKS).length);
   for (const l of links) {
     const p = CM_LINKS[l.id];
-    assert.deepEqual({ label: l.label, offer: l.offer, subject: l.subject, body: l.body }, p);
+    assert.deepEqual({ label: l.label, offer: l.offer, subject: l.subject, body: l.body },
+      { label: p.label, offer: p.offer, subject: p.subject, body: p.body });   // the headline stays on the printed side
   }
   assert.ok(isPrinted('gs9yr6'));
   assert.ok(!isPrinted('k7m2qx'));

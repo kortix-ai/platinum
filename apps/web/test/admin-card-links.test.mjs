@@ -103,7 +103,8 @@ test('printed cards missing from the API are imported in one click, with their e
   await f.click(b);
   const post = f.calls.find(c => c.path === '/internal/admin/card-links/import');
   expect(post.body.links.length).toBe(PRINTED_IDS.length);
-  expect(post.body.links.find(l => l.id === 'tu432t')).toEqual({ id: 'tu432t', ...CM_LINKS.tu432t });
+  const { headline: _front, ...printed } = CM_LINKS.tu432t;   // the headline stays on the printed side (lib/cm-api.ts)
+  expect(post.body.links.find(l => l.id === 'tu432t')).toEqual({ id: 'tu432t', ...printed });
   await act(async () => { await new Promise(r => setTimeout(r, 0)); });
   expect([...f.doc.querySelectorAll('button')].some(b => b.textContent.includes('printed card(s)'))).toBe(false);
   expect(f.text()).toContain('imported');

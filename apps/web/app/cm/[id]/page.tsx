@@ -90,9 +90,12 @@ export default async function CmPage({ params }: { params: Promise<{ id: string 
             <h1 className={(link.headline ?? link.offer).length > 36 ? 'pt-hero-h1 pt-cm-h1 long' : 'pt-hero-h1 pt-cm-h1'}>
               {lines.map((l, i) => <span key={i} style={{ display: 'block', color: 'var(--pt-100)' }}>{l}</span>)}
             </h1>
-            <p className="pt-cm-line text-[15px] leading-relaxed" style={{ color: 'var(--pt-300)', maxWidth: 660 }}>
-              {facts(link.offer)}
-            </p>
+            {/* A card with no headline (made in the admin panel) shows its offer as the h1, once. */}
+            {link.headline ? (
+              <p className="pt-cm-line text-[15px] leading-relaxed" style={{ color: 'var(--pt-300)', maxWidth: 660 }}>
+                {facts(link.offer)}
+              </p>
+            ) : null}
             {/* Two choices, then the quickstart always open under them (owner: no separate button for it). */}
             <div className="pt-cm-actions">
               {booking ? (
