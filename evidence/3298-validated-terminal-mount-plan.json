@@ -2,46 +2,20 @@
   "schema": "platinum.feature-evidence/v1",
   "feature": "validated-terminal-mount-plan",
   "pr": 3298,
-  "commit": "1ae7c6433704cd13e684f8cc0d2b75fd97113fb5",
-  "claim": "Named keyed optional platform-off node creates take 2 instead of 4 database round trips; plain named keyed and unnamed unkeyed creates take 2 instead of 3; the other 10 scenarios are unchanged.",
+  "commit": "f4cdb8ffb3b7044a8a4c7c4786b1755ef310bb98",
+  "claim": "Named keyed optional platform-off mounted CREATE takes 2 instead of 3 database round trips against main2ad5440e; other14 unchanged. Nine plan-specific regressions pass.",
   "metrics": [
     {
       "name": "named keyed mounted create database round trips",
       "unit": "RT",
-      "before": 4,
-      "after": 2,
-      "n": 1,
-      "where": "bench",
-      "source": "Official default13: base407be038 run20261112T172340-407be0384af5-10801; kept95d8fe47 run20261112T180803-95d8fe474e9e-4893. Isolated x1 versus112a9e63:3 to2."
-    },
-    {
-      "name": "named keyed plain create database round trips",
-      "unit": "RT",
       "before": 3,
       "after": 2,
       "n": 1,
       "where": "bench",
-      "source": "Same official default13 pair; pre-enqueue counts also3 to2; other11 request shapes unchanged, including unnamed3 and named2."
-    },
-    {
-      "name": "unnamed unkeyed create database round trips",
-      "unit": "RT",
-      "before": 3,
-      "after": 2,
-      "n": 1,
-      "where": "bench",
-      "source": "Official default13 base407be038 run20261112T172340-407be0384af5-10801 versus keptcc73acbd run20261112T190936-cc73acbd6969-29153. Current runtime tree is identical to keptcc73acbd; only the PR evidence file differs."
+      "source": "Official default15 main2ad5440e run20261113T104855-2ad5440e5e7e-2856 versus exact f4cdb8ff run20261113T120952-f4cdb8ffb3b7-19907; all other14 scenarios unchanged. Five source-guard failures identical on both."
     }
   ],
   "tests": [
-    {
-      "id": "apps/api/src/api/sandboxes.terminal-mounts.int.test.ts::terminal platform-off node mounts",
-      "kind": "integration",
-      "command": "cd apps/api && bun test src/api/sandboxes.terminal-mounts.int.test.ts",
-      "result": "pass",
-      "fails_without_change": true,
-      "without_change": "Disabling terminalPrivateMounts eligibility makes both platform-off fallback cases fail: expected reserveHost0 calls, received1 (/tmp/pr3286-negative.log). The unchanged eligibility assertions pass on95d8fe47; optional lock fallback, SQL failure rollback, ambiguous COMMIT and replay also pass."
-    },
     {
       "id": "verify/giga/checks_create_node_fallback.py::volume.deep.named_keyed_node_flag_off",
       "kind": "giga",
@@ -58,30 +32,23 @@
       "fails_without_change": false
     },
     {
-      "id": "apps/api/src/api/sandboxes.terminal-gates.int.test.ts::unnamed terminal create persists NULL name and real host before one wake",
-      "kind": "integration",
-      "command": "cd apps/api && bun test src/api/sandboxes.terminal-gates.int.test.ts",
-      "result": "pass",
-      "fails_without_change": true,
-      "without_change": "Candidate suite42/42 passes. Restoring measured base95d8fe47 route with candidate tests makes the focused unnamed test fail: expected reserveHost0 calls, received1 (/tmp/a-final-unnamed-negative.log). Includes11 unnamed rollback, CID, mixed-cap and ambiguous-commit cases."
-    },
-    {
       "id": "verify/giga/checks_unnamed_explicit.py::lifecycle.create_unnamed_explicit",
       "kind": "giga",
       "command": "bash /workspace/bin/bench giga-status lifecycle.create_unnamed_explicit",
       "result": "pass",
       "fails_without_change": false,
       "without_change": "PASS lifecycle.create_unnamed_explicit25.8s, giga run20261111T001035-a6e80e from64b3538138bb. Candidate check file is byte-identical. Dev main validates the contract/test only, not candidate runtime or effect."
+    },
+    {
+      "id": "apps/api/src/api/sandboxes.terminal-mount-plan.int.test.ts::optimistic plan refusal and late SQL rollback",
+      "kind": "integration",
+      "command": "cd apps/api && bun test src/api/sandboxes.terminal-mount-plan.int.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "Real migrated loopback PG:9pass0fail33 assertions on eee1286c; disable optimisticMounts only with identical tests:4pass5fail. Four stale-plan cases fail expected planner attempt1 versus0 and injected late SQL failure fails expected500 versus201. Runtime restored before test commit; local negative log /tmp/a3298-persistent-plan-negative.log."
     }
   ],
   "eval": [
-    {
-      "kind": "bench",
-      "commit": "95d8fe474e9e3979e36d8db3a1e71fb432368b76",
-      "result": "pass",
-      "detail": "Official default13 against407be038: mounted named keyed4 to2, plain named keyed3 to2, other11 identical. Isolated kept x1 against112a9e63: mounted3 to2. Fresh110 focused API tests and typecheck pass;5 Giga oracle tests and26 evidence tests pass. Five source guard failures match main exactly. No host or guest change.",
-      "source": "bench result/log20261112T180803-95d8fe474e9e-4893 and20261112T172340-407be0384af5-10801; /tmp/a-plan-ship-*.log; bunx tsc --noEmit"
-    },
     {
       "kind": "live-dev",
       "commit": "22cb985e3633be8bf7924ddde545e2581bf2ddc0",
@@ -91,10 +58,10 @@
     },
     {
       "kind": "bench",
-      "commit": "1ae7c6433704cd13e684f8cc0d2b75fd97113fb5",
+      "commit": "f4cdb8ffb3b7044a8a4c7c4786b1755ef310bb98",
       "result": "pass",
-      "detail": "Runtime and Giga trees are byte-identical to keptcc73acbd. Its official full13 count adds unnamed3 to2 while holding named2 and mounted2. Fresh42 terminal-gate,14 terminal-mounted,28 optional-mount tests and typecheck pass on this branch. Negative control fails expected0 external reservations, received1. Candidate live lane not yet passed.",
-      "source": "20261112T190936-cc73acbd6969-29153; /tmp/a-final-ship-*.log; /tmp/a-final-unnamed-negative.log; git diff cc73acbd -- apps/api/src hosts infra verify/giga has no changes."
+      "detail": "Exact current-main merged head: mounted named keyed3to2 against main2ad5440e, other14 unchanged; same five source-guard failures. New plan-specific plus existing mounted suites23pass0fail97 assertions; typecheck pass. Host, guest and infra identical to base.",
+      "source": "Official20261113T120952-f4cdb8ffb3b7-19907 vs20261113T104855-2ad5440e5e7e-2856; /tmp/a3298-f4c-local.log; /tmp/a3298-f4c-tsc.log."
     }
   ],
   "not_measured": [
@@ -107,5 +74,5 @@
       "why": "The official instrument counts sequential database round trips, not production timing. Ineligible creates retain their existing paths."
     }
   ],
-  "rollback": "Revert the unnamed eligibility commit to restore standalone admission for unnamed creates; revert the mount-plan runtime commit for ordinary mounted preparation. Revert admission dependencies for full rollback. Additive SQL helpers may remain unused."
+  "rollback": "Revert mount-plan runtime commit to restore ordinary mounted preparation. Additive SQL helpers may remain unused. No destructive schema or host/guest change."
 }
