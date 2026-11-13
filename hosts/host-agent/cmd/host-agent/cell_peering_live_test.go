@@ -230,7 +230,7 @@ func liveStartCelld(t *testing.T, ns, ip string, id *cellS3Identity, cfg cellS3C
 	}
 	env := cellS3GuestEnv(id, cfg)
 	c := exec.Command("ip", "netns", "exec", ns, bin,
-		"--bucket", "s3://"+cfg.Bucket,
+		"--bucket", env["CELLD_BUCKET"],
 		"--endpoint", env["CELLD_ENDPOINT"],
 		"--region", cfg.Region,
 		"--listen", "0.0.0.0:8080",
@@ -474,15 +474,15 @@ func runCelldBoundary(t *testing.T, peered bool) {
 	// One org, one virgin prefix — PEERING.md's rule: a prefix that has seen a
 	// failed formation poisons every later one.
 	org := liveOrg(t, cfg, fmt.Sprintf("live%d", os.Getpid()))
-	idA, err := mintCellS3Identity("sbx_live_a", org, liveIP1)
+	idA, err := mintCellS3Identity("sbx_live_a", org, testCellWorker, liveIP1)
 	if err != nil {
 		t.Fatal(err)
 	}
-	idB, err := mintCellS3Identity("sbx_live_b", org, liveIP2)
+	idB, err := mintCellS3Identity("sbx_live_b", org, testCellWorker, liveIP2)
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Logf("org prefix under test: %s", cellS3Prefix(org))
+	t.Logf("org prefix under test: %s", cellS3Prefix(tf(org)))
 
 	// ── peer the two guests, the way the CP would ───────────────────────────
 	if peered {
@@ -526,7 +526,7 @@ func runCelldBoundary(t *testing.T, peered bool) {
 	// come from the guest the credential belongs to.
 	envA := cellS3GuestEnv(idA, cfg)
 	dep := exec.Command("ip", "netns", "exec", liveNS1, celldBin, "deploy", project,
-		"--bucket", "s3://"+cfg.Bucket,
+		"--bucket", envA["CELLD_BUCKET"],
 		"--endpoint", envA["CELLD_ENDPOINT"],
 		"--region", cfg.Region)
 	dep.Env = append(os.Environ(),
@@ -548,7 +548,7 @@ func runCelldBoundary(t *testing.T, peered bool) {
 		}
 		env := cellS3GuestEnv(id, cfg)
 		c := exec.Command("ip", "netns", "exec", ns, celldBin,
-			"--bucket", "s3://"+cfg.Bucket,
+			"--bucket", env["CELLD_BUCKET"],
 			"--endpoint", env["CELLD_ENDPOINT"],
 			"--region", cfg.Region,
 			"--listen", "0.0.0.0:8080",
@@ -836,15 +836,15 @@ func TestAckedWriteSurvivesLosingItsNode(t *testing.T) {
 	})
 
 	org := liveOrg(t, cfg, fmt.Sprintf("dur%d", time.Now().UnixNano()%100000))
-	idA, err := mintCellS3Identity("sbx_live_a", org, liveIP1)
+	idA, err := mintCellS3Identity("sbx_live_a", org, testCellWorker, liveIP1)
 	if err != nil {
 		t.Fatal(err)
 	}
-	idB, err := mintCellS3Identity("sbx_live_b", org, liveIP2)
+	idB, err := mintCellS3Identity("sbx_live_b", org, testCellWorker, liveIP2)
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Logf("org prefix: %s", cellS3Prefix(org))
+	t.Logf("org prefix: %s", cellS3Prefix(tf(org)))
 
 	// ── peering, through the AGENT'S OWN path ───────────────────────────────
 	//
@@ -888,7 +888,7 @@ func TestAckedWriteSurvivesLosingItsNode(t *testing.T) {
 	// ── deploy + two nodes ──────────────────────────────────────────────────
 	envA := cellS3GuestEnv(idA, cfg)
 	dep := exec.Command("ip", "netns", "exec", liveNS1, celldBin, "deploy", project,
-		"--bucket", "s3://"+cfg.Bucket, "--endpoint", envA["CELLD_ENDPOINT"], "--region", cfg.Region)
+		"--bucket", envA["CELLD_BUCKET"], "--endpoint", envA["CELLD_ENDPOINT"], "--region", cfg.Region)
 	dep.Env = append(os.Environ(),
 		"AWS_ACCESS_KEY_ID="+idA.AccessKey, "AWS_SECRET_ACCESS_KEY="+idA.SecretKey, "AWS_REGION="+cfg.Region)
 	if out, err := dep.CombinedOutput(); err != nil {
@@ -1108,15 +1108,15 @@ func TestWhatSurvivesLosingTheWholeHost(t *testing.T) {
 	})
 
 	org := liveOrg(t, cfg, fmt.Sprintf("host%d", time.Now().UnixNano()%100000))
-	idA, err := mintCellS3Identity("sbx_host_a", org, liveIP1)
+	idA, err := mintCellS3Identity("sbx_host_a", org, testCellWorker, liveIP1)
 	if err != nil {
 		t.Fatal(err)
 	}
-	idB, err := mintCellS3Identity("sbx_host_b", org, liveIP2)
+	idB, err := mintCellS3Identity("sbx_host_b", org, testCellWorker, liveIP2)
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Logf("org prefix: %s", cellS3Prefix(org))
+	t.Logf("org prefix: %s", cellS3Prefix(tf(org)))
 
 	setPeerGroups([]peerGroupWire{{ID: org, Sandboxes: []string{"sbx_host_a", "sbx_host_b"}}})
 	setVMsByID(t, map[string]*vmEntry{
@@ -1127,7 +1127,7 @@ func TestWhatSurvivesLosingTheWholeHost(t *testing.T) {
 
 	envA := cellS3GuestEnv(idA, cfg)
 	dep := exec.Command("ip", "netns", "exec", liveNS1, celldBin, "deploy", project,
-		"--bucket", "s3://"+cfg.Bucket, "--endpoint", envA["CELLD_ENDPOINT"], "--region", cfg.Region)
+		"--bucket", envA["CELLD_BUCKET"], "--endpoint", envA["CELLD_ENDPOINT"], "--region", cfg.Region)
 	dep.Env = append(os.Environ(),
 		"AWS_ACCESS_KEY_ID="+idA.AccessKey, "AWS_SECRET_ACCESS_KEY="+idA.SecretKey, "AWS_REGION="+cfg.Region)
 	if out, err := dep.CombinedOutput(); err != nil {
@@ -1253,15 +1253,15 @@ func TestAdmissionCapAgainstRealCelldLoad(t *testing.T) {
 	})
 
 	org := liveOrg(t, cfg, fmt.Sprintf("load%d", time.Now().UnixNano()%100000))
-	idA, err := mintCellS3Identity("sbx_load_a", org, liveIP1)
+	idA, err := mintCellS3Identity("sbx_load_a", org, testCellWorker, liveIP1)
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Logf("org prefix: %s", cellS3Prefix(org))
+	t.Logf("org prefix: %s", cellS3Prefix(tf(org)))
 
 	envA := cellS3GuestEnv(idA, cfg)
 	dep := exec.Command("ip", "netns", "exec", liveNS1, celldBin, "deploy", project,
-		"--bucket", "s3://"+cfg.Bucket, "--endpoint", envA["CELLD_ENDPOINT"], "--region", cfg.Region)
+		"--bucket", envA["CELLD_BUCKET"], "--endpoint", envA["CELLD_ENDPOINT"], "--region", cfg.Region)
 	dep.Env = append(os.Environ(),
 		"AWS_ACCESS_KEY_ID="+idA.AccessKey, "AWS_SECRET_ACCESS_KEY="+idA.SecretKey, "AWS_REGION="+cfg.Region)
 	if out, err := dep.CombinedOutput(); err != nil {
@@ -1406,7 +1406,7 @@ func TestAnUnreachableFleetMemberOnAnotherHost(t *testing.T) {
 
 	// ONE org, three cells. That is the whole point: they share a fleet prefix.
 	org := liveOrg(t, cfg, fmt.Sprintf("xhost%d", time.Now().UnixNano()%100000))
-	t.Logf("org prefix under test: %s", cellS3Prefix(org))
+	t.Logf("org prefix under test: %s", cellS3Prefix(tf(org)))
 	idA := mustMintCellS3(t, "sbx_xh_a", org, liveIP1)
 	idB := mustMintCellS3(t, "sbx_xh_b", org, liveIP2)
 	idC := mustMintCellS3(t, "sbx_xh_c", org, liveIP3)
@@ -1433,7 +1433,7 @@ func TestAnUnreachableFleetMemberOnAnotherHost(t *testing.T) {
 	}
 	envA := cellS3GuestEnv(idA, cfg)
 	dep := exec.Command("ip", "netns", "exec", liveNS1, celldBin, "deploy", project,
-		"--bucket", "s3://"+cfg.Bucket,
+		"--bucket", envA["CELLD_BUCKET"],
 		"--endpoint", envA["CELLD_ENDPOINT"],
 		"--region", cfg.Region)
 	dep.Env = append(os.Environ(),
@@ -1524,7 +1524,7 @@ func TestAnUnreachableFleetMemberOnAnotherHost(t *testing.T) {
 			"(%s) from another host and is unreachable. The peered pair still fell back to bucket "+
 			"acks, so cross-VM peering only delivers its durability when an org's cells happen to "+
 			"land on ONE host — and nothing makes them do that. This needs host affinity for the "+
-			"cell runtime, or a per-host fleet prefix.", cellS3Prefix(org))
+			"cell runtime, or a per-host fleet prefix.", cellS3Prefix(tf(org)))
 	}
 	t.Log("PASS: the peered pair held fleet acks with an unreachable same-org member registered " +
 		"alongside them — an org's cells may span hosts without degrading the ones that are together")

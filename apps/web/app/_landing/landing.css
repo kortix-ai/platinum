@@ -995,3 +995,9 @@
 /* a tab that only fits a wide bar: the phone bar keeps its
  * five; the README band carries the same link there */
 @media (max-width: 639px) { .landing-root .pt-tabbar .pt-tab-wide { display: none !important; } }
+
+/* Code block tabs on narrow phones (<= 400 px): no icons and tighter padding, so COPY is never cut to "COI". */
+@media (max-width: 400px) {
+  .landing-root .pt-code-tab svg { display: none; }
+  .landing-root .pt-code-tab { padding-left: 12px !important; padding-right: 12px !important; }
+}

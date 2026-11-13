@@ -38,7 +38,7 @@ import { createAuditTail, audit as writeAudit, auditRaw, ctxActor, type AuditRow
 import { desc, inArray, isNull, ne, or, getTableColumns, is } from 'drizzle-orm';
 import { PgDatabase } from 'drizzle-orm/pg-core';
 import { mintHmacToken } from '../hmac';
-import { execInvm, statFile, listDir, deletePath, mkdir, readFileStream, writeFile, writeFileStream, probeReadinessInvm, WriteTooLargeForTransport, maxWriteFilePayloadBytes, hostHeartbeating } from '../invmAgent';
+import { execInvm, statFile, listDir, deletePath, mkdir, readFileStream, writeFile, writeFileStream, probeReadinessInvm, WriteTooLargeForTransport, maxWriteFilePayloadBytes, hostHeartbeating, primeReadinessProxy } from '../invmAgent';
 import { retryWhileHostAgentRestarts, isConnectionRefused, isConnectionReset, RESTART_RETRY_BUDGET_MS, RESTART_RETRY_DELAY_MS } from '../hostAgentRestartRetry';
 import {
   procStart, procList, procLogs, procStdin, procSignal, procKill, procResize, procWait,
@@ -93,7 +93,7 @@ import { brakeShed, shedRetryAfterSeconds, spreadRetryAfterSeconds } from '../sh
 import { cellRuntimeEnabled, cfgBool, cfgNumber, orgLimits, orgSpecLimits, rootDiskCapGb, orgPoolLimits, shouldSkipSpawnLock, sandboxSpecMin, K, billingSinks, orgMayUseRegion, orgMayUsePool, volLimits, volumesAvailable, orgVolumesEnabled, VOLUMES_UNAVAILABLE_MESSAGE, rootVolumeEnabled, exclusiveMountsEnabled, scratchDiskEnabled } from '../config';
 import { RUNTIMES, DEFAULT_RUNTIME, knownRuntime, runtimeAvailable } from '../runtimes';
 import { normalizePool, poolFallbackSchema, poolNameSchema, poolPlacementOf, poolTiers } from '../hostPools';
-import { rejectedCellEnvKeys, celldRefusedEnvKeys, cellTemplateRefusal, defaultCellTemplate, storageIsHostManaged, templateRefusesRemovedCelldEnv } from '../cellStorage';
+import { rejectedCellEnvKeys, celldRefusedEnvKeys, cellTemplateRefusal, defaultCellTemplate, storageIsHostManaged, templateRefusesRemovedCelldEnv, celldInternalPortRefusal, CELLD_INTERNAL_PORTS } from '../cellStorage';
 import { defaultImageSpec, defaultTemplateName, isDefaultTemplateRequest } from '../defaultTemplate';
 import { lookupTemplate } from '../templateLookup';
 import { lookupFreshTemplate, hasFreshTemplateObservation } from '../templateLookup';
@@ -133,7 +133,7 @@ import { isTransientDbConnectionError } from '../dbErrors';
 import { readSandboxStartOpening, consumeSandboxStartOpening } from '../sandboxStartOpening';
 import { SANDBOX_LIST_COLUMNS, sandboxPage, sandboxChildPage } from '../sandboxInventoryPage';
 import { consumeSandboxListOpening } from '../sandboxListOpening';
-import { consumeSandboxGetOpening } from '../sandboxGetOpening';
+import { consumeSandboxGetOpening, sandboxGetAnnotations, sandboxGetMounts } from '../sandboxGetOpening';
 import { createEnvPayload, startEnvPayloadOfRow } from '../hostCommandEnv';
 import { enqueueHostCommand, enqueueDeleteWithTombstone, enqueueSpawnAndCommit, prepareHostCommand, spawnVisibilityTimeoutS, LIVE_BACKUP_CMDS } from '../hostCommandPolicy';
 import { withPolicyApplySlot, PolicyApplyBusyError } from '../policyApplyGate';
@@ -151,6 +151,7 @@ import { publicRestartFields, requestRestart, RestartRefused } from '../boxResta
 import { parseScratchCreate, insertScratchRow, ScratchError, withScratchDisks, scratchDiskFor, scratchReserveGb, scratchDisksFromRows } from '../scratchDisk';
 import { VOLUME_ID_RE, VolPathError } from '../vol/paths';
 import { writeCreateMounts, type CreateMounts } from '../vol/createMounts';
+import { platformOffShareColumns } from '../vol/nodeShare';
 import { settleBootImages, hostMeetsVol, privateMountRefusal, mayWriteVolumes, mountScopeAllowed, mountsBlockingMemoryClone, mountPlacement, mountsHomeElsewhere, resolveMountVolumes, openingVolumeAffinity, type ResolvedVolumes, parseSandboxVolumes, sandboxMountPlacement, prepareMountSet, sandboxMounts, sandboxMountsQuery, serializeNamedMountRows, templateVolumeSupport, volumeSupportFromCaps, volumeAffinityHosts, holdFor, isOptionalSpec, serializeUnresolvedHold, type HeldMount, type MountSpec, type PreparedMount } from '../vol/mounts';
 // proveBackupObject lives in s3.ts, not here: api/admin.ts's orphan-adopt path
 // needs the same three-valued proof, and importing a 5k-line route module to
@@ -3751,6 +3752,10 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     if (worker !== null && !storageIsHostManaged(runtime)) {
       return c.json({ error: `worker is only meaningful for runtimes that manage their own storage; runtime '${runtime}' does not`, code: 'worker_requires_cell', runtime }, 400);
     }
+    // Before anything is created: an inline expose of celld's internal
+    // listener is refused exactly as POST /:id/expose refuses it.
+    const internalPort = celldInternalPortRefusal(runtime, (raw.expose ?? []).map((e) => e.port));
+    if (internalPort) return c.json({ error: internalPort, code: 'celld_internal_port', runtime }, 400);
     // A runtime whose storage the HOST manages will not take storage settings
     // from the caller. Not a style rule: the runner reads its configuration
     // from the environment, so one of these entries is an instruction to ignore
@@ -4490,6 +4495,12 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     // host, this keeps spawns landing on the warm hosts instead of playing
     // the lottery. Resource shape must match the snapshot's, same gate the
     // restore path applies below.
+    //
+    // Read ONCE per request: every later gate uses this value, never a fresh
+    // lookup. The resolver's maps change under a running request (a derive
+    // publishes a stateful template's config from its background capture), and
+    // a create that admitted terminally with no config then found one inside its
+    // spawn transaction committed the sandbox and answered 500 (2026-11-13).
     const poolPref = snapshotConfigForTemplate(tpl.name, tpl.id);
     const preferSnapshotName =
       poolPref?.stateful && cfgBool(K.STATEFUL_TEMPLATES)
@@ -4539,14 +4550,25 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     // the finally); one a crash strands is reclaimed by the reconciler, which
     // recomputes every host's allocation from its live sandboxes each cycle.
     const reserveEarly = cfgBool(K.SPAWN_RESERVE_BEFORE_TX) && worker === null && !(tpl.hostId && !tpl.manifestS3Key);
+    // Platform-off optional node requests run private without consulting the
+    // placed host (including the share fallback decision). The unchanged pass
+    // still owns its child scope, timeout probes, writer locks and boot reads.
+    // Actual node placement, explicit refusal, ownership transfers and initial
+    // holds retain concrete-host external gates. No command precedes success.
+    const terminalPrivateMounts = preparedMounts.length > 0 && heldMounts.length === 0
+      && preparedMounts.every((p) => p.share === 'node' && p.optional && p.shareFallback !== 'refuse'
+        && platformOffShareColumns(auth.orgId, p.share) !== null
+        && !p.exclusive && p.mountPath !== '/' && p.vol.deleteWithSandbox === false);
     // Server-owned terminal gates: no external admission/reservation to release.
     // Only the existing capability-free first-attempt identity path, one pool.
-    let terminalGates = reserveEarly && skipSpawnLock && !!auth.apiKeyId && !!body.name && !idemKey
+    // A name is not an admission or host-identity input. Keep unnamed keyed
+    // creates on the ordinary lookup path; unnamed unkeyed needs no name probe.
+    let terminalGates = reserveEarly && skipSpawnLock && !!auth.apiKeyId && (!idemKey || !!body.name)
       && runtime === DEFAULT_RUNTIME && cfgBool(K.COLLAPSE_SPAWN_TX) && spawnAdmissionCap() > 0
       && requestPoolMax() >= 3 && poolTiers({ pool: reqPool, poolFallback: reqPoolFallback }).length === 1
       && !raw.parent_id && attachSet.length === 0 && !netPolicy && !scratchReq
-      && preparedMounts.length === 0 && heldMounts.length === 0
-      && !snapshotConfigForTemplate(tpl.name, tpl.id);
+      && ((preparedMounts.length === 0 && heldMounts.length === 0) || terminalPrivateMounts)
+      && !poolPref;
     const terminalPool = terminalGates ? effectiveOrgPool(auth.orgId, await regionSupply()) : null;
     let early: { id: string; pool: string } | null | undefined;
     let earlyKept = false;
@@ -4573,7 +4595,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     const overlapKeyGates = !!idemKey && !!auth.apiKeyId && !!body.name && reserveEarly && skipSpawnLock
       && cfgBool(K.COLLAPSE_SPAWN_TX) && spawnAdmissionCap() > 0 && requestPoolMax() >= 3
       && attachSet.length === 0 && !netPolicy && !scratchReq
-      && !snapshotConfigForTemplate(tpl.name, tpl.id);
+      && !poolPref;
     let gates: Promise<Response | null> | undefined;
     // Owned by the request, not a transaction callback: read-only backend and
     // connection retries must never acquire a second admission/reservation.
@@ -4669,7 +4691,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       timing.mark('slot_begin');
       const firstSpawnAttempt = ++spawnAttempts === 1;
       let openingKey: any[] | undefined;
-      if (overlapKeyGates) {
+      if (overlapKeyGates && !terminalGates) {
         keyOnlyTransaction = true;
         const [key] = inOrder(tx, [authoritativeKeyQuery(tx)]);
         // A gate refusal/error must win over a speculative key error, but no
@@ -4731,6 +4753,10 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
         const queries = inOrder(tx, [sqlExpr`SELECT sandbox_spawn_terminal_check(
           ${auth.orgId}, ${orgLimits(auth.orgId).inflight}, ${body.cpu}, ${body.ram_mb}, ${body.disk_gb},
           ${pool.maxTotalCpu}, ${pool.maxTotalRamMb}, ${pool.maxTotalDiskGb})`,
+          // Assert only a miss. A hit aborts before booking/writes; after confirmed
+          // rollback the unchanged authoritative lookup resolves replay/mismatch
+          // or deletes a corpse. Never speculate past a hit in this transaction.
+          ...(idemKey ? [sqlExpr`SELECT sandbox_spawn_terminal_key_miss(${auth.orgId}, ${actorKey}, ${idemKey})`] : []),
           attempts[0]!.statement, sqlExpr`SELECT sandbox_spawn_terminal_host()`]);
         const first = Promise.all(queries);
         first.catch(() => {});
@@ -4787,7 +4813,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
         // This check must precede the cap / inflight checks: without it a
         // concurrent duplicate returns 429 (cap or inflight) or 503 (no
         // capacity) before ever reaching the key INSERT below.
-        if (idemKey) {
+        if (idemKey && !terminalGates) {
           const keyQuery = authoritativeKeyQuery(tx);
           // Dispatch the key query first, before the speculative read wave.
           // inOrder hands it to postgres-js synchronously, unlike a lazy
@@ -4899,10 +4925,14 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       // that read wave: retries retain the ordinary fresh CID allocator and
       // host/name reads. The INSERT below reads region and its existing trigger
       // stamps placed_pool, so neither fact is reused from the reservation.
-      const plainIdentity = !!early && (firstSpawnAttempt || terminalGates) && (!idemKey || overlapKeyGates)
+      // The terminal path decided every one of these inputs at admission and
+      // books its host by SQL identity alone, so it always takes plain identity:
+      // re-deriving them here from config or caches that moved since would leave
+      // the terminal writes without their placed host.
+      const plainIdentity = terminalGates || (!!early && firstSpawnAttempt && (!idemKey || overlapKeyGates)
         && skipSpawnLock && inflightGated && cfgBool(K.COLLAPSE_SPAWN_TX)
         && attachSet.length === 0 && !netPolicy && !scratchReq
-        && !snapshotConfigForTemplate(tpl.name, tpl.id);
+        && !poolPref);
       plainIdentityAttempt = plainIdentity;
       let placement: Awaited<ReturnType<typeof schedule>>;
       let placed: Awaited<ReturnType<typeof placedReads>>;
@@ -5082,7 +5112,9 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       // waits on this row with host locks held (see the 23505 handling below).
       // Every create of Kortix's org carries a key, so half of them, the ones
       // with no mounts, paid that round trip for nothing until this went in.
-      const collapseSpawnWrites = cfgBool(K.COLLAPSE_SPAWN_TX)
+      // plainIdentity already required the flag; a flip since must not drop its
+      // writes onto a path that never reads the inserted row back.
+      const collapseSpawnWrites = (plainIdentity || cfgBool(K.COLLAPSE_SPAWN_TX))
         && attachSet.length === 0 && preparedMounts.length === 0 && heldMounts.length === 0;
       const idemWrite = idemKey ? tx.insert(sandboxIdempotencyKeys).values({
         orgId: auth.orgId, actorKey, key: idemKey, sandboxId: sbxId, requestHash,
@@ -5228,7 +5260,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       // this restore path IS the spawn fast-path. Require an exact resource match:
       // the snapshot was built at cfg.cpu/ram/disk; restoring it at a different
       // shape would mismatch the guest, so fall back to cold-boot in that case.
-      const poolCfg = snapshotConfigForTemplate(tpl.name, tpl.id);
+      const poolCfg = poolPref;
       // Defense in depth against a cross-org snapshot restore. A stateful
       // snapshot (snapshotName stateful-<id>) is one template's rootfs + guest
       // RAM + baked captureEnv; restoring one whose owning template id ≠ the
@@ -5352,6 +5384,16 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
         // no row query outlives its transaction callback, and the first row
         // failure remains authoritative rather than a later 25P02.
         if (pendingMountRows) await pendingMountRows;
+      }
+      if (terminalGates && terminalPrivateMounts) {
+        // Mount SQL above used the transaction-local host expression. Its pass
+        // (including optional-savepoint recovery) and every row reply are now
+        // joined, so RETURNING is already in hand, without another read flight.
+        // Resolve identity before building any JS payload or comparing row hosts.
+        const inserted = plainInserted ? (await plainInserted)[0] : undefined;
+        if (!inserted?.hostId) throw new Error('terminal mounted create has no placed host');
+        placement = { ...placement, hostId: inserted.hostId };
+        if (tm.bootSnapshot) tm.bootSnapshot = { ...tm.bootSnapshot, hostId: inserted.hostId };
       }
       // The scratch disk's row, on this host. enqueueHostCommand reads it back
       // (same transaction) into the boot payload's `scratch`.
@@ -5492,7 +5534,9 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       }
     }));
     }, { alsoRetry: (e) => {
-      if (terminalGates && e?.code === 'PTA01') { terminalGates = false; early = undefined; inflightGated = false; return true; }
+      if (terminalGates && (e?.code === 'PTA01' || e?.code === 'PTA04')) {
+        terminalGates = false; early = undefined; inflightGated = false; return true;
+      }
       return isVsockCidCollision(e) || (!spawnBodyDone && !spawnCommitDispatched && isTransientDbConnectionError(e));
     } })); } catch (e: any) {
       if (!terminalGates || e?.code !== 'PTA03') throw e;
@@ -6204,17 +6248,37 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     //     own on every GET of a running box (cp-roundtrips get 4 -> 3), the
     //     read clients poll most (prod 2026-11-04: ~6/s, p50 64 ms).
     //   - home_disk: the writable /home mount's saves (M0), in the same wave
+    const annotations = opening && sandboxGetAnnotations(sbx);
+    const earlyMounts = opening && sandboxGetMounts(sbx);
+    if (annotations && shouldProbeReadiness(sbx)) {
+      // Same host snapshot as the admitted org-scoped row. Cross-region or
+      // malformed inputs leave the normal fail-open readiness dial in charge.
+      try { primeReadinessProxy(sbx.id, annotations.__readinessProxy); } catch { /* normal probe resolves/refuses */ }
+    }
+    // Render only after the ordinary org/deleted gates. Projection inputs have
+    // the same snapshot as this row and use LIST's established renderers.
+    const safeAnnotation = <T>(name: string, render: () => T): T | null => {
+      try { return render(); } catch (e) {
+        console.warn(`[${name}_disk] lookup failed`, (e as Error)?.message);
+        return null;
+      }
+    };
     const [tpl, fresh, mounts, rootDisk, scratchDisk, workDisk, homeDisk, [tplMin]] = await Promise.all([
-      sbx.templateId ? templateNameById(sbx.templateId) : Promise.resolve(null),
+      annotations ? annotations.__templateInput?.name ?? null : sbx.templateId ? templateNameById(sbx.templateId) : Promise.resolve(null),
       freshenReadinessIfPending(sbx as any),
-      orgVolumesEnabled(sbx.orgId) ? safeSandboxMounts(sbx.id) : Promise.resolve(null),
-      safeRootDisk(sbx.id),
-      scratchDiskFor(sbx as any),
-      safeWorkDisk(sbx.id),
-      safeHomeDisk(sbx.id),
-      sbx.templateId && (sbx as any).state === 'running'
-        ? db.select({ cpu: templates.defaultCpu, ramMb: templates.defaultRamMb }).from(templates).where(eq(templates.id, sbx.templateId)).limit(1)
-        : Promise.resolve([]),
+      orgVolumesEnabled(sbx.orgId) ? earlyMounts ? earlyMounts.then(answer => {
+        if (answer.ok) return answer.mounts;
+        console.warn('[volume_mounts] lookup failed', (answer.error as Error)?.message);
+        return false as const;
+      }) : safeSandboxMounts(sbx.id) : Promise.resolve(null),
+      annotations ? safeAnnotation('root', () => rootDisksFromRows(annotations.__rootInputs.map(m => ({ ...m, diskGb: sbx.diskGb, metadata: sbx.metadata }))).get(sbx.id) ?? null) : safeRootDisk(sbx.id),
+      annotations ? safeAnnotation('scratch', () => scratchDisksFromRows([sbx], annotations.__scratchInputs).get(sbx.id) ?? null) : scratchDiskFor(sbx as any),
+      annotations ? safeAnnotation('work', () => workDisksFromRows(annotations.__workInputs).get(sbx.id) ?? null) : safeWorkDisk(sbx.id),
+      annotations ? safeAnnotation('home', () => homeDisksFromRows(annotations.__homeInputs).get(sbx.id) ?? null) : safeHomeDisk(sbx.id),
+      annotations ? (annotations.__templateInput ? [{ cpu: annotations.__templateInput.defaultCpu, ramMb: annotations.__templateInput.defaultRamMb }] : [])
+        : sbx.templateId && (sbx as any).state === 'running'
+          ? db.select({ cpu: templates.defaultCpu, ramMb: templates.defaultRamMb }).from(templates).where(eq(templates.id, sbx.templateId)).limit(1)
+          : Promise.resolve([]),
     ]);
     if (tpl !== null) (fresh as any).templateName = tpl;
     // live_resize: what this running box can change to without a restart
@@ -8246,7 +8310,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     }
     if (taken) sbx = { ...sbx, ...taken, state: claim.state === 'unarchiving' ? 'archived' : (sbx.state === 'archived' ? 'stopped' : sbx.state) };
 
-    const prepareStart = (row: typeof taken, readOnlyStart = false, ready?: NonNullable<typeof residentReady>) => {
+    const prepareStart = (row: typeof taken, readOnlyStart = false, ready?: NonNullable<typeof residentReady>, heldReady?: NonNullable<typeof residentReady>) => {
       const startRefsFresh = snapRefsFreshForCurrentStop(row);
       if (hasCompleteImmutableResumeRefs(row) && !startRefsFresh) {
         console.log(`[start] ${id}: withholding snap refs (generation ${row.snapRefsGeneration} uploaded before the current stop)`);
@@ -8297,7 +8361,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
                    // occupied one before it fetches the snapshot from S3.
                    ...(row.internalIp ? { ip: row.internalIp } : {}),
                    ...(startSnapRefs ? { snapRefs: startSnapRefs } : {}) },
-      }, { readOnlyStart, mountedStart: !readOnlyStart && volNeeds.minVolV > 0, residentReady: ready,
+      }, { readOnlyStart, mountedStart: !readOnlyStart && volNeeds.minVolV > 0, residentReady: ready, heldReady,
         speculativeHeldStart: readOnlyStart && volNeeds.minVolV > 0 });
     };
     const finishStart = async (hostId: string) => {
@@ -8661,6 +8725,27 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       let pins = { nodeAttachments: 0, privateMounts: 0 };
       const joinResident = nsm && origAlive && !ipConflict && !wedged && !cpuIncompatibleHere
         && !sbx.worker && refsFresh && immutableRefs;
+      if (joinResident && residentReady && poolReady && !startAdmissionEnabled()
+          && residentReady.hostId === sbx.hostId && residentReady.envVersion === sbx.envVersion
+          && nsm && (await import('../vol/mounts')).residentHeldStartContext(id, residentReady)
+          && !(await poolEarly)) {
+        // Read-only post-COMMIT context; booking, held-row repoints and the
+        // exact token-fenced command either all commit here or all do nothing.
+        const prepared = prepareStart(taken ?? sbx, true, undefined, residentReady);
+        try {
+          const queued = await prepared.insertStartIfClaim(sqlExpr`
+            ${startClaimHeld(claim)} AND deleted_at IS NULL
+            AND extract(epoch from lifecycle_claimed_at)::text = ${claim.token}`, {
+              cpu: sbx.cpu, ramMb: sbx.ramMb, diskGb: sbx.diskGb, gpus: sbx.gpus ?? 0,
+              minSecretPolicyV, ...volNeeds,
+            });
+          if (queued) return finishStart(sbx.hostId);
+        } catch (e: any) {
+          await dropStartClaim(id, claim).catch(() => false);
+          console.warn(`[start] ${id}: atomic held enqueue failed: ${e?.message ?? e}`);
+          return c.json({ error: 'failed to queue sandbox start; retry later', code: 'start_enqueue_failed', state: 'stopped' }, 503);
+        }
+      }
       if (joinResident) {
         earlyStartAsked = Date.now();
         earlyStart = prepareStart(taken ?? sbx, true);
@@ -10864,6 +10949,14 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     const sbx = await sandboxRunningRowById(auth, id);
     if (!sbx || sbx.deletedAt) return err(c, 404, 'sandbox_not_found', 'sandbox not found');
     if (sbx.state !== 'running') return c.json({ error: 'sandbox not running', code: 'sandbox_not_running' }, 409);
+    // celld's internal listener on a cell is never published. The runtime is
+    // read only for those two ports, so the narrow row every re-expose reads
+    // (~10/s on prod, pinned by expose.egress.int.test.ts) stays as it is.
+    if (CELLD_INTERNAL_PORTS.has(body.port)) {
+      const [rt] = await db.select({ runtime: sandboxes.runtime }).from(sandboxes).where(eq(sandboxes.id, id)).limit(1);
+      const internalPort = celldInternalPortRefusal(rt?.runtime, [body.port]);
+      if (internalPort) return err(c, 400, 'celld_internal_port', internalPort);
+    }
 
     let out: ExposedPort;
     let unchanged: boolean;

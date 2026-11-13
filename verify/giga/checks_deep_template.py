@@ -238,7 +238,7 @@ def _global_template(ctx):
 
 # ---- checks -----------------------------------------------------------------------------------
 
-@check("template.deep.contract_and_errors", "template")
+@check("template.deep.contract_and_errors", "template", needs=("fleet",))
 def contract_and_errors(ctx):
     """List/get contract (no build logs or recipe in the list, none of a global template's in its
     detail), pagination and ?name=, and the error contract of all 15 template operations: unknown
@@ -328,7 +328,7 @@ def contract_and_errors(ctx):
     raise_bad(bad)
 
 
-@check("template.deep.from_image_contract_and_warmth", "template", cost="heavy")
+@check("template.deep.from_image_contract_and_warmth", "template", cost="heavy", needs=("fleet",))
 def from_image_contract(ctx):
     """The run's from-image template: detail contract (owner sees build logs), a same-name rebuild
     adopts the existing row (200, existing:true, same id), ?name= finds exactly it, and the first
@@ -365,7 +365,7 @@ def from_image_contract(ctx):
     raise_bad(bad)
 
 
-@check("template.deep.edit_defaults_running_sandbox_keeps", "template", cost="heavy")
+@check("template.deep.edit_defaults_running_sandbox_keeps", "template", cost="heavy", needs=("fleet",))
 def edit_defaults(ctx):
     """PATCH version/defaults on a ready template: the answer and GET reflect it, a sandbox already
     running from it keeps its shape and template, a new defaults-only create gets the new default,
@@ -439,7 +439,7 @@ def edit_defaults(ctx):
     raise_bad(bad)
 
 
-@check("template.deep.from_spec_bytes_env_workdir", "template", cost="heavy")
+@check("template.deep.from_spec_bytes_env_workdir", "template", cost="heavy", needs=("fleet",))
 def from_spec(ctx):
     """from-spec with env, workdir, run and an inline binary copy (mode 0755): the sandbox has the
     exact bytes and mode, the run step's output, the env var; DELETE drops it from the list."""
@@ -476,7 +476,7 @@ def from_spec(ctx):
         raise Fail("a deleted template is still listed by name")
 
 
-@check("template.deep.from_build_context", "template", cost="heavy")
+@check("template.deep.from_build_context", "template", cost="heavy", needs=("fleet",))
 def from_build(ctx):
     """presign -> PUT a Dockerfile context to object storage -> from-build: the sandbox carries the
     context's payload byte for byte (sha256 computed in the build matches the client's)."""
@@ -511,7 +511,7 @@ def from_build(ctx):
         drop_template(ctx, tid)
 
 
-@check("template.deep.from_patch_new_template_source_untouched", "template", cost="heavy")
+@check("template.deep.from_patch_new_template_source_untouched", "template", cost="heavy", needs=("fleet",))
 def from_patch(ctx):
     """from-patch puts an uploaded (gzip'd) file into a copy of the run's template: the patched
     template boots with the exact bytes and mode, the source template's sandboxes do not have it."""
@@ -547,7 +547,7 @@ def from_patch(ctx):
         drop_template(ctx, tid)
 
 
-@check("template.deep.derive_child_lifecycle", "template", cost="heavy")
+@check("template.deep.derive_child_lifecycle", "template", cost="heavy", needs=("fleet",))
 def derive(ctx):
     """derive: 201 ready child naming its parent; the same name again adopts it (200, existing);
     the child boots; deleting the child (it shares the parent's rootfs) leaves the parent bootable."""
@@ -582,7 +582,7 @@ def derive(ctx):
     raise_bad(bad)
 
 
-@check("template.deep.cancel_inflight_build", "template", cost="heavy")
+@check("template.deep.cancel_inflight_build", "template", cost="heavy", needs=("fleet",))
 def cancel(ctx):
     """An in-flight build: DELETE refuses (build_in_progress), cancel flips it to failed with a
     cancel note, a second cancel is an idempotent no-op, then DELETE frees the name."""

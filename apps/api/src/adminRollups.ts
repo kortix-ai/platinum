@@ -326,6 +326,8 @@ export type RollupState = {
   op_days?: string[];
   /** When today's op latency row was last rebuilt. */
   op_today_at?: string;
+  /** When an op day's rebuild last failed (YYYY-MM-DD → ISO); the day waits OP_FAIL_WAIT_MS, a success clears it. */
+  op_failed?: Record<string, string>;
   ticked_at?: string;
 };
 
@@ -334,6 +336,10 @@ const FORWARD_MAX_MS = DAY_MS;         // one tick's catch-up, at most
 const BACK_CHUNK_MS = { usage: 6 * HOUR_MS, inference: 6 * HOUR_MS } as const;
 /** Background time per kind and tick; the backward fill stops when it is spent. */
 const BUDGET_MS = { inference: 20_000, usage: 30_000, ops: 30_000 } as const;
+/** Today's op latency row is rebuilt at most this often (was 15 min until 2026-11-12). */
+const OP_TODAY_EVERY_MS = 60 * 60_000;
+/** An op day whose rebuild failed is not tried again for this long (six ticks). */
+const OP_FAIL_WAIT_MS = 30 * 60_000;
 const floorHour = (ms: number) => Math.floor(ms / HOUR_MS) * HOUR_MS;
 export const utcDay = (ms: number) => new Date(ms).toISOString().slice(0, 10);
 
@@ -402,8 +408,15 @@ export async function adminRollupTick(ex?: Exec, now = Date.now(), opts: { gener
     VALUES (${STATE_KEY}, ${JSON.stringify({ ...st, ticked_at: new Date().toISOString() })}::jsonb, 'admin-rollups', now())
     ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_by = EXCLUDED.updated_by, updated_at = now()`)
     .catch((e: any) => console.error(`[admin-rollups] state save failed: ${e?.message ?? e}`));
+  // Each step's own time, for the slow-tick line (its save is not part of it).
+  const took: string[] = [];
+  let stepsMs = 0;
   const step = async (name: string, fn: () => Promise<void>) => {
+    const t0 = Date.now();
     try { await fn(); } catch (e: any) { console.error(`[admin-rollups] ${name} failed: ${e?.message ?? e}`); }
+    const t = Date.now() - t0;
+    stepsMs += t;
+    took.push(`${name} ${t}`);
     await save();
   };
   // A hand-written stop (prod 2026-11-09 12:57: usage.from set to the 30-day floor to end the stuck backfill,
@@ -427,27 +440,52 @@ export async function adminRollupTick(ex?: Exec, now = Date.now(), opts: { gener
   await step('op days', async () => {
     const deadline = Date.now() + BUDGET_MS.ops;
     const pool = opts.generalPool ?? (await import('./hostPools')).GENERAL_POOL;
-    // Today every 15 minutes: one day of host_commands is ~5 s of reads on prod
-    // (2026-11-09), and a daily chart does not need fresher. Yesterday every tick
+    // Today every hour: one day of host_commands is ~5 s of reads on prod
+    // (2026-11-09), up to the 30 s timeout on a slow day. Yesterday every tick
     // until 02:00 UTC (commands created before midnight finish after it), then it
     // is frozen. Every older day once.
+    //
+    // A day that fails waits 30 minutes. Prod 2026-11-12, CP journal over ~6 h:
+    // 41 ticks over 10 s (p50 19.8 s, max 53.9 s), and 11 op-day rebuilds
+    // cancelled by the role's 30 s statement timeout, their day_cmds scan of
+    // host_commands waiting 5 s at a time on IO/DataFileRead while the database
+    // had short stalls. A failed today kept its old op_today_at and a failed older
+    // day never reached `done`, so the very next tick ran the same ~30 s scan
+    // again, every 5 minutes. Now the failure is kept in op_failed, the day is
+    // skipped until OP_FAIL_WAIT_MS has passed, and one failure ends the step for
+    // this tick, as in advance(). Today was rebuilt every 15 minutes until then;
+    // the daily op-latency chart does not need that.
     const done = new Set(st.op_days ?? []);
-    if (!st.op_today_at || now - Date.parse(st.op_today_at) >= 15 * 60_000 || utcDay(Date.parse(st.op_today_at)) !== utcDay(now)) {
-      await rebuildOpDay(run, utcDay(now), pool);
-      st.op_today_at = new Date(now).toISOString();
+    const oldest = utcDay(now - RETAIN_DAYS * DAY_MS);
+    const failed: Record<string, string> = {};
+    for (const [day, at] of Object.entries(st.op_failed ?? {})) if (day >= oldest) failed[day] = at; // older: never tried again
+    let failedNow = false;
+    /** Rebuild one day unless it failed within OP_FAIL_WAIT_MS or a day already failed this tick; true when rebuilt. */
+    const tryDay = async (day: string): Promise<boolean> => {
+      if (failedNow || (failed[day] && now - Date.parse(failed[day]) < OP_FAIL_WAIT_MS)) return false;
+      try {
+        await rebuildOpDay(run, day, pool);
+      } catch (e: any) {
+        failedNow = true;
+        failed[day] = new Date(now).toISOString();
+        console.error(`[admin-rollups] op day ${day} failed (${String(e?.message ?? e).slice(0, 120)}); not tried again for ${OP_FAIL_WAIT_MS / 60_000} min`);
+        return false;
+      }
+      delete failed[day];
+      return true;
+    };
+    if (!st.op_today_at || now - Date.parse(st.op_today_at) >= OP_TODAY_EVERY_MS || utcDay(Date.parse(st.op_today_at)) !== utcDay(now)) {
+      if (await tryDay(utcDay(now))) st.op_today_at = new Date(now).toISOString();
     }
     const yesterday = utcDay(now - DAY_MS);
-    if (!done.has(yesterday)) {
-      await rebuildOpDay(run, yesterday, pool);
-      if (now % DAY_MS > 2 * HOUR_MS) done.add(yesterday);
-    }
-    for (let d = 2; d <= RETAIN_DAYS && Date.now() < deadline; d++) {
+    if (!done.has(yesterday) && (await tryDay(yesterday)) && now % DAY_MS > 2 * HOUR_MS) done.add(yesterday);
+    for (let d = 2; d <= RETAIN_DAYS && !failedNow && Date.now() < deadline; d++) {
       const day = utcDay(now - d * DAY_MS);
-      if (done.has(day)) continue;
-      await rebuildOpDay(run, day, pool);
-      done.add(day);
+      if (!done.has(day) && (await tryDay(day))) done.add(day);
     }
     st.op_days = [...done].sort().reverse().slice(0, KEEP_DAYS);
+    if (Object.keys(failed).length) st.op_failed = failed;
+    else delete st.op_failed;
   });
   await step('prune', async () => {
     const cut = ts(now - KEEP_DAYS * DAY_MS);
@@ -456,8 +494,12 @@ export async function adminRollupTick(ex?: Exec, now = Date.now(), opts: { gener
     await run.execute(sql`DELETE FROM admin_inference_upstream_hourly WHERE bucket < ${cut}::timestamptz`);
     await run.execute(sql`DELETE FROM admin_op_latency_daily WHERE day < ${utcDay(now - KEEP_DAYS * DAY_MS)}`);
   });
+  // The slow line says which step spent the time. Prod 2026-11-12 logged 41 of them (p50 19.8 s, max 53.9 s)
+  // and none could tell op days from usage or the backfill. `state` is the rest: the state read and the saves.
   const ms = Date.now() - started;
-  if (ms > 10_000) console.log(`[admin-rollups] tick ${ms} ms: usage ${st.usage?.from}..${st.usage?.to}, inference ${st.inference?.from}..${st.inference?.to}`);
+  if (ms > 10_000) {
+    console.log(`[admin-rollups] tick ${ms} ms (${took.join(', ')}, state ${ms - stepsMs} ms): usage ${st.usage?.from}..${st.usage?.to}, inference ${st.inference?.from}..${st.inference?.to}`);
+  }
   return st;
 }
 

@@ -469,7 +469,9 @@ const CHECK_KEYS = [
   // the positional script above keeps binding every earlier check to the same
   // metric it always did.
   'billingSampleCeilingPct',
-  'billingUnsettledSec',
+  // billingUnsettledSec is split in two (#3290); foldDerived takes their max.
+  'billingUnsettledComputeSec',
+  'billingUnsettledStorageSec',
   // The spend-limit evaluator's heartbeat: the only database-visible evidence
   // that limits are being enforced at all.
   'spendGateStaleSec',
@@ -508,6 +510,10 @@ const CHECK_KEYS = [
 // adoptLegacyAlertState: the one-time copy of the home region's app_config
 // alert state into region_state. Bookkeeping, not a check, and order-free.
 const isAdoption = (q: string) => q.startsWith('WITH marker AS');
+// run() reads the last-good map BEFORE gather() to pick the slow checks it
+// reuses (#3290). Bookkeeping, not a scripted check: answered empty, so these
+// mocks keep binding CHECK_KEYS by position and every slow check is sent.
+const isLastGoodRead = (q: string) => q.startsWith("SELECT value FROM region_state WHERE key = 'alert.last_good_metrics'");
 function makeSql(script: Outcome[], fallback: Outcome = 'ok') {
   const calls: string[] = [];
   const fn: any = (strings: TemplateStringsArray, ..._v: any[]) => {
@@ -519,6 +525,7 @@ function makeSql(script: Outcome[], fallback: Outcome = 'ok') {
     // run() adopts the home region's legacy alert state before gather(); that
     // bookkeeping statement is not a scripted check (see isAdoption).
     if (isAdoption(q)) return Promise.resolve([]);
+    if (isLastGoodRead(q)) return Promise.resolve([]);
     calls.push(q);
     const o = calls.length <= script.length ? script[calls.length - 1] : fallback;
     if (o === 'fail') return Promise.reject(new Error('ECONNREFUSED'));
@@ -558,6 +565,7 @@ function makeKeyedSql(opts: { probes?: Outcome[]; checks?: Record<string, Outcom
     if (!Array.isArray((strings as any)?.raw)) return { __fragment: strings } as any;
     const q = strings.join('?').replace(/\s+/g, ' ').trim();
     if (isAdoption(q)) return Promise.resolve([]);
+    if (isLastGoodRead(q)) return Promise.resolve([]);
     calls.push(q);
     if (q === 'select 1') return serve(probes[probeN++] ?? 'ok');
     const key = CHECK_KEYS[checkN++];
@@ -1047,7 +1055,10 @@ describe('run', () => {
     } });
     const { posts, deps: d } = deps();
     const alerts = await run(sql, webhookCfg, d);
-    expect(alerts.map(a => a.key)).toEqual(['host_silent']);
+    // This mock has no region_state, so the blind streak cannot be read and
+    // fails toward alerting (#3290): the run also says a check did not answer.
+    expect(alerts.map(a => a.key)).toEqual(['host_silent', 'alert_checks_blind']);
+    expect(alerts[1].message).toContain('stuckProvisioning');
     expect(posts).toHaveLength(1);
   });
 

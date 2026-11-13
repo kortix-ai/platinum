@@ -5,10 +5,12 @@ import { DB_READY, dbTest, intPg } from '../test/integration';
 import { makeOrg, makeTemplate, makeHost, makeSandbox, cleanupOrg } from '../test/factories';
 import { db } from '../db/client';
 import { hosts, sandboxes } from '../db/schema';
+import * as config from '../config';
 import { K, setConfig } from '../config';
 import * as scheduler from '../scheduler';
 import * as commands from '../hostCommandPolicy';
 import * as wake from '../commandWake';
+import * as seedBaker from '../seedBaker';
 import { __resetBucketsForTest } from '../rateLimit';
 import { flushAudit } from '../audit';
 import { sandboxesRoute } from './sandboxes';
@@ -113,6 +115,54 @@ dbTest('terminal path skips external gates and commits real host, watermark, com
   } finally { signal.mockRestore(); reserve.mockRestore(); reads.spy.mockRestore(); }
 });
 
+// 2026-11-13 12:19:04Z prod (org 9SXKPT): POST /templates/:id/derive made a
+// capture=stateful template and started its warm capture in the background,
+// which publishes the template's snapshot config (statefulResolved.set). The
+// create sent right after admitted terminally with no config, then read the
+// config again inside the spawn transaction, found it, dropped plain identity,
+// committed the sandbox and answered 500 "null is not an object (evaluating
+// 'inserted.hostId')". The client got an error for a box that was running.
+dbTest('a snapshot config published mid-create does not split the terminal path', async () => {
+  await resetUsage(); const before = await counts();
+  const real = seedBaker.snapshotConfigForTemplate;
+  let inTx = false;
+  const realTx = db.transaction.bind(db);
+  const tx = spyOn(db, 'transaction').mockImplementation(((fn: any, ...rest: any[]) => { inTx = true; return realTx(fn, ...rest); }) as any);
+  const cfg = spyOn(seedBaker, 'snapshotConfigForTemplate').mockImplementation(((name: string, id?: string) =>
+    inTx && id === tpl
+      ? { template: templateName, cpu: 1, ramMb: 512, diskGb: 2, snapshotName: `stateful-${tpl}`, stateful: true, templateId: tpl } as any
+      : real(name, id)) as any);
+  const signal = spyOn(wake, 'wakeHost').mockImplementation(() => {});
+  try {
+    const r = await create(); expect(r.status, await r.clone().text()).toBe(201);
+    const id = (await r.json() as any).id;
+    const [s] = await pg`SELECT host_id FROM sandboxes WHERE id = ${id}`;
+    expect(s.host_id).toBe(host);
+    expect(await counts()).toEqual({ boxes: before.boxes + 1, anchors: before.anchors + 1, commands: before.commands + 1, admissions: 0 });
+  } finally { signal.mockRestore(); cfg.mockRestore(); tx.mockRestore(); }
+});
+
+// Same class: any admission input re-read later can move. An operator turning
+// COLLAPSE_SPAWN_TX off while a terminal create is inside its transaction must
+// not move its writes onto a path that never reads the placed host back.
+dbTest('a spawn flag flipped mid-create does not split the terminal path', async () => {
+  await resetUsage(); const before = await counts();
+  const real = config.cfgBool;
+  let inTx = false;
+  const realTx = db.transaction.bind(db);
+  const tx = spyOn(db, 'transaction').mockImplementation(((fn: any, ...rest: any[]) => { inTx = true; return realTx(fn, ...rest); }) as any);
+  const flag = spyOn(config, 'cfgBool').mockImplementation(((key: string) =>
+    inTx && key === K.COLLAPSE_SPAWN_TX ? false : real(key)) as any);
+  const signal = spyOn(wake, 'wakeHost').mockImplementation(() => {});
+  try {
+    const r = await create(); expect(r.status, await r.clone().text()).toBe(201);
+    const id = (await r.json() as any).id;
+    const [s] = await pg`SELECT host_id FROM sandboxes WHERE id = ${id}`;
+    expect(s.host_id).toBe(host);
+    expect(await counts()).toEqual({ boxes: before.boxes + 1, anchors: before.anchors + 1, commands: before.commands + 1, admissions: 0 });
+  } finally { signal.mockRestore(); flag.mockRestore(); tx.mockRestore(); }
+});
+
 dbTest('same-name race rolls back allocation, watermark, command and audit loser', async () => {
   await resetUsage(); const before = await counts(); const n = name();
   const rs = await Promise.all([create(n), create(n)]);
@@ -185,14 +235,14 @@ dbTest('terminal checker leaves synchronous_commit on; legacy admission still co
   expect(admission.admitted).toBe(false); expect(admission.resource).toBe('inflight');
 });
 
-dbTest('non API-key and keyed creates retain external reservation', async () => {
+dbTest('non API-key retains external reservation; plain keyed miss books terminally', async () => {
   await resetUsage(); const reserve = spyOn(scheduler, 'reserveHost');
   try {
     apiKey = '';
     let r = await create(); expect(r.status).toBe(201); expect(reserve).toHaveBeenCalledTimes(1);
     apiKey = 'key-terminal';
     r = await create(name(), {}, `terminal-key-${process.pid}`); expect(r.status).toBe(201);
-    expect(reserve).toHaveBeenCalledTimes(2);
+    expect(reserve).toHaveBeenCalledTimes(1);
   } finally { apiKey = 'key-terminal'; reserve.mockRestore(); }
 });
 
@@ -292,7 +342,8 @@ dbTest('mixed terminal and legacy keyed contenders never exceed one shared pool'
   await setConfig(K.ORG_OVERRIDES, { [org]: { tier: 'enterprise', inflight: 1000, maxTotalCpu: 3 } }, 'terminal-test');
   const before = await counts();
   const rs = await Promise.all(Array.from({ length: 10 }, (_, i) =>
-    create(name(), {}, i % 2 ? `terminal-mixed-${process.pid}-${i}` : undefined)));
+    // Unnamed keyed requests deliberately retain legacy admission/reservation.
+    create(name(), i % 2 ? { name: undefined } : {}, i % 2 ? `terminal-mixed-${process.pid}-${i}` : undefined)));
   expect(rs.filter(r => r.status === 201)).toHaveLength(3);
   expect(rs.filter(r => r.status === 429)).toHaveLength(7);
   expect(await counts()).toEqual({ boxes: before.boxes + 3, anchors: before.anchors + 3, commands: before.commands + 3, admissions: 0 });
@@ -331,4 +382,176 @@ dbTest('checker snapshot after a blocked org lock sees the just-committed sandbo
     const [r] = await checked;
     expect(r.admitted).toBe(false); expect(r.inflight).toBe(1); expect(r.resource).toBe('inflight');
   } finally { release(); await owner; await checked; }
+});
+
+// Missing name is a supported CREATE shape, not a different admission policy.
+const createUnnamed = (key?: string) => create(name(), { name: undefined }, key);
+dbTest('unnamed terminal create persists NULL name and real host before one wake', async () => {
+  await resetUsage(); const before = await counts();
+  const reserve = spyOn(scheduler, 'reserveHost'), reads = observeReads();
+  const signal = spyOn(wake, 'wakeHost').mockImplementation(() => {});
+  try {
+    const r = await createUnnamed(); expect(r.status, await r.clone().text()).toBe(201);
+    const id = (await r.json() as any).id;
+    expect(reserve).not.toHaveBeenCalled(); expect(reads.facts()).toBe(0);
+    const [row] = await pg`SELECT s.name, s.host_id, s.region, c.payload FROM sandboxes s
+      JOIN sandbox_billing_watermark w ON w.sandbox_id=s.id JOIN host_commands c ON c.sandbox_id=s.id WHERE s.id=${id}`;
+    expect(row.name).toBeNull(); expect(row.host_id).toBe(host); expect(row.region).toBe('fr-par');
+    expect(row.payload.sandboxId).toBe(id); expect(signal).toHaveBeenCalledTimes(1); expect(signal).toHaveBeenCalledWith(host);
+    expect(await counts()).toEqual({ boxes: before.boxes+1, anchors: before.anchors+1, commands: before.commands+1, admissions: 0 });
+  } finally { reserve.mockRestore(); reads.spy.mockRestore(); signal.mockRestore(); }
+});
+for (const table of ['host_commands', 'sandbox_billing_watermark']) dbTest(`unnamed ${table} failure rolls back booking and all writes`, async () => {
+  await resetUsage(); const before = await counts();
+  await pg.unsafe(`CREATE FUNCTION terminal_test_refuse() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'injected terminal write'; END $$`);
+  await pg.unsafe(`CREATE TRIGGER terminal_test_refuse BEFORE INSERT ON ${table} FOR EACH ROW EXECUTE FUNCTION terminal_test_refuse()`);
+  try {
+    const r = await createUnnamed(); expect(r.status).toBe(500); expect(await counts()).toEqual(before);
+    expect((await pg`SELECT cpu_allocated FROM hosts WHERE id=${host}`)[0].cpu_allocated).toBe(0);
+  } finally { await pg.unsafe(`DROP TRIGGER terminal_test_refuse ON ${table}`); await pg.unsafe('DROP FUNCTION terminal_test_refuse()'); }
+});
+dbTest('unnamed CID collision retries fresh identity without leaking terminal allocation', async () => {
+  await resetUsage(); const winner = await makeSandbox(pg, { orgId: org, templateId: tpl, hostId: host });
+  await pg`UPDATE sandboxes SET state='stopped', vsock_cid=350100 WHERE id=${winner}`;
+  const before = await counts(), random = spyOn(Math, 'random').mockReturnValue(0.85).mockReturnValueOnce(0.35);
+  try {
+    const r = await createUnnamed(); expect(r.status, await r.clone().text()).toBe(201);
+    const id = (await r.json() as any).id;
+    expect((await pg`SELECT vsock_cid FROM sandboxes WHERE id=${id}`)[0].vsock_cid).toBe(850100);
+    expect((await pg`SELECT cpu_allocated FROM hosts WHERE id=${host}`)[0].cpu_allocated).toBe(1);
+    expect(await counts()).toEqual({ boxes: before.boxes+1, anchors: before.anchors+1, commands: before.commands+1, admissions: 0 });
+  } finally { random.mockRestore(); }
+});
+for (const boundary of ['inflight', 'maxTotalCpu', 'maxTotalRamMb', 'maxTotalDiskGb']) dbTest(`unnamed terminal and legacy keyed share ${boundary} boundary`, async () => {
+  await resetUsage();
+  const limit = boundary === 'maxTotalRamMb' ? 512 : boundary === 'maxTotalDiskGb' ? 2 : 1;
+  await setConfig(K.ORG_OVERRIDES, { [org]: { tier: 'enterprise', inflight: 1000, [boundary]: limit } }, 'terminal-test');
+  const before = await counts();
+  const rs = await Promise.all(Array.from({ length: 6 }, (_, i) => createUnnamed(i % 2 ? `unnamed-mixed-${boundary}-${process.pid}-${i}` : undefined)));
+  expect(rs.filter(r => r.status === 201)).toHaveLength(1); expect(rs.filter(r => r.status === 429)).toHaveLength(5);
+  expect(await counts()).toEqual({ boxes: before.boxes+1, anchors: before.anchors+1, commands: before.commands+1, admissions: 0 });
+  expect((await pg`SELECT cpu_allocated FROM hosts WHERE id=${host}`)[0].cpu_allocated).toBe(1);
+});
+dbTest('unnamed keyed replay retains external reservation and one set of writes', async () => {
+  await resetUsage(); const before = await counts(), reserve = spyOn(scheduler, 'reserveHost');
+  try {
+    const key = `unnamed-replay-${process.pid}`;
+    const r = await createUnnamed(key); expect(r.status, await r.clone().text()).toBe(201);
+    expect(reserve).toHaveBeenCalledTimes(1);
+    const first = await r.json() as any, replay = await createUnnamed(key);
+    expect(replay.status).toBe(200); expect((await replay.json() as any).id).toBe(first.id);
+    expect(await counts()).toEqual({ boxes: before.boxes+1, anchors: before.anchors+1, commands: before.commands+1, admissions: 0 });
+  } finally { reserve.mockRestore(); }
+});
+for (const landed of [false, true]) dbTest(`unnamed lost COMMIT acknowledgement landed=${landed} never retries or wakes`, async () => {
+  await resetUsage(); const before = await counts(), real = commands.enqueueHostCommand; let calls = 0;
+  const enqueue = spyOn(commands, 'enqueueHostCommand').mockImplementation(async (args, tx, dispatch) => {
+    calls++; const send = tx!.send.bind(tx);
+    tx!.send = async (queries: any, opts: any) => {
+      expect(opts?.commit).toBe(true); if (landed) await send(queries, opts);
+      throw Object.assign(new Error('commit acknowledgement lost'), { code: 'CONNECTION_CLOSED' });
+    };
+    return real(args, tx, dispatch);
+  });
+  const signal = spyOn(wake, 'wakeHost').mockImplementation(() => {});
+  try {
+    const r = await createUnnamed(); expect(r.status).toBe(500); expect(calls).toBe(1); expect(signal).not.toHaveBeenCalled();
+    expect(await counts()).toEqual({ boxes: before.boxes+Number(landed), anchors: before.anchors+Number(landed), commands: before.commands+Number(landed), admissions: 0 });
+  } finally { enqueue.mockRestore(); signal.mockRestore(); }
+});
+
+for (const verdict of ['replay', 'mismatch', 'corpse'] as const) dbTest(`terminal keyed ${verdict} after optimistic miss rolls back then resolves authoritatively`, async () => {
+  await resetUsage();
+  const n = name(), key = `terminal-hit-${n}`;
+  const first = await create(n, {}, key); expect(first.status).toBe(201);
+  const id = (await first.json() as any).id;
+  const [savedKey] = await pg`DELETE FROM sandbox_idempotency_keys WHERE org_id=${org} AND key=${key} RETURNING *`;
+  if (verdict === 'corpse') await pg`UPDATE sandboxes SET state='deleted', deleted_at=now() WHERE id=${id}`;
+  const real = db.transaction.bind(db); let injected = false, attempts = 0;
+  const wrapper = spyOn(db, 'transaction').mockImplementation((async (...args: any[]) => {
+    attempts++;
+    if (!injected) {
+      injected = true;
+      await pg`INSERT INTO sandbox_idempotency_keys (org_id, actor_key, key, sandbox_id, request_hash, response)
+        VALUES (${org}, ${savedKey.actor_key}, ${key}, ${id}, ${verdict === 'mismatch' ? 'wrong-hash' : savedKey.request_hash}, ${pg.json(savedKey.response)})`;
+    }
+    return (real as any)(...args);
+  }) as any);
+  const before = await counts(), [capacity] = await pg`SELECT cpu_allocated FROM hosts WHERE id=${host}`;
+  try {
+    const r = await create(n, {}, key);
+    expect(r.status, await r.clone().text()).toBe(verdict === 'mismatch' ? 422 : verdict === 'replay' ? 200 : 201);
+    const b = await r.json() as any;
+    if (verdict === 'replay') expect(b.id).toBe(id);
+    if (verdict === 'corpse') expect(b.id).not.toBe(id);
+    expect(attempts).toBe(2);
+    expect(await counts()).toEqual({ boxes:before.boxes+Number(verdict==='corpse'), anchors:before.anchors+Number(verdict==='corpse'), commands:before.commands+Number(verdict==='corpse'), admissions:0 });
+    expect((await pg`SELECT cpu_allocated FROM hosts WHERE id=${host}`)[0].cpu_allocated).toBe(capacity.cpu_allocated+Number(verdict==='corpse'));
+  } finally { wrapper.mockRestore(); }
+});
+
+dbTest('concurrent terminal keyed duplicate leaves one booking, command, watermark and key', async () => {
+  await resetUsage(); const n=name(), before=await counts();
+  const rs=await Promise.all(Array.from({length:8},()=>create(n,{},n)));
+  expect(rs.filter(r=>r.status===201)).toHaveLength(1); expect(rs.filter(r=>r.status===200)).toHaveLength(7);
+  const bodies=await Promise.all(rs.map(r=>r.json() as any)); expect(new Set(bodies.map(b=>b.id)).size).toBe(1);
+  expect(await counts()).toEqual({boxes:before.boxes+1,anchors:before.anchors+1,commands:before.commands+1,admissions:0});
+  expect((await pg`SELECT count(*)::int AS n FROM sandbox_idempotency_keys WHERE org_id=${org} AND key=${n}`)[0].n).toBe(1);
+  expect((await pg`SELECT cpu_allocated FROM hosts WHERE id=${host}`)[0].cpu_allocated).toBe(1);
+});
+
+for (const landed of [false,true]) dbTest(`terminal keyed ambiguous COMMIT landed=${landed} is never retried or released`,async()=>{
+  await resetUsage(); const before=await counts(), n=name(); let calls=0;
+  const original=commands.enqueueHostCommand;
+  const wrapper=spyOn(commands,'enqueueHostCommand').mockImplementation(async(args,tx,dispatch)=>{
+    calls++; const send=tx!.send.bind(tx);
+    tx!.send=async(queries:any,opts:any)=>{ if(landed) await send(queries,opts); throw Object.assign(new Error('keyed commit acknowledgement lost'),{code:'CONNECTION_CLOSED'}); };
+    return original(args,tx,dispatch);
+  });
+  const signal=spyOn(wake,'wakeHost').mockImplementation(()=>{});
+  try{
+    const r=await create(n,{},n); expect(r.status).toBe(500); expect(calls).toBe(1); expect(signal).not.toHaveBeenCalled();
+    expect(await counts()).toEqual({boxes:before.boxes+Number(landed),anchors:before.anchors+Number(landed),commands:before.commands+Number(landed),admissions:0});
+    expect((await pg`SELECT count(*)::int AS n FROM sandbox_idempotency_keys WHERE org_id=${org} AND key=${n}`)[0].n).toBe(Number(landed));
+    expect((await pg`SELECT cpu_allocated FROM hosts WHERE id=${host}`)[0].cpu_allocated).toBe(Number(landed));
+  }finally{signal.mockRestore();wrapper.mockRestore();}
+});
+
+dbTest('terminal miss assertion is actor-scoped, not a global key guard',async()=>{
+  await resetUsage(); const key=name();
+  expect((await create(name(),{},key)).status).toBe(201);
+  try { apiKey='key-terminal-other'; expect((await create(name(),{},key)).status).toBe(201); }
+  finally { apiKey='key-terminal'; }
+  expect((await pg`SELECT count(*)::int AS n FROM sandbox_idempotency_keys WHERE org_id=${org} AND key=${key}`)[0].n).toBe(2);
+});
+
+for (const retryable of [false,true]) dbTest(`terminal keyed downstream SQL failure retryable=${retryable} remains atomic`,async()=>{
+  await resetUsage(); const before=await counts(), n=name(); let calls=0;
+  const original=commands.enqueueHostCommand;
+  const wrapper=spyOn(commands,'enqueueHostCommand').mockImplementation(async(args,tx,dispatch)=>{
+    if(++calls===1) await tx!.execute((await import('drizzle-orm')).sql.raw(`DO $$ BEGIN RAISE EXCEPTION 'keyed terminal failure' USING ERRCODE='${retryable?'40001':'22012'}'; END $$`));
+    return original(args,tx,dispatch);
+  });
+  try{
+    const r=await create(n,{},n); expect(r.status,await r.clone().text()).toBe(retryable?201:500); expect(calls).toBe(retryable?2:1);
+    expect(await counts()).toEqual({boxes:before.boxes+Number(retryable),anchors:before.anchors+Number(retryable),commands:before.commands+Number(retryable),admissions:0});
+    expect((await pg`SELECT count(*)::int AS n FROM sandbox_idempotency_keys WHERE org_id=${org} AND key=${n}`)[0].n).toBe(Number(retryable));
+    expect((await pg`SELECT cpu_allocated FROM hosts WHERE id=${host}`)[0].cpu_allocated).toBe(Number(retryable));
+  }finally{wrapper.mockRestore();}
+});
+
+dbTest('terminal keyed CID collision rolls back key and booking before a fresh terminal attempt',async()=>{
+  await resetUsage();
+  const winner=await makeSandbox(pg,{orgId:org,templateId:tpl,hostId:host});
+  await pg`UPDATE sandboxes SET state='stopped',vsock_cid=260100 WHERE id=${winner}`;
+  const before=await counts(), n=name();
+  const random=spyOn(Math,'random').mockReturnValue(0.76).mockReturnValueOnce(0.26), reserve=spyOn(scheduler,'reserveHost');
+  try{
+    const r=await create(n,{},n); expect(r.status,await r.clone().text()).toBe(201); const id=(await r.json() as any).id;
+    expect(reserve).not.toHaveBeenCalled();
+    expect((await pg`SELECT vsock_cid FROM sandboxes WHERE id=${id}`)[0].vsock_cid).toBe(760100);
+    expect((await pg`SELECT cpu_allocated FROM hosts WHERE id=${host}`)[0].cpu_allocated).toBe(1);
+    expect((await pg`SELECT count(*)::int AS n FROM sandbox_idempotency_keys WHERE org_id=${org} AND key=${n}`)[0].n).toBe(1);
+    expect(await counts()).toEqual({boxes:before.boxes+1,anchors:before.anchors+1,commands:before.commands+1,admissions:0});
+  }finally{random.mockRestore();reserve.mockRestore();}
 });

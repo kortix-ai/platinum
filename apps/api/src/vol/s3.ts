@@ -100,6 +100,23 @@ export async function getObjectRange(s3: VolS3, key: string, start: number, end:
   }
 }
 
+/**
+ * True when `key` is listed with a size but its bytes do not come back: HEAD answers and a one-byte read
+ * breaks off (Bun: S3Error ConnectionClosed) after withS3Retry's tries. Scaleway lost bytes this way twice
+ * (2026-10-15 a CAS chunk, 2026-11-09 a Kortix index page). False when the object is absent, empty or reads.
+ * Throws when the HEAD itself fails.
+ */
+export async function objectBytesLost(s3: VolS3, key: string): Promise<boolean> {
+  const st = await statObject(s3, key);
+  if (!st || st.size === 0) return false;
+  try {
+    await getObjectRange(s3, key, 0, 1);
+    return false;
+  } catch {
+    return true;
+  }
+}
+
 /** LastModified in epoch ms and size, or null when absent. Throws on anything but a clean absence. */
 /** An S3 failure worth another try: throttling, a 5xx, or the network. */
 export class S3Transient extends Error {}
