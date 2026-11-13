@@ -87,6 +87,6 @@
   "rollback": "Revert the PR. No schema or config change; conflict copies the fix made stay on the volume as ordinary files.",
   "links": [
     "hosts/host-agent/internal/volimg/merge.go",
-    "docs/volumes.md"
+    "apps/api/src/vol/commits.ts"
   ]
 }

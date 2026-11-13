@@ -325,8 +325,6 @@ Commits from different mounts merge file by file. The last commit to land wins e
 
 Every replaced version stays in history, so an overwritten file can be read back or restored.
 
-A volume in `drive` sync mode keeps both: when two mounts change one file at once, the newer write keeps the path and the other version, unless it holds the same bytes, is kept beside it as a conflict copy, `notes (conflict 2026-11-13 0314).md` (numbered ` 2`, ` 3`, … when several land in one minute). That holds for any number of writers, and for appends too: two sandboxes appending to one log produce the log plus a conflict copy, not one merged log. `GET /v1/volumes/{volume}/conflicts` lists every copy with the commit and mount that made it.
-
 ## Work with files without a sandbox
 
 `vol.files` reads and writes a volume directly. Each write, copy, move, or remove is one commit, and running mounts see it after their next pull.
