@@ -1,0 +1,75 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "held-start-terminal-wave",
+  "pr": 3322,
+  "commit": "36f8e6e68b64dee072a0ea1714faceda171133a3",
+  "claim": "Held optional-mount resident START publishes after its durable claim: database and pre-enqueue round trips 3 to 2; all other default scenario counts hold.",
+  "metrics": [
+    {
+      "name": "start_mounts_db_rt",
+      "unit": "round trips",
+      "before": 3,
+      "after": 2,
+      "n_before": 1,
+      "n_after": 1,
+      "where": "bench",
+      "source": "bash /workspace/bin/rt default: base12a77a0ec112 run20261113T111032-12a77a0ec112-16130; candidate36f8e6e68b64 run20261113T113016-36f8e6e68b64-28889. Mounted pre-enqueue also3 to2; all other default and pre-enqueue counts unchanged."
+    }
+  ],
+  "tests": [
+    {
+      "id": "apps/api/src/sandboxStartHeldTerminal.int.test.ts",
+      "kind": "integration",
+      "command": "cd apps/api && . /workspace/bin/env.sh && PGHOST=/var/run/postgresql PGUSER=kortix DATABASE_URL=postgres:///c_claim_tail_proof PT_DB_PREPARE=0 bun test src/sandboxStartHeldTerminal.int.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "At measured base12a77a0ec112 the identical frozen real-PG test printed7pass2fail: publication Expected length1/Received0; detach race Expected length0/Received1. Candidate9pass0fail includes generation/required/device/attach/fingerprint/host/env races."
+    },
+    {
+      "id": "verify/giga/checks_held_start.py::volume.deep.speculative_held_start_cycles",
+      "kind": "giga",
+      "command": "bench giga-request volume.deep.speculative_held_start_cycles 36f8e6e68b64dee072a0ea1714faceda171133a3; bench giga-status volume.deep.speculative_held_start_cycles 36f8e6e68b64",
+      "result": "pass",
+      "fails_without_change": false
+    },
+    {
+      "id": "resident START opening, publication, retry, held atomic policy, mount pins and route suites",
+      "kind": "integration",
+      "command": "cd apps/api && . /workspace/bin/env.sh && bunx tsc --noEmit; PGHOST=/var/run/postgresql PGUSER=kortix DATABASE_URL=postgres:///c_claim_tail_proof PT_DB_PREPARE=0 bun test src/hostCommandPolicy.atomic-held-tail.int.test.ts src/sandboxStartTerminalPublish.int.test.ts src/vol/startMountPins.int.test.ts",
+      "result": "pass",
+      "fails_without_change": false
+    }
+  ],
+  "eval": [
+    {
+      "kind": "bench",
+      "commit": "36f8e6e68b64dee072a0ea1714faceda171133a3",
+      "result": "pass",
+      "detail": "Official full-default RT mountedSTART3 to2, ordinarySTART2/DELETE3/GET1/LIST1 held; every other default/pre-enqueue count unchanged, host/guest trees identical. Typecheck and193 touched tests passed in isolated files. Candidate and base share identical five unrelated source-guard failures.",
+      "source": "bench result 20261113T111032-12a77a0ec112-16130; bench result 20261113T113016-36f8e6e68b64-28889; bench log 20261113T113016-36f8e6e68b64-28889"
+    },
+    {
+      "kind": "giga",
+      "commit": "36f8e6e68b64dee072a0ea1714faceda171133a3",
+      "result": "pass",
+      "detail": "Development optional held-mount two-cycle contract PASS31.9s: same optional mount identities, seed and dirty bytes survive stop/start. Dev runs main, so this proves the committed test/public contract, not candidate deployment.",
+      "source": "bench giga-status volume.deep.speculative_held_start_cycles 36f8e6e68b64; giga run20261113T114722-23cc0f"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "Candidate-deployed live latency and release gate",
+      "why": "Development runs main. Official deterministic RT measures candidate dependency count; cloud-ships and release lane own candidate deployment and merge."
+    },
+    {
+      "what": "All-source-guard clean baseline",
+      "why": "Both official trees fail admin-ui/config.policy/dashboard-ui/exec.timeoutcap/sweepChunkedReach identically; no added guard failure."
+    }
+  ],
+  "rollback": "Revert this PR squash commit while retaining ordinary resident START PR3321. No schema or configuration changes.",
+  "links": [
+    "https://github.com/kortix-ai/platinum/pull/3321",
+    "apps/api/src/sandboxStartHeldTerminal.int.test.ts",
+    "verify/giga/checks_held_start.py"
+  ]
+}
