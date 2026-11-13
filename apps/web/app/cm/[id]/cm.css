@@ -17,13 +17,38 @@
   margin: 0 auto;
   padding: 24px 24px 64px;
 }
-.pt-cm-lede {
+.pt-cm-for {
   margin: 0;
-  font: 500 clamp(28px, 4vw, 40px)/1.1 var(--font-jetbrains), 'JetBrains Mono', ui-monospace, monospace;
-  letter-spacing: -0.03em;
+  font: 500 12px/1 var(--font-jetbrains), 'JetBrains Mono', ui-monospace, monospace;
+  letter-spacing: 0.18em;
+  text-transform: uppercase;
+  color: #8a8a95;
 }
-.pt-cm-row { display: flex; flex-wrap: wrap; align-items: center; gap: 12px 20px; }
-.pt-cm-alt { font-size: 13px; color: #b9b9c4; text-decoration: underline; text-underline-offset: 3px; }
-.pt-cm-alt:hover { color: #f4f4f7; }
+.pt-cm-h1 {
+  margin: 0;
+  font: 500 clamp(30px, 5vw, 46px)/1.08 var(--font-jetbrains), 'JetBrains Mono', ui-monospace, monospace;
+  letter-spacing: -0.03em;
+  color: #f4f4f7;
+}
+.pt-cm-lede { margin: 0; max-width: 46ch; font-size: 17px; line-height: 1.55; color: #c9c9d2; }
+.pt-cm-choices { display: grid; grid-template-columns: 1fr; gap: 12px; }
+.pt-cm-choices.two { grid-template-columns: 1fr 1fr; }
+@media (max-width: 520px) { .pt-cm-choices.two { grid-template-columns: 1fr; } }
+.pt-cm-choice {
+  display: grid; gap: 6px; padding: 18px 20px;
+  border: 1px solid #3a3a44; background: #141418; color: #f4f4f7; text-decoration: none;
+  transition: border-color .15s, background .15s;
+}
+.pt-cm-choice:hover { border-color: #c9c9d2; background: #1b1b21; }
+.pt-cm-choice b { font: 600 16px/1.2 var(--font-jetbrains), 'JetBrains Mono', ui-monospace, monospace; }
+.pt-cm-choice span { font-size: 13px; line-height: 1.45; color: #a3a3ae; }
+.pt-cm-self { display: grid; gap: 10px; }
+.pt-cm-own { font-size: 14px; color: #c9c9d2; text-decoration: underline; text-underline-offset: 3px; justify-self: start; }
+.pt-cm-own:hover { color: #f4f4f7; }
+.pt-cm-cli {
+  margin: 0; padding: 12px 14px; border: 1px solid #26262d; background: #0f0f12;
+  font: 400 12.5px/1.6 var(--font-jetbrains), 'JetBrains Mono', ui-monospace, monospace; color: #b9b9c4;
+  white-space: pre; overflow-x: auto;
+}
 .pt-cm-fine { margin: 0; max-width: 52ch; font-size: 12.5px; line-height: 1.6; color: #8a8a95; }
 .pt-cm-fine a { color: inherit; text-decoration: underline; text-underline-offset: 2px; }

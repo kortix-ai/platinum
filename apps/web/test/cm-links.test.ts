@@ -4,7 +4,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
-import { CM_EMAIL, CM_ID_RE, CM_LINKS, cmLink, cmMailto, ensureAnalyticsQueue } from '../lib/cm-links';
+import { CM_EMAIL, CM_ID_RE, CM_LINKS, cmBookingUrl, cmLink, cmMailto, ensureAnalyticsQueue } from '../lib/cm-links';
 
 const page = readFileSync(resolve(import.meta.dirname, '../app/cm/[id]/page.tsx'), 'utf8');
 const client = readFileSync(resolve(import.meta.dirname, '../app/cm/[id]/cm-client.tsx'), 'utf8');
@@ -47,8 +47,10 @@ test('the page is noindex, names the offer, self-serve first, reply only as a li
   assert.match(page, /robots: \{ index: false, follow: false \}/);
   assert.match(page, /This link is unique to your card: we record that it was opened, nothing else\./);
   assert.match(page, /\{link\.offer\}/);
-  assert.match(page, /className="pt-btn-primary" href=\{`\/dashboard\?ref=cm_\$\{id\}`\}>Start on your own</);
-  assert.match(page, /href=\{mailto\}>Or reply to us</);
+  assert.match(page, /\{link\.headline \?\? link\.offer\}/);                       // the card's own headline
+  assert.match(page, /href=\{mailto\}>\s*<b>Email us<\/b>/);                          // email is always a choice
+  assert.match(page, /\{booking \? \(\s*<a className="pt-cm-choice" href=\{booking\}>/);  // a call only with a booking link
+  assert.match(page, /href=\{`\/dashboard\?ref=cm_\$\{id\}`\}>Or start on your own →</);
   assert.match(client, /track\('qr_scan', \{ id \}\)/);
 });
 
@@ -77,4 +79,16 @@ test('the scan event is queued even before <Analytics /> has loaded', () => {
   ensureAnalyticsQueue(loaded);
   assert.equal(loaded.va, mine, 'an existing queue is left alone');
   assert.match(client, /ensureAnalyticsQueue\(window[^)]*\);\s*track\('qr_scan'/);
+});
+
+test('the booking link is https only, tagged with the card id; unset means email alone', () => {
+  assert.equal(cmBookingUrl('gs9yr6', undefined), null);
+  assert.equal(cmBookingUrl('gs9yr6', 'http://cal.com/x'), null);
+  const u = new URL(cmBookingUrl('gs9yr6', 'https://cal.com/platinum/intro?month=12')!);
+  assert.equal(u.searchParams.get('utm_content'), 'cm_gs9yr6');
+  assert.equal(u.searchParams.get('month'), '12');
+});
+
+test('every printed card shows its own headline', () => {
+  for (const id of ['gs9yr6', 'j5ydse', 'fkhsx2']) assert.ok(CM_LINKS[id].headline, id);
 });

@@ -11,7 +11,7 @@ import { after } from 'next/server';
 import '../../_landing/landing.css';
 import './cm.css';
 import PtLogo from '@/components/pt-logo';
-import { cmLink, cmMailto } from '@/lib/cm-links';
+import { cmBookingUrl, cmLink, cmMailto } from '@/lib/cm-links';
 import { isRealOpen, scanMessage, sendScanPing } from '@/lib/cm-scan';
 import CmClient from './cm-client';
 
@@ -26,6 +26,7 @@ export default async function CmPage({ params }: { params: Promise<{ id: string 
   const link = cmLink(id);
   if (!link) notFound();
   const mailto = cmMailto(link);
+  const booking = cmBookingUrl(id);
 
   // The scan ping (lib/cm-scan.ts): read the request now (headers() also keeps this page per-request, never
   // cached), send to Slack after the response so the reader never waits. A person only: no prefetch, no bot.
@@ -46,10 +47,24 @@ export default async function CmPage({ params }: { params: Promise<{ id: string 
         </a>
       </header>
       <main className="pt-cm-main">
-        <p className="pt-cm-lede">{link.offer}</p>
-        <div className="pt-cm-row">
-          <a className="pt-btn-primary" href={`/dashboard?ref=cm_${id}`}>Start on your own</a>
-          <a className="pt-cm-alt" href={mailto}>Or reply to us</a>
+        <p className="pt-cm-for">{link.label} × Platinum</p>
+        <h1 className="pt-cm-h1">{link.headline ?? link.offer}</h1>
+        {link.headline ? <p className="pt-cm-lede">{link.offer}</p> : null}
+        <div className={booking ? 'pt-cm-choices two' : 'pt-cm-choices'}>
+          {booking ? (
+            <a className="pt-cm-choice" href={booking}>
+              <b>Book a 20-min call</b>
+              <span>Pick a time with our engineers.</span>
+            </a>
+          ) : null}
+          <a className="pt-cm-choice" href={mailto}>
+            <b>Email us</b>
+            <span>Your email is already written. Just press send.</span>
+          </a>
+        </div>
+        <div className="pt-cm-self">
+          <a className="pt-cm-own" href={`/dashboard?ref=cm_${id}`}>Or start on your own →</a>
+          <pre className="pt-cm-cli">{'$ npm i -g @platinum-dev/cli\n$ pt init\n$ pt sandbox create'}</pre>
         </div>
         <p className="pt-cm-fine">
           This link is unique to your card: we record that it was opened, nothing else.{' '}

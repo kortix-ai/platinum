@@ -8,9 +8,10 @@ import checks_web_cm as c
 from core import Fail, REGISTRY, Skip
 
 LIB = pathlib.Path(__file__).resolve().parents[2] / "apps/web/lib/cm-links.ts"
-GOOD = ('<meta name="robots" content="noindex, nofollow"/><p>Move the AI Assistant&#x27;s sandboxes to Platinum. You won&#x27;t pay twice while you switch.</p>'
-        '<a class="pt-btn-primary" href="/dashboard?ref=cm_gs9yr6">Start on your own</a>'
-        '<a class="pt-cm-alt" href="mailto:hello@platinum.dev?subject=n8n%20%C3%97%20Platinum&amp;body=x">Or reply to us</a>'
+GOOD = ('<meta name="robots" content="noindex, nofollow"/><h1>Your AI Assistant&#x27;s sandboxes. 35% less per hour.</h1>'
+        '<p>Move the AI Assistant&#x27;s sandboxes to Platinum. You won&#x27;t pay twice while you switch.</p>'
+        '<a class="pt-cm-choice" href="mailto:hello@platinum.dev?subject=n8n%20%C3%97%20Platinum&amp;body=x"><b>Email us</b></a>'
+        '<a class="pt-cm-own" href="/dashboard?ref=cm_gs9yr6">Or start on your own →</a>'
         '<p>This link is unique to your card: we record that it was opened, nothing else. Privacy</p>')
 
 
@@ -88,7 +89,7 @@ class WebCmQrLink(unittest.TestCase):
         with self.assertRaises(Fail):
             self.run_check(page=(404, {}, ""))
         with self.assertRaises(Fail):
-            self.run_check(page=(200, {}, GOOD.replace("Start on your own", "Open the email")))
+            self.run_check(page=(200, {}, GOOD.replace("Or start on your own", "Open the email")))
         with self.assertRaises(Fail):
             self.run_check(page=(200, {}, GOOD + '<meta http-equiv="refresh" content="0;url=mailto:x">'))
         with self.assertRaises(Fail):
@@ -96,7 +97,7 @@ class WebCmQrLink(unittest.TestCase):
 
     def test_card_id_and_offer_match_the_web_app(self):
         src = LIB.read_text()
-        m = re.search(rf'{c.CARD_ID}: \{{ label: "([^"]+)", offer: "([^"]+)"', src)
+        m = re.search(rf'{c.CARD_ID}: \{{ label: "([^"]+)", (?:headline: "[^"]+", )?offer: "([^"]+)"', src)
         self.assertIsNotNone(m, f"{c.CARD_ID} is not in {LIB}")
         self.assertIn(c.MUST[0], m.group(2))
 

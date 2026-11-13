@@ -12,7 +12,22 @@
 // card's offer in one line, the body is the drafted reply line, with no recipient
 // name, email or address.
 
-export type CmLink = { label: string; offer: string; subject: string; body: string };
+// headline: the card's own front headline, so the page reads as the card opening (absent for ids with no card yet).
+export type CmLink = { label: string; headline?: string; offer: string; subject: string; body: string };
+
+// "Book a call": the owner's booking page (CM_BOOKING_URL, https only), tagged with the card id so a booking is
+// attributable. Unset: the page offers the email alone, and nothing reads "or".
+export function cmBookingUrl(id: string, raw: string | undefined = process.env.CM_BOOKING_URL): string | null {
+  if (!raw || !/^https:\/\//.test(raw)) return null;
+  try {
+    const u = new URL(raw);
+    u.searchParams.set('utm_source', 'card');
+    u.searchParams.set('utm_content', `cm_${id}`);
+    return u.toString();
+  } catch {
+    return null;
+  }
+}
 
 export const CM_EMAIL = 'hello@platinum.dev';
 
@@ -20,42 +35,42 @@ export const CM_EMAIL = 'hello@platinum.dev';
 export const CM_ID_RE = /^[a-km-np-z2-9]{6}$/;
 
 export const CM_LINKS: Readonly<Record<string, CmLink>> = {
-  gs9yr6: { label: "n8n", offer: "Move the AI Assistant's sandboxes to Platinum. You won't pay twice while you switch.", subject: "n8n × Platinum", body: "Let's move the AI Assistant's sandboxes to Platinum." },
-  tu432t: { label: "Macaly", offer: "Move one preview path to Platinum. You won't pay twice while you switch.", subject: "Macaly × Platinum", body: "Let's move one preview path to Platinum." },
-  w95esh: { label: "Dust", offer: "Run one long Dust task on Platinum.", subject: "Dust × Platinum", body: "Let's run one long Dust task on Platinum." },
-  c7xaxq: { label: "Langdock", offer: "Bring Langdock Code's first workload up on Platinum.", subject: "Langdock × Platinum", body: "Let's bring Langdock Code's first workload up on Platinum." },
-  zmn6r4: { label: "Snorkel AI", offer: "Move one of your environment sets to Platinum. You won't pay twice while you switch.", subject: "Snorkel AI × Platinum", body: "Let's move one of our environment sets to Platinum." },
-  p7u725: { label: "Tembo", offer: "Run a head-to-head against your fleet.", subject: "Tembo × Platinum", body: "Let's run the head-to-head against our fleet." },
-  cc8rsr: { label: "Base44", offer: "Move one app path to Platinum. You won't pay twice while you switch.", subject: "Base44 × Platinum", body: "Let's move one app path to Platinum." },
-  "3fcusk": { label: "Applied Compute", offer: "Try one of your workloads on Platinum.", subject: "Applied Compute × Platinum", body: "Let's try one of our workloads on Platinum." },
-  j5ydse: { label: "Sim", offer: "Try one of your workloads on Platinum.", subject: "Sim × Platinum", body: "Let's try one of our workloads on Platinum." },
-  fkhsx2: { label: "ZenML GmbH", offer: "Try one of your workloads on Platinum.", subject: "ZenML GmbH × Platinum", body: "Let's try one of our workloads on Platinum." },
-  vdpq2c: { label: "Collinear", offer: "Try one of your workloads on Platinum.", subject: "Collinear × Platinum", body: "Let's try one of our workloads on Platinum." },
-  "8y9arp": { label: "Zo Computer", offer: "Try one of your workloads on Platinum.", subject: "Zo Computer × Platinum", body: "Let's try one of our workloads on Platinum." },
-  fvxrz8: { label: "Chakra Labs", offer: "Try one of your workloads on Platinum.", subject: "Chakra Labs × Platinum", body: "Let's try one of our workloads on Platinum." },
-  vamyce: { label: "Emergent", offer: "Try one of your workloads on Platinum.", subject: "Emergent × Platinum", body: "Let's try one of our workloads on Platinum." },
-  nrvxfd: { label: "Escape", offer: "Try one of your workloads on Platinum.", subject: "Escape × Platinum", body: "Let's try one of our workloads on Platinum." },
-  wpqpxx: { label: "H Company", offer: "Try one of your workloads on Platinum.", subject: "H Company × Platinum", body: "Let's try one of our workloads on Platinum." },
-  "6732ac": { label: "Pylon", offer: "Try one of your workloads on Platinum.", subject: "Pylon × Platinum", body: "Let's try one of our workloads on Platinum." },
-  yhgpfp: { label: "HUD", offer: "Try one of your workloads on Platinum.", subject: "HUD × Platinum", body: "Let's try one of our workloads on Platinum." },
+  gs9yr6: { label: "n8n", headline: "Your AI Assistant's sandboxes. 35% less per hour.", offer: "Move the AI Assistant's sandboxes to Platinum. You won't pay twice while you switch.", subject: "n8n × Platinum", body: "Let's move the AI Assistant's sandboxes to Platinum." },
+  tu432t: { label: "Macaly", headline: "“Hosted in the EU.” All of it?", offer: "Move one preview path to Platinum. You won't pay twice while you switch.", subject: "Macaly × Platinum", body: "Let's move one preview path to Platinum." },
+  w95esh: { label: "Dust", headline: "Your agents work for weeks. Where do they sleep?", offer: "Run one long Dust task on Platinum.", subject: "Dust × Platinum", body: "Let's run one long Dust task on Platinum." },
+  c7xaxq: { label: "Langdock", headline: "You're hiring someone to build this.", offer: "Bring Langdock Code's first workload up on Platinum.", subject: "Langdock × Platinum", body: "Let's bring Langdock Code's first workload up on Platinum." },
+  zmn6r4: { label: "Snorkel AI", headline: "How big should an agent's sandbox be?", offer: "Move one of your environment sets to Platinum. You won't pay twice while you switch.", subject: "Snorkel AI × Platinum", body: "Let's move one of our environment sets to Platinum." },
+  p7u725: { label: "Tembo", headline: "Your hardest problem was the sandbox. Still?", offer: "Run a head-to-head against your fleet.", subject: "Tembo × Platinum", body: "Let's run the head-to-head against our fleet." },
+  cc8rsr: { label: "Base44", headline: "Cloudflare stops updating the old container classes after Dec 31. Then what?", offer: "Move one app path to Platinum. You won't pay twice while you switch.", subject: "Base44 × Platinum", body: "Let's move one app path to Platinum." },
+  "3fcusk": { label: "Applied Compute", headline: "Hour-long rollouts. One microVM each.", offer: "Test Platinum as a second pool for your CPU rollouts.", subject: "Applied Compute × Platinum", body: "Let's test Platinum as a second pool for our CPU rollouts." },
+  j5ydse: { label: "Sim", headline: "Your longest Function call. No 24-hour cap.", offer: "Test one long Function call on Platinum.", subject: "Sim × Platinum", body: "Let's test one long Function call on Platinum." },
+  fkhsx2: { label: "ZenML", headline: "What would move Kitaru off Daytona?", offer: "Run Kitaru's sandbox checks on Platinum.", subject: "ZenML × Platinum", body: "Let's run Kitaru's sandbox checks on Platinum." },
+  vdpq2c: { label: "Collinear", headline: "One rollout. One microVM. Docker inside.", offer: "Move one rollout to Platinum.", subject: "Collinear × Platinum", body: "Let's move one rollout to Platinum." },
+  "8y9arp": { label: "Zo Computer", headline: "Your published agents run on Daytona.", offer: "Move one published agent to Platinum.", subject: "Zo Computer × Platinum", body: "Let's move one published agent to Platinum." },
+  fvxrz8: { label: "Chakra Labs", headline: "Does each QC run start clean?", offer: "Run one QC batch on Platinum.", subject: "Chakra Labs × Platinum", body: "Let's run one QC batch on Platinum." },
+  vamyce: { label: "Emergent", headline: "You're evaluating microVMs. Here's one.", offer: "Run a side-by-side on one environment type.", subject: "Emergent × Platinum", body: "Let's run a side-by-side on one environment type." },
+  nrvxfd: { label: "Escape", headline: "Your scan overflow. One microVM each.", offer: "Test Platinum on one scan queue's overflow.", subject: "Escape × Platinum", body: "Let's test Platinum on one scan queue's overflow." },
+  wpqpxx: { label: "H Company", headline: "Your Agents API hosts a browser per session.", offer: "Test Platinum as burst capacity for Agents API sessions.", subject: "H Company × Platinum", body: "Let's test Platinum as burst capacity for Agents API sessions." },
+  "6732ac": { label: "Pylon", headline: "Your subprocessor page lists Modal.", offer: "Test Platinum as a second sandbox provider.", subject: "Pylon × Platinum", body: "Let's test Platinum as a second sandbox provider." },
+  yhgpfp: { label: "HUD", headline: "hud serve at boot, not from a session.", offer: "Run one hud-python rollout on Platinum.", subject: "HUD × Platinum", body: "Let's run one hud-python rollout on Platinum." },
   branvp: { label: "Tasklet", offer: "Try one of your workloads on Platinum.", subject: "Tasklet × Platinum", body: "Let's try one of our workloads on Platinum." },
-  k3txbc: { label: "Profound", offer: "Try one of your workloads on Platinum.", subject: "Profound × Platinum", body: "Let's try one of our workloads on Platinum." },
-  wvarxu: { label: "Vybe", offer: "Try one of your workloads on Platinum.", subject: "Vybe × Platinum", body: "Let's try one of our workloads on Platinum." },
-  zxrah7: { label: "Anything", offer: "Try one of your workloads on Platinum.", subject: "Anything × Platinum", body: "Let's try one of our workloads on Platinum." },
-  yf5h54: { label: "Composio", offer: "Try one of your workloads on Platinum.", subject: "Composio × Platinum", body: "Let's try one of our workloads on Platinum." },
-  sbzxwz: { label: "Mintlify", offer: "Try one of your workloads on Platinum.", subject: "Mintlify × Platinum", body: "Let's try one of our workloads on Platinum." },
-  a56dhy: { label: "Turing", offer: "Try one of your workloads on Platinum.", subject: "Turing × Platinum", body: "Let's try one of our workloads on Platinum." },
-  rj26y7: { label: "Apify", offer: "Try one of your workloads on Platinum.", subject: "Apify × Platinum", body: "Let's try one of our workloads on Platinum." },
-  r7yad9: { label: "Ploy", offer: "Try one of your workloads on Platinum.", subject: "Ploy × Platinum", body: "Let's try one of our workloads on Platinum." },
-  pgxywv: { label: "Vals AI", offer: "Try one of your workloads on Platinum.", subject: "Vals AI × Platinum", body: "Let's try one of our workloads on Platinum." },
-  h4wn6t: { label: "Lovable", offer: "Try one of your workloads on Platinum.", subject: "Lovable × Platinum", body: "Let's try one of our workloads on Platinum." },
-  bkmud2: { label: "Hark", offer: "Try one of your workloads on Platinum.", subject: "Hark × Platinum", body: "Let's try one of our workloads on Platinum." },
+  k3txbc: { label: "Profound", headline: "Your review pauses count toward 8 hours.", offer: "Test your longest AI Marketer sessions on Platinum.", subject: "Profound × Platinum", body: "Let's test our longest AI Marketer sessions on Platinum." },
+  wvarxu: { label: "Vybe", headline: "Your agents run on Blaxel, now Baseten.", offer: "Test one Vybe agent type on Platinum.", subject: "Vybe × Platinum", body: "Let's test one Vybe agent type on Platinum." },
+  zxrah7: { label: "Anything", headline: "Your dev servers on E2B. 35% less per hour.", offer: "Test one project on Platinum.", subject: "Anything × Platinum", body: "Let's test one project on Platinum." },
+  yf5h54: { label: "Composio", headline: "Sandbox billing is coming. Price a tier.", offer: "Price one sandbox tier on Platinum.", subject: "Composio × Platinum", body: "Let's price one sandbox tier on Platinum." },
+  sbzxwz: { label: "Mintlify", headline: "Docs from GitHub runs on Daytona.", offer: "Test one Docs from GitHub run on Platinum.", subject: "Mintlify × Platinum", body: "Let's test one Docs from GitHub run on Platinum." },
+  a56dhy: { label: "Turing", headline: "Your RL environments. One microVM each.", offer: "Run one RL environment on Platinum.", subject: "Turing × Platinum", body: "Let's run one RL environment on Platinum." },
+  rj26y7: { label: "Apify", headline: "One Actor's overflow, a microVM per run.", offer: "Test one Actor's overflow runs on Platinum.", subject: "Apify × Platinum", body: "Let's test one Actor's overflow runs on Platinum." },
+  r7yad9: { label: "Ploy", headline: "Your client tasks run on Blaxel, now Baseten.", offer: "Test one Ploy client task on Platinum.", subject: "Ploy × Platinum", body: "Let's test one Ploy client task on Platinum." },
+  pgxywv: { label: "Vals AI", headline: "A 166-hour task wall. A 24-hour Modal cap.", offer: "Run one long Vals task on Platinum.", subject: "Vals AI × Platinum", body: "Let's run one long Vals task on Platinum." },
+  h4wn6t: { label: "Lovable", headline: "One more EU provider for your scheduler.", offer: "Test Platinum as EU overflow behind the scheduler.", subject: "Lovable × Platinum", body: "Let's test Platinum as EU overflow behind the scheduler." },
+  bkmud2: { label: "Hark", headline: "One more target for your osworld-v2 evals.", offer: "Run one osworld-v2 eval on Platinum.", subject: "Hark × Platinum", body: "Let's run one osworld-v2 eval on Platinum." },
   nt3736: { label: "Blackbox AI", offer: "Try one of your workloads on Platinum.", subject: "Blackbox AI × Platinum", body: "Let's try one of our workloads on Platinum." },
-  tumpks: { label: "Postman", offer: "Try one of your workloads on Platinum.", subject: "Postman × Platinum", body: "Let's try one of our workloads on Platinum." },
-  wfq7vu: { label: "Rocket.new", offer: "Try one of your workloads on Platinum.", subject: "Rocket.new × Platinum", body: "Let's try one of our workloads on Platinum." },
+  tumpks: { label: "Postman", headline: "Every Agent Mode run gets its own sandbox.", offer: "Run one Agent Mode workload on Platinum.", subject: "Postman × Platinum", body: "Let's run one Agent Mode workload on Platinum." },
+  wfq7vu: { label: "Rocket", headline: "Wake the preview on a page load, not a click.", offer: "Run one build session on Platinum.", subject: "Rocket × Platinum", body: "Let's run one build session on Platinum." },
   znwyqd: { label: "Handshake", offer: "Try one of your workloads on Platinum.", subject: "Handshake × Platinum", body: "Let's try one of our workloads on Platinum." },
   chwuqg: { label: "Deepnote", offer: "Try one of your workloads on Platinum.", subject: "Deepnote × Platinum", body: "Let's try one of our workloads on Platinum." },
-  mk6pca: { label: "Revnu", offer: "Try one of your workloads on Platinum.", subject: "Revnu × Platinum", body: "Let's try one of our workloads on Platinum." },
+  mk6pca: { label: "Revnu", headline: "The computer your agent works in, 35% less.", offer: "Move one account's agent computer to Platinum.", subject: "Revnu × Platinum", body: "Let's move one account's agent computer to Platinum." },
   w4rhv5: { label: "Transluce", offer: "Try one of your workloads on Platinum.", subject: "Transluce × Platinum", body: "Let's try one of our workloads on Platinum." },
   fp8vrz: { label: "Greptile", offer: "Try one of your workloads on Platinum.", subject: "Greptile × Platinum", body: "Let's try one of our workloads on Platinum." },
   ywt76z: { label: "Roboflow", offer: "Try one of your workloads on Platinum.", subject: "Roboflow × Platinum", body: "Let's try one of our workloads on Platinum." },

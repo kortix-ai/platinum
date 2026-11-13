@@ -32,9 +32,10 @@ WEB = {
 CARD_ID = "gs9yr6"
 MUST = (
     "sandboxes to Platinum. You won",                           # the card's offer, one line (React escapes the apostrophe)
-    'href="/dashboard?ref=cm_gs9yr6">Start on your own<',        # self-serve is the primary action (ref: a sign-up from a card)
+    "35% less per hour.",                                        # the card's own front headline (the card opening)
+    'href="/dashboard?ref=cm_gs9yr6">Or start on your own',      # self-serve stays one click away (ref: a sign-up from a card)
     'href="mailto:hello@platinum.dev?subject=n8n%20%C3%97%20Platinum',   # the reply is a plain link
-    ">Or reply to us<",
+    "<b>Email us</b>",                                          # email is always one of the choices
     "This link is unique to your card: we record that it was opened, nothing else.",
     'content="noindex, nofollow"',
 )
