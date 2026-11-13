@@ -16,6 +16,10 @@ const pg = intPg();
 type Call = { orgId: string; method: string; path: string; body?: any };
 const calls: Call[] = [];
 let bootState = 'running';
+// Runs inside the faked sandbox create, before it answers: a DELETE that lands
+// while the sandbox is still being made.
+let duringCreate: ((browserId: string) => Promise<void>) | null = null;
+let lastSandbox = '';
 let templateId = '';
 
 // The sandbox layer as the browsers module sees it: create lands a row with the
@@ -25,10 +29,12 @@ mock.module('../compat/core/dispatch', () => ({
   internalRequest: async (auth: any, method: string, path: string, body?: any) => {
     calls.push({ orgId: auth.orgId, method, path, body });
     if (method === 'POST' && path === '/') {
+      if (duringCreate) { const f = duringCreate; duringCreate = null; await f(body.metadata.browser_id); }
       const id = await makeSandbox(pg, { orgId: auth.orgId, templateId: body.template }, { state: bootState });
       await pg`UPDATE sandboxes SET exposed_ports = '[3000]'::jsonb,
                  metadata = ${pg.json({ ...body.metadata, exposures: { 3000: { public: false, has_token: true, generation: 0 } } })}
                WHERE id = ${id}`;
+      lastSandbox = id;
       return { status: 201, body: { id, state: bootState } };
     }
     if (method === 'POST' && path.endsWith('/expose')) return { status: 200, body: {} };
@@ -135,4 +141,38 @@ dbTest('a failed start deletes its sandbox and the browser ends failed', async (
   const got = await call(orgA, 'GET', `/v1/browsers/${row.id}`);
   expect(got.body.status).toBe('failed');
   expect(got.body.last_error).toContain('failed to start');
+}, 20_000);
+
+dbTest('a browser deleted while it starts leaves no sandbox behind', async () => {
+  await setFlag(true);
+  bootState = 'running';
+  calls.length = 0;
+  let deleted: { status: number; body: any } | null = null;
+  duringCreate = async (browserId) => { deleted = await call(orgA, 'DELETE', `/v1/browsers/${browserId}`); };
+  const r = await call(orgA, 'POST', '/v1/browsers', { name: 'deleted-while-starting' });
+  expect(deleted!.status).toBe(200);
+  expect(r.status).toBe(404);
+  expect(r.body.code).toBe('not_found');
+
+  const sid = lastSandbox;
+  const [sbx] = await pg`SELECT deleted_at FROM sandboxes WHERE id = ${sid}`;
+  expect(sbx.deleted_at).not.toBeNull();
+  expect(calls.some((c) => c.method === 'DELETE' && c.path === `/${sid}`)).toBe(true);
+}, 20_000);
+
+dbTest('deleting a deleted browser again still removes a sandbox left behind', async () => {
+  await setFlag(true);
+  bootState = 'running';
+  const created = await call(orgA, 'POST', '/v1/browsers', { name: 'leftover' });
+  expect(created.status).toBe(201);
+  const { id, sandbox_id: sid } = created.body;
+  // A browser already marked deleted whose sandbox is still alive (an older
+  // build left these behind): DELETE must clean it up, not skip it.
+  await pg`UPDATE browsers SET deleted_at = now() WHERE id = ${id}`;
+  calls.length = 0;
+  const r = await call(orgA, 'DELETE', `/v1/browsers/${id}`);
+  expect(r.status).toBe(200);
+  expect(calls.some((c) => c.method === 'DELETE' && c.path === `/${sid}`)).toBe(true);
+  const [sbx] = await pg`SELECT deleted_at FROM sandboxes WHERE id = ${sid}`;
+  expect(sbx.deleted_at).not.toBeNull();
 }, 20_000);
