@@ -51,7 +51,7 @@ beforeAll(async () => {
   await pg`UPDATE templates SET org_id = ${org}, name = ${templateName}, manifest_s3_key = ${`templates/${tpl}/manifest.json`} WHERE id = ${tpl}`;
   await pg`UPDATE hosts SET vol_v = 14, vol_config_fingerprint = ${fp}, cpu_total = 1000, ram_total_mb = 1048576,
     disk_total_gb = 100000, proxy_reachable = true, last_heartbeat = now(),
-    metadata = ${pg.json({ s3Configured: true, cpu_used_pct: 1, mem_used_pct: 1, load1: 0, guestCaps: ['vol'] })} WHERE id = ${host}`;
+    metadata = ${pg.json({ s3Configured: true, cpu_used_pct: 1, mem_used_pct: 1, load1: 0, guestCaps: ['vol'], volChunkV: 1 })} WHERE id = ${host}`;
   vol = newVolumeId(); head = newCommitId();
   await pg`INSERT INTO volumes (id, org_id, name, type, driver, kind, state, size_gb, max_bytes, storage_config_fingerprint, gateway_host_id, vol_format, commit_seq, sync_mode, delete_with_sandbox)
     VALUES (${vol}, ${org}, ${vol.toLowerCase()}, 'vol', 'vold', 'volume', 'available', 1, 1073741824, ${fp}, ${host}, 1, 1, 'drive', false)`;
