@@ -111,6 +111,37 @@ class WebCmQrLink(unittest.TestCase):
             with patch.dict(os.environ, {"PATH": d}):
                 self.assertEqual(c._node_env(pathlib.Path(d) / "top")["PATH"], d)
 
+    def test_two_checks_side_by_side_build_once(self):
+        # The gate runs light checks two wide: both web checks miss the cache at once (c9ba0e394, 2026-11-13).
+        import os, tempfile, threading, time as _t
+        with tempfile.TemporaryDirectory() as d:
+            repo = pathlib.Path(d) / "repo"
+            (repo / "apps/web").mkdir(parents=True)
+            (repo / "apps/web/package.json").write_text("{}")
+            (repo / "docs").mkdir(); (repo / "docs/a.md").write_text("a")
+            builds = []
+            def fake_run(cmd, cwd=None, **kw):
+                builds.append(cmd[-1])
+                _t.sleep(0.2)
+                if cmd[-1] == "build":
+                    (pathlib.Path(cwd) / ".next").mkdir(exist_ok=True)
+                    (pathlib.Path(cwd) / ".next/BUILD_ID").write_text("x")
+                return Mock(returncode=0, stdout="", stderr="")
+            out, errs = [], []
+            def go():
+                try:
+                    out.append(c._built(repo))
+                except Exception as e:   # the race raised FileExistsError here
+                    errs.append(e)
+            with patch.dict(os.environ, {"XDG_CACHE_HOME": str(pathlib.Path(d) / "cache")}), \
+                    patch.object(c, "_bun", return_value="/usr/local/bin/bun"), \
+                    patch.object(c.subprocess, "run", side_effect=fake_run):
+                ts = [threading.Thread(target=go) for _ in range(2)]
+                [x.start() for x in ts]; [x.join() for x in ts]
+            self.assertEqual(errs, [])
+            self.assertEqual(len(set(out)), 1)
+            self.assertEqual(builds, ["--frozen-lockfile", "build"])   # installed and built once
+
     def test_card_id_and_offer_match_the_web_app(self):
         src = LIB.read_text()
         m = re.search(rf'{c.CARD_ID}: \{{ label: "([^"]+)", (?:headline: "[^"]+", )?offer: "([^"]+)"', src)

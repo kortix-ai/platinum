@@ -10,6 +10,7 @@ anonymous GETs exactly as a phone that scanned the card makes them. Safe on prod
 from __future__ import annotations
 
 import contextlib
+import fcntl
 import hashlib
 import os
 import pathlib
@@ -140,22 +141,29 @@ def _built(repo: pathlib.Path) -> pathlib.Path:
     if (web / ".next" / "BUILD_ID").exists():
         return web
     root.mkdir(parents=True, exist_ok=True)
-    for old in root.iterdir():   # one build only: the bench disk is shared by every lane run
-        shutil.rmtree(old, ignore_errors=True)
-    for d in BUILD_INPUTS:
-        s = repo / d
-        if s.is_file():
-            (top / d).parent.mkdir(parents=True, exist_ok=True); shutil.copy2(s, top / d)
-        elif s.exists():
-            shutil.copytree(s, top / d, ignore=shutil.ignore_patterns(*SKIP_DIRS))
-    env = _node_env(top)
-    for cmd, limit in (([_bun(), "install", "--frozen-lockfile"], 600), ([_bun(), "--bun", "run", "build"], 900)):
-        r = subprocess.run(cmd, cwd=web, env=env, capture_output=True, text=True, timeout=limit)
-        if r.returncode != 0:
-            shutil.rmtree(top, ignore_errors=True)
-            raise Fail(f"local web build failed at {' '.join(cmd[1:])}: {(r.stdout + r.stderr)[-300:]}")
-    shutil.rmtree(web / ".next" / "cache", ignore_errors=True)   # build-only cache; next start does not read it
-    return web
+    # One build at a time: the release gate runs light checks two wide, and web.cm_qr_link and web.contact_booking
+    # both land here on a miss. 2026-11-13 (gate on c9ba0e394): both copied into the same dir and the second died
+    # "FileExistsError: ... giga-web/<key>/apps/web". The lock sits outside root, whose entries are pruned below.
+    with open(root.parent / "giga-web.lock", "w") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        if (web / ".next" / "BUILD_ID").exists():   # built by the check that held the lock first
+            return web
+        for old in root.iterdir():   # one build only: the bench disk is shared by every lane run
+            shutil.rmtree(old, ignore_errors=True)
+        for d in BUILD_INPUTS:
+            s = repo / d
+            if s.is_file():
+                (top / d).parent.mkdir(parents=True, exist_ok=True); shutil.copy2(s, top / d)
+            elif s.exists():
+                shutil.copytree(s, top / d, ignore=shutil.ignore_patterns(*SKIP_DIRS))
+        env = _node_env(top)
+        for cmd, limit in (([_bun(), "install", "--frozen-lockfile"], 600), ([_bun(), "--bun", "run", "build"], 900)):
+            r = subprocess.run(cmd, cwd=web, env=env, capture_output=True, text=True, timeout=limit)
+            if r.returncode != 0:
+                shutil.rmtree(top, ignore_errors=True)
+                raise Fail(f"local web build failed at {' '.join(cmd[1:])}: {(r.stdout + r.stderr)[-300:]}")
+        shutil.rmtree(web / ".next" / "cache", ignore_errors=True)   # build-only cache; next start does not read it
+        return web
 
 
 @contextlib.contextmanager
