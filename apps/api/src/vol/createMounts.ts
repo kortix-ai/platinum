@@ -22,6 +22,7 @@ import { VolConflict } from './commits';
 import { bootReads, holdFor, insertMountRows, specOfPrepared, type CreateBootSnapshot, type HeldMount, type PreparedMount } from './mounts';
 import { scratchForCommand } from '../scratchDisk';
 import { assertSingleWriter } from './rootVolume';
+import { lockReplicaFor } from './nodeReplicas';
 
 type Tx = any;
 
@@ -143,7 +144,8 @@ export async function writeCreateMounts(
       await t.execute(soleVols.has(id)
         ? sql`SELECT 1 FROM volumes WHERE id = ${id} FOR NO KEY UPDATE`
         : sql`SELECT 1 FROM volumes WHERE id = ${id} FOR KEY SHARE`);
-      if (shareVols.has(id)) await t.execute(sql`SELECT pg_advisory_xact_lock(hashtext(${`vol-replica:${id}`}))`);
+      // The replica lock in the mode the pass takes it (nodeReplicas.ts lockReplicaFor).
+      if (shareVols.has(id)) await lockReplicaFor(t, id, hostId);
     };
     try {
       if (requiredVols.has(id)) await take(tx); else await tx.transaction(take);
