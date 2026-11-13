@@ -8,7 +8,7 @@
 
 import { Hono } from 'hono';
 import { ulid } from 'ulid';
-import { and, count, desc, eq, inArray, isNull, sql } from 'drizzle-orm';
+import { and, count, desc, eq, inArray, isNull, or, sql } from 'drizzle-orm';
 import { db } from '../db/client';
 import { sandboxes, templates } from '../db/schema';
 import { browsers } from './schema';
@@ -172,13 +172,27 @@ const withCdp = (v: BrowserView, cdp: { cdp_url: string; expires_at: string }) =
 // record one (they carry metadata.browser_id). Deleted only through the sandbox
 // route; one already gone is fine.
 async function deleteSandboxes(auth: AuthCtx, b: Row): Promise<void> {
-  const tagged = await db.select({ id: sandboxes.id }).from(sandboxes)
-    .where(and(eq(sandboxes.orgId, b.orgId), isNull(sandboxes.deletedAt), sql`${sandboxes.metadata} ->> 'browser_id' = ${b.id}`));
-  const ids = new Set([...(b.sandboxId ? [b.sandboxId] : []), ...tagged.map((t) => t.id)]);
-  for (const sid of ids) {
+  // Only sandboxes still alive: a repeated DELETE must not re-delete one that is gone.
+  const live = await db.select({ id: sandboxes.id }).from(sandboxes)
+    .where(and(eq(sandboxes.orgId, b.orgId), isNull(sandboxes.deletedAt),
+      b.sandboxId ? or(eq(sandboxes.id, b.sandboxId), sql`${sandboxes.metadata} ->> 'browser_id' = ${b.id}`)
+        : sql`${sandboxes.metadata} ->> 'browser_id' = ${b.id}`));
+  for (const { id: sid } of live) {
     const res = await sbxCall(auth, 'DELETE', `/${sid}`);
     if (res.status >= 400 && res.status !== 404) throw passthrough(res);
   }
+}
+
+// A DELETE can land while a create is still making the sandbox: it finds no
+// sandbox to remove, marks the browser deleted and returns. The create then
+// owns the cleanup. True when the browser was deleted, after removing every
+// sandbox made for it (the recorded one and any tagged with its id).
+const deletedWhileStarting = () => new BrowserError(404, 'not_found', 'the browser was deleted while it was starting');
+async function cleanIfDeleted(auth: AuthCtx, id: string): Promise<boolean> {
+  const [row] = await db.select().from(browsers).where(eq(browsers.id, id)).limit(1);
+  if (row && !row.deletedAt) return false;
+  if (row) await deleteSandboxes(auth, row);
+  return true;
 }
 
 // Failed first, then cleaned: if the cleanup is refused the row still says
@@ -241,7 +255,11 @@ async function initialize(auth: AuthCtx, id: string, templateId: string, input: 
       await db.delete(browsers).where(eq(browsers.id, id));
       throw passthrough(res);
     }
-    if (sandboxId) await db.update(browsers).set({ sandboxId, updatedAt: new Date() }).where(eq(browsers.id, id));
+    if (sandboxId) {
+      const kept = await db.update(browsers).set({ sandboxId, updatedAt: new Date() })
+        .where(and(eq(browsers.id, id), isNull(browsers.deletedAt))).returning({ id: browsers.id });
+      if (!kept.length && await cleanIfDeleted(auth, id)) throw deletedWhileStarting();
+    }
     if (res.status >= 400 || !sandboxId) throw new Error(`sandbox create answered ${res.status}: ${res.body?.error ?? 'no sandbox id'}`);
     await waitRunning(sandboxId, t0 + SANDBOX_RUNNING_TIMEOUT_MS);
     // Create only exposes once the box is running inside its own 60 s hold.
@@ -253,10 +271,12 @@ async function initialize(auth: AuthCtx, id: string, templateId: string, input: 
       .where(and(eq(browsers.id, id), isNull(browsers.deletedAt), isNull(browsers.failedAt)));
   } catch (e) {
     if (e instanceof BrowserError) throw e;
+    if (await cleanIfDeleted(auth, id)) throw deletedWhileStarting();
     const why = (e as Error).message;
     await failAndClean(auth, id, why);
     throw initFailed(why);
   }
+  if (await cleanIfDeleted(auth, id)) throw deletedWhileStarting();
   const { row, sbx } = await load(auth, id);
   const v = view(row, sbx);
   if (v.status !== 'running') throw initFailed(v.last_error ?? `browser is ${v.status}`);
@@ -346,8 +366,10 @@ export async function cdpUrl(auth: AuthCtx, id: string, ttlS: number, rotate: bo
 export async function deleteBrowser(auth: AuthCtx, id: string): Promise<{ id: string; status: 'deleted' }> {
   const [row] = await db.select().from(browsers).where(and(eq(browsers.id, id), orgScope(auth, browsers))).limit(1);
   if (!row) throw notFound();
+  // Always sweep the sandboxes, even for a browser already marked deleted: a
+  // repeated DELETE is how a leftover sandbox gets removed.
+  await deleteSandboxes(auth, row);
   if (!row.deletedAt) {
-    await deleteSandboxes(auth, row);
     const now = new Date();
     await db.update(browsers).set({ deletedAt: now, updatedAt: now }).where(and(eq(browsers.id, id), isNull(browsers.deletedAt)));
   }
