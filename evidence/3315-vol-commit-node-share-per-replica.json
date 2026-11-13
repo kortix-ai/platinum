@@ -1,0 +1,88 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "vol-commit-node-share-per-replica",
+  "pr": 3315,
+  "commit": "64a2b8adda441dcded9f5e76c97373292ed688d5",
+  "claim": "A volume commit of a node-shared volume sends one command per replica, not per sandbox: 3 sandboxes on one replica 3 to 1 commands, and it answers 200, not 404.",
+  "metrics": [
+    {
+      "name": "volume.commit host commands for one publish, 3 sandboxes on one replica",
+      "unit": "commands",
+      "before": 3,
+      "after": 1,
+      "n": 1,
+      "where": "local",
+      "source": "cd apps/api && DATABASE_URL=postgres://.../pt_ncr_NNNNN bun test src/api/volumes.commit.int.test.ts -t 'node-shared'; SELECT payload->>'mountId', host_id FROM host_commands WHERE op = 'volume.commit' for the volume's sandboxes; before = the same test against origin/main's src/api/volumes.ts"
+    },
+    {
+      "name": "volume.commit host commands for one publish, replicas on two hosts with 3 and 2 sandboxes",
+      "unit": "commands",
+      "before": 5,
+      "after": 2,
+      "n": 1,
+      "where": "local",
+      "source": "cd apps/api && bun test src/api/volumes.commit.int.test.ts -t 'two hosts'; same host_commands query; before = origin/main's src/api/volumes.ts"
+    },
+    {
+      "name": "HTTP status of POST /v1/volumes/:v/commit on a node-shared volume with live attachments",
+      "unit": "HTTP status",
+      "before": 404,
+      "after": 200,
+      "n_before": 4,
+      "n_after": 2,
+      "where_before": "bench",
+      "where_after": "local",
+      "source": "before: test rig (volgap/integration @385fb54e3229), 26 node attachments, 4 calls 2026-11-13 03:07:49-03:09:02 UTC, each 404 mount_not_found after 1.0-2.3 s with 26 volume.commit commands failed mount_gone; after: the two integration tests above, poll by command_ids answers 200"
+    }
+  ],
+  "tests": [
+    {
+      "id": "apps/api/src/api/volumes.commit.int.test.ts: a publish of a node-shared volume commits its replica once, not each sandbox on it; a publish of a volume with replicas on two hosts commits each once, and a failed one names its host",
+      "kind": "integration",
+      "command": "cd apps/api && DATABASE_URL=postgres://.../pt_ncr_NNNNN bun test src/api/volumes.commit.int.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "With origin/main's src/api/volumes.ts: 0 pass, 2 fail. One replica: expected [[replica, host]], received 3 commands, one per attachment id. Two hosts: expected 2 replica commands, received 5. With the change: 15 pass, 0 fail (the 13 existing private-mount commit, publish and pull tests unchanged)."
+    },
+    {
+      "id": "apps/api: node share route tests, audit coverage, scopes, typecheck",
+      "kind": "integration",
+      "command": "cd apps/api && bun test src/api/volumes.nodeShare.int.test.ts src/api/volumes.nodeShareXnode.int.test.ts src/api/volumes.share.int.test.ts src/api/audit-coverage.test.ts src/scopes.test.ts && bunx tsc --noEmit -p .",
+      "result": "pass",
+      "fails_without_change": false
+    },
+    {
+      "id": "verify/giga/checks_deep_volumes.py::volume.deep.node_share_publish_commits_each_replica_once",
+      "kind": "giga",
+      "command": "python3 verify/giga/giga.py run --target rig --check volume.deep.node_share_publish_commits_each_replica_once --parallel 1 (with the org override volNodeShare true for the run)",
+      "result": "not_run",
+      "fails_without_change": true,
+      "without_change": "Not run yet: the test rig does not run this branch. On origin/main the publish answers 404 mount_not_found, which the check fails on."
+    }
+  ],
+  "eval": [
+    {
+      "kind": "ci",
+      "commit": "64a2b8adda441dcded9f5e76c97373292ed688d5",
+      "result": "pass",
+      "detail": "Tests workflow on head b03c91a2c (this commit plus its giga check): api-int (every *.int.test.ts against a database migrated through both lanes), api-unit, api-typecheck, route-coverage, edge, sdk, cli, mcp and infra-sh all pass.",
+      "source": "gh pr checks 3315; https://github.com/kortix-ai/platinum/actions/runs/43364240892"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "the giga check on the test rig",
+      "why": "The rig runs volgap/integration, not this branch, and the giga runner there reaches only the API. It needs this branch in the rig build and the org's volNodeShare override set for the run."
+    },
+    {
+      "what": "live-dev eval and pre-prod gate run",
+      "why": "Not deployed: the owner merges and deploys."
+    }
+  ],
+  "rollback": "Revert the PR. No schema change; the sandbox mount commit route already sent replica commits, so the hosts need nothing.",
+  "links": [
+    "apps/api/src/api/volumes.ts",
+    "apps/api/src/api/volumes.commit.int.test.ts",
+    "verify/giga/checks_deep_volumes.py"
+  ]
+}
