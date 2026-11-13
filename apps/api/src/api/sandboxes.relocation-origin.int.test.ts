@@ -395,6 +395,7 @@ describe('the incident case and its edges', () => {
     const able = await host(fam, { cpuFeatures: OLD_KERNEL });
     const id = await stopped(lacking);
     await pg!`UPDATE sandboxes SET stop_cpu_features = ${pg!.json(OLD_KERNEL)} WHERE id = ${id}`;
+    const [sourceBefore] = await pg!`SELECT cpu_allocated, ram_allocated_mb, disk_allocated_gb FROM hosts WHERE id = ${lacking}`;
     const finish = fakeFetch(able);
     try {
       const res = await start(id);
@@ -402,6 +403,11 @@ describe('the incident case and its edges', () => {
     } finally { await finish(); }
     expect(await row(id)).toMatchObject({ host_id: able, origin: lacking });
     expect(await ops(lacking)).not.toContain('sandbox.start');
+    expect(await ops(able)).toContain('sandbox.start');
+    // Skipping a source that cannot restore must not strand a capacity booking
+    // there, whether the resident handoff is atomic or takes the late path.
+    const [sourceAfter] = await pg!`SELECT cpu_allocated, ram_allocated_mb, disk_allocated_gb FROM hosts WHERE id = ${lacking}`;
+    expect(sourceAfter).toEqual(sourceBefore);
   });
 
   dbTest('running by any op releases the origin (a resize boot), and a delete clears it', async () => {

@@ -1,0 +1,61 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "resume-restore-paused",
+  "pr": 3214,
+  "commit": "b6ea0001f5ff774255ec53627472f0417ca78c88",
+  "claim": "Resumes restore CH paused and run the guest only after the image warm: lane resume p50 92 -> 93 ms (n=69/70, hot images), memory intact; the overlap targets cold 12 GiB images.",
+  "metrics": [
+    {
+      "name": "prod_kortix_12g_resume_warm_then_api_ms",
+      "unit": "ms",
+      "before": 132,
+      "n_before": 52,
+      "where": "prod",
+      "window": "2026-11-10 12:30-13:30Z",
+      "source": "pt-host-ams-1..5 journalctl -u platinum-host-agent '[resume-timing]' joined read-only with sandboxes (org ETZ3FV, 12288 MB, mode memory_snapshot, outcome success): phase p50 memory_pagecache_warm 74 + hypervisor_api_ready 58 = 132 ms run back to back, total p50 324 ms (p90 807), guest_ready 156; VKMF9C 1 GiB total p50 126.5, warm below its top phases"
+    },
+    {
+      "name": "lane_resume_total_ms_memory_snapshot",
+      "unit": "ms",
+      "before": 92,
+      "after": 93,
+      "n_before": 69,
+      "n_after": 70,
+      "where": "lane",
+      "source": "lane hosts 62.210.216.178/.164 journalctl -u platinum-host-agent '[resume-timing]' mode=memory_snapshot outcome=success: before = the pr-dynamic run of #3215 (merge 6f60211fa, main's restore order) 15:23-15:49Z, after = this PR's run (merge 9fd2366bc) 15:50-16:17Z; phase p50 warm 0/0, spawn 12/13, api 34/32, resume 0/1, guest_ready 29/29. Every lane resume found its image hot (memory_pagecache_warm 0 on all 139), so this shows no regression on the hot path, not the cold-image overlap; that number comes from prod after deploy."
+    }
+  ],
+  "tests": [
+    {
+      "id": "hosts/host-agent/cmd/host-agent/resume_paused_test.go",
+      "kind": "unit",
+      "command": "cd hosts/host-agent && go test -count=1 -run 'ResumeRestoreArg|ResumeAfterWarm|CHAPI|Prelaunch|Release|Abort' ./cmd/host-agent (linux; run on the bench as user giga-pr)",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "With the warm wait removed from resumeAfterWarm (mutation of '<-warmDone'): FAIL TestResumeAfterWarmRunsTheGuestOnlyOnceTheWarmIsDone, 'CH saw 1 calls while the warm was still running: the guest would fault a cold image'. The first draft's benign check (any 'Running' in CH's answer) was caught by TestResumeAfterWarmFailsWhenCHRefusesTheResume on 'InvalidStateTransition(Created, Running)'."
+    },
+    {
+      "id": "verify/giga/checks_lifecycle.py::lifecycle.resume_keeps_a_live_process_and_its_memory",
+      "kind": "giga",
+      "command": "pt-climb/bin/giga-dev-one on this branch's checkout, check lifecycle.resume_keeps_a_live_process_and_its_memory (Dev runs main); lane: the pr-dynamic run of this head",
+      "result": "pass",
+      "fails_without_change": false
+    }
+  ],
+  "eval": [
+    {
+      "kind": "giga",
+      "commit": "92a59817dd3f04a7ab19e8dc8e5df2d829a77db8",
+      "detail": "pr-dynamic lane run of head 92a59817d (merge 9fd2366bc into main 145004dfb): lifecycle.resume_keeps_a_live_process_and_its_memory PASS (stop_start_resume 314 ms: the same pid alive, its 1 GiB hashing the same), light 164/164, heavy+destructive 89/89.",
+      "source": "bench /var/log/pr-dynamic-worker.log 16:17:55 '#3214 92a59817d: success'; /var/lib/giga-pr/runs/pr-3214-92a59817dd3f-*",
+      "result": "pass"
+    }
+  ],
+  "rollback": "Set PT_RESUME_RESTORE_PAUSED=0 on a host (old order, no rebuild), or revert the commit on main and roll the hosts.",
+  "not_measured": [
+    {
+      "what": "cold-image resume overlap (warm > 0) on the lane",
+      "why": "every lane resume in the suite found its stop image already in the host page cache (memory_pagecache_warm 0 on 139 resumes), so the overlap this changes never ran there; the prod after-number (Kortix 12 GiB warm + api phases) is taken after deploy"
+    }
+  ]
+}

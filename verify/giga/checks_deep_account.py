@@ -340,7 +340,7 @@ def envelope(rec):
 
 # ===================================================================== auth ==
 
-@check("auth.identity_and_org_reads", "auth")
+@check("auth.identity_and_org_reads", "auth", needs=("user_token",))
 def identity_reads(ctx):
     """/v1/me, /v1/auth/me, config, scopes, orgs, members, quota and invite lists agree
     with each other and carry their documented fields."""
@@ -556,7 +556,7 @@ def sandbox_scoped_key(ctx):
             raise Fail("the sibling is no longer running after the scoped key's stop/delete")
 
 
-@check("auth.org_member_invite_guards", "auth")
+@check("auth.org_member_invite_guards", "auth", needs=("user_token",))
 def org_guards(ctx):
     """Invite lifecycle (create -> list -> PATCH -> preview -> revoke), plus the guards:
     re-inviting a member 409, org cap 409, switch needs a session, unknown invite/member 404,
@@ -628,7 +628,7 @@ def org_guards(ctx):
     refusal(code, b, 409, "demoting org B's last owner", None)
 
 
-@check("auth.profile_avatar_roundtrip", "auth")
+@check("auth.profile_avatar_roundtrip", "auth", needs=("user_token",))
 def profile_avatar(ctx):
     """PATCH /v1/auth/profile sets an avatar that GET .../avatar serves byte-exact with an
     ETag (If-None-Match -> 304); null clears it. Runs only when the user has no avatar,
@@ -678,7 +678,7 @@ def new_secret(ctx, undo, purpose, allow, headers=("x-giga-token",), key=None):
     return sid, value, b, ms
 
 
-@check("secrets.lifecycle_never_reveals_value", "secrets")
+@check("secrets.lifecycle_never_reveals_value", "secrets", needs=("user_token",))
 def secrets_lifecycle(ctx):
     """Create, list, get, patch, rotate and delete a secret: no response ever carries
     the value; rotation bumps current_gen; a deleted secret is 404 and unlisted;
@@ -1263,7 +1263,7 @@ def workers_deploy(ctx):
 
 # ================================================================== billing ==
 
-@check("billing.reads_consistent", "billing")
+@check("billing.reads_consistent", "billing", needs=("user_token",))
 def billing_reads(ctx):
     """Every billing read answers 200 in its documented shape, and the numbers agree:
     balance_usd = balance_micros/1e6, credit packs never credit less than they cost,
@@ -1356,7 +1356,7 @@ def billing_usage(ctx):
         raise Fail(f"series=hour has no points: {show(series)}")
 
 
-@check("billing.limits_roundtrip", "billing")
+@check("billing.limits_roundtrip", "billing", needs=("user_token",))
 def billing_limits(ctx):
     """PUT /limits and /user-limits/{me} with the values already stored is a no-op that
     reads back identically; invalid amounts are 400 with a code; an unknown user 404."""
@@ -1436,7 +1436,7 @@ def billing_mutations(ctx):
 
 # ============================================================ account reads ==
 
-@check("account.platform_reads", "account")
+@check("account.platform_reads", "account", needs=("user_token",))
 def platform_reads(ctx):
     """/v1/me, /v1/regions, /v1/runtimes, /v1/capacity, /v1/gpu/capacity answer in their
     documented shapes with self-consistent numbers (free <= total, one default runtime,
@@ -1504,7 +1504,7 @@ def capacity_predicts_placement(ctx):
     raise Fail(f"create {cpu}c/{ram}MB -> {code}: {show(b)}")
 
 
-@check("audit.records_account_actions", "account")
+@check("audit.records_account_actions", "account", needs=("user_token",))
 def audit_trail(ctx):
     """Minting and revoking a key land in /v1/audit at once (sync audit), attributed to
     the minting key, never carrying the token; filters (action, q, since) narrow;
@@ -1575,7 +1575,7 @@ def audit_page_bounded(ctx):
 
 # ============================================================ error contract ==
 
-@check("errors.account_routes_machine_codes", "account")
+@check("errors.account_routes_machine_codes", "account", needs=("user_token",))
 def account_error_codes(ctx):
     """Every account-surface route answers a bad request (unknown id, invalid body) with a
     4xx carrying a machine `code`, never a 5xx. Lists each route that breaks the contract."""

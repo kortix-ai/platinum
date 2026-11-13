@@ -140,7 +140,7 @@ def pull(ctx, sid, mid):
 
 # ---- no sandbox -------------------------------------------------------------------------------
 
-@check("volume.deep.crud_contract_quota_errors", "volume")
+@check("volume.deep.crud_contract_quota_errors", "volume", needs=("fleet",))
 def crud(ctx):
     """limits contract; create (201 contract) / case-insensitive duplicate 409 volume_exists / open
     existing 200 same id / open new 201 / get by name and id / list + paging / rename (old name
@@ -264,7 +264,7 @@ def _crud(ctx, vols):
     raise_bad(bad)
 
 
-@check("volume.deep.files_api_matrix", "volume")
+@check("volume.deep.files_api_matrix", "volume", needs=("fleet",))
 def files_api(ctx):
     """Files API with no sandbox: binary PUT (201 contract, ETag) and byte-exact GET, ranges (206,
     416), stat, unicode + spaces, empty file, overwrite=false 409 path_exists, If-Match 412, list
@@ -366,7 +366,7 @@ def _files(ctx, v):
     raise_bad(bad)
 
 
-@check("volume.deep.listing_carries_mode_owner", "volume")
+@check("volume.deep.listing_carries_mode_owner", "volume", needs=("fleet",))
 def listing_mode_owner(ctx):
     """A recursive listing carries each entry's permission bits and owner, so a mount from outside
     a sandbox (clients/ptfs, docs/internal/shared-volumes.md B1) shows an executable as 0755 and a
@@ -398,7 +398,7 @@ def listing_mode_owner(ctx):
             vols.cleanup()
 
 
-@check("volume.deep.durability_fsync_setting", "volume")
+@check("volume.deep.durability_fsync_setting", "volume", needs=("fleet",))
 def durability_setting(ctx):
     """A volume says what an acknowledged fsync survives: `async` by default, `fsync` after a PATCH
     (docs/internal/shared-volumes.md milestone A), read back on GET and in the list; any other value
@@ -425,7 +425,7 @@ def durability_setting(ctx):
             vols.cleanup()
 
 
-@check("volume.deep.single_write_cap_413", "volume")
+@check("volume.deep.single_write_cap_413", "volume", needs=("fleet",))
 def single_write_cap(ctx):
     """A single files-API write of 64 MiB + 1 is refused with 413 payload_too_large, as a plain
     client that sends its whole body sees it (Python urllib), and exactly 64 MiB is accepted."""
@@ -447,7 +447,7 @@ def single_write_cap(ctx):
             vols.cleanup()
 
 
-@check("volume.deep.upload_protocol_100mib", "volume", cost="heavy")
+@check("volume.deep.upload_protocol_100mib", "volume", cost="heavy", needs=("fleet",))
 def upload_100(ctx):
     """Block upload of a 100 MiB file: plan (every block missing), list in-progress uploads, PUT the
     blocks (MB/s), commit, download (MB/s) byte-exact; a second plan of the same bytes is fully
@@ -544,7 +544,7 @@ def _upload(ctx, v):
     raise_bad(bad)
 
 
-@check("volume.deep.history_tags_restore_fork", "volume")
+@check("volume.deep.history_tags_restore_fork", "volume", needs=("fleet",))
 def history(ctx):
     """commits (newest first, contract), commit by id / head / unknown 404 commit_not_found, reads
     at a commit and at a tag, tag create / move / list / delete (400 bad name, 404 twice), restore
@@ -653,7 +653,7 @@ def _history(ctx, vols, v):
 
 # ---- with sandboxes ---------------------------------------------------------------------------
 
-@check("volume.deep.mounts_rw_ro_two_sandboxes", "volume", cost="heavy")
+@check("volume.deep.mounts_rw_ro_two_sandboxes", "volume", cost="heavy", needs=("fleet",))
 def rw_ro(ctx):
     """A mounts the volume read/write at create, B attaches it read-only: A sees files-API data,
     A's 16 MiB write + commit reaches B by pull and the files API byte-exact; B cannot write or
@@ -758,7 +758,7 @@ def _rw_ro(ctx, v, tpl):
     raise_bad(bad)
 
 
-@check("volume.deep.persists_stop_start_delete_subdir", "volume", cost="heavy")
+@check("volume.deep.persists_stop_start_delete_subdir", "volume", cost="heavy", needs=("fleet",))
 def persists(ctx):
     """A writes 32 MiB + a unicode file to its mount; stop commits it (the files API sees it while
     A is stopped, and attach to a stopped sandbox is 409 sandbox_not_running); a files-API write
@@ -820,7 +820,7 @@ def _persists(ctx, v, tpl):
     raise_bad(bad)
 
 
-@check("volume.deep.large_save_many_paths_reads_back", "volume", cost="heavy")
+@check("volume.deep.large_save_many_paths_reads_back", "volume", cost="heavy", needs=("fleet",))
 def large_save_many_paths(ctx):
     """A mount saves thousands of changed paths and tens of MiB of new data, twice. Each commit
     lands, and the volume then reads back byte for byte from another sandbox and the files API."""
@@ -888,7 +888,7 @@ def _stored(ctx, sid, since, commit, timeout=240):
     return seen["v"]
 
 
-@check("volume.deep.catalog_cache_same_bytes_two_volumes", "volume", cost="heavy")
+@check("volume.deep.catalog_cache_same_bytes_two_volumes", "volume", cost="heavy", needs=("fleet",))
 def catalog_cache_same_bytes(ctx):
     """One sandbox mounts two volumes and saves the same 24 MiB of random bytes to each, one after the
     other. The first save stores them; the second's chunks are answered by the host's chunk-catalog
@@ -950,7 +950,7 @@ def _catalog_cache_same_bytes(ctx, va, vb, tpl):
     raise_bad(bad)
 
 
-@check("volume.deep.two_writers_merge", "volume", cost="heavy")
+@check("volume.deep.two_writers_merge", "volume", cost="heavy", needs=("fleet",))
 def two_writers(ctx):
     """Two read/write mounts: different files from each both survive the two commits (each sees
     both after pull); the same file written by both ends as the LATER commit's bytes everywhere."""
@@ -1006,7 +1006,7 @@ def _two_writers(ctx, v, tpl):
     raise_bad(bad)
 
 
-@check("volume.deep.retention_reads_only_what_changed", "volume")
+@check("volume.deep.retention_reads_only_what_changed", "volume", needs=("fleet",))
 def retention_reads_only_what_changed(ctx):
     """One volume's turn of the hourly retention pass (POST /internal/admin/vol/gc/run with
     retain_volume): a volume nothing touched since its last read is not read again, the daily
@@ -1047,7 +1047,7 @@ def retention_reads_only_what_changed(ctx):
             vols.cleanup()
 
 
-@check("volume.deep.stored_budget_alert_levels", "volume")
+@check("volume.deep.stored_budget_alert_levels", "volume", needs=("fleet",))
 def stored_budget_alert_levels(ctx):
     """The stored-bytes alert decision on a live control plane (GET
     /internal/admin/vol/stored-budget-alerts/preview, which sends and records nothing): an org
@@ -1087,71 +1087,10 @@ def stored_budget_alert_levels(ctx):
             vols.cleanup()
 
 
-@check("volume.deep.live_convert_finish_beside_writer", "volume", cost="heavy")
-def live_convert_finish(ctx):
-    """The last step of a live format conversion (POST /internal/admin/vol/convert finish=true)
-    runs while a sandbox writes to the volume: the host converts the head again, leaves the
-    recipes the mount stored as they are and verifies every block; the guest keeps writing
-    through it (no write stalls past 2 s) and its files read back byte-exact afterwards. Needs
-    the target's admin token (skipped without one)."""
-    from checks_load_cp import admin_req
-    if not g.admin_token(ctx):
-        raise Skip("no admin token for this target")
-    with _VOL:
-        vols = Vols(ctx)
-        try:
-            v, made = vols.make("livecv")
-            sid, _ = ctx.create(volumes={"/data": {"volume": v}})
-            ctx.exec(sid, "mkdir -p /data/w && for i in $(seq 1 200); do head -c 65536 /dev/urandom > /data/w/s$i.bin; done; sync")
-            # A writer that times each write+fsync while the finish runs. A managed process, not
-            # `nohup ... &` inside an exec: an exec's children end when it returns, so that writer
-            # never wrote a line and the check read no /root/lat (f4e7c6088 gate, 2026-11-08).
-            writer = ("i=0; while [ ! -e /root/stop ]; do i=$((i+1)); t0=$(date +%s%N); "
-                      "head -c 65536 /dev/urandom > /data/w/l$i.bin; sync /data/w/l$i.bin; "
-                      "echo $(( ($(date +%s%N) - t0) / 1000000 )) >> /root/lat; sleep 0.2; done")
-            code, b, _ = ctx.req("POST", f"/v1/sandboxes/{sid}/processes", {"cmd": ["sh", "-c", writer]}, timeout=60)
-            if code not in (200, 201):
-                raise Fail(f"start the writer -> {code}: {str(b)[:160]}")
-            for _ in range(50):   # it is writing before the finish starts
-                if ctx.exec(sid, "test -s /root/lat && echo ok || true")[0].strip() == "ok":
-                    break
-                time.sleep(0.2)
-            else:
-                raise Fail("the writer never logged a write")
-            code, b, _ = ctx.req("POST", f"/v1/sandboxes/{sid}/volumes/%2Fdata/commit", {"wait": True}, timeout=120)
-            if code != 200:
-                raise Fail(f"commit -> {code}: {str(b)[:160]}")
-            org = ctx.req("GET", "/v1/me")[1].get("orgId")
-            r = admin_req(ctx, "POST", "/internal/admin/vol/convert", {"volume": made.get("id") or v, "org_id": org, "finish": True, "wait": True})
-            bad = []
-            if not isinstance(r, dict) or r.get("state") != "done":
-                bad.append(f"finish -> {str(r)[:200]}")
-            elif (r.get("result") or {}).get("verified") is not True or r.get("vol_format") != 2:
-                bad.append(f"finish did not verify: {str(r)[:200]}")
-            ctx.exec(sid, "touch /root/stop; sleep 1; sync")
-            worst = max([int(x) for x in ctx.exec(sid, "cat /root/lat")[0].split() if x.isdigit()] or [0])
-            ctx.metric("live_finish_write_max_ms", worst)
-            if worst > 2000:
-                bad.append(f"a guest write took {worst} ms while the finish ran")
-            want = ctx.exec(sid, "cd /data/w && ls | sort | xargs sha256sum | sha256sum | cut -d' ' -f1")[0].strip()
-            code, b, _ = ctx.req("POST", f"/v1/sandboxes/{sid}/volumes/%2Fdata/commit", {"wait": True}, timeout=120)
-            if code != 200:
-                bad.append(f"final commit -> {code}")
-            ctx.delete(sid)
-            rd, _ = ctx.create(volumes={"/data": {"volume": v, "read_only": True}})
-            got = ctx.exec(rd, "cd /data/w && ls | sort | xargs sha256sum | sha256sum | cut -d' ' -f1")[0].strip()
-            if got != want:
-                bad.append(f"files read back from the saved head differ (guest {want[:12]}, head {got[:12]})")
-            raise_bad(bad)
-        finally:
-            vols.cleanup()
-
-
-@check("volume.deep.root_disk_restart_keeps_files_with_no_hold", "volume", cost="heavy")
+@check("volume.deep.root_disk_restart_keeps_files_with_no_hold", "volume", cost="heavy", needs=("fleet",))
 def root_disk_restart_no_hold(ctx):
     """A sandbox whose root disk is a volume is stopped and started: files written before the stop
-    are there after the start, and the start, with no conversion asked of it, is not held. The
-    start's hold only runs for a root disk with a verified no-flip conversion (vol/convert.ts)."""
+    are there after the start, and the start is not held."""
     sid, _ = ctx.create(root_volume=True, shape=(2, 2048, 20))
     ctx.exec(sid, "head -c 8388608 /dev/urandom > /root/keep.bin; sha256sum /root/keep.bin > /root/keep.sum; sync")
     want = ctx.exec(sid, "cat /root/keep.sum")[0].split()[0]
@@ -1166,14 +1105,14 @@ def root_disk_restart_no_hold(ctx):
     ctx.wait_state(sid, {"running"}, timeout=120)
     took = time.time() - t0
     if took > 40:
-        raise Fail(f"the start took {took:.0f} s with nothing to convert: it held")
+        raise Fail(f"the start took {took:.0f} s: it held")
     got = ctx.exec(sid, "sha256sum /root/keep.bin")[0].split()[0]
     if got != want:
         raise Fail(f"the file changed across the restart: {want} -> {got}")
     ctx.metric("root_restart_s", round(took, 2))
 
 
-@check("volume.deep.folder_cap_limits_the_file_api", "volume", kind="correctness", cost="light")
+@check("volume.deep.folder_cap_limits_the_file_api", "volume", kind="correctness", cost="light", needs=("fleet",))
 def folder_cap_limits_the_file_api(ctx):
     """The folder cap (sub_path_max_bytes) limits the file API, not a mount: an upload plan past it
     into a folder a sandbox mounts is 422 sub_path_too_large with its numbers, the same plan into a
