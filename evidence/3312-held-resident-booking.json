@@ -1,0 +1,73 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "held-resident-booking",
+  "pr": 3312,
+  "commit": "9bda02097de494db4554816b95b3c777c02aa146",
+  "claim": "All-held resident mounted START measured 4 to 3 database round trips; main already contains the equivalent implementation through PR 3295.",
+  "metrics": [
+    {
+      "name": "start_mounts_db_rt",
+      "unit": "round trips",
+      "before": 4,
+      "after": 3,
+      "n_before": 1,
+      "n_after": 1,
+      "where": "bench",
+      "source": "bench result 20261113T025314-7870a0a04f32-2523 (base 7870a0a04f32c14cb60ec3bc49a83515f7ff7592); bench result 20261113T005213-9bda02097de4-18266 (candidate 9bda02097de494db4554816b95b3c777c02aa146). Mounted pre-enqueue also 4 to 3; every other default scenario unchanged."
+    }
+  ],
+  "tests": [
+    {
+      "id": "apps/api/src/hostCommandPolicy.atomic-held-tail.int.test.ts::atomic held tail: real START route bypasses separate reservation and late mount reads",
+      "kind": "integration",
+      "command": ". /workspace/bin/env.sh && cd apps/api && bun test src/hostCommandPolicy.atomic-held-tail.int.test.ts --test-name-pattern 'real START route bypasses'",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "Replayed unchanged route regression against base 7870a0a04f32 with real local PostgreSQL: exit 1, reserveResidentStart Expected number of calls 0 Received 1. Current e5f34801e398 passes. This distinguishes the pre-3295 implementation, not current main."
+    },
+    {
+      "id": "verify/giga/checks_held_start.py::volume.deep.speculative_held_start_cycles",
+      "kind": "giga",
+      "command": "bench giga-status volume.deep.speculative_held_start_cycles af9988d991b7",
+      "result": "pass",
+      "fails_without_change": false,
+      "without_change": "Verified existing PASS 35.8s; giga run 20261112T173420-04a40c from af9988d991b7 on Development. Dev runs main; this proves the public-contract test, not the candidate's deployed effect."
+    },
+    {
+      "id": "API held-start, atomic-held-tail, start-atomic and terminal-gates regression suites plus typecheck",
+      "kind": "integration",
+      "command": ". /workspace/bin/env.sh && cd apps/api && bunx tsc --noEmit && for f in src/hostCommandPolicy.atomic-held-tail.int.test.ts src/hostCommandPolicy.held-start.int.test.ts src/api/sandboxes.start-atomic.int.test.ts src/api/sandboxes.terminal-gates.int.test.ts; do bun test \"$f\" || exit; done",
+      "result": "pass",
+      "fails_without_change": false,
+      "without_change": "On e5f34801e398, with DATABASE_URL pointing to local migrated platinum_test_a3298_20261113: typecheck passed; 21 + 22 + 21 + 32 = 96 tests passed, zero failed, zero skipped. Bun 1.4.3; one process per file."
+    }
+  ],
+  "eval": [
+    {
+      "kind": "bench",
+      "commit": "9bda02097de494db4554816b95b3c777c02aa146",
+      "result": "pass",
+      "detail": "Official default RT pair and ship gate accepted mounted START 4 to 3, mounted pre-enqueue 4 to 3; no other default scenario regression. Host and guest trees unchanged. These measurements predate equivalent main PR 3295.",
+      "source": "bench result 20261113T005213-9bda02097de4-18266; bench result 20261113T025314-7870a0a04f32-2523; accepted ship request 20261113T031336-climb_a-atomic-held-resident-ship-9bda02097de4.md"
+    },
+    {
+      "kind": "giga",
+      "commit": "e5f34801e398258aada36d79b112f1291cff7bae",
+      "result": "pass",
+      "detail": "Existing Development contract check PASS 35.8s, giga run 20261112T173420-04a40c. The registered check is present in this head. This is contract coverage on main, not candidate deployment or a release-lane verdict.",
+      "source": "bench giga-status volume.deep.speculative_held_start_cycles af9988d991b7"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "Additional runtime improvement from PR 3312 over current main",
+      "why": "There is none: merged head e5f34801e398 has exactly the same Git tree as main commit a15b158f (PR 3295). This evidence-only repair documents the previously accepted experiment; it does not claim a new performance win."
+    },
+    {
+      "what": "Candidate-deployed release gate and wall-clock latency effect",
+      "why": "The instrument counted database round trips, not wall-clock user latency. Development ran main's public-contract check. Cloud-ships owns lane validation and merge; no production access was used."
+    }
+  ],
+  "rollback": "Revert this evidence-only commit to remove the record. Reverting it does not undo the implementation already shipped through PR 3295.",
+  "links": ["evidence/3295-held-start-atomic-tail.json", "https://github.com/kortix-ai/platinum/pull/3295", "https://github.com/kortix-ai/platinum/pull/3312"]
+}

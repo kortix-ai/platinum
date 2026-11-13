@@ -43,7 +43,7 @@ import { previewRevocationDenial } from './previewRevocation';
 import { extractPreviewToken, verifyPreviewToken } from '../../edge/src/previewToken';
 import { parseSandboxHost } from '../../edge/src/sandboxHost';
 import { resolveRouteHintSecret } from '../../edge/src/routeHint';
-import { classifyEdgeResponse, makeEdgeFailureWatch } from './edgeFailureWatch';
+import { classifyEdgeResponse, makeEdgeFailureWatch, EDGE_FAILURE_WINDOW_MS } from './edgeFailureWatch';
 import { recordHostEvent } from './hostEvents';
 import { capabilityLost } from './capabilityLoss';
 import { hosts as hostsT } from './db/schema';
@@ -261,7 +261,9 @@ const edgeFailureWatch = makeEdgeFailureWatch({
         if (!row) return;
         recordHostEvent({
           hostId: row.id, kind: 'edge_preview_failing', severity: 'error',
-          message: `host edge failed ${r.failed} of ${r.failed + r.served} preview requests for ${r.sandboxes} sandboxes in ${Math.round(r.windowMs / 1000)} s: `
+          // The window, not the spread: a hang releases every held request at once
+          // when the edge restarts, and the spread then reads "0 s" (#3249 fault test).
+          message: `host edge failed ${r.failed} of ${r.failed + r.served} preview requests for ${r.sandboxes} sandboxes within ${EDGE_FAILURE_WINDOW_MS / 1000} s: `
             + 'no response head from the edge, or 503 route-lookup-unavailable. Every preview on this host may be down; '
             + 'the host edge watchdog restarts a hung edge on its own (infra/scripts/edge-watchdog.sh), else infra/restart-edge-proxy.sh',
           context: { edge: r.edge, failed: r.failed, served: r.served, sandboxes: r.sandboxes, windowMs: r.windowMs },

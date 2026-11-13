@@ -47,7 +47,7 @@ import { BACKUP_ELIGIBLE_RUNTIMES } from './runtimes';
 import { TEMPLATE_RECOVERABLE_RUNTIMES } from './cellStorage';
 import { BUILDER_ORG_ID, inflightBuilders } from './seedBaker';
 import { releaseCapacity, requiredSecretPolicyVForSandbox } from './scheduler';
-import { poolPlacementForSandbox } from './hostPools';
+import { poolPlacementForSandbox, poolTiers } from './hostPools';
 import { guestKernelCompatible } from './guestKernel';
 import { enqueueHostCommand, LIVE_BACKUP_CMDS } from './hostCommandPolicy';
 import { wakeHost } from './commandWake';
@@ -4400,7 +4400,7 @@ export async function restorePhantomReaped(): Promise<void> {
  * backup image, and requires `backup_s3_key IS NOT NULL`. A cell never has one:
  * the automatic backup sweep is restricted to runtimes that declare `snapshot`,
  * because a cell's rootfs is a cache and everything that matters is already
- * replicated to orgs/<org>/. So a cell whose host died was never a candidate
+ * replicated to its Worker's folder (orgs/<org>/workers/<worker>/). So a cell whose host died was never a candidate
  * and stayed down until a human recreated it.
  *
  * Restoring an image would have been the wrong repair anyway. The right one is
@@ -4422,7 +4422,7 @@ export async function recreateHostManagedReaped(): Promise<void> {
   if (TEMPLATE_RECOVERABLE_RUNTIMES.length === 0) return;
   const rows = await db.execute(sql`
     SELECT s.id, s.org_id, s.host_id, s.template_id, s.cpu, s.ram_mb, s.disk_gb,
-           s.gpus, s.region, s.runtime, s.stopped_at
+           s.gpus, s.region, s.runtime, s.worker, s.stopped_at
       FROM ${sandboxes} s
      WHERE s.state = 'failed-start'
        AND s.deleted_at IS NULL
@@ -4439,8 +4439,9 @@ export async function recreateHostManagedReaped(): Promise<void> {
   `) as any[];
   if (!rows.length) return;
 
-  const { schedule } = await import('./scheduler');
+  const { schedule, scheduleOnHost } = await import('./scheduler');
   const { templates: tpl } = await import('./db/schema');
+  const { workerFleetHost } = await import('./workerFleetHost');
 
   for (const row of rows) {
     const sbxId = row.id as string;
@@ -4451,19 +4452,31 @@ export async function recreateHostManagedReaped(): Promise<void> {
       continue;
     }
     const minSecretPolicyV = await requiredSecretPolicyVForSandbox(sbxId, db);
-    // Re-place onto a host that can RUN this runtime, not merely fit it — the
-    // runner-kind gate is what keeps a cell off a host with no isolate runner.
-    const sched = await schedule({
-      // Same host pool as before (src/hostPools.ts).
-      ...(await poolPlacementForSandbox(sbxId, db)),
+    const shape = {
       cpu: row.cpu, ramMb: row.ram_mb, diskGb: row.disk_gb, gpus: row.gpus ?? 0,
       runtime: row.runtime,
-      region: normalizeToPublicRegion(row.region) ?? undefined,
       minSecretPolicyV,
       guestKernel: tplRow.guestKernel,
-    });
+    };
+    // A Worker's cells run on ONE host (workerFleetHost.ts): celld calls each
+    // object's owner at its guest IP, and guest IPs are unique only per host.
+    // Every other start path pins to the host the Worker's live cells are on;
+    // this one placed freely, so a recreated cell could come up partitioned
+    // from its own fleet. With no live sibling (they died with the host) the
+    // first recreate places freely and the rest follow it here.
+    const fleetHost = row.worker ? await workerFleetHost(db, row.org_id, row.worker, sbxId) : null;
+    // Re-place onto a host that can RUN this runtime, not merely fit it — the
+    // runner-kind gate is what keeps a cell off a host with no isolate runner.
+    const sched = fleetHost
+      ? await scheduleOnHost(fleetHost, { ...shape, pools: poolTiers(await poolPlacementForSandbox(sbxId, db)) })
+      : await schedule({
+        // Same host pool as before (src/hostPools.ts).
+        ...(await poolPlacementForSandbox(sbxId, db)),
+        ...shape,
+        region: normalizeToPublicRegion(row.region) ?? undefined,
+      });
     if (!sched) {
-      console.warn(`[reconciler] recreate ${sbxId}: no capacity for runtime ${row.runtime} — will retry`);
+      console.warn(`[reconciler] recreate ${sbxId}: no capacity for runtime ${row.runtime}${fleetHost ? ` on ${fleetHost}, where Worker ${row.worker}'s cells run` : ''} — will retry`);
       continue;
     }
     try {
@@ -4494,11 +4507,15 @@ export async function recreateHostManagedReaped(): Promise<void> {
             rootfsPath: (tplRow as any).rootfsPath ?? undefined,
             templateId: row.template_id,
             envVars: {},
-            // The two fields the host needs to mint this sandbox's storage
-            // identity. orgId comes from the ROW, never from anything a caller
-            // supplied, so nothing can move the prefix.
+            // The fields the host needs to mint this sandbox's storage
+            // identity. orgId and worker come from the ROW, never from anything
+            // a caller supplied, so nothing can move the prefix. The WORKER is
+            // the fence (cellS3Prefix: orgs/<org>/workers/<worker>/): without it
+            // the host refuses the cell, and before that it booted it into the
+            // org root, outside its own fleet.
             runtime: row.runtime,
             orgId: current.org_id ?? row.org_id,
+            worker: row.worker ?? undefined,
           },
         }, tx);
       });

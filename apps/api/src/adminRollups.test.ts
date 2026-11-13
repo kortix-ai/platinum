@@ -164,3 +164,125 @@ test('a hand-written usage_floor becomes back_stop and usage.from tells the trut
   expect((db.state() as any).usage_floor).toBeUndefined();
   expect(db.failed).toEqual([]);               // no backfill below the stop: nothing retried
 });
+
+// ── A failed op day waits 30 minutes; today is rebuilt hourly ─────────────────
+// Prod 2026-11-12, CP journal over ~6 h: 11 op-day rebuilds cancelled by the 30 s statement timeout, each
+// retried on the very next 5-minute tick because the failure was recorded nowhere, and 41 ticks over 10 s
+// (p50 19.8 s, max 53.9 s) whose log line could not say which step spent the time.
+
+const MIN = 60_000;
+const NOW = Date.parse('2026-11-12T12:00:00Z');
+const iso = (ms: number) => new Date(ms).toISOString();
+
+/** Range coverage already at the 30-day floor (no backfill runs) and every closed op day stored. */
+function settled(now: number, over: Partial<RollupState> = {}): RollupState {
+  const floor = iso(Math.floor((now - 30 * DAY_MS) / HOUR_MS) * HOUR_MS - HOUR_MS);
+  const to = iso(Math.floor(now / HOUR_MS) * HOUR_MS);
+  return {
+    usage: { from: floor, to }, inference: { from: floor, to }, inference_v: INFERENCE_V,
+    op_days: Array.from({ length: 30 }, (_, d) => iso(now - (d + 1) * DAY_MS).slice(0, 10)),
+    op_today_at: iso(now),
+    ...over,
+  };
+}
+
+/** A database whose op-day scan (the INSERT … SELECT over host_commands) can time out per day. */
+function opDayDb(state: RollupState, clock?: { now: number; perDayMs: number }) {
+  const dialect = new PgDialect();
+  let current: RollupState = JSON.parse(JSON.stringify(state));
+  const failing = new Set<string>();
+  const tried: string[] = [];
+  const ex = {
+    execute: async (q: any) => {
+      const { sql: text, params } = dialect.sqlToQuery(q);
+      if (text.includes('SELECT value FROM region_state')) return [{ value: JSON.parse(JSON.stringify(current)) }];
+      if (text.includes('INSERT INTO region_state')) { current = JSON.parse(String(params[1])); return []; }
+      if (text.includes('INSERT INTO admin_op_latency_daily')) {
+        const day = String(params[0]);
+        tried.push(day);
+        if (clock) clock.now += clock.perDayMs;
+        if (failing.has(day)) throw new Error('canceling statement due to statement timeout');
+      }
+      return [];
+    },
+  };
+  return { ex, failing, tried, state: () => current };
+}
+
+const tick = (db: ReturnType<typeof opDayDb>, now: number) => adminRollupTick(db.ex as any, now, { generalPool: 'general' });
+
+async function quietly(fn: () => Promise<void>) {
+  const err = console.error;
+  console.error = () => {};
+  try { await fn(); } finally { console.error = err; }
+}
+
+test('a today-rebuild that times out is not retried on the next tick, but after 30 minutes', async () => {
+  const db = opDayDb(settled(NOW, { op_today_at: iso(NOW - 60 * MIN) }));
+  db.failing.add('2026-11-12');
+  await quietly(async () => {
+    await tick(db, NOW);
+    expect(db.tried).toEqual(['2026-11-12']);
+    expect(db.state().op_failed).toEqual({ '2026-11-12': iso(NOW) });
+    expect(db.state().op_today_at).toBe(iso(NOW - 60 * MIN));      // not advanced by a failure
+    for (let m = 5; m < 30; m += 5) await tick(db, NOW + m * MIN);
+    expect(db.tried).toEqual(['2026-11-12']);                       // +5 .. +25 min: skipped
+    db.failing.clear();
+    await tick(db, NOW + 30 * MIN);
+    expect(db.tried).toEqual(['2026-11-12', '2026-11-12']);
+    expect(db.state().op_failed).toBeUndefined();                    // a success clears it
+    expect(db.state().op_today_at).toBe(iso(NOW + 30 * MIN));
+  });
+});
+
+test('an older op day that fails is skipped for 30 minutes, then retried, and stored once it succeeds', async () => {
+  const base = settled(NOW);
+  const db = opDayDb({ ...base, op_days: base.op_days!.filter((d) => d !== '2026-11-05' && d !== '2026-11-04') });
+  db.failing.add('2026-11-05');
+  await quietly(async () => {
+    await tick(db, NOW);
+    expect(db.tried).toEqual(['2026-11-05']);                       // one failure ends the step for this tick
+    expect(db.state().op_days).not.toContain('2026-11-05');
+    expect(db.state().op_failed).toEqual({ '2026-11-05': iso(NOW) });
+    await tick(db, NOW + 5 * MIN);
+    expect(db.tried).toEqual(['2026-11-05', '2026-11-04']);         // the failed day waits, the next one does not
+    expect(db.state().op_days).toContain('2026-11-04');
+    for (let m = 10; m < 30; m += 5) await tick(db, NOW + m * MIN);
+    expect(db.tried).toEqual(['2026-11-05', '2026-11-04']);
+    db.failing.clear();
+    await tick(db, NOW + 30 * MIN);
+    expect(db.tried).toEqual(['2026-11-05', '2026-11-04', '2026-11-05']);
+    expect(db.state().op_days).toContain('2026-11-05');
+    expect(db.state().op_failed).toBeUndefined();
+    await tick(db, NOW + 35 * MIN);
+    expect(db.tried).toHaveLength(3);                               // stored: never scanned again
+  });
+});
+
+test('a successful today-rebuild is not repeated within 60 minutes', async () => {
+  const db = opDayDb(settled(NOW, { op_today_at: iso(NOW - 60 * MIN) }));
+  for (let m = 0; m < 60; m += 5) await tick(db, NOW + m * MIN);
+  expect(db.tried).toEqual(['2026-11-12']);
+  await tick(db, NOW + 60 * MIN);
+  expect(db.tried).toEqual(['2026-11-12', '2026-11-12']);
+});
+
+test('the slow-tick line says how long each step took', async () => {
+  // Only the op-day scan takes time on this clock: 12 s for today's.
+  const clock = { now: NOW, perDayMs: 12_000 };
+  const db = opDayDb(settled(NOW, { op_today_at: iso(NOW - 60 * MIN) }), clock);
+  const realNow = Date.now;
+  const log = console.log;
+  const lines: string[] = [];
+  Date.now = () => clock.now;
+  console.log = (...a: unknown[]) => { lines.push(a.join(' ')); };
+  try {
+    await tick(db, NOW);
+  } finally {
+    Date.now = realNow;
+    console.log = log;
+  }
+  const slow = lines.filter((l) => l.startsWith('[admin-rollups] tick '));
+  expect(slow).toHaveLength(1);
+  expect(slow[0]).toStartWith('[admin-rollups] tick 12000 ms (inference 0, usage 0, op days 12000, prune 0, state 0 ms): usage ');
+});
