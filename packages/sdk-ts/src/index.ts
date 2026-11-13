@@ -52,11 +52,14 @@ export interface PlatinumOptions {
   retries?: number;
 }
 
+/** Browser create and resume wait server-side for the sandbox (up to 120 s)
+ *  and then for CDP (up to 90 s), inside the API's 255 s request cap. The
+ *  client waits past that cap, or longer when its own timeout is longer. */
+const BROWSER_WAIT_MS = 260_000;
+
 /** @deprecated The API ignores `type`; set `auto_stop_minutes`,
  *  `auto_archive_days` and `auto_delete_days` instead. Removed in the next
  *  minor release. */
-/** Create and resume wait server-side until CDP is ready. */
-const BROWSER_WAIT_MS = 120_000;
 
 export type SandboxType = 'persistent' | 'ephemeral';
 export type ExecLang    = 'python' | 'bash' | 'node' | 'sh';
@@ -1372,7 +1375,7 @@ export class Platinum {
       if (opts?.idle_timeout_minutes !== undefined) body.idle_timeout_minutes = opts.idle_timeout_minutes;
       if (opts?.region !== undefined) body.region = opts.region;
       return this.request<BrowserWithCdp>('POST', '/v1/browsers', body, {
-        timeoutMs: BROWSER_WAIT_MS,
+        timeoutMs: Math.max(BROWSER_WAIT_MS, this.timeoutMs),
         signal: opts?.signal,
         headers: opts?.idempotencyKey ? { 'idempotency-key': opts.idempotencyKey } : undefined,
       });
@@ -1384,10 +1387,10 @@ export class Platinum {
       this.request('GET', `/v1/browsers/${resourceIdSegment(id, 'browser id')}`),
     /** POST /v1/browsers/:id/pause — closes every CDP WebSocket. */
     pause: async (id: string): Promise<Browser> =>
-      this.request('POST', `/v1/browsers/${resourceIdSegment(id, 'browser id')}/pause`, {}, { timeoutMs: BROWSER_WAIT_MS }),
+      this.request('POST', `/v1/browsers/${resourceIdSegment(id, 'browser id')}/pause`, {}, { timeoutMs: Math.max(BROWSER_WAIT_MS, this.timeoutMs) }),
     /** POST /v1/browsers/:id/resume — returns once CDP is ready again, with a fresh `cdp_url`. */
     resume: async (id: string): Promise<BrowserWithCdp> =>
-      this.request('POST', `/v1/browsers/${resourceIdSegment(id, 'browser id')}/resume`, {}, { timeoutMs: BROWSER_WAIT_MS }),
+      this.request('POST', `/v1/browsers/${resourceIdSegment(id, 'browser id')}/resume`, {}, { timeoutMs: Math.max(BROWSER_WAIT_MS, this.timeoutMs) }),
     /** DELETE /v1/browsers/:id — deletes the profile permanently. */
     delete: async (id: string): Promise<{ id: string; status: 'deleted' }> =>
       this.request('DELETE', `/v1/browsers/${resourceIdSegment(id, 'browser id')}`),
