@@ -2782,13 +2782,14 @@ export async function mountsWithNames(where: any): Promise<Array<ReturnType<type
 }
 
 /** The same live joined read as GET, executable after COMMIT on its owned checkout. */
-export function sandboxMountsQuery(ex: Tx, sandboxId: string) {
-  return mountsWithNamesQuery(ex, and(eq(volumeMounts.sandboxId, sandboxId), isNull(volumeMounts.unmountedAt)));
+export function sandboxMountsQuery(ex: Tx, sandboxId: string, orgId?: string) {
+  return mountsWithNamesQuery(ex, and(eq(volumeMounts.sandboxId, sandboxId), isNull(volumeMounts.unmountedAt),
+    orgId ? eq(volumeMounts.orgId, orgId) : undefined));
 }
 
 /** Live mounts of a sandbox, for the sandbox response's `volume_mounts`. */
-export async function sandboxMounts(sandboxId: string) {
-  return serializeNamedMountRows(await sandboxMountsQuery(db, sandboxId));
+export async function sandboxMounts(sandboxId: string, orgId?: string) {
+  return serializeNamedMountRows(await sandboxMountsQuery(db, sandboxId, orgId));
 }
 
 /** `{mount}` in a URL: a mount id, or an absolute mount path (URL-decoded by the router). */

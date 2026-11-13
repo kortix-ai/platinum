@@ -18,7 +18,7 @@ const SANDBOX_INVENTORY_COLUMNS = {
 
 // Correlated projections run only for the returned page IDs, never OFFSET rows.
 // A failed projection retries the original page and independently safe lookups.
-function pageAnnotations() {
+export function pageAnnotations() {
   return {
     ...pageDiskColumns(),
     __templateInput: sqlExpr<{ name: string; defaultCpu: number | null; defaultRamMb: number | null } | null>`(

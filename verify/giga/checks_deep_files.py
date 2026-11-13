@@ -28,7 +28,8 @@ from core import Fail, Skip, check, clock
 
 OCTET = {"Content-Type": "application/octet-stream"}
 MIB = 1024 * 1024
-UPLOAD_CAP = 16 * MIB            # docs/filesystem.md: PUT /files is 16 MiB per request
+UPLOAD_CAP = 16 * MIB            # the self-hosted default write cap is this less 4 KiB of header room;
+                                 # a deployment may raise it (prod: 128 MiB less 4 KiB, #1067). See _put_cap.
 DOWNLOAD_CAP = 256 * MIB         # GET /files is 256 MiB per request
 
 
@@ -625,11 +626,48 @@ def watch_sse(ctx):
 
 # ---------------------------------------------------------------- native: size and speed
 
+def _put_cap(ctx, sid, path):
+    """The single-PUT cap this deployment runs with, as the API states it.
+
+    The cap is min(PT_MAX_REQUEST_BODY_BYTES, PT_VSOCK_RPC_PROXY_MAX_REQUEST_BYTES - 4 KiB),
+    so it differs per deployment: 16 MiB - 4 KiB by default, 128 MiB - 4 KiB on prod.
+    One PUT of exactly the request-body cap (GET /v1/volumes/limits max_request_body_bytes)
+    asks for it: the API refuses it on its Content-Length with 413 payload_too_large and
+    max_bytes, before any write. When the write cap reaches the body cap, that PUT is
+    written instead and the body cap is the write cap.
+    Returns (cap, body_cap, refused)."""
+    code, b, _, _ = _http(ctx, "GET", "/v1/volumes/limits")
+    body_cap = (_j(b) or {}).get("max_request_body_bytes") if code == 200 else None
+    if not isinstance(body_cap, int) or body_cap < UPLOAD_CAP:
+        raise Fail(f"GET /v1/volumes/limits -> HTTP {code} without a usable max_request_body_bytes: {b[:200]!r}")
+    code, b, _, _ = _http(ctx, "PUT", f"/v1/sandboxes/{sid}/files?path={g.q(path)}", data=os.urandom(body_cap),
+                          headers=OCTET, timeout=300)
+    if code == 200:
+        return body_cap, body_cap, False
+    c = _refused(code, b, 413, f"a PUT of the {body_cap} B request-body cap")
+    cap = (_j(b) or {}).get("max_bytes")
+    if c != "payload_too_large" or not isinstance(cap, int) or not 0 < cap < body_cap:
+        raise Fail(f"a PUT of the {body_cap} B request-body cap -> 413 {c!r} with max_bytes {cap!r}, "
+                   f"wanted payload_too_large and 0 < max_bytes < {body_cap}")
+    return cap, body_cap, True
+
+
 @check("files.deep.upload_cap_and_throughput", "files", cost="heavy")
 def upload_cap(ctx):
-    """A just-under-cap random upload round-trips byte-exact and is timed in MB/s;
-    one byte over the documented 16 MiB cap is refused 413 payload_too_large, before any write."""
+    """The single-PUT cap is read from the API (413 max_bytes), never assumed: it is at least the
+    16 MiB - 4 KiB every deployment promises; a just-under-16-MiB random upload round-trips byte-exact
+    and is timed in MB/s; a body of exactly the cap is written byte-exact; one byte over the cap is
+    refused 413 payload_too_large with that cap as max_bytes, before any write."""
     sid = _box(ctx)
+    cap, body_cap, refused = _put_cap(ctx, sid, "/root/up/probe.bin")
+    ctx.metric("put_cap_bytes", cap)
+    ctx.metric("request_body_cap_bytes", body_cap)
+    if refused:
+        code, _, _, _ = _get(ctx, sid, "/root/up/probe.bin", expect=None)
+        if code == 200:
+            raise Fail(f"a {body_cap} B PUT refused 413 still created the file")
+    if cap < UPLOAD_CAP - 4096:
+        raise Fail(f"the API caps a PUT at {cap} B, under the {UPLOAD_CAP - 4096} B every deployment promises")
     blob = os.urandom(UPLOAD_CAP - 4096)
     _, ms = _put(ctx, sid, "/root/up/big.bin", blob, timeout=300)
     ctx.time("native_upload_16mib", ms)
@@ -639,16 +677,29 @@ def upload_cap(ctx):
     ctx.metric("native_download_16mib_mbps", _mbps(len(b), ms))
     if _sha(b) != _sha(blob) or _guest_sha(ctx, sid, "/root/up/big.bin") != _sha(blob):
         raise Fail(f"16 MiB upload changed on the way ({len(b)} B back)")
-    code, b, _, _ = _http(ctx, "PUT", f"/v1/sandboxes/{sid}/files?path=/root/up/exact.bin", data=os.urandom(UPLOAD_CAP),
+    del b
+    if cap != len(blob):
+        exact = os.urandom(cap)
+        code, b, _, ms = _http(ctx, "PUT", f"/v1/sandboxes/{sid}/files?path=/root/up/exact.bin", data=exact,
+                               headers=OCTET, timeout=300)
+        ctx.metric("exactly_cap_status", code)
+        if code != 200:
+            raise Fail(f"a PUT of exactly the {cap} B cap -> HTTP {code}: {b[:160]!r}")
+        ctx.metric("native_upload_cap_mbps", _mbps(cap, ms))
+        if _guest_sha(ctx, sid, "/root/up/exact.bin") != _sha(exact):
+            raise Fail(f"a PUT of exactly the {cap} B cap said 200 but the guest file differs")
+        del exact
+    if cap == body_cap:
+        # One byte more is past Bun's maxRequestBodySize and is refused before the route runs:
+        # that refusal is not this route's contract.
+        ctx.note(f"write cap equals the {body_cap} B request-body cap; cap + 1 is not sent")
+        return
+    code, b, _, _ = _http(ctx, "PUT", f"/v1/sandboxes/{sid}/files?path=/root/up/over.bin", data=os.urandom(cap + 1),
                           headers=OCTET, timeout=300)
-    ctx.metric("exactly_16mib_status", code)
-    if code >= 500 or code == 0:
-        raise Fail(f"exactly 16 MiB -> HTTP {code}: {b[:160]!r}")
-    code, b, _, _ = _http(ctx, "PUT", f"/v1/sandboxes/{sid}/files?path=/root/up/over.bin", data=os.urandom(UPLOAD_CAP + 1),
-                          headers=OCTET, timeout=300)
-    c = _refused(code, b, 413, "16 MiB + 1 upload")
-    if c != "payload_too_large":
-        raise Fail(f"over-cap upload code {c!r}, wanted payload_too_large")
+    c = _refused(code, b, 413, f"a {cap + 1} B upload (cap + 1)")
+    if c != "payload_too_large" or (_j(b) or {}).get("max_bytes") != cap:
+        raise Fail(f"cap + 1 upload -> {c!r} max_bytes {(_j(b) or {}).get('max_bytes')!r}, "
+                   f"wanted payload_too_large and {cap}")
     code, _, _, _ = _get(ctx, sid, "/root/up/over.bin", expect=None)
     if code == 200:
         raise Fail("a refused over-cap upload still created the file")

@@ -38,7 +38,7 @@ import { createAuditTail, audit as writeAudit, auditRaw, ctxActor, type AuditRow
 import { desc, inArray, isNull, ne, or, getTableColumns, is } from 'drizzle-orm';
 import { PgDatabase } from 'drizzle-orm/pg-core';
 import { mintHmacToken } from '../hmac';
-import { execInvm, statFile, listDir, deletePath, mkdir, readFileStream, writeFile, writeFileStream, probeReadinessInvm, WriteTooLargeForTransport, maxWriteFilePayloadBytes, hostHeartbeating } from '../invmAgent';
+import { execInvm, statFile, listDir, deletePath, mkdir, readFileStream, writeFile, writeFileStream, probeReadinessInvm, WriteTooLargeForTransport, maxWriteFilePayloadBytes, hostHeartbeating, primeReadinessProxy } from '../invmAgent';
 import { retryWhileHostAgentRestarts, isConnectionRefused, isConnectionReset, RESTART_RETRY_BUDGET_MS, RESTART_RETRY_DELAY_MS } from '../hostAgentRestartRetry';
 import {
   procStart, procList, procLogs, procStdin, procSignal, procKill, procResize, procWait,
@@ -133,7 +133,7 @@ import { isTransientDbConnectionError } from '../dbErrors';
 import { readSandboxStartOpening, consumeSandboxStartOpening } from '../sandboxStartOpening';
 import { SANDBOX_LIST_COLUMNS, sandboxPage, sandboxChildPage } from '../sandboxInventoryPage';
 import { consumeSandboxListOpening } from '../sandboxListOpening';
-import { consumeSandboxGetOpening } from '../sandboxGetOpening';
+import { consumeSandboxGetOpening, sandboxGetAnnotations, sandboxGetMounts } from '../sandboxGetOpening';
 import { createEnvPayload, startEnvPayloadOfRow } from '../hostCommandEnv';
 import { enqueueHostCommand, enqueueDeleteWithTombstone, enqueueSpawnAndCommit, prepareHostCommand, spawnVisibilityTimeoutS, LIVE_BACKUP_CMDS } from '../hostCommandPolicy';
 import { withPolicyApplySlot, PolicyApplyBusyError } from '../policyApplyGate';
@@ -6199,17 +6199,37 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     //     own on every GET of a running box (cp-roundtrips get 4 -> 3), the
     //     read clients poll most (prod 2026-11-04: ~6/s, p50 64 ms).
     //   - home_disk: the writable /home mount's saves (M0), in the same wave
+    const annotations = opening && sandboxGetAnnotations(sbx);
+    const earlyMounts = opening && sandboxGetMounts(sbx);
+    if (annotations && shouldProbeReadiness(sbx)) {
+      // Same host snapshot as the admitted org-scoped row. Cross-region or
+      // malformed inputs leave the normal fail-open readiness dial in charge.
+      try { primeReadinessProxy(sbx.id, annotations.__readinessProxy); } catch { /* normal probe resolves/refuses */ }
+    }
+    // Render only after the ordinary org/deleted gates. Projection inputs have
+    // the same snapshot as this row and use LIST's established renderers.
+    const safeAnnotation = <T>(name: string, render: () => T): T | null => {
+      try { return render(); } catch (e) {
+        console.warn(`[${name}_disk] lookup failed`, (e as Error)?.message);
+        return null;
+      }
+    };
     const [tpl, fresh, mounts, rootDisk, scratchDisk, workDisk, homeDisk, [tplMin]] = await Promise.all([
-      sbx.templateId ? templateNameById(sbx.templateId) : Promise.resolve(null),
+      annotations ? annotations.__templateInput?.name ?? null : sbx.templateId ? templateNameById(sbx.templateId) : Promise.resolve(null),
       freshenReadinessIfPending(sbx as any),
-      orgVolumesEnabled(sbx.orgId) ? safeSandboxMounts(sbx.id) : Promise.resolve(null),
-      safeRootDisk(sbx.id),
-      scratchDiskFor(sbx as any),
-      safeWorkDisk(sbx.id),
-      safeHomeDisk(sbx.id),
-      sbx.templateId && (sbx as any).state === 'running'
-        ? db.select({ cpu: templates.defaultCpu, ramMb: templates.defaultRamMb }).from(templates).where(eq(templates.id, sbx.templateId)).limit(1)
-        : Promise.resolve([]),
+      orgVolumesEnabled(sbx.orgId) ? earlyMounts ? earlyMounts.then(answer => {
+        if (answer.ok) return answer.mounts;
+        console.warn('[volume_mounts] lookup failed', (answer.error as Error)?.message);
+        return false as const;
+      }) : safeSandboxMounts(sbx.id) : Promise.resolve(null),
+      annotations ? safeAnnotation('root', () => rootDisksFromRows(annotations.__rootInputs.map(m => ({ ...m, diskGb: sbx.diskGb, metadata: sbx.metadata }))).get(sbx.id) ?? null) : safeRootDisk(sbx.id),
+      annotations ? safeAnnotation('scratch', () => scratchDisksFromRows([sbx], annotations.__scratchInputs).get(sbx.id) ?? null) : scratchDiskFor(sbx as any),
+      annotations ? safeAnnotation('work', () => workDisksFromRows(annotations.__workInputs).get(sbx.id) ?? null) : safeWorkDisk(sbx.id),
+      annotations ? safeAnnotation('home', () => homeDisksFromRows(annotations.__homeInputs).get(sbx.id) ?? null) : safeHomeDisk(sbx.id),
+      annotations ? (annotations.__templateInput ? [{ cpu: annotations.__templateInput.defaultCpu, ramMb: annotations.__templateInput.defaultRamMb }] : [])
+        : sbx.templateId && (sbx as any).state === 'running'
+          ? db.select({ cpu: templates.defaultCpu, ramMb: templates.defaultRamMb }).from(templates).where(eq(templates.id, sbx.templateId)).limit(1)
+          : Promise.resolve([]),
     ]);
     if (tpl !== null) (fresh as any).templateName = tpl;
     // live_resize: what this running box can change to without a restart
