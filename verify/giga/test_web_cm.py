@@ -120,3 +120,49 @@ class WebCmQrLink(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+CONTACT = ('<title>Contact — Platinum</title><h1 class="pt-hero-h1 pt-cm-h1">Talk to us.</h1>'
+           '<a data-ct-choice="book" class="pt-cm-act primary" href="https://cal.com/x/platinum-intro?utm_source=site&amp;utm_content=contact">'
+           '<span class="pt-cm-act-t">Book a 20-min call <span aria-hidden="true">→</span></span></a>'
+           '<a data-ct-choice="email" class="pt-cm-act" href="mailto:hello@platinum.dev?subject=Platinum">Email us</a>'
+           '<form><input type="email" required="" aria-label="Email"/></form><footer><a href="/privacy">Privacy</a></footer>')
+
+
+class WebContactBooking(unittest.TestCase):
+    def run_check(self, body=CONTACT, code=200, api="https://api.platinum.dev"):
+        ctx = Mock(); ctx.t.api = api
+        with patch.object(c, "_get", return_value=(code, {}, body, 9.0)):
+            c.web_contact_booking(ctx)
+        return ctx
+
+    def test_registered_as_light_correctness(self):
+        self.assertEqual(REGISTRY["web.contact_booking"].kind, "correctness")
+        self.assertEqual(REGISTRY["web.contact_booking"].cost, "light")
+
+    def test_the_page_passes_and_records_its_time(self):
+        self.run_check().metric.assert_called_with("contact_page_ms", 9.0)
+
+    def test_no_tagged_booking_link_fails(self):
+        with self.assertRaises(Fail):
+            self.run_check(CONTACT.replace("utm_source=site", "utm_source=card"))
+        with self.assertRaises(Fail):
+            self.run_check(CONTACT.replace("https://cal.com", "http://cal.com"))
+
+    def test_the_form_or_email_missing_fails(self):
+        for cut in ('aria-label="Email"', 'href="mailto:hello@platinum.dev?subject=Platinum"', "Book a 20-min call"):
+            with self.subTest(cut=cut), self.assertRaises(Fail):
+                self.run_check(CONTACT.replace(cut, ""))
+
+    def test_not_200_fails_and_sso_skips(self):
+        with self.assertRaises(Fail):
+            self.run_check(code=404)
+        with self.assertRaises(Skip):
+            self.run_check(code=401)
+
+    def test_the_page_source_carries_what_the_check_needs(self):
+        root = pathlib.Path(__file__).resolve().parents[2] / "apps/web/app/contact"
+        src = (root / "page.tsx").read_text() + (root / "contact-form.tsx").read_text()
+        for needle in ("Talk to us.", "Book a 20-min call", "utm_source: 'site', utm_content: 'contact'", 'aria-label="Email"',
+                       "encodeURIComponent('Platinum')", "title: 'Contact'"):
+            self.assertIn(needle, src)

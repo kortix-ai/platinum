@@ -13,6 +13,7 @@ import contextlib
 import hashlib
 import os
 import pathlib
+import re
 import shutil
 import socket
 import subprocess
@@ -217,3 +218,49 @@ def _assert_page(ctx, origin: str):
         raise Skip(f"{origin} is behind Vercel SSO for anonymous visitors ({code})")
     if code != 404:
         raise Fail(f"GET {origin}/cm/{UNKNOWN_ID} -> {code}, wanted the site's 404")
+
+
+# /contact (apps/web/app/contact): the site's "Talk to us" page. Book a 20-min call is the owner's booking page tagged
+# utm_source=site + utm_content=contact (lib/cm-links.ts bookingUrl, built on the server), Email us is a plain
+# mailto, and the inquiry form still posts to /v1/contact. Owner, 2026-11-13: "better contact page ... add cal link".
+CONTACT_MUST = (
+    "Talk to us.",
+    "Book a 20-min call",
+    'href="mailto:hello@platinum.dev?subject=Platinum"',
+    'aria-label="Email"',            # the inquiry form is still there (contact-form.tsx)
+    'href="/privacy">Privacy</a>',
+    "<title>Contact",                # layout.tsx appends the site suffix ("Contact — Platinum")
+)
+_BOOKING_HREF = re.compile(r'href="(https://[^"]+)"')
+
+
+def contact_problems(body: str) -> list[str]:
+    """What /contact is missing; [] = right. The booking link must be https and tagged as the site."""
+    probs = [f"missing {m!r}" for m in CONTACT_MUST if m not in body]
+    tagged = [h for h in _BOOKING_HREF.findall(body) if "utm_source=site" in h and "utm_content=contact" in h]
+    if not tagged:
+        probs.append("no booking link tagged utm_source=site&utm_content=contact")
+    return probs
+
+
+@check("web.contact_booking", "web", kind="correctness", cost="light")
+def web_contact_booking(ctx):
+    """/contact answers 200 with the booking link (tagged as the site), the email link and the inquiry form."""
+    origin = web_origin(ctx.t.api)
+    if not origin:
+        with _local_origin() as local:
+            ctx.note("contact page served by this checkout: local next start (no public web on this target)")
+            return _assert_contact(ctx, local)
+    return _assert_contact(ctx, origin)
+
+
+def _assert_contact(ctx, origin: str):
+    code, hdrs, body, ms = _fetch(f"{origin}/contact")
+    if _behind_sso(code, hdrs):
+        raise Skip(f"{origin} is behind Vercel SSO for anonymous visitors ({code})")
+    ctx.metric("contact_page_ms", round(ms, 1))
+    if code != 200:
+        raise Fail(f"GET {origin}/contact -> {code}, wanted 200")
+    probs = contact_problems(body)
+    if probs:
+        raise Fail(f"/contact: {'; '.join(probs)}")

@@ -97,3 +97,14 @@ test('the booking link is https only, tagged with the card id; unset means email
 test('every printed card shows its own headline', () => {
   for (const id of ['gs9yr6', 'j5ydse', 'fkhsx2']) assert.ok(CM_LINKS[id].headline, id);
 });
+
+test('bookingUrl tags any entry point; cmBookingUrl is the card case of it', async () => {
+  const { bookingUrl } = await import('../lib/cm-links');
+  const u = new URL(bookingUrl({ utm_source: 'site', utm_content: 'contact' }, 'https://cal.com/x/intro')!);
+  assert.equal(u.origin + u.pathname, 'https://cal.com/x/intro');
+  assert.equal(u.searchParams.get('utm_source'), 'site');
+  assert.equal(u.searchParams.get('utm_content'), 'contact');
+  assert.equal(bookingUrl({ a: 'b' }, 'http://cal.com/x'), null, 'https only');
+  assert.equal(bookingUrl({ a: 'b' }, ''), null, 'no booking page: no link');
+  assert.equal(cmBookingUrl('abcdef', 'https://cal.com/x'), 'https://cal.com/x?utm_source=card&utm_content=cm_abcdef');
+});

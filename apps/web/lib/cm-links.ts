@@ -19,11 +19,16 @@ export type CmLink = { label: string; headline?: string; offer: string; subject:
 // CM_BOOKING comes from abm/mail/copy.md (cmlinks.py); the CM_BOOKING_URL env var overrides it. Empty: the page
 // offers the email alone, and nothing reads "or".
 export function cmBookingUrl(id: string, raw: string | undefined = process.env.CM_BOOKING_URL || CM_BOOKING): string | null {
+  return bookingUrl({ utm_source: 'card', utm_content: `cm_${id}` }, raw);
+}
+
+// The same booking page for any other entry point (/contact: utm_source=site), tagged so a booking says where it
+// came from. https only; null when no booking page is configured.
+export function bookingUrl(tags: Record<string, string>, raw: string | undefined = process.env.CM_BOOKING_URL || CM_BOOKING): string | null {
   if (!raw || !/^https:\/\//.test(raw)) return null;
   try {
     const u = new URL(raw);
-    u.searchParams.set('utm_source', 'card');
-    u.searchParams.set('utm_content', `cm_${id}`);
+    for (const [k, v] of Object.entries(tags)) u.searchParams.set(k, v);
     return u.toString();
   } catch {
     return null;
@@ -39,7 +44,7 @@ export const CM_BOOKING: string = "https://cal.com/vukasin-kubet-zyw2ws/platinum
 
 export const CM_LINKS: Readonly<Record<string, CmLink>> = {
   gs9yr6: { label: "n8n", headline: "Your AI Assistant’s sandboxes. 35% less per hour.", offer: "The sandbox your AI Assistant runs on Daytona, for 35% less than Daytona’s on-demand list. Two environment variables and one template to try it.", subject: "n8n × Platinum", body: "Let's move the AI Assistant's sandboxes to Platinum." },
-  tu432t: { label: "Macaly", headline: "“Hosted in the EU.” All of it?", offer: "Move one preview path to Platinum. You won’t pay twice while you switch.", subject: "Macaly × Platinum", body: "Let's move one preview path to Platinum." },
+  tu432t: { label: "Macaly", headline: "Your app stays in the EU. Its sandbox doesn’t.", offer: "Move one preview path to Platinum. You won’t pay twice while you switch.", subject: "Macaly × Platinum", body: "Let's move one preview path to Platinum." },
   w95esh: { label: "Dust", headline: "Your agents work for weeks. Where do they sleep?", offer: "Agents that wait for days pause with their memory where it can be kept, then resume in 0.55 s, in an EU region. Try one long task.", subject: "Dust × Platinum", body: "Let's run one long Dust task on Platinum." },
   c7xaxq: { label: "Langdock", headline: "You’re hiring someone to build this.", offer: "MicroVM isolation, persistent disks, deny-all egress, pause with memory where it can: running today in an EU region. Put Langdock Code on it first.", subject: "Langdock × Platinum", body: "Let's bring Langdock Code's first workload up on Platinum." },
   zmn6r4: { label: "Snorkel AI", headline: "How big should an agent’s sandbox be?", offer: "Size each sandbox’s CPU, RAM and disk to the task, for 35% less than Daytona’s on-demand list. Your GPU work stays where it is.", subject: "Snorkel AI × Platinum", body: "Let's move one of our environment sets to Platinum." },
@@ -49,11 +54,11 @@ export const CM_LINKS: Readonly<Record<string, CmLink>> = {
   j5ydse: { label: "Sim", headline: "Your longest Function call. No 24-hour cap.", offer: "E2B ends a Function call at 24 hours. A Platinum sandbox has no runtime cap, so bring your longest one and watch it finish.", subject: "Sim × Platinum", body: "Let's test one long Function call on Platinum." },
   fkhsx2: { label: "ZenML", headline: "What would move Kitaru off Daytona?", offer: "Pause with memory where it can, a memory_saved flag that tells you whether it did, and no runtime cap. Run Kitaru’s checklist against it.", subject: "ZenML × Platinum", body: "Let's run Kitaru's sandbox checks on Platinum." },
   vdpq2c: { label: "Collinear", headline: "One rollout. One microVM. Docker inside.", offer: "Docker inside one microVM per rollout, from your environment’s template, for 35% less than Daytona’s on-demand list. Move one rollout and see.", subject: "Collinear × Platinum", body: "Let's move one rollout to Platinum." },
-  "8y9arp": { label: "Zo Computer", headline: "Your published agents run on Daytona.", offer: "Each published agent in a microVM with its own kernel and no idle auto-stop, for 35% less than Daytona’s on-demand list. Try one agent.", subject: "Zo Computer × Platinum", body: "Let's move one published agent to Platinum." },
-  fvxrz8: { label: "Chakra Labs", headline: "Does each QC run start clean?", offer: "Every QC run on a fresh microVM with its own kernel, billed per second. Run one batch and compare.", subject: "Chakra Labs × Platinum", body: "Let's run one QC batch on Platinum." },
-  vamyce: { label: "Emergent", headline: "You’re evaluating microVMs. Here’s one.", offer: "Every sandbox is a microVM with its own kernel and a disk that persists, at $0.108 per 2 vCPU / 4 GiB hour. Put one environment type side by side.", subject: "Emergent × Platinum", body: "Let's run a side-by-side on one environment type." },
+  "8y9arp": { label: "Zo Computer", headline: "Your published agents run on Daytona.", offer: "A published agent in a microVM with its own kernel and no idle auto-stop, for 35% less than Daytona’s on-demand list. Try one agent.", subject: "Zo Computer × Platinum", body: "Let's move one published agent to Platinum." },
+  fvxrz8: { label: "Chakra Labs", headline: "A clean microVM for every QC run.", offer: "Every QC run on a fresh microVM with its own kernel, billed per second. Run one batch and compare.", subject: "Chakra Labs × Platinum", body: "Let's run one QC batch on Platinum." },
+  vamyce: { label: "Emergent", headline: "You were evaluating microVMs. Here’s one.", offer: "Every sandbox is a microVM with its own kernel and a disk that persists, at $0.108 per 2 vCPU / 4 GiB hour. Put one environment type side by side.", subject: "Emergent × Platinum", body: "Let's run a side-by-side on one environment type." },
   nrvxfd: { label: "Escape", headline: "Your scan overflow. One microVM each.", offer: "Each scan in its own microVM and kernel, billed per second, in an EU region. Send one queue’s overflow and compare.", subject: "Escape × Platinum", body: "Let's test Platinum on one scan queue's overflow." },
-  wpqpxx: { label: "H Company", headline: "Your Agents API hosts a browser per session.", offer: "A microVM per session from your own browser image, in an EU region, with memory kept on pause where it can. Try it as burst capacity.", subject: "H Company × Platinum", body: "Let's test Platinum as burst capacity for Agents API sessions." },
+  wpqpxx: { label: "H Company", headline: "No sandbox to provision. For your customers.", offer: "A microVM per session from your own image, in an EU region, with memory kept on pause where it can. Try it as burst capacity.", subject: "H Company × Platinum", body: "Let's test Platinum as burst capacity for Agents API sessions." },
   "6732ac": { label: "Pylon", headline: "Your subprocessor page lists Modal.", offer: "A microVM per sandbox for $0.108 an hour, 55% less than Modal’s sandbox rate. Test it as a second provider.", subject: "Pylon × Platinum", body: "Let's test Platinum as a second sandbox provider." },
   yhgpfp: { label: "HUD", headline: "hud serve at boot, not from a session.", offer: "Your image’s own CMD starts hud serve at boot, supervised, for 35% less than Daytona’s on-demand list. Run one rollout and see.", subject: "HUD × Platinum", body: "Let's run one hud-python rollout on Platinum." },
   branvp: { label: "Tasklet", offer: "Try one of your workloads on Platinum.", subject: "Tasklet × Platinum", body: "Let's try one of our workloads on Platinum." },
@@ -65,7 +70,7 @@ export const CM_LINKS: Readonly<Record<string, CmLink>> = {
   a56dhy: { label: "Turing", headline: "Your RL environments. One microVM each.", offer: "Each RL environment in its own microVM, for 35% less than Daytona’s on-demand list. Test one environment.", subject: "Turing × Platinum", body: "Let's run one RL environment on Platinum." },
   rj26y7: { label: "Apify", headline: "One Actor’s overflow, a microVM per run.", offer: "One popular Actor’s overflow, each run in its own microVM, billed per second, in an EU region. Try one Actor.", subject: "Apify × Platinum", body: "Let's test one Actor's overflow runs on Platinum." },
   r7yad9: { label: "Ploy", headline: "Your client tasks run on Blaxel, now Baseten.", offer: "An independent sandbox company: a microVM per client task, and a stopped one bills no compute. Try one task.", subject: "Ploy × Platinum", body: "Let's test one Ploy client task on Platinum." },
-  pgxywv: { label: "Vals AI", headline: "A 166-hour task wall. A 24-hour Modal cap.", offer: "No runtime cap for your 166-hour tasks, and 55% less than Modal’s sandbox rate. Try one long task.", subject: "Vals AI × Platinum", body: "Let's run one long Vals task on Platinum." },
+  pgxywv: { label: "Vals AI", headline: "A 166-hour wall. A 24-hour Modal cap.", offer: "No runtime cap for your 166-hour tasks, and 55% less than Modal’s sandbox rate. Try one long task.", subject: "Vals AI × Platinum", body: "Let's run one long Vals task on Platinum." },
   h4wn6t: { label: "Lovable", headline: "One more EU provider for your scheduler.", offer: "Test Platinum as EU overflow behind the scheduler.", subject: "Lovable × Platinum", body: "Let's test Platinum as EU overflow behind the scheduler." },
   bkmud2: { label: "Hark", headline: "One more target for your osworld-v2 evals.", offer: "Each osworld-v2 trial in a microVM from your own image, for 35% less than E2B per hour. Point one eval at it.", subject: "Hark × Platinum", body: "Let's run one osworld-v2 eval on Platinum." },
   nt3736: { label: "Blackbox AI", offer: "Try one of your workloads on Platinum.", subject: "Blackbox AI × Platinum", body: "Let's try one of our workloads on Platinum." },

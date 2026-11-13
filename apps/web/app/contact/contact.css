@@ -1,0 +1,49 @@
+/* /contact on the /cm page's frame (cm.css: column, action cells, footer) and the landing tokens (--pt-*, --pt-hair).
+   Square everywhere like the rest of the site. One column on phones (choices, then the form); from 1024 px the
+   choices on the left (560 px, as on /cm) and the form on the right where /cm puts the card's photo. */
+.landing-root .pt-ct-top { justify-content: space-between; }
+.landing-root .pt-ct-nav {
+  font-family: var(--font-mono), 'JetBrains Mono', ui-monospace, Menlo, monospace;
+  font-size: 11px; letter-spacing: .18em; text-transform: uppercase; color: var(--pt-400); text-decoration: none;
+}
+.landing-root .pt-ct-nav:hover { color: var(--pt-100); }
+.landing-root .pt-ct-grid { display: grid; grid-template-columns: minmax(0, 720px); }
+.landing-root .pt-ct-or { margin: 40px 0 12px; }
+.landing-root .pt-ct-self .pt-cm-or { margin-top: 40px; }
+@media (min-width: 1024px) {
+  .landing-root .pt-ct-grid {
+    grid-template-columns: minmax(0, 560px) minmax(0, 440px); grid-template-rows: auto 1fr;
+    grid-template-areas: "main write" "self write"; justify-content: space-between; column-gap: 72px; align-items: start;
+  }
+  .landing-root .pt-ct-main { grid-area: main; }
+  .landing-root .pt-ct-write { grid-area: write; }
+  .landing-root .pt-ct-self { grid-area: self; }
+  .landing-root .pt-ct-grid .pt-cm-h1 { font-size: clamp(32px, 3.1vw, 44px); }
+  .landing-root .pt-ct-or { margin-top: 0; }
+}
+.landing-root .pt-ct-form { display: grid; gap: 12px; }
+.landing-root .pt-ct-row { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
+.landing-root .pt-ct-field {
+  width: 100%; min-height: 44px; padding: 11px 14px; border-radius: 0;
+  background: transparent; border: var(--pt-hair); color: var(--pt-100);
+  font-size: 14px; outline: none; transition: border-color .16s ease;
+}
+.landing-root .pt-ct-field::placeholder { color: var(--pt-500); }
+.landing-root .pt-ct-field:hover { border-color: var(--pt-machined); }
+.landing-root .pt-ct-field:focus-visible { border-color: var(--pt-100); }
+.landing-root select.pt-ct-field { appearance: none; background-color: var(--pt-950); }
+.landing-root select.pt-ct-field.empty { color: var(--pt-500); }   /* "Select…" reads as a placeholder until a choice */
+.landing-root select.pt-ct-field option { color: var(--pt-100); }
+.landing-root .pt-ct-msg { min-height: 132px; resize: vertical; }
+.landing-root .pt-ct-q { display: grid; gap: 8px; }
+.landing-root .pt-ct-q > span, .landing-root .pt-ct-legal {
+  font-family: var(--font-mono), 'JetBrains Mono', ui-monospace, Menlo, monospace;
+  font-size: 10px; letter-spacing: .18em; text-transform: uppercase; color: var(--pt-400);
+}
+.landing-root .pt-ct-legal { letter-spacing: .06em; text-transform: none; font-size: 11px; color: var(--pt-500); margin-top: 4px; }
+.landing-root .pt-ct-legal a { color: var(--pt-400); text-decoration: underline; text-underline-offset: 3px; }
+.landing-root .pt-ct-send { display: flex; align-items: center; gap: 16px; flex-wrap: wrap; margin-top: 4px; }
+.landing-root .pt-ct-btn { min-height: 48px; padding: 0 22px; cursor: pointer; }
+.landing-root .pt-ct-btn:disabled { opacity: .6; cursor: default; }
+.landing-root .pt-ct-help { font-size: 12.5px; color: var(--pt-400); }
+.landing-root .pt-ct-sent { display: grid; gap: 8px; padding: 18px; border: var(--pt-hair); color: var(--pt-100); }
