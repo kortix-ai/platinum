@@ -83,3 +83,34 @@ def private_preview(ctx):
     code_bad, _ = g.raw(ctx, "GET", tampered, auth=False, absolute=True, timeout=15)
     if code_no == 200 or code_bad == 200:
         raise Fail(f"private preview served without a valid token (no token -> {code_no}, tampered -> {code_bad})")
+
+
+@check("network.expose_burst_leaves_stop_admitted", "network", kind="correctness", cost="light", serial=True)
+def expose_burst_leaves_stop(ctx):
+    """Expose has its own org write bucket: 90 concurrent POST /expose on one box (1.5x the
+    documented 60 write burst) are refused with `bucket: "org_expose"`, never `org_mutation`, and a
+    stop sent right after them is admitted, not 429. With one shared bucket the burst drained the
+    tokens the stop needed. Serial, so the suite's other writes do not spend this org's budget."""
+    sid, _ = ctx.create()
+    rows = g.parallel(90, lambda i: ctx.req("POST", f"/v1/sandboxes/{sid}/expose", {"port": 8767},
+                                          retry_503=False, retry_429=False))
+    codes = [r[0] for r in rows]
+    refused = [r[1] for r in rows if r[0] == 429]
+    buckets = sorted({str((b or {}).get("bucket")) if isinstance(b, dict) else "None" for b in refused})
+    ctx.metric("expose_admitted", sum(1 for c in codes if c in (200, 201)))
+    ctx.metric("expose_refused", len(refused))
+    ctx.metric("expose_429_buckets", buckets)
+    other = sorted({c for c in codes if c not in (200, 201, 429)})
+    if other:
+        raise Fail(f"expose burst answered {other}")
+    if not refused:
+        raise Skip("no expose was refused: the org write limit is off or above this burst on this target")
+    if buckets != ["org_expose"]:
+        raise Fail(f"expose refusals named buckets {buckets}, expected only org_expose")
+    code, b, _ = ctx.req("POST", f"/v1/sandboxes/{sid}/stop", {}, timeout=120, retry_503=False, retry_429=False)
+    ctx.metric("stop_code", code)
+    if code == 429:
+        raise Fail(f"stop right after an expose burst was refused: {str(b)[:160]}")
+    if code not in (200, 202):
+        raise Fail(f"stop -> {code}: {str(b)[:160]}")
+    ctx.wait_state(sid, {"stopped"}, timeout=180)

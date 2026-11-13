@@ -175,6 +175,10 @@ async function sweepToEnd(io: ReturnType<typeof fakeIO>, now: number, o: { shard
   for (let i = 0; i < 300; i++) {
     const out = await sweepSharded(io, {
       now, trashMs: TRASH_MS, shards: o.shards ?? 16, shardsPerPass: o.perPass ?? 4, parallel: 4,
+      // These tiny synthetic worlds test reach semantics, not production disk
+      // capacity. Keep a real floor, but do not require 4 GiB free on CI's
+      // temp filesystem. sweep.test.ts covers the production floor separately.
+      spillDisk: { minFreeBytes: 2 ** 20 },
       mapCacheShas: o.mapCacheShas, ...(o.sliced ? { sliceMs: 0 } : {}),
     });
     outs.push(out);

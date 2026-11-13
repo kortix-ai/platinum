@@ -44,6 +44,7 @@ import { patchOrgOverride } from './org-override-client';
 import { PANEL_BACKOFF_MS, tripsPanelBackoff } from './admin-backoff';
 import { ptxpStartInstructions, searchPtxpOrgs, setPtxpOrg } from './ptxp-beta-client';
 import UserAgentsView from './admin-user-agents';
+import CardLinksView from './admin-card-links';
 
 // Heavy tools are fetched only when their view or dialog is opened.
 const LazyTerminalModal = React.lazy(() => import('./admin-terminal'));
@@ -7415,6 +7416,7 @@ const NAV = [
     { id: 'credits',     label: 'credits · enforcement' },
     { id: 'payments',    label: 'payments · refunds' },
     { id: 'promotions',  label: 'promotions' },
+    { id: 'card-links',  label: 'card links' },
     { id: 'ptxp',        label: 'internal beta · ptxp' },
     // NOTE: id is 'tier-grants', not 'tiers' — 'tiers' is already taken by the
     // manual per-org tier/limits editor above (OrgTiersView, label 'tiers ·
@@ -7566,6 +7568,7 @@ const Shell = ({ token, onLogout, theme, onSetTheme }) => {
         if (activeSub === 'credits') return html`<${Card} title="credits · enforcement blast radius + per-org adjustments"><${BillingCreditsView} token=${token} /><//>`;
         if (activeSub === 'payments') return html`<${Card} title="payments · every inbound charge, refundable in place"><${PaymentsView} token=${token} /><//>`;
         if (activeSub === 'promotions') return html`<${Card} title="promotions · campaign codes"><${PromotionsView} token=${token} /><//>`;
+        if (activeSub === 'card-links') return html`<${Card} title="card links · QR cards and who opened them"><${CardLinksView} token=${token} apiFetch=${apiFetch} uiConfirm=${uiConfirm} /><//>`;
         if (activeSub === 'ptxp') return html`<${Card} title="internal beta · PTXP"><${PtxpBetaView} token=${token} /><//>`;
         if (activeSub === 'tier-grants') return html`<${Card} title="orgs · automatic tier upgrade grants"><${TiersView} token=${token} /><//>`;
         return html`<${Card} title="orgs · most-active first"><${TopOrgsView} token=${token} /><//>`;

@@ -243,3 +243,28 @@ export function cellTemplateRefusal(
   return `runtime '${runtime}' requires a template that runs a cell runner `
     + `(one of: ${allowed.join(', ')}); got '${name}'`;
 }
+
+// CELLD'S INTERNAL LISTENER IS NEVER PUBLISHED.
+//
+// celld opens two listeners (docs/security.md at v0.6.2, "Separate the
+// listeners"): the public one serves the Worker; the internal one serves the
+// peer protocol and the operator API, and most of that API authenticates no
+// one — /state, /cell/<SCOPE>, /evict/<SCOPE>, /do/<ID> (a direct request to
+// any ordinary Durable Object, i.e. its data), POST /shutdown, plus /reload
+// and /rebalance/*. Upstream: "Restrict access to trusted operators and fleet
+// nodes. Never expose it to the public internet." Inside Platinum it is
+// reachable by the fleet's peers (nft peer pairs, src/peerGroups.ts) and the
+// host, and by nothing else — unless an expose publishes it, which would hand
+// every holder of the preview URL (anyone, for a public one) the fleet's whole
+// Durable Object state. celld-boot.sh binds node i's internal listener at
+// CELLD_INT_BASE_PORT + i, default 8090, with at most CELLD_NODES=2.
+export const CELLD_INTERNAL_PORTS: ReadonlySet<number> = new Set([8090, 8091]);
+
+/** The refusal for exposing a cell's internal listener, or null when the request is fine. */
+export function celldInternalPortRefusal(runtimeKey: string | null | undefined, ports: ReadonlyArray<number>): string | null {
+  if (!runtimeKey || !storageIsHostManaged(runtimeKey)) return null;
+  const hit = ports.filter((p) => CELLD_INTERNAL_PORTS.has(p));
+  if (hit.length === 0) return null;
+  return `port ${hit.join(', ')} is celld's internal listener on a ${runtimeKey} sandbox: its operator API `
+    + `(/do/<id>, /shutdown, /evict) authenticates no one, so it is never exposed. Expose the Worker's port (8080) instead.`;
+}

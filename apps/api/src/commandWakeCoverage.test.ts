@@ -49,7 +49,7 @@ function transactionalEnqueues(src: string): number[] {
 // A growing handler must not borrow a wake from the next route, even when
 // its own transaction/retry cleanup needs a longer source window.
 function wakeWindow(src: string, at: number): string {
-  const tail = src.slice(at, at + 15000);
+  const tail = src.slice(at, at + 18000);
   const nextRoute = tail.search(/\n  \.(?:get|post|put|patch|delete)\(/);
   return nextRoute < 0 ? tail : tail.slice(0, nextRoute);
 }
@@ -78,6 +78,10 @@ describe('post-commit wake coverage', () => {
         // after rollback. The real-DB plain-identity suite also proves the wake
         // observes the committed row, anchor and command. Cap at the next route
         // as well, so the larger window cannot borrow another handler's wake.
+        // Terminal admission adds rollback-only gate classification to this
+        // handler; its committed host wake is now 16,224 chars downstream.
+        // The real-DB terminal-gates suite proves command/watermark visibility
+        // before this wake; retain the next-route boundary and a finite cap.
         const window = wakeWindow(src, at);
         if (!window.includes('wakeHost(')) {
           missing.push(`${rel} @${src.slice(0, at).split('\n').length}`);
@@ -115,7 +119,8 @@ test('the wake window cannot borrow a wake from the next route', () => {
   const unrelated = `${enqueue}\n  .post('/other', async () => { wakeHost(host); });`;
   expect(wakeWindow(unrelated, 0)).not.toContain('wakeHost(');
   expect(wakeWindow(`${enqueue}\n${' '.repeat(13500)}wakeHost(host);`, 0)).toContain('wakeHost(');
-  expect(wakeWindow(`${enqueue}\n${' '.repeat(15000)}wakeHost(host);`, 0)).not.toContain('wakeHost(');
+  expect(wakeWindow(`${enqueue}\n${' '.repeat(16500)}wakeHost(host);`, 0)).toContain('wakeHost(');
+  expect(wakeWindow(`${enqueue}\n${' '.repeat(18000)}wakeHost(host);`, 0)).not.toContain('wakeHost(');
 });
 
 // This return-form terminal helper must not silently drop out of coverage.
