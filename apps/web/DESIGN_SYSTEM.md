@@ -126,8 +126,9 @@ Next.js 16.4 (App Router, Turbopack) · React 19.2 · TypeScript 5 (strict) · T
 3D scenes · Shiki for code · lucide-react in the product UI.
 
 This Next.js differs from older ones: read `node_modules/next/dist/docs/` before using an API. Checks before
-a web change ships: `bun run typecheck`, `bun run lint`, `bun test test`, `bun run build` (Vercel builds only
-the `prod` branch; CI uploads a prebuilt app, `.github/workflows/deploy-web.yml`).
+a web change ships: `bun run typecheck`, `bun run lint`, `bun test test`, `bun run build`. CI builds the app and
+uploads it prebuilt to Vercel (`.github/workflows/deploy-web.yml`): `main` on push, `staging` and `prod` from their
+promotions. `bash infra/scripts/web-deploy-status.sh <main|staging|prod>` proves a lane's web deploy.
 
 ---
 
