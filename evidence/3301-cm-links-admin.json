@@ -2,7 +2,7 @@
   "schema": "platinum.feature-evidence/v1",
   "feature": "cm-links-admin",
   "pr": 3301,
-  "commit": "7e7769bd3134871215fd957bb33e7e672185c10a",
+  "commit": "70575635ea11684dd586e0786b5cd9560a30f21a",
   "claim": "Admins create QR card links in /_admin and every open is stored server-side per card: 1 record per open, at most 5 per card per minute, with no IP or User-Agent.",
   "metrics": [
     {
@@ -144,17 +144,17 @@
   "eval": [
     {
       "kind": "giga",
-      "commit": "7e7769bd3134871215fd957bb33e7e672185c10a",
+      "commit": "70575635ea11684dd586e0786b5cd9560a30f21a",
       "result": "pass",
       "detail": "web.card_links_public_contract and web.card_links_admin_scan pass against the API at this head (bun 1.4.2 src/server.ts, Postgres 16, both migration lanes applied)",
-      "source": "core.run_check driver in the session scratchpad against http://127.0.0.1:38123"
+      "source": "core.run_check driver in the session scratchpad against http://127.0.0.1:38123 (measured on 7e7769bd3 before the rebase onto main; 70575635e is the same change rebased. After the rebase: api tsc --noEmit 0 errors, card link tests 8/8, web 302/302 on the PR head.)"
     },
     {
       "kind": "ci",
-      "commit": "7e7769bd3134871215fd957bb33e7e672185c10a",
+      "commit": "70575635ea11684dd586e0786b5cd9560a30f21a",
       "result": "pass",
       "detail": "api: tsc --noEmit 0 errors; card link + ownership + audit-coverage + schema-columns tests 33/33; full api-unit, 565 files: 6878 pass, 1 fail (db/connectTimeoutRetry, which imports nothing this PR touches and fails alone on this box). web: bun test test 300/300, tsc 0 errors, eslint clean, next build ok. giga discovery 729/729",
-      "source": "bun 1.4.2 scripts/test-files.sh (565 files, 6 at a time); bun 1.3.14 in apps/web; python3 unittest discover verify/giga"
+      "source": "bun 1.4.2 scripts/test-files.sh (565 files, 6 at a time); bun 1.3.14 in apps/web; python3 unittest discover verify/giga (measured on 7e7769bd3 before the rebase onto main; 70575635e is the same change rebased. After the rebase: api tsc --noEmit 0 errors, card link tests 8/8, web 302/302 on the PR head.)"
     }
   ],
   "not_measured": [
@@ -175,7 +175,7 @@
       "why": "they start once the owner runs the import on prod after deploy; until then printed cards render from the table and are not recorded"
     }
   ],
-  "rollback": "Revert the squash commit: /cm falls back to the printed table, the admin tab disappears, and migration 0186 leaves two unused tables (drop them in a later migration if wanted). CM_BOOKING_URL unset restores the old page alone.",
+  "rollback": "Revert the squash commit: /cm falls back to the printed table, the admin tab disappears, and migration 0187 leaves two unused tables (drop them in a later migration if wanted). CM_BOOKING_URL unset restores the old page alone.",
   "links": [
     "apps/api/src/api/cardLinksAdmin.ts",
     "apps/api/drizzle/migrations/0186_card_links.sql",

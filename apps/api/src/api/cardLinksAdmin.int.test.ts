@@ -185,8 +185,10 @@ dbTest(`a card records at most ${SCANS_PER_MINUTE} scans a minute, even when the
   // Keep the burst inside one wall-clock minute.
   const [{ s }] = await pg!`SELECT extract(second FROM now())::float AS s` as any[];
   if (s > 55) await Bun.sleep((61 - s) * 1000);
-  const answers = await Promise.all(Array.from({ length: 10 }, () =>
-    json('POST', `/v1/public/card-links/${id}/scan`, { device: 'Mac' }).then(async (r) => ({ status: r.status, body: await r.json() as any }))));
+  const answers = await Promise.all(Array.from({ length: 10 }, async () => {
+    const r = await json('POST', `/v1/public/card-links/${id}/scan`, { device: 'Mac' });
+    return { status: r.status, body: await r.json() as any };
+  }));
   expect(answers.every((a) => a.status === 202)).toBe(true);
   expect(answers.filter((a) => a.body.recorded === true).length).toBe(SCANS_PER_MINUTE);
   expect(answers.filter((a) => a.body.reason === 'capped').length).toBe(10 - SCANS_PER_MINUTE);
