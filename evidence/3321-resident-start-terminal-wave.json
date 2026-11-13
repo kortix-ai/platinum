@@ -2,7 +2,7 @@
   "schema": "platinum.feature-evidence/v1",
   "feature": "resident-start-terminal-wave",
   "pr": 3321,
-  "commit": "ab4c866ee2b2f0d26c8248e4a45d8dc2068c367b",
+  "commit": "450b00bdbaaacf15a9f8aca8d06778addb299e07",
   "claim": "Unmounted resident START publishes behind its durable claim: database and pre-enqueue round trips 3 to 2; all other default scenarios hold.",
   "metrics": [
     {
@@ -13,7 +13,7 @@
       "n_before": 1,
       "n_after": 1,
       "where": "bench",
-      "source": "bash /workspace/bin/rt default: base 2ad5440e5e7ecd36d6c1b02984b1adeb5008856d run 20261113T104855-2ad5440e5e7e-2856; candidate ab4c866ee2b2f0d26c8248e4a45d8dc2068c367b run 20261113T103714-ab4c866ee2b2-13934. start_pre_enqueue_db_rt also 3 to 2; all other default/pre-enqueue counts unchanged."
+      "source": "Official full-default RT base fd8e494feae4524bee7678c40477b95b1daaff6f run20261113T142050-fd8e494feae4-742; candidate450b00bdbaaacf15a9f8aca8d06778addb299e07 run20261113T143821-450b00bdbaaa-18205. START/pre-enqueue3->2; every other default/pre-enqueue count unchanged."
     }
   ],
   "tests": [
@@ -36,32 +36,48 @@
     {
       "id": "verify/giga/checks_resident_start.py::lifecycle.resident_terminal_start_cycles",
       "kind": "giga",
-      "command": "bench giga-request lifecycle.resident_terminal_start_cycles ab4c866ee2b2f0d26c8248e4a45d8dc2068c367b; bench giga-status lifecycle.resident_terminal_start_cycles ab4c866ee2b2",
+      "command": "bench giga-request lifecycle.resident_terminal_start_cycles 450b00bdbaaacf15a9f8aca8d06778addb299e07; bench giga-status lifecycle.resident_terminal_start_cycles 450b00bdbaaa",
       "result": "pass",
       "fails_without_change": false
     },
     {
       "id": "apps/api resident START claim/publication/atomic/held ownership suites and wake/phase source guards",
       "kind": "integration",
-      "command": "cd apps/api && . /workspace/bin/env.sh && bunx tsc --noEmit; bun test src/sandboxStartClaim.int.test.ts src/sandboxStartTerminal.int.test.ts src/sandboxStartTerminalPublish.int.test.ts src/api/sandboxes.start-atomic.int.test.ts src/hostCommandPolicy.atomic-held-tail.int.test.ts src/commandWakeCoverage.test.ts src/createPhaseClock.test.ts",
+      "command": "Per-file Bun with DATABASE_URL=postgres:///c_claim_tail_proof PT_DB_PREPARE=0: START claim/terminal/publish/retry/refusal, atomic/held, lifecycle/relocation, wake/phase guards; bunx tsc --noEmit",
       "result": "pass",
       "fails_without_change": false
+    },
+    {
+      "id": "apps/api/src/db/ownership.lint.test.ts",
+      "kind": "unit",
+      "command": "cd apps/api && . /workspace/bin/env.sh && bunx --bun bun@1.4.2 test src/db/ownership.lint.test.ts",
+      "result": "pass",
+      "fails_without_change": false,
+      "without_change": "Passes4tests/11assertions both in working checkout and clean detached450b00bd worktree with frozen dependency install. Official bench guard report still red; local pass is not an override."
+    },
+    {
+      "id": "exact-rt-archive-source-guards",
+      "kind": "unit",
+      "command": "git archive HEAD apps/api apps/edge packages hosts infra .github/workflows/tests.yml tests; pinned Bun1.4.2 install --frozen-lockfile; unchanged /workspace/bench/bridge/guards.sh (P3, second try, typecheck)",
+      "result": "pass",
+      "fails_without_change": false,
+      "without_change": "Full batch172guards reproduces baseline five known failures only; typecheckOK. Official ownership/sweep additional failures do not reproduce locally. Full checkout batch has only sweepChunkedReach red: four other baseline failures arise from intentionally omitted archive paths. This is parity replay, not an all-green result and not an official override."
     }
   ],
   "eval": [
     {
       "kind": "bench",
-      "commit": "ab4c866ee2b2f0d26c8248e4a45d8dc2068c367b",
+      "commit": "450b00bdbaaacf15a9f8aca8d06778addb299e07",
       "result": "pass",
-      "detail": "Full-default official RT: START3 to2, mountedSTART3, GET1, LIST1, DELETE3 unchanged; all CREATE/default pre-enqueue counts unchanged. Real-PG matrix73pass per pool1/2 x preparedON/OFF on3ddfa29a. After main merge84pass400assertions and typecheck pass. Base and candidate both report identical five unrelated source-guard failures; no added failures. Host/guest trees unchanged.",
-      "source": "bench log 20261113T104855-2ad5440e5e7e-2856; bench log 20261113T103714-ab4c866ee2b2-13934"
+      "detail": "Full-default START/pre-enqueue3->2, all other counts unchanged; typecheck and twelve isolated test files pass (137 tests). IMPORTANT: official candidate reports6 guard failures vs base5: extra src/db/ownership.lint.test.ts. This identical guard passes locally on pinnedBun1.4.2, but not yet cleared officially; gate must decide. No bypass requested.",
+      "source": "bench log20261113T143821-450b00bdbaaa-18205; bench log20261113T142050-fd8e494feae4-742"
     },
     {
       "kind": "giga",
-      "commit": "ab4c866ee2b2f0d26c8248e4a45d8dc2068c367b",
+      "commit": "450b00bdbaaacf15a9f8aca8d06778addb299e07",
       "result": "pass",
-      "detail": "Development lifecycle.resident_terminal_start_cycles PASS14.0s. Two stopped resident cycles preserve durable bytes, frozen guest, response identity and GET state. Dev runs main, so this proves the committed test/public contract, not candidate deployment.",
-      "source": "bench giga-status lifecycle.resident_terminal_start_cycles ab4c866ee2b2; giga run 20261113T104010-cbd2bf"
+      "detail": "Development lifecycle.resident_terminal_start_cycles PASS15.5s, run20261113T144040-ea45df. Dev runs main, proves test/public contract not deployed candidate effect.",
+      "source": "bench giga-status lifecycle.resident_terminal_start_cycles 450b00bdbaaa"
     }
   ],
   "not_measured": [
@@ -71,7 +87,7 @@
     },
     {
       "what": "All-source-guard clean baseline",
-      "why": "Base and candidate both fail admin-ui/config.policy/dashboard-ui/exec.timeoutcap/sweepChunkedReach. Fresh official full-default runs reproduce the same five failures; no START-attributable guard regression."
+      "why": "Official450b00bd ownership and source-identicalfeea2f75 sweep failures remain authoritative until a clean official recount. Exact archive/P3/frozen1.4.2 replay gives baseline five failures; no source guard weakened."
     }
   ],
   "rollback": "Revert this PR squash commit; removes resident terminal publication and bounded55P03 retry. No schema or configuration changes.",
