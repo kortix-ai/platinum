@@ -118,6 +118,11 @@ test('the token parser follows the cascade: later blocks win, light starts from 
   assert.equal(t.dark['--pt-400'], '#333333');
   assert.equal(t.light['--pt-400'], '#aaaaaa');
   assert.equal(t.light['--pt-800'], '#222222', 'a token light does not redefine keeps its dark value');
+  // Valid CSS the first parser misread: no trailing semicolon, double quotes, a top-level @import first.
+  const t2 = parseLandingTokens(`@import "x.css"; .landing-root{--pt-400:#111;} .landing-root{--pt-400:#222}
+    [data-pt-theme="light"] .landing-root { --pt-400: #eee }`);
+  assert.equal(t2.dark['--pt-400'], '#222');
+  assert.equal(t2.light['--pt-400'], '#eee');
 });
 
 test('on the real landing.css every listed token resolves to a hex in both themes, and pt-400 is the last pass', () => {
@@ -162,12 +167,15 @@ test('the page reads no file at runtime except landing.css by a literal path (no
 });
 
 test('every page with the PtLogo header carries the brand menu', () => {
-  for (const file of ['app/page.tsx', 'app/contact/page.tsx', 'app/design-system/page.tsx']) {
+  for (const file of ['app/page.tsx', 'app/contact/page.tsx', 'app/design-system/page.tsx', 'app/not-found.tsx', 'app/_legal/legal-shell.tsx', 'app/cm/[id]/page.tsx']) {
     assert.match(src(file), /<BrandMenu\b/, file);
   }
   const menu = src('components/brand-menu.tsx');
   assert.match(menu, /onContextMenu=\{onContextMenu\}/);
   assert.match(menu, /role="menu"/);
   assert.match(menu, /e\.key === 'Escape'/);
+  assert.match(menu, /e\.key === 'Tab'/, 'Tab closes the menu');
+  assert.match(menu, /if \(!menu\.current\?\.contains\(document\.activeElement\)\) return;/, 'arrows outside the menu are the page');
+  assert.match(menu, /if \(refocus && inMenu\)/, 'focus returns to the logo only from inside the menu');
   assert.match(menu, /href=\{DESIGN_SYSTEM_PATH\}/);
 });

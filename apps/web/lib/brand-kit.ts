@@ -97,7 +97,7 @@ export const SCALE_ROLES: Record<string, string> = {
   '--pt-900': 'Raised surface',
   '--pt-950': 'Page background',
   '--pt-machined': 'Border on hover',
-  '--pt-accent': 'The one accent: code strings, the hex rim light',
+  '--pt-accent': 'The one accent: code strings, focus marks',
 };
 
 export const CODE_ROLES: Record<string, string> = {
@@ -110,8 +110,10 @@ export const CODE_ROLES: Record<string, string> = {
 
 export type Tokens = { dark: Record<string, string>; light: Record<string, string> };
 
-const DARK_SEL = '.landing-root';
-const LIGHT_SEL = "[data-pt-theme='light'] .landing-root";
+/** Selectors compared without whitespace or quotes: `[data-pt-theme="light"]` and minified forms match too. */
+const sel = (s: string) => s.replace(/[\s'"]/g, '').toLowerCase();
+const DARK_SEL = sel('.landing-root');
+const LIGHT_SEL = sel("[data-pt-theme='light'] .landing-root");
 
 /**
  * The custom properties landing.css gives `.landing-root` (dark) and `[data-pt-theme='light'] .landing-root`
@@ -129,12 +131,12 @@ export function parseLandingTokens(css: string): Tokens {
     const ch = src[i];
     if (ch === '{') {
       if (depth === 0) {
-        const selector = src.slice(start, i).trim().replace(/\s+/g, ' ');
+        const selector = sel(src.slice(start, i));
         const end = matching(src, i);
         const body = src.slice(i + 1, end);
         const target = selector === DARK_SEL ? dark : selector === LIGHT_SEL ? lightOnly : null;
         if (target) {
-          for (const m of body.matchAll(/(--[a-z0-9-]+)\s*:\s*([^;]+);/gi)) target[m[1]] = m[2].trim();
+          for (const m of body.matchAll(/(--[a-z0-9-]+)\s*:\s*([^;}]+)/gi)) target[m[1]] = m[2].trim();
         }
         i = end;
         start = end + 1;
@@ -143,6 +145,8 @@ export function parseLandingTokens(css: string): Tokens {
       depth++;
     } else if (ch === '}') {
       depth = Math.max(0, depth - 1);
+      start = i + 1;
+    } else if (ch === ';' && depth === 0) {   // a top-level @import / @charset statement ends here
       start = i + 1;
     }
   }

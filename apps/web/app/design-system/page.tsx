@@ -135,7 +135,7 @@ export default async function DesignSystemPage() {
             <div><b>Logo</b><code>apps/web/components/pt-logo.tsx</code></div>
             <div><b>Files</b><code>apps/web/scripts/build-brand-*.mjs</code></div>
           </div>
-          <p className="pt-ds-tip">Right-click the logo at the top of any page to copy it as SVG or download the kit.</p>
+          <p className="pt-ds-tip">Right-click the logo in the header of any page on this site to copy it as SVG or download the kit.</p>
 
           {/* ── LOGO ── */}
           <Section id="logo" label="Logo" title="One mark: a flat square."
@@ -191,7 +191,7 @@ export default async function DesignSystemPage() {
               </figure>
             </div>
             <ul className="pt-ds-facts">
-              <li><b>Square</b><span>The side is the type size: 12 px on this site, F in the files.</span></li>
+              <li><b>Square</b><span>The side is the type size: 12 px on this site, 48 px in the SVG files.</span></li>
               <li><b>Gap</b><span>One square between the square and the P.</span></li>
               <li><b>Letters</b><span>JetBrains Mono Regular, uppercase, tracked 0.22em, caps centred on the square. Outlined in the files.</span></li>
               <li><b>Clear space</b><span>One square on every side. Nothing else enters it.</span></li>
@@ -297,7 +297,7 @@ export default async function DesignSystemPage() {
                 </div>
                 <div className="meta">
                   <div className="row"><span className="pt-ds-name">Accent</span><Copy text="var(--pt-accent)" label="--pt-accent" /></div>
-                  <p>The interface&apos;s only violet: strings in code and the hex rim light. {tokens.dark['--pt-accent']} on dark, {tokens.light['--pt-accent']} on paper.</p>
+                  <p>The interface&apos;s only violet: strings in code and focus marks. {tokens.dark['--pt-accent']} on dark, {tokens.light['--pt-accent']} on paper.</p>
                 </div>
               </div>
             </div>
