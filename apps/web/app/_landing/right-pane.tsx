@@ -12,6 +12,7 @@
 import { useEffect, useRef } from 'react';
 import Lenis from 'lenis';
 import ScrollSpyTabs, { type Tab } from './scroll-spy-tabs';
+export type { Tab };
 import { setProgress, setLenis } from './journey-store';
 
 const TABS: Tab[] = [
@@ -25,7 +26,7 @@ const TABS: Tab[] = [
 // id lets cta-probe swap it to "Dashboard" for a signed-in visitor
 const CTA = { id: 'nav-cta', label: 'Sign in', href: '/dashboard#login' };
 
-export default function RightPane({ children }: { children: React.ReactNode }) {
+export default function RightPane({ children, tabs = TABS, cta = CTA }: { children: React.ReactNode; tabs?: Tab[]; cta?: typeof CTA }) {
   const scrollRef = useRef<HTMLElement | null>(null);
   const contentRef = useRef<HTMLDivElement | null>(null);
   const runwayRef = useRef<HTMLDivElement | null>(null);
@@ -110,7 +111,7 @@ export default function RightPane({ children }: { children: React.ReactNode }) {
         <div ref={runwayRef} className="pt-mobile-runway" aria-hidden />
         {/* display:contents on desktop, opaque backdrop on mobile */}
         <div className="pt-mobile-content">
-          <ScrollSpyTabs tabs={TABS} cta={CTA} scrollRoot={scrollRef} />
+          <ScrollSpyTabs tabs={tabs} cta={cta} scrollRoot={scrollRef} />
           {children}
         </div>
       </div>

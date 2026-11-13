@@ -46,10 +46,12 @@ test('no personal data in the map: no email addresses, the subject names the com
 test('the page is noindex, opens on the card\'s headline, offers call or email, then the dashboard', () => {
   assert.match(page, /robots: \{ index: false, follow: false \}/);
   assert.match(page, /<a href="\/privacy">Privacy<\/a>/);                   // owner: a Privacy link, no notice sentence
-  assert.match(page, /\{link\.offer\}/);
+  assert.match(page, /\{facts\(link\.offer\)\}/);                                     // the page line, key facts in white
   assert.match(page, /\(link\.headline \?\? link\.offer\)\.split/);                 // the card's own headline, a line per sentence
-  assert.match(page, /href=\{mailto\}>\s*<span className="pt-cm-btn-t">Email us<\/span>/);  // email is always a choice
-  assert.match(page, /\{booking \? \(\s*<a data-cm-choice="book" className="pt-cm-btn primary" href=\{booking\}>/);  // call only with a booking link
+  assert.match(page, /href=\{mailto\}>\s*<span className="pt-cm-act-t">Email us /);              // email is always a choice
+  assert.match(page, /\{booking \? \(\s*<a data-cm-choice="book" className="pt-cm-act primary" href=\{booking\}>/);  // call only with a booking link
+  assert.match(page, /<LandingAside \/>/);                                                  // the homepage's own art panel
+  assert.match(page, /<InstallCode html=\{codeHtml\} \/>/);                                 // the homepage's own quickstart block
   assert.match(page, /href=\{`\/dashboard\?ref=cm_\$\{id\}`\}>Open the dashboard →</);
   assert.match(client, /track\('qr_scan', \{ id \}\)/);
 });

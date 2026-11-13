@@ -1,69 +1,33 @@
-/* platinum.dev/cm/<id>: the card, opened. Scoped under .pt-cm; dark only. 8 px spacing scale. Header, content and
-   footer share one 1240 px column. The pop-out panel and the buttons are rounded like the physical magnet card, the one
-   exception to .landing-root's sharp edges (hence !important); the type stays sharp mono. */
-.landing-root.pt-cm {
-  --ink: #0b0b0d; --paper: #f3efe6; --t1: #f4f4f7; --t2: #a1a1aa; --t3: #71717a; --line: #2a2a31;
-  min-height: 100svh; display: flex; flex-direction: column; background: var(--ink); color: var(--t1);
+/* platinum.dev/cm/<id>: a card's page in the landing's own language: the homepage's art panel (landing-aside.tsx),
+   its right pane, README band, h1, body and code block. Only the action cells and the footer are styled here, from
+   the landing tokens (--pt-*, --pt-hair). Square, like the rest of the site. */
+.landing-root .pt-cm-h1 span { text-wrap: balance; }   /* "Your longest / Function call.", never a lone "call." */
+.landing-root .pt-cm-h1.long { font-size: clamp(30px, 4.2vw, 52px); }
+.landing-root .pt-cm-actions { display: grid; grid-template-columns: 1fr; gap: 12px; max-width: 760px; }
+@media (min-width: 768px) { .landing-root .pt-cm-actions:has(> :nth-child(2)) { grid-template-columns: 1fr 1fr; } }
+.landing-root .pt-cm-act {
+  display: grid; gap: 8px; align-content: center; min-height: 72px; padding: 16px 22px;
+  border: var(--pt-hair); color: var(--pt-100); background: transparent; text-decoration: none;
+  transition: border-color .16s ease, background .16s ease;
 }
-.pt-cm-top { display: flex; align-items: center; justify-content: space-between; gap: 16px; width: 100%; max-width: 1240px; margin: 0 auto; padding: 24px; }
-.pt-cm-home { color: var(--t1); }
-.pt-cm-for { font: 400 12px/1 var(--font-jetbrains), 'JetBrains Mono', ui-monospace, monospace; letter-spacing: .08em; color: var(--t3); }
-.pt-cm-grid { flex: 1 0 auto; display: grid; grid-template-columns: 1fr; width: 100%; max-width: 1240px; margin: 0 auto; }
-.pt-cm-main { display: flex; flex-direction: column; padding: 32px 24px 48px; max-width: 608px; }
-.pt-cm-h1 {
-  margin: 0; font: 500 clamp(36px, 9vw, 64px)/1.05 var(--font-jetbrains), 'JetBrains Mono', ui-monospace, monospace;
-  letter-spacing: -0.035em; color: var(--t1); text-wrap: balance;
+.landing-root .pt-cm-act:hover { border-color: var(--pt-machined); }
+.landing-root .pt-cm-act:focus-visible { outline: 1px solid var(--pt-100); outline-offset: 3px; }
+.landing-root .pt-cm-act.primary { background: var(--pt-100); color: var(--pt-950); border-color: var(--pt-100); }
+.landing-root .pt-cm-act.primary:hover { background: var(--pt-50); }
+.landing-root .pt-cm-act-t {
+  font-family: var(--font-mono), 'JetBrains Mono', ui-monospace, Menlo, monospace;
+  font-size: 12px; font-weight: 500; letter-spacing: .18em; text-transform: uppercase;
 }
-.pt-cm-h1 span { display: block; }
-.pt-cm-h1.long { font-size: clamp(32px, 7.4vw, 52px); }   /* a long card line stays at three or four lines */
-.pt-cm-lede { text-wrap: pretty; }
-@media (max-width: 767px) {   /* phones, where every scan lands: no widow in the page line, a long headline in 3 lines */
-  .pt-cm-lede { font-size: 17px; line-height: 1.5; }
-  .pt-cm-h1.long { font-size: clamp(28px, 7.4vw, 34px); }
+.landing-root .pt-cm-act-t span { margin-left: 8px; }
+.landing-root .pt-cm-act-s {
+  font-family: var(--font-mono), 'JetBrains Mono', ui-monospace, Menlo, monospace;
+  font-size: 11px; letter-spacing: .06em; opacity: .68;
 }
-.pt-cm-lede { margin: 20px 0 0; max-width: 44ch; font-size: clamp(18px, 2.2vw, 20px); line-height: 1.5; color: var(--t2); }
-.pt-cm-actions { display: grid; grid-template-columns: 1fr; gap: 12px; margin-top: 40px; }
-@media (min-width: 768px) { .pt-cm-actions:has(> :nth-child(2)) { grid-template-columns: 1fr 1fr; } }
-.landing-root.pt-cm .pt-cm-btn {
-  position: relative; display: grid; gap: 4px; min-height: 56px; padding: 16px 40px 16px 20px;
-  border: 1px solid #52525b; border-radius: 10px !important; color: var(--t1); text-decoration: none; background: transparent;
-  transition: background .15s ease, border-color .15s ease, transform .15s ease;
+.landing-root .pt-cm-dash { display: inline-block; margin-top: 24px; }
+.landing-root .pt-cm-foot {
+  display: flex; align-items: center; justify-content: space-between; gap: 16px;
+  font-family: var(--font-mono), 'JetBrains Mono', ui-monospace, Menlo, monospace;
+  font-size: 11px; letter-spacing: .18em; text-transform: uppercase; color: var(--pt-400);
 }
-.landing-root.pt-cm .pt-cm-btn:hover { border-color: var(--t1); background: rgba(244, 244, 247, .06); }
-.landing-root.pt-cm .pt-cm-btn:focus-visible { outline: 2px solid var(--t1); outline-offset: 3px; }
-.landing-root.pt-cm .pt-cm-btn.primary { background: var(--t1); border-color: var(--t1); color: var(--ink); }
-.landing-root.pt-cm .pt-cm-btn.primary:hover { background: #ffffff; transform: translateY(-1px); }
-.pt-cm-btn-t { font: 600 16px/1.25 var(--font-jetbrains), 'JetBrains Mono', ui-monospace, monospace; letter-spacing: -0.01em; }
-.pt-cm-btn-s { font-size: 12.5px; line-height: 1.4; opacity: .72; white-space: nowrap; }
-.pt-cm-btn-a { position: absolute; right: 20px; top: 50%; transform: translateY(-50%); font-size: 18px; transition: transform .15s ease; }
-.pt-cm-btn:hover .pt-cm-btn-a { transform: translate(3px, -50%); }
-.pt-cm-own { margin-top: 48px; display: grid; gap: 12px; }
-.pt-cm-own-h { margin: 0; font: 400 12px/1 var(--font-jetbrains), 'JetBrains Mono', ui-monospace, monospace; letter-spacing: .14em; text-transform: uppercase; color: var(--t3); }
-.landing-root.pt-cm .pt-cm-pop {
-  display: grid; gap: 16px; padding: 20px 22px; border-radius: 18px !important; background: var(--paper); color: #18181b;
-  box-shadow: 0 1px 0 rgba(255,255,255,.06) inset, 0 20px 40px -24px rgba(0,0,0,.7);
-}
-.pt-cm-pop-row { display: flex; align-items: center; justify-content: space-between; color: #18181b; }
-.landing-root.pt-cm .pt-cm-copy {
-  font: 500 12px/1 var(--font-jetbrains), 'JetBrains Mono', ui-monospace, monospace; letter-spacing: .04em;
-  padding: 8px 12px; border: 1px solid rgba(24,24,27,.25); border-radius: 8px !important; background: transparent; color: #18181b; cursor: pointer;
-}
-.landing-root.pt-cm .pt-cm-copy:hover { background: rgba(24,24,27,.06); }
-.landing-root.pt-cm .pt-cm-copy:focus-visible { outline: 2px solid #18181b; outline-offset: 2px; }
-.pt-cm-pop-cli { margin: 0; font: 400 13px/1.7 var(--font-jetbrains), 'JetBrains Mono', ui-monospace, monospace; color: #27272a; white-space: pre; overflow-x: auto; }
-.pt-cm-pop-url { margin: 0; font: 400 11px/1 var(--font-jetbrains), 'JetBrains Mono', ui-monospace, monospace; color: #52525b; }
-.pt-cm-dash { justify-self: start; font-size: 14px; color: var(--t2); text-decoration: underline; text-underline-offset: 4px; }
-.pt-cm-dash:hover { color: var(--t1); }
-.pt-cm-dash:focus-visible { outline: 2px solid var(--t1); outline-offset: 3px; }
-.pt-cm-photo { display: none; margin: 0; }
-@media (min-width: 1024px) {
-  .pt-cm-grid { grid-template-columns: minmax(0, 600px) minmax(0, 1fr); gap: 72px; align-items: start; padding: 0 24px; }
-  .pt-cm-main { padding: 48px 0 64px; }
-  .pt-cm-photo { display: grid; gap: 12px; align-self: stretch; padding: 56px 0 64px; justify-items: end; }
-  .pt-cm-photo img { width: 100%; max-width: 520px; height: auto; aspect-ratio: 1320 / 1580; object-fit: cover; filter: grayscale(1) contrast(1.05); }
-  .pt-cm-photo figcaption { justify-self: stretch; max-width: 520px; margin-left: auto; width: 100%; }
-  .pt-cm-photo figcaption { font: 400 11px/1 var(--font-jetbrains), 'JetBrains Mono', ui-monospace, monospace; letter-spacing: .16em; color: var(--t3); }
-}
-.pt-cm-foot { display: flex; align-items: center; justify-content: space-between; gap: 16px; width: 100%; max-width: 1240px; margin: 0 auto; padding: 24px; font: 400 12px/1 var(--font-jetbrains), 'JetBrains Mono', ui-monospace, monospace; color: var(--t3); }
-.pt-cm-foot a { color: var(--t3); text-decoration: underline; text-underline-offset: 3px; }
-.pt-cm-foot a:hover { color: var(--t1); }
+.landing-root .pt-cm-foot a { color: var(--pt-400); text-decoration: none; }
+.landing-root .pt-cm-foot a:hover { color: var(--pt-100); }

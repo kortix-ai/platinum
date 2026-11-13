@@ -6,19 +6,26 @@
 // Built on the landing design system (.landing-root), dark only, like the claim page.
 
 import { headers } from 'next/headers';
-import Image from 'next/image';
 import { notFound } from 'next/navigation';
 import { after } from 'next/server';
 import '../../_landing/landing.css';
 import './cm.css';
-import PtLogo from '@/components/pt-logo';
+import LandingAside from '../../_landing/landing-aside';
+import RightPane from '../../_landing/right-pane';
+import InstallCode from '../../_landing/install-code';
+import { highlight } from '../../_landing/highlight';
+import { SNIPPETS, type Tab } from '../../_landing/snippets';
 import { CM_EMAIL, cmBookingUrl, cmLink, cmMailto } from '@/lib/cm-links';
 import { isRealOpen, scanMessage, sendScanPing } from '@/lib/cm-scan';
 import CmClient from './cm-client';
-import CopyCommands from './copy-commands';
 
-// The magnet's commands (the pop-out card on every CLI card).
-const CLI = ['npm i -g @platinum-dev/cli', 'pt init', 'pt sandbox create'];
+// The page line's key facts in white, like the site's README ("They boot in 400 ms"): numbers, prices, times and
+// the one-phrase claims the cards print.
+const FACT = /(\d+(?:\.\d+)?%|\$\d[\d.]*|\d+(?:\.\d+)? s\b|no runtime cap|its own kernel|an EU region|memory_saved)/;
+function facts(line: string) {
+  return line.split(FACT).map((part, i) =>
+    i % 2 ? <strong key={i} style={{ color: 'var(--pt-100)', fontWeight: 500 }}>{part}</strong> : part);
+}
 
 export async function generateMetadata({ params }: { params: Promise<{ id: string }> }) {
   const { id } = await params;
@@ -45,57 +52,55 @@ export default async function CmPage({ params }: { params: Promise<{ id: string 
   }
 
   const lines = (link.headline ?? link.offer).split(/(?<=[.?!])\s+/);   // one sentence per line, as on the card
+  const codeHtml = Object.fromEntries(
+    await Promise.all((Object.keys(SNIPPETS) as Tab[]).map(async (t) => [t, await highlight(SNIPPETS[t].code, SNIPPETS[t].lang)])),
+  ) as Record<Tab, string>;
 
   return (
-    <div className="landing-root pt-cm">
-      <header className="pt-cm-top">
-        <a href="/" className="pt-cm-home" aria-label="Platinum home">
-          <PtLogo />
-        </a>
-        <span className="pt-cm-for">for {link.label}</span>
-      </header>
-      <div className="pt-cm-grid">
-        <main className="pt-cm-main">
-          <h1 className={(link.headline ?? link.offer).length > 36 ? 'pt-cm-h1 long' : 'pt-cm-h1'}>
-            {lines.map((l, i) => <span key={i}>{l}</span>)}
+    <div className="landing-root pt-cm" style={{ display: 'flex', height: '100vh', overflow: 'hidden' }}>
+      <LandingAside />
+      <RightPane
+        tabs={[{ id: 'card', label: `For ${link.label}` }, { id: 'start', label: 'Start' }, { id: 'docs', label: 'Docs', href: '/docs' }]}
+      >
+        <section id="card" className="px-6 sm:px-10 lg:px-14 py-16" style={{ scrollMarginTop: 60 }}>
+          <div className="pt-band">
+            <span className="pt-label">For {link.label}</span>
+          </div>
+          <h1 className={(link.headline ?? link.offer).length > 36 ? 'pt-hero-h1 pt-cm-h1 long' : 'pt-hero-h1 pt-cm-h1'}>
+            {lines.map((l, i) => <span key={i} style={{ display: 'block', color: 'var(--pt-100)' }}>{l}</span>)}
           </h1>
-          {link.headline ? <p className="pt-cm-lede">{link.offer}</p> : null}
+          <p className="text-[15px] leading-relaxed mb-9" style={{ color: 'var(--pt-300)', maxWidth: 660, marginTop: -24 }}>
+            {facts(link.offer)}
+          </p>
           <div className="pt-cm-actions">
             {booking ? (
-              <a data-cm-choice="book" className="pt-cm-btn primary" href={booking}>
-                <span className="pt-cm-btn-t">Book a 20-min call</span>
-                <span className="pt-cm-btn-s">Google Meet · pick a time</span>
-                <span className="pt-cm-btn-a" aria-hidden>→</span>
+              <a data-cm-choice="book" className="pt-cm-act primary" href={booking}>
+                <span className="pt-cm-act-t">Book a 20-min call <span aria-hidden>→</span></span>
+                <span className="pt-cm-act-s">Google Meet · 20 min</span>
               </a>
             ) : null}
-            <a data-cm-choice="email" className={booking ? 'pt-cm-btn' : 'pt-cm-btn primary'} href={mailto}>
-              <span className="pt-cm-btn-t">Email us</span>
-              <span className="pt-cm-btn-s">Already written · {CM_EMAIL}</span>
-              <span className="pt-cm-btn-a" aria-hidden>→</span>
+            <a data-cm-choice="email" className={booking ? 'pt-cm-act' : 'pt-cm-act primary'} href={mailto}>
+              <span className="pt-cm-act-t">Email us <span aria-hidden>→</span></span>
+              <span className="pt-cm-act-s">Already written · {CM_EMAIL}</span>
             </a>
           </div>
-          <section className="pt-cm-own" aria-label="Start on your own">
-            <p className="pt-cm-own-h">Or start on your own</p>
-            <div className="pt-cm-pop">
-              <div className="pt-cm-pop-row">
-                <PtLogo />
-                <CopyCommands text={CLI.join('\n')} />
-              </div>
-              <pre className="pt-cm-pop-cli">{CLI.map((c) => `$ ${c}`).join('\n')}</pre>
-              <p className="pt-cm-pop-url">platinum.dev/docs/quickstart</p>
-            </div>
-            <a data-cm-choice="self" className="pt-cm-dash" href={`/dashboard?ref=cm_${id}`}>Open the dashboard →</a>
-          </section>
-        </main>
-        <figure className="pt-cm-photo" aria-hidden>
-          <Image src="/cm/ibm704.webp" alt="" width={880} height={1053} sizes="(min-width: 1024px) 40vw, 1px" loading="lazy" />
-          <figcaption>IBM 704 · NACA Langley · 1957</figcaption>
-        </figure>
-      </div>
-      <footer className="pt-cm-foot">
-        <a href="/privacy">Privacy</a>
-        <span>by Kortix</span>
-      </footer>
+        </section>
+
+        <section id="start" className="px-6 sm:px-10 lg:px-14 py-16 pt-frame-t" style={{ scrollMarginTop: 60 }}>
+          <div className="pt-band">
+            <span className="pt-label">Start on your own</span>
+          </div>
+          <div className="pt-frame" style={{ maxWidth: 760 }}>
+            <InstallCode html={codeHtml} />
+          </div>
+          <a data-cm-choice="self" className="pt-cta-quiet pt-cm-dash" href={`/dashboard?ref=cm_${id}`}>Open the dashboard →</a>
+        </section>
+
+        <footer className="px-6 sm:px-10 lg:px-14 py-8 pt-frame-t pt-cm-foot">
+          <a href="/privacy">Privacy</a>
+          <span>by Kortix</span>
+        </footer>
+      </RightPane>
       <CmClient id={id} />
     </div>
   );
