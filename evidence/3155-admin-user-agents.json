@@ -2,7 +2,7 @@
   "schema": "platinum.feature-evidence/v1",
   "feature": "admin-user-agents",
   "pr": 3155,
-  "commit": "c65c439eedd4360dd80c4d0c21afa4eef1e25648",
+  "commit": "ebe054fdb35fd56dfe62065be518e07bc0364951",
   "claim": "Platform admins can browse complete User-Agents with 100-row bounds and an optional email-like-text filter, without changing ingestion.",
   "metrics": [
     {
@@ -13,8 +13,8 @@
       "n_before": 1,
       "n_after": 1,
       "where_before": "prod",
-      "where_after": "local",
-      "source": "Run /tmp/platinum-admin-ua-live-smoke.ts with Bun, ADMIN_TOKEN in the process environment and PT_ADMIN_SMOKE_API selecting the target. Production git:f8d2ffbe378f exited 1 with 404; the isolated local API exited 0 with 200 and a valid page."
+      "where_after": "prod",
+      "source": "Before: /tmp/platinum-admin-ua-live-smoke.ts against pre-feature Production git:f8d2ffbe378f exited 1 with authenticated 404 and health 200. After: /tmp/platinum-admin-ua-prod-proof.ts on Production git:ebe054fdb35f exited 0 with authenticated 200, anonymous 401, complete headers, email filtering and disjoint pagination; ADMIN_TOKEN remained in the node environment."
     },
     {
       "name": "complete long header in browser and native clipboard",
@@ -22,7 +22,7 @@
       "after": 70057,
       "n": 1,
       "where": "local",
-      "source": "Actual production-built /admin#observability/user-agents with real BetterAuth session: compare Full raw User-Agent DOM text and clipboardRead(source=page) against the entire AdminUserAgentSmoke/Big fixture. Both exact comparisons passed."
+      "source": "Measured at original implementation c65c439eedd4360dd80c4d0c21afa4eef1e25648 before squash: actual production-built local /admin#observability/user-agents with real BetterAuth session; Full raw User-Agent DOM text and native clipboardRead(source=page) both matched the entire 70057-byte AdminUserAgentSmoke/Big fixture."
     },
     {
       "name": "distinct observations across successive browser pages",
@@ -30,7 +30,7 @@
       "after": 64,
       "n": 2,
       "where": "local",
-      "source": "Actual browser search AdminUserAgentSmoke: page 1 returned 50 and page 2 returned 14; union size 64, intersection empty."
+      "source": "Measured at original implementation c65c439eedd4360dd80c4d0c21afa4eef1e25648 before squash: actual local browser search AdminUserAgentSmoke returned 50 rows then 14; union size 64, intersection empty."
     },
     {
       "name": "idle background User-Agent list requests",
@@ -39,7 +39,33 @@
       "n": 1,
       "where": "local",
       "window": "6.5 seconds after initial table load",
-      "source": "Puppeteer request listener restricted to /internal/admin/user-agents.json on the actual production-built admin page: zero requests during the idle window."
+      "source": "Measured at original implementation c65c439eedd4360dd80c4d0c21afa4eef1e25648 before squash: Puppeteer request listener restricted to /internal/admin/user-agents.json on the actual production-built local admin page; zero requests during the 6.5-second idle window."
+    },
+    {
+      "name": "complete real Claude contact header visible in Production",
+      "unit": "bytes",
+      "after": 58,
+      "n": 1,
+      "where": "prod",
+      "source": "Fresh default interactive Claude Code 2.1.319 / Opus 5.5 received owner consent but no email, custom model, system prompt or harness User-Agent. After normal one-time approval, exact-header DB lookup changed from 0 rows to 1 aggregate, fingerprint 0ee9d533b7e8db467436e3b5c85174ab0c6f589d604e80832f0759af28c7df0c. The contact matched native claude auth status. The deployed Production admin browser displayed the same complete 58-byte value with the email filter enabled."
+    },
+    {
+      "name": "owned Development headers visible before and after email-only filter",
+      "unit": "headers",
+      "before": 2,
+      "after": 1,
+      "n": 1,
+      "where": "dev",
+      "source": "Managed Chromium on deployed dev.platinum.dev/admin#observability/user-agents, commit ebe054fdb35fd56dfe62065be518e07bc0364951: search the owned platinum-qa-3155-ui marker, assert the complete ordinary and synthetic contact headers, enable the email checkbox, then assert only the complete 96-byte contact header remains. All responses came from the actual operator-authenticated API."
+    },
+    {
+      "name": "idle Production User-Agent list requests",
+      "unit": "requests",
+      "after": 0,
+      "n": 1,
+      "where": "prod",
+      "window": "6.5 seconds after the email-filtered row became visible",
+      "source": "Managed Chromium on deployed www.platinum.dev/admin#observability/user-agents, commit ebe054fdb35fd56dfe62065be518e07bc0364951: count actual /internal/admin/user-agents.json requests during the idle window; zero automatic requests, followed by exactly 1 request from manual Refresh. The GET-only SSH transport authenticated through the real www rewrite; the operator credential never left the server."
     }
   ],
   "tests": [
@@ -78,25 +104,90 @@
       "command": "python3 /tmp/platinum-admin-ua-native.py (imports committed checks_meta.admin_user_agents; real local HTTP and PostgreSQL)",
       "result": "pass",
       "fails_without_change": false
+    },
+    {
+      "id": "production-admin-raw-header-contract",
+      "kind": "e2e",
+      "command": "Run /tmp/platinum-admin-ua-prod-proof.ts with Bun on the Production node, PT_EXPECTED_SHA=ebe054fdb35fd56dfe62065be518e07bc0364951, the previously observed Claude header only as verifier input, and ADMIN_TOKEN from /etc/platinum.env; verify synthetic full-header boundaries separately from the real-Claude records.",
+      "result": "pass",
+      "fails_without_change": false
+    },
+    {
+      "id": "deployed-admin-operator-browser",
+      "kind": "visual",
+      "command": "Managed Chromium against deployed Development and Production /admin#observability/user-agents: actual server-side operator authentication over GET-only SSH, Production through real www rewrites; default-all, optional email filter, exact complete raw text, manual Refresh, 6.5-second idle window; no mocked responses or personal browser profile.",
+      "result": "pass",
+      "fails_without_change": false
     }
   ],
   "eval": [
     {
-      "kind": "giga",
-      "commit": "c65c439eedd4360dd80c4d0c21afa4eef1e25648",
+      "kind": "preprod-gate",
+      "commit": "ebe054fdb35fd56dfe62065be518e07bc0364951",
+      "run_id": "ebe054fdb35f-20261109T144651Z",
+      "verdict": "PASS",
+      "reference": "80e44ebd93b9-20261109T131318Z",
+      "giga": "ebe054fdb35f",
+      "tests": {
+        "pass": 246,
+        "fail": 0,
+        "not_run": 0,
+        "skipped": 7,
+        "total": 253,
+        "tiers": {
+          "light": {"checks": 167, "pass": 161, "fail": 0, "skip": 6},
+          "heavy": {"checks": 81, "pass": 80, "fail": 0, "skip": 1},
+          "destructive": {"checks": 5, "pass": 5, "fail": 0, "skip": 0}
+        }
+      },
+      "latency_p50_ms": {
+        "client.create": {"candidate": 714, "reference": 713, "state": "steady"},
+        "client.start": {"candidate": 297, "reference": 299, "state": "steady"},
+        "client.stop": {"candidate": 532, "reference": 536, "state": "steady"},
+        "host.create": {"candidate": 607, "reference": 602, "state": "steady"},
+        "host.start": {"candidate": 116, "reference": 115, "state": "steady"},
+        "boot.waitGuestReady": {"candidate": 526, "reference": 520, "state": "steady"}
+      },
+      "detail": "246/253 dynamic tests pass, 0 fail, 0 not run; 6/6 latency steps steady or better against 80e44ebd93b9-20261109T131318Z",
+      "source": "research_notes/autoeng-loop/preprod/preprod-gate.sh ebe054fdb35fd56dfe62065be518e07bc0364951 (bench CP: /var/lib/giga/preprod/ebe054fdb35f-20261109T144651Z/metrics.json)"
+    },
+    {
+      "kind": "ci",
+      "commit": "ebe054fdb35fd56dfe62065be518e07bc0364951",
       "result": "pass",
-      "detail": "meta.admin_user_agents passed against the real isolated API and database: anonymous 401, two synthetic observations 204, full 3293-byte raw contact header retained, ordinary client retained, email filter and bounded-page continuation passed.",
-      "source": "git rev-parse HEAD && python3 /tmp/platinum-admin-ua-native.py; HEAD c65c439eedd4360dd80c4d0c21afa4eef1e25648; matched_header_variants=2, raw_user_agent_bytes=3293"
+      "detail": "Exact-main blocking runtime jobs that ran passed, including api-unit, api-int, web-unit, CLI, SDK, MCP, edge, native-runtime and infra-sh. Go-only jobs were skipped. Later Staging and Production per-suite jobs were skipped; their exact-SHA blocking-suite checks, deployments and authenticated smoke jobs passed.",
+      "source": "gh run view 42620698280 --json headSha,status,conclusion,jobs; Staging deploy 42630121644; Production deploy 42643244467"
+    },
+    {
+      "kind": "live-dev",
+      "commit": "ebe054fdb35fd56dfe62065be518e07bc0364951",
+      "result": "pass",
+      "detail": "Public manifest served git:ebe054fdb35f and health 200. Anonymous admin list 401, operator list 200 with valid page. Exact-SHA Vercel deployment READY. Actual browser showed 2 complete owned headers by default, 1 after the email filter, retained the complete 96-byte contact value, sent 0 idle list requests over 6.5 seconds and 1 request from manual Refresh. Operator authentication stayed server-side.",
+      "source": "Development deploy 42620698280; Vercel dpl_5hFbcuM1bTjBwX2xCnTGJxrC9wzj; managed Chromium AdminUserAgentsDevRelease against the live API, with GET-only operator SSH transport"
+    },
+    {
+      "kind": "live-staging",
+      "commit": "ebe054fdb35fd56dfe62065be518e07bc0364951",
+      "result": "pass",
+      "detail": "Canonical Staging promotion and exact-SHA downstream deployment succeeded, including authenticated smoke. Live public manifest served git:ebe054fdb35f, health returned 200 and unauthenticated sandboxes returned 401. Exact-SHA Vercel deployment READY with staging.platinum.dev alias.",
+      "source": "Promotion 42630093747; deploy 42630121644; HTTPS api-staging.platinum.dev manifest, health and auth gate; Vercel dpl_9Ba1Fk3eBvrXmYDFAVvcxRewLqiw"
+    },
+    {
+      "kind": "live-prod",
+      "commit": "ebe054fdb35fd56dfe62065be518e07bc0364951",
+      "result": "pass",
+      "detail": "Exact-SHA promotion, deploy, per-node proofs, TLS and authenticated smoke passed; Vercel READY. Live API: health 200, anonymous 401, operator 200; 2 full variants retained including 3306-byte contact; 1-row pages disjoint. Real Claude contact visible with email filter; real no-email default header visible without it and excluded by it. Deployed browser: complete 58-byte real header, 0 idle requests over 6.5 s, 1 manual Refresh.",
+      "source": "Promotion 42643198614; deploy 42643244467; Vercel dpl_J5tU8YZArV1RQoQYDerhWZWN4twN; /tmp/platinum-admin-ua-prod-proof.ts; managed Chromium AdminUserAgentsProdRelease through actual www.platinum.dev rewrites with real server-side operator authentication; real-Claude fingerprint 0ee9d533b7e8db467436e3b5c85174ab0c6f589d604e80832f0759af28c7df0c"
     }
   ],
   "not_measured": [
     {
-      "what": "Exact-merge pre-production and live deployment evaluation",
-      "why": "The PR is not merged. The canonical full gate and exact-SHA deployments are release steps; no lane or Production success is claimed by this local evidence."
+      "what": "Google OAuth sign-in on the deployed admin page",
+      "why": "The deployed browser smoke used existing operator bearer authentication over a GET-only SSH transport, with no personal browser profile. Google OAuth itself was not re-exercised; the feature does not change it."
     },
     {
       "what": "Dedicated Development browser recorder",
-      "why": "PT_QA_API_KEY and PT_QA_VERCEL_BYPASS are unavailable. Browser verification used an isolated local API/database with an owned synthetic admin and no personal profile."
+      "why": "PT_QA_API_KEY is absent locally and in the Development CP environment. The existing Vercel automation bypass was available. Deployed browser verification used actual operator-authenticated responses and no personal profile; no recorder sandbox was spawned and no recorder PASS is claimed."
     },
     {
       "what": "Production ingestion latency attributable to this admin view",
@@ -108,6 +199,14 @@
     "https://github.com/kortix-ai/platinum/pull/3155",
     "docs/agents.md",
     "tests/test.ts",
-    "verify/giga/checks_meta.py"
+    "verify/giga/checks_meta.py",
+    "https://github.com/kortix-ai/platinum/commit/c65c439eedd4360dd80c4d0c21afa4eef1e25648",
+    "https://github.com/kortix-ai/platinum/pull/3155#issuecomment-6742231702",
+    "https://github.com/kortix-ai/platinum/actions/runs/42620698280",
+    "https://github.com/kortix-ai/platinum/actions/runs/42630093747",
+    "https://github.com/kortix-ai/platinum/actions/runs/42630121644",
+    "https://github.com/kortix-ai/platinum/actions/runs/42643198614",
+    "https://github.com/kortix-ai/platinum/actions/runs/42643244467",
+    "ssh://root@78.232.61.137/var/lib/giga/preprod/ebe054fdb35f-20261109T144651Z/metrics.json"
   ]
 }
