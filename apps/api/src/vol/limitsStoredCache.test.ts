@@ -34,12 +34,20 @@ describe('limits stored-bytes cache', () => {
     expect(h.calls.length).toBe(3);
   });
 
-  test('without a last good answer a failure still fails', async () => {
+  test('without a last good answer a failure still fails, and fails at once inside the backoff', async () => {
+    // prod 2026-11-14 01:47-01:50: a deploy emptied the cache, Kortix's read never succeeded, every poll re-ran it
     const h = harness();
     h.answer(timeout);
     await expect(h.get('o')).rejects.toThrow('statement timeout');
+    await Promise.resolve();
     h.answer(async () => 7);
-    expect(await h.get('o')).toBe(7);              // nothing to serve, so the next caller asks again
+    h.advance(LIMITS_STORED_TTL_MS);
+    const e = await h.get('o').catch((x) => x);    // inside the backoff: the same error, no read
+    expect(e?.code).toBe('57014');
+    expect(h.calls.length).toBe(1);
+    h.advance(LIMITS_FAIL_BACKOFF_MS);
+    expect(await h.get('o')).toBe(7);              // after it, the next caller asks again
+    expect(h.calls.length).toBe(2);
   });
 
   test('orgs are independent', async () => {
