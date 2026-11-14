@@ -3,7 +3,7 @@
   "feature": "synchronous-sendfile-data-warm",
   "pr": 3358,
   "commit": "acd1e33072290a26266217efe9b99dba3de0e780",
-  "claim": "Remote data warm324 to274ms; restore596.3 to549.7ms in registered pair. Three candidate runs exist; independent gate must judge complete population, not phase alone.",
+  "claim": "Registered pair warm324 to274ms; restore596.3 to549.7ms. Shipping run075758 has one local-resume failure and211ms versus main138ms: shipping holds NOT validated; retain the failed trial.",
   "metrics": [
     {
       "name": "remote memory data warm",
@@ -39,14 +39,14 @@
       "kind": "bench",
       "commit": "acd1e33072290a26266217efe9b99dba3de0e780",
       "result": "pass",
-      "detail": "All candidate failure counts0. Full-hold base/candidate2/candidate3: create436/433/424ms; local147/140/142ms; cold-load177/186/159ms; restore615.8/585.7/565.2ms. Cold-load client278/335/300.2 remains noisy and not claimed improved. Memory materialize144.5/147.5/146ms, warm334.5/286/280ms. Prior pre-source-cache Bsendfile gate rejected; current population differs. Gate must judge all recorded runs.",
+      "detail": "Original measured acd1e330 population only: failures0; base/candidate2/candidate3 create436/433/424ms, local147/140/142ms, cold-load177/186/159ms, restore615.8/585.7/565.2ms. This pass does NOT cover shipping head9f85f782: run075758 has local211ms and resume_fails1 (state=None); control084904 has local138ms and all failures0. Gate must retain all runs, not infer transplant safety from original population.",
       "source": "Official20261114T054827-2b64340c2e66-14809;20261114T053622-acd1e3307229-19298;20261114T060023-acd1e3307229-6055; phase diffs inspected."
     }
   ],
   "not_measured": [
     {
-      "what": "Shipping transplant on new main and candidate dynamic release test",
-      "why": "Shipping5cc38cae cherry-picksacd1e330 ontoa904f018 with unrelated volume changes. Vet and all packages except vold pass. Unrelated vold signal termination repeats twice on shipping main; measured base/candidate full suites pass. No transplant latency or candidate release pass claimed."
+      "what": "Shipping transplant holds and candidate dynamic release test remain unvalidated",
+      "why": "Exact9f85f782 run075758: local211ms,1/8 failure(state=None), cold-load177ms, restore589ms. Main1fa904a0 run084904: local138ms,cold163ms,restore617ms,all failures0. CH9KB stopped08:04 with no next start before delete. Retained journal omits stop/CP completion; cause unknown. No failure excluded."
     }
   ],
   "rollback": "Revert synchronous sendfile change to original bounded userspace ReadAt full-data warm; no schema, guest, kernel, persistence or readiness change."
