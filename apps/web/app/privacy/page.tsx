@@ -30,6 +30,7 @@ export default function PrivacyPage() {
         <li><strong>Raw User-Agent headers</strong> — we retain the complete User-Agent request header from website page/public-resource and API traffic for operational observability, not just traffic identified as automated. Identical website headers may be coalesced within a short interval; these observations are not a total request counter. Framework static bundles and image optimization requests are excluded from website reporting. Website collection sends only that header to our API, without the request's cookies, authorization, URL, or IP address. Operator contact details in the header are retained as part of the raw value; no email extraction is performed. {AUTOMATION_POLICY} See our <a href="/automation.md">automation policy</a>. Never include credentials, tokens, or private account data in this header.</li>
         <li><strong>Audit events</strong> — security-relevant actions (for example, key creation, sign-ins, and administrative changes) recorded to operate and secure the Service.</li>
         <li><strong>Analytics</strong> — aggregate, privacy-preserving website analytics.</li>
+        <li><strong>Card links</strong> — when you open a platinum.dev/cm link from a card we sent you, we record the time, the device type (for example, iPhone), and the approximate city and country; where the page offers a choice, we also record which one you pick. This record does not include your IP address, your User-Agent header, or a cookie.</li>
       </ul>
 
       <h2>2. How We Use Information</h2>

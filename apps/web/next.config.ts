@@ -50,6 +50,15 @@ const nextConfig: NextConfig = {
     }];
   },
 
+  async redirects() {
+    return [
+      // The brand and design system live on one page (app/design-system). /brand was the logo page from
+      // 2026-10-21 (#1837) and is linked from outside; /designsystem is how people type it.
+      { source: "/brand", destination: "/design-system", permanent: true },
+      { source: "/designsystem", destination: "/design-system", permanent: true },
+    ];
+  },
+
   async rewrites() {
     return [
       // /_admin/* → /admin/* — Next's filesystem router treats _-prefixed
