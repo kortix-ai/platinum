@@ -87,8 +87,16 @@ export const FILTER_MAX_ORGS = 1024;
 const MARKERS_PER_ORG = 4;
 /** Heap pages read per statement (8 MB). */
 export const FILTER_SCAN_PAGES = 1024;
-/** Pause between two statements of a pass. */
-export const FILTER_SCAN_PAUSE_MS = 50;
+/**
+ * Pause between two statements of a pass. A pass reads the whole heap through
+ * shared buffers (no bulk-read ring), so its pace is what the rest of the
+ * database pays: prod 2026-11-13 21:55-22:12, 50 ms here read 5.35 M pages
+ * (41 GB) in 17.7 min, ~79% of all disk reads, and the evicted working set put
+ * the database's other reads on disk (db.silent 2 → 17 per 10 min, create p50
+ * 87 → 379 ms). 400 ms spreads a pass over ~50 min at about a third of the rate,
+ * and the hot pages keep their place in shared buffers meanwhile.
+ */
+export const FILTER_SCAN_PAUSE_MS = 400;
 /** Least time between the starts of two passes: an org first claimed meanwhile waits for the next. */
 export const FILTER_PASS_MIN_MS = 10 * 60_000;
 /** Passes new orgs may start per FILTER_REBUILD_MS, besides the rebuild: past it they wait for the rebuild. */
