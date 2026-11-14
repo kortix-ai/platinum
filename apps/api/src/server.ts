@@ -60,6 +60,7 @@ import { hostsRoute } from './api/hosts';
 import { templatesRoute } from './api/templates';
 import { adminRoute, startAdminWarmers } from './api/admin';
 import { promotionsAdminRoute } from './api/promotionsAdmin';
+import { cardLinksAdminRoute, cardLinksPublicRoute } from './api/cardLinksAdmin';
 import { tierAdminRoute } from './api/tierAdmin';
 import { PTXP_ADMIN_PATH, ptxpAdminRoute } from './api/ptxpAdmin';
 import { PTXP_LINK_PATH, ptxpAgentLinkCheck, ptxpAgentLinkRoute } from './api/ptxpAgentLink';
@@ -1753,6 +1754,12 @@ app.get('/v1/apps/github/callback', handleGithubCallback);
 // endpoints above. Abuse-bounded by its own per-IP token bucket in the route.
 app.route('/v1/contact', contactRoute);
 
+// QR card links (platinum.dev/cm/<id>) — PUBLIC, registered BEFORE the /v1/*
+// authMiddleware like the contact form: the web server reads a card signed out
+// and records each open. Per-IP token buckets in the route; the scan record
+// has its own per-card-per-minute cap in the DB write (api/cardLinksAdmin.ts).
+app.route('/v1/public/card-links', cardLinksPublicRoute);
+
 // PTXP agent links — the check is PUBLIC (the web gate holds only the link,
 // verified by its HMAC and the org's PTXP flag), so it sits before the /v1/*
 // authMiddleware. Minting a link is authenticated (mounted below).
@@ -3017,6 +3024,7 @@ app.route('/internal/admin', adminRoute);
 app.route('/internal/admin', providersRoute);
 app.route('/internal/admin', adminInferenceRoute);
 app.route('/internal/admin/promotions', promotionsAdminRoute);
+app.route('/internal/admin/card-links', cardLinksAdminRoute);
 app.route('/internal/admin/tiers', tierAdminRoute);
 app.route(PTXP_ADMIN_PATH, ptxpAdminRoute);
 app.route(PTXP_LINK_PATH, ptxpAgentLinkRoute);

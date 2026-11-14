@@ -142,7 +142,7 @@ test('no envVars at all is not an error', () => {
 
 // ── the template a cell must run ────────────────────────────────────────────
 
-import { cellTemplateRefusal, cellTemplateAllowlist, defaultCellTemplate } from './cellStorage';
+import { cellTemplateRefusal, cellTemplateAllowlist, defaultCellTemplate, celldInternalPortRefusal } from './cellStorage';
 
 test('a microVM takes any template — this constrains only host-managed runtimes', () => {
   expect(cellTemplateRefusal('microvm', 'ubuntu-22')).toBeNull();
@@ -321,4 +321,23 @@ test('the cell default never overrides a choice, and never touches a microVM', (
   expect(defaultCellTemplate('cell', undefined, { base: 'ubuntu' })).toBeNull();
   expect(defaultCellTemplate('microvm', undefined, undefined)).toBeNull();
   expect(defaultCellTemplate(undefined, undefined, undefined)).toBeNull();
+});
+
+// celld's internal listener (operator API: /do/<id>, /shutdown, /evict — no
+// authentication) must never be published by an expose.
+describe('celldInternalPortRefusal', () => {
+  test('refuses both internal listener ports on a cell, naming the port', () => {
+    for (const p of [8090, 8091]) {
+      const why = celldInternalPortRefusal('cell', [p]);
+      expect(why).toContain(String(p));
+      expect(why).toContain('internal listener');
+    }
+    expect(celldInternalPortRefusal('cell', [8080, 8090])).toContain('8090');
+  });
+  test('leaves the Worker port and every non-cell runtime alone', () => {
+    expect(celldInternalPortRefusal('cell', [8080])).toBeNull();
+    expect(celldInternalPortRefusal('cell', [])).toBeNull();
+    expect(celldInternalPortRefusal('microvm', [8090])).toBeNull();
+    expect(celldInternalPortRefusal(null, [8090])).toBeNull();
+  });
 });

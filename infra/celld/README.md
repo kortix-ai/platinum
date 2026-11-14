@@ -6,6 +6,19 @@ inside it are one tenant's own cells, which already trust each other. celld's do
 explicit that it is *"not safe for hostile multi-tenant use"* — so **never put two orgs
 on one celld node.**
 
+**The isolation unit is the celld FLEET (one Worker), not the org.** celld's
+`docs/security.md` says "one fleet runs one application" and that the fleet bucket is
+the root of authority. So each of the two external boundaries celld depends on is
+drawn per Worker:
+
+| celld depends on | Platinum enforces it per Worker with |
+| --- | --- |
+| object-storage credentials control the fleet | the host gateway fences every key at `orgs/<org>/workers/<worker>/` (`cell_s3_gateway.go` `cellS3Prefix`); a sibling Worker's folder and the org root are refused. See [CREDENTIALS.md](CREDENTIALS.md). |
+| a trusted private network protects the internal listener (`:8090`, mostly unauthenticated) | nftables peer pairs per (org, Worker) (`src/peerGroups.ts` `peerFleetKey`); every other guest-to-guest packet is dropped. See [PEERING.md](PEERING.md). |
+| *(not covered by celld)* the node itself: a Worker's own `fetch` reaches the internal listener over loopback | the patched celld answers its operator routes only with the host's per-cell `CELLD_OPERATOR_TOKEN`, and an expose of `:8090/8091` is refused (`celld_internal_port`). See [fork/README.md](fork/README.md). |
+
+Two Workers of the same org are therefore as isolated from each other as two orgs.
+
 Runs **celld v0.6.3 + one security patch** ([fork/](fork/README.md): the operator API
 answers only the host's per-cell token) — 0.6.3 since 2026-11-13: a rustls TLS fix, GHSA-2mjx-qc3c-rqvc, the
 compromised eMudhra CAs distrusted, and a node that refuses to start a cell empty when
