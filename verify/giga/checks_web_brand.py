@@ -124,7 +124,7 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
 
 
 def _head(url: str, timeout=30) -> tuple[int, dict]:
-    req = urllib.request.Request(url, method="HEAD", headers={"User-Agent": "giga-eval/1 (Mozilla/5.0 compatible)"})
+    req = urllib.request.Request(url, method="HEAD", headers={"User-Agent": web.UA})
     try:
         r = urllib.request.build_opener(_NoRedirect).open(req, timeout=timeout)
         return r.status, {k.lower(): v for k, v in r.headers.items()}
