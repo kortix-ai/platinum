@@ -38,6 +38,40 @@ const ImageSpec: JSON = {
 
 // ── shared component schemas (referenced by $ref) ──
 export const COMPONENTS: Record<string, JSON> = {
+  // ── Platinum Browsers (/v1/browsers) ──
+  Browser: {
+    type: 'object',
+    properties: {
+      id: { type: 'string', description: 'brw_<ulid>' },
+      name: { type: ['string', 'null'] },
+      status: {
+        type: 'string', enum: ['starting', 'running', 'pausing', 'paused', 'resuming', 'failed', 'deleted'],
+        description: 'Derived from the browser sandbox. `deleted` also when the sandbox was deleted through the sandbox API.',
+      },
+      sandbox_id: { type: ['string', 'null'] },
+      region: { type: ['string', 'null'] },
+      idle_timeout_minutes: { type: 'integer', minimum: 0, description: '0 = never paused for idleness. A CDP session does not count as activity.' },
+      last_error: { type: ['string', 'null'] },
+      created_at: { type: 'string' },
+      updated_at: { type: 'string' },
+    },
+    required: ['id', 'name', 'status', 'sandbox_id', 'region', 'idle_timeout_minutes', 'last_error', 'created_at', 'updated_at'],
+  },
+  BrowserCdpUrl: {
+    type: 'object',
+    properties: {
+      cdp_url: { type: 'string', description: 'wss://… with ?t=<token>. Pass to Playwright `chromium.connectOverCDP(cdp_url)`. Connecting to a paused browser resumes it.' },
+      expires_at: { type: 'string' },
+    },
+    required: ['cdp_url', 'expires_at'],
+  },
+  BrowserWithCdpUrl: {
+    allOf: [ref('Browser'), {
+      type: 'object',
+      properties: { cdp_url: { type: 'string' }, cdp_url_expires_at: { type: 'string' } },
+      required: ['cdp_url', 'cdp_url_expires_at'],
+    }],
+  },
   // ── Inference (OpenAI-compatible, /v1/inference) ──
   InferenceModel: {
     type: 'object',
@@ -1070,6 +1104,21 @@ const CreateRequest: JSON = {
 
 // ── request bodies, keyed "METHOD path" ──
 export const REQUEST_BODIES: Record<string, JSON> = {
+  'POST /v1/browsers': {
+    type: 'object',
+    properties: {
+      name: { type: 'string', minLength: 1, maxLength: 64 },
+      idle_timeout_minutes: { type: 'integer', minimum: 0, maximum: 43200, default: 0, description: 'Pause after this many idle minutes; 0 = never. Open CDP traffic is not counted as activity.' },
+      region: { type: 'string', description: 'Public region, as GET /v1/regions lists them.' },
+    },
+  },
+  'POST /v1/browsers/{id}/cdp-url': {
+    type: 'object',
+    properties: {
+      ttl_seconds: { type: 'integer', minimum: 60, maximum: 86400, default: 3600 },
+      rotate: { type: 'boolean', default: false, description: 'Invalidate every earlier CDP URL of this browser. Needs a running browser.' },
+    },
+  },
   'POST /v1/inference/chat/completions': ref('ChatCompletionRequest'),
   'POST /v1/workers/{name}/versions': {
     type: 'object',
@@ -1355,6 +1404,25 @@ export const RESPONSE_MEDIA_TYPES: Record<string, Record<string, string>> = {
 
 // ── responses: "METHOD path" -> { status -> schema } ──
 export const RESPONSES: Record<string, Record<string, JSON>> = {
+  'POST /v1/browsers': { '201': ref('BrowserWithCdpUrl'), '200': ref('BrowserWithCdpUrl') },
+  'GET /v1/browsers': {
+    '200': {
+      type: 'object',
+      properties: { rows: { type: 'array', items: ref('Browser') }, total: { type: 'integer' }, has_more: { type: 'boolean' } },
+      required: ['rows', 'total', 'has_more'],
+    },
+  },
+  'GET /v1/browsers/{id}': { '200': ref('Browser') },
+  'POST /v1/browsers/{id}/pause': { '200': ref('Browser') },
+  'POST /v1/browsers/{id}/resume': { '200': ref('BrowserWithCdpUrl') },
+  'POST /v1/browsers/{id}/cdp-url': { '200': ref('BrowserCdpUrl') },
+  'DELETE /v1/browsers/{id}': {
+    '200': {
+      type: 'object',
+      properties: { id: { type: 'string' }, status: { type: 'string', enum: ['deleted'] } },
+      required: ['id', 'status'],
+    },
+  },
   'POST /v1/inference/chat/completions': {
     '200': ref('ChatCompletion'),
     '400': ref('InferenceError'),
@@ -1803,6 +1871,7 @@ const q = (name: string, type = 'string', required = false, extra: JSON = {}): J
   ({ name, in: 'query', required, schema: { type, ...extra } });
 
 export const QUERY_PARAMS: Record<string, JSON[]> = {
+  'GET /v1/browsers': [q('limit', 'integer', false, { minimum: 1, maximum: 200, description: 'Default 50.' }), q('offset', 'integer', false, { minimum: 0 })],
   'GET /v1/inference/usage': [q('hours', 'integer', false, { minimum: 1, maximum: 2160, description: 'Window in hours (default 720 = 30 days).' })],
   'GET /v1/billing/events': [
     q('cursor', 'string', false, { description: 'The `cursor` of the last event you processed.' }),
@@ -1866,6 +1935,7 @@ export const QUERY_PARAMS: Record<string, JSON[]> = {
 };
 
 export const HEADER_PARAMS: Record<string, JSON[]> = {
+  'POST /v1/browsers': [{ name: 'Idempotency-Key', in: 'header', required: false, schema: { type: 'string', minLength: 8, maxLength: 255 }, description: 'Replaying the same key returns the same browser (200) with a fresh CDP URL.' }],
   'GET /v1/volumes/{v}/files/content': [{ name: 'Range', in: 'header', required: false, schema: { type: 'string' } }],
   'PUT /v1/volumes/{v}/files/content': [{ name: 'If-Match', in: 'header', required: false, schema: { type: 'string' }, description: 'Write only while the file is at this version (the ETag a read returned, or * for any existing file); otherwise 412 and nothing is written.' }],
 };

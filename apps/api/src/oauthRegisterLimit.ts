@@ -70,9 +70,9 @@ export function oauthRegisterLimits() {
  * own budget. Here it is a ceiling shared by every legitimate agent in the world,
  * so a flooder that does not rotate must be stopped at its own bucket before it
  * can spend a single shared token; checked the other way round, one IP alone
- * could hold registration shut for everybody. A flooder that DOES rotate (behind
- * our proxy the key is the client-supplied XFF[0], see rateLimitIp) passes every
- * IP bucket, and the ceiling is precisely what bounds it.
+ * could hold registration shut for everybody. A flooder that DOES rotate (one
+ * that owns many addresses; see clientIp) passes every IP bucket, and the
+ * ceiling is precisely what bounds it.
  */
 export function oauthRegisterAdmit(
   ip: string, now: number = Date.now(),

@@ -90,6 +90,8 @@ export const REGIONAL_TABLES: ReadonlySet<string> = new Set([
   // in-flight create admissions: counted with this region's sandboxes rows
   'sandbox_spawn_admissions',
   'orphan_backups', 'sandbox_secret_bindings', 'app_deployments',
+  // a browser is its sandbox plus a name: written where the sandbox is
+  'browsers',
   // which templates are resident in THIS region's bucket — written by this
   // region's replicator, read by this region's placement; nothing else needs it
   'template_regions',

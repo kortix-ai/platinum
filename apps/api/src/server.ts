@@ -74,6 +74,7 @@ import { startPromotionExpiry } from './promotionExpiry';
 import { adminInferenceRoute } from './api/adminInference';
 import { assertKeyringValid, keyringAbsent } from './orgSecrets/crypto';
 import { appsRoute, handleGitPush, handleGithubCallback } from './api/apps';
+import { browsersRoute, browsersGate } from './api/browsers';
 import { startAppDeployReaper } from './apps/rollout';
 import { daytonaCompatRoute } from './compat/daytona/router';
 import { daytonaToolboxRoute } from './compat/daytona/toolbox';
@@ -2098,6 +2099,10 @@ app.route('/v1/secrets', secretsRoute);
 app.use('/v1/apps', (c: any, next: any) => cfgBool(K.APPS_ENABLED) ? next() : c.json({ error: 'no such route', code: 'not_found' }, 404));
 app.use('/v1/apps/*', (c: any, next: any) => cfgBool(K.APPS_ENABLED) ? next() : c.json({ error: 'no such route', code: 'not_found' }, 404));
 app.route('/v1/apps', appsRoute);
+// Platinum Browsers: 404 before any handler when off for the caller (browsersGate).
+app.use('/v1/browsers', browsersGate);
+app.use('/v1/browsers/*', browsersGate);
+app.route('/v1/browsers', browsersRoute);
 // Inference: the global flag or the org's `inference` override (config.ts inferenceEnabled).
 const inferenceGate = (c: any, next: any) => inferenceEnabled((c.get('auth') as AuthCtx).orgId) ? next() : c.json({ error: 'no such route', code: 'not_found' }, 404);
 app.use('/v1/inference', inferenceGate);
@@ -3076,6 +3081,7 @@ const hiddenApiPrefixes = (): string[] => [
   // from-git is gated on the same apps flag (see the /v1/templates/from-git use()
   // above) — hide the single op from the spec + generated SDKs when apps is off.
   ...(cfgBool(K.APPS_ENABLED) ? [] : ['/v1/apps', '/v1/templates/from-git']),
+  ...(cfgBool(K.BROWSERS_ENABLED) ? [] : ['/v1/browsers']),
   // Workers: per org at runtime (cellRuntimeEnabled), so the spec hides the
   // namespace unless the runtime is on for everyone.
   ...(cfgBool(K.CELL_RUNTIME) ? [] : ['/v1/workers']),

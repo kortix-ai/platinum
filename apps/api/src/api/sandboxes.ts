@@ -4,7 +4,7 @@
 import { convertRootAtStart, heldWaitMs, ROOT_PRECONVERT_KEY, ROOT_PRECONVERT_MISSES_KEY } from '../vol/convert';
 import { PROC_IO_AUDIT_WINDOW_MS, procIoAuditRowFor } from '../procIoAuditFold';
 import { watchPollScript } from './filesWatch';
-import { guestDeleteErrorResponse, guestFileErrorResponse, guestUnreachableResponse, isGuestRoot, type GuestFileErrorResponse } from './guestFileErrors';
+import { guestDeleteErrorResponse, guestFileErrorResponse, guestUnreachableResponse, isGuestRoot, unreachableLogLine, type GuestFileErrorResponse } from './guestFileErrors';
 import { restoreFieldsFromRecord, LAST_START_KEY, LAST_STOP_KEY, memorySavedFromRow, stopFieldsFromRecord } from '../startRestore';
 import { sedSubstExpr } from './sedExpr';
 import { parsePortParam } from '../portParam';
@@ -76,7 +76,7 @@ function fileClientGone(message: string) {
 import {
   schedule, scheduleOnHost, reserveCapacity, releaseCapacity, residentStartFits,
   requiredSecretPolicyVForSandbox, writeWithVsockCid, isVsockCidCollision,
-  hostCpuRefusePct, hostRamRefusePct, placementExclusions,
+  hostCpuRefusePct, hostRamRefusePct, placementExclusions, capacityShortfall, noCapacityMessage,
   reconcileHostCapacity, newCapacityReconcileDeferral, reserveHost, reserveHostStatements, placeReserved,
   type CapacityReconcileDeferral,
   templateDirFromRootfsPath, templateLocalityFor,
@@ -155,7 +155,7 @@ import { VOLUME_ID_RE, VolPathError } from '../vol/paths';
 import { writeCreateMounts, type CreateMounts } from '../vol/createMounts';
 import { terminalCreateMountPlan, writeTerminalCreateMounts } from '../vol/terminalCreateMounts';
 import { platformOffShareColumns } from '../vol/nodeShare';
-import { settleBootImages, hostMeetsVol, privateMountRefusal, mayWriteVolumes, mountScopeAllowed, mountsBlockingMemoryClone, mountPlacement, mountsHomeElsewhere, resolveMountVolumes, openingVolumeAffinity, type ResolvedVolumes, parseSandboxVolumes, sandboxMountPlacement, prepareMountSet, sandboxMounts, sandboxMountsQuery, serializeNamedMountRows, templateVolumeSupport, volumeSupportFromCaps, volHostRefusal, volumeAffinityHosts, holdFor, isOptionalSpec, serializeUnresolvedHold, type HeldMount, type MountSpec, type PreparedMount } from '../vol/mounts';
+import { settleBootImages, hostMeetsVol, privateMountRefusal, mayWriteVolumes, mountScopeAllowed, mountsBlockingMemoryClone, mountPlacement, mountsHomeElsewhere, resolveMountVolumes, openingVolumeAffinity, type ResolvedVolumes, parseSandboxVolumes, sandboxMountPlacement, prepareMountSet, sandboxMounts, sandboxMountsQuery, serializeNamedMountRows, templateVolumeSupport, volumeSupportFromCaps, volumeAffinityHosts, holdFor, isOptionalSpec, serializeUnresolvedHold, type HeldMount, type MountSpec, type PreparedMount } from '../vol/mounts';
 // proveBackupObject lives in s3.ts, not here: api/admin.ts's orphan-adopt path
 // needs the same three-valued proof, and importing a 5k-line route module to
 // reach one S3 helper drags the whole sandbox tree into that module's tests.
@@ -2177,11 +2177,9 @@ export const EXPOSE_FAST_COLUMNS = {
 // outside, at the call sites.
 // `unchanged`: every port was already exposed exactly as asked and nothing was
 // written (the fast path below). The expose route audits only a real change.
-async function exposePorts(
-  sbxId: string,
-  reqs: ExposeReq[],
-): Promise<{ ports: ExposedPort[]; unchanged: boolean }> {
-  if (reqs.length === 0) return { ports: [], unchanged: true };
+// How one sandbox's preview URLs are spelled. Shared by exposePorts and
+// mintExposedPortUrl so a URL minted either way is the same URL.
+function previewUrlParts(sbxId: string) {
   const sbxDomain = (process.env.PT_SBX_DOMAIN ?? '').toLowerCase().replace(/^\.+|\.+$/g, '');
   const publicPort = parseInt(process.env.PT_SBX_PUBLIC_PORT ?? '443');
   const isStdPort = publicPort === 443 || publicPort === 80;
@@ -2194,6 +2192,37 @@ async function exposePorts(
   const hostFor = (port: number, regionLabel: string): string =>
     previewHostname(port, shortId, regionLabel, sbxDomain, process.env.PUBLIC_HOST_IP ?? '127.0.0.1');
   const httpBaseUrl = (host: string): string => sbxDomain ? `${scheme}://${host}${portSuffix}/` : `http://${host}${portSuffix}/`;
+  return { regionLabelOf, hostFor, httpBaseUrl };
+}
+
+/**
+ * A fresh private URL for a port that is ALREADY exposed privately, whatever
+ * state the sandbox is in. POST /:id/expose wants a running box because it may
+ * create the exposure; this only signs a token against the exposure's current
+ * generation, so a client can be handed a URL for a stopped sandbox and wake it
+ * by connecting (the edge's token check runs before its wake). Null when the
+ * port is not privately exposed, or a revoke has passed its generation.
+ */
+export async function mintExposedPortUrl(
+  sbxId: string, port: number, ttlSeconds: number,
+): Promise<{ url: string; expiresAt: Date } | null> {
+  const [cur] = await db.select(EXPOSE_FAST_COLUMNS).from(sandboxes).where(eq(sandboxes.id, sbxId)).limit(1);
+  const e = cur?.exposures?.[String(port)] as { public?: unknown; protocol?: unknown; generation?: unknown } | undefined;
+  if (!cur || !(cur.exposedPorts ?? []).includes(port) || !e || typeof e !== 'object') return null;
+  if (e.public !== false || e.protocol === 'tcp' || typeof e.generation !== 'number' || !Number.isInteger(e.generation)) return null;
+  if (e.generation < Number(cur.revokedGenerations?.[String(port)] ?? 0)) return null;
+  const { regionLabelOf, hostFor, httpBaseUrl } = previewUrlParts(sbxId);
+  const expiresAt = new Date((Math.floor(Date.now() / 1000) + ttlSeconds) * 1000);
+  const token = await mintHmacToken(sbxId, port, ttlSeconds, e.generation);
+  return { url: `${httpBaseUrl(hostFor(port, regionLabelOf(cur.region)))}?t=${token}`, expiresAt };
+}
+
+async function exposePorts(
+  sbxId: string,
+  reqs: ExposeReq[],
+): Promise<{ ports: ExposedPort[]; unchanged: boolean }> {
+  if (reqs.length === 0) return { ports: [], unchanged: true };
+  const { regionLabelOf, hostFor, httpBaseUrl } = previewUrlParts(sbxId);
 
   // FAST PATH: a re-expose that changes nothing. Prod 2026-10-16: 12,270
   // exposes an hour on 260 sandboxes, the SAME port every ~5 s (median gap),
@@ -3078,8 +3107,8 @@ function sbxRpcRefusal(c: any, what: string): Response {
 // Admins keep their existing full bypass.
 async function spawnThrottled(c: any, auth: AuthCtx): Promise<Response | null> {
   if (auth.role !== 'org') return null;
-  const { spawnAdmit, shouldAuditThrottle, clientIpFromHeaders } = await import('../rateLimit');
-  const ip = clientIpFromHeaders(c.req.raw.headers);
+  const { spawnAdmit, shouldAuditThrottle, clientIp } = await import('../rateLimit');
+  const ip = clientIp(c.req.raw.headers);
   const r = spawnAdmit(
     auth.orgId, ip,
     cfgNumber(K.SPAWN_ORG_RATE_PER_S), cfgNumber(K.SPAWN_ORG_BURST),
@@ -3219,6 +3248,7 @@ async function agentLacksReplaceFile(sandboxId: string): Promise<boolean> {
 function fileOpRetryable(c: any, op: string, path: string, e: unknown): Response | null {
   const msg = (e as { message?: unknown } | null | undefined)?.message ?? String(e);
   const down = op === 'write' ? (isConnectionRefused(e) ? guestUnreachableResponse(e) : null) : guestUnreachableResponse(e);
+  if (down) console.warn(unreachableLogLine(op, String(c.req.param('id') ?? '?'), e));
   const m: GuestFileErrorResponse | null = down
     ?? (/^volume_(?:busy|detached):/.test(String(msg)) ? guestFileErrorResponse(op, path, String(msg)) : null);
   return m ? fileErrorAnswer(c, m) : null;
@@ -5796,7 +5826,9 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
         cpu: body.cpu, ramMb: body.ram_mb, diskGb: placeDiskGb, gpus: body.gpus,
         pinnedHostId: outcome.pinnedHostId,
         pool: reqPool, poolFallback: reqPoolFallback,
+        vol: mountNeeds,
       }).catch(() => []);
+      const shortfall = capacityShortfall(excluded);
       // Capture the best-effort post-refusal diagnosis before returning it.
       // Host counters can recover before an operator reads the alert; the
       // request shape alone cannot distinguish an allocation limit from a
@@ -5804,15 +5836,20 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       fireForget('audit', audit(auth, 'sandbox.create.no_capacity', `${body.cpu}c/${body.ram_mb}m/${body.disk_gb}g${effectiveRegion ? `@${effectiveRegion}` : ''}${outcome.pinnedHostId ? `@host=${outcome.pinnedHostId}` : ''}`, c, {
         requested: { cpu: body.cpu, ram_mb: body.ram_mb, disk_gb: body.disk_gb, gpus: body.gpus ?? 0 },
         region: effectiveRegion, pinned_host: outcome.pinnedHostId, excluded_hosts: excluded,
+        ...(shortfall ? { resource: shortfall } : {}),
         ...(reqPool ? { pool: reqPool, pool_fallback: reqPoolFallback } : {}),
       }));
       return c.json({
         error: outcome.workerHost ? `no capacity on the host Worker ${worker}'s cells run on: a Worker's cells must reach each other, so they share one host`
-          : mountNeeds.minVolV ? volHostRefusal() : 'no capacity',
+          : noCapacityMessage(shortfall, Boolean(outcome.pinnedHostId)),
         // The same code a start's capacity refusal carries: a client can tell
         // "no host has room for this size" from the org's in-flight cap (429)
         // and ask for a smaller box instead of waiting it out.
         code: 'capacity',
+        // What ran out (ram, cpu, disk, gpu, volume_hosts, hosts_unavailable),
+        // so a caller can count and react to it without parsing the message.
+        // Absent when the post-refusal diagnosis found nothing to name.
+        ...(shortfall ? { resource: shortfall } : {}),
         region: effectiveRegion, pinned_host: outcome.pinnedHostId,
         // Which pools were tried, so a strict pooled refusal reads as "the
         // pool is full", not as "the fleet is full".

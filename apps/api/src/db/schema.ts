@@ -4732,6 +4732,10 @@ export { apps, appDeployments } from '../apps/schema';
 // tables and the first INSERT is the thing that tells you.
 export { orgSecrets, orgSecretVersions, sandboxSecretBindings } from '../orgSecrets/schema';
 
+// Platinum Browsers (flags.browsers_enabled). Same self-contained shape; the
+// re-export is what makes drizzle-kit and the migrator see the table.
+export { browsers } from '../browsers/schema';
+
 // Append-only record of every sandbox tombstone, written by the
 // trg_record_sandbox_deletion TRIGGER (migration 0038) rather than by any code
 // path here. That is the point: audit_events only ever sees deletes that went

@@ -527,6 +527,20 @@ describe('a spill stops at its disk floor', () => {
     await rm(base, { recursive: true, force: true });
   }, SPILL_TEST_MS);
 
+  // Prod 2026-11-14 03:09: statfs answered slowly under I/O pressure, writes went on meanwhile, and a 4 GiB floor
+  // stopped the spill at 0.3 GiB free on the CP's root disk. Bytes queued since the last read count against it.
+  test('a free-space read that never moves still stops the spill once what it queued since would cross the floor', async () => {
+    let reads = 0;
+    const { got, before, base, attempt } = await run({
+      minFreeBytes: 4 * GiB, freeBytes: async () => { reads++; return 4 * GiB + 2 ** 20; },   // 1 MiB above, never updated
+    });
+    await expect(attempt).rejects.toThrow('estimated: last read less');
+    expect(reads).toBeGreaterThan(0);
+    expect([...got.store.keys()].sort()).toEqual(before);
+    expect(await readdir(base)).toEqual([]);
+    await rm(base, { recursive: true, force: true });
+  }, SPILL_TEST_MS);
+
   test('above the floor a sweep decides what it decided without one', async () => {
     const { got, base, attempt } = await run({ minFreeBytes: GiB, checkBytes: 1, freeBytes: async () => 13 * GiB });
     const out = await attempt;

@@ -1265,8 +1265,15 @@
     {
       "idx": 189,
       "version": "7",
-      "when": 1794610003904,
-      "tag": "0189_terminal_create_mount_plan",
+      "when": 1794665721823,
+      "tag": "0189_browsers",
+      "breakpoints": true
+    },
+    {
+      "idx": 190,
+      "version": "7",
+      "when": 1794665721824,
+      "tag": "0190_terminal_create_mount_plan",
       "breakpoints": true
     }
   ]

@@ -17,6 +17,112 @@
       }
     },
     "schemas": {
+      "Browser": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string",
+            "description": "brw_<ulid>"
+          },
+          "name": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "status": {
+            "type": "string",
+            "enum": [
+              "starting",
+              "running",
+              "pausing",
+              "paused",
+              "resuming",
+              "failed",
+              "deleted"
+            ],
+            "description": "Derived from the browser sandbox. `deleted` also when the sandbox was deleted through the sandbox API."
+          },
+          "sandbox_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "region": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "idle_timeout_minutes": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "0 = never paused for idleness. A CDP session does not count as activity."
+          },
+          "last_error": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "created_at": {
+            "type": "string"
+          },
+          "updated_at": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "name",
+          "status",
+          "sandbox_id",
+          "region",
+          "idle_timeout_minutes",
+          "last_error",
+          "created_at",
+          "updated_at"
+        ]
+      },
+      "BrowserCdpUrl": {
+        "type": "object",
+        "properties": {
+          "cdp_url": {
+            "type": "string",
+            "description": "wss://… with ?t=<token>. Pass to Playwright `chromium.connectOverCDP(cdp_url)`. Connecting to a paused browser resumes it."
+          },
+          "expires_at": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "cdp_url",
+          "expires_at"
+        ]
+      },
+      "BrowserWithCdpUrl": {
+        "allOf": [
+          {
+            "$ref": "#/components/schemas/Browser"
+          },
+          {
+            "type": "object",
+            "properties": {
+              "cdp_url": {
+                "type": "string"
+              },
+              "cdp_url_expires_at": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "cdp_url",
+              "cdp_url_expires_at"
+            ]
+          }
+        ]
+      },
       "InferenceModel": {
         "type": "object",
         "description": "A model Inference serves. One fixed price per model at all hours; zero data retention.",
@@ -3508,6 +3614,89 @@
     }
   },
   "paths": {
+    "/v1/browsers/{id}": {
+      "delete": {
+        "operationId": "deleteV1BrowsersId",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "id": {
+                      "type": "string"
+                    },
+                    "status": {
+                      "type": "string",
+                      "enum": [
+                        "deleted"
+                      ]
+                    }
+                  },
+                  "required": [
+                    "id",
+                    "status"
+                  ]
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized"
+          }
+        }
+      },
+      "get": {
+        "operationId": "getV1BrowsersId",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Browser"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized"
+          }
+        }
+      }
+    },
     "/v1/sandboxes/{id}": {
       "delete": {
         "operationId": "deleteV1SandboxesId",
@@ -5165,6 +5354,145 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/VolumeUsage"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized"
+          }
+        }
+      }
+    },
+    "/v1/browsers": {
+      "get": {
+        "operationId": "getV1Browsers",
+        "parameters": [
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 200,
+              "description": "Default 50."
+            }
+          },
+          {
+            "name": "offset",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "minimum": 0
+            }
+          }
+        ],
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "rows": {
+                      "type": "array",
+                      "items": {
+                        "$ref": "#/components/schemas/Browser"
+                      }
+                    },
+                    "total": {
+                      "type": "integer"
+                    },
+                    "has_more": {
+                      "type": "boolean"
+                    }
+                  },
+                  "required": [
+                    "rows",
+                    "total",
+                    "has_more"
+                  ]
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized"
+          }
+        }
+      },
+      "post": {
+        "operationId": "postV1Browsers",
+        "parameters": [
+          {
+            "name": "Idempotency-Key",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "minLength": 8,
+              "maxLength": 255
+            },
+            "description": "Replaying the same key returns the same browser (200) with a fresh CDP URL."
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "name": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 64
+                  },
+                  "idle_timeout_minutes": {
+                    "type": "integer",
+                    "minimum": 0,
+                    "maximum": 43200,
+                    "default": 0,
+                    "description": "Pause after this many idle minutes; 0 = never. Open CDP traffic is not counted as activity."
+                  },
+                  "region": {
+                    "type": "string",
+                    "description": "Public region, as GET /v1/regions lists them."
+                  }
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BrowserWithCdpUrl"
+                }
+              }
+            }
+          },
+          "201": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BrowserWithCdpUrl"
                 }
               }
             }
@@ -8219,6 +8547,133 @@
         "responses": {
           "200": {
             "description": "OK"
+          },
+          "401": {
+            "description": "Unauthorized"
+          }
+        }
+      }
+    },
+    "/v1/browsers/{id}/cdp-url": {
+      "post": {
+        "operationId": "postV1BrowsersIdCdpurl",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "ttl_seconds": {
+                    "type": "integer",
+                    "minimum": 60,
+                    "maximum": 86400,
+                    "default": 3600
+                  },
+                  "rotate": {
+                    "type": "boolean",
+                    "default": false,
+                    "description": "Invalidate every earlier CDP URL of this browser. Needs a running browser."
+                  }
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BrowserCdpUrl"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized"
+          }
+        }
+      }
+    },
+    "/v1/browsers/{id}/pause": {
+      "post": {
+        "operationId": "postV1BrowsersIdPause",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Browser"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized"
+          }
+        }
+      }
+    },
+    "/v1/browsers/{id}/resume": {
+      "post": {
+        "operationId": "postV1BrowsersIdResume",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BrowserWithCdpUrl"
+                }
+              }
+            }
           },
           "401": {
             "description": "Unauthorized"

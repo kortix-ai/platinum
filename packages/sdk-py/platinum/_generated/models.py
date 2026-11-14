@@ -9,6 +9,41 @@ from typing import Any
 from pydantic import AwareDatetime, BaseModel, Field, RootModel, conint
 
 
+class Status(Enum):
+    """
+    Derived from the browser sandbox. `deleted` also when the sandbox was deleted through the sandbox API.
+    """
+    starting = 'starting'
+    running = 'running'
+    pausing = 'pausing'
+    paused = 'paused'
+    resuming = 'resuming'
+    failed = 'failed'
+    deleted = 'deleted'
+
+
+class Browser(BaseModel):
+    id: str = Field(..., description='brw_<ulid>')
+    name: str | None
+    status: Status = Field(..., description='Derived from the browser sandbox. `deleted` also when the sandbox was deleted through the sandbox API.')
+    sandbox_id: str | None
+    region: str | None
+    idle_timeout_minutes: conint(ge=0) = Field(..., description='0 = never paused for idleness. A CDP session does not count as activity.')
+    last_error: str | None
+    created_at: str
+    updated_at: str
+
+
+class BrowserCdpUrl(BaseModel):
+    cdp_url: str = Field(..., description='wss://… with ?t=<token>. Pass to Playwright `chromium.connectOverCDP(cdp_url)`. Connecting to a paused browser resumes it.')
+    expires_at: str
+
+
+class BrowserWithCdpUrl(Browser):
+    cdp_url: str
+    cdp_url_expires_at: str
+
+
 class Object(Enum):
     model = 'model'
 
@@ -563,7 +598,7 @@ class VolumeDiffSide(BaseModel):
     mtime: int = Field(..., description='Unix milliseconds.')
 
 
-class Status(Enum):
+class Status1(Enum):
     added = 'added'
     modified = 'modified'
     deleted = 'deleted'
@@ -571,7 +606,7 @@ class Status(Enum):
 
 
 class VolumeDiffChange(BaseModel):
-    status: Status
+    status: Status1
     path: str = Field(..., description='Path in `to` (in `from` for a delete).')
     old_path: str | None = Field(..., description='Path in `from`, for a rename.')
     type: Type1
@@ -879,7 +914,7 @@ class State2(Enum):
     ready = 'ready'
 
 
-class Status1(Enum):
+class Status2(Enum):
     ready = 'ready'
 
 
@@ -890,7 +925,7 @@ class TemplatePreparationReady(BaseModel):
     template_id: str
     region: str
     state: State2
-    status: Status1
+    status: Status2
 
 
 class State3(Enum):
@@ -899,7 +934,7 @@ class State3(Enum):
     failed = 'failed'
 
 
-class Status2(Enum):
+class Status3(Enum):
     queued = 'queued'
     copying = 'copying'
     cooling_down = 'cooling_down'
@@ -912,11 +947,11 @@ class TemplatePreparationPending(BaseModel):
     template_id: str
     region: str
     state: State3
-    status: Status2
+    status: Status3
     retry_after_ms: conint(ge=1)
 
 
-class Status3(Enum):
+class Status4(Enum):
     ready = 'ready'
     in_progress = 'in_progress'
     failed = 'failed'
@@ -925,7 +960,7 @@ class Status3(Enum):
 
 class TemplateMaterialization(BaseModel):
     template_id: str
-    status: Status3
+    status: Status4
     queued: conint(ge=0, le=1)
     host_id: str | None = None
     command_id: str | None = None

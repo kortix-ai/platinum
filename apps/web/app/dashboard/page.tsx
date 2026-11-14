@@ -23,6 +23,7 @@ import { stateBadgeClass, stateDotColour } from '@/lib/sandbox-state';
 import { browserWebSocketOrigin } from '@/lib/runtime-origin';
 import { OrganizationTab } from './OrganizationTab';
 import { AppsTab } from './AppsTab';
+import { BrowsersTab } from './BrowsersTab';   // EXPERIMENTAL browsers — gated on me.features.browsersEnabled
 import { WorkersTab, CellLogs, detailTabs, resolveDetailTab } from './WorkersTab';
 import { activePromoCredit } from '@/lib/promo-credit';
 import { fullName } from '@/lib/person-name';
@@ -329,7 +330,7 @@ function Modal({ title, subtitle, onClose, children, footer, wide = false }) {
 // is entirely CSS's; this handles the exit (slide out, THEN unmount) so the parent
 // just mounts/unmounts <Drawer> on an `open` flag; `onClose` fires after the
 // slide-out finishes. Esc + backdrop-click close; body scroll locked while open.
-function Drawer({ title, subtitle, onClose, children, footer, width, flush }) {
+function Drawer({ title, subtitle, onClose, children, footer, width, flush, actions }) {
   // Only the EXIT is state-driven. A mounted panel is already in its open
   // position (see .drawer-panel in globals.css) and animates itself in, so
   // nothing about reaching the drawer depends on a frame being scheduled.
@@ -362,7 +363,10 @@ function Drawer({ title, subtitle, onClose, children, footer, width, flush }) {
           h('div', { className: 'text-zinc-100 text-[16px] font-medium' }, title),
           subtitle && h('div', { className: 'text-zinc-500 text-[12px] mt-0.5' }, subtitle),
         ),
-        h('button', { onClick: close, className: 'drawer-x', 'aria-label': 'close' }, '×'),
+        // actions: optional icon buttons that sit left of the close button
+        actions ? h('div', { className: 'flex items-center gap-1' }, actions,
+          h('button', { onClick: close, className: 'drawer-x', 'aria-label': 'close' }, '×'))
+          : h('button', { onClick: close, className: 'drawer-x', 'aria-label': 'close' }, '×'),
       ),
       h('div', { className: flush ? 'drawer-body-flush' : 'drawer-body' }, children),
       footer && h('div', { className: 'drawer-foot' }, footer),
@@ -1066,6 +1070,12 @@ const Ico = {
     h('path',    { d: 'M3 5v14a9 3 0 0 0 18 0V5' }),
     h('path',    { d: 'M3 12a9 3 0 0 0 18 0' }),
   ]),
+  // globe (Lucide "Globe") — Browsers
+  globe: () => _icoSvg([
+    h('circle', { cx: 12, cy: 12, r: 10 }),
+    h('path',   { d: 'M12 2a14.5 14.5 0 0 0 0 20 14.5 14.5 0 0 0 0-20' }),
+    h('path',   { d: 'M2 12h20' }),
+  ]),
   // history (Lucide "History") — Webhook deliveries
   history: () => _icoSvg([
     h('path',     { d: 'M3 12a9 9 0 1 0 9-9 9.74 9.74 0 0 0-6.74 2.74L3 8' }),
@@ -1335,6 +1345,18 @@ const EaArt = {
     );
     return eaVoxelSvg(cells, 118, [face], 6);
   },
+  // browsers — a globe in the cube's line style: the sphere, its equator and
+  // two parallels, one meridian, and a second meridian edged purple with the
+  // accent dot where it crosses the equator.
+  browser: () => h('svg', { width: 140, height: 96, viewBox: '0 0 140 96', fill: 'none' },
+    h('circle', { cx: 70, cy: 46, r: 38, style: _eaStyle('--ea-left', '--ea-line', 1.5) }),
+    h('path', { d: 'M38 26 Q70 37 102 26', strokeLinecap: 'round', style: _eaStyle(null, '--ea-line-dim', 1.5) }),
+    h('path', { d: 'M32 46 Q70 59 108 46', strokeLinecap: 'round', style: _eaStyle(null, '--ea-line', 1.5) }),
+    h('path', { d: 'M38 66 Q70 77 102 66', strokeLinecap: 'round', style: _eaStyle(null, '--ea-line-dim', 1.5) }),
+    h('ellipse', { cx: 70, cy: 46, rx: 32, ry: 38, style: _eaStyle(null, '--ea-line-dim', 1.5) }),
+    h('ellipse', { cx: 70, cy: 46, rx: 15, ry: 38, style: _eaStyle(null, '--ea-p-line', 1.5) }),
+    h('circle', { cx: 85, cy: 51, r: 3, style: _eaStyle('--ea-accent') }),
+  ),
   // invoices — a receipt slip from the card's half-height slab: line items,
   // a tear line, the total and the accent dot engraved on its top face.
   receipt: () => {
@@ -2041,6 +2063,7 @@ function Sidebar({ tab, onTab, onLogout, me, onSwitchOrg, onCreateOrg, theme, on
       // Volumes only when this org has them (me.features.volumes: object storage
       // on the control plane, the same check every /v1/volumes route answers behind).
       ...(volumesOn(me) ? [['volumes', 'Volumes', 'disk']] : []),
+      ...(me?.features?.browsersEnabled ? [['browsers', 'Browsers', 'globe']] : []),
     ]],
     // EXPERIMENTAL apps — its OWN section directly below Compute so it reads as a
     // distinct thing from sandboxes. (At the arch level an app IS just a persistent
@@ -9482,6 +9505,7 @@ const ThemeToggle = ({ theme, onSet }) => h('div',
 const TAB_META = {
   sandboxes:    ['Sandboxes',    'View and manage all sandboxes in this organization.'],
   templates:    ['Templates',    'Reusable environments your sandboxes start from.'],
+  browsers:     ['Browsers',     'Headless Chromium you drive over CDP, with a profile that persists.'],
   apps:         ['Apps',         'Long-running services on a stable URL, deployed from an image or build.'],
   volumes:      ['Volumes',      'Files that persist across sandboxes. Mount them anywhere, browse them without one.'],
   inference:    ['Inference',    'Open models over an OpenAI-compatible API, zero data retention.'],
@@ -10079,6 +10103,18 @@ function App() {
   let body;
   if      (tab === 'sandboxes') body = h(Sandboxes, { api, me, authedAt });
   else if (tab === 'templates') body = h(Templates, { api, me, authedAt });
+  else if (tab === 'browsers')  {
+    // Flag-gated like apps: decide only once `me` has loaded, then bounce a
+    // deep-link #browsers to sandboxes when Browsers are off.
+    if (!me) {
+      body = null;
+    } else if (!me.features?.browsersEnabled) {
+      if (typeof window !== 'undefined') window.location.hash = 'sandboxes';
+      body = h('div', { className: 'text-zinc-500 text-[13px]' }, 'Browsers are not enabled for this organization.');
+    } else {
+      body = h(BrowsersTab, { api, me, ui: { Modal, Drawer, Field, Ico, confirm, toast, fmtDate, CopyButton, SkelRows, EmptyState, EaArt, IconBtn } });
+    }
+  }
   else if (tab === 'apps')      {
     // EXPERIMENTAL, flag-gated. If the flag is off, a deep-link #apps bounces
     // to sandboxes (mirrors the #cluster fall-through). When on, the tab drives

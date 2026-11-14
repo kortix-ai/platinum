@@ -85,6 +85,21 @@ export function guestDeleteErrorResponse(path: string, error: string | undefined
   return guestFileErrorResponse('delete', path, msg) ?? { status: 500, body: { error: msg || 'delete failed' } };
 }
 
+// One line for the journal when a file op turns into that 503. The answer says
+// only "the host did not answer", and nothing else logged it: prod 2026-11-14
+// 03:08:46-03:09:15, 13 VULCAN PUT /files on the fast host answered 503 in
+// ~35 ms (refused connects) while process calls to the same host and agent
+// succeeded, and no log on the CP or the host named the address or the error.
+// The line carries the error's code, the address it dialed (Bun puts the URL in
+// `path`) and its message; never the file path, which is the caller's data.
+export function unreachableLogLine(op: string, sandboxId: string, e: unknown): string {
+  const x = (e ?? {}) as { code?: unknown; path?: unknown; message?: unknown; name?: unknown };
+  const code = String(x.code ?? x.name ?? 'unknown');
+  const addr = typeof x.path === 'string' && x.path ? ` addr=${x.path.replace(/[?#].*$/, '')}` : '';
+  const msg = String(x.message ?? e ?? '').replace(/\s+/g, ' ').slice(0, 160);
+  return `[file-op] ${op} sbx=${sandboxId} -> 503 unavailable: ${code}${addr} ${msg}`;
+}
+
 // A file op that never got an answer from the guest: the host agent refused or
 // cut the connection (a restart: every host roll), the proxy could not reach
 // the guest, or no answer came in time. None of these says anything about the
