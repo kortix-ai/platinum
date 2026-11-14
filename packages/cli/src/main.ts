@@ -27,6 +27,7 @@ import { appCommand } from './commands/app';
 import { keyCommand } from './commands/key';
 import { secretCommand } from './commands/secret';
 import { webhookCommand } from './commands/webhook';
+import { browserCommand } from './commands/browser';
 import { billingCommand } from './commands/billing';
 import { auditCommand } from './commands/audit';
 import { apiCommand } from './commands/api';
@@ -58,6 +59,7 @@ const main = defineCommand({
     key: keyCommand,
     secret: secretCommand,
     webhook: webhookCommand,
+    browser: browserCommand,
     billing: billingCommand,
     audit: auditCommand,
     api: apiCommand,

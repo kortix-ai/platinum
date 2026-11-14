@@ -848,7 +848,13 @@ export function closeSandboxProxyUpstream(ws: import('bun').ServerWebSocket<Sand
   const upstream = ws.data.upstream;
   if (!upstream) return;
   if (upstream.readyState === WebSocket.OPEN || upstream.readyState === WebSocket.CONNECTING) {
-    try { upstream.close(code ?? 1000, reason ?? ''); } catch {}
+    // 1005 (the client closed without a status) and 1006 (it dropped) are
+    // report-only codes no frame may carry, and Bun throws when asked to send
+    // them. That throw used to be swallowed here, which left the upstream, the
+    // guest socket and the app's session behind it open for good: an app that
+    // keeps per-connection state (a CDP session) then waits on a client that left.
+    const sendable = code !== undefined && code !== 1005 && code !== 1006;
+    try { sendable ? upstream.close(code, reason ?? '') : upstream.close(); } catch {}
   }
 }
 

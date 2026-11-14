@@ -1,0 +1,186 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "cm-links-admin",
+  "pr": 3301,
+  "commit": "2a247e14e76fdd434b73020796ef4db50c8bd199",
+  "claim": "Admins create QR card links in /_admin and every open is stored server-side per card: 1 record per open, at most 5 per card per minute, with no IP or User-Agent.",
+  "metrics": [
+    {
+      "name": "admin-made card ids that open on platinum.dev/cm (HTTP 200)",
+      "unit": "ids",
+      "before": 0,
+      "after": 1,
+      "n": 1,
+      "where": "local",
+      "source": "before: test/cm-page.test.mjs against the page.tsx of #3246 (8a64d4d5a) renders the admin-made id k7m2qx as notFound; after: next build + next start on this head with NEXT_PUBLIC_API_ORIGIN at a local API (bun src/server.ts, Postgres 16), POST /internal/admin/card-links made 8uxphe, curl -A iPhone /cm/8uxphe -> 200"
+    },
+    {
+      "name": "server-side scan records per person opening an admin-made card (iPhone UA)",
+      "unit": "records",
+      "before": 0,
+      "after": 1,
+      "n": 3,
+      "where": "local",
+      "source": "same servers: three curl opens of /cm/8uxphe with x-vercel-ip-city Berlin, x-vercel-ip-country DE; psql: 3 card_link_scans rows (open, iPhone, Berlin, DE) and card_links.scan_count 3; before this PR no table or route exists"
+    },
+    {
+      "name": "signed-out card read GET /v1/public/card-links/gs9yr6",
+      "unit": "HTTP status",
+      "before": 401,
+      "after": 200,
+      "n_before": 2,
+      "n_after": 1,
+      "where_before": "prod",
+      "where_after": "local",
+      "source": "before: curl https://api.platinum.dev and https://api-dev.platinum.dev /v1/public/card-links/gs9yr6 -> 401 both (no route, the /v1 auth gate answers); after: the local API at this head after the import -> 200 with exactly label, offer, subject, body"
+    },
+    {
+      "name": "printed card ids listed in the admin view after the import",
+      "unit": "ids",
+      "before": 0,
+      "after": 40,
+      "n": 2,
+      "where": "local",
+      "source": "printedImport() from apps/web/lib/card-links-admin.ts posted twice to POST /internal/admin/card-links/import on the local API: first run imported 40, existing 0; second run imported 0, existing 40"
+    },
+    {
+      "name": "scan records kept from 10 racing scans to one card within one minute",
+      "unit": "records",
+      "before": 10,
+      "after": 5,
+      "n": 10,
+      "where": "local",
+      "source": "apps/api/src/api/cardLinksAdmin.int.test.ts 'a card records at most 5 scans a minute, even when they race' on Postgres 16: with the cap clause removed from the UPDATE it saw Received 10; with it, 5 recorded and 5 capped"
+    },
+    {
+      "name": "choices on the card page with CM_BOOKING_URL set",
+      "unit": "links",
+      "before": 2,
+      "after": 3,
+      "n": 2,
+      "where": "local",
+      "source": "next start without and with CM_BOOKING_URL=https://calendly.com/platinum-dev/intro, curl /cm/gs9yr6 and /cm/8uxphe: unset shows Start on your own + Or reply to us; set shows Book a call (href ...intro?utm_content=cm_8uxphe) + Email us + Start on your own"
+    },
+    {
+      "name": "choice records per click on the booking page",
+      "unit": "records",
+      "before": 0,
+      "after": 1,
+      "n": 2,
+      "where": "local",
+      "source": "curl -X POST --data book /cm/8uxphe/choice and --data email /cm/gs9yr6/choice on the CM_BOOKING_URL server: 204 each in 26 ms, then card_link_scans rows book and email; scan_count unchanged (choices are not opens)"
+    },
+    {
+      "name": "signed-out card read and scan record latency, local API",
+      "unit": "ms",
+      "after": 2.0,
+      "n": 2,
+      "where": "local",
+      "source": "verify/giga web.card_links_admin_scan run by core.run_check against bun src/server.ts on 127.0.0.1:38123: card_link_read_ms 1.3, card_link_scan_ms 2.0"
+    }
+  ],
+  "tests": [
+    {
+      "id": "verify/giga/checks_card_links.py::web.card_links_admin_scan",
+      "kind": "giga",
+      "command": "cd verify/giga && python3 -m unittest test_card_links; live: core.run_check(REGISTRY['web.card_links_admin_scan'], Target(api=http://127.0.0.1:38123, meta.admin_key_file), ...) against bun src/server.ts at this head",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "on prod and Dev today GET /v1/public/card-links/gs9yr6 answers 401 (no route), which the check fails on; at this head on the local API: pass with card_link_read_ms 1.3, card_link_scan_ms 2.0"
+    },
+    {
+      "id": "verify/giga/checks_card_links.py::web.card_links_public_contract",
+      "kind": "giga",
+      "command": "same driver, check web.card_links_public_contract (read-only, safe on prod)",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "prod and Dev answer 401 for an unknown card id where the check wants 404; at this head on the local API: pass"
+    },
+    {
+      "id": "apps/api/src/api/cardLinksAdmin.int.test.ts::a card records at most 5 scans a minute, even when they race",
+      "kind": "integration",
+      "command": "cd apps/api && DATABASE_URL=postgres://...@127.0.0.1:55432/platinum_test bunx bun@1.4.2 test src/api/cardLinksAdmin.int.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with the scan_window clause removed from the UPDATE, 10 racing scans recorded 10: Expected 5, Received 10"
+    },
+    {
+      "id": "apps/web/test/cm-page.test.mjs",
+      "kind": "unit",
+      "command": "cd apps/web && bun test test/cm-page.test.mjs",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with the page.tsx of #3246 (8a64d4d5a) 4 of 9 fail: no Book a call with CM_BOOKING_URL set, the admin-made card k7m2qx is a 404, the API text is ignored, and the bot test 404s"
+    },
+    {
+      "id": "apps/api/src/cardLinks.test.ts",
+      "kind": "unit",
+      "command": "cd apps/api && bunx bun@1.4.2 test src/cardLinks.test.ts",
+      "result": "pass",
+      "fails_without_change": false
+    },
+    {
+      "id": "apps/web/test/admin-card-links.test.mjs",
+      "kind": "unit",
+      "command": "cd apps/web && bun test test/admin-card-links.test.mjs",
+      "result": "pass",
+      "fails_without_change": false
+    },
+    {
+      "id": "apps/web/test/cm-links.test.ts and apps/web/test/cm-scan.test.ts (unchanged, from #3246)",
+      "kind": "unit",
+      "command": "cd apps/web && bun test test/cm-links.test.ts test/cm-scan.test.ts",
+      "result": "pass",
+      "fails_without_change": false
+    },
+    {
+      "id": "verify/giga/checks_web_cm.py::web.cm_qr_link",
+      "kind": "giga",
+      "command": "cd verify/giga && python3 -m unittest test_web_cm",
+      "result": "pass",
+      "fails_without_change": false
+    }
+  ],
+  "eval": [
+    {
+      "kind": "giga",
+      "commit": "2a247e14e76fdd434b73020796ef4db50c8bd199",
+      "result": "pass",
+      "detail": "web.card_links_public_contract and web.card_links_admin_scan pass against the API at this head (bun 1.4.2 src/server.ts, Postgres 16, both migration lanes applied)",
+      "source": "core.run_check driver in the session scratchpad against http://127.0.0.1:38123 (measured on 7e7769bd3 before the rebase onto main; 2a247e14e is the same change rebased onto main after #3329. After the rebase: api tsc --noEmit 0 errors, card link tests 8/8, web 302/302 on the PR head.)"
+    },
+    {
+      "kind": "ci",
+      "commit": "2a247e14e76fdd434b73020796ef4db50c8bd199",
+      "result": "pass",
+      "detail": "api: tsc --noEmit 0 errors; card link + ownership + audit-coverage + schema-columns tests 33/33; full api-unit, 565 files: 6878 pass, 1 fail (db/connectTimeoutRetry, which imports nothing this PR touches and fails alone on this box). web: bun test test 300/300, tsc 0 errors, eslint clean, next build ok. giga discovery 729/729",
+      "source": "bun 1.4.2 scripts/test-files.sh (565 files, 6 at a time); bun 1.3.14 in apps/web; python3 unittest discover verify/giga (measured on 7e7769bd3 before the rebase onto main; 2a247e14e is the same change rebased onto main after #3329. After the rebase: api tsc --noEmit 0 errors, card link tests 8/8, web 302/302 on the PR head.)"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "the two card link giga checks on the PR lane and on Dev",
+      "why": "the PR is a draft stacked on #3246, so the lane does not roll it; the checks run on the lane once it leaves draft, and on every release gate after merge"
+    },
+    {
+      "what": "pre-prod gate run on this commit",
+      "why": "stacked draft; the gate runs on the release candidate that carries it"
+    },
+    {
+      "what": "a real Calendly booking and a real Slack line from production",
+      "why": "CM_BOOKING_URL and CM_SCAN_WEBHOOK_URL are not set on any deployment yet; the owner sets them"
+    },
+    {
+      "what": "scan records from printed cards on prod",
+      "why": "they start once the owner runs the import on prod after deploy; until then printed cards render from the table and are not recorded"
+    }
+  ],
+  "rollback": "Revert the squash commit: /cm falls back to the printed table, the admin tab disappears, and migration 0187 leaves two unused tables (drop them in a later migration if wanted). CM_BOOKING_URL unset restores the old page alone.",
+  "links": [
+    "apps/api/src/api/cardLinksAdmin.ts",
+    "apps/api/drizzle/migrations/0186_card_links.sql",
+    "apps/web/app/cm/[id]/page.tsx",
+    "apps/web/app/admin/admin-card-links.tsx",
+    "verify/giga/checks_card_links.py"
+  ]
+}
