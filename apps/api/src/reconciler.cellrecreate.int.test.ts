@@ -24,6 +24,7 @@ import { makeOrg, makeTemplate, makeHost, makeSandbox, cleanupOrg } from './test
 let pg: ReturnType<typeof postgres> | null = null;
 let ORG = '', TPL = '', DEAD = '', FLEET = '', OTHER = '', SIBLING = '', REAPED = '', LONE = '';
 let RETIRED_TPL = '', RUNNER = '', ON_RETIRED = '';
+const REAPED_ENV = { SHOP_API_URL: 'https://shop.example/api', SHOP_MODE: 'live' };
 
 const readyHost = (id: string, ramTotal: number, ramAllocated: number) => pg!`
   UPDATE hosts SET cpu_total = 40, ram_total_mb = ${ramTotal}, disk_total_gb = 500,
@@ -53,6 +54,7 @@ beforeAll(async () => {
   await pg`UPDATE sandboxes SET worker = 'shop', ram_mb = 2048 WHERE id = ${SIBLING}`;
   REAPED = await makeSandbox(pg, { orgId: ORG, templateId: TPL, hostId: DEAD }, { runtime: 'cell' });
   await reap(REAPED, 'shop');
+  await pg`UPDATE sandboxes SET env_vars = ${pg.json(REAPED_ENV)} WHERE id = ${REAPED}`;
   LONE = await makeSandbox(pg, { orgId: ORG, templateId: TPL, hostId: DEAD }, { runtime: 'cell' });
   await reap(LONE, 'solo');
 
@@ -115,4 +117,16 @@ dbTest('a cell on a retired runner is recreated from the current one, and its ro
   expect(cmd?.payload?.templateId).toBe(RUNNER);
   expect(cmd?.payload?.rootfsPath).toBe('/var/platinum/data/templates/pt-celld/rootfs.ext4');
   expect(cmd?.payload?.worker).toBe('retired');
+});
+
+// The recreate used to send `envVars: {}`: the cell came back after host loss
+// with none of the env its owner set. It now sends a reference, and the poll
+// fills it from the row at delivery — checked here the way the host receives it.
+dbTest('a recreated cell boots with its own env, delivered from its row', async () => {
+  const cmd = await createCommand(REAPED);
+  const { ENV_BY_REF_KEY, attachEnvByRef } = await import('./hostCommandEnv');
+  expect(cmd?.payload?.[ENV_BY_REF_KEY], 'the env travels by reference').toBe(1);
+  const [delivered] = await attachEnvByRef([{ sandbox_id: REAPED, payload: cmd!.payload }]);
+  expect(delivered.payload.envVars).toEqual(REAPED_ENV);
+  expect(delivered.payload[ENV_BY_REF_KEY]).toBeUndefined();
 });

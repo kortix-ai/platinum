@@ -45,6 +45,7 @@ import { myDatacenters, normalizeToPublicRegion } from './regions';
 import { pingInvm, hasInFlightExec, type PingResult } from './invmAgent';
 import { BACKUP_ELIGIBLE_RUNTIMES } from './runtimes';
 import { TEMPLATE_RECOVERABLE_RUNTIMES } from './cellStorage';
+import { ENV_BY_REF_KEY } from './hostCommandEnv';
 import { BUILDER_ORG_ID, inflightBuilders } from './seedBaker';
 import { releaseCapacity, requiredSecretPolicyVForSandbox } from './scheduler';
 import { poolPlacementForSandbox, poolTiers } from './hostPools';
@@ -4521,7 +4522,13 @@ export async function recreateHostManagedReaped(): Promise<void> {
             kernelPath: boot.kernelPath ?? undefined,
             rootfsPath: boot.rootfsPath ?? undefined,
             templateId: boot.id,
-            envVars: {},
+            // The cell's env, read from its row when the poll delivers this
+            // command (hostCommandEnv.ts attachEnvByRef), not copied here. It
+            // was `envVars: {}`: a cell brought back after host loss booted
+            // with none of what its owner set — the same "came back
+            // unconfigured" a resume had before #1214. A reference also keeps a
+            // big env out of this transaction and out of host_commands.
+            [ENV_BY_REF_KEY]: 1,
             // The fields the host needs to mint this sandbox's storage
             // identity. orgId and worker come from the ROW, never from anything
             // a caller supplied, so nothing can move the prefix. The WORKER is

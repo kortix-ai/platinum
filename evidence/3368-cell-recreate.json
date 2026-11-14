@@ -32,6 +32,15 @@
       "where_before": "dev",
       "where_after": "local",
       "source": "before: GIGA_TARGETS=scratch giga-targets.json (dev) python3 verify/giga/giga.py run --target dev --check workers.cell_recreate_contract, run 20261114T140310-772def on Dev (main, no route): FAIL, unknown id -> 404 code='not_found'. after: the same refusals asserted at the route by the integration test"
+    },
+    {
+      "name": "failing tests in reconciler.cellrecreate.int.test.ts (host-loss recreate)",
+      "unit": "tests",
+      "before": 2,
+      "after": 0,
+      "n": 4,
+      "where": "local",
+      "source": "cd apps/api && bun --no-env-file test src/reconciler.cellrecreate.int.test.ts on a migrated postgres:16, before = main's apps/api/src/reconciler.ts swapped in: the retired-runner case and the env case fail"
     }
   ],
   "tests": [
@@ -73,6 +82,14 @@
       "command": "cd apps/api && bun test src/dbEgress.guard.test.ts",
       "result": "pass",
       "fails_without_change": false
+    },
+    {
+      "id": "apps/api/src/reconciler.cellrecreate.int.test.ts::a recreated cell boots with its own env, delivered from its row",
+      "kind": "integration",
+      "command": "cd apps/api && bun test src/reconciler.cellrecreate.int.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "main's reconciler sends envVars: {} in the host-loss recreate, so the command carries no env reference and attachEnvByRef delivers an empty env: Expected 1, Received undefined. With the change the host receives the row's env."
     }
   ],
   "eval": [
