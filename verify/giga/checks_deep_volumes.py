@@ -264,6 +264,81 @@ def _crud(ctx, vols):
     raise_bad(bad)
 
 
+@check("volume.deep.create_refused_leaves_nothing", "volume", needs=("fleet",))
+def create_refused_leaves_nothing(ctx):
+    """A refused create leaves no volume behind. Always: a create onto a name the org already uses
+    is refused 409 volume_exists, alone and ten at once, and used_volumes does not move. When the
+    org is within 3 volumes of its limit, also: a create past max_volumes is refused 403
+    quota_exceeded (limit volumes), alone and ten at once, with no volume left behind. Metric
+    quota_path_exercised says whether the quota half ran (1) or the org was too far from its limit
+    (0); the check never skips on it. Times a create that lands and each refusal."""
+    with _VOL:
+        vols = Vols(ctx)
+        try:
+            _create_refused(ctx, vols)
+        finally:
+            vols.cleanup()
+
+
+def _create_refused(ctx, vols):
+    bad = []
+
+    def limits():
+        code, lim, _ = ctx.req("GET", "/v1/volumes/limits")
+        if code != 200:
+            raise Fail(f"GET /v1/volumes/limits -> {code}: {str(lim)[:120]}")
+        return (lim or {}).get("max_volumes"), (lim or {}).get("used_volumes")
+
+    def create(name):
+        t = clock()
+        c, body, _ = ctx.req("POST", "/v1/volumes", {"name": name}, retry_503=False)
+        return c, body, (clock() - t) * 1000
+
+    t0 = clock()
+    taken, _ = vols.make("cr")
+    ctx.time("volume_create_landed", (clock() - t0) * 1000)
+    mx, used = limits()
+    code, b, ms = create(taken)
+    ctx.time("volume_create_refused_taken_name", ms)
+    err_ok(bad, "create onto a taken name", code, b, {409}, {"volume_exists"})
+    with cf.ThreadPoolExecutor(10) as ex:
+        for code, b, ms in ex.map(create, [taken] * 10):
+            ctx.time("volume_create_refused_taken_name_parallel", ms)
+            err_ok(bad, "one of ten parallel creates onto a taken name", code, b, {409}, {"volume_exists"})
+            if code == 201:
+                vols.names.append((b or {}).get("id"))
+    if limits()[1] != used:
+        bad.append(f"used_volumes moved from {used} after creates onto a taken name were refused")
+
+    if not (isinstance(mx, int) and isinstance(used, int)) or not 0 <= mx - used <= 3:
+        ctx.metric("quota_path_exercised", 0)
+        ctx.note(f"quota path not exercised: the org is not within 3 volumes of its limit (max {mx}, used {used})")
+        raise_bad(bad)
+        return
+    ctx.metric("quota_path_exercised", 1)
+    for _ in range(mx - used):
+        vols.make("cr-fill")
+    over = [f"giga-cr-over-{i}-{uuid.uuid4().hex[:6]}" for i in range(11)]
+    code, b, ms = create(over[0])
+    ctx.time("volume_create_refused_quota", ms)
+    err_ok(bad, f"create past max_volumes={mx}", code, b, {403}, {"quota_exceeded"})
+    if code == 403 and (b or {}).get("limit") != "volumes":
+        bad.append(f"quota_exceeded names limit={(b or {}).get('limit')!r}, not 'volumes'")
+    with cf.ThreadPoolExecutor(10) as ex:
+        for code, b, ms in ex.map(create, over[1:]):
+            ctx.time("volume_create_refused_quota_parallel", ms)
+            err_ok(bad, "one of ten parallel creates past the limit", code, b, {403}, {"quota_exceeded"})
+            if code == 201:
+                vols.names.append((b or {}).get("id"))
+    code, page, _ = ctx.req("GET", "/v1/volumes?limit=200")
+    left = [x.get("name") for x in (page or {}).get("volumes") or [] if str(x.get("name", "")).startswith("giga-cr-over-")]
+    if left:
+        bad.append(f"refused creates left volumes behind: {left[:3]}")
+    if limits()[1] != mx:
+        bad.append(f"used_volumes is not {mx} after the refusals past the limit")
+    raise_bad(bad)
+
+
 @check("volume.deep.files_api_matrix", "volume", needs=("fleet",))
 def files_api(ctx):
     """Files API with no sandbox: binary PUT (201 contract, ETag) and byte-exact GET, ranges (206,

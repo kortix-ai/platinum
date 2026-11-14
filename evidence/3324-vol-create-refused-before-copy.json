@@ -41,9 +41,9 @@
       "fails_without_change": false
     },
     {
-      "id": "verify/giga/checks_deep_volumes.py::volume.deep.crud_contract_quota_errors",
+      "id": "verify/giga/checks_deep_volumes.py::volume.deep.create_refused_leaves_nothing",
       "kind": "giga",
-      "command": "python3 verify/giga/giga.py run --check volume.deep.crud_contract_quota_errors --parallel 1 (the PR's load-lane dynamic test, Benchmaxxer / dynamic)",
+      "command": "python3 verify/giga/giga.py run --check volume.deep.create_refused_leaves_nothing --parallel 1 (the PR's load-lane dynamic test, Benchmaxxer / dynamic); metric quota_path_exercised says whether the quota half ran",
       "result": "not_run",
       "fails_without_change": false
     }
@@ -59,7 +59,7 @@
   ],
   "not_measured": [
     {
-      "what": "giga check verify/giga/checks_deep_volumes.py::volume.deep.crud_contract_quota_errors (create past max_volumes is 403 quota_exceeded, limit volumes) on the test rig",
+      "what": "giga check verify/giga/checks_deep_volumes.py::volume.deep.create_refused_leaves_nothing on the load lane (taken name always; quota only within 3 of the limit)",
       "why": "It runs on the load lane against this PR's head (Benchmaxxer / dynamic); its pass is recorded here only once that run has passed."
     },
     {
@@ -70,6 +70,7 @@
   "rollback": "Revert the PR; no schema or configuration change.",
   "links": [
     "apps/api/src/vol/service.ts",
-    "apps/api/src/vol/createRefusalOrder.int.test.ts"
+    "apps/api/src/vol/createRefusalOrder.int.test.ts",
+    "verify/giga/checks_deep_volumes.py"
   ]
 }
