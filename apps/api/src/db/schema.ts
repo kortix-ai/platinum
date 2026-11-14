@@ -1862,6 +1862,11 @@ export const volumeMounts = pgTable('volume_mounts', {
   // its commits only fast-forward the head on its host and generation, and a
   // start waits for its last session's writes (vol/rootVolume.ts).
   exclusive: boolean('exclusive').notNull().default(false),
+  // The flush level the control plane sent this mount's current generation
+  // ('peer'; NULL: commit). A change to the volume's durability reaches a
+  // running mount only at its next start, so reads report this, not the
+  // setting (vol/mounts.ts mountDurability, recordOpenedDurability).
+  openedDurability: text('opened_durability'),
   generation: integer('generation').notNull().default(1),
   baseCommitId: text('base_commit_id'),
   mountedCommitId: text('mounted_commit_id'),
@@ -4566,6 +4571,54 @@ export const billingPromotionRedemptions = pgTable('billing_promotion_redemption
   // (billing_not_ready) until the four uniques exist and are valid.
 }));
 
+// ── Card links (platinum.dev/cm/<id>) ─────────────────────────────────────
+// One row per QR card an admin made: the short id printed in the QR, what the
+// card's page shows (label, offer, and the drafted reply's subject and body),
+// and how often a person opened it. Written only through the admin surface
+// (api/cardLinksAdmin.ts) and the public scan record, both through dbGlobal.
+// A card is disabled (disabled_at), never deleted: once printed, its id is
+// forever. scan_window_* is the per-id-per-minute cap on scan records
+// (cardLinks.ts SCANS_PER_MINUTE), kept on the row so one UPDATE both checks
+// and counts under the row lock.
+export const cardLinks = pgTable('card_links', {
+  id:              text('id').primaryKey(),
+  label:           text('label').notNull(),
+  offer:           text('offer').notNull(),
+  subject:         text('subject').notNull(),
+  body:            text('body').notNull(),
+  notes:           text('notes'),                       // admin-only, never served publicly
+  enabled:         boolean('enabled').notNull().default(true),
+  createdBy:       text('created_by'),
+  createdAt:       timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
+  disabledAt:      timestamp('disabled_at', { withTimezone: true }),
+  scanCount:       integer('scan_count').notNull().default(0),
+  lastScanAt:      timestamp('last_scan_at', { withTimezone: true }),
+  scanWindowStart: timestamp('scan_window_start', { withTimezone: true }),
+  scanWindowCount: integer('scan_window_count').notNull().default(0),
+}, (t) => ({
+  // 6 characters, a-z and 2-9 without l, o, 0, 1 (apps/web/lib/cm-links.ts CM_ID_RE).
+  idCk: check('card_links_id_ck', sql`${t.id} ~ '^[a-km-np-z2-9]{6}$'`),
+  createdIdx: index('card_links_created_idx').on(t.createdAt.desc()),
+}));
+
+// One row per recorded open of a card's page ('open'), or per choice a person
+// clicked on it ('book' a call, 'email' us, start on their own: 'self'). Coarse
+// on purpose: the device family and Vercel's city/country geo headers. No IP
+// address, no User-Agent string, no cookie, no account. card_links.scan_count
+// counts the opens.
+export const cardLinkScans = pgTable('card_link_scans', {
+  id:        text('id').primaryKey(),                    // ulid
+  linkId:    text('link_id').notNull().references(() => cardLinks.id),
+  scannedAt: timestamp('scanned_at', { withTimezone: true }).defaultNow().notNull(),
+  action:    text('action').notNull().default('open'),
+  device:    text('device').notNull(),
+  city:      text('city'),
+  country:   text('country'),
+}, (t) => ({
+  actionCk: check('card_link_scans_action_ck', sql`${t.action} in ('open', 'book', 'email', 'self')`),
+  linkTimeIdx: index('card_link_scans_link_time_idx').on(t.linkId, t.scannedAt.desc()),
+}));
+
 // ── Automatic tier grants (tierUpgrade.ts) ────────────────────────────────
 // Append-only audit of every automatic tier decision: what the engine moved an
 // org from/to (or, in observe mode, WOULD have moved), the rank of the new tier,
@@ -4678,6 +4731,10 @@ export { apps, appDeployments } from '../apps/schema';
 // EMPTY migration and reports no error at all, so the feature ships with no
 // tables and the first INSERT is the thing that tells you.
 export { orgSecrets, orgSecretVersions, sandboxSecretBindings } from '../orgSecrets/schema';
+
+// Platinum Browsers (flags.browsers_enabled). Same self-contained shape; the
+// re-export is what makes drizzle-kit and the migrator see the table.
+export { browsers } from '../browsers/schema';
 
 // Append-only record of every sandbox tombstone, written by the
 // trg_record_sandbox_deletion TRIGGER (migration 0038) rather than by any code

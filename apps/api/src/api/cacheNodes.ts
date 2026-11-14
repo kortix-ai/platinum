@@ -27,7 +27,7 @@ import { getAdminOrgId, type AuthCtx } from '../auth';
 import { audit } from '../audit';
 import { authCacheKey, evict } from '../authCache';
 import { recordAuthInvalidations } from '../authInvalidation';
-import { clientIpFromHeaders } from '../rateLimit';
+import { clientIp, isInternalIp, isLoopbackIp } from '../rateLimit';
 import { CACHE_GRANT_PURPOSE, cacheGrantPublicKeys } from '../cacheGrant';
 import { cacheNodeDepoolDecision, regionalCacheConfigForHost } from '../cacheTopology';
 import { livesetKey, storedLivesetHeader } from '../cacheLiveset';
@@ -1796,8 +1796,12 @@ export const cacheNodesInternalRoute = new Hono<{ Variables: { auth: AuthCtx } }
     // Unspoofable TCP peer, stamped by Bun.serve at the request entry — see
     // rateLimit.ts. The admin panel shows this next to the reported NICs; a
     // forged inventory body is an admin-steering channel and this is the one
-    // part of it the box cannot lie about.
-    const sourceIp = clientIpFromHeaders(c.req.raw.headers);
+    // part of it the box cannot lie about. A node that reaches the CP directly
+    // over the private network is shown as that peer, never as a forwarded
+    // header it could set; through our same-host proxy (loopback) clientIp
+    // resolves the hop the proxy saw.
+    const peer = c.req.raw.headers.get('x-pt-peer-ip') ?? '';
+    const sourceIp = peer && isInternalIp(peer) && !isLoopbackIp(peer) ? peer : clientIp(c.req.raw.headers);
     const now = new Date();
     const [row] = await db.update(cacheNodeBootstrapTokens).set({
       inventory: body,

@@ -393,8 +393,14 @@ export interface Metrics {
   // second fires for a sampler that is merely dead as well.
   /** Billable candidates as a percentage of one cycle's scan budget. */
   billingSampleCeilingPct: number;
-  /** Age in seconds of the oldest unsettled BILLABLE watermark, either resource. */
+  /** Age in seconds of the oldest unsettled BILLABLE watermark, either resource:
+   *  max(billingUnsettledComputeSec, billingUnsettledStorageSec), set by foldDerived. */
   billingUnsettledSec: number;
+  /** The compute arm: running/stopping boxes with a cpu/ram shape. One index walk, ~60 ms. */
+  billingUnsettledComputeSec: number;
+  /** The storage arm: every box with a disk under flags.bill_storage, archived ones included
+   *  (71,744 rows on prod 2026-11-12, 7.8 s). A SLOW_CHECKS member. */
+  billingUnsettledStorageSec: number;
   /**
    * Seconds since the spend-limit evaluator last completed a full sweep, or 0
    * when it has never run on this fleet (a deployment with no limits set, and
@@ -646,6 +652,9 @@ export interface GatherResult {
   metrics: Metrics;
   failed: CheckKey[];
   total: number;
+  /** SLOW_CHECKS this run did not send because their last good value is fresh (#3290).
+   *  run() fills them from it; they are not failed and not blind. */
+  skipped: CheckKey[];
   cordonedDetail: string;
   /** 'sbx_… (org_…, cause)' for each sandbox in restorableDestroyed. Same role
    *  as cordonedDetail: the page must name what it is talking about. */
@@ -754,6 +763,46 @@ export async function settleChecks<T>(
   return { settled, ms };
 }
 
+/** Metrics computed from other metrics, never queried. Run after gather() and
+ *  again after run() fills checks from their last good values. */
+export function foldDerived(m: Metrics): void {
+  m.billingUnsettledSec = Math.max(m.billingUnsettledComputeSec, m.billingUnsettledStorageSec);
+}
+
+/** Checks too expensive to send every run (kortix-ai/platinum#3290). Measured on
+ *  prod 2026-11-12 (EU, read-only EXPLAIN ANALYZE and the per-check log):
+ *  - billingUnsettledStorageSec: 71,744 open watermarks (70,589 archived boxes)
+ *    joined one by one, 15,129 pages from disk, 7.8 s; 6-14 s per run, 30 s once.
+ *  - billingSampleCeilingPct: 2-11 s. segmentInvariantBreaches: 3-10 s.
+ *  Every 2 min that was 10-25 s of disk reads on the region's database, the one
+ *  whose stall took preview routing down in #3249. Each signal here moves over
+ *  tens of minutes (billing_unsettled_age warns at 15 min, pages at 60 min), so a
+ *  value up to SLOW_CHECK_EVERY_MS old changes no alert's outcome by more than
+ *  that delay. A covering index was rejected: billed_through in an index makes
+ *  every settlement UPDATE non-HOT on the busiest table in the database. */
+export const SLOW_CHECKS = ['billingUnsettledStorageSec', 'billingSampleCeilingPct', 'segmentInvariantBreaches'] as const;
+
+/** A SLOW_CHECKS member is sent when its last good value is at least this old.
+ *  300 s with a 2-min timer sends each one every 3rd run (~6 min). 0 sends them
+ *  every run, as before #3290. */
+export const SLOW_CHECK_EVERY_MS = (() => {
+  const v = Number(process.env.PT_ALERT_SLOW_CHECK_EVERY_SEC ?? 300);
+  return Number.isFinite(v) && v > 0 ? v * 1000 : 0;
+})();
+
+/** Pure. The SLOW_CHECKS whose last good value is younger than everyMs, so this
+ *  run reuses it instead of sending the query. A missing, non-finite or
+ *  future-dated value (clock step) is never reused: that check is sent. */
+export function slowChecksToReuse(last: LastGood, nowMs: number, everyMs: number = SLOW_CHECK_EVERY_MS): CheckKey[] {
+  if (!(everyMs > 0)) return [];
+  return SLOW_CHECKS.filter((k) => {
+    const e = last[k];
+    if (!e || typeof e.v !== 'number' || !Number.isFinite(e.v) || typeof e.at !== 'number') return false;
+    const age = nowMs - e.at;
+    return age >= 0 && age < everyMs;
+  });
+}
+
 /** The `n` slowest checks of a run, slowest first, as 'key=12.3s'. */
 export function slowestChecks(checkMs: Partial<Record<string, number>>, n = 5): string {
   return Object.entries(checkMs)
@@ -764,11 +813,12 @@ export function slowestChecks(checkMs: Partial<Record<string, number>>, n = 5): 
     .join(' ');
 }
 
-export async function gather(sql: postgres.Sql, cfg: Config, budgetMs = CHECK_BUDGET_MS): Promise<GatherResult> {
+export async function gather(sql: postgres.Sql, cfg: Config, budgetMs = CHECK_BUDGET_MS,
+                             reuse: ReadonlySet<string> = new Set()): Promise<GatherResult> {
   // Each check runs independently (allSettled): a single failing query degrades
   // just THAT metric to 0 (logged) instead of silencing every alert for the run
   // — a broken query must never hide an unrelated host_silent critical.
-  const checks: [CheckKey, Promise<{ n: number | string }[]>][] = [
+  const all: [CheckKey, Promise<{ n: number | string }[]>][] = [
     // Only 'provisioning': created_at is the state-entry time for a fresh spawn.
     // 'starting' (resume/resize/unarchive) carries the row's OLD created_at, so
     // keying on it would false-critical every routine resume — excluded.
@@ -1625,15 +1675,14 @@ export async function gather(sql: postgres.Sql, cfg: Config, budgetMs = CHECK_BU
     // THE CONSEQUENCE, and the check that also covers a sampler which is simply
     // not running. MAX(age) rather than MIN(watermark) so one number covers both
     // resources; storage includes 'stopped', which the compute side must not.
-    ['billingUnsettledSec', sql`
-      WITH f AS (
-        SELECT COALESCE(btrim(btrim(COALESCE(value #>> '{}', ''), '"')), 'false') = 'true' AS bill_storage
-          FROM app_config WHERE key = 'flags.bill_storage'
-      )
-      SELECT COALESCE(GREATEST(
-        -- GREATEST with billable_since: settlement bills a sandbox that just
-        -- left a parked state from that instant, so its frozen watermark is not
-        -- a backlog and must not page.
+    // Two checks, so the cheap compute arm runs every time and only the storage
+    // arm is a SLOW_CHECKS member (#3290). foldDerived takes their max as
+    // billingUnsettledSec, which the alert and every reader keep using.
+    // GREATEST with billable_since: settlement bills a sandbox that just
+    // left a parked state from that instant, so its frozen watermark is not
+    // a backlog and must not page.
+    ['billingUnsettledComputeSec', sql`
+      SELECT COALESCE(
         (SELECT EXTRACT(EPOCH FROM (now() - MIN(GREATEST(w.billed_through, COALESCE(s.billable_since, w.billed_through)))))::int
            FROM sandbox_billing_watermark w
            JOIN sandboxes s ON s.id = w.sandbox_id
@@ -1644,8 +1693,15 @@ export async function gather(sql: postgres.Sql, cfg: Config, budgetMs = CHECK_BU
             -- with the pool VM's age on a fleet whose settlement is healthy.
             AND (s.metadata->>'pool')::text IS DISTINCT FROM 'true'
             AND (COALESCE(s.cpu, 0) > 0 OR COALESCE(s.ram_mb, 0) > 0)),
-        -- An archived box is settled every ARCHIVED_SETTLE_SECS, so it is
-        -- credited that long before it counts as behind.
+      0)::int AS n`],
+    // An archived box is settled every ARCHIVED_SETTLE_SECS, so it is
+    // credited that long before it counts as behind.
+    ['billingUnsettledStorageSec', sql`
+      WITH f AS (
+        SELECT COALESCE(btrim(btrim(COALESCE(value #>> '{}', ''), '"')), 'false') = 'true' AS bill_storage
+          FROM app_config WHERE key = 'flags.bill_storage'
+      )
+      SELECT COALESCE(
         (SELECT EXTRACT(EPOCH FROM (now() - MIN(GREATEST(COALESCE(w.storage_billed_through, w.billed_through),
                                                          COALESCE(s.billable_since, w.storage_billed_through, w.billed_through))
                                                 + CASE WHEN s.state = 'archived'
@@ -1656,8 +1712,8 @@ export async function gather(sql: postgres.Sql, cfg: Config, budgetMs = CHECK_BU
           WHERE f.bill_storage AND w.finalized_at IS NULL AND s.deleted_at IS NULL
             AND s.state IN ('running', 'stopping', 'stopped', 'archived')
             AND (s.metadata->>'pool')::text IS DISTINCT FROM 'true'
-            AND COALESCE(s.disk_gb, 0) > 0)
-      ), 0)::int AS n`],
+            AND COALESCE(s.disk_gb, 0) > 0),
+      0)::int AS n`],
     // The evaluator's own heartbeat. 0 when the key has never been written —
     // a fleet with no spend limits configured never runs the sweep's notify
     // half, and that is not an incident.
@@ -1936,7 +1992,7 @@ export async function gather(sql: postgres.Sql, cfg: Config, budgetMs = CHECK_BU
   ];
   // fleetSlots defaults to Infinity (inverted metric): a failed/malformed check
   // must degrade to "no capacity alert", never to a false critical.
-  const m: Metrics = { casSweepStaleSec: 0, stuckProvisioning: 0, stuckStopping: 0, silentHosts: 0, cpSamplerStaleSec: 0, queueBacklog: 0, queueStalled: 0, failedCommands: 0, fullHosts: 0, ourDbConns: 0, hostErrorSpike: 0, cordonedOrDiskCrit: 0, edgeRoutesFromDb: 0, edgeRoutesDead: 0, edgePreviewFailing: 0, diskCritical: 0, recurringFailure: 0, readyHosts: 0, hostVmLoss: 0, userFacingDenials: 0, fleetSlots: Number.POSITIVE_INFINITY, failedBuilds: 0, staleBackups: 0, restorableDestroyed: 0, diskDaysToValve: Number.POSITIVE_INFINITY, cutoverUncoveredRows: 0, cutoverStraddling: 0, segmentInvariantBreaches: 0, writerFenceHits: 0, fenceMissing: 0, billingSampleCeilingPct: 0, billingUnsettledSec: 0, spendGateStaleSec: 0, usageExportRetentionLagSec: 0, usageExportUnprunedAgeSec: 0, volUnflushedStale: 0, volMergeFailed: 0, volMergeBacklogAgeSec: 0, volSweepStaleSec: 0, volSweepStallSec: 0, volSweepVolumes: 0, volSweepPausedSec: 0, volCommitJsonLag: 0, volSweepAborted: 0, volMetaFlushLag: 0, volFastAckPendingStale: 0, volFastAckLost: 0, heavyStalledHosts: 0, casGcStuckHosts: 0, walSlotRetainedMb: 0, walSlotInactiveMin: 0, volLiveSaveStalled: 0, guestUnreachable: 0, chStuckExits: 0, capacityHostsToBuy: 0, capacityCriticalPools: 0, capacityPlanAgeSec: 0 };
+  const m: Metrics = { casSweepStaleSec: 0, stuckProvisioning: 0, stuckStopping: 0, silentHosts: 0, cpSamplerStaleSec: 0, queueBacklog: 0, queueStalled: 0, failedCommands: 0, fullHosts: 0, ourDbConns: 0, hostErrorSpike: 0, cordonedOrDiskCrit: 0, edgeRoutesFromDb: 0, edgeRoutesDead: 0, edgePreviewFailing: 0, diskCritical: 0, recurringFailure: 0, readyHosts: 0, hostVmLoss: 0, userFacingDenials: 0, fleetSlots: Number.POSITIVE_INFINITY, failedBuilds: 0, staleBackups: 0, restorableDestroyed: 0, diskDaysToValve: Number.POSITIVE_INFINITY, cutoverUncoveredRows: 0, cutoverStraddling: 0, segmentInvariantBreaches: 0, writerFenceHits: 0, fenceMissing: 0, billingSampleCeilingPct: 0, billingUnsettledSec: 0, billingUnsettledComputeSec: 0, billingUnsettledStorageSec: 0, spendGateStaleSec: 0, usageExportRetentionLagSec: 0, usageExportUnprunedAgeSec: 0, volUnflushedStale: 0, volMergeFailed: 0, volMergeBacklogAgeSec: 0, volSweepStaleSec: 0, volSweepStallSec: 0, volSweepVolumes: 0, volSweepPausedSec: 0, volCommitJsonLag: 0, volSweepAborted: 0, volMetaFlushLag: 0, volFastAckPendingStale: 0, volFastAckLost: 0, heavyStalledHosts: 0, casGcStuckHosts: 0, walSlotRetainedMb: 0, walSlotInactiveMin: 0, volLiveSaveStalled: 0, guestUnreachable: 0, chStuckExits: 0, capacityHostsToBuy: 0, capacityCriticalPools: 0, capacityPlanAgeSec: 0 };
   let diskDet = '';
   const failed: CheckKey[] = [];
   let detail = '', destroyed = '', staleBk = '', sweepPaused = '', sweepAborted = '', capDetail = '';
@@ -1944,6 +2000,16 @@ export async function gather(sql: postgres.Sql, cfg: Config, budgetMs = CHECK_BU
   // ordering note): a check still unanswered at the deadline is cancelled and
   // counted failed, so the rest of the run still evaluates and delivers. They
   // run CHECK_CONCURRENCY at a time, so one slow check delays only itself (#3290).
+  // A reused SLOW_CHECKS member is built with the rest (construction order is the
+  // test mock's key binding) and then never sent: postgres.js sends a query only
+  // when it is awaited. A plain promise (tests) is marked handled in this tick.
+  const skipped: CheckKey[] = [];
+  const checks = all.filter(([key, q]) => {
+    if (!reuse.has(key)) return true;
+    skipped.push(key);
+    if (typeof (q as any).execute !== 'function') Promise.resolve(q).catch(() => {});
+    return false;
+  });
   const startedAt = Date.now();
   const deadlineAt = startedAt + budgetMs;
   const { settled, ms } = await settleChecks(checks, deadlineAt);
@@ -1981,7 +2047,8 @@ export async function gather(sql: postgres.Sql, cfg: Config, budgetMs = CHECK_BU
       console.error(`[alert-cron] check ${key} failed:`, (r.reason as any)?.message ?? r.reason);
     }
   });
-  return { metrics: m, failed, total: checks.length, cordonedDetail: detail, destroyedDetail: destroyed, staleBackupDetail: staleBk, diskTrendDetail: diskDet, volSweepPausedDetail: sweepPaused, volSweepAbortedDetail: sweepAborted, capacityDetail: capDetail, keys: checks.map((c) => c[0]), checkMs, elapsedMs };
+  foldDerived(m);
+  return { metrics: m, failed, total: all.length, skipped, cordonedDetail: detail, destroyedDetail: destroyed, staleBackupDetail: staleBk, diskTrendDetail: diskDet, volSweepPausedDetail: sweepPaused, volSweepAbortedDetail: sweepAborted, capacityDetail: capDetail, keys: all.map((c) => c[0]), checkMs, elapsedMs };
 }
 
 // Where alert-cron keeps its own bookkeeping, and why it moved.
@@ -3115,7 +3182,12 @@ export async function run(sql: postgres.Sql, cfg: Config, deps: RunDeps): Promis
   } else {
     const adopted = await adoptLegacyAlertState(sql, deps.home ?? alertRegion().home);
     if (adopted.length) console.log(`[alert-cron] adopted legacy alert state from app_config: ${adopted.join(', ')}`);
-    const { metrics, failed, total, cordonedDetail, destroyedDetail, staleBackupDetail, diskTrendDetail, volSweepPausedDetail, volSweepAbortedDetail, capacityDetail, checkMs, elapsedMs } = await gather(sql, cfg);
+    // Read before gather(): it decides which SLOW_CHECKS this run reuses (#3290).
+    // gather() builds and settles its checks in its own tick, so this await sits
+    // outside the ordering constraint above. Unreadable state reuses nothing.
+    const lastGood = await loadLastGood(sql);
+    const reuse = slowChecksToReuse(lastGood, (deps.now ?? (() => new Date()))().getTime());
+    const { metrics, failed, total, skipped, cordonedDetail, destroyedDetail, staleBackupDetail, diskTrendDetail, volSweepPausedDetail, volSweepAbortedDetail, capacityDetail, checkMs, elapsedMs } = await gather(sql, cfg, CHECK_BUDGET_MS, new Set(reuse));
     const slowest = slowestChecks(checkMs);
     // Unconditional, and BEFORE any early return: the anchor has to be written
     // on the very first tick or no slope is ever computable, and it must keep
@@ -3128,7 +3200,7 @@ export async function run(sql: postgres.Sql, cfg: Config, deps: RunDeps): Promis
     console.log(`[alert-cron] metrics=${JSON.stringify(metrics)} failed=${failed.length}/${total}`);
     // Every run, so the next slow query has a name before it blinds anything (#3290).
     console.log(`[alert-cron] checks took ${(elapsedMs / 1000).toFixed(1)} s of ${(CHECK_BUDGET_MS / 1000).toFixed(0)} s, `
-      + `${CHECK_CONCURRENCY} at a time; slowest: ${slowest || 'none'}`);
+      + `${CHECK_CONCURRENCY} at a time, ${skipped.length} slow check(s) reused; slowest: ${slowest || 'none'}`);
     if (failed.length > 0 && !(await probe())) {
       // The DB died / failed over MID-RUN: the checks in flight reject and the
       // ones still waiting are never sent. A count-based "all failed" test would
@@ -3138,10 +3210,14 @@ export async function run(sql: postgres.Sql, cfg: Config, deps: RunDeps): Promis
       const nowMs = (deps.now ?? (() => new Date()))().getTime();
       // A check that did not answer keeps its last good value (bounded), so its
       // alert neither vanishes nor pages again on the next run. See fillFromLastGood.
-      const lastGood = await loadLastGood(sql);
+      const reused = fillFromLastGood(metrics, skipped, lastGood, nowMs);
+      if (reused.length) console.log(`[alert-cron] slow checks not sent, measured every ${SLOW_CHECK_EVERY_MS / 1000} s: `
+        + reused.map((k) => `${k}=${metrics[k as keyof Metrics]} (${Math.round((nowMs - (lastGood[k as keyof Metrics]?.at ?? nowMs)) / 1000)} s old)`).join(', '));
       const filled = fillFromLastGood(metrics, failed, lastGood, nowMs);
       if (filled.length) console.log(`[alert-cron] ${filled.length} check(s) did not answer; their last good value stands in: ${filled.join(', ')}`);
-      await saveLastGood(sql, nextLastGood(metrics, failed, lastGood, nowMs));
+      foldDerived(metrics);
+      // A reused value keeps the time it was measured, or it would never be sent again.
+      await saveLastGood(sql, nextLastGood(metrics, [...failed, ...skipped], lastGood, nowMs));
       const blindStreak = await bumpBlindStreak(sql, failed.length > 0);
       const streak = await bumpFleetStreak(sql, metrics.fleetSlots < cfg.fleetSlotsWarn, cfg);
       const guestDisk = await trackGuestDiskFull(sql, cfg, nowMs);

@@ -11,8 +11,8 @@
 #   1. it exports exactly what the old line loop exported, tricky values included;
 #   2. it leaves IFS (set or unset) and noglob as it found them, so the rest of
 #      pt-init splits and globs as before;
-#   3. it does not read byte by byte: under dash, a 4 MiB env takes under a
-#      quarter of the old loop's time, best of 3 (the old loop itself is ~1:1).
+#   3. it does not read byte by byte: under dash, a 4 MiB env takes under
+#      half the old loop's time, best of 3 (a byte-at-a-time read is ~1:1).
 set -u
 cd "$(dirname "$0")/.."
 fail=0
@@ -108,12 +108,15 @@ if command -v dash >/dev/null 2>&1; then
   # 4 MiB, best of 3 each: at 1 MiB and one sample the new read's fixed cost (dash start, sourcing) was a
   # large part of its ~0.07 s, and a busy CI runner read 0.071 s vs 0.194 s (2.7x, refused) on 2026-11-10
   # (#3224's infra-sh). A byte-at-a-time read scales with the bytes; the fixed cost does not.
+  # Under half, not a quarter: a byte-at-a-time regression reads ~1:1, so half still catches it with room,
+  # while a busy VULCAN runner read 0.170 s vs 0.579 s (0.29, refused at a quarter) on 2026-11-13 and failed
+  # main's Dev deploy of a15b158f9, a change that never touched pt-init.
   for i in 1 2 3 4 5 6 7 8; do printf 'K%s=%s\n' "$i" "$(big 524288 x)"; done > "$WORK/big"
   secs() { local TIMEFORMAT=%R; { time dash -c '. "$1"; _pt_export_env_file "$2"' sh "$WORK/$1.sh" "$WORK/big" >/dev/null 2>&1; } 2>&1; }
   best() { local m="" t; for _ in 1 2 3; do t=$(secs "$1"); m=$(awk -v a="$m" -v b="$t" 'BEGIN { print (a == "" || b < a) ? b : a }'); done; echo "$m"; }
   to=$(best old); tn=$(best new)
-  if awk -v o="$to" -v n="$tn" 'BEGIN { exit !(n * 4 < o) }'; then pass "dash, 4 MiB env: one read ${tn}s vs the old loop ${to}s (best of 3)"
-  else bad "dash, 4 MiB env: ${tn}s is not under a quarter of the old loop's ${to}s, best of 3 (byte-at-a-time read?)"; fi
+  if awk -v o="$to" -v n="$tn" 'BEGIN { exit !(n * 2 < o) }'; then pass "dash, 4 MiB env: one read ${tn}s vs the old loop ${to}s (best of 3)"
+  else bad "dash, 4 MiB env: ${tn}s is not under half the old loop's ${to}s, best of 3 (byte-at-a-time read?)"; fi
 else
   bad "dash not installed: the speed check needs the shell that was slow"
 fi

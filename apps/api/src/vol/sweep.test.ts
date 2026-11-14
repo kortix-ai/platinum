@@ -8,7 +8,7 @@ import { mkdir, mkdtemp, readdir, rm, utimes, writeFile } from 'node:fs/promises
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { attributeUniqueBytes, sweepCandidates, type Listed } from './gc';
-import { MapCache, MAX_RUN_AGE_MS, reapDeadSpills, sweepSharded, trashAction, SweepAbort, type SweepIO, type SweepProgress, type SweepRoot, type SweepVolume } from './sweep';
+import { MapCache, MAX_RUN_AGE_MS, reapDeadSpills, sweepSharded, trashAction, SweepAbort, UNREADABLE_MAX, type SweepIO, type SweepProgress, type SweepRoot, type SweepVolume } from './sweep';
 import { listObjects, type ObjKind, type VolS3 } from './s3';
 
 const H = 3_600_000;
@@ -527,6 +527,20 @@ describe('a spill stops at its disk floor', () => {
     await rm(base, { recursive: true, force: true });
   }, SPILL_TEST_MS);
 
+  // Prod 2026-11-14 03:09: statfs answered slowly under I/O pressure, writes went on meanwhile, and a 4 GiB floor
+  // stopped the spill at 0.3 GiB free on the CP's root disk. Bytes queued since the last read count against it.
+  test('a free-space read that never moves still stops the spill once what it queued since would cross the floor', async () => {
+    let reads = 0;
+    const { got, before, base, attempt } = await run({
+      minFreeBytes: 4 * GiB, freeBytes: async () => { reads++; return 4 * GiB + 2 ** 20; },   // 1 MiB above, never updated
+    });
+    await expect(attempt).rejects.toThrow('estimated: last read less');
+    expect(reads).toBeGreaterThan(0);
+    expect([...got.store.keys()].sort()).toEqual(before);
+    expect(await readdir(base)).toEqual([]);
+    await rm(base, { recursive: true, force: true });
+  }, SPILL_TEST_MS);
+
   test('above the floor a sweep decides what it decided without one', async () => {
     const { got, base, attempt } = await run({ minFreeBytes: GiB, checkBytes: 1, freeBytes: async () => 13 * GiB });
     const out = await attempt;
@@ -581,4 +595,67 @@ describe('a spill stops at its disk floor', () => {
     expect((await attempt).complete).toBe(true);
     await rm(base, { recursive: true, force: true });
   }, SPILL_TEST_MS);
+});
+
+// 2026-11-09 Scaleway lost the bytes of Kortix's idx/d62a460b… (HEAD 25,412 bytes, every GET broke off empty).
+// It was garbage, so the sweep tried to move it to trash every night; CopyObject answered 500 and the org's
+// pass aborted on it, its bill unrefreshed and nothing reclaimed.
+describe('a candidate whose bytes the store lost', () => {
+  const opts = { now: NOW, trashMs: TRASH_MS, shards: 16, shardsPerPass: 4, mapCacheShas: 0, parallel: 1 };
+  const candidatesOf = (base: World) => {
+    const w = clone(base);
+    wholeOrg(w);
+    return keys(base).filter((k) => !k.startsWith('o/trash/') && !w.store.has(k));
+  };
+  const trashOf = (key: string) => {
+    const m = /^o\/(blocks|maps|idx)\/..\/(.+)$/.exec(key)!;
+    return tkey(m[1] as ObjKind, m[2]!);
+  };
+  const losing = (w: World, lost: Set<string>, unreadable?: (k: string) => Promise<boolean>) => {
+    const io = fakeIO(w, { p: null });
+    const copy = io.copy.bind(io);
+    io.copy = async (src: string, dst: string) => {
+      if (lost.has(src)) throw new Error('CopyObject HTTP 500: an unexpected error has occurred');
+      return copy(src, dst);
+    };
+    if (unreadable) io.unreadable = unreadable;
+    return io;
+  };
+
+  test('is left in place and counted, and the rest of the pass and the bill go on', async () => {
+    const base = world(9, 12, 20);
+    const [lost] = candidatesOf(base);
+    expect(lost).toBeDefined();
+    const want = clone(base);
+    const ref = wholeOrg(want);
+    const got = clone(base);
+    const out = await sweepSharded(losing(got, new Set([lost!]), async (k) => k === lost), opts);
+    expect(out.complete).toBe(true);
+    expect(out.unreadable).toBe(1);
+    expect(out.quarantined).toBe(ref.res.quarantined - 1);
+    expect(got.store.has(lost!)).toBe(true);                      // nothing deleted without its copy
+    expect(got.store.has(trashOf(lost!))).toBe(false);
+    expect(keys(got)).toEqual([...keys(want).filter((k) => k !== trashOf(lost!)), lost!].sort());
+    expect(new Map([...out.bill!].filter(([, b]) => b > 0))).toEqual(ref.bill);
+  });
+
+  test('any other copy failure still aborts, and so does an IO that cannot tell', async () => {
+    const base = world(9, 12, 20);
+    const [lost] = candidatesOf(base);
+    for (const unreadable of [async () => false, async () => { throw new Error('HEAD 503'); }, undefined]) {
+      const got = clone(base);
+      await expect(sweepSharded(losing(got, new Set([lost!]), unreadable), opts)).rejects.toThrow('CopyObject HTTP 500');
+      expect(got.store.has(lost!)).toBe(true);
+    }
+  });
+
+  test(`more than UNREADABLE_MAX (${UNREADABLE_MAX}) in one run is the store failing, and aborts`, async () => {
+    const base = world(9, 40, 20);
+    const lost = new Set(candidatesOf(base).slice(0, UNREADABLE_MAX + 1));
+    expect(lost.size).toBe(UNREADABLE_MAX + 1);
+    const got = clone(base);
+    await expect(sweepSharded(losing(got, lost, async (k) => lost.has(k)), { ...opts, shards: 1, shardsPerPass: 1 }))
+      .rejects.toThrow('the object store, not one object');
+    for (const k of lost) expect(got.store.has(k)).toBe(true);
+  });
 });

@@ -102,12 +102,14 @@ export function __resetStaleGateWarnings(): void { lastWarnAt.clear(); }
  *   sandboxes/:id/expose/revoke        revoke a leaked preview token
  *   sandboxes/sweep-failed             bulk delete of failed sandboxes
  *   apps/:id/stop                      stops the app's VM (native /stop)
+ *   browsers/:id/pause                 pauses the browser's sandbox; compute billing ends
  *   templates/:id/cancel               kills an in-flight build
  */
 const SPEND_REDUCING_WRITE_RE = new RegExp('^/v1/(?:' + [
   'sandboxes/[^/%]+/(?:stop|pause|archive|expose/revoke|processes/[^/%]+/signal)',
   'sandboxes/sweep-failed',
   'apps/[^/%]+/stop',
+  'browsers/[^/%]+/pause',
   'templates/[^/%]+/cancel',
 ].join('|') + ')$');
 

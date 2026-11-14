@@ -16,7 +16,7 @@ func TestCellIsRecognisedByItsStorageIdentity(t *testing.T) {
 	if isCellSandbox("sbx_NOT_A_CELL") {
 		t.Fatal("a sandbox with no cell identity must not be treated as a cell")
 	}
-	id, err := mintCellS3Identity("sbx_CELL_STOP", "org_test", "10.42.9.9")
+	id, err := mintCellS3Identity("sbx_CELL_STOP", "org_test", testCellWorker, "10.42.9.9")
 	if err != nil {
 		t.Fatalf("mint: %v", err)
 	}
