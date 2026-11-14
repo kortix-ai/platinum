@@ -54,8 +54,14 @@ def node_share_replaced_file_never_estale(ctx):
             ctx.exec(b, f"cat > /tmp/r.py <<'PYEOF'\n{READER}\nPYEOF")
             p = f"{MOUNT}/replaced"
             ctx.exec(a, f"printf 'version 000000\\n' > {p}")
-            ctx.exec(b, f"nohup python3 /tmp/r.py {p} /tmp/r.json >/dev/null 2>&1 &")
-            ctx.exec(a, f"nohup python3 /tmp/w.py {p} >/dev/null 2>&1 &")
+            # Managed processes, not `nohup ... &` inside an exec: an exec's children end when it
+            # returns, so neither loop ran and /tmp/r.json never appeared (lane run 2026-11-14
+            # 04:37: "the reader's result not reached in 40s (last=None)"). Same trap as
+            # checks_deep_volumes' live-convert writer.
+            for sid, cmd in ((b, ["python3", "/tmp/r.py", p, "/tmp/r.json"]), (a, ["python3", "/tmp/w.py", p])):
+                code, body, _ = ctx.req("POST", f"/v1/sandboxes/{sid}/processes", {"cmd": cmd}, timeout=60)
+                if code not in (200, 201):
+                    raise Fail(f"start {cmd[1]} in {sid} -> {code}: {str(body)[:160]}")
             res = g.until(lambda: json.loads(ctx.exec(b, "cat /tmp/r.json 2>/dev/null || true", check_rc=False)[0] or "null"),
                           40, 1, "the reader's result")
             ctx.note(json.dumps(res))
