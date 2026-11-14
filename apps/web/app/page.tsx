@@ -122,9 +122,6 @@ export default async function Home() {
             <a id="hero-cta-primary" href="/dashboard#login" className="pt-cta-quiet" style={{ whiteSpace: 'nowrap' }}>
               Get Started <span style={{ marginLeft: 5 }}>→</span>
             </a>
-            {/* probe-managed CTA swap target — kept hidden so the probe's
-                classList toggle has something to grab without changing layout. */}
-            <a id="hero-signup" href="/dashboard#signup" className="hidden" />
           </div>
           <div className="flex items-center gap-4" style={{ minWidth: 0 }}>
             <JourneyQuote />

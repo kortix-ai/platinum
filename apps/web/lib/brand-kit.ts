@@ -82,7 +82,7 @@ export const SCALE_ROLES: Record<string, string> = {
   '--pt-300': 'Body copy, descriptions',
   '--pt-400': 'Secondary text, quiet links',
   '--pt-500': 'Labels, muted code: the dimmest text',
-  '--pt-600': 'Units and chevrons beside a value. Not for sentences',
+  '--pt-600': 'Control borders and chevrons. Never text',
   '--pt-700': 'Underlines and list markers',
   '--pt-800': 'Hairline borders',
   '--pt-850': 'Row rules',

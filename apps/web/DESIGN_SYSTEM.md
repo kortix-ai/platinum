@@ -42,10 +42,12 @@ CSS custom properties on `.landing-root`; the light theme is `[data-pt-theme='li
   hex: `lib/brand-kit.ts` `parseLandingTokens()` computes the real cascade, and `/design-system` shows it.
 - Roles (`lib/brand-kit.ts` `SCALE_ROLES`): 50 hover on brightest · 100 headlines, primary fill, active ·
   200 primary text · 300 body copy · 400 secondary text, quiet links · 500 labels, muted code, the dimmest text ·
-  600 units and chevrons beside a value · 700 underlines, list markers · 800 hairline borders · 850 row rules ·
+  600 control borders and chevrons, never text · 700 underlines, list markers · 800 hairline borders · 850 row rules ·
   900 raised surface · 950 page background.
-- Text contrast: a sentence needs 4.5:1 on `--pt-950`. `--pt-500` is the dimmest tone that passes in both themes
-  (8.0 dark, 8.4 light); `--pt-600` is 3.1 / 2.7 and `--pt-700` 1.8 / 1.7, so neither sets a sentence.
+- Text contrast: every word needs 4.5:1 on `--pt-950`, units, labels and buttons included (WCAG 1.4.3 has no
+  exception for short text). `--pt-500` is the dimmest tone that passes in both themes (8.0 dark, 8.4 light);
+  `--pt-600` is 3.1 / 2.7 and `--pt-700` 1.8 / 1.7, so neither sets text. `test/brand-kit.test.ts` fails on a
+  new landing rule or legal-shell style that sets text in either.
   `textContrast()` in `lib/brand-kit.ts` computes these from the CSS and `/design-system` prints them per value.
 - Brand colours outside the scale: ink `#0a0a0a` and paper `#fafafb` (logo fills only); the violet field
   `#6e5ac4 → #352766 → #15102a` on `#0a0a0c` (`VIOLET_FIELD`, the landing pane's GrainGradient, brand art only);

@@ -290,9 +290,9 @@ export default async function DesignSystemPage() {
 
             <h3 className="pt-ds-h3">Interface scale</h3>
             <p className="pt-ds-hint pt-ds-cr-note">
-              The figure after each value is its contrast with the page, {'--pt-950'}, in that theme. A sentence needs {TEXT_CONTRAST}:1.
+              The figure after each value is its contrast with the page, {'--pt-950'}, in that theme. Text needs {TEXT_CONTRAST}:1, a unit or a label as much as a sentence.
               {cr.dimmest ? <> <code>{cr.dimmest}</code> is the dimmest tone for text.</> : null}
-              {cr.next ? <> <code>{cr.next}</code> ({fmt(cr.ratio('dark', cr.next))}:1 dark, {fmt(cr.ratio('light', cr.next))}:1 light) marks a number it sits beside, never a sentence.</> : null}
+              {cr.next ? <> <code>{cr.next}</code> ({fmt(cr.ratio('dark', cr.next))}:1 dark, {fmt(cr.ratio('light', cr.next))}:1 light) and below draw borders and marks, never words.</> : null}
             </p>
             <div className="pt-ds-scale" role="table" aria-label="Interface color tokens">
               <div className="pt-ds-scale-head" role="row"><span role="columnheader">Token</span><span role="columnheader" className="role-h">Use</span><span role="columnheader">Dark</span><span role="columnheader">Light</span></div>
