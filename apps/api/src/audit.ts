@@ -201,16 +201,26 @@ export async function auditRaw(row: AuditRow, opts?: { sync?: boolean }): Promis
  * cannot authorize this row. The same row ID is used by the idempotent fallback.
  * This never buffers and is only completed by the route AFTER creation commits. */
 export function createAuditTail(c: any, resourceId: string) {
+  return lifecycleAuditTail(c, resourceId, 'sandbox.create');
+}
+
+/** DELETE uses the identical post-COMMIT event contract, outside its independent
+ * financial transaction so either tail can fail without erasing the other. */
+export function deleteAuditTail(c: any, resourceId: string) {
+  return lifecycleAuditTail(c, resourceId, 'sandbox.delete', sql`nullif(current_setting('pt.delete_terminal_facts',true),'')::jsonb->>'id'=${resourceId}`);
+}
+
+function lifecycleAuditTail(c: any, resourceId: string, action: string, admitted = sql`true`) {
   const auth = c.get('auth') as AuthCtx;
   const actor = ctxActor(c);
   const row = toInsert({
-    orgId: auth.orgId, apiKeyId: auth.apiKeyId, action: 'sandbox.create',
+    orgId: auth.orgId, apiKeyId: auth.apiKeyId, action,
     resourceType: 'sandbox', resourceId, status: 'ok',
     metadata: auth.impersonatedBy ? { impersonated_by: auth.impersonatedBy } : {},
     ip: actor.ip, actorUserId: actor.actorUserId, actorType: actor.actorType, source: actor.source,
   });
   const token = crypto.randomUUID();
-  const guard = sql`current_setting('pt.committed_audit', true) = ${token}`;
+  const guard = sql`current_setting('pt.committed_audit', true) = ${token} AND ${admitted}`;
   const query = GLOBAL_DB_IS_SEPARATE
     ? sql`INSERT INTO ${auditOutbox} (id, payload)
         SELECT ${row.id}, ${JSON.stringify(row)}::jsonb WHERE ${guard}
