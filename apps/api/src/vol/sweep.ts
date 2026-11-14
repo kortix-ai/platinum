@@ -856,6 +856,14 @@ class SpillFloor {
   private readonly free: (dir: string) => Promise<number>;
   /** Bytes queued for the disk, over every spill sharing this floor. */
   total = 0;
+  /**
+   * The last free space read, and `total` when that read started. Bytes queued
+   * since count against it until the next read: prod 2026-11-14 03:09, statfs
+   * answered slowly under I/O pressure while writes went on, and a 4 GiB floor
+   * stopped the spill at 0.3 GiB free on the CP's root disk.
+   */
+  private observedFree: number | null = null;
+  private observedAt = 0;
   constructor(readonly dir: string, o: SpillDiskOpts = {}) {
     this.min = o.minFreeBytes ?? SPILL_MIN_FREE_BYTES;
     this.every = o.checkBytes ?? SPILL_FLOOR_CHECK_BYTES;
@@ -863,7 +871,9 @@ class SpillFloor {
   }
   /** Throws when the disk is under the floor. Free space it cannot read is no stop: ENOSPC still is. */
   async check(): Promise<void> {
+    const at = this.total;
     const free = await this.free(this.dir).catch(() => Infinity);
+    if (Number.isFinite(free)) { this.observedFree = free; this.observedAt = at; }
     if (free < this.min) {
       const gib = (n: number) => (n / 2 ** 30).toFixed(1);
       this.stop = new SweepAbort(`spill stopped at the disk floor: ${gib(free)} GiB free on ${this.dir}, floor ${gib(this.min)} GiB`);
@@ -875,6 +885,12 @@ class SpillFloor {
     if (this.stop) throw this.stop;
     this.total += bytes;
     this.since += bytes;
+    // What the last read left, less everything queued since: a slow or stale read cannot let the spill run past it.
+    if (this.observedFree !== null && this.observedFree - (this.total - this.observedAt) < this.min) {
+      const gib = (n: number) => (n / 2 ** 30).toFixed(1);
+      this.stop = new SweepAbort(`spill stopped at the disk floor: ${gib(this.observedFree - (this.total - this.observedAt))} GiB free on ${this.dir} (estimated: last read less ${gib(this.total - this.observedAt)} GiB queued since), floor ${gib(this.min)} GiB`);
+      throw this.stop;
+    }
     if (this.since < this.every || this.checking) return;
     this.since = 0;
     this.checking = true;

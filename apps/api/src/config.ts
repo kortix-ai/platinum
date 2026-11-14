@@ -179,7 +179,8 @@ const TIER_BOOL_OR_NUMERIC_FIELDS = new Set(['apps', 'inference', 'volumes', 'vo
 // would read as absent, so the operator who typed {"residentialProxy": 1} would
 // see the org still refused with no feedback.
 // cell turns the `cell` runtime on or off for one org (cellRuntimeEnabled).
-const ORG_BOOL_FIELDS = new Set(['residentialProxy', 'cell']);
+// browsers switches Platinum Browsers off for one org (browsersEnabled).
+const ORG_BOOL_FIELDS = new Set(['residentialProxy', 'cell', 'browsers']);
 
 // Fields which the Admin UI may patch on one organization.  This is deliberately
 // an allow-list for *writes*, while validateOrgOverrides remains forward
@@ -213,6 +214,8 @@ export const ORG_OVERRIDE_PATCH_FIELDS = new Set([
   'cell',
   // The residential proxy for one org before it has paid, or never: residentialProxyPaidFor().
   'residentialProxy',
+  // Platinum Browsers off for one org: flags.browsers_enabled, browsersEnabled().
+  'browsers',
 ]);
 
 /**
@@ -861,6 +864,7 @@ export const REGISTRY: Record<string, CfgDef> = {
   'flags.cas_trash_purge_enabled': { type: 'boolean', default: false, category: 'flags', description: 'Let the nightly CAS sweep DELETE chunks-trash/ objects that no live manifest references and that have sat in trash at least 7 days, in DeleteObjects batches of 1,000. Trash otherwise only grows: the sweep MOVES orphans there and nothing empties it (18.8 TiB on 2026-09-29). A chunk any live manifest references is never purged, and manifests published during the pass are re-read before every batch. IRREVERSIBLE. Read POST /internal/gc/cas-sweep?dryRun=1 (trashPurgeable) first. PT_CAS_TRASH_PURGE=1/0 overrides.' },
   'flags.bill_volumes': { type: 'boolean', default: false, category: 'flags', description: 'Meter Volumes (v1: unique stored bytes, as the daily block sweep measured them plus uploads since, refreshed hourly). Projected from billing.mode: always on. Snapshotted into volume_billing_config_epochs.', internal: true },
   'flags.apps_enabled': { type: 'boolean', default: false, category: 'flags', description: 'EXPERIMENTAL on-demand app deployments (/v1/apps). OFF = the namespace 404s and no apps code runs. Per-org dark-launch via limits.org_overrides[orgId].apps.' },
+  'flags.browsers_enabled': { type: 'boolean', default: false, category: 'flags', description: 'Platinum Browsers (/v1/browsers): a headless Chromium per browser, each in its own sandbox, reached over CDP through a private preview URL. OFF = the namespace 404s for everyone and the dashboard hides the tab. ON = every org, admins always; limits.org_overrides[orgId].browsers = false switches one org off. Turning it on also builds the browser template if it is missing (about 1-2 min).' },
   'flags.inference_enabled': { type: 'boolean', default: true, category: 'flags', description: 'Inference (/v1/inference, OpenAI-compatible). ON by default for every org: a global KILL SWITCH only. OFF = the namespace 404s for every org without an explicit `inference: true` override. One org is switched off with limits.org_overrides[org].inference = false (the abuse switch). Named-model usage is always charged to credits for non-internal orgs, whatever billing.mode says.' },
   // Promotions / coupon redemption. OFF = the redeem endpoint 404s and no promo
   // code can be entered; admins can still create campaigns so they are ready to
@@ -1304,6 +1308,7 @@ export const K = {
   GITHUB_APP_CLIENT_SECRET: 'github.app_client_secret',
   GITHUB_WEBHOOK_SECRET:  'github.webhook_secret',
   APPS_ENABLED:     'flags.apps_enabled',
+  BROWSERS_ENABLED: 'flags.browsers_enabled',
   INFERENCE_ENABLED: 'flags.inference_enabled',
   VOL_L2_ENABLED:   'flags.vol_l2_enabled',
   VOL_ROOT_VOLUME:  'flags.vol_root_volume_enabled',
@@ -2068,6 +2073,17 @@ export function appsEnabled(orgId: string, isAdmin: boolean): boolean {
   try {
     const map = cfgJson<Record<string, { apps?: boolean }>>(K.ORG_OVERRIDES) || {};
     return map?.[orgId]?.apps !== false;
+  } catch { return true; }
+}
+
+// /v1/browsers gate, the same shape as appsEnabled: the global flag first, then
+// admins always, then every org that is not switched off by its override.
+export function browsersEnabled(orgId: string, isAdmin: boolean): boolean {
+  if (!cfgBool(K.BROWSERS_ENABLED)) return false;
+  if (isAdmin) return true;
+  try {
+    const map = cfgJson<Record<string, { browsers?: boolean }>>(K.ORG_OVERRIDES) || {};
+    return map?.[orgId]?.browsers !== false;
   } catch { return true; }
 }
 

@@ -28,7 +28,7 @@ import { auditEvents, auditOutbox } from './db/schema';
 import { ulid } from 'ulid';
 import { retryIdempotentWrite } from './db/retry';
 import { connectionAgeFields } from './dbErrors';
-import { clientIpFromHeaders } from './rateLimit';
+import { clientIp } from './rateLimit';
 import type { AuthCtx } from './auth';
 
 export type AuditStatus = 'ok' | 'denied' | 'error';
@@ -201,16 +201,26 @@ export async function auditRaw(row: AuditRow, opts?: { sync?: boolean }): Promis
  * cannot authorize this row. The same row ID is used by the idempotent fallback.
  * This never buffers and is only completed by the route AFTER creation commits. */
 export function createAuditTail(c: any, resourceId: string) {
+  return lifecycleAuditTail(c, resourceId, 'sandbox.create');
+}
+
+/** DELETE uses the identical post-COMMIT event contract, outside its independent
+ * financial transaction so either tail can fail without erasing the other. */
+export function deleteAuditTail(c: any, resourceId: string) {
+  return lifecycleAuditTail(c, resourceId, 'sandbox.delete', sql`nullif(current_setting('pt.delete_terminal_facts',true),'')::jsonb->>'id'=${resourceId}`);
+}
+
+function lifecycleAuditTail(c: any, resourceId: string, action: string, admitted = sql`true`) {
   const auth = c.get('auth') as AuthCtx;
   const actor = ctxActor(c);
   const row = toInsert({
-    orgId: auth.orgId, apiKeyId: auth.apiKeyId, action: 'sandbox.create',
+    orgId: auth.orgId, apiKeyId: auth.apiKeyId, action,
     resourceType: 'sandbox', resourceId, status: 'ok',
     metadata: auth.impersonatedBy ? { impersonated_by: auth.impersonatedBy } : {},
     ip: actor.ip, actorUserId: actor.actorUserId, actorType: actor.actorType, source: actor.source,
   });
   const token = crypto.randomUUID();
-  const guard = sql`current_setting('pt.committed_audit', true) = ${token}`;
+  const guard = sql`current_setting('pt.committed_audit', true) = ${token} AND ${admitted}`;
   const query = GLOBAL_DB_IS_SEPARATE
     ? sql`INSERT INTO ${auditOutbox} (id, payload)
         SELECT ${row.id}, ${JSON.stringify(row)}::jsonb WHERE ${guard}
@@ -295,7 +305,7 @@ export function ctxActor(c: any): {
     actorUserId: auth.userId ?? null,
     actorType: actorTypeOf(auth),
     source: sourceOf(auth, headers),
-    ip: clientIpFromHeaders(headers),
+    ip: clientIp(headers),
     apiKeyId: auth.apiKeyId,
     impersonatedBy: auth.impersonatedBy,
   };
@@ -333,7 +343,7 @@ export async function audit(c: any, action: string, opts: AuditOpts = {}): Promi
       resourceType: opts.resourceType ?? null,
       resourceId: opts.resourceId ?? null,
       metadata,
-      ip: clientIpFromHeaders(headers),
+      ip: clientIp(headers),
       actorUserId: auth.userId ?? null,
       actorType: actorTypeOf(auth),
       status: opts.status ?? 'ok',
@@ -428,7 +438,7 @@ export async function auditSafetyNet(c: any, next: any): Promise<void> {
       resourceType: 'http',
       resourceId: `${c.req.method} ${path}`,
       metadata,
-      ip: clientIpFromHeaders(headers),
+      ip: clientIp(headers),
       actorUserId: auth.userId ?? null,
       actorType: actorTypeOf(auth),
       status: status < 400 ? 'ok' : (status === 401 || status === 402 || status === 403 ? 'denied' : 'error'),

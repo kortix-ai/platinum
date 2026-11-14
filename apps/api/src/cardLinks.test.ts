@@ -22,7 +22,7 @@ test('the alphabet is the printed cards\' one: 32 symbols, a-z and 2-9 without l
   const web = readFileSync(join(ROOT, 'apps/web/lib/cm-links.ts'), 'utf8');
   expect(web).toContain(`export const CM_ID_RE = ${CARD_LINK_ID_RE.source.replace(/^/, '/')}/;`);
   const printed = [...web.matchAll(/^\s+"?([a-z0-9]{6})"?: \{ label:/gm)].map((m) => m[1]);
-  expect(printed.length).toBe(40);
+  expect(printed.length).toBeGreaterThanOrEqual(40);   // the 40 cards printed first; each new card batch adds more
   for (const id of printed) expect(isCardLinkId(id)).toBe(true);
 });
 

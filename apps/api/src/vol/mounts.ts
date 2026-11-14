@@ -1575,11 +1575,6 @@ export function mountPlacementForRows(rows: Array<{ fp: string | null; format: n
   return { minVolV: 1, volFingerprint: rows[0]!.fp ?? null, ...(minChunkV ? { minVolChunkV: minChunkV } : {}) };
 }
 
-/** Why a sandbox with these mounts found no host: the create's 503 message. */
-export function volHostRefusal(): string {
-  return 'no capacity on a host that can mount these volumes';
-}
-
 /** Does an already-chosen host satisfy a sandbox's mount requirement? */
 export function hostMeetsVol(host: { volV?: number | null; volConfigFingerprint?: string | null; metadata?: unknown } | null | undefined, needs: VolNeeds): boolean {
   if (needs.minVolV <= 0) return true;
@@ -2441,6 +2436,7 @@ export async function volMountsForCommand(ex: Tx, sandboxId: string, hostId: str
   await Promise.all(repoints);
   // A slot whose row moved before its re-point landed has no mount.
   for (let i = out.length - 1; i >= 0; i--) if (!out[i]) out.splice(i, 1);
+  await recordOpenedDurability(ex, out, rows);
   const sbx = sbxRow;
   if (sbx) {
     for (const m of out) {
@@ -2612,15 +2608,92 @@ export async function mountsBlockingMemoryClone(sourceSandboxId: string): Promis
 const iso = (d: Date | string | null | undefined) => (d ? new Date(d).toISOString() : null);
 
 /**
- * The level a write through a mount is acknowledged at. Every mount is
- * `commit` today: a write survives the loss of its host once the commit that
- * carries it is in object storage, not when the guest's fsync returns.
- * `node` (fsync reaches host NVMe) and `peer` (also a second node) are the
- * levels a volume may later ask for; reads name the level so a caller never
- * assumes more than it has.
+ * The level a write through a mount is acknowledged at. `commit`: a write
+ * survives the loss of its host once the commit that carries it is in object
+ * storage, not when the guest's fsync returns. `peer`: an acknowledged fsync
+ * is also off the host (vold flushdur.go). The control plane never sends
+ * `node`. A mount runs `peer` only when volMountPayload sends it
+ * (fsyncMount): its volume's durability is `fsync`, it is the volume's single
+ * writer (a root disk or an exclusive mount) and its host keeps flush chains.
+ * Reads name the level so a caller never assumes more than it has.
  */
 export type MountDurability = 'commit' | 'node' | 'peer';
-export const mountDurability = (_m: Pick<MountRow, 'readOnly' | 'shareEffective'>): MountDurability => 'commit';
+/**
+ * Why a mount of an `fsync` volume runs `commit`. read_only: it writes
+ * nothing. sub_path: a folder mount is never the volume's single writer.
+ * shared_mount: a private or node-shared mount, one of possibly many writers
+ * whose commits are merged; a start replays the flush chain over the
+ * mount's own previous generation, which only a writer whose commits
+ * fast-forward the head can lay back (withReplay). no_host / host_too_old:
+ * its host is unknown, or below VOL_V_FSYNC. restart_pending: it would get
+ * `peer` now, but it was opened before the volume asked for `fsync`; its next
+ * start gives it `peer`.
+ */
+export type DurabilityFallback = 'read_only' | 'sub_path' | 'shared_mount' | 'no_host' | 'host_too_old' | 'restart_pending';
+export type MountDurabilityInputs = { durability?: string | null; syncMode?: string | null; hostVolV?: number | null };
+
+/**
+ * The level a mount runs at: what the control plane sent its current
+ * generation (opened_durability, stamped by recordOpenedDurability), never
+ * the volume's setting, which reaches a running mount only at its next
+ * start. With the reason, when its volume asks for `fsync`, that it runs
+ * `commit`: the rule volMountPayload applies at a start (fsyncMount), or
+ * restart_pending when that rule would give it `peer` now.
+ */
+export function mountDurability(m: Pick<MountRow, 'mountPath' | 'readOnly' | 'subPath' | 'exclusive' | 'shareEffective' | 'hostId' | 'openedDurability'>, v: MountDurabilityInputs): { durability: MountDurability; reason: DurabilityFallback | null } {
+  if (m.openedDurability === 'peer') return { durability: 'peer', reason: null };
+  if (v.durability !== 'fsync') return { durability: 'commit', reason: null };
+  const node = m.shareEffective === 'node';
+  if (!node && fsyncMount(m, v.syncMode, v.durability, Number(v.hostVolV ?? 0))) return { durability: 'commit', reason: 'restart_pending' };
+  const reason: DurabilityFallback = m.readOnly ? 'read_only' : m.subPath ? 'sub_path'
+    : node || !singleWriterMount(m, v.syncMode) ? 'shared_mount' : !m.hostId ? 'no_host' : 'host_too_old';
+  return { durability: 'commit', reason };
+}
+
+/**
+ * Stamps each private mount a boot sends with the level sent to it
+ * (volume_mounts.opened_durability), guarded on the generation sent so a row
+ * a later boot re-pointed is left to that boot. Only a row whose stamp
+ * changes is written: a mount of an `async` volume, which never ran `peer`,
+ * costs no statement.
+ */
+export async function recordOpenedDurability(ex: Tx, sent: Array<VolMount | VolShareMount>, rows: ReadonlyArray<Pick<MountRow, 'id' | 'openedDurability'>>): Promise<void> {
+  const had = new Map(rows.map((r) => [r.id, r.openedDurability ?? null]));
+  const changed: Array<{ id: string; generation: number; level: string | null }> = [];
+  for (const vm of sent) {
+    if (!vm.mountId) continue;
+    // A node share runs on its replica's host at commit.
+    const level = 'policy' in vm && vm.policy.durability === 'peer' ? 'peer' : null;
+    if ((had.get(vm.mountId) ?? null) !== level) changed.push({ id: vm.mountId, generation: vm.generation, level });
+  }
+  if (!changed.length) return;
+  const values = sql.join(changed.map((c) => sql`(${c.id}::text, ${c.generation}::int, ${c.level}::text)`), sql`, `);
+  await ex.execute(sql`UPDATE volume_mounts m SET opened_durability = v.level
+    FROM (VALUES ${values}) AS v(id, generation, level)
+    WHERE m.id = v.id AND m.generation = v.generation`);
+}
+
+/**
+ * What a volume's durability gets on its live writable mounts, for the
+ * volume's own reads (GET and PATCH /v1/volumes/{v}): `fsync` when every one
+ * runs `peer`; `async`, with the first such mount's reason, when any runs
+ * `commit`; for an `fsync` volume with none, null with `not_mounted`. It is
+ * what the mounts run now: after a change to the setting, the level they
+ * were opened with until each restarts.
+ */
+export async function volumeDurabilityEffective(vol: Pick<VolumeRecord, 'id' | 'durability' | 'syncMode'>, ex: Tx = db): Promise<{ durability_effective: 'async' | 'fsync' | null; durability_fallback_reason: DurabilityFallback | 'not_mounted' | null }> {
+  const rows = await ex.select({ m: volumeMounts, hostVolV: hosts.volV }).from(volumeMounts)
+    .leftJoin(hosts, eq(hosts.id, volumeMounts.hostId))
+    .where(and(eq(volumeMounts.volumeId, vol.id), isNull(volumeMounts.unmountedAt), eq(volumeMounts.readOnly, false))) as Array<{ m: MountRow; hostVolV: number | null }>;
+  if (!rows.length) {
+    return (vol.durability ?? 'async') === 'fsync' ? { durability_effective: null, durability_fallback_reason: 'not_mounted' } : { durability_effective: 'async', durability_fallback_reason: null };
+  }
+  for (const r of rows) {
+    const d = mountDurability(r.m, { durability: vol.durability, syncMode: vol.syncMode, hostVolV: r.hostVolV });
+    if (d.durability !== 'peer') return { durability_effective: 'async', durability_fallback_reason: d.reason };
+  }
+  return { durability_effective: 'fsync', durability_fallback_reason: null };
+}
 
 /**
  * Which of these mounts are stale: the volume's head holds a commit after the
@@ -2729,7 +2802,8 @@ async function staleForRead(rows: MountRow[]): Promise<Set<string>> {
   return probe.stale;
 }
 
-export function serializeMount(m: MountRow, volumeName: string | null, stale = false) {
+export function serializeMount(m: MountRow, volumeName: string | null, stale = false, vol: MountDurabilityInputs = {}) {
+  const dur = mountDurability(m, vol);
   return {
     id: m.id, sandbox_id: m.sandboxId, volume_id: m.volumeId, volume_name: volumeName, mount_path: m.mountPath,
     read_only: m.readOnly, subdir: m.subPath ? apiPath(m.subPath) : '/', state: m.state, generation: m.generation,
@@ -2738,7 +2812,7 @@ export function serializeMount(m: MountRow, volumeName: string | null, stale = f
     error: m.error ?? null,
     share: requestedShare(m.shareRequested), share_effective: m.shareEffective === 'node' ? 'node' : 'private',
     share_fallback_reason: m.shareFallbackReason ?? null,
-    stale, durability: mountDurability(m), exclusive: m.exclusive === true,
+    stale, durability: dur.durability, durability_fallback_reason: dur.reason, exclusive: m.exclusive === true,
     ...holdFields(m),
     created_at: iso(m.createdAt),
   };
@@ -2774,11 +2848,12 @@ export function serializeUnresolvedHold(h: HeldMount) {
 }
 
 function mountsWithNamesQuery(ex: Tx, where: any) {
-  return ex.select({ m: volumeMounts, name: volumes.name, headCommitId: volumes.headCommitId }).from(volumeMounts)
-    .innerJoin(volumes, eq(volumes.id, volumeMounts.volumeId)).where(where).orderBy(volumeMounts.createdAt);
+  return ex.select({ m: volumeMounts, name: volumes.name, headCommitId: volumes.headCommitId, durability: volumes.durability, syncMode: volumes.syncMode, hostVolV: hosts.volV })
+    .from(volumeMounts).innerJoin(volumes, eq(volumes.id, volumeMounts.volumeId)).leftJoin(hosts, eq(hosts.id, volumeMounts.hostId))
+    .where(where).orderBy(volumeMounts.createdAt);
 }
 
-type NamedMountRow = { m: MountRow; name: string; headCommitId: string | null };
+type NamedMountRow = { m: MountRow; name: string; headCommitId: string | null } & MountDurabilityInputs;
 
 /** The shared live projection's rows, including the usual bounded stale lookup. */
 export async function serializeNamedMountRows(rows: NamedMountRow[]): Promise<Array<ReturnType<typeof serializeMount>>> {
@@ -2788,7 +2863,7 @@ export async function serializeNamedMountRows(rows: NamedMountRow[]): Promise<Ar
   // this is only the advisory response field, never a write/merge decision.
   const stale = await staleForRead(rows.filter(({ m, headCommitId }) => !headCommitId
     || (headCommitId !== m.mountedCommitId && headCommitId !== m.subCurrentCommitId)).map((r) => r.m));
-  return rows.map((r) => serializeMount(r.m, r.name, stale.has(r.m.id)));
+  return rows.map((r) => serializeMount(r.m, r.name, stale.has(r.m.id), r));
 }
 
 export async function mountsWithNames(where: any): Promise<Array<ReturnType<typeof serializeMount>>> {

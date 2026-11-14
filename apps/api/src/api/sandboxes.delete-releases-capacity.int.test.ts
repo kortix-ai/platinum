@@ -80,7 +80,9 @@ dbTest('the first create takes the host\'s only slot; the second is refused for 
   const second = await create();
   expect(second.status, await second.clone().text()).toBe(503);
   const refusal = await second.json() as any;
-  expect(refusal.error).toBe('no capacity');
+  expect(refusal.code).toBe('capacity');
+  expect(refusal.resource).toBe('ram');
+  expect(refusal.error).toBe('no capacity: no host has enough free memory (RAM) for this sandbox');
   expect(refusal.excluded_hosts).toEqual([{
     host_id: HOST, reason: 'ram_allocation_limit', ram_allocated_mb: 512, ram_limit_mb: 800,
   }]);

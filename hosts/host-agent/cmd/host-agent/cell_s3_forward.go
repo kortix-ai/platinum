@@ -1106,6 +1106,13 @@ func cellS3GuestEnv(id *cellS3Identity, cfg cellS3Config) map[string]string {
 		// guest address, which repeats on every host — see cellNodePrefix.
 		"CELLD_NODE_PREFIX": cellNodePrefix(id.SandboxID),
 	}
+	// The operator token a patched celld requires on its operator routes
+	// (cell_operator.go). Absent only if the host secret is unreadable, and
+	// then the mint above has already failed; prepareCellStorage refuses the
+	// spawn rather than boot a node whose operator API is open.
+	if tok, err := cellOperatorToken(id.SandboxID); err == nil {
+		env["CELLD_OPERATOR_TOKEN"] = tok
+	}
 	// NO CELLD_VAR_* — not one. celld 0.5+ refuses to START while any is set
 	// (`celld --version` included), and these used to carry this identity to
 	// the retired R2 shim as env.PT_S3_*. celld 0.6 serves R2 natively through
@@ -1172,7 +1179,11 @@ func prepareCellStorage(sandboxID, orgID, worker string) (map[string]string, err
 	if err := writeCellFleetMarker(sandboxID, id.fleet()); err != nil {
 		return nil, err
 	}
-	return cellS3GuestEnv(id, cfg), nil
+	env := cellS3GuestEnv(id, cfg)
+	if env["CELLD_OPERATOR_TOKEN"] == "" {
+		return nil, fmt.Errorf("no celld operator token could be derived for %s", sandboxID)
+	}
+	return env, nil
 }
 
 // cellFleetMarkerDir holds one file per running cell naming its fleet.

@@ -418,7 +418,7 @@ async function mountPrivateAfterDrain(mountId: string): Promise<void> {
       }
       const [updated] = await tx.update(volumeMounts).set({
         ...keepGivenOnRepoint(), state: 'pending', hostId: sbx.hostId, generation: sql`${volumeMounts.generation} + 1`, baseCommitId: head.id,
-        mountedCommitId: ref.commitId, deviceId: null, serial: null, error: null, updatedAt: new Date(),
+        mountedCommitId: ref.commitId, deviceId: null, serial: null, openedDurability: null, error: null, updatedAt: new Date(),
       }).where(and(eq(volumeMounts.id, m.id), eq(volumeMounts.state, 'parked'), isNull(volumeMounts.unmountedAt))).returning();
       if (!updated) return;
       const cmd = await enqueue(tx, sbx.hostId, sbx.id, 'volume.mount', { sandboxId: sbx.id, mount: volMountPayload(updated, ref, await hostVolV(sbx.hostId, tx), fresh.syncMode, volumeFormat(fresh), undefined, fresh.forkedFromVolumeId != null) });
