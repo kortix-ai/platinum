@@ -314,6 +314,9 @@ describe('the self-throttle', () => {
     ['many signals are still one halving', s(12), { ...clean100, throttled: 900 }, 24, { concurrency: 6, epoch: 4 }],
     ['an odd width rounds down', s(7), { ...clean100, throttled: 1 }, 24, { concurrency: 3 }],
     ['the floor is 1', s(1), { ...clean100, throttled: 1 }, 24, { concurrency: 1, epoch: 4 }],
+    ['a throttle signal at the floor keeps the baseline', s(1), { ...clean100, throttled: 1, medianCopyMs: 900 }, 24, { concurrency: 1, baselineMs: 100, epoch: 4 }],
+    ['a slow batch at the floor, no signal, becomes the baseline', s(1), { ...clean100, medianCopyMs: 900 }, 24, { concurrency: 1, baselineMs: 900, epoch: 4 }],
+    ['above the floor a slow batch still halves and keeps the best', s(2), { ...clean100, medianCopyMs: 900 }, 24, { concurrency: 1, baselineMs: 100, epoch: 4 }],
     ['a batch just past the multiple halves', s(12), { ...clean100, medianCopyMs: 100 * COPY_THROTTLE_SLOW_MULTIPLE + 1 }, 24, { concurrency: 6, epoch: 4 }],
     ['a batch exactly at the multiple does not', s(12), { ...clean100, medianCopyMs: 100 * COPY_THROTTLE_SLOW_MULTIPLE }, 24, { concurrency: 13, epoch: 3 }],
     ['the first median sets the baseline and cannot be slow', s(4, null), { ...clean100, medianCopyMs: 9000 }, 24, { concurrency: 5, baselineMs: 9000 }],
@@ -361,6 +364,21 @@ describe('the self-throttle', () => {
     expect(Array.from({ length: 8 }, () => batch(0))).toEqual([5, 6, 7, 8, 9, 10, 11, 12]);
     expect(batch(1)).toBe(6);
     expect(Array.from({ length: 6 }, () => batch(0)).at(-1)).toBe(12);
+  });
+
+  // Prod 2026-11-14: the run's first hours on an idle bucket set a ~30 ms best;
+  // from mid-morning every copy took ~200 ms whatever the width, so every batch
+  // read "slow" against that best. The width sat at 1 for the last 8.7 h of the
+  // run. It has to climb back to the ceiling once one copy at a time is the norm.
+  test('a bucket that gets slower for good does not pin the width at 1', () => {
+    let t = newCopyThrottle(6);
+    const batch = (ms: number) => { t = nextCopyThrottle(t, { epoch: t.epoch, copies: 1000, throttled: 0, medianCopyMs: ms }, 6); return t.concurrency; };
+    for (let i = 0; i < 10; i++) batch(30);
+    expect(t.concurrency).toBe(6);
+    const later = Array.from({ length: 40 }, () => batch(200));
+    expect(later.slice(0, 3)).toEqual([3, 1, 1]);
+    expect(later.at(-1)).toBe(6);
+    expect(later.slice(-30).every((w) => w === 6)).toBe(true);
   });
 
   test('the median needs enough samples to mean anything', () => {

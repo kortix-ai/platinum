@@ -376,7 +376,8 @@ export type CopyBatch = {
 
 /**
  * AIMD, one step per batch. Halve on any throttle signal or a slow batch, floor
- * 1; otherwise add 1. The ceiling is storage.cas_quarantine_copy_concurrency as
+ * 1; otherwise add 1. A slow batch at the floor (no signal) re-baselines instead,
+ * so the width can climb again from what one copy at a time now takes. The ceiling is storage.cas_quarantine_copy_concurrency as
  * the process has it, and nothing here can return more: it is re-applied first,
  * so a lower ceiling bites on the next batch. Halving rounds down so a width of 1
  * stays at the floor. A batch that copied nothing is no evidence of anything.
@@ -388,6 +389,16 @@ export function nextCopyThrottle(s: CopyThrottle, b: CopyBatch, ceiling: number)
   if (b.epoch !== s.epoch || (b.copies === 0 && b.throttled === 0)) return { ...s, concurrency, baselineMs };
   const slow = b.medianCopyMs !== null && s.baselineMs !== null
     && b.medianCopyMs > s.baselineMs * COPY_THROTTLE_SLOW_MULTIPLE;
+  // At the floor, a slow batch without a throttle signal ran one copy at a time:
+  // our width cannot be what slowed it, and halving cannot go lower. Its latency
+  // becomes the baseline. Otherwise the run's best, set on an idle bucket in the
+  // early hours, keeps every daytime batch "slow" and pins the width at 1 until
+  // the run ends. Prod 2026-11-14: 20 shards in 21 min at width 6 up to 10:18,
+  // then no shard finished in the 8.7 h left of the 12 h run (~50 chunks/s
+  // against ~1,000).
+  if (slow && b.throttled === 0 && concurrency === 1) {
+    return { concurrency, baselineMs: b.medianCopyMs, epoch: s.epoch + 1 };
+  }
   if (b.throttled > 0 || slow) {
     return { concurrency: Math.max(1, Math.floor(concurrency / 2)), baselineMs, epoch: s.epoch + 1 };
   }
