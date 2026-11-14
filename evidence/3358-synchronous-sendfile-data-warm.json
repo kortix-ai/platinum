@@ -1,0 +1,53 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "synchronous-sendfile-data-warm",
+  "pr": 3358,
+  "commit": "acd1e33072290a26266217efe9b99dba3de0e780",
+  "claim": "Remote data warm324 to274ms; restore596.3 to549.7ms in registered pair. Three candidate runs exist; independent gate must judge complete population, not phase alone.",
+  "metrics": [
+    {
+      "name": "remote memory data warm",
+      "unit": "ms",
+      "before": 324,
+      "after": 274,
+      "n_before": 3,
+      "n_after": 3,
+      "where": "bench",
+      "source": "Base2b64340c runs050001/050510/051018 and full-hold054827; candidateacd1e330 runs053002/053622/060023 on20261114. Candidate warm274/286/280 and total549.7/585.7/565.2ms."
+    }
+  ],
+  "tests": [
+    {
+      "id": "hosts/host-agent/cmd/host-agent/resume_warm_sendfile_linux_test.go::TestWarmExtentSendfileActuallyPopulatesSourcePages",
+      "kind": "unit",
+      "command": ". /workspace/bin/env.sh && cd hosts/host-agent && go test ./cmd/host-agent -run ^TestWarmExtentSendfileActuallyPopulatesSourcePages$ -count=1",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "Replace only helper body with return0 while holding test unchanged: FAIL sendfile completed0 bytes. Restore source:PASS. Also verifies initially evicted pages become resident and source offset unchanged."
+    },
+    {
+      "id": "verify/giga/checks_unnamed_explicit.py::lifecycle.create_unnamed_explicit",
+      "kind": "giga",
+      "command": "bash /workspace/bin/bench giga-status lifecycle.create_unnamed_explicit",
+      "result": "pass",
+      "fails_without_change": false,
+      "without_change": "Historical unchanged check PASS25.8s Development main run20261111T001035-a6e80e. Proves only basic CREATE contract/test, not candidate remote restore; release must validate candidate."
+    }
+  ],
+  "eval": [
+    {
+      "kind": "bench",
+      "commit": "acd1e33072290a26266217efe9b99dba3de0e780",
+      "result": "pass",
+      "detail": "All candidate failure counts0. Full-hold base/candidate2/candidate3: create436/433/424ms; local147/140/142ms; cold-load177/186/159ms; restore615.8/585.7/565.2ms. Cold-load client278/335/300.2 remains noisy and not claimed improved. Memory materialize144.5/147.5/146ms, warm334.5/286/280ms. Prior pre-source-cache Bsendfile gate rejected; current population differs. Gate must judge all recorded runs.",
+      "source": "Official20261114T054827-2b64340c2e66-14809;20261114T053622-acd1e3307229-19298;20261114T060023-acd1e3307229-6055; phase diffs inspected."
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "Shipping transplant on new main and candidate dynamic release test",
+      "why": "Shipping5cc38cae cherry-picksacd1e330 ontoa904f018 with unrelated volume changes. Vet and all packages except vold pass. Unrelated vold signal termination repeats twice on shipping main; measured base/candidate full suites pass. No transplant latency or candidate release pass claimed."
+    }
+  ],
+  "rollback": "Revert synchronous sendfile change to original bounded userspace ReadAt full-data warm; no schema, guest, kernel, persistence or readiness change."
+}
