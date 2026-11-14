@@ -66,7 +66,10 @@ for (const max of [1, 2]) for (const prepare of [false, true]) dbTest(`concurren
   } finally { spy.mockRestore(); await peer.end({ timeout: 1 }); }
 }, 10_000);
 
-dbTest('billing locked reads dispatch before DELETE terminal batch answers, with no speculative writes', async () => {
+dbTest('events fallback billing locked reads dispatch before DELETE terminal batch answers, with no speculative writes', async () => {
+  await pg`UPDATE app_config SET value=${pg.json('events')} WHERE key=${K.BILLING_WRITE_MODE}`;
+  await pg`DELETE FROM app_config WHERE key=${K.COMPACT_READ_FROM}`;
+  await loadConfig();
   const id = await makeSandbox(pg, { orgId: org, templateId: tpl }, { state: 'running' }); ids.push(id);
   const peer = postgres(url, { max: 2 }), conn = drizzle(peer);
   let reads!: () => void;
@@ -96,5 +99,9 @@ dbTest('billing locked reads dispatch before DELETE terminal batch answers, with
     const r = await app.request(`/v1/sandboxes/${id}`, { method: 'DELETE' });
     expect(r.status, await r.clone().text()).toBe(200);
     expect(overlap, 'billing locked reads still wait for DELETE COMMIT: extra serial flight').toBe(true);
-  } finally { spy.mockRestore(); await peer.end({ timeout: 1 }); }
+  } finally {
+    spy.mockRestore(); await peer.end({ timeout: 1 });
+    await pg`UPDATE app_config SET value=${pg.json('accumulators')} WHERE key=${K.BILLING_WRITE_MODE}`;
+    await loadConfig();
+  }
 });

@@ -18,7 +18,8 @@ import { test, expect, mock } from 'bun:test';
 // secrets.ts imports ../db/client transitively. Nothing here touches it, but a
 // stub keeps the file DB-free and fast.
 mock.module('../db/client', () => ({ db: {}, sql: {}, url: '' }));
-mock.module('../audit', () => ({ audit: async () => {} }));
+mock.module('../audit', () => ({
+  deleteAuditTail: () => ({ token: 'delete-audit-test', query: {} as any, finish: async () => {} }), audit: async () => {} }));
 
 const {
   parseAllow, parseHeaderNames, parseOnEcho, parseSecretValue, parseSecretName, parseEnvName,

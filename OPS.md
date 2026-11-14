@@ -341,7 +341,7 @@ unit env and restarting the CP. No DB migration, no schema.
 | `PT_INTERNAL_RATE_PER_S` | 200 | `/internal/*`, keyed on the **host id in the path**, not the IP (hosts behind one NAT egress must not share a bucket). Idle host-agent cadence is ~40 req/s, so this is 5x headroom. |
 | `PT_INTERNAL_BURST` | 600 | internal tier burst |
 | `PT_RATE_MAX_BUCKETS` | 200000 | hard cap on the token-bucket map; at capacity a sampled-LRU eviction runs |
-| `PT_TRUST_CF` | unset | `1` = trust `cf-connecting-ip` for the rate-limit IP. Off by default: nothing proves the origin is only reachable through Cloudflare, and the header is otherwise fully client-controlled. |
+| `PT_TRUST_CF` | unset | `1` = trust `cf-connecting-ip` from any hop. Unset, it is trusted only when the hop our proxy saw is in Cloudflare's published ranges; otherwise the header is client-controlled. |
 | `PT_ORG_MUT_RATE` | 20 | per-org write (POST/PUT/PATCH/DELETE) req/s on `/v1/*` — every write EXCEPT process I/O (below) and expose/unexpose (`POST /v1/sandboxes/:id/expose`, `DELETE …/expose/:port`), which draw from their own per-org bucket at this same rate and burst (429 body `bucket: "org_expose"`) so a burst of exposes cannot starve stops; `0` disables both. Admins exempt. Read per call; a value that will not parse keeps the default rather than disabling the limiter. |
 | `PT_ORG_MUT_BURST` | 60 | per-org write burst |
 | `PT_ORG_PROC_IO_RATE` | 1000 | per-org process I/O req/s: `POST /v1/sandboxes/:id/processes/:handle/{stdin,resize,signal}`. Its own budget so keystrokes do not compete with creates for the 20 write tokens (99.3% of a week's prod refusals were stdin, 2026-10-17; org peak 79/s, so 200 was 2.5x headroom; raised to 1000 on 2026-10-18 after one org reached 213/s and the per-call audit row that made stdin expensive was folded per process). `0` disables. Admins exempt. 429 body `bucket: "org_proc_io"`. Gauges `platinum_org_proc_io_rate_per_s` / `_burst`. |
@@ -383,9 +383,10 @@ compat service hosts (tenant application traffic), `/health`, `/status`,
 does not make it a free way to drain the connection pool.
 
 **What this is and is not.** The per-IP buckets are a courtesy limiter against
-accidents and unsophisticated floods: behind our own reverse proxy the TCP peer
-is loopback and the forwarded chain is client-suppliable, so a determined
-attacker can rotate the bucket key at will. The load-bearing defences are the
+accidents and unsophisticated floods: the key is the client IP (a forwarded
+header is trusted only from our own proxy layers and Cloudflare, never the
+leftmost `X-Forwarded-For` entry), but an attacker who owns many addresses
+still rotates it. The load-bearing defences are the
 reserved control-loop DB pool (`PT_DB_POOL_CONTROL_MAX`) and the auth
 concurrency lanes, which shed as `503` + `Retry-After` instead of queueing on
 the pool. Clients do NOT retry `429`, so a mis-tuned limit surfaces as hard

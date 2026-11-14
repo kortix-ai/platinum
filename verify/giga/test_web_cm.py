@@ -210,3 +210,28 @@ class WebContactBooking(unittest.TestCase):
         for needle in ("Talk to us.", "Book a 20-min call", "utm_source: 'site', utm_content: 'contact'", 'aria-label="Email"',
                        "encodeURIComponent('Platinum')", "title: 'Contact'"):
             self.assertIn(needle, src)
+
+
+class WebChecksNeverCountAsAScan(unittest.TestCase):
+    """The web checks GET a real card's page (/cm/gs9yr6). The page records a scan unless the UA is a bot by
+    apps/web/lib/cm-scan.ts's own rule, so the checks' UA must fail that rule, read from the file itself."""
+
+    def test_the_checks_user_agent_is_a_bot_to_the_card_page(self):
+        src = (pathlib.Path(__file__).resolve().parents[2] / "apps/web/lib/cm-scan.ts").read_text()
+        m = re.search(r"const BOT = /(.+)/i;", src)
+        self.assertIsNotNone(m, "cm-scan.ts no longer defines BOT as a regex literal")
+        bot = re.compile(m.group(1).replace("\\/", "/"), re.I)
+        self.assertRegex(src, r"ua\.length > 20 && !BOT\.test\(ua\)", "cm-scan.ts changed how it tells a person from a bot")
+        self.assertTrue(bot.search(c.UA), f"{c.UA!r} would be recorded as a card scan")
+        self.assertFalse(bot.search("giga-eval/1 (Mozilla/5.0 compatible)"), "the old UA did count as a person")
+
+    def test_every_web_request_uses_it(self):
+        seen = []
+
+        class Resp:
+            status, headers = 200, {}
+            def read(self): return b""
+        with patch.object(c._OPENER, "open", side_effect=lambda req, timeout=30: seen.append(req.get_header("User-agent")) or Resp()):
+            c._get("https://platinum.dev/cm/gs9yr6")
+        self.assertEqual(seen, [c.UA])
+

@@ -2,8 +2,9 @@
 // mounts only on a host that reads chunked blocks, and its mounts are told
 // the format and get no write-behind.
 import { describe, expect, test } from 'bun:test';
-import { explicitCommitMount, hostChunkV, hostMeetsVol, mountPlacement, mountPolicy, volHostRefusal, volMountPayload, VOL_CHUNK_READ_V } from './mounts';
+import { explicitCommitMount, hostChunkV, hostMeetsVol, mountPlacement, mountPolicy, volMountPayload, VOL_CHUNK_READ_V } from './mounts';
 import { ChunkClaimBody, ChunkStoredBody } from './chunks';
+import { capacityShortfall, noCapacityMessage } from '../scheduler';
 
 const vol = (volFormat: number | null, fp = 'f'.repeat(64)) => ({ vol: { storageConfigFingerprint: fp, volFormat } as any });
 const host = (volChunkV?: number, volV = 9) => ({ volV, volConfigFingerprint: 'f'.repeat(64), metadata: volChunkV === undefined ? {} : { volChunkV } });
@@ -28,8 +29,21 @@ describe('format 2 placement', () => {
     expect(hostChunkV(undefined)).toBe(0);
   });
 
-  test('a format 2 volume refuses with the plain capacity message', () => {
-    expect(volHostRefusal()).toBe('no capacity on a host that can mount these volumes');
+  test('volume hosts that exist but are out of RAM refuse as RAM, not as volumes', () => {
+    const excluded = [{ reason: 'volume_host_unsupported' }, { reason: 'ram_allocation_limit' }, { reason: 'ram_allocation_limit' }, { reason: 'cordoned:edge_down' }];
+    expect(capacityShortfall(excluded)).toBe('ram');
+    expect(noCapacityMessage('ram')).toBe('no capacity: no host has enough free memory (RAM) for this sandbox');
+  });
+
+  test('only a region with no host able to mount the volumes refuses as volumes', () => {
+    const excluded = [{ reason: 'volume_host_unsupported' }, { reason: 'pool_dedicated:fast' }];
+    expect(capacityShortfall(excluded)).toBe('volume_hosts');
+    expect(noCapacityMessage('volume_hosts')).toBe('no capacity on a host that can mount these volumes');
+    expect(capacityShortfall([])).toBeNull();
+    expect(noCapacityMessage(null)).toBe('no capacity');
+    // A pinned create was judged on its one host: the message says so.
+    expect(noCapacityMessage('ram', true)).toBe('no capacity: not enough free memory (RAM) on the host this template is pinned to');
+    expect(noCapacityMessage(null, true)).toBe('no capacity');
   });
 });
 

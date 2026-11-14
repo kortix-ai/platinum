@@ -220,7 +220,7 @@ export async function retryHeld(mountId: string): Promise<boolean> {
       }
       const [row] = await tx.update(volumeMounts).set({
         state: 'pending', hostId, generation: cur.generation + 1, baseCommitId: prepared.baseCommitId, mountedCommitId: prepared.commit.commitId,
-        pinnedCommitId: prepared.pinnedCommitId ?? null, subCurrentCommitId: null, ...share,
+        pinnedCommitId: prepared.pinnedCommitId ?? null, subCurrentCommitId: null, openedDurability: null, ...share,
         retryAt: null, errorCode: null, error: null, errorDetail: { request: requestOf(cur) }, attempts: cur.attempts + 1, updatedAt: new Date(),
       }).where(eq(volumeMounts.id, m.id)).returning() as MountRow[];
       const cmd = row!.shareEffective === 'node'

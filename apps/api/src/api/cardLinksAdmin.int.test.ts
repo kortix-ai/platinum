@@ -199,7 +199,7 @@ dbTest(`a card records at most ${SCANS_PER_MINUTE} scans a minute, even when the
   await pg!`UPDATE card_links SET scan_window_start = scan_window_start - interval '1 minute' WHERE id = ${id}`;
   const next = await json('POST', `/v1/public/card-links/${id}/scan`, { device: 'Mac' });
   expect(await next.json()).toEqual({ recorded: true });
-});
+}, 30_000);   // the wait for a fresh minute alone can be ~6 s (start at :55-:59): over bun's 5 s default before a request
 
 dbTest('disable stops the public read and the scan record, keeps the row, and audits', async () => {
   const { j } = await create({ label: 'Off', offer: 'Try one of your workloads on Platinum.' });

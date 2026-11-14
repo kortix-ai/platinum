@@ -96,8 +96,8 @@ class FakeBench:
     def status(self, sha):
         return self.status_v
 
-    def submit(self, pr, sha, mode=""):
-        self.submitted.append((pr, sha, mode))
+    def submit(self, pr, sha, mode="", prio=False):
+        self.submitted.append((pr, sha, mode) + (("prio",) if prio else ()))
 
 
 class Handle(unittest.TestCase):
@@ -194,6 +194,43 @@ class Handle(unittest.TestCase):
         pdc.handle(pr(labels=("ready-for-test", "feature"), title="perf(host-agent): old"), g, b, NOW, log=lambda *_: None)
         self.assertEqual(b.submitted, [(3107, SHA, "")])
 
+    def test_a_bench_priority_head_is_submitted_with_prio(self):
+        g, b = FakeGitHub(None), FakeBench(None)
+        pdc.handle(pr(labels=("feature", "ready-for-test", "bench-priority")), g, b, NOW, log=lambda *_: None)
+        self.assertEqual(b.submitted, [(3107, SHA, "", "prio")])
+        g, b = FakeGitHub(None), FakeBench(None)
+        pdc.handle(pr(labels=("ready-for-test", "bench-priority"), title="docs: a"), g, b, NOW, log=lambda *_: None)
+        self.assertEqual(b.submitted, [(3107, SHA, "regress", "prio")])
+
+    def test_bench_priority_skips_the_regress_cap_and_the_age_window(self):
+        old = "2026-10-01T00:00:00Z"
+        labelled = pr(labels=("ready-for-test", "bench-priority"), title="docs: a")
+        self.assertTrue(pdc.may_submit(labelled, NOW, 0, old))
+        self.assertTrue(pdc.may_submit(labelled, NOW, 0, None))
+        self.assertFalse(pdc.may_submit(pr(labels=("ready-for-test",), title="docs: a"), NOW, 0, old))
+
+    def test_a_head_queued_before_the_label_is_marked_on_the_bench(self):
+        g, b = FakeGitHub("pending"), FakeBench({"state": "queued"})
+        got = pdc.handle(pr(labels=("feature", "ready-for-test", "bench-priority")), g, b, NOW, log=lambda *_: None)
+        self.assertEqual((got, b.submitted, g.posted), ("wait", [(3107, SHA, "", "prio")], []))
+        # Running already, or without the label: nothing is sent.
+        for labels, state in ((("feature", "ready-for-test", "bench-priority"), "running"),
+                              (("feature", "ready-for-test"), "queued")):
+            g, b = FakeGitHub("pending"), FakeBench({"state": state})
+            pdc.handle(pr(labels=labels), g, b, NOW, log=lambda *_: None)
+            self.assertEqual(b.submitted, [], (labels, state))
+
+    def test_the_bench_hears_prio_only_when_asked(self):
+        sent = []
+        class B(pdc.Bench):
+            def __init__(self):
+                pass
+            def run(self, *args):
+                sent.append(args)
+        B().submit(3264, SHA, "", prio=True); B().submit(3380, SHA, "regress", prio=True); B().submit(3141, SHA, prio="yes")
+        self.assertEqual(sent, [("submit", "3264", SHA, "prio"), ("submit", "3380", SHA, "regress", "prio"),
+                                ("submit", "3141", SHA)])
+
     def test_a_fix_head_is_submitted_as_regress(self):
         g, b = FakeGitHub(None), FakeBench(None)
         pdc.handle(pr(labels=("ready-for-test",), title="fix(vol): a"), g, b, NOW, log=lambda *_: None)
@@ -267,6 +304,18 @@ class FollowsBenchHeads(unittest.TestCase):
             self.assertEqual((b.submitted, g.posted), ([], []))
 
 
+class RegressCapLeavesRoomForAQueue(unittest.TestCase):
+    """2026-11-13: twelve regress heads queued on a ~27 min lane held room at 0 for hours; #3334 (a release-gate
+    fix) and five more fix PRs were submitted only by hand. Room is left for a full day's fixes."""
+
+    def test_a_dozen_queued_regress_heads_still_leave_room(self):
+        prs = [{"number": i, "title": "fix(x): y", "labels": [{"name": "ready-for-test"}], "head": {"sha": f"{i:040x}"}}
+               for i in range(1, 13)]
+        states = {p["head"]["sha"]: "pending" for p in prs}
+        bench = {p["head"]["sha"]: "queued" for p in prs}
+        self.assertGreater(pdc.regress_room(prs, states, bench.get), 0)
+
+
 class RegressRoomBenchAware(unittest.TestCase):
     """2026-11-12: heads looping on a stale merge (bench error, waiting for re-submit) held every regress slot."""
 
@@ -275,11 +324,11 @@ class RegressRoomBenchAware(unittest.TestCase):
                 for i in range(1, n + 1)]
 
     def test_an_error_head_holds_no_slot(self):
-        prs = self.prs(5)
+        prs = self.prs(pdc.REGRESS_INFLIGHT)
         states = {p["head"]["sha"]: "pending" for p in prs}
         self.assertEqual(pdc.regress_room(prs, states), 0)                          # the old count
         bench = {p["head"]["sha"]: ("error" if i < 3 else "running") for i, p in enumerate(prs)}
-        self.assertEqual(pdc.regress_room(prs, states, bench.get), pdc.REGRESS_INFLIGHT - 2)
+        self.assertEqual(pdc.regress_room(prs, states, bench.get), 3)
 
     def test_queued_running_and_unreadable_still_hold(self):
         prs = self.prs(3)

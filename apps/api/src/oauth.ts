@@ -48,6 +48,7 @@ export const OAUTH_RESOURCE_SCOPES = [
   'templates:read', 'templates:write',
   'volumes:read', 'volumes:write',
   'apps:read', 'apps:write',
+  'browsers:read', 'browsers:write',
 ] as const;
 export const OAUTH_SUPPORTED_SCOPES = [...OAUTH_IDENTITY_SCOPES, ...OAUTH_RESOURCE_SCOPES] as const;
 
