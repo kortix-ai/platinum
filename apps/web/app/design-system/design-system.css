@@ -56,6 +56,9 @@
 .landing-root .pt-ds-src b { display: block; font-weight: 500; color: var(--pt-200); margin-bottom: 2px; }
 .landing-root .pt-ds-src code { font-size: 11.5px; color: var(--pt-400); word-break: break-all; }
 .landing-root .pt-ds-tip { margin-top: 20px; font-size: 12.5px; color: var(--pt-400); }
+/* A phone has no right-click: iOS opens its own link preview on a long press, so the tip would send a phone reader
+   looking for a menu that is not there. */
+@media (hover: none) and (pointer: coarse) { .landing-root .pt-ds-tip { display: none; } }
 
 /* sections */
 .landing-root .pt-ds-sec { padding-top: 88px; scroll-margin-top: 60px; }
@@ -160,7 +163,7 @@
   display: grid; grid-template-columns: minmax(0, 1fr) 112px 112px; gap: 10px; align-items: center; padding: 8px 0; border-bottom: var(--pt-hair);
 }
 @media (min-width: 768px) {
-  .landing-root .pt-ds-scale-head, .landing-root .pt-ds-scale-row { grid-template-columns: 150px minmax(0, 1fr) 132px 132px; gap: 16px; }
+  .landing-root .pt-ds-scale-head, .landing-root .pt-ds-scale-row { grid-template-columns: 150px minmax(0, 1fr) 150px 150px; gap: 16px; }
 }
 .landing-root .pt-ds-scale-head {
   font-family: var(--font-mono), 'JetBrains Mono', ui-monospace, Menlo, monospace;
@@ -180,6 +183,19 @@
 .landing-root .pt-ds-val { display: flex; align-items: center; gap: 8px; min-width: 0; }
 .landing-root .pt-ds-val i { flex: 0 0 auto; width: 26px; height: 26px; border: 1px solid var(--pt-800); }
 .landing-root .pt-ds-val .pt-ds-var { font-size: 11.5px; color: var(--pt-300); }
+/* Contrast with the page: dim below text contrast (the figure itself stays at --pt-500, which reads). */
+.landing-root .pt-ds-cr {
+  margin-left: auto; font-family: var(--font-mono), 'JetBrains Mono', ui-monospace, Menlo, monospace;
+  font-size: 10.5px; color: var(--pt-500); font-variant-numeric: tabular-nums;
+}
+.landing-root .pt-ds-cr[data-text] { color: var(--pt-300); }
+@media (max-width: 767px) {   /* after the base rules, so it wins: two value columns of 112px hold swatch, hex and figure */
+  .landing-root .pt-ds-val { gap: 6px; }
+  .landing-root .pt-ds-val i { width: 16px; height: 16px; }
+  .landing-root .pt-ds-cr { font-size: 10px; }
+}
+.landing-root .pt-ds-sr { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; }
+.landing-root .pt-ds-cr-note code { white-space: nowrap; font-family: var(--font-mono), 'JetBrains Mono', ui-monospace, Menlo, monospace; font-size: .92em; color: var(--pt-200); }
 
 /* type */
 .landing-root .pt-ds-family { border: var(--pt-hair); padding: 20px; min-width: 0; }

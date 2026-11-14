@@ -8,7 +8,8 @@ import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { inflateRawSync } from 'node:zlib';
 import {
-  GROUNDS, KIT_ZIP, LOGOS, SCALE_ROLES, CODE_ROLES, VIOLET_FIELD, WALLPAPERS, hexOf, parseLandingTokens, parseMetal,
+  GROUNDS, KIT_ZIP, LOGOS, SCALE_ROLES, CODE_ROLES, TEXT_CONTRAST, VIOLET_FIELD, WALLPAPERS, contrast, hexOf,
+  parseLandingTokens, parseMetal, textContrast,
 } from '../lib/brand-kit';
 import { BRAND_BYTES, BRAND_SVG } from '../lib/brand-files.generated';
 
@@ -185,4 +186,35 @@ test('the brand page and the logo kit offer no app icon (owner 2026-11-14: the t
   assert.ok(![...unzip(pub(KIT_ZIP)).keys()].some((k) => k.includes('app-icon')), 'the kit zip has no app icon');
   const page = readFileSync(new URL('../app/design-system/page.tsx', import.meta.url), 'utf8');
   assert.doesNotMatch(page, /App icon/);
+});
+
+test('contrast() is WCAG 2: black on white 21, a colour on itself 1, short hex expands', () => {
+  assert.ok(Math.abs(contrast('#000000', '#ffffff') - 21) < 1e-9);
+  assert.equal(contrast('#5e5e64', '#5e5e64'), 1);
+  assert.ok(Math.abs(contrast('#fff', '#000') - 21) < 1e-9);
+  assert.equal(contrast('#767676', '#ffffff').toFixed(2), '4.54');   // the classic AA grey
+});
+
+test('on the real landing.css --pt-500 is the dimmest text tone and --pt-600 is below text contrast in both themes', () => {
+  const cr = textContrast(parseLandingTokens(src('app/_landing/landing.css')), Object.keys(SCALE_ROLES));
+  assert.equal(cr.dimmest, '--pt-500');
+  assert.equal(cr.next, '--pt-600');
+  for (const th of ['dark', 'light'] as const) assert.ok(cr.ratio(th, '--pt-600')! < TEXT_CONTRAST, th);
+});
+
+test('a role that calls a tone text or copy names a tone a sentence can use, in both themes', () => {
+  // The old table called --pt-700 "the dimmest text": 1.8:1 on the dark page, 1.7:1 on paper.
+  const cr = textContrast(parseLandingTokens(src('app/_landing/landing.css')), Object.keys(SCALE_ROLES));
+  const textRoles = Object.entries(SCALE_ROLES).filter(([, role]) => /\btext\b|\bcopy\b/i.test(role));
+  assert.ok(textRoles.length >= 4, `${textRoles.length} text roles`);
+  const low = textRoles.flatMap(([k]) => (['dark', 'light'] as const)
+    .filter((th) => (cr.ratio(th, k) ?? 0) < TEXT_CONTRAST).map((th) => `${k} ${th} ${cr.ratio(th, k)?.toFixed(2)}`));
+  assert.deepEqual(low, []);
+});
+
+test('the page states each tone\'s contrast from textContrast and hides the right-click tip on touch screens', () => {
+  const page = src('app/design-system/page.tsx'), css = src('app/design-system/design-system.css');
+  assert.match(page, /textContrast\(tokens, scale\)/);
+  assert.match(page, /className="pt-ds-cr"/);
+  assert.match(css, /@media \(hover: none\) and \(pointer: coarse\) \{ \.landing-root \.pt-ds-tip \{ display: none; \} \}/);
 });
