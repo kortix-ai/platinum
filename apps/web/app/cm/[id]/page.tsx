@@ -16,7 +16,7 @@ import { cache } from 'react';
 import Image from 'next/image';
 import '../../_landing/landing.css';
 import './cm.css';
-import PtLogo from '@/components/pt-logo';
+import BrandMenu from '@/components/brand-menu';
 import InstallCode from '../../_landing/install-code';
 import { highlight } from '../../_landing/highlight';
 import { SNIPPETS, type Tab } from '../../_landing/snippets';
@@ -77,9 +77,7 @@ export default async function CmPage({ params }: { params: Promise<{ id: string 
   return (
     <div className="landing-root pt-cm">
       <header className="pt-cm-top">
-        <a href="/" style={{ color: 'var(--pt-100)' }} aria-label="Platinum home">
-          <PtLogo />
-        </a>
+        <BrandMenu style={{ color: 'var(--pt-100)' }} />
       </header>
       <main className="pt-cm-col">
         <div className="pt-band">
