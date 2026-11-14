@@ -26,12 +26,12 @@
       "without_change": "Replace only helper body with return0 while holding test unchanged: FAIL sendfile completed0 bytes. Restore source:PASS. Also verifies initially evicted pages become resident and source offset unchanged."
     },
     {
-      "id": "verify/giga/checks_unnamed_explicit.py::lifecycle.create_unnamed_explicit",
+      "id": "verify/giga/checks_lifecycle.py::lifecycle.resume_keeps_a_live_process_and_its_memory",
       "kind": "giga",
-      "command": "bash /workspace/bin/bench giga-status lifecycle.create_unnamed_explicit",
+      "command": "bash /workspace/bin/bench giga-status lifecycle.resume_keeps_a_live_process_and_its_memory",
       "result": "pass",
       "fails_without_change": false,
-      "without_change": "Historical unchanged check PASS25.8s Development main run20261111T001035-a6e80e. Proves only basic CREATE contract/test, not candidate remote restore; release must validate candidate."
+      "without_change": "PASS28.3s Development main giga20261114T065530-8ea00f, requested from c21ced1042a5. Live PID and1GiB SHA256 survive stop/start. Dev runs main: proves the test/local-resume contract, not candidate effect or object-storage restore."
     }
   ],
   "eval": [
