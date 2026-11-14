@@ -15,6 +15,7 @@ import { isPreviewCsrf } from './auth/previewCsrf';
 import { db, dbControl, sql, preflightDB, sqlControl } from './db/client';
 import { applyWarmCap, seedWarmFromSnapshot, warmSnapshotPath, writeWarmSnapshot, WARM_SNAPSHOT_EVERY_MS } from './db/warmOnOpen';
 import { egressMetricsLines, startEgressReporter } from './db/egressMeter';
+import { conflictCopyMetricsLines } from './vol/commits';
 import { bootstrapTokenRegion, denyUnlessBootstrapped, readBootstrapToken } from './hostBootstrapAuth';
 import { installRegionBlock } from './installRegion';
 import { generateOpenApi } from './openapi/generate';
@@ -2922,6 +2923,7 @@ app.get('/metrics', async (c) => {
     `platinum_cp_memory_peak_persist_failed ${peakPersistenceFailed() ? 1 : 0}`,
     ...regionLines,
     ...volLines,
+    ...conflictCopyMetricsLines(),
     // Database egress this process has received, per pool (db/egressMeter.ts).
     ...egressMetricsLines(),
     ...userAgentMetricsLines(),
