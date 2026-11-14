@@ -1201,6 +1201,33 @@ def workers_celld_internal_port(ctx):
         refusal(code, b, 400, f"a cell create exposing {ports}", "celld_internal_port")
 
 
+@check("workers.cell_recreate_contract", "workers")
+def workers_cell_recreate(ctx):
+    """POST /v1/sandboxes/:id/recreate boots a stopped CELL again from the runner template a
+    new cell would get, under the same id: a cell's disk is a cache, so this is how a celld fix
+    reaches a cell that exists. On anything else it must refuse and change nothing: an unknown
+    id is 404 sandbox_not_found, and a microVM is 501 runtime_capability_unsupported
+    (capability recreate), because a microVM's disk is its data. The refused microVM keeps its
+    state and its template. Independent of the Workers grant: the refusal comes first."""
+    mutating(ctx)
+    code, b, _ = call(ctx, "POST", "/v1/sandboxes/sbx_00000000000000000000000000/recreate")
+    refusal(code, b, 404, "a recreate of a sandbox that does not exist", "sandbox_not_found")
+    sid, _ = ctx.create()
+    before = expect(*call(ctx, "GET", f"/v1/sandboxes/{sid}")[:2], 200, f"GET /v1/sandboxes/{sid}")
+    code, b, _ = call(ctx, "POST", f"/v1/sandboxes/{sid}/recreate")
+    # 501 like every runtime capability refusal (runtimeGate.ts), so not refusal(): that
+    # helper reads any 5xx as a server error.
+    expect(code, b, 501, "a recreate of a microVM")
+    if not has_code(b) or b["code"] != "runtime_capability_unsupported":
+        raise Fail(f"a recreate of a microVM -> 501 code={(b or {}).get('code') if isinstance(b, dict) else None!r}, wanted 'runtime_capability_unsupported'")
+    if b.get("capability") != "recreate":
+        raise Fail(f"a recreate of a microVM was refused for capability {b.get('capability')!r}, not 'recreate': {show(b)}")
+    after = expect(*call(ctx, "GET", f"/v1/sandboxes/{sid}")[:2], 200, f"GET /v1/sandboxes/{sid}")
+    for k in ("state", "template_id"):
+        if after.get(k) != before.get(k):
+            raise Fail(f"a refused recreate changed the microVM's {k}: {before.get(k)!r} -> {after.get(k)!r}")
+
+
 @check("workers.read_contract", "workers")
 def workers_reads(ctx):
     """List, get and versions agree: each listed worker's version is the one GET reports

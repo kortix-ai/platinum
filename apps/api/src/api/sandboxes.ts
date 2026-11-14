@@ -123,6 +123,7 @@ import { sweepFailedSandboxes } from '../sweepFailed';
 import { isGuestIpConflict } from '../buildRetry';
 import { scheduleAvoidingGuestIp } from '../guestIpPlacement';
 import { workerFleetHost, roomiestCellHost } from '../workerFleetHost';
+import { recreateCell, type CellRecreateSource } from '../cellRecreate';
 
 // The re-place lifecycle paths (start / clone / fork) all use the same atomic
 // fail-closed reserveCapacity() that cold-boot uses — 503 rather than physically
@@ -7977,6 +7978,45 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     if (undelete) await audit(auth, 'sandbox.undelete', id, c);
     return c.json({ id, state: 'restoring', host_id: sched.hostId, prev_host_id: sbx.hostId,
                     ...(undelete ? { undeleted: true } : {}) });
+  })
+
+  // Boot a stopped cell again from the runner template a new cell would get,
+  // keeping its id, its preview URLs and its Worker. A cell's disk is a cache,
+  // so this is how a celld fix reaches a cell that already exists
+  // (cellRecreate.ts).
+  .post('/:id/recreate', async (c) => {
+    const auth = c.get('auth');
+    const waitSince = Date.now(); // maybeWait: our own write starts here
+    const { sbx } = await loadSbxWithEnv(c);
+    if (!sbx || sbx.deletedAt) return err(c, 404, 'sandbox_not_found', 'sandbox not found');
+    // It boots a cell, so it answers to the switch that lets an org run cells at
+    // all, exactly as create does: an org switched off keeps what is running and
+    // boots nothing new.
+    if (storageIsHostManaged(sbx.runtime ?? '') && !cellRuntimeEnabled(sbx.orgId)) {
+      return c.json({ error: `runtime '${sbx.runtime}' is not enabled in this environment`, code: 'runtime_not_enabled' }, 501);
+    }
+    // It boots billable compute: the same gate as /start and restore-from-backup,
+    // on the sandbox's org.
+    const gateReason = await creditGateBlockReason(sbx.orgId);
+    if (gateReason === 'org_deleted') {
+      return c.json({ error: 'this organization has been deleted', code: 'organization_deleted' }, 410);
+    }
+    if (gateReason === 'org_suspended') return suspendedResponse(c, sbx.orgId);
+    if (gateReason === 'insufficient_credits') {
+      return c.json({ error: 'insufficient credits — add credits to recreate sandboxes', code: 'insufficient_credits' }, 402);
+    }
+    const out = await recreateCell(sbx as CellRecreateSource);
+    if (!out.ok) return c.json(out.body, out.status);
+    invalidateSbx(sbx.id);
+    wakeHost(out.hostId);
+    await audit(auth, 'sandbox.recreate', sbx.id, c, {
+      template_id: out.templateId, previous_template_id: out.previousTemplateId, host_id: out.hostId,
+    });
+    const finalState = await maybeWait(c, sbx.id, 'provisioning', undefined, { since: waitSince });
+    return waitedLifecycleResponse(c, {
+      id: sbx.id, state: finalState, host_id: out.hostId,
+      template: out.templateName, template_id: out.templateId, previous_template_id: out.previousTemplateId,
+    }, ['provisioning', ...START_JOINABLE_STATES]);
   })
 
   // ── migration (cross-host) ──
