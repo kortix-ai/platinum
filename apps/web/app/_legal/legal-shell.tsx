@@ -4,7 +4,7 @@
 // not a bolted-on afterthought. Prose styles are inlined + scoped under
 // .landing-root .legal-prose so nothing leaks into the dashboard/admin CSS.
 import '../_landing/landing.css';
-import PtLogo from '@/components/pt-logo';
+import BrandMenu from '@/components/brand-menu';
 
 const PROSE_CSS = `
 .landing-root .legal-prose h2 { color: var(--pt-100); font-size: 15px; letter-spacing: .02em; margin: 36px 0 12px; }
@@ -34,9 +34,7 @@ export function LegalShell({
     <div className="landing-root" style={{ minHeight: '100vh', display: 'flex', flexDirection: 'column' }}>
       <style dangerouslySetInnerHTML={{ __html: PROSE_CSS }} />
       <header style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', padding: '18px 28px', borderBottom: '1px solid var(--pt-800)' }}>
-        <a href="/" style={{ textDecoration: 'none', color: 'var(--pt-100)' }}>
-          <PtLogo />
-        </a>
+        <BrandMenu style={{ textDecoration: 'none', color: 'var(--pt-100)' }} />
         <nav style={{ display: 'flex', gap: 22, fontSize: 12, letterSpacing: '0.02em' }}>
           <a href="/terms" style={{ color: 'var(--pt-400)', textDecoration: 'none' }}>Terms</a>
           <a href="/privacy" style={{ color: 'var(--pt-400)', textDecoration: 'none' }}>Privacy</a>

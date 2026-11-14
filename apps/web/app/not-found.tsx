@@ -7,7 +7,7 @@
 import './_landing/landing.css';
 import { NotFoundArt } from './_landing/feature-art';
 import ThemeToggle from './_landing/theme-toggle';
-import PtLogo from '@/components/pt-logo';
+import BrandMenu from '@/components/brand-menu';
 
 export const metadata = { title: 'Page not found' };
 
@@ -18,9 +18,7 @@ export default function NotFound() {
         className="pt-frame-b"
         style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', height: 60, padding: '0 28px', flexShrink: 0 }}
       >
-        <a href="/" style={{ color: 'var(--pt-100)' }}>
-          <PtLogo />
-        </a>
+        <BrandMenu style={{ color: 'var(--pt-100)' }} />
         <ThemeToggle />
       </header>
 
