@@ -59,8 +59,8 @@
     {
       "id": "verify/giga/checks_deep_volumes.py::volume.deep.fork_refused_leaves_nothing",
       "kind": "giga",
-      "command": "python3 verify/giga/giga.py run --check volume.deep.fork_refused_leaves_nothing --parallel 1 (the PR's load-lane dynamic test, Benchmaxxer / dynamic); metric quota_path_exercised says whether the quota half ran",
-      "result": "not_run",
+      "command": "GIGA_TARGETS=targets-3323.json python3 verify/giga/giga.py run --target evid3323 --check volume.deep.fork_refused_leaves_nothing --parallel 1, target = a throwaway control plane on this PR's head git:e9d4b1fd83c5 driving the test rig's hosts (setup in eval[]); not the load lane; run 20261114T082309-8c52b3, quota_path_exercised=1",
+      "result": "pass",
       "fails_without_change": false
     }
   ],
@@ -71,12 +71,19 @@
       "result": "pass",
       "detail": "The new integration test and the fork, root-volume fork and volume-limit integration suites pass against a database migrated through both migration lanes; the api package typechecks.",
       "source": "local: createdb pt_forkrefusal_NNNNN; bun run db:migrate; psql -f apps/api/migrations/*.sql; bun test (files above); bunx tsc --noEmit -p ."
+    },
+    {
+      "kind": "giga",
+      "commit": "e9d4b1fd83c57b6c896974e660c08232fd513656",
+      "result": "pass",
+      "detail": "Run 20261114T082309-8c52b3 PASS in 6.4 s, quota_path_exercised=1. A fork landed in 235 ms. A fork onto the taken name: 409 volume_exists in 51 ms, and all 10 parallel in 94-203 ms, used_volumes unchanged. Filled to max_volumes=4, a fork: 403 quota_exceeded in 15 ms, and all 10 parallel in 91-105 ms, no giga-fr-over-* volume left.",
+      "source": "This PR's head (apps/api, apps/edge, packages/mcp sources over the test rig's server image) in its own container on the rig's CP box, port 39323, own database pt_evid_3323 migrated by infra/scripts/migrate-all.sh (bun run db:migrate, then the hand-written lane). Its leader lease is held, so no singleton loop runs. The rig's two hosts are copied in as volume gateways on the rig's object store. Test org override volMaxCount=4 so the quota half runs."
     }
   ],
   "not_measured": [
     {
       "what": "giga check verify/giga/checks_deep_volumes.py::volume.deep.fork_refused_leaves_nothing on the load lane (taken name always; quota only within 3 of the limit)",
-      "why": "It runs on the load lane against this PR's head (Benchmaxxer / dynamic); its pass is recorded here only once that run has passed."
+      "why": "The lane run of this head (Benchmaxxer / dynamic) is still queued; the pass in tests[] is from a control plane running this head against the test rig's hosts, not from the lane."
     },
     {
       "what": "refused-fork latency on a live deployment (362-584 ms measured on the rig before)",
