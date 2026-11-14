@@ -28,6 +28,7 @@
     "inference",
     "---Clients---",
     "sdk",
+    "migrate-from-e2b",
     "cli",
     "agents",
     "dev-sandbox",
