@@ -1835,6 +1835,12 @@ export interface components {
             updated_at?: string;
             last_commit_at?: string | null;
             live_mounts?: number;
+            /** @description The volume's setting (PATCH): "async" (default) or "fsync". "fsync" makes an acknowledged fsync survive losing the host only on a sandbox's root disk or an exclusive mount, on a host that supports it, from the mount's next start; every other mount runs "commit". Each mount's durability says what it gets. */
+            durability?: string;
+            /** @description GET and PATCH /v1/volumes/{v} only: what the volume's live writable mounts run now. "fsync" when every one runs "peer"; "async" when any runs "commit" (see durability_fallback_reason); null when an "fsync" volume has none. A running mount keeps the level it was opened with until its next start, so after a change to durability this reads the old level until then. */
+            durability_effective?: string | null;
+            /** @description GET and PATCH /v1/volumes/{v} only: why durability_effective is not "fsync" for an "fsync" volume (read_only, sub_path, shared_mount, no_host, host_too_old, restart_pending: the first such mount's reason; not_mounted); null otherwise. */
+            durability_fallback_reason?: string | null;
         };
         /** @description A volume of a retired storage engine. Read-only and not billed; listed until an operator imports it into a v1 volume and retires it. */
         LegacyVolume: {
@@ -1974,10 +1980,12 @@ export interface components {
             /** @description The volume's head holds a commit after the one this mount shows that the mount did not write: it does not see that change until a pull. A commit from a stale private mount is merged. Always false for node-shared, pinned and ended mounts. */
             stale?: boolean;
             /**
-             * @description When a write through the mount is safe from the loss of its host. "commit" (every mount today): once a commit carrying it is stored, not when fsync returns.
+             * @description When a write through the mount is safe from the loss of its host. "commit": once a commit carrying it is stored, not when fsync returns. "peer": an acknowledged fsync is already off the host; only a root disk or exclusive mount of a volume with durability "fsync", on a host that supports it. The level the mount was opened with: a change to the volume's durability reaches a running mount at its next start.
              * @enum {string}
              */
             durability?: "commit" | "node" | "peer";
+            /** @description Why a mount of a volume with durability "fsync" runs "commit": read_only, sub_path, shared_mount (not the volume's single writer: only a root disk or exclusive mount can be), no_host, host_too_old, restart_pending (opened before the volume asked for "fsync"; its next start runs "peer"). null otherwise. */
+            durability_fallback_reason?: string | null;
             /** @description The volume's one writer (create option exclusive): no other mount of the volume exists while this one does, and its commits only move the head forward. */
             exclusive?: boolean;
             /** @description false: the mount was asked for with required: false, and never fails its create or attach. While it cannot be mounted it is held by the platform: state "pending" or "failed" with a code. */

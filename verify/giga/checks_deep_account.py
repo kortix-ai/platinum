@@ -1184,6 +1184,23 @@ def workers_org_flag(ctx):
         raise Fail(f"Workers off for this org, a cell create answered {code}: {show(c)}")
 
 
+@check("workers.celld_internal_port_refused", "workers")
+def workers_celld_internal_port(ctx):
+    """celld's internal listener (8090, 8091 for a second node) serves the peer protocol
+    and an operator API that authenticates no one (/do/<id>, /shutdown, /evict). It is
+    never exposed: an inline expose of either port on a cell create is refused with
+    celld_internal_port before anything is created, whatever else the expose list holds."""
+    require_workers(ctx)
+    mutating(ctx)  # a regression would create a real cell
+    for ports in ([8090], [8080, 8091]):
+        body = {"runtime": "cell", "worker": "giga-port-probe", "template": "pt-celld",
+                "expose": [{"port": p} for p in ports]}
+        code, b, _ = call(ctx, "POST", "/v1/sandboxes", body)
+        if code in (200, 201) and isinstance(b, dict) and b.get("id"):
+            call(ctx, "DELETE", f"/v1/sandboxes/{b['id']}")
+        refusal(code, b, 400, f"a cell create exposing {ports}", "celld_internal_port")
+
+
 @check("workers.read_contract", "workers")
 def workers_reads(ctx):
     """List, get and versions agree: each listed worker's version is the one GET reports
