@@ -96,8 +96,8 @@ class FakeBench:
     def status(self, sha):
         return self.status_v
 
-    def submit(self, pr, sha, mode=""):
-        self.submitted.append((pr, sha, mode))
+    def submit(self, pr, sha, mode="", prio=False):
+        self.submitted.append((pr, sha, mode) + (("prio",) if prio else ()))
 
 
 class Handle(unittest.TestCase):
@@ -193,6 +193,43 @@ class Handle(unittest.TestCase):
         g, b = FakeGitHub(None), FakeBench(None)                     # labeled: submitted as a feature
         pdc.handle(pr(labels=("ready-for-test", "feature"), title="perf(host-agent): old"), g, b, NOW, log=lambda *_: None)
         self.assertEqual(b.submitted, [(3107, SHA, "")])
+
+    def test_a_bench_priority_head_is_submitted_with_prio(self):
+        g, b = FakeGitHub(None), FakeBench(None)
+        pdc.handle(pr(labels=("feature", "ready-for-test", "bench-priority")), g, b, NOW, log=lambda *_: None)
+        self.assertEqual(b.submitted, [(3107, SHA, "", "prio")])
+        g, b = FakeGitHub(None), FakeBench(None)
+        pdc.handle(pr(labels=("ready-for-test", "bench-priority"), title="docs: a"), g, b, NOW, log=lambda *_: None)
+        self.assertEqual(b.submitted, [(3107, SHA, "regress", "prio")])
+
+    def test_bench_priority_skips_the_regress_cap_and_the_age_window(self):
+        old = "2026-10-01T00:00:00Z"
+        labelled = pr(labels=("ready-for-test", "bench-priority"), title="docs: a")
+        self.assertTrue(pdc.may_submit(labelled, NOW, 0, old))
+        self.assertTrue(pdc.may_submit(labelled, NOW, 0, None))
+        self.assertFalse(pdc.may_submit(pr(labels=("ready-for-test",), title="docs: a"), NOW, 0, old))
+
+    def test_a_head_queued_before_the_label_is_marked_on_the_bench(self):
+        g, b = FakeGitHub("pending"), FakeBench({"state": "queued"})
+        got = pdc.handle(pr(labels=("feature", "ready-for-test", "bench-priority")), g, b, NOW, log=lambda *_: None)
+        self.assertEqual((got, b.submitted, g.posted), ("wait", [(3107, SHA, "", "prio")], []))
+        # Running already, or without the label: nothing is sent.
+        for labels, state in ((("feature", "ready-for-test", "bench-priority"), "running"),
+                              (("feature", "ready-for-test"), "queued")):
+            g, b = FakeGitHub("pending"), FakeBench({"state": state})
+            pdc.handle(pr(labels=labels), g, b, NOW, log=lambda *_: None)
+            self.assertEqual(b.submitted, [], (labels, state))
+
+    def test_the_bench_hears_prio_only_when_asked(self):
+        sent = []
+        class B(pdc.Bench):
+            def __init__(self):
+                pass
+            def run(self, *args):
+                sent.append(args)
+        B().submit(3264, SHA, "", prio=True); B().submit(3380, SHA, "regress", prio=True); B().submit(3141, SHA, prio="yes")
+        self.assertEqual(sent, [("submit", "3264", SHA, "prio"), ("submit", "3380", SHA, "regress", "prio"),
+                                ("submit", "3141", SHA)])
 
     def test_a_fix_head_is_submitted_as_regress(self):
         g, b = FakeGitHub(None), FakeBench(None)
