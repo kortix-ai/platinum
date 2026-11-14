@@ -438,16 +438,20 @@ names `template_id` and `previous_template_id`. It refuses a running cell
 (`sandbox_not_stopped`), anything that is not a cell (501), and a cell below the
 template's minimum shape (`below_template_minimum`: a cell cannot be resized).
 
-**The global template cannot be swapped under a live cell.** Only one live
-global row per name is allowed (`templates_global_name_live_idx`), and
-`DELETE /v1/templates/:id` refuses one a sandbox still uses (`template_in_use`).
-So, per org with cells:
+**Swapping the global `pt-celld` under live cells.** The schema allows one live
+global row per name (`templates_global_name_live_idx`), and a tenant cannot
+build its own `pt-celld` beside a global one (the build answers with the global
+row, `existing: true`). So the global runner is replaced in place:
 
-1. Build the new `pt-celld` as that org's OWN template (its own rootfs folder,
-   no clash with the global one), from the spec.
-2. Stop and recreate each of the org's cells. Check `template_id` in the answer.
-3. Once no sandbox uses the old global template, delete it and build the new
-   global one from the spec (`global: true`, as admin).
+1. `DELETE /v1/templates/<old id>` as admin. Cells do not count as users of a
+   template (`SANDBOX_PINS_TEMPLATE_AGAINST_DELETE`, templatePins.ts): they keep
+   running on their own disks, and any fresh boot takes the current runner.
+   A microVM on it still refuses the delete. The retention sweep still counts
+   cells, so nothing automatic ever does this.
+2. Build the new one from the spec: `POST /v1/templates/from-spec` with
+   `global: true`, as admin. Until it is ready, new cells have no runner.
+3. Stop and recreate each cell (above). A cell lost with its host in the
+   meantime is recreated from the new runner by the reconciler.
 
 ## Would the L1/L2 CAS cache make cell spawns faster? No.
 

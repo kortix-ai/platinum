@@ -24,7 +24,7 @@ import { enqueueHostCommand } from '../hostCommandPolicy';
 import { BUILD_PRODUCING_OPS_SQL, BUILD_GATED_OPS_SQL, HOST_BUILD_SLOTS_SQL } from '../buildOps';
 import { creditGateBlockReason } from '../billingGate';
 import { suspendedResponse } from '../orgSuspension';
-import { SANDBOX_PINS_TEMPLATE } from '../templatePins';
+import { SANDBOX_PINS_TEMPLATE_AGAINST_DELETE } from '../templatePins';
 import { isCrossOrgActor } from './_helpers';
 import { audit } from '../audit';
 import { createHash } from 'node:crypto';
@@ -1754,13 +1754,13 @@ export const templatesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       }
     }
     // Refuse if sandboxes that could still need this template's ROOTFS reference
-    // it. Which rows those are is SANDBOX_PINS_TEMPLATE's job, shared with the
-    // reconciler's retention sweep — see templatePins.ts for why an archived box
+    // it. Which rows those are is templatePins.ts's job: an archived box
     // (self-contained tarball, never reads the template) and a never-run
-    // failed-start corpse are excluded.
+    // failed-start corpse are excluded, and so is a CELL, whose every fresh
+    // boot takes the current runner template (SANDBOX_PINS_TEMPLATE_AGAINST_DELETE).
     const r = await db.execute(sqlExpr`
       SELECT count(*)::int AS count FROM sandboxes
-       WHERE template_id = ${id} AND ${SANDBOX_PINS_TEMPLATE}`) as any[];
+       WHERE template_id = ${id} AND ${SANDBOX_PINS_TEMPLATE_AGAINST_DELETE}`) as any[];
     const using = Number(r[0]?.count ?? 0);
     if (using > 0) {
       return c.json({ error: `template still in use by ${using} sandbox(es); delete those first`, code: 'template_in_use', in_use: using }, 409);
