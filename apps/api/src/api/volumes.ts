@@ -6,6 +6,7 @@
 // storage the whole surface answers 503; for an org opted out it answers 404.
 
 import { Hono } from 'hono';
+import { storedBytesCache } from '../vol/limitsStoredCache';
 import { and, desc, eq, gte, inArray, isNull, sql } from 'drizzle-orm';
 import { db } from '../db/client';
 import { withRetry } from '../db/retry';
@@ -79,19 +80,10 @@ import { volumeFileRate } from '../vol/fileRate';
  * orgStoredBound): prod 2026-11-04, Kortix polled every 2-4 minutes, so nearly
  * every call missed the two minutes and paid the 2,326-volume read (1-9 s).
  */
-const LIMITS_STORED_TTL_MS = 120_000;
-const limitsStored = new Map<string, { at: number; bytes: Promise<number> }>();
-function orgStoredBytesForLimits(orgId: string): Promise<number> {
-  const now = Date.now();
-  const hit = limitsStored.get(orgId);
-  if (hit && now - hit.at < LIMITS_STORED_TTL_MS) return hit.bytes;
-  if (limitsStored.size >= 10_000) limitsStored.clear();
-  const bytes = orgStoredBytes(orgId, undefined, { bounded: true });
-  limitsStored.set(orgId, { at: now, bytes });
-  // A failure is not remembered: the next caller asks again.
-  bytes.catch(() => { if (limitsStored.get(orgId)?.bytes === bytes) limitsStored.delete(orgId); });
-  return bytes;
-}
+// A failed read (statement timeout) serves the org's last good figure and is not re-run for
+// LIMITS_FAIL_BACKOFF_MS (vol/limitsStoredCache.ts): prod 2026-11-13 22:26 and 22:29, Kortix's exact read ran
+// 35 s and 503'd the whole /limits answer on every poll.
+const orgStoredBytesForLimits = storedBytesCache((orgId) => orgStoredBytes(orgId, undefined, { bounded: true }));
 
 type Env = { Variables: { auth: AuthCtx } };
 
