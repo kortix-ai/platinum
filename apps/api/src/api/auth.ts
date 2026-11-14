@@ -34,7 +34,7 @@ import { createInvite, receivedInvitesPredicate, INVITE_TTL_MS } from '../invite
 import { getOrgSuspension } from '../orgSuspension';
 import { orgLimits, orgSpecLimits, orgPoolLimits, orgMaxSandboxes, rootDiskCapGb, cellRuntimeEnabled, cfgBool, cfgJson, cfgNumber, K, appsEnabled, orgVolumesEnabled, inferenceEnabled, namedInferenceAllowed, ptxpEnabled, signupsPaused } from '../config';
 import { residentialProxyConfigured } from '../residentialProxy';
-import { rateAllow, clientIpFromHeaders } from '../rateLimit';
+import { rateAllow, clientIp } from '../rateLimit';
 
 export const TEMPLATE_QUOTA_CAPABILITIES = Object.freeze({
   atomicAdmission: true as const,
@@ -1020,7 +1020,7 @@ export const authRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
   // same 404 as one that does not exist, so a private code stays unfindable.
   // Never the campaign's name, cap or count. Throttled per IP.
   .get('/promotions/:code/preview', async (c) => {
-    const ip = clientIpFromHeaders(c.req.raw.headers) || 'noip';
+    const ip = clientIp(c.req.raw.headers) || 'noip';
     if (!rateAllow(`promo-preview:ip:${ip}`, 1, 20)) return c.json({ error: 'too many requests', code: 'rate_limited' }, 429);
     if (!cfgBool(K.PROMOTIONS)) return c.json({ error: 'not found', code: 'not_found' }, 404);
     const { publicPromotionPreview } = await import('../promotions');

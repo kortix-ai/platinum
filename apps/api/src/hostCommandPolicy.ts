@@ -1296,7 +1296,7 @@ export function prepareHostCommand<O extends string>(argsIn: EnqueueIn<O>, opts:
   row.catch(() => {});
   const rebuild = () => commandRow(args, undefined, false, !!opts.speculativeHeldStart, (plan) => { heldStart = plan; });
   const ready = async () => (await row) ?? (await rebuild());
-  const publicationSQL = async (command: CommandRow, claimWhere: SQL, reserve?: CapacityReservation, context?: import('./vol/mounts').MountedStartContext, prefix?: SQL): Promise<SQL> => {
+  const publicationSQL = async (command: CommandRow, claimWhere: SQL, reserve?: CapacityReservation, context?: import('./vol/mounts').MountedStartContext, prefix?: SQL, terminal = false): Promise<SQL> => {
   const mounts = heldStart || context ? await import('./vol/mounts') : null;
   const heldWrite = heldStart ? mounts!.heldStartRepointSQL(heldStart, sql`EXISTS (SELECT 1 FROM claimed)`) : null;
   if (reserve && (!snapshot || ((heldStart || context) && !atomicHeld))) throw new Error('atomic booking requires validated resident snapshot');
@@ -1334,16 +1334,17 @@ export function prepareHostCommand<O extends string>(argsIn: EnqueueIn<O>, opts:
     FROM claimed c
   RETURNING id
   ) SELECT id, false AS stale FROM inserted
-  ${context ? sql`UNION ALL SELECT NULL, true WHERE EXISTS (SELECT 1 FROM held_owner) AND NOT (SELECT ok FROM held_valid)` : sql``}
+  ${context && !terminal ? sql`UNION ALL SELECT NULL, true WHERE EXISTS (SELECT 1 FROM held_owner) AND NOT (SELECT ok FROM held_valid)` : sql``}
 `;
 };
   return {
-    // Only the no-mount resident path may pipeline this autocommit statement.
-    // Its caller supplies the post-COMMIT owner/pool/input guards. Building it
-    // performs the identical read-only preparation as insertStartIfClaim.
+    // The caller supplies the post-COMMIT owner/pool/input guards. Held
+    // context uses the same NOWAIT layout validation and atomic repoints as
+    // insertStartIfClaim; preparing it never writes or wakes the host.
     terminalStartSQL: async (claimWhere: SQL, reserve: CapacityReservation, prefix?: SQL): Promise<SQL> => {
-      if (!snapshot || atomicHeld || !opts.readOnlyStart || args.op !== 'sandbox.start') throw new Error('invalid terminal START');
-      return publicationSQL((await ready())!, claimWhere, reserve, undefined, prefix);
+      if (!snapshot || !opts.readOnlyStart || args.op !== 'sandbox.start') throw new Error('invalid terminal START');
+      const command = (await ready())!;
+      return publicationSQL(command, claimWhere, reserve, atomicHeld ? heldSnapshot : undefined, prefix, true);
     },
     insert: async () => {
       if (atomicHeld) throw new Error('atomic held preparation requires booking and claim');

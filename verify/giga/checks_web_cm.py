@@ -46,6 +46,12 @@ NEVER = ('http-equiv="refresh"',)   # the page must not navigate anywhere on its
 UNKNOWN_ID = "zzzzzz"
 
 
+# Every web check's User-Agent. It must read as a monitor to the card page's bot filter (apps/web/lib/cm-scan.ts
+# BOT): /cm/<id> records a scan for any other browser-like UA over 20 characters. 2026-11-14 01:48:53Z a prod run of
+# web.cm_qr_link with "giga-eval/1 (Mozilla/5.0 compatible)" counted as a scan of the real card gs9yr6.
+UA = "giga-eval/1 monitor (Mozilla/5.0 compatible)"
+
+
 class _NoRedirect(urllib.request.HTTPRedirectHandler):
     def redirect_request(self, *a, **k):
         return None
@@ -61,7 +67,7 @@ def web_origin(api: str) -> str | None:
 
 def _get(url: str, timeout=30):
     """(status, {header: value} lower-cased, body text, wall ms) with redirects NOT followed."""
-    req = urllib.request.Request(url, headers={"User-Agent": "giga-eval/1 (Mozilla/5.0 compatible)"})
+    req = urllib.request.Request(url, headers={"User-Agent": UA})
     t0 = time.perf_counter()
     try:
         r = _OPENER.open(req, timeout=timeout)

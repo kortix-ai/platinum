@@ -521,6 +521,9 @@ class Volume(BaseModel):
     updated_at: str | None = None
     last_commit_at: str | None = None
     live_mounts: int | None = None
+    durability: str | None = Field(None, description='The volume\'s setting (PATCH): "async" (default) or "fsync". "fsync" makes an acknowledged fsync survive losing the host only on a sandbox\'s root disk or an exclusive mount, on a host that supports it, from the mount\'s next start; every other mount runs "commit". Each mount\'s durability says what it gets.')
+    durability_effective: str | None = Field(None, description='GET and PATCH /v1/volumes/{v} only: what the volume\'s live writable mounts run now. "fsync" when every one runs "peer"; "async" when any runs "commit" (see durability_fallback_reason); null when an "fsync" volume has none. A running mount keeps the level it was opened with until its next start, so after a change to durability this reads the old level until then.')
+    durability_fallback_reason: str | None = Field(None, description='GET and PATCH /v1/volumes/{v} only: why durability_effective is not "fsync" for an "fsync" volume (read_only, sub_path, shared_mount, no_host, host_too_old, restart_pending: the first such mount\'s reason; not_mounted); null otherwise.')
 
 
 class Legacy(Enum):
@@ -685,7 +688,7 @@ class ShareEffective(Enum):
 
 class Durability(Enum):
     """
-    When a write through the mount is safe from the loss of its host. "commit" (every mount today): once a commit carrying it is stored, not when fsync returns.
+    When a write through the mount is safe from the loss of its host. "commit": once a commit carrying it is stored, not when fsync returns. "peer": an acknowledged fsync is already off the host; only a root disk or exclusive mount of a volume with durability "fsync", on a host that supports it. The level the mount was opened with: a change to the volume's durability reaches a running mount at its next start.
     """
     commit = 'commit'
     node = 'node'
@@ -714,7 +717,8 @@ class VolumeMount(BaseModel):
     share_effective: ShareEffective | None = Field(None, description='The share mode the mount actually runs.')
     share_fallback_reason: str | None = Field(None, description='Why a "node" request runs private (flag_off, draining, root, not_drive, host_too_old, guest_lacks_nodefs, not_implemented, replica_elsewhere, replica_closing, replica_host_full); null otherwise.')
     stale: bool | None = Field(None, description="The volume's head holds a commit after the one this mount shows that the mount did not write: it does not see that change until a pull. A commit from a stale private mount is merged. Always false for node-shared, pinned and ended mounts.")
-    durability: Durability | None = Field(None, description='When a write through the mount is safe from the loss of its host. "commit" (every mount today): once a commit carrying it is stored, not when fsync returns.')
+    durability: Durability | None = Field(None, description='When a write through the mount is safe from the loss of its host. "commit": once a commit carrying it is stored, not when fsync returns. "peer": an acknowledged fsync is already off the host; only a root disk or exclusive mount of a volume with durability "fsync", on a host that supports it. The level the mount was opened with: a change to the volume\'s durability reaches a running mount at its next start.')
+    durability_fallback_reason: str | None = Field(None, description='Why a mount of a volume with durability "fsync" runs "commit": read_only, sub_path, shared_mount (not the volume\'s single writer: only a root disk or exclusive mount can be), no_host, host_too_old, restart_pending (opened before the volume asked for "fsync"; its next start runs "peer"). null otherwise.')
     exclusive: bool | None = Field(None, description="The volume's one writer (create option exclusive): no other mount of the volume exists while this one does, and its commits only move the head forward.")
     required: bool | None = Field(None, description='false: the mount was asked for with required: false, and never fails its create or attach. While it cannot be mounted it is held by the platform: state "pending" or "failed" with a code.')
     code: str | None = Field(None, description='Machine code of the mount\'s last failure; null when it never failed or is mounted since. For an optional mount held "pending" (retried with backoff): sub_path_deriving, sub_path_derive_failed, volume_head_missing, gateway_unavailable, volume_flushing, volume_busy, volume_locked, volume_in_use, root_volume_in_use, quota_exceeded, host_cannot_mount, device_open_failed, guest_mount_failed, volume_daemon_unavailable, attach_failed, unavailable. Held "failed" (retried when the volume\'s head or the size cap changes): sub_path_too_large, sub_path_not_found, not_a_directory, ref_not_found, ref_expired, conflict, template_lacks_volume_support, volume_store_mismatch, mount_path_in_use, mount_path_not_directory, mount_path_invalid. An optional mount whose volume does not resolve (volume_not_found, volume_in_other_region) has no mount: see the create response\'s volume_mount_failures.')

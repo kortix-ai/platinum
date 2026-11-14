@@ -35,6 +35,7 @@ import { timingSafeEqual } from 'node:crypto';
 import { withAuthSlot, AuthUnavailableError, type AuthLane } from './authSemaphore';
 import { isInfrastructureDbError } from './dbErrors';
 import { oauthIssuer, oauthResource, platinumScopesFromOAuth } from './oauth';
+import { clientIp } from './rateLimit';
 import { resolveAdminToken } from './bootSecrets';
 
 // Constant-time string compare — avoids leaking how many leading bytes matched
@@ -543,10 +544,7 @@ setInterval(() => {
 }, ADMIN_TOKEN_AUDIT_TTL_MS).unref();
 function logAdminTokenUse(req: Request | undefined): void {
   if (!req) return;
-  const ip = req.headers.get('x-pt-peer-ip')
-    ?? req.headers.get('cf-connecting-ip')
-    ?? req.headers.get('x-real-ip')
-    ?? 'unknown';
+  const ip = clientIp(req.headers);
   // Route prefix only — `/v1/sandboxes/sbx_…/exec` collapses to
   // `/v1/sandboxes` so the audit bucket doesn't explode per sandbox id.
   let routePrefix = 'unknown';

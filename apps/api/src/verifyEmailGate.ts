@@ -5,7 +5,11 @@
 // Also for POST /api/auth/sign-in/email and /sign-up/email, with rates of
 // their own (ATTEMPT_RATES below): nothing else limits them once signups are
 // public (preAuthGate is log-only, and enforcing it would also refuse
-// legitimate high-rate traffic such as process stdin).
+// legitimate high-rate traffic such as process stdin). And for POST
+// /api/auth/reset-password, where a reset token is spent: its body names no
+// address, so it is held per IP only, at the sign-in IP rate. (sign-in/email
+// is the only password sign-in route this config serves; /sign-in/social only
+// starts a provider redirect.)
 //
 // This is the one auth route that makes the control plane send mail to an
 // address the CALLER names, and better-auth serves it WITHOUT a session: with
@@ -27,7 +31,7 @@
 // So this gate is deliberately unconditional. No env flag, no mode, no
 // NODE_ENV, and no off switch to misconfigure.
 
-import { rateCheck, rateLimitIp, noteRateDenial } from './rateLimit';
+import { rateCheck, clientIp, noteRateDenial } from './rateLimit';
 import { dashboardCorsHeaders } from './dashboardOrigins';
 import { brakeShed, spreadRetryAfterSeconds } from './sheddingBrake';
 
@@ -37,6 +41,7 @@ export const VERIFY_SEND_PATH = '/api/auth/send-verification-email';
 export const RESET_SEND_PATH = '/api/auth/request-password-reset';
 export const SIGN_IN_PATH = '/api/auth/sign-in/email';
 export const SIGN_UP_PATH = '/api/auth/sign-up/email';
+export const RESET_PATH = '/api/auth/reset-password';
 
 // Rates. A human who did not get the mail resends once, waits, maybe twice
 // more: 3/hour per address covers that with nothing left over for a flood, and
@@ -48,8 +53,8 @@ export const PER_IP    = { ratePerS: 10 / 3600, burst: 10 };  // 10/h, 1 token p
 
 // Sign-in and sign-up send no mail; what they spend is an argon2id hash each,
 // and a guessed password. The per-ADDRESS sign-in bucket is the one that
-// matters: it cannot be rotated (the IP key can, by a direct caller who forges
-// x-forwarded-for; see rateLimitIp), so it is what holds a password-guessing
+// matters: it cannot be rotated (the IP key can, by a caller who owns many
+// addresses; see clientIp), so it is what holds a password-guessing
 // run against one account to 2 a minute after a burst no person reaches by
 // mistyping. Sign-up keys mostly on IP: a new address is a new bucket anyway.
 export const ATTEMPT_RATES = {
@@ -65,6 +70,7 @@ const GATED = new Map<string, { bucket: string; reason: string; what: string; em
   [RESET_SEND_PATH,  { bucket: 'preset', reason: 'password_reset', what: 'password reset emails requested', email: PER_EMAIL, ip: PER_IP }],
   [SIGN_IN_PATH,     { bucket: 'signin', reason: 'sign_in', what: 'sign-in attempts', ...ATTEMPT_RATES.signIn }],
   [SIGN_UP_PATH,     { bucket: 'signup', reason: 'sign_up', what: 'sign-up attempts', ...ATTEMPT_RATES.signUp }],
+  [RESET_PATH,       { bucket: 'pwreset', reason: 'password_reset_use', what: 'password reset attempts', email: ATTEMPT_RATES.signIn.email, ip: ATTEMPT_RATES.signIn.ip }],
 ]);
 
 // Ceiling on what the address peek will buffer. Well above any legitimate
@@ -158,7 +164,7 @@ export async function verifyEmailSendGate(
     // the token has already been taken or refused.
     if (!d.ok) { await brakeShed('ratelimit'); return denied(req, d.retryAfterS, `${gate.reason}_addr`, gate.what); }
   }
-  const d = rateCheck(`${gate.bucket}:ip:${rateLimitIp(req.headers)}`, gate.ip.ratePerS, gate.ip.burst, now);
+  const d = rateCheck(`${gate.bucket}:ip:${clientIp(req.headers)}`, gate.ip.ratePerS, gate.ip.burst, now);
   if (!d.ok) { await brakeShed('ratelimit'); return denied(req, d.retryAfterS, `${gate.reason}_ip`, gate.what); }
   return null;
 }

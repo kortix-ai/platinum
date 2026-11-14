@@ -113,7 +113,7 @@
   font-family: var(--font-mono), 'JetBrains Mono', ui-monospace, Menlo, monospace; fill: var(--pt-400); letter-spacing: .06em;
 }
 .landing-root .pt-ds-figure figcaption { padding: 11px 14px; border-top: var(--pt-hair); font-size: 12.5px; color: var(--pt-400); }
-.landing-root .pt-ds-min { display: flex; flex-wrap: wrap; align-items: center; justify-content: center; gap: 28px 56px; padding: 40px 24px; aspect-ratio: 64 / 34; color: var(--pt-100); }
+.landing-root .pt-ds-min { display: flex; flex-wrap: wrap; align-items: center; justify-content: center; gap: 28px 56px; padding: 40px 24px; color: var(--pt-100); }
 .landing-root .pt-ds-min > div { display: grid; justify-items: start; gap: 14px; }
 .landing-root .pt-ds-min i { display: block; width: 16px; height: 16px; background: currentColor; }
 .landing-root .pt-ds-min .lbl { font-family: var(--font-mono), 'JetBrains Mono', ui-monospace, Menlo, monospace; font-size: 10.5px; letter-spacing: .06em; color: var(--pt-400); }

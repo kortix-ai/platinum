@@ -133,9 +133,8 @@ describe('anonymous registration is rate limited', () => {
   });
 
   dbTest('a flood that rotates its IP still hits the process-wide ceiling', async () => {
-    // Behind our proxy the per-IP key is the client-supplied XFF[0]
-    // (rateLimitIp), so a flooder can make every request a "new IP". The
-    // ceiling is what bounds how many rows that writes.
+    // A flooder that owns many addresses makes every request a "new IP"
+    // (clientIp). The ceiling is what bounds how many rows that writes.
     process.env.PT_OAUTH_REGISTER_GLOBAL_BURST = '4';
     for (let i = 0; i < 4; i++) expect((await register(freshIp())).status).toBe(201);
     const refused = await register(freshIp());

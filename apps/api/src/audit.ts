@@ -28,7 +28,7 @@ import { auditEvents, auditOutbox } from './db/schema';
 import { ulid } from 'ulid';
 import { retryIdempotentWrite } from './db/retry';
 import { connectionAgeFields } from './dbErrors';
-import { clientIpFromHeaders } from './rateLimit';
+import { clientIp } from './rateLimit';
 import type { AuthCtx } from './auth';
 
 export type AuditStatus = 'ok' | 'denied' | 'error';
@@ -305,7 +305,7 @@ export function ctxActor(c: any): {
     actorUserId: auth.userId ?? null,
     actorType: actorTypeOf(auth),
     source: sourceOf(auth, headers),
-    ip: clientIpFromHeaders(headers),
+    ip: clientIp(headers),
     apiKeyId: auth.apiKeyId,
     impersonatedBy: auth.impersonatedBy,
   };
@@ -343,7 +343,7 @@ export async function audit(c: any, action: string, opts: AuditOpts = {}): Promi
       resourceType: opts.resourceType ?? null,
       resourceId: opts.resourceId ?? null,
       metadata,
-      ip: clientIpFromHeaders(headers),
+      ip: clientIp(headers),
       actorUserId: auth.userId ?? null,
       actorType: actorTypeOf(auth),
       status: opts.status ?? 'ok',
@@ -438,7 +438,7 @@ export async function auditSafetyNet(c: any, next: any): Promise<void> {
       resourceType: 'http',
       resourceId: `${c.req.method} ${path}`,
       metadata,
-      ip: clientIpFromHeaders(headers),
+      ip: clientIp(headers),
       actorUserId: auth.userId ?? null,
       actorType: actorTypeOf(auth),
       status: status < 400 ? 'ok' : (status === 401 || status === 402 || status === 403 ? 'denied' : 'error'),

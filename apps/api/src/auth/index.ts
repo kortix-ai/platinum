@@ -37,7 +37,7 @@ import { invalidateOrgTombstone, isOrgTombstoned } from '../orgTombstone';
 import { auditRaw } from '../audit';
 import { grantTrialCredits } from '../credits';
 import { signupsPaused } from '../config';
-import { clientIpFromHeaders, rateLimitIp } from '../rateLimit';
+import { clientIp } from '../rateLimit';
 import { OAUTH_REGISTER_PATH, oauthRegisterAdmit, wildcardRedirectUri } from '../oauthRegisterLimit';
 import { brakeShed, spreadRetryAfterSeconds } from '../sheddingBrake';
 import { maybeEvaluateOrg, grantEmailMilestone } from '../tierUpgrade';
@@ -638,7 +638,7 @@ export const auth = betterAuth({
       // NODE_ENV is unset). ctx.request is absent for in-process auth.api.*
       // calls, which are trusted and not counted.
       if (ctx.path === OAUTH_REGISTER_PATH && ctx.request) {
-        const verdict = oauthRegisterAdmit(rateLimitIp(ctx.request.headers));
+        const verdict = oauthRegisterAdmit(clientIp(ctx.request.headers));
         if (!verdict.ok) {
           // Braked like every other in-memory refusal (sheddingBrake.ts); the
           // token is already refused, nothing is held.
@@ -685,7 +685,7 @@ export const auth = betterAuth({
           await auditRaw({
             orgId: so.orgId, action: 'auth.sign_out', resourceType: 'auth',
             actorUserId: so.userId, actorType: 'user', status: 'ok', source: 'web',
-            ip: hdrs ? clientIpFromHeaders(hdrs) : null,
+            ip: hdrs ? clientIp(hdrs) : null,
           }, { sync: true });
         }
       } catch (e: any) {
@@ -717,7 +717,7 @@ export const auth = betterAuth({
         const sessUserId: string | undefined =
           newSession?.user?.id ?? (ctx.context.session as any)?.user?.id;
         const hdrs: Headers | undefined = ctx.headers ?? (ctx.request as any)?.headers;
-        const ip = hdrs ? clientIpFromHeaders(hdrs) : null;
+        const ip = hdrs ? clientIp(hdrs) : null;
         // Org attribution: the acting session's active org (new OR pre-existing),
         // else the user's first membership.
         const orgFor = async (userId: string | undefined): Promise<string | null> => {
