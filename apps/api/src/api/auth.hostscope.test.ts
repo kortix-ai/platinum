@@ -31,7 +31,8 @@ mock.module('../db/client', () => {
   return { db, sql: {}, url: '' };
 });
 // audit is not under test — stub it so the mint path is hermetic.
-mock.module('../audit', () => ({ audit: async () => {}, auditRaw: async () => {}, ctxActor: () => ({}) }));
+mock.module('../audit', () => ({
+  deleteAuditTail: () => ({ token: 'delete-audit-test', query: {} as any, finish: async () => {} }), audit: async () => {}, auditRaw: async () => {}, ctxActor: () => ({}) }));
 
 const { authRoute } = await import('./auth');
 

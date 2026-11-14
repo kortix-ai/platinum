@@ -1752,6 +1752,7 @@ func volCmdUnmount(ctx context.Context, payload json.RawMessage) (_ any, err err
 		log.Printf("[host-agent] %s: close mount %s: %v", p.SandboxID, p.MountID, err)
 	}
 	volLogSettleForget(p.MountID)
+	volSyncedForget(p.MountID)
 	if mi.ReadOnly {
 		volViewLogForget(p.MountID)
 	}
@@ -2860,6 +2861,9 @@ func volCloseAll(sandboxID string, orphan bool) []volUnflushedMount {
 		cr, err := c.CloseFull(ctx, m.MountID, m.Generation, false, orphan, true)
 		cancel()
 		volLogSettleForget(m.MountID)
+		if err == nil {
+			volSyncedForget(m.MountID)
+		}
 		flushed := cr.Flushed
 		if err != nil {
 			log.Printf("[host-agent] %s: close %s: %v", sandboxID, m.MountID, err)

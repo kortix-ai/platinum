@@ -10,7 +10,7 @@ export default function sitemap(): MetadataRoute.Sitemap {
   const marketing: MetadataRoute.Sitemap = [
     { url: `${base}/`, priority: 1, changeFrequency: 'weekly' },
     { url: `${base}/contact`, priority: 0.6, changeFrequency: 'monthly' },
-    { url: `${base}/brand`, priority: 0.4, changeFrequency: 'yearly' },
+    { url: `${base}/design-system`, priority: 0.4, changeFrequency: 'monthly' },
     { url: `${base}/docs`, priority: 0.9, changeFrequency: 'weekly' },
   ];
   const docs: MetadataRoute.Sitemap = source.getPages().map((page) => ({

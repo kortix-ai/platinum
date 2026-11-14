@@ -15,10 +15,15 @@ drawn per Worker:
 | --- | --- |
 | object-storage credentials control the fleet | the host gateway fences every key at `orgs/<org>/workers/<worker>/` (`cell_s3_gateway.go` `cellS3Prefix`); a sibling Worker's folder and the org root are refused. See [CREDENTIALS.md](CREDENTIALS.md). |
 | a trusted private network protects the internal listener (`:8090`, mostly unauthenticated) | nftables peer pairs per (org, Worker) (`src/peerGroups.ts` `peerFleetKey`); every other guest-to-guest packet is dropped. See [PEERING.md](PEERING.md). |
+| *(not covered by celld)* the node itself: a Worker's own `fetch` reaches the internal listener over loopback | the patched celld answers its operator routes only with the host's per-cell `CELLD_OPERATOR_TOKEN`, and an expose of `:8090/8091` is refused (`celld_internal_port`). See [fork/README.md](fork/README.md). |
 
 Two Workers of the same org are therefore as isolated from each other as two orgs.
 
-Runs **celld v0.6.2**. Measured on dev's cloud-hypervisor hosts 2026-10-19 with
+Runs **celld v0.6.3 + one security patch** ([fork/](fork/README.md): the operator API
+answers only the host's per-cell token) — 0.6.3 since 2026-11-13: a rustls TLS fix, GHSA-2mjx-qc3c-rqvc, the
+compromised eMudhra CAs distrusted, and a node that refuses to start a cell empty when
+its `own.json` is lost; a rolling upgrade from v0.6.2 per its release notes). The
+measurements below were taken on **v0.6.2**. Measured on dev's cloud-hypervisor hosts 2026-10-19 with
 `verify/workers-parity` — one Worker exercising every binding and runtime API
 celld ships (KV incl. >1 MiB values, R2 incl. multipart and ranges, D1, Durable
 Objects incl. SQL, RPC, alarms, facets and hibernating WebSockets through the
@@ -361,9 +366,13 @@ Every one of these was a real failure during the spike.
 
 ## The celld version is pinned, and that is load-bearing
 
-`pt-celld.spec.json` installs **celld v0.6.2**, verified by sha256 of the
-extracted binary (`0c9ef440…`, the `.gz` matches GitHub's published asset
-digest) and asserted again from the binary's own `--version`. All three fail
+`pt-celld.spec.json` installs **celld v0.6.3 plus Platinum's operator-token
+patch** — release `v0.6.3-pt.1` of [`kortix-ai/celld`](https://github.com/kortix-ai/celld),
+built by [`fork/build.sh`](fork/README.md) from upstream v0.6.3 and
+[`fork/0001-operator-token.patch`](fork/0001-operator-token.patch) — verified
+by sha256 of the extracted binary (`f3e3b687…`; the `.gz` matches the release
+asset digest `sha256:8267135a…`) and asserted again from the binary's own
+`--version`. Why a fork at all: [fork/README.md](fork/README.md). All three fail
 the BUILD rather than surfacing later. `test/boot_test.sh` fails if the pin,
 the checksum or the assertion is removed.
 
