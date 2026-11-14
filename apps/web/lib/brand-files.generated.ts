@@ -6,7 +6,7 @@ export const BRAND_BYTES: Record<string, number> = {
   "/brand/platinum-app-icon-light-1024.png": 2656,
   "/brand/platinum-app-icon-light-512.png": 949,
   "/brand/platinum-app-icon-light.svg": 192,
-  "/brand/platinum-brand-assets.zip": 17047,
+  "/brand/platinum-brand-assets.zip": 14747,
   "/brand/platinum-mark-black-512.png": 370,
   "/brand/platinum-mark-black.svg": 135,
   "/brand/platinum-mark-white-512.png": 370,

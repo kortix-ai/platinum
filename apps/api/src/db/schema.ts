@@ -1862,6 +1862,11 @@ export const volumeMounts = pgTable('volume_mounts', {
   // its commits only fast-forward the head on its host and generation, and a
   // start waits for its last session's writes (vol/rootVolume.ts).
   exclusive: boolean('exclusive').notNull().default(false),
+  // The flush level the control plane sent this mount's current generation
+  // ('peer'; NULL: commit). A change to the volume's durability reaches a
+  // running mount only at its next start, so reads report this, not the
+  // setting (vol/mounts.ts mountDurability, recordOpenedDurability).
+  openedDurability: text('opened_durability'),
   generation: integer('generation').notNull().default(1),
   baseCommitId: text('base_commit_id'),
   mountedCommitId: text('mounted_commit_id'),

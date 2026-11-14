@@ -226,6 +226,7 @@ mock.module('../db/client', () => ({ db: dbFake, sql: {}, url: '' }));
 
 const audits: Array<{ action: string; resourceId?: string | null; metadata?: Row; sync?: boolean }> = [];
 mock.module('../audit', () => ({
+  deleteAuditTail: () => ({ token: 'delete-audit-test', query: {} as any, finish: async () => {} }),
   audit: async (_c: any, action: string, opts: any = {}) => { audits.push({ action, ...opts }); },
 }));
 

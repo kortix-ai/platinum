@@ -26,6 +26,7 @@ import { residentialProxyEnabled, residentialProxyPaidFor } from '../residential
 import { db } from '../db/client';
 import { inOrder, pipelinedTransaction } from '../db/pipeline';
 import { claimResidentStart } from '../sandboxStartClaim';
+import { prepareResidentTerminal } from '../sandboxStartTerminal';
 import { mountPlacementForRows } from '../vol/mounts';
 import { PUBLIC_EVENT_KINDS, SANDBOX_EVENTS_MAX, publicSandboxEvent, sandboxEventRows } from '../sandboxTimeline';
 import { isLifecycleRequest, pinWarm } from '../db/warmOnOpen';
@@ -34,7 +35,8 @@ import { sandboxes, templates, hosts, snapshots, sandboxIdempotencyKeys } from '
 import { templateNameById } from '../templateNames';
 import { isUniqueViolation, pgConstraintName } from '../db/pgErrors';
 import { canonicalJson, sha256hex, idemKeyInvalid, IDEM_KEY_MIN, IDEM_KEY_MAX } from '../idempotency';
-import { createAuditTail, audit as writeAudit, auditRaw, ctxActor, type AuditRow } from '../audit';
+import { deleteTailOptions, deleteTerminalTail } from '../billingDeleteTail';
+import { createAuditTail, deleteAuditTail, audit as writeAudit, auditRaw, ctxActor, type AuditRow } from '../audit';
 import { desc, inArray, isNull, ne, or, getTableColumns, is } from 'drizzle-orm';
 import { PgDatabase } from 'drizzle-orm/pg-core';
 import { mintHmacToken } from '../hmac';
@@ -74,7 +76,7 @@ function fileClientGone(message: string) {
 import {
   schedule, scheduleOnHost, reserveCapacity, releaseCapacity, residentStartFits,
   requiredSecretPolicyVForSandbox, writeWithVsockCid, isVsockCidCollision,
-  hostCpuRefusePct, hostRamRefusePct, placementExclusions,
+  hostCpuRefusePct, hostRamRefusePct, placementExclusions, capacityShortfall, noCapacityMessage,
   reconcileHostCapacity, newCapacityReconcileDeferral, reserveHost, reserveHostStatements, placeReserved,
   type CapacityReconcileDeferral,
   templateDirFromRootfsPath, templateLocalityFor,
@@ -152,7 +154,7 @@ import { parseScratchCreate, insertScratchRow, ScratchError, withScratchDisks, s
 import { VOLUME_ID_RE, VolPathError } from '../vol/paths';
 import { writeCreateMounts, type CreateMounts } from '../vol/createMounts';
 import { platformOffShareColumns } from '../vol/nodeShare';
-import { settleBootImages, hostMeetsVol, privateMountRefusal, mayWriteVolumes, mountScopeAllowed, mountsBlockingMemoryClone, mountPlacement, mountsHomeElsewhere, resolveMountVolumes, openingVolumeAffinity, type ResolvedVolumes, parseSandboxVolumes, sandboxMountPlacement, prepareMountSet, sandboxMounts, sandboxMountsQuery, serializeNamedMountRows, templateVolumeSupport, volumeSupportFromCaps, volHostRefusal, volumeAffinityHosts, holdFor, isOptionalSpec, serializeUnresolvedHold, type HeldMount, type MountSpec, type PreparedMount } from '../vol/mounts';
+import { settleBootImages, hostMeetsVol, privateMountRefusal, mayWriteVolumes, mountScopeAllowed, mountsBlockingMemoryClone, mountPlacement, mountsHomeElsewhere, resolveMountVolumes, openingVolumeAffinity, type ResolvedVolumes, parseSandboxVolumes, sandboxMountPlacement, prepareMountSet, sandboxMounts, sandboxMountsQuery, serializeNamedMountRows, templateVolumeSupport, volumeSupportFromCaps, volumeAffinityHosts, holdFor, isOptionalSpec, serializeUnresolvedHold, type HeldMount, type MountSpec, type PreparedMount } from '../vol/mounts';
 // proveBackupObject lives in s3.ts, not here: api/admin.ts's orphan-adopt path
 // needs the same three-valued proof, and importing a 5k-line route module to
 // reach one S3 helper drags the whole sandbox tree into that module's tests.
@@ -5804,7 +5806,9 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
         cpu: body.cpu, ramMb: body.ram_mb, diskGb: placeDiskGb, gpus: body.gpus,
         pinnedHostId: outcome.pinnedHostId,
         pool: reqPool, poolFallback: reqPoolFallback,
+        vol: mountNeeds,
       }).catch(() => []);
+      const shortfall = capacityShortfall(excluded);
       // Capture the best-effort post-refusal diagnosis before returning it.
       // Host counters can recover before an operator reads the alert; the
       // request shape alone cannot distinguish an allocation limit from a
@@ -5812,15 +5816,20 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       fireForget('audit', audit(auth, 'sandbox.create.no_capacity', `${body.cpu}c/${body.ram_mb}m/${body.disk_gb}g${effectiveRegion ? `@${effectiveRegion}` : ''}${outcome.pinnedHostId ? `@host=${outcome.pinnedHostId}` : ''}`, c, {
         requested: { cpu: body.cpu, ram_mb: body.ram_mb, disk_gb: body.disk_gb, gpus: body.gpus ?? 0 },
         region: effectiveRegion, pinned_host: outcome.pinnedHostId, excluded_hosts: excluded,
+        ...(shortfall ? { resource: shortfall } : {}),
         ...(reqPool ? { pool: reqPool, pool_fallback: reqPoolFallback } : {}),
       }));
       return c.json({
         error: outcome.workerHost ? `no capacity on the host Worker ${worker}'s cells run on: a Worker's cells must reach each other, so they share one host`
-          : mountNeeds.minVolV ? volHostRefusal() : 'no capacity',
+          : noCapacityMessage(shortfall, Boolean(outcome.pinnedHostId)),
         // The same code a start's capacity refusal carries: a client can tell
         // "no host has room for this size" from the org's in-flight cap (429)
         // and ask for a smaller box instead of waiting it out.
         code: 'capacity',
+        // What ran out (ram, cpu, disk, gpu, volume_hosts, hosts_unavailable),
+        // so a caller can count and react to it without parsing the message.
+        // Absent when the post-refusal diagnosis found nothing to name.
+        ...(shortfall ? { resource: shortfall } : {}),
         region: effectiveRegion, pinned_host: outcome.pinnedHostId,
         // Which pools were tried, so a strict pooled refusal reads as "the
         // pool is full", not as "the fleet is full".
@@ -8227,9 +8236,28 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     // Archived starts retain their billing settlement before any placement read.
     // A stopped row can race an archive, so discard the batch facts when the
     // claim actually took an archived row too. Test doubles keep the old path.
+    const finishStart = async (hostId: string) => {
+      handOffStartClaim(c);
+      invalidateSbx(id);
+      timing.mark('enqueue');
+      // The audit row and the wait need nothing from each other: the row goes in
+      // while the host resumes, and the answer still waits for it.
+      const audited = audit(auth, 'sandbox.start', id, c);
+      audited.catch(() => {}); // awaited below; this only keeps an early rejection handled
+      const seen: WaitSeen = {};
+      const finalState = await maybeWait(c, id, 'starting', undefined, { since: waitSince, seen });
+      timing.mark('wait');
+      await audited;
+      timing.mark('audit');
+      const restore = await startRestoreFields(id, finalState, waitSince, seen);
+      timing.mark('restore_fields');
+      console.log(`[start-timing] ${id} org=${sbx!.orgId} host=${hostId} state=${finalState} mw=${middlewareMs} ${timing.line()}`);
+      return waitedLifecycleResponse(c, { id, state: finalState, host_id: hostId, ...restore }, START_JOINABLE_STATES);
+    };
+    const terminal = is(db, PgDatabase) ? await prepareResidentTerminal(sbx).catch(() => undefined) : undefined;
     const readyAt = Date.now();
     const residentBatch = sbx.state !== 'archived' && is(db, PgDatabase)
-      ? await claimResidentStart(id, claimStatement, !startAdmissionEnabled()) : undefined;
+      ? await claimResidentStart(id, claimStatement, !startAdmissionEnabled(), terminal) : undefined;
     const claimed = residentBatch ? residentBatch.claimed : await db.execute(claimStatement);
     const residentFacts = (claimed as any[])[0]?.state === 'starting' ? residentBatch?.facts : undefined;
     const residentReady = residentFacts && residentBatch?.ready;
@@ -8241,7 +8269,11 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     }
     invalidateSbx(id);   // the claim moved the row — see invalidateSbx()
     let claim: StartClaim = { state: (claimed as any[])[0].state, token: (claimed as any[])[0].claim_token };
-    holdStartClaim(c, id, claim);
+    if (!(residentBatch?.publication?.status === 'fulfilled' && residentBatch.publication.value.length)) holdStartClaim(c, id, claim);
+    if (residentBatch?.publication?.status === 'fulfilled' && residentBatch.publication.value.length) {
+      wakeHost(sbx.hostId!);
+      return finishStart(sbx.hostId!);
+    }
     // The org pool check below reads the org's running sum, which counts this box
     // from the claim above on. Nothing between here and the check changes it
     // unless the start waits inline (an unarchive or an S3 fetch), so its round
@@ -8385,24 +8417,6 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
                    ...(startSnapRefs ? { snapRefs: startSnapRefs } : {}) },
       }, { readOnlyStart, mountedStart: !readOnlyStart && volNeeds.minVolV > 0, residentReady: ready, heldReady,
         speculativeHeldStart: readOnlyStart && volNeeds.minVolV > 0 });
-    };
-    const finishStart = async (hostId: string) => {
-      handOffStartClaim(c);
-      invalidateSbx(id);
-      timing.mark('enqueue');
-      // The audit row and the wait need nothing from each other: the row goes in
-      // while the host resumes, and the answer still waits for it.
-      const audited = audit(auth, 'sandbox.start', id, c);
-      audited.catch(() => {}); // awaited below; this only keeps an early rejection handled
-      const seen: WaitSeen = {};
-      const finalState = await maybeWait(c, id, 'starting', undefined, { since: waitSince, seen });
-      timing.mark('wait');
-      await audited;
-      timing.mark('audit');
-      const restore = await startRestoreFields(id, finalState, waitSince, seen);
-      timing.mark('restore_fields');
-      console.log(`[start-timing] ${id} org=${sbx.orgId} host=${hostId} state=${finalState} mw=${middlewareMs} ${timing.line()}`);
-      return waitedLifecycleResponse(c, { id, state: finalState, host_id: hostId, ...restore }, START_JOINABLE_STATES);
     };
     let earlyStart: ReturnType<typeof prepareStart> | undefined;
     let earlyStartAsked = 0;
@@ -11170,8 +11184,15 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
         `;
     let billingPreparation: ReturnType<typeof prepareDeleteInterval> | undefined;
     const billingAttempts: ReturnType<typeof prepareDeleteInterval>[] = [];
+    // Resolve replay protection without holding DELETE's connection. The SQL
+    // tail resolves enforcement's org scope at settlement, on its own checkout.
+    const terminalOptions = auth.orgId && !isCrossOrgActor(auth) ? await deleteTailOptions() : null;
+    let terminalDone: Promise<boolean> | undefined;
+    let terminalAudit: (() => Promise<void>) | undefined;
     try {
       const [prev] = await pipelinedTransaction(db, async (tx) => {
+        const auditTail = terminalOptions ? deleteAuditTail(c, id) : null;
+        const terminal = auditTail ? deleteTerminalTail(id, auth.orgId, auditTail.token, terminalOptions!) : null;
         const tombstone = sqlExpr`
           WITH revoked AS (
             UPDATE ${sandboxSecretBindings}
@@ -11180,7 +11201,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
                AND current_setting('pt.delete_admitted', true) = ${id}
             RETURNING id
           ), prev AS (
-            SELECT state, stopped_at, billable_since FROM ${sandboxes} WHERE id = ${id}
+            SELECT state, stopped_at, billable_since, created_by, cpu, ram_mb, disk_gb, metadata FROM ${sandboxes} WHERE id = ${id}
           )
           UPDATE ${sandboxes}
              -- DESTROY(user-delete-sandbox): the owner asked for this one.
@@ -11192,7 +11213,10 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
                     (SELECT stopped_at FROM prev) AS prev_stopped_at,
                     (SELECT billable_since FROM prev) AS prev_billable_since,
                     deleted_at,
-                    host_id
+                    host_id${terminal ? sqlExpr`, ${terminal.previous(sqlExpr`(SELECT jsonb_build_object(
+                      'state',state,'stoppedAt',trunc(extract(epoch FROM stopped_at)*1000)::bigint,
+                      'billableSince',billable_since,'createdBy',created_by,
+                      'cpu',cpu,'ramMb',ram_mb,'diskGb',disk_gb,'metadata',metadata) FROM prev)`)} AS terminal_previous` : sqlExpr``}
         `;
         // Keep the tombstone and command as separate ordered statements, so the
         // command reads live mounts and the authoritative host only AFTER the
@@ -11201,10 +11225,20 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
         // Do not await a second checkout while holding DELETE's connection.
         // A backend retry cancels its earlier speculative owner before replacing it.
         if (billingPreparation) void billingPreparation.cancel();
-        billingPreparation = auth.orgId && !isCrossOrgActor(auth) ? prepareDeleteInterval(id, auth.orgId) : undefined;
+        billingPreparation = !terminal && auth.orgId && !isCrossOrgActor(auth) ? prepareDeleteInterval(id, auth.orgId) : undefined;
+        if (terminal && auditTail) {
+          const replies = tx.setCommitTail(auditTail.token, [
+            ...terminal.queries, auditTail.query,
+          ]);
+          terminalDone = replies.then(r => terminal.finish(r.slice(0, terminal.queries.length)));
+          // Audit is independently autocommitted AFTER the financial COMMIT,
+          // including after a failed financial transaction's ROLLBACK.
+          terminalAudit = () => auditTail.finish(replies.then(r => r.slice(terminal.queries.length)));
+        }
         if (billingPreparation) billingAttempts.push(billingPreparation);
         return enqueueDeleteWithTombstone({
           billingFacts: !!billingPreparation,
+          ...(terminal ? { terminalCapture: terminal.capture } : {}),
           destroys: 'user-delete-sandbox',
           sandboxId: id,
           op: 'sandbox.delete',
@@ -11231,7 +11265,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       invalidateSbx(id);   // the 2026-07-30 case — see invalidateSbx()
       // The audit row and the terminal flush below need nothing from each other: the row goes in
       // beside the flush, and the answer still waits for it (as /start does). One round trip fewer.
-      const audited = audit(auth, 'sandbox.delete', id, c);
+      const audited = terminalAudit ? terminalAudit() : audit(auth, 'sandbox.delete', id, c);
       audited.catch(() => {}); // awaited below; this only keeps an early rejection handled
       // Terminal flush: bills the outstanding interval and stamps the watermark
       // finalized, so no later sampler cycle can bill this sandbox again. Compute
@@ -11244,7 +11278,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       const wasArchived = (prev?.prev_state ?? sbx.state) === 'archived';
       const heldDisk = wasArchived || (prev?.prev_state ?? sbx.state) === 'stopped';
       const endAt = wasCompute
-        ? new Date()
+        ? (terminalDone && prev?.deleted_at ? new Date(prev.deleted_at) : new Date())
         : heldDisk && prev?.deleted_at ? new Date(prev.deleted_at)
         : (prev?.prev_stopped_at ? new Date(prev.prev_stopped_at) : (sbx.stoppedAt ? new Date(sbx.stoppedAt) : null));
       // AWAITED, and its outcome is read. Fire-and-forget threw the result away,
@@ -11265,7 +11299,10 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
           || sbx.orgId === BUILDER_ORG_ID;
         const finish = (args: Parameters<typeof finalizeInterval>[0]) => billingPreparation
           ? billingPreparation.finish(args, prev?.billing_alive ?? []) : finalizeInterval(args);
-        const flush = await finish({
+        // Unsupported generation/missing watermark/failed tail retries through
+        // the original awaited finalizer. Its CAS makes an ambiguous tail safe.
+        const settledInTail = terminalDone ? await terminalDone : false;
+        const flush = settledInTail ? { billed: false, deferred: false, computeSecs: 0, storageSecs: 0, micros: 0, debitedMicros: 0 } : await finish({
           spec: { sandboxId: id, orgId: sbx.orgId, userId: sbx.createdBy ?? null,
                   cpu: sbx.cpu, ramMb: sbx.ramMb, diskGb: sbx.diskGb },
           // A non-running box with no stopped_at has no honest interval end; bill

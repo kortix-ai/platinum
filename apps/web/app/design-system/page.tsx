@@ -139,7 +139,7 @@ export default async function DesignSystemPage() {
 
           {/* ── LOGO ── */}
           <Section id="logo" label="Logo" title="One mark: a flat square."
-            lead="The wordmark is the square and PLATINUM set in JetBrains Mono. Use it wherever it fits. Use the square alone where it does not: avatars, favicons, provider lists. The app icon doubles as the profile picture.">
+            lead="The wordmark is the square and PLATINUM set in JetBrains Mono. Use it wherever it fits. Use the square alone where it does not: avatars, favicons, provider lists.">
             <LogoGrid logos={LOGOS} svgText={svgText} />
           </Section>
 
@@ -167,29 +167,13 @@ export default async function DesignSystemPage() {
               </svg>
               <figcaption>Wordmark. The dashed line is the clear space: one square on every side.</figcaption>
             </figure>
-            <div className="pt-ds-grid2" style={{ marginTop: 16 }}>
-              <figure className="pt-ds-figure">
-                <svg viewBox="-20 -5 64 34" role="img" aria-label="App icon construction: a 14 unit square inset 5 units in a 24 unit tile, inside the tile's inscribed circle">
-                  {Array.from({ length: 25 }, (_, i) => (
-                    <g key={i}><line className="grid" x1={i} y1="0" x2={i} y2="24" /><line className="grid" x1="0" y1={i} x2="24" y2={i} /></g>
-                  ))}
-                  <rect x="0" y="0" width="24" height="24" fill="none" stroke="var(--pt-500)" strokeWidth="1" vectorEffect="non-scaling-stroke" />
-                  <circle className="guide" cx="12" cy="12" r="12" />
-                  <rect x="5" y="5" width="14" height="14" fill="currentColor" />
-                  <text x="2.5" y="-1.6" fontSize="1.7" textAnchor="middle">5</text>
-                  <text x="12" y="-1.6" fontSize="1.7" textAnchor="middle">14</text>
-                  <text x="21.5" y="-1.6" fontSize="1.7" textAnchor="middle">5</text>
-                </svg>
-                <figcaption>App icon. The square is 14/24 of the tile. Its corners stay inside the circle, so a round avatar crop never cuts it.</figcaption>
-              </figure>
-              <figure className="pt-ds-figure">
-                <div className="pt-ds-min" aria-label="Smallest sizes, shown at actual size">
-                  <div><PtLogo /><span className="lbl">Wordmark · 12 px square · 100 px wide</span></div>
-                  <div><i /><span className="lbl">Mark · 16 px</span></div>
-                </div>
-                <figcaption>Smallest sizes, at actual size. The wordmark goes no smaller than this site&apos;s header. Below that, use the mark.</figcaption>
-              </figure>
-            </div>
+                          <figure className="pt-ds-figure" style={{ marginTop: 16 }}>
+              <div className="pt-ds-min" aria-label="Smallest sizes, shown at actual size">
+                <div><PtLogo /><span className="lbl">Wordmark · 12 px square · 100 px wide</span></div>
+                <div><i /><span className="lbl">Mark · 16 px</span></div>
+              </div>
+              <figcaption>Smallest sizes, at actual size. The wordmark goes no smaller than this site&apos;s header. Below that, use the mark.</figcaption>
+            </figure>
             <ul className="pt-ds-facts">
               <li><b>Square</b><span>The side is the type size: 12 px on this site, 48 px in the SVG files.</span></li>
               <li><b>Gap</b><span>One square between the square and the P.</span></li>

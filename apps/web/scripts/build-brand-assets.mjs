@@ -10,7 +10,8 @@
 //
 // Geometry (PtLogo draws the same thing in CSS, components/pt-logo.tsx):
 //   mark      = a flat square, edge to edge.
-//   app icon  = the square at 14/24 of a 24 tile, inset 5 on every side (the favicon). Its corners sit 9.9/24
+//   app icon  = the square at 14/24 of a 24 tile, inset 5 on every side: the favicon and install icon only,
+//               not a brand asset (not on /design-system, not in the kit; owner 2026-11-14). Its corners sit 9.9/24
 //               from the centre, inside a 12/24 circle, so a round avatar crop never cuts the square.
 //   wordmark  = square (side F = font size) + gap F + "PLATINUM" in JetBrains Mono Regular, tracked 0.22F,
 //               cap glyphs centred on the square, outlined to paths.
@@ -74,15 +75,12 @@ for (const n of ['black', 'white']) await png(`platinum-wordmark-${n}.svg`, `pla
 const KIT = {
   logo: ['platinum-wordmark-black.svg', 'platinum-wordmark-black-1200.png', 'platinum-wordmark-white.svg', 'platinum-wordmark-white-1200.png'],
   mark: ['platinum-mark-black.svg', 'platinum-mark-black-512.png', 'platinum-mark-white.svg', 'platinum-mark-white-512.png'],
-  'app-icon': ['platinum-app-icon-dark.svg', 'platinum-app-icon-dark-512.png', 'platinum-app-icon-dark-1024.png',
-    'platinum-app-icon-light.svg', 'platinum-app-icon-light-512.png', 'platinum-app-icon-light-1024.png'],
 };
 const README = `Platinum logo kit
 https://platinum.dev/design-system
 
 logo/      The wordmark: the square and PLATINUM. Use it wherever it fits.
 mark/      The square alone, for avatars, favicons and provider lists.
-app-icon/  The square at 14/24 of a tile. Also the profile picture: a round crop never cuts the square.
 
 black and dark files go on light surfaces; white and light files go on dark surfaces.
 
