@@ -33,14 +33,6 @@ export const LOGOS: LogoAsset[] = [
     svg: f('platinum-mark-black.svg'), png: [{ label: 'PNG 512', href: f('platinum-mark-black-512.png'), w: 512, h: 512 }] },
   { id: 'mark-white', name: 'Mark', variant: 'White', ground: 'ink', shape: 'square',
     svg: f('platinum-mark-white.svg'), png: [{ label: 'PNG 512', href: f('platinum-mark-white-512.png'), w: 512, h: 512 }] },
-  { id: 'app-icon-dark', name: 'App icon', variant: 'Dark', ground: 'paper', shape: 'square',
-    svg: f('platinum-app-icon-dark.svg'), png: [
-      { label: 'PNG 512', href: f('platinum-app-icon-dark-512.png'), w: 512, h: 512 },
-      { label: 'PNG 1024', href: f('platinum-app-icon-dark-1024.png'), w: 1024, h: 1024 }] },
-  { id: 'app-icon-light', name: 'App icon', variant: 'Light', ground: 'ink', shape: 'square',
-    svg: f('platinum-app-icon-light.svg'), png: [
-      { label: 'PNG 512', href: f('platinum-app-icon-light-512.png'), w: 512, h: 512 },
-      { label: 'PNG 1024', href: f('platinum-app-icon-light-1024.png'), w: 1024, h: 1024 }] },
 ];
 
 export type Wallpaper = {
@@ -78,8 +70,8 @@ export const VIOLET_FIELD = { colors: ['#6e5ac4', '#352766', '#15102a'], back: '
 
 /** The logo's two colours. The interface scale is parsed from landing.css; these are the files' fills. */
 export const LOGO_COLORS = [
-  { name: 'Ink', hex: '#0a0a0a', use: 'The logo on light surfaces. The app-icon tile.' },
-  { name: 'Paper', hex: '#fafafb', use: 'The logo on dark surfaces. The square in the dark app icon.' },
+  { name: 'Ink', hex: '#0a0a0a', use: 'The logo on light surfaces.' },
+  { name: 'Paper', hex: '#fafafb', use: 'The logo on dark surfaces.' },
 ] as const;
 
 /** What each step of the tonal scale is for. Dark values first; the light theme inverts the scale and keeps the roles. */
