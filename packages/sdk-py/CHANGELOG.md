@@ -1,6 +1,9 @@
 # platinum-sdk changelog
 
-## Unreleased
+## 0.7.0
+
+Released 2026-11-14, the first release on PyPI since 0.5.0. It carries everything in 0.6.0 below, which was tagged
+on 2026-10-03 but never reached PyPI.
 
 ### Changed
 - The client retries a request the server refused before doing any work or asked to be
@@ -50,7 +53,7 @@
   sandbox's host and returns `direct_host` / `direct_url`: one hop, no control plane
   in the path. The direct address changes if the sandbox moves to another host.
 
-## 0.6.0
+## 0.6.0 (tagged 2026-10-03, never published to PyPI; shipped in 0.7.0)
 
 ### Changed
 - The default `api_url` is `https://api.platinum.dev` (was `http://127.0.0.1:3000`).
