@@ -26,6 +26,11 @@ export const CELL_CREDENTIAL_ENV_KEYS = [
   'AWS_ACCESS_KEY_ID',
   'AWS_SECRET_ACCESS_KEY',
   'AWS_SESSION_TOKEN',
+  // The host derives one per sandbox (host-agent cell_operator.go) and a
+  // patched celld requires it on its operator routes. A caller-set value would
+  // be a token the caller already knows, for an API that reads any Durable
+  // Object in the fleet.
+  'CELLD_OPERATOR_TOKEN',
 ] as const;
 
 export const CELL_REDIRECT_ENV_KEYS = [
