@@ -1,0 +1,158 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "cm-qr-link",
+  "pr": 3246,
+  "commit": "6cd0e8317aa42b9c7bd8a132cc9243d5a2366b54",
+  "claim": "Each mailed card's QR is a 30-character platinum.dev/cm link: a version-3 code (29 modules, not 49-53) whose scans count per card.",
+  "metrics": [
+    {
+      "name": "QR modules per side on the printed card",
+      "unit": "modules",
+      "before": 53,
+      "after": 29,
+      "n": 7,
+      "where": "local",
+      "source": "cd ~/dev/pt-gtm/abm/mail && segno.make(data, error='m') on build.mailto(a) vs https://platinum.dev/cm/gs9yr6 and the 6 other ids for the 7 accounts: mailto 127-171 chars = version 8-9 (49-53 modules); short URL 30 chars = version 3 (29 modules)"
+    },
+    {
+      "name": "smallest QR module at print size (220 px at 300 dpi = 18.6 mm)",
+      "unit": "mm",
+      "before": 0.35,
+      "after": 0.64,
+      "n": 7,
+      "where": "local",
+      "source": "18.63 mm / modules per side: 18.63/53 = 0.35 (version 9) before, 18.63/29 = 0.64 (version 3) after; build.py .qr8 svg width 220px"
+    },
+    {
+      "name": "qr_scan events carrying the card id per page load",
+      "unit": "events",
+      "before": 0,
+      "after": 1,
+      "n": 2,
+      "where": "local",
+      "source": "headless Chrome on bun run dev:lite, /cm/gs9yr6 and /cm/p7u725, Vercel Web Analytics debug log '[event] qr_scan' with ed.id; dev StrictMode logs each twice, counted once per load"
+    },
+    {
+      "name": "server-side scan lines per person opening a card (iPhone UA)",
+      "unit": "lines",
+      "before": 0,
+      "after": 1,
+      "n": 3,
+      "where": "local",
+      "source": "bun run build && next start; curl -A 'Mozilla/5.0 (iPhone; CPU iPhone OS 18_1 like Mac OS X) ... Mobile/15E148 Safari/604.1' /cm/gs9yr6 (+x-vercel-ip-city Berlin), /cm/j5ydse, /cm/3fcusk: server log '[cm-scan] gs9yr6 n8n card scanned · 18:25 UTC · iPhone · Berlin, DE' etc., one per open, sent after the response (next/server after) to CM_SCAN_WEBHOOK_URL"
+    },
+    {
+      "name": "scan lines for a link preview or a prefetch (Slackbot UA, sec-purpose: prefetch)",
+      "unit": "lines",
+      "before": 0,
+      "after": 0,
+      "n": 2,
+      "where": "local",
+      "source": "same server: curl -A 'Slackbot-LinkExpanding 1.0' /cm/gs9yr6 and -H 'sec-purpose: prefetch' /cm/tu432t answer 200 and log nothing (isRealOpen)"
+    },
+    {
+      "name": "card ids served",
+      "unit": "ids",
+      "before": 7,
+      "after": 40,
+      "n": 40,
+      "where": "local",
+      "source": "CM_LINKS from abm/mail/cmlinks.py (copy.md + qr_ids.json + data/src/test_wave_qr.json): 7 ABM cards + 10 test-1 + 23 mail-2 cards; unknown id /cm/zzzzzz answers 404"
+    },
+    {
+      "name": "web.cm_qr_link on a lane-style target (no public web): checks that pass",
+      "unit": "checks",
+      "before": 0,
+      "after": 1,
+      "n": 3,
+      "where": "local",
+      "source": "giga.py run --target lanesim (api http://78.232.61.154:3000, no web origin) --check web.cm_qr_link under env -i with bun only (no node): before this commit 0 pass (SKIP 'no public web origin', the 2026-11-13 08:43Z lane verdict); after it 1 pass: the check builds this checkout's apps/web into ~/.cache/giga-web/abff0144cb2e2066 and serves it on 127.0.0.1, cold 34.5 s, warm 3.4 s; next start stopped after the check"
+    },
+    {
+      "name": "web.cm_qr_link wall time on a lane-style target, warm cache",
+      "unit": "s",
+      "before": null,
+      "after": 3.4,
+      "n": 2,
+      "where": "local",
+      "source": "same run, second and third time: the content-keyed build is reused, only next start + 2 GETs (cold first run 34.5 s on 16 vCPU)"
+    }
+  ],
+  "tests": [
+    {
+      "id": "verify/giga/checks_web_cm.py::web.cm_qr_link",
+      "kind": "giga",
+      "command": "cd verify/giga && python3 -m pytest -q test_web_cm.py (9 pass); live: python3 -I giga.py run --target lanesim --check web.cm_qr_link (local next start of this checkout: PASS cold 34.5 s, warm 3.4 s), and against platinum.dev on prod",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "against prod today (no route) GET https://platinum.dev/cm/gs9yr6 follows the 307 to www and answers 404: Fail; against this head on dev:lite: pass, cm_page_ms 47.0; Dev web skips (Vercel SSO 302), the lane skips (no web origin)"
+    },
+    {
+      "id": "apps/web/test/cm-links.test.ts::the scan event is queued even before <Analytics /> has loaded",
+      "kind": "unit",
+      "command": "cd apps/web && bun test test/cm-links.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "at bf357d8f8 (track() called with no queue) the headless dev page logged the /cm/tu432t page view and no qr_scan event; the test fails there because ensureAnalyticsQueue does not exist"
+    },
+    {
+      "id": "apps/web/test/cm-links.test.ts::nothing opens the mail app on its own: no navigation in the client, mailto only as an href",
+      "kind": "unit",
+      "command": "cd apps/web && bun test test/cm-links.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "at bf357d8f8 the client set window.location.href = mailto after 400 ms; the test's location.href / setTimeout match fails on it"
+    },
+    {
+      "id": "apps/web/test/cm-links.test.ts::unknown or malformed ids are not links (the page answers 404)",
+      "kind": "unit",
+      "command": "cd apps/web && bun test test/cm-links.test.ts",
+      "result": "pass",
+      "fails_without_change": false
+    },
+    {
+      "id": "headless render of /cm/gs9yr6, /cm/p7u725 and /cm/zzzzzz on dev:lite",
+      "kind": "visual",
+      "command": "NEXT_PUBLIC_API_ORIGIN=https://api-dev.platinum.dev bun run dev:lite -p 4317, then puppeteer-core on /cm/gs9yr6 (1280 px) and /cm/p7u725 (390 px) and /cm/zzzzzz",
+      "result": "pass",
+      "fails_without_change": false
+    },
+    {
+      "id": "apps/web/test/cm-scan.test.ts::people ping, link previews and tools do not",
+      "kind": "unit",
+      "command": "cd apps/web && bun test test/cm-scan.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "before this commit lib/cm-scan.ts does not exist: the import fails and the page sends no server-side ping at all (a scan was only a client-side Vercel Analytics event an ad blocker drops)"
+    }
+  ],
+  "eval": [
+    {
+      "kind": "ci",
+      "commit": "6cd0e8317aa42b9c7bd8a132cc9243d5a2366b54",
+      "result": "pass",
+      "detail": "local: cm-links 8/8, test_web_cm 7/7, eslint clean; headless: both ids 200 with the offer line, primary /dashboard, reply mailto href encoded, robots noindex, nofollow, no horizontal scroll at 390 px, 0 external-handler launches, /cm/zzzzzz 404; giga web.cm_qr_link pass on dev:lite",
+      "source": "bun 1.3.14 test + eslint in apps/web; puppeteer-core + Chrome headless against dev:lite"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "scan counts in the Vercel Web Analytics dashboard",
+      "why": "they exist only after the route is on platinum.dev and a printed card is scanned; dev mode sends nothing to the server"
+    },
+    {
+      "what": "pre-prod gate run on this commit",
+      "why": "a web-only route with no runtime change in the API, hosts or guest; it rides the next release train, whose gate runs on the exact commit"
+    },
+    {
+      "what": "a real Slack post from production",
+      "why": "CM_SCAN_WEBHOOK_URL (the owner's Slack incoming webhook) is not set for any deployment yet; until it is, a scan logs one '[cm-scan] gs9yr6 n8n card scanned ...' line in the function log and still sends the Vercel Analytics event"
+    }
+  ],
+  "rollback": "Revert the squash commit; every /cm link then 404s. Once cards are printed, edit the CM_LINKS entry instead of reverting, so a scanned card never lands on a 404.",
+  "links": [
+    "apps/web/app/cm/[id]/page.tsx",
+    "apps/web/lib/cm-links.ts",
+    "apps/web/test/cm-links.test.ts"
+  ]
+}

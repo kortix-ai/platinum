@@ -482,6 +482,27 @@ class PrDynamicTests(unittest.TestCase):
           "after": {"create": {"p50": 690, "p90": 750, "n": 10}, "start": {"p50": 420, "n": 10}, "stop": {"p50": 380, "n": 10},
                     "exec1": {"p50": 60, "n": 10}, "exec2": {"p50": 25, "n": 10}, "host_stop": {"p50": 300, "n": 10}}}
 
+    def test_a_check_the_pr_edits_is_shown_but_never_judged(self):
+        # #3300 rewrote upload_cap and its helpers; its report flagged the edited checks red against a before
+        # that timed other test code. The lane runner now lists them in `edited`.
+        checks = {"files.deep.native_crud_contract": {"status": "pass", "timings": {"native_put_small": [134.5]},
+                                                      "before": {"status": "pass", "timings": {"native_put_small": [10.0]}}},
+                  "files.deep.names_symlinks_empty_binary": {"status": "pass", "wall_ms": 1657, "before": {"status": "pass", "wall_ms": 858}},
+                  "x.other": {"status": "pass", "timings": {"t": [600.0]}, "before": {"status": "pass", "timings": {"t": [200.0]}}}}
+        edited = ["files.deep.native_crud_contract", "files.deep.names_symlinks_empty_binary"]
+        rows = pr_report.before_after_rows(checks, edited)
+        by = {r[0]: r for r in rows}
+        self.assertTrue(by["other"][4].startswith("🔴"))                       # an unedited check is judged as before
+        for c in ("native_crud_contract", "names_symlinks_empty_binary"):
+            self.assertFalse(by[c][4].startswith(("🔴", "🟢")), by[c])
+            self.assertTrue(by[c][4].endswith(pr_report.EDITED_NOTE), by[c])
+        text = "\n".join(pr_report.before_after_section(rows, "be7760c24d24"))
+        self.assertIn("🔴 1 worse", text)
+        self.assertIn("2 numbers from checks this PR edits, not judged", text)
+        self.assertNotIn("other lane timing", text.split("\n")[0])            # edited rows are not counted as "within noise"
+        # the edited list survives the compact embed a later CI post reads back
+        self.assertIn('"edited":["files.deep.native_crud_contract"', pr_report.pr_dynamic_embed({"edited": edited, "checks": {}}))
+
     def test_every_lane_run_shows_create_resume_stop_before_and_after(self):
         # 2026-11-09 (user): "why only 1 metric, where is create resume": #3141's report showed only the check
         # its evidence named. The runner measures lane-perf on every head; the report shows it.

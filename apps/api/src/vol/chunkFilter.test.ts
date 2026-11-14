@@ -3,7 +3,7 @@
 // loop, passes over a fake table, catch-up, rebuild, and its bounds.
 import { describe, expect, test } from 'bun:test';
 import { createHash } from 'node:crypto';
-import { ChunkFilters, FILTER_BITS_PER_ENTRY, FILTER_EARLY_PASSES, FILTER_MAX_BYTES, FILTER_MIN_CAP, FILTER_REBUILD_MS, ShaBloom, type FilterOptions, type FilterSnapshot, type FilterSource, type SnapshotStore } from './chunkFilter';
+import { ChunkFilters, FILTER_BITS_PER_ENTRY, FILTER_EARLY_PASSES, FILTER_MAX_BYTES, FILTER_MIN_CAP, FILTER_REBUILD_MS, FILTER_SCAN_PAGES, FILTER_SCAN_PAUSE_MS, ShaBloom, type FilterOptions, type FilterSnapshot, type FilterSource, type SnapshotStore } from './chunkFilter';
 
 const sha = (s: string) => createHash('sha256').update(s).digest('hex');
 const key = (s: string) => s.slice(0, 10);
@@ -514,5 +514,20 @@ describe('ChunkFilters snapshots', () => {
     await g.settled();
     expect(g.passes).toBe(0);
     expect(g.probable('org_a', [sha('c11')])!.size).toBe(1);
+  });
+});
+
+// A pass reads the whole volume_chunks heap through shared buffers. Prod 2026-11-13: at a 50 ms pause it read
+// 5.35 M pages (41 GB) in 17.7 min, ~79% of the database's disk reads, and the evicted working set moved user
+// latency (create p50 87 → 473-2,638 ms, start p50 240 → 2,773 ms during 21:55-22:12). The pace is the guard.
+describe('chunk filter pass pacing', () => {
+  const PROD_PAGES = 5_350_903;   // volume_chunks heap pages on prod, 2026-11-13
+  const statements = Math.ceil(PROD_PAGES / FILTER_SCAN_PAGES);
+  const pausedMs = (statements - 1) * FILTER_SCAN_PAUSE_MS;
+  test('a pass of prod\'s table spreads over at least 30 minutes of pauses', () => {
+    expect(pausedMs).toBeGreaterThanOrEqual(30 * 60_000);
+  });
+  test('and still ends well inside the rebuild interval', () => {
+    expect(pausedMs).toBeLessThanOrEqual(FILTER_REBUILD_MS / 3);
   });
 });

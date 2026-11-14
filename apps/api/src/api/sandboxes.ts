@@ -35,7 +35,8 @@ import { sandboxes, templates, hosts, snapshots, sandboxIdempotencyKeys } from '
 import { templateNameById } from '../templateNames';
 import { isUniqueViolation, pgConstraintName } from '../db/pgErrors';
 import { canonicalJson, sha256hex, idemKeyInvalid, IDEM_KEY_MIN, IDEM_KEY_MAX } from '../idempotency';
-import { createAuditTail, audit as writeAudit, auditRaw, ctxActor, type AuditRow } from '../audit';
+import { deleteTailOptions, deleteTerminalTail } from '../billingDeleteTail';
+import { createAuditTail, deleteAuditTail, audit as writeAudit, auditRaw, ctxActor, type AuditRow } from '../audit';
 import { desc, inArray, isNull, ne, or, getTableColumns, is } from 'drizzle-orm';
 import { PgDatabase } from 'drizzle-orm/pg-core';
 import { mintHmacToken } from '../hmac';
@@ -94,7 +95,7 @@ import { brakeShed, shedRetryAfterSeconds, spreadRetryAfterSeconds } from '../sh
 import { cellRuntimeEnabled, cfgBool, cfgNumber, orgLimits, orgSpecLimits, rootDiskCapGb, orgPoolLimits, shouldSkipSpawnLock, sandboxSpecMin, K, billingSinks, orgMayUseRegion, orgMayUsePool, volLimits, volumesAvailable, orgVolumesEnabled, VOLUMES_UNAVAILABLE_MESSAGE, rootVolumeEnabled, exclusiveMountsEnabled, scratchDiskEnabled } from '../config';
 import { RUNTIMES, DEFAULT_RUNTIME, knownRuntime, runtimeAvailable } from '../runtimes';
 import { normalizePool, poolFallbackSchema, poolNameSchema, poolPlacementOf, poolTiers } from '../hostPools';
-import { rejectedCellEnvKeys, celldRefusedEnvKeys, cellTemplateRefusal, defaultCellTemplate, storageIsHostManaged, templateRefusesRemovedCelldEnv } from '../cellStorage';
+import { rejectedCellEnvKeys, celldRefusedEnvKeys, cellTemplateRefusal, defaultCellTemplate, storageIsHostManaged, templateRefusesRemovedCelldEnv, celldInternalPortRefusal, CELLD_INTERNAL_PORTS } from '../cellStorage';
 import { defaultImageSpec, defaultTemplateName, isDefaultTemplateRequest } from '../defaultTemplate';
 import { lookupTemplate } from '../templateLookup';
 import { lookupFreshTemplate, hasFreshTemplateObservation } from '../templateLookup';
@@ -3753,6 +3754,10 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     if (worker !== null && !storageIsHostManaged(runtime)) {
       return c.json({ error: `worker is only meaningful for runtimes that manage their own storage; runtime '${runtime}' does not`, code: 'worker_requires_cell', runtime }, 400);
     }
+    // Before anything is created: an inline expose of celld's internal
+    // listener is refused exactly as POST /:id/expose refuses it.
+    const internalPort = celldInternalPortRefusal(runtime, (raw.expose ?? []).map((e) => e.port));
+    if (internalPort) return c.json({ error: internalPort, code: 'celld_internal_port', runtime }, 400);
     // A runtime whose storage the HOST manages will not take storage settings
     // from the caller. Not a style rule: the runner reads its configuration
     // from the environment, so one of these entries is an instruction to ignore
@@ -10944,6 +10949,14 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     const sbx = await sandboxRunningRowById(auth, id);
     if (!sbx || sbx.deletedAt) return err(c, 404, 'sandbox_not_found', 'sandbox not found');
     if (sbx.state !== 'running') return c.json({ error: 'sandbox not running', code: 'sandbox_not_running' }, 409);
+    // celld's internal listener on a cell is never published. The runtime is
+    // read only for those two ports, so the narrow row every re-expose reads
+    // (~10/s on prod, pinned by expose.egress.int.test.ts) stays as it is.
+    if (CELLD_INTERNAL_PORTS.has(body.port)) {
+      const [rt] = await db.select({ runtime: sandboxes.runtime }).from(sandboxes).where(eq(sandboxes.id, id)).limit(1);
+      const internalPort = celldInternalPortRefusal(rt?.runtime, [body.port]);
+      if (internalPort) return err(c, 400, 'celld_internal_port', internalPort);
+    }
 
     let out: ExposedPort;
     let unchanged: boolean;
@@ -11135,8 +11148,15 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
         `;
     let billingPreparation: ReturnType<typeof prepareDeleteInterval> | undefined;
     const billingAttempts: ReturnType<typeof prepareDeleteInterval>[] = [];
+    // Resolve replay protection without holding DELETE's connection. The SQL
+    // tail resolves enforcement's org scope at settlement, on its own checkout.
+    const terminalOptions = auth.orgId && !isCrossOrgActor(auth) ? await deleteTailOptions() : null;
+    let terminalDone: Promise<boolean> | undefined;
+    let terminalAudit: (() => Promise<void>) | undefined;
     try {
       const [prev] = await pipelinedTransaction(db, async (tx) => {
+        const auditTail = terminalOptions ? deleteAuditTail(c, id) : null;
+        const terminal = auditTail ? deleteTerminalTail(id, auth.orgId, auditTail.token, terminalOptions!) : null;
         const tombstone = sqlExpr`
           WITH revoked AS (
             UPDATE ${sandboxSecretBindings}
@@ -11145,7 +11165,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
                AND current_setting('pt.delete_admitted', true) = ${id}
             RETURNING id
           ), prev AS (
-            SELECT state, stopped_at, billable_since FROM ${sandboxes} WHERE id = ${id}
+            SELECT state, stopped_at, billable_since, created_by, cpu, ram_mb, disk_gb, metadata FROM ${sandboxes} WHERE id = ${id}
           )
           UPDATE ${sandboxes}
              -- DESTROY(user-delete-sandbox): the owner asked for this one.
@@ -11157,7 +11177,10 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
                     (SELECT stopped_at FROM prev) AS prev_stopped_at,
                     (SELECT billable_since FROM prev) AS prev_billable_since,
                     deleted_at,
-                    host_id
+                    host_id${terminal ? sqlExpr`, ${terminal.previous(sqlExpr`(SELECT jsonb_build_object(
+                      'state',state,'stoppedAt',trunc(extract(epoch FROM stopped_at)*1000)::bigint,
+                      'billableSince',billable_since,'createdBy',created_by,
+                      'cpu',cpu,'ramMb',ram_mb,'diskGb',disk_gb,'metadata',metadata) FROM prev)`)} AS terminal_previous` : sqlExpr``}
         `;
         // Keep the tombstone and command as separate ordered statements, so the
         // command reads live mounts and the authoritative host only AFTER the
@@ -11166,10 +11189,20 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
         // Do not await a second checkout while holding DELETE's connection.
         // A backend retry cancels its earlier speculative owner before replacing it.
         if (billingPreparation) void billingPreparation.cancel();
-        billingPreparation = auth.orgId && !isCrossOrgActor(auth) ? prepareDeleteInterval(id, auth.orgId) : undefined;
+        billingPreparation = !terminal && auth.orgId && !isCrossOrgActor(auth) ? prepareDeleteInterval(id, auth.orgId) : undefined;
+        if (terminal && auditTail) {
+          const replies = tx.setCommitTail(auditTail.token, [
+            ...terminal.queries, auditTail.query,
+          ]);
+          terminalDone = replies.then(r => terminal.finish(r.slice(0, terminal.queries.length)));
+          // Audit is independently autocommitted AFTER the financial COMMIT,
+          // including after a failed financial transaction's ROLLBACK.
+          terminalAudit = () => auditTail.finish(replies.then(r => r.slice(terminal.queries.length)));
+        }
         if (billingPreparation) billingAttempts.push(billingPreparation);
         return enqueueDeleteWithTombstone({
           billingFacts: !!billingPreparation,
+          ...(terminal ? { terminalCapture: terminal.capture } : {}),
           destroys: 'user-delete-sandbox',
           sandboxId: id,
           op: 'sandbox.delete',
@@ -11196,7 +11229,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       invalidateSbx(id);   // the 2026-07-30 case — see invalidateSbx()
       // The audit row and the terminal flush below need nothing from each other: the row goes in
       // beside the flush, and the answer still waits for it (as /start does). One round trip fewer.
-      const audited = audit(auth, 'sandbox.delete', id, c);
+      const audited = terminalAudit ? terminalAudit() : audit(auth, 'sandbox.delete', id, c);
       audited.catch(() => {}); // awaited below; this only keeps an early rejection handled
       // Terminal flush: bills the outstanding interval and stamps the watermark
       // finalized, so no later sampler cycle can bill this sandbox again. Compute
@@ -11209,7 +11242,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       const wasArchived = (prev?.prev_state ?? sbx.state) === 'archived';
       const heldDisk = wasArchived || (prev?.prev_state ?? sbx.state) === 'stopped';
       const endAt = wasCompute
-        ? new Date()
+        ? (terminalDone && prev?.deleted_at ? new Date(prev.deleted_at) : new Date())
         : heldDisk && prev?.deleted_at ? new Date(prev.deleted_at)
         : (prev?.prev_stopped_at ? new Date(prev.prev_stopped_at) : (sbx.stoppedAt ? new Date(sbx.stoppedAt) : null));
       // AWAITED, and its outcome is read. Fire-and-forget threw the result away,
@@ -11230,7 +11263,10 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
           || sbx.orgId === BUILDER_ORG_ID;
         const finish = (args: Parameters<typeof finalizeInterval>[0]) => billingPreparation
           ? billingPreparation.finish(args, prev?.billing_alive ?? []) : finalizeInterval(args);
-        const flush = await finish({
+        // Unsupported generation/missing watermark/failed tail retries through
+        // the original awaited finalizer. Its CAS makes an ambiguous tail safe.
+        const settledInTail = terminalDone ? await terminalDone : false;
+        const flush = settledInTail ? { billed: false, deferred: false, computeSecs: 0, storageSecs: 0, micros: 0, debitedMicros: 0 } : await finish({
           spec: { sandboxId: id, orgId: sbx.orgId, userId: sbx.createdBy ?? null,
                   cpu: sbx.cpu, ramMb: sbx.ramMb, diskGb: sbx.diskGb },
           // A non-running box with no stopped_at has no honest interval end; bill

@@ -30,6 +30,7 @@ def pr_dynamic_embed(d):
     """The runner's result, compact, as a hidden line in the report: a later CI post of the same head keeps it."""
     keep = {"sha": d.get("sha"), "verdict": d.get("verdict"), "proof": d.get("proof"), "at": d.get("at"),
             "baseline": d.get("baseline"), "lifecycle": d.get("lifecycle"), "suite": d.get("suite"), "full": d.get("full"),
+            "edited": d.get("edited"),
             "checks": {c: {k: r.get(k) for k in ("status", "timings", "metrics", "wall_ms", "before")} for c, r in (d.get("checks") or {}).items()}}
     return "<!-- pr-dynamic:" + json.dumps(keep, separators=(",", ":")).replace("--", "- -") + " -->"
 
@@ -580,10 +581,17 @@ def _row_numbers(row, per=8):
 WORSE_RATIO, WORSE_MS = 1.25, 50
 
 
-def before_after_rows(checks):
+EDITED_NOTE = "check edited by this PR, not judged"
+
+
+def before_after_rows(checks, edited=()):
     """[(check, metric, before, after, change cell)] for every number a PR's dynamic test recorded that its
     before (the release gate's reference run of the same check) also has. 🔴 marks a time that got worse past
-    25 % and 50 ms (two lane runs of the same code differ by up to ~25 %); a metric in its own unit shows its change unmarked (its direction is the check's to say)."""
+    25 % and 50 ms (two lane runs of the same code differ by up to ~25 %); a metric in its own unit shows its change unmarked (its direction is the check's to say).
+    A check the PR edits (`edited`, the lane runner's list) is shown but never marked: its before timed other test
+    code. #3300 (2026-11-13) rewrote upload_cap and its helpers, and the report flagged native_crud_contract
+    +245..+503 % and names_symlinks_empty_binary +93 % red."""
+    edited = set(edited or ())
     out = []
     for c, row in (checks or {}).items():
         before = {k: v for k, v, _ in _row_numbers((row or {}).get("before"))}
@@ -593,11 +601,13 @@ def before_after_rows(checks):
             b = before[k]
             d = v - b
             pct = f" ({d / b * 100:+.0f}%)" if b else ""
-            worse = is_time and v > b * WORSE_RATIO and d > WORSE_MS
-            better = is_time and v * WORSE_RATIO < b and -d > WORSE_MS
+            judged = c not in edited
+            worse = judged and is_time and v > b * WORSE_RATIO and d > WORSE_MS
+            better = judged and is_time and v * WORSE_RATIO < b and -d > WORSE_MS
             unit = " ms" if is_time else ""
             mark = "🔴 " if worse else ("🟢 " if better else "")
-            out.append((c.rsplit(".", 1)[-1], k, f"{round(b, 1):g}{unit}", f"{round(v, 1):g}{unit}", f"{mark}{d:+.0f}{unit}{pct}"))
+            note = "" if judged else f" · {EDITED_NOTE}"
+            out.append((c.rsplit(".", 1)[-1], k, f"{round(b, 1):g}{unit}", f"{round(v, 1):g}{unit}", f"{mark}{d:+.0f}{unit}{pct}{note}"))
     return out
 
 
@@ -731,10 +741,12 @@ def before_after_section(ba, baseline):
     ref = f"`{str(baseline)[:12]}`" if baseline else "run"
     band = f"±{round((WORSE_RATIO - 1) * 100)} % / {WORSE_MS} ms"
     flagged = [r for r in ba if r[4].startswith(("🔴", "🟢"))]
-    quiet = [r for r in ba if r not in flagged]
+    edits = [r for r in ba if r[4].endswith(EDITED_NOTE)]
+    quiet = [r for r in ba if r not in flagged and r not in edits]
     times = sum(1 for r in quiet if r[2].endswith(" ms"))
     metrics = len(quiet) - times
-    unjudged = f"; {_pl(metrics, 'metric')} in {'its' if metrics == 1 else 'their'} own unit, not judged" if metrics else ""
+    unjudged = (f"; {_pl(metrics, 'metric')} in {'its' if metrics == 1 else 'their'} own unit, not judged" if metrics else "") + \
+        (f"; {_pl(len(edits), 'number')} from checks this PR edits, not judged (their before timed other test code)" if edits else "")
     table = lambda rows: ["| Check | Metric | Before | After | Change |", "|---|---|---:|---:|---|"] + \
         [f"| `{c}` | {k} | {b} | {a} | {d} |" for c, k, b, a, d in rows]
     if flagged:
@@ -932,7 +944,7 @@ def render(pr, run, jobs, evidence, generated=None, release_gates=(), live=None,
     # on the lane, else the gate's latency, else the tests per CI job. The rest fold.
     counted = [j for j in sorted(jobs, key=lambda j: -(j.get("tests") or {}).get("pass", 0)) if (j.get("tests") or {}).get("pass")]
     charts = [effect_chart(d) for _, d, _ in docs]
-    ba = (lifecycle_rows(pr_dyn.get("lifecycle")) + before_after_rows(pr_dyn.get("checks"))) if pr_dyn else []
+    ba = (lifecycle_rows(pr_dyn.get("lifecycle")) + before_after_rows(pr_dyn.get("checks"), pr_dyn.get("edited"))) if pr_dyn else []
     if pr_dyn:
         charts.append(lifecycle_chart(pr_dyn.get("lifecycle")))
     if pr_dyn and pr_dyn.get("checks"):
