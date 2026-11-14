@@ -1956,6 +1956,24 @@
           },
           "live_mounts": {
             "type": "integer"
+          },
+          "durability": {
+            "type": "string",
+            "description": "The volume's setting (PATCH): \"async\" (default) or \"fsync\". \"fsync\" makes an acknowledged fsync survive losing the host only on a sandbox's root disk or an exclusive mount, on a host that supports it, from the mount's next start; every other mount runs \"commit\". Each mount's durability says what it gets."
+          },
+          "durability_effective": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "GET and PATCH /v1/volumes/{v} only: what the volume's live writable mounts run now. \"fsync\" when every one runs \"peer\"; \"async\" when any runs \"commit\" (see durability_fallback_reason); null when an \"fsync\" volume has none. A running mount keeps the level it was opened with until its next start, so after a change to durability this reads the old level until then."
+          },
+          "durability_fallback_reason": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "GET and PATCH /v1/volumes/{v} only: why durability_effective is not \"fsync\" for an \"fsync\" volume (read_only, sub_path, shared_mount, no_host, host_too_old, restart_pending: the first such mount's reason; not_mounted); null otherwise."
           }
         },
         "required": [
@@ -2489,7 +2507,14 @@
               "node",
               "peer"
             ],
-            "description": "When a write through the mount is safe from the loss of its host. \"commit\" (every mount today): once a commit carrying it is stored, not when fsync returns."
+            "description": "When a write through the mount is safe from the loss of its host. \"commit\": once a commit carrying it is stored, not when fsync returns. \"peer\": an acknowledged fsync is already off the host; only a root disk or exclusive mount of a volume with durability \"fsync\", on a host that supports it. The level the mount was opened with: a change to the volume's durability reaches a running mount at its next start."
+          },
+          "durability_fallback_reason": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Why a mount of a volume with durability \"fsync\" runs \"commit\": read_only, sub_path, shared_mount (not the volume's single writer: only a root disk or exclusive mount can be), no_host, host_too_old, restart_pending (opened before the volume asked for \"fsync\"; its next start runs \"peer\"). null otherwise."
           },
           "exclusive": {
             "type": "boolean",

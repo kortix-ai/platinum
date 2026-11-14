@@ -81,5 +81,6 @@ func volCmdReplicaClose(ctx context.Context, payload json.RawMessage) (any, erro
 	if err != nil {
 		return nil, err
 	}
+	volSyncedForget(p.ReplicaID)
 	return res, nil
 }

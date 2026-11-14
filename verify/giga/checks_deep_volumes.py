@@ -1209,6 +1209,70 @@ def _folder_cap(ctx, v, cap):
         raise Fail(f"files/usage of a folder -> {code}: {str(b)[:200]}")
 
 
+@check("volume.deep.many_writers_one_file_keep_every_version", "volume", kind="correctness", cost="heavy")
+def many_writers_one_file(ctx):
+    """Six read/write mounts of one drive-mode volume each replace the same file with their own bytes
+    and commit at once. After the merges settle, every writer's bytes are on the volume exactly once,
+    at the file's name or one conflict copy beside it, and GET /v1/volumes/{v}/conflicts lists each
+    copy once. A path used to keep at most 3 copies: from the fifth writer on, versions vanished with
+    no copy and no conflict entry (hosts/host-agent/internal/volimg/merge.go)."""
+    tid, tpl = shared_template(ctx)
+    with _VOL:
+        vols = Vols(ctx)
+        try:
+            v, _ = vols.make("writers", sync_mode="drive")
+            _many_writers(ctx, v, tpl, 6)
+        finally:
+            vols.cleanup()
+
+
+def _many_writers(ctx, v, tpl, n):
+    must_put(ctx, v, "/contested.txt", b"base\n")
+    boxes = []
+    for _ in range(n):
+        sid, _ = ctx.create(template=tpl, volumes={"/data": {"volume": v}})
+        boxes.append((sid, mount_of(ctx, sid, "/data")["id"]))
+    for sid, mid in boxes:
+        wait_mounted(ctx, sid, mid)
+    want = {}
+    for i, (sid, _) in enumerate(boxes):
+        want[sha(f"writer {i} {sid}\n".encode())] = i
+
+    def write(i):
+        sid, mid = boxes[i]
+        ctx.exec(sid, f"printf 'writer {i} {sid}\\n' > /data/.w && mv /data/.w /data/contested.txt")
+        sandbox_commit(ctx, sid, mid)
+
+    with cf.ThreadPoolExecutor(n) as ex:
+        list(ex.map(write, range(n)))
+    copy_name = re.compile(r"^/contested \(conflict [^()]*\)\.txt$")
+    t0, seen = clock(), {}
+    while True:
+        code, ls, _ = ctx.req("GET", f"/v1/volumes/{v}/files?path=/")
+        if code != 200:
+            raise Fail(f"list the volume -> {code}: {str(ls)[:160]}")
+        paths = [e.get("path") for e in (ls or {}).get("entries") or []
+                 if e.get("path") == "/contested.txt" or copy_name.match(e.get("path") or "")]
+        seen = {}
+        for p in paths:
+            seen.setdefault(sha(get(ctx, v, p)[1]), []).append(p)
+        if all(len(seen.get(s, [])) >= 1 for s in want) or clock() - t0 > 240:
+            break
+        time.sleep(5)
+    ctx.metric("all_versions_settled_s", round(clock() - t0, 1))
+    bad = []
+    for s, i in want.items():
+        if len(seen.get(s, [])) != 1:
+            bad.append(f"writer {i}'s bytes are at {seen.get(s, [])}, want exactly one path")
+    copies = [p for ps in seen.values() for p in ps if p != "/contested.txt"]
+    code, b, _ = ctx.req("GET", f"/v1/volumes/{v}/conflicts?limit=500")
+    listed = [c.get("path") for c in (b or {}).get("conflicts") or [] if copy_name.match(c.get("path") or "")]
+    if code != 200 or sorted(set(listed)) != sorted(copies) or len(listed) != len(set(listed)):
+        bad.append(f"conflicts lists {listed}, want each copy on the volume once: {copies}")
+    ctx.metric("conflict_copies", len(copies))
+    raise_bad(bad)
+
+
 @check("volume.deep.root_volume_goes_with_its_sandbox", "volume", kind="correctness", cost="heavy")
 def root_volume_goes_with_its_sandbox(ctx):
     """A sandbox whose root disk is a volume is deleted: its root volume reads back while the box
