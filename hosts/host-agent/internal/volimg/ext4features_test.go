@@ -45,6 +45,7 @@ func TestStartVolfsRefusesUnsupportedExt4Features(t *testing.T) {
 		"orphan_file, csum_seed":    craftedExt4(pinnedCompat|orphanFile, pinnedIncompat|csumSeed, pinnedROCompat|orphanPresent),
 		"needs recovery":            craftedExt4(pinnedCompat, pinnedIncompat|0x4, pinnedROCompat),
 		"bigalloc":                  craftedExt4(pinnedCompat, pinnedIncompat, pinnedROCompat|0x200),
+		"bigalloc, sparse_super2":   craftedExt4(pinnedCompat|0x200, pinnedIncompat, pinnedROCompat|0x200),
 		"not ext4 (left to the fs)": make([]byte, 4096),
 	}
 	for name, img := range ok {

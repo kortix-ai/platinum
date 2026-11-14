@@ -20,8 +20,10 @@ var ErrUnsupportedExt4 = errors.New("ext4 feature the host does not read")
 // the kernel never sets one on a mounted filesystem (only mke2fs or tune2fs
 // does), so a volume carries one only if its guest reformatted or retuned
 // it. Not here: orphan_file and metadata_csum_seed, which newer mke2fs.conf
-// defaults set and every reader handles, and bigalloc, whose bitmaps the
-// block map reports unreadable and the delta then skips (DataUnmapped).
+// defaults set and every reader handles, and bigalloc and sparse_super2,
+// which the largest volumes are made with (a cluster of blocks a bitmap bit,
+// two backup superblocks): where the block map cannot read a layout it says
+// so and the delta skips it (DataUnmapped), it never misreads one.
 var unsupportedExt4 = []struct {
 	word int // superblock offset of the feature word
 	bit  uint32
