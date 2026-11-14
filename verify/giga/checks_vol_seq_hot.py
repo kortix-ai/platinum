@@ -56,6 +56,33 @@ def _put_script(ctx, sid, path, text):
     ctx.exec(sid, f"cat > {path} <<'PYEOF'\n{text}\nPYEOF")
 
 
+def _start(ctx, sid, cmd):
+    code, body, _ = ctx.req("POST", f"/v1/sandboxes/{sid}/processes", {"cmd": cmd}, timeout=60)
+    if code not in (200, 201):
+        raise Fail(f"start {cmd[1]} in {sid} -> {code}: {str(body)[:160]}")
+
+
+PLACE_TRIES = 4
+
+
+def _reader_on_another_host(ctx, a):
+    """A sandbox on a host other than a's. Create has no host pin, so a reader that lands on a's
+    host is deleted and made again, PLACE_TRIES times at most; then the check fails with where
+    each one landed (it never skips: a lane with two hosts must run it)."""
+    ha = _host_of(ctx, a)
+    if not ha:
+        raise Fail(f"the writer {a}'s host is unreadable (the check reads it with the admin token)")
+    landed = []
+    for _ in range(PLACE_TRIES):
+        b, _ = ctx.create()
+        hb = _host_of(ctx, b)
+        if hb and hb != ha:
+            return b
+        landed.append(hb)
+        ctx.delete(b)
+    raise Fail(f"the writer is on {ha}; {PLACE_TRIES} readers landed on {landed}, never on another host")
+
+
 @check("volume.node_share_hot_file_crosses_hosts", "volume", kind="correctness", cost="heavy")
 def node_share_hot_file_crosses_hosts(ctx):
     """A sandbox rewrites one 4 KiB file every 50 ms for 10 s (in place, then through a temp
@@ -68,7 +95,7 @@ def node_share_hot_file_crosses_hosts(ctx):
             _, made = vols.make("seq-hot")
             spec = {"volume": made["id"], "share": "node", "share_fallback": "private"}
             a, _ = ctx.create(volumes={MOUNT: spec})
-            b, _ = ctx.create()
+            b = _reader_on_another_host(ctx, a)
             code, body, _ = ctx.req("POST", f"/v1/sandboxes/{b}/volumes/{urllib.parse.quote(MOUNT, safe='')}", spec, timeout=150)
             if code not in (200, 201):
                 raise Fail(f"hot attach of {MOUNT} on the reader -> {code}: {str(body)[:200]}")
@@ -76,9 +103,6 @@ def node_share_hot_file_crosses_hosts(ctx):
                 g.until(lambda: (mount_of(ctx, sid, MOUNT) or {}).get("state") == "mounted", 120, 1, f"{sid} {MOUNT} mounted")
                 if (mount_of(ctx, sid, MOUNT) or {}).get("share_effective") != "node":
                     raise Skip(f"node share is not on for this org on {ctx.t.name}: {mount_of(ctx, sid, MOUNT)}")
-            ha, hb = _host_of(ctx, a), _host_of(ctx, b)
-            if not ha or not hb or ha == hb:
-                raise Skip(f"needs the writer and the reader on two hosts (admin read: {ha}, {hb})")
             _put_script(ctx, a, "/tmp/w.py", WRITER)
             _put_script(ctx, b, "/tmp/r.py", READER)
             n = BURST_S * 1000 // GAP_MS
@@ -89,8 +113,10 @@ def node_share_hot_file_crosses_hosts(ctx):
                 g.until(lambda: ctx.exec(b, f"head -c 14 {p} 2>/dev/null || true", check_rc=False)[0].startswith("seq="), 60, 0.5,
                         f"{p} on the reader")
                 out = f"/tmp/r-{kind}.json"
-                ctx.exec(b, f"nohup python3 /tmp/r.py {p} {n} {BURST_S + 8} {out} >/dev/null 2>&1 &")
-                ctx.exec(a, f"nohup python3 /tmp/w.py {kind} {p} {n} {GAP_MS} >/dev/null 2>&1 &")
+                # Managed processes: an exec's children end when the exec returns, so a
+                # `nohup ... &` loop inside one never runs.
+                _start(ctx, b, ["python3", "/tmp/r.py", p, str(n), str(BURST_S + 8), out])
+                _start(ctx, a, ["python3", "/tmp/w.py", kind, p, str(n), str(GAP_MS)])
                 res = g.until(lambda: json.loads(ctx.exec(b, f"cat {out} 2>/dev/null || true", check_rc=False)[0] or "null"),
                               BURST_S + 30, 1, f"the reader's result for {kind}")
                 ctx.note(f"{kind}: {json.dumps(res)}")
