@@ -133,6 +133,8 @@
   background: #fff; border: none; cursor: pointer;
 }
 .landing-root .pt-range:focus-visible::-webkit-slider-thumb { outline: 1px solid var(--pt-accent); }
+/* Firefox draws the thumb from ::-moz-range-thumb, so without this a keyboard user there saw no focus at all */
+.landing-root .pt-range:focus-visible::-moz-range-thumb { outline: 1px solid var(--pt-accent); }
 /* light theme: the white thumb vanishes on paper — make it black */
 [data-pt-theme='light'] .landing-root .pt-range::-webkit-slider-thumb { background: #0a0a0a; }
 [data-pt-theme='light'] .landing-root .pt-range::-moz-range-thumb { background: #0a0a0a; }

@@ -17,3 +17,10 @@ test('the Tabs specimen can shrink below its labels at phone width', () => {
   assert.match(narrow, /\.pt-ds-spec > \.stage:not\(\.flush\) \{ padding-left: 12px; padding-right: 12px; \}/, 'the stage gives the row its room');
   assert.match(narrow, /\.pt-ds-tabs \.pt-tab \{ padding: 0 4px; letter-spacing: 0\.08em; \}/);
 });
+
+test("the pricing sliders show keyboard focus in Firefox as well as Chromium", () => {
+  const landing = readFileSync(join(resolve(import.meta.dirname, '..'), 'app/_landing/landing.css'), 'utf8');
+  for (const thumb of ['::-webkit-slider-thumb', '::-moz-range-thumb']) {
+    assert.ok(landing.includes(`.landing-root .pt-range:focus-visible${thumb} { outline: 1px solid var(--pt-accent); }`), thumb);
+  }
+});
