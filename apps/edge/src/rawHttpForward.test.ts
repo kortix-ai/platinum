@@ -1,5 +1,5 @@
 import { expect, test } from 'bun:test';
-import { bodyAbortReason, forwardViaRawSocket, forwardViaRawSocketInner, MAX_INTERIM_RESPONSES, MAX_RESPONSE_HEADER_NAMES } from './rawHttpForward';
+import { bodyAbortReason, forwardViaRawSocket, forwardViaRawSocketInner, MAX_INTERIM_RESPONSES, MAX_RESPONSE_HEADER_LINES, MAX_RESPONSE_HEADER_NAMES } from './rawHttpForward';
 import { edgeTransportDiagnostics } from './transportAdmission';
 
 function patternedStream(total: number, chunkSize = 64 * 1024) {
@@ -322,6 +322,21 @@ test('256 distinct header names are served; 257 fail fast instead of an O(n^2) a
       expect(res.status).toBe(want);
       expect(performance.now() - t0).toBeLessThan(1000);
       if (want === 200) { expect(await res.text()).toBe('ok'); expect(res.headers.getSetCookie().length).toBe(cookies); }
+    } finally { g.stop(); }
+  }
+});
+
+test('one header name repeated past 1024 lines fails fast too (Bun joins the values quadratically)', async () => {
+  // Before: no line cap; 175,000 "x: v" lines (inside the 1 MiB head) cost 1.3 s of event loop on Bun 1.4.2.
+  const head = (lines: number) => 'HTTP/1.1 200 OK\r\n' + 'x: v\r\n'.repeat(lines) + 'content-length: 2\r\n\r\nok';
+  for (const [n, want] of [[MAX_RESPONSE_HEADER_LINES - 1, 200], [MAX_RESPONSE_HEADER_LINES, 502], [5000, 502]] as const) {
+    const g = guest((s) => s.write(enc(head(n))));
+    const c = counter();
+    try {
+      const t0 = performance.now();
+      const res = await inner(g.port, c);
+      expect(res.status).toBe(want);
+      expect(performance.now() - t0).toBeLessThan(1000);
     } finally { g.stop(); }
   }
 });

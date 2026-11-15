@@ -26,6 +26,9 @@ export const MAX_INTERIM_RESPONSES = 8;
 // O(N^2) on the event loop: 20,000 took 1.1 s on Bun 1.4.2, 60,000 ~15 s, all
 // inside a 1 MiB head. Real apps send a few dozen.
 export const MAX_RESPONSE_HEADER_NAMES = 256;
+// Header lines in all, set-cookie aside: one name repeated is quadratic too (Bun
+// joins the values into one growing string), 200,000 "x: v" lines took 1.3 s.
+export const MAX_RESPONSE_HEADER_LINES = 1024;
 /**
  * Guest responses are pull-coupled to the client: once this many bytes are
  * queued for a client that is not reading, the guest socket is paused until
@@ -416,11 +419,12 @@ export function forwardViaRawSocketInner(opts: {
       const headers = new Headers();
       let upstreamLength = -1;
       const names = new Set<string>();
+      let headerLines = 0;
       for (let i = 1; i < lines.length; i++) {
         const colon = lines[i].indexOf(':');
         if (colon < 0) continue;
         const key = lines[i].slice(0, colon).trim().toLowerCase();
-        if (key !== 'set-cookie' && names.add(key).size > MAX_RESPONSE_HEADER_NAMES) {
+        if (key !== 'set-cookie' && (names.add(key).size > MAX_RESPONSE_HEADER_NAMES || ++headerLines > MAX_RESPONSE_HEADER_LINES)) {
           return fail('upstream-too-many-headers'), true;
         }
         const value = lines[i].slice(colon + 1).trim();
