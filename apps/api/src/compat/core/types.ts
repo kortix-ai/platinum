@@ -98,7 +98,7 @@ export interface NeutralFileEntry {
 
 // A compat request carries the resolved Platinum auth context plus the vendor it
 // arrived on (for audit/metrics). Handlers never re-authenticate.
-export interface CompatCtx {
+interface CompatCtx {
   auth: AuthCtx;
   vendor: 'e2b' | 'daytona';
 }

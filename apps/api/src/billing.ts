@@ -41,7 +41,6 @@ import { sampleSnapshotBilling } from './snapshotMetering';
 import { measureWorkerStorage, WORKER_STORAGE_MEASURE_MS } from './workerStorageMeter';
 import { catchUpHostCommandCosts } from './internalCosts';
 import { volumePeriodSpend, volumeWindowSpend, volumeSeriesSpend, volumeUsageKey, type VolumeSpend } from './volumeMeteringUsage';
-export { SAMPLE_BATCH, SAMPLE_MAX_BATCHES, SAMPLE_CEILING } from './billingSamplerCounters';
 
 // Per-unit prices (micro-dollars) are runtime config now — see src/config.ts
 // REGISTRY pricing.* (defaults: cpu 9 µ$/vCPU-s, ram 3 µ$/GiB-s, storage 72
@@ -404,8 +403,6 @@ import { MAX_SAMPLE_SECS, MAX_ARREARS_SECS_DEFAULT, catchUpCapSecs, computeSampl
 // Now defined in billingSamplerCounters.ts so alert-cron can read the ceiling
 // without importing the sampler. Re-exported for the existing call sites here.
 import { SAMPLE_BATCH, SAMPLE_MAX_BATCHES } from './billingSamplerCounters';
-
-export type { SamplePrices } from './billingMeter';
 import type { SamplePrices } from './billingMeter';
 
 // ── THE SCAN CURSOR, AND WHY IT IS PERSISTED ──────────────────────────────
@@ -433,7 +430,7 @@ import type { SamplePrices } from './billingMeter';
 // removes. The key is deliberately NOT in the config REGISTRY: it is runtime
 // state, not an operator setting, and loadConfig ignores unknown keys. Same
 // pattern alert-cron uses for alert.last_delivered and the fleet-breach streak.
-export type SettlementClaim = {
+type SettlementClaim = {
   id: string; observed: string; storageObserved: string; next: string; nextStorage: string;
   orgId: string; openVer: number; needsResumeFence: boolean;
 };
@@ -459,7 +456,7 @@ export type SettlementClaim = {
  *
  * Exported for the test that measures the hold time; nothing else calls it.
  */
-export function settlementChunks(claims: readonly SettlementClaim[], maxOrgs: number): SettlementClaim[][] {
+function settlementChunks(claims: readonly SettlementClaim[], maxOrgs: number): SettlementClaim[][] {
   if (claims.length === 0) return [];
   if (!Number.isFinite(maxOrgs) || maxOrgs <= 0) return [claims as SettlementClaim[]];
   const byOrg = new Map<string, SettlementClaim[]>();
@@ -537,7 +534,7 @@ export type SampleCandidate = {
   storageAnchorSubMs?: 0 | 1;
 };
 
-export type SampleRow = {
+type SampleRow = {
   orgId: string;
   sandboxId: string;
   userId: string | null;
@@ -750,7 +747,7 @@ export function buildSampleRows(
  *
  * Exported for the candidate-read test only.
  */
-export function parseOpenSegments(raw: unknown): OpenSegment[] {
+function parseOpenSegments(raw: unknown): OpenSegment[] {
   if (raw == null) return [];
   const arr = typeof raw === 'string' ? JSON.parse(raw) : raw;
   if (!Array.isArray(arr)) return [];
@@ -1736,7 +1733,7 @@ export async function getUserSpendMicros(orgId: string, userId: string, sinceMs:
 // vCPU-seconds (quantity = seconds × vcpu); the ram_mb rows were stored ÷10
 // (see emitUptimeRow's bigint workaround) so we ×10 to recover MB-seconds.
 
-export type SandboxUsage = {
+type SandboxUsage = {
   since: string;
   cpu_seconds: number;     // vCPU-seconds
   ram_mb_seconds: number;  // MB-seconds

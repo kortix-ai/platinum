@@ -159,7 +159,7 @@ export const REGIONAL_TABLES: ReadonlySet<string> = new Set([
   'leader_lease',
 ]);
 
-export type TableOwner = 'global' | 'regional';
+type TableOwner = 'global' | 'regional';
 
 export function ownerOf(table: string): TableOwner {
   if (GLOBAL_TABLES.has(table)) return 'global';

@@ -94,7 +94,7 @@ type SnapshotConfig = {
 // the template itself (settable via /from-build and /derive) — any tenant
 // gets identical warm-bake behavior with zero platform changes. Remove these
 // once kortix's flows are confirmed off them.
-export const SNAPSHOT_CONFIGS: SnapshotConfig[] = [
+const SNAPSHOT_CONFIGS: SnapshotConfig[] = [
   // NOTE: no pt-base entry. The legacy one (1c/256M, "warm-base-256")
   // referenced a template generation that no longer exists; worse, a
   // SNAPSHOT_CONFIGS entry OVERRIDES the template's own defaults in the create
@@ -394,8 +394,8 @@ const snapshotsBuiltPerHost = new Map<string, boolean>();
 // region leader. So a live build also stamps metadata.builderAliveAt on its
 // row every BUILDER_HEARTBEAT_MS; the reaper leaves a row with a recent stamp
 // alone, and a build whose process died stops stamping and is swept as before.
-export const BUILDER_HEARTBEAT_MS = 30_000;
-export function stampBuilderAlive(builderId: string): Promise<unknown> {
+const BUILDER_HEARTBEAT_MS = 30_000;
+function stampBuilderAlive(builderId: string): Promise<unknown> {
   return db.execute(sql`
     UPDATE ${sandboxes}
        SET metadata = jsonb_set(COALESCE(metadata, '{}'::jsonb), '{builderAliveAt}', to_jsonb(now()), true)
@@ -427,7 +427,7 @@ const lastBuildFailure = new Map<string, number>();
 const buildFailCount   = new Map<string, number>();
 const BUILD_BACKOFFS_MS = [10_000, 30_000, 120_000, 300_000];
 
-export async function ensurePoolOrg(): Promise<void> {
+async function ensurePoolOrg(): Promise<void> {
   // Warm-pool sandboxes have org_id = BUILDER_ORG_ID so the user-facing lists
   // never show them. The row needs to exist in bauth_organization (where the
   // sandboxes.org_id FK now points) for the INSERT to satisfy the constraint.

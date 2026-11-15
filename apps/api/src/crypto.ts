@@ -21,7 +21,7 @@ export function b32(nBytes: number): string {
 }
 
 // Opaque session token — URL-safe, ~ length(nBytes * 8 / 6).
-export function randomToken(nBytes = 32): string {
+function randomToken(nBytes = 32): string {
   const buf = new Uint8Array(nBytes);
   crypto.getRandomValues(buf);
   let s = ''; for (const b of buf) s += String.fromCharCode(b);

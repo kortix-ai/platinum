@@ -8,7 +8,7 @@
 
 import { authenticate, type AuthCtx } from '../../auth';
 
-export type CompatVendor = 'e2b' | 'daytona';
+type CompatVendor = 'e2b' | 'daytona';
 
 // Pull the credential a given vendor's SDK sends.
 //   e2b     — `X-API-KEY: e2b_…` (its native header); also accepts Bearer.

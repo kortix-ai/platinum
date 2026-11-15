@@ -59,9 +59,9 @@ import type { HostReply } from './hostApi';
 
 type Tx = any;
 
-export const STREAM_OPS: readonly string[] = ['put', 'del', 'mkdir', 'rmdir'];
+const STREAM_OPS: readonly string[] = ['put', 'del', 'mkdir', 'rmdir'];
 /** Ops one hand-over carries, at most (the host sends the rest in its next one). */
-export const STREAM_MAX_OPS = 1000;
+const STREAM_MAX_OPS = 1000;
 const ULID = /^[0-9A-HJKMNP-TV-Z]{26}$/;
 const BOOT = /^[A-Za-z0-9]{1,32}$/;
 const BASE64 = /^[A-Za-z0-9+/]*={0,2}$/;
@@ -71,7 +71,7 @@ const u32 = (v: unknown) => v === undefined || (Number.isSafeInteger(v) && (v as
 /** One op as a writer replica hands it over. */
 export type StreamOpIn = DriveLogEntryIn & { clientSeq: number };
 
-export type StreamBatch = { replicaId: string; epoch: number; boot: string; ops: StreamOpIn[] };
+type StreamBatch = { replicaId: string; epoch: number; boot: string; ops: StreamOpIn[] };
 
 /** The log's key of one op: dedupes a hand-over sent again after a lost answer. */
 export function streamOpId(replicaId: string, epoch: number, boot: string, clientSeq: number): string {
@@ -79,7 +79,7 @@ export function streamOpId(replicaId: string, epoch: number, boot: string, clien
 }
 
 /** A row of the log that came from the stream: it has no commit. */
-export function isStreamRow(r: { commitId: string }): boolean {
+function isStreamRow(r: { commitId: string }): boolean {
   return r.commitId === '';
 }
 
@@ -151,7 +151,7 @@ export function parseStreamBatch(body: any): StreamBatch | string {
 }
 
 /** What sequencing one op decided. */
-export type StreamAck = { clientSeq: number; seq: number; contested: boolean };
+type StreamAck = { clientSeq: number; seq: number; contested: boolean };
 
 /**
  * The sequencing decision for one hand-over, pure (planAppend under the
@@ -168,7 +168,7 @@ export function planStream(args: {
 }
 
 /** An entry as a receiver is pushed it: the shape hostReadDriveLog serves. */
-export type StreamEntryOut = Record<string, unknown> & { seq: number; path: string; op: string; mountId: string };
+type StreamEntryOut = Record<string, unknown> & { seq: number; path: string; op: string; mountId: string };
 
 export function streamEntryOut(p: { seq: number; entry: DriveLogEntryIn }, replicaId: string, at: number): StreamEntryOut {
   const e = p.entry;

@@ -22,14 +22,14 @@
 // a dead edge reaches it in seconds. Then at most once per COOLDOWN_MS.
 
 export const EDGE_FAILURE_WINDOW_MS = 60_000;
-export const EDGE_FAILURE_MIN = 10;
-export const EDGE_FAILURE_MIN_SANDBOXES = 3;
-export const EDGE_FAILURE_MIN_RATE = 0.5;
+const EDGE_FAILURE_MIN = 10;
+const EDGE_FAILURE_MIN_SANDBOXES = 3;
+const EDGE_FAILURE_MIN_RATE = 0.5;
 export const EDGE_FAILURE_SLOW_MS = 20_000;
-export const EDGE_FAILURE_COOLDOWN_MS = 5 * 60_000;
+const EDGE_FAILURE_COOLDOWN_MS = 5 * 60_000;
 const MAX_TRACKED_SANDBOXES = 64;
 
-export type EdgeOutcome = 'served' | 'failed';
+type EdgeOutcome = 'served' | 'failed';
 
 /**
  * Did the host edge answer this request? `status` and `headers` are the

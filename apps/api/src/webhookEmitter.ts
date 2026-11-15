@@ -58,7 +58,7 @@ export const WEBHOOK_EVENTS = [
   // daily limit). Sent once per pause, deduped in billing_notifications.
   'billing.auto_topup_paused',
 ] as const;
-export type WebhookEvent = (typeof WEBHOOK_EVENTS)[number] | 'ping';
+type WebhookEvent = (typeof WEBHOOK_EVENTS)[number] | 'ping';
 
 const REQUEST_TIMEOUT_MS = 5_000;
 // Total delivery attempts before dead-letter. The initial fire is attempt 0,

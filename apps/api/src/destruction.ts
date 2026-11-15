@@ -126,7 +126,7 @@ export const RESTORABLE = restorable();
  * 'UNSAFE' is a first-class value, not an omission. Naming a path here is what
  * makes it trackable, and what stops the SEVENTH from being written silently.
  */
-export type Safety =
+type Safety =
   /** The statement filters on RESTORABLE — the 08-01 fix, applied. */
   | 'restorable-checked'
   /**

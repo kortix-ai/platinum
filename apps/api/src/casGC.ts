@@ -236,7 +236,7 @@ const QUARANTINE_BATCH = 500;
 // How many classified orphans the listing holds before it stops to quarantine
 // them. The only per-orphan memory the sweep keeps: ~100 B of key plus two
 // numbers each, so ~10 MB here regardless of how large the bucket grows.
-export const ORPHAN_FLUSH_AT = 50_000;
+const ORPHAN_FLUSH_AT = 50_000;
 let orphanFlushAt = ORPHAN_FLUSH_AT;
 /** Test seam: flush after N orphans instead of 50,000. */
 export function __setOrphanFlushAt(n: number | null): void { orphanFlushAt = n ?? ORPHAN_FLUSH_AT; }
@@ -244,7 +244,7 @@ export function __setOrphanFlushAt(n: number | null): void { orphanFlushAt = n ?
 // Where a stopped sweep resumes. An object in the bucket rather than a table:
 // it belongs to this bucket's keyspace, and a missing or unreadable cursor
 // only means "start at the top", which is always safe.
-export function sweepCursorKey(cfg: { prefix?: string | null }): string {
+function sweepCursorKey(cfg: { prefix?: string | null }): string {
   return cfg.prefix ? `${cfg.prefix}/gc-state/cas-sweep-cursor.json` : 'gc-state/cas-sweep-cursor.json';
 }
 
@@ -253,7 +253,7 @@ export function sweepCursorKey(cfg: { prefix?: string | null }): string {
 export const CHUNK_SHARDS: readonly string[] = Array.from({ length: 256 }, (_, i) => i.toString(16).padStart(2, '0'));
 
 /** Per-shard progress: true = swept this pass; a key = swept up to and including it. Absent = not started. */
-export type SweepCursorState = Map<string, string | true>;
+type SweepCursorState = Map<string, string | true>;
 
 /**
  * Read a stored cursor. Version 2 records each shard; a version-1 cursor
@@ -518,7 +518,7 @@ async function serverSideCopy(cfg: S3Cfg, srcKey: string, dstKey: string): Promi
 }
 
 /** Test seam: swap the batch delete without reaching S3. */
-export type BatchDeleteFn = (bucket: string, keys: string[]) => Promise<{ deleted: number; errors: string[] }>;
+type BatchDeleteFn = (bucket: string, keys: string[]) => Promise<{ deleted: number; errors: string[] }>;
 let batchDeleteImpl: BatchDeleteFn | null = null;
 export function __setBatchDeleteImpl(fn: BatchDeleteFn | null): void { batchDeleteImpl = fn; }
 
@@ -587,10 +587,10 @@ export function clampTrashMinAgeDays(days: number): number {
   return Number.isFinite(days) ? Math.max(TRASH_PURGE_MIN_AGE_FLOOR_DAYS, Math.min(30, Math.floor(days))) : TRASH_PURGE_MIN_AGE_DAYS;
 }
 const TRASH_PURGE_BATCH = 1000;
-export const TRASH_PURGE_REVALIDATE_MS = 60_000;
+const TRASH_PURGE_REVALIDATE_MS = 60_000;
 // Trash shards listed and purged at once. Each holds one listing and at most
 // one DeleteObjects in flight, inside the per-bucket request budget.
-export const TRASH_PURGE_CONCURRENCY = 16;
+const TRASH_PURGE_CONCURRENCY = 16;
 
 async function trashPurgeEnabled(): Promise<boolean> {
   if (process.env.PT_CAS_TRASH_PURGE === '1') return true;
@@ -778,7 +778,7 @@ export async function readManifestText(client: any, key: string, timeoutMs = MAN
 export const MANIFEST_READ_ATTEMPTS = 6;
 // Live-manifest reads in flight during the fill. Each is a bounded (64 MiB cap,
 // typically 1-4 MB) body, and memory is checked before every one.
-export const MANIFEST_FILL_CONCURRENCY = 16;
+const MANIFEST_FILL_CONCURRENCY = 16;
 /** New manifests one revalidation reads at once (the chunk pass's batches all wait on it). */
 export const REVALIDATE_READ_CONCURRENCY = 8;
 let revalidateReadConcurrency = REVALIDATE_READ_CONCURRENCY;
@@ -788,7 +788,7 @@ let manifestFillConcurrency = MANIFEST_FILL_CONCURRENCY;
 // Manifests the fill may set aside after exhausting their retries, to re-read
 // one at a time once it drains. One more failure than this aborts on the spot,
 // so a bucket-wide outage still stops in minutes, not after 80 k timeouts.
-export const MANIFEST_DEFER_MAX = 32;
+const MANIFEST_DEFER_MAX = 32;
 /** Test seam: how many manifest reads the fill keeps in flight. */
 export function __setManifestFillConcurrency(n: number | null): void { manifestFillConcurrency = n ?? MANIFEST_FILL_CONCURRENCY; }
 
@@ -867,7 +867,7 @@ export async function readManifestTextWithRetry(
 // Templates are written once per id (a rebuild mints a new id and renames the
 // old row `__deleted_`), so for them a new key IS the new reference and this
 // stays null.
-export type LiveManifest = {
+type LiveManifest = {
   bucket: string | null; key: string; pinLocal: boolean;
   // 'template' is written ONCE per id — a rebuild mints a new id and renames
   // the old row `__deleted_` — so for it the key IS the identity and a key
@@ -907,7 +907,7 @@ export function localGcHostId(auth: {
  * evictor, the re-push and the rebalancer could only shuffle bytes. A resume
  * of an unpinned box re-fetches through the regional cache — slower, correct.
  */
-export const DISK_PRESSURE_UNPIN_IDLE_HOURS = 2;
+const DISK_PRESSURE_UNPIN_IDLE_HOURS = 2;
 
 export async function liveManifestKeys(requestingHostId?: string | null): Promise<LiveManifest[]> {
   const hostId = requestingHostId?.trim() || null;
@@ -1089,7 +1089,7 @@ export const REVALIDATE_FULL_EVERY_MS = 10 * 60_000;
 /** How far before the previous read a delta read starts: covers a publish whose transaction straddled it. */
 export const REVALIDATE_DELTA_SLACK_MIN = 10;
 /** How long the chunk pass's shard workers share one finished revalidation before a batch asks for a new one. */
-export const REVALIDATE_REUSE_MS = 5_000;
+const REVALIDATE_REUSE_MS = 5_000;
 let revalidateReuseMs = REVALIDATE_REUSE_MS;
 /** Test seam: how long shard workers share a finished revalidation (null = the default). */
 export function __setRevalidateReuseMs(n: number | null): void { revalidateReuseMs = n ?? REVALIDATE_REUSE_MS; }
@@ -1236,8 +1236,8 @@ export async function fleetCanReadQuarantine(): Promise<QuarantineGate> {
 }
 
 /** Exactly the columns the decision needs — nothing else is read. */
-export type QuarantineReaderRow = { id: string; agentVersion: string | null; casTrashV: number | null };
-export type QuarantineGate = { ok: boolean; reason?: string };
+type QuarantineReaderRow = { id: string; agentVersion: string | null; casTrashV: number | null };
+type QuarantineGate = { ok: boolean; reason?: string };
 
 /**
  * The policy half, pure, over the rows fleetCanReadQuarantine() fetched. Split
@@ -1487,14 +1487,14 @@ export class ShaPrefixSet {
  * both. Second-resolution on the wire is fine — this asks "did it change?",
  * never "by how much?".
  */
-export async function statMtimeMs(client: any, key: string): Promise<number | null> {
+async function statMtimeMs(client: any, key: string): Promise<number | null> {
   const st = await client.file(key).stat().catch(() => null);
   if (!st?.lastModified) return null;
   const ms = new Date(st.lastModified).getTime();
   return Number.isFinite(ms) ? ms : null;
 }
 
-export function trashKeyFor(chunkKey: string, trashPrefix: string): string {
+function trashKeyFor(chunkKey: string, trashPrefix: string): string {
   const sha = chunkKey.slice(chunkKey.lastIndexOf('/') + 1);
   return `${trashPrefix}${sha.slice(0, 2)}/${sha}`;
 }
@@ -1620,7 +1620,7 @@ export async function quarantineChunk(
 }
 
 /** What one batch's copies saw, for the self-throttle. Observes only: no decision reads it here. */
-export type CopyMeter = { copyMs: number[]; throttled: number };
+type CopyMeter = { copyMs: number[]; throttled: number };
 
 /**
  * The quarantine at scale: COPY to trash and re-check the source's mtime; the
@@ -1642,7 +1642,7 @@ export type CopyMeter = { copyMs: number[]; throttled: number };
  *     back to it. Batching widens that window from one round trip to seconds;
  *     it does not open a new failure.
  */
-export async function quarantineChunkCopyOnly(
+async function quarantineChunkCopyOnly(
   client: any, key: string, trashPrefix: string, cfg: S3Cfg,
   classifiedMtimeMs: number | null, allowDelete?: () => string | undefined, meter?: CopyMeter,
 ): Promise<boolean> {
@@ -1674,12 +1674,12 @@ export async function quarantineChunkCopyOnly(
 // Concurrent copy+check workers for the batched quarantine. Two requests per
 // chunk where quarantineChunk spent five, so this fits the same per-bucket
 // throttle budget as DELETE_CONCURRENCY's 24.
-export const QUARANTINE_COPY_CONCURRENCY = 24;
+const QUARANTINE_COPY_CONCURRENCY = 24;
 // Chunks per gate/revalidate/delete cycle in the batched quarantine: exactly one
 // DeleteObjects call.
-export const QUARANTINE_COPY_BATCH = 1000;
+const QUARANTINE_COPY_BATCH = 1000;
 
-export type CasGcResult = {
+type CasGcResult = {
   ran: boolean;
   reason?: string; // set when ran=false (aborted)
   dryRun: boolean;
@@ -1887,9 +1887,9 @@ export const SWEEP_LEASE_SCOPE = 'cas-sweep';
 const SWEEP_LEASE_MS = 10 * 60 * 1000;
 const SWEEP_LEASE_RENEW_MS = 2 * 60 * 1000; // 5× headroom against the TTL
 export const SWEEP_LEASE_ABORT = 'sweep lease no longer held';
-export type SweepLeaseStatus = 'held' | 'lost' | 'unknown';
+type SweepLeaseStatus = 'held' | 'lost' | 'unknown';
 
-export type SweepLeaseGuard = {
+type SweepLeaseGuard = {
   renew(): Promise<boolean>;
   stopReason(): string | undefined;
 };
@@ -1973,7 +1973,7 @@ export function newSweepLeaseGuard(
  * `holder` is minted per RUN rather than per process, so two sweeps started in
  * one CP contend with each other exactly as two CPs would.
  */
-export async function sweepLeaseRequest(holder: string): Promise<SweepLeaseStatus> {
+async function sweepLeaseRequest(holder: string): Promise<SweepLeaseStatus> {
   const ttl = `${Math.round(SWEEP_LEASE_MS / 1000)} seconds`;
   try {
     const rows = await sql<{ holder: string }[]>`
@@ -2100,7 +2100,7 @@ export function mergeQuarantineStop(
   return finalDeleteStop ?? stoppedBy;
 }
 
-export type QuarantineStopKind = 'duration' | 'lease' | 'memory' | 'gate' | undefined;
+type QuarantineStopKind = 'duration' | 'lease' | 'memory' | 'gate' | undefined;
 export function quarantineStopKind(stop: string | undefined): QuarantineStopKind {
   if (!stop) return undefined;
   if (stop.startsWith(SWEEP_DURATION_ABORT)) return 'duration';

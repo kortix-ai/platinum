@@ -22,7 +22,7 @@ import { createHmac } from 'node:crypto';
 // to ship). A host with no notice is not in the pool at all.
 
 /** µ$ per 1M tokens. `cachedInput` applies to prompt tokens the upstream served from its cache. */
-export type TokenPrice = { input: number; cachedInput: number; output: number };
+type TokenPrice = { input: number; cachedInput: number; output: number };
 
 export type UpstreamName = 'morph' | 'zen' | 'openrouter' | 'groq' | 'inworld' | 'google';
 
@@ -32,11 +32,11 @@ export type UpstreamName = 'morph' | 'zen' | 'openrouter' | 'groq' | 'inworld' |
  * concurrent requests ONE control-plane node may send it; `cost` is what a
  * token costs us there (amortized GPU cost, USD per 1M; default 0).
  */
-export type SelfStep = {
+type SelfStep = {
   upstream: 'self'; name: string; url: string; key: string; model: string; capacity: number; cost: TokenPrice;
 };
 
-export type ChainStep =
+type ChainStep =
   | SelfStep
   /**
    * Morph direct. `cost` is what Morph charges; it bills from this table.
@@ -260,7 +260,7 @@ export const INFERENCE_MODELS: readonly InferenceModel[] = [
  * 16-bit PCM, so only a pcm request at 24000 Hz (what the Kortix voice asks)
  * can fall back. The caller pays the same list price either way.
  */
-export type AudioFallback = { upstream: 'google'; model: string };
+type AudioFallback = { upstream: 'google'; model: string };
 export type AudioModel =
   | { id: string; name: string; kind: 'transcription'; upstream: 'inworld'; model: string;
       /** µ$ per hour of audio. */ pricePerHour: number; minSeconds: number; fallback: AudioFallback; private: true }
@@ -325,7 +325,7 @@ export function upstreamAccess(name: UpstreamName): { url: string; key: string }
 const NON_OPENAI_BODY_FIELDS = ['reasoning', 'usage', 'provider', 'transforms', 'verbosity', 'modalities', 'safety_identifier', 'reasoning_format'];
 
 /** A request body Zen accepts: OpenAI fields only, prior reasoning as `reasoning_content`. */
-export function toStrictChat(body: Record<string, any>): Record<string, unknown> {
+function toStrictChat(body: Record<string, any>): Record<string, unknown> {
   const out = { ...body };
   if (out.reasoning_effort === undefined && typeof out.reasoning?.effort === 'string') out.reasoning_effort = out.reasoning.effort;
   for (const field of NON_OPENAI_BODY_FIELDS) delete out[field];
@@ -352,7 +352,7 @@ export type UpstreamRequest = {
   url: string; headers: Record<string, string>; body: Record<string, unknown>;
 };
 
-export const stepLabel = (step: ChainStep) => (step.upstream === 'self' ? `self:${step.name}` : step.upstream);
+const stepLabel = (step: ChainStep) => (step.upstream === 'self' ? `self:${step.name}` : step.upstream);
 
 type SelfConfig = {
   name: string; url: string; key?: string; capacity: number;

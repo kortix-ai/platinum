@@ -64,8 +64,8 @@ import { ROOT_PRECONVERT_KEY } from './vol/convert';
 import { hostReportsWedged } from './wedgedSandbox';
 import type { AuthCtx } from './auth';
 
-export type RestartReason = 'user' | 'heal' | 'host_lost';
-export type RestartPhase = 'stopping' | 'starting' | 'done' | 'failed';
+type RestartReason = 'user' | 'heal' | 'host_lost';
+type RestartPhase = 'stopping' | 'starting' | 'done' | 'failed';
 
 /** `metadata.restart`, as stored and as served (GET /v1/sandboxes/:id `.restart`). */
 export interface RestartRecord {
@@ -105,17 +105,17 @@ const env = (k: string, d: number) => {
 };
 
 /** The guest has not answered this long (CH and host alive): heal. */
-export const HEAL_AFTER_S = () => env('PT_BOX_HEAL_AFTER_S', 300);
+const HEAL_AFTER_S = () => env('PT_BOX_HEAL_AFTER_S', 300);
 /** The same while the box's disks report freeze trouble (a storm drains by itself). */
-export const HEAL_AFTER_STORM_S = () => env('PT_BOX_HEAL_AFTER_STORM_S', 900);
+const HEAL_AFTER_STORM_S = () => env('PT_BOX_HEAL_AFTER_STORM_S', 900);
 /** At most one heal per box this often… */
-export const HEAL_GAP_S = () => env('PT_BOX_HEAL_GAP_S', 1800);
+const HEAL_GAP_S = () => env('PT_BOX_HEAL_GAP_S', 1800);
 /** …and this many per box per 24 h. */
-export const HEAL_MAX_PER_DAY = () => env('PT_BOX_HEAL_MAX_PER_DAY', 3);
+const HEAL_MAX_PER_DAY = () => env('PT_BOX_HEAL_MAX_PER_DAY', 3);
 /** A restart that has not finished in this long failed (it pages). */
-export const RESTART_DEADLINE_S = () => env('PT_BOX_RESTART_DEADLINE_S', 1200);
+const RESTART_DEADLINE_S = () => env('PT_BOX_RESTART_DEADLINE_S', 1200);
 /** A stop of a hung guest (or on a host that stopped reporting) still going after this is fenced. */
-export const STOP_FENCE_S = () => env('PT_BOX_STOP_FENCE_S', 180);
+const STOP_FENCE_S = () => env('PT_BOX_STOP_FENCE_S', 180);
 /** Heal on unless PT_BOX_HEAL=0. */
 export const healEnabled = () => process.env.PT_BOX_HEAL !== '0';
 
@@ -143,7 +143,7 @@ export function restartOf(metadata: unknown): RestartRecord | null {
   return r && typeof r === 'object' && typeof r.phase === 'string' ? (r as RestartRecord) : null;
 }
 
-export function isActive(r: RestartRecord | null): boolean {
+function isActive(r: RestartRecord | null): boolean {
   return !!r && (r.phase === 'stopping' || r.phase === 'starting');
 }
 
@@ -164,7 +164,7 @@ export interface HealInput {
   busy: boolean;
 }
 
-export type HealDecision =
+type HealDecision =
   | { heal: true; hungSince: string; storm: boolean }
   | { heal: false; why: 'not_eligible' | 'answering' | 'host_silent' | 'booting' | 'restarting' | 'busy' | 'waiting' | 'budget'; inS?: number };
 
@@ -192,7 +192,7 @@ export function healDecision(h: HealInput, now = Date.now()): HealDecision {
   return { heal: true, hungSince: new Date(since).toISOString(), storm };
 }
 
-export type RestartStep =
+type RestartStep =
   | { do: 'wait' }
   | { do: 'start' }
   | { do: 'restop' }
@@ -201,7 +201,7 @@ export type RestartStep =
   | { do: 'fail'; error: string };
 
 /** What the step knows about the box's host. */
-export interface HostFacts {
+interface HostFacts {
   /** The host has not reported for longer than a heartbeat gap (it cannot complete the stop). */
   down?: boolean;
 }

@@ -31,7 +31,7 @@ const textArrayParam = (xs: readonly string[]) => sql`${pgTextArray(xs)}::text[]
 // `pool` is the host pool the placement landed in (src/hostPools.ts). Set by
 // schedule(); the named-host paths (scheduleOnHost) leave it out, because they
 // do not choose by pool.
-export type Placement = { hostId: string; vsockCid: number; pool?: string };
+type Placement = { hostId: string; vsockCid: number; pool?: string };
 
 // schedule(), scheduleOnHost(), allocVsockCid() accept an optional `tx`
 // (a Drizzle transaction object). When passed, all DB work runs inside
@@ -163,7 +163,7 @@ export const hostCpuRefusePct = (): number => cfgNumber(K.CPU_REFUSE_PCT);
 export const hostRamRefusePct = (): number => cfgNumber(K.RAM_REFUSE_PCT);
 // The VM slice's line (config.ts overcommit.vm_slice_refuse_pct): refuse NEW placement before
 // pt-vms.slice reaches MemoryHigh, where every tenant on the host stalls. Per-call, like the others.
-export const vmSliceRefusePct = (): number => cfgNumber(K.VM_SLICE_REFUSE_PCT);
+const vmSliceRefusePct = (): number => cfgNumber(K.VM_SLICE_REFUSE_PCT);
 
 // Placement HEALTH gate — a host must pass ALL of these to receive new work.
 // Extends the cpu_used_pct refuse with the disk / load / cordon signals added
@@ -223,7 +223,7 @@ export const hostHealthGate = () => sql`
  * uses scheduleOnHost's raw RAM ceiling and narrower health gates.
  * This diagnostic must never turn a 503 into a 500.
  */
-export type PlacementExclusion = {
+type PlacementExclusion = {
   host_id: string; reason: string;
   ram_allocated_mb: number; ram_limit_mb: number;
   // Present only for a host in a DEDICATED pool, so the general-fleet answer
@@ -320,7 +320,7 @@ export async function placementExclusions(
  * outside the request's pools never could, so they do not count. null when
  * the diagnosis has nothing to go on (it is best-effort and post-refusal).
  */
-export type CapacityShortfall = 'ram' | 'cpu' | 'disk' | 'gpu' | 'volume_hosts' | 'hosts_unavailable';
+type CapacityShortfall = 'ram' | 'cpu' | 'disk' | 'gpu' | 'volume_hosts' | 'hosts_unavailable';
 const SHORTFALL_RANK: CapacityShortfall[] = ['ram', 'cpu', 'disk', 'gpu', 'hosts_unavailable'];
 
 function shortfallOf(reason: string): CapacityShortfall | null {
@@ -564,7 +564,7 @@ export const diskOverProvisionGate = (incomingBytes: number = WORST_CASE_ROOTFS_
 // bucket of the whole 08-13 burst held 20 creates fleet-wide, 0.67/s. And it
 // self-corrects — the host they double-booked is the deeper one on the very
 // next placement.
-export const hostInFlightDepth = () => sql`(
+const hostInFlightDepth = () => sql`(
         SELECT count(*) FROM ${hostCommands} c
          WHERE c.host_id = ${hosts}.id
            AND c.status IN ('pending', 'in_progress'))`;
@@ -1055,7 +1055,7 @@ export async function templateLocalityFor(templateId: string | null | undefined)
   };
 }
 
-export type ScheduleRequest = {
+type ScheduleRequest = {
     cpu: number; ramMb: number; diskGb: number;
     gpus?: number; region?: string | null;
     // Template's on-disk dir name (e.g. "kortix-computer" or "org_XYZ__inline-abc").
@@ -1509,7 +1509,7 @@ export async function reserveCapacity(
 // burst (100+ spawns/s onto a single hot host) was hitting the retry ceiling
 // and 503-ing on a host that still had capacity. Bounded to 50 tries — past
 // that the host is hopelessly saturated and the create call should 503 anyway.
-export async function allocVsockCid(hostId: string, tx?: DBOrTx): Promise<number> {
+async function allocVsockCid(hostId: string, tx?: DBOrTx): Promise<number> {
   const dbOrTx = tx ?? db;
   for (let i = 0; i < 50; i++) {
     const cid = 100 + Math.floor(Math.random() * 1000000);

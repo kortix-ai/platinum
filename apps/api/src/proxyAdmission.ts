@@ -46,9 +46,9 @@ export const PROXY_ADMISSION_DEFAULT_MAX_ACTIVE = 1024;
 export const PROXY_ADMISSION_DEFAULT_MAX_PER_SANDBOX = 256;
 /** Upper bound on either knob; a typo must not remove the cap. */
 export const PROXY_ADMISSION_CEILING = 65_536;
-export const PROXY_ADMISSION_RETRY_AFTER_S = 1;
+const PROXY_ADMISSION_RETRY_AFTER_S = 1;
 
-export type ProxyAdmissionLimits = { maxActive: number; maxPerSandbox: number };
+type ProxyAdmissionLimits = { maxActive: number; maxPerSandbox: number };
 
 function parseCap(raw: string | undefined, dflt: number): number {
   if (raw === undefined || raw.trim() === '') return dflt;
@@ -73,7 +73,7 @@ export class ProxyAdmissionRefused extends Error {
   }
 }
 
-export type ProxyAdmissionStats = {
+type ProxyAdmissionStats = {
   active: number;
   sandboxes: number;
   busiestSandbox: number;
@@ -83,7 +83,7 @@ export type ProxyAdmissionStats = {
   maxPerSandbox: number;
 };
 
-export type ProxyAdmission = {
+type ProxyAdmission = {
   /** A release function (idempotent), or a thrown ProxyAdmissionRefused. Never waits. */
   acquire(sandboxKey: string): () => void;
   stats(): ProxyAdmissionStats;
@@ -138,4 +138,4 @@ const processAdmission = createProxyAdmission(proxyAdmissionLimitsFromEnv(proces
 
 export const acquireProxyResponse = (sandboxKey: string) => processAdmission.acquire(sandboxKey);
 export const proxyAdmissionStats = () => processAdmission.stats();
-export const _resetProxyAdmissionForTests = () => processAdmission.resetForTests();
+const _resetProxyAdmissionForTests = () => processAdmission.resetForTests();

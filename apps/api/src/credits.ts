@@ -50,7 +50,7 @@ export type LedgerType =
 // spend-based tier (the anti-gaming invariant the tier engine depends on).
 const CASH_LEDGER_TYPES = new Set<LedgerType>(['purchase', 'topup', 'refund', 'dispute']);
 
-export type ActorType = 'system' | 'admin' | 'stripe' | 'user';
+type ActorType = 'system' | 'admin' | 'stripe' | 'user';
 
 /**
  * An open drizzle transaction (or `db` itself). Structural — `execute` only —
@@ -59,7 +59,7 @@ export type ActorType = 'system' | 'admin' | 'stripe' | 'user';
  */
 export type CreditExecutor = { execute: (q: any) => Promise<any> };
 
-export interface CreditAccount {
+interface CreditAccount {
   orgId: string;
   balanceMicros: number;
   autoTopupEnabled: boolean;
@@ -101,7 +101,7 @@ export async function getAccount(orgId: string): Promise<CreditAccount> {
   };
 }
 
-export interface AdjustmentArgs {
+interface AdjustmentArgs {
   orgId: string;
   /** SIGNED µ$. Positive credits the org, negative debits it. Zero is refused. */
   amountMicros: number;
@@ -150,7 +150,7 @@ export interface AdjustmentArgs {
   tx?: CreditExecutor;
 }
 
-export interface AdjustmentResult {
+interface AdjustmentResult {
   /** false == this exact key was already applied; the balance was NOT moved. */
   applied: boolean;
   balanceMicros: number;
@@ -234,7 +234,7 @@ export async function applyCreditAdjustment(args: AdjustmentArgs): Promise<Adjus
 
 // ── typed wrappers ────────────────────────────────────────────────────────
 
-export interface AddCreditsArgs {
+interface AddCreditsArgs {
   orgId: string;
   amountMicros: number;       // positive
   type: LedgerType;
@@ -264,7 +264,7 @@ export async function addCredits(args: AddCreditsArgs): Promise<{ applied: boole
   return { applied: res.applied, balanceMicros: res.balanceMicros };
 }
 
-export interface UseCreditsResult {
+interface UseCreditsResult {
   /**
    * false == this exact key was ALREADY applied (or the amount rounded to zero);
    * no ledger row was written and the balance did NOT move.
@@ -448,7 +448,7 @@ export async function grantLegacyTrialCredits(
 
 // ── auto top-up settings ──────────────────────────────────────────────────
 
-export interface AutoTopupSettings {
+interface AutoTopupSettings {
   enabled: boolean;
   thresholdMicros: number | null;
   amountMicros: number | null;

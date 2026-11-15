@@ -45,7 +45,7 @@ export type ListClient = {
   }>;
 };
 
-export type WorkerStorageMeasure = { orgs: number; folders: number; bytes: number; failedOrgs: string[]; gone: number; skipped?: string };
+type WorkerStorageMeasure = { orgs: number; folders: number; bytes: number; failedOrgs: string[]; gone: number; skipped?: string };
 
 /** True when this control plane owns the measurement of its bucket. */
 export function measuresOwnBucket(env: Record<string, string | undefined> = process.env, home = isHomeRegion()): boolean {

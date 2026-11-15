@@ -139,7 +139,7 @@ export async function vsockProxyHostFor(sandboxId: string): Promise<string | nul
   if (!url) return null;
   try { return new URL(url).hostname; } catch { return null; }
 }
-export const vsockProxyPort: () => number = () => PROXY_PORT;
+const vsockProxyPort: () => number = () => PROXY_PORT;
 
 // Proxy-vs-local decision, per sandbox. PT_VSOCK_PROXY_URL still forces the
 // proxy (legacy single-host toggle). Without it, dial the local unix socket
@@ -167,19 +167,19 @@ type ExecResult = { ok: boolean; stdout?: string; stderr?: string; exit_code?: n
 // column while it runs: the reaper's own query then excludes the sandbox no
 // matter which process holds the call. One write per EXEC_HEARTBEAT_MS per busy
 // sandbox, and none at all for calls that finish sooner.
-export const EXEC_HEARTBEAT_MS = 30_000;
+const EXEC_HEARTBEAT_MS = 30_000;
 const _inFlightExecs = new Map<string, number>();
 const _execHeartbeats = new Map<string, ReturnType<typeof setInterval>>();
 export function hasInFlightExec(sandboxId: string): boolean {
   return (_inFlightExecs.get(sandboxId) ?? 0) > 0;
 }
 
-export function execHeartbeat(sandboxId: string): Promise<unknown> {
+function execHeartbeat(sandboxId: string): Promise<unknown> {
   return db.execute(sqlExpr`UPDATE ${sandboxes} SET last_activity_at = NOW() WHERE id = ${sandboxId}`)
     .catch((e: any) => console.warn(`[invm] exec heartbeat ${sandboxId} failed: ${e?.message ?? e}`));
 }
 
-export function beginExec(sandboxId: string): () => void {
+function beginExec(sandboxId: string): () => void {
   const n = (_inFlightExecs.get(sandboxId) ?? 0) + 1;
   _inFlightExecs.set(sandboxId, n);
   if (n === 1) {
@@ -326,7 +326,7 @@ export async function pingInvm(sandboxId: string, timeoutMs = 1000): Promise<Pin
 // pull has unmounted, waiting for the remount (volhold.go volAwaitBound). The
 // file verbs' deadlines leave room for it, so the wait ends in an answer, not
 // a timeout.
-export const GUEST_VOLUME_WAIT_MS = 10_000;
+const GUEST_VOLUME_WAIT_MS = 10_000;
 
 export async function statFile(sandboxId: string, path: string) {
   return await rpcJSON<{ ok: boolean; size?: number; mode?: number; is_dir?: boolean; mtime?: number; error?: string }>(
@@ -671,9 +671,9 @@ const MAX_BUFFERED_FILE_BYTES = 256 * 1024 * 1024;
  * control plane's in-memory body budget (bodyBudget.ts). The returned release
  * is handed back to the caller, who owns the buffer's lifetime.
  */
-export type AdmitBytes = (bytes: number) => Promise<() => void>;
+type AdmitBytes = (bytes: number) => Promise<() => void>;
 
-export async function readFile(sandboxId: string, path: string, timeoutMs = 120000, admit?: AdmitBytes): Promise<{ size: number; mode: number; data: Uint8Array; release?: () => void }> {
+async function readFile(sandboxId: string, path: string, timeoutMs = 120000, admit?: AdmitBytes): Promise<{ size: number; mode: number; data: Uint8Array; release?: () => void }> {
   if (viaProxy(sandboxId)) return readFileViaProxy(sandboxId, path, timeoutMs, admit);
   const sess = await openSession(sandboxId, timeoutMs);
   try {
@@ -804,14 +804,14 @@ export async function readProxyReply<A extends { ok: boolean; error?: string }>(
 // MiB of socket buffers, not the file, and charging the file size would only
 // refuse transfers the process can carry.
 export const STREAM_WINDOW_BYTES = 8 * 1024 * 1024;
-export const STREAM_IDLE_MS = 60_000;
+const STREAM_IDLE_MS = 60_000;
 // The runtime drains a response into its own socket buffers, so a client on a
 // slow link can go minutes between pulls without being stalled. The host-agent's
 // read_file connection has a 300 s absolute deadline; match it.
-export const STREAM_CONSUMER_IDLE_MS = 300_000;
+const STREAM_CONSUMER_IDLE_MS = 300_000;
 const BODY_STREAM_CHUNK_BYTES = 64 * 1024;
 
-export type ProxyReplyStream<A> = { ack: A; size: number; stream: ReadableStream<Uint8Array>; release?: () => void };
+type ProxyReplyStream<A> = { ack: A; size: number; stream: ReadableStream<Uint8Array>; release?: () => void };
 type PayloadStreamOpts = { idleMs?: number; consumerIdleMs?: number };
 
 const abortError = (message: string) => Object.assign(new Error(message), { name: 'AbortError' });
@@ -1003,7 +1003,7 @@ export async function openProxyReplyStream<A extends { ok: boolean; error?: stri
   return { ack, size, stream, release };
 }
 
-export type ReadFileStreamResult = {
+type ReadFileStreamResult = {
   size: number;
   mode: number;
   /** The payload: the whole file, or the requested window when `range` is given. */
@@ -1168,7 +1168,7 @@ async function readFileViaProxy(sandboxId: string, path: string, timeoutMs: numb
 // offset/limit in the read_file RPC frame; the agent seeks and streams only the
 // ranged bytes. `totalBytes` is the full file size (independent of the window),
 // `returned` is how many bytes came back, `eof` marks the window reaching EOF.
-export async function readFileRange(
+async function readFileRange(
   sandboxId: string,
   path: string,
   opts: { offset: number; length: number },
@@ -1448,12 +1448,12 @@ export function assertWriteFitsTransport(payloadBytes: number): void {
  * Everything else about the exchange — the header shape, the payload framing,
  * the ack, the size cap and the deadlines — is identical.
  */
-export type WriteOp = 'write_file' | 'replace_file';
-export type WriteFileMode = { atomic?: boolean };
+type WriteOp = 'write_file' | 'replace_file';
+type WriteFileMode = { atomic?: boolean };
 const writeOp = (opts: WriteFileMode | undefined): WriteOp => (opts?.atomic ? 'replace_file' : 'write_file');
 
-export const WRITE_FILE_IDLE_MS = 120_000;
-export const WRITE_FILE_CEILING_MS = 300_000;
+const WRITE_FILE_IDLE_MS = 120_000;
+const WRITE_FILE_CEILING_MS = 300_000;
 export type WriteFileLimits = { idleMs?: number; ceilingMs?: number };
 
 type WriteDeadline = {

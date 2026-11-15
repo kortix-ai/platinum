@@ -306,7 +306,7 @@ function adminOrgIdIn(lane: AuthLane): Promise<string> {
  * Ordinary api keys are deliberately NOT described — those are guessable in a way
  * this is not, and they keep the generic 401.
  */
-export type BootstrapRejection = { reason: 'unknown' | 'used' | 'expired'; hint: string };
+type BootstrapRejection = { reason: 'unknown' | 'used' | 'expired'; hint: string };
 
 export async function classifyBootstrapToken(token: string): Promise<BootstrapRejection | null> {
   if (!token.startsWith('htok_')) return null;

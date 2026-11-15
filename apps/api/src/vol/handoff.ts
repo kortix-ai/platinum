@@ -24,8 +24,8 @@ const ATTACHED: readonly string[] = ATTACHED_MOUNT_STATES;
 /** The longest one wait request holds: under the server's idle timeout. Clients loop. */
 export const HANDOFF_MAX_WAIT_MS = 50_000;
 
-export type MountApplied = { mount_id: string; sandbox_id: string; mounted_commit_id: string | null; applied: boolean };
-export type WaitResult = { commit_id: string; head_commit_id: string | null; applied: boolean; mounts: MountApplied[] };
+type MountApplied = { mount_id: string; sandbox_id: string; mounted_commit_id: string | null; applied: boolean };
+type WaitResult = { commit_id: string; head_commit_id: string | null; applied: boolean; mounts: MountApplied[] };
 
 /**
  * The seq of the first head commit that contains `commitId`: its own when it
@@ -88,7 +88,7 @@ export async function waitApplied(volumeId: string, commitId: string, mountId: s
 }
 
 /** The live mount `mountId` of this volume, or a 404. */
-export async function liveMountOf(volumeId: string, mountId: string) {
+async function liveMountOf(volumeId: string, mountId: string) {
   const [m] = await db.select().from(volumeMounts)
     .where(and(eq(volumeMounts.id, mountId), eq(volumeMounts.volumeId, volumeId), isNull(volumeMounts.unmountedAt))).limit(1);
   if (!m) throw new VolConflict(404, 'mount_not_found', `volume has no live mount ${mountId}`);

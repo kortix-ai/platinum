@@ -114,8 +114,6 @@ export function isComputeState(state: string | null | undefined): boolean {
 export type Executor = { execute: (q: any) => Promise<any> };
 /** An open transaction that can also open a SAVEPOINT under itself. */
 export type TxLike = Executor & { transaction: <T>(cb: (tx: any) => Promise<T>) => Promise<T> };
-
-export type { SamplePrices } from './billingMeter';
 import type { SamplePrices } from './billingMeter';
 
 // ── who actually gets charged ─────────────────────────────────────────────
@@ -201,9 +199,9 @@ export function livePrices(): SamplePrices {
   };
 }
 
-export type SizeClass = 'cpu' | 'ram_gib' | 'storage';
+type SizeClass = 'cpu' | 'ram_gib' | 'storage';
 
-export type BillRow = {
+type BillRow = {
   orgId: string;
   sandboxId: string;
   userId: string | null;
@@ -354,7 +352,7 @@ export async function ensureWatermark(sandboxId: string, at: Date = new Date(), 
   await ex.execute(ensureWatermarkStatement(sandboxId, at));
 }
 
-export type FinalizeResult = {
+type FinalizeResult = {
   /** true when THIS call claimed and billed an interval. */
   billed: boolean;
   micros: number;

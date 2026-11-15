@@ -38,9 +38,9 @@ import { loadKeyring, openSecret, sealSecret, type SecretCtx, type SecretEnvelop
 /** The kid the delete path writes over erased ciphertext. Never re-wrappable. */
 const ERASED_KID = 'ERASED';
 
-export type RewrapCursor = { secretId: string; gen: number } | null;
+type RewrapCursor = { secretId: string; gen: number } | null;
 
-export type RewrapResult = {
+type RewrapResult = {
   scanned: number;
   rewrapped: number;
   /** Already at the active kid, or erased by a delete. */

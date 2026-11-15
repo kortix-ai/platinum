@@ -42,14 +42,14 @@ export function receivedInvitesPredicate(userEmail: string, userId: string) {
          AND m.user_id = ${userId})`;
 }
 
-export type CreateInviteInput = {
+type CreateInviteInput = {
   orgId: string;
   email: string;   // caller must lowercase + trim (both callers already do via zod)
   role: 'admin' | 'member';
   inviterUserId: string;
 };
 
-export type CreateInviteResult =
+type CreateInviteResult =
   | {
       ok: true;
       id: string;

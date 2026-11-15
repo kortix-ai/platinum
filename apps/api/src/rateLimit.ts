@@ -303,7 +303,7 @@ export function clientIp(headers: Headers): string {
 // and the auth concurrency caps (authSemaphore.ts).
 // ─────────────────────────────────────────────────────────────────────────────
 
-export type PreAuthMode = 'off' | 'log' | 'enforce';
+type PreAuthMode = 'off' | 'log' | 'enforce';
 
 /**
  * Denial counters by reason, exported for /metrics. In 'log' mode these still
@@ -321,7 +321,7 @@ export function rateLimitCounters(): Record<string, number> {
   return { ...denials };
 }
 
-export function preAuthMode(): PreAuthMode {
+function preAuthMode(): PreAuthMode {
   const m = process.env.PT_PREAUTH_MODE;
   return m === 'off' || m === 'enforce' ? m : 'log';
 }

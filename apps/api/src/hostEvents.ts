@@ -19,7 +19,7 @@ import { db } from './db/client';
 import { hostEvents } from './db/schema';
 import { captureException } from './observability';
 
-export type HostEventKind =
+type HostEventKind =
   | 'cmd_failed'              // host_command status=failed → captures op + error
   | 'cmd_failed_benign'       // a failed command that is an expected race, not an incident:
                               // a scheduled backup whose sandbox stopped/was deleted between
@@ -96,9 +96,9 @@ export type HostEventKind =
   | 'idle_hard_cap_stop'      // historical: emitted by the removed 7-day override; retained so stored events remain representable
   | 'sealing_key_rotated';    // host advertised a DIFFERENT org-secret sealing pubkey than the one on file. Error severity on purpose: it is either a deliberate rotation someone must be able to point at, or the first symptom of a stolen vsock TLS key. Credentials are quarantined (lease → 423) for the trust soak, which is the window this alert has to be read in.
 
-export type HostEventSeverity = 'info' | 'warn' | 'error';
+type HostEventSeverity = 'info' | 'warn' | 'error';
 
-export interface HostEventInput {
+interface HostEventInput {
   hostId:     string;
   sandboxId?: string | null;
   kind:       HostEventKind;

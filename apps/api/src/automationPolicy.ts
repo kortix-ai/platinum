@@ -1,9 +1,9 @@
 import { Hono } from 'hono';
 
-export const AUTOMATION_POLICY = 'Automated clients MUST include an operator contact email in User-Agent.';
+const AUTOMATION_POLICY = 'Automated clients MUST include an operator contact email in User-Agent.';
 const AUTOMATION_POLICY_HEADER = `${AUTOMATION_POLICY} See /automation.md.`;
 
-export const AUTOMATION_GUIDANCE = `# Automation identification
+const AUTOMATION_GUIDANCE = `# Automation identification
 
 ${AUTOMATION_POLICY}
 

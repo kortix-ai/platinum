@@ -85,8 +85,8 @@ export function trustedOriginsFor(
 }
 
 /** The URL-valued fields better-auth validates against trustedOrigins. */
-export const AUTH_CALLBACK_FIELDS = ['callbackURL', 'redirectTo', 'errorCallbackURL', 'newUserCallbackURL'] as const;
-export type AuthCallbackField = typeof AUTH_CALLBACK_FIELDS[number];
+const AUTH_CALLBACK_FIELDS = ['callbackURL', 'redirectTo', 'errorCallbackURL', 'newUserCallbackURL'] as const;
+type AuthCallbackField = typeof AUTH_CALLBACK_FIELDS[number];
 
 /** The first callback field in `body` or `query` that names a sandbox preview, or null. */
 export function sandboxCallbackField(
