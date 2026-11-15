@@ -2165,7 +2165,7 @@ export function rootVolumeEnabled(orgId: string): boolean {
   catch { override = undefined; }
   if (override === true) return true;
   if (override === false) return false;
-  return cfgBool(K.VOL_ROOT_VOLUME);
+  return retiredBool(K.VOL_ROOT_VOLUME, false);
 }
 
 /** vol.gc.platform_sweep (retired: a stored row only), read live; anything else is off. */
@@ -2192,7 +2192,7 @@ export function exclusiveMountsEnabled(orgId: string): boolean {
   catch { override = undefined; }
   if (override === true) return true;
   if (override === false) return false;
-  return cfgBool(K.VOL_EXCLUSIVE_MOUNTS);
+  return retiredBool(K.VOL_EXCLUSIVE_MOUNTS, false);
 }
 
 /**
@@ -2208,7 +2208,7 @@ export function volNodeShareEnabled(orgId: string): boolean {
   catch { override = undefined; }
   if (override === true) return true;
   if (override === false) return false;
-  return cfgBool(K.VOL_NODE_SHARE);
+  return retiredBool(K.VOL_NODE_SHARE, false);
 }
 
 /**
@@ -2226,7 +2226,7 @@ export function volNodeShareXnode(orgId: string): boolean {
   catch { override = undefined; }
   if (override === true) return true;
   if (override === false) return false;
-  return cfgBool(K.VOL_NODE_SHARE_XNODE);
+  return retiredBool(K.VOL_NODE_SHARE_XNODE, false);
 }
 
 /**
@@ -2243,7 +2243,7 @@ export function volSeqStream(orgId: string): boolean {
   catch { override = undefined; }
   if (override === true) return true;
   if (override === false) return false;
-  return cfgBool(K.VOL_SEQ_STREAM);
+  return retiredBool(K.VOL_SEQ_STREAM, false);
 }
 
 /** An org's boolean override of a volume flag: true/false, else the flag. */
@@ -2263,7 +2263,7 @@ function volOrgFlag(orgId: string, field: string, flag: () => boolean): boolean 
  * flags.vol_async_index_enabled).
  */
 export function volAsyncIndexEnabled(orgId: string): boolean {
-  return volOrgFlag(orgId, 'volAsyncIndex', () => cfgBool(K.VOL_ASYNC_INDEX));
+  return volOrgFlag(orgId, 'volAsyncIndex', () => retiredBool(K.VOL_ASYNC_INDEX, false));
 }
 
 /**
@@ -2345,7 +2345,7 @@ export function volPrewarmEnabled(orgId: string): boolean {
   catch { override = undefined; }
   if (override === true) return true;
   if (override === false) return false;
-  return cfgBool(K.VOL_PREWARM);
+  return retiredBool(K.VOL_PREWARM, false);
 }
 
 /**
@@ -2370,7 +2370,7 @@ export function templatePublishPrewarmScope(): { all: boolean; on: string[]; off
 
 /** flags.vol_node_share_drain: every attachment runs private. */
 export function volNodeShareDraining(): boolean {
-  return cfgBool(K.VOL_NODE_SHARE_DRAIN);
+  return retiredBool(K.VOL_NODE_SHARE_DRAIN, false);
 }
 
 /**

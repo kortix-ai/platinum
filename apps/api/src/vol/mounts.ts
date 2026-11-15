@@ -10,7 +10,7 @@ import { bootImageMountColumns, bootImageMountWhere, type BootImageMount } from 
 import { inOrder } from '../db/pipeline';
 import { dbGlobal } from '../db/global';
 import { hosts, sandboxes, templates, volumes, volumeCommits, volumeMounts, volumeNodeReplicas, volumeSubimages } from '../db/schema';
-import { cfgBool, K, retiredBool, retiredNumber, rootDiskCapGb, volAsyncIndexEnabled, volLimits, volPrewarmEnabled, volRpoEnabled } from '../config';
+import { K, retiredBool, retiredNumber, rootDiskCapGb, volAsyncIndexEnabled, volLimits, volPrewarmEnabled, volRpoEnabled } from '../config';
 import { rpoPolicy } from './policy';
 import { newMountId, VOLUME_ID_RE, normalizeSubdir, validateGuestMountPath, volumeMountPathsOverlap, VolPathError, apiPath } from './paths';
 import { commitById, mergeInputsLive, refOf, VolConflict, type CommitRecord, type VolumeRecord } from './commits';
@@ -1889,8 +1889,8 @@ export const VOL_FLUSH_DEBOUNCE_MS = 25;
  * too: a mount opened before a flag changed follows it from its next commit.
  */
 export function volAckPolicy(): { l2: boolean; fastAck: boolean } {
-  const l2 = cfgBool(K.VOL_L2_ENABLED);
-  return { l2, fastAck: l2 && cfgBool(K.VOL_FAST_COMMIT_ACK) };
+  const l2 = retiredBool(K.VOL_L2_ENABLED, false);
+  return { l2, fastAck: l2 && retiredBool(K.VOL_FAST_COMMIT_ACK, false) };
 }
 
 /**

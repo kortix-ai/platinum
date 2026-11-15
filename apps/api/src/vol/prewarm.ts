@@ -25,7 +25,7 @@
 import { eq, sql } from 'drizzle-orm';
 import { db } from '../db/client';
 import { hosts } from '../db/schema';
-import { cfgBool, K, retiredNumber, volPrewarmEnabled } from '../config';
+import { K, retiredBool, retiredNumber, volPrewarmEnabled } from '../config';
 import type { CommitRef } from './format';
 
 type Tx = any;
@@ -55,7 +55,7 @@ export const PREWARM_MAX_BYTES = 8 * 1024 ** 3;
 export function prewarmPayload(t: PrewarmTarget, opts: { drop?: boolean; maxBytes?: number } = {}): Record<string, unknown> {
   const maxBytes = opts.maxBytes ?? retiredNumber(K.VOL_PREWARM_MAX_BYTES, PREWARM_MAX_BYTES);
   return {
-    orgId: t.orgId, volumeId: t.volumeId, commit: t.commit, l2: cfgBool(K.VOL_L2_ENABLED),
+    orgId: t.orgId, volumeId: t.volumeId, commit: t.commit, l2: retiredBool(K.VOL_L2_ENABLED, false),
     ...(maxBytes > 0 ? { maxBytes } : {}), ...(opts.drop ? { drop: true } : {}),
     ...((t.format ?? 1) >= 2 ? { format: t.format } : {}),
   };

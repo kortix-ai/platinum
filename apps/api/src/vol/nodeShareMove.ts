@@ -41,7 +41,7 @@
 import { and, eq, inArray, isNull, sql } from 'drizzle-orm';
 import { db } from '../db/client';
 import { hostCommands, hosts, sandboxes, volumeMounts, volumeNodeReplicas, volumes } from '../db/schema';
-import { cfgBool, K, retiredNumber, volNodeShareEnabled, volNodeShareXnode } from '../config';
+import { K, retiredBool, retiredNumber, volNodeShareEnabled, volNodeShareXnode } from '../config';
 import { hostVolV } from './fastack';
 import { VOL_V_SHARE_MOVE } from './meta';
 import { liveReplicas, mayReplicateOn, releaseReplica, replicaById, type ReplicaRow } from './nodeReplicas';
@@ -595,7 +595,7 @@ export function planNodeShareRebalance(vols: RebalanceVolume[], room: Map<string
   return moves;
 }
 
-export const rebalanceEnabled = (): boolean => cfgBool(K.VOL_NODE_SHARE_REBALANCE);
+export const rebalanceEnabled = (): boolean => retiredBool(K.VOL_NODE_SHARE_REBALANCE, false);
 
 /** Seams for tests: the guest's process list and the move itself. */
 export const rebalanceSeams = {

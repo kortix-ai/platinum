@@ -25,7 +25,7 @@ import { db } from '../db/client';
 import { regionState, sandboxes, templates, volumes, volumeMounts } from '../db/schema';
 import { mountKey, notifyVol } from './events';
 import { enqueueHostCommand } from '../hostCommandPolicy';
-import { cfgBool, K, platformSweepMode, retiredNumber, rootSeedPolicy, rootVolumeEnabled } from '../config';
+import { K, platformSweepMode, retiredBool, retiredNumber, rootSeedPolicy, rootVolumeEnabled } from '../config';
 import { historyPolicy } from './policy';
 import { volS3, volStorageFingerprint, commitDir, deleteObject, isNotFound, platformRootfsDir } from './s3';
 import { pickGatewayHost } from './gateway';
@@ -240,7 +240,7 @@ export async function usedSeedSizes(fp: string, templateId: string, now = Date.n
  */
 export async function buildRootSeedsForTemplate(templateId: string): Promise<number> {
   const lazy = rootSeedPolicy() === 'lazy';
-  if (!lazy && !cfgBool(K.VOL_ROOT_VOLUME)) return 0;
+  if (!lazy && !retiredBool(K.VOL_ROOT_VOLUME, false)) return 0;
   const s3 = volS3();
   if (!s3) return 0;
   const fp = volStorageFingerprint(s3.cfg);
@@ -248,7 +248,7 @@ export async function buildRootSeedsForTemplate(templateId: string): Promise<num
   if (!tpl || tpl.state !== 'ready') return 0;
   let sizes: number[];
   if (lazy) {
-    if (!(tpl.orgId ? rootVolumeEnabled(tpl.orgId) : cfgBool(K.VOL_ROOT_VOLUME))) return 0;
+    if (!(tpl.orgId ? rootVolumeEnabled(tpl.orgId) : retiredBool(K.VOL_ROOT_VOLUME, false))) return 0;
     sizes = await usedSeedSizes(fp, tpl.id);
   } else sizes = seedSizesFor(tpl as TemplateLike);
   let queued = 0;

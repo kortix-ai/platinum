@@ -17,7 +17,7 @@
 import { and, eq, gte, sql } from 'drizzle-orm';
 import { db } from '../db/client';
 import { hosts, volumes } from '../db/schema';
-import { cfgBool, K } from '../config';
+import { K, retiredBool } from '../config';
 import { refOf, type CommitRecord } from './commits';
 import { VOL_V_ASYNC_INDEX } from './meta';
 
@@ -62,7 +62,7 @@ export async function kickIndex(c: Pick<CommitRecord, 'id' | 'volumeId' | 'orgId
   const { enqueueHostCommand } = await import('../hostCommandPolicy');
   const id = await enqueueHostCommand({
     hostId: host.id, sandboxId: null, op: VOL_INDEX_OP,
-    payload: { orgId: c.orgId, volumeId: c.volumeId, commit: refOf(c as CommitRecord), l2: cfgBool(K.VOL_L2_ENABLED) },
+    payload: { orgId: c.orgId, volumeId: c.volumeId, commit: refOf(c as CommitRecord), l2: retiredBool(K.VOL_L2_ENABLED, false) },
   } as any);
   return id ?? null;
 }
