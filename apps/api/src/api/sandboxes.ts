@@ -107,7 +107,7 @@ import { EnvKeyError, envArgv, envUnsetKeys, nextEnvUnset } from '../sandboxEnvE
 import { regionKeys, isPublicRegion, isKnownDatacenter, normalizeToPublicRegion, publicRegionForDatacenter, apiOriginForRegion, landingRegionFor } from '../regions';
 import { previewHostname, previewRegionLabel } from '../previewHost';
 import { PT_REGION } from '../cpRegion';
-import { exposeReqSchema, pickTcpPublicPort, tcpPublicPortRange, tcpAllocationState, tcpExposuresPerOrg, TCP_EXPOSURES_PER_SANDBOX, TcpPortsExhausted, TcpExposureLimit } from '../tcpExpose';
+import { exposeReqSchema, pickTcpPublicPort, tcpPublicPortRange, tcpAllocationState, tcpExposuresPerOrg, TCP_EXPOSURES_PER_SANDBOX, TcpPortsExhausted, TcpExposureLimit, EXPOSURES_PER_SANDBOX, ExposureLimit } from '../tcpExpose';
 import { refreshTcpIngress } from '../tcpIngress';
 import { servedHere, forwardCreateToRegion, PROXY_HEADER } from '../crossRegionProxy';
 import { residencyFor, requestResidency, FAILED_RETRY_MS } from '../templateResidency';
@@ -2319,6 +2319,10 @@ async function exposePorts(
       const [h] = await tx.execute(sqlExpr`SELECT h.public_ip AS public_ip FROM sandboxes s JOIN hosts h ON h.id = s.host_id WHERE s.id = ${sbxId}`) as unknown as Array<{ public_ip: string | null }>;
       return (hostIp = h?.public_ip ?? null);
     };
+    const adding = new Set(reqs.map((r) => String(r.port)).filter((p) => !(p in meta.exposures)));
+    if (adding.size > 0 && Object.keys(meta.exposures).length + adding.size > EXPOSURES_PER_SANDBOX) {
+      throw new ExposureLimit(`a sandbox can hold at most ${EXPOSURES_PER_SANDBOX} exposed ports`);
+    }
     for (const req of reqs) {
       ports.add(req.port);
       const prev = meta.exposures[String(req.port)] ?? {};
@@ -5931,6 +5935,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
         // caller retry POST /:id/expose rather than 500 a successful create.
         if (e instanceof TcpPortsExhausted) return err(c, 503, 'tcp_ports_exhausted', `${e.message}; sandbox ${sbxId} was created without its exposures`, { sandbox_id: sbxId });
         if (e instanceof TcpExposureLimit) return err(c, 409, 'tcp_exposure_limit', `${e.message}; sandbox ${sbxId} was created without its exposures`, { sandbox_id: sbxId });
+        if (e instanceof ExposureLimit) return err(c, 409, 'exposure_limit', `${e.message}; sandbox ${sbxId} was created without its exposures`, { sandbox_id: sbxId });
         throw e;
       }
       if (exposed.some((x) => x.protocol === 'tcp')) refreshTcpIngress();
@@ -11004,6 +11009,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     catch (e) {
       if (e instanceof TcpPortsExhausted) return err(c, 503, 'tcp_ports_exhausted', e.message);
       if (e instanceof TcpExposureLimit) return err(c, 409, 'tcp_exposure_limit', e.message);
+      if (e instanceof ExposureLimit) return err(c, 409, 'exposure_limit', e.message);
       throw e;
     }
     // A real change is recorded, but not waited for: /exec does the same.
