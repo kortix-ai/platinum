@@ -147,6 +147,66 @@ func TestJournalReplayMatchesTheKernel(t *testing.T) {
 		}
 	})
 
+	t.Run("torn first fast commit", func(t *testing.T) {
+		kernel, img := kernelAndCut(t, "fc")
+		// Break the tail checksum of the first fast commit: the fsync that
+		// wrote it never finished.
+		j := openTestJournal(t, img)
+		sb := j.read(0)
+		nfc := be32(sb[0x54:])
+		if nfc == 0 {
+			nfc = 256
+		}
+		fcFirst := j.maxlen - nfc + 1
+		blk := j.read(fcFirst)
+		torn := false
+		for off := 0; off+4 <= len(blk); {
+			tag, n := int(blk[off])|int(blk[off+1])<<8, int(blk[off+2])|int(blk[off+3])<<8
+			if tag == 8 { // tail: tid, crc
+				blk[off+8] ^= 0xff
+				torn = true
+				break
+			}
+			if tag == 0 {
+				break
+			}
+			off += 4 + n
+		}
+		if !torn {
+			t.Fatal("no fast-commit tail in the cut")
+		}
+		j.block(fcFirst, blk)
+		j.close()
+		// The kernel refuses the whole journal, full commits too.
+		cp := img + ".kernel"
+		copyFile(t, img, cp)
+		mnt := t.TempDir()
+		if exec.Command("mount", "-o", "loop", cp, mnt).Run() == nil {
+			_ = exec.Command("umount", mnt).Run()
+			t.Log("this kernel recovers a torn first fast commit")
+		}
+		// The replay keeps the full commits and says the fast commits are lost.
+		fs := replayCut(t, helper, img)
+		if !fs.ReplayFastCommitsSkipped {
+			t.Fatal("the replay dropped a damaged fast-commit area without saying so")
+		}
+		var want []string
+		for _, l := range strings.Split(kernel, "\n") {
+			if !strings.HasPrefix(l, "full/fsynced") && !strings.HasPrefix(l, "full ") {
+				want = append(want, l)
+			}
+		}
+		var got []string
+		for _, l := range strings.Split(treeOf(t, img), "\n") {
+			if !strings.HasPrefix(l, "full ") {
+				got = append(got, l)
+			}
+		}
+		if w, g := strings.Join(want, "\n"), strings.Join(got, "\n"); w != g {
+			t.Fatalf("the replay's tree is not the full commits':\n%s", treeDiff(w, g))
+		}
+	})
+
 	t.Run("stale fast commits stay dead after the guest runs on", func(t *testing.T) {
 		_, img := kernelAndCut(t, "fc")
 		replayCut(t, helper, img)

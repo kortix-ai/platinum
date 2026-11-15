@@ -1712,7 +1712,8 @@ static int fc_scan(struct jrnl *j, uint32_t end_seq)
  * Replay the internal journal into the image and mark it clean. The log is
  * replayed as the kernel does; fast commits are not (that is ext4's own
  * replay of inode and extent records): when the area holds some for the
- * transaction after the log, *flags gets REPLAY_FC_SKIPPED, and the changes
+ * transaction after the log, or is damaged, *flags gets REPLAY_FC_SKIPPED,
+ * and the changes
  * fsynced since the last full commit are missing from the image.
  */
 static errcode_t replay_journal(uint32_t *replayed, uint32_t *flags)
@@ -1822,12 +1823,14 @@ static errcode_t replay_journal(uint32_t *replayed, uint32_t *flags)
 		err = jpass(&j, 2, start, seq, &end_seq, &rv, replayed);
 	if (err)
 		goto out;
-	int fc = fc_scan(&j, end_seq);
-	if (fc < 0) {
-		err = jfail("journal replay: the fast-commit area is damaged");
-		goto out;
-	}
-	if (fc)
+	/*
+	 * A damaged fast-commit area (fc_scan < 0) fails the kernel's whole
+	 * recovery, full commits too, and the guest's mount with it (6.8:
+	 * "JBD2: journal recovery failed"). e2fsck keeps the full commits and
+	 * drops the fast commits; so does this: the log is sound, and only what
+	 * was fsynced after its last commit is in doubt.
+	 */
+	if (fc_scan(&j, end_seq) != 0)
 		*flags |= REPLAY_FC_SKIPPED;
 	/*
 	 * Mark the log empty as the kernel leaves it after recovery and a clean

@@ -247,10 +247,12 @@ export function judgeHealth(f: HealthFacts, now: number): { status: HealthStatus
       const what = mt.state === 'unflushed' ? 'has committed changes that are not on the head yet' : mt.state === 'lost' ? 'lost its device' : 'failed';
       add(`mount_${mt.state}`, 'degraded', `mount ${mt.id} (${mt.mountPath} on ${mt.sandboxId}) ${what}${mt.error ? `: ${mt.error}` : ''}`, mt.updatedAt, ref);
     }
-    if (mt.error?.startsWith(`${FAST_COMMITS_LOST}:`)) {
-      // vold replayloss.go: a commit without a guest freeze that left out the
-      // guest's last fsynced changes. Not stuck: the next commit with the
-      // guest answering saves them, if it is still running.
+    // vold replayloss.go: one commit, taken without a guest freeze, left out
+    // the guest's last fsynced changes. The host clears it with the mount's
+    // next clean commit, and a restarted mount reports without it; a mount
+    // that never commits again (parked for good) shows it for lostRecentS
+    // after that commit, then not.
+    if (mt.error?.startsWith(`${FAST_COMMITS_LOST}:`) && mt.lastCommitAt && (now - mt.lastCommitAt.getTime()) / 1000 < L.lostRecentS) {
       add(FAST_COMMITS_LOST, 'degraded', `mount ${mt.id} (${mt.mountPath} on ${mt.sandboxId}): ${mt.error.slice(FAST_COMMITS_LOST.length + 1).replace(/^\s*degraded:\s*/, '')}`, mt.updatedAt, ref);
     }
     if (!mt.readOnly && mt.state === 'mounted' && (mt.behind ?? 0) > 0) {

@@ -477,6 +477,7 @@ curl "$PT_API_URL/v1/volumes/data/health" -H "Authorization: Bearer $PT_TOKEN"
 | `merge_queue_stalled` | stuck | Commits wait to merge and nothing is merging them. |
 | `mount_stuck_pending` / `mount_stuck_pulling` / `mount_stuck_unmounting` | stuck | A mount, pull, or detach has not finished. |
 | `mount_unflushed` / `merge_job_parked` | degraded | Committed changes are not on the head yet. |
+| `fast_commits_lost` | degraded | A commit saved while the sandbox could not be paused is missing what it fsynced in the last seconds before. The mount's next commit clears it; a mount that never commits again shows it for 7 days. |
 | `mount_stale` | notice | A writable mount is behind the head. Pull it. |
 
 The key needs `volumes:read`.
