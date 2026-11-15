@@ -107,6 +107,25 @@ test('group count is capped, deterministically', () => {
   expect(buildPeerGroups([...rows].reverse())).toEqual(g);
 });
 
+test('an org whose id sorts first cannot crowd another org off the host', () => {
+  // 2026-11-15 abuse audit: truncation by id let one org fill the cap with
+  // two-cell Workers and drop a later org's fleet onto bucket acks.
+  const rows: { id: string; orgId: string; worker: string }[] = [];
+  for (let i = 0; i < PEER_GROUP_MAX_GROUPS + 8; i++) {
+    const worker = `w${String(i).padStart(3, '0')}`;
+    rows.push({ id: `sbx_a${i}x`, orgId: 'org_aaa', worker }, { id: `sbx_a${i}y`, orgId: 'org_aaa', worker });
+  }
+  rows.push({ id: 'sbx_victim1', orgId: 'org_zzz', worker: 'shop' }, { id: 'sbx_victim2', orgId: 'org_zzz', worker: 'shop' });
+  const g = buildPeerGroups(rows);
+  expect(g.length).toBe(PEER_GROUP_MAX_GROUPS);
+  expect(g.map((x) => x.id)).toContain('org_zzz/workers/shop');
+  expect(g.filter((x) => x.id.startsWith('org_aaa/')).length).toBe(PEER_GROUP_MAX_GROUPS - 1);
+  // The org's own groups are still the first ones by id, and the answer is the
+  // same whatever order the rows come in.
+  expect(g[0].id).toBe('org_aaa/workers/w000');
+  expect(buildPeerGroups([...rows].reverse())).toEqual(g);
+});
+
 test('no group ever contains a self-pair-able single member', () => {
   // Every group on the wire must be able to produce at least one ordered pair.
   for (const g of buildPeerGroups([m('a', 'o1'), m('b', 'o1'), m('c', 'o2')])) {

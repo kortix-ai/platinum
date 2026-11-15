@@ -88,8 +88,34 @@ export function buildPeerGroups(rows: ReadonlyArray<PeerMemberRow>): PeerGroupWi
     if (members.length < 2) continue;
     out.push({ id: fleet, sandboxes: members.slice(0, PEER_GROUP_MAX_MEMBERS) });
   }
-  out.sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
-  return out.slice(0, PEER_GROUP_MAX_GROUPS);
+  const byId = (a: PeerGroupWire, b: PeerGroupWire) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0);
+  out.sort(byId);
+  if (out.length <= PEER_GROUP_MAX_GROUPS) return out;
+  // Over the cap, groups are taken ROUND-ROBIN ACROSS ORGS (each org's own in
+  // id order), not the first N by id. By id alone, an org whose id sorts early
+  // could fill a host's cap with two-cell Workers and push every later org's
+  // fleet off the wire, onto bucket acks (2026-11-15 abuse audit). Still a pure
+  // function of the input, so the same groups win every beat.
+  const byOrg = new Map<string, PeerGroupWire[]>();
+  for (const g of out) {
+    const org = g.id.split('/')[0];   // peerFleetKey: an org id never contains '/'
+    const cur = byOrg.get(org);
+    if (cur) cur.push(g);
+    else byOrg.set(org, [g]);
+  }
+  const lists = [...byOrg.values()];
+  const picked: PeerGroupWire[] = [];
+  for (let round = 0; picked.length < PEER_GROUP_MAX_GROUPS; round++) {
+    let took = false;
+    for (const l of lists) {
+      if (round >= l.length) continue;
+      took = true;
+      picked.push(l[round]);
+      if (picked.length === PEER_GROUP_MAX_GROUPS) break;
+    }
+    if (!took) break;
+  }
+  return picked.sort(byId);
 }
 
 // One read for the WHOLE fleet, not one per host. The heartbeat runs every 5s
