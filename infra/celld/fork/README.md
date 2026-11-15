@@ -1,4 +1,4 @@
-# Platinum's celld: upstream plus two patches
+# Platinum's celld: upstream plus three patches
 
 `pt-celld` runs celld **v0.6.3 plus the patches in this directory**. It is built
 by `build.sh` and published as a release of
@@ -78,6 +78,16 @@ on the node goes down with it. The patch adds two limits per process:
 
 `celld-boot.sh` splits both limits between nodes when `CELLD_NODES>1`, because
 each node is its own process.
+
+**`0003-memory-floor.patch`** (pt.3) adds a second guard line. The guard also
+trips when the machine has less than `CELLD_MEMORY_FLOOR_MB` available
+(MemAvailable, or the cgroup limit minus its working set). The default is 10%
+of memory, at least 64 MiB, and `0` disables it. It counts only while celld
+holds at least half its own line. Why: on a real 4 GiB Dev cell, pt.2 got
+OOM-killed by 4096 small resizable buffers while it held less than its 90%
+line, because dockerd, the agent and the kernel hold the rest of the guest.
+The half-line condition keeps a guest that is short of memory for another
+reason (a Worker's containers) from having every request terminated.
 
 Measured on the build box: a 2 GiB cgroup with zram (the shape of a 2 GiB
 cell), budget 1024 MiB, guard 1843 MiB. The hostile Worker and the runner

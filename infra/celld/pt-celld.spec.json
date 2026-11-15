@@ -17,7 +17,7 @@
     },
     {
       "op": "run",
-      "cmd": "set -eu; V=v0.6.3-pt.2; SHA=28442d0f70233a397641b6183c48b2713a7da333122b6889e92d40af03ad714e; curl -fsSL \"https://github.com/kortix-ai/celld/releases/download/$V/celld-x86_64-unknown-linux-gnu.gz\" -o /tmp/c.gz; gunzip -c /tmp/c.gz > /usr/local/bin/celld; rm -f /tmp/c.gz; echo \"$SHA  /usr/local/bin/celld\" | sha256sum -c -; chmod 0755 /usr/local/bin/celld; /usr/local/bin/celld --version | grep -qx \"celld 0.6.3\""
+      "cmd": "set -eu; V=v0.6.3-pt.3; SHA=1c05debcefab9d2900817ea064717e7dffd8cd84fda4092538e6528e69af5740; curl -fsSL \"https://github.com/kortix-ai/celld/releases/download/$V/celld-x86_64-unknown-linux-gnu.gz\" -o /tmp/c.gz; gunzip -c /tmp/c.gz > /usr/local/bin/celld; rm -f /tmp/c.gz; echo \"$SHA  /usr/local/bin/celld\" | sha256sum -c -; chmod 0755 /usr/local/bin/celld; /usr/local/bin/celld --version | grep -qx \"celld 0.6.3\""
     },
     {
       "op": "copy",
