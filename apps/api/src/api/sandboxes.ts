@@ -57,7 +57,7 @@ import { retryIdempotentWrite } from '../db/retry';
 import { finalizeInterval, prepareDeleteInterval, isComputeState, ensureWatermark, ensureWatermarkStatement, noteDeferredSettlement } from '../billingFinalize';
 import { closeOpenSegments } from '../billingSegmentWriter';
 import { hasCompleteImmutableResumeRefs, migrateSandbox, snapRefsFreshForCurrentStop, crossHostTransferRefusal, unarchivePayloadFor, unarchiveSnapRefsPayloadFor } from '../migration';
-import { rateAllow, envFloat, envInt, shouldAuditThrottle } from '../rateLimit';
+import { rateAllow, rateCheck, rateRefund, envFloat, envInt, shouldAuditThrottle } from '../rateLimit';
 import { orgExposeRefund } from '../writeLimit';
 import { MAX_REQUEST_BODY_BYTES, MAX_RANGE_READ_BYTES } from '../limits';
 import { acquireBodyTransfer, BodyBudgetExhausted, BODY_BUDGET_WAIT_MS } from '../bodyBudget';
@@ -600,6 +600,10 @@ export function envPatchRefusal(env: Record<string, string | null>): string | nu
 export function envPatchUnknownRemovals(current: Record<string, string>, env: Record<string, string | null>): string[] {
   return Object.keys(env).filter((k) => env[k] === null && !ENV_KEY_RE.test(k) && !Object.hasOwn(current, k));
 }
+
+/** POST /:id/backup (manual, non-admin): 3 back to back, then one per 10 minutes per sandbox. */
+export const BACKUP_BURST = 3;
+export const BACKUP_RATE_PER_S = 1 / 600;
 
 /** POST /:id/ssh-keys: at most this many keys, each 1..SSH_KEY_MAX_CHARS chars. */
 export const SSH_KEYS_MAX = 64;
@@ -7968,6 +7972,25 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     if (backupGate === 'insufficient_credits') {
       return c.json({ error: 'insufficient credits — add credits to back up sandboxes', code: 'insufficient_credits' }, 402);
     }
+    // A cooldown on MANUAL rootfs backups: burst 3, then one per 10 minutes per
+    // sandbox. The only other check is "no backup command live", so a caller
+    // could start the next one the moment the last finished, and a loop over a
+    // few sandboxes on one host kept that host's archive slots (4) busy with its
+    // tar+uploads. The reconciler's interval backups do not come through here.
+    // A request that then queues nothing (in flight, stopped) gets its token
+    // back. Admins exempt, as on the snapshot bucket.
+    const backupBucket = `backup:${id}`;
+    if (auth.role !== 'admin') {
+      const r = rateCheck(backupBucket, BACKUP_RATE_PER_S, BACKUP_BURST);
+      if (!r.ok) {
+        await brakeShed('ratelimit');
+        return c.json({
+          error: 'backup rate limit exceeded for this sandbox; the reconciler still backs it up on its interval',
+          code: 'rate_limited', bucket: 'backup',
+          limit_per_s: BACKUP_RATE_PER_S, burst: BACKUP_BURST, retry_after_seconds: r.retryAfterS,
+        }, 429, { 'Retry-After': String(spreadRetryAfterSeconds(r.retryAfterS)) });
+      }
+    }
     // Atomic claim — the previous "read-then-write" was a race: two clients
     // POSTing /backup at the same time could both see backupState=null on
     // their read, both write 'pending', and both queue a hostCommand. The
@@ -8013,6 +8036,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
           payload: { sandboxId: id },
         }, tx);
     });
+    if ((notRunning || !cmdId) && auth.role !== 'admin') rateRefund(backupBucket, BACKUP_BURST);
     if (notRunning) return c.json({ error: 'sandbox is no longer running', code: 'sandbox_not_running' }, 409);
     if (!cmdId) {
       return c.json({ error: 'backup already in flight', backup_state: (sbx as any).backupState ?? 'pending' }, 409);
