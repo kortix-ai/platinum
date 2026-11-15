@@ -1,0 +1,174 @@
+// POST /v1/runners/webhook/github against real Postgres: the signature, the
+// delivery receipt, how workflow_job deliveries become runner_jobs rows, and
+// an installation's suspend and a repository's rename. The installation and
+// its repositories are seeded as linking leaves them; the rest is real.
+
+import { expect, beforeAll, afterAll } from 'bun:test';
+import { createHmac } from 'crypto';
+import { Hono } from 'hono';
+import { dbTest, intPg, DB_READY } from '../test/integration';
+import { makeOrg, cleanupOrg } from '../test/factories';
+import { K, loadConfig, setConfig } from '../config';
+import { runnersWebhookHandler } from './runnersWebhook';
+import { onRunnerJobQueued, type QueuedJob } from '../runners/wake';
+
+const pg = intPg();
+const SECRET = 'whsec-runners-test';
+const INST = 7101;
+const LABEL = 'platinum-4vcpu-ubuntu-2404';
+
+const app = new Hono();
+app.post('/v1/runners/webhook/github', runnersWebhookHandler);
+
+let n = 0;
+const nextId = () => `dlv-${Date.now()}-${++n}`;
+async function deliver(event: string, payload: unknown, o: { id?: string; secret?: string; sig?: string } = {}) {
+  const body = JSON.stringify(payload);
+  const sig = o.sig ?? 'sha256=' + createHmac('sha256', o.secret ?? SECRET).update(body).digest('hex');
+  const res = await app.request('/v1/runners/webhook/github', {
+    method: 'POST', body,
+    headers: { 'content-type': 'application/json', 'x-github-event': event, 'x-github-delivery': o.id ?? nextId(), 'x-hub-signature-256': sig },
+  });
+  return { status: res.status, body: await res.json() as any };
+}
+
+const repository = (name: string, id: number) => ({ id, full_name: `acme/${name}`, name, private: true, owner: { id: 900, login: 'acme', type: 'Organization' } });
+const job = (id: number, status: string, o: { labels?: string[]; repo?: string; repoId?: number; runner?: string } = {}) => ({
+  action: status, installation: { id: INST }, repository: repository(o.repo ?? 'api', o.repoId ?? 11),
+  workflow_job: {
+    id, run_id: 500, name: 'test', workflow_name: 'CI', status, conclusion: status === 'completed' ? 'success' : null,
+    labels: o.labels ?? [LABEL], html_url: `https://github.com/acme/api/actions/runs/500/job/${id}`, head_branch: 'main', head_sha: 'abc',
+    created_at: '2026-11-15T10:00:00Z', started_at: status === 'queued' ? null : '2026-11-15T10:00:05Z',
+    completed_at: status === 'completed' ? '2026-11-15T10:01:00Z' : null, runner_name: status === 'queued' ? null : 'runner-x',
+  },
+});
+
+let org = '';
+const woken: QueuedJob[] = [];
+let stopListening = () => {};
+
+async function seed() {
+  await pg`DELETE FROM runner_jobs WHERE org_id = ${org}`;
+  await pg`DELETE FROM runner_repos WHERE org_id = ${org}`;
+  await pg`DELETE FROM runner_installations WHERE org_id = ${org}`;
+  await pg`INSERT INTO runner_installations (installation_id, org_id, account_login, account_id, link_method)
+           VALUES (${INST}, ${org}, 'acme', 900, 'verified')`;
+  await pg`INSERT INTO runner_repos (org_id, full_name, repo_id, installation_id, enabled) VALUES
+           (${org}, 'acme/api', 11, ${INST}, true), (${org}, 'acme/web', 12, ${INST}, true), (${org}, 'acme/off', 13, ${INST}, false)`;
+  woken.length = 0;
+}
+const jobRow = async (id: number) => (await pg`SELECT repo, status, conclusion, seen_via, seen_at FROM runner_jobs WHERE org_id = ${org} AND id = ${id}`)[0];
+const repos = async () => (await pg`SELECT full_name, enabled, installation_id FROM runner_repos WHERE org_id = ${org} ORDER BY full_name`)
+  .map((r: any) => `${r.full_name}:${r.enabled ? 'on' : 'off'}:${r.installation_id ?? '-'}`);
+
+async function configure(secret: string) {
+  await setConfig(K.RUNNERS_GITHUB_APP_WEBHOOK_SECRET, secret, 'runnersWebhook.int.test');
+  await loadConfig();
+}
+
+beforeAll(async () => {
+  if (!DB_READY) return;
+  org = await makeOrg(pg);
+  stopListening = onRunnerJobQueued((j) => { if (j.orgId === org) woken.push(j); });
+});
+afterAll(async () => {
+  stopListening();
+  if (!DB_READY) return;
+  await configure('');
+  await pg`DELETE FROM runner_webhook_deliveries WHERE org_id = ${org}`;
+  await pg`DELETE FROM runner_jobs WHERE org_id = ${org}`;
+  await pg`DELETE FROM runner_repos WHERE org_id = ${org}`;
+  await pg`DELETE FROM runner_installations WHERE org_id = ${org}`;
+  await cleanupOrg(pg, org);
+  await pg.end();
+});
+
+dbTest('only a delivery signed with the webhook secret is read', async () => {
+  await configure('');
+  expect((await deliver('workflow_job', job(1, 'queued'))).body.code).toBe('runners_unconfigured');
+  await configure(SECRET);
+  await seed();
+  for (const o of [{ secret: 'wrong' }, { sig: '' }, { sig: 'sha256=00' }]) {
+    const r = await deliver('workflow_job', job(1, 'queued'), o);
+    expect(r.status).toBe(401);
+  }
+  expect(await jobRow(1)).toBeUndefined();
+});
+
+dbTest('a redelivery is acknowledged and changes nothing', async () => {
+  await configure(SECRET);
+  await seed();
+  const id = nextId();
+  const first = await deliver('workflow_job', job(2, 'queued'), { id });
+  expect(first.body).toMatchObject({ ok: true, job: 2, status: 'queued' });
+  const updated = async () => (await pg`SELECT updated_at FROM runner_jobs WHERE org_id = ${org} AND id = 2`)[0].updated_at.getTime();
+  const before = await updated();
+  const again = await deliver('workflow_job', job(2, 'queued'), { id });
+  expect(again).toEqual({ status: 200, body: { ok: true, duplicate: true } });
+  expect(await updated()).toBe(before);
+  expect(woken.map((w) => w.jobId)).toEqual([2]);
+  expect((await pg`SELECT kind, action, job_id FROM runner_webhook_deliveries WHERE id = ${id}`)[0])
+    .toMatchObject({ kind: 'workflow_job', action: 'queued' });
+});
+
+dbTest('a job only moves forward, and only a newly queued one wakes the controller', async () => {
+  await configure(SECRET);
+  await seed();
+  expect((await deliver('workflow_job', job(3, 'waiting'))).body.status).toBe('waiting');
+  expect((await deliver('workflow_job', job(3, 'queued'))).body.status).toBe('queued');
+  const seen = await jobRow(3);
+  expect(seen).toMatchObject({ status: 'queued', seen_via: 'webhook' });
+  expect((await deliver('workflow_job', job(3, 'completed'))).body.status).toBe('completed');
+  // Late, out of order: neither moves the job back, nor wakes anything.
+  expect((await deliver('workflow_job', job(3, 'in_progress'))).body.status).toBe('completed');
+  expect((await deliver('workflow_job', job(3, 'queued'))).body.status).toBe('completed');
+  const row = await jobRow(3);
+  expect(row).toMatchObject({ status: 'completed', conclusion: 'success', seen_via: 'webhook' });
+  expect(row.seen_at.getTime()).toBe(seen.seen_at.getTime());
+  expect(woken).toEqual([{ orgId: org, repo: 'acme/api', label: LABEL, jobId: 3 }]);
+
+  // Completed before it was ever seen queued: recorded, but no sighting and no wake.
+  await deliver('workflow_job', job(4, 'completed'));
+  expect(await jobRow(4)).toMatchObject({ status: 'completed', seen_via: null });
+  expect(woken.length).toBe(1);
+});
+
+dbTest('a job for GitHub\'s own runners, or in a disabled repository, is ignored', async () => {
+  await configure(SECRET);
+  await seed();
+  const hosted = await deliver('workflow_job', job(5, 'queued', { labels: ['ubuntu-latest', 'platinum-3vcpu-ubuntu-2404'] }));
+  expect(hosted.body).toEqual({ ok: true, ignored: 'not a runner job' });
+  const off = await deliver('workflow_job', job(6, 'queued', { repo: 'off', repoId: 13 }));
+  expect(off.body).toEqual({ ok: true, ignored: 'repository not enabled' });
+  const unlinked = await deliver('workflow_job', { ...job(7, 'queued'), installation: { id: INST + 1 } });
+  expect(unlinked.body).toEqual({ ok: true, ignored: 'installation not linked' });
+  for (const id of [5, 6, 7]) expect(await jobRow(id)).toBeUndefined();
+  expect(woken).toEqual([]);
+});
+
+dbTest('a suspended installation switches its repositories off; unsuspending restores those', async () => {
+  await configure(SECRET);
+  await seed();
+  const inst = { id: INST, account: { login: 'acme', id: 900, type: 'Organization' }, suspended_at: '2026-11-15T11:00:00Z' };
+  expect((await deliver('installation', { action: 'suspend', installation: inst })).body).toMatchObject({ ok: true, event: 'installation' });
+  expect(await repos()).toEqual([`acme/api:off:${INST}`, `acme/off:off:${INST}`, `acme/web:off:${INST}`]);
+  expect((await pg`SELECT suspended_repos FROM runner_installations WHERE installation_id = ${INST}`)[0].suspended_repos.sort())
+    .toEqual(['acme/api', 'acme/web']);
+  expect((await deliver('workflow_job', job(8, 'queued'))).body).toEqual({ ok: true, ignored: 'repository not enabled' });
+
+  await deliver('installation', { action: 'unsuspend', installation: { ...inst, suspended_at: null } });
+  // The one switched off before the suspension stays off.
+  expect(await repos()).toEqual([`acme/api:on:${INST}`, `acme/off:off:${INST}`, `acme/web:on:${INST}`]);
+});
+
+dbTest('a rename moves the repository and its jobs to the new name', async () => {
+  await configure(SECRET);
+  await seed();
+  await deliver('workflow_job', job(9, 'queued'));
+  const renamed = { ...repository('core', 11) };
+  await deliver('repository', { action: 'renamed', installation: { id: INST }, repository: renamed, changes: { repository: { name: { from: 'api' } } } });
+  expect(await repos()).toEqual([`acme/core:on:${INST}`, `acme/off:off:${INST}`, `acme/web:on:${INST}`]);
+  expect((await jobRow(9)).repo).toBe('acme/core');
+  // GitHub now reports the job under the new name; it is the same job.
+  expect((await deliver('workflow_job', job(9, 'in_progress', { repo: 'core' }))).body.status).toBe('in_progress');
+});

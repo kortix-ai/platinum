@@ -15,6 +15,8 @@ export function runnerAppConfigured(): boolean {
   return !!cfgString(K.RUNNERS_GITHUB_APP_ID) && !!cfgString(K.RUNNERS_GITHUB_APP_PRIVATE_KEY);
 }
 export const runnerAppSlug = (): string => cfgString(K.RUNNERS_GITHUB_APP_SLUG);
+/** Keys the HMAC on the App's webhook deliveries; empty: the webhook answers 503. */
+export const runnerWebhookSecret = (): string => cfgString(K.RUNNERS_GITHUB_APP_WEBHOOK_SECRET);
 /** The OAuth half the install callback verifies the installer with. */
 export function runnerAppOAuth(): { clientId: string; clientSecret: string } | null {
   const clientId = cfgString(K.RUNNERS_GITHUB_APP_CLIENT_ID);
@@ -43,6 +45,8 @@ async function installationToken(installationId: number): Promise<string> {
 }
 /** Forget every cached installation token (tests, and a credential rotation). */
 export const resetRunnerTokens = () => tokenCache.clear();
+/** Forget one installation's token (suspended or uninstalled: GitHub has revoked it). */
+export const forgetRunnerToken = (installationId: number) => { tokenCache.delete(installationId); };
 
 export type GhInstallation = {
   id: number;
