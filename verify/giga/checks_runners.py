@@ -127,3 +127,20 @@ def runners_run_history(ctx):
         raise Fail(f"GET /v1/runners/labels -> {code} without jobs_7d on every label: {str(lb)[:200]}")
     ctx.metric("runner_history_rows", len(b["rows"]))
     ctx.metric("runner_runs_7d", p["current"]["runs"])
+
+
+@check("runners.dashboard_gate", "meta", kind="correctness", cost="light")
+def runners_dashboard_gate(ctx):
+    """The dashboard shows Runners exactly when the API serves it: /v1/auth/me's
+    features.runnersEnabled is true if and only if GET /v1/runners/repos is not 503 runners_unconfigured."""
+    code, me, _ = ctx.req("GET", "/v1/auth/me")
+    if code != 200 or not isinstance(me, dict) or not isinstance(me.get("features"), dict):
+        raise Fail(f"GET /v1/auth/me -> {code}: {str(me)[:200]}")
+    on = me["features"].get("runnersEnabled")
+    if not isinstance(on, bool):
+        raise Fail(f"features.runnersEnabled is {on!r}, want a boolean")
+    code, b, _ = ctx.req("GET", "/v1/runners/repos", retry_503=False)
+    served = not (code == 503 and isinstance(b, dict) and b.get("code") == "runners_unconfigured")
+    if on != served:
+        raise Fail(f"runnersEnabled={on} but GET /v1/runners/repos -> {code} {str(b)[:120]}")
+    ctx.metric("runners_enabled", on)
