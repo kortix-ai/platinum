@@ -48,6 +48,13 @@ export class TcpPortsExhausted extends Error {
 }
 export class TcpExposureLimit extends Error {}
 
+/** Any protocol: a sandbox's exposed ports, each a key in metadata.exposures,
+ *  the row every heartbeat rewrites and every new tcp expose in the region
+ *  scans under a lock all tenants share. Only tcp was counted, so one sandbox
+ *  could hold thousands of http entries. Dev's largest was 3 (2026-11-15). */
+export const EXPOSURES_PER_SANDBOX = 64;
+export class ExposureLimit extends Error {}
+
 /** One sandbox's tcp exposures, and one organization's across its sandboxes.
  *  The range is shared by every tenant of a region: without a cap, one
  *  organization can take all of it. */

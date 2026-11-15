@@ -57,9 +57,15 @@ const upstreamBase = () => (process.env.PT_INFERENCE_UPSTREAM_URL ?? '').replace
 const upstreamToken = () => process.env.PT_INFERENCE_UPSTREAM_TOKEN ?? '';
 
 // Request headers we must not forward verbatim: hop-by-hop, the inbound host,
-// and the caller's own Authorization (replaced by the box's bearer below).
+// the caller's own Authorization (replaced by the box's bearer below) and
+// every other credential the caller's browser attaches. The playground calls
+// this route with credentials:'include', and the upstream is a GPU box we may
+// reach over plain http: forwarding `cookie` handed it the visitor's
+// pt.session_token. Origin/Referer/Sec-Fetch-* say nothing it needs.
 const STRIP_REQ = new Set(['host', 'authorization', 'content-length', 'connection',
-  'accept-encoding', 'cf-connecting-ip', 'x-forwarded-for', 'x-forwarded-proto', 'x-real-ip']);
+  'accept-encoding', 'cf-connecting-ip', 'x-forwarded-for', 'x-forwarded-proto', 'x-real-ip',
+  'cookie', 'proxy-authorization', 'origin', 'referer', 'x-api-key', 'x-pt-api-key',
+  'sec-fetch-site', 'sec-fetch-mode', 'sec-fetch-dest', 'sec-fetch-user']);
 // Response headers we re-derive rather than echo (fetch already decoded the body).
 const STRIP_RES = new Set(['content-encoding', 'content-length', 'transfer-encoding', 'connection']);
 

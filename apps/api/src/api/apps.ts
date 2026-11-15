@@ -23,7 +23,7 @@ import { sandboxes, templates } from '../db/schema';
 import type { AppSource, AppEnvValue } from '../apps/schema';
 import { appsEnabled, orgMaxApps, cfgBool, cfgString, K } from '../config';
 import { encrypt, encryptJson } from '../secrets';
-import { patAccount, connectionRepos, githubAppConfigured, githubAppSlug, exchangeOAuthCode, installationAccount } from '../apps/github';
+import { patAccount, connectionRepos, githubAppConfigured, githubAppSlug, exchangeOAuthCode, installationAccount, userHasInstallation } from '../apps/github';
 import { audit as writeAudit } from '../audit';
 import { orgScope } from './_helpers';
 import { deploy } from '../apps/rollout';
@@ -85,7 +85,8 @@ function verifyState(state: string): string | null {
   const i = state.lastIndexOf('.');
   if (i < 0) return null;
   const orgId = state.slice(0, i);
-  return signState(orgId) === state ? orgId : null;
+  const want = Buffer.from(signState(orgId)), got = Buffer.from(state);
+  return want.length === got.length && timingSafeEqual(want, got) ? orgId : null;
 }
 
 // PUBLIC — GitHub redirects here after a user installs the App. Stores an
@@ -98,11 +99,20 @@ export async function handleGithubCallback(c: any): Promise<Response> {
   const setup = c.req.query('setup_action') || '';
   if (setup === 'request') return c.html('<p>Install requested — an org owner must approve it. You can close this window.</p><script>window.close()</script>');
   if (!orgId || !installationId) return c.html('<p>Invalid install callback.</p>', 400);
-  // Best-effort: an org-scoped OAuth code proves the installer; we also resolve
-  // the installation account for display. installation_id alone is spoofable, so
-  // we only ever bind it to the org from the SIGNED state (not a query param).
+  // installation_id is a query parameter anyone can type: the signed state only
+  // proves WHICH org receives the binding, not that the caller may bind THIS
+  // installation. A member of org A could replay A's state with any other
+  // account's installation id and list and clone its private repositories. So
+  // the OAuth code is required, exchanged for the installer's user token, and
+  // the installation must be one that user can access (GET /user/installations).
+  // The GitHub App needs "Request user authorization (OAuth) during
+  // installation" on for GitHub to send the code.
   const code = c.req.query('code') || '';
-  if (code) await exchangeOAuthCode(code).catch(() => null);
+  if (!code) return c.html('<p>GitHub did not confirm who installed the app (no authorization code). Ask an admin to enable "Request user authorization during installation" on the GitHub App, then connect again.</p>', 400);
+  const userToken = await exchangeOAuthCode(code).catch(() => null);
+  if (!userToken || !(await userHasInstallation(userToken, installationId))) {
+    return c.html('<p>That GitHub installation is not one your GitHub account can access. Connect again from Platinum.</p>', 403);
+  }
   const acct = await installationAccount(installationId).catch(() => null);
   // One connection per (org, installation) — reuse if it already exists.
   const [existing] = await db.select().from(gitConnections)

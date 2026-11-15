@@ -652,6 +652,11 @@ async function authenticateOAuthAccessToken(token: string): Promise<AuthCtx | nu
   }
 }
 
+/** An API key, host bootstrap or cache-node token by its prefix (never a session token). */
+export function isOwnKeyFormat(token: string): boolean {
+  return token.startsWith('pt_live_') || token.startsWith('htok_') || token.startsWith('ctok_');
+}
+
 // authenticateRequest is the single entry-point the middleware uses. It tries
 // (in priority): API/admin/host bearer → OAuth resource JWT → Better Auth
 // session (cookie or bearer) → nothing. Returns null if no path resolves.
@@ -679,6 +684,12 @@ export async function authenticateRequest(authHeader: string | undefined, _cooki
       const oauth = await withAuthSlot(lane, () => authenticateOAuthAccessToken(bearer));
       if (oauth) return oauth;
     }
+    // A bearer in one of our own key formats that did not authenticate is not a
+    // Better Auth session token: falling through made every junk `pt_live_…`
+    // cost a second database read (the session lookup Better Auth's bearer
+    // plugin makes of it) in the session lane, 12 slots that dashboard
+    // sign-ins share. With a cookie the session path still runs, as before.
+    if (isOwnKeyFormat(bearer) && !rawReq?.headers.get('cookie')) return null;
   }
   // Better Auth session (cookie). Falls through to the bearer path if the
   // header doesn't carry one we recognise.

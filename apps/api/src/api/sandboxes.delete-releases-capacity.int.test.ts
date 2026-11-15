@@ -83,15 +83,30 @@ dbTest('the first create takes the host\'s only slot; the second is refused for 
   expect(refusal.code).toBe('capacity');
   expect(refusal.resource).toBe('ram');
   expect(refusal.error).toBe('no capacity: no host has enough free memory (RAM) for this sandbox');
-  expect(refusal.excluded_hosts).toEqual([{
-    host_id: HOST, reason: 'ram_allocation_limit', ram_allocated_mb: 512, ram_limit_mb: 800,
-  }]);
+  // The caller learns WHAT ran out, not which hosts or their counters.
+  expect(refusal.excluded_hosts).toBeUndefined();
+  expect(JSON.stringify(refusal)).not.toContain(HOST);
+  expect(JSON.stringify(refusal)).not.toContain('ram_limit_mb');
   await flushAudit();
   const [event] = await pg!`SELECT metadata FROM audit_events
     WHERE org_id = ${ORG} AND action = 'sandbox.create.no_capacity'
     ORDER BY created_at DESC LIMIT 1`;
   expect(event.metadata.requested).toEqual({ cpu: 1, ram_mb: 512, disk_gb: 2, gpus: 0 });
-  expect(event.metadata.excluded_hosts).toEqual(refusal.excluded_hosts);
+  // The operator record keeps the full per-host diagnosis.
+  expect(event.metadata.excluded_hosts).toEqual([{
+    host_id: HOST, reason: 'ram_allocation_limit', ram_allocated_mb: 512, ram_limit_mb: 800,
+  }]);
+  // ...and the org's own audit log (GET /v1/audit) does not hand it back.
+  const { auditRoute } = await import('./audit');
+  const auditApp = new Hono<{ Variables: { auth: any } }>();
+  auditApp.use('*', async (c, next) => { c.set('auth', { role: 'org', orgId: ORG, orgRole: 'owner', apiKeyId: null, userId: 'u_rel' }); await next(); });
+  auditApp.route('/v1/audit', auditRoute);
+  const log = await auditApp.request('/v1/audit?action=sandbox.create.no_capacity&limit=1');
+  expect(log.status, await log.clone().text()).toBe(200);
+  const [row] = ((await log.json()) as any).rows;
+  expect(row.metadata.requested).toEqual({ cpu: 1, ram_mb: 512, disk_gb: 2, gpus: 0 });
+  expect(row.metadata.excluded_hosts).toBeUndefined();
+  expect(JSON.stringify(row.metadata)).not.toContain(HOST);
 });
 
 dbTest('a concurrent burst refuses safely without leaking capacity or losing the diagnosis', async () => {
@@ -107,8 +122,9 @@ dbTest('a concurrent burst refuses safely without leaking capacity or losing the
   }
   for (const response of responses) {
     expect(response.status).toBe(503);
-    expect((await response.json() as any).excluded_hosts)
-      .toEqual([{ host_id: HOST, reason: 'ram_allocation_limit', ram_allocated_mb: 512, ram_limit_mb: 800 }]);
+    const refusal = await response.json() as any;
+    expect(refusal.resource).toBe('ram');
+    expect(refusal.excluded_hosts).toBeUndefined();
   }
   expect(await allocated()).toEqual({ cpu: 1, ram: 512, disk: 2 });
   await flushAudit();

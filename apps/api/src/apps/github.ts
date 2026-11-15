@@ -93,6 +93,24 @@ export async function exchangeOAuthCode(code: string): Promise<string | null> {
   } catch { return null; }
 }
 
+/**
+ * Does the GitHub user behind `userToken` have access to `installationId`?
+ * GitHub's own guidance: the `installation_id` on the setup callback is
+ * spoofable and must be checked against GET /user/installations with the
+ * installer's user token, or anyone could bind another account's install.
+ */
+export async function userHasInstallation(userToken: string, installationId: number): Promise<boolean> {
+  for (let page = 1; page <= 10; page++) {
+    let r: any;
+    try { r = await callGitHub(`/user/installations?per_page=100&page=${page}`, userToken); }
+    catch { return false; }
+    const list: any[] = Array.isArray(r?.installations) ? r.installations : [];
+    if (list.some((i) => Number(i?.id) === installationId)) return true;
+    if (list.length < 100) return false;
+  }
+  return false;
+}
+
 // Resolve a connection → a usable git clone token (never persisted for App kind).
 export async function connectionToken(conn: Conn): Promise<string> {
   if (conn.kind === 'pat') {
