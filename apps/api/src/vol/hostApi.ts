@@ -26,6 +26,7 @@ import { clearSubCurrent, scheduleFolderSync, scheduleMountSync } from './driveS
 import { isReplicaId, NODE_SHARE_OPS, onNodeShareCommandComplete, releaseReplicasOf, replicaById } from './nodeReplicas';
 import { ChunkClaimBody, ChunkRefused, ChunkStoredBody, chunksStored, claimChunks, CLOSED_MOUNT_CATALOG_GRACE_MIN, hostConverting } from './chunks';
 import { withVolumeWriteSlot } from './writeSlots';
+import { withdrawHostLostWrites } from './hostLostWrites';
 import { volS3, commitDir, getObject, statObject } from './s3';
 
 // A host's head long-poll (up to 30 s) is woken in-process by notifyVol the
@@ -803,7 +804,9 @@ export async function hostVolSave(hostId: string, raw: unknown[], complete = fal
        ORDER BY m.id FOR NO KEY UPDATE OF m SKIP LOCKED)
     UPDATE volume_mounts m SET state = 'mounted', error = NULL, updated_at = now()
       FROM l WHERE m.id = l.id AND m.state = 'lost' AND m.unmounted_at IS NULL
-    RETURNING m.id`) as unknown as Array<{ id: string }>;
+    RETURNING m.id, m.generation`) as unknown as Array<{ id: string; generation: number }>;
+  // What these generations held was not lost after all (hostLostWrites.ts).
+  if (revived.length) await withdrawHostLostWrites(hostId, revived.map((r) => ({ id: r.id, generation: Number(r.generation) })));
   for (const r of revived) {
     console.warn(`[vol] mount ${r.id} on host ${hostId} was marked lost with its host, which still serves it; mounted again`);
     notifyVol(mountKey(r.id));

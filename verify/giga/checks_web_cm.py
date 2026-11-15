@@ -18,7 +18,6 @@ import re
 import shutil
 import socket
 import subprocess
-import re
 import time
 import urllib.error
 import urllib.parse
@@ -140,14 +139,52 @@ def _node_env(top: pathlib.Path) -> dict:
     return env
 
 
-def _built(repo: pathlib.Path) -> pathlib.Path:
-    """A built copy of apps/web in the cache, in the repo's layout (one kept); installs and builds on a miss."""
+# A failed build's whole output, next to the lock (outside the pruned cache dir), so the failure can be read afterwards.
+BUILD_LOG = "giga-web-build.log"
+# Where a failed build names its problem: Next (webpack and Turbopack), tsc, bun install. Searched in this order.
+_BUILD_ERRORS = (
+    re.compile(r"Build error occurred|Turbopack build failed|Failed to compile"),
+    re.compile(r"Module not found|Can't resolve|Type error:|error TS\d+"),
+    re.compile(r"\berror\b|ERR!", re.I),
+)
+_ANSI = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
+
+
+def build_excerpt(out: str, limit: int = 700) -> str:
+    """The part of a failed build's output that says what broke, on one line: from just before the first error
+    marker, else the tail. 2026-11-14 (gate on 3d4bf8355): the last 300 characters held only Next's docs link,
+    ".../messages/module-not-found", and the module that was not found was lost with the build dir."""
+    lines = [l.rstrip() for l in _ANSI.sub("", out).splitlines() if l.strip()]
+    for pat in _BUILD_ERRORS:
+        at = next((i for i, l in enumerate(lines) if pat.search(l)), None)
+        if at is not None:
+            text = " | ".join(l.strip() for l in lines[max(0, at - 1):])   # Turbopack prints the file the line before
+            return text[:limit] + ("…" if len(text) > limit else "")
+    text = " | ".join(l.strip() for l in lines)
+    return ("…" if len(text) > limit else "") + text[-limit:]
+
+
+def _install_and_build(web: pathlib.Path, env: dict):
+    """None when apps/web installed and built; else (the step that failed, its whole output)."""
+    for cmd, limit in (([_bun(), "install", "--frozen-lockfile"], 600), ([_bun(), "--bun", "run", "build"], 900)):
+        r = subprocess.run(cmd, cwd=web, env=env, capture_output=True, text=True, timeout=limit)
+        if r.returncode != 0:
+            return " ".join(cmd[1:]), (r.stdout or "") + (r.stderr or "")
+    return None
+
+
+def _built(repo: pathlib.Path, note=lambda msg: None) -> pathlib.Path:
+    """A built copy of apps/web in the cache, in the repo's layout (one kept); installs and builds on a miss.
+    A failed build is tried once more from a fresh copy: 2026-11-14 (gate on 3d4bf8355) web.cm_qr_link's build
+    died at module-not-found and the next check rebuilt the same tree and passed. The failure's whole output stays
+    in BUILD_LOG; a retry that builds is reported through note(), a second failure fails with the error lines."""
     root = pathlib.Path(os.environ.get("XDG_CACHE_HOME") or pathlib.Path.home() / ".cache") / "giga-web"
     top = root / _web_key(repo)
     web = top / "apps" / "web"
     if (web / ".next" / "BUILD_ID").exists():
         return web
     root.mkdir(parents=True, exist_ok=True)
+    log = root.parent / BUILD_LOG
     # One build at a time: the release gate runs light checks two wide, and web.cm_qr_link and web.contact_booking
     # both land here on a miss. 2026-11-13 (gate on c9ba0e394): both copied into the same dir and the second died
     # "FileExistsError: ... giga-web/<key>/apps/web". The lock sits outside root, whose entries are pruned below.
@@ -155,30 +192,38 @@ def _built(repo: pathlib.Path) -> pathlib.Path:
         fcntl.flock(lock, fcntl.LOCK_EX)
         if (web / ".next" / "BUILD_ID").exists():   # built by the check that held the lock first
             return web
-        for old in root.iterdir():   # one build only: the bench disk is shared by every lane run
-            shutil.rmtree(old, ignore_errors=True)
-        for d in BUILD_INPUTS:
-            s = repo / d
-            if s.is_file():
-                (top / d).parent.mkdir(parents=True, exist_ok=True); shutil.copy2(s, top / d)
-            elif s.exists():
-                shutil.copytree(s, top / d, ignore=shutil.ignore_patterns(*SKIP_DIRS))
-        env = _node_env(top)
-        for cmd, limit in (([_bun(), "install", "--frozen-lockfile"], 600), ([_bun(), "--bun", "run", "build"], 900)):
-            r = subprocess.run(cmd, cwd=web, env=env, capture_output=True, text=True, timeout=limit)
-            if r.returncode != 0:
-                shutil.rmtree(top, ignore_errors=True)
-                raise Fail(f"local web build failed at {' '.join(cmd[1:])}: {(r.stdout + r.stderr)[-300:]}")
+        first = None
+        for attempt in (1, 2):
+            for old in root.iterdir():   # one build only: the bench disk is shared by every lane run
+                shutil.rmtree(old, ignore_errors=True)
+            for d in BUILD_INPUTS:
+                s = repo / d
+                if s.is_file():
+                    (top / d).parent.mkdir(parents=True, exist_ok=True); shutil.copy2(s, top / d)
+                elif s.exists():
+                    shutil.copytree(s, top / d, ignore=shutil.ignore_patterns(*SKIP_DIRS))
+            failed = _install_and_build(web, _node_env(top))
+            if not failed:
+                break
+            step, out = failed
+            with open(log, "w" if attempt == 1 else "a") as f:
+                f.write(f"== attempt {attempt}: {step} failed (build key {top.name}, {time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())})\n{out}\n")
+            shutil.rmtree(top, ignore_errors=True)
+            if attempt == 2:
+                raise Fail(f"local web build failed twice at {step}: {build_excerpt(out)} (whole output: {log})")
+            first = f"{step}: {build_excerpt(out, 300)}"
+        if first:
+            note(f"local web build failed once, then built from a fresh copy: {first} (whole output: {log})")
         shutil.rmtree(web / ".next" / "cache", ignore_errors=True)   # build-only cache; next start does not read it
         return web
 
 
 @contextlib.contextmanager
-def _local_origin():
-    """This checkout's web app on 127.0.0.1 (the lane has no public web)."""
+def _local_origin(note=lambda msg: None):
+    """This checkout's web app on 127.0.0.1 (the lane has no public web). note: the check's ctx.note."""
     if not (WEB_SRC / "package.json").exists():
         raise Skip(f"no apps/web in this checkout ({WEB_SRC})")
-    dst = _built(REPO)
+    dst = _built(REPO, note)
     with socket.socket() as s:
         s.bind(("127.0.0.1", 0)); port = s.getsockname()[1]
     proc = subprocess.Popen([_bun(), "--bun", "node_modules/.bin/next", "start", "-p", str(port), "-H", "127.0.0.1"],
@@ -209,7 +254,7 @@ def web_cm_qr_link(ctx):
     the privacy link and noindex, styled (every linked stylesheet loads); an unknown id is the site's 404."""
     origin = web_origin(ctx.t.api)
     if not origin:   # the lane: serve this checkout's web app and test the real page there
-        with _local_origin() as local:
+        with _local_origin(ctx.note) as local:
             ctx.note("cm page served by this checkout: local next start (no public web on this target)")
             return _assert_page(ctx, local)
     return _assert_page(ctx, origin)
@@ -275,7 +320,7 @@ def web_contact_booking(ctx):
     """/contact answers 200 with the booking link (tagged as the site), the email link and the inquiry form."""
     origin = web_origin(ctx.t.api)
     if not origin:
-        with _local_origin() as local:
+        with _local_origin(ctx.note) as local:
             ctx.note("contact page served by this checkout: local next start (no public web on this target)")
             return _assert_contact(ctx, local)
     return _assert_contact(ctx, origin)
