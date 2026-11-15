@@ -21,7 +21,7 @@ function app(role?: string) {
   return a;
 }
 const big = (n: number) => JSON.stringify({ pad: 'x'.repeat(n) });
-const post = (a: Hono, path: string, body: BodyInit, headers: Record<string, string> = {}, method = 'POST') =>
+const post = (a: Hono, path: string, body: any, headers: Record<string, string> = {}, method = 'POST') =>
   a.request(path, { method, body, headers: { 'content-type': 'application/json', ...headers } });
 function chunked(text: string): ReadableStream<Uint8Array> {
   const bytes = new TextEncoder().encode(text);
