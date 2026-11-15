@@ -185,6 +185,11 @@ export function rootDiskWarning(m: Pick<RootMountLike, 'state' | 'lastCommitAt' 
     };
   }
   const code = error.match(CODE_RE)?.[1] ?? 'commit_failed';
+  if (code === 'fast_commits_lost') {
+    // Saved, but one commit lacks the guest's last fsynced changes (vold
+    // replayloss.go): not a disk that is not saving.
+    return { code, message: `This box's ${what} was saved once without pausing it, and that save is missing the changes fsynced in the seconds before it; the next save saves them if the box is still running.`, detail: error };
+  }
   const known = REMEDY[code];
   const reason = known?.reason ?? reasonOf(error);
   const remedy = known?.remedy ?? (WRITING_HARD_RE.test(error) ? WRITING_HARD_REMEDY : FREEZE_RE.test(error) ? FREEZE_REMEDY : GENERIC_REMEDY);

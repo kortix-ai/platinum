@@ -20,10 +20,16 @@ cleanup() {
 }
 trap cleanup EXIT
 
+# The same filesystem every run: features named in full (not the host's
+# mke2fs.conf), a fixed UUID, hash seed and creation time. The cuts still
+# depend on the kernel's timing, so a rerun makes equivalent images (the
+# same shape, checked below), not identical bytes.
 mk() {
 	truncate -s 16M "$1"
-	mke2fs -q -F -t ext4 -b 4096 -O fast_commit,metadata_csum -J size=4 \
-		-E lazy_itable_init=0,lazy_journal_init=0,nodiscard "$1"
+	E2FSPROGS_FAKE_TIME=1767225600 mke2fs -q -F -t ext4 -b 4096 -I 256 -i 16384 -m 0 \
+		-O ^metadata_csum_seed,^orphan_file,64bit,has_journal,extent,huge_file,flex_bg,metadata_csum,dir_nlink,extra_isize,fast_commit \
+		-U 6c1e5a3e-0f6e-4b9a-9d55-5f0b1a6a2c01 -J size=4 \
+		-E lazy_itable_init=0,lazy_journal_init=0,nodiscard,hash_seed=1f0c6a52-6a4b-4f31-8f3e-2d6f3b6b9a10 "$1"
 }
 scan() { python3 "$out/jscan.py" "$1"; }
 field() { python3 -c 'import json,sys; print(eval(sys.argv[1], json.load(sys.stdin)))' "$1"; }
@@ -34,7 +40,7 @@ field() { python3 -c 'import json,sys; print(eval(sys.argv[1], json.load(sys.std
 mk "$w/wrap.img"
 mount -o loop,commit=1 "$w/wrap.img" "$mnt"
 found=
-for round in $(seq 1 2000); do
+for round in $(seq 1 2000); do  # each round's names and contents are fixed
 	d="$mnt/r$((round % 6))"
 	mkdir -p "$d"
 	for i in $(seq 1 120); do

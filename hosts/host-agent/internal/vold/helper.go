@@ -7,6 +7,7 @@ import (
 	"os"
 	"sort"
 	"sync"
+	"sync/atomic"
 	"syscall"
 )
 
@@ -51,7 +52,18 @@ type Scratch struct {
 	path  string
 	units map[int64]struct{}
 	max   int64
+	// fcLost: the journal replay into it left out fast commits (see
+	// MarkFastCommitsLost).
+	fcLost atomic.Bool
 }
+
+// MarkFastCommitsLost records that the journal replay into the scratch left
+// out the guest's fast commits after its last full journal commit: what the
+// guest fsynced since then is missing from the replayed image.
+func (s *Scratch) MarkFastCommitsLost() { s.fcLost.Store(true) }
+
+// FastCommitsLost reports MarkFastCommitsLost.
+func (s *Scratch) FastCommitsLost() bool { return s.fcLost.Load() }
 
 // NewScratch returns an empty scratch overlay over img, backed by a sparse
 // file at path that holds at most maxBytes of rewritten units.

@@ -19,6 +19,15 @@ describe('rootDiskWarning', () => {
     expect(w.detail).toBe(TREE);
   });
 
+  test('fast_commits_lost names the save that lost the last fsynced changes, not a disk that is not saving', () => {
+    const err = 'fast_commits_lost: degraded: commit vc_1 was saved without pausing the guest, and the changes it fsynced in the last seconds before it are missing from it';
+    const w = rootDiskWarning({ ...base, error: err })!;
+    expect(w.code).toBe('fast_commits_lost');
+    expect(w.message).not.toContain('not being saved');
+    expect(w.message).toContain('missing the changes fsynced');
+    expect(w.detail).toBe(err);
+  });
+
   test('an error without a leading code is commit_failed, with the reason clause from the error', () => {
     const w = rootDiskWarning({ ...base, error: 'S3 PUT failed: 503 slow down; retrying' })!;
     expect(w.code).toBe('commit_failed');

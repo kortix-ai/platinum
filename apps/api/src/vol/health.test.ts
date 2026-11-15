@@ -150,6 +150,10 @@ describe('judgeHealth', () => {
     expect(judgeHealth(at('unflushed', 5), NOW)).toMatchObject({ status: 'degraded', reason: 'mount_unflushed' });
     expect(judgeHealth(at('lost', 5), NOW)).toMatchObject({ status: 'degraded', reason: 'mount_lost' });
     expect(codes(at('parked', 99_999))).toEqual([]);
+    const lostFc = facts({ mounts: { total: 1, rows: [mount({ state: 'parked', error: 'fast_commits_lost: degraded: commit vc_1 was saved without pausing the guest, and the changes it fsynced in the last seconds before it are missing from it' })] } });
+    const r = judgeHealth(lostFc, NOW);
+    expect(r).toMatchObject({ status: 'degraded', reason: 'fast_commits_lost' });
+    expect(r.reasons[0]!.message).toContain('commit vc_1 was saved without pausing the guest');
 
     const stale = facts({ mounts: { total: 2, rows: [
       mount({ id: 'vm_w', behind: 3, behindSince: ago(600) }),

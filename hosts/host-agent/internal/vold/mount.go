@@ -383,6 +383,9 @@ type Mount struct {
 	// to index (treeTooLarge). Commits back off to every 15 minutes; a close
 	// keeps the changes and the retries go on (stranded).
 	tooLarge atomic.Bool
+	// fcLost: the commit whose journal replay left out the guest's fast
+	// commits (replayloss.go); nil once a later commit had no such loss.
+	fcLost atomic.Pointer[string]
 	// otherImage: a try refused to write over a commit recorded with
 	// another image; alerted once per mount, not on every retry.
 	otherImage atomic.Bool

@@ -22,6 +22,7 @@ type epoch struct {
 	bm       *epochBitmap
 	commitID string
 	crash    bool                    // switched without a guest freeze: publish after journal replay
+	fcLost   bool                    // its journal replay left out the guest's fast commits (replayloss.go)
 	replay   atomic.Pointer[Scratch] // the journal replay of a crash epoch, once done
 	live     atomic.Bool             // a crash epoch whose guest kept running: its replay stays off the device
 	// unreplayable: the journal replay of this crash epoch failed for good

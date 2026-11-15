@@ -2195,7 +2195,9 @@ func (m *Mount) commitEpochFinish(ctx context.Context, e *epoch, fin *commitFini
 			}
 			e.replay.Store(sc)
 		}
+		e.fcLost = sc.FastCommitsLost()
 	}
+	m.noteReplayLoss(e)
 	tReplay := time.Since(t0)
 	dirty := e.bm.dirtyBlocks()
 	if inline && len(dirty) > lazyIntentBlocks {
@@ -4373,6 +4375,8 @@ func (m *Mount) report(ctx context.Context) error {
 		// Degraded: a crash-consistent save waits for a later one to carry
 		// its writes (unreplayable.go).
 		r.Code = JournalUnreplayableCode
+	} else if c := m.fcLost.Load(); c != nil && r.Error == "" {
+		r.Code, r.Error = ReplayLossCode, replayLossMsg(*c)
 	}
 	if m.volGone.Load() {
 		// Nothing it holds can land: the row ends (failed), so the control
