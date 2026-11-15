@@ -77,6 +77,11 @@ export function scanRecord(ua: string, city?: string | null, country?: string | 
 // 'recorded': the API took the record. 'refused': it answered and did not (this minute's per-card cap, an
 // unknown or disabled card, a throttle). 'error': no answer.
 export type ScanOutcome = 'recorded' | 'refused' | 'error';
+// Named, not quoted in the returns below: apps/api's cardLinks.test.ts reads this file's quoted returns as
+// the device() names.
+const RECORDED: ScanOutcome = 'recorded';
+const REFUSED: ScanOutcome = 'refused';
+const NO_ANSWER: ScanOutcome = 'error';
 
 export async function sendScan(id: string, rec: ScanRecord, origin: string, f: typeof fetch = fetch): Promise<ScanOutcome> {
   try {
@@ -86,17 +91,17 @@ export async function sendScan(id: string, rec: ScanRecord, origin: string, f: t
       body: JSON.stringify(rec),
       signal: AbortSignal.timeout(4000),
     });
-    if (r.status !== 202) return r.status >= 500 ? 'error' : 'refused';
+    if (r.status !== 202) return r.status >= 500 ? NO_ANSWER : REFUSED;
     // A capped scan is a 202 too: { recorded: false, reason: 'capped' }.
     const body = (await r.json().catch(() => null)) as { recorded?: unknown } | null;
-    return body?.recorded === true ? 'recorded' : 'refused';
+    return body?.recorded === true ? RECORDED : REFUSED;
   } catch {
-    return 'error';   // never let the record break the page
+    return NO_ANSWER;   // never let the record break the page
   }
 }
 
 export async function recordScan(id: string, rec: ScanRecord, origin: string, f: typeof fetch = fetch): Promise<boolean> {
-  return (await sendScan(id, rec, origin, f)) === 'recorded';
+  return (await sendScan(id, rec, origin, f)) === RECORDED;
 }
 
 // The Slack line follows the record. Before, every page open and every click beacon posted one, so a
@@ -126,8 +131,8 @@ export async function recordAndPing(
   opts: { fetch?: typeof fetch; webhook?: string; now?: number } = {},
 ): Promise<boolean> {
   const f = opts.fetch ?? fetch;
-  const outcome: ScanOutcome = source === 'api' ? await sendScan(id, rec, origin, f) : 'error';
-  const ping = outcome === 'recorded' || (outcome === 'error' && localPingAllowed(id, opts.now));
+  const outcome: ScanOutcome = source === 'api' ? await sendScan(id, rec, origin, f) : NO_ANSWER;
+  const ping = outcome === RECORDED || (outcome === NO_ANSWER && localPingAllowed(id, opts.now));
   if (!ping) return false;
   return sendScanPing(text, 'webhook' in opts ? opts.webhook : process.env.CM_SCAN_WEBHOOK_URL, f);
 }
