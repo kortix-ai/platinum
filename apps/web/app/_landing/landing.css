@@ -166,7 +166,8 @@
   background: var(--pt-100);
   border-color: var(--pt-100);
 }
-.landing-root .pt-seg-unit { font-size: 9px; color: var(--pt-600); }
+/* units are text: --pt-500 is the dimmest tone that reads 4.5:1 in both themes (--pt-600 is 3.1 / 2.7) */
+.landing-root .pt-seg-unit { font-size: 9px; color: var(--pt-500); }
 .landing-root .pt-seg[data-on='true'] .pt-seg-unit { color: var(--pt-700); }
 
 /* ── tab bar (right column header) ───────────────────────────────────── */
@@ -187,7 +188,7 @@
 
 /* ── copy button (install snippet tab bar, right edge) ───────────────── */
 .landing-root .pt-copy-btn {
-  color: var(--pt-600);
+  color: var(--pt-500);
   cursor: pointer;
   flex-shrink: 0;
   transition: color 0.15s ease;
@@ -264,7 +265,7 @@
 }
 .landing-root .pt-band-meta {
   font-size: 10px; letter-spacing: 0.14em; text-transform: uppercase;
-  color: var(--pt-700); white-space: nowrap;
+  color: var(--pt-500); white-space: nowrap;
 }
 
 /* ── console preview — the dense product-UI moment: a static miniature of

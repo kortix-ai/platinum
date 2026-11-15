@@ -15,7 +15,8 @@
 // it, and the CP already owns the live-manifest set that backs
 // /internal/gc/chunk-manifests. A chunk is an orphan iff NO live manifest
 // references its SHA. Live = active templates (ready/building, not the
-// __deleted rebuild leftovers) + every non-deleted sandbox's stop-snap
+// __deleted rebuild leftovers) built in this region or copied into its bucket
+// (liveTemplates) + every non-deleted sandbox's stop-snap
 // rootfs+memory manifest. Identical predicate to the route at server.ts.
 //
 // ── SAFETY ──────────────────────────────────────────────────────────────────
@@ -960,7 +961,8 @@ type LiveSetRows = {
 async function readLiveSet(since: string | null = null): Promise<LiveSetRows> {
   // Region-scoped. A template built in another region has its manifest in THAT
   // region's bucket, so this CP can neither read it nor is it responsible for
-  // the chunks it references. Without this filter the sweep tries to fetch a
+  // the chunks it references (unless a ready copy of it lives in this CP's
+  // bucket: see liveTemplates). Without this filter the sweep tries to fetch a
   // US manifest key out of the EU bucket, 404s, and — being fail-closed —
   // ABORTS THE ENTIRE FLEET-WIDE SWEEP, permanently, from the day the first US
   // template exists. No-op today: regionScope() is `true` until PT_REGION is set.
@@ -988,15 +990,7 @@ async function readLiveSet(since: string | null = null): Promise<LiveSetRows> {
   // the argument and therefore keep the global live set exactly as before;
   // hosts whose authenticated identity is unavailable also over-pin rather
   // than risk sweeping chunks they may still be serving.
-  const tpls = (await sql`
-    SELECT manifest_s3_key AS key,
-           (state = 'building'
-            OR COALESCE(last_used_at, created_at) >= now() - make_interval(hours => ${templateHotHours()})) AS hot
-      FROM templates
-     WHERE manifest_s3_key IS NOT NULL AND state IN ('ready','building')
-       AND name NOT LIKE '%__deleted%'
-       AND (${dcs === null} OR region IS NULL OR region = ''
-            OR region = ANY(${dcs ?? []}::text[]))`) as any[];
+  const tpls = (await liveTemplates(sql, dcs, s3Cfg()?.bucket ?? null)) as any[];
   // Host-independent on purpose, so one read can serve every host
   // (liveManifestKeysForHost). Whether a row pins on a GIVEN host is decided
   // in snapPinsLocal() from the facts selected here.
@@ -1034,6 +1028,41 @@ async function readLiveSet(since: string | null = null): Promise<LiveSetRows> {
             OR s.region = ANY(${dcs ?? []}::text[]))`;
   })) as any[];
   return { tpls, snaps, diskPressureHosts: await pressuredHosts(), readAt };
+}
+
+/**
+ * The live set's templates, as seen by the control plane that sweeps `bucket`
+ * for the datacenters `dcs` (null = every region, as on a single-region CP).
+ *
+ * Two kinds of template keep their chunks in that bucket, and both are roots:
+ *
+ *   - one BUILT here: its region is one of `dcs` (or unset, which fails open);
+ *   - a COPY of one built elsewhere: replicateTemplate() wrote its manifest and
+ *     chunks into this bucket at the same keys and marked its template_regions
+ *     row `ready` with `bucket` naming where they went. Leaving these out let
+ *     the sweep of that bucket quarantine, and the purge then delete, chunks a
+ *     ready copy needed. Only `ready`: a copy in flight has no manifest here to
+ *     read yet, and its chunks are young (written or claimed by the copy).
+ *
+ * The soft-delete rename appends `__deleted_<id>` (api/templates.ts). The
+ * match is literal: under LIKE, `_` is any one character, so `NOT LIKE
+ * '%__deleted%'` also dropped every live template named like `app-deleted-x`.
+ *
+ * Exported with its scope as arguments so the tests run this exact query.
+ */
+export function liveTemplates(q: any, dcs: string[] | null, bucket: string | null) {
+  return q`
+    SELECT t.manifest_s3_key AS key,
+           (t.state = 'building'
+            OR COALESCE(t.last_used_at, t.created_at) >= now() - make_interval(hours => ${templateHotHours()})) AS hot
+      FROM templates t
+     WHERE t.manifest_s3_key IS NOT NULL AND t.state IN ('ready','building')
+       AND strpos(t.name, '__deleted') = 0
+       AND (${dcs === null} OR t.region IS NULL OR t.region = ''
+            OR t.region = ANY(${dcs ?? []}::text[])
+            OR EXISTS (SELECT 1 FROM template_regions tr
+                        WHERE tr.template_id = t.id AND tr.state = 'ready'
+                          AND tr.bucket = ${bucket}::text))`;
 }
 
 /**
