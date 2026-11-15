@@ -78,7 +78,7 @@ test('q is a literal substring: % and _ in it no longer act as wildcards', async
 test('?q=<key id> still finds that key (giga audit_trail): an id with _ matches itself', async () => {
   const kid = 'key_01K9ZQ3V7C8M2N4P6R8T0W2Y4A';
   await get(`?q=${kid.toLowerCase()}&limit=10`);
-  const pattern = params().find((v) => typeof v === 'string' && v.startsWith('%'))!;
+  const pattern = params().find((v) => typeof v === 'string' && v.startsWith('%')) as string;
   expect(pgLike(kid.toLowerCase(), pattern)).toBe(true);
   expect(pgLike(`apikey.created ${kid.toLowerCase()} x`, pattern)).toBe(true);
   expect(pgLike(kid.toLowerCase().replace('_', 'x'), pattern)).toBe(false);
@@ -92,7 +92,7 @@ test('?action= stays a prefix (giga: action=apikey., action=sandbox.create.no_ca
 
   wheres.length = 0;
   await get('?action=sandbox.create.no_capacity');
-  const p = params().find((v) => typeof v === 'string' && v.endsWith('%'))!;
+  const p = params().find((v) => typeof v === 'string' && v.endsWith('%')) as string;
   expect(p).toBe('sandbox.create.no\\_capacity%');
   expect(pgLike('sandbox.create.no_capacity', p)).toBe(true);
   expect(pgLike('sandbox.create.noXcapacity', p)).toBe(false);
