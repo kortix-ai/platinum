@@ -346,3 +346,9 @@ func reapStopDevice(id int) error {
 		return fmt.Errorf("dev %d: %w (left to finish in the kernel)", id, ublk.ErrStopTimeout)
 	}
 }
+
+// StopStuckDevice stops and deletes a device whose server cannot exit (the
+// host agent's recovery of a zombie daemon), bounded, and never sent again
+// while an earlier stop of the same device is still in the kernel
+// (reapKernelBusy).
+func StopStuckDevice(id int) error { return reapStopDevice(id) }
