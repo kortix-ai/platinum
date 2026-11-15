@@ -976,6 +976,8 @@ const RECORD_PAGE = 20;
  * completes, so its reclaim and its other volumes' bills stand.
  */
 let billRetryWaitMs = [10_000, 20_000, 30_000];
+/** Tests only: shorter waits. */
+export function setSweepBillRetryWaits(ms: number[]): void { billRetryWaitMs = ms; }
 
 /** Bills a completed sweep run could not write yet: each volume's measurement as of its run's clock. */
 const sweepBillPendingKey = (org: string) => `vol.gc.block_sweep.bill.${org}`;

@@ -142,7 +142,7 @@ async function writeRequestJournal(rows: readonly RequestJournalEntry[]): Promis
       ON CONFLICT (id) DO UPDATE SET quantity = GREATEST(j.quantity, EXCLUDED.quantity), updated_at = now()`);
   });
 }
-const journalRequestBuffer = (b: RequestBuffer) => b.journal(writeRequestJournal, REQUEST_JOURNAL_REFRESH_MS);
+export const journalRequestBuffer = (b: RequestBuffer) => b.journal(writeRequestJournal, REQUEST_JOURNAL_REFRESH_MS);
 
 /** Settle what dead writers journaled and never settled; forget rows whose
  *  receipt has caught up. Returns the requests settled. */

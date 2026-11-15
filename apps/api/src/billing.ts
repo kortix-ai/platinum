@@ -412,7 +412,7 @@ type SettlementClaim = {
  *
  * Exported for the test that measures the hold time; nothing else calls it.
  */
-function settlementChunks(claims: readonly SettlementClaim[], maxOrgs: number): SettlementClaim[][] {
+export function settlementChunks(claims: readonly SettlementClaim[], maxOrgs: number): SettlementClaim[][] {
   if (claims.length === 0) return [];
   if (!Number.isFinite(maxOrgs) || maxOrgs <= 0) return [claims as SettlementClaim[]];
   const byOrg = new Map<string, SettlementClaim[]>();
@@ -703,7 +703,7 @@ export function buildSampleRows(
  *
  * Exported for the candidate-read test only.
  */
-function parseOpenSegments(raw: unknown): OpenSegment[] {
+export function parseOpenSegments(raw: unknown): OpenSegment[] {
   if (raw == null) return [];
   const arr = typeof raw === 'string' ? JSON.parse(raw) : raw;
   if (!Array.isArray(arr)) return [];

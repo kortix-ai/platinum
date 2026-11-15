@@ -1588,6 +1588,7 @@ const REJECTED_ALERT_INTERVAL_MS = 60 * 60_000;
 export function rejectedConfigKeys(): string[] {
   return [...rejectedKeys.keys()].sort();
 }
+export function __resetRejectedConfigForTest(): void { rejectedKeys.clear(); }
 
 
 /**
