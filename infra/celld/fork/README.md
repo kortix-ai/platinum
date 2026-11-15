@@ -1,4 +1,4 @@
-# Platinum's celld: upstream plus five patches
+# Platinum's celld: upstream plus six patches
 
 `pt-celld` runs celld **v0.6.3 plus the patches in this directory**. It is built
 by `build.sh` and published as a release of
@@ -113,6 +113,20 @@ thrash past its lease. The changes:
 
 Measured on the build box: a 2 GiB cgroup with a resident 350 MiB hog, at a
 2 GiB cell's 983/1582 MiB. All 8 attacks were handled, with 0 deaths.
+
+**`0006-memory-stall.patch`** (pt.6) adds the line that actually holds a 2 GiB
+cell. On Dev, pt.5 still fenced under a resizable-buffer attack, and no
+guard termination was logged first. zram (zstd) swaps the attacker's
+compressible pages out, so `MemAvailable` stays above the floor and the
+process line is not reached, while reclaim stalls every thread, the lease
+renewal among them. The new line trips when the machine spends
+`CELLD_MEMORY_STALL_PCT` (default 25%) of the last 200 ms with every runnable
+task stalled on memory (PSI `full`), counted only while the stall is still
+going on and celld holds half its line. On a real 2 GiB Dev cell, every
+attack was terminated by it (33–82% stall), with the node up and the next
+request served. At 2 GiB this line fires before the 983 MiB ArrayBuffer
+budget is used up, so code that gets near 1 GB is terminated rather than
+handed a catchable RangeError: the guest really runs out of RAM first.
 
 Measured on the build box: a 2 GiB cgroup with zram (the shape of a 2 GiB
 cell), budget 1024 MiB, guard 1843 MiB. The hostile Worker and the runner
