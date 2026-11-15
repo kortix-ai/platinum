@@ -64,7 +64,7 @@ export default async function Home() {
                   '@type': 'Offer',
                   price: '0.0324',
                   priceCurrency: 'USD',
-                  description: '$0.0324 per vCPU-hour + $0.0108 per GB RAM-hour, billed per second. Egress $0.04 per GiB.',
+                  description: '$0.0324 per vCPU-hour + $0.0108 per GiB RAM-hour, billed per second. Egress $0.04 per GiB.',
                 },
                 provider: { '@id': `${SITE_ORIGIN}/#org` },
               },

@@ -56,6 +56,9 @@ const nextConfig: NextConfig = {
       // 2026-10-21 (#1837) and is linked from outside; /designsystem is how people type it.
       { source: "/brand", destination: "/design-system", permanent: true },
       { source: "/designsystem", destination: "/design-system", permanent: true },
+      // Prices live in the home page's #pricing section and docs/billing.md; /pricing is how people type it
+      // (it was a 404). Not permanent: a pricing page of its own may come.
+      { source: "/pricing", destination: "/#pricing", permanent: false },
     ];
   },
 
