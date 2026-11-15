@@ -73,6 +73,16 @@ function sbxDomainValue(): string {
   return _sbxDomain;
 }
 /** Test-only: drop the memo so a suite can set the env and re-read it. */
+// A streamed response body is aborted with a one-line string, not the Error: Bun.serve prints a
+// body stream's error itself (its error() handler is not called), and an Error prints with a source
+// excerpt, nine log lines per truncated response (prod 2026-11-15: 24 in 6 h at
+// sandboxProxy.ts:1575, each a block of code lines in Better Stack). The client sees the same abort
+// (ECONNRESET) either way.
+export function bodyAbortReason(tag: string, reason: unknown, upstream: string): string {
+  const why = reason instanceof Error ? reason.message : String(reason);
+  return `[${tag}] response body aborted: ${why.replace(/\s+/g, ' ').slice(0, 200)} (upstream ${upstream})`;
+}
+
 export function __resetSbxDomainForTests(): void { _sbxDomain = null; }
 
 // Where each sandbox host's edge-proxy lives: PT_EDGE_PORT, default :80
@@ -610,7 +620,7 @@ export async function resolveSandboxWebSocketUpgrade(req: Request): Promise<
   if (!route)          return { kind: 'response', response: notFound(appHost ? 'no-such-app' : 'no-such-sandbox') };
   if (!route.publicIp) return { kind: 'response', response: notFound('sandbox-not-placed-on-a-host-yet', 503) };
 
-  const denial = await previewRevocationDenial(req, !!appHost || route.exposures[String(parsed!.port)]?.public === true);
+  const denial = await previewRevocationDenial(req, !!appHost || route.exposures[String(parsed!.port)]?.public === true, route.sbxId);
   if (denial) return { kind: 'response', response: denial };
 
   // Judge a private port's token BEFORE the 101. The edge judges it too, but by
@@ -909,7 +919,7 @@ export async function proxySandboxRequest(req: Request, signal?: AbortSignal, su
   marks.route = performance.now();
   if (!route)             return notFound(appHost ? 'no-such-app' : 'no-such-sandbox');
   if (!route.publicIp)    return notFound('sandbox-not-placed-on-a-host-yet', 503);
-  const denial = await previewRevocationDenial(req, !!appHost || route.exposures[String(parsed!.port)]?.public === true);
+  const denial = await previewRevocationDenial(req, !!appHost || route.exposures[String(parsed!.port)]?.public === true, route.sbxId);
   marks.denial = performance.now();
   if (denial) return denial;
   // The route lookups above hit Postgres before we dial. A client that gave
@@ -1248,7 +1258,7 @@ export function forwardOverTcp(opts: {
     const errorBody = (reason: unknown) => {
       if (body !== 'open') return;
       body = 'settled';
-      try { controller!.error(reason); } catch {}
+      try { controller!.error(bodyAbortReason('proxy', reason, `${hostname}:${port}`)); } catch {}
       finishForward(true);
     };
     // Every terminal failure: settle whatever exists, then drop the socket.

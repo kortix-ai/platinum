@@ -214,7 +214,24 @@ func (d *Daemon) behindFilesPath(key string) string {
 // acknowledged before its chunk write: the policy's fast ack (the operator
 // flag and the L2) and a host that can write chunks.
 func (m *Mount) behindEligible(p Policy, chunked bool) bool {
-	return chunked && p.FastAck && p.L2 && m.d.cfg.L2 != nil && m.d.cfg.Chunks != nil
+	return chunked && p.FastAck && p.L2 && m.d.l2Writable() && m.d.cfg.Chunks != nil
+}
+
+// l2Writable reports whether the L2 can take a fast-ack pin now. A host in a
+// region without an L2 ring still has one (cfg.L2 is set) whose every write
+// fails with ErrDisabled. A commit that tried anyway wrote each block to L1,
+// had the L2 refuse all of them, stored them before the ack like a commit
+// without fast ack, and logged a line: us-east 2026-11-11 to 11-14, ~12k a
+// day, every one "regional cache disabled". Asking first gives the same
+// durable commit without that work.
+func (d *Daemon) l2Writable() bool {
+	if d.cfg.L2 == nil {
+		return false
+	}
+	if r, ok := d.cfg.L2.(L2Ready); ok {
+		return r.Ready()
+	}
+	return true
 }
 
 // behindBounds are the bounds on a mount's and the host's unsaved bytes:

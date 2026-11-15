@@ -120,3 +120,92 @@ export function wildcardRedirectUri(body: unknown): string | null {
   }
   return null;
 }
+
+// ── Client metadata size caps ───────────────────────────────────────────────
+//
+// better-auth's client schema puts no length on any metadata field, so the only
+// bound on what an anonymous registration stores (and every consent screen then
+// renders) was the 1 MiB /api/auth body cap (auth/bodyLimit.ts): a client_name
+// of a megabyte, ten thousand redirect URIs, or a 900 KB software_statement were
+// all one bauth_oauth_client row. These caps sit far above every real client:
+// on prod (2026-11-15) 137 clients, longest client_name 51, at most 1 contact,
+// largest row 564 B.
+
+// better-auth's ctx.path for every route that writes client metadata. The admin
+// pair is SERVER_ONLY (in-process only) and capped all the same.
+export const OAUTH_CLIENT_WRITE_PATHS: ReadonlySet<string> = new Set([
+  OAUTH_REGISTER_PATH,
+  '/oauth2/create-client',
+  '/oauth2/update-client',
+  '/admin/oauth2/create-client',
+  '/admin/oauth2/update-client',
+]);
+
+export const OAUTH_CLIENT_CAPS = Object.freeze({
+  bodyBytes: 16 * 1024,
+  redirectUris: 10,
+  uriChars: 2048,
+  clientNameChars: 200,
+  contacts: 10,
+  contactChars: 320,              // RFC 5321 address maximum, with room
+  softwareStatementChars: 8 * 1024,
+});
+
+const URI_LIST_FIELDS = ['redirect_uris', 'post_logout_redirect_uris'] as const;
+const URI_FIELDS = ['client_uri', 'logo_uri', 'tos_uri', 'policy_uri', 'jwks_uri', 'backchannel_logout_uri'] as const;
+
+export type ClientMetadataRefusal =
+  | { status: 413; field: null; description: string }
+  | { status: 400; field: string; description: string };
+
+const tooLong = (v: unknown, max: number) => typeof v === 'string' && v.length > max;
+
+/**
+ * Why a client registration / create / update body is refused, or null.
+ *
+ * `declaredBytes` is the request's Content-Length when there is one; the parsed
+ * body is measured too, so a chunked or in-process body is held to the same
+ * cap. Only sizes are judged: a field of the wrong type is left to better-auth's
+ * own schema, which owns that 400. Fields are read top-level (register,
+ * create-client) and under `update` (update-client), like wildcardRedirectUri.
+ */
+export function oauthClientMetadataRefusal(body: unknown, declaredBytes?: number): ClientMetadataRefusal | null {
+  const C = OAUTH_CLIENT_CAPS;
+  const big = { status: 413 as const, field: null, description: `client metadata must be at most ${C.bodyBytes} bytes` };
+  if (typeof declaredBytes === 'number' && Number.isFinite(declaredBytes) && declaredBytes > C.bodyBytes) return big;
+  if (!body || typeof body !== 'object') return null;
+  let measured = 0;
+  try { measured = Buffer.byteLength(JSON.stringify(body) ?? '', 'utf8'); } catch { /* cyclic: not a parsed body */ }
+  if (measured > C.bodyBytes) return big;
+  const b = body as Record<string, unknown>;
+  for (const src of [b, b.update]) {
+    if (!src || typeof src !== 'object') continue;
+    const s = src as Record<string, unknown>;
+    const bad = (field: string, description: string): ClientMetadataRefusal => ({ status: 400, field, description });
+    if (Array.isArray(s.redirect_uris) && s.redirect_uris.length > C.redirectUris) {
+      return bad('redirect_uris', `at most ${C.redirectUris} redirect_uris may be registered`);
+    }
+    for (const field of URI_LIST_FIELDS) {
+      const list = s[field];
+      if (Array.isArray(list) && list.some((u) => tooLong(u, C.uriChars))) {
+        return bad(field, `each of ${field} must be at most ${C.uriChars} characters`);
+      }
+    }
+    for (const field of URI_FIELDS) {
+      if (tooLong(s[field], C.uriChars)) return bad(field, `${field} must be at most ${C.uriChars} characters`);
+    }
+    if (tooLong(s.client_name, C.clientNameChars)) {
+      return bad('client_name', `client_name must be at most ${C.clientNameChars} characters`);
+    }
+    if (Array.isArray(s.contacts)) {
+      if (s.contacts.length > C.contacts) return bad('contacts', `at most ${C.contacts} contacts may be registered`);
+      if (s.contacts.some((x) => tooLong(x, C.contactChars))) {
+        return bad('contacts', `each contact must be at most ${C.contactChars} characters`);
+      }
+    }
+    if (tooLong(s.software_statement, C.softwareStatementChars)) {
+      return bad('software_statement', `software_statement must be at most ${C.softwareStatementChars} characters`);
+    }
+  }
+  return null;
+}

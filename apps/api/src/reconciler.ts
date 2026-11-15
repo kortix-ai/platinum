@@ -3561,14 +3561,34 @@ const PARKED_SEGMENT_CLOSE_SECS = 3600;
  * accumulating into a closed row. Nothing else on the watermark moves.
  *
  * `only` scopes it to specific ids, the same test seam closeOrphanWatermarks has.
+ *
+ * THE PARKED SANDBOXES ARE READ FIRST, ON THEIR OWN, and nothing else is read
+ * when there are none. Parked boxes are a handful (prod 2026-11-14: 17 of
+ * 73,112 live, 16 failed-start + 1 archiving), but open segments belong to
+ * every live box. Asked in one statement, the planner walked every open
+ * watermark against every open segment and looked at the sandbox state last:
+ * 73,182 open segments fetched from an 8 GB table to find none parked, 3.7 s
+ * and ~11.5k cold page reads every BILLING_NET_EVERY_MS, and over 5 s (a
+ * [db.silent] line) whenever the disk was busy. Reading the parked ids first
+ * took 252 ms with ~1.1k reads, and the segment probe then runs for those ids
+ * only. The UPDATE re-checks the state, because a box can leave its parked
+ * state between the two statements.
  */
 export async function closeParkedSegments(only?: readonly string[]): Promise<number> {
   if (only && only.length === 0) return 0;
   // Segments are written only in the accumulator modes; an events-mode
   // generation that resumes closes whatever is open with 'reanchor'.
   if (!billingSinks().accumulators) return 0;
-  const scope = only ? sql` AND w.sandbox_id IN (${sql.raw(only.map(lit).join(','))})` : sql``;
+  const scope = only ? sql` AND s.id IN (${sql.raw(only.map(lit).join(','))})` : sql``;
   try {
+    const candidates = (await db.execute(sql`
+      SELECT s.id FROM ${sandboxes} s
+       WHERE s.deleted_at IS NULL
+         AND s.state NOT IN ('running', 'stopping', 'stopped', 'archived')${scope}
+    `) as any as any[]).map((row: any) => String(row.id));
+    if (candidates.length === 0) return 0;
+    // Inlined, VALIDATED ids, as in closeOrphanWatermarks above.
+    const ids = sql.raw(candidates.map(lit).join(','));
     return await db.transaction(async (tx) => {
       const parked = await tx.execute(sql`
         UPDATE sandbox_billing_watermark
@@ -3577,7 +3597,8 @@ export async function closeParkedSegments(only?: readonly string[]): Promise<num
                  SELECT w.sandbox_id
                    FROM sandbox_billing_watermark w
                    JOIN ${sandboxes} s ON s.id = w.sandbox_id
-                  WHERE w.finalized_at IS NULL
+                  WHERE w.sandbox_id IN (${ids})
+                    AND w.finalized_at IS NULL
                     -- Deleted rows belong to the close-out above.
                     AND s.deleted_at IS NULL
                     AND s.state NOT IN ('running', 'stopping', 'stopped', 'archived')
@@ -3585,7 +3606,7 @@ export async function closeParkedSegments(only?: readonly string[]): Promise<num
                       SELECT 1 FROM billing_usage_segments g
                        WHERE g.sandbox_id = w.sandbox_id
                          AND g.ended_at IS NULL
-                         AND g.settled_through < now() - ${sql.raw(`interval '${PARKED_SEGMENT_CLOSE_SECS} seconds'`)})${scope}
+                         AND g.settled_through < now() - ${sql.raw(`interval '${PARKED_SEGMENT_CLOSE_SECS} seconds'`)})
                   ORDER BY w.sandbox_id
                   LIMIT ${RESIDUAL_CLOSE_PER_CYCLE})
         RETURNING sandbox_id

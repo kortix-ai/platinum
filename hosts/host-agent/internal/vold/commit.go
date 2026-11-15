@@ -2173,7 +2173,7 @@ func (m *Mount) commitEpochFinish(ctx context.Context, e *epoch, fin *commitFini
 	// instead (behindOK, chunkbehind.go); the whole-block fast ack of format
 	// 1 stays off for it.
 	chunked := st.Policy.Format >= FormatChunked && m.d.cfg.Chunks != nil
-	fastAck := st.Policy.FastAck && st.Policy.L2 && m.d.cfg.L2 != nil && !chunked
+	fastAck := st.Policy.FastAck && st.Policy.L2 && m.d.l2Writable() && !chunked
 	// Format 2 with fast ack: acknowledged once the changed blocks are on L1
 	// and the L2, the chunk write behind the ack (chunkbehind.go).
 	behindOK := m.behindEligible(st.Policy, chunked) && !e.carrier

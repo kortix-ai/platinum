@@ -23,9 +23,13 @@ import { SNIPPETS, type Tab } from '../_landing/snippets';
 import {
   CODE_ROLES, GROUNDS, KIT_ZIP, LOGOS, LOGO_COLORS, SCALE_ROLES, VIOLET_FIELD, WALLPAPERS,
   TEXT_CONTRAST, hexOf, parseLandingTokens, parseMetal, textContrast,
+  RENDERS,
 } from '@/lib/brand-kit';
 import { BRAND_BYTES, BRAND_SVG } from '@/lib/brand-files.generated';
 import { Copy, LogoGrid, RangeDemo, SegDemo, TabsDemo, Toc } from './islands';
+import SceneViewer, { Scale, type ViewerChoice } from './scene-viewer';
+import { VOXELS, voxelFile } from './voxels';
+import { LINES, SCENES, lineAt, sceneProgress } from '../_landing/journey/bands';
 
 export const metadata: Metadata = {
   title: 'Brand and design system',   // layout.tsx template: "Brand and design system — Platinum"
@@ -47,6 +51,7 @@ const SECTIONS = [
   { id: 'type', label: 'Type' },
   { id: 'surfaces', label: 'Surfaces' },
   { id: 'components', label: 'Components' },
+  { id: 'three-d', label: '3D' },
   { id: 'voice', label: 'Voice' },
 ];
 
@@ -81,6 +86,15 @@ function Spec({ name, classes, note, wide, stage = '', children }: {
     </div>
   );
 }
+
+// The live viewer: each scene starts where its first render is, so turning it on shows the picture it replaces.
+const viewerChoices: ViewerChoice[] = [
+  ...SCENES.map((sc) => {
+    const r = RENDERS.find((x) => x.scene === sc.key)!;
+    return { key: sc.key, name: sc.name, start: r.s, still: r.preview };
+  }),
+  ...RENDERS.filter((r) => r.scene === 'launch').map((r) => ({ key: 'launch' as const, name: r.name, start: r.s, still: r.preview })),
+];
 
 export default async function DesignSystemPage() {
   const css = LANDING_CSS();
@@ -455,6 +469,81 @@ export default async function DesignSystemPage() {
                 <div className="pt-band" style={{ margin: 0, width: '100%' }}><span className="pt-label">Pricing</span></div>
               </Spec>
             </div>
+          </Section>
+
+          {/* ── 3D ── */}
+          <Section id="three-d" label="3D" title="Voxels and scenes."
+            lead="Two kinds of depth. Voxel art is flat SVG drawn in true cubes. The scenes are the landing's WebGL journey, from a satellite down to the Planck length.">
+            <h3 className="pt-ds-h3">Voxel art</h3>
+            <div className="pt-ds-vox">
+              {VOXELS.map((v) => (
+                <figure key={v.id} className={`pt-ds-vox-cell${v.wide ? ' wide' : ''}`}>
+                  {/* the 404 keeps its own bright resting tones (.pt-nf-art), as on the 404 page */}
+                  <div className={v.bright ? 'pt-nf-art' : 'pt-fcard-art'}>{v.art}</div>
+                  <figcaption>
+                    <span className="pt-ds-name">{v.name}</span><span className="pt-ds-vox-where">{v.where}</span>
+                    <span className="pt-ds-acts">
+                      {(['dark', 'light'] as const).map((g) => (
+                        <a key={g} className="pt-ds-chip" href={voxelFile(v.id, g)} download title={`${v.name} for ${g} grounds, ${size(bytes(voxelFile(v.id, g)))}`}>SVG {g}</a>
+                      ))}
+                    </span>
+                  </figcaption>
+                </figure>
+              ))}
+            </div>
+            <ul className="pt-ds-rules">
+              <li>True cubes: the vertical edge is as long as the horizontal ones (14.8 against 13 and 7), or the cubes read squashed.</li>
+              <li>A filled, fat-stroked silhouette sits under the faces, so only the outer contour shows. A stroke-only underlay reads as wireframe.</li>
+              <li>Three face tints and a brighter accent set, from the <code>--vox-*</code> tokens. Never violet.</li>
+              <li>One scale per set: every use-case scene shares one cube size.</li>
+              <li>Each piece brightens one step on hover in its card. The 404 stands alone, so it rests in the bright tones.</li>
+              <li>The SVG files are the same markup with the tones written in: <i>dark</i> for dark grounds, <i>light</i> for light ones.</li>
+            </ul>
+
+            <h3 className="pt-ds-h3">Scenes</h3>
+            <div className="pt-ds-grid2 pt-ds-renders">
+              {RENDERS.map((r) => {
+                const p = r.scene === 'launch' ? null : sceneProgress(r.scene, r.s);
+                return (
+                  <figure key={r.id} className={`pt-ds-render${r.darkOnly ? ' dark-only' : ''}`}>
+                    {/* eslint-disable-next-line @next/next/no-img-element */}
+                    <img src={r.preview} width={1200} height={750} loading="lazy" decoding="async"
+                      alt={p === null ? `${r.name}: the sign-in launch tower on its pad` : `${r.name}: the landing's scene where it reads "${LINES[lineAt(p)]}"`} />
+                    <figcaption>
+                      <span className="pt-ds-name">{r.name}</span>
+                      {p === null
+                        ? <span className="pt-ds-render-meta">The sign-in screen. Dark in both themes.</span>
+                        : <span className="pt-ds-render-meta"><Scale p={p} /><q>{LINES[lineAt(p)]}</q></span>}
+                      <span className="pt-ds-acts">
+                        <a className="pt-ds-chip" href={r.href} download title={`${r.w}×${r.h}`}>JPG · {r.w}×{r.h} · {size(bytes(r.href))}</a>
+                      </span>
+                    </figcaption>
+                  </figure>
+                );
+              })}
+            </div>
+
+            <h3 className="pt-ds-h3">How they are built</h3>
+            <p className="pt-ds-p">Every scene is code in <code>app/_landing/journey/</code>, drawn live; nothing is a video or a baked model.</p>
+            <ul className="pt-ds-facts">
+              <li><b>Pipeline</b><span>One WebGL renderer and <code>SceneManager</code>. Each scene renders to a half-float target with 4× MSAA; neighbouring bands crossfade; a bright pass and two blur passes make the bloom; the present pass applies ACES, sRGB and grain and writes coverage to alpha, so the canvas is transparent over the violet field (Paper Shaders <code>GrainGradient</code>). On this page three.js loads only when the viewer below is turned on.</span></li>
+              <li><b>Satellite</b><span>Landing, bands 1 and 2 (&ldquo;{LINES[0]}&rdquo;, &ldquo;{LINES[1]}&rdquo;). An isometric CAD wireframe, platinum edges over dark fills: a multi-module bus, trussed solar wings, a high-gain dish, antennae and a gridded ion engine. Scrolling freezes the spin, turns the engine to the camera and dollies in, and the engine lights: violet grid, chamber glow, plume. Follows the mouse.</span></li>
+              <li><b>Catalyst lattice</b><span>Landing, band 3 (&ldquo;{LINES[2]}&rdquo;). An open platinum crystal: dark spheres with a violet Fresnel rim, faint bonds, and bright ion streaks through the channels.</span></li>
+              <li><b>Atomic lattice</b><span>Landing, band 4 (&ldquo;{LINES[3]}&rdquo;). One hydrogen atom from a single shader on a plane: a noisy radial electron density mapped through the violet ramp, with grain in the density so the speckle is coloured. The shells breathe; the field clears to black around it.</span></li>
+              <li><b>Quark confinement</b><span>Landing, band 5 (&ldquo;{LINES[4]}&rdquo;). A 2D physics simulation, head-on: quarks and antiquarks as glossy balls marked u and d, bound by gluon springs into baryons and mesons. A click injects a quark&ndash;antiquark pair; a pair that meets annihilates.</span></li>
+              <li><b>Planck foam and cube</b><span>Landing, band 6 (&ldquo;{LINES[5]}&rdquo;, &ldquo;{LINES[6]}&rdquo;). A 2D foam lattice coarsens to one square, which becomes the front face of a wireframe cube that then turns. An orthographic camera keeps the hand-off seamless.</span></li>
+              <li><b>Launch tower</b><span>The sign-in screen. Raw WebGL2, no three.js: a CAD-wireframe tower and stack with PLATINUM stencilled upright on the booster, over one exhaust cloud of 320 puffs rolling on a vortex ring. It lifts off on sign-in. Capped at 30 fps; without float render targets it is skipped.</span></li>
+              <li><b>Voxel art</b><span>Features, use cases and the 404. Flat SVG from <code>app/_landing/feature-art.tsx</code>, true isometric cubes in the <code>--vox-*</code> tones; no WebGL.</span></li>
+            </ul>
+
+            <h3 className="pt-ds-h3">Live</h3>
+            <SceneViewer choices={viewerChoices} />
+            <ul className="pt-ds-rules">
+              <li>The scenes are decoration. A browser without WebGL gets the render, never an error.</li>
+              <li>Reduce motion holds every scene still. It moves only with the scroll, or with Depth here.</li>
+              <li>The light theme shows the scenes inverted, as engraving on paper. The launch tower stays dark.</li>
+              <li>The field is violet and so is the glow. Words on a scene are platinum, never violet.</li>
+            </ul>
           </Section>
 
           {/* ── VOICE ── */}

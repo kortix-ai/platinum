@@ -3305,7 +3305,7 @@ export async function run(sql: postgres.Sql, cfg: Config, deps: RunDeps): Promis
   );
   if (!cfg.webhookUrl) {
     console.log(`[alert-cron] ${alerts.length} alert(s) (${payload.severity}):`);
-    console.log(JSON.stringify(payload, null, 2));
+    console.log(`[alert-cron] payload ${JSON.stringify(payload)}`); // one line: indented JSON was one log event per line
     // Platinum runs Better Stack, not a Slack webhook. With no webhook set, the
     // alerts go where every other Platinum error already goes — same DSN, same
     // dashboard — instead of requiring a second integration nobody maintains.
@@ -3328,7 +3328,7 @@ export async function run(sql: postgres.Sql, cfg: Config, deps: RunDeps): Promis
   // multi-day transfer/S3 bleeds paged nobody. The journal is the floor: a
   // dead webhook must degrade alerting to "logged", never to "lost".
   console.log(`[alert-cron] ${alerts.length} alert(s) (${payload.severity}):`);
-  console.log(JSON.stringify(payload, null, 2));
+  console.log(`[alert-cron] payload ${JSON.stringify(payload)}`); // one line: indented JSON was one log event per line
   try {
     await deps.post(cfg.webhookUrl, payload);
     console.log(`[alert-cron] delivered ${alerts.length} alert(s) (${payload.severity})`);
@@ -3361,7 +3361,7 @@ async function emitConfigFailure(cfg: Config, detail: string): Promise<void> {
   const payload = formatPayload([dbUnreachableAlert(detail)], os.hostname(), new Date().toISOString(), alertRegion().region);
   if (!cfg.webhookUrl) {
     console.error('[alert-cron] PT_ALERT_WEBHOOK_URL unset — findings (dry-run):');
-    console.error(JSON.stringify(payload, null, 2));
+    console.error(`[alert-cron] payload ${JSON.stringify(payload)}`);
     return;
   }
   try { await postAlerts(cfg.webhookUrl, payload); }

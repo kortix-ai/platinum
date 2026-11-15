@@ -126,7 +126,21 @@ func (e *guestFSJailError) Unwrap() error { return e.err }
 
 // Seams for the tests.
 var (
-	guestFSAsRoot    = func() bool { return os.Geteuid() == 0 }
+	guestFSAsRoot = func() bool { return os.Geteuid() == 0 }
+	// guestFSOwnerOf is the owner of the file path names (following a link), and
+	// whether it is a regular file; ok false when it cannot be read.
+	guestFSOwnerOf = func(path string) (uid, gid int, regular, ok bool) {
+		fi, err := os.Stat(path)
+		if err != nil {
+			return 0, 0, false, false
+		}
+		st, isSys := fi.Sys().(*syscall.Stat_t)
+		if !isSys {
+			return 0, 0, false, false
+		}
+		return int(st.Uid), int(st.Gid), fi.Mode().IsRegular(), true
+	}
+	guestFSChown     = os.Chown
 	guestFSRunJailed = func(t guestFSTool, bin string) ([]byte, error) { return t.jailed(bin) }
 	// guestFSRunHook, when set, runs every e2fsprogs tool in its place.
 	guestFSRunHook func(t guestFSTool) ([]byte, error)
@@ -149,6 +163,7 @@ func (t guestFSTool) combinedOutput() ([]byte, error) {
 	if err != nil {
 		return t.direct() // fails exactly as it always did: nothing ran, nothing to jail
 	}
+	t.reclaimForJail()
 	out, err := guestFSRunJailed(t, bin)
 	var je *guestFSJailError
 	if !errors.As(err, &je) {
@@ -156,6 +171,36 @@ func (t guestFSTool) combinedOutput() ([]byte, error) {
 	}
 	noteGuestFSJailFailure(t.Argv[0], je)
 	return nil, err
+}
+
+// reclaimForJail gives the files the jailed tool opens back to root. The jail is
+// root with an EMPTY capability set, so DAC applies to it in full: on a file
+// another uid owns it is "other". Under PT_CH_UID every launched rootfs is
+// platinum-vmm 0644 (chownJailForCH), so a jailed tool that WRITES one failed
+// with EACCES. Prod 2026-11-15 11:34:50 on .121 (317 of 318 rootfs files there
+// platinum-vmm 0644): a cell recreated under its own id cloned onto the kept
+// rootfs, whose inode kept that owner, and its grow died with "resize2fs: open:
+// Permission denied while opening .../rootfs.ext4" (failed_start, created again
+// 100 s later). The same holds for a stopped /resize's grow and the cold-boot
+// repair. The agent holds CAP_CHOWN outside the jail, and every launch hands
+// the jail back to the CH user, so taking the file back is metadata only and
+// lasts until the next launch. A file the agent cannot stat or chown is left as
+// it is; the tool then fails as it would have.
+func (t guestFSTool) reclaimForJail() {
+	paths := append([]string{t.Image}, t.Reads...)
+	paths = append(paths, t.Writes...)
+	for _, p := range paths {
+		if p == "" {
+			continue
+		}
+		uid, gid, regular, ok := guestFSOwnerOf(p)
+		if !ok || !regular || (uid == 0 && gid == 0) {
+			continue
+		}
+		if err := guestFSChown(p, 0, 0); err != nil {
+			log.Printf("[guestfs] %s is %d:%d and could not be given back to root for %s: %v", p, uid, gid, filepath.Base(t.Argv[0]), err)
+		}
+	}
 }
 
 // direct is the run as it was before the jail.

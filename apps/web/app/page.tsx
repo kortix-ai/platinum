@@ -19,6 +19,9 @@ import Faq, { FAQ_ITEMS } from './_landing/faq';
 import { highlight } from './_landing/highlight';
 import { SNIPPETS, type Tab } from './_landing/snippets';
 import { SITE_ORIGIN } from '@/lib/site';
+import type { Metadata } from 'next';
+
+export const metadata: Metadata = { alternates: { canonical: '/' } };
 
 export default async function Home() {
   // Shiki runs server-side; the client gets pre-rendered token HTML only.
@@ -267,7 +270,7 @@ export default async function Home() {
               <a key={c.k} href={c.href} className="group block p-6 pt-frame-r pt-frame-b" style={{ background: 'var(--pt-950)' }}>
                 <div className="pt-label mb-4" style={{ fontSize: 9.5 }}>{c.k}</div>
                 <div className="text-[15px] mb-6" style={{ color: 'var(--pt-100)' }}>{c.t}</div>
-                <div className="text-[12px] flex items-center gap-1.5" style={{ color: 'var(--pt-300)' }}>{c.cta}<span className="transition-transform group-hover:translate-x-1">→</span></div>
+                <div className="text-[12px] flex items-center gap-1.5" style={{ color: 'var(--pt-300)' }}>{c.cta}<span aria-hidden>→</span></div>
               </a>
             ))}
           </div>

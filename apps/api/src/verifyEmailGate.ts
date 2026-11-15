@@ -7,7 +7,9 @@
 // public (preAuthGate is log-only, and enforcing it would also refuse
 // legitimate high-rate traffic such as process stdin). And for POST
 // /api/auth/reset-password, where a reset token is spent: its body names no
-// address, so it is held per IP only, at the sign-in IP rate. (sign-in/email
+// address, so it is held per IP only, at the sign-in IP rate. The same for
+// POST /api/auth/change-password and /api/auth/delete-user, which verify the
+// current password behind a session. (sign-in/email
 // is the only password sign-in route this config serves; /sign-in/social only
 // starts a provider redirect.)
 //
@@ -43,6 +45,10 @@ export const RESET_SEND_PATH = '/api/auth/request-password-reset';
 export const SIGN_IN_PATH = '/api/auth/sign-in/email';
 export const SIGN_UP_PATH = '/api/auth/sign-up/email';
 export const RESET_PATH = '/api/auth/reset-password';
+// Both take the account's current password with a session: each attempt is an
+// argon2 verify, a guess for whoever holds a stolen session or bearer token.
+export const CHANGE_PASSWORD_PATH = '/api/auth/change-password';
+export const DELETE_USER_PATH = '/api/auth/delete-user';
 
 // Rates. A human who did not get the mail resends once, waits, maybe twice
 // more: 3/hour per address covers that with nothing left over for a flood, and
@@ -78,6 +84,11 @@ const GATED = new Map<string, Gate>([
   [SIGN_IN_PATH,     { bucket: 'signin', reason: 'sign_in', what: 'sign-in attempts', ...ATTEMPT_RATES.signIn }],
   [SIGN_UP_PATH,     { bucket: 'signup', reason: 'sign_up', what: 'sign-up attempts', ...ATTEMPT_RATES.signUp, fold: true }],
   [RESET_PATH,       { bucket: 'pwreset', reason: 'password_reset_use', what: 'password reset attempts', email: ATTEMPT_RATES.signIn.email, ip: ATTEMPT_RATES.signIn.ip }],
+  // No address in either body, so like RESET_PATH they are held per IP, at the
+  // sign-in IP rate: far above a person changing a password or closing an
+  // account, far below a guessing run.
+  [CHANGE_PASSWORD_PATH, { bucket: 'chpw', reason: 'change_password', what: 'password change attempts', email: ATTEMPT_RATES.signIn.email, ip: ATTEMPT_RATES.signIn.ip }],
+  [DELETE_USER_PATH,     { bucket: 'deluser', reason: 'delete_user', what: 'account deletion attempts', email: ATTEMPT_RATES.signIn.email, ip: ATTEMPT_RATES.signIn.ip }],
 ]);
 
 // Ceiling on what the address peek will buffer. Well above any legitimate

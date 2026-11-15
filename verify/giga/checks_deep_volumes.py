@@ -1031,6 +1031,16 @@ def _host_log(ctx, sid, since, grep):
                       timeout=90, ctx=ctx, sid=sid)
 
 
+def stored_by_commit(log_text):
+    """{commit: (new, dedup)} from the host's stored lines in log_text (the last line per commit wins)."""
+    out = {}
+    for line in (log_text or "").splitlines():
+        m = STORED_LINE.search(line)
+        if m:
+            out[m.group(1)] = (int(m.group(2)), int(m.group(3)))
+    return out
+
+
 def _stored(ctx, sid, since, commit, timeout=240):
     """(new chunks, deduped chunks) of one mount commit, from the host's stored line."""
     seen = {}
@@ -1080,6 +1090,17 @@ def _catalog_cache_same_bytes(ctx, va, vb, tpl):
     want = ctx.exec(sid, "head -c 24M /dev/urandom > /a/blob && sha256sum /a/blob | cut -d' ' -f1", timeout_ms=120000)[0].strip()
     ca = sandbox_commit(ctx, sid, ma["id"])["commit_id"]
     new_a, dedup_a = _stored(ctx, sid, since, ca)
+    if new_a < 64:
+        # A sync of the mount between the write and this save can store most of the bytes itself, leaving this
+        # save little that is new (37c92f358 gate 2026-11-14: new=41 dedup=41 here, then 680 deduped by the
+        # second save). Every save of the fresh volume since the write counts as the first save's chunks.
+        hist = (ctx.req("GET", f"/v1/volumes/{va}/commits?limit=20")[1] or {}).get("commits") or []
+        ids = {c.get("id") for c in hist} - {ca}
+        earlier = {c: v for c, v in stored_by_commit(_host_log(ctx, sid, since, "commit vc_")).items() if c in ids}
+        if earlier:
+            ctx.note(f"earlier saves of /a since the write: {earlier}")
+            new_a += sum(n for n, _ in earlier.values())
+            dedup_a += sum(d for _, d in earlier.values())
     time.sleep(3)  # the save's reports to the catalog (which fill the host's cache) run just behind its stored line
     ctx.exec(sid, "cp /a/blob /b/blob && sync", timeout_ms=120000)
     cb = sandbox_commit(ctx, sid, mb["id"])["commit_id"]

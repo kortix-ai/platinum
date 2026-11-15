@@ -38,13 +38,16 @@ import { auditRaw } from '../audit';
 import { grantTrialCredits } from '../credits';
 import { signupsPaused } from '../config';
 import { clientIp } from '../rateLimit';
-import { OAUTH_REGISTER_PATH, oauthRegisterAdmit, wildcardRedirectUri } from '../oauthRegisterLimit';
+import {
+  OAUTH_CLIENT_CAPS, OAUTH_CLIENT_WRITE_PATHS, OAUTH_REGISTER_PATH,
+  oauthClientMetadataRefusal, oauthRegisterAdmit, wildcardRedirectUri,
+} from '../oauthRegisterLimit';
 import { brakeShed, spreadRetryAfterSeconds } from '../sheddingBrake';
 import { maybeEvaluateOrg, grantEmailMilestone } from '../tierUpgrade';
 import { sendEmail, appBaseUrl } from '../email/client';
 import { renderVerifyEmail } from '../email/templates/verify';
 import { renderResetPasswordEmail } from '../email/templates/reset';
-import { INVITE_TTL_MS } from '../invites';
+import { INVITE_TTL_MS, takeInviteSend } from '../invites';
 import {
   OAUTH_SUPPORTED_SCOPES,
   oauthIssuer,
@@ -163,6 +166,32 @@ function assertNoReservedOrgMetadata(md: unknown): void {
   for (const key of RESERVED_ORG_METADATA_KEYS) {
     if (key in o) {
       throw new APIError('BAD_REQUEST', { message: `organization metadata key "${key}" is reserved` });
+    }
+  }
+}
+
+// Field caps on the better-auth org routes (/organization/create, /update),
+// which otherwise stored name, slug, logo and metadata of any size up to the
+// 1 MiB /api/auth body cap, and every member's sidebar, /me and invite email
+// then carried them. The name cap is the one POST /v1/auth/orgs already uses
+// and the dashboard's rename field enforces (maxLength 80). No client sets a
+// logo (the dashboard has no org logo upload), so 2048 is a URL's room, not a
+// data: image's. Prod (2026-11-15): longest name 36, no logos, metadata 62 B.
+export const ORG_FIELD_CAPS = Object.freeze({ name: 80, slug: 80, logo: 2048, metadataBytes: 4096 });
+function assertOrgFieldCaps(org: any): void {
+  if (!org || typeof org !== 'object') return;
+  const C = ORG_FIELD_CAPS;
+  for (const field of ['name', 'slug', 'logo'] as const) {
+    const v = org[field];
+    if (typeof v === 'string' && v.length > C[field]) {
+      throw new APIError('BAD_REQUEST', { message: `organization ${field} must be at most ${C[field]} characters` });
+    }
+  }
+  if (org.metadata !== undefined && org.metadata !== null) {
+    let bytes = 0;
+    try { bytes = Buffer.byteLength(JSON.stringify(org.metadata) ?? '', 'utf8'); } catch { bytes = Infinity; }
+    if (bytes > C.metadataBytes) {
+      throw new APIError('BAD_REQUEST', { message: `organization metadata must be at most ${C.metadataBytes} bytes as JSON` });
     }
   }
 }
@@ -290,9 +319,18 @@ async function oauthOrganizationForSession(
   return membership.organizationId;
 }
 
+export const AUTH_DISABLED_PATHS = ['/verify-password'];
+
 export const auth = betterAuth({
   baseURL: BASE_URL,
   secret: SECRET,
+  // POST /verify-password answers "is this the session user's password" with
+  // nothing limiting it: an unthrottled password oracle for anyone holding a
+  // session or bearer token. Nothing calls it (apps/web, packages, verify), so
+  // the HTTP router answers 404 for it, every URL form the router would match
+  // included (better-auth normalizes the path before this check). The in-process
+  // auth.api.verifyPassword stays available.
+  disabledPaths: AUTH_DISABLED_PATHS,
   // A function, not the array: a request coming FROM a sandbox preview gets
   // the list without its wildcards, so `https://*.platinum.dev` cannot admit
   // tenant code as the dashboard (M4, sandboxOrigins.ts). Every other request
@@ -649,6 +687,31 @@ export const auth = betterAuth({
             code: 'rate_limited',
             message: 'too many client registrations, try again shortly',
           }, { 'retry-after': String(spreadRetryAfterSeconds(verdict.retryAfterS)) });
+        }
+      }
+      // Size caps on client metadata (oauthRegisterLimit.ts): better-auth's
+      // schema bounds no field, so a registration could store up to the 1 MiB
+      // body cap for every consent screen to render. After the limiter, so an
+      // oversized flood still spends its IP's tokens. In-process calls too.
+      if (OAUTH_CLIENT_WRITE_PATHS.has(ctx.path)) {
+        const declared = Number(ctx.request?.headers.get('content-length') ?? NaN);
+        const refusal = oauthClientMetadataRefusal(ctx.body, Number.isFinite(declared) ? declared : undefined);
+        if (refusal?.status === 413) {
+          // The shape of the /api/auth body cap (auth/bodyLimit.ts), at a lower line.
+          throw new APIError('PAYLOAD_TOO_LARGE', {
+            error: 'request body too large',
+            code: 'payload_too_large',
+            max_bytes: OAUTH_CLIENT_CAPS.bodyBytes,
+            message: refusal.description,
+          });
+        }
+        if (refusal) {
+          // RFC 7591 §3.2.2, the shape of the wildcard refusal below.
+          throw new APIError('BAD_REQUEST', {
+            error: 'invalid_client_metadata',
+            error_description: refusal.description,
+            message: refusal.description,
+          });
         }
       }
       // better-auth's SafeUrlSchema already refuses javascript:/data:/vbscript:,
@@ -1129,8 +1192,12 @@ export const auth = betterAuth({
         // undefined and fails OPEN. Never return { data } from here either:
         // crud-org re-merges ctx.body over it, re-adding fields the route
         // deliberately stripped. Throw.
-        beforeCreateOrganization: async ({ organization }) => { assertNoReservedOrgMetadata(organization?.metadata); },
+        beforeCreateOrganization: async ({ organization }) => {
+          assertOrgFieldCaps(organization);
+          assertNoReservedOrgMetadata(organization?.metadata);
+        },
         beforeUpdateOrganization: async ({ organization, member }: any) => {
+          assertOrgFieldCaps(organization);
           assertNoReservedOrgMetadata(organization?.metadata);
           // A soft-deleted org may not be renamed or re-tagged. /api/auth/* is
           // mounted before the /v1 middleware that carries the write gate, so
@@ -1147,7 +1214,24 @@ export const auth = betterAuth({
         // crud-invites.mjs merges `data` over the invitation it is about to
         // create and the org adapter creates it with forceAllowId, so this id
         // is the row's id. Nothing else is returned, so nothing else changes.
-        beforeCreateInvitation: async () => ({ data: { id: `inv_${ulid()}` } }),
+        //
+        // The send budgets too (invites.ts takeInviteSend): this route never
+        // passes createInvite, so per mailbox, per inviter and per org were
+        // unbounded here while /v1 held them. Same 429 code as the /v1 route.
+        // Only a NEW invitation reaches this hook (a duplicate is refused and a
+        // `resend` returns before it), as on /v1, and /v1 never calls into
+        // better-auth (createInvite inserts the row itself), so nothing is
+        // charged twice.
+        beforeCreateInvitation: async ({ invitation, inviter, organization }: any) => {
+          const sent = takeInviteSend(String(organization?.id), String(inviter?.id), String(invitation?.email ?? ''));
+          if (!sent.ok) {
+            throw new APIError('TOO_MANY_REQUESTS', {
+              message: 'too many invitations sent, try again later',
+              code: 'invite_rate_limited',
+            }, { 'retry-after': String(sent.retryAfterS) });
+          }
+          return { data: { id: `inv_${ulid()}` } };
+        },
         // Revoke the removed member's keys and sessions in this org and tell
         // every process, as DELETE /v1/auth/orgs/members/:userId does
         // (auth/departedMember.ts). /organization/leave has no hook; the after

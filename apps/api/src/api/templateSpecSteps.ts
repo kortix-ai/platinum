@@ -1,5 +1,13 @@
 import { z } from 'zod';
 
+// ready_cmd and entrypoint of a template spec (from-image, from-spec,
+// from-build, PATCH, and the inline `image` spec on sandbox create). They are
+// stored on the template row, copied into every sandbox created from it, and
+// run by the guest; they had no bound at all. The longest on prod is 914
+// characters (entrypoint) and 41 (ready_cmd).
+export const TEMPLATE_CMD_MAX = 16_384;
+export const templateCmd = z.string().max(TEMPLATE_CMD_MAX, `at most ${TEMPLATE_CMD_MAX} characters`);
+
 // The step list of POST /v1/templates/from-spec and of an inline `image` spec on
 // sandbox create. Every step names its kind in `op`; the host renders exactly
 // these (hosts/host-agent templates.go specToDockerfile). Anything else is

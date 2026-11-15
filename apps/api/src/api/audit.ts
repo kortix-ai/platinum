@@ -105,6 +105,17 @@ function intParam(raw: string | undefined, def: number, lo: number, hi: number):
   return Number.isFinite(n) ? Math.min(Math.max(n, lo), hi) : def;
 }
 
+// Search input. `q` is a substring match over every action and resource id the
+// org has, so its length is bounded; `action` is a prefix. Both are LIKE
+// patterns built from caller text, so `%`, `_` and the escape character itself
+// are escaped (Postgres' default LIKE escape is the backslash, as in
+// vol/service.ts): `?action=%` no longer matches every row, and `?q=key_1`
+// still finds the literal key id key_1.
+export const AUDIT_Q_MAX = 100;
+export function likeEscape(s: string): string {
+  return s.replace(/[\\%_]/g, (m) => `\\${m}`);
+}
+
 export const auditRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
 
   .get('/', async (c) => {
@@ -120,9 +131,12 @@ export const auditRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const status = (c.req.query('status') ?? '').trim();
     const since  = c.req.query('since');
     const until  = c.req.query('until');
+    if (q.length > AUDIT_Q_MAX) {
+      return c.json({ error: `q must be at most ${AUDIT_Q_MAX} characters`, code: 'bad_request' }, 400);
+    }
 
     const conds = [eq(auditEvents.orgId, auth.orgId)];
-    if (action) conds.push(like(auditEvents.action, `${action}%`));
+    if (action) conds.push(like(auditEvents.action, `${likeEscape(action)}%`));
     if (actor)  conds.push(eq(auditEvents.actorUserId, actor));
     // Status filter. Legacy + system rows have status NULL but render as 'ok'
     // (see the dashboard's `r.status || 'ok'`), so filtering 'ok' must ALSO
@@ -142,9 +156,10 @@ export const auditRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       if (!Number.isNaN(d.getTime())) conds.push(lte(auditEvents.createdAt, d));
     }
     if (q) {
+      const contains = `%${likeEscape(q)}%`;
       conds.push(or(
-        sql`lower(${auditEvents.action}) LIKE ${'%' + q + '%'}`,
-        sql`lower(coalesce(${auditEvents.resourceId}, '')) LIKE ${'%' + q + '%'}`,
+        sql`lower(${auditEvents.action}) LIKE ${contains}`,
+        sql`lower(coalesce(${auditEvents.resourceId}, '')) LIKE ${contains}`,
       )!);
     }
     const where = and(...conds);

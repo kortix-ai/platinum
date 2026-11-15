@@ -18,7 +18,7 @@ import { test, expect, describe, beforeEach } from 'bun:test';
 // suite passed alone and failed in the full run. Re-assert per test and clear
 // the memo so the value below wins regardless of collection order.
 process.env.PT_DASHBOARD_ORIGINS = 'https://platinum.dev';
-const { verifyEmailSendGate, verifySendTargetEmail, PER_EMAIL, PER_IP, VERIFY_SEND_PATH, RESET_SEND_PATH, SIGN_IN_PATH, SIGN_UP_PATH, RESET_PATH, ATTEMPT_RATES, MAX_PEEK_BYTES } =
+const { verifyEmailSendGate, verifySendTargetEmail, PER_EMAIL, PER_IP, VERIFY_SEND_PATH, RESET_SEND_PATH, SIGN_IN_PATH, SIGN_UP_PATH, RESET_PATH, CHANGE_PASSWORD_PATH, DELETE_USER_PATH, ATTEMPT_RATES, MAX_PEEK_BYTES } =
   await import('./verifyEmailGate');
 const { __resetDashboardOriginsForTests } = await import('./dashboardOrigins');
 
@@ -336,5 +336,48 @@ describe('sign-in and sign-up attempts', () => {
     const addr = 'mixed@example.com';
     for (let i = 0; i < ATTEMPT_RATES.signIn.email.burst; i++) await call(post(addr, { path: SIGN_IN_PATH }), T0);
     expect(await call(post(addr), T0)).toBeNull();
+  });
+});
+
+// change-password and delete-user verify the current password behind a session:
+// each try is an argon2 verify and a guess for whoever holds a stolen session or
+// bearer. Neither body names an address, so like reset-password they are held
+// per IP at the sign-in IP rate, which no person changing a password or closing
+// an account ever reaches.
+describe('password-checking session routes', () => {
+  const cases = [
+    [CHANGE_PASSWORD_PATH, { currentPassword: 'old-password-1', newPassword: 'new-password-1', revokeOtherSessions: true }, 'password change attempts'],
+    [DELETE_USER_PATH, { password: 'old-password-1' }, 'account deletion attempts'],
+  ] as const;
+  for (const [path, body, what] of cases) {
+    test(`${path} is held per IP at the sign-in IP rate`, async () => {
+      const ip = path === CHANGE_PASSWORD_PATH ? '198.51.100.120' : '198.51.100.121';
+      const req = () => post(undefined, { ip, path, body: JSON.stringify(body) });
+      for (let i = 0; i < ATTEMPT_RATES.signIn.ip.burst; i++) expect(await call(req(), T0)).toBeNull();
+      const r = await call(req(), T0);
+      expect(r?.status).toBe(429);
+      const j = (await r!.json()) as { error: string; code: string };
+      expect(j.code).toBe('rate_limited');
+      expect(j.error).toContain(what);
+      // Another IP, and the same IP once a token has refilled, go through.
+      expect(await call(post(undefined, { ip: '198.51.100.122', path, body: JSON.stringify(body) }), T0)).toBeNull();
+      expect(await call(req(), T0 + 11_000)).toBeNull();
+    });
+
+    test(`${path}: a person's handful of tries never trips it`, async () => {
+      const ip = path === CHANGE_PASSWORD_PATH ? '198.51.100.123' : '198.51.100.124';
+      for (let i = 0; i < 5; i++) {
+        expect(await call(post(undefined, { ip, path, body: JSON.stringify(body) }), T0 + i * 2000)).toBeNull();
+      }
+    });
+  }
+
+  test('they do not share a bucket with sign-in or with each other', async () => {
+    const ip = '198.51.100.125';
+    for (let i = 0; i <= ATTEMPT_RATES.signIn.ip.burst; i++) {
+      await call(post(undefined, { ip, path: CHANGE_PASSWORD_PATH, body: '{}' }), T0);
+    }
+    expect(await call(post(undefined, { ip, path: DELETE_USER_PATH, body: '{}' }), T0)).toBeNull();
+    expect(await call(post('someone@example.com', { ip, path: SIGN_IN_PATH }), T0)).toBeNull();
   });
 });

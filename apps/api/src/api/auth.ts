@@ -123,6 +123,34 @@ export function isPersonalOrg(
   return new RegExp(`^${local.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}-[a-z0-9]{6}$`).test(slug);
 }
 
+// API key mint bounds (POST /api-keys). Prod (2026-11-15): at most 28 live keys
+// in any org and 3 scopes on any key, so these never meet real use; they bound
+// what one caller can make every authenticate() and key listing carry.
+export const API_KEY_SCOPES_MAX = 64;
+export const API_KEY_SCOPE_CHARS_MAX = 128;
+// The raw request list, before deduplication: generous, only so canonicalizing
+// never walks an arbitrarily long array.
+const API_KEY_SCOPES_RAW_MAX = 1024;
+export const API_KEYS_PER_ORG_DEFAULT = 200;
+
+/** Live (not revoked, not expired) keys one org may hold. PT_API_KEYS_PER_ORG_MAX
+ *  overrides; a junk, zero or negative value falls back to the default. */
+export function apiKeysPerOrgMax(): number {
+  const v = Math.floor(Number(process.env.PT_API_KEYS_PER_ORG_MAX ?? ''));
+  return Number.isFinite(v) && v > 0 ? v : API_KEYS_PER_ORG_DEFAULT;
+}
+
+/**
+ * The shape of an invitation id. Both mint paths make `inv_<ulid>` (invites.ts
+ * createInvite since the 2026-05-22 cutover; the better-auth
+ * beforeCreateInvitation hook since #1888, before which that route could not
+ * create a row), and the dashboard opens only codes matching
+ * /^inv_[A-Za-z0-9]+$/. This is that dashboard rule with the length capped at
+ * 128, so it is looser than the ulid shape and no id the dashboard can open is
+ * ever turned away by it.
+ */
+export const INVITE_ID_SHAPE = /^inv_[A-Za-z0-9]{1,124}$/;
+
 export const authRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
 
   // Public — drives the login form's signup gating + OAuth button rendering.
@@ -1052,8 +1080,15 @@ export const authRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     return c.json(p);
   })
 
+  // Public, so throttled per IP like the promo preview above: an unauthenticated
+  // id probe was otherwise a free primary-key read at any rate. An id that is not
+  // an invitation id's shape is answered as not found WITHOUT a query, with the
+  // exact body a well-formed unknown id gets, so nothing tells the two apart.
   .get('/orgs/invites/:id/preview', async (c) => {
+    const ip = clientIp(c.req.raw.headers) || 'noip';
+    if (!rateAllow(`invite-preview:ip:${ip}`, 1, 20)) return c.json({ error: 'too many requests', code: 'rate_limited' }, 429);
     const id = c.req.param('id');
+    if (!INVITE_ID_SHAPE.test(id)) return c.json({ valid: false, status: 'not_found', expired: false });
     const [inv] = await db.select().from(bauthInvitation).where(eq(bauthInvitation.id, id)).limit(1);
     if (!inv || inv.status !== 'pending' || inv.expiresAt.getTime() < Date.now()) {
       return c.json({
@@ -1247,9 +1282,22 @@ export const authRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // check and then get stored as the canonical "host:*" — a self-service
     // escalation to cluster super-admin (authenticate() promotes host:* →
     // role='admin'). Always gate on `scopes`, never on `body.scopes`.
+    // Bounded before AND after canonicalizing: the raw list so normalizeScopes
+    // never walks an arbitrarily long array, the canonical one (deduplicated)
+    // for what is stored and checked on every request. Prod: at most 3 scopes on
+    // any key; a sandbox:<id> scope is ~38 characters.
+    if (body.scopes.length > API_KEY_SCOPES_RAW_MAX) {
+      return c.json({ error: `at most ${API_KEY_SCOPES_MAX} scopes per key`, code: 'bad_scope' }, 400);
+    }
     let scopes: string[];
     try { scopes = normalizeScopes(body.scopes); }
     catch (e: any) { return c.json({ error: String(e?.message ?? e), code: 'bad_scope' }, 400); }
+    if (scopes.length > API_KEY_SCOPES_MAX) {
+      return c.json({ error: `at most ${API_KEY_SCOPES_MAX} scopes per key`, code: 'bad_scope' }, 400);
+    }
+    if (scopes.some((s) => s.length > API_KEY_SCOPE_CHARS_MAX)) {
+      return c.json({ error: `a scope may be at most ${API_KEY_SCOPE_CHARS_MAX} characters`, code: 'bad_scope' }, 400);
+    }
     // Privileged scopes ('host', 'host:*') are promoted to role='admin' in
     // authenticate() — they grant cross-tenant reach (orgScope→true) AND pass
     // the /internal/* role gate. Legit host keys are minted ONLY by the host
@@ -1270,10 +1318,32 @@ export const authRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const token = `pt_live_${pub}_${sec}`;
     const prefix = `pt_live_${pub}`;
     const hash = await sha256Hex(token);
-    await dbGlobal.insert(apiKeys).values({
-      id, orgId: auth.orgId, userId: auth.userId ?? null,
-      prefix, hash, scopes, name: body.name, expiresAt,
+    // Per-org ceiling on LIVE keys (not revoked, not expired), counted and
+    // inserted in ONE transaction under a per-org advisory lock, as POST /orgs
+    // does, so two concurrent mints cannot both see room under the cap.
+    const keyCap = apiKeysPerOrgMax();
+    const overKeyCap = await dbGlobal.transaction(async (tx) => {
+      await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtext(${'apikey-create:' + auth.orgId}))`);
+      const live = await tx.execute(sql`
+        SELECT count(*)::int AS n FROM api_keys
+         WHERE org_id = ${auth.orgId} AND revoked_at IS NULL
+           AND (expires_at IS NULL OR expires_at > now())`);
+      const used = Number((live as any[])[0]?.n ?? 0);
+      if (used >= keyCap) return { used };
+      await tx.insert(apiKeys).values({
+        id, orgId: auth.orgId, userId: auth.userId ?? null,
+        prefix, hash, scopes, name: body.name, expiresAt,
+      });
+      return null;
     });
+    if (overKeyCap) {
+      return c.json({
+        error: `This organization has ${overKeyCap.used} live API keys, the most it may hold (${keyCap}). Revoke one to mint another.`,
+        code: 'api_key_limit',
+        limit: keyCap,
+        used: overKeyCap.used,
+      }, 409);
+    }
     // Audit credential MINT — who created which key with which scopes. The most
     // sensitive self-service action (a key is a bearer credential); committed
     // before the response (sync) so issuance can never outrun its trail.

@@ -3,7 +3,7 @@ import { LegalShell } from '../_legal/legal-shell';
 import { AUTOMATION_POLICY } from '@/lib/agent-discovery';
 
 export const metadata: Metadata = {
-  title: 'Privacy Policy — Platinum',
+  title: 'Privacy Policy',   // layout.tsx template: "Privacy Policy — Platinum"
   description: 'How Platinum collects, uses, and protects your information.',
   alternates: { canonical: '/privacy' },
 };

@@ -1,5 +1,5 @@
 import { expect, test } from 'bun:test';
-import { forwardViaRawSocket, forwardViaRawSocketInner } from './rawHttpForward';
+import { bodyAbortReason, forwardViaRawSocket, forwardViaRawSocketInner } from './rawHttpForward';
 import { edgeTransportDiagnostics } from './transportAdmission';
 
 function patternedStream(total: number, chunkSize = 64 * 1024) {
@@ -259,4 +259,13 @@ test('an interim 100 Continue is skipped and the final response is served', asyn
     await Bun.sleep(30);
     expect(c.n).toBe(1);
   } finally { g.stop(); }
+});
+
+// Bun.serve prints a streamed body's error itself; an Error prints a source excerpt (nine log lines).
+test('a response body is aborted with one tagged line naming the upstream', () => {
+  for (const r of [new Error('upstream-truncated-chunked-body'), 'upstream socket\nclosed']) {
+    const line = bodyAbortReason('edge', r, '10.0.0.7:8080');
+    expect(line).not.toContain('\n');
+    expect(line).toMatch(/^\[edge\] response body aborted: upstream.* \(upstream 10\.0\.0\.7:8080\)$/);
+  }
 });

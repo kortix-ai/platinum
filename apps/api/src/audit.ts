@@ -75,10 +75,30 @@ function ensureTimer() {
 // the batch (up to 499 unrelated rows) — an unauthenticated attacker can force
 // this via a NUL in a failed-login email. Strip NUL at the boundary.
 const stripNul = (s: string) => (s.indexOf('\0') === -1 ? s : s.replace(/\0/g, ''));
-function sanitizeMeta(m: Record<string, unknown> | undefined): Record<string, unknown> {
+
+// Largest metadata one audit row stores, as UTF-8 JSON. Prod's largest over a
+// day was 1,394 B; a caller-sized value (a key list, a long name) has no other
+// bound, and every row is buffered in process and shipped to the global DB.
+export const AUDIT_META_MAX_BYTES = 16 * 1024;
+const AUDIT_META_SUMMARY_KEYS = 20;
+const AUDIT_META_SUMMARY_KEY_CHARS = 128;
+
+export function sanitizeMeta(m: Record<string, unknown> | undefined): Record<string, unknown> {
   if (!m) return {};
   try {
-    return JSON.parse(JSON.stringify(m, (_k, v) => (typeof v === 'string' ? stripNul(v) : v)));
+    const json = JSON.stringify(m, (_k, v) => (typeof v === 'string' ? stripNul(v) : v));
+    const bytes = Buffer.byteLength(json, 'utf8');
+    if (bytes <= AUDIT_META_MAX_BYTES) return JSON.parse(json);
+    // Over the cap: say so and keep the shape, never the contents. Keys are
+    // trimmed too (one key can be as large as the value it names), and the
+    // impersonation stamp audit() adds survives: it is who acted, not payload.
+    const summary: Record<string, unknown> = {
+      truncated: true,
+      bytes,
+      keys: Object.keys(m).slice(0, AUDIT_META_SUMMARY_KEYS).map((k) => stripNul(k).slice(0, AUDIT_META_SUMMARY_KEY_CHARS)),
+    };
+    if (typeof m.impersonated_by === 'string') summary.impersonated_by = stripNul(m.impersonated_by).slice(0, AUDIT_META_SUMMARY_KEY_CHARS);
+    return summary;
   } catch { return {}; }
 }
 
