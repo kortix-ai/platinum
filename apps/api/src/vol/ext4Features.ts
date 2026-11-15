@@ -42,17 +42,22 @@ async function writerOf(mountId: string): Promise<{ volumeId: string; sandboxId:
   return m ? { volumeId: m.volume_id, sandboxId: m.sandbox_id ?? null, hostId: m.host_id ?? null } : null;
 }
 
-// Postgres' undefined_table: a control plane running before its migration.
-const isMissingTable = (e: unknown) => (e as { code?: string })?.code === '42P01' || /volume_ext4_features" does not exist/.test(String((e as Error)?.message));
+// Postgres' undefined_table for this table alone: a control plane running
+// before its migration. Any other missing relation is an error as before.
+const isMissingTable = (e: unknown) => {
+  const x = e as { code?: string; message?: string; cause?: { code?: string; message?: string } };
+  return [x, x?.cause].some((y) => y?.code === '42P01' && /"volume_ext4_features"/.test(String(y?.message)));
+};
 
 /**
  * Records a host's report of the unhandled ext4 features its writer's image
  * carries (none: it carries none, or no longer does). Only from the host that
  * serves the mount or replica. The writer's row is written only when its set
  * changes, and removed when it is empty.
- * 'bad': not a report; 'denied': not this host's writer.
+ * 'bad': not a report; 'denied': not this host's writer; 'not_stored': the
+ * table is not there yet (the host asks again after its backoff).
  */
-export async function recordExt4Features(hostId: string, mountId: string, raw: unknown): Promise<'ok' | 'bad' | 'denied'> {
+export async function recordExt4Features(hostId: string, mountId: string, raw: unknown): Promise<'ok' | 'bad' | 'denied' | 'not_stored'> {
   const b = Body.safeParse(raw);
   if (!b.success) return 'bad';
   const w = await writerOf(mountId);
@@ -71,7 +76,8 @@ export async function recordExt4Features(hostId: string, mountId: string, raw: u
       RETURNING mount_id`) as unknown as Array<{ mount_id: string }>;
     if (rows.length) console.warn(`[vol] volume ${w.volumeId} (writer ${mountId}) carries ext4 ${features.join(', ')}, which the host does not handle (host ${hostId})`);
   } catch (e) {
-    if (!isMissingTable(e)) throw e;
+    if (isMissingTable(e)) return 'not_stored';
+    throw e;
   }
   return 'ok';
 }
@@ -128,7 +134,7 @@ export function ext4Notices(reports: Ext4Report[]): Ext4Notice[] {
     const rs = reports.filter((r) => r.features.some((f) => f !== 'fast_commit'));
     out.push({
       code: 'ext4_files_api_refused', severity: 'degraded', mounts: rs.map((r) => r.mountId), at: newest(rs),
-      message: `the volume's ext4 has ${files.join(', ')} on (turned on inside the guest, ${seen(rs)}): its blocks are saved as before, but the host cannot handle that format (${files.map((f) => FILES_COST[f]).join('; ')}), so reads of the files it changes, writes and uploads through the files API, and drive merges are refused with 409 ext4_feature_unsupported. Copy the data to a volume made without ${files.length === 1 ? 'it' : 'them'} to use the files API on it`,
+      message: `the volume's ext4 has ${files.join(', ')} on (turned on inside the guest, ${seen(rs)}): its blocks are saved as before, but the host cannot handle that format (${files.map((f) => FILES_COST[f]).join('; ')}), so reads of the files it changes, writes and uploads through the files API, and drive merges are refused with 409 ext4_feature_unsupported, and changes inside encrypted or case-folded folders are not passed to the volume's other mounts. Copy the data to a volume made without ${files.length === 1 ? 'it' : 'them'} to use the files API on it`,
     });
   }
   return out;

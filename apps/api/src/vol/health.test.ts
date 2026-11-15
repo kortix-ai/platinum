@@ -1,8 +1,13 @@
 // judgeHealth: every verdict GET /v1/volumes/:v/health can give, from facts
 // alone. The database side (what gatherHealth reads, and that it writes
 // nothing) is health.int.test.ts.
-import { describe, expect, test } from 'bun:test';
-import { HEALTH_LIMITS, intentKind, judgeHealth, lockView, serializeHealth, type HealthFacts, type IntentFact, type JobFact, type MountFact } from './health';
+import { describe, expect, mock, test } from 'bun:test';
+import type { HealthFacts, IntentFact, JobFact, MountFact } from './health';
+// judgeHealth needs no database: the client module is stubbed so importing
+// health.ts opens no connection (its import-time pool probe would otherwise
+// reach whatever DATABASE_URL names, or the default local Postgres).
+mock.module('../db/client', () => ({ db: {}, dbControl: {}, sql: () => [], sqlControl: () => [], url: '' }));
+const { HEALTH_LIMITS, intentKind, judgeHealth, lockView, serializeHealth } = await import('./health');
 
 const NOW = Date.parse('2026-10-26T12:00:00Z');
 const ago = (s: number) => new Date(NOW - s * 1000);

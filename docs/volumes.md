@@ -477,7 +477,7 @@ curl "$PT_API_URL/v1/volumes/data/health" -H "Authorization: Bearer $PT_TOKEN"
 | `merge_queue_stalled` | stuck | Commits wait to merge and nothing is merging them. |
 | `mount_stuck_pending` / `mount_stuck_pulling` / `mount_stuck_unmounting` | stuck | A mount, pull, or detach has not finished. |
 | `mount_unflushed` / `merge_job_parked` | degraded | Committed changes are not on the head yet. |
-| `ext4_files_api_refused` | degraded | A sandbox turned on an ext4 feature the files API cannot read or write right (`inline_data`, `encrypt` or `casefold`, with `tune2fs` or `mke2fs`). Its blocks are still saved, but reads of the files it changes, writes, uploads and drive merges answer `ext4_feature_unsupported`. Copy the data to a new volume to use the files API on it. |
+| `ext4_files_api_refused` | degraded | A sandbox turned on an ext4 feature the files API cannot read or write right (`inline_data`, `encrypt` or `casefold`, with `tune2fs` or `mke2fs`). Its blocks are still saved, but reads of the files it changes, writes, uploads and drive merges answer `ext4_feature_unsupported`, and changes inside encrypted or case-folded folders do not reach the volume's other mounts. Copy the data to a new volume to use the files API on it. |
 | `mount_stale` | notice | A writable mount is behind the head. Pull it. |
 | `ext4_fast_commit_on` | notice | A sandbox turned on ext4 `fast_commit`. Turn it off: unmount the filesystem in the sandbox and run `tune2fs -O ^fast_commit` on it. |
 

@@ -446,7 +446,7 @@ dbTest('ext4 reports and health work on a control plane that runs before its mig
   const m = await addMount(v.id, { mountedCommitId: v.head });
   await pg`ALTER TABLE volume_ext4_features RENAME TO volume_ext4_features_hidden`;
   try {
-    expect(await recordExt4Features(hostId, m, { features: ['encrypt'] })).toBe('ok');
+    expect(await recordExt4Features(hostId, m, { features: ['encrypt'] })).toBe('not_stored');
     expect(await readExt4Features(v.id, 60)).toEqual([]);
     expect((await health(v.id)).body.status).toBe('ok');
   } finally {

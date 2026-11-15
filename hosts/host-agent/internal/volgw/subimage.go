@@ -178,7 +178,7 @@ func (g *Gateway) SubImage(ctx context.Context, r SubImageReq) (*SubImageResult,
 	// copied-up blocks are stored early instead, as a merge's are.
 	s.img.SpillToStore()
 	src := volimg.NewLayered(ctx, st, r.OrgID, srcMap, 1)
-	guard, err := volimg.ImageGuardIfNeeded(ctx, st, r.OrgID, srcMap)
+	guard, err := volimg.ImageGuard(ctx, st, r.OrgID, srcMap)
 	if err != nil {
 		return nil, err
 	}
@@ -478,7 +478,7 @@ func (g *Gateway) deltaSub(ctx context.Context, r SubImageReq, sub string, maxBy
 		s.touch(rel, [16]byte{}) // gone: finish indexes it as deleted
 	}
 	src := volimg.NewLayered(ctx, st, r.OrgID, srcMap, 1)
-	guard, err := volimg.ImageGuardIfNeeded(ctx, st, r.OrgID, srcMap)
+	guard, err := volimg.ImageGuard(ctx, st, r.OrgID, srcMap)
 	if err != nil {
 		return nil, err
 	}

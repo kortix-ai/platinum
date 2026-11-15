@@ -499,6 +499,8 @@ type jobInput struct {
 	bImg    imageAt // where the content b's entries describe lives
 	sideMap *volimg.ImageMap
 	side    *volimg.Layered
+	// guard is the side image's ext4 guard: its puts are checked per inode.
+	guard *volimg.Ext4Guard
 	// sideReads are the side blocks the apply is going to read.
 	sideReads []int64
 	changes   []volimg.Change
@@ -576,13 +578,16 @@ func (g *Gateway) loadJob(ctx context.Context, s *session, job MergeJob, sub str
 	// the side is only read, and a side the files path cannot read right
 	// (a small file kept in its inode reads as zeros, a renamed case as a
 	// delete) must not be merged into it.
-	if on, err := volimg.ImageExt4Unsupported(ctx, st, s.org, in.sideMap); err != nil {
-		in.err = fmt.Errorf("side image: %w", err)
-		return in
-	} else if err := volimg.FilesRefusal(on); err != nil {
+	guard, err := volimg.ImageGuard(ctx, st, s.org, in.sideMap)
+	if err != nil {
 		in.err = fmt.Errorf("side image: %w", err)
 		return in
 	}
+	if err := volimg.FilesRefusal(guard.Features()); err != nil {
+		in.err = fmt.Errorf("side image: %w", err)
+		return in
+	}
+	in.guard = guard
 	if err := volimg.PrefetchDiff(ctx, in.b, in.m); err != nil {
 		in.err = err
 		return in
@@ -717,7 +722,7 @@ func (g *Gateway) mergeJob(ctx context.Context, s *session, view *volimg.HeadVie
 	if in.fold != nil {
 		b = foldBase{in.fold}
 	}
-	m, sideMap, side := in.m, in.sideMap, in.side
+	m, sideMap, side, guard := in.m, in.sideMap, in.side, in.guard
 	// The images B's entries live in, loaded on first use (one, unless the
 	// job is folded: then a copy's base is a later job's).
 	bases := map[string]*volimg.Layered{}
@@ -841,12 +846,21 @@ func (g *Gateway) mergeJob(ctx context.Context, s *session, view *volimg.HeadVie
 		// of the batch may have written it, in the session's own image. Its
 		// clean blocks carry their shas, so a version an earlier job shared
 		// in compares with this job's by sha, not by a read.
+		// A version the guard refuses (kept inside its inode, encrypted) is
+		// never taken as the same: it is not read by its extents here, and
+		// its put is refused (putFromSide).
 		file := func(r volimg.FileRef) (*volimg.ImageFile, error) {
 			if r.Side {
+				if err := guard.Content(r.E); err != nil {
+					return nil, err
+				}
 				return &volimg.ImageFile{Img: side, BlockSHA: sideMap.BlockSHA, Entry: r.E}, nil
 			}
 			e, err := s.fs.Stat(r.E.Path)
 			if err != nil || e.Type != volimg.TypeFile || e.Size != r.E.Size {
+				return nil, err
+			}
+			if err := volimg.LayeredGuard(s.img).Content(e); err != nil {
 				return nil, err
 			}
 			return s.imageSource(e), nil
@@ -914,7 +928,7 @@ func (g *Gateway) mergeJob(ctx context.Context, s *session, view *volimg.HeadVie
 			s.keepParent(a.Path)
 			s.keepParent(a.Dst)
 		case volimg.ActPut:
-			if err := s.putFromSide(a.Path, a.Entry, side, blockSHA, nil /* a side carrying inline_data or encrypt is refused whole (jobInput) */); err != nil {
+			if err := s.putFromSide(a.Path, a.Entry, side, blockSHA, guard); err != nil {
 				return nil, fmt.Errorf("put %s: %w", a.Path, err)
 			}
 			s.touch(a.Path, a.Entry.Vid)
@@ -1053,6 +1067,8 @@ func oneImage(l *volimg.Layered) func(*volimg.Entry) *volimg.Layered {
 // (volimg.SQLiteSame), reading each entry from the image imgOf names.
 func sqliteSame(base, side func(*volimg.Entry) *volimg.Layered, b, m volimg.SQLiteEntries) (bool, error) {
 	var total int64
+	var refused error
+	guards := map[*volimg.Layered]*volimg.Ext4Guard{}
 	files := func(imgOf func(*volimg.Entry) *volimg.Layered, e volimg.SQLiteEntries) volimg.SQLiteFiles {
 		caches := map[*volimg.Layered]*cachedImage{}
 		f := func(x *volimg.Entry) volimg.SQLiteFile {
@@ -1060,6 +1076,16 @@ func sqliteSame(base, side func(*volimg.Entry) *volimg.Layered, b, m volimg.SQLi
 				return nil
 			}
 			img := imgOf(x)
+			// Read by its extents, from the base, the side or the head: a
+			// file kept inside its inode, or encrypted, is refused.
+			g := guards[img]
+			if g == nil {
+				g = volimg.LayeredGuard(img)
+				guards[img] = g
+			}
+			if err := g.Content(x); err != nil && refused == nil {
+				refused = guardRefusal(err, x)
+			}
 			c := caches[img]
 			if c == nil {
 				c = &cachedImage{img: img, blocks: map[int64][]byte{}}
@@ -1071,6 +1097,9 @@ func sqliteSame(base, side func(*volimg.Entry) *volimg.Layered, b, m volimg.SQLi
 		return volimg.SQLiteFiles{DB: f(e.DB), WAL: f(e.WAL), Journal: f(e.Journal)}
 	}
 	bf, mf := files(base, b), files(side, m)
+	if refused != nil {
+		return false, refused
+	}
 	if total > maxSQLiteCompare {
 		return false, nil
 	}

@@ -43,36 +43,44 @@ func guardOf(img []byte) *Ext4Guard {
 
 const inlineFeature, encryptFeature = 0x8000, 0x10000
 
-// Per inode: an inline file and an encrypted one are refused, by name; a file
-// with extents, and every file of a filesystem with neither feature, is not.
-// An encrypted directory refuses its names; an inline one does not.
+// Per inode: a non-empty file without extents has its flags read whatever
+// the superblock says, and is refused when it is kept inside its inode; an
+// encrypted inode is refused (and an encrypted directory's names) on a
+// filesystem with encrypt; a case-folded directory refuses publishing on one
+// with casefold. Everything else is allowed.
 func TestExt4GuardRefusesByTheInodesOwnFlags(t *testing.T) {
-	file := &Entry{Path: "/f", Type: TypeFile, Ino: 12}
+	bare := &Entry{Path: "/f", Type: TypeFile, Ino: 12, Size: 100}
+	withExtents := &Entry{Path: "/g", Type: TypeFile, Ino: 12, Size: 100, Extents: []Extent{{Len: 100}}}
 	dir := &Entry{Path: "/d", Type: TypeDir, Ino: 12}
+	const casefoldFeature = 0x20000
 	cases := []struct {
-		name           string
-		incompat, fl   uint32
-		content, names string // "" allowed, else a word the refusal names
+		name                         string
+		incompat, fl                 uint32
+		bare, extents, names, folded string // "" allowed, else a word the refusal names
 	}{
-		{"plain filesystem, inline flag set", 0, ext4FlagInlineData, "", ""},
-		{"inline_data, an inline inode", inlineFeature, ext4FlagInlineData, "inline_data", ""},
-		{"inline_data, an extents inode", inlineFeature, 0x80000, "", ""},
-		{"encrypt, an encrypted inode", encryptFeature, ext4FlagEncrypt, "encrypt", "encrypt"},
-		{"encrypt, a plain inode", encryptFeature, 0x80000, "", ""},
+		{"no feature bit, inline flag on a file without extents", 0, ext4FlagInlineData, "inline_data", "", "", ""},
+		{"inline_data, an inline inode", inlineFeature, ext4FlagInlineData, "inline_data", "", "", ""},
+		{"inline_data, an extents inode", inlineFeature, 0x80000, "", "", "", ""},
+		{"encrypt, an encrypted inode", encryptFeature, ext4FlagEncrypt | 0x80000, "encrypt", "encrypt", "encrypt", ""},
+		{"encrypt, a plain inode", encryptFeature, 0x80000, "", "", "", ""},
+		{"no feature bit, encrypt flag", 0, ext4FlagEncrypt | 0x80000, "", "", "", ""},
+		{"casefold, a folded directory", casefoldFeature, ext4FlagCasefold | 0x80000, "", "", "", "casefold"},
+		{"no feature bit, casefold flag", 0, ext4FlagCasefold | 0x80000, "", "", "", ""},
 	}
 	for _, c := range cases {
 		g := guardOf(guardImage(c.incompat, c.fl))
 		for _, x := range []struct {
+			what string
 			got  error
 			want string
-		}{{g.Content(file), c.content}, {g.Names(dir), c.names}} {
+		}{{"bare", g.Content(bare), c.bare}, {"extents", g.Content(withExtents), c.extents}, {"names", g.Names(dir), c.names}, {"folded", g.Casefolded(dir), c.folded}} {
 			if (x.got == nil) != (x.want == "") || x.got != nil && (!errors.Is(x.got, ErrUnsupportedExt4) || !strings.Contains(x.got.Error(), x.want)) {
-				t.Errorf("%s: %v, want %q", c.name, x.got, x.want)
+				t.Errorf("%s, %s: %v, want %q", c.name, x.what, x.got, x.want)
 			}
 		}
 	}
 	var none *Ext4Guard
-	if none.Content(file) != nil || none.Names(dir) != nil || none.Encrypted(file) != nil {
+	if none.Content(bare) != nil || none.Names(dir) != nil || none.Encrypted(bare) != nil || none.Publishable(bare, dir) != nil {
 		t.Error("a nil guard refused")
 	}
 }
@@ -81,15 +89,22 @@ func TestExt4GuardRefusesByTheInodesOwnFlags(t *testing.T) {
 // inode it cannot place is refused (fail closed), never allowed.
 func TestExt4GuardFailsClosedOnHostileGeometry(t *testing.T) {
 	le32 := binary.LittleEndian.PutUint32
-	file := &Entry{Path: "/f", Type: TypeFile, Ino: 12}
+	file := &Entry{Path: "/f", Type: TypeFile, Ino: 12, Size: 100} // no extents: its inode is always read
 	for name, edit := range map[string]func(img []byte) []byte{
-		"truncated image":             func(img []byte) []byte { return img[:1500] },
-		"block size 2^20":             func(img []byte) []byte { le32(img[1024+0x18:], 10); return img },
-		"absurd inodes per group":     func(img []byte) []byte { le32(img[1024+0x28:], 1<<31); return img },
-		"inode count does not add up": func(img []byte) []byte { le32(img[1024+0x00:], 7); return img },
-		"inode size not a power of 2": func(img []byte) []byte { binary.LittleEndian.PutUint16(img[1024+0x58:], 300); return img },
-		"absurd block count":          func(img []byte) []byte { le32(img[1024+0x04:], 1<<31); return img },
-		"too few blocks per group":    func(img []byte) []byte { le32(img[1024+0x20:], 3); return img },
+		"revision 2":                       func(img []byte) []byte { le32(img[1024+0x4C:], 2); return img },
+		"1 KiB blocks, first data block 0": func(img []byte) []byte { le32(img[1024+0x14:], 0); return img },
+		"4 KiB blocks, first data block 1": func(img []byte) []byte { le32(img[1024+0x18:], 2); return img },
+		"truncated image":                  func(img []byte) []byte { return img[:1500] },
+		"block size 2^20":                  func(img []byte) []byte { le32(img[1024+0x18:], 10); return img },
+		"absurd inodes per group":          func(img []byte) []byte { le32(img[1024+0x28:], 1<<31); return img },
+		"inode count does not add up":      func(img []byte) []byte { le32(img[1024+0x00:], 7); return img },
+		"inode size not a power of 2": func(img []byte) []byte {
+			le32(img[1024+0x4C:], 1)
+			binary.LittleEndian.PutUint16(img[1024+0x58:], 300)
+			return img
+		},
+		"absurd block count":       func(img []byte) []byte { le32(img[1024+0x04:], 1<<31); return img },
+		"too few blocks per group": func(img []byte) []byte { le32(img[1024+0x20:], 3); return img },
 		"64bit with a 48-byte desc": func(img []byte) []byte {
 			le32(img[1024+0x60:], 0x2|0x40|0x80|inlineFeature)
 			binary.LittleEndian.PutUint16(img[1024+0xFE:], 48)
@@ -110,9 +125,16 @@ func TestExt4GuardFailsClosedOnHostileGeometry(t *testing.T) {
 			t.Errorf("%s: allowed", name)
 		}
 	}
+	// Revision 0: the inode size is 128 whatever s_inode_size holds, as the
+	// library reads it (the inline flag sits at the 128-byte stride).
+	rev0 := guardImage(0, ext4FlagInlineData)
+	binary.LittleEndian.PutUint16(rev0[1024+0x58:], 256)
+	if err := guardOf(rev0).Content(file); !errors.Is(err, ErrUnsupportedExt4) {
+		t.Errorf("revision 0 with s_inode_size 256: %v, want the inline refusal at the 128-byte stride", err)
+	}
 	g := guardOf(guardImage(inlineFeature, 0x80000))
 	for _, ino := range []uint64{0, 257, 1 << 62} {
-		if err := g.Content(&Entry{Path: "/x", Type: TypeFile, Ino: ino}); !errors.Is(err, ErrExt4Unreadable) {
+		if err := g.Content(&Entry{Path: "/x", Type: TypeFile, Ino: ino, Size: 1}); !errors.Is(err, ErrExt4Unreadable) {
 			t.Errorf("inode %d: %v, want ErrExt4Unreadable", ino, err)
 		}
 	}
@@ -165,7 +187,10 @@ func TestExt4GuardOnARealInlineFilesystem(t *testing.T) {
 		if ino == 0 {
 			t.Fatalf("debugfs stat %s: no inode in %q", p, out)
 		}
-		e := &Entry{Path: p, Type: TypeFile, Ino: ino}
+		e := &Entry{Path: p, Type: TypeFile, Ino: ino, Size: 1} // as the index lists an inline file: no extents
+		if !inline {
+			e.Extents = []Extent{{Len: 1}}
+		}
 		if err := g.Content(e); (err != nil) != inline {
 			t.Errorf("%s (inode %d): %v, want refused=%v", p, ino, err, inline)
 		}

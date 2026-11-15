@@ -216,7 +216,7 @@ var readZeros [volimg.BlockSize]byte
 // the host's sync and log apply) checks here, and so do putFromSide's copies
 // (merges, sub_path images).
 func (g *Gateway) contentRefusal(ctx context.Context, org string, img *volimg.ImageMap, e *volimg.Entry) error {
-	guard, err := volimg.ImageGuardIfNeeded(ctx, g.cfg.Store, org, img)
+	guard, err := volimg.ImageGuard(ctx, g.cfg.Store, org, img)
 	if err != nil {
 		return err
 	}
@@ -230,7 +230,7 @@ func (g *Gateway) nameGuard(ctx context.Context, org, vol string, ref volimg.Com
 	if err != nil {
 		return nil, err
 	}
-	return volimg.ImageGuardIfNeeded(ctx, g.cfg.Store, org, img)
+	return volimg.ImageGuard(ctx, g.cfg.Store, org, img)
 }
 
 // guardRefusal is a guard's refusal as the gateway's answer.

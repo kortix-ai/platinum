@@ -5,102 +5,156 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"sync"
 )
 
-// Ext4Guard says, per inode, whether the host may answer for a file from its
-// index entry: its extents, and its name. On a filesystem whose guest turned
-// on inline_data, a small file or directory can keep its bytes inside its
-// inode (the index lists it with no extents, so a read by extents gives
-// zeros); with encrypt, an encrypted file's bytes and an encrypted
-// directory's names are ciphertext. Both are flags of the inode
-// (EXT4_INLINE_DATA_FL, EXT4_ENCRYPT_FL), read here from the image itself;
-// a filesystem without either feature is never read past its superblock.
+// Ext4Guard says, per inode, whether the host may answer for or publish an
+// index entry. The index is pt-volfs's walk through the library, which lists
+// a file kept inside its inode (EXT4_INLINE_DATA_FL) with its size and no
+// extents, so a read by extents gives zeros; on a filesystem with encrypt, an
+// encrypted inode's bytes and names are ciphertext; in a case-folded
+// directory (EXT4_CASEFOLD_FL) two names that differ only in case are one,
+// so a sync's put and delete of a case-only rename removes the file. Those
+// are flags of the inode, read here from the image itself:
 //
-// Every bytes and offsets field is the guest's: each is bounded before use,
-// nothing is allocated from one, and an inode that cannot be read is refused
-// (fail closed), never answered from its extents.
+//   - every non-empty file the index lists without extents (the only way an
+//     inline file appears) has its flags read, whatever the superblock says;
+//     a file with extents is not inline and costs nothing;
+//   - encrypt and casefold are read only on a filesystem whose superblock
+//     carries the feature: the guest's kernel refuses an inode with either
+//     flag on a filesystem without it, so without the feature its names are
+//     the bytes the guest wrote and reads back.
+//
+// Every superblock and descriptor field is the guest's: each is bounded
+// before use, nothing is allocated from one, a geometry the guard does not
+// positively recognise is refused, and so is an inode it cannot read (fail
+// closed): never answered from its extents.
 type Ext4Guard struct {
-	read     func(off int64, p []byte) error
-	size     int64
-	features []string
-	err      error // the superblock did not read: everything is refused
-	inline   bool
-	encrypt  bool
-	// The geometry the inode lookup needs, from the superblock.
-	bs, inodeSize, inodesPerGroup, descSize, gdtOff, groups int64
-	geomErr                                                 error
+	sup  *ext4Super
+	read func(off int64, p []byte) error
+}
+
+// ext4Super is what the guard needs from a superblock.
+type ext4Super struct {
+	err                      error // the superblock did not read: every inode question is refused
+	features                 []string
+	encrypt, casefold        bool
+	geomErr                  error
+	bs, inodeSize, ipg       int64
+	descSize, gdtOff, inodes int64
+	size                     int64
 }
 
 const (
 	ext4FlagEncrypt    = 0x800
 	ext4FlagInlineData = 0x10000000
-	// Bounds of the guest's geometry (ext4_fill_super's own, and mke2fs's).
-	guardMaxGroups   = 1 << 22
-	guardMinPerGroup = 256
+	ext4FlagCasefold   = 0x40000000
+	guardMaxGroups     = 1 << 22
+	guardMinPerGroup   = 256
 )
 
 // ErrExt4Unreadable is the refusal of an inode the guard could not read.
 var ErrExt4Unreadable = errors.New("ext4 inode the host cannot read")
 
 // NewExt4Guard reads the superblock through read (the image's bytes, size
-// long). It never fails: an unreadable superblock refuses every file.
+// long). It never fails: an unreadable superblock refuses every inode it is
+// asked about.
 func NewExt4Guard(read func(off int64, p []byte) error, size int64) *Ext4Guard {
-	g := &Ext4Guard{read: read, size: size}
 	sb := make([]byte, 1024)
 	if size < 2048 {
-		g.err = fmt.Errorf("%w: an image of %d bytes has no superblock", ErrExt4Unreadable, size)
-		return g
+		return &Ext4Guard{sup: &ext4Super{err: fmt.Errorf("%w: an image of %d bytes has no superblock", ErrExt4Unreadable, size)}, read: read}
 	}
 	if err := read(1024, sb); err != nil {
-		g.err = fmt.Errorf("%w: superblock: %v", ErrExt4Unreadable, err)
-		return g
+		return &Ext4Guard{sup: &ext4Super{err: fmt.Errorf("%w: superblock: %v", ErrExt4Unreadable, err)}, read: read}
 	}
-	g.features = Ext4Unsupported(sb)
-	for _, f := range g.features {
-		g.inline = g.inline || f == "inline_data"
-		g.encrypt = g.encrypt || f == "encrypt"
-	}
-	if g.inline || g.encrypt {
-		g.geomErr = g.geometry(sb)
-	}
-	return g
+	return &Ext4Guard{sup: parseExt4Super(sb, size), read: read}
 }
 
-// ImageGuard is NewExt4Guard over a stored image.
-func ImageGuard(ctx context.Context, st BlockStore, org string, m *ImageMap) *Ext4Guard {
-	l := NewLayered(ctx, st, org, m, BlockSize)
+// supCache keeps a stored image's parsed superblock by the sha of its block
+// 0, which holds it: content-addressed, it never changes.
+var supCache = struct {
+	sync.Mutex
+	m map[SHA]*ext4Super
+}{m: map[SHA]*ext4Super{}}
+
+const supCacheMax = 4096
+
+// ImageGuard is the guard of a stored image. Its superblock is read once per
+// block 0 (by sha); an inode is read only when a question needs one.
+func ImageGuard(ctx context.Context, st BlockStore, org string, m *ImageMap) (*Ext4Guard, error) {
+	var once sync.Once
+	var l *Layered
+	read := func(off int64, p []byte) error {
+		once.Do(func() { l = NewLayered(ctx, st, org, m, BlockSize) })
+		_, err := l.ReadAt(p, off)
+		return err
+	}
+	sha, ok := m.BlockSHA(0)
+	if !ok {
+		return &Ext4Guard{sup: &ext4Super{size: m.Desc.SizeBytes, geomErr: errors.New("not ext4")}, read: read}, nil
+	}
+	supCache.Lock()
+	sup := supCache.m[sha]
+	supCache.Unlock()
+	if sup == nil {
+		sb := make([]byte, 1024)
+		if err := read(1024, sb); err != nil {
+			return nil, fmt.Errorf("volimg: read the superblock: %w", err)
+		}
+		sup = parseExt4Super(sb, m.Desc.SizeBytes)
+		supCache.Lock()
+		if len(supCache.m) >= supCacheMax {
+			supCache.m = map[SHA]*ext4Super{}
+		}
+		supCache.m[sha] = sup
+		supCache.Unlock()
+	}
+	return &Ext4Guard{sup: sup, read: read}, nil
+}
+
+// LayeredGuard is the guard of a scratch image as it stands now.
+func LayeredGuard(l *Layered) *Ext4Guard {
 	return NewExt4Guard(func(off int64, p []byte) error {
 		_, err := l.ReadAt(p, off)
 		return err
-	}, m.Desc.SizeBytes)
+	}, l.Size())
 }
 
-// Features are the unsupported features the image carries (Ext4Unsupported).
+// ImageExt4Unsupported is Ext4Unsupported of a stored image's superblock.
+func ImageExt4Unsupported(ctx context.Context, st BlockStore, org string, m *ImageMap) ([]string, error) {
+	g, err := ImageGuard(ctx, st, org, m)
+	if err != nil {
+		return nil, err
+	}
+	return g.Features(), nil
+}
+
+// Features are the unsupported features the image's superblock carries.
 func (g *Ext4Guard) Features() []string {
 	if g == nil {
 		return nil
 	}
-	return g.features
+	return g.sup.features
 }
 
-// ImageGuardIfNeeded is ImageGuard for an image that carries inline_data or
-// encrypt, and nil (which refuses nothing) for every other: the features of
-// an image are read once per block 0 (ImageExt4Unsupported), and nothing
-// past the superblock is read for an image without either.
-func ImageGuardIfNeeded(ctx context.Context, st BlockStore, org string, m *ImageMap) (*Ext4Guard, error) {
-	on, err := ImageExt4Unsupported(ctx, st, org, m)
-	if err != nil {
-		return nil, err
+func parseExt4Super(sb []byte, size int64) *ext4Super {
+	s := &ext4Super{size: size}
+	if binary.LittleEndian.Uint16(sb[0x38:]) != 0xEF53 {
+		s.geomErr = errors.New("not ext4")
+		return s
 	}
-	for _, f := range on {
-		if f == "inline_data" || f == "encrypt" {
-			return ImageGuard(ctx, st, org, m), nil
-		}
+	s.features = Ext4Unsupported(sb)
+	for _, f := range s.features {
+		s.encrypt = s.encrypt || f == "encrypt"
+		s.casefold = s.casefold || f == "casefold"
 	}
-	return nil, nil
+	s.geomErr = s.geometry(sb)
+	return s
 }
 
-func (g *Ext4Guard) geometry(sb []byte) error {
+// geometry takes what locating an inode needs, as the library does, and
+// refuses what it does not positively recognise.
+func (s *ext4Super) geometry(sb []byte) error {
 	le16 := func(o int) int64 { return int64(binary.LittleEndian.Uint16(sb[o:])) }
 	le32 := func(o int) int64 { return int64(binary.LittleEndian.Uint32(sb[o:])) }
 	logBS := le32(0x18)
@@ -108,6 +162,12 @@ func (g *Ext4Guard) geometry(sb []byte) error {
 		return fmt.Errorf("block size 2^%d", 10+logBS)
 	}
 	bs := int64(1024) << logBS
+	first := le32(0x14)
+	// Group 0 starts at the first data block, 1 for 1 KiB blocks and 0 for
+	// larger ones, and its descriptors right after it.
+	if bs == 1024 && first != 1 || bs > 1024 && first != 0 {
+		return fmt.Errorf("first data block %d with %d-byte blocks", first, bs)
+	}
 	incompat := le32(0x60)
 	if incompat&0x10 != 0 { // meta_bg: descriptors spread over the disk
 		return errors.New("meta_bg")
@@ -121,10 +181,18 @@ func (g *Ext4Guard) geometry(sb []byte) error {
 			return fmt.Errorf("descriptor size %d", descSize)
 		}
 	}
-	first, perGroup, ipg, isz := le32(0x14), le32(0x20), le32(0x28), le16(0x58)
+	perGroup, ipg := le32(0x20), le32(0x28)
+	isz := int64(128) // s_rev_level 0 (EXT2_GOOD_OLD_REV): s_inode_size is not set
+	switch le32(0x4C) {
+	case 0:
+	case 1:
+		isz = le16(0x58)
+	default:
+		return fmt.Errorf("revision %d", le32(0x4C))
+	}
 	pow2 := func(v int64) bool { return v > 0 && v&(v-1) == 0 }
 	if perGroup < guardMinPerGroup || perGroup > 8*bs || ipg <= 0 || ipg > 8*bs || !pow2(isz) || isz < 128 || isz > bs ||
-		blocks <= first || first > 1 || blocks > g.size/bs+1 {
+		blocks <= first || blocks > s.size/bs+1 {
 		return errors.New("superblock geometry out of bounds")
 	}
 	groups := (blocks - first + perGroup - 1) / perGroup
@@ -134,37 +202,41 @@ func (g *Ext4Guard) geometry(sb []byte) error {
 	if ic := le32(0x00); ic != groups*ipg {
 		return fmt.Errorf("inode count %d is not %d groups of %d", ic, groups, ipg)
 	}
-	g.bs, g.inodeSize, g.inodesPerGroup, g.descSize, g.gdtOff, g.groups = bs, isz, ipg, descSize, (first+1)*bs, groups
+	s.bs, s.inodeSize, s.ipg, s.descSize, s.gdtOff, s.inodes = bs, isz, ipg, descSize, (first+1)*bs, groups*ipg
 	return nil
 }
 
 // flags reads inode ino's i_flags: one descriptor and the inode's first
 // 0x24 bytes, both bounded inside the image.
 func (g *Ext4Guard) flags(ino uint64) (uint32, error) {
-	if g.geomErr != nil {
-		return 0, g.geomErr
+	s := g.sup
+	if s.err != nil {
+		return 0, s.err
 	}
-	if ino == 0 || ino > uint64(g.groups*g.inodesPerGroup) {
-		return 0, fmt.Errorf("inode %d of %d", ino, g.groups*g.inodesPerGroup)
+	if s.geomErr != nil {
+		return 0, s.geomErr
 	}
-	grp, idx := int64(ino-1)/g.inodesPerGroup, int64(ino-1)%g.inodesPerGroup
-	doff := g.gdtOff + grp*g.descSize
-	if doff < 0 || doff+g.descSize > g.size {
+	if ino == 0 || ino > uint64(s.inodes) {
+		return 0, fmt.Errorf("inode %d of %d", ino, s.inodes)
+	}
+	grp, idx := int64(ino-1)/s.ipg, int64(ino-1)%s.ipg
+	doff := s.gdtOff + grp*s.descSize
+	if doff < 0 || doff+s.descSize > s.size {
 		return 0, fmt.Errorf("descriptor of group %d past the image", grp)
 	}
 	d := make([]byte, 64)
-	if err := g.read(doff, d[:min(g.descSize, 64)]); err != nil {
+	if err := g.read(doff, d[:min(s.descSize, 64)]); err != nil {
 		return 0, err
 	}
 	table := int64(binary.LittleEndian.Uint32(d[0x8:]))
-	if g.descSize >= 64 {
+	if s.descSize >= 64 {
 		table |= int64(binary.LittleEndian.Uint32(d[0x28:])) << 32
 	}
-	if table <= 0 || table > g.size/g.bs {
+	if table <= 0 || table > s.size/s.bs {
 		return 0, fmt.Errorf("inode table of group %d at block %d", grp, table)
 	}
-	off := table*g.bs + idx*g.inodeSize
-	if off < 0 || off+0x24 > g.size || off < table*g.bs {
+	off := table*s.bs + idx*s.inodeSize
+	if off < table*s.bs || off+0x24 > s.size {
 		return 0, fmt.Errorf("inode %d past the image", ino)
 	}
 	in := make([]byte, 0x24)
@@ -174,57 +246,101 @@ func (g *Ext4Guard) flags(ino uint64) (uint32, error) {
 	return binary.LittleEndian.Uint32(in[0x20:]), nil
 }
 
-// check is the refusal of e's inode, or nil: nothing to check on a
-// filesystem without inline_data or encrypt. names: only ciphertext is
-// refused (the index lists an inline directory's entries in full: pt-volfs
-// walks it through the library).
-func (g *Ext4Guard) check(e *Entry, what string, names bool) error {
-	if g == nil {
-		return nil // an image that carries neither feature
-	}
-	if g.err != nil {
-		return g.err
-	}
-	if !g.inline && !g.encrypt {
-		return nil
-	}
+// inodeFlags is flags, as a refusal of e when they cannot be read.
+func (g *Ext4Guard) inodeFlags(e *Entry) (uint32, error) {
 	fl, err := g.flags(e.Ino)
 	if err != nil {
-		return fmt.Errorf("%w: %s (inode %d): %v", ErrExt4Unreadable, e.Path, e.Ino, err)
+		return 0, fmt.Errorf("%w: %s (inode %d): %v", ErrExt4Unreadable, e.Path, e.Ino, err)
+	}
+	return fl, nil
+}
+
+// Content is the refusal to answer for file e's bytes by its extents, or nil:
+// a file kept inside its inode, or encrypted.
+func (g *Ext4Guard) Content(e *Entry) error {
+	if g == nil || e == nil || e.Type != TypeFile {
+		return nil
+	}
+	if e.Size == 0 || len(e.Extents) > 0 {
+		return g.Encrypted(e) // not inline: only ciphertext is left to refuse
+	}
+	fl, err := g.inodeFlags(e)
+	if err != nil {
+		return err
 	}
 	switch {
-	case g.encrypt && fl&ext4FlagEncrypt != 0:
-		return fmt.Errorf("%w: encrypt (turned on inside the guest): %s is encrypted, and the host would answer its %s as ciphertext", ErrUnsupportedExt4, e.Path, what)
-	case !names && g.inline && fl&ext4FlagInlineData != 0:
-		return fmt.Errorf("%w: inline_data (turned on inside the guest): %s keeps its %s inside its inode, which the host's index does not read", ErrUnsupportedExt4, e.Path, what)
+	case fl&ext4FlagInlineData != 0:
+		return fmt.Errorf("%w: inline_data: %s keeps its bytes inside its inode, which the host's index does not read", ErrUnsupportedExt4, e.Path)
+	case g.sup.encrypt && fl&ext4FlagEncrypt != 0:
+		return encryptedErr(e)
 	}
 	return nil
 }
 
-// Content is the refusal to answer for file e's bytes from its extents, or
-// nil.
-func (g *Ext4Guard) Content(e *Entry) error {
-	if e == nil || e.Type != TypeFile {
+func encryptedErr(e *Entry) error {
+	return fmt.Errorf("%w: encrypt (turned on inside the guest): %s is encrypted, and the host would present its bytes and names as ciphertext", ErrUnsupportedExt4, e.Path)
+}
+
+// Encrypted is the refusal to present or publish e (any type) when its inode
+// is encrypted: its bytes, its children's names and (inside an encrypted
+// directory) its own are ciphertext. Only on a filesystem with encrypt.
+func (g *Ext4Guard) Encrypted(e *Entry) error {
+	if g == nil || e == nil || !g.sup.encrypt {
 		return nil
 	}
-	return g.check(e, "bytes", false)
+	fl, err := g.inodeFlags(e)
+	if err != nil {
+		return err
+	}
+	if fl&ext4FlagEncrypt != 0 {
+		return encryptedErr(e)
+	}
+	return nil
 }
 
 // Names is the refusal to present directory e's children by the names its
-// index gives (an encrypted directory's are ciphertext), or nil.
+// index gives, or nil: an encrypted directory's are ciphertext.
 func (g *Ext4Guard) Names(e *Entry) error {
 	if e == nil || e.Type != TypeDir {
 		return nil
 	}
-	return g.check(e, "names", true)
+	return g.Encrypted(e)
 }
 
-// Encrypted is the refusal to present e at all where its name could be its
-// parent's ciphertext (a listing past it, a diff), or nil: any encrypted
-// inode, file or directory.
-func (g *Ext4Guard) Encrypted(e *Entry) error {
-	if e == nil {
+// Casefolded is the refusal to publish a change of an entry inside directory
+// dir when dir folds case: a case-only rename arrives as a put and a delete
+// of one name. Only on a filesystem with casefold.
+func (g *Ext4Guard) Casefolded(dir *Entry) error {
+	if g == nil || dir == nil || dir.Type != TypeDir || !g.sup.casefold {
 		return nil
 	}
-	return g.check(e, "name", true)
+	fl, err := g.inodeFlags(dir)
+	if err != nil {
+		return err
+	}
+	if fl&ext4FlagCasefold != 0 {
+		return fmt.Errorf("%w: casefold (turned on inside the guest): %s matches names without case, so the host does not publish changes inside it", ErrUnsupportedExt4, dir.Path)
+	}
+	return nil
+}
+
+// Folders reports whether a change's directories need asking (Publishable
+// with its parent): only on a filesystem with encrypt or casefold.
+func (g *Ext4Guard) Folders() bool { return g != nil && (g.sup.encrypt || g.sup.casefold) }
+
+// Publishable is the refusal to publish a change of e (the version the
+// change names; nil when it has none) inside directory parent, or nil:
+// nothing encrypted, nothing inside an encrypted or case-folded directory,
+// and no file whose bytes the host cannot read.
+func (g *Ext4Guard) Publishable(e, parent *Entry) error {
+	if err := g.Encrypted(e); err != nil {
+		return err
+	}
+	if err := g.Encrypted(parent); err != nil {
+		return err
+	}
+	if err := g.Content(e); err != nil {
+		return err
+	}
+	return g.Casefolded(parent)
 }

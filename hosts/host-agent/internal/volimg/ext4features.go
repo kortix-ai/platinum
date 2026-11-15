@@ -1,11 +1,9 @@
 package volimg
 
 import (
-	"context"
 	"encoding/binary"
 	"errors"
 	"fmt"
-	"sync"
 )
 
 // ErrUnsupportedExt4 is the error an image whose ext4 carries a feature the
@@ -70,40 +68,4 @@ func FilesRefusal(features []string) error {
 		}
 	}
 	return nil
-}
-
-// ext4Seen caches the features of an image's block 0 by its sha: the block is
-// content-addressed, so what it carries never changes.
-var ext4Seen = struct {
-	sync.Mutex
-	m map[SHA][]string
-}{m: map[SHA][]string{}}
-
-const ext4SeenMax = 4096
-
-// ImageExt4Unsupported is Ext4Unsupported of an image's superblock, read
-// from its block 0 (cached by that block's sha).
-func ImageExt4Unsupported(ctx context.Context, st BlockStore, org string, m *ImageMap) ([]string, error) {
-	sha, ok := m.BlockSHA(0)
-	if !ok {
-		return nil, nil // a hole: not ext4
-	}
-	ext4Seen.Lock()
-	on, hit := ext4Seen.m[sha]
-	ext4Seen.Unlock()
-	if hit {
-		return on, nil
-	}
-	sb := make([]byte, 1024)
-	if _, err := NewLayered(ctx, st, org, m, BlockSize).ReadAt(sb, 1024); err != nil {
-		return nil, fmt.Errorf("volimg: read the superblock: %w", err)
-	}
-	on = Ext4Unsupported(sb)
-	ext4Seen.Lock()
-	if len(ext4Seen.m) >= ext4SeenMax {
-		ext4Seen.m = map[SHA][]string{}
-	}
-	ext4Seen.m[sha] = on
-	ext4Seen.Unlock()
-	return on, nil
 }

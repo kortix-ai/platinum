@@ -3212,6 +3212,9 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const r = await recordExt4Features(id, c.req.param('mountId'), await c.req.json().catch(() => null));
     if (r === 'bad') return c.json({ error: 'features must list ext4 feature names', code: 'bad_request' }, 400);
     if (r === 'denied') return c.json({ error: 'this host does not serve that mount', code: 'forbidden' }, 403);
+    // Before the migration: answered as a route not here yet, so the host asks
+    // again after its backoff rather than taking it as kept.
+    if (r === 'not_stored') return c.json({ error: 'ext4 feature reports are not stored yet', code: 'not_found' }, 404);
     return c.json({}, 200);
   })
   .post('/:id/vol/merges/complete', async (c) => {
