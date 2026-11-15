@@ -364,7 +364,7 @@ function useWidth() {
   const [w, setW] = useState(600);
   useEffect(() => {
     if (!ref.current || typeof ResizeObserver === 'undefined') return;
-    const o = new ResizeObserver(([e]) => setW(Math.max(280, Math.floor(e.contentRect.width))));
+    const o = new ResizeObserver(([e]) => setW(Math.max(200, Math.floor(e.contentRect.width))));
     o.observe(ref.current);
     return () => o.disconnect();
   }, []);
