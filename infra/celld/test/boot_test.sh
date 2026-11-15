@@ -42,6 +42,7 @@ echo "CELLD_ARGV: $*"
 echo "CELLD_NODE_ENV: ${CELLD_NODE:-<unset>}"
 echo "CELLD_IDLE_EVICT_S: ${CELLD_IDLE_EVICT_S:-<unset>}"
 echo "CELLD_WATCH: ${CELLD_WATCH:-<unset>}"
+echo "CELLD_MEM: ab=${CELLD_ARRAY_BUFFER_LIMIT_MB:-<unset>} guard=${CELLD_MEMORY_LIMIT_MB:-<unset>}"
 echo "CELLD_DOCKER_HOST: ${DOCKER_HOST:-<unset>}"
 echo "CELLD_VARS: $(env | grep '^CELLD_VAR_' | cut -d= -f1 | sort | tr '\n' ' ')"
 # A host stop in progress: celld-stop drops the marker, THEN the node exits.
@@ -213,6 +214,23 @@ n=$(echo "$out" | grep -c "CELLD_ARGV:")
 out=$(run_boot "10.42.3.7/16" "02:42:00:00:03:07" CELLD_BUCKET=s3://b AWS_ACCESS_KEY_ID=k CELLD_NODES=2)
 n=$(echo "$out" | grep -c "CELLD_ARGV:")
 [ "$n" = "2" ] && pass "CELLD_NODES=2 still starts two" || fail "CELLD_NODES=2" "started $n"
+
+# celld's ArrayBuffer budget (half the memory) and memory guard (90%) are per
+# process: two nodes in one guest split them, one node keeps celld's defaults,
+# and a value the cell's env sets wins.
+mem=$(echo "$out" | grep "CELLD_MEM:" | sort -u)
+if [ -r /proc/meminfo ]; then
+  MB=$(awk '/^MemTotal:/ {print int($2 / 1024)}' /proc/meminfo)
+  want="CELLD_MEM: ab=$((MB / 2 / 2)) guard=$((MB * 9 / 10 / 2))"
+  [ "$mem" = "$want" ] && pass "two nodes split the memory limits ($want)" || fail "two nodes split the memory limits" "got '$mem', want '$want'"
+  out=$(run_boot "10.42.3.7/16" "02:42:00:00:03:07" CELLD_BUCKET=s3://b AWS_ACCESS_KEY_ID=k CELLD_NODES=2 CELLD_MEMORY_LIMIT_MB=500)
+  case "$(echo "$out" | grep "CELLD_MEM:" | sort -u)" in
+    *"guard=500") pass "a memory limit the cell sets is kept with two nodes" ;;
+    *) fail "a memory limit the cell sets is kept" "$(echo "$out" | grep "CELLD_MEM:" | sort -u)" ;;
+  esac
+fi
+out=$(run_boot "10.42.3.7/16" "02:42:00:00:03:07" CELLD_BUCKET=s3://b AWS_ACCESS_KEY_ID=k)
+[ "$(echo "$out" | grep "CELLD_MEM:")" = "CELLD_MEM: ab=<unset> guard=<unset>" ] && pass "one node leaves the memory limits to celld" || fail "one node leaves the memory limits to celld" "$(echo "$out" | grep "CELLD_MEM:")"
 
 # Refuse rather than start something that cannot work.
 out=$(run_boot "10.42.3.7/16" "02:42:00:00:03:07" AWS_ACCESS_KEY_ID=k)
