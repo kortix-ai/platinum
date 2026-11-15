@@ -66,7 +66,7 @@ const call = async (orgId: string, method: string, path: string, body?: unknown)
   const res = await appAs(orgId).request(path, {
     method, headers: { 'content-type': 'application/json' }, ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
   });
-  return { status: res.status, body: await res.json() as any };
+  return { status: res.status, headers: res.headers, body: await res.json() as any };
 };
 const setFlag = async (on: boolean) => { await setConfig(K.BROWSERS_ENABLED, on, 'browsers.int.test'); await loadConfig(); };
 
@@ -123,6 +123,20 @@ dbTest('another org cannot read, pause, mint for or delete a browser', async () 
   expect(mine.status).toBe(200);
   expect(mine.body.status).toBe('running');
 }, 20_000);
+
+dbTest('a create while the template builds says to wait, without naming it or the operator route', async () => {
+  await setFlag(true);
+  await pg`UPDATE templates SET state = 'building' WHERE id = ${templateId}`;
+  try {
+    const r = await call(orgA, 'POST', '/v1/browsers', {});
+    expect(r.status).toBe(503);
+    expect(r.body.code).toBe('browser_template_unavailable');
+    expect(r.body.error).toBe('Browsers are being set up. Try again in a minute.');
+    expect(Number(r.headers.get('retry-after'))).toBeGreaterThanOrEqual(60);
+  } finally {
+    await pg`UPDATE templates SET state = 'ready' WHERE id = ${templateId}`;
+  }
+});
 
 dbTest('a failed start deletes its sandbox and the browser ends failed', async () => {
   await setFlag(true);
