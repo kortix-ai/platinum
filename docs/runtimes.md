@@ -83,7 +83,11 @@ The `cell` runtime is switched off by default and granted org by org: `limits.or
 
 ## Workers are folders
 
-A cell reads one deployment from the root of its storage prefix, so the org prefix alone would mean one Worker per org and every cell in the org serving it. `POST /v1/sandboxes {"runtime": "cell", "worker": "<name>"}` roots the cell at `workers/<name>/` under the org prefix instead — its own `deploy/`, `cells/` and `fleet/`. A name is one plain path segment (`[a-z0-9-]`, 1–63 characters, not starting with `-`); `worker` on any other runtime is refused with `worker_requires_cell`. `GET /v1/sandboxes?worker=<name>` lists that Worker's cells, and every sandbox carries `worker` (null = the org root).
+A cell reads one deployment from the root of its storage prefix. `POST /v1/sandboxes {"runtime": "cell", "worker": "<name>"}` roots the cell at `workers/<name>/` under the org prefix — its own `deploy/`, `cells/` and `fleet/`. `worker` is required for a cell (`worker_required`). A name is one plain path segment (`[a-z0-9-]`, 1–63 characters, not starting with `-`); `worker` on any other runtime is refused with `worker_requires_cell`. `GET /v1/sandboxes?worker=<name>` lists that Worker's cells, and every sandbox carries `worker`.
+
+**A Worker is the isolation boundary, not the org.** celld treats a fleet's storage as the root of its authority (deployments, cell state, ownership leases, the peer-authentication secret), so a cell's storage credential reaches its own Worker's folder and nothing else: not the org root, and not another Worker in the same org. Its network peers are the cells of the same Worker. Two Workers of one org are as isolated from each other as two orgs.
+
+celld's internal listener (port 8090, and 8091 for a second node) serves its peer protocol and an operator API that authenticates no one, so it is never exposed: `POST /v1/sandboxes/:id/expose` and an inline `expose` on create refuse it on a cell with `celld_internal_port`. Expose the Worker's port, 8080.
 
 ## Deploying a Worker
 

@@ -93,7 +93,7 @@ test('the start handler marks its phases in order around its wait', () => {
   expect(end).toBeGreaterThan(start);
   const route = src.slice(start, end);
   const helperAt = route.indexOf('const finishStart = async (hostId: string) => {');
-  const helperEnd = route.indexOf('let earlyStart:', helperAt);
+  const helperEnd = route.indexOf('const terminal = is(db, PgDatabase)', helperAt);
   expect(helperAt).toBeGreaterThan(-1);
   expect(helperEnd).toBeGreaterThan(helperAt);
   // The successful handoff tail is now a helper shared with atomic booking.
@@ -101,6 +101,7 @@ test('the start handler marks its phases in order around its wait', () => {
   const helper = route.slice(helperAt, helperEnd);
   const handler = route.slice(0, helperAt) + route.slice(helperEnd) + helper;
   expect(route).toContain('if (queued) return finishStart(sbx.hostId)');
+  expect(route).toContain('wakeHost(sbx.hostId!);\n      return finishStart(sbx.hostId!);');
   expect(route).toContain('return finishStart(fresh!.hostId!);');
   const at = (needle: string) => {
     const i = handler.indexOf(needle);

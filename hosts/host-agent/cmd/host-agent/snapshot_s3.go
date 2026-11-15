@@ -317,6 +317,7 @@ func uploadVMDirToS3(ctx context.Context, sandboxID, jailDir string) (SnapRefs, 
 				ProducerEncodedChunkCache: regionalProducerCache(),
 				Class:                     chunkclass.SnapMem,
 				DropReadCache:             dropClone,
+				CloneSourceCache:          dropClone,
 			})
 			if uerr != nil {
 				memErr = fmt.Errorf("memory cas upload: %w", uerr)

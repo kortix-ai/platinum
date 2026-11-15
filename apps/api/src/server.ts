@@ -15,6 +15,7 @@ import { isPreviewCsrf } from './auth/previewCsrf';
 import { db, dbControl, sql, preflightDB, sqlControl } from './db/client';
 import { applyWarmCap, seedWarmFromSnapshot, warmSnapshotPath, writeWarmSnapshot, WARM_SNAPSHOT_EVERY_MS } from './db/warmOnOpen';
 import { egressMetricsLines, startEgressReporter } from './db/egressMeter';
+import { conflictCopyMetricsLines } from './vol/commits';
 import { bootstrapTokenRegion, denyUnlessBootstrapped, readBootstrapToken } from './hostBootstrapAuth';
 import { installRegionBlock } from './installRegion';
 import { generateOpenApi } from './openapi/generate';
@@ -32,7 +33,7 @@ import { spawnAdmissionCounters } from './spawnAdmission';
 import { brakeShed, shedRetryAfterSeconds, spreadRetryAfterSeconds, shedBrakeCounters } from './sheddingBrake';
 import { memoryShedEngaged, isShedableWrite, countMemoryShed, memoryAdmissionCounters } from './memoryAdmission';
 import { orgMutationCounters } from './orgMutationLimit';
-import { orgWriteDecision, orgProcIoCounters } from './writeLimit';
+import { orgWriteDecision, orgProcIoCounters, orgExposeDenied } from './writeLimit';
 import { dashboardCors } from './dashboardOrigins';
 import { auth as betterAuth, reconcileAdminEmails } from './auth/index';
 import {
@@ -60,6 +61,7 @@ import { hostsRoute } from './api/hosts';
 import { templatesRoute } from './api/templates';
 import { adminRoute, startAdminWarmers } from './api/admin';
 import { promotionsAdminRoute } from './api/promotionsAdmin';
+import { cardLinksAdminRoute, cardLinksPublicRoute } from './api/cardLinksAdmin';
 import { tierAdminRoute } from './api/tierAdmin';
 import { PTXP_ADMIN_PATH, ptxpAdminRoute } from './api/ptxpAdmin';
 import { PTXP_LINK_PATH, ptxpAgentLinkCheck, ptxpAgentLinkRoute } from './api/ptxpAgentLink';
@@ -72,6 +74,7 @@ import { startPromotionExpiry } from './promotionExpiry';
 import { adminInferenceRoute } from './api/adminInference';
 import { assertKeyringValid, keyringAbsent } from './orgSecrets/crypto';
 import { appsRoute, handleGitPush, handleGithubCallback } from './api/apps';
+import { browsersRoute, browsersGate } from './api/browsers';
 import { startAppDeployReaper } from './apps/rollout';
 import { daytonaCompatRoute } from './compat/daytona/router';
 import { daytonaToolboxRoute } from './compat/daytona/toolbox';
@@ -785,6 +788,8 @@ install -m 0644 \\
   infra/systemd/platinum-edge-proxy.service \\
   infra/systemd/platinum-edge-proxy-alert.service \\
   infra/systemd/platinum-edge-env-sync.service \\
+  infra/systemd/platinum-edge-watchdog.service \\
+  infra/systemd/platinum-edge-watchdog.timer \\
   /etc/systemd/system/
 systemctl daemon-reload
 systemctl enable platinum-edge-proxy platinum-edge-env-sync
@@ -799,6 +804,10 @@ if ! systemctl is-active --quiet platinum-edge-proxy || ! ss -ltn | grep -qE ':$
   exit 15
 fi
 echo "[install] edge-proxy active on :${edgePort} (loopback HTTP \$(curl -sS -o /dev/null -w '%{http_code}' --connect-timeout 2 http://${edgeAuthority('127.0.0.1', edgePort)}/ || echo 000))"
+# Edge watchdog (infra/scripts/edge-watchdog.sh, #3249): restarts an edge that
+# stops answering routed requests. Armed only once the edge is up.
+systemctl enable --now platinum-edge-watchdog.timer \\
+  || echo "[install] WARN platinum-edge-watchdog.timer not enabled: a hung edge on this host will not be restarted"
 
 ` : '';
   const deployKeyStage = hostDeployKeyStage(process.env.PT_HOST_DEPLOY_PUBKEY);
@@ -1747,6 +1756,12 @@ app.get('/v1/apps/github/callback', handleGithubCallback);
 // endpoints above. Abuse-bounded by its own per-IP token bucket in the route.
 app.route('/v1/contact', contactRoute);
 
+// QR card links (platinum.dev/cm/<id>) — PUBLIC, registered BEFORE the /v1/*
+// authMiddleware like the contact form: the web server reads a card signed out
+// and records each open. Per-IP token buckets in the route; the scan record
+// has its own per-card-per-minute cap in the DB write (api/cardLinksAdmin.ts).
+app.route('/v1/public/card-links', cardLinksPublicRoute);
+
 // PTXP agent links — the check is PUBLIC (the web gate holds only the link,
 // verified by its HMAC and the org's PTXP flag), so it sits before the /v1/*
 // authMiddleware. Minting a link is authenticated (mounted below).
@@ -1820,15 +1835,19 @@ app.use('/v1/*', async (c: any, next: any) => {
   // OWN org budget, not this one: 99.3% of prod's refusals over a week were stdin
   // keystrokes competing with creates for the same 20 tokens. See writeLimit.ts.
   //
+  // Expose / unexpose draw from their own org bucket too (same rate as this one):
+  // a batch of sessions exposing ports in the same second was starving that org's
+  // stops. See writeLimit.ts.
+  //
   // Inference requests are exempt too: each is a priced, metered model call
   // behind the spend gate, and one agent fleet sends far more than 20/s.
   if (auth && auth.role !== 'admin' && (method === 'POST' || method === 'PUT' || method === 'PATCH' || method === 'DELETE')
     && !(method === 'PUT' && VOL_UPLOAD_BLOCK_RE.test(c.req.path))
     && !c.req.path.startsWith('/v1/inference/')) {
     const d = orgWriteDecision(auth.orgId, method, c.req.path);
-    // A handler that finds its write changed nothing may hand this token back
-    // (orgMutationRefund); only a request that was actually charged may.
-    if (d.ok && d.class === 'mutation') c.set('orgMutCharged' as any, true);
+    // An expose that finds it changed nothing may hand this token back
+    // (orgExposeRefund); only a request that was actually charged may.
+    if (d.ok && d.class === 'expose') c.set('orgExposeCharged' as any, true);
     if (!d.ok) {
       await brakeShed('ratelimit');
       c.header('Retry-After', String(spreadRetryAfterSeconds(d.retryAfterS)));
@@ -1836,6 +1855,10 @@ app.use('/v1/*', async (c: any, next: any) => {
         error: `too many process I/O requests for this org (${d.ratePerS}/s sustained) — retry shortly`,
         code: 'rate_limited',
         bucket: 'org_proc_io',
+      } : d.class === 'expose' ? {
+        error: `too many expose requests for this org (${d.ratePerS}/s sustained) — retry shortly`,
+        code: 'rate_limited',
+        bucket: 'org_expose',
       } : {
         error: `too many write requests for this org (${d.ratePerS}/s sustained) — retry shortly`,
         code: 'rate_limited',
@@ -2076,6 +2099,10 @@ app.route('/v1/secrets', secretsRoute);
 app.use('/v1/apps', (c: any, next: any) => cfgBool(K.APPS_ENABLED) ? next() : c.json({ error: 'no such route', code: 'not_found' }, 404));
 app.use('/v1/apps/*', (c: any, next: any) => cfgBool(K.APPS_ENABLED) ? next() : c.json({ error: 'no such route', code: 'not_found' }, 404));
 app.route('/v1/apps', appsRoute);
+// Platinum Browsers: 404 before any handler when off for the caller (browsersGate).
+app.use('/v1/browsers', browsersGate);
+app.use('/v1/browsers/*', browsersGate);
+app.route('/v1/browsers', browsersRoute);
 // Inference: the global flag or the org's `inference` override (config.ts inferenceEnabled).
 const inferenceGate = (c: any, next: any) => inferenceEnabled((c.get('auth') as AuthCtx).orgId) ? next() : c.json({ error: 'no such route', code: 'not_found' }, 404);
 app.use('/v1/inference', inferenceGate);
@@ -2822,6 +2849,7 @@ app.get('/metrics', async (c) => {
     `# TYPE platinum_org_proc_io_burst gauge`,
     `platinum_org_proc_io_burst ${orgProcIoCounters().burst}`,
     `platinum_ratelimit_denied_total{reason="org_proc_io"} ${orgProcIoCounters().denied}`,
+    `platinum_ratelimit_denied_total{reason="org_expose"} ${orgExposeDenied()}`,
     // THIS PROCESS'S OWN MEMORY, with the peak beside the instantaneous value.
     // An instantaneous rss is a fair answer to "what is it now" and a false
     // answer to "what has this process done" — `rss=0.17 GB level=ok` was
@@ -2900,6 +2928,7 @@ app.get('/metrics', async (c) => {
     `platinum_cp_memory_peak_persist_failed ${peakPersistenceFailed() ? 1 : 0}`,
     ...regionLines,
     ...volLines,
+    ...conflictCopyMetricsLines(),
     // Database egress this process has received, per pool (db/egressMeter.ts).
     ...egressMetricsLines(),
     ...userAgentMetricsLines(),
@@ -3002,6 +3031,7 @@ app.route('/internal/admin', adminRoute);
 app.route('/internal/admin', providersRoute);
 app.route('/internal/admin', adminInferenceRoute);
 app.route('/internal/admin/promotions', promotionsAdminRoute);
+app.route('/internal/admin/card-links', cardLinksAdminRoute);
 app.route('/internal/admin/tiers', tierAdminRoute);
 app.route(PTXP_ADMIN_PATH, ptxpAdminRoute);
 app.route(PTXP_LINK_PATH, ptxpAgentLinkRoute);
@@ -3051,6 +3081,7 @@ const hiddenApiPrefixes = (): string[] => [
   // from-git is gated on the same apps flag (see the /v1/templates/from-git use()
   // above) — hide the single op from the spec + generated SDKs when apps is off.
   ...(cfgBool(K.APPS_ENABLED) ? [] : ['/v1/apps', '/v1/templates/from-git']),
+  ...(cfgBool(K.BROWSERS_ENABLED) ? [] : ['/v1/browsers']),
   // Workers: per org at runtime (cellRuntimeEnabled), so the spec hides the
   // namespace unless the runtime is on for everyone.
   ...(cfgBool(K.CELL_RUNTIME) ? [] : ['/v1/workers']),

@@ -1,6 +1,6 @@
 """Tests for evidence/pr_report.py: test counts parsed from the runners' real summary lines,
 the verdict a report states, and the one comment it keeps up to date."""
-import copy, io, json, os, sys, unittest
+import copy, io, json, os, re, sys, unittest
 from contextlib import redirect_stdout
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -84,18 +84,18 @@ class RenderTests(unittest.TestCase):
         # #2583: a push superseded the first Tests run; its 15 cancelled jobs read "✅ 0/15 CI jobs".
         md = self.render([job("api-int", "cancelled", tests={}), job("api-unit", "cancelled", tests={}), job("edge", "skipped", tests={})])
         head = md.splitlines()[1]
-        self.assertTrue(head.startswith("## ⚠️ 0/2 CI jobs passed, 2 jobs cancelled (superseded or stopped: no result)"), head)
+        self.assertTrue(head.startswith("## ⚠️ Incomplete — 2 CI jobs cancelled (superseded or stopped: no result); 0/2 passed"), head)
         self.assertNotIn("✅ 0", md)
         # One cancelled beside a failure: the failure is the headline.
         md = self.render([job("api-int", "failure"), job("api-unit", "cancelled", tests={})])
-        self.assertTrue(md.splitlines()[1].startswith("## ❌ 1 CI job failing: api-int"), md.splitlines()[1])
+        self.assertTrue(md.splitlines()[1].startswith("## ❌ Blocked — CI: 1 job failing (api-int)"), md.splitlines()[1])
 
     def test_all_green_fits_one_screen(self):
         md = self.render([job("api-int"), job("api-unit"), job("edge", "skipped", tests={})])
         self.assertTrue(md.startswith(pr_report.MARKER))
-        self.assertIn("## ✅ 2/2 CI jobs · 20 tests · evidence valid · gate PASS · on the lane PASS", md)
+        self.assertIn("## ✅ Ready — CI, evidence, lane and pre-prod gate passed\n", md)
         self.assertIn("> A socket reset answers 503; 2 prod 500s in 24 h.", md)
-        for row in ("| CI | ✅ 20 pass · 0 fail · 2 skip |", "| Evidence | ✅ 1 metric · 1 test fails without the change |",
+        for row in ("| CI | ✅ 2/2 jobs · 20 pass · 0 fail · 2 skip |", "| Evidence | ✅ 1 metric · 1 test fails without the change |",
                     "| Pre-prod gate | ✅ PASS · 213/214 dynamic · latency 1/1 steady |"):
             self.assertIn(row, md.split("<details>")[0])   # one table, one row per stage, on the screen
         visible = md.split("<details>")[0]
@@ -120,25 +120,30 @@ class RenderTests(unittest.TestCase):
 
     def test_a_failing_job_fails_the_report(self):
         md = self.render([job("api-int", "failure", tests={"pass": 9, "fail": 1, "skip": 0, "notes": []}), job("go (hosts/host-agent)")])
-        self.assertIn("## ❌ 1 CI job failing: api-int · evidence valid · gate PASS", md)
+        self.assertIn("## ❌ Blocked — CI: 1 job failing (api-int)\n", md)
+        self.assertIn("| CI | ❌ 1/2 jobs · 19 pass · 1 fail · 1 skip · failing: api-int |", md)
         self.assertIn("**1 fail**", md)
 
     def test_running_jobs_say_so(self):
         md = self.render([job("api-int"), job("go", None, "in_progress", tests={})])
-        self.assertIn("## ⏳ CI running: 1/2 jobs done", md)
+        self.assertIn("## ⏳ Waiting — CI running: 1/2 jobs done\n", md)
+        self.assertIn("| CI | ⏳ 1/2 jobs · 10 pass · 0 fail · 1 skip · 1 running |", md)
 
     def test_a_feature_pr_without_evidence_fails(self):
         md = self.render([job("api-int")], evidence=[])
-        self.assertIn("## ❌ 1/1 CI jobs · 10 tests · evidence missing · no gate run", md)
-        self.assertIn("| ❌ missing (`feature` label) |", md)
+        self.assertIn("## ❌ Blocked — evidence missing (`feature` label)\n", md)
+        self.assertIn("| Evidence | ❌ missing (`feature` label) |", md)
         plain = dict(PR, labels=[{"name": "ready-for-test"}])
-        self.assertIn("## ✅ 1/1 CI jobs · 10 tests · no evidence (not a feature PR) · no gate run", self.render([job("api-int")], evidence=[], pr=plain))
+        md = self.render([job("api-int")], evidence=[], pr=plain)
+        self.assertIn("## ✅ Ready — CI and lane passed\n", md)
+        self.assertNotIn("| Evidence |", md)          # not a feature and no evidence: no row to read
+        self.assertIn("| Release gate | — not run yet |", md)
 
     def test_invalid_evidence_and_a_review_gate_fail_with_the_problems_listed(self):
         bad = copy.deepcopy(DOC)
         bad["eval"][0]["verdict"] = "REVIEW"
         md = self.render([job("api-int")], evidence=[("evidence/2487-x.json", bad, ["evidence/2487-x.json: claim: hedges ('should work')"])])
-        self.assertIn("evidence invalid · gate REVIEW", md)
+        self.assertIn("## ❌ Blocked — evidence invalid (1 problem); pre-prod gate REVIEW\n", md)
         self.assertIn("❌ 1 problem: claim: hedges ('should work')", md)
         self.assertIn("- evidence/2487-x.json: claim: hedges ('should work')", md.split("<details>")[0])   # problems stay visible
 
@@ -281,17 +286,32 @@ class LiveTests(unittest.TestCase):
         lv = pr_report.live_summary(self.rows(**{"a.x": "fail", "b.y": "pass"}))
         self.assertEqual(lv["new"], ["a.x"])
 
-    def test_render_shows_the_live_column_and_flips_the_headline_on_a_new_failure(self):
+    def test_live_staging_is_information_and_never_turns_the_headline_red(self):
+        # #3268 read ❌ with CI, its lane run and the release gate green: staging, which has no hosts, failed 6
+        # checks. Live staging is the last row, ⚠️ at most, and the headline counts only blocking stages.
+        plain = dict(PR, labels=[{"name": "ready-for-test"}])
+        lane = ("success", "✅ light 163/163 · lane 2f18bdbad")
         ok = pr_report.live_summary(self.rows(**{"a.x": "pass", "b.y": "fail"}), self.rows(**{"a.x": "pass", "b.y": "fail"}), "442a78d25cf5")
-        md = pr_report.render(PR, RUN, [job("api-int")], [], live=ok)
-        self.assertIn("| Live staging |", md)
-        self.assertIn("✅ 1 pass · 0 new fail · 1 known · 0 skip · `442a78d25`", md)
-        self.assertIn("live staging OK", md.splitlines()[1])
+        md = pr_report.render(plain, RUN, [job("api-int")], [], live=ok, pr_dyn_status=lane)
+        self.assertIn("| Live staging (informational) | ✅ 1 pass · 0 new fail · 1 known · 0 skip · `442a78d25` |", md)
+        self.assertEqual(md.splitlines()[1], "## ✅ Ready — CI and lane passed")
         self.assertIn('title "Live staging dynamic tests (1 pass, 0 new fail)"', md)
         bad = pr_report.live_summary(self.rows(**{"a.x": "fail"}), self.rows(**{"a.x": "pass"}), "442a78d25cf5")
-        md2 = pr_report.render(PR, RUN, [job("api-int")], [], live=bad)
-        self.assertTrue(md2.splitlines()[1].startswith("## ❌"))
-        self.assertIn("1 new fail: `a.x`", md2)
+        md2 = pr_report.render(plain, RUN, [job("api-int")], [], live=bad, pr_dyn_status=lane)
+        self.assertEqual(md2.splitlines()[1], "## ✅ Ready — CI and lane passed")
+        self.assertIn("| Live staging (informational) | ⚠️ 0 pass · 1 new fail: `a.x` · 0 skip · `442a78d25` |", md2)
+        self.assertNotIn("❌", md2.split("<details>")[0])
+        # Below the blocking stages: a reader stops at the last row that decides the merge.
+        rows = [l.split(" | ")[0] for l in md2.split("<details>")[0].splitlines() if l.startswith("| ") and not l.startswith("| Stage")]
+        self.assertEqual(rows[-1], "| Live staging (informational)")
+
+    def test_a_cut_list_of_new_failures_says_how_many_it_left_out(self):
+        # #3268: "6 new fail" named 3 and read as if 3 failed.
+        names = [f"volume.deep.c{i}" for i in range(6)]
+        lv = pr_report.live_summary(self.rows(**{n: "fail" for n in names}), self.rows(**{n: "pass" for n in names}))
+        md = pr_report.render(dict(PR, labels=[]), RUN, [job("api-int")], [], live=lv, pr_dyn_status=("success", "✅"))
+        self.assertIn("6 new fail: `volume.deep.c0`, `volume.deep.c1`, `volume.deep.c2` … +3 more · 0 skip |", md)
+        self.assertEqual(pr_report._more(["a", "b"], 3), "a, b")
 
 
 class FakeGitHub(pr_report.GitHub):
@@ -343,7 +363,7 @@ class CommentTests(unittest.TestCase):
         self.assertIn("updated", self.run_main(gh))
         mine = [c for c in gh.comments if pr_report.MARKER in c["body"]]
         self.assertEqual(len(mine), 1)
-        self.assertIn("1/1 CI jobs · 3 tests", mine[0]["body"])   # counted from the job's own log
+        self.assertIn("| CI | ✅ 1/1 jobs · 3 pass · 0 fail · 0 skip |", mine[0]["body"])   # counted from the job's own log
         self.assertEqual(gh.comments[0]["body"], "someone else's comment")
 
     def test_a_run_that_skipped_everything_leaves_the_comment_alone(self):
@@ -353,11 +373,7 @@ class CommentTests(unittest.TestCase):
         self.assertNotIn(("POST", "/repos/o/r/issues/2487/comments"), gh.calls)
 
 
-if __name__ == "__main__":
-    unittest.main()
-
-
-GATE_METRICS = {"verdict": "PASS",
+GATE_METRICS ={"verdict": "PASS",
                 "meta": {"sha": "6758f8861c25e3fa9aa205891bc81db019ef1fd9", "sha12": "6758f8861c25", "run_id": "6758f8861c25-20261103T224242Z", "giga": "5a7f32487f34"},
                 "ref_meta": {"run_id": "cd2379a780d7-20261103T221036Z"},
                 "tiers": {"light": {"checks": 142, "pass": 142, "fail": 0, "skip": 0}, "heavy": {"checks": 68, "pass": 67, "fail": 0, "skip": 1}},
@@ -379,6 +395,35 @@ class ConciseTests(unittest.TestCase):
         self.assertLessEqual(len([l for l in screen.splitlines() if l.strip() and not l.startswith(("%%", "  ", "xychart", "```"))]), 14, screen)
 
 
+class TestedYourChange(unittest.TestCase):
+    """2026-11-12: #3287's race fix passed one lane run; the comment never said whether a check had exercised it."""
+
+    def test_the_row_names_the_category_the_word_and_each_checks_rate(self):
+        rel = {"categories": ["snapshot"], "matched": {"snapshot": ["snapshot", "snapshots"]},
+               "checks": {"snapshot.list_and_delete": [3, 3], "snapshot.deep.fork_diverges": [3, 3]}, "pass": 6, "runs": 6}
+        cell = pr_report.tested_change_cell({"relevant": rel})
+        self.assertTrue(cell.startswith("✅ 6/6 runs pass across 2 check(s) in snapshot (snapshot/snapshots)"))
+        self.assertIn("`list_and_delete` 3/3", cell)
+        self.assertNotIn("informational", cell)
+
+    def test_a_failing_repeat_is_shown_first_and_marked_informational(self):
+        rel = {"categories": ["snapshot"], "matched": {"snapshot": ["snapshot"]},
+               "checks": {"snapshot.a": [3, 3], "snapshot.list_and_delete": [2, 3]}, "pass": 5, "runs": 6}
+        cell = pr_report.tested_change_cell({"relevant": rel})
+        self.assertTrue(cell.startswith("⚠️ 5/6"))
+        self.assertLess(cell.index("list_and_delete"), cell.index("`a`"))
+        self.assertIn("does not block", cell)
+
+    def test_no_category_and_an_older_runner(self):
+        self.assertIn("no check category matches", pr_report.tested_change_cell({"relevant": {"categories": []}}))
+        self.assertIsNone(pr_report.tested_change_cell({"suite": "full"}))
+        self.assertIsNone(pr_report.tested_change_cell(None))
+
+    def test_the_lane_cell_drops_the_your_change_part(self):
+        self.assertEqual(pr_report.lane_parts("✅ light suite + lifecycle (no named check) · light 167/167 · your change: snapshot 6/6 · lane abc1234"),
+                         ["light 167/167", "lane abc1234"])
+
+
 class PrDynamicTests(unittest.TestCase):
     """A feature PR's dynamic tests run on the lane on its own head before merge (pr-dynamic.py posts
     `Benchmaxxer / dynamic`); the report shows that status and its numbers, and is never ✅ without it."""
@@ -389,14 +434,20 @@ class PrDynamicTests(unittest.TestCase):
 
     def test_not_run_yet_waits_and_says_so(self):
         md = self.render(None)
-        self.assertTrue(md.splitlines()[1].startswith("## ⏳"), md.splitlines()[1])
-        self.assertIn("on the lane not run yet", md.splitlines()[1])
-        self.assertIn("| Dynamic test on this PR | ⏳ not run yet", md)
+        self.assertEqual(md.splitlines()[1], "## ⏳ Waiting — lane run not started yet")
+        self.assertIn("| Lane (this PR) | ⏳ not run yet", md)
+        md = self.render(("pending", "running on the lane"))
+        self.assertEqual(md.splitlines()[1], "## ⏳ Waiting — lane run not finished")
 
     def test_a_failure_on_the_lane_is_red_with_what_failed(self):
         md = self.render(("failure", "❌ live_convert FAIL · light 153/153 · lane e5419d1af"))
-        self.assertTrue(md.splitlines()[1].startswith("## ❌"), md.splitlines()[1])
-        self.assertIn("| Dynamic test on this PR | ❌ live_convert FAIL · light 153/153 · lane e5419d1af |", md)
+        self.assertEqual(md.splitlines()[1], "## ❌ Blocked — lane: live_convert FAIL")
+        self.assertIn("| Lane (this PR) | ❌ live_convert FAIL · light 153/153 · lane e5419d1af |", md)
+        # A description that leads with its counts: the headline does not call a count the failure.
+        md = self.render(("failure", "❌ light 150/153 · lane e5419d1af"))
+        self.assertEqual(md.splitlines()[1], "## ❌ Blocked — lane run failed")
+        md = self.render(("error", "❌ bench unreachable"))
+        self.assertEqual(md.splitlines()[1], "## ❌ Blocked — lane run errored (bench unreachable)")
 
     def test_a_pass_draws_its_numbers_and_survives_a_later_ci_post(self):
         d = {"sha": PR["head"]["sha"], "verdict": "success", "proof": "light 153/153", "at": "t",
@@ -439,10 +490,19 @@ class PrDynamicTests(unittest.TestCase):
         md = self.render(("success", "✅ PASS · light 155/155"), d)
         self.assertTrue(md.splitlines()[1].startswith("## ✅"), md.splitlines()[1])   # a worse number is not a failure
         self.assertIn("**Before → after on the lane**", md)
-        self.assertIn("never a blocker", md)
+        self.assertIn("never blocks the merge", md)
         self.assertIn("| `large_env_repeat_values` | repeat_env_start | 200 ms | 420 ms | 🔴 +220 ms (+110%) |", md)
         self.assertIn("| `large_env_repeat_values` | keyed_create | 900 ms | 970.6 ms | +71 ms (+8%) |", md)   # within the noise band
         self.assertIn("| `large_env_repeat_values` | tiny | 10 ms | 30 ms | +20 ms (+200%) |", md)       # under 50 ms: not flagged
+        # Only the flagged number is on the screen; the rest are one line, and every row is in the fold.
+        screen, fold = md.split("<details>")[0], md.split("<summary><b>Before → after</b> (3 numbers)</summary>")[1].split("</details>")[0]
+        self.assertIn("(against the reference `f8d2ffbe378f`; informational, never blocks the merge): 🔴 1 worse beyond noise "
+                      "(±25 % / 50 ms); 2 other lane timings within noise.", screen)
+        self.assertIn("repeat_env_start | 200 ms | 420 ms | 🔴", screen)
+        self.assertNotIn("keyed_create | 900 ms", screen)
+        self.assertNotIn("tiny | 10 ms", screen)
+        for metric in ("keyed_create", "repeat_env_start", "tiny"):
+            self.assertIn(f"| `large_env_repeat_values` | {metric} |", fold)
         self.assertIn("bars after, line before", md)
         self.assertIn('"before"', pr_report.pr_dynamic_embed(d))   # a later CI post keeps the before
 
@@ -450,6 +510,27 @@ class PrDynamicTests(unittest.TestCase):
                      "exec1": {"p50": 58, "n": 10}, "exec2": {"p50": 24, "n": 10}, "cp_start": {"p50": 263, "n": 10}},
           "after": {"create": {"p50": 690, "p90": 750, "n": 10}, "start": {"p50": 420, "n": 10}, "stop": {"p50": 380, "n": 10},
                     "exec1": {"p50": 60, "n": 10}, "exec2": {"p50": 25, "n": 10}, "host_stop": {"p50": 300, "n": 10}}}
+
+    def test_a_check_the_pr_edits_is_shown_but_never_judged(self):
+        # #3300 rewrote upload_cap and its helpers; its report flagged the edited checks red against a before
+        # that timed other test code. The lane runner now lists them in `edited`.
+        checks = {"files.deep.native_crud_contract": {"status": "pass", "timings": {"native_put_small": [134.5]},
+                                                      "before": {"status": "pass", "timings": {"native_put_small": [10.0]}}},
+                  "files.deep.names_symlinks_empty_binary": {"status": "pass", "wall_ms": 1657, "before": {"status": "pass", "wall_ms": 858}},
+                  "x.other": {"status": "pass", "timings": {"t": [600.0]}, "before": {"status": "pass", "timings": {"t": [200.0]}}}}
+        edited = ["files.deep.native_crud_contract", "files.deep.names_symlinks_empty_binary"]
+        rows = pr_report.before_after_rows(checks, edited)
+        by = {r[0]: r for r in rows}
+        self.assertTrue(by["other"][4].startswith("🔴"))                       # an unedited check is judged as before
+        for c in ("native_crud_contract", "names_symlinks_empty_binary"):
+            self.assertFalse(by[c][4].startswith(("🔴", "🟢")), by[c])
+            self.assertTrue(by[c][4].endswith(pr_report.EDITED_NOTE), by[c])
+        text = "\n".join(pr_report.before_after_section(rows, "be7760c24d24"))
+        self.assertIn("🔴 1 worse", text)
+        self.assertIn("2 numbers from checks this PR edits, not judged", text)
+        self.assertNotIn("other lane timing", text.split("\n")[0])            # edited rows are not counted as "within noise"
+        # the edited list survives the compact embed a later CI post reads back
+        self.assertIn('"edited":["files.deep.native_crud_contract"', pr_report.pr_dynamic_embed({"edited": edited, "checks": {}}))
 
     def test_every_lane_run_shows_create_resume_stop_before_and_after(self):
         # 2026-11-09 (user): "why only 1 metric, where is create resume": #3141's report showed only the check
@@ -461,6 +542,11 @@ class PrDynamicTests(unittest.TestCase):
         self.assertIn("| `lifecycle` | create p50 | 704 ms | 690 ms | -14 ms (-2%) |", md)
         self.assertIn("| `lifecycle` | resume p50 | 285 ms | 420 ms | 🔴 +135 ms (+47%) |", md)
         self.assertIn("| `lifecycle` | stop p50 | 513 ms | 380 ms | 🟢 -133 ms (-26%) |", md)
+        screen = md.split("<details>")[0]
+        self.assertIn("🔴 1 worse, 🟢 1 better beyond noise (±25 % / 50 ms); 3 other lane timings within noise.", screen)
+        self.assertIn("| `lifecycle` | resume p50 |", screen)
+        self.assertIn("| `lifecycle` | stop p50 |", screen)
+        self.assertNotIn("| `lifecycle` | create p50 |", screen)   # -14 ms: folded
         self.assertNotIn("CP start p50", md)       # measured by one run only: no row
         self.assertNotIn("host stop p50", md)
         self.assertIn('title "Lifecycle on the lane, this PR (p50 ms of 10; bars after, line before)"', md)
@@ -482,14 +568,19 @@ class PrDynamicTests(unittest.TestCase):
         base = {"sha": PR["head"]["sha"], "verdict": "success", "proof": "light 161/161", "at": "t", "checks": {}}
         ok = dict(base, suite="full", full={"pass": 84, "fail": 0, "skip": 1, "total": 85, "new": [], "known": []})
         md = self.render(("success", "✅ light 161/161 · heavy+destructive 84/84"), ok)
-        self.assertIn("| Heavy + destructive on this PR | ✅ 84/84 pass |", md)
+        self.assertIn("| Lane (this PR) | ✅ light 161/161 · heavy+destructive 84/84 |", md)
+        self.assertNotIn("Heavy + destructive", md)                       # one row, not a second one repeating it
         bad = dict(base, suite="full", full={"pass": 82, "fail": 3, "skip": 1, "total": 86,
                                             "new": ["compat.daytona_ts_sdk", "compat.own_clients_core_flow"], "known": ["x.y"]})
-        md = self.render(("failure", "❌ heavy/destructive: 2 failing"), bad)
-        self.assertIn("❌ 2 failing that pass on the reference: `daytona_ts_sdk`, `own_clients_core_flow` · 1 also failing on the reference (not this PR's)", md)
+        md = self.render(("failure", "❌ heavy/destructive: 2 failing · light 161/161 · lane e5419d1af"), bad)
+        self.assertIn("| Lane (this PR) | ❌ light 161/161 · heavy+destructive: 2 failing that pass on the reference: `daytona_ts_sdk`, "
+                      "`own_clients_core_flow` · also failing on the reference, not this PR's: `x.y` · lane e5419d1af |", md)
+        self.assertEqual(md.splitlines()[1], "## ❌ Blocked — lane: heavy+destructive 2 failing (daytona_ts_sdk, own_clients_core_flow)")
         md = self.render(("success", "✅ light 161/161"), dict(base, suite="light"))
-        self.assertIn("— light suite only: no runtime code changed", md)
-        self.assertNotIn("Heavy + destructive", self.render(("success", "✅"), base))     # an older run: no row
+        self.assertIn("| Lane (this PR) | ✅ light 161/161 · light suite only: no runtime code changed |", md)
+        md = self.render(("pending", "running"), dict(base, suite="full"))
+        self.assertIn("| Lane (this PR) | ⏳ running · heavy+destructive not finished, or the light suite failed first |", md)
+        self.assertIn("| Lane (this PR) | ✅ passed |", self.render(("success", "✅"), base))     # an older run: the status alone
         self.assertEqual(pr_report.pr_dynamic_from(pr_report.pr_dynamic_embed(ok), PR["head"]["sha"])["full"]["pass"], 84)
 
     def test_a_skipped_job_has_no_negative_time(self):
@@ -499,16 +590,14 @@ class PrDynamicTests(unittest.TestCase):
     def test_a_feature_merged_before_pr_runs_is_not_outstanding(self):
         merged = dict(PR, merged_at="2026-11-08T11:00:00Z")
         md = pr_report.render(merged, RUN, [job("api-int")], [("evidence/x.json", DOC, [])], generated="g")
-        self.assertTrue(md.splitlines()[1].startswith("## ✅"), md.splitlines()[1])
-        self.assertNotIn("on the lane", md.splitlines()[1])
-        self.assertIn("| Dynamic test on this PR | — merged before PR-level lane runs; the release gate ran its dynamic tests |", md)
+        self.assertEqual(md.splitlines()[1], "## ✅ Ready — CI, evidence and pre-prod gate passed")
+        self.assertIn("| Lane (this PR) | — merged before PR-level lane runs; the release gate ran its dynamic tests |", md)
 
     def test_a_merged_pr_that_was_run_still_shows_its_lane_result(self):
         merged = dict(PR, merged_at="2026-11-08T13:00:00Z")
         md = pr_report.render(merged, RUN, [job("api-int")], [("evidence/x.json", DOC, [])], generated="g",
                               pr_dyn_status=("failure", "❌ x FAIL · light 1/1 · lane e5419d1af"))
-        self.assertTrue(md.splitlines()[1].startswith("## ❌"), md.splitlines()[1])
-        self.assertIn("on the lane FAIL", md.splitlines()[1])
+        self.assertEqual(md.splitlines()[1], "## ❌ Blocked — lane: x FAIL")
         self.assertNotIn("merged before PR-level", md)
 
     def test_a_fix_pr_waits_for_its_lane_run_like_a_feature(self):
@@ -516,22 +605,21 @@ class PrDynamicTests(unittest.TestCase):
         # with their gate red (2026-11-09).
         plain = dict(PR, labels=[{"name": "ready-for-test"}])
         md = pr_report.render(plain, RUN, [job("api-int")], [], generated="g")
-        self.assertTrue(md.splitlines()[1].startswith("## ⏳"), md.splitlines()[1])
-        self.assertIn("on the lane not run yet", md.splitlines()[1])
-        self.assertIn("| Dynamic test on this PR | ⏳ not run yet", md)
+        self.assertEqual(md.splitlines()[1], "## ⏳ Waiting — lane run not started yet")
+        self.assertIn("| Lane (this PR) | ⏳ not run yet", md)
         md = pr_report.render(plain, RUN, [job("api-int")], [], generated="g",
                               pr_dyn_status=("success", "✅ light suite + lifecycle (no named check) · light 163/163 · lane 2f18bdbad"))
-        self.assertTrue(md.splitlines()[1].startswith("## ✅"), md.splitlines()[1])
-        self.assertIn("on the lane PASS", md.splitlines()[1])
+        self.assertEqual(md.splitlines()[1], "## ✅ Ready — CI and lane passed")
+        self.assertIn("| Lane (this PR) | ✅ light 163/163 · lane 2f18bdbad |", md)   # "(no named check)" says nothing the count does not
         md = pr_report.render(plain, RUN, [job("api-int")], [], generated="g",
                               pr_dyn_status=("failure", "❌ heavy/destructive: 1 failing · light 163/163 · lane 9fb25bf9e"))
-        self.assertTrue(md.splitlines()[1].startswith("## ❌"), md.splitlines()[1])
+        self.assertEqual(md.splitlines()[1], "## ❌ Blocked — lane: heavy/destructive: 1 failing")
 
     def test_a_fix_pr_merged_before_pr_runs_shows_no_lane_row(self):
         plain = dict(PR, labels=[{"name": "ready-for-test"}], merged_at="2026-11-08T11:00:00Z")
         md = pr_report.render(plain, RUN, [job("api-int")], [], generated="g")
-        self.assertNotIn("Dynamic test on this PR", md)
-        self.assertNotIn("on the lane", md.splitlines()[1])
+        self.assertNotIn("Lane (this PR)", md)
+        self.assertNotIn("lane", md.splitlines()[1])
         self.assertTrue(md.splitlines()[1].startswith("## ✅"), md.splitlines()[1])
 
 
@@ -542,8 +630,8 @@ class ReleaseGateTests(unittest.TestCase):
         doc = {k: v for k, v in DOC.items() if k != "eval"}
         md = pr_report.render(PR, RUN, [job("api-int")], [("evidence/x.json", doc, [])], generated="g",
                               release_gates=[pr_report.gate_eval(GATE_METRICS)])
-        self.assertIn("evidence valid · release gate PASS", md.splitlines()[1])
-        self.assertIn("✅ PASS · 209/210 dynamic · latency 1/1 steady · release `6758f8861` carrying this PR", md)
+        self.assertEqual(md.splitlines()[1], "## ⏳ Waiting — lane run not started yet")   # the gate passed; the lane is outstanding
+        self.assertIn("| Release gate | ✅ PASS · 209/210 dynamic · latency 1/1 steady · release `6758f8861` carrying this PR |", md)
         self.assertIn("xychart-beta", md.split("<details>")[0])
 
     def test_the_prs_own_dynamic_test_is_read_from_the_release_gate(self):
@@ -559,12 +647,11 @@ class ReleaseGateTests(unittest.TestCase):
               "metrics": {"resume_decode_host_p50": {"fetch_decode_ms": 3.4, "fetch_decoded_chunks": 2650.0}}}
         md = pr_report.render(PR, RUN, [job("api-int")], [("evidence/x.json", doc, [])], generated="g", release_gates=[gate(ok)],
                               pr_dyn_status=("success", "✅ create_named PASS (keyed_create 900) · light 153/153 · lane e5419d1af"))
-        self.assertTrue(md.splitlines()[1].startswith("## ✅"), md.splitlines()[1])
-        self.assertIn("dynamic test PASS", md.splitlines()[1])
+        self.assertEqual(md.splitlines()[1], "## ✅ Ready — CI, evidence, lane, dynamic test and release gate passed")
         self.assertIn("| Dynamic test | ✅ PASS `startkind.resume.remote_decode` · resume_decode_ttfc 2,501.6 · fetch_decode_ms 3.4", md)
         for row, word in ((dict(ok, status="fail"), "❌ FAIL"), (dict(ok, status="skip"), "❌ SKIPPED"), (None, "❌ NOT RUN")):
             md = pr_report.render(PR, RUN, [job("api-int")], [("evidence/x.json", doc, [])], generated="g", release_gates=[gate(row)])
-            self.assertTrue(md.splitlines()[1].startswith("## ❌"), (word, md.splitlines()[1]))
+            self.assertTrue(md.splitlines()[1].startswith("## ❌ Blocked — dynamic test: startkind.resume.remote_decode "), (word, md.splitlines()[1]))
             self.assertIn(word, md)
         # Before any gate carried it, the test is listed as waiting, not as a pass.
         md = pr_report.render(PR, RUN, [job("api-int")], [("evidence/x.json", doc, [])], generated="g")
@@ -601,7 +688,8 @@ class ReleaseGateTests(unittest.TestCase):
     def test_without_one_the_report_still_says_no_gate_run(self):
         doc = {k: v for k, v in DOC.items() if k != "eval"}
         md = pr_report.render(PR, RUN, [job("api-int")], [("evidence/x.json", doc, [])], generated="g")
-        self.assertIn("no gate run", md.splitlines()[1])
+        self.assertIn("| Release gate | — not run yet |", md)
+        self.assertNotIn("gate", md.splitlines()[1])
 
     def test_a_gate_of_a_build_without_the_pr_is_refused(self):
         import json, tempfile
@@ -719,3 +807,132 @@ class BlobTests(unittest.TestCase):
              mock.patch.dict(os.environ, env):
             _, _, got, _ = pr_report.build(gh, 1, fetch_logs=False)
         self.assertEqual(len(got), 2)
+
+
+# #3268 (2026-11-12): a merged fix PR. CI, its lane run (light and heavy+destructive) and the release gate
+# passed; live staging, which has no hosts, failed 6 checks; ten lifecycle timings within noise. Its report
+# read "## ❌ 12/12 CI jobs · 14,323 tests · no evidence (not a feature PR) · release gate PASS · live staging
+# 6 new fail · on the lane PASS". The lifecycle is the lane run's own record, from the report's embed.
+PR_3268 = {"number": 3268, "head": {"sha": "9b612aa0bef2832a521c6cec7d04ab18e313dc45"}, "labels": [{"name": "ready-for-test"}],
+           "merged_at": "2026-11-12T03:40:00Z", "merge_commit_sha": "64b2762bb0000000000000000000000000000000"}
+RUN_3268 = {"id": 43140103886, "html_url": "https://github.com/kortix-ai/platinum/actions/runs/43140103886", "head_sha": PR_3268["head"]["sha"]}
+JOBS_3268 = [job(n, tests={"pass": p, "fail": 0, "skip": k, "notes": notes}) for n, p, k, notes in (
+    ("api-int", 4503, 9, []), ("api-unit", 6834, 59, []), ("changes", 0, 0, ["no test summary in the log"]), ("cli", 258, 0, []),
+    ("edge", 220, 0, []), ("gate", 0, 0, ["no test summary in the log"]), ("infra-sh", 266, 1, ["85 shell suites ok"]),
+    ("mcp", 215, 0, []), ("native-runtime", 0, 0, ["runtime calibration PASS"]), ("sdk", 468, 3, []),
+    ("test-guards", 1294, 0, ["175 evidence file(s), 0 problem(s)"]), ("web-unit", 265, 0, []))] + \
+    [job(n, "skipped", tests={}) for n in ("feature-evidence", "go", "go-volfs-trixie", "go-volimg")]
+METRICS_3268 = {"verdict": "PASS",
+                "meta": {"sha": "64b2762bb0000000000000000000000000000000", "sha12": "64b2762bb000", "run_id": "64b2762bb000-20261112T031000Z", "giga": "64b2762bb000"},
+                "ref_meta": {"run_id": "3c200f1363b3-20261112T022059Z"},
+                "tiers": {"light": {"checks": 166, "pass": 166, "fail": 0, "skip": 0}, "heavy": {"checks": 101, "pass": 94, "fail": 0, "skip": 7},
+                          "destructive": {"checks": 4, "pass": 4, "fail": 0, "skip": 0}},
+                "counts": {"pass": 264}, "fails": {}, "not_run": [], "skipped": 7,
+                "latency": [{"key": k, "candidate": c, "reference": r, "state": "steady"} for k, c, r in (
+                    ("client.create", 712, 716), ("client.start", 268, 266), ("client.stop", 520, 528),
+                    ("client.exec", 55, 56), ("boot.cold", 1190, 1204), ("boot.resume", 240, 243))]}
+LIVE_3268 = {"target": "staging", "sha": "64b2762bb000", "pass": 25, "skip": 129, "fail": 18, "known": 12, "fixed": [], "baseline": True,
+             # One name per line: gitleaks' generic-api-key rule reads `files_api_matrix", "<name>"` as a key and its value.
+             "detail": {}, "new": ["volume.deep.crud_contract_quota_errors", "volume.deep.durability_fsync_setting",
+                                   "volume.deep.files_api_matrix",
+                                   "volume.deep.other_4", "volume.deep.other_5", "volume.deep.other_6"]}
+LIFECYCLE_3268 = {
+    "after": {"create": {"p50": 715, "p90": 736, "n": 10}, "exec1": {"p50": 56, "p90": 65, "n": 10}, "stop": {"p50": 522, "p90": 591, "n": 10},
+              "start": {"p50": 266, "p90": 315, "n": 10}, "exec2": {"p50": 24, "p90": 31, "n": 10}, "cp_create": {"p50": 64, "n": 10},
+              "cp_start": {"p50": 250, "n": 10}, "host_stop": {"p50": 380, "n": 10}, "host_create": {"p50": 602, "n": 10},
+              "host_start": {"p50": 116, "n": 10}},
+    "before": {"create": {"p50": 716, "p90": 750, "n": 10}, "exec1": {"p50": 56, "p90": 104, "n": 10}, "stop": {"p50": 528, "p90": 591, "n": 10},
+               "start": {"p50": 266, "p90": 285, "n": 10}, "exec2": {"p50": 23, "p90": 28, "n": 10}, "cp_create": {"p50": 66, "n": 10},
+               "cp_start": {"p50": 249, "n": 10}, "host_start": {"p50": 114, "n": 10}, "host_create": {"p50": 596, "n": 10},
+               "host_stop": {"p50": 384, "n": 10}}}
+PR_DYN_3268 = {"sha": PR_3268["head"]["sha"], "verdict": None, "proof": "light 166/166", "at": "2026-11-12T03:11:56Z",
+               "baseline": "3c200f1363b3-20261112T022059Z", "lifecycle": LIFECYCLE_3268, "suite": "full",
+               "full": {"pass": 98, "fail": 0, "skip": 1, "total": 99, "new": [], "known": []}, "checks": {}}
+STATUS_3268 = ("success", "✅ light suite + lifecycle (no named check) · light 166/166 · heavy+destructive 98/98 · lane 6aea43a16")
+
+
+def visible(md):
+    """What a reader sees without opening a fold: every <details> block removed."""
+    return re.sub(r"<details>.*?</details>", "", md, flags=re.S)
+
+
+def render_3268(**kw):
+    g = pr_report.gate_eval(METRICS_3268)
+    g["checks"] = {}
+    args = dict(release_gates=[g], live=LIVE_3268, pr_dyn=PR_DYN_3268, pr_dyn_status=STATUS_3268, generated="2026-11-12 04:07 UTC")
+    args.update(kw)
+    return pr_report.render(PR_3268, RUN_3268, JOBS_3268, [], **args)
+
+
+class ReadableReportTests(unittest.TestCase):
+    """The report read at a glance (#3268): a one-word verdict over the blocking stages only, one lane row,
+    the stages in the order they run, and before → after numbers within noise folded."""
+
+    def test_the_3268_report_is_ready_with_one_lane_row_and_noise_folded(self):
+        md = render_3268()
+        screen = visible(md)
+        self.assertEqual(md.splitlines()[1], "## ✅ Ready — CI, lane and release gate passed")
+        rows = [l for l in screen.splitlines() if l.startswith("| ") and not l.startswith("| Stage")]
+        self.assertEqual(rows, [
+            "| CI | ✅ 12/12 jobs · 14,323 pass · 0 fail · 72 skip |",
+            "| Lane (this PR) | ✅ light 166/166 · heavy+destructive 98/98 · lane 6aea43a16 |",
+            "| Release gate | ✅ PASS · 264/271 dynamic · latency 6/6 steady · release `64b2762bb` carrying this PR |",
+            "| Live staging (informational) | ⚠️ 25 pass · 6 new fail: `volume.deep.crud_contract_quota_errors`, "
+            "`volume.deep.durability_fsync_setting`, `volume.deep.files_api_matrix` … +3 more · 12 known · 129 skip · `64b2762bb` |"])
+        self.assertIn("**Before → after on the lane:** 10 lane timings, all within noise (±25 % / 50 ms) of the reference "
+                      "`3c200f1363b3`. Informational, never blocks the merge.", screen)
+        self.assertNotIn("| Check | Metric |", screen)                 # no table of -1 ms, +0 ms on the screen
+        self.assertIn("<summary><b>Before → after</b> (10 numbers)</summary>", md)
+        self.assertIn("| `lifecycle` | host stop p50 | 384 ms | 380 ms | -4 ms (-1%) |", md)   # folded, still there
+        self.assertEqual(screen.count("```mermaid"), 1)
+        self.assertIn("<summary><b>More charts</b> (4)</summary>", md)
+        self.assertEqual(pr_report.pr_dynamic_from(md, PR_3268["head"]["sha"])["full"]["pass"], 98)
+        # A screen: the verdict, the build line, the table, the before → after line (and the chart).
+        self.assertEqual(len([l for l in screen.splitlines() if l.strip() and not l.startswith(("%%", "  ", "xychart", "```", "<!--"))]), 9, screen)
+
+    def test_only_blocking_stages_turn_the_headline(self):
+        # Live staging and before → after never do; each blocking stage does, and says why.
+        self.assertTrue(render_3268(live=dict(LIVE_3268, new=["a.b"] * 40)).splitlines()[1].startswith("## ✅ Ready"))
+        worse = copy.deepcopy(PR_DYN_3268)
+        worse["lifecycle"]["after"]["start"]["p50"] = 900
+        md = render_3268(pr_dyn=worse)
+        self.assertTrue(md.splitlines()[1].startswith("## ✅ Ready"), md.splitlines()[1])
+        self.assertIn("🔴 1 worse beyond noise (±25 % / 50 ms); 9 other lane timings within noise.", md)
+        g = pr_report.gate_eval(dict(METRICS_3268, verdict="FAIL"))
+        self.assertEqual(render_3268(release_gates=[g]).splitlines()[1], "## ❌ Blocked — release gate FAIL")
+        self.assertEqual(render_3268(pr_dyn_status=("failure", "❌ light suite: 1 failing (files_api_matrix) · light 165/166 · lane 6aea43a16")).splitlines()[1],
+                         "## ❌ Blocked — lane: light suite: 1 failing (files_api_matrix)")
+        self.assertEqual(render_3268(pr_dyn_status=("pending", "running on the lane")).splitlines()[1], "## ⏳ Waiting — lane run not finished")
+        jobs = JOBS_3268[:1] + [job("api-unit", "failure"), job("sdk", "failure"), job("cli", "failure"), job("edge", "failure")]
+        self.assertEqual(pr_report.render(PR_3268, RUN_3268, jobs, [], pr_dyn_status=STATUS_3268).splitlines()[1],
+                         "## ❌ Blocked — CI: 4 jobs failing (api-unit, sdk, cli … +1 more)")
+
+    def test_a_known_failure_blocks_while_ci_still_runs(self):
+        jobs = [job("api-int"), job("go", None, "in_progress", tests={})]
+        md = pr_report.render(PR_3268, RUN_3268, jobs, [], pr_dyn_status=("failure", "❌ live_convert FAIL · light 1/1"))
+        self.assertEqual(md.splitlines()[1], "## ❌ Blocked — lane: live_convert FAIL")
+        self.assertIn("| CI | ⏳ 1/2 jobs · 10 pass · 0 fail · 1 skip · 1 running |", md)
+        self.assertEqual(pr_report.render(PR_3268, None, [], [], pr_dyn_status=STATUS_3268).splitlines()[1],
+                         "## ⏳ Waiting — no CI job has run yet")
+
+    def test_rows_follow_the_order_the_stages_run_in(self):
+        doc = {k: v for k, v in DOC.items() if k != "eval"}
+        doc["tests"] = list(doc["tests"]) + [{"id": "verify/giga/checks_startkind.py::startkind.resume.remote_decode", "kind": "giga"}]
+        g = pr_report.gate_eval(GATE_METRICS)
+        g["checks"] = {"startkind.resume.remote_decode": {"status": "pass", "timings": {"ttfc": [2501.6]}}}
+        md = pr_report.render(PR, RUN, [job("api-int")], [("evidence/x.json", doc, [])], generated="g", release_gates=[g],
+                              live=LIVE_3268, pr_dyn_status=STATUS_3268)
+        stages = [l.split(" | ")[0][2:] for l in visible(md).splitlines() if l.startswith("| ") and not l.startswith("| Stage")]
+        self.assertEqual(stages, ["CI", "Lane (this PR)", "Dynamic test", "Release gate", "Evidence", "Live staging (informational)"])
+        self.assertEqual(md.splitlines()[1], "## ✅ Ready — CI, evidence, lane, dynamic test and release gate passed")
+
+    def test_a_cut_list_of_heavy_failures_says_how_many_it_left_out(self):
+        new = [f"compat.c{i}" for i in range(8)]
+        part = pr_report.full_suite_part({"suite": "full", "full": {"pass": 80, "skip": 0, "total": 88, "new": new, "known": []}})
+        self.assertEqual(part, "heavy+destructive: 8 failing that pass on the reference: `c0`, `c1`, `c2`, `c3`, `c4`, `c5` … +2 more")
+        self.assertEqual(pr_report.lane_reason("failure", "❌ heavy/destructive: 8 failing", {"full": {"new": new}}),
+                         "lane: heavy+destructive 8 failing (c0, c1 … +6 more)")
+
+
+if __name__ == "__main__":
+    unittest.main()

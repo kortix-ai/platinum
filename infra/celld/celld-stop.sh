@@ -36,7 +36,13 @@ for p in $PIDS; do
     # Each node's own operator port, read from the argv celld-boot gave it —
     # CELLD_NODES=2 runs two nodes on two ports.
     PORT=$(tr '\0' '\n' <"/proc/$p/cmdline" 2>/dev/null | sed -n '/^--internal-listen$/{n;p;}' | sed 's/.*://')
-    if [ -n "$PORT" ] && curl -fsS -m 10 -X POST "http://127.0.0.1:$PORT/shutdown?handoff=preserve" >/dev/null 2>&1; then
+    # A patched celld answers /shutdown only with the node's operator token
+    # (CELLD_OPERATOR_TOKEN, host-agent cell_operator.go), read from the node's
+    # own environment. The header goes in on stdin, never in argv where any
+    # process in the guest could read it; a stock celld ignores it.
+    TOKEN=$(tr '\0' '\n' <"/proc/$p/environ" 2>/dev/null | sed -n 's/^CELLD_OPERATOR_TOKEN=//p')
+    if [ -n "$PORT" ] && printf 'Authorization: Bearer %s\n' "$TOKEN" \
+        | curl -fsS -m 10 -H @- -X POST "http://127.0.0.1:$PORT/shutdown?handoff=preserve" >/dev/null 2>&1; then
       continue
     fi
     echo "[stop] $(date -Is) pid $p: preserve shutdown unavailable on port '${PORT:-?}' — SIGTERM instead" | tee -a "$LOG"

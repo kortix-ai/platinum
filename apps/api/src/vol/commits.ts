@@ -1716,6 +1716,7 @@ export async function completeMerge(hostId: string, body: MergeCompleteBody): Pr
   });
   if (written) void writeCommitJson(written);
   if (!res.moved) void alertForeignSkipped(body).catch((e) => console.warn(`[vol] merge foreign-skipped check ${volumeId}: ${e?.message ?? e}`));
+  if (!res.moved) noteConflictCopies(volumeId, body, jobSide);
   notifyVol(headKey(volumeId));
   // A mount marked current shows the new head now: a handoff wait on it ends.
   if ('current' in res && res.current) notifyVol(appliedKey(volumeId));
@@ -1732,6 +1733,33 @@ export async function completeMerge(hostId: string, body: MergeCompleteBody): Pr
     throw new VolConflict(409, 'conflict', 'the head moved while the merge ran; the jobs were requeued', { head_commit_id: res.headCommitId });
   }
   return { headCommitId: res.headCommitId, seq: res.seq };
+}
+
+let conflictCopiesMade = 0;
+
+/**
+ * A drive merge keeps every version a conflict displaces as a conflict copy
+ * beside the file (volimg/merge.go), so a file several mounts keep
+ * rewriting gains one per conflicting merge. Each landed copy is a log line
+ * and counts in platinum_vol_conflict_copies_total, so that growth shows.
+ */
+function noteConflictCopies(volumeId: string, body: MergeCompleteBody, jobSide: Map<string, string>): void {
+  for (const j of body.jobs) {
+    for (const o of j.overwritten ?? []) {
+      if (o?.reason !== 'conflict_copy') continue;
+      conflictCopiesMade++;
+      console.log(`[vol] conflict copy ${volumeId} ${o.path} (job ${j.jobId}, side commit ${jobSide.get(j.jobId) ?? 'unknown'})`);
+    }
+  }
+}
+
+/** Prometheus lines for /metrics. */
+export function conflictCopyMetricsLines(): string[] {
+  return [
+    `# HELP platinum_vol_conflict_copies_total Conflict copies the drive merges this process landed made, since it started (one per displaced version).`,
+    `# TYPE platinum_vol_conflict_copies_total counter`,
+    `platinum_vol_conflict_copies_total ${conflictCopiesMade}`,
+  ];
 }
 
 /** Put the jobs of a merge command its hand-off did not name back in the FIFO. */

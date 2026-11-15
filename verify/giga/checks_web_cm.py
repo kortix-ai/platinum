@@ -1,0 +1,293 @@
+"""platinum.dev/cm/<id>: the QR printed on a mailed card (apps/web/app/cm/[id], PR #3246).
+
+The web origin is the target's: api.platinum.dev -> platinum.dev, api-staging -> staging,
+api-dev -> dev. A target with no public web (the load lane) serves THIS checkout's apps/web
+itself: bun install + next build into a cache keyed by the apps/web content (rebuilt only when
+the web app changes, one build kept), then next start on 127.0.0.1 for the duration of the
+check. A web behind Vercel's SSO wall (Dev and Staging previews) skips. Read-only, no key:
+anonymous GETs exactly as a phone that scanned the card makes them. Safe on prod.
+"""
+from __future__ import annotations
+
+import contextlib
+import fcntl
+import hashlib
+import os
+import pathlib
+import re
+import shutil
+import socket
+import subprocess
+import re
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+
+from core import Fail, Skip, check
+
+WEB = {
+    "api.platinum.dev": "https://platinum.dev",
+    "api-staging.platinum.dev": "https://staging.platinum.dev",
+    "api-dev.platinum.dev": "https://dev.platinum.dev",
+}
+# One printed id and what its page must show (apps/web/lib/cm-links.ts; test_web_cm.py keeps them in step).
+CARD_ID = "gs9yr6"
+MUST = (
+    "less than Daytona’s on-demand list",                        # the card's page line (copy.md "page line")
+    "35% less per hour.",                                        # the card's own front headline (the card opening)
+    'href="/dashboard?ref=cm_gs9yr6">Open the dashboard',        # self-serve stays one click away (ref: a sign-up from a card)
+    'href="mailto:hello@platinum.dev?subject=n8n%20%C3%97%20Platinum',   # the reply is a plain link
+    ">Email us <",                                               # email is always one of the choices
+    'href="/privacy">Privacy</a>',                               # the privacy link (owner: a link, no notice sentence)
+    'content="noindex, nofollow"',
+)
+NEVER = ('http-equiv="refresh"',)   # the page must not navigate anywhere on its own
+UNKNOWN_ID = "zzzzzz"
+
+
+# Every web check's User-Agent. It must read as a monitor to the card page's bot filter (apps/web/lib/cm-scan.ts
+# BOT): /cm/<id> records a scan for any other browser-like UA over 20 characters. 2026-11-14 01:48:53Z a prod run of
+# web.cm_qr_link with "giga-eval/1 (Mozilla/5.0 compatible)" counted as a scan of the real card gs9yr6.
+UA = "giga-eval/1 monitor (Mozilla/5.0 compatible)"
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *a, **k):
+        return None
+
+
+_OPENER = urllib.request.build_opener(_NoRedirect)
+
+
+def web_origin(api: str) -> str | None:
+    host = urllib.parse.urlsplit(api).hostname or ""
+    return WEB.get(host)
+
+
+def _get(url: str, timeout=30):
+    """(status, {header: value} lower-cased, body text, wall ms) with redirects NOT followed."""
+    req = urllib.request.Request(url, headers={"User-Agent": UA})
+    t0 = time.perf_counter()
+    try:
+        r = _OPENER.open(req, timeout=timeout)
+        code, hdrs, body = r.status, {k.lower(): v for k, v in r.headers.items()}, r.read()
+    except urllib.error.HTTPError as e:
+        code, hdrs, body = e.code, {k.lower(): v for k, v in (e.headers or {}).items()}, e.read() or b""
+    return code, hdrs, body.decode("utf-8", "replace"), (time.perf_counter() - t0) * 1000.0
+
+
+def _fetch(url: str):
+    """_get, following one redirect that stays on platinum.dev (prod's apex answers 307 to www),
+    never an SSO wall: a phone follows the same hop."""
+    code, hdrs, body, ms = _get(url)
+    loc = hdrs.get("location", "")
+    host = urllib.parse.urlsplit(urllib.parse.urljoin(url, loc)).hostname or ""
+    if 300 <= code < 400 and (host == "platinum.dev" or host.endswith(".platinum.dev")):
+        code, hdrs, body, ms2 = _get(urllib.parse.urljoin(url, loc))
+        ms += ms2
+    return code, hdrs, body, ms
+
+
+def _behind_sso(code: int, hdrs: dict) -> bool:
+    loc = hdrs.get("location", "")
+    return code in (401, 403) or (300 <= code < 400 and ("vercel.com" in loc or "sso" in loc.lower()))
+
+
+REPO = pathlib.Path(__file__).resolve().parents[2]
+WEB_SRC = REPO / "apps" / "web"
+# What `bun run build` reads: the web app, plus what it reads from the repo root (sync-docs.mjs: docs/ and the
+# skill page; the /ptxp routes: ptxp/docs, ptxp/prompts, ptxp/install.sh, reports/experience/numbers.json).
+BUILD_INPUTS = ("apps/web", "docs", "skills/platinum", "ptxp/docs", "ptxp/prompts", "ptxp/install.sh", "reports/experience")
+SKIP_DIRS = {"node_modules", ".next", ".source", ".vercel", ".turbo"}
+
+
+def _files(src: pathlib.Path):
+    return sorted(p for p in src.rglob("*") if p.is_file() and not (set(p.relative_to(src).parts) & SKIP_DIRS))
+
+
+def _web_key(src: pathlib.Path) -> str:
+    """Content hash of the build inputs (sources only): a build is reused until one of them changes.
+    src is the repo root, or (tests) any single directory."""
+    h = hashlib.sha256()
+    paths = [src / d for d in BUILD_INPUTS if (src / d).exists()] or [src]
+    for d in paths:
+        for f in ([d] if d.is_file() else _files(d)):
+            h.update(str(f.relative_to(src)).encode()); h.update(f.read_bytes())
+    return h.hexdigest()[:16]
+
+
+def _bun() -> str:
+    b = shutil.which("bun") or "/usr/local/bin/bun"
+    if not os.path.exists(b):
+        raise Skip("no bun to serve the web app locally")
+    return b
+
+
+def _node_env(top: pathlib.Path) -> dict:
+    """The build's environment. The web app's scripts call `node` (sync-docs.mjs), and a nested `bun run` does not
+    keep `bun --bun`'s node alias: on a host without node (the bench, 2026-11-13) the build died at
+    "node: command not found". There, a `node` that is bun goes first on PATH."""
+    env = dict(os.environ, NEXT_TELEMETRY_DISABLED="1", CI="1")
+    if shutil.which("node", path=env.get("PATH")):
+        return env
+    shim = top / ".bin"
+    shim.mkdir(parents=True, exist_ok=True)
+    node = shim / "node"
+    if not os.path.lexists(node):
+        node.symlink_to(_bun())
+    env["PATH"] = f"{shim}{os.pathsep}{env.get('PATH', '')}"
+    return env
+
+
+def _built(repo: pathlib.Path) -> pathlib.Path:
+    """A built copy of apps/web in the cache, in the repo's layout (one kept); installs and builds on a miss."""
+    root = pathlib.Path(os.environ.get("XDG_CACHE_HOME") or pathlib.Path.home() / ".cache") / "giga-web"
+    top = root / _web_key(repo)
+    web = top / "apps" / "web"
+    if (web / ".next" / "BUILD_ID").exists():
+        return web
+    root.mkdir(parents=True, exist_ok=True)
+    # One build at a time: the release gate runs light checks two wide, and web.cm_qr_link and web.contact_booking
+    # both land here on a miss. 2026-11-13 (gate on c9ba0e394): both copied into the same dir and the second died
+    # "FileExistsError: ... giga-web/<key>/apps/web". The lock sits outside root, whose entries are pruned below.
+    with open(root.parent / "giga-web.lock", "w") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        if (web / ".next" / "BUILD_ID").exists():   # built by the check that held the lock first
+            return web
+        for old in root.iterdir():   # one build only: the bench disk is shared by every lane run
+            shutil.rmtree(old, ignore_errors=True)
+        for d in BUILD_INPUTS:
+            s = repo / d
+            if s.is_file():
+                (top / d).parent.mkdir(parents=True, exist_ok=True); shutil.copy2(s, top / d)
+            elif s.exists():
+                shutil.copytree(s, top / d, ignore=shutil.ignore_patterns(*SKIP_DIRS))
+        env = _node_env(top)
+        for cmd, limit in (([_bun(), "install", "--frozen-lockfile"], 600), ([_bun(), "--bun", "run", "build"], 900)):
+            r = subprocess.run(cmd, cwd=web, env=env, capture_output=True, text=True, timeout=limit)
+            if r.returncode != 0:
+                shutil.rmtree(top, ignore_errors=True)
+                raise Fail(f"local web build failed at {' '.join(cmd[1:])}: {(r.stdout + r.stderr)[-300:]}")
+        shutil.rmtree(web / ".next" / "cache", ignore_errors=True)   # build-only cache; next start does not read it
+        return web
+
+
+@contextlib.contextmanager
+def _local_origin():
+    """This checkout's web app on 127.0.0.1 (the lane has no public web)."""
+    if not (WEB_SRC / "package.json").exists():
+        raise Skip(f"no apps/web in this checkout ({WEB_SRC})")
+    dst = _built(REPO)
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0)); port = s.getsockname()[1]
+    proc = subprocess.Popen([_bun(), "--bun", "node_modules/.bin/next", "start", "-p", str(port), "-H", "127.0.0.1"],
+                            cwd=dst, env=_node_env(dst.parent.parent),
+                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+    origin = f"http://127.0.0.1:{port}"
+    try:
+        for _ in range(120):
+            try:
+                if _get(f"{origin}/cm/{CARD_ID}", timeout=5)[0] in (200, 404):
+                    break
+            except OSError:
+                pass
+            time.sleep(0.5)
+        else:
+            raise Fail("the local web app never answered on 127.0.0.1")
+        yield origin
+    finally:
+        with contextlib.suppress(ProcessLookupError):
+            os.killpg(proc.pid, 15)
+        with contextlib.suppress(Exception):
+            proc.wait(timeout=10)
+
+
+@check("web.cm_qr_link", "web", kind="correctness", cost="light")
+def web_cm_qr_link(ctx):
+    """A printed card's /cm/<id> answers 200 with its offer, the reply only as a mailto link, the dashboard,
+    the privacy link and noindex, styled (every linked stylesheet loads); an unknown id is the site's 404."""
+    origin = web_origin(ctx.t.api)
+    if not origin:   # the lane: serve this checkout's web app and test the real page there
+        with _local_origin() as local:
+            ctx.note("cm page served by this checkout: local next start (no public web on this target)")
+            return _assert_page(ctx, local)
+    return _assert_page(ctx, origin)
+
+
+def _assert_page(ctx, origin: str):
+    code, hdrs, body, ms = _fetch(f"{origin}/cm/{CARD_ID}")
+    if _behind_sso(code, hdrs):
+        raise Skip(f"{origin} is behind Vercel SSO for anonymous visitors ({code})")
+    ctx.metric("cm_page_ms", round(ms, 1))
+    if code != 200:
+        raise Fail(f"GET {origin}/cm/{CARD_ID} -> {code}, wanted 200 (the QR on a printed card)")
+    missing = [m for m in MUST if m not in body]
+    if missing:
+        raise Fail(f"/cm/{CARD_ID} is missing {missing}")
+    found = [n for n in NEVER if n in body]
+    if found:
+        raise Fail(f"/cm/{CARD_ID} navigates on its own: {found}")
+    # The text alone is not the page: a build whose stylesheets 404 renders unstyled (Times, blue links, browser
+    # buttons) with every string above in place. Each stylesheet the page links must load as CSS.
+    sheets = sorted(set(re.findall(r'<link rel="stylesheet" href="([^"]+)"', body)))
+    if not sheets:
+        raise Fail(f"/cm/{CARD_ID} links no stylesheet: it would render unstyled")
+    broken = []
+    for href in sheets:
+        scode, shdrs, sbody, _ = _fetch(urllib.parse.urljoin(f"{origin}/cm/{CARD_ID}", href))   # prod: apex -> www
+        if scode != 200 or "css" not in shdrs.get("content-type", "") or not sbody.strip():
+            broken.append(f"{href} -> {scode} {shdrs.get('content-type', '')}".strip())
+    if broken:
+        raise Fail(f"/cm/{CARD_ID} stylesheets do not load: {broken}")
+    code, hdrs, _, _ = _fetch(f"{origin}/cm/{UNKNOWN_ID}")
+    if _behind_sso(code, hdrs):
+        raise Skip(f"{origin} is behind Vercel SSO for anonymous visitors ({code})")
+    if code != 404:
+        raise Fail(f"GET {origin}/cm/{UNKNOWN_ID} -> {code}, wanted the site's 404")
+
+
+# /contact (apps/web/app/contact): the site's "Talk to us" page. Book a 20-min call is the owner's booking page tagged
+# utm_source=site + utm_content=contact (lib/cm-links.ts bookingUrl, built on the server), Email us is a plain
+# mailto, and the inquiry form still posts to /v1/contact. Owner, 2026-11-13: "better contact page ... add cal link".
+CONTACT_MUST = (
+    "Talk to us.",
+    "Book a 20-min call",
+    'href="mailto:hello@platinum.dev?subject=Platinum"',
+    'aria-label="Email"',            # the inquiry form is still there (contact-form.tsx)
+    'href="/privacy">Privacy</a>',
+    "<title>Contact",                # layout.tsx appends the site suffix ("Contact — Platinum")
+)
+_BOOKING_HREF = re.compile(r'href="(https://[^"]+)"')
+
+
+def contact_problems(body: str) -> list[str]:
+    """What /contact is missing; [] = right. The booking link must be https and tagged as the site."""
+    probs = [f"missing {m!r}" for m in CONTACT_MUST if m not in body]
+    tagged = [h for h in _BOOKING_HREF.findall(body) if "utm_source=site" in h and "utm_content=contact" in h]
+    if not tagged:
+        probs.append("no booking link tagged utm_source=site&utm_content=contact")
+    return probs
+
+
+@check("web.contact_booking", "web", kind="correctness", cost="light")
+def web_contact_booking(ctx):
+    """/contact answers 200 with the booking link (tagged as the site), the email link and the inquiry form."""
+    origin = web_origin(ctx.t.api)
+    if not origin:
+        with _local_origin() as local:
+            ctx.note("contact page served by this checkout: local next start (no public web on this target)")
+            return _assert_contact(ctx, local)
+    return _assert_contact(ctx, origin)
+
+
+def _assert_contact(ctx, origin: str):
+    code, hdrs, body, ms = _fetch(f"{origin}/contact")
+    if _behind_sso(code, hdrs):
+        raise Skip(f"{origin} is behind Vercel SSO for anonymous visitors ({code})")
+    ctx.metric("contact_page_ms", round(ms, 1))
+    if code != 200:
+        raise Fail(f"GET {origin}/contact -> {code}, wanted 200")
+    probs = contact_problems(body)
+    if probs:
+        raise Fail(f"/contact: {'; '.join(probs)}")

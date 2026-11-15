@@ -43,7 +43,7 @@ import { autoTopupStatus, recoverAutoTopup, topupBoundsUsd } from '../autoTopup'
 import { getTierStatus } from '../tierUpgrade';
 import { err } from '../apiError';
 import { audit } from '../audit';
-import { rateAllow, clientIpFromHeaders } from '../rateLimit';
+import { rateAllow, clientIp } from '../rateLimit';
 import { ulid } from 'ulid';
 import type { AuthCtx } from '../auth';
 
@@ -1410,13 +1410,13 @@ export const billingRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // Anti-enumeration throttle: per-org AND per-IP, ~5/min each. A genuine user
     // redeems once; a scanner trips this fast. (In-memory per process; that is
     // fine for a throttle, it is not a hard security boundary.)
-    // clientIpFromHeaders, NOT a raw x-forwarded-for read: the raw header is
-    // fully attacker-controlled, so rotating it reset this bucket every request
-    // and the throttle may as well not have existed. The helper prefers the
-    // x-pt-peer-ip the server stamps from the real TCP peer. Behind a reverse
-    // proxy the chain is still client-supplied (see rateLimit.ts:211) — which is
-    // why the actual farming defence is the (promotion, user) unique, not this.
-    const ip = clientIpFromHeaders(c.req.raw.headers) || 'noip';
+    // clientIp, NOT a raw x-forwarded-for read: the raw header is fully
+    // attacker-controlled, so rotating it reset this bucket every request and
+    // the throttle may as well not have existed. clientIp trusts a forwarded
+    // hop only from a known proxy layer (rateLimit.ts). A caller with many real
+    // addresses still rotates it, which is why the actual farming defence is
+    // the (promotion, user) unique, not this.
+    const ip = clientIp(c.req.raw.headers) || 'noip';
     if (!rateAllow(`promo:org:${auth.orgId}`, 5 / 60, 5) || !rateAllow(`promo:ip:${ip}`, 5 / 60, 5)) {
       return err(c, 429, 'rate_limited', 'too many attempts — try again shortly');
     }

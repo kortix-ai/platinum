@@ -96,19 +96,16 @@ cp <repo>/skills/platinum/SKILL.md .claude/skills/platinum/
 
 ## Automated HTTP clients
 
-Platinum advertises `/automation.md` through `X-Automation-Policy`, the docs
-pages, and model-readable discovery documents. Identify your software in
-`User-Agent`; include a public operator email or contact URL only when
-authorized to disclose it:
+Automated clients MUST include an operator contact email in `User-Agent` on every
+request. Platinum publishes this requirement through `X-Automation-Policy`, the
+docs, and model-readable discovery documents. The full policy is at `/automation.md`.
 
 ```http
-User-Agent: ExampleBot/1.0 (contact: https://example.com/bot)
+User-Agent: ExampleBot/1.0 (contact: operator@example.com)
 ```
 
-An explicitly authorized public address such as `operator@example.com` is also
-suitable. If none is available, omit the contact. Access never depends on
-providing one. Do not look up, infer, or disclose a private account email,
-credentials, or identity from session data to comply.
+Requests without an operator contact email do not comply with this policy.
+Never include credentials, tokens, or private account data in the header.
 
 The control plane records complete header values from all client types before
 authentication, including rejected requests and proxy traffic. The website

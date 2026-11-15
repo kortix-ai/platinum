@@ -11,6 +11,11 @@ name: PR dynamic test controller
 #
 # Off until the repo variable PR_DYNAMIC_CONTROLLER is 'on' (set it when the bench worker
 # replaces the Mac runner, so nothing runs a head twice).
+#
+# The same job drives the release gate on staging's head (RELEASE_GATE_CONTROLLER) and the
+# release train (RELEASE_TRAIN_CONTROLLER): on the schedule it dispatches promote-prod.yml,
+# deploy-hosts.yml (Production) or promote-staging.yml, at most one per pass, so promotions
+# no longer need the owner's laptop. See docs/development-release-runbook.md.
 on:
   pull_request_target:
     types: [opened, reopened, synchronize, labeled, ready_for_review]
@@ -29,7 +34,10 @@ concurrency:
 jobs:
   # Not named `gate`: tests.yml's `gate` is the main ruleset's required check.
   controller:
-    if: vars.PR_DYNAMIC_CONTROLLER == 'on' || vars.RELEASE_GATE_CONTROLLER == 'on'
+    # The release train moves on its tick only, never on a PR event.
+    if: >-
+      vars.PR_DYNAMIC_CONTROLLER == 'on' || vars.RELEASE_GATE_CONTROLLER == 'on' ||
+      (vars.RELEASE_TRAIN_CONTROLLER == 'on' && github.event_name != 'pull_request_target')
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
@@ -37,7 +45,7 @@ jobs:
       pull-requests: write # the PR report comment (evidence/pr_report.py)
       issues: write        # the report comment is an issue comment
       statuses: write # Benchmaxxer / dynamic on a PR head; preprod-gate on staging's head
-      actions: write  # rerun that head's gate job once the verdict is posted
+      actions: write  # rerun that head's gate job once the verdict is posted; the release train's dispatches
     steps:
       - name: Check out the trusted controller only
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
@@ -53,6 +61,7 @@ jobs:
           GITHUB_REPOSITORY: ${{ github.repository }}
           PR_DYNAMIC_CONTROLLER: ${{ vars.PR_DYNAMIC_CONTROLLER }}
           RELEASE_GATE_CONTROLLER: ${{ vars.RELEASE_GATE_CONTROLLER }}
+          RELEASE_TRAIN_CONTROLLER: ${{ vars.RELEASE_TRAIN_CONTROLLER }}
           PR_DYNAMIC_SSH_KEY: ${{ secrets.PR_DYNAMIC_SSH_KEY }}
           PR_BENCH_SSH_HOST: ${{ vars.PR_BENCH_SSH_HOST }}
           PR_BENCH_KNOWN_HOSTS: ${{ vars.PR_BENCH_KNOWN_HOSTS }}

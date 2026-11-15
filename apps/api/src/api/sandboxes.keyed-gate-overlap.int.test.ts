@@ -1,4 +1,6 @@
 // Real-DB coverage for the bounded keyed gate overlap and identity-at-INSERT path.
+// A granted dedicated pool with general fallback retains the external-gate path:
+// terminal booking deliberately supports only one pool. Both paths need coverage.
 import { beforeAll, beforeEach, afterAll, expect, spyOn } from 'bun:test';
 import { Hono } from 'hono';
 import { DB_READY, dbTest, intPg } from '../test/integration';
@@ -31,7 +33,7 @@ app.onError((e, c) => c.json({ error: String(e) }, 500));
 const name = () => `plain-${process.pid}-${++seq}`;
 const create = (n = name(), extra: Record<string, unknown> = {}, key?: string) => app.request('/v1/sandboxes', {
   method: 'POST', headers: { 'content-type': 'application/json', 'idempotency-key': key ?? n },
-  body: JSON.stringify({ template: templateName, name: n, cpu: 1, ram_mb: 512, disk_gb: 2, wait: false, ...extra }),
+  body: JSON.stringify({ template: templateName, name: n, cpu: 1, ram_mb: 512, disk_gb: 2, wait: false, pool: 'overlap-test', pool_fallback: 'any', ...extra }),
 });
 async function counts() {
   const [r] = await pg`SELECT
@@ -69,7 +71,7 @@ beforeAll(async () => {
     proxy_reachable = true, last_heartbeat = now(), metadata = ${pg.json({ s3Configured: true, cpu_used_pct: 1, mem_used_pct: 1, load1: 0, netPolicyV: 0 })} WHERE id = ${host}`;
   await pg`INSERT INTO api_keys (id, org_id, prefix, hash, scopes, name) VALUES (${actor}, ${org}, ${actor + process.pid}, ${actor + process.pid}, '["*"]'::jsonb, 'overlap')`;
   saved = await pg`SELECT key, value FROM app_config WHERE key = ANY(${keys})`;
-  await setConfig(K.ORG_OVERRIDES, { ...(saved.find((r) => r.key === K.ORG_OVERRIDES)?.value ?? {}), [org]: { tier: 'enterprise', inflight: 1000 } }, 'key-overlap-test');
+  await setConfig(K.ORG_OVERRIDES, { ...(saved.find((r) => r.key === K.ORG_OVERRIDES)?.value ?? {}), [org]: { tier: 'enterprise', inflight: 1000, pools: ['overlap-test'] } }, 'key-overlap-test');
   for (const key of keys.filter((k) => k !== K.ORG_OVERRIDES)) await setConfig(key, key !== K.BILLING_ENFORCED, 'key-overlap-test');
 });
 afterAll(async () => {

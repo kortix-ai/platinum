@@ -251,6 +251,23 @@ print(r["commit_id"], r["overwritten"])
 | `get(path).pull()` | commit, then switch to the latest version (`VolumeBusyError` with `.holders` while files are open) |
 | `get(path).info()` | mount state and uncommitted bytes |
 
+## Browsers
+
+`client.browsers` manages headless Chromium browsers with persistent profiles. `create` and `resume` wait until CDP is ready, so they allow up to 260 seconds, or the client timeout if that is longer. The async client has the same methods, awaited. See [browsers](../browsers.md).
+
+```python
+browser = client.browsers.create(name="checkout-bot", idempotency_key="checkout-bot-1")
+pw = p.chromium.connect_over_cdp(browser["cdp_url"])
+```
+
+| `client.browsers` | |
+|---|---|
+| `create(name=, idle_timeout_minutes=, region=, idempotency_key=)` | Create a browser; returns it with `cdp_url` and `cdp_url_expires_at` |
+| `list(limit=, offset=)` / `get(browser_id)` | One page `{rows, total, has_more}` / one browser; neither returns a CDP URL |
+| `pause(browser_id)` / `resume(browser_id)` | Pause (closes every CDP connection) / resume with a fresh `cdp_url` |
+| `cdp_url(browser_id, ttl_seconds=, rotate=)` | Mint `{cdp_url, expires_at}`; `rotate` invalidates every earlier URL |
+| `delete(browser_id)` | Delete the browser and its profile permanently |
+
 ## Templates
 
 `Template` builds a custom image. Use it inline in `create(image=...)`, or build a named, reusable template. See [templates](../templates.md) and the [declarative builder](../declarative-builder.md).
