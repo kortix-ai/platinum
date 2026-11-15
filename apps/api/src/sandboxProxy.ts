@@ -390,7 +390,10 @@ export function isSandboxShortId(shortId: string): boolean {
  * its token. With the bucket empty the same 404 is answered without a query.
  */
 export const PREVIEW_MISS_RATE_PER_S = 10;
-export const PREVIEW_MISS_BURST = 50;
+// 200, not 50: every lookup takes a token up front (handed back when it finds a
+// sandbox), so a client fanning out to many live, uncached previews at once
+// must not run out; a random-id flood is still held to 10 a second after it.
+export const PREVIEW_MISS_BURST = 200;
 /** The address a preview request is limited by: rateIpKey(clientIp). */
 export function previewClientKey(headers: Headers): string {
   return rateIpKey(clientIp(headers));

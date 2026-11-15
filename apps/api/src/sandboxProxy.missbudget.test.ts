@@ -38,22 +38,22 @@ const ws = (id: string, ip: string) => resolveSandboxWebSocketUpgrade(new Reques
 }));
 const liveId = () => { const id = ulid(); live.add('sbx_' + id); return id; };
 
-test('the budget: 10 not-found lookups a second, 50 at once', () => {
+test('the budget: 10 not-found lookups a second, 200 at once', () => {
   expect(PREVIEW_MISS_RATE_PER_S).toBe(10);
-  expect(PREVIEW_MISS_BURST).toBe(50);
+  expect(PREVIEW_MISS_BURST).toBe(200);
 });
 
 test('random ULIDs from one address cost at most the burst, then the same 404 without a query', async () => {
   const before = queries;
-  for (let i = 0; i < 80; i++) {
+  for (let i = 0; i < PREVIEW_MISS_BURST + 30; i++) {
     const res = await get(ulid(), '198.51.100.1');
     expect(res.status).toBe(404);
     expect(await res.text()).toContain('no-such-sandbox');
   }
-  expect(queries - before).toBe(50);
+  expect(queries - before).toBe(PREVIEW_MISS_BURST);
   // Another address has its own budget.
   await get(ulid(), '198.51.100.2');
-  expect(queries - before).toBe(51);
+  expect(queries - before).toBe(PREVIEW_MISS_BURST + 1);
   // An exhausted address is still served a live sandbox that is cached...
   const id = liveId();
   expect((await get(id, '198.51.100.2')).status).toBe(503);   // found: not-placed, not 404
@@ -70,20 +70,20 @@ test('a client hitting live sandboxes never spends it', async () => {
   for (let i = 0; i < 200; i++) expect((await get(liveId(), '198.51.100.3')).status).toBe(503);
   expect(queries - before).toBe(200);
   for (let i = 0; i < PREVIEW_MISS_BURST; i++) await get(ulid(), '198.51.100.3');
-  expect(queries - before).toBe(250);
+  expect(queries - before).toBe(200 + PREVIEW_MISS_BURST);
   await get(ulid(), '198.51.100.3');
-  expect(queries - before).toBe(250);
+  expect(queries - before).toBe(200 + PREVIEW_MISS_BURST);
 });
 
 test('concurrent misses are bounded by the bucket, not by how many arrive before the first answer', async () => {
   queryDelayMs = 20;
   try {
     const before = queries;
-    const res = await Promise.all(Array.from({ length: 200 }, () => get(ulid(), '198.51.100.4')));
-    expect(queries - before).toBe(50);
+    const res = await Promise.all(Array.from({ length: 2 * PREVIEW_MISS_BURST }, () => get(ulid(), '198.51.100.4')));
+    expect(queries - before).toBe(PREVIEW_MISS_BURST);
     // Turned away while its own lookups were running: retry, never "no such sandbox" for an id never looked up.
     for (const r of res) expect([404, 503]).toContain(r.status);
-    expect(res.filter((r) => r.status === 404).length).toBe(50);
+    expect(res.filter((r) => r.status === 404).length).toBe(PREVIEW_MISS_BURST);
     expect(res.filter((r) => r.status === 503).every((r) => r.headers.get('retry-after') === '2')).toBe(true);
   } finally { queryDelayMs = 0; }
 });
@@ -104,13 +104,13 @@ test('a page load on a live, uncached preview is one query and spends nothing', 
 
 test('WebSocket upgrades share the budget', async () => {
   const before = queries;
-  for (let i = 0; i < 30; i++) await get(ulid(), '198.51.100.6');
-  for (let i = 0; i < 30; i++) {
+  for (let i = 0; i < PREVIEW_MISS_BURST / 2 + 10; i++) await get(ulid(), '198.51.100.6');
+  for (let i = 0; i < PREVIEW_MISS_BURST / 2 + 10; i++) {
     const r = await ws(ulid(), '198.51.100.6');
     expect(r.kind).toBe('response');
     if (r.kind === 'response') expect(r.response.status).toBe(404);
   }
-  expect(queries - before).toBe(50);
+  expect(queries - before).toBe(PREVIEW_MISS_BURST);
   const id = liveId();
   const r = await ws(id, '198.51.100.7');
   expect(r.kind === 'response' && r.response.status).toBe(503);   // found
@@ -118,11 +118,11 @@ test('WebSocket upgrades share the budget', async () => {
 
 test('unknown app slugs are charged the same way', async () => {
   const before = queries;
-  for (let i = 0; i < 60; i++) {
+  for (let i = 0; i < PREVIEW_MISS_BURST + 10; i++) {
     const host = `app-${ulid()}.apps.sbx-miss.example`;
     const res = await get('', '198.51.100.8', host);
     expect(res.status).toBe(404);
     expect(await res.text()).toContain('no-such-app');
   }
-  expect(queries - before).toBe(50);
+  expect(queries - before).toBe(PREVIEW_MISS_BURST);
 });
