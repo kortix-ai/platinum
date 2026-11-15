@@ -18,7 +18,7 @@ import {
 import type { AuthCtx } from '../auth';
 import { err } from '../apiError';
 import { cellRuntimeEnabled, orgLimits, orgSpecLimits, orgTemplateSizeCapMb, cfgBool, K } from '../config';
-import { rateCheck } from '../rateLimit';
+import { rateCheck, rateRefund } from '../rateLimit';
 import { cellTemplateAllowlist } from '../cellStorage';
 import { GUEST_CONTRACT, contractedSpecHash, previousSpecHashes } from '../guestContract';
 import { enqueueHostCommand } from '../hostCommandPolicy';
@@ -227,6 +227,48 @@ export async function pickHealthyBuildHost(
 /** Build-context upload URLs per org: 30 at once, then one every 20 s (4,320 a day). */
 export const PRESIGN_PACE = Object.freeze({ ratePerS: 1 / 20, burst: 30 });
 
+/**
+ * New template builds per org: 30 at once, then one every 20 s (180 an hour).
+ * Every path that inserts a template row for a build or a derive spends one:
+ * from-image, from-spec, from-build, from-git, from-patch, an inline image
+ * build, and /derive. The build quota counts only ready and building rows, and
+ * a cancel flips its build to failed, so a build→cancel loop wrote a template
+ * row and a host command per round with nothing to stop it, and every such row
+ * lengthens the lineage scan each build pick runs (buildScheduler.ts
+ * lineageOutcomesQuery), for every tenant. Busiest org on prod: 21 templates
+ * in an hour (7 days to 2026-11-15).
+ *
+ * Spent only when the row is inserted: a dedup onto an existing template, a
+ * quota refusal or a bad body spends nothing. Admins are not held.
+ */
+export const BUILD_START_PACE = Object.freeze({ ratePerS: 1 / 20, burst: 30 });
+const buildStartKey = (orgId: string) => `build-start:${orgId}`;
+
+/** Spend one build start for a non-admin org. null = go; a number = seconds to wait. */
+function takeBuildStart(auth: AuthCtx): number | null {
+  if (auth.role === 'admin') return null;
+  const d = rateCheck(buildStartKey(auth.orgId), BUILD_START_PACE.ratePerS, BUILD_START_PACE.burst);
+  return d.ok ? null : d.retryAfterS;
+}
+
+function buildStartPacedResponse(retryAfterS: number): Response {
+  return Response.json(
+    { error: 'too many template builds started, try again shortly', code: 'rate_limited', retry_after_s: retryAfterS },
+    { status: 429, headers: { 'Retry-After': String(retryAfterS) } });
+}
+
+/**
+ * At the top of a build route: refuse an org with no build start left before
+ * any host pick or lineage scan runs, without spending one (the insert does).
+ */
+function buildStartRefusal(auth: AuthCtx): Response | null {
+  if (auth.role === 'admin') return null;
+  const wait = takeBuildStart(auth);
+  if (wait !== null) return buildStartPacedResponse(wait);
+  rateRefund(buildStartKey(auth.orgId), BUILD_START_PACE.burst);
+  return null;
+}
+
 /** The first default a derive asks for that its org's plan does not allow, or null. */
 export function derivedSpecOverPlan(
   orgId: string, body: { default_cpu?: number; default_ram_mb?: number; default_disk_gb?: number },
@@ -327,7 +369,8 @@ async function pickBuildHost(
 type BaseTemplateAdmission =
   | { kind: 'created' }
   | { kind: 'existing'; template: typeof templates.$inferSelect }
-  | { kind: 'quota_exceeded'; used: number; cap: number };
+  | { kind: 'quota_exceeded'; used: number; cap: number }
+  | { kind: 'paced'; retryAfterS: number };
 
 /**
  * Authoritative admission for every base-template build path. pickBuildHost's
@@ -372,6 +415,9 @@ async function admitBaseTemplateBuild(
       const used = Number(rows[0]?.count ?? 0);
       const cap = orgLimits(auth.orgId).templates;
       if (used >= cap) return { kind: 'quota_exceeded', used, cap };
+      // Last, so a dedup or a quota refusal spends no build start (BUILD_START_PACE).
+      const wait = takeBuildStart(auth);
+      if (wait !== null) return { kind: 'paced', retryAfterS: wait };
     }
 
     // The admitting member pays for the build minutes in their per-member
@@ -430,6 +476,7 @@ function baseTemplateAdmissionResponse(admission: BaseTemplateAdmission): Respon
       used: admission.used,
     }, { status: 429 });
   }
+  if (admission.kind === 'paced') return buildStartPacedResponse(admission.retryAfterS);
   return null;
 }
 
@@ -662,7 +709,7 @@ async function buildInlineTemplate(
     if (existing.state === 'ready') return { templateId: existing.id, built: false, hash };
     return waitFor(existing.id);
   }
-  if (admission.kind === 'quota_exceeded') {
+  if (admission.kind === 'quota_exceeded' || admission.kind === 'paced') {
     const response = baseTemplateAdmissionResponse(admission)!;
     throw new Error(`No build host: ${await response.text()}`);
   }
@@ -873,6 +920,8 @@ export const templatesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     if (auth.role !== 'admin') {
       const gate = await buildCreditGate(c, auth);
       if (gate) return gate;
+      const paced = buildStartRefusal(auth);
+      if (paced) return paced;
       const over = derivedSpecOverPlan(auth.orgId, body);
       if (over) return c.json({
         error: `${over.field}=${over.value} exceeds your plan's per-sandbox limit (${over.cap})`,
@@ -912,6 +961,9 @@ export const templatesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       if (Number(r[0]?.count ?? 0) >= 200) {
         return c.json({ error: 'derived template cap reached (200); delete stale seeds first', code: 'derived_template_quota_exceeded' }, 429);
       }
+      // After the cap, so a refused derive spends no build start (BUILD_START_PACE).
+      const wait = takeBuildStart(auth);
+      if (wait !== null) return buildStartPacedResponse(wait);
     }
     const scope = resolveTemplateScope(c, auth, body.global);
     if ('deny' in scope) return scope.deny;
@@ -969,6 +1021,8 @@ export const templatesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const auth = c.get('auth');
     const gate = await buildCreditGate(c, auth);
     if (gate) return gate;
+    const paced = buildStartRefusal(auth);
+    if (paced) return paced;
     const body = z.object({
       global:         z.boolean().optional(),   // admin-only global; see resolveTemplateScope
       name:           z.string().min(1).max(64).regex(/^[a-z0-9][a-z0-9._-]*$/, 'lowercase + . _ - only'),
@@ -1095,6 +1149,8 @@ export const templatesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const auth = c.get('auth');
     const gate = await buildCreditGate(c, auth);
     if (gate) return gate;
+    const paced = buildStartRefusal(auth);
+    if (paced) return paced;
     const body = z.object({
       global:         z.boolean().optional(),   // admin-only global; see resolveTemplateScope
       name:           z.string().min(1).max(64).regex(/^[a-z0-9][a-z0-9._-]*$/),
@@ -1218,6 +1274,8 @@ export const templatesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const auth = c.get('auth');
     const gate = await buildCreditGate(c, auth);
     if (gate) return gate;
+    const paced = buildStartRefusal(auth);
+    if (paced) return paced;
     const body = z.object({
       global:          z.boolean().optional(),  // admin-only global; see resolveTemplateScope
       name:            z.string().min(1).max(64).regex(/^[a-z0-9][a-z0-9._-]*$/, 'lowercase + . _ - only'),
@@ -1305,6 +1363,8 @@ export const templatesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const auth = c.get('auth');
     const gate = await buildCreditGate(c, auth);
     if (gate) return gate;
+    const paced = buildStartRefusal(auth);
+    if (paced) return paced;
     const body = z.object({
       global:          z.boolean().optional(),  // admin-only global; see resolveTemplateScope
       name:            z.string().min(1).max(64).regex(/^[a-z0-9][a-z0-9._-]*$/, 'lowercase + . _ - only'),
@@ -1393,6 +1453,8 @@ export const templatesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // it is spend-gated like them (it was the one route that skipped this).
     const gate = await buildCreditGate(c, auth);
     if (gate) return gate;
+    const paced = buildStartRefusal(auth);
+    if (paced) return paced;
     const body = z.object({
       global:               z.boolean().optional(), // admin-only global; see resolveTemplateScope
       name:                 z.string().min(1).max(64).regex(/^[a-z0-9][a-z0-9._-]*$/, 'lowercase + . _ - only'),
