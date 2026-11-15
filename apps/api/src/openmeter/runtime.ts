@@ -365,9 +365,3 @@ export async function drainUsageExport(timeoutMs = 5_000): Promise<void> {
   if (inFlight) await Promise.race([inFlight, Bun.sleep(timeoutMs)]);
 }
 
-function __resetRuntimeForTest(): void {
-  started = false; samplerStarted = false; stopping = false; inFlight = null;
-  for (const k of Object.keys(gauges) as Array<keyof typeof gauges>) {
-    (gauges as any)[k] = typeof gauges[k] === 'boolean' ? (k === 'drained') : 0;
-  }
-}

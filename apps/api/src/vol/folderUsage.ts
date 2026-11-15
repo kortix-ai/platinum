@@ -261,5 +261,3 @@ async function checkFolders(vol: VolumeRecord, folders: string[], requested: num
   }
 }
 
-/** For tests. */
-function resetFolderUsageCache(): void { cache.clear(); mountedCache.clear(); inFlight.clear(); planHolds.clear(); }

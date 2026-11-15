@@ -81,8 +81,6 @@ export function warnStaleGate(scope: string, key: string, ageMs: number, policy:
   return true;
 }
 
-/** Test seam. */
-function __resetStaleGateWarnings(): void { lastWarnAt.clear(); }
 
 /**
  * Writes an over-limit org may still make, because they can only LOWER spend

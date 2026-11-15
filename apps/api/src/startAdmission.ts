@@ -197,10 +197,6 @@ export function _resetStartAdmissionForTests(): void {
   seqNo = 0;
 }
 
-/** For /v1/admin observability: waiters per host right now. */
-function startAdmissionQueues(): Record<string, number> {
-  return Object.fromEntries([...queues].map(([h, w]) => [h, w.length]));
-}
 
 /**
  * The /start reservation for a box already on `hostId`. Flag off: exactly

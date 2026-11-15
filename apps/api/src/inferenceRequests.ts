@@ -3,7 +3,7 @@
 // planning. Written off the response path, retried like the meter, and never
 // allowed to fail or slow the caller. No prompt or response content.
 import { createHash } from 'node:crypto';
-import { lt, sql } from 'drizzle-orm';
+import { sql } from 'drizzle-orm';
 import { ulid } from 'ulid';
 import { db } from './db/client';
 import { inferenceRequests } from './db/schema';
@@ -83,7 +83,3 @@ export function recordInferenceRequest(r: InferenceRequestRecord, ts = new Date(
   })();
 }
 
-/** Test seam: delete everything older than `before`. */
-async function __pruneInferenceRequestsForTest(before: Date): Promise<void> {
-  await db.delete(inferenceRequests).where(lt(inferenceRequests.ts, before));
-}

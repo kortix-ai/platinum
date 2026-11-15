@@ -457,7 +457,7 @@ function validateGuestKernelSetting(v: unknown): string | null {
   return `must be empty or a kernel version like 6.8.0-88-generic, got ${JSON.stringify(v)}`;
 }
 
-import { resolveMeteringSource, validateMeteringSource, type MeteringSource } from './openmeter/meteringSource';
+import { resolveMeteringSource, type MeteringSource } from './openmeter/meteringSource';
 
 const BILLING_MODES = ['off', 'shadow', 'live'] as const;
 type BillingMode = typeof BILLING_MODES[number];
@@ -1528,9 +1528,6 @@ async function loadAutoTiers(): Promise<void> {
   }
 }
 
-// Force an immediate auto-tier cache refresh (called right after the engine
-// upserts org_auto_tier, so a just-upgraded org sees its new limits at once).
-async function refreshAutoTierCache(): Promise<void> { await loadAutoTiers(); }
 
 // Refresh ONE org's auto-tier cache entry (single-row read), so an upgrade doesn't
 // reload the whole fleet's table — avoids O(N^2) reads when many orgs upgrade in a
@@ -1572,9 +1569,6 @@ export function configValidationError(def: CfgDef, v: unknown): string | null {
   catch (e: any) { return `validator threw: ${e?.message ?? e}`; }
 }
 
-function isValid(def: CfgDef, v: unknown): boolean {
-  return configValidationError(def, v) === null;
-}
 
 // Load all overrides from the DB into the cache. Never throws — on DB error it
 // keeps the last-known cache (or, if never loaded, leaves it empty == defaults).
@@ -1594,12 +1588,7 @@ const REJECTED_ALERT_INTERVAL_MS = 60 * 60_000;
 export function rejectedConfigKeys(): string[] {
   return [...rejectedKeys.keys()].sort();
 }
-function __resetRejectedConfigForTest(): void { rejectedKeys.clear(); }
 
-/** When `billing.compact_read_from` was last written, or null if it is unset. */
-function boundarySetAtMs(): number | null {
-  return String(cfgString(K.COMPACT_READ_FROM) ?? '').trim() === '' ? null : boundaryWrittenAtMs;
-}
 
 /**
  * Reload the cache from app_config. Reloads run one at a time, and the promise
@@ -2367,19 +2356,6 @@ export function templatePublishPrewarmScope(): { all: boolean; on: string[]; off
   return { all: cfgBool(K.TEMPLATE_PUBLISH_PREWARM), on, off };
 }
 
-/**
- * Volume format 2 for an org's new volumes (vol/chunks.ts): volumes for
- * the org AND (the org's volChunked override, else flags.vol_chunked_format).
- */
-function volChunkedEnabled(orgId: string): boolean {
-  if (!orgVolumesEnabled(orgId)) return false;
-  let override: unknown;
-  try { override = (cfgJson<Record<string, { volChunked?: unknown }>>(K.ORG_OVERRIDES) || {})?.[orgId]?.volChunked; }
-  catch { override = undefined; }
-  if (override === true) return true;
-  if (override === false) return false;
-  return cfgBool(K.VOL_CHUNKED);
-}
 
 /** flags.vol_node_share_drain: every attachment runs private. */
 export function volNodeShareDraining(): boolean {
@@ -3143,51 +3119,6 @@ function refuseCrossRegionPairedEdit(key: string): void {
   );
 }
 
-/**
- * Atomically edit one JSON configuration document.  Admin views for a single
- * product must never read the full tier/organization map in the browser and
- * then replace it: those maps also carry unrelated billing and future
- * product fields.  The row lock makes two independent
- * product panels serialize their read/merge/write cycles.
- *
- * The merger is deliberately supplied by server code only.  It receives a
- * shallow-cloned JSON value, returns the next value, and the normal registry
- * validator still owns all bounds and shape validation before the row changes.
- */
-async function mergeJsonConfig(
-  key: string,
-  updatedBy: string,
-  merger: (current: Record<string, unknown>) => Record<string, unknown>,
-): Promise<{ old: Record<string, unknown>; value: Record<string, unknown> }> {
-  const def = REGISTRY[key];
-  if (!def || def.type !== 'json') throw new Error(`unknown JSON config key: ${key}`);
-  let old: Record<string, unknown> = {};
-  let value: Record<string, unknown> = {};
-  await dbGlobal.transaction(async (tx) => {
-    // `FOR UPDATE` cannot lock an absent override row. Serialize by the
-    // immutable config key first so two first-tier/org edits merge against the
-    // same post-default JSON instead of racing two last-writer-wins upserts.
-    // hashtext collisions only serialize unrelated config writes; they cannot
-    // lose a field and keep this lock transaction-scoped/no external state.
-    await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtext(${key}))`);
-    const rows: any = await tx.execute(sql`SELECT value FROM ${appConfig} WHERE key = ${key} FOR UPDATE`);
-    const persisted = rows?.[0]?.value;
-    const fallback = def.default;
-    const source = persisted && typeof persisted === 'object' && !Array.isArray(persisted)
-      ? persisted
-      : (fallback && typeof fallback === 'object' && !Array.isArray(fallback) ? fallback : {});
-    // JSON configuration must not carry mutable references across a merge.
-    old = JSON.parse(JSON.stringify(source));
-    value = merger(JSON.parse(JSON.stringify(source)));
-    const why = configValidationError(def, value);
-    if (why) throw new Error(`invalid value for ${key}: ${why}`);
-    await tx.insert(appConfig).values({ key, value: value as any, updatedBy, updatedAt: new Date() })
-      .onConflictDoUpdate({ target: appConfig.key, set: { value: value as any, updatedBy, updatedAt: new Date() } });
-  });
-  await loadConfig();
-  cache.set(key, value as any);   // see setConfig: the replica is one lag behind
-  return { old, value };
-}
 
 // Revert a key to its default (deletes the override row).
 //

@@ -446,13 +446,6 @@ export async function grantLegacyTrialCredits(
   });
 }
 
-// ── auto top-up settings ──────────────────────────────────────────────────
-
-interface AutoTopupSettings {
-  enabled: boolean;
-  thresholdMicros: number | null;
-  amountMicros: number | null;
-}
 
 /**
  * Persist auto top-up settings. Writes ONLY the three settings columns and

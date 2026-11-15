@@ -32,7 +32,6 @@ import { VolPathError } from './paths';
 type Tx = any;
 
 export type ShareMode = 'node' | 'private';
-const SHARE_MODES: readonly ShareMode[] = ['node', 'private'];
 
 type ShareFallbackReason =
   | 'flag_off' | 'draining' | 'root' | 'not_drive' | 'host_too_old' | 'guest_lacks_nodefs'

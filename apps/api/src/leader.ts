@@ -218,7 +218,6 @@ export const regionLeader: Leader = PT_REGION ? createLeader(`region:${PT_REGION
 // Backward-compat: the 'global' leader is the canonical "am I THE leader" signal
 // (casGC re-checks it at fire time; a legacy runAsLeader() runs under 'global').
 export const isLeader = (): boolean => globalLeader.isLeader();
-function runAsLeader(start: () => void): void { globalLeader.runAsLeader(start); }
 export async function releaseLeadership(): Promise<void> {
   await globalLeader.release();
   if (regionLeader !== globalLeader) await regionLeader.release();

@@ -11,9 +11,6 @@
 
 import { sql } from 'drizzle-orm';
 
-/** Every value a current writer puts in host_commands.status. */
-const HOST_COMMAND_STATUSES = ['pending', 'in_progress', 'done', 'failed'] as const;
-type HostCommandStatus = (typeof HOST_COMMAND_STATUSES)[number];
 
 /**
  * Statuses that end a command, for READERS. 'timeout' and 'cancelled' are no

@@ -3,7 +3,7 @@
 // VolMount payload hosts receive, and the mount rows' life cycle as commands
 // complete and sandboxes stop, start and die (contract sections 2.3, 4.4, 5).
 
-import { and, desc, eq, getTableColumns, inArray, isNotNull, isNull, ne, notInArray, sql, type SQL, type SQLWrapper } from 'drizzle-orm';
+import { and, desc, eq, getTableColumns, inArray, isNotNull, isNull, notInArray, sql, type SQL, type SQLWrapper } from 'drizzle-orm';
 import { db } from '../db/client';
 import { startQuery } from '../db/startQuery';
 import { bootImageMountColumns, bootImageMountWhere, type BootImageMount } from './bootImageOpening';
@@ -1434,8 +1434,6 @@ type VolNeeds = { minVolV: number; volFingerprint: string | null; minVolChunkV?:
 
 /** A host that reads format 2 (chunked) blocks advertises volChunkV >= this. */
 export const VOL_CHUNK_READ_V = 1;
-/** A host that writes them (chunks a format 2 volume's commits) advertises volChunkV >= this. */
-const VOL_CHUNK_WRITE_V = 2;
 
 /** The volChunkV a host needs to mount volumes of these formats; 0 for none. */
 function minChunkVFor(formats: number[]): number {

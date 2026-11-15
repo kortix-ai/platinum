@@ -1271,4 +1271,3 @@ export async function confirmAdminEmail(rawEmail: string, password: string): Pro
   return { ok: true, email, userId: user.id };
 }
 
-type Auth = typeof auth;

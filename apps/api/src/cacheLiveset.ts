@@ -83,4 +83,3 @@ export async function storedLivesetHeader(client: any, cfg: S3Cfg, now = Date.no
   return header;
 }
 
-function resetLivesetCacheForTest(): void { headerCache = null; }

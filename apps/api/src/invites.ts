@@ -11,7 +11,7 @@
 import { db } from './db/client';
 // bauth_invitation is GLOBAL (db/ownership.ts): the insert goes through dbGlobal.
 import { dbGlobal } from './db/global';
-import { bauthInvitation, bauthMember, bauthOrganization, bauthUser } from './auth/schema';
+import { bauthInvitation, bauthOrganization, bauthUser } from './auth/schema';
 import { eq, and, gt, sql } from 'drizzle-orm';
 import { ulid } from 'ulid';
 import { auditRaw, ctxActor } from './audit';

@@ -537,10 +537,6 @@ export async function isRootSandbox(sandboxId: string, ex: Tx = db): Promise<boo
   return rows.length > 0;
 }
 
-/** The refusal for a lifecycle operation that has no meaning for a root-volume sandbox. */
-function rootVolumeRefusal(op: string, hint: string): VolConflict {
-  return new VolConflict(409, 'root_volume', `${op} is not available for a sandbox whose root disk is a volume: ${hint}`);
-}
 
 // ── a root disk whose last session could not be saved ─────────────────────
 //

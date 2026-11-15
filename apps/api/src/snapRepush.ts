@@ -135,4 +135,3 @@ export async function repushStaleStopSnaps(now = Date.now()): Promise<number> {
   return picked.length;
 }
 
-function _resetSnapRepushForTests(): void { lastPassAt = 0; }

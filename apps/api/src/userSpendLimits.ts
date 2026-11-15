@@ -57,8 +57,6 @@ export function userSpendGateDiagnostics(now = Date.now()) {
 
 const gateCounters = { staleAge: 0, stalePeriod: 0 };
 
-/** Test seam: a member's gate entry as it is. */
-function __userGateEntry(orgId: string, userId: string): GateEntry | undefined { return userOverLimitCache.get(ck(orgId, userId)); }
 
 /** Test seam. Nothing in production may clear the gate. */
 export function __resetUserSpendGate(): void {

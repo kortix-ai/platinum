@@ -235,17 +235,6 @@ export async function listOrphanBackups(): Promise<any[]> {
   return rows.map(r => ({ ...r, size_bytes: Number(r.size_bytes), reapable: reapable.has(r.s3_key) }));
 }
 
-// The manifest row's lifecycle, timestamp-encoded:
-//
-//   orphaned (adopted_at NULL, reaped_at NULL) ──adopt──▶ adopted
-//                                             └──reap───▶ reaped
-//
-// Both exits are terminal and mutually exclusive, and each side CLAIMS the row
-// before it touches the object: the reaper before its S3 delete, adopt before
-// it inserts the sandbox row. Whichever claim lands first wins and the other
-// is refused, so an object is never both handed to a sandbox and deleted.
-const ORPHAN_BACKUP_STATES = ['orphaned', 'adopted', 'reaped'] as const;
-const ORPHAN_BACKUP_TRANSITIONS = { adopted: ['orphaned'], reaped: ['orphaned'] } as const;
 
 /** orphaned -> reaped, only while nothing owns the object. True when this call moved it. */
 async function claimForReap(tx: { execute: (q: any) => Promise<any> }, s3Key: string, sandboxId: string): Promise<boolean> {

@@ -32,8 +32,7 @@ import { sql } from 'drizzle-orm';
 import { db } from './db/client';
 import { billingReadDb } from './billingReadDb';
 import { fenceArmed } from './accumulatorsReadiness';
-import { loadConfig, cfgString, billingSinks, K, CUTOVER_ACTOR_PREFIX, BILLING_CONFIG_LOCK,
-         lockBillingConfig, WRITER_FENCE_WINDOW_MS } from './config';
+import { loadConfig, cfgString, billingSinks, K, CUTOVER_ACTOR_PREFIX, lockBillingConfig, WRITER_FENCE_WINDOW_MS } from './config';
 import { closeOpenSegments } from './billingSegmentWriter';
 import { lit } from './billingAccumulator';
 import { reconcileSegments, reconcileSummary, segmentInvariants, SEGMENT_PARITY_PERIODS,

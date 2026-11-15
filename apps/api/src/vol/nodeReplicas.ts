@@ -69,12 +69,6 @@ async function wake(hostId: string | null | undefined): Promise<void> {
   wakeHost(hostId);
 }
 
-/** The live replica of a volume (any host), if any. */
-async function liveReplica(volumeId: string, ex: Tx = db): Promise<ReplicaRow | null> {
-  const [r] = await ex.select().from(volumeNodeReplicas)
-    .where(and(eq(volumeNodeReplicas.volumeId, volumeId), isNull(volumeNodeReplicas.closedAt))).limit(1);
-  return r ?? null;
-}
 
 export async function replicaById(id: string, ex: Tx = db): Promise<ReplicaRow | null> {
   const [r] = await ex.select().from(volumeNodeReplicas).where(eq(volumeNodeReplicas.id, id)).limit(1);

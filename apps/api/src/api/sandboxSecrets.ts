@@ -68,7 +68,7 @@ import {
 } from './network';
 import {
   MAX_BINDINGS_PER_SANDBOX, SecretInputError, armWhenRunning, bumpSecretsEpoch,
-  canManageSecrets, confirmRestoredPolicy, denyUnlessManager, handle, hasSecretsUse,
+  confirmRestoredPolicy, denyUnlessManager, handle, hasSecretsUse,
   isSecretId, jsonBody, parseAlias, policyTarget, pushEffectivePolicy,
   POLICY_APPLY_WAIT_MS, readAlias, UNKNOWN_POLICY_STATE_MESSAGE,
 } from './secrets';

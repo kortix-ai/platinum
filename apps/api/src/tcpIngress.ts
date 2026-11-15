@@ -321,4 +321,3 @@ export function refreshTcpIngress(): void {
 }
 
 export function stopTcpIngress(): void { instance?.stop(); }
-const tcpIngressStats = () => instance?.stats() ?? { listeners: 0, connections: 0 };

@@ -29,7 +29,7 @@ import { prefetchSandboxStartOpening } from './sandboxStartOpening';
 import { prefetchSandboxListOpening } from './sandboxListOpening';
 import { prefetchSandboxGetOpening } from './sandboxGetOpening';
 import { prefetchSandboxCreateOpening } from './sandboxCreateOpening';
-import { cached, cachedPositive, evict, evictPrefix, authCacheKey, TTL_SESSION_MS, SESSION_CACHE_ENABLED } from './authCache';
+import { cached, cachedPositive, authCacheKey, TTL_SESSION_MS, SESSION_CACHE_ENABLED } from './authCache';
 import { ulid } from 'ulid';
 import { timingSafeEqual } from 'node:crypto';
 import { withAuthSlot, AuthUnavailableError, type AuthLane } from './authSemaphore';

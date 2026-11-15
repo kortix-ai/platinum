@@ -14,7 +14,7 @@
 import { db } from './db/client';
 import { dbGlobal } from './db/global';
 import { webhooks, webhookDeliveries } from './db/schema';
-import { eq, sql, inArray } from 'drizzle-orm';
+import { sql, inArray } from 'drizzle-orm';
 import { createHmac } from 'node:crypto';
 import { ulid } from 'ulid';
 import { openWebhookSecret } from './webhookSecret';

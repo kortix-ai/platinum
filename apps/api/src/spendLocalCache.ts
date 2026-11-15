@@ -82,10 +82,6 @@ export async function cachedLocal<T>(key: string, compute: () => Promise<T>, bud
   return e.value;
 }
 
-/** For /metrics: how often the local guard was fresh, stale, absent or failing. */
-function localSpendCacheStats() {
-  return { entries: cache.size, ...counters };
-}
 
 /** Test seam. */
 export function __resetLocalSpendCache(): void {

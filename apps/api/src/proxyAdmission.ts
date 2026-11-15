@@ -138,4 +138,3 @@ const processAdmission = createProxyAdmission(proxyAdmissionLimitsFromEnv(proces
 
 export const acquireProxyResponse = (sandboxKey: string) => processAdmission.acquire(sandboxKey);
 export const proxyAdmissionStats = () => processAdmission.stats();
-const _resetProxyAdmissionForTests = () => processAdmission.resetForTests();

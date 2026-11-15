@@ -611,10 +611,6 @@ export function toPublicView(p: NetworkPolicy, appliedAt?: string, owned?: Netwo
   };
 }
 
-/** True when the two policies enforce the same thing (skip a redundant apply). */
-function samePolicy(a: NetworkPolicy | null, b: NetworkPolicy | null): boolean {
-  return JSON.stringify(a) === JSON.stringify(b);
-}
 
 /**
  * The network policy stored on a sandbox row, in canonical form.

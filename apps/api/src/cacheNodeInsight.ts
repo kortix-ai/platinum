@@ -94,7 +94,6 @@ const CacheNodeInsightBody = z.object({
   puts: Count,
   gets: Count,
 });
-type CacheNodeInsight = z.infer<typeof CacheNodeInsightBody>;
 
 /** Store one profile. A malformed block is dropped; it never fails the beat. */
 export async function ingestCacheNodeInsight(nodeId: string, raw: unknown): Promise<void> {

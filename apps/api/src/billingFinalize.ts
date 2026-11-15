@@ -51,7 +51,7 @@ import { billingEnforcedFor, type GateFlags } from './billingGate';
 // Re-exported so existing importers keep working; the definition lives in
 // billingMeter.ts, which is now the only place the metering arithmetic exists.
 export { MAX_SAMPLE_SECS, boundedSecs } from './billingMeter';
-import { MAX_SAMPLE_SECS, boundedSecs, catchUpCapSecs, settledThroughMs, anchorSubMs, num, parkedFloorMs,
+import { boundedSecs, catchUpCapSecs, settledThroughMs, anchorSubMs, num, parkedFloorMs,
          settlementTruncated,
          meterCpuSecs, meterRamGibSecs, meterStorageGibSecs,
          meterCpuMicros, meterRamMicros, meterStorageMicros, storagePriceFor } from './billingMeter';

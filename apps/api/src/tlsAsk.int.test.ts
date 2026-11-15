@@ -1,4 +1,4 @@
-import { test, expect, beforeAll, afterAll } from 'bun:test';
+import { expect, beforeAll, afterAll } from 'bun:test';
 import { Hono } from 'hono';
 import type postgres from 'postgres';
 process.env.PT_SBX_DOMAIN = 'sbx-test.example';

@@ -1,7 +1,7 @@
 // Deterministic 55P03 replay: a nontransactional sequence injects one lock
 // refusal in the publication statement without rolling back the durable claim.
 import { beforeAll, afterAll, expect } from 'bun:test';
-import { sql, type SQL } from 'drizzle-orm';
+import { sql } from 'drizzle-orm';
 import { claimResidentStart } from './sandboxStartClaim';
 import { db } from './db/client';
 import { DB_READY, dbTest, intPg } from './test/integration';

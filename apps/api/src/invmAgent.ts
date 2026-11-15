@@ -10,7 +10,7 @@
 // For read_file/write_file the body bytes follow the JSON header inline.
 
 import { connect, type Socket } from "node:net";
-import { vsockCaPath, ensureVsockCaFile } from './vsockCa';
+import { vsockCaPath } from './vsockCa';
 import { existsSync } from "node:fs";
 import { networkInterfaces } from "node:os";
 import { join } from "node:path";
@@ -139,7 +139,6 @@ export async function vsockProxyHostFor(sandboxId: string): Promise<string | nul
   if (!url) return null;
   try { return new URL(url).hostname; } catch { return null; }
 }
-const vsockProxyPort: () => number = () => PROXY_PORT;
 
 // Proxy-vs-local decision, per sandbox. PT_VSOCK_PROXY_URL still forces the
 // proxy (legacy single-host toggle). Without it, dial the local unix socket
@@ -673,24 +672,6 @@ const MAX_BUFFERED_FILE_BYTES = 256 * 1024 * 1024;
  */
 type AdmitBytes = (bytes: number) => Promise<() => void>;
 
-async function readFile(sandboxId: string, path: string, timeoutMs = 120000, admit?: AdmitBytes): Promise<{ size: number; mode: number; data: Uint8Array; release?: () => void }> {
-  if (viaProxy(sandboxId)) return readFileViaProxy(sandboxId, path, timeoutMs, admit);
-  const sess = await openSession(sandboxId, timeoutMs);
-  try {
-    await sess.send(jsonHeader({ op: "read_file", path }));
-    const ack = await sess.readJSON<{ ok: boolean; size?: number; mode: number; error?: string }>(MAX_STREAM_RPC_ACK_BYTES);
-    if (!ack.ok) throw new Error(ack.error || "read_file failed");
-    const size = checkedBodySize(ack.size, 'size');
-    if (size > MAX_BUFFERED_FILE_BYTES) throw new Error(`file too large: ${size} > ${MAX_BUFFERED_FILE_BYTES}`);
-    const release = admit ? await admit(size) : undefined;
-    try {
-      const data = size > 0 ? await sess.readBytes(size) : new Uint8Array(0);
-      return { size, mode: ack.mode, data, release };
-    } catch (e) { release?.(); throw e; }
-  } finally {
-    sess.close();
-  }
-}
 
 // readFile-via-proxy uses the host-agent's streaming endpoint at
 // /v1/vsock-rpc-stream/<sbx>. The proxy pipes the vsock socket directly to
@@ -1136,119 +1117,8 @@ async function readFileStreamViaProxy(
   }
 }
 
-async function readFileViaProxy(sandboxId: string, path: string, timeoutMs: number, admit?: AdmitBytes): Promise<{ size: number; mode: number; data: Uint8Array; release?: () => void }> {
-  const reqBody = jsonHeader({ op: 'read_file', path });
-  const tlsOpts = await vsockProxyTLSOpts();
-  const proxyURL = await vsockProxyURLFor(sandboxId);
-  const ctl = new AbortController();
-  const timer = setTimeout(() => ctl.abort(), timeoutMs);
-  try {
-    const r = await fetch(`${proxyURL}/v1/vsock-rpc-stream/${encodeURIComponent(sandboxId)}`, {
-      method: 'POST',
-      headers: {
-        authorization: `Bearer ${VSOCK_PROXY_TOKEN}`,
-        'content-type': 'application/octet-stream',
-      },
-      body: reqBody,
-      signal: ctl.signal,
-      // @ts-ignore Bun pin
-      tls: tlsOpts,
-    });
-    if (!r.ok) throw new Error(`vsock read_file proxy ${r.status}: ${await r.text().catch(() => '')}`);
-    const { ack, data, release } = await readProxyReply<{ ok: boolean; size: number; mode: number; error?: string }>(
-      r, (a) => a.size, admit);
-    return { size: ack.size, mode: ack.mode, data, release };
-  } finally {
-    clearTimeout(timer);
-  }
-}
 
-// readFileRange reads a byte window [offset, offset+length) from a guest file.
-// Additive sibling of readFile — the whole-file path above is untouched. It sends
-// offset/limit in the read_file RPC frame; the agent seeks and streams only the
-// ranged bytes. `totalBytes` is the full file size (independent of the window),
-// `returned` is how many bytes came back, `eof` marks the window reaching EOF.
-async function readFileRange(
-  sandboxId: string,
-  path: string,
-  opts: { offset: number; length: number },
-  timeoutMs = 120000,
-  admit?: AdmitBytes,
-): Promise<{ totalBytes: number; returned: number; eof: boolean; mode: number; data: Uint8Array ; release?: () => void }> {
-  const offset = Math.max(0, Math.floor(opts.offset));
-  const limit = Math.max(1, Math.floor(opts.length)); // the API route validates the real cap
-  if (viaProxy(sandboxId)) return readFileRangeViaProxy(sandboxId, path, offset, limit, timeoutMs, admit);
-  const sess = await openSession(sandboxId, timeoutMs);
-  try {
-    await sess.send(jsonHeader({ op: "read_file", path, offset, limit }));
-    const ack = await sess.readJSON<{ ok: boolean; size: number; mode: number; returned?: number; eof?: boolean; error?: string }>(MAX_STREAM_RPC_ACK_BYTES);
-    if (!ack.ok) throw new Error(ack.error || "read_file failed");
-    // Old-agent fallback: a guest agent without native ranged support ignores
-    // offset/limit, streams the WHOLE file, and omits `returned` from the ack.
-    // Detect that (no `returned`), read the full `size` bytes it is sending, and
-    // slice the window here so ranged reads stay correct (and stay in frame)
-    // until the in-VM agent is redeployed. No transfer win in this mode — the
-    // whole file is still buffered — but no desync and exact bytes.
-    // A current guest omits `returned` when it is 0 (`omitempty`) but then sends eof:true.
-    if (ack.returned === undefined && ack.eof === true) ack.returned = 0;
-    if (ack.returned === undefined) {
-      if (ack.size > MAX_BUFFERED_FILE_BYTES) throw new Error(`file too large: ${ack.size} > ${MAX_BUFFERED_FILE_BYTES}`);
-      const release = admit ? await admit(ack.size) : undefined;
-      let full: Uint8Array;
-      try { full = ack.size > 0 ? await sess.readBytes(ack.size) : new Uint8Array(0); } catch (e) { release?.(); throw e; }
-      const start = Math.min(offset, full.length);
-      const end = Math.min(start + limit, full.length);
-      const data = full.subarray(start, end);
-      return { totalBytes: full.length, returned: data.length, eof: end >= full.length, mode: ack.mode, data, release };
-    }
-    const returned = ack.returned;
-    if (returned > MAX_BUFFERED_FILE_BYTES) throw new Error(`ranged read too large: ${returned} > ${MAX_BUFFERED_FILE_BYTES}`);
-    const release = admit ? await admit(returned) : undefined;
-    let data: Uint8Array;
-    try { data = returned > 0 ? await sess.readBytes(returned) : new Uint8Array(0); } catch (e) { release?.(); throw e; }
-    return { totalBytes: ack.size, returned, eof: !!ack.eof, mode: ack.mode, data, release };
-  } finally {
-    sess.close();
-  }
-}
 
-// readFileRange-via-proxy — same streaming endpoint as readFileViaProxy, but the
-// ack carries {returned,eof} and only `returned` bytes follow (not `size`).
-async function readFileRangeViaProxy(sandboxId: string, path: string, offset: number, limit: number, timeoutMs: number, admit?: AdmitBytes): Promise<{ totalBytes: number; returned: number; eof: boolean; mode: number; data: Uint8Array; release?: () => void }> {
-  const reqBody = jsonHeader({ op: 'read_file', path, offset, limit });
-  const tlsOpts = await vsockProxyTLSOpts();
-  const proxyURL = await vsockProxyURLFor(sandboxId);
-  const ctl = new AbortController();
-  const timer = setTimeout(() => ctl.abort(), timeoutMs);
-  try {
-    const r = await fetch(`${proxyURL}/v1/vsock-rpc-stream/${encodeURIComponent(sandboxId)}`, {
-      method: 'POST',
-      headers: {
-        authorization: `Bearer ${VSOCK_PROXY_TOKEN}`,
-        'content-type': 'application/octet-stream',
-      },
-      body: reqBody,
-      signal: ctl.signal,
-      // @ts-ignore Bun pin
-      tls: tlsOpts,
-    });
-    if (!r.ok) throw new Error(`vsock read_file proxy ${r.status}: ${await r.text().catch(() => '')}`);
-    type Ack = { ok: boolean; size: number; mode: number; returned?: number; eof?: boolean; error?: string };
-    // An older guest streams the WHOLE file and omits `returned`; the body is
-    // then `size` bytes and the window is cut here.
-    const legacy = (a: Ack) => a.returned === undefined && a.eof !== true;
-    const { ack, data: body, release } = await readProxyReply<Ack>(r, (a) => legacy(a) ? a.size : (a.returned ?? 0), admit);
-    if (legacy(ack)) {
-      const s = Math.min(offset, body.length);
-      const e = Math.min(s + limit, body.length);
-      const data = body.subarray(s, e);
-      return { totalBytes: body.length, returned: data.length, eof: e >= body.length, mode: ack.mode, data, release };
-    }
-    return { totalBytes: ack.size, returned: ack.returned ?? 0, eof: !!ack.eof, mode: ack.mode, data: body, release };
-  } finally {
-    clearTimeout(timer);
-  }
-}
 
 function oneChunkStream(bytes: Uint8Array): ReadableStream<Uint8Array> {
   return new ReadableStream<Uint8Array>({ start(controller) { if (bytes.byteLength) controller.enqueue(bytes); controller.close(); } });

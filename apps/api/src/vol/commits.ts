@@ -20,7 +20,7 @@ import { volS3, commitDir, putObject } from './s3';
 import { appliedKey, headKey, notifyVol, mountKey } from './events';
 import { markSubCurrent, scheduleDriveSync, scheduleDriveSyncSameTree, scheduleSideCommitsSync } from './driveSync';
 import { ensureGateway, GatewayError } from './gateway';
-import { classifyMergeFailure, planMergeFailure, selectMergeBatch, MERGE_BATCH_MAX, MERGE_MAX_ATTEMPTS } from './mergeQueue';
+import { classifyMergeFailure, planMergeFailure, selectMergeBatch, MERGE_BATCH_MAX } from './mergeQueue';
 import { captureMessage } from '../observability';
 import { commitMetaQueries, VOL_V_INLINE_META, type MetaEntry } from './meta';
 import { durableSeqOnAdvance, hostVolV, mergeWaitUntil, pendingBlockQueries, pendingBlockWaits } from './fastack';
@@ -242,20 +242,6 @@ type SubmitArgs = {
 type CommitFinish = { ids: string[]; result: Record<string, unknown> };
 type HostCommandRow = typeof hostCommands.$inferSelect;
 
-/**
- * A root volume (some sandbox boots from it: a mount at "/" that has not
- * ended) has exactly one writer: that mount, on the host it is placed on, in
- * its current generation. Anything else is refused, never merged: a host cut
- * off from the control plane while the sandbox was started elsewhere (the
- * start moved the mount to the next generation) would otherwise land its
- * late commits on a head another host booted, file by file. And the writer
- * itself only ever moves the head forward: a root filesystem is not merged.
- * Runs under the volume row lock, which the start's re-point takes too, so a
- * commit is either before the re-point (and the new boot sees it) or fenced.
- */
-async function assertRootWriter(tx: Tx, vol: { id: string; headCommitId: string | null }, args: Pick<SubmitArgs, 'mountId' | 'hostId' | 'generation' | 'baseCommitId' | 'subPath'>): Promise<void> {
-  checkRootWriter(await rootMountOf(tx, vol.id), vol, args);
-}
 
 /**
  * The one mount allowed to write this volume, if any: the mount a sandbox
@@ -266,10 +252,6 @@ async function assertRootWriter(tx: Tx, vol: { id: string; headCommitId: string 
  */
 type SoleWriter = { id: string; hostId: string; generation: number; mountPath: string; exclusive: boolean };
 
-async function rootMountOf(tx: Tx, volumeId: string): Promise<SoleWriter | null> {
-  const [root] = await rootMountQuery(tx, volumeId);
-  return root ?? null;
-}
 
 function rootMountQuery(tx: Tx, volumeId: string) {
   return tx.select({ id: volumeMounts.id, hostId: volumeMounts.hostId, generation: volumeMounts.generation, mountPath: volumeMounts.mountPath, exclusive: volumeMounts.exclusive })

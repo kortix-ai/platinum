@@ -274,7 +274,6 @@ const HANDOVER_LEAD_MS = 3 * 60_000;
 // this instance decides after that point can help; it is on the way out.
 let tookUsDown = false;
 export function handoverTookUsDown(): boolean { return tookUsDown; }
-function _resetHandoverTookUsDownForTests(): void { tookUsDown = false; }
 
 export interface HandoverState {
   /**

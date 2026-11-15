@@ -188,15 +188,6 @@ export async function findByPid(auth: AuthCtx, id: string, pid: number): Promise
   return found;
 }
 
-/** One offset-addressed read. `limit` caps bytes per stream (guest hard max
- *  4 MiB); base64 is requested on the wire so the bytes survive intact. */
-async function readProcessLogs(
-  auth: AuthCtx, id: string, handle: string,
-  opts: { stdoutOffset?: number; stderrOffset?: number; limit?: number } = {},
-): Promise<NeutralProcLogs> {
-  const full = await resolveFullId(auth, id);
-  return readProcessLogsResolved(auth, full, handle, opts);
-}
 
 /** The same read with the id already resolved.
  *

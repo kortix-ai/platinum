@@ -72,10 +72,6 @@ export function setBacklogEstimate(pending: number, at: number = Date.now()): vo
 
 export function backlogShedding(): boolean { return shedding; }
 export function backlogPending(): number | null { return backlogEstimate; }
-/** When this process last sampled, epoch ms; 0 when it never has. Exposed so
- *  the diagnostics can show a sampler that has stopped, which is the failure
- *  that makes the ceiling silently stop applying in THIS process. */
-function backlogSampledAtMs(): number { return backlogSampledAt; }
 /** Age of this process's own sample, or null when it has never taken one. */
 export function backlogSampleAgeMs(now: number = Date.now()): number | null {
   return backlogSampledAt === 0 ? null : Math.max(0, now - backlogSampledAt);

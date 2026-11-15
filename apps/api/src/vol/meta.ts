@@ -183,10 +183,6 @@ function metaKey(s3: VolS3, c: { orgId: string; volumeId: string; commitId: stri
   return objKey(s3.cfg, c.orgId, kind, sha);
 }
 
-/** Insert inline metadata rows; the caller's transaction also inserts the commit. */
-async function insertCommitMeta(tx: any, c: { commitId: string; volumeId: string; orgId: string }, entries: MetaEntry[]): Promise<void> {
-  for (const q of commitMetaQueries(tx, c, entries)) await q;
-}
 
 /** The statements insertCommitMeta runs, unsent, for a batch. */
 export function commitMetaQueries(tx: any, c: { commitId: string; volumeId: string; orgId: string }, entries: MetaEntry[]) {

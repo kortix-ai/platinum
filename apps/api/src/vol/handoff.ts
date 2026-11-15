@@ -11,9 +11,9 @@
 // since its mounted commit reached its subtree, so it is sent no sync, and it
 // already shows that head.
 
-import { and, eq, isNull, sql } from 'drizzle-orm';
+import { and, eq, sql } from 'drizzle-orm';
 import { db } from '../db/client';
-import { volumeCommits, volumeMounts } from '../db/schema';
+import { volumeCommits } from '../db/schema';
 import { VolConflict } from './commits';
 import { appliedKey, waitUntil } from './events';
 import { ATTACHED_MOUNT_STATES } from './volumeMountState';
@@ -87,10 +87,3 @@ export async function waitApplied(volumeId: string, commitId: string, mountId: s
   return { commit_id: commitId, head_commit_id: r.t?.id ?? null, applied: r.done, mounts: r.mounts };
 }
 
-/** The live mount `mountId` of this volume, or a 404. */
-async function liveMountOf(volumeId: string, mountId: string) {
-  const [m] = await db.select().from(volumeMounts)
-    .where(and(eq(volumeMounts.id, mountId), eq(volumeMounts.volumeId, volumeId), isNull(volumeMounts.unmountedAt))).limit(1);
-  if (!m) throw new VolConflict(404, 'mount_not_found', `volume has no live mount ${mountId}`);
-  return m;
-}

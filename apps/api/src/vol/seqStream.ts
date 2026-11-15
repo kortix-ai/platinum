@@ -51,7 +51,7 @@ import { volSeqStream } from '../config';
 import { hostVolV } from './fastack';
 import { VOL_V_SEQ_STREAM } from './meta';
 import {
-  DRIVE_LOG_APPEND_INLINE_MAX, DRIVE_LOG_INLINE_MAX, DRIVE_LOG_MAX_ENTRIES, DRIVE_LOG_MAX_PATH_BYTES, DRIVE_LOG_MAX_PATH_KEYS,
+  DRIVE_LOG_APPEND_INLINE_MAX, DRIVE_LOG_INLINE_MAX, DRIVE_LOG_MAX_PATH_BYTES, DRIVE_LOG_MAX_PATH_KEYS,
   Fenced, ancestorsOf, applyServed, entryPaths, fanOutLogApply, fenceDecision, insertLogRows, lockedWriter, maxSeq, pathKeyCost, planAppend, recordLogHanded,
   servedAt, validLogPath, type DriveLogEntryIn, type PathState,
 } from './driveLog';
@@ -78,10 +78,6 @@ export function streamOpId(replicaId: string, epoch: number, boot: string, clien
   return `s:${replicaId}:${epoch}:${boot}:${clientSeq}`;
 }
 
-/** A row of the log that came from the stream: it has no commit. */
-function isStreamRow(r: { commitId: string }): boolean {
-  return r.commitId === '';
-}
 
 /**
  * A hand-over, checked: every op a stream op (no moves: those need the

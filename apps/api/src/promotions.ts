@@ -154,8 +154,6 @@ export async function promoGuardsReady(): Promise<boolean> {
   } catch { guardsOk = false; }
   return guardsOk;
 }
-/** Test seam: forget the cached answer. */
-function _resetPromoGuardsForTest(): void { guardsOk = false; guardsCheckedAt = 0; }
 
 // One alert per group per hour: the breaker refuses every claim past the limit,
 // and each refusal must not page.

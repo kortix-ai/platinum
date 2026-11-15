@@ -21,7 +21,6 @@ import { db } from '../db/client';
 import { dbGlobal } from '../db/global';
 import { apps, appDeployments } from './schema';
 
-const APP_STATES = ['created', 'deploying', 'running', 'degraded', 'stopped', 'failed'] as const;
 const DEPLOYMENT_STATES = ['building', 'booting', 'healthy', 'live', 'superseded', 'failed'] as const;
 type DeploymentState = (typeof DEPLOYMENT_STATES)[number];
 

@@ -86,11 +86,7 @@ export const HOST_REPORTED_TRANSITIONS = {
   ready: ['installing', 'verifying', 'ready', 'lost'],
   quarantined: ['installing', 'verifying', 'ready', 'lost', 'quarantined'],
 } as const satisfies Record<string, readonly HostState[]>;
-type HostReportedState = keyof typeof HOST_REPORTED_TRANSITIONS;
 
-function isHostReportedState(s: string): s is HostReportedState {
-  return Object.prototype.hasOwnProperty.call(HOST_REPORTED_TRANSITIONS, s);
-}
 
 /** The quarantine a host set on itself, which its own recovery may lift. */
 const SELF_QUARANTINE_LIFT = sql`(${effectiveHostState()} = 'quarantined' AND ${hosts.metadata}->>'selfQuarantined' = 'true')`;

@@ -107,12 +107,6 @@ export function sweepDurationAbort(startedAt: number, now: number = Date.now()):
   return `${SWEEP_DURATION_ABORT}: ${Math.floor(elapsed / 60_000)}m >= ${
     Math.floor(MAX_SWEEP_DURATION_MS / 60_000)}m; stopping before any more objects are moved`;
 }
-// Bounded delete fan-out. Scaleway Object Storage rate-limits per-bucket
-// request rate; 64-wide tripped "You're being rate limited!" on the initial
-// 320k-object cleanup. 24-wide stays under the throttle while still draining a
-// large backlog in a couple of minutes. Steady-state daily runs delete only a
-// handful, so this is never the bottleneck.
-const DELETE_CONCURRENCY = 24;
 // A quarantine costs four requests where a delete cost one, so it gets its own,
 // lower bound against the same per-bucket throttle.
 const QUARANTINE_CONCURRENCY = 8;

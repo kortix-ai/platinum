@@ -39,10 +39,6 @@ const FLUSH_L2_BATCH = 4096;
 
 type Tx = any;
 
-/** Record a commit's not-yet-in-S3 blocks, inside the commit's transaction. */
-async function insertPendingBlocks(tx: Tx, c: { commitId: string; volumeId: string; orgId: string; hostId: string; l2Node: string | null }, shas: string[], nodes?: string[]): Promise<void> {
-  for (const q of pendingBlockQueries(tx, c, shas, nodes)) await q;
-}
 
 /** The statements insertPendingBlocks runs (one per 5000 shas), unsent, for a batch. */
 export function pendingBlockQueries(tx: Tx, c: { commitId: string; volumeId: string; orgId: string; hostId: string; l2Node: string | null }, shas: string[], nodes?: string[]) {

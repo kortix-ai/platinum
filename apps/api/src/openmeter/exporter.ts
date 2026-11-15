@@ -20,7 +20,6 @@ const LEASE_MS = 60_000;
 // a dead aggregator about once a minute instead of the flat once a second the
 // un-escalating version managed.
 const BACKOFF_CAP_MS = 60_000;
-const SAMPLE_MS = 30_000;
 // Margin under the aggregator's deduplication window. Inside it a resend is
 // idempotent; past it the aggregator has forgotten the id and a resend is a
 // silent double count, so the row is held back for a human instead.
@@ -250,28 +249,6 @@ type BacklogSample = {
   sampleMs: number;
 };
 
-/** Refresh THIS PROCESS's backlog gauge. Never runs on the settlement
- *  connection and never inside the settlement transaction.
- *
- * ── WHY IT IS A LIMITED SUBQUERY AND NOT A COUNT ───────────────────────────
- *
- * `count(*) WHERE state <> 'delivered'` has to visit every row that matches,
- * and with delivered rows retained the planner has no partial index to reach
- * for -- so the cost of the gauge grew with the history of the table rather
- * than with the backlog it measures. Under the partial index on exactly that
- * predicate the scan is index-only over undelivered rows alone, and the LIMIT
- * stops it at the only number the ceiling decision needs: whether there are at
- * least `ceiling` of them. In steady state that is a handful of index entries.
- * The cost is therefore bounded by the operator's own ceiling, which is the
- * one number they can reason about.
- *
- * The oldest-row age is a separate statement on purpose: taken over the capped
- * subset it would be the oldest of an arbitrary million rows rather than the
- * oldest overall, and would under-report exactly when the backlog is deepest.
- * Ordered on the same partial index, it is one seek. */
-async function sampleBacklog(deps: ExporterDeps): Promise<number> {
-  return (await sampleBacklogDetailed(deps)).pending;
-}
 
 export async function sampleBacklogDetailed(deps: ExporterDeps): Promise<BacklogSample> {
   const started = deps.now();

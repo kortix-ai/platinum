@@ -318,50 +318,6 @@ export async function emitCreate(orgId: string, sandboxId: string, userId: strin
   });
 }
 
-// The delete/stop flush used to live here (emitDelete -> emitUptimeRow, plus an
-// emitStorageRow that never had a caller). It is gone: interval metering is now a
-// single fenced primitive in billingFinalize.ts, shared by the sampler, the stop
-// flush and the terminal flush. Keeping a second flush path was how the two
-// diverged in the first place — that one re-read sandbox state AFTER the handler
-// had already overwritten it, so every delete billed to now().
-
-// Shared credit-debit for a computed µ$ amount, applied IN the transaction that
-// wrote the metering rows. It used to run afterwards, in its own transaction,
-// swallowing its errors: the watermark had already advanced, so a failure there
-// meant usage recorded with no debit and no way to reclaim it. Now a failed
-// debit rolls the whole batch back and the seconds are re-billed next cycle.
-//
-// Enforcement scoping is the caller's job (debitEnabledFor, resolved BEFORE the
-// transaction opens) — the same allowlist + internal-org scoping the spend gate
-// and the reaper honor. Without the org-level check, a pilot rollout
-// (allowlist=[org_x]) would silently drain the purchased balances of every
-// OUT-of-scope org each sampler cycle, while their dashboard shows
-// enforced=false and no banner.
-//
-// `meta` lands verbatim in credit_ledger.metadata. `idempotencyKey` names the
-// interval being paid for, so a replay collapses to one ledger row instead of
-// charging the customer twice. Per-sandbox cost attribution still lives in
-// billing_events.sandbox_id / user_id, which is what the usage readers and the
-// spend limits read.
-//
-// Returns whether the debit APPLIED. false means this exact key was already in
-// the ledger, so no money moved and the caller must not add it to
-// debited_micros either — see useCredits' own doc for what that column being
-// wrong costs.
-async function debitCredits(
-  tx: { execute: (q: any) => Promise<any> },
-  orgId: string, micros: number, meta: Record<string, unknown>, idempotencyKey: string,
-): Promise<boolean> {
-  if (!(Math.round(micros) > 0)) return false;
-  const res = await useCredits({
-    orgId, amountMicros: micros, idempotencyKey, description: 'sandbox usage', metadata: meta, tx,
-  });
-  if (!res.applied) {
-    console.warn(`[billing] debit already applied, not charging again org=${orgId} key=${idempotencyKey} ` +
-                 `micros=${Math.round(micros)} (the ledger row exists; debited_micros is NOT advanced)`);
-  }
-  return res.applied;
-}
 
 // ── Uptime sampler ───────────────────────────────────────────────────────
 // The sampler bills REAL elapsed seconds, not a hard-coded 60. The "last
@@ -384,7 +340,7 @@ import { deltaFor, deltasByPeriod, periodDeltas, periodStartMs, numLit, lit, ZER
 import { planSegments, settlementsFromRows,
          type SegmentPlan, type OpenSegment } from './billingSegments';
 import { applySegmentPlans } from './billingSegmentWriter';
-import { MAX_SAMPLE_SECS, MAX_ARREARS_SECS_DEFAULT, catchUpCapSecs, computeSampleSecs, num,
+import { MAX_SAMPLE_SECS, MAX_ARREARS_SECS_DEFAULT, catchUpCapSecs, num,
          boundedSecs, meterBaseMs, applyArrearsBound, computeSettledThroughMs, anchorSubMs, parkedFloorMs,
          settlementTruncated,
          meterCpuSecs, meterRamGibSecs, meterStorageGibSecs,
