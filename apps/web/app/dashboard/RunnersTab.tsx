@@ -454,7 +454,7 @@ function LivePage({ api, ui }) {
     h('div', { className: 'rn-row' }, h('div', { className: 'rn-h2' }, 'Running now'),
       vms.data && h('span', { className: 'rn-hint' }, `${busy} running a job · ${live.length - busy} starting or idle`)),
     !vms.data ? h(Table, { heads: [['']] }, ui.SkelRows([{ w: 14 }, { w: 90 }, { w: 80 }, { w: 200 }, { w: 50, num: true }], 3))
-      : live.length === 0 ? h('div', { className: 'frame py-8' }, h(ui.EmptyState, { title: 'No runner VMs right now', hint: 'A VM starts for each queued job and is removed after it.' }))
+      : live.length === 0 ? h('div', { className: 'frame py-8' }, h(ui.EmptyState, { title: 'No runner VMs right now', hint: 'A runner VM shows here while it starts, runs a job or waits for one.' }))
       : h(Table, { heads: [[''], ['Label'], ['Repository', 'rn-hide-sm'], ['Runner'], ['Job', 'text-right rn-hide-sm'], ['Up', 'text-right']] },
           live.map((v) => h('tr', { key: v.runner_name },
             td('', Glyph(v.state)), td('', Tag(labelShort(v.label))), td('rn-hide-sm', Tag(short(v.repo))),
