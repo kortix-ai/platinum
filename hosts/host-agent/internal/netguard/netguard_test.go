@@ -7,6 +7,8 @@ import (
 	"regexp"
 	"strings"
 	"testing"
+
+	"github.com/kortix-ai/platinum/hosts/host-agent/internal/l2iso"
 )
 
 var updateFixture = flag.Bool("update", false, "rewrite testdata/guard.nft")
@@ -45,7 +47,7 @@ func indexOf(rules [][]string, substr string) int {
 }
 
 func TestGuardLinkLocalIsFirstRule(t *testing.T) {
-	rules, _ := Rules(ModeDrop, testSubnet, nil)
+	rules, _ := Rules(ModeDrop, testSubnet, nil, false)
 	if len(rules) == 0 {
 		t.Fatal("no rules emitted")
 	}
@@ -55,7 +57,7 @@ func TestGuardLinkLocalIsFirstRule(t *testing.T) {
 }
 
 func TestGuardCoversEveryMetadataDestination(t *testing.T) {
-	rules, _ := Rules(ModeDrop, testSubnet, nil)
+	rules, _ := Rules(ModeDrop, testSubnet, nil, false)
 	for _, want := range []string{
 		"169.254.0.0/16", "fe80::/10", "64:ff9b::/96",
 		"2002:a9fe::/32", "fd00:ec2::/64", "192.0.0.192/32", "127.0.0.0/8",
@@ -68,7 +70,7 @@ func TestGuardCoversEveryMetadataDestination(t *testing.T) {
 
 func TestGuardEveryRuleCarriesCounter(t *testing.T) {
 	for _, mode := range []string{ModeCounter, ModeDrop} {
-		rules, _ := Rules(mode, testSubnet, []string{"203.0.113.0/24"})
+		rules, _ := Rules(mode, testSubnet, []string{"203.0.113.0/24"}, true)
 		for _, r := range join(rules) {
 			if strings.HasPrefix(r, "ct state ") {
 				continue // pass-through, nothing to count
@@ -81,7 +83,7 @@ func TestGuardEveryRuleCarriesCounter(t *testing.T) {
 }
 
 func TestGuardCounterModeEmitsNoDropToken(t *testing.T) {
-	rules, _ := Rules(ModeCounter, testSubnet, []string{"203.0.113.0/24"})
+	rules, _ := Rules(ModeCounter, testSubnet, []string{"203.0.113.0/24"}, false)
 	for _, r := range join(rules) {
 		if strings.Contains(r, "drop") {
 			t.Errorf("counter mode must not emit a verdict, got %q", r)
@@ -90,7 +92,7 @@ func TestGuardCounterModeEmitsNoDropToken(t *testing.T) {
 }
 
 func TestGuardDropModeDropsEveryAlwaysOnRule(t *testing.T) {
-	rules, _ := Rules(ModeDrop, testSubnet, nil)
+	rules, _ := Rules(ModeDrop, testSubnet, nil, false)
 	if len(rules) != len(AlwaysOn)+1 {
 		t.Fatalf("expected %d rules, got %d", len(AlwaysOn)+1, len(rules))
 	}
@@ -105,7 +107,7 @@ func TestGuardDropModeDropsEveryAlwaysOnRule(t *testing.T) {
 }
 
 func TestGuardCtStateSitsBetweenAlwaysOnAndExtras(t *testing.T) {
-	rules, _ := Rules(ModeDrop, testSubnet, []string{"203.0.113.0/24"})
+	rules, _ := Rules(ModeDrop, testSubnet, []string{"203.0.113.0/24"}, false)
 	ct := indexOf(rules, "ct state established,related accept")
 	if ct < 0 {
 		t.Fatal("ct state accept rule missing")
@@ -124,7 +126,7 @@ func TestGuardCtStateSitsBetweenAlwaysOnAndExtras(t *testing.T) {
 }
 
 func TestGuardOperatorExtraIsSourceQualified(t *testing.T) {
-	rules, skipped := Rules(ModeDrop, testSubnet, []string{"203.0.113.0/24"})
+	rules, skipped := Rules(ModeDrop, testSubnet, []string{"203.0.113.0/24"}, false)
 	if len(skipped) != 0 {
 		t.Fatalf("valid extra was skipped: %v", skipped)
 	}
@@ -146,8 +148,8 @@ func TestGuardRejectsHostileExtrasWithoutAbortingTheRest(t *testing.T) {
 		"10.0.0.5/8", // host bits set
 		"8.8.8.8",    // not a CIDR
 	}
-	baseline, _ := Rules(ModeDrop, testSubnet, nil)
-	rules, skipped := Rules(ModeDrop, testSubnet, append(append([]string{}, bad...), "203.0.113.0/24"))
+	baseline, _ := Rules(ModeDrop, testSubnet, nil, false)
+	rules, skipped := Rules(ModeDrop, testSubnet, append(append([]string{}, bad...), "203.0.113.0/24"), false)
 	if len(skipped) != len(bad) {
 		t.Fatalf("expected %d skipped, got %d (%v)", len(bad), len(skipped), skipped)
 	}
@@ -167,7 +169,7 @@ func TestGuardRejectsHostileExtrasWithoutAbortingTheRest(t *testing.T) {
 }
 
 func TestGuardEveryTokenIsSeparatorFree(t *testing.T) {
-	rules, _ := Rules(ModeDrop, testSubnet, []string{"203.0.113.0/24", "2001:db8::/32"})
+	rules, _ := Rules(ModeDrop, testSubnet, []string{"203.0.113.0/24", "2001:db8::/32"}, true)
 	for _, r := range rules {
 		for _, tok := range r {
 			if !tokenRe.MatchString(tok) {
@@ -178,7 +180,7 @@ func TestGuardEveryTokenIsSeparatorFree(t *testing.T) {
 }
 
 func TestGuardIPv6ExtraIsDestinationOnly(t *testing.T) {
-	rules, _ := Rules(ModeDrop, testSubnet, []string{"2001:db8::/32"})
+	rules, _ := Rules(ModeDrop, testSubnet, []string{"2001:db8::/32"}, false)
 	i := indexOf(rules, "2001:db8::/32")
 	if i < 0 {
 		t.Fatal("valid IPv6 extra was dropped")
@@ -191,7 +193,7 @@ func TestGuardIPv6ExtraIsDestinationOnly(t *testing.T) {
 // If this breaks, the 60s re-apply loop flush-rebuilds forever and there is a
 // window every minute with no guard installed.
 func TestGuardRejectModeRejectsEveryAlwaysOnRule(t *testing.T) {
-	rules, _ := Rules(ModeReject, testSubnet, []string{"203.0.113.0/24", "2001:db8::/32"})
+	rules, _ := Rules(ModeReject, testSubnet, []string{"203.0.113.0/24", "2001:db8::/32"}, false)
 	if len(rules) != len(AlwaysOn)+1+2 {
 		t.Fatalf("expected %d rules, got %d", len(AlwaysOn)+3, len(rules))
 	}
@@ -289,7 +291,7 @@ func TestGuardParseCIDRList(t *testing.T) {
 // forward base chain at priority -10 in the same table. Regenerate with
 // `go test ./internal/netguard/ -run TestGuardDocument -update`.
 func TestGuardDocumentMatchesFixture(t *testing.T) {
-	got := Document(ModeDrop, testSubnet, []string{"203.0.113.0/24"})
+	got := Document(ModeDrop, testSubnet, []string{"203.0.113.0/24"}, true)
 	path := filepath.Join("testdata", "guard.nft")
 	if *updateFixture {
 		if err := os.WriteFile(path, []byte(got), 0o644); err != nil {
@@ -302,5 +304,95 @@ func TestGuardDocumentMatchesFixture(t *testing.T) {
 	}
 	if got != string(want) {
 		t.Errorf("guard document drifted from testdata/guard.nft:\n--- got ---\n%s\n--- want ---\n%s", got, want)
+	}
+}
+
+// A guest may not open :25 (SMTPPort): a free sign-up's box is otherwise a spam
+// relay on the host's own address, which the US and fast hosts' providers do
+// not filter (measured 2026-11-15).
+func TestGuardSMTPRefusesGuestMailRelay(t *testing.T) {
+	rules, _ := Rules(ModeReject, testSubnet, nil, true)
+	got := join(rules)
+	for _, want := range []string{
+		"ip saddr 10.42.0.0/16 tcp dport 25 counter reject with tcp reset",
+		"ip6 saddr fd11:17ec:184c::/64 tcp dport 25 counter reject with tcp reset",
+	} {
+		found := false
+		for _, r := range got {
+			if r == want {
+				found = true
+			}
+		}
+		if !found {
+			t.Errorf("missing %q in %q", want, got)
+		}
+	}
+}
+
+// Source-qualified, so a tenant's exposed mail server (DNAT'd inbound, the
+// client is the source) still answers; and only :25, so the authenticated
+// submission ports a guest's mailer logs in to stay open.
+func TestGuardSMTPLeavesInboundAndSubmissionAlone(t *testing.T) {
+	rules, _ := Rules(ModeReject, testSubnet, nil, true)
+	for _, r := range join(rules) {
+		if !strings.Contains(r, "dport") {
+			continue
+		}
+		if !strings.HasPrefix(r, "ip saddr 10.42.0.0/16 ") && !strings.HasPrefix(r, "ip6 saddr "+GuestPrefix6+" ") {
+			t.Errorf("a port rule must be guest-sourced: %q", r)
+		}
+		if strings.Contains(r, "465") || strings.Contains(r, "587") {
+			t.Errorf("submission ports must stay open: %q", r)
+		}
+	}
+}
+
+// Before the established accept, so a relay session open at rollout is cut.
+func TestGuardSMTPSitsBeforeEstablishedAccept(t *testing.T) {
+	rules, _ := Rules(ModeDrop, testSubnet, []string{"203.0.113.0/24"}, true)
+	ct := indexOf(rules, "ct state established,related accept")
+	v4, v6 := indexOf(rules, "ip saddr 10.42.0.0/16 tcp dport 25"), indexOf(rules, "ip6 saddr")
+	if v4 < 0 || v6 < 0 || v4 > ct || v6 > ct {
+		t.Fatalf("smtp rules (%d, %d) must precede the established accept (%d)", v4, v6, ct)
+	}
+	if ct != len(AlwaysOn)+2 {
+		t.Errorf("ct accept at %d, expected %d", ct, len(AlwaysOn)+2)
+	}
+}
+
+// The metadata mode never opens mail relay: an operator's `counter` (observe
+// link-local) still refuses :25. Only the explicit smtp=false omits it.
+func TestGuardSMTPIgnoresTheMetadataMode(t *testing.T) {
+	for _, mode := range []string{ModeCounter, ModeDrop, ModeReject} {
+		rules, _ := Rules(mode, testSubnet, nil, true)
+		if i := indexOf(rules, "tcp dport 25"); i < 0 || !strings.HasSuffix(strings.Join(rules[i], " "), "reject with tcp reset") {
+			t.Errorf("mode=%s: smtp must reject with a reset, got %v", mode, rules)
+		}
+	}
+	rules, _ := Rules(ModeReject, testSubnet, nil, false)
+	if indexOf(rules, "dport") >= 0 {
+		t.Errorf("smtp=false must emit no port rule: %v", rules)
+	}
+}
+
+// nft 1.0.9 (Ubuntu 24.04 hosts) echoed these exact lines for the two rules on
+// a dev host, 2026-11-15; the 60 s read-back must see them as unchanged, or the
+// chain is flushed and rebuilt every tick.
+func TestGuardSMTPRoundTripsNftOutput(t *testing.T) {
+	echoed := []string{
+		"ip saddr 10.42.0.0/16 tcp dport 25 counter packets 0 bytes 0 reject with tcp reset",
+		"ip6 saddr fd11:17ec:184c::/64 tcp dport 25 counter packets 7 bytes 420 reject with tcp reset",
+	}
+	built := NormalizeRules(SMTPRules(testSubnet))
+	for i, e := range echoed {
+		if got := NormalizeRule(e); got != built[i] {
+			t.Errorf("read-back %q normalised to %q, built %q", e, got, built[i])
+		}
+	}
+}
+
+func TestGuardGuestPrefix6MatchesL2iso(t *testing.T) {
+	if GuestPrefix6 != l2iso.GuestPrefix6 {
+		t.Fatalf("netguard.GuestPrefix6 %q != l2iso.GuestPrefix6 %q", GuestPrefix6, l2iso.GuestPrefix6)
 	}
 }
