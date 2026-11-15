@@ -18,6 +18,11 @@ import { spreadRetryAfterSeconds } from './sheddingBrake';
 interface Bucket {
   tokens: number;
   lastRefillMs: number;
+  // The rate and burst it was last checked with, so eviction can tell a bucket
+  // that has refilled to full (forgetting it changes nothing) from one that is
+  // holding a caller back.
+  ratePerS: number;
+  burst: number;
 }
 
 const buckets = new Map<string, Bucket>();
@@ -29,21 +34,28 @@ const buckets = new Map<string, Bucket>();
 const maxBuckets = (): number => envInt('PT_RATE_MAX_BUCKETS', 200_000);
 const EVICT_SAMPLE = 16;
 
-// Sampled-LRU eviction. Deliberately NOT `buckets.keys().next().value`: rateCheck
-// mutates entries in place and never re-inserts, so Map order is INSERTION order.
-// Evicting the head therefore drops the longest-lived legitimate limiter while a
-// key-rotation flood's freshly inserted keys survive — exactly backwards. Sample
-// a handful of entries and drop the least recently used one instead. Same shape
-// as the adminTokenAuditTouch cap in auth.ts.
-function evictOneBucket(): void {
-  let victim: string | undefined;
-  let oldest = Infinity;
+/** Has this bucket refilled to its burst by `now`? */
+function isFull(b: Bucket, now: number): boolean {
+  return b.tokens + (Math.max(0, now - b.lastRefillMs) / 1000) * b.ratePerS >= b.burst;
+}
+
+// Map order is LEAST RECENTLY USED first: rateCheck moves a key to the back on
+// every use. (It used to mutate in place, so the order was insertion order, and
+// a sample of the first entries was a sample of the longest-lived, most active
+// limiters: with 16 of them at the head, a flood of one-shot keys evicted every
+// one of them, a fresh full bucket each, while the flood's own keys survived.)
+// Among the EVICT_SAMPLE least recently used, drop the first that has refilled
+// to full, since a new bucket starts full anyway; with none full, drop the least
+// recently used.
+function evictOneBucket(now: number): void {
+  let lru: string | undefined;
   let seen = 0;
   for (const [k, b] of buckets) {
-    if (b.lastRefillMs < oldest) { oldest = b.lastRefillMs; victim = k; }
+    lru ??= k;
+    if (isFull(b, now)) { buckets.delete(k); return; }
     if (++seen >= EVICT_SAMPLE) break;
   }
-  if (victim !== undefined) buckets.delete(victim);
+  if (lru !== undefined) buckets.delete(lru);
 }
 
 // Periodic eviction so stale IPs don't accumulate. 10 min idle → drop.
@@ -93,10 +105,15 @@ export function rateCheck(
 ): { ok: boolean; retryAfterS: number } {
   let b = buckets.get(key);
   if (!b) {
-    if (buckets.size >= maxBuckets()) evictOneBucket();
-    buckets.set(key, { tokens: burst - 1, lastRefillMs: now });
+    if (buckets.size >= maxBuckets()) evictOneBucket(now);
+    buckets.set(key, { tokens: burst - 1, lastRefillMs: now, ratePerS, burst });
     return { ok: true, retryAfterS: 0 };
   }
+  // To the back: Map order is the recency order eviction reads.
+  buckets.delete(key);
+  buckets.set(key, b);
+  b.ratePerS = ratePerS;
+  b.burst = burst;
   // A wall-clock correction must not turn available tokens into refill debt.
   const elapsedS = Math.max(0, now - b.lastRefillMs) / 1000;
   b.tokens = Math.min(burst, b.tokens + elapsedS * ratePerS);

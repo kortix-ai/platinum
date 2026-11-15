@@ -350,3 +350,37 @@ test('every per-IP limiter keys on rateIpKey, never the raw clientIp', async () 
   ];
   for (const [file, re] of sites) expect([file, re.test(await read(file))]).toEqual([file, true]);
 });
+
+// ── eviction under a full map ──────────────────────────────────────────────
+// rateCheck mutated buckets in place, so Map order was INSERTION order and the
+// eviction sample was always the oldest entries: the long-lived limiters of
+// active callers. With 16 of them at the head, a flood of one-shot keys evicted
+// every one (handing each a fresh, full bucket) while the flood's keys lived.
+
+test('active buckets survive a flood of one-shot keys, drained state and all', () => {
+  process.env.PT_RATE_MAX_BUCKETS = '200';
+  const HOT = Array.from({ length: 40 }, (_, i) => `hot:${i}`);
+  let now = 1_000;
+  // Each active caller is drained to zero: a reset would show as a fresh burst.
+  for (const h of HOT) for (let i = 0; i < 5; i++) rateAllow(h, 0.001, 5, now);
+  for (let i = 0; i < 20_000; i++) {
+    now += 1;
+    rateAllow(`oneshot:${i}`, 0.001, 5, now);
+    if (i % 100 === 0) for (const h of HOT) rateAllow(h, 0.001, 5, now);
+  }
+  expect(__bucketCountForTest()).toBeLessThanOrEqual(200);
+  for (const h of HOT) expect([h, __hasBucketForTest(h)]).toEqual([h, true]);
+  // Still drained: none of them was evicted and recreated along the way.
+  expect(HOT.filter((h) => rateAllow(h, 0.001, 5, now)).length).toBe(0);
+});
+
+test('a bucket that has refilled to full is evicted before an older drained one', () => {
+  process.env.PT_RATE_MAX_BUCKETS = '3';
+  rateAllow('drained', 0.001, 1, 1_000);         // 0 tokens left, refills over 1000 s
+  rateAllow('refilled', 10, 1, 1_000);           // full again 0.1 s later
+  rateAllow('third', 0.001, 1, 1_000);
+  rateAllow('newcomer', 1, 1, 2_000);            // map full: one must go
+  expect(__hasBucketForTest('refilled')).toBe(false);
+  expect(__hasBucketForTest('drained')).toBe(true);
+  expect(rateAllow('drained', 0.001, 1, 2_000)).toBe(false);
+});
