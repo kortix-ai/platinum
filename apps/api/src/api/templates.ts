@@ -951,56 +951,75 @@ export const templatesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       return c.json({ id: collision.id, name: collision.name, state: collision.state, existing: true },
                     collision.state === 'ready' ? 200 : 409);
     }
-    // Derived seeds don't consume the build quota (no build slot used) but get
-    // their own generous cap so a runaway client can't insert unbounded rows.
-    if (auth.role !== 'admin') {
-      const r = await db.execute(sqlExpr`
-        SELECT count(*)::int AS count FROM templates
-         WHERE org_id = ${auth.orgId} AND state = 'ready'
-           AND build_spec->>'derived_from' IS NOT NULL`) as any[];
-      if (Number(r[0]?.count ?? 0) >= 200) {
-        return c.json({ error: 'derived template cap reached (200); delete stale seeds first', code: 'derived_template_quota_exceeded' }, 429);
-      }
-      // After the cap, so a refused derive spends no build start (BUILD_START_PACE).
-      const wait = takeBuildStart(auth);
-      if (wait !== null) return buildStartPacedResponse(wait);
-    }
     const scope = resolveTemplateScope(c, auth, body.global);
     if ('deny' in scope) return scope.deny;
     const id = `tpl_${ulid()}`;
-    await dbGlobal.insert(templates).values({
-      id,
-      orgId: scope.orgId,
-      name: body.name,
-      version: parent.version,
-      region: parent.region,
-      kernelPath: parent.kernelPath,
-      rootfsPath: parent.rootfsPath,
-      hostId: pinnableHostId(parent.hostId),
-      defaultCpu: body.default_cpu ?? parent.defaultCpu,
-      defaultRamMb: body.default_ram_mb ?? parent.defaultRamMb,
-      defaultDiskGb: body.default_disk_gb ?? parent.defaultDiskGb,
-      state: 'ready',
-      contentHash: parent.contentHash,
-      image: parent.image,
-      entrypoint: parent.entrypoint,
-      readyCmd: parent.readyCmd,
-      manifestS3Key: parent.manifestS3Key,
-      // Same manifest key, so the same bucket. Left out, the derived row read
-      // NULL and every regional control plane resolved it against its own
-      // bucket (templateResidency.ts) — 89 ready EU templates on 2026-10-04.
-      manifestS3Bucket: parent.manifestS3Bucket,
-      manifestSha256: parent.manifestSha256,
-      chunkSize: parent.chunkSize,
-      totalSizeBytes: parent.totalSizeBytes,
-      chunkCount: parent.chunkCount,
-      capture: 'stateful',
-      captureCondition: body.capture_condition ?? parent.captureCondition,
-      captureEnv: body.capture_env ?? null,
-      // Same rootfs, so the same single guest kernel it boots on.
-      guestKernel: parent.guestKernel,
-      buildSpec: { derived_from: parent.id },
+    // Derived seeds don't consume the build quota (no build slot used) but get
+    // their own generous cap so a runaway client can't insert unbounded rows.
+    // The name recheck, the cap count and the insert run under the org's build
+    // lock (admitBaseTemplateBuild's): counted outside any transaction, N
+    // parallel derives all read the same count under the cap and all inserted.
+    const refused = await dbGlobal.transaction(async (tx): Promise<Response | null> => {
+      if (auth.role !== 'admin') {
+        await tx.execute(sqlExpr`
+          SELECT pg_advisory_xact_lock(hashtext(${`template-build:${auth.orgId}`}))
+        `);
+        const [dup] = await tx.select({ id: templates.id, name: templates.name, state: templates.state })
+          .from(templates).where(and(
+            eq(templates.name, body.name),
+            scope.orgId == null ? isNull(templates.orgId) : eq(templates.orgId, scope.orgId),
+          )).limit(1);
+        if (dup) {
+          return c.json({ id: dup.id, name: dup.name, state: dup.state, existing: true },
+                        dup.state === 'ready' ? 200 : 409);
+        }
+        const r = await tx.execute(sqlExpr`
+          SELECT count(*)::int AS count FROM templates
+           WHERE org_id = ${auth.orgId} AND state = 'ready'
+             AND build_spec->>'derived_from' IS NOT NULL`) as any[];
+        if (Number(r[0]?.count ?? 0) >= 200) {
+          return c.json({ error: 'derived template cap reached (200); delete stale seeds first', code: 'derived_template_quota_exceeded' }, 429);
+        }
+        // After the cap, so a refused derive spends no build start (BUILD_START_PACE).
+        const wait = takeBuildStart(auth);
+        if (wait !== null) return buildStartPacedResponse(wait);
+      }
+      await tx.insert(templates).values({
+        id,
+        orgId: scope.orgId,
+        name: body.name,
+        version: parent.version,
+        region: parent.region,
+        kernelPath: parent.kernelPath,
+        rootfsPath: parent.rootfsPath,
+        hostId: pinnableHostId(parent.hostId),
+        defaultCpu: body.default_cpu ?? parent.defaultCpu,
+        defaultRamMb: body.default_ram_mb ?? parent.defaultRamMb,
+        defaultDiskGb: body.default_disk_gb ?? parent.defaultDiskGb,
+        state: 'ready',
+        contentHash: parent.contentHash,
+        image: parent.image,
+        entrypoint: parent.entrypoint,
+        readyCmd: parent.readyCmd,
+        manifestS3Key: parent.manifestS3Key,
+        // Same manifest key, so the same bucket. Left out, the derived row read
+        // NULL and every regional control plane resolved it against its own
+        // bucket (templateResidency.ts) — 89 ready EU templates on 2026-10-04.
+        manifestS3Bucket: parent.manifestS3Bucket,
+        manifestSha256: parent.manifestSha256,
+        chunkSize: parent.chunkSize,
+        totalSizeBytes: parent.totalSizeBytes,
+        chunkCount: parent.chunkCount,
+        capture: 'stateful',
+        captureCondition: body.capture_condition ?? parent.captureCondition,
+        captureEnv: body.capture_env ?? null,
+        // Same rootfs, so the same single guest kernel it boots on.
+        guestKernel: parent.guestKernel,
+        buildSpec: { derived_from: parent.id },
+      });
+      return null;
     });
+    if (refused) return refused;
     await audit(c, 'template.derive', { resourceType: 'template', resourceId: id,
       metadata: { name: body.name, parent_id: parent.id, capture: 'stateful' } });
     return c.json({ id, name: body.name, parent_id: parent.id, state: 'ready' }, 201);
