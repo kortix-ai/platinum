@@ -246,6 +246,12 @@ async function buildCreditGate(c: Context, auth: AuthCtx): Promise<Response | nu
   return null;
 }
 
+// ready_cmd and entrypoint are stored on the template row, copied into every
+// sandbox created from it, and run by the guest. They had no bound at all;
+// the longest on prod is 914 characters (entrypoint) and 41 (ready_cmd).
+export const TEMPLATE_CMD_MAX = 16_384;
+export const templateCmd = z.string().max(TEMPLATE_CMD_MAX, `at most ${TEMPLATE_CMD_MAX} characters`);
+
 // Shared prelude for every base-template build path: size cap + cheap collision
 // precheck + floating-tag rejection + healthy-host pick. The atomic admission
 // transaction below is the sole quota authority: a pre-admission quota read can
@@ -978,7 +984,7 @@ export const templatesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       global:         z.boolean().optional(),   // admin-only global; see resolveTemplateScope
       name:           z.string().min(1).max(64).regex(/^[a-z0-9][a-z0-9._-]*$/, 'lowercase + . _ - only'),
       image:          z.string().min(1).max(256),
-      entrypoint:     z.string().optional(),
+      entrypoint:     templateCmd.optional(),
       version:        z.string().default('1.0.0'),
       default_cpu:    z.number().int().min(1).max(16).default(1),
       default_ram_mb: z.number().int().min(128).max(32768).default(512),
@@ -1110,8 +1116,8 @@ export const templatesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       version:        z.string().default('1.0.0'),
       base_image:     z.string().min(1).max(256),
       steps:          specSteps.default([]),
-      entrypoint:     z.string().optional(),
-      ready_cmd:      z.string().optional(),
+      entrypoint:     templateCmd.optional(),
+      ready_cmd:      templateCmd.optional(),
       default_cpu:    z.number().int().min(1).max(16).default(1),
       default_ram_mb: z.number().int().min(128).max(32768).default(512),
       default_disk_gb:z.number().int().min(1).max(100).default(2),
@@ -1242,7 +1248,7 @@ export const templatesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       default_cpu:     z.number().int().min(1).max(16).default(1),
       default_ram_mb:  z.number().int().min(128).max(32768).default(512),
       default_disk_gb: z.number().int().min(1).max(100).default(2),
-      entrypoint:      z.string().optional(),
+      entrypoint:      templateCmd.optional(),
       region:          z.string().min(1).max(64).optional(),
       // Stateful capture, same shape as register/derive — lets ANY client mark
       // its built base template warm-bakeable without admin help (parity with
@@ -1640,8 +1646,8 @@ export const templatesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       default_cpu:    z.number().int().min(1).max(16).optional(),
       default_ram_mb: z.number().int().min(128).max(32768).optional(),
       default_disk_gb:z.number().int().min(1).max(100).optional(),
-      ready_cmd:      z.string().nullable().optional(),
-      entrypoint:     z.string().nullable().optional(),
+      ready_cmd:      templateCmd.nullable().optional(),
+      entrypoint:     templateCmd.nullable().optional(),
     }).parse(await c.req.json());
     const [tpl] = await db.select().from(templates).where(eq(templates.id, id)).limit(1);
     if (!tpl) return c.json({ error: 'template not found', code: 'template_not_found' }, 404);

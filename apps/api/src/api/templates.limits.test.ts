@@ -42,7 +42,7 @@ mock.module('../billingGate', () => ({
   creditGateBlockReason: async (orgId: string) => { gateCalls.push(orgId); return gateReason; },
 }));
 
-const { templatesRoute } = await import('./templates');
+const { templatesRoute, TEMPLATE_CMD_MAX } = await import('./templates');
 const { apiOnError } = await import('../apiOnError');
 
 let currentAuth: any = { role: 'org', orgId: 'org_test', apiKeyId: 'key_test' };
@@ -78,5 +78,44 @@ test('GET / clamps limit to 1..200 and offset to >= 0, as before', async () => {
     expect((await send('GET', `/${q}`)).status).toBe(200);
     expect(selects[0]).toEqual(want);
   }
+});
+
+// ── item: ready_cmd / entrypoint max ───────────────────────────────────────
+const LONG = 'x'.repeat(TEMPLATE_CMD_MAX + 1);
+const MAXED = 'x'.repeat(TEMPLATE_CMD_MAX);
+
+test('the cap sits far above prod use (914 / 41 characters)', () => {
+  expect(TEMPLATE_CMD_MAX).toBe(16_384);
+});
+
+test('PATCH refuses an over-long ready_cmd or entrypoint with the route 400', async () => {
+  for (const field of ['ready_cmd', 'entrypoint']) {
+    const r = await send('PATCH', '/tpl_x', { [field]: LONG });
+    expect(r.status).toBe(400);
+    const b = await r.json() as any;
+    expect(b.code).toBe('bad_request');
+    expect(b.error).toContain(field);
+    // At the cap it is accepted by validation (the stub then has no such template).
+    const ok = await send('PATCH', '/tpl_x', { [field]: MAXED });
+    expect(ok.status).toBe(404);
+    // null still clears the field.
+    expect((await send('PATCH', '/tpl_x', { [field]: null })).status).toBe(404);
+  }
+});
+
+test('from-image / from-spec / from-build refuse an over-long ready_cmd or entrypoint', async () => {
+  const cases: Array<[string, Record<string, unknown>]> = [
+    ['/from-image', { name: 'img-a', image: 'node:20', entrypoint: LONG }],
+    ['/from-spec', { name: 'spec-a', base_image: 'node:20', entrypoint: LONG }],
+    ['/from-spec', { name: 'spec-a', base_image: 'node:20', ready_cmd: LONG }],
+    ['/from-build', { name: 'build-a', context_s3_key: 'build-contexts/x.tar.gz', entrypoint: LONG }],
+  ];
+  for (const [path, body] of cases) {
+    const r = await send('POST', path, body);
+    expect(r.status).toBe(400);
+    expect(((await r.json()) as any).code).toBe('bad_request');
+  }
+  // At the cap, validation passes and the build is queued.
+  expect((await send('POST', '/from-spec', { name: 'spec-b', base_image: 'node:20', entrypoint: MAXED, ready_cmd: MAXED })).status).toBe(202);
 });
 
