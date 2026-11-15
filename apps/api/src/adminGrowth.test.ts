@@ -114,7 +114,7 @@ describe('source and summary', () => {
 describe('route', () => {
   test('anyone but an admin gets 403 before any read', async () => {
     const app = new Hono<{ Variables: { auth: AuthCtx } }>();
-    app.use('*', async (c, next) => { c.set('auth', { role: 'user', userId: 'u', orgId: 'o', apiKeyId: null } as AuthCtx); await next(); });
+    app.use('*', async (c, next) => { c.set('auth', { role: 'user', userId: 'u', orgId: 'o', apiKeyId: null } as unknown as AuthCtx); await next(); });
     app.route('/internal/admin', adminGrowthRoute);
     const res = await app.request('/internal/admin/growth.json');
     expect(res.status).toBe(403);
