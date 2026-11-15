@@ -59,7 +59,7 @@ import {
 import * as schema from './schema';
 import { surfaceInfrastructureFailures } from './dbAdapterInfra';
 import { oauthClientPrivileges } from './oauthClientPrivileges';
-import { sandboxCallbackField, trustedOriginsFor } from './sandboxOrigins';
+import { AUTH_CALLBACK_MAX_CHARS, oversizeCallbackField, sandboxCallbackField, trustedOriginsFor } from './sandboxOrigins';
 import { authLogger } from './logger';
 
 // Thrown by the signup gate as an APIError, not a plain Error: better-auth
@@ -850,6 +850,16 @@ export const auth = betterAuth({
             message: 'a redirect URI host must be an exact host name, not a wildcard',
           });
         }
+      }
+      // A callback URL is a URL, not storage: a social sign-in keeps its
+      // callbackURL, errorCallbackURL and newUserCallbackURL in a verification
+      // row, and each was bounded only by the 1 MiB body cap.
+      const longField = oversizeCallbackField(ctx.body, ctx.query);
+      if (longField) {
+        throw new APIError('BAD_REQUEST', {
+          code: 'CALLBACK_URL_TOO_LONG',
+          message: `${longField} must be at most ${AUTH_CALLBACK_MAX_CHARS} characters`,
+        });
       }
       // A sandbox preview is never a callback target (M4). The trustedOrigins
       // function cannot see the body these arrive in, and better-auth would
