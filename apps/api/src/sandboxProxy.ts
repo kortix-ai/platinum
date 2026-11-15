@@ -391,9 +391,13 @@ export function isSandboxShortId(shortId: string): boolean {
  */
 export const PREVIEW_MISS_RATE_PER_S = 10;
 export const PREVIEW_MISS_BURST = 50;
-/** The bucket a preview request's not-found lookups are charged to. */
-export function previewMissKey(headers: Headers): string {
-  return 'preview-miss:' + rateIpKey(clientIp(headers));
+/** The address a preview request is limited by: rateIpKey(clientIp). */
+export function previewClientKey(headers: Headers): string {
+  return rateIpKey(clientIp(headers));
+}
+/** The bucket a client's not-found lookups are charged to. */
+export function previewMissKey(clientKey: string): string {
+  return 'preview-miss:' + clientKey;
 }
 
 /**
@@ -720,7 +724,7 @@ export async function resolveSandboxWebSocketUpgrade(req: Request): Promise<
 
   let route: RouteRow | null;
   try {
-    const missKey = previewMissKey(req.headers);
+    const missKey = previewMissKey(previewClientKey(req.headers));
     route = appHost ? await lookupAppRoute(appHost.slug, missKey) : await lookupRoute(parsed!.shortId, { missKey });
   } catch (e) {
     if (!(e instanceof RouteUnavailableError)) throw e;
@@ -1036,9 +1040,10 @@ export async function proxySandboxRequest(req: Request, signal?: AbortSignal, su
   const parsed = appHost ? null : matchSandboxHost(incomingHost);
   if (!appHost && !parsed) return notFound('host-format');
 
+  const clientKey = previewClientKey(req.headers);
   let route: RouteRow | null;
   try {
-    const missKey = previewMissKey(req.headers);
+    const missKey = previewMissKey(clientKey);
     route = appHost ? await lookupAppRoute(appHost.slug, missKey) : await lookupRoute(parsed!.shortId, { missKey });
   } catch (e) {
     if (!(e instanceof RouteUnavailableError)) throw e;
@@ -1164,12 +1169,12 @@ export async function proxySandboxRequest(req: Request, signal?: AbortSignal, su
   // other non-guest outcome; `served` wins exactly once when guest headers
   // arrive below.
   //
-  // Admission is count-only and never waits (proxyAdmission.ts): per process
-  // and per sandbox, released when the response body settles. Proxied traffic
-  // never takes a /files transfer slot.
+  // Admission is count-only and never waits (proxyAdmission.ts): per process,
+  // per sandbox and per client address, released when the response body
+  // settles. Proxied traffic never takes a /files transfer slot.
   let releaseTransfer: () => void;
   try {
-    releaseTransfer = acquireProxyResponse(route.sbxId);
+    releaseTransfer = acquireProxyResponse(route.sbxId, clientKey);
   } catch (e) {
     if (!(e instanceof ProxyAdmissionRefused)) throw e;
     void reqBodyStream?.cancel(e).catch(() => {});
