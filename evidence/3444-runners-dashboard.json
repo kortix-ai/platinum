@@ -2,7 +2,7 @@
   "schema": "platinum.feature-evidence/v1",
   "feature": "runners-dashboard",
   "pr": 3444,
-  "commit": "46c110fca2cd87e6e727b9a33459b6f0b6a54456",
+  "commit": "2e4092c9d3d7233c495c04a0af46aeae58511d73",
   "claim": "An org owner sees runner history, live VMs, labels, repositories and performance in 5 dashboard pages on live API data, shown only when the runner App is configured.",
   "metrics": [
     {
@@ -12,7 +12,7 @@
       "after": 5,
       "n": 1,
       "where": "local",
-      "source": "Chrome on localhost:3252/dashboard#runners (next dev, this commit) against a control plane on localhost:3251 built from this commit, scratch Postgres holding 100,001 jobs, 33,336 runs and webhook-delivered in-flight jobs; each page opened and inspected in dark and light themes; before: a build of 2076e7a34e6f has no Runners page"
+      "source": "Chrome on localhost:3252/dashboard#runners (next dev, this commit) against a control plane on localhost:3251 built from this commit, scratch Postgres holding 100,004 jobs, 33,336 runs and webhook-delivered in-flight jobs; each page opened in dark and light themes at desktop width, Runs and Live again at 304 px wide (no page-level horizontal scroll); before: a build of 7335b81b8b78 has no Runners page"
     },
     {
       "name": "features.runnersEnabled on GET /v1/auth/me with a runner App configured (1 true, 0 absent)",
@@ -21,7 +21,7 @@
       "after": 1,
       "n": 1,
       "where": "local",
-      "source": "python3 -I run_check2.py verify/giga $CP_URL runners_dashboard_gate $SESSION_COOKIE against localhost:3253 (built from 2076e7a34e6f: field absent) and localhost:3251 (this commit: true, and GET /v1/runners/repos served)"
+      "source": "python3 -I run_check2.py verify/giga $CP_URL runners_dashboard_gate $SESSION_COOKIE against localhost:3253 (built from 7335b81b8b78: field absent) and localhost:3251 (this commit: true, and GET /v1/runners/repos served)"
     }
   ],
   "tests": [
@@ -31,20 +31,20 @@
       "command": "the check function driven against a local control plane with a session cookie (python3 -I run_check2.py verify/giga http://localhost:3251 runners_dashboard_gate $SESSION_COOKIE)",
       "result": "pass",
       "fails_without_change": true,
-      "without_change": "against a control plane built from 2076e7a34e6f: features.runnersEnabled is None, want a boolean"
+      "without_change": "against a control plane built from 7335b81b8b78: features.runnersEnabled is None, want a boolean"
     },
     {
       "id": "dashboard Runners section, loaded by hand",
       "kind": "visual",
-      "command": "NEXT_PUBLIC_API_ORIGIN=http://localhost:3251 bunx next dev -p 3252, signed in as the local test owner, each of the 5 pages opened, the run drawer opened, light and dark themes, no console errors",
+      "command": "NEXT_PUBLIC_API_ORIGIN=http://localhost:3251 bunx next dev -p 3252, signed in as the local test owner, each of the 5 pages opened, the run drawer opened, light and dark themes, Runs and Live at 304 px; with no runner VM written (the controller is a separate PR) Live shows 'No runner VMs right now' and the day's spawn failures",
       "result": "pass",
       "fails_without_change": true,
-      "without_change": "on 2076e7a34e6f the sidebar has no Runners item and #runners shows no page"
+      "without_change": "on 7335b81b8b78 the sidebar has no Runners item and #runners shows no page"
     },
     {
       "id": "apps/web/test/runners-format.test.ts, the web unit suite, typecheck and lint",
       "kind": "unit",
-      "command": "cd apps/web && bun test test (334/334 before this file, 1/1 for it), bun run typecheck, bunx eslint app/dashboard/RunnersTab.tsx",
+      "command": "cd apps/web && bun test test (339/339, incl. runners-format and the runners entries of dashboard-feature-gates), bun run typecheck (0 errors), bunx eslint app/dashboard/RunnersTab.tsx (0 problems)",
       "result": "pass",
       "fails_without_change": false
     }
@@ -52,10 +52,10 @@
   "eval": [
     {
       "kind": "ci",
-      "commit": "46c110fca2cd87e6e727b9a33459b6f0b6a54456",
+      "commit": "2e4092c9d3d7233c495c04a0af46aeae58511d73",
       "result": "pass",
-      "detail": "web typecheck exit 0, eslint 0 errors on RunnersTab.tsx, web unit tests pass; api typecheck exit 0",
-      "source": "cd apps/web && bun run typecheck && bun test test && bunx eslint app/dashboard/RunnersTab.tsx; cd apps/api && bunx tsc --noEmit -p ."
+      "detail": "web typecheck 0 errors, web unit tests 339/339, eslint clean on RunnersTab.tsx; api typecheck exit 0 and every runner test file passes on this head",
+      "source": "cd apps/web && bun run typecheck && bun test test && bunx eslint app/dashboard/RunnersTab.tsx; cd apps/api && bunx tsc --noEmit -p . && bun test per file"
     }
   ],
   "not_measured": [
@@ -64,12 +64,12 @@
       "why": "no runner GitHub App exists to install; the callback handling is exercised only by the API's integration test with GitHub faked"
     },
     {
-      "what": "the layout at phone width",
-      "why": "the browser window could not be resized below desktop width in this session; the narrow-width rules hide secondary columns but were not looked at"
-    },
-    {
       "what": "the pre-prod gate and a live-dev eval on this head",
       "why": "Dev has no runner App, so the section stays hidden there and the giga check asserts the gate is off"
+    },
+    {
+      "what": "the Live page with real runner VMs",
+      "why": "nothing writes runner_vms until the controller (#3436) runs on a live host; the page was seen with an empty list and with VM rows only in the read API's tests"
     }
   ],
   "rollback": "git revert of the PR; it adds no migration and the API change is one derived field on /v1/auth/me",
