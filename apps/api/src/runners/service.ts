@@ -8,7 +8,7 @@
 // round trip to the org and user that started it, for 30 minutes.
 
 import { createHmac, timingSafeEqual } from 'crypto';
-import { and, asc, desc, eq, inArray, notInArray, sql } from 'drizzle-orm';
+import { and, asc, desc, eq, inArray, isNotNull, notInArray, sql } from 'drizzle-orm';
 import { db } from '../db/client';
 import type { DbTx } from '../db/global';
 import { orgSpecLimits } from '../config';
@@ -189,16 +189,25 @@ async function linkInstallation(auth: AuthCtx, inst: GhInstallation, granted: Gh
 }
 
 export async function listInstallations(auth: AuthCtx) {
-  const rows = await db.select({
-    i: runnerInstallations,
-    repos: sql<number>`(SELECT count(*)::int FROM ${runnerRepos} r WHERE r.org_id = ${runnerInstallations.orgId} AND r.installation_id = ${runnerInstallations.installationId})`,
-    enabled: sql<number>`(SELECT count(*)::int FROM ${runnerRepos} r WHERE r.org_id = ${runnerInstallations.orgId} AND r.installation_id = ${runnerInstallations.installationId} AND r.enabled)`,
-  }).from(runnerInstallations).where(eq(runnerInstallations.orgId, auth.orgId)).orderBy(asc(runnerInstallations.installationId));
+  // Counted in one grouped read of the org's repositories: a correlated
+  // subquery in the select list renders the outer columns unqualified, which
+  // then bind to the inner table and count every repository there is.
+  const [rows, counts] = await Promise.all([
+    db.select().from(runnerInstallations).where(eq(runnerInstallations.orgId, auth.orgId)).orderBy(asc(runnerInstallations.installationId)),
+    db.select({
+      installationId: runnerRepos.installationId,
+      repos: sql<number>`count(*)::int`,
+      enabled: sql<number>`count(*) FILTER (WHERE ${runnerRepos.enabled})::int`,
+    }).from(runnerRepos).where(and(eq(runnerRepos.orgId, auth.orgId), isNotNull(runnerRepos.installationId)))
+      .groupBy(runnerRepos.installationId),
+  ]);
+  const by = new Map(counts.map((c) => [c.installationId, c]));
   return {
-    installations: rows.map(({ i, repos, enabled }) => ({
+    installations: rows.map((i) => ({
       installation_id: i.installationId, account_login: i.accountLogin, account_type: i.accountType,
       repository_selection: i.repositorySelection, link_method: i.linkMethod, linked_at: i.linkedAt.toISOString(),
-      suspended_at: i.suspendedAt?.toISOString() ?? null, repos, enabled_repos: enabled,
+      suspended_at: i.suspendedAt?.toISOString() ?? null,
+      repos: by.get(i.installationId)?.repos ?? 0, enabled_repos: by.get(i.installationId)?.enabled ?? 0,
     })),
   };
 }
