@@ -111,7 +111,7 @@ jobs:
           tags: platinum-api:ci
           labels: ${{ steps.meta_api.outputs.labels }}
           cache-from: type=gha,scope=platinum-api
-          cache-to: type=gha,scope=platinum-api,mode=max
+          cache-to: type=gha,scope=platinum-api,mode=max,ignore-error=true
 
       - name: Build web
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc
@@ -123,7 +123,7 @@ jobs:
           tags: platinum-web:ci
           labels: ${{ steps.meta_web.outputs.labels }}
           cache-from: type=gha,scope=platinum-web
-          cache-to: type=gha,scope=platinum-web,mode=max
+          cache-to: type=gha,scope=platinum-web,mode=max,ignore-error=true
 
       - name: Smoke test (stack from the built images)
         env:
