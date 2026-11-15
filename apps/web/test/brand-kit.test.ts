@@ -179,3 +179,10 @@ test('every page with the PtLogo header carries the brand menu', () => {
   assert.match(menu, /if \(refocus && inMenu\)/, 'focus returns to the logo only from inside the menu');
   assert.match(menu, /href=\{DESIGN_SYSTEM_PATH\}/);
 });
+
+test('the brand page and the logo kit offer no app icon (owner 2026-11-14: the tile reads as a donut)', () => {
+  assert.ok(LOGOS.every((l) => !/app-icon/.test(l.id) && !/app-icon/.test(l.svg)), 'LOGOS has no app icon');
+  assert.ok(![...unzip(pub(KIT_ZIP)).keys()].some((k) => k.includes('app-icon')), 'the kit zip has no app icon');
+  const page = readFileSync(new URL('../app/design-system/page.tsx', import.meta.url), 'utf8');
+  assert.doesNotMatch(page, /App icon/);
+});

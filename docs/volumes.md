@@ -299,19 +299,33 @@ A mount of a volume in `drive` sync mode is never swapped at a start. A sandbox 
 
 Every mount read carries `stale`. It is `true` when the volume has a commit the mount did not write and does not show yet. Pull to bring it in. A mount's own commits never make it stale.
 
-Every mount read also carries `durability`. It is `commit` on every mount today: a write survives the loss of its host once a commit holds it, not when `fsync` returns.
+Every mount read also carries `durability`, the level that mount runs at:
 
-A volume's own `durability` says what an acknowledged `fsync` survives:
+- `commit`: a write survives the loss of its host once a commit holds it, not when `fsync` returns.
+- `peer`: an acknowledged `fsync` is already off the host.
+
+A volume's own `durability` is a setting that asks for `peer`:
 
 - `async` (the default): a host loss loses at most the last 60 seconds of writes.
-- `fsync`: an acknowledged `fsync` survives losing the host, on a sandbox's root disk or an exclusive mount. Each `fsync` waits for a copy off the host first, so it is slower: about 40 ms per fsync while it goes to object storage. Use it for databases and ledgers, not for package installs.
+- `fsync`: an acknowledged `fsync` survives losing the host. Each `fsync` waits for a copy off the host first, so it is slower: about 40 ms per fsync while it goes to object storage. Use it for databases and ledgers, not for package installs.
+
+`fsync` applies only to the volume's single writer: a sandbox's root disk, or an exclusive mount (`"exclusive": true` at create), on a host that supports it. Any other mount of the volume runs `commit`, because its commits are merged with other writers' and its flushes cannot be replayed onto the volume after a host loss. Such a mount reports `durability: "commit"` and a `durability_fallback_reason`:
+
+| Reason | Meaning |
+|---|---|
+| `shared_mount` | An ordinary mount, private or node-shared: one of possibly many writers. |
+| `sub_path` | A folder mount. |
+| `read_only` | The mount writes nothing. |
+| `host_too_old` | The sandbox's host does not support it yet. |
+| `no_host` | The mount has no host now. |
+| `restart_pending` | The mount was opened before the volume asked for `fsync`; its next start runs `peer`. |
 
 ```bash
 curl -X PATCH "$PT_API_URL/v1/volumes/$VOL" -H "Authorization: Bearer $PT_TOKEN" \
   -H "Content-Type: application/json" -d '{"durability":"fsync"}'
 ```
 
-The change applies from each mount's next start.
+The change applies from each mount's next start. Until then a running mount keeps the level it was opened with, and its `durability` says so: after a switch to `fsync` an exclusive mount reads `commit` with `restart_pending` until it restarts. The answer, and `GET /v1/volumes/{v}`, also carry `durability_effective`, what the live writable mounts run now: `fsync` when every one runs `peer`, `async` when any runs `commit` (with that mount's `durability_fallback_reason`), and `null` with `not_mounted` while nothing writes to an `fsync` volume. A setting of `fsync` on a volume you only mount as an ordinary mount reads back as `durability_effective: "async"`, `durability_fallback_reason: "shared_mount"`.
 
 ### When two sandboxes change the same files
 

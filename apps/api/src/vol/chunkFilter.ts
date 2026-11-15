@@ -109,6 +109,20 @@ export const FILTER_EARLY_PASSES = 4;
  * also drops the shas whose rows went, and sizes each filter to what it read.
  */
 export const FILTER_REBUILD_MS = 6 * 60 * 60_000;
+/**
+ * A snapshot up to this many rebuild intervals old is still loaded, and its
+ * rebuild starts at once. A pass takes ~45 min on prod and every release swaps
+ * the control plane, so a rebuild due between two releases can be cut short
+ * and leave the snapshot just past one interval. Discarding it then dropped
+ * every org but the ones claimed in the first seconds after the start:
+ * 2026-11-14 15:38, a 367 min old snapshot of 6 orgs (158 M chunks) was not
+ * used, the rebuild read 1 org (5.4 M chunks), and the claims of the other
+ * five asked the database for every chunk for the next two hours (start
+ * claims 55 -> 150-650 ms, /limits of the large orgs 3-10x). A stale filter
+ * is a hint like any other: its positives go through the host's ClaimPack,
+ * and what it misses is stored again (dedup, never data).
+ */
+export const FILTER_STALE_SNAPSHOT_REBUILDS = 2;
 /** How often the filters read the pages the table grew by. */
 export const FILTER_CATCHUP_MS = 10 * 60_000;
 /** Least time between two snapshot saves after catch-ups (a pass always saves). */
@@ -520,6 +534,10 @@ export class ChunkFilters {
       this.o.log(`[vol] chunk filter snapshot not used (${why}); a pass reads the table`);
       return;
     }
+    if (now - snap.passAt >= this.o.rebuildMs) {
+      this.o.log(`[vol] chunk filter snapshot is ${Math.round((now - snap.passAt) / 60_000)} min old, past the rebuild interval: `
+        + `its ${snap.orgs.length} orgs are filtered from it until the rebuild, which starts now and reads them all`);
+    }
     const saved = new Map(snap.orgs.map((o) => [o.id, o.layers] as const));
     // Snapshot orgs were claimed before anything this process saw: they go
     // first in the claim order (least recently claimed).
@@ -547,7 +565,9 @@ export class ChunkFilters {
   /** Why a snapshot cannot be used, or null. */
   private unusable(s: FilterSnapshot, now: number, pages: number): string | null {
     if (!Number.isFinite(s.passAt) || s.passAt > now) return 'its pass time is not in the past';
-    if (now - s.passAt >= this.o.rebuildMs) return `its pass is ${Math.round((now - s.passAt) / 60_000)} min old, past the rebuild interval`;
+    if (now - s.passAt >= FILTER_STALE_SNAPSHOT_REBUILDS * this.o.rebuildMs) {
+      return `its pass is ${Math.round((now - s.passAt) / 60_000)} min old, past ${FILTER_STALE_SNAPSHOT_REBUILDS} rebuild intervals`;
+    }
     if (!Number.isInteger(s.pages) || s.pages < 0 || s.pages > pages) return `it read ${s.pages} pages and the table has ${pages}`;
     if (!Array.isArray(s.orgs) || s.orgs.length > this.o.maxOrgs) return 'its org list is malformed or past the org bound';
     let total = 0;

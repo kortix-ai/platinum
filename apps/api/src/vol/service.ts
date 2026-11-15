@@ -195,10 +195,15 @@ async function copyBootTrace(s3: VolS3, srcDir: string, dstDir: string): Promise
   });
 }
 
-/** The volume-count limit, under the per-org advisory lock (contract section 12). */
-export async function assertCountQuota(tx: Tx, orgId: string): Promise<void> {
-  await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtext(${`volcount:${orgId}`}))`);
+/**
+ * The volume-count limit, under the per-org advisory lock (contract section 12).
+ * `lock` false: the same check without the lock, outside any transaction, so
+ * a create that is going to be refused is refused before it copies anything;
+ * the locked check in the insert's transaction stays the authority.
+ */
+export async function assertCountQuota(tx: Tx, orgId: string, opts: { lock?: boolean } = {}): Promise<void> {
   const max = volLimits(orgId).volMaxCount;
+  if (opts.lock !== false) await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtext(${`volcount:${orgId}`}))`);
   if (max === null) return;
   const [{ n }] = await tx.execute(sql`
     SELECT count(*)::int AS n FROM volumes WHERE org_id = ${orgId} AND driver = 'vold' AND deleted_at IS NULL
@@ -278,6 +283,11 @@ export async function createVolume(orgId: string, opts: {
     await ensureEmptyImage(gw.fingerprint, sizeGiB, gw.id).catch((e) => console.warn(`[vol] mkempty enqueue: ${e?.message ?? e}`));
     throw new VolConflict(503, 'unavailable', 'volume storage is being initialized; retry shortly', { retry_after: 5 });
   }
+  // Refusals that need no object storage come before any of it: a create
+  // over the count limit or onto a taken name copied the empty image under a
+  // volume id no row ever named, and nothing collects those.
+  await assertCountQuota(db, orgId, { lock: false });
+  if (!temporary) await assertNameFree(orgId, name!);
   const id = newVolumeId();
   const commitId = newCommitId();
   await copyCommitFiles(s3, platformEmptyDir(s3.cfg, sizeGiB), commitDir(s3.cfg, orgId, id, commitId));
@@ -305,6 +315,10 @@ export async function createVolume(orgId: string, opts: {
       return fresh;
     });
   } catch (e) {
+    // Refused inside the transaction, past the early checks (a concurrent
+    // create took the last slot or the name), so it rolled back: the copied
+    // files are this create's alone and nothing else would remove them.
+    if (e instanceof VolConflict || uniqueViolation(e)) await discardPreparedRestore({ id, orgId }, commitId);
     if (uniqueViolation(e)) throw new VolConflict(409, 'volume_exists', `a volume named ${name} already exists`, { name });
     throw e;
   }
@@ -313,12 +327,24 @@ export async function createVolume(orgId: string, opts: {
   return row;
 }
 
+/** 409 volume_exists when a live volume of the org already has this name (case-insensitive, as the unique index). */
+async function assertNameFree(orgId: string, name: string): Promise<void> {
+  const [taken] = await db.select({ id: volumes.id }).from(volumes)
+    .where(and(eq(volumes.orgId, orgId), sql`lower(${volumes.name}) = lower(${name})`, isNull(volumes.deletedAt), eq(volumes.driver, 'vold'))).limit(1);
+  if (taken) throw new VolConflict(409, 'volume_exists', `a volume named ${name} already exists`, { name });
+}
+
 /** A new volume whose head is a byte copy of `at` in `src`: blocks are shared, nothing is uploaded. */
 export async function forkVolume(src: VolumeRecord, at: CommitRecord, name: string, author: Author, opts: { root?: boolean } = {}): Promise<VolumeRecord> {
   const t0 = Date.now();
   const nameProblem = volumeNameProblem(name);
   if (nameProblem) throw new VolConflict(400, 'bad_request', nameProblem);
   const s3 = requireS3();
+  // Refusals that need no object storage come before any of it: a fork over
+  // the count limit or onto a taken name copied the source's files under a
+  // volume id no row ever named, and nothing collects those.
+  if (!opts.root) await assertCountQuota(db, src.orgId, { lock: false });
+  await assertNameFree(src.orgId, name);
   const id = newVolumeId();
   const commitId = newCommitId();
   // A just-made commit's image.json and index.bin may still be held in
@@ -377,6 +403,10 @@ export async function forkVolume(src: VolumeRecord, at: CommitRecord, name: stri
       return fresh;
     });
   } catch (e) {
+    // Refused inside the transaction, past the early checks (a concurrent
+    // create took the last slot or the name), so it rolled back: the copied
+    // files are this fork's alone and nothing else would remove them.
+    if (e instanceof VolConflict || uniqueViolation(e)) await discardPreparedRestore({ id, orgId: src.orgId }, commitId);
     if (uniqueViolation(e)) throw new VolConflict(409, 'volume_exists', `a volume named ${name} already exists`, { name });
     throw e;
   }
@@ -412,8 +442,9 @@ export async function prepareRestore(vol: VolumeRecord, to: CommitRecord): Promi
 }
 
 /**
- * The files of a prepared restore whose transaction is known to have rolled
- * back (its own work threw, so no COMMIT was sent), removed best effort. The
+ * The files of a prepared restore (or a fork) whose transaction is known to
+ * have rolled back (its own work threw, so no COMMIT was sent), removed best
+ * effort. The
  * caller never calls it for an error that may have hit the COMMIT itself; the
  * row check is a second guard only.
  */

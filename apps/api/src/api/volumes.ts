@@ -49,7 +49,7 @@ import {
 import { contentResponse } from '../vol/files';
 import {
   MAX_MOUNTS_PER_SANDBOX, privateMountRefusal, runsPrivate, ensureSubimage, findSandboxMount, hostMountsWith, hostVolFacts, mountsWithNames, prepareMounts, prepareMountSet,
-  mayWriteVolumes, mountRef, mountScopeAllowed, volMountPayload, heldRowValues, holdFor, isHeld, type HeldMount, type MountSpec, type PreparedMount,
+  mayWriteVolumes, mountRef, mountScopeAllowed, volMountPayload, volumeDurabilityEffective, heldRowValues, holdFor, isHeld, type HeldMount, type MountSpec, type PreparedMount,
 } from '../vol/mounts';
 import { withHoldCode } from '../vol/mountHolds';
 import { headKey, mountKey, waitUntil } from '../vol/events';
@@ -424,11 +424,12 @@ export const volumesRoute = new Hono<Env>()
 
   .get('/:v', wrap(async (c) => {
     const vol = await loadVolume(c);
-    const [counts, stored, folders] = await Promise.all([liveMountCounts([vol.id]), storedBytesEstimate(vol), mountedFolderSizes(vol)]);
+    const [counts, stored, folders, dur] = await Promise.all([liveMountCounts([vol.id]), storedBytesEstimate(vol), mountedFolderSizes(vol), volumeDurabilityEffective(vol)]);
     const factor = Math.max(1, cfgNumber(K.VOL_STORED_BYTES_FACTOR) || 4);
     const size = volumeSizeCap(vol);
     return c.json({
       ...serializeVolume(vol, counts.get(vol.id) ?? 0),
+      ...dur,
       limits: volumeLimitsOf(vol, factor),
       usage: {
         logical_bytes: Number(vol.logicalBytes), free_bytes: Math.max(0, size - Number(vol.logicalBytes)),
@@ -455,7 +456,8 @@ export const volumesRoute = new Hono<Env>()
       if (r.row.syncMode === 'drive') void scheduleDriveSync(vol.id);
     }
     if (r.renamed) await audit(c, 'volume.rename', { resourceType: 'volume', resourceId: vol.id, metadata: { from: vol.name, to: r.row.name } });
-    return c.json(serializeVolume(r.row));
+    // The setting is per volume, the level per mount: say what the mounts get.
+    return c.json({ ...serializeVolume(r.row), ...await volumeDurabilityEffective(r.row) });
   }))
 
   .delete('/:v', wrap(async (c) => {

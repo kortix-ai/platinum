@@ -70,15 +70,18 @@ def mode(pr):
     return None if FEATURE_TITLE.match(pr.get("title") or "") else "regress"
 
 
-# One lane serves PR heads and release gates first come, first served: 27 admitted PRs submitted at once
-# (2026-11-09, most idle for weeks) would hold a release gate ~4.5 h. A regress head is submitted only when
-# its commit is under 48 h old (an idle PR is submitted once it is pushed or its branch updated), and at
-# most 3 are in flight; a feature is always submitted. The head commit's date, not the PR's updated_at: a
-# label, a comment or our own report refresh moves updated_at on a PR nobody pushed.
+# A regress head is submitted only when its commit is under 48 h old (an idle PR is submitted once it is pushed
+# or its branch updated), and at most REGRESS_INFLIGHT are in flight; a feature is always submitted. The head
+# commit's date, not the PR's updated_at: a label, a comment or our own report refresh moves updated_at on a PR
+# nobody pushed. 2026-11-09 the cap was there for the release gate (27 admitted PRs submitted at once would hold a
+# gate ~4.5 h, first come first served); the bench worker has since taken that job: gates and PR runs take turns
+# and features go before regress heads (pr-dynamic-worker.py one_pass), so a queued regress head delays neither.
 REGRESS_RECENT_H = 48
-# 5, not 3: with every admitted PR on the lane, 3 held #3162 for 20 min while newer PRs took each freed slot
-# (2026-11-09). The 48 h head-commit window and the unlabeled feat/perf rule bound a burst on their own.
-REGRESS_INFLIGHT = 5
+# 15, not 5: on 2026-11-13 twelve regress heads sat queued (the lane runs ~27 min each), so room stayed 0 for
+# hours and every new fix PR was "held": #3334, the fix for the web-check race that failed a release gate,
+# waited until someone queued it by hand, and so did #3299, #3326, #3328, #3331 and #3336. The 48 h head-commit
+# window and the unlabeled feat/perf rule still bound a burst.
+REGRESS_INFLIGHT = 15
 
 
 def regress_room(prs, states, bench_state=None):
@@ -109,9 +112,20 @@ class MemoBench:
         return getattr(self._bench, name)
 
 
+# Break glass (owner 2026-11-14, after Allen's feature PRs sat 12 h in the bench queue): a PR labelled
+# bench-priority is queued with `prio`, and the bench worker runs those heads before every other PR head (release
+# gates keep their turn). It skips the regress cap and the 48 h window, and a head already queued is marked in
+# place when the label comes later. The label needs write access and shows on the PR: that is the bound.
+PRIORITY_LABEL = "bench-priority"
+
+
+def prio(pr):
+    return PRIORITY_LABEL in {l["name"] for l in pr.get("labels", [])}
+
+
 def may_submit(pr, now, room, committed_at=None):
     """committed_at: the head commit's committer date (ISO), read only for a regress head with room."""
-    if mode(pr) != "regress":
+    if mode(pr) != "regress" or prio(pr):
         return True
     at = parse_at(committed_at)
     return room > 0 and at is not None and (now - at).total_seconds() <= REGRESS_RECENT_H * 3600
@@ -312,8 +326,9 @@ class Bench:
         except (ValueError, IndexError):
             raise RuntimeError(f"bench {args[0]}: no JSON (exit {r.returncode})")
 
-    def submit(self, pr, sha, mode=""):
-        return self.run("submit", str(int(pr)), sha, *(["regress"] if mode == "regress" else []))
+    def submit(self, pr, sha, mode="", prio=False):
+        return self.run("submit", str(int(pr)), sha, *(["regress"] if mode == "regress" else []),
+                        *(["prio"] if prio is True else []))
 
     def status(self, sha):
         return self.run("status", sha)
@@ -737,12 +752,19 @@ def handle(pr, gh, bench, now, log=print, report=post_report, current=False, all
         # rolled as its bare head, red on a check main had just added. Reading it now has the merge ready.
         if hasattr(gh, "touch_merge"):
             gh.touch_merge(n)
-        bench.submit(n, sha, m)
+        if prio(pr):
+            bench.submit(n, sha, m, prio=True)
+        else:
+            bench.submit(n, sha, m)
         gh.post(sha, state, desc)
-        log(f"#{n} {sha[:12]}: {action}{' (regress)' if m else ''} -> pending")
+        log(f"#{n} {sha[:12]}: {action}{' (regress)' if m else ''}{' (bench-priority)' if prio(pr) else ''} -> pending")
     elif action == "post":
         gh.post(sha, state, desc)
         log(f"#{n} {sha[:12]}: {state} posted ({desc}); {gh.rerun_gate(sha)}; {report(n, status)}")
+    elif action == "wait" and prio(pr) and (status or {}).get("state") == "queued":
+        # Labelled after it was queued: the bridge adds `prio` in place (idempotent), so the worker runs it next.
+        bench.submit(n, sha, mode(pr) or "", prio=True)
+        log(f"#{n} {sha[:12]}: queued; bench-priority marked on the bench")
     else:
         log(f"#{n} {sha[:12]}: {action} (status {current}, bench {(status or {}).get('state')})")
     return action

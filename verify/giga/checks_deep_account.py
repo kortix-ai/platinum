@@ -1512,13 +1512,121 @@ def capacity_predicts_placement(ctx):
         return
     after = fits()
     if code == 503 and after:
-        why = sorted({h.get("reason") for h in (b or {}).get("excluded_hosts", []) if isinstance(h, dict)})
+        why = (b or {}).get("resource") or "unknown"
         raise Fail(f"/v1/capacity says one host fits {cpu}c/{ram}MB (ramMb.maxOneHost {before['ramMb']['maxOneHost']} before, "
                    f"{after['ramMb']['maxOneHost']} after) but create was refused 503 {show((b or {}).get('code'))} "
-                   f"(hosts excluded for {why}): capacity ignores the scheduler's allocation ratio")
+                   f"(short on {why}): capacity ignores the scheduler's allocation ratio")
     if code >= 500 or code == 0:
         raise Skip(f"create -> {code} and capacity changed meanwhile")
     raise Fail(f"create {cpu}c/{ram}MB -> {code}: {show(b)}")
+
+
+# Per-host placement detail a capacity 503 or the org's audit row must never carry: the
+# exclusion list, a host id, and the allocation counters that add up every tenant's usage.
+_HOST_DETAIL_KEYS = ("excluded_hosts", "host_id", "ram_limit_mb", "ram_allocated_mb",
+                     "cpu_allocated", "gpu_allocated", "gpu_total")
+# The schema's ceiling for `gpus` (apps/api/src/api/sandboxes.ts). A request for more GPUs
+# than any one host has is refused at placement on every deployment, whatever is free.
+GPU_ASK = 8
+
+
+def _host_detail(obj):
+    """The first per-host detail key found anywhere in obj, or None."""
+    text = json.dumps(obj, default=str)
+    return next((k for k in _HOST_DETAIL_KEYS if f'"{k}"' in text), None)
+
+
+def _capacity_refusal(code, b, what):
+    """A 503 code=capacity body naming the resource, with no per-host detail. Returns b."""
+    if code != 503 or not isinstance(b, dict):
+        raise Fail(f"{what} -> HTTP {code}, wanted a capacity 503: {show(b)}")
+    if b.get("code") != "capacity":
+        raise Fail(f"{what}: 503 code {b.get('code')!r}, wanted 'capacity': {show(b)}")
+    leak = _host_detail(b)
+    if leak:
+        raise Fail(f"{what}: the capacity 503 carries per-host placement detail ({leak}): {show(b)}")
+    if not b.get("resource"):
+        raise Fail(f"{what}: the capacity 503 does not name the resource that ran out: {show(b)}")
+    return b
+
+
+@check("account.capacity_refusal_hides_hosts", "account")
+def capacity_refusal_hides_hosts(ctx):
+    """A create no host can fit is refused 503 code=capacity naming the resource, and neither
+    that body nor the org's own audit row for it lists fleet hosts or their counters
+    (excluded_hosts, host IDs, allocation counters): those stay in the operator record.
+
+    The refusal is provoked by an 8-GPU create, the schema's maximum: no host has that many,
+    so placement refuses it on every deployment without filling anything and whatever else
+    is free. An org without GPU access is refused 403 gpu_not_enabled before placement, which
+    is a FAIL here (no capacity 503 was reached), never a skip. A create one shape past the
+    roomiest host also runs when the plan's per-sandbox limits allow it; metric `paths` says
+    which cases ran."""
+    t_start = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() - 5))
+    cpu, ram, disk = ctx.t.shape
+    paths = {}
+
+    # Primary: more GPUs than any host has.
+    body = {"template": ctx.t.template, "cpu": cpu, "ram_mb": ram, "disk_gb": disk, "gpus": GPU_ASK,
+            "metadata": {"giga_run": ctx.run_id}}
+    code, b, ms = call(ctx, "POST", "/v1/sandboxes", body, timeout=180, retry=False)
+    if code in (200, 201, 202) and isinstance(b, dict) and b.get("id"):
+        ctx.sandboxes.append(b["id"])
+        raise Fail(f"a {GPU_ASK}-GPU create was placed ({b['id']}): wanted a capacity 503")
+    if code == 403 and isinstance(b, dict) and b.get("code") == "gpu_not_enabled":
+        raise Fail(f"a {GPU_ASK}-GPU create stopped at 403 gpu_not_enabled before placement: this org "
+                   f"needs GPU access for the check to reach a capacity 503: {show(b)}")
+    _capacity_refusal(code, b, f"a {GPU_ASK}-GPU create")
+    if b.get("resource") != "gpu":
+        raise Fail(f"a {GPU_ASK}-GPU create: 503 resource {b.get('resource')!r}, wanted 'gpu': {show(b)}")
+    ctx.time("gpu_refusal", ms)
+    paths["gpu"] = "run"
+    refusals = 1
+
+    # Additional: one shape past the roomiest host, when the plan lets it reach placement.
+    c, cp, _ = call(ctx, "GET", "/v1/capacity")
+    expect(c, cp, 200, "GET /v1/capacity")
+    one_ram, one_cpu = int(cp["ramMb"]["maxOneHost"]), int(cp["cpu"]["maxOneHost"])
+    refused = []
+    for scpu, sram in [(cpu, one_ram + 128), (cpu, one_ram + 1024), (one_cpu + 1, ram)]:
+        body = {"template": ctx.t.template, "cpu": scpu, "ram_mb": sram, "disk_gb": disk,
+                "metadata": {"giga_run": ctx.run_id}}
+        code, b, _ = call(ctx, "POST", "/v1/sandboxes", body, timeout=180, retry=False)
+        refused.append(f"{scpu}c/{sram}MB -> {code} {(b or {}).get('code') if isinstance(b, dict) else ''}".strip())
+        paths["shape"] = "not run: refused before placement (" + "; ".join(refused) + ")"
+        if code in (200, 201, 202) and isinstance(b, dict) and b.get("id"):
+            ctx.sandboxes.append(b["id"])
+            paths["shape"] = f"not run: {scpu}c/{sram}MB was admitted (capacity grew after the read)"
+            break
+        if code == 503:
+            _capacity_refusal(code, b, f"a {scpu}c/{sram}MB create past the roomiest host")
+            paths["shape"] = f"run: {scpu}c/{sram}MB refused, resource {b.get('resource')}"
+            refusals += 1
+            break
+    ctx.metric("paths", paths)
+    ctx.note(f"capacity_refusal_hides_hosts paths: {json.dumps(paths)}")
+
+    # The org's own audit log carries each refusal without the per-host diagnosis.
+    rows = []
+    for _ in range(10):   # the audit write is fire-and-forget: allow it a moment to land
+        code, au, _ = call(ctx, "GET", f"/v1/audit?action=sandbox.create.no_capacity&since={t_start}&limit=20")
+        if code == 403:
+            paths["audit"] = "not run: this key has no audit read"
+            ctx.metric("paths", paths)
+            return
+        expect(code, au, 200, "GET /v1/audit?action=sandbox.create.no_capacity")
+        rows = au.get("rows", []) or []
+        if len(rows) >= refusals:
+            break
+        time.sleep(0.5)
+    if not rows:
+        raise Fail(f"/v1/audit has no sandbox.create.no_capacity row for the {GPU_ASK}-GPU refusal since {t_start}")
+    for r in rows:
+        leak = _host_detail(r.get("metadata") or {})
+        if leak:
+            raise Fail(f"/v1/audit row {r.get('id')} hands the org the per-host diagnosis ({leak})")
+    paths["audit"] = f"run: {len(rows)} row(s), no per-host detail"
+    ctx.metric("paths", paths)
 
 
 @check("audit.records_account_actions", "account", needs=("user_token",))
