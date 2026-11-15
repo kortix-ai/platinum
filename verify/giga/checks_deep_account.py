@@ -1400,6 +1400,41 @@ def billing_usage(ctx):
         raise Fail(f"series=hour has no points: {show(series)}")
 
 
+@check("billing.stopped_box_disk_keeps_billing", "billing", cost="heavy")
+def stopped_box_disk_keeps_billing(ctx):
+    """A stopped box keeps billing its disk across the reconciler's parked-segment pass (#3359).
+    That pass closes the open segments of boxes parked in a state the sampler does not bill
+    (failed-start, a wedged archiving), every BILLING_NET_EVERY_MS (300 s). A stopped box is
+    billed for its disk, so a pass that took it for a parked one would stop its storage line.
+    Stops a box, reads its disk GiB-hours, waits past one pass, and reads them again: they keep
+    growing at about disk x elapsed."""
+    since = int(time.time() * 1000) - 60_000
+    cpu, ram, disk = ctx.t.shape
+    sid, _ = ctx.create(metadata={"giga_purpose": "billing-stopped-disk"})
+    code, b, _ = call(ctx, "POST", f"/v1/sandboxes/{sid}/stop?wait_for_state=stopped", {}, timeout=180)
+    if code not in (200, 202):
+        raise Fail(f"stop {sid} -> HTTP {code}: {show(b)}")
+    ctx.wait_state(sid, {"stopped"}, timeout=180, step=1)
+
+    def disk_h():
+        c, body, _ = call(ctx, "GET", f"/v1/billing/usage?group=sandbox&since_ms={since}&limit=1000", record=False)
+        row = next((r for r in (body or {}).get("by_sandbox", []) if r.get("sandbox_id") == sid), None) if c == 200 else None
+        return float((row or {}).get("disk_gb_hours") or 0)
+    try:
+        d1 = g.until(lambda: (lambda x: [x] if x > 0 else None)(disk_h()), 240, 10, "the stopped box's disk in usage?group=sandbox")[0]
+    except Fail:
+        raise Skip("no disk GiB-hours for a stopped box within 240 s: storage billing is off on this target")
+    t1 = time.time()
+    time.sleep(330)   # past one parked-segment pass (BILLING_NET_EVERY_MS = 300 s)
+    want = disk * (time.time() - t1) / 3600
+    d2 = g.until(lambda: (lambda x: [x] if x - d1 >= 0.5 * want else None)(disk_h()), 180, 15,
+                 f"disk GiB-hours to keep growing after the pass (had {d1:.5f}, want +{want:.5f})")[0]
+    ctx.metric("disk_gb_hours_growth", round(d2 - d1, 5))
+    ctx.metric("disk_gb_hours_expected", round(want, 5))
+    ctx.delete(sid)
+    ctx.sandboxes.remove(sid)
+
+
 @check("billing.limits_roundtrip", "billing", needs=("user_token",))
 def billing_limits(ctx):
     """PUT /limits and /user-limits/{me} with the values already stored is a no-op that
