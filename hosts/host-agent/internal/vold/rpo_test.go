@@ -352,7 +352,7 @@ func TestRpoCheckProportionalAndAlerts(t *testing.T) {
 	if m.bpRate.Load() != 0 || !m.bp.Load() {
 		t.Fatalf("after the commit: rate %d bp %v, want no throttle and the flag kept", m.bpRate.Load(), m.bp.Load())
 	}
-	m.bpZeroAt.Store(time.Now().Add(-bpLiftAfter).UnixNano())
+	m.bpZeroAt.Store(monoclock.Now() - int64(bpLiftAfter))
 	m.rpoCheck(time.Now())
 	if m.bp.Load() {
 		t.Fatal("backpressure flag kept past bpLiftAfter")
@@ -374,7 +374,7 @@ func TestRpoBackpressureFlagOutlivesAGap(t *testing.T) {
 	}
 	m.setRate(4<<20, time.Minute) // pressing again: the grace resets
 	m.setRate(0, 0)
-	m.bpZeroAt.Store(time.Now().Add(-bpLiftAfter).UnixNano())
+	m.bpZeroAt.Store(monoclock.Now() - int64(bpLiftAfter))
 	m.setRate(0, 0)
 	if m.bp.Load() {
 		t.Fatal("not lifted after the grace")

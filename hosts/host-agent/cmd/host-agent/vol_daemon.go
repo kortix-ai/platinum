@@ -81,6 +81,9 @@ const volSaveFresh = time.Minute
 // volSaveFresh.
 func volSaveListFresh() bool { return monoclock.Since(volSaveAt.Load()) < volSaveFresh }
 
+// noteVolSaveFresh marks volSaveWire refreshed now.
+func noteVolSaveFresh() { volSaveAt.Store(monoclock.Now()) }
+
 // volSaveMount is one entry of the heartbeat's volSave.
 type volSaveMount struct {
 	MountID      string `json:"mountId"`
@@ -765,7 +768,7 @@ func startVolSupervisor(ctx context.Context) {
 			}
 			volUnflushedWire.Store(&unflushed)
 			volSaveWire.Store(&save)
-			volSaveAt.Store(monoclock.Now())
+			noteVolSaveFresh()
 			if tick++; tick%30 == 0 {
 				_ = volPushConfig(ctx) // the host credential can be re-minted
 				// A grant push that failed (the daemon was busy) is repaired

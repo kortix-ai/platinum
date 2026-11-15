@@ -236,7 +236,7 @@ func (m *Mount) noteWrite(e *epoch) {
 func (m *Mount) persistFirstWrite(e *epoch) {
 	m.stMu.Lock()
 	defer m.stMu.Unlock()
-	want := e.firstWrite.Load()
+	want := wallStamp(e.firstWrite.Load())
 	if e.firstWriteNoise.Load() {
 		want = 0
 	}
@@ -250,14 +250,48 @@ func (m *Mount) persistFirstWrite(e *epoch) {
 	}
 }
 
-// UnsavedSince is when the oldest write not yet in a commit happened; zero
-// when every write is committed.
-func (m *Mount) UnsavedSince() time.Time { return m.unsavedSince(nil, nil) }
+// UnsavedSince is when the oldest write not yet in a commit happened, to
+// compare with time.Now() (monoclock.Time); zero when every write is
+// committed. What is reported is its monoclock.WallOf.
+func (m *Mount) UnsavedSince() time.Time { return stampTime(m.unsavedAt(nil, nil)) }
 
 // unsavedSince is UnsavedSince; given a state view, a write of unknown age
 // counts from the view's last commit instead, and stMu is never taken. skip,
 // when set, is an epoch left out as if it had landed (saveAfter).
 func (m *Mount) unsavedSince(v *stView, skip *epoch) time.Time {
+	return stampTime(m.unsavedAt(v, skip))
+}
+
+// stampTime is monoclock.Time, with 0 (none) the zero time.
+func stampTime(ns int64) time.Time {
+	if ns == 0 {
+		return time.Time{}
+	}
+	return monoclock.Time(ns)
+}
+
+// wallStamp is the epoch record's firstWrite (unix ns) for the stamp ns: a
+// stamp is no wall-clock time once the clock has stepped (monoclock).
+func wallStamp(ns int64) int64 {
+	if ns == 0 {
+		return 0
+	}
+	return monoclock.Wall(ns).UnixNano()
+}
+
+// recordStamp is wallStamp's inverse, for a record read back.
+func recordStamp(wall int64) int64 {
+	if wall == 0 {
+		return 0
+	}
+	if s := monoclock.FromTime(time.Unix(0, wall)); s != 0 {
+		return s
+	}
+	return 1
+}
+
+// unsavedAt is the stamp of the oldest unsaved write (0: none).
+func (m *Mount) unsavedAt(v *stView, skip *epoch) int64 {
 	ls := m.acquire()
 	defer m.release(ls)
 	var oldest int64
@@ -321,10 +355,7 @@ func (m *Mount) unsavedSince(v *stView, skip *epoch) time.Time {
 	for _, e := range ls.frozen {
 		consider(e)
 	}
-	if oldest == 0 {
-		return time.Time{}
-	}
-	return monoclock.Time(oldest)
+	return oldest
 }
 
 // dirtyBytes is the bytes written and not yet committed (Stats' figure,
@@ -357,12 +388,13 @@ func (m *Mount) rpoCheck(now time.Time) {
 		m.setRate(0, 0)
 		return
 	}
-	since := m.UnsavedSince()
-	if since.IsZero() {
+	at := m.unsavedAt(nil, nil)
+	if at == 0 {
 		m.setRate(0, 0)
 		return
 	}
-	age := m.judgedAge(now, since)
+	since := monoclock.Time(at)
+	age := m.judgedAge(now, since, at)
 	dirty := m.dirtyBytes()
 	usable := bpUsable(m.d.cfg.GuestDiskBps)
 	var rate int64
@@ -412,10 +444,10 @@ func (m *Mount) rpoCheck(now time.Time) {
 // this daemon has had no chance to commit it, so it counts from the recovery.
 // Every epoch whose first write is on record counts in full, and the breach
 // alert goes by the upper bound (rpoCheck).
-func (m *Mount) judgedAge(now, since time.Time) time.Duration {
+func (m *Mount) judgedAge(now, since time.Time, at int64) time.Duration {
 	age := now.Sub(since)
 	a := m.ls.Load().active
-	if a == nil || !a.ageUnknown.Load() || since.UnixNano() != a.firstWrite.Load() {
+	if a == nil || !a.ageUnknown.Load() || at != a.firstWrite.Load() {
 		return age
 	}
 	if at := m.loadedAt.Load(); at > 0 {
@@ -530,7 +562,7 @@ func (m *Mount) throttle(ctx context.Context, n int64) {
 	if rate <= 0 || m.freezing.Load() {
 		return
 	}
-	now := time.Now().UnixNano()
+	now := monoclock.Now()
 	m.bpMu.Lock()
 	if floor := now - int64(bpBurst); m.bpNext < floor {
 		m.bpNext = floor
@@ -602,8 +634,8 @@ func (m *Mount) saveAfter(e *epoch) *SaveFigure {
 	}
 	v, _ := m.viewNow()
 	if v.Policy.ReportSave || v.Policy.rpoTarget() > 0 {
-		if t := m.unsavedSince(v, e); !t.IsZero() {
-			out.UnsavedSince = t.UTC().Format(time.RFC3339Nano)
+		if t := m.unsavedAt(v, e); t != 0 {
+			out.UnsavedSince = monoclock.Wall(t).UTC().Format(time.RFC3339Nano)
 		}
 	}
 	return out

@@ -282,7 +282,7 @@ type Mount struct {
 	// carrierAt is when the loop may next look for removed copies to carry
 	// (see carrierWanted).
 	carrierAt time.Time
-	// holdUntil (unix nanos): a drive-mode sync is writing into the guest,
+	// holdUntil (a monoclock stamp): a drive-mode sync is writing into the guest,
 	// and no commit starts before it ends or this passes, so none captures
 	// a file mid-write. A closing mount's final commit never waits.
 	holdUntil atomic.Int64
@@ -373,12 +373,12 @@ type Mount struct {
 	// freeze itself sends is the commit's own write-back, already in the
 	// epoch it takes; it must not schedule the next commit.
 	freezing atomic.Bool
-	lastThaw atomic.Int64 // unix nanos
+	lastThaw atomic.Int64 // monoclock stamp
 	// superRef is the committed superblock onlyThawNoise compares with.
 	superRef atomic.Pointer[superRef]
 	caps     atomic.Pointer[[]string]
 	lastErr  atomic.Pointer[string]
-	// lastAlert throttles this mount's unflushed alert (unix nanos).
+	// lastAlert throttles this mount's unflushed alert (monoclock stamp).
 	lastAlert atomic.Int64
 	// tooLarge: the last commit failed because the folder tree is too large
 	// to index (treeTooLarge). Commits back off to every 15 minutes; a close
@@ -400,17 +400,17 @@ type Mount struct {
 	// writes are slowed until a commit lands.
 	bp    atomic.Bool
 	rpoOn atomic.Bool // the policy has an RPO (rpoCheck keeps it)
-	// loadedAt (unix ns): when this process recovered the mount (0: created
+	// loadedAt (a monoclock stamp): when this process recovered the mount (0: created
 	// here), the floor of an epoch of unknown age (rpoCheck).
 	loadedAt atomic.Int64
 	bpMu     sync.Mutex // guards bpNext
 	// bpRate is the write rate backpressure allows, bytes/s (0: none);
-	// bpNext is when the next throttled byte may go (unix nanos, the token
-	// bucket's clock).
+	// bpNext is when the next throttled byte may go (a monoclock stamp,
+	// the token bucket's clock).
 	bpRate atomic.Int64
 	bpNext int64
-	// bpZeroAt: when the rate first went to 0 while bp was still set (unix
-	// nanos; 0: not lifting). setRate keeps bp until bpLiftAfter later.
+	// bpZeroAt: when the rate first went to 0 while bp was still set (a
+	// monoclock stamp; 0: not lifting). setRate keeps bp until bpLiftAfter later.
 	bpZeroAt atomic.Int64
 	// drainBps is an EWMA of how fast this mount's commits drain their
 	// dirty bytes (noteDrain), bytes/s; 0 until the first commit.
@@ -645,7 +645,7 @@ func (m *Mount) stats(wait bool) (MountStats, *stView, bool) {
 		}
 	}
 	s := MountStats{
-		UnsavedSince: unsaved, ReportSave: v.Policy.ReportSave, Backpressure: m.bp.Load(),
+		UnsavedSince: monoclock.WallOf(unsaved), ReportSave: v.Policy.ReportSave, Backpressure: m.bp.Load(),
 		ThrottleBps: m.bpRate.Load(), RpoTargetS: v.Policy.rpoTarget(), DrainBps: m.drain(), RpoCuts: m.rpoCuts.Load(),
 		MountID: v.MountID, Generation: v.Generation, SandboxID: v.SandboxID, ReadOnly: v.ReadOnly,
 		DirtyBytes: dirty, SaveSeq: seq, Epochs: v.Epochs, PendingEpochs: len(ls.frozen),
@@ -1236,7 +1236,7 @@ func (m *Mount) switchEpochAs(crash, live bool) (*epoch, error) {
 			m.st.Epochs[i].CommitID = frozen.commitID
 			m.st.Epochs[i].Crash = crash && !frozen.live.Load()
 			m.st.Epochs[i].LiveCrash = frozen.live.Load()
-			m.st.Epochs[i].FirstWrite = frozen.firstWrite.Load()
+			m.st.Epochs[i].FirstWrite = wallStamp(frozen.firstWrite.Load())
 		}
 	}
 	m.st.Epochs = append(m.st.Epochs, epochRec{E: next, State: epActive})

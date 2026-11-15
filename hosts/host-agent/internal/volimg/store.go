@@ -17,6 +17,7 @@ import (
 	"github.com/klauspost/compress/zstd"
 	"github.com/minio/minio-go/v7"
 
+	"github.com/kortix-ai/platinum/hosts/host-agent/internal/monoclock"
 	pts3 "github.com/kortix-ai/platinum/hosts/host-agent/internal/s3"
 )
 
@@ -91,7 +92,7 @@ type S3Store struct {
 
 	puts   atomic.Int64 // PUTs in flight
 	hedges atomic.Int64 // hedge requests in flight
-	// quietUntil: unix nanos until which no hedge starts, set when the
+	// quietUntil: the monoclock stamp until which no hedge starts, set when the
 	// bucket last answered 503 SlowDown (noteThrottle).
 	quietUntil atomic.Int64
 
@@ -368,7 +369,7 @@ func (s *S3Store) release(ctx context.Context)       { s.sem.release(ctx) }
 // would take a slot a guest read or a commit needs), and at most
 // maxHedges(size) run at once. endHedge gives the slot back.
 func (s *S3Store) startHedge() bool {
-	if time.Now().UnixNano() < s.quietUntil.Load() {
+	if monoclock.Now() < s.quietUntil.Load() {
 		return false
 	}
 	if s.hedges.Add(1) > int64(maxHedges(s.sem.size)) {
@@ -394,7 +395,7 @@ func (s *S3Store) endHedge() {
 func (s *S3Store) noteThrottle(err error) {
 	var r minio.ErrorResponse
 	if err != nil && (pts3.Throttled(err) || errors.As(err, &r) && r.StatusCode >= 500) {
-		s.quietUntil.Store(time.Now().Add(throttleQuiet).UnixNano())
+		s.quietUntil.Store(monoclock.Now() + int64(throttleQuiet))
 	}
 }
 

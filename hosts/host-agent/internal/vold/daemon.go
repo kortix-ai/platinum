@@ -968,7 +968,7 @@ func (d *Daemon) load(dir string) (*Mount, error) {
 		e.commitID = r.CommitID
 		e.crash = r.Crash || r.LiveCrash
 		e.live.Store(r.LiveCrash)
-		e.firstWrite.Store(r.FirstWrite)
+		e.firstWrite.Store(recordStamp(r.FirstWrite))
 		switch r.State {
 		case epActive:
 			e.ageUnknown.Store(r.FirstWrite == 0)
