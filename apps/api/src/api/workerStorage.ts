@@ -7,7 +7,7 @@
 import {
   WORKER_STORAGE_PATH, verifyWorkerStorageSignature, parseWorkerStorageTarget, operationAllowed,
   forwardRequestHeaders, forwardResponseHeaders, isProtocolXml, scopeWorkerKey, scopeWorkerPrefix,
-  unscopeWorkerXml, scopeDeleteBody, workerRoot, awsEncode, apiKeyIsLive, DELETE_BODY_MAX,
+  unscopeWorkerXml, scopeDeleteBody, workerRoot, awsEncode, apiKeyIsLive, userIsOrgMember, DELETE_BODY_MAX,
   type WorkerStorageGrant,
 } from '../workerStorage';
 import { createHash } from 'node:crypto';
@@ -60,12 +60,30 @@ const denied = () => s3Error(403, 'AccessDenied', 'access denied');
 const keyLive = new Map<string, { live: boolean; at: number }>();
 let keyStatus: (id: string) => Promise<boolean> = apiKeyIsLive;
 export function _setKeyStatusForTests(fn: (id: string) => Promise<boolean>) { keyStatus = fn; keyLive.clear(); }
+// The same promise for a credential minted from a dashboard session (no API key):
+// it dies with the member's membership, within the same half minute.
+const memberLive = new Map<string, { live: boolean; at: number }>();
+let memberStatus: (orgId: string, userId: string) => Promise<boolean> = userIsOrgMember;
+export function _setMemberStatusForTests(fn: (orgId: string, userId: string) => Promise<boolean>) { memberStatus = fn; memberLive.clear(); }
 async function grantIsLive(g: WorkerStorageGrant): Promise<boolean> {
   if (await isOrgTombstoned(g.orgId)) return false;
   if (await getOrgSuspension(g.orgId)) return false;
   // The org lost Workers: a credential minted before that stops here, not at its expiry.
   if (!cellRuntimeEnabled(g.orgId)) return false;
-  if (!g.apiKeyId) return true;
+  if (!g.apiKeyId) {
+    // Minted from a dashboard session. It carries the user and no key, and it
+    // used to be accepted outright: a member removed from the org kept read,
+    // write and delete on the Worker folder until expiry (up to 12 h), and an
+    // overwritten deploy/current.json runs code in the fleet within 30 s.
+    // No user either is the platform admin token, which has no member row.
+    if (!g.userId) return true;
+    const k = `${g.orgId}\n${g.userId}`;
+    const seen = memberLive.get(k);
+    if (seen && Date.now() - seen.at < 30_000) return seen.live;
+    const member = await memberStatus(g.orgId, g.userId).catch(() => false);
+    memberLive.set(k, { live: member, at: Date.now() });
+    return member;
+  }
   const hit = keyLive.get(g.apiKeyId);
   if (hit && Date.now() - hit.at < 30_000) return hit.live;
   const live = await keyStatus(g.apiKeyId).catch(() => false);

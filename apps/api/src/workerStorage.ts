@@ -376,6 +376,18 @@ export function isProtocolXml(key: string, q: URLSearchParams, status: number, c
 
 /** For tests: the revocation lookup the handler uses, swappable. */
 export type KeyStatus = (apiKeyId: string) => Promise<boolean>;
+/**
+ * Is this user still a member of this org? A credential minted from a dashboard
+ * session carries no API key to revoke, so it lives as long as the membership.
+ */
+export async function userIsOrgMember(orgId: string, userId: string): Promise<boolean> {
+  const { db } = await import('./db/client');
+  const { bauthMember } = await import('./auth/schema');
+  const [row] = await db.select({ id: bauthMember.id }).from(bauthMember)
+    .where(and(eq(bauthMember.organizationId, orgId), eq(bauthMember.userId, userId))).limit(1);
+  return !!row;
+}
+
 export async function apiKeyIsLive(apiKeyId: string): Promise<boolean> {
   const { db } = await import('./db/client');
   const { apiKeys } = await import('./db/schema');
