@@ -145,6 +145,12 @@ func TestAMergeOfAnUnhandledExt4IsRefusedAndCharged(t *testing.T) {
 // features; edit (debugfs -w commands) runs on it before it is indexed.
 func realImage(t *testing.T, r *mergeRig, features string, files map[string]int, edit ...string) (volimg.CommitRef, map[string]*volimg.Entry) {
 	t.Helper()
+	return realImageOf(t, r, "65536k", features, files, edit...)
+}
+
+// realImageOf is realImage of a filesystem size big (mke2fs's size argument).
+func realImageOf(t *testing.T, r *mergeRig, size, features string, files map[string]int, edit ...string) (volimg.CommitRef, map[string]*volimg.Entry) {
+	t.Helper()
 	dir := t.TempDir()
 	root := filepath.Join(dir, "root")
 	for p, n := range files {
@@ -152,7 +158,7 @@ func realImage(t *testing.T, r *mergeRig, features string, files map[string]int,
 		r.must(os.WriteFile(filepath.Join(root, p), benchBytes(n, n), 0o644))
 	}
 	raw := filepath.Join(dir, "img")
-	cmd := exec.Command("mke2fs", "-q", "-F", "-t", "ext4", "-b", "4096", "-O", features, "-d", root, raw, "65536k")
+	cmd := exec.Command("mke2fs", "-q", "-F", "-t", "ext4", "-b", "4096", "-O", features, "-d", root, raw, size)
 	cmd.Env = append(os.Environ(), "MKE2FS_CONFIG=/nonexistent")
 	if out, err := cmd.CombinedOutput(); err != nil {
 		t.Fatalf("mke2fs -O %s -d: %v %s", features, err, out)
@@ -246,4 +252,35 @@ func mustIndex(r *mergeRig, ops []volimg.EntryOp) *volimg.Index {
 	idx, err := volimg.WriteIndex(r.ctx, r.st, r.org, nil, ops)
 	r.must(err)
 	return idx
+}
+
+// A sub_path image derived over a head that keeps one small file inside its
+// inode builds: that file is left out (never zeros), the folder's other files
+// are in it as written, and the derivation does not fail.
+func TestASubPathImageOverAnInlineFileLeavesItOut(t *testing.T) {
+	r := newMergeRig(t, 0)
+	g, err := New(Config{Store: r.st, Helper: r.helper, ScratchDir: t.TempDir(), Logf: t.Logf})
+	r.must(err)
+	head, _ := realImageOf(t, r, "1048576k", "inline_data", map[string]int{"keep/small": 22, "keep/big": 20000, "other/x": 9000}) // a sub_path image is a whole GiB
+	_, err = g.MkEmpty(r.ctx, 1)
+	r.must(err)
+	res, err := g.SubImage(r.ctx, SubImageReq{VolumeID: r.vol, OrgID: r.org, Commit: head, SubPath: "keep", MaxBytes: 1 << 30})
+	if err != nil {
+		t.Fatalf("the derivation failed on the inline file: %v", err)
+	}
+	ref := volimg.CommitRef{CommitID: head.CommitID, ImageSha: res.ImageSha, IndexSha: res.IndexSha, SizeBytes: res.SizeBytes, SubPath: "keep"}
+	idx, err := volimg.LoadIndex(r.ctx, r.st, r.org, r.vol, ref)
+	r.must(err)
+	if _, ok, err := idx.Lookup(r.ctx, "small"); err != nil || ok {
+		t.Fatalf("the inline file is in the derived image (%v)", err)
+	}
+	e, ok, err := idx.Lookup(r.ctx, "big")
+	if err != nil || !ok {
+		t.Fatalf("big is not in the derived image (%v)", err)
+	}
+	got, err := readAll(r, g, ref, e)
+	r.must(err)
+	if !bytes.Equal(got, benchBytes(20000, 20000)) {
+		t.Fatal("big differs in the derived image")
+	}
 }

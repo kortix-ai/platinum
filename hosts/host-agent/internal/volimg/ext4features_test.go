@@ -97,7 +97,7 @@ func TestStartVolfsRefusesOnlyReadWriteOpensOfWhatItCannotWrite(t *testing.T) {
 
 // An image's features are read from its block 0 through the store, and kept
 // by that block's sha.
-func TestImageExt4UnsupportedReadsBlock0(t *testing.T) {
+func TestImageGuardReadsTheFeaturesFromBlock0(t *testing.T) {
 	ctx := context.Background()
 	st := NewMemStore()
 	blk := make([]byte, BlockSize)
@@ -108,12 +108,13 @@ func TestImageExt4UnsupportedReadsBlock0(t *testing.T) {
 	}
 	m, _ := NewEmptyMap(4*BlockSize, FSInfo{}).With(map[int64]string{0: sha})
 	for i := 0; i < 2; i++ {
-		if on, err := ImageExt4Unsupported(ctx, st, "org", m); err != nil || strings.Join(on, ",") != "encrypt" {
-			t.Fatalf("try %d: %v %v", i, on, err)
+		g, err := ImageGuard(ctx, st, "org", m)
+		if err != nil || strings.Join(g.Features(), ",") != "encrypt" {
+			t.Fatalf("try %d: %v %v", i, g.Features(), err)
 		}
 	}
-	if on, err := ImageExt4Unsupported(ctx, st, "org", NewEmptyMap(4*BlockSize, FSInfo{})); err != nil || on != nil {
-		t.Fatalf("an all-hole image: %v %v", on, err)
+	if g, err := ImageGuard(ctx, st, "org", NewEmptyMap(4*BlockSize, FSInfo{})); err != nil || g.Features() != nil {
+		t.Fatalf("an all-hole image: %v %v", g.Features(), err)
 	}
 }
 

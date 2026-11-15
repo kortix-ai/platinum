@@ -204,10 +204,18 @@ func (g *Gateway) contentRefusal(ctx context.Context, org string, img *volimg.Im
 	return guardRefusal(guard.Content(e), e)
 }
 
-// guardRefusal is a guard's refusal as the gateway's answer.
+// ContentRefusal is contentRefusal for the host's own readers (the sync):
+// asked before a file is written, so a refused one is skipped, not failed
+// half way.
+func (g *Gateway) ContentRefusal(ctx context.Context, org string, img *volimg.ImageMap, e *volimg.Entry) error {
+	return g.contentRefusal(ctx, org, img, e)
+}
+
+// guardRefusal is a guard's answer as the gateway's: a refusal (volimg.Refused)
+// is a final 409 naming the path; an I/O error stays itself, retryable.
 func guardRefusal(err error, e *volimg.Entry) error {
-	if err == nil {
-		return nil
+	if err == nil || !volimg.Refused(err) {
+		return err
 	}
 	return ext4Refused(err, map[string]any{"path": e.Path})
 }

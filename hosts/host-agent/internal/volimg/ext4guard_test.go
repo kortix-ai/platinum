@@ -117,8 +117,8 @@ func TestExt4GuardFailsClosedOnHostileGeometry(t *testing.T) {
 		"meta_bg":                  func(img []byte) []byte { le32(img[1024+0x60:], 0x2|0x40|0x10|inlineFeature); return img },
 	} {
 		g := guardOf(edit(guardImage(inlineFeature, 0x80000)))
-		if err := g.Content(file); err == nil {
-			t.Errorf("%s: allowed", name)
+		if err := g.Content(file); !Refused(err) {
+			t.Errorf("%s: %v, want a named refusal", name, err)
 		}
 	}
 	// Revision 0: the inode size is 128 whatever s_inode_size holds, as the
@@ -130,12 +130,27 @@ func TestExt4GuardFailsClosedOnHostileGeometry(t *testing.T) {
 	}
 	g := guardOf(guardImage(inlineFeature, 0x80000))
 	for _, ino := range []uint64{0, 257, 1 << 62} {
-		if err := g.Content(&Entry{Path: "/x", Type: TypeFile, Ino: ino, Size: 1}); !errors.Is(err, ErrExt4Unreadable) {
-			t.Errorf("inode %d: %v, want ErrExt4Unreadable", ino, err)
+		if err := g.Content(&Entry{Path: "/x", Type: TypeFile, Ino: ino, Size: 1}); !errors.Is(err, ErrExt4Unrecognised) {
+			t.Errorf("inode %d: %v, want ErrExt4Unrecognised", ino, err)
 		}
 	}
 	if err := g.Content(file); err != nil {
 		t.Errorf("the well-formed image: %v", err)
+	}
+	// An I/O error is not a refusal: the caller retries.
+	io := NewExt4Guard(func(off int64, p []byte) error {
+		if off >= 2048 {
+			return errors.New("store hiccup")
+		}
+		copy(p, guardImage(inlineFeature, 0x80000)[off:])
+		return nil
+	}, 64*1024)
+	if err := io.Content(file); err == nil || Refused(err) {
+		t.Errorf("a read error: %v, want a plain (retryable) error", err)
+	}
+	// An empty file has no bytes to get wrong, encrypted or not.
+	if err := guardOf(guardImage(encryptFeature, ext4FlagEncrypt)).Content(&Entry{Path: "/e", Type: TypeFile, Ino: 12}); err != nil {
+		t.Errorf("an empty encrypted file: %v", err)
 	}
 }
 

@@ -207,6 +207,13 @@ func (g *Gateway) SubImage(ctx context.Context, r SubImageReq) (*SubImageResult,
 		cp := *e
 		cp.Path = rel
 		if err := s.putFromSide(rel, &cp, src, blockSHA, guard); err != nil {
+			if volimg.Refused(err) {
+				// A file the commit keeps inside its inode, or encrypted:
+				// left out of the folder's image, not read as zeros, and
+				// not a reason to fail the mount (volume health names it).
+				g.cfg.Logf("[volgw] %s subimage %s: %s left out: %v", r.VolumeID, r.Commit.CommitID, rel, err)
+				continue
+			}
 			if errors.Is(err, volimg.ErrScratchFull) {
 				// Same inputs, same outcome: a refusal, never a retry.
 				return nil, apiErr(422, "sub_path_too_large", "the subdirectory is larger than a sub_path mount can build",
@@ -478,6 +485,7 @@ func (g *Gateway) deltaSub(ctx context.Context, r SubImageReq, sub string, maxBy
 		s.touch(rel, [16]byte{}) // gone: finish indexes it as deleted
 	}
 	src := volimg.NewLayered(ctx, st, r.OrgID, srcMap, 1)
+	leftOut := 0
 	guard, err := volimg.ImageGuard(ctx, st, r.OrgID, srcMap)
 	if err != nil {
 		return nil, err
@@ -517,6 +525,12 @@ func (g *Gateway) deltaSub(ctx context.Context, r SubImageReq, sub string, maxBy
 			s.removed[rel] = true
 		}
 		if err := s.putFromSide(rel, &cp, src, blockSHA, guard); err != nil {
+			if volimg.Refused(err) {
+				// Left as the earlier image has it (see the full build).
+				g.cfg.Logf("[volgw] %s subimage %s delta: %s left out: %v", r.VolumeID, r.Commit.CommitID, rel, err)
+				leftOut++
+				continue
+			}
 			if errors.Is(err, volimg.ErrScratchFull) {
 				return nil, apiErr(422, "sub_path_too_large", "the subdirectory is larger than a sub_path mount can build",
 					map[string]any{"max_bytes": maxBytes, "bytes": content})
@@ -525,7 +539,7 @@ func (g *Gateway) deltaSub(ctx context.Context, r SubImageReq, sub string, maxBy
 		}
 		s.touch(rel, e.Vid)
 	}
-	if g.sampleDeltaCheck(r.Commit.CommitID) {
+	if leftOut == 0 && g.sampleDeltaCheck(r.Commit.CommitID) { // a left-out file differs by design
 		// A delta trusts the earlier image to be its commit's folder, and
 		// whatever an earlier image got wrong every later delta inherits. A
 		// sample of them is compared with the commit itself before it is

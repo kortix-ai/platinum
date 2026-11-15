@@ -1066,6 +1066,9 @@ func volSync(ctx context.Context, sandboxID, mountID string) (_ map[string]any, 
 			if err != nil {
 				return nil, fmt.Errorf("sync: head image: %w", err)
 			}
+			if volSyncSkips(out, gw.ContentRefusal(ctx, mi.OrgID, x, e), sandboxID, ch.Path) {
+				continue
+			}
 			a, err := g.writeFile(ctx, ch.Path, e, func(w io.Writer) error {
 				volFromHead(ctx, c, mi, x, e)
 				return gw.Read(ctx, mi.OrgID, x, e, 0, int64(e.Size), w)
@@ -1186,6 +1189,9 @@ func volSync(ctx context.Context, sandboxID, mountID string) (_ map[string]any, 
 			kept += stale
 		}
 		i = j
+		chunk = slices.DeleteFunc(chunk, func(it volStageItem) bool {
+			return volSyncSkips(out, gw.ContentRefusal(ctx, mi.OrgID, x, it.e), sandboxID, it.path)
+		})
 		if len(chunk) == 0 {
 			continue
 		}
@@ -1598,6 +1604,9 @@ func volSyncView(ctx context.Context, sandboxID string, mi vold.MountInfo, steps
 			volFileGateYield(mountID)
 		}
 		m, err := headImg()
+		if err == nil && volSyncSkips(out, gw.ContentRefusal(ctx, mi.OrgID, m, e), sandboxID, e.Path) {
+			continue
+		}
 		if err == nil {
 			var tmp string
 			tmp, err = stage(e.Path, e, int64(e.Size), func(w io.Writer) error { return gw.Read(ctx, mi.OrgID, m, e, 0, int64(e.Size), w) })
@@ -2550,6 +2559,21 @@ func volGoneDirs(writes []volimg.Change, locals map[string]volLocal) map[string]
 // that removed first showed the guest such a tree until its writes landed,
 // and a pass cut short kept it until the next one: a folder's index naming
 // files already gone, a repo with refs and no objects ("missing blob").
+// volSyncSkips reports whether a refusal of the gateway's content guard
+// (volimg.Refused: a file head keeps inside its inode, or encrypted) leaves
+// one file out of a sync: the guest's copy, if any, stays as it is (never
+// zeros, never removed), the rest of the pass goes on, and the count is in
+// the pass's answer. Any other error (or none) is not a skip.
+func volSyncSkips(out map[string]any, err error, sandboxID, p string) bool {
+	if !volimg.Refused(err) {
+		return false
+	}
+	n, _ := out["ext4_skipped"].(int)
+	out["ext4_skipped"] = n + 1
+	log.Printf("[host-agent] %s: sync: %s left as the guest has it: %v", sandboxID, p, err)
+	return true
+}
+
 func volSyncLateDels(dels, writes []volimg.Change) (first, later []volimg.Change) {
 	notDir := map[string]bool{}
 	for _, ch := range writes {

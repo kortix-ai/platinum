@@ -32,7 +32,7 @@ type Ext4Guard struct {
 
 // ext4Super is what the guard needs from a superblock.
 type ext4Super struct {
-	err                      error // the superblock did not read: every inode question is refused
+	err                      error // the superblock did not read (I/O): every inode question fails with it, retryable
 	features                 []string
 	encrypt                  bool
 	geomErr                  error
@@ -48,8 +48,11 @@ const (
 	guardMinPerGroup   = 256
 )
 
-// ErrExt4Unreadable is the refusal of an inode the guard could not read.
-var ErrExt4Unreadable = errors.New("ext4 inode the host cannot read")
+// ErrExt4Unrecognised is the refusal of an inode the guard cannot place: a
+// superblock or descriptor it does not positively recognise. Like
+// ErrUnsupportedExt4 it is final for that image; an I/O error reading the
+// image is neither, and is returned as itself (retryable).
+var ErrExt4Unrecognised = errors.New("ext4 layout the host does not recognise")
 
 // NewExt4Guard reads the superblock through read (the image's bytes, size
 // long). It never fails: an unreadable superblock refuses every inode it is
@@ -57,10 +60,10 @@ var ErrExt4Unreadable = errors.New("ext4 inode the host cannot read")
 func NewExt4Guard(read func(off int64, p []byte) error, size int64) *Ext4Guard {
 	sb := make([]byte, 1024)
 	if size < 2048 {
-		return &Ext4Guard{sup: &ext4Super{err: fmt.Errorf("%w: an image of %d bytes has no superblock", ErrExt4Unreadable, size)}, read: read}
+		return &Ext4Guard{sup: &ext4Super{size: size, geomErr: fmt.Errorf("an image of %d bytes has no superblock", size)}, read: read}
 	}
 	if err := read(1024, sb); err != nil {
-		return &Ext4Guard{sup: &ext4Super{err: fmt.Errorf("%w: superblock: %v", ErrExt4Unreadable, err)}, read: read}
+		return &Ext4Guard{sup: &ext4Super{err: fmt.Errorf("volimg: read the superblock: %w", err)}, read: read}
 	}
 	return &Ext4Guard{sup: parseExt4Super(sb, size), read: read}
 }
@@ -113,15 +116,6 @@ func LayeredGuard(l *Layered) *Ext4Guard {
 		_, err := l.ReadAt(p, off)
 		return err
 	}, l.Size())
-}
-
-// ImageExt4Unsupported is Ext4Unsupported of a stored image's superblock.
-func ImageExt4Unsupported(ctx context.Context, st BlockStore, org string, m *ImageMap) ([]string, error) {
-	g, err := ImageGuard(ctx, st, org, m)
-	if err != nil {
-		return nil, err
-	}
-	return g.Features(), nil
 }
 
 // Features are the unsupported features the image's superblock carries.
@@ -201,61 +195,72 @@ func (s *ext4Super) geometry(sb []byte) error {
 }
 
 // flags reads inode ino's i_flags: one descriptor and the inode's first
-// 0x24 bytes, both bounded inside the image.
+// 0x24 bytes, both bounded inside the image. A layout it cannot place the
+// inode in wraps ErrExt4Unrecognised; an I/O error is returned as itself.
 func (g *Ext4Guard) flags(ino uint64) (uint32, error) {
 	s := g.sup
 	if s.err != nil {
 		return 0, s.err
 	}
+	unrec := func(f string, a ...any) error { return fmt.Errorf("%w: %s", ErrExt4Unrecognised, fmt.Sprintf(f, a...)) }
 	if s.geomErr != nil {
-		return 0, s.geomErr
+		return 0, unrec("%v", s.geomErr)
 	}
 	if ino == 0 || ino > uint64(s.inodes) {
-		return 0, fmt.Errorf("inode %d of %d", ino, s.inodes)
+		return 0, unrec("inode %d of %d", ino, s.inodes)
 	}
 	grp, idx := int64(ino-1)/s.ipg, int64(ino-1)%s.ipg
 	doff := s.gdtOff + grp*s.descSize
 	if doff < 0 || doff+s.descSize > s.size {
-		return 0, fmt.Errorf("descriptor of group %d past the image", grp)
+		return 0, unrec("descriptor of group %d past the image", grp)
 	}
 	d := make([]byte, 64)
 	if err := g.read(doff, d[:min(s.descSize, 64)]); err != nil {
-		return 0, err
+		return 0, fmt.Errorf("volimg: read the descriptor of group %d: %w", grp, err)
 	}
 	table := int64(binary.LittleEndian.Uint32(d[0x8:]))
 	if s.descSize >= 64 {
 		table |= int64(binary.LittleEndian.Uint32(d[0x28:])) << 32
 	}
 	if table <= 0 || table > s.size/s.bs {
-		return 0, fmt.Errorf("inode table of group %d at block %d", grp, table)
+		return 0, unrec("inode table of group %d at block %d", grp, table)
 	}
 	off := table*s.bs + idx*s.inodeSize
 	if off < table*s.bs || off+0x24 > s.size {
-		return 0, fmt.Errorf("inode %d past the image", ino)
+		return 0, unrec("inode %d past the image", ino)
 	}
 	in := make([]byte, 0x24)
 	if err := g.read(off, in); err != nil {
-		return 0, err
+		return 0, fmt.Errorf("volimg: read inode %d: %w", ino, err)
 	}
 	return binary.LittleEndian.Uint32(in[0x20:]), nil
 }
 
-// inodeFlags is flags, as a refusal of e when they cannot be read.
+// inodeFlags is flags, naming e in the error.
 func (g *Ext4Guard) inodeFlags(e *Entry) (uint32, error) {
 	fl, err := g.flags(e.Ino)
 	if err != nil {
-		return 0, fmt.Errorf("%w: %s (inode %d): %v", ErrExt4Unreadable, e.Path, e.Ino, err)
+		return 0, fmt.Errorf("%s (inode %d): %w", e.Path, e.Ino, err)
 	}
 	return fl, nil
 }
 
+// Refused reports whether err is one of the guard's final refusals (a file
+// kept inside its inode or encrypted, or a layout it does not recognise),
+// as against an I/O error, which is retryable.
+func Refused(err error) bool {
+	return errors.Is(err, ErrUnsupportedExt4) || errors.Is(err, ErrExt4Unrecognised)
+}
+
 // Content is the refusal to answer for file e's bytes by its extents, or nil:
-// a file kept inside its inode, or encrypted.
+// a file kept inside its inode, or encrypted (Refused); or the I/O error that
+// kept the guard from knowing (retryable). An empty file has no bytes to get
+// wrong.
 func (g *Ext4Guard) Content(e *Entry) error {
-	if g == nil || e == nil || e.Type != TypeFile {
+	if g == nil || e == nil || e.Type != TypeFile || e.Size == 0 {
 		return nil
 	}
-	if e.Size == 0 || len(e.Extents) > 0 {
+	if len(e.Extents) > 0 {
 		return g.encrypted(e) // not inline: only ciphertext is left to refuse
 	}
 	fl, err := g.inodeFlags(e)

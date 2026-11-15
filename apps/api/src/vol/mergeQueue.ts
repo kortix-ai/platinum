@@ -103,6 +103,11 @@ export function classifyMergeFailure(error: string | null | undefined, result: u
   const msg = `${error ?? ''} ${typeof r.error === 'string' ? r.error : ''}`;
   const failedJobId = named ?? msg.match(JOB_IN_ERROR)?.[1] ?? null;
   if (r.reason === 'deadline' || DEADLINE.test(msg)) return { failedJobId, transient: true, deadline: true };
+  // The head carries an ext4 feature the gateway cannot write (it names no
+  // job): the volume's condition, not a job's. No job is charged or parked
+  // one after another; the queue backs off whole, and the volume's health
+  // names the feature (vol/ext4Features.ts).
+  if (r.code === 'ext4_feature_unsupported' && !named) return { failedJobId: null, transient: true };
   if (r.retryable === true || r.code === 'unavailable') return { failedJobId, transient: true };
   if (r.retryable === false || r.code === 'merge_job_failed') return { failedJobId, transient: false };
   if (OUTAGE.test(msg)) return { failedJobId, transient: true };

@@ -411,7 +411,7 @@ func jobFailed(jobID string, err error) error {
 		return batchFailed(fmt.Errorf("volgw: merge job %s: %w", jobID, err))
 	}
 	extra := map[string]any{"failedJobId": jobID, "retryable": false}
-	if errors.Is(err, volimg.ErrUnsupportedExt4) {
+	if volimg.Refused(err) {
 		// The side carries what the merge cannot read right: charged to
 		// its job (parked after its failures), never retried as an outage.
 		return ext4Refused(fmt.Errorf("merge job %s: %w", jobID, err), extra)
@@ -1212,8 +1212,8 @@ func (s *session) keepParent(p string) {
 
 // putFromSide writes one entry of the side commit into the scratch head.
 func (s *session) putFromSide(p string, e *volimg.Entry, side *volimg.Layered, blockSHA func(int64) (volimg.SHA, bool), guard *volimg.Ext4Guard) error {
-	// Copied by its extents: an inode the side keeps its bytes or names in
-	// itself, or as ciphertext, would arrive as zeros or garbage.
+	// Copied by its extents: a file the side keeps inside its inode, or as
+	// ciphertext, would arrive as zeros or garbage.
 	if err := guardRefusal(guard.Content(e), e); err != nil {
 		return err
 	}
