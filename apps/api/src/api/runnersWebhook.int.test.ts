@@ -39,7 +39,7 @@ const job = (id: number, status: string, o: { labels?: string[]; repo?: string; 
     id, run_id: 500, name: 'test', workflow_name: 'CI', status, conclusion: status === 'completed' ? 'success' : null,
     labels: o.labels ?? [LABEL], html_url: `https://github.com/acme/api/actions/runs/500/job/${id}`, head_branch: 'main', head_sha: 'abc',
     created_at: '2026-11-15T10:00:00Z', started_at: status === 'queued' ? null : '2026-11-15T10:00:05Z',
-    completed_at: status === 'completed' ? '2026-11-15T10:01:00Z' : null, runner_name: status === 'queued' ? null : 'runner-x',
+    completed_at: status === 'completed' ? '2026-11-15T10:01:00Z' : null, runner_name: status === 'queued' ? null : (o.runner ?? 'runner-x'),
   },
 });
 
@@ -50,6 +50,7 @@ let stopListening = () => {};
 async function seed() {
   await pg`DELETE FROM runner_jobs WHERE org_id = ${org}`;
   await pg`DELETE FROM runner_runs WHERE org_id = ${org}`;
+  await pg`DELETE FROM runner_vms WHERE org_id = ${org}`;
   await pg`DELETE FROM runner_repos WHERE org_id = ${org}`;
   await pg`DELETE FROM runner_installations WHERE org_id = ${org}`;
   await pg`INSERT INTO runner_installations (installation_id, org_id, account_login, account_id, link_method)
@@ -79,6 +80,7 @@ afterAll(async () => {
   await pg`DELETE FROM runner_webhook_deliveries WHERE org_id = ${org}`;
   await pg`DELETE FROM runner_jobs WHERE org_id = ${org}`;
   await pg`DELETE FROM runner_runs WHERE org_id = ${org}`;
+  await pg`DELETE FROM runner_vms WHERE org_id = ${org}`;
   await pg`DELETE FROM runner_repos WHERE org_id = ${org}`;
   await pg`DELETE FROM runner_installations WHERE org_id = ${org}`;
   await cleanupOrg(pg, org);
@@ -220,4 +222,17 @@ dbTest('a repository removed under a name this side never heard is still found b
     repositories_added: [], repositories_removed: [{ id: 11, full_name: 'acme/core' }],
   });
   expect(await repos()).toEqual(['acme/api:off:-', `acme/off:off:${INST}`, `acme/web:on:${INST}`]);
+});
+
+dbTest('a job names the runner VM it ran on, though the VM was started for another of the org\'s repositories', async () => {
+  await configure(SECRET);
+  await seed();
+  // An organization's runners serve all its repositories: this VM was started for acme/api.
+  await pg`INSERT INTO runner_vms (sandbox_id, org_id, repo, label, runner_name, state)
+           VALUES ('sbx_pool_1', ${org}, 'acme/api', ${LABEL}, 'runner-pool-1', 'idle'), ('pending:runner-pool-2', ${org}, 'acme/api', ${LABEL}, 'runner-pool-2', 'creating')`;
+  await deliver('workflow_job', job(30, 'in_progress', { repo: 'web', repoId: 12, runner: 'runner-pool-1' }));
+  expect((await pg`SELECT sandbox_id FROM runner_jobs WHERE org_id = ${org} AND id = 30`)[0].sandbox_id).toBe('sbx_pool_1');
+  // A VM whose sandbox does not exist yet names none.
+  await deliver('workflow_job', job(31, 'in_progress', { runner: 'runner-pool-2' }));
+  expect((await pg`SELECT sandbox_id FROM runner_jobs WHERE org_id = ${org} AND id = 31`)[0].sandbox_id).toBeNull();
 });
