@@ -34,11 +34,20 @@ type Ext4Guard struct {
 type ext4Super struct {
 	err                      error // the superblock did not read (I/O): every inode question fails with it, retryable
 	features                 []string
-	encrypt                  bool
+	encrypt, inline          bool // the superblock's encrypt and inline_data feature bits
 	geomErr                  error
 	bs, inodeSize, ipg       int64
 	descSize, gdtOff, inodes int64
 	size                     int64
+	// meta_bg (resize2fs and the kernel's online grow switch to it once the
+	// reserved descriptor blocks run out): from descriptor block firstMeta
+	// on, each block of descriptors sits at the start of the first group it
+	// describes (after that group's superblock backup, if it has one).
+	metaBG           bool
+	firstMeta        int64
+	first, perGroup  int64
+	sparse, sparse2  bool
+	backup0, backup1 int64
 }
 
 const (
@@ -135,6 +144,7 @@ func parseExt4Super(sb []byte, size int64) *ext4Super {
 	s.features = Ext4Unsupported(sb)
 	for _, f := range s.features {
 		s.encrypt = s.encrypt || f == "encrypt"
+		s.inline = s.inline || f == "inline_data"
 	}
 	s.geomErr = s.geometry(sb)
 	return s
@@ -157,9 +167,6 @@ func (s *ext4Super) geometry(sb []byte) error {
 		return fmt.Errorf("first data block %d with %d-byte blocks", first, bs)
 	}
 	incompat := le32(0x60)
-	if incompat&0x10 != 0 { // meta_bg: descriptors spread over the disk
-		return errors.New("meta_bg")
-	}
 	blocks := le32(0x04)
 	descSize := int64(32)
 	if incompat&0x80 != 0 { // 64bit
@@ -191,7 +198,55 @@ func (s *ext4Super) geometry(sb []byte) error {
 		return fmt.Errorf("inode count %d is not %d groups of %d", ic, groups, ipg)
 	}
 	s.bs, s.inodeSize, s.ipg, s.descSize, s.gdtOff, s.inodes = bs, isz, ipg, descSize, (first+1)*bs, groups*ipg
+	s.first, s.perGroup = first, perGroup
+	s.sparse, s.sparse2 = le32(0x64)&0x1 != 0, le32(0x5C)&0x200 != 0
+	s.backup0, s.backup1 = le32(0x24C), le32(0x250)
+	if incompat&0x10 != 0 { // meta_bg
+		s.metaBG, s.firstMeta = true, le32(0x104)
+		if s.firstMeta > groups*descSize/bs+1 {
+			return fmt.Errorf("first meta block group %d", s.firstMeta)
+		}
+	}
 	return nil
+}
+
+// hasSuper reports whether group g holds a superblock backup, as the
+// library decides it (ext2fs_bg_has_super).
+func (s *ext4Super) hasSuper(g int64) bool {
+	switch {
+	case g == 0:
+		return true
+	case s.sparse2:
+		return g == s.backup0 || g == s.backup1
+	case !s.sparse || g == 1:
+		return !s.sparse || g == 1
+	}
+	for _, b := range []int64{3, 5, 7} {
+		n := b
+		for n < g {
+			n *= b
+		}
+		if n == g {
+			return true
+		}
+	}
+	return false
+}
+
+// descOff is the image offset of group g's descriptor (the library's
+// ext2fs_descriptor_block_loc2).
+func (s *ext4Super) descOff(g int64) int64 {
+	dpb := s.bs / s.descSize
+	blk := g / dpb
+	if !s.metaBG || blk < s.firstMeta {
+		return s.gdtOff + g*s.descSize
+	}
+	mg := blk * dpb // the first group this descriptor block describes
+	at := s.first + mg*s.perGroup
+	if s.hasSuper(mg) {
+		at++
+	}
+	return at*s.bs + (g%dpb)*s.descSize
 }
 
 // flags reads inode ino's i_flags: one descriptor and the inode's first
@@ -210,7 +265,7 @@ func (g *Ext4Guard) flags(ino uint64) (uint32, error) {
 		return 0, unrec("inode %d of %d", ino, s.inodes)
 	}
 	grp, idx := int64(ino-1)/s.ipg, int64(ino-1)%s.ipg
-	doff := s.gdtOff + grp*s.descSize
+	doff := s.descOff(grp)
 	if doff < 0 || doff+s.descSize > s.size {
 		return 0, unrec("descriptor of group %d past the image", grp)
 	}
@@ -264,6 +319,13 @@ func (g *Ext4Guard) Content(e *Entry) error {
 		return g.encrypted(e) // not inline: only ciphertext is left to refuse
 	}
 	fl, err := g.inodeFlags(e)
+	if errors.Is(err, ErrExt4Unrecognised) && !g.sup.inline && !g.sup.encrypt {
+		// An honest filesystem never has an inline file without the
+		// inline_data bit: on a layout the guard cannot place, the file is
+		// what its entry says (holes), as on main. Only a guest that set the
+		// flag by hand, on its own file, gets zeros.
+		return nil
+	}
 	if err != nil {
 		return err
 	}

@@ -6,6 +6,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 )
@@ -90,7 +91,6 @@ func TestExt4GuardFailsClosedOnHostileGeometry(t *testing.T) {
 		"revision 2":                       func(img []byte) []byte { le32(img[1024+0x4C:], 2); return img },
 		"1 KiB blocks, first data block 0": func(img []byte) []byte { le32(img[1024+0x14:], 0); return img },
 		"4 KiB blocks, first data block 1": func(img []byte) []byte { le32(img[1024+0x18:], 2); return img },
-		"truncated image":                  func(img []byte) []byte { return img[:1500] },
 		"block size 2^20":                  func(img []byte) []byte { le32(img[1024+0x18:], 10); return img },
 		"absurd inodes per group":          func(img []byte) []byte { le32(img[1024+0x28:], 1<<31); return img },
 		"inode count does not add up":      func(img []byte) []byte { le32(img[1024+0x00:], 7); return img },
@@ -114,7 +114,6 @@ func TestExt4GuardFailsClosedOnHostileGeometry(t *testing.T) {
 		},
 		"inode table past the end": func(img []byte) []byte { le32(img[2048+0x8:], 1<<30); return img },
 		"inode table at block 0":   func(img []byte) []byte { le32(img[2048+0x8:], 0); return img },
-		"meta_bg":                  func(img []byte) []byte { le32(img[1024+0x60:], 0x2|0x40|0x10|inlineFeature); return img },
 	} {
 		g := guardOf(edit(guardImage(inlineFeature, 0x80000)))
 		if err := g.Content(file); !Refused(err) {
@@ -147,6 +146,11 @@ func TestExt4GuardFailsClosedOnHostileGeometry(t *testing.T) {
 	}, 64*1024)
 	if err := io.Content(file); err == nil || Refused(err) {
 		t.Errorf("a read error: %v, want a plain (retryable) error", err)
+	}
+	// An image too small to hold a superblock carries no inline_data bit:
+	// its extent-less files answer as on main.
+	if err := guardOf(guardImage(inlineFeature, 0x80000)[:1500]).Content(file); err != nil {
+		t.Errorf("a truncated image: %v", err)
 	}
 	// An empty file has no bytes to get wrong, encrypted or not.
 	if err := guardOf(guardImage(encryptFeature, ext4FlagEncrypt)).Content(&Entry{Path: "/e", Type: TypeFile, Ino: 12}); err != nil {
@@ -220,4 +224,88 @@ func parseUint(s string) (uint64, error) {
 		n = n*10 + uint64(c-'0')
 	}
 	return n, nil
+}
+
+// On a layout the guard cannot place an inode in, a filesystem without the
+// inline_data bit answers an extent-less file as main does (holes): an honest
+// filesystem never has an inline file without the bit. With the bit, it is
+// refused by name.
+func TestAnUnrecognisedLayoutRefusesOnlyWithTheInlineBit(t *testing.T) {
+	le32 := binary.LittleEndian.PutUint32
+	file := &Entry{Path: "/f", Type: TypeFile, Ino: 12, Size: 100}
+	for bit, want := range map[uint32]bool{0: false, inlineFeature: true} {
+		img := guardImage(bit, ext4FlagInlineData)
+		le32(img[1024+0x4C:], 2) // a revision the guard does not know
+		if err := guardOf(img).Content(file); Refused(err) != want {
+			t.Errorf("inline bit %#x: %v, want refused=%v", bit, err, want)
+		}
+	}
+}
+
+// meta_bg (what the kernel's online grow switches to once the reserved
+// descriptor blocks run out, and what mke2fs makes when asked): an inode in
+// the last group, past the first meta group, is found where the library
+// puts its descriptor; so is one of a filesystem resize2fs grew far past its
+// reserved blocks. Needs mke2fs, resize2fs and debugfs.
+func TestExt4GuardFindsInodesOnGrownAndMetaBGFilesystems(t *testing.T) {
+	for _, tool := range []string{"mke2fs", "resize2fs", "debugfs", "dumpe2fs"} {
+		if _, err := exec.LookPath(tool); err != nil {
+			t.Skipf("%s is not installed", tool)
+		}
+	}
+	run := func(t *testing.T, name string, args ...string) string {
+		t.Helper()
+		out, err := exec.Command(name, args...).CombinedOutput()
+		if err != nil {
+			t.Fatalf("%s %v: %v %s", name, args, err, out)
+		}
+		return string(out)
+	}
+	field := func(t *testing.T, dump, key string) int64 {
+		for _, l := range strings.Split(dump, "\n") {
+			if strings.HasPrefix(l, key) {
+				n, _ := parseUint(strings.TrimSpace(strings.TrimPrefix(l, key)))
+				return int64(n)
+			}
+		}
+		t.Fatalf("no %q in dumpe2fs", key)
+		return 0
+	}
+	dir := t.TempDir()
+	cases := map[string]func(t *testing.T, img string){
+		"mke2fs -O meta_bg, 20 GiB": func(t *testing.T, img string) {
+			run(t, "truncate", "-s", "20G", img)
+			run(t, "mke2fs", "-q", "-F", "-t", "ext4", "-O", "meta_bg,^resize_inode,inline_data", "-E", "lazy_itable_init=1", img)
+		},
+		"300 MiB grown to 1 TiB by resize2fs": func(t *testing.T, img string) {
+			run(t, "truncate", "-s", "300M", img)
+			run(t, "mke2fs", "-q", "-F", "-t", "ext4", "-b", "4096", "-O", "inline_data", "-E", "lazy_itable_init=1", img)
+			_ = exec.Command("e2fsck", "-fy", img).Run() // resize2fs wants a checked filesystem
+			run(t, "truncate", "-s", "1T", img)
+			run(t, "resize2fs", img)
+		},
+	}
+	for name, mk := range cases {
+		t.Run(name, func(t *testing.T) {
+			img := filepath.Join(dir, strings.Fields(name)[0]+".img")
+			mk(t, img)
+			dump := run(t, "dumpe2fs", "-h", img)
+			ipg, count := field(t, dump, "Inodes per group:"), field(t, dump, "Inode count:")
+			ino := uint64(count - ipg + 5) // an inode of the last group
+			run(t, "debugfs", "-w", "-R", "sif <"+strconv.FormatUint(ino, 10)+"> flags 0x10000000", img)
+			f, err := os.Open(img)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer f.Close()
+			st, _ := f.Stat()
+			g := NewExt4Guard(func(off int64, p []byte) error { _, err := f.ReadAt(p, off); return err }, st.Size())
+			if err := g.Content(&Entry{Path: "/x", Type: TypeFile, Ino: ino, Size: 10}); !errors.Is(err, ErrUnsupportedExt4) {
+				t.Fatalf("inode %d of the last group: %v, want the inline refusal (found where the library put it)", ino, err)
+			}
+			if err := g.Content(&Entry{Path: "/root", Type: TypeFile, Ino: 2, Size: 10}); err != nil {
+				t.Fatalf("the root inode: %v", err)
+			}
+		})
+	}
 }
