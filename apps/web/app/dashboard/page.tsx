@@ -1641,6 +1641,9 @@ function safeNext() {
   } catch { return null; }
 }
 
+// One id per sign-in field, from its label: 'Confirm password' -> 'pt-login-confirm-password'. The labels are unique on the screen.
+const fieldId = (label) => 'pt-login-' + label.toLowerCase().replace(/[^a-z0-9]+/g, '-');
+
 function Login({ onAuthed, launching = false, cold = false, onLaunchDone }) {
   const initialMode = (() => {
     // Back from a password-reset email: straight to choosing the new password.
@@ -1778,13 +1781,16 @@ function Login({ onAuthed, launching = false, cold = false, onLaunchDone }) {
   const tab = (id, label) => h('button', {
     onClick: () => { setMode(id); setErr(''); window.location.hash = id; },
     className: 'px-3 py-1.5 text-[12px] uppercase tracking-wider transition ' +
-      (mode === id ? 'text-zinc-100 border-b border-brand-500' : 'text-zinc-500 hover:text-zinc-300'),
+      (mode === id ? 'text-zinc-100 border-b border-brand-500' : 'text-zinc-400 hover:text-zinc-300'),
   }, label);
 
+  // The label names its input (htmlFor/id): without it the password box, which has no placeholder on sign-in, reached a
+  // screen reader as an unnamed "secure edit text", and the email box was named only by its placeholder.
   const fld = (label, type, val, setter, opts = {}) => h('div', { className: 'mb-3' },
-    h('label', { className: 'block text-[12px] uppercase tracking-wider text-zinc-500 mb-1' }, label),
+    h('label', { htmlFor: fieldId(label), className: 'block text-[12px] uppercase tracking-wider text-zinc-400 mb-1' }, label),
     h('div', { className: 'relative' },
       h('input', {
+        id: fieldId(label),
         // `reveal` flips a password field to plain text via opts.revealed.
         type: opts.reveal ? (opts.revealed ? 'text' : 'password') : type,
         value: val, onChange: e => setter(e.target.value),
@@ -1826,7 +1832,7 @@ function Login({ onAuthed, launching = false, cold = false, onLaunchDone }) {
       h('div', { className: 'pt-login-mark flex items-center mb-1 text-zinc-100' },
         h(PtLogo),
       ),
-      h('div', { className: 'pt-login-lede text-[13px] text-zinc-500 mb-5' },
+      h('div', { className: 'pt-login-lede text-[13px] text-zinc-400 mb-5' },
         invitePreview
           ? h('span', null,
               'You were invited to ',
@@ -1874,7 +1880,7 @@ function Login({ onAuthed, launching = false, cold = false, onLaunchDone }) {
         h('a', {
           href: '#forgot',
           onClick: (e) => { e.preventDefault(); setMode('forgot'); setErr(''); },
-          className: 'text-[12px] text-zinc-500 hover:text-zinc-300',
+          className: 'text-[12px] text-zinc-400 hover:text-zinc-300',
         }, 'Forgot password?'),
       ),
 
@@ -1893,7 +1899,7 @@ function Login({ onAuthed, launching = false, cold = false, onLaunchDone }) {
       // GOOGLE_CLIENT_ID / GITHUB_CLIENT_ID env vars set. Better Auth's
       // social plugin handles the full redirect flow; we just kick it off.
       mode !== 'forgot' && oauthProviders.length > 0 && h(React.Fragment, null,
-        h('div', { className: 'flex items-center gap-3 my-4 text-[11px] uppercase tracking-wider text-zinc-600' },
+        h('div', { className: 'flex items-center gap-3 my-4 text-[11px] uppercase tracking-wider text-zinc-400' },
           h('div', { className: 'flex-1 border-t border-zinc-900' }), 'or',
           h('div', { className: 'flex-1 border-t border-zinc-900' }),
         ),
@@ -1911,7 +1917,7 @@ function Login({ onAuthed, launching = false, cold = false, onLaunchDone }) {
 
       mode === 'forgot' && h(ForgotPassword, { email, onBack: () => setMode('login') }),
 
-      mode === 'login' && (signupsOpen || invitePreview) && h('div', { className: 'text-center text-[12px] text-zinc-500 mt-4' },
+      mode === 'login' && (signupsOpen || invitePreview) && h('div', { className: 'text-center text-[12px] text-zinc-400 mt-4' },
         'New here? ',
         h('a', {
           href: '#signup',
@@ -1921,12 +1927,12 @@ function Login({ onAuthed, launching = false, cold = false, onLaunchDone }) {
       ),
       mode === 'login' && !signupsOpen && !invitePreview && h('div', { className: 'mt-5 pt-4 border-t border-zinc-900 text-[12px]' },
         h('div', { className: 'text-zinc-300' }, 'Signups are closed.'),
-        accessEmail && h('div', { className: 'text-zinc-500 mt-1 leading-relaxed' },
+        accessEmail && h('div', { className: 'text-zinc-400 mt-1 leading-relaxed' },
           'To request access, email ',
           h('a', { href: `mailto:${accessEmail}?subject=${encodeURIComponent('Platinum access request')}`, className: 'text-zinc-300 hover:text-zinc-100 underline underline-offset-2' }, accessEmail),
           '.'),
       ),
-      mode === 'signup' && h('div', { className: 'text-center text-[12px] text-zinc-500 mt-4' },
+      mode === 'signup' && h('div', { className: 'text-center text-[12px] text-zinc-400 mt-4' },
         'Have one? ',
         h('a', {
           href: '#login',
@@ -2002,7 +2008,7 @@ function ForgotPassword({ email: initialEmail, onBack }) {
       h('input', {
         type: 'email', value: email, onChange: e => setEmail(e.target.value),
         onKeyDown: e => { if (e.key === 'Enter') requestLink(); },
-        placeholder: 'you@example.com', autoFocus: true,
+        placeholder: 'you@example.com', autoFocus: true, 'aria-label': 'Email',
         className: 'w-full frame bg-black px-3 py-2 text-[14px] mb-3',
       }),
       msg && h('div', { className: 'text-[12px] text-amber-400 mb-2' }, msg),
@@ -2018,8 +2024,9 @@ function ForgotPassword({ email: initialEmail, onBack }) {
     step === 'reset' && h('div', null,
       h('div', { className: 'text-[13px] text-zinc-400 mb-3' }, 'Choose a new password. Every session of this account signs out.'),
       msg && h('div', { className: 'text-[12px] text-amber-400 mb-2' }, msg),
-      h('label', { className: 'block text-[11px] uppercase tracking-wider text-zinc-500 mb-1' }, 'New password'),
+      h('label', { htmlFor: 'pt-reset-new-password', className: 'block text-[11px] uppercase tracking-wider text-zinc-400 mb-1' }, 'New password'),
       h('input', {
+        id: 'pt-reset-new-password',
         type: 'password', value: newPw, onChange: e => setNewPw(e.target.value),
         onKeyDown: e => { if (e.key === 'Enter') submitReset(); },
         placeholder: '≥ 8 characters', autoFocus: true, autoComplete: 'new-password',
