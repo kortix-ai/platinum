@@ -64,3 +64,31 @@ def runners_webhook_signature(ctx):
         if code != 401 or not isinstance(b, dict) or b.get("code") != "bad_signature":
             raise Fail(f"{name} delivery -> {code}, want 401 bad_signature: {str(b)[:200]}")
     ctx.metric("runners_webhook_configured", True)
+
+
+VM_STATES = {"creating", "booting", "idle", "busy", "reaping", "done", "failed"}
+
+
+@check("runners.vm_reads", "meta", kind="correctness", cost="light")
+def runners_vm_reads(ctx):
+    """The org reads its runner VMs and the last day's spawn
+    failures, each with a reason a customer can act on. Without the runner App: 503 runners_unconfigured."""
+    code, b, _ = ctx.req("GET", "/v1/runners/vms", retry_503=False)
+    if code == 503:
+        if not isinstance(b, dict) or b.get("code") != "runners_unconfigured":
+            raise Fail(f"GET /v1/runners/vms -> 503 without runners_unconfigured: {str(b)[:200]}")
+        ctx.note("no runner GitHub App on this target: asserted the unconfigured contract")
+        return
+    if code != 200 or not isinstance(b, dict) or not isinstance(b.get("vms"), list):
+        raise Fail(f"GET /v1/runners/vms -> {code}: {str(b)[:200]}")
+    for v in b["vms"]:
+        if not isinstance(v, dict) or not v.get("runner_name") or v.get("state") not in VM_STATES:
+            raise Fail(f"a runner VM without a name or a known state: {str(v)[:200]}")
+    code, f, _ = ctx.req("GET", "/v1/runners/spawn-failures", retry_503=False)
+    if code != 200 or not isinstance(f, dict) or not isinstance(f.get("failures"), list):
+        raise Fail(f"GET /v1/runners/spawn-failures -> {code}: {str(f)[:200]}")
+    for x in f["failures"]:
+        if not isinstance(x, dict) or not x.get("reason") or not x.get("label"):
+            raise Fail(f"a spawn failure without a reason or a label: {str(x)[:200]}")
+    ctx.metric("runner_vms", len(b["vms"]))
+    ctx.metric("runner_spawn_failures_24h", len(f["failures"]))

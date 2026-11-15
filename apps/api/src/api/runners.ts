@@ -9,7 +9,8 @@ import { audit } from '../audit';
 import type { AuthCtx } from '../auth';
 import { runnerAppConfigured } from '../runners/github';
 import {
-  RunnerError, completeInstall, labelCatalog, listInstallations, listRepos, setRepoEnabled, startInstall, syncRepos,
+  RunnerError, completeInstall, labelCatalog, listInstallations, listRepos, listSpawnFailures, listVms, setRepoEnabled,
+  startInstall, syncRepos,
 } from '../runners/service';
 
 const CallbackBody = z.object({
@@ -36,7 +37,7 @@ const on = (type: string, id: string | number | null, ok: boolean, metadata?: Re
   ({ resourceType: type, resourceId: id === null ? null : String(id), status: ok ? 'ok' as const : 'error' as const, metadata });
 
 export const runnersRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
-  .get('/labels', (c) => c.json(labelCatalog(c.get('auth'))))
+  .get('/labels', async (c) => c.json(await labelCatalog(c.get('auth'))))
 
   .use('*', async (c, next) => {
     if (!runnerAppConfigured()) {
@@ -77,6 +78,10 @@ export const runnersRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     await audit(c, 'runner.repos.sync', on('runner_repo', null, res.status < 400));
     return res;
   })
+
+  // The controller's work: live runner VMs plus the most recent finished, and the last day's spawn failures.
+  .get('/vms', async (c) => c.json(await listVms(c.get('auth'))))
+  .get('/spawn-failures', async (c) => c.json(await listSpawnFailures(c.get('auth'))))
 
   .patch('/repos/:owner/:repo', async (c) => {
     const fullName = `${c.req.param('owner')}/${c.req.param('repo')}`;

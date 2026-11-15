@@ -1,5 +1,7 @@
 // Runners: the label catalog, linking a runner GitHub App installation to an
-// org, and the org's repositories. api/runners.ts is the HTTP shell.
+// org, the org's repositories, and the org's runner VMs and spawn failures
+// (which the controller, runners/controller.ts, writes). api/runners.ts is the
+// HTTP shell.
 //
 // Linking never trusts GitHub's setup redirect. Its `installation_id` is a
 // query parameter anyone can type, so an installation is linked only when the
@@ -8,7 +10,7 @@
 // round trip to the org and user that started it, for 30 minutes.
 
 import { createHmac, timingSafeEqual } from 'crypto';
-import { and, asc, desc, eq, inArray, isNotNull, isNull, notInArray, or, sql } from 'drizzle-orm';
+import { and, asc, desc, eq, gt, inArray, isNotNull, isNull, notInArray, or, sql } from 'drizzle-orm';
 import { db } from '../db/client';
 import type { DbTx } from '../db/global';
 import { orgSpecLimits } from '../config';
@@ -16,6 +18,8 @@ import type { AuthCtx } from '../auth';
 import { GitHubError } from '../github/client';
 import { runnerInstallations, runnerJobs, runnerRepos, runnerRuns, runnerSpawnFailures, runnerVms } from './schema';
 import { CANONICAL_LABELS, catalogEntry, parseLabel } from './labels';
+import { readyRunnerTemplates } from './image';
+import { LIVE_STATES, isPendingId } from './vm';
 import {
   administeredRepoIds, forgetRunnerToken, getInstallation, installationRepos, runnerAppOAuth, runnerAppSlug,
   userCanAccessInstallation, userTokenForCode, type GhInstallation, type GhRepo,
@@ -35,9 +39,50 @@ export function canManageRunners(auth: AuthCtx): boolean {
 
 // ── labels ─────────────────────────────────────────────────────────────────
 
-export function labelCatalog(auth: AuthCtx) {
+export async function labelCatalog(auth: AuthCtx) {
   const limits = orgSpecLimits(auth.orgId);
-  return { labels: CANONICAL_LABELS.map((l) => catalogEntry(parseLabel(l)!, limits)) };
+  const ready = await readyRunnerTemplates();
+  return { labels: CANONICAL_LABELS.map((name) => { const l = parseLabel(name)!; return catalogEntry(l, limits, ready.has(l.image)); }) };
+}
+
+// ── runner VMs ─────────────────────────────────────────────────────────────
+
+const RECENT_VMS = 50;
+const FAILURE_WINDOW_MS = 24 * 60 * 60_000;
+const MAX_FAILURES = 200;
+const iso = (d: Date | null) => d?.toISOString() ?? null;
+
+function vmView(v: typeof runnerVms.$inferSelect) {
+  return {
+    runner_name: v.runnerName, sandbox_id: isPendingId(v.sandboxId) ? null : v.sandboxId, repo: v.repo, label: v.label,
+    state: v.state, job_id: v.jobId, reason: v.reason, spawn_why: v.spawnWhy,
+    decided_at: iso(v.decidedAt), created_at: v.createdAt.toISOString(), create_requested_at: iso(v.createRequestedAt),
+    running_at: iso(v.runningAt), ready_at: iso(v.readyAt), busy_at: iso(v.busyAt), finished_at: iso(v.finishedAt),
+  };
+}
+
+/** The org's live runner VMs, newest first, then the most recent finished ones. */
+export async function listVms(auth: AuthCtx) {
+  const [live, finished] = await Promise.all([
+    db.select().from(runnerVms).where(and(eq(runnerVms.orgId, auth.orgId), inArray(runnerVms.state, LIVE_STATES)))
+      .orderBy(desc(runnerVms.createdAt)),
+    db.select().from(runnerVms).where(and(eq(runnerVms.orgId, auth.orgId), notInArray(runnerVms.state, LIVE_STATES)))
+      .orderBy(desc(runnerVms.createdAt)).limit(RECENT_VMS),
+  ]);
+  return { vms: [...live, ...finished].map(vmView) };
+}
+
+/** Spawns that produced no runner in the last 24 hours, and labels the org's jobs could not get, newest first. */
+export async function listSpawnFailures(auth: AuthCtx) {
+  const rows = await db.select().from(runnerSpawnFailures).where(and(
+    eq(runnerSpawnFailures.orgId, auth.orgId), gt(runnerSpawnFailures.failedAt, new Date(Date.now() - FAILURE_WINDOW_MS)),
+  )).orderBy(desc(runnerSpawnFailures.failedAt)).limit(MAX_FAILURES);
+  return {
+    failures: rows.map((f) => ({
+      id: f.id, failed_at: f.failedAt.toISOString(), repo: f.repo, label: f.label, job_id: f.jobId,
+      sandbox_id: f.sandboxId, attempts: f.attempts, reason: f.reason,
+    })),
+  };
 }
 
 // ── install state ──────────────────────────────────────────────────────────
