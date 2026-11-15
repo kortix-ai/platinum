@@ -89,6 +89,13 @@
    "command": "bun run build && next start; Playwright Chromium screenshots of the section, the viewer on satellite, quark and launch in both themes; axe-core 4.10 on /design-system",
    "result": "pass",
    "fails_without_change": false
+  },
+  {
+   "id": "Save PNG of the live viewer, 1440 @2x",
+   "kind": "visual",
+   "command": "bun run build && next start; Playwright Chromium: Turn on 3D, Scene = quark, Save PNG, the download read with sharp",
+   "result": "pass",
+   "fails_without_change": false
   }
  ],
  "eval": [
@@ -101,9 +108,9 @@
   },
   {
    "kind": "ci",
-   "commit": "5e835247722d33495a81ad42f9f283555eb446e9",
+   "commit": "871c029acf24c092b69b5c37f7b9e804611e5b31",
    "result": "pass",
-   "detail": "apps/web bun test test 349 pass; typecheck 0 errors; eslint clean on the changed files; bun run build pass; axe 0 violations on /design-system dark and light",
+   "detail": "apps/web bun test test 350 pass; typecheck 0 errors; eslint clean on the changed files; bun run build pass; axe 0 violations on /design-system dark and light",
    "source": "worktree kubet/ds-3d on the PTXP box, bun 1.3"
   }
  ],
