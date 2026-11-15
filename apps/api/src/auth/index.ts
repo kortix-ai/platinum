@@ -40,7 +40,7 @@ import { invalidateOrgTombstone, isOrgTombstoned } from '../orgTombstone';
 import { auditRaw } from '../audit';
 import { grantTrialCredits } from '../credits';
 import { signupsPaused } from '../config';
-import { clientIp } from '../rateLimit';
+import { clientIp, rateIpKey } from '../rateLimit';
 import {
   OAUTH_CLIENT_CAPS, OAUTH_CLIENT_WRITE_PATHS, OAUTH_REGISTER_PATH,
   oauthClientMetadataRefusal, oauthRegisterAdmit, wildcardRedirectUri,
@@ -800,7 +800,7 @@ export const auth = betterAuth({
       // NODE_ENV is unset). ctx.request is absent for in-process auth.api.*
       // calls, which are trusted and not counted.
       if (ctx.path === OAUTH_REGISTER_PATH && ctx.request) {
-        const verdict = oauthRegisterAdmit(clientIp(ctx.request.headers));
+        const verdict = oauthRegisterAdmit(rateIpKey(clientIp(ctx.request.headers)));
         if (!verdict.ok) {
           // Braked like every other in-memory refusal (sheddingBrake.ts); the
           // token is already refused, nothing is held.

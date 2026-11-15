@@ -288,6 +288,50 @@ export function clientIp(headers: Headers): string {
   return hops[hops.length - 1] || peer || 'unknown';
 }
 
+/**
+ * The address a per-IP LIMITER keys on: IPv4 as is, an IPv4-mapped IPv6
+ * address (::ffff:a.b.c.d, how a dual-stack socket reports an IPv4 peer) as
+ * its IPv4, and any other IPv6 address as its /64. One subscriber, one LAN or
+ * one VM is routinely handed a whole /64, so keyed on the full /128 an IPv6
+ * client got a fresh, full bucket for every address it rotated to:
+ * api.platinum.dev has AAAA records, and Cloudflare passes the client's /128 in
+ * cf-connecting-ip. Anything that is not an IP ('unknown') comes back as is.
+ *
+ * Bucket keys only. Logs, audit rows and allowlists (isInternalIp,
+ * isLoopbackIp, the admin IP allowlist) keep the exact clientIp.
+ */
+export function rateIpKey(ip: string): string {
+  if (isIP(ip) !== 6) return ip;
+  const h = ipv6Groups(ip);
+  if (!h) return ip;
+  if (h[0] === 0 && h[1] === 0 && h[2] === 0 && h[3] === 0 && h[4] === 0 && h[5] === 0xffff) {
+    return `${h[6] >> 8}.${h[6] & 255}.${h[7] >> 8}.${h[7] & 255}`;
+  }
+  return `${h.slice(0, 4).map((g) => g.toString(16)).join(':')}::/64`;
+}
+
+/** The eight 16-bit groups of an IPv6 address isIP already accepted; null if it does not expand to eight. */
+function ipv6Groups(ip: string): number[] | null {
+  let s = ip.split('%')[0].toLowerCase();
+  const last = s.lastIndexOf(':');
+  const tail = s.slice(last + 1);
+  if (tail.includes('.')) {
+    const o = tail.split('.').map(Number);
+    s = `${s.slice(0, last + 1)}${((o[0] << 8) | o[1]).toString(16)}:${((o[2] << 8) | o[3]).toString(16)}`;
+  }
+  const [head, rest] = s.split('::');
+  const hs = head ? head.split(':') : [];
+  let groups = hs;
+  if (rest !== undefined) {
+    const ts = rest ? rest.split(':') : [];
+    if (hs.length + ts.length > 7) return null;
+    groups = [...hs, ...Array(8 - hs.length - ts.length).fill('0'), ...ts];
+  }
+  if (groups.length !== 8) return null;
+  const n = groups.map((g) => parseInt(g, 16));
+  return n.every((x) => Number.isInteger(x) && x >= 0 && x <= 0xffff) ? n : null;
+}
+
 // ─────────────────────────────────────────────────────────────────────────────
 // Pre-auth admission gate
 //
@@ -332,7 +376,7 @@ export function preAuthMode(): PreAuthMode {
 // is already ADMIN_TOKEN / host-key gated with host confinement on top.
 function internalBucketKey(pathname: string, headers: Headers): string {
   const m = /^\/internal\/hosts\/([^/]+)/.exec(pathname);
-  return m ? `int-host:${m[1]}` : `int-ip:${clientIp(headers)}`;
+  return m ? `int-host:${m[1]}` : `int-ip:${rateIpKey(clientIp(headers))}`;
 }
 
 const EXEMPT_PATHS = new Set(['/health', '/status', '/status.json']);
@@ -409,13 +453,13 @@ export function preAuthGate(
   } else if (method === 'POST' && pathname.startsWith('/api/auth/')) {
     reason = 'preauth_login';
     ok = rateAllow(
-      `pre-login:${clientIp(headers)}`,
+      `pre-login:${rateIpKey(clientIp(headers))}`,
       envInt('PT_PREAUTH_LOGIN_RATE_PER_S', 5), envInt('PT_PREAUTH_LOGIN_BURST', 30), now,
     );
   } else {
     reason = 'preauth_default';
     ok = rateAllow(
-      `pre:${clientIp(headers)}`,
+      `pre:${rateIpKey(clientIp(headers))}`,
       envInt('PT_PREAUTH_RATE_PER_S', 50), envInt('PT_PREAUTH_BURST', 200), now,
     );
   }

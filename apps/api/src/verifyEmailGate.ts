@@ -33,7 +33,7 @@
 // So this gate is deliberately unconditional. No env flag, no mode, no
 // NODE_ENV, and no off switch to misconfigure.
 
-import { rateCheck, clientIp, noteRateDenial } from './rateLimit';
+import { rateCheck, clientIp, noteRateDenial, rateIpKey } from './rateLimit';
 import { dashboardCorsHeaders } from './dashboardOrigins';
 import { brakeShed, spreadRetryAfterSeconds } from './sheddingBrake';
 import { mailboxHash } from './credits';
@@ -273,7 +273,7 @@ async function takeAttempt(
     const d = rateCheck(`${gate.bucket}:addr:${addrKey(gate, email)}`, gate.email.ratePerS, gate.email.burst, now);
     if (!d.ok) { await brakeShed('ratelimit'); return { retryAfterS: d.retryAfterS, reason: `${gate.reason}_addr` }; }
   }
-  const d = rateCheck(`${gate.bucket}:ip:${clientIp(headers)}`, gate.ip.ratePerS, gate.ip.burst, now);
+  const d = rateCheck(`${gate.bucket}:ip:${rateIpKey(clientIp(headers))}`, gate.ip.ratePerS, gate.ip.burst, now);
   if (!d.ok) { await brakeShed('ratelimit'); return { retryAfterS: d.retryAfterS, reason: `${gate.reason}_ip` }; }
   return null;
 }

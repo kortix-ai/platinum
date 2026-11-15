@@ -119,3 +119,14 @@ test('a sign-up at every field cap (name 80, image and callbackURL 2048, passwor
   });
   expect(await gate(req)).toBeNull();
 });
+
+test('sign-ups from rotating addresses in one IPv6 /64 share one IP bucket', async () => {
+  const { ATTEMPT_RATES: R } = await import('./verifyEmailGate');
+  const v6 = (i: number) => new Request(`https://api.platinum.dev${SIGN_UP_PATH}`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', 'x-pt-peer-ip': `2001:db8:55:9:${i.toString(16)}::1` },
+    body: JSON.stringify({ email: `v6-${i}@example.com`, password: 'x'.repeat(12), name: 'n' }),
+  });
+  for (let i = 1; i <= R.signUp.ip.burst; i++) expect(await gate(v6(i))).toBeNull();
+  expect((await gate(v6(R.signUp.ip.burst + 1)))?.status).toBe(429);
+});
