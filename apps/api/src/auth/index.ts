@@ -58,6 +58,7 @@ import {
 } from '../oauth';
 import * as schema from './schema';
 import { surfaceInfrastructureFailures } from './dbAdapterInfra';
+import { oauthClientPrivileges } from './oauthClientPrivileges';
 import { sandboxCallbackField, trustedOriginsFor } from './sandboxOrigins';
 
 // Thrown by the signup gate as an APIError, not a plain Error: better-auth
@@ -1142,6 +1143,10 @@ export const auth = betterAuth({
         user?.id,
         session as unknown as Record<string, unknown> | undefined,
       ),
+      // An org-owned client (the reference above) is updated, rotated or
+      // deleted only by that org's owner or admin, not by every member whose
+      // active org matches (auth/oauthClientPrivileges.ts).
+      clientPrivileges: oauthClientPrivileges,
       postLogin: {
         page: `${BASE_URL}/oauth/consent`,
         shouldRedirect: () => false,
