@@ -2,7 +2,7 @@
 // clock. Both claims below were only comments (and later source pins) while
 // they failed live on dev, 2026-09-05.
 import { test, expect } from 'bun:test';
-import { makeAutoResume, parseResumeMs, DEFAULT_RESUME_MS, type ResumeRoute } from './autoResume';
+import { makeAutoResume, parseResumeMs, DEFAULT_RESUME_MS, REFUSED_COOLDOWN_MS, type ResumeRoute } from './autoResume';
 
 const stopped: ResumeRoute = { fullId: 'sbx_A', internalIp: null, ports: [8080], orgId: 'org', state: 'stopped', deleted: false, exposures: {} };
 
@@ -23,7 +23,7 @@ function harness(script: { resume: number; poll: Array<number | { running: true 
     cpBase: 'http://cp', cpToken: 't', resumeMs, pollMs: 500, fetchImpl,
     now: () => t, sleep: async (ms) => { t += ms; }, log: (l) => logs.push(l), onRunning: (id) => woke.push(id),
   });
-  return { ar, calls, logs, woke, clock: () => t };
+  return { ar, calls, logs, woke, clock: () => t, advance: (ms: number) => { t += ms; } };
 }
 
 test('a REFUSED resume (403) ends the wake at once — no state polls, no 30 s wait', async () => {
@@ -154,4 +154,18 @@ test('a resume that ends failed-start or lost ends the wake on that poll — not
     expect(h.calls.filter((c) => c === 'GET state').length, dead).toBe(2);
     expect(h.clock(), dead).toBeLessThan(2_000);
   }
+});
+
+test('a refused wake holds for the cooldown: repeat requests do not POST /resume again until it passes', async () => {
+  // Before: every request for a stopped preview whose wake was refused cost one POST /resume (and two log lines).
+  const h = harness({ resume: 402, poll: [200] });
+  for (let i = 0; i < 50; i++) expect(await h.ar.wakeIfNeeded('a', stopped)).toBeNull();
+  expect(h.calls).toEqual(['POST resume']);
+  expect(h.logs.filter((l) => l.includes('refused (402)')).length).toBe(1);
+  // Another sandbox is not held by it.
+  await h.ar.wakeIfNeeded('b', { ...stopped, fullId: 'sbx_B' });
+  expect(h.calls.length).toBe(2);
+  h.advance(REFUSED_COOLDOWN_MS);
+  await h.ar.wakeIfNeeded('a', stopped);
+  expect(h.calls.length).toBe(3);   // asked again once the cooldown passed (a top-up takes effect)
 });
