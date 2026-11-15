@@ -220,3 +220,22 @@ dbTest('a repository renamed on GitHub keeps its row, its switch and its history
   expect((await pg`SELECT repo FROM runner_jobs WHERE org_id = ${orgA} AND id = 4001`)[0].repo).toBe('acme/tool');
   await pg`DELETE FROM runner_jobs WHERE org_id = ${orgA}`;
 }, 30_000);
+
+dbTest('an installation counts only its own repositories, whatever other installations and orgs hold', async () => {
+  await configure(true);
+  granted = [repo(1, 'api'), repo(2, 'web')];
+  expect((await link(ownerA(), 'owner')).status).toBe(200);
+  expect((await call(ownerA(), 'POST', '/v1/runners/repos/sync')).status).toBe(200);
+  // A second installation in org A, and one in org B, each with repositories of their own.
+  await pg`INSERT INTO runner_installations (installation_id, org_id, account_login, link_method) VALUES (7003, ${orgA}, 'acme-labs', 'verified'), (7004, ${orgB}, 'other', 'verified')`;
+  await pg`INSERT INTO runner_repos (org_id, full_name, repo_id, installation_id, enabled) VALUES
+           (${orgA}, 'acme-labs/one', 31, 7003, false),
+           (${orgB}, 'other/a', 41, 7004, true), (${orgB}, 'other/b', 42, 7004, true), (${orgB}, 'other/c', 43, 7004, false)`;
+  const counts = async (who: Who) => (await call(who, 'GET', '/v1/runners/installations')).body.installations
+    .map((i: any) => `${i.installation_id}:${i.repos}:${i.enabled_repos}`);
+  const own = (await pg`SELECT count(*)::int AS n, count(*) FILTER (WHERE enabled)::int AS on FROM runner_repos WHERE org_id = ${orgA} AND installation_id = ${INST}`)[0];
+  expect(await counts(ownerA())).toEqual([`${INST}:${own.n}:${own.on}`, '7003:1:0']);
+  expect(await counts(ownerB())).toEqual(['7004:3:2']);
+  await pg`DELETE FROM runner_repos WHERE installation_id IN (7003, 7004)`;
+  await pg`DELETE FROM runner_installations WHERE installation_id IN (7003, 7004)`;
+}, 30_000);
