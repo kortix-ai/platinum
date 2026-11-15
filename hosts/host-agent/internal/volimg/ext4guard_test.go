@@ -1,0 +1,187 @@
+package volimg
+
+import (
+	"encoding/binary"
+	"errors"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"testing"
+)
+
+// guardImage is a small 1 KiB-block ext4 image with one group: superblock
+// at 1024 (features as given), descriptor at 2048 (inode table at block 5),
+// and inode 12 at 5*1024 + 11*128 with flags fl.
+func guardImage(incompat, fl uint32) []byte {
+	img := make([]byte, 64*1024)
+	sb := img[1024:]
+	le32 := binary.LittleEndian.PutUint32
+	le32(sb[0x00:], 256)  // inodes
+	le32(sb[0x04:], 64)   // blocks
+	le32(sb[0x14:], 1)    // first data block
+	le32(sb[0x18:], 0)    // 1 KiB blocks
+	le32(sb[0x20:], 8192) // blocks per group
+	le32(sb[0x28:], 256)  // inodes per group
+	binary.LittleEndian.PutUint16(sb[0x38:], 0xEF53)
+	binary.LittleEndian.PutUint16(sb[0x58:], 128) // inode size
+	le32(sb[0x60:], 0x2|0x40|incompat)
+	le32(img[2048+0x8:], 5) // group 0's inode table
+	le32(img[5*1024+11*128+0x20:], fl)
+	return img
+}
+
+func guardOf(img []byte) *Ext4Guard {
+	return NewExt4Guard(func(off int64, p []byte) error {
+		if off < 0 || off+int64(len(p)) > int64(len(img)) {
+			return errors.New("past the image")
+		}
+		copy(p, img[off:])
+		return nil
+	}, int64(len(img)))
+}
+
+const inlineFeature, encryptFeature = 0x8000, 0x10000
+
+// Per inode: an inline file and an encrypted one are refused, by name; a file
+// with extents, and every file of a filesystem with neither feature, is not.
+// An encrypted directory refuses its names; an inline one does not.
+func TestExt4GuardRefusesByTheInodesOwnFlags(t *testing.T) {
+	file := &Entry{Path: "/f", Type: TypeFile, Ino: 12}
+	dir := &Entry{Path: "/d", Type: TypeDir, Ino: 12}
+	cases := []struct {
+		name           string
+		incompat, fl   uint32
+		content, names string // "" allowed, else a word the refusal names
+	}{
+		{"plain filesystem, inline flag set", 0, ext4FlagInlineData, "", ""},
+		{"inline_data, an inline inode", inlineFeature, ext4FlagInlineData, "inline_data", ""},
+		{"inline_data, an extents inode", inlineFeature, 0x80000, "", ""},
+		{"encrypt, an encrypted inode", encryptFeature, ext4FlagEncrypt, "encrypt", "encrypt"},
+		{"encrypt, a plain inode", encryptFeature, 0x80000, "", ""},
+	}
+	for _, c := range cases {
+		g := guardOf(guardImage(c.incompat, c.fl))
+		for _, x := range []struct {
+			got  error
+			want string
+		}{{g.Content(file), c.content}, {g.Names(dir), c.names}} {
+			if (x.got == nil) != (x.want == "") || x.got != nil && (!errors.Is(x.got, ErrUnsupportedExt4) || !strings.Contains(x.got.Error(), x.want)) {
+				t.Errorf("%s: %v, want %q", c.name, x.got, x.want)
+			}
+		}
+	}
+	var none *Ext4Guard
+	if none.Content(file) != nil || none.Names(dir) != nil || none.Encrypted(file) != nil {
+		t.Error("a nil guard refused")
+	}
+}
+
+// The image is the guest's: every field the lookup uses is bounded, and an
+// inode it cannot place is refused (fail closed), never allowed.
+func TestExt4GuardFailsClosedOnHostileGeometry(t *testing.T) {
+	le32 := binary.LittleEndian.PutUint32
+	file := &Entry{Path: "/f", Type: TypeFile, Ino: 12}
+	for name, edit := range map[string]func(img []byte) []byte{
+		"truncated image":             func(img []byte) []byte { return img[:1500] },
+		"block size 2^20":             func(img []byte) []byte { le32(img[1024+0x18:], 10); return img },
+		"absurd inodes per group":     func(img []byte) []byte { le32(img[1024+0x28:], 1<<31); return img },
+		"inode count does not add up": func(img []byte) []byte { le32(img[1024+0x00:], 7); return img },
+		"inode size not a power of 2": func(img []byte) []byte { binary.LittleEndian.PutUint16(img[1024+0x58:], 300); return img },
+		"absurd block count":          func(img []byte) []byte { le32(img[1024+0x04:], 1<<31); return img },
+		"too few blocks per group":    func(img []byte) []byte { le32(img[1024+0x20:], 3); return img },
+		"64bit with a 48-byte desc": func(img []byte) []byte {
+			le32(img[1024+0x60:], 0x2|0x40|0x80|inlineFeature)
+			binary.LittleEndian.PutUint16(img[1024+0xFE:], 48)
+			return img
+		},
+		"64bit table high bits": func(img []byte) []byte {
+			le32(img[1024+0x60:], 0x2|0x40|0x80|inlineFeature)
+			binary.LittleEndian.PutUint16(img[1024+0xFE:], 64)
+			le32(img[2048+0x28:], 1)
+			return img
+		},
+		"inode table past the end": func(img []byte) []byte { le32(img[2048+0x8:], 1<<30); return img },
+		"inode table at block 0":   func(img []byte) []byte { le32(img[2048+0x8:], 0); return img },
+		"meta_bg":                  func(img []byte) []byte { le32(img[1024+0x60:], 0x2|0x40|0x10|inlineFeature); return img },
+	} {
+		g := guardOf(edit(guardImage(inlineFeature, 0x80000)))
+		if err := g.Content(file); err == nil {
+			t.Errorf("%s: allowed", name)
+		}
+	}
+	g := guardOf(guardImage(inlineFeature, 0x80000))
+	for _, ino := range []uint64{0, 257, 1 << 62} {
+		if err := g.Content(&Entry{Path: "/x", Type: TypeFile, Ino: ino}); !errors.Is(err, ErrExt4Unreadable) {
+			t.Errorf("inode %d: %v, want ErrExt4Unreadable", ino, err)
+		}
+	}
+	if err := g.Content(file); err != nil {
+		t.Errorf("the well-formed image: %v", err)
+	}
+}
+
+// On a real inline_data filesystem the guard finds the inline inodes the
+// library made and only those. Needs mke2fs and debugfs.
+func TestExt4GuardOnARealInlineFilesystem(t *testing.T) {
+	if _, err := exec.LookPath("debugfs"); err != nil {
+		t.Skip("debugfs is not installed")
+	}
+	dir := t.TempDir()
+	root := filepath.Join(dir, "root")
+	if err := os.MkdirAll(filepath.Join(root, "small"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	os.WriteFile(filepath.Join(root, "small", "a"), []byte("inline"), 0o644)
+	big := make([]byte, 20000)
+	for i := range big {
+		big[i] = byte(i%251 + 1) // not all zeros: mke2fs -d keeps a zero file sparse
+	}
+	os.WriteFile(filepath.Join(root, "big"), big, 0o644)
+	img := filepath.Join(dir, "img")
+	cmd := exec.Command("mke2fs", "-q", "-F", "-t", "ext4", "-b", "4096", "-O", "inline_data", "-d", root, img, "65536k")
+	cmd.Env = append(os.Environ(), "MKE2FS_CONFIG=/nonexistent")
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("mke2fs: %v %s", err, out)
+	}
+	raw, err := os.ReadFile(img)
+	if err != nil {
+		t.Fatal(err)
+	}
+	g := guardOf(raw)
+	for p, inline := range map[string]bool{"/small/a": true, "/big": false} {
+		out, err := exec.Command("debugfs", "-R", "stat "+p, img).CombinedOutput()
+		if err != nil {
+			t.Fatalf("debugfs: %v %s", err, out)
+		}
+		var ino uint64
+		fields := strings.Fields(string(out))
+		for i := 0; i+1 < len(fields); i++ {
+			if fields[i] == "Inode:" {
+				ino, _ = parseUint(fields[i+1])
+				break
+			}
+		}
+		if ino == 0 {
+			t.Fatalf("debugfs stat %s: no inode in %q", p, out)
+		}
+		e := &Entry{Path: p, Type: TypeFile, Ino: ino}
+		if err := g.Content(e); (err != nil) != inline {
+			t.Errorf("%s (inode %d): %v, want refused=%v", p, ino, err, inline)
+		}
+	}
+}
+
+func parseUint(s string) (uint64, error) {
+	var n uint64
+	if s == "" {
+		return 0, errors.New("empty")
+	}
+	for _, c := range s {
+		if c < '0' || c > '9' {
+			return 0, errors.New("not a number")
+		}
+		n = n*10 + uint64(c-'0')
+	}
+	return n, nil
+}

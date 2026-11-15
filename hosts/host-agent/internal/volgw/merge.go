@@ -914,7 +914,7 @@ func (g *Gateway) mergeJob(ctx context.Context, s *session, view *volimg.HeadVie
 			s.keepParent(a.Path)
 			s.keepParent(a.Dst)
 		case volimg.ActPut:
-			if err := s.putFromSide(a.Path, a.Entry, side, blockSHA); err != nil {
+			if err := s.putFromSide(a.Path, a.Entry, side, blockSHA, nil /* a side carrying inline_data or encrypt is refused whole (jobInput) */); err != nil {
 				return nil, fmt.Errorf("put %s: %w", a.Path, err)
 			}
 			s.touch(a.Path, a.Entry.Vid)
@@ -1182,7 +1182,12 @@ func (s *session) keepParent(p string) {
 }
 
 // putFromSide writes one entry of the side commit into the scratch head.
-func (s *session) putFromSide(p string, e *volimg.Entry, side *volimg.Layered, blockSHA func(int64) (volimg.SHA, bool)) error {
+func (s *session) putFromSide(p string, e *volimg.Entry, side *volimg.Layered, blockSHA func(int64) (volimg.SHA, bool), guard *volimg.Ext4Guard) error {
+	// Copied by its extents: an inode the side keeps its bytes or names in
+	// itself, or as ciphertext, would arrive as zeros or garbage.
+	if err := guardRefusal(guard.Content(e), e); err != nil {
+		return err
+	}
 	cur, err := s.fs.Stat(p)
 	if err != nil && !errors.Is(err, syscall.ENOENT) {
 		return err

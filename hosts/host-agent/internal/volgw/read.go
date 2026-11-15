@@ -79,6 +79,15 @@ func (g *Gateway) List(ctx context.Context, org, vol string, ref volimg.CommitRe
 	if d.Type != volimg.TypeDir {
 		return nil, notADir(p)
 	}
+	// An encrypted directory's children are named in ciphertext: refused,
+	// never presented as names (recursive listings check each entry below).
+	guard, err := g.nameGuard(ctx, org, vol, ref)
+	if err != nil {
+		return nil, err
+	}
+	if err := guardRefusal(guard.Names(d), d); err != nil {
+		return nil, err
+	}
 	after := ""
 	if cursor != "" {
 		c, err := volimg.CleanPath(cursor)
@@ -136,6 +145,9 @@ func (g *Gateway) List(ctx context.Context, org, vol string, ref volimg.CommitRe
 			res.NextCursor = &c
 			break
 		}
+		if err := guardRefusal(guard.Encrypted(e), e); err != nil {
+			return nil, err
+		}
 		res.Entries = append(res.Entries, fileEntry(e))
 		last = e.Path
 	}
@@ -154,6 +166,13 @@ func (g *Gateway) Stat(ctx context.Context, org, vol string, ref volimg.CommitRe
 	}
 	if !ok {
 		return nil, pathNotFound(p)
+	}
+	guard, err := g.nameGuard(ctx, org, vol, ref)
+	if err != nil {
+		return nil, err
+	}
+	if err := guardRefusal(guard.Encrypted(e), e); err != nil {
+		return nil, err
 	}
 	st := &Stat{FileEntry: fileEntry(e), Mode: e.Mode & 0o7777, UID: e.UID, GID: e.GID,
 		Version: volimg.VidString(e.Vid), CommitID: ref.CommitID}
@@ -190,27 +209,44 @@ const readAhead = 16
 // immutable zeros, including allocated file extents in all-hole image blocks.
 var readZeros [volimg.BlockSize]byte
 
-// readRefusal is why a read of e must not be answered from img's blocks, or
-// nil: never zeros or ciphertext for bytes the guest reads otherwise. An
-// encrypted filesystem's files are refused; on one with inline_data, a small
-// file the index lists without extents may be kept inside its inode, and is
-// refused (a file with extents, or too large to be inline, reads as always).
-func (g *Gateway) readRefusal(ctx context.Context, org string, img *volimg.ImageMap, e *volimg.Entry) error {
-	on, err := volimg.ImageExt4Unsupported(ctx, g.cfg.Store, org, img)
+// contentRefusal is why e's bytes must not be answered from img by its
+// extents, or nil: an inode that keeps its bytes inside itself (inline_data)
+// or holds ciphertext (encrypt) would read as zeros or as ciphertext
+// (volimg.Ext4Guard). Every content read of the gateway (Read, and through it
+// the host's sync and log apply) checks here, and so do putFromSide's copies
+// (merges, sub_path images).
+func (g *Gateway) contentRefusal(ctx context.Context, org string, img *volimg.ImageMap, e *volimg.Entry) error {
+	guard, err := volimg.ImageGuardIfNeeded(ctx, g.cfg.Store, org, img)
 	if err != nil {
 		return err
 	}
-	for _, f := range on {
-		if f == "encrypt" || f == "inline_data" && e.Size > 0 && len(e.Extents) == 0 && e.Size < volimg.BlockSize {
-			return ext4Refused(volimg.FilesRefusal([]string{f}), map[string]any{"path": e.Path})
-		}
+	return guardRefusal(guard.Content(e), e)
+}
+
+// nameGuard is the guard of a commit's image for presenting names: nil (which
+// refuses nothing) unless the image carries encrypt or inline_data.
+func (g *Gateway) nameGuard(ctx context.Context, org, vol string, ref volimg.CommitRef) (*volimg.Ext4Guard, error) {
+	img, err := volimg.LoadImage(ctx, g.cfg.Store, org, vol, ref)
+	if err != nil {
+		return nil, err
 	}
-	return nil
+	return volimg.ImageGuardIfNeeded(ctx, g.cfg.Store, org, img)
+}
+
+// guardRefusal is a guard's refusal as the gateway's answer.
+func guardRefusal(err error, e *volimg.Entry) error {
+	if err == nil {
+		return nil
+	}
+	return ext4Refused(err, map[string]any{"path": e.Path})
 }
 
 // Read streams file bytes [off, off+n) of e straight from image blocks,
 // fetching up to readAhead blocks ahead in parallel.
 func (g *Gateway) Read(ctx context.Context, org string, img *volimg.ImageMap, e *volimg.Entry, off, n int64, w io.Writer) error {
+	if err := g.contentRefusal(ctx, org, img, e); err != nil {
+		return err
+	}
 	end := min(off+n, int64(e.Size))
 	if off >= end {
 		return nil

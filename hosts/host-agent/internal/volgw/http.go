@@ -456,7 +456,7 @@ func (g *Gateway) serveRead(w http.ResponseWriter, r *http.Request, org, vol str
 	if err != nil {
 		return err
 	}
-	if err := g.readRefusal(ctx, org, img, e); err != nil {
+	if err := g.contentRefusal(ctx, org, img, e); err != nil { // before the 200, not after it
 		return err
 	}
 	size := int64(e.Size)

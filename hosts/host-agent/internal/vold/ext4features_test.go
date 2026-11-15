@@ -111,7 +111,8 @@ func TestExt4FeaturesAreReportedFirstAndOnChange(t *testing.T) {
 // A failed report is sent again after the next landed commit, even one that
 // leaves block 0 alone; a change made while a report is in flight is sent
 // once it returns; a route an older control plane lacks (404) or does not
-// let the host use (403) is asked a bounded number of times, then not again.
+// let the host use (403) is asked a bounded number of times, then again only
+// after a long backoff.
 func TestAnExt4ReportIsNeverDroppedAndAnOldControlPlaneIsLeftAlone(t *testing.T) {
 	m, cp := ext4ReportMount(t)
 	cp.reset(statusErr(503))
@@ -151,6 +152,14 @@ func TestAnExt4ReportIsNeverDroppedAndAnOldControlPlaneIsLeftAlone(t *testing.T)
 		}
 		if got := cp.waitReports(t, ext4Unsupported); len(got) != ext4Unsupported {
 			t.Fatalf("%d: asked %d times, want %d", st, len(got), ext4Unsupported)
+		}
+		// Asked again after the backoff (an upgraded control plane, a host row
+		// fixed since); a remount, a new Mount, starts afresh anyway.
+		prev := ext4RetryAfter.Swap(0)
+		commitWith(t, m, []byte("later"), 2*BlockSize)
+		ext4RetryAfter.Store(prev)
+		if got := cp.waitReports(t, ext4Unsupported+1); len(got) != ext4Unsupported+1 || got[ext4Unsupported] != "encrypt" {
+			t.Fatalf("%d: after the backoff %q, want one more report of encrypt", st, got)
 		}
 	}
 }

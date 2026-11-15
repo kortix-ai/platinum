@@ -26,8 +26,12 @@ const ext4ReportTimeout = 15 * time.Second
 
 // ext4Unsupported is how many times a report may be refused as unknown (404)
 // or not taken (403, an older control plane's answer to a route it lacks)
-// before the mount stops asking.
+// before the mount stops asking; it asks again ext4RetryAfter later (a
+// control plane upgraded since, a host row that was out of date), and a
+// remount starts afresh.
 const ext4Unsupported = 3
+
+var ext4RetryAfter = func() *atomic.Int64 { var d atomic.Int64; d.Store(int64(time.Hour)); return &d }()
 
 // ext4State is a mount's view of what it last told the control plane.
 type ext4State struct {
@@ -38,7 +42,8 @@ type ext4State struct {
 	want, sent atomic.Pointer[string]
 	gen, read  atomic.Uint64
 	refused    atomic.Int32
-	mu         sync.Mutex // held by the report in flight (flushExt4)
+	gaveUpAt   atomic.Int64 // unix ns of the last give-up (sendExt4); 0: none
+	mu         sync.Mutex   // held by the report in flight (flushExt4)
 }
 
 // noteExt4Features runs as epoch e lands: it reads the superblock of the
@@ -56,6 +61,11 @@ func (m *Mount) noteExt4Features(e *epoch) {
 		return
 	}
 	x := &m.ext4
+	if at := x.gaveUpAt.Load(); at != 0 && time.Since(time.Unix(0, at)) >= time.Duration(ext4RetryAfter.Load()) {
+		x.gaveUpAt.Store(0)
+		x.refused.Store(0)
+		x.sent.Store(nil) // owed again: the next flush asks
+	}
 	if x.want.Load() != nil && (e == nil || e.bm == nil || !e.bm.blockTouched(0)) {
 		if m.ext4Owed() {
 			go m.flushExt4(cp)
@@ -137,7 +147,8 @@ func (m *Mount) sendExt4(cp Ext4CP, key string) bool {
 			log.Printf("[vold] %s: report of the image's ext4 features [%s]: %v", m.key(), key, err)
 			return false
 		}
-		log.Printf("[vold] %s: the control plane does not take ext4 feature reports (%d); not asked again", m.key(), st)
+		log.Printf("[vold] %s: the control plane does not take ext4 feature reports (%d); asked again after a backoff", m.key(), st)
+		m.ext4.gaveUpAt.Store(time.Now().UnixNano())
 	}
 	m.ext4.sent.Store(&key)
 	if key != "" {

@@ -68,6 +68,13 @@ func dirTouched(b, m *volimg.Entry) bool {
 
 func equalBytes(a, b []byte) bool { return string(a) == string(b) }
 
+func derefPath(p *string) string {
+	if p == nil {
+		return ""
+	}
+	return *p
+}
+
 // extentsKey identifies a file's data by where it lives in the image. Two
 // entries with the same non-empty extents are the same bytes: a move keeps
 // them, a rewrite does not.
@@ -257,6 +264,36 @@ func (g *Gateway) Diff(ctx context.Context, org, vol string, from, to volimg.Com
 	page, next, err := DiffIndexes(ctx, fi, ti, prefix, cursor, limit)
 	if err != nil {
 		return nil, err
+	}
+	// A change under an encrypted directory is named in ciphertext: refused,
+	// never presented as a path.
+	for _, side := range []struct {
+		ref volimg.CommitRef
+		idx *volimg.Index
+	}{{from, fi}, {to, ti}} {
+		guard, err := g.nameGuard(ctx, org, vol, side.ref)
+		if err != nil || guard == nil {
+			if err != nil {
+				return nil, err
+			}
+			continue
+		}
+		for _, c := range page {
+			for _, p := range []string{c.Path, derefPath(c.OldPath)} {
+				if p == "" {
+					continue
+				}
+				e, ok, err := side.idx.Lookup(ctx, p)
+				if err != nil {
+					return nil, err
+				}
+				if ok {
+					if err := guardRefusal(guard.Encrypted(e), e); err != nil {
+						return nil, err
+					}
+				}
+			}
+		}
 	}
 	return &DiffResult{Changes: page, NextCursor: next, From: from.CommitID, To: to.CommitID}, nil
 }

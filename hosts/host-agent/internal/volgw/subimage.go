@@ -178,6 +178,10 @@ func (g *Gateway) SubImage(ctx context.Context, r SubImageReq) (*SubImageResult,
 	// copied-up blocks are stored early instead, as a merge's are.
 	s.img.SpillToStore()
 	src := volimg.NewLayered(ctx, st, r.OrgID, srcMap, 1)
+	guard, err := volimg.ImageGuardIfNeeded(ctx, st, r.OrgID, srcMap)
+	if err != nil {
+		return nil, err
+	}
 	blockSHA := func(i int64) (volimg.SHA, bool) {
 		sha, _ := srcMap.BlockSHA(i)
 		return sha, true
@@ -202,7 +206,7 @@ func (g *Gateway) SubImage(ctx context.Context, r SubImageReq) (*SubImageResult,
 		}
 		cp := *e
 		cp.Path = rel
-		if err := s.putFromSide(rel, &cp, src, blockSHA); err != nil {
+		if err := s.putFromSide(rel, &cp, src, blockSHA, guard); err != nil {
 			if errors.Is(err, volimg.ErrScratchFull) {
 				// Same inputs, same outcome: a refusal, never a retry.
 				return nil, apiErr(422, "sub_path_too_large", "the subdirectory is larger than a sub_path mount can build",
@@ -474,6 +478,10 @@ func (g *Gateway) deltaSub(ctx context.Context, r SubImageReq, sub string, maxBy
 		s.touch(rel, [16]byte{}) // gone: finish indexes it as deleted
 	}
 	src := volimg.NewLayered(ctx, st, r.OrgID, srcMap, 1)
+	guard, err := volimg.ImageGuardIfNeeded(ctx, st, r.OrgID, srcMap)
+	if err != nil {
+		return nil, err
+	}
 	blockSHA := func(i int64) (volimg.SHA, bool) {
 		sha, _ := srcMap.BlockSHA(i)
 		return sha, true
@@ -508,7 +516,7 @@ func (g *Gateway) deltaSub(ctx context.Context, r SubImageReq, sub string, maxBy
 		if c.B != nil && c.B.Type == volimg.TypeDir && e.Type != volimg.TypeDir {
 			s.removed[rel] = true
 		}
-		if err := s.putFromSide(rel, &cp, src, blockSHA); err != nil {
+		if err := s.putFromSide(rel, &cp, src, blockSHA, guard); err != nil {
 			if errors.Is(err, volimg.ErrScratchFull) {
 				return nil, apiErr(422, "sub_path_too_large", "the subdirectory is larger than a sub_path mount can build",
 					map[string]any{"max_bytes": maxBytes, "bytes": content})

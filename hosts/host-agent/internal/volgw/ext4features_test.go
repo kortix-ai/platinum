@@ -59,9 +59,7 @@ func wantExt4Refused(t *testing.T, what string, err error, feature string) *Erro
 // A file write, an upload and a merge open the head read-write: on an image
 // carrying inline_data, encrypt or casefold that is a 409 naming the feature,
 // never retried; fast_commit opens as any other image. A merge whose side
-// carries one is the same 409, charged to that job. A read of an encrypted
-// filesystem's file, or of a small file inline_data may keep in its inode,
-// is refused instead of answered with ciphertext or zeros.
+// carries one is the same 409, charged to that job.
 func TestTheFilesPathRefusesWhatItCannotHandle(t *testing.T) {
 	ctx := context.Background()
 	st := volimg.NewMemStore()
@@ -69,9 +67,6 @@ func TestTheFilesPathRefusesWhatItCannotHandle(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	small := &volimg.Entry{Path: "/small", Size: 100}
-	extents := &volimg.Entry{Path: "/data", Size: 100, Extents: []volimg.Extent{{FileOff: 0, ImageOff: 2 * volimg.BlockSize, Len: 4096}}}
-	sparse := &volimg.Entry{Path: "/sparse", Size: 1 << 20}
 	for feature := range ext4Bits {
 		img := ext4Image(t, st, feature)
 		_, err := g.openOn(ctx, "org", "vol", volimg.CommitRef{CommitID: "vc_base"}, img, nil, "vc_new")
@@ -85,14 +80,6 @@ func TestTheFilesPathRefusesWhatItCannotHandle(t *testing.T) {
 			ae := wantExt4Refused(t, feature+" side", jobFailed("vj_side", fmt.Errorf("side image: %w", volimg.FilesRefusal([]string{feature}))), feature)
 			if ae.Extra["failedJobId"] != "vj_side" {
 				t.Fatalf("%s side: %v, want it charged to vj_side", feature, ae.Extra)
-			}
-		}
-		for _, e := range []*volimg.Entry{small, extents, sparse} {
-			err := g.readRefusal(ctx, "org", img, e)
-			if refused := feature == "encrypt" || feature == "inline_data" && e == small; refused {
-				wantExt4Refused(t, feature+" read of "+e.Path, err, feature)
-			} else if err != nil {
-				t.Fatalf("%s read of %s: %v", feature, e.Path, err)
 			}
 		}
 	}
@@ -154,20 +141,26 @@ func TestAMergeOfAnUnhandledExt4IsRefusedAndCharged(t *testing.T) {
 	}
 }
 
-// A small file of a real inline_data filesystem is indexed without extents:
-// read by extents it would be zeros. The read is refused instead.
-func TestAnInlineFileIsRefusedNotReadAsZeros(t *testing.T) {
-	r := newMergeRig(t, 0)
-	g, err := New(Config{Store: r.st, Helper: r.helper, ScratchDir: t.TempDir()})
-	r.must(err)
+// realImage is a commit of a real filesystem mke2fs made from root with these
+// features; edit (debugfs -w commands) runs on it before it is indexed.
+func realImage(t *testing.T, r *mergeRig, features string, files map[string]int, edit ...string) (volimg.CommitRef, map[string]*volimg.Entry) {
+	t.Helper()
 	dir := t.TempDir()
-	r.must(os.MkdirAll(filepath.Join(dir, "root"), 0o755))
-	r.must(os.WriteFile(filepath.Join(dir, "root", "small.txt"), []byte("kept inside the inode\n"), 0o644))
+	root := filepath.Join(dir, "root")
+	for p, n := range files {
+		r.must(os.MkdirAll(filepath.Dir(filepath.Join(root, p)), 0o755))
+		r.must(os.WriteFile(filepath.Join(root, p), benchBytes(n, n), 0o644))
+	}
 	raw := filepath.Join(dir, "img")
-	cmd := exec.Command("mke2fs", "-q", "-F", "-t", "ext4", "-b", "4096", "-O", "inline_data", "-d", filepath.Join(dir, "root"), raw, "65536k")
+	cmd := exec.Command("mke2fs", "-q", "-F", "-t", "ext4", "-b", "4096", "-O", features, "-d", root, raw, "65536k")
 	cmd.Env = append(os.Environ(), "MKE2FS_CONFIG=/nonexistent")
 	if out, err := cmd.CombinedOutput(); err != nil {
-		t.Skipf("mke2fs -O inline_data -d: %v %s", err, out)
+		t.Fatalf("mke2fs -O %s -d: %v %s", features, err, out)
+	}
+	for _, c := range edit {
+		if out, err := exec.Command("debugfs", "-w", "-R", c, raw).CombinedOutput(); err != nil {
+			t.Fatalf("debugfs %s: %v %s", c, err, out)
+		}
 	}
 	b, err := os.ReadFile(raw)
 	r.must(err)
@@ -181,27 +174,82 @@ func TestAnInlineFileIsRefusedNotReadAsZeros(t *testing.T) {
 	}
 	fs, err := volimg.StartVolfs(r.ctx, volimg.VolfsOptions{Helper: r.helper}, img)
 	r.must(err)
-	ops, err := volimg.FullIndex(r.ctx, fs, volimg.VidOf("vc_inline"))
+	id := r.commitID()
+	ops, err := volimg.FullIndex(r.ctx, fs, volimg.VidOf(id))
 	r.must(err)
 	fs.Kill()
-	ref := r.publish(img, "vc_inline", mustIndex(r, ops))
-	m, err := volimg.LoadImage(r.ctx, r.st, r.org, r.vol, ref)
-	r.must(err)
-	var e *volimg.Entry
+	ents := map[string]*volimg.Entry{}
 	for _, op := range ops {
-		if op.Entry != nil && strings.HasSuffix(op.Entry.Path, "small.txt") {
-			e = op.Entry
+		if op.Entry != nil {
+			ents[op.Entry.Path] = op.Entry
 		}
 	}
-	if e == nil || len(e.Extents) != 0 || e.Size == 0 {
-		t.Fatalf("small.txt indexed as %+v, want a size and no extents (inline)", e)
+	return r.publish(img, id, mustIndex(r, ops)), ents
+}
+
+func readAll(r *mergeRig, g *Gateway, ref volimg.CommitRef, e *volimg.Entry) ([]byte, error) {
+	m, err := volimg.LoadImage(r.ctx, r.st, r.org, r.vol, ref)
+	r.must(err)
+	var b bytes.Buffer
+	err = g.Read(r.ctx, r.org, m, e, 0, int64(e.Size), &b)
+	return b.Bytes(), err
+}
+
+// A small file a real inline_data filesystem keeps inside its inode is
+// indexed without extents: read by them it was zeros. Read refuses it, by
+// name; a file with extents on the same filesystem reads as written, and an
+// inline directory lists every entry (the index walks it in full).
+func TestAnInlineFileIsRefusedNotReadAsZeros(t *testing.T) {
+	r := newMergeRig(t, 0)
+	g, err := New(Config{Store: r.st, Helper: r.helper, ScratchDir: t.TempDir()})
+	r.must(err)
+	ref, ents := realImage(t, r, "inline_data", map[string]int{"small/a": 22, "small/b": 9, "big": 20000})
+	a, big := ents["small/a"], ents["big"]
+	if a == nil || len(a.Extents) != 0 || a.Size != 22 || big == nil || len(big.Extents) == 0 {
+		t.Fatalf("indexed as %+v and %+v, want small/a inline and big with extents", a, big)
 	}
-	var got bytes.Buffer
-	r.must(g.Read(r.ctx, r.org, m, e, 0, int64(e.Size), &got))
-	if !bytes.Equal(got.Bytes(), make([]byte, e.Size)) {
-		t.Fatalf("read by extents gave %q, expected the zeros this refusal exists for", got.Bytes())
+	_, err = readAll(r, g, ref, a)
+	wantExt4Refused(t, "read of the inline file", err, "inline_data")
+	got, err := readAll(r, g, ref, big)
+	r.must(err)
+	if !bytes.Equal(got, benchBytes(20000, 20000)) {
+		t.Fatal("the file with extents read wrong")
 	}
-	wantExt4Refused(t, "read of the inline file", g.readRefusal(r.ctx, r.org, m, e), "inline_data")
+	l, err := g.List(r.ctx, r.org, r.vol, ref, "small", false, 100, "")
+	r.must(err)
+	if len(l.Entries) != 2 {
+		t.Fatalf("the inline directory lists %d entries, want 2: %+v", len(l.Entries), l.Entries)
+	}
+}
+
+// An encrypted directory's names and files are ciphertext: listing it, a
+// recursive listing past it, a stat and a read of its file are refused by
+// name; the rest of the filesystem lists and reads as always.
+func TestAnEncryptedDirectoryIsNeverPresentedAsNames(t *testing.T) {
+	r := newMergeRig(t, 0)
+	if _, err := exec.LookPath("debugfs"); err != nil {
+		t.Skip("debugfs is not installed")
+	}
+	g, err := New(Config{Store: r.st, Helper: r.helper, ScratchDir: t.TempDir()})
+	r.must(err)
+	ref, ents := realImage(t, r, "encrypt", map[string]int{"secret/f": 5000, "open/f": 5000},
+		"sif /secret flags 0x80800", "sif /secret/f flags 0x80800")
+	_, err = g.List(r.ctx, r.org, r.vol, ref, "secret", false, 100, "")
+	wantExt4Refused(t, "list of the encrypted directory", err, "encrypt")
+	_, err = g.List(r.ctx, r.org, r.vol, ref, "", true, 100, "")
+	wantExt4Refused(t, "recursive list past it", err, "encrypt")
+	_, err = g.Stat(r.ctx, r.org, r.vol, ref, "secret/f")
+	wantExt4Refused(t, "stat of its file", err, "encrypt")
+	_, err = readAll(r, g, ref, ents["secret/f"])
+	wantExt4Refused(t, "read of its file", err, "encrypt")
+	if _, err := g.List(r.ctx, r.org, r.vol, ref, "open", false, 100, ""); err != nil {
+		t.Fatalf("list of a plain directory: %v", err)
+	}
+	got, err := readAll(r, g, ref, ents["open/f"])
+	r.must(err)
+	if !bytes.Equal(got, benchBytes(5000, 5000)) {
+		t.Fatal("a plain file read wrong")
+	}
 }
 
 func mustIndex(r *mergeRig, ops []volimg.EntryOp) *volimg.Index {

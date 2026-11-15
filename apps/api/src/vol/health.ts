@@ -18,8 +18,7 @@
 //                    mounts behind the head on commits they did not write
 //   fast-ack blocks  volume_pending_blocks not yet in S3
 //   ext4 features    ext4 features a writer's guest turned on that the host
-//                    does not handle (host_events vol_ext4_features,
-//                    ext4Features.ts)
+//                    does not handle (volume_ext4_features, ext4Features.ts)
 //
 // gatherHealth reads (one round of parallel indexed queries and one gateway
 // probe of at most PROBE_TIMEOUT_MS); judgeHealth is a pure function of what
@@ -94,7 +93,7 @@ export type HealthFacts = {
   merge: { pending: number; running: number; parked: number; oldestPending: JobFact | null; runningJob: JobFact | null; runningCommand: CommandFact | null; oldestParked: JobFact | null };
   mounts: { total: number; rows: MountFact[] };
   blocks: { pending: number; commits: number; oldest: Date | null; hosts: string[]; lost: number; lastLost: Date | null };
-  /** Each writer's latest report naming an unhandled ext4 feature within lostRecentS; absent: none. */
+  /** The writers whose image carries an unhandled ext4 feature (ext4Features.ts readExt4Features); absent: none. */
   ext4?: Ext4Report[];
 };
 
@@ -267,7 +266,7 @@ export function judgeHealth(f: HealthFacts, now: number): { status: HealthStatus
   }
 
   // ── ext4 features the host does not handle (every writer's, as one set) ──
-  const ext4 = (f.ext4 ?? []).filter((r) => (now - r.at.getTime()) / 1000 < L.lostRecentS);
+  const ext4 = f.ext4 ?? []; // already the live writers' and the last week's (readExt4Features)
   for (const n of ext4Notices(ext4)) {
     add(n.code, n.severity, n.message, n.at, { mounts: n.mounts.join(','), features: [...new Set(ext4.filter((r) => n.mounts.includes(r.mountId)).flatMap((r) => r.features))].join(',') });
   }

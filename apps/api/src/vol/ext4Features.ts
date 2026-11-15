@@ -12,14 +12,13 @@
 //
 // Each writer's host reads its image's superblock as commits land and reports
 // the set the first time and whenever it changes (vold ext4features.go). The
-// reports are kept as host_events rows (kind vol_ext4_features), one per
-// change of a writer's set, and none for a writer that never carried one, for
-// the table's retention. Images are per writer, so GET /v1/volumes/:v/health
-// names the union of every writer's latest report (health.ts): one writer
+// current set is one row per writer in volume_ext4_features (none: no row),
+// written only when it changes. Images are per writer, so GET
+// /v1/volumes/:v/health names the union of the rows of the volume's live
+// writers, and of any other written in the last week (health.ts): one writer
 // reporting none never hides another's.
 
 import { sql } from 'drizzle-orm';
-import { ulid } from 'ulid';
 import { z } from 'zod';
 import { db } from '../db/client';
 import { isReplicaId } from './nodeReplicas';
@@ -43,11 +42,14 @@ async function writerOf(mountId: string): Promise<{ volumeId: string; sandboxId:
   return m ? { volumeId: m.volume_id, sandboxId: m.sandbox_id ?? null, hostId: m.host_id ?? null } : null;
 }
 
+// Postgres' undefined_table: a control plane running before its migration.
+const isMissingTable = (e: unknown) => (e as { code?: string })?.code === '42P01' || /volume_ext4_features" does not exist/.test(String((e as Error)?.message));
+
 /**
  * Records a host's report of the unhandled ext4 features its writer's image
  * carries (none: it carries none, or no longer does). Only from the host that
- * serves the mount or replica; a report that repeats the writer's latest set
- * adds nothing, and a first report of none adds nothing either.
+ * serves the mount or replica. The writer's row is written only when its set
+ * changes, and removed when it is empty.
  * 'bad': not a report; 'denied': not this host's writer.
  */
 export async function recordExt4Features(hostId: string, mountId: string, raw: unknown): Promise<'ok' | 'bad' | 'denied'> {
@@ -56,40 +58,47 @@ export async function recordExt4Features(hostId: string, mountId: string, raw: u
   const w = await writerOf(mountId);
   if (!w || w.hostId !== hostId) return 'denied';
   const features = EXT4_UNREAD.filter((f) => b.data.features.includes(f));
-  const set = JSON.stringify(features);
-  const message = features.length
-    ? `volume ${w.volumeId} (writer ${mountId}) carries ext4 ${features.join(', ')}, which the host does not handle`
-    : `volume ${w.volumeId} (writer ${mountId}) no longer carries an ext4 feature the host does not handle`;
-  const context = { volumeId: w.volumeId, mountId, features };
-  // host_events_kind_time_idx: (kind, ts).
-  const rows = await db.execute(sql`
-    WITH latest AS (
-      SELECT (SELECT context->'features' FROM host_events
-                WHERE kind = 'vol_ext4_features' AND context->>'mountId' = ${mountId}
-                ORDER BY ts DESC LIMIT 1) AS f)
-    INSERT INTO host_events (id, host_id, sandbox_id, kind, severity, message, context)
-    SELECT ${`evt_${ulid()}`}, ${hostId}, ${w.sandboxId}, 'vol_ext4_features', ${features.length ? 'warn' : 'info'}, ${message}, ${JSON.stringify(context)}::jsonb
-      FROM latest
-     WHERE latest.f IS DISTINCT FROM ${set}::jsonb AND (${features.length > 0} OR latest.f IS NOT NULL)
-    RETURNING id`) as unknown as Array<{ id: string }>;
-  if (rows.length && features.length) console.warn(`[vol] ${message} (host ${hostId})`);
+  try {
+    if (!features.length) {
+      await db.execute(sql`DELETE FROM volume_ext4_features WHERE volume_id = ${w.volumeId} AND mount_id = ${mountId}`);
+      return 'ok';
+    }
+    const rows = await db.execute(sql`
+      INSERT INTO volume_ext4_features (volume_id, mount_id, host_id, features, updated_at)
+      VALUES (${w.volumeId}, ${mountId}, ${hostId}, ${sql.raw(`ARRAY[${features.map((f) => `'${f}'`).join(',')}]::text[]`)}, now())
+      ON CONFLICT (volume_id, mount_id) DO UPDATE SET features = EXCLUDED.features, host_id = EXCLUDED.host_id, updated_at = now()
+       WHERE volume_ext4_features.features IS DISTINCT FROM EXCLUDED.features
+      RETURNING mount_id`) as unknown as Array<{ mount_id: string }>;
+    if (rows.length) console.warn(`[vol] volume ${w.volumeId} (writer ${mountId}) carries ext4 ${features.join(', ')}, which the host does not handle (host ${hostId})`);
+  } catch (e) {
+    if (!isMissingTable(e)) throw e;
+  }
   return 'ok';
 }
 
-/** Each writer's latest report of the last `withinS` seconds that names a feature, newest first. */
+/**
+ * The volume's writers whose image carries an unhandled feature: every live
+ * mount's and replica's row, and any other written within `withinS` seconds,
+ * newest first. The key is the table's primary key (volume_id first).
+ */
 export async function readExt4Features(volumeId: string, withinS: number): Promise<Ext4Report[]> {
-  const rows = await db.execute(sql`
-    SELECT * FROM (
-      SELECT DISTINCT ON (context->>'mountId') ts, host_id, context FROM host_events
-       WHERE kind = 'vol_ext4_features' AND ts > now() - make_interval(secs => ${withinS}) AND context->>'volumeId' = ${volumeId}
-       ORDER BY context->>'mountId', ts DESC) w
-     WHERE jsonb_array_length(COALESCE(w.context->'features', '[]'::jsonb)) > 0
-     ORDER BY ts DESC LIMIT 64`) as any[];
-  return rows.map((r) => {
-    const c = (typeof r.context === 'string' ? JSON.parse(r.context) : r.context) ?? {};
-    const features = (Array.isArray(c.features) ? c.features : []).filter((f: unknown): f is Ext4Unread => (EXT4_UNREAD as readonly string[]).includes(f as string));
-    return { at: r.ts instanceof Date ? r.ts : new Date(r.ts), hostId: r.host_id, mountId: String(c.mountId ?? ''), features };
-  });
+  let rows: any[];
+  try {
+    rows = await db.execute(sql`
+      SELECT f.mount_id, f.host_id, f.features, f.updated_at FROM volume_ext4_features f
+        LEFT JOIN volume_mounts m ON m.id = f.mount_id
+        LEFT JOIN volume_node_replicas r ON r.id = f.mount_id
+       WHERE f.volume_id = ${volumeId}
+         AND ((m.id IS NOT NULL AND m.unmounted_at IS NULL) OR r.id IS NOT NULL OR f.updated_at > now() - make_interval(secs => ${withinS}))
+       ORDER BY f.updated_at DESC LIMIT 64`) as any[];
+  } catch (e) {
+    if (isMissingTable(e)) return [];
+    throw e;
+  }
+  return rows.map((r) => ({
+    at: r.updated_at instanceof Date ? r.updated_at : new Date(r.updated_at), hostId: r.host_id, mountId: String(r.mount_id),
+    features: (Array.isArray(r.features) ? r.features : []).filter((f: unknown): f is Ext4Unread => (EXT4_UNREAD as readonly string[]).includes(f as string)),
+  }));
 }
 
 /** What the files path would do, for the health notice. */

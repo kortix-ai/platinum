@@ -135,9 +135,13 @@ type Error struct {
 	Code   string
 	Msg    string
 	Extra  map[string]any
+	cause  error
 }
 
 func (e *Error) Error() string { return e.Code + ": " + e.Msg }
+
+// Unwrap is the error the answer was made from, if any.
+func (e *Error) Unwrap() error { return e.cause }
 
 func apiErr(status int, code, msg string, extra map[string]any) *Error {
 	return &Error{Status: status, Code: code, Msg: msg, Extra: extra}
@@ -153,7 +157,9 @@ func ext4Refused(err error, extra map[string]any) *Error {
 	for k, v := range extra {
 		x[k] = v
 	}
-	return apiErr(http.StatusConflict, "ext4_feature_unsupported", err.Error(), x)
+	ae := apiErr(http.StatusConflict, "ext4_feature_unsupported", err.Error(), x)
+	ae.cause = err
+	return ae
 }
 
 func pathNotFound(p string) *Error {

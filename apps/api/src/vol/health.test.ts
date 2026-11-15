@@ -188,8 +188,8 @@ describe('judgeHealth', () => {
     expect(two.reasons.map((x) => x.code)).toEqual(['ext4_files_api_refused', 'ext4_fast_commit_on']);
     expect(two.reasons[0]!.message).toContain('has encrypt, casefold on');
     expect(two.reasons[0]!.ref).toMatchObject({ mounts: 'vm_a,vm_b', features: 'encrypt,casefold,fast_commit' });
-    // Older than the events are kept, or none at all: nothing.
-    expect(codes(facts({ ext4: [r('vm_1', ['encrypt'], ago(HEALTH_LIMITS.lostRecentS + 1))] }))).toEqual([]);
+    // A live writer's set stands however old (gatherHealth keeps only live and recent writers); none: nothing.
+    expect(codes(facts({ ext4: [r('vm_1', ['encrypt'], ago(30 * 86_400))] }))).toEqual(['ext4_files_api_refused']);
     expect(codes(facts({ ext4: [] }))).toEqual([]);
   });
 

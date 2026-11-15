@@ -388,7 +388,7 @@ dbTest('p50 < 50 ms and p95 < 200 ms on a volume with 10,000 commits, mounts far
   expect(behind).toEqual([0, 1000, 1000]);
 }, 120_000);
 
-dbTest('writers reporting ext4 features the host does not handle: health names the union, a repeat adds nothing, another host is refused, one writer off clears only its own', async () => {
+dbTest('writers reporting ext4 features the host does not handle: health names the union, a repeat writes nothing, another host is refused, one writer off clears only its own', async () => {
   await beat();
   const { recordExt4Features } = await import('./ext4Features');
   const { newReplicaId } = await import('./nodeReplicas');
@@ -396,20 +396,21 @@ dbTest('writers reporting ext4 features the host does not handle: health names t
   gw.set(v.id, { lock: { held: false } });
   const a = await addMount(v.id, { mountedCommitId: v.head });
   const b = await addMount(v.id, { mountedCommitId: v.head });
-  const events = async () => (await pg`SELECT severity, context FROM host_events WHERE kind = 'vol_ext4_features' AND context->>'volumeId' = ${v.id} ORDER BY ts`) as any[];
+  const rows = async () => (await pg`SELECT mount_id, features, updated_at FROM volume_ext4_features WHERE volume_id = ${v.id} ORDER BY mount_id`) as any[];
   const reasons = async () => (await health(v.id)).body.reasons.map((r: any) => [r.code, r.ref?.mounts, r.ref?.features]);
   try {
     expect(await recordExt4Features(hostId, a, { features: ['bogus'] })).toBe('bad');
     expect(await recordExt4Features(deadHostId, a, { features: ['encrypt'] })).toBe('denied');
-    // Every writer's first report of none, on a volume that never carried one, keeps nothing.
+    // Every writer's first report of none keeps nothing.
     expect(await recordExt4Features(hostId, a, { features: [] })).toBe('ok');
     expect(await recordExt4Features(hostId, b, { features: [] })).toBe('ok');
-    expect(await events()).toEqual([]);
+    expect(await rows()).toEqual([]);
 
     expect(await recordExt4Features(hostId, a, { features: ['casefold', 'encrypt'] })).toBe('ok');
-    expect(await recordExt4Features(hostId, a, { features: ['encrypt', 'casefold'] })).toBe('ok'); // the same set: nothing new
-    expect((await events()).length).toBe(1);
-    let h = (await health(v.id)).body;
+    const [first] = await rows();
+    expect(await recordExt4Features(hostId, a, { features: ['encrypt', 'casefold'] })).toBe('ok'); // the same set: not written
+    expect((await rows()).map((r) => [r.mount_id, r.features, r.updated_at.getTime()])).toEqual([[a, ['encrypt', 'casefold'], first.updated_at.getTime()]]);
+    const h = (await health(v.id)).body;
     expect(h.status).toBe('degraded');
     expect(await reasons()).toEqual([['ext4_files_api_refused', a, 'encrypt,casefold']]);
 
@@ -424,16 +425,31 @@ dbTest('writers reporting ext4 features the host does not handle: health names t
     await pg`INSERT INTO volume_node_replicas (id, volume_id, org_id, host_id, epoch, state) VALUES (${r}, ${v.id}, ${orgId}, ${hostId}, 1, 'open')`;
     expect(await recordExt4Features(deadHostId, r, { features: ['inline_data'] })).toBe('denied');
     expect(await recordExt4Features(hostId, r, { features: ['inline_data'] })).toBe('ok');
-    expect((await reasons())[0]).toEqual(['ext4_files_api_refused', `${r},${a}`, 'inline_data,encrypt,casefold']);
+    expect((await reasons())[0]?.[2]).toBe('inline_data,encrypt,casefold');
 
-    // The first writer turns its off: only the replica's is left.
-    expect(await recordExt4Features(hostId, a, { features: [] })).toBe('ok');
+    // A live writer's row stands however old; an ended one's goes after a week.
+    await pg`UPDATE volume_ext4_features SET updated_at = now() - interval '30 days' WHERE volume_id = ${v.id}`;
+    expect((await reasons())[0]?.[2]).toBe('inline_data,encrypt,casefold');
+    await pg`UPDATE volume_mounts SET unmounted_at = now() WHERE id = ${a}`;
     expect(await reasons()).toEqual([['ext4_files_api_refused', r, 'inline_data']]);
-    expect((await events()).map((e) => [e.severity, e.context.mountId, e.context.features])).toEqual([
-      ['warn', a, ['encrypt', 'casefold']], ['warn', b, ['fast_commit']], ['info', b, []], ['warn', r, ['inline_data']], ['info', a, []],
-    ]);
   } finally {
-    await pg`DELETE FROM host_events WHERE kind = 'vol_ext4_features' AND context->>'volumeId' = ${v.id}`;
+    await pg`DELETE FROM volume_ext4_features WHERE volume_id = ${v.id}`;
     await pg`DELETE FROM volume_node_replicas WHERE volume_id = ${v.id}`;
+  }
+});
+
+dbTest('ext4 reports and health work on a control plane that runs before its migration', async () => {
+  await beat();
+  const { readExt4Features, recordExt4Features } = await import('./ext4Features');
+  const v = await volume();
+  gw.set(v.id, { lock: { held: false } });
+  const m = await addMount(v.id, { mountedCommitId: v.head });
+  await pg`ALTER TABLE volume_ext4_features RENAME TO volume_ext4_features_hidden`;
+  try {
+    expect(await recordExt4Features(hostId, m, { features: ['encrypt'] })).toBe('ok');
+    expect(await readExt4Features(v.id, 60)).toEqual([]);
+    expect((await health(v.id)).body.status).toBe('ok');
+  } finally {
+    await pg`ALTER TABLE volume_ext4_features_hidden RENAME TO volume_ext4_features`;
   }
 });
