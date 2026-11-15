@@ -14,7 +14,7 @@
 // A key PATCHed back in leaves the list. Unsetting a key the boot environment
 // never had is a no-op, so the list needs no clearing at a cold boot.
 
-const ENV_KEY_RE = /^[A-Za-z_][A-Za-z0-9_]*$/;
+export const ENV_KEY_RE = /^[A-Za-z_][A-Za-z0-9_]*$/;
 /** Bound on the tombstone list; a PATCH that would pass it keeps the newest keys. */
 export const ENV_UNSET_MAX = 256;
 

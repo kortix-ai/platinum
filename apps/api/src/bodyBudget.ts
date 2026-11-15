@@ -87,7 +87,7 @@ export const BODY_BUDGET_TRANSFER_ENVELOPE_BYTES = LIMITS.transferEnvelopeBytes;
 // the whole budget (prod 2026-09-15/16).
 export const BODY_BUDGET_UNDECLARED_PRECHARGE_BYTES = LIMITS.undeclaredPrechargeBytes;
 
-type BodyBudgetRefusal =
+export type BodyBudgetRefusal =
   | 'too-large'      // more than the whole budget
   | 'no-wait'        // the caller asked for an immediate answer
   | 'queue-full'     // BODY_BUDGET_MAX_WAITERS already waiting
