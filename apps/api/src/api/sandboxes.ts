@@ -30,7 +30,7 @@ import { prepareResidentTerminal } from '../sandboxStartTerminal';
 import { mountPlacementForRows } from '../vol/mounts';
 import { PUBLIC_EVENT_KINDS, SANDBOX_EVENTS_MAX, publicSandboxEvent, sandboxEventRows } from '../sandboxTimeline';
 import { isLifecycleRequest, pinWarm } from '../db/warmOnOpen';
-import { dbGlobal } from '../db/global';
+import { dbGlobal, inGlobalHalf } from '../db/global';
 import { sandboxes, templates, hosts, snapshots, sandboxIdempotencyKeys } from '../db/schema';
 import { templateNameById } from '../templateNames';
 import { isUniqueViolation, pgConstraintName } from '../db/pgErrors';
@@ -3493,6 +3493,61 @@ async function putSandboxFile(c: any, atomic: boolean): Promise<Response> {
 
 /** Longest token POST /:id/expose/revoke takes. A minted token is ~135 chars. */
 export const REVOKE_TOKEN_MAX_CHARS = 512;
+
+/**
+ * Live token revocations an org may hold (POST /:id/expose/revoke). Every host
+ * edge reloads the whole token_revocations table every 30 s, and a re-expose
+ * mints a fresh token whenever asked, so revoking in a loop grew that reload
+ * for every host with no bound. Prod 2026-11-15: 22 rows in all. "Live" is
+ * every row whose signed expiry is less than REVOCATION_PRUNE_GRACE_S past;
+ * the rest are pruned by the org's next revoke (see revokedTokenClaims).
+ * PT_TOKEN_REVOCATIONS_PER_ORG_MAX; unset, non-numeric or < 1 → 1000.
+ */
+export function revocationsPerOrgMax(env: NodeJS.ProcessEnv = process.env): number {
+  const n = Number(env.PT_TOKEN_REVOCATIONS_PER_ORG_MAX);
+  return env.PT_TOKEN_REVOCATIONS_PER_ORG_MAX?.trim() && Number.isFinite(n) && n >= 1 ? Math.floor(n) : 1000;
+}
+
+/**
+ * How long past its signed expiry a revoked token's row is kept. Every verifier
+ * (the edge's verifyPreviewToken, the CP's previewTokenSignedFor) refuses an
+ * expired token whether or not it is revoked, so the row only matters while an
+ * edge whose clock runs behind could still take it: an hour covers any skew.
+ * Without the prune, a 1-second token revoked in its first second counted as
+ * live for one second and then sat in the table for ever.
+ */
+export const REVOCATION_PRUNE_GRACE_S = 3600;
+
+/**
+ * The sandbox and signed expiry a STORED revocation names, or null for a row
+ * that does not carry both (rows stored before the route checked signatures).
+ * Not a verification: the route verified the signature before storing it.
+ */
+export function revokedTokenClaims(token: string): { s: string; x: number } | null {
+  const parts = token.split('.');
+  if (parts.length !== 2) return null;
+  try {
+    const p = JSON.parse(Buffer.from(parts[0]!, 'base64url').toString('utf8'));
+    return typeof p?.s === 'string' && typeof p?.x === 'number' && Number.isFinite(p.x) ? { s: p.s, x: p.x } : null;
+  } catch { return null; }
+}
+
+/**
+ * Of the stored revocations `tokens`, the org's (`ownSandboxIds`): how many are
+ * live, and which are past expiry + grace and may go. Pure, for the test.
+ */
+export function orgRevocationLedger(
+  tokens: readonly string[], ownSandboxIds: ReadonlySet<string>, nowSec: number,
+): { live: number; stale: string[] } {
+  let live = 0;
+  const stale: string[] = [];
+  for (const t of tokens) {
+    const c = revokedTokenClaims(t);
+    if (!c || !ownSandboxIds.has(c.s)) continue;
+    if (c.x < nowSec - REVOCATION_PRUNE_GRACE_S) stale.push(t); else live++;
+  }
+  return { live, stale };
+}
 
 /**
  * What POST /:id/expose/revoke may do with a token whose payload names `sandboxId`:
@@ -11437,10 +11492,12 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
   // token_revocations table on every request and 404s revoked ones.
   //
   // Only a token this CP signed for this sandbox, and that has not expired, is
-  // stored. Every row lives forever and every host edge reloads the whole table
-  // every 30 s, so an unsigned string (any >=8 chars whose payload named the
-  // sandbox used to be accepted, with no length cap) was a write that grew the
-  // fleet's reload for good. A real token is ~135 chars (prod: 21 rows, all 135).
+  // stored. Every host edge reloads the whole table every 30 s, so an unsigned
+  // string (any >=8 chars whose payload named the sandbox used to be accepted,
+  // with no length cap) was a write that grew the fleet's reload for good. A
+  // real token is ~135 chars (prod: 21 rows, all 135). An org holds at most
+  // revocationsPerOrgMax() live rows, and its rows an hour past their token's
+  // expiry are pruned on its next revoke (REVOCATION_PRUNE_GRACE_S).
   .post('/:id/expose/revoke', async (c) => {
     const auth = c.get('auth');
     const id = c.req.param('id');
@@ -11465,9 +11522,45 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       return c.json({ ok: true });
     }
     const { tokenRevocations } = await import('../db/schema');
-    await dbGlobal.insert(tokenRevocations)
-      .values({ token: body.token, reason: body.reason ?? null })
-      .onConflictDoNothing();
+    // At most revocationsPerOrgMax() live rows per org, counted under a per-org
+    // advisory lock so concurrent revokes see each other. token_revocations is a
+    // GLOBAL table and sandboxes a regional one, so the rows are read here (the
+    // regional copy; the same database outside a regional control plane) and
+    // attributed to the org by the sandbox their token names. Rows past expiry +
+    // grace go in the same step (inGlobalHalf), so short-lived tokens cannot pile
+    // up uncounted. A token already stored is answered as before.
+    const nowSec = Math.floor(Date.now() / 1000);
+    const cap = revocationsPerOrgMax();
+    let atCap: number | null = null;
+    await db.transaction(async (tx) => {
+      await tx.execute(sqlExpr`select pg_advisory_xact_lock(hashtext(${`token-revoke:${sbx.orgId}`}))`);
+      const stored = (await tx.select({ token: tokenRevocations.token }).from(tokenRevocations))
+        .map((r) => r.token).filter((t): t is string => typeof t === 'string');
+      const named = [...new Set(stored.map((t) => revokedTokenClaims(t)?.s).filter((s): s is string => !!s))];
+      const own = new Set<string>();
+      for (let i = 0; i < named.length; i += 1000) {
+        const rows = await tx.select({ id: sandboxes.id }).from(sandboxes)
+          .where(and(eq(sandboxes.orgId, sbx.orgId), inArray(sandboxes.id, named.slice(i, i + 1000))));
+        for (const r of rows) own.add(r.id);
+      }
+      const { live, stale } = orgRevocationLedger(stored, own, nowSec);
+      const already = stored.includes(body.token);
+      if (!already && live >= cap) atCap = live;
+      await inGlobalHalf(tx, async (g) => {
+        if (stale.length) await g.delete(tokenRevocations).where(inArray(tokenRevocations.token, stale));
+        if (atCap === null) {
+          await g.insert(tokenRevocations)
+            .values({ token: body.token, reason: body.reason ?? null })
+            .onConflictDoNothing();
+        }
+      });
+    });
+    if (atCap !== null) {
+      return err(c, 409, 'revocation_limit',
+        `this organization already holds ${atCap} live token revocations, the most it may keep (${cap}); `
+        + 'a revocation is dropped an hour after its token expires. To cut off every token of a port at once, '
+        + 'unexpose it (DELETE /v1/sandboxes/:id/expose/:port).', { limit: cap, used: atCap });
+    }
     // Push the revocation to every edge proxy via NOTIFY — no more
     // 5-second polling loop on each host. The payload is the token itself
     // so the edge can add it to its in-memory set immediately without
