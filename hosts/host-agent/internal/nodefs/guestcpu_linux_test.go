@@ -224,7 +224,8 @@ func agentBursts() {
 func agentLoad() {
 	type obj struct {
 		next *obj
-		pad  [6]uintptr
+		//lint:ignore U1000 sizes each object; the load needs bigger allocations, not the bytes
+		pad [6]uintptr
 	}
 	live := make([]*obj, 1<<19) // ~32 MiB of small objects
 	for i := range live {

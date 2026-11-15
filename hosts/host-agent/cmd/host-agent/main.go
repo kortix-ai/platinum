@@ -85,11 +85,9 @@ var (
 	// It is never used for heartbeats, commands, or any other host route.
 	initialRegisterBootstrapToken = validInitialRegisterBootstrapToken(adminToken)
 	persistedHostKeyAtBoot        bool
-	// The control plane recorded alongside the persisted key, and whether it
-	// disagrees with CONTROL_PLANE_URL. Set once at boot; see
-	// hostKeyControlPlaneFile.
-	hostKeyMintedBy            string
-	hostKeyControlPlaneChanged bool
+	// The control plane recorded alongside the persisted key. Set once at boot;
+	// see hostKeyControlPlaneFile.
+	hostKeyMintedBy string
 	// host→CP credential OVERRIDE. When PT_HOST_KEY is set it pins the outbound
 	// bearer (operator escape hatch). When EMPTY (the default) the bearer tracks
 	// adminToken via bearerToken() — and adminToken becomes the per-host pt_live_…
@@ -705,7 +703,11 @@ func writeEnvIntoOverlay(overlayPath string, env map[string]string, jailDir stri
 // tuneKSM moved to ksm.go
 
 // singletonLock is held for the whole process lifetime so the flock isn't
-// released. Never closed.
+// released. Never closed. Nothing reads it, and nothing may: dropping the last
+// reference lets the GC close the fd, which releases the lock and lets a second
+// host-agent start.
+//
+//lint:ignore U1000 holding the *os.File keeps the flock alive (see above)
 var singletonLock *os.File
 
 // acquireSingletonLock takes an exclusive flock on <dataRoot>/.host-agent.lock
@@ -989,7 +991,6 @@ func main() {
 		persistedHostKeyAtBoot = true
 		hostKeyMintedBy = loadHostKeyControlPlane()
 		if hostKeyBelongsToAnotherControlPlane(hostKeyMintedBy, cpURL) {
-			hostKeyControlPlaneChanged = true
 			// LOUD, once, at boot — before the first 403 that would otherwise be
 			// the only symptom. A silent brick is the defect; a re-home that is
 			// simply not authorized must still say what it tried and what to do.
@@ -7591,11 +7592,6 @@ func envOr(k, def string) string {
 	return def
 }
 
-func openLog(dir, name string) *os.File {
-	f, _ := os.OpenFile(filepath.Join(dir, name), os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0644)
-	return f
-}
-
 // Open one log file and return a single *os.File the caller can use for BOTH
 // stdout and stderr. The caller owns the parent descriptor: after cmd.Start
 // has duplicated it into the child, the parent copy should be closed
@@ -8203,14 +8199,6 @@ func readCPUUsedAndStealPct() (used float64, steal float64, loadAvg float64, ok 
 		fmt.Sscanf(string(b), "%f", &loadAvg)
 	}
 	return used, steal, loadAvg, true
-}
-
-// readCPUUsedPct preserves the old single-return shape for legacy callers.
-// Same single-owner constraint applies — DON'T call from goroutines other
-// than heartbeatLoop. For throttle-style polling use latestCPUUsedPct().
-func readCPUUsedPct() (pct float64, loadAvg float64, ok bool) {
-	pct, _, loadAvg, ok = readCPUUsedAndStealPct()
-	return
 }
 
 // readIOPressure returns /proc/pressure/io's "some avg10" — the share of the

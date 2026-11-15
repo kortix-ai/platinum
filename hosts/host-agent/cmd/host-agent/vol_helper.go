@@ -22,8 +22,6 @@ import (
 // connection's VM is the identity: only serials of that sandbox's mounts are
 // accepted, at most 10 requests a second.
 
-const volHelperPort = 18049
-
 type volHelperReq struct {
 	Op     string `json:"op"`
 	Serial string `json:"serial"`
