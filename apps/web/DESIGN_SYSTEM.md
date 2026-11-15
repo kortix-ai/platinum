@@ -147,7 +147,8 @@ promotions. `bash infra/scripts/web-deploy-status.sh <main|staging|prod>` proves
 - Brand files in `public/brand/` are **generated**, never hand-edited: `scripts/build-brand-assets.mjs` (logo
   SVG/PNG via sharp, the zip), `scripts/build-brand-wallpapers.mjs` (wallpapers from the landing shader) and
   `scripts/build-brand-3d.mjs` (the 3D renders in `public/brand/3d/`: each journey line and the launch tower,
-  rendered through the landing's own scene code by `scripts/brand-3d/render.tsx`).
+  rendered through the landing's own scene code by `scripts/brand-3d/render.tsx`) and `scripts/build-brand-voxels.tsx`
+  (run with bun: the voxel pieces as standalone SVGs in `public/brand/voxel/`, dark and light tones written in).
   Both rewrite `lib/brand-files.generated.ts`.
 - Optimise by hand before committing: SVG for flat art, palette PNG for flat raster, JPEG (mozjpeg, 4:4:4)
   for photos and grain. Show a small preview on the page and link the full file.

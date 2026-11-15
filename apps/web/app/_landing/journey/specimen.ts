@@ -32,6 +32,10 @@ export type Specimen = {
   setPoint(s: number): void;
   resize(width: number, height: number): void;
   setVisible(on: boolean): void;
+  /** The pointer over the stage, -1..1 with y up: the parallax the landing gets from the mouse. Ignored when reduced. */
+  setPointer(x: number, y: number): void;
+  /** A click on the stage at -1..1: the landing's click burst (the quarks' pair flash). Ignored when reduced. */
+  pointerDown(x: number, y: number): void;
   dispose(): void;
 };
 
@@ -74,6 +78,15 @@ export function mountSpecimen(
     },
     setVisible(on) {
       loop.setVisible(on);
+    },
+    setPointer(x, y) {
+      if (reduced) return;   // parallax is motion
+      mouse.x = x;
+      mouse.y = y;
+    },
+    pointerDown(x, y) {
+      if (reduced) return;   // so is the click burst
+      mgr.pointerDown({ x, y });
     },
     dispose() {
       loop.stop();

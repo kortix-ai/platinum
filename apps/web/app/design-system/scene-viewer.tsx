@@ -37,7 +37,7 @@ function useBox(ref: React.RefObject<HTMLElement | null>, on: (w: number, h: num
 
 function JourneyCanvas({ scene, s }: { scene: SceneKey; s: number }) {
   const canvas = useRef<HTMLCanvasElement | null>(null);
-  const handle = useRef<{ setPoint(v: number): void; resize(w: number, h: number): void; setVisible(v: boolean): void; dispose(): void } | null>(null);
+  const handle = useRef<import('../_landing/journey/specimen').Specimen | null>(null);
   const first = useRef(s);
   useEffect(() => {
     let dead = false;
@@ -54,12 +54,27 @@ function JourneyCanvas({ scene, s }: { scene: SceneKey; s: number }) {
   }, [scene]);
   useEffect(() => { handle.current?.setPoint(s); }, [s]);
   useBox(canvas, (w, h) => handle.current?.resize(w, h));
-  return <canvas ref={canvas} className="pt-ds-stage-canvas" />;
+  return (
+    <canvas
+      ref={canvas}
+      className="pt-ds-stage-canvas"
+      // the landing's parallax follows a hovering mouse or pen; a finger only taps (the click burst)
+      onPointerMove={(e) => { if (e.pointerType !== 'touch') handle.current?.setPointer(...ndc(e)); }}
+      onPointerLeave={() => handle.current?.setPointer(0, 0)}
+      onPointerDown={(e) => handle.current?.pointerDown(...ndc(e))}
+    />
+  );
+}
+
+/** A pointer event's position on its element, -1..1 with y up (the landing's convention). */
+function ndc(e: React.PointerEvent<HTMLElement>): [number, number] {
+  const r = e.currentTarget.getBoundingClientRect();
+  return [((e.clientX - r.left) / r.width) * 2 - 1, -(((e.clientY - r.top) / r.height) * 2 - 1)];
 }
 
 function LaunchCanvas({ throttle, fallback }: { throttle: number; fallback: ReactNode }) {
   const canvas = useRef<HTMLCanvasElement | null>(null);
-  const handle = useRef<{ resize(w: number, h: number, dpr: number): void; setThrottle(v: number): void; setRunning(on: boolean): void; dispose(): void } | null>(null);
+  const handle = useRef<{ resize(w: number, h: number, dpr: number): void; setPointer(x: number, y: number): void; setThrottle(v: number): void; setRunning(on: boolean): void; dispose(): void } | null>(null);
   const [failed, setFailed] = useState(false);
   const first = useRef(throttle);
   useEffect(() => {
@@ -81,7 +96,11 @@ function LaunchCanvas({ throttle, fallback }: { throttle: number; fallback: Reac
   }, []);
   useEffect(() => { handle.current?.setThrottle(throttle); }, [throttle]);
   useBox(canvas, (w, h) => handle.current?.resize(w, h, window.devicePixelRatio || 1));
-  return failed ? <>{fallback}</> : <canvas ref={canvas} className="pt-ds-stage-canvas" />;
+  return failed ? <>{fallback}</> : (
+    <canvas ref={canvas} className="pt-ds-stage-canvas"
+      onPointerMove={(e) => { if (e.pointerType !== 'touch' && !prefersReducedMotion()) handle.current?.setPointer(...ndc(e)); }}
+      onPointerLeave={() => handle.current?.setPointer(0, 0)} />
+  );
 }
 
 export default function SceneViewer({ choices }: { choices: ViewerChoice[] }) {

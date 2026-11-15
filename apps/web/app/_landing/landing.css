@@ -523,6 +523,7 @@
 /* the 404 hero rides the BRIGHT (hover-tier) tones as its resting state — it
  * is a standalone piece with nothing to hover, not one cell in a grid */
 .landing-root .pt-fcard:hover .pt-fcard-art,
+.landing-root .pt-ds-vox-cell:hover .pt-fcard-art,   /* /design-system's voxel set brightens as the landing's cells do */
 .landing-root .pt-nf-art {
   --vox-edge: #8a8a95;
   --vox-l: #232329; --vox-r: #303038; --vox-t: #45454e;
@@ -855,6 +856,7 @@
 }
 [data-pt-theme='light'] .landing-root .pt-fcard:hover .pt-fcard-art,
 [data-pt-theme='light'] .landing-root .pt-ucard:hover .pt-fcard-art,
+[data-pt-theme='light'] .landing-root .pt-ds-vox-cell:hover .pt-fcard-art,
 [data-pt-theme='light'] .landing-root .pt-nf-art {
   --vox-edge: #7c7c85;
   --vox-l: #dedee3; --vox-r: #d2d2d8; --vox-t: #ececf0;

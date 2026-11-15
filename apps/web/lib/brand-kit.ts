@@ -159,6 +159,40 @@ export function parseLandingTokens(css: string): Tokens {
   return { dark, light: { ...dark, ...lightOnly } };
 }
 
+/**
+ * The custom properties every top-level rule in `css` gives one selector, merged in cascade order. A rule
+ * counts when `selector` is one of its comma-separated selectors (".a:hover .b, .landing-root .pt-nf-art"
+ * counts for the second). Like parseLandingTokens: comments dropped, nothing inside @media.
+ */
+export function parseRuleVars(css: string, selector: string): Record<string, string> {
+  const src = css.replace(/\/\*[\s\S]*?\*\//g, '');
+  const want = sel(selector);
+  const out: Record<string, string> = {};
+  let depth = 0, start = 0;
+  for (let i = 0; i < src.length; i++) {
+    const ch = src[i];
+    if (ch === '{') {
+      if (depth === 0) {
+        const selectors = src.slice(start, i).split(',').map(sel);
+        const end = matching(src, i);
+        if (selectors.includes(want)) {
+          for (const m of src.slice(i + 1, end).matchAll(/(--[a-z0-9-]+)\s*:\s*([^;}]+)/gi)) out[m[1]] = m[2].trim();
+        }
+        i = end;
+        start = end + 1;
+        continue;
+      }
+      depth++;
+    } else if (ch === '}') {
+      depth = Math.max(0, depth - 1);
+      start = i + 1;
+    } else if (ch === ';' && depth === 0) {
+      start = i + 1;
+    }
+  }
+  return out;
+}
+
 function matching(s: string, open: number): number {
   let d = 0;
   for (let i = open; i < s.length; i++) {

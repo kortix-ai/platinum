@@ -267,7 +267,9 @@
 .landing-root .pt-ds-vox-cell.wide { grid-column: span 2; }
 .landing-root .pt-ds-vox-cell .pt-fcard-art { flex: none; aspect-ratio: 160 / 112; margin: 18px 18px 6px; }
 .landing-root .pt-ds-vox-cell.wide .pt-fcard-art { aspect-ratio: 320 / 112; }
-.landing-root .pt-ds-vox-cell figcaption { display: flex; justify-content: space-between; align-items: baseline; gap: 8px; padding: 10px 14px 12px; }
+.landing-root .pt-ds-vox-cell .pt-nf-art { margin: 18px 18px 6px; }
+.landing-root .pt-ds-vox-cell figcaption { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: baseline; gap: 8px; padding: 10px 14px 12px; }
+.landing-root .pt-ds-vox-cell figcaption .pt-ds-acts { flex-basis: 100%; gap: 6px; }
 .landing-root .pt-ds-vox-where { font-family: var(--font-mono), 'JetBrains Mono', ui-monospace, Menlo, monospace; font-size: 10.5px; letter-spacing: 0.12em; text-transform: uppercase; color: var(--pt-500); white-space: nowrap; }
 
 .landing-root .pt-ds-renders { margin-top: 16px; }

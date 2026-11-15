@@ -28,7 +28,7 @@ import {
 import { BRAND_BYTES, BRAND_SVG } from '@/lib/brand-files.generated';
 import { Copy, LogoGrid, RangeDemo, SegDemo, TabsDemo, Toc } from './islands';
 import SceneViewer, { Scale, type ViewerChoice } from './scene-viewer';
-import FeatureArt, { HallmarkArt, NotFoundArt, UseCaseArt } from '../_landing/feature-art';
+import { VOXELS, voxelFile } from './voxels';
 import { LINES, SCENES, lineAt, sceneProgress } from '../_landing/journey/bands';
 
 export const metadata: Metadata = {
@@ -86,23 +86,6 @@ function Spec({ name, classes, note, wide, stage = '', children }: {
     </div>
   );
 }
-
-// The voxel set, drawn by the same components as the landing (app/_landing/feature-art.tsx).
-const VOXELS: { name: string; where: string; art: React.ReactNode; wide?: boolean }[] = [
-  { name: 'Isolate', where: 'Features', art: <FeatureArt kind="isolate" /> },
-  { name: 'Pause', where: 'Features', art: <FeatureArt kind="pause" /> },
-  { name: 'Fork', where: 'Features', art: <FeatureArt kind="fork" /> },
-  { name: 'Boot', where: 'Features', art: <FeatureArt kind="migrate" /> },
-  { name: 'Scale', where: 'Features', art: <FeatureArt kind="scale" /> },
-  { name: 'Hallmark', where: 'Features', art: <HallmarkArt /> },
-  { name: 'Coding agents', where: 'Use cases', art: <UseCaseArt kind="agent" /> },
-  { name: 'Code interpreter', where: 'Use cases', art: <UseCaseArt kind="exec" /> },
-  { name: 'AI evaluations', where: 'Use cases', art: <UseCaseArt kind="evals" /> },
-  { name: 'Data analysis', where: 'Use cases', art: <UseCaseArt kind="data" /> },
-  { name: 'Deep research agents', where: 'Use cases', art: <UseCaseArt kind="research" /> },
-  { name: 'Vibe coding', where: 'Use cases', art: <UseCaseArt kind="preview" /> },
-  { name: '404', where: 'Not found', art: <NotFoundArt />, wide: true },
-];
 
 // The live viewer: each scene starts where its first render is, so turning it on shows the picture it replaces.
 const viewerChoices: ViewerChoice[] = [
@@ -494,9 +477,17 @@ export default async function DesignSystemPage() {
             <h3 className="pt-ds-h3">Voxel art</h3>
             <div className="pt-ds-vox">
               {VOXELS.map((v) => (
-                <figure key={v.name} className={`pt-ds-vox-cell${v.wide ? ' wide' : ''}`}>
-                  <div className="pt-fcard-art">{v.art}</div>
-                  <figcaption><span className="pt-ds-name">{v.name}</span><span className="pt-ds-vox-where">{v.where}</span></figcaption>
+                <figure key={v.id} className={`pt-ds-vox-cell${v.wide ? ' wide' : ''}`}>
+                  {/* the 404 keeps its own bright resting tones (.pt-nf-art), as on the 404 page */}
+                  <div className={v.bright ? 'pt-nf-art' : 'pt-fcard-art'}>{v.art}</div>
+                  <figcaption>
+                    <span className="pt-ds-name">{v.name}</span><span className="pt-ds-vox-where">{v.where}</span>
+                    <span className="pt-ds-acts">
+                      {(['dark', 'light'] as const).map((g) => (
+                        <a key={g} className="pt-ds-chip" href={voxelFile(v.id, g)} download title={`${v.name} for ${g} grounds, ${size(bytes(voxelFile(v.id, g)))}`}>SVG {g}</a>
+                      ))}
+                    </span>
+                  </figcaption>
                 </figure>
               ))}
             </div>
@@ -505,6 +496,8 @@ export default async function DesignSystemPage() {
               <li>A filled, fat-stroked silhouette sits under the faces, so only the outer contour shows. A stroke-only underlay reads as wireframe.</li>
               <li>Three face tints and a brighter accent set, from the <code>--vox-*</code> tokens. Never violet.</li>
               <li>One scale per set: every use-case scene shares one cube size.</li>
+              <li>Each piece brightens one step on hover in its card. The 404 stands alone, so it rests in the bright tones.</li>
+              <li>The SVG files are the same markup with the tones written in: <i>dark</i> for dark grounds, <i>light</i> for light ones.</li>
             </ul>
 
             <h3 className="pt-ds-h3">Scenes</h3>
