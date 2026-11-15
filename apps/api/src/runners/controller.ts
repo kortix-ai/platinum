@@ -1,0 +1,666 @@
+// Runners: the controller. Each queued runner_jobs row gets one runner VM
+// (a sandbox running a single-use just-in-time runner), and each VM is
+// removed once its job is done. A region-leader loop (server.ts): only the
+// leader acts, and it checks leadership again before every step that
+// changes anything outside its own rows.
+//
+// The tables are the truth. A pass reads them and acts; a wake from the
+// webhook (runners/wake.ts) only brings the next pass forward, for the org it
+// names. Every PASS_MS a pass covers every org. Passes never overlap: a wake
+// during one runs another right after it.
+//
+// Demand and supply are counted per pool, the (scope, label) a queued job can
+// get a runner from (runners/github.ts runnerScope): a personal account's
+// repository registers its own runners, an organization's repositories all
+// share the organization's. So a VM is started for a pool's longest-waiting
+// repository and may run any of the pool's jobs.
+//
+// One pass, per org (one org's failure never stops the others):
+//   1. bind     a job GitHub reports in progress or completed on one of our
+//               runner names marks that VM busy with its job, whatever
+//               repository the job is of
+//   2. judge    each live VM against the rules of runners/vm.ts (its sandbox
+//               gone, stuck booting, its job finished, past a time limit,
+//               idle past its TTL), and against whether run-job.sh still runs
+//               (an idle VM, or a busy one whose job we have no record of);
+//               an idle VM in a pool with jobs waiting past QUEUE_LAG_MS is
+//               asked about at GitHub, and is busy if GitHub says so; idle
+//               VMs beyond their pool's queued jobs are surplus (a job
+//               cancelled before pickup, or a repository switched off)
+//   3. reap     what was judged, and finish reaps an earlier pass left
+//   4. sweep    sandboxes carrying one of our runner names that are not the
+//               live sandbox of its row (a create that answered after its
+//               spawn gave up)
+//   5. demand   queued jobs per (repo, label) against VMs that can still take
+//               one, within the org's cap and the process's spawn cap; a label
+//               the org cannot run is recorded once per job instead
+//
+// A spawn writes its row first, so every sandbox and every runner
+// registration it makes is named by a row before it exists:
+//
+//   row (creating, a placeholder sandbox id, the runner's name fixed)
+//   → sandbox create → the row takes the real sandbox id (booting)
+//   → at once: wait for running (running_at) and mint the JIT config
+//     (gh_runner_id) → start run-job.sh, its stdin the config (idle, ready_at)
+//
+// Any failure moves the row to reaping, which deregisters the runner (by id,
+// else by name), deletes every sandbox carrying the runner's name, and ends
+// the row failed. A crash between any two steps leaves a creating or booting
+// row no spawn is working on: past START_GRACE_MS (at once, on a new
+// leader) it is reaped the same way.
+//
+// Sandboxes are made and deleted through the real /v1/sandboxes route,
+// in-process (internalRequest), as the org: quota, credits, placement,
+// metering and audit stay the sandbox layer's. Every sandbox and GitHub call
+// is bounded by a timeout.
+
+import { randomBytes } from 'crypto';
+import { and, desc, eq, gt, inArray, isNull, min, notInArray, sql, count } from 'drizzle-orm';
+import { ulid } from 'ulid';
+import { db } from '../db/client';
+import { sandboxes } from '../db/schema';
+import { orgSpecLimits } from '../config';
+import { internalRequest } from '../compat/core/dispatch';
+import type { AuthCtx } from '../auth';
+import { GitHubError } from '../github/client';
+import { runnerInstallations, runnerJobs, runnerRepos, runnerSpawnFailures, runnerVms } from './schema';
+import { LABEL_PREFIX, parseLabel, unavailable, type Label } from './labels';
+import { deleteRunner, generateJitConfig, runnerByName, runnerScope, scopeKey, type JitConfig, type RunnerScope } from './github';
+import { RUN_JOB, RUNNER_NAME_KEY, WORK_FOLDER, jitStdin, readyRunnerTemplates, runJobProcess, sandboxSpec } from './image';
+import {
+  LIVE_STATES, MAX_SPAWNING, ORG_MAX_RUNNERS, QUEUE_LAG_MS, QUEUE_MAX_MS, RUNNING_TIMEOUT_MS, START_GRACE_MS, UNBOUND_STATES,
+  cooldownMs, endState, isPendingId, pendingId, planSpawns, runnerExit, sourcesOf, surplusOf, verdict, type Demand, type VmState,
+} from './vm';
+import { onRunnerWake } from './wake';
+
+/** How often a pass covers every org. */
+export const PASS_MS = 10_000;
+/** Sandbox calls: a create (it answers once the sandbox has an id, not when it runs), and any other call. */
+const CREATE_TIMEOUT_MS = 60_000;
+const CALL_TIMEOUT_MS = 30_000;
+/** Asking the guest for its process list. */
+const PROCS_TIMEOUT_MS = 10_000;
+/** Attempts at minting a JIT config when GitHub fails in a way it may not repeat (5xx, 429, the network). */
+const JIT_ATTEMPTS = 3;
+/** Reaps and guest checks in flight at once, per org. */
+const IO_CONCURRENCY = 8;
+/** Label refusals recorded per org per pass, and orphan sandboxes deleted. */
+const BATCH = 200;
+
+type Vm = typeof runnerVms.$inferSelect;
+/** A repository of the org: the installation that grants it, and the scope its runners register in. */
+type Repo = { fullName: string; installationId: number | null; enabled: boolean; scope: RunnerScope };
+
+// ── in-process state ───────────────────────────────────────────────────────
+// None of it is truth; all of it is bounded. A fresh process (or a new
+// leader) starts with it empty and loses nothing.
+
+/** Spawns working in this process, by runner name: their rows are theirs, not the pass's. */
+const spawning = new Map<string, Promise<void>>();
+/** Rows whose reap is running in this process, by row key. */
+const reapingHere = new Set<string>();
+/** (org, pool)s whose last spawn failed: when the next may try. */
+const cooldown = new Map<string, { until: number; failures: number }>();
+/** (org, repo, label)s a wake named since the last pass: their spawns say 'webhook'. */
+const woken = new Set<string>();
+const keyOf = (orgId: string, repo: string, label: string) => `${orgId}|${repo}|${label}`;
+/** The runners one (scope, label) of an org shares: an organization's repositories all share one. */
+const poolOf = (scope: RunnerScope, label: string) => `${scopeKey(scope)}|${label}`;
+/** Where a VM's runner is registered: its repository's installation and scope (a repository gone from the org: personal scope, no installation). */
+const placeOf = (vm: Vm, repos: Map<string, Repo>) =>
+  repos.get(vm.repo) ?? { fullName: vm.repo, installationId: null, enabled: false, scope: runnerScope(vm.repo, 'User') };
+
+let isLeader: () => boolean = () => false;
+const leading = () => isLeader();
+class LostLeadership extends Error { constructor() { super('this process is no longer the region leader'); } }
+const stillLeader = () => { if (!leading()) throw new LostLeadership(); };
+
+// ── state writes ───────────────────────────────────────────────────────────
+// Every change of runner_vms.state is one of these: the UPDATE only matches
+// rows in a state that may move to `to` (runners/vm.ts MOVES).
+
+async function move(key: string, to: VmState, set: Partial<typeof runnerVms.$inferInsert> = {}): Promise<boolean> {
+  const rows = await db.update(runnerVms).set({ ...set, state: to })
+    .where(and(eq(runnerVms.sandboxId, key), inArray(runnerVms.state, sourcesOf(to))))
+    .returning({ key: runnerVms.sandboxId });
+  return rows.length > 0;
+}
+
+// ── sandbox calls ──────────────────────────────────────────────────────────
+
+/** The org itself, for its owner: never an operator's powers. */
+const orgAuth = (orgId: string): AuthCtx => ({ orgId, apiKeyId: null, role: 'org', orgRole: 'owner', scopes: ['*'] });
+
+function withTimeout<T>(p: Promise<T>, ms: number, what: string): Promise<T> {
+  let t: ReturnType<typeof setTimeout> | undefined;
+  const timeout = new Promise<never>((_, reject) => { t = setTimeout(() => reject(new Error(`${what} timed out after ${ms / 1000}s`)), ms); });
+  return Promise.race([p, timeout]).finally(() => clearTimeout(t));
+}
+
+const sbx = (orgId: string, method: string, path: string, body?: unknown, ms = CALL_TIMEOUT_MS) =>
+  withTimeout(internalRequest<any>(orgAuth(orgId), method, path, body), ms, `sandbox ${method} ${path.split('/').slice(0, 3).join('/')}`);
+
+const answerOf = (r: { status: number; body: any }) => `${r.status}${r.body?.code ? ` ${r.body.code}` : ''}: ${r.body?.error ?? 'no detail'}`;
+
+/** Every live sandbox of the org that is this VM's: its own, and any carrying its runner's name. */
+async function sandboxesOf(vm: Vm): Promise<string[]> {
+  const mine = sql`${sandboxes.metadata} ->> ${RUNNER_NAME_KEY} = ${vm.runnerName}`;
+  const rows = await db.select({ id: sandboxes.id }).from(sandboxes).where(and(
+    eq(sandboxes.orgId, vm.orgId), isNull(sandboxes.deletedAt),
+    isPendingId(vm.sandboxId) ? mine : sql`(${sandboxes.id} = ${vm.sandboxId} OR ${mine})`,
+  ));
+  return rows.map((r) => r.id);
+}
+
+/** Delete them through the sandbox route. True once none is left (one already gone counts). */
+async function deleteSandboxes(orgId: string, ids: string[]): Promise<boolean> {
+  let ok = true;
+  for (const id of ids) {
+    try {
+      const r = await sbx(orgId, 'DELETE', `/${id}`);
+      if (r.status >= 400 && r.status !== 404) { ok = false; console.warn(`[runners] delete ${id} refused: ${answerOf(r)}`); }
+    } catch (e: any) { ok = false; console.warn(`[runners] delete ${id}: ${e?.message ?? e}`); }
+  }
+  return ok;
+}
+
+async function waitRunning(sandboxId: string, stop: { why?: string }): Promise<void> {
+  const t0 = Date.now();
+  for (;;) {
+    if (stop.why) throw new Error(`stopped waiting for the sandbox: ${stop.why}`);
+    const [s] = await db.select({ state: sandboxes.state, deletedAt: sandboxes.deletedAt }).from(sandboxes)
+      .where(eq(sandboxes.id, sandboxId)).limit(1);
+    if (!s || s.deletedAt || s.state === 'deleted') throw new Error('the sandbox was deleted before it ran');
+    if (s.state === 'running') return;
+    if (s.state === 'failed-start') throw new Error('the sandbox failed to start');
+    if (Date.now() - t0 > RUNNING_TIMEOUT_MS) throw new Error(`the sandbox was still ${s.state} after ${RUNNING_TIMEOUT_MS / 1000}s`);
+    // Every 500 ms for a typical boot, then every second for a cold host's long first one.
+    await Bun.sleep(Date.now() - t0 < 30_000 ? 500 : 1000);
+  }
+}
+
+/** Why run-job.sh is not running in this VM, or null when it runs (or the guest cannot say). */
+async function runnerStopped(vm: Vm): Promise<string | null> {
+  try {
+    const r = await sbx(vm.orgId, 'GET', `/${vm.sandboxId}/processes`, undefined, PROCS_TIMEOUT_MS);
+    if (r.status >= 400 || !Array.isArray(r.body?.procs)) return null;
+    return runnerExit(r.body.procs, RUN_JOB);
+  } catch { return null; }
+}
+
+// ── GitHub ─────────────────────────────────────────────────────────────────
+
+const transient = (e: unknown) => e instanceof GitHubError ? e.status === 429 || e.status >= 500 : !(e instanceof Error && e.message.startsWith('GitHub answered'));
+
+async function mintJit(installationId: number, scope: RunnerScope, vm: Vm, onAttempt: (n: number) => void): Promise<JitConfig> {
+  for (let attempt = 1; ; attempt++) {
+    onAttempt(attempt);
+    try { return await generateJitConfig(installationId, scope, vm.runnerName, vm.label, WORK_FOLDER); }
+    catch (e) {
+      if (!transient(e) || attempt >= JIT_ATTEMPTS) throw e;
+      await Bun.sleep(1000 * 2 ** (attempt - 1));
+    }
+  }
+}
+
+/**
+ * Remove the VM's runner registration. 'gone': there is none now (removed,
+ * never made, or GitHub will not let us ask: the installation is suspended or
+ * gone, and an offline runner can take no job). 'busy': GitHub refused, the
+ * runner is running a job. 'retry': GitHub could not answer; ask again later.
+ */
+async function deregister(place: Repo, vm: Vm): Promise<'gone' | 'busy' | 'retry'> {
+  const { installationId, scope } = place;
+  if (installationId === null || isPendingId(vm.sandboxId)) return 'gone';
+  try {
+    const id = vm.ghRunnerId ?? (await runnerByName(installationId, scope, vm.runnerName))?.id ?? null;
+    if (id !== null) await deleteRunner(installationId, scope, id);
+    return 'gone';
+  } catch (e) {
+    if (e instanceof GitHubError && e.status === 422) return 'busy';
+    if (e instanceof GitHubError && [401, 403, 404].includes(e.status)) return 'gone';
+    console.warn(`[runners] deregister ${vm.runnerName}: ${(e as Error)?.message ?? e}`);
+    return 'retry';
+  }
+}
+
+// ── reaping ────────────────────────────────────────────────────────────────
+
+/**
+ * Take a live VM down for `reason`. An idle one is deregistered before it is
+ * claimed, so GitHub cannot hand it a job while it goes; if GitHub says it
+ * just took one, it stays. True when the VM is gone and its row closed.
+ */
+async function reap(vm: Vm, reason: string, repos: Map<string, Repo>): Promise<boolean> {
+  if (vm.state === 'idle') {
+    const d = await deregister(placeOf(vm, repos), vm);
+    // GitHub just gave it a job (of any repository its scope serves): it is busy, not going.
+    if (d === 'busy') await markBusy(vm);
+    if (d !== 'gone') return false;
+  }
+  if (!await move(vm.sandboxId, 'reaping', { reason })) return false;
+  return finishReap({ ...vm, state: 'reaping', reason }, repos);
+}
+
+/**
+ * The reap of a row in 'reaping': deregister, delete its sandboxes, close the
+ * row. Each step is safe to repeat; one that fails leaves the row reaping for
+ * the next pass. A runner GitHub says is busy is not waited for: the VM goes
+ * anyway, and its registration with it once the job ends.
+ */
+async function finishReap(vm: Vm, repos: Map<string, Repo>): Promise<boolean> {
+  if (reapingHere.has(vm.sandboxId)) return false;
+  reapingHere.add(vm.sandboxId);
+  try {
+    if (await deregister(placeOf(vm, repos), vm) === 'retry') return false;
+    if (!await deleteSandboxes(vm.orgId, await sandboxesOf(vm))) return false;
+    const reason = vm.reason ?? 'reaped';
+    const closed = await move(vm.sandboxId, endState(reason), { finishedAt: new Date() });
+    if (closed) console.log(`[runners] ${vm.runnerName} (${vm.repo} ${vm.label}) gone: ${reason}`);
+    return closed;
+  } finally {
+    reapingHere.delete(vm.sandboxId);
+  }
+}
+
+// ── spawning ───────────────────────────────────────────────────────────────
+
+/** Write the row, then start the spawn in the background. */
+async function startSpawn(orgId: string, repo: Repo, l: Label, templateId: string, decidedAt: Date): Promise<void> {
+  const runnerName = `${LABEL_PREFIX}-${randomBytes(8).toString('hex')}`;
+  const why = woken.has(keyOf(orgId, repo.fullName, l.label)) ? 'webhook' : 'pass';
+  const [vm] = await db.insert(runnerVms).values({
+    sandboxId: pendingId(runnerName), orgId, repo: repo.fullName, label: l.label, runnerName, state: 'creating',
+    decidedAt, createRequestedAt: new Date(), spawnWhy: why,
+  }).returning();
+  const p = spawn(vm!, l, templateId, repo).finally(() => spawning.delete(runnerName));
+  spawning.set(runnerName, p);
+}
+
+async function spawn(row: Vm, l: Label, templateId: string, repo: Repo): Promise<void> {
+  let vm = row;
+  let step = 'create';
+  let attempts = 1;
+  let sandboxId: string | null = null;
+  try {
+    stillLeader();
+    const res = await sbx(vm.orgId, 'POST', '/', sandboxSpec(templateId, l, vm.runnerName, vm.repo), CREATE_TIMEOUT_MS);
+    sandboxId = typeof res.body?.id === 'string' ? res.body.id : null;
+    if (res.status >= 400 || !sandboxId) throw new Error(`the sandbox create answered ${answerOf(res)}`);
+    if (!await move(vm.sandboxId, 'booting', { sandboxId })) throw new Error('the runner was reaped while its sandbox was being made');
+    vm = { ...vm, sandboxId, state: 'booting' };
+    const id = sandboxId;
+
+    // The sandbox boots while the runner is registered: the JIT runner stays
+    // offline (so GitHub gives it no job) until run-job.sh starts it.
+    step = 'register';
+    if (repo.installationId === null) throw new Error(`${vm.repo} is no longer granted to a linked installation`);
+    const stop: { why?: string } = {};
+    const booted = waitRunning(id, stop).then(() => db.update(runnerVms).set({ runningAt: new Date() }).where(eq(runnerVms.sandboxId, id)));
+    const minted = (async () => {
+      stillLeader();
+      const jit = await mintJit(repo.installationId!, repo.scope, vm, (n) => { attempts = n; });
+      vm = { ...vm, ghRunnerId: jit.runner.id };
+      // Known at once, so any failure after this deregisters it by id.
+      await db.update(runnerVms).set({ ghRunnerId: jit.runner.id }).where(eq(runnerVms.sandboxId, id));
+      return jit;
+    })();
+    let jit: JitConfig;
+    try {
+      [, jit] = await Promise.all([booted, minted]);
+    } catch (e) {
+      // Whichever failed first, the other settles before the cleanup, so a
+      // registration still being minted is known (and deleted) by then.
+      stop.why = String((e as Error)?.message ?? e).slice(0, 100);
+      const [b, m] = await Promise.allSettled([booted, minted]);
+      step = m.status === 'rejected' && m.reason === e ? 'register' : b.status === 'rejected' && b.reason === e ? 'boot' : step;
+      throw e;
+    }
+
+    step = 'start';
+    attempts = 1;
+    stillLeader();
+    // Not retried: a second start is a second runner process.
+    const proc = await sbx(vm.orgId, 'POST', `/${id}/processes`, runJobProcess);
+    const handle = proc.body?.handle;
+    if (proc.status >= 400 || typeof handle !== 'string') throw new Error(`starting ${RUN_JOB} answered ${answerOf(proc)}`);
+    const fed = await sbx(vm.orgId, 'POST', `/${id}/processes/${encodeURIComponent(handle)}/stdin`, jitStdin(jit.encoded_jit_config));
+    if (fed.status >= 400) throw new Error(`writing the JIT config to ${RUN_JOB} answered ${answerOf(fed)}`);
+    // Bound to a job already (one fast enough to beat this write): it stays busy.
+    await db.update(runnerVms).set({ readyAt: new Date() }).where(eq(runnerVms.sandboxId, id));
+    await move(id, 'idle');
+    cooldown.delete(`${vm.orgId}|${poolOf(repo.scope, vm.label)}`);
+  } catch (e) {
+    const reason = `${step}: ${String((e as Error)?.message ?? e).slice(0, 300)}`;
+    await failSpawn(vm, sandboxId, attempts, reason, repo).catch((err) => console.warn(`[runners] spawn cleanup ${vm.runnerName}: ${err?.message ?? err}`));
+  }
+}
+
+/** Record the failure, cool the (repo, label) down, and reap whatever the spawn made. */
+async function failSpawn(vm: Vm, sandboxId: string | null, attempts: number, reason: string, repo: Repo): Promise<void> {
+  const k = `${vm.orgId}|${poolOf(repo.scope, vm.label)}`;
+  const failures = (cooldown.get(k)?.failures ?? 0) + 1;
+  cooldown.set(k, { until: Date.now() + cooldownMs(failures), failures });
+  console.warn(`[runners] spawn of ${vm.runnerName} (${vm.repo} ${vm.label}) failed: ${reason}`);
+  // The record is for people; the cleanup below runs whether or not it could be written.
+  await db.insert(runnerSpawnFailures).values({
+    id: `rsf_${ulid()}`, orgId: vm.orgId, repo: vm.repo, label: vm.label, sandboxId, attempts, reason,
+  }).catch((e) => console.warn(`[runners] recording the spawn failure of ${vm.runnerName}: ${e?.message ?? e}`));
+  await move(vm.sandboxId, 'reaping', { reason: `spawn failed: ${reason}`.slice(0, 500) });
+  const [row] = await db.select().from(runnerVms).where(eq(runnerVms.runnerName, vm.runnerName)).limit(1);
+  const repos = new Map([[repo.fullName, repo]]);
+  if (row?.state === 'reaping') await finishReap(row, repos);
+  // Closed by someone else first (a new leader): what this spawn made after that is still its own to remove.
+  else if (sandboxId) await deleteSandboxes(vm.orgId, [sandboxId]);
+}
+
+// ── one org ────────────────────────────────────────────────────────────────
+
+async function orgRepos(orgId: string): Promise<Map<string, Repo>> {
+  const rows = await db.select({
+    fullName: runnerRepos.fullName, installationId: runnerRepos.installationId, enabled: runnerRepos.enabled,
+    ownerType: runnerRepos.ownerType, suspendedAt: runnerInstallations.suspendedAt,
+  })
+    .from(runnerRepos).leftJoin(runnerInstallations, eq(runnerInstallations.installationId, runnerRepos.installationId))
+    .where(eq(runnerRepos.orgId, orgId));
+  return new Map(rows.map((r) => [r.fullName, {
+    fullName: r.fullName, installationId: r.installationId, enabled: r.enabled && r.installationId !== null && !r.suspendedAt,
+    scope: runnerScope(r.fullName, r.ownerType),
+  }]));
+}
+
+/**
+ * A job GitHub reports in progress or completed on one of our runners: that
+ * VM is busy with it. By runner name alone, whatever repository the job is
+ * of: an organization's runner takes any of its repositories' jobs, and a VM
+ * already seen busy with a job not yet recorded takes the job once it is.
+ */
+async function bindJobs(orgId: string): Promise<void> {
+  const from = sql.join([...sourcesOf('busy'), 'busy'].map((s) => sql`${s}`), sql`, `);
+  await db.execute(sql`
+    UPDATE ${runnerVms} AS v SET state = 'busy', job_id = j.id, busy_at = COALESCE(v.busy_at, j.started_at, now())
+    FROM ${runnerJobs} AS j
+    WHERE v.org_id = ${orgId} AND v.state IN (${from}) AND v.job_id IS NULL
+      AND j.org_id = v.org_id AND j.runner_name = v.runner_name AND j.status IN ('in_progress', 'completed')`);
+}
+
+/** GitHub says the VM's runner is running a job we have no record of (one of a repository the org does not serve): busy, job unknown. */
+async function markBusy(vm: Vm): Promise<void> {
+  if (await move(vm.sandboxId, 'busy', { busyAt: new Date() })) console.log(`[runners] ${vm.runnerName} took a job not recorded here: busy`);
+}
+
+/** Whether GitHub has given the VM's runner a job; null when it cannot say. */
+async function busyAtGitHub(vm: Vm, place: Repo): Promise<boolean | null> {
+  if (place.installationId === null) return null;
+  try { return (await runnerByName(place.installationId, place.scope, vm.runnerName))?.busy === true; }
+  catch { return null; }
+}
+
+/** Queued jobs per (repo, label) of the org's enabled repositories, young enough to still be waiting. */
+async function queuedDemand(orgId: string, enabled: string[], now: number) {
+  if (!enabled.length) return [];
+  return db.select({ repo: runnerJobs.repo, label: runnerJobs.label, n: count(), oldest: min(runnerJobs.createdAt) })
+    .from(runnerJobs).where(and(
+      eq(runnerJobs.orgId, orgId), eq(runnerJobs.status, 'queued'), inArray(runnerJobs.repo, enabled),
+      gt(runnerJobs.createdAt, new Date(now - QUEUE_MAX_MS)),
+    )).groupBy(runnerJobs.repo, runnerJobs.label);
+}
+
+/** Record, once per job, why the org's queued jobs of these labels get no machine. */
+async function recordRefusals(orgId: string, enabled: string[], refused: Map<string, string>, now: number): Promise<void> {
+  if (!refused.size || !enabled.length) return;
+  const jobs = await db.select({ id: runnerJobs.id, repo: runnerJobs.repo, label: runnerJobs.label }).from(runnerJobs).where(and(
+    eq(runnerJobs.orgId, orgId), eq(runnerJobs.status, 'queued'), inArray(runnerJobs.repo, enabled),
+    inArray(runnerJobs.label, [...refused.keys()]), gt(runnerJobs.createdAt, new Date(now - QUEUE_MAX_MS)),
+    sql`NOT EXISTS (SELECT 1 FROM ${runnerSpawnFailures} f WHERE f.org_id = ${runnerJobs.orgId} AND f.job_id = ${runnerJobs.id})`,
+  )).limit(BATCH);
+  if (!jobs.length) return;
+  await db.insert(runnerSpawnFailures).values(jobs.map((j) => ({
+    id: `rsf_${ulid()}`, orgId, repo: j.repo, label: j.label, attempts: 0, reason: refused.get(j.label)!, jobId: j.id,
+  })));
+}
+
+/** Sandboxes carrying one of the org's runner names that are not the live sandbox of its row. */
+async function sweepOrphans(orgId: string): Promise<void> {
+  const name = sql`${sandboxes.metadata} ->> ${RUNNER_NAME_KEY}`;
+  const live = sql.join(LIVE_STATES.map((s) => sql`${s}`), sql`, `);
+  const rows = await db.select({ id: sandboxes.id, name: sql<string>`${name}` }).from(sandboxes).where(and(
+    eq(sandboxes.orgId, orgId), isNull(sandboxes.deletedAt), sql`${name} IS NOT NULL`,
+    sql`${sandboxes.createdAt} < ${new Date(Date.now() - START_GRACE_MS).toISOString()}::timestamptz`,
+    sql`EXISTS (SELECT 1 FROM ${runnerVms} v WHERE v.org_id = ${orgId} AND v.runner_name = ${name})`,
+    sql`NOT EXISTS (SELECT 1 FROM ${runnerVms} v WHERE v.sandbox_id = ${sandboxes.id} AND v.state IN (${live}))`,
+  )).limit(BATCH);
+  for (const r of rows) {
+    if (spawning.has(r.name)) continue;
+    if (await deleteSandboxes(orgId, [r.id])) console.log(`[runners] orphan sandbox ${r.id} (${r.name}) deleted`);
+  }
+}
+
+async function eachLimit<T>(items: T[], limit: number, fn: (t: T) => Promise<unknown>): Promise<void> {
+  let i = 0;
+  await Promise.all(Array.from({ length: Math.min(limit, items.length) }, async () => {
+    while (i < items.length) {
+      const item = items[i++]!;
+      try { await fn(item); } catch (e: any) { console.warn(`[runners] ${e?.message ?? e}`); }
+    }
+  }));
+}
+
+async function passOrg(orgId: string, templatesReady: Map<string, string>, now: number): Promise<void> {
+  const repos = await orgRepos(orgId);
+  await bindJobs(orgId);
+  const rows = await db.select({ vm: runnerVms, sandbox: sandboxes.state, sandboxDeleted: sandboxes.deletedAt, job: runnerJobs.status })
+    .from(runnerVms)
+    .leftJoin(sandboxes, eq(sandboxes.id, runnerVms.sandboxId))
+    .leftJoin(runnerJobs, and(eq(runnerJobs.orgId, runnerVms.orgId), eq(runnerJobs.id, runnerVms.jobId)))
+    .where(and(eq(runnerVms.orgId, orgId), inArray(runnerVms.state, LIVE_STATES)))
+    .orderBy(desc(runnerVms.createdAt));
+  // Demand and supply are counted per pool: the (scope, label) whose runners a
+  // queued job can get. A personal account's repository is its own scope; an
+  // organization's repositories share one.
+  const poolOfVm = (vm: Vm) => poolOf(placeOf(vm, repos).scope, vm.label);
+  const enabled = [...repos.values()].filter((r) => r.enabled);
+  const queued = await queuedDemand(orgId, enabled.map((r) => r.fullName), now);
+  const pools = new Map<string, { label: string; n: number; oldest: number; waiting: Array<{ repo: string; n: number; oldest: number }> }>();
+  for (const q of queued) {
+    const k = poolOf(repos.get(q.repo)!.scope, q.label);
+    const oldest = q.oldest?.getTime() ?? now;
+    const p = pools.get(k) ?? { label: q.label, n: 0, oldest, waiting: [] };
+    p.n += q.n;
+    p.oldest = Math.min(p.oldest, oldest);
+    p.waiting.push({ repo: q.repo, n: q.n, oldest });
+    pools.set(k, p);
+  }
+  /**
+   * The repositories the next `n` spawns of a pool are for (their rows'
+   * repo): its waiting jobs' repositories, the longest-waiting first, past
+   * the `covered` jobs its unbound VMs already answer for.
+   */
+  const spawnRepos = (k: string, covered: number, n: number): string[] => {
+    const line = pools.get(k)!.waiting.sort((a, b) => a.oldest - b.oldest).flatMap((w) => Array<string>(w.n).fill(w.repo));
+    return line.slice(covered, covered + n);
+  };
+
+  // 2. judge
+  const doomed = new Map<string, { vm: Vm; reason: string }>();
+  const leftover: Vm[] = [];
+  for (const r of rows) {
+    const vm = r.vm;
+    if (vm.state === 'reaping') { leftover.push(vm); continue; }
+    const why = verdict({
+      state: vm.state as VmState, createdAt: vm.createdAt.getTime(), readyAt: vm.readyAt?.getTime() ?? null,
+      busyAt: vm.busyAt?.getTime() ?? null, sandbox: r.sandbox && !r.sandboxDeleted ? r.sandbox : null,
+      jobStatus: r.job, spawning: spawning.has(vm.runnerName),
+    }, now);
+    if (why) doomed.set(vm.sandboxId, { vm, reason: why });
+  }
+  // Ready a while in a pool with jobs waiting, and still idle here: GitHub may
+  // have given it a job we never hear of. Busy at GitHub, it is busy here.
+  const waitingIdle = rows.map((r) => r.vm).filter((vm) => vm.state === 'idle' && !doomed.has(vm.sandboxId)
+    && now - (vm.readyAt?.getTime() ?? now) > QUEUE_LAG_MS && (pools.get(poolOfVm(vm))?.n ?? 0) > 0);
+  const tookUnknown = new Set<string>();
+  await eachLimit(waitingIdle, IO_CONCURRENCY, async (vm) => {
+    if (await busyAtGitHub(vm, placeOf(vm, repos))) { await markBusy(vm); tookUnknown.add(vm.sandboxId); }
+  });
+  // run-job.sh is what ends a VM no job record will: an idle one's, and a busy one's with a job we do not know.
+  const watched = rows.map((r) => r.vm).filter((vm) => !doomed.has(vm.sandboxId)
+    && (vm.state === 'idle' || (vm.state === 'busy' && vm.jobId === null)));
+  await eachLimit(watched, IO_CONCURRENCY, async (vm) => {
+    const why = await runnerStopped(vm);
+    if (why) doomed.set(vm.sandboxId, { vm: tookUnknown.has(vm.sandboxId) ? { ...vm, state: 'busy' } : vm, reason: why });
+  });
+
+  const unbound = new Map<string, Vm[]>();
+  for (const { vm } of rows) {
+    if (!UNBOUND_STATES.includes(vm.state as VmState) || doomed.has(vm.sandboxId) || tookUnknown.has(vm.sandboxId)) continue;
+    const k = poolOfVm(vm);
+    unbound.set(k, [...(unbound.get(k) ?? []), vm]);
+  }
+  for (const [k, vms] of unbound) {
+    let extra = surplusOf(pools.get(k)?.n ?? 0, vms.length);
+    for (const vm of vms) {           // newest first
+      if (extra <= 0) break;
+      if (vm.state !== 'idle') continue;
+      doomed.set(vm.sandboxId, { vm, reason: repos.get(vm.repo)?.enabled ? 'job cancelled before pickup' : 'repository disabled' });
+      unbound.set(k, unbound.get(k)!.filter((x) => x !== vm));
+      extra--;
+    }
+  }
+
+  // 3. reap
+  let gone = 0;
+  await eachLimit([...doomed.values()], IO_CONCURRENCY, async ({ vm, reason }) => { if (await reap(vm, reason, repos)) gone++; });
+  await eachLimit(leftover.filter((vm) => !reapingHere.has(vm.sandboxId)), IO_CONCURRENCY, async (vm) => { if (await finishReap(vm, repos)) gone++; });
+
+  // 4. sweep
+  await sweepOrphans(orgId);
+
+  // 5. demand
+  if (!leading()) return;
+  const limits = orgSpecLimits(orgId);
+  const refused = new Map<string, string>();
+  const demand: Demand[] = [];
+  for (const [k, p] of pools) {
+    const l = parseLabel(p.label);
+    if (!l) continue;
+    const why = unavailable(l, limits, templatesReady.has(l.image));
+    if (why) { refused.set(p.label, why); continue; }
+    if ((cooldown.get(`${orgId}|${k}`)?.until ?? 0) > now) continue;
+    demand.push({ pool: k, label: p.label, queued: p.n, unbound: unbound.get(k)?.length ?? 0, oldestQueuedAt: p.oldest });
+  }
+  await recordRefusals(orgId, enabled.map((r) => r.fullName), refused, now);
+  const plan = planSpawns(demand, rows.length - gone, MAX_SPAWNING - spawning.size, ORG_MAX_RUNNERS);
+  const decidedAt = new Date(now);
+  for (const p of plan) {
+    const l = parseLabel(p.label)!;
+    for (const repo of spawnRepos(p.pool, unbound.get(p.pool)?.length ?? 0, p.n)) {
+      await startSpawn(orgId, repos.get(repo)!, l, templatesReady.get(l.image)!, decidedAt);
+    }
+  }
+}
+
+// ── the loop ───────────────────────────────────────────────────────────────
+
+/** Orgs with runner rows to look after: every org that has (or had) a runner repository. */
+async function orgsToVisit(): Promise<string[]> {
+  const rows = await db.selectDistinct({ orgId: runnerRepos.orgId }).from(runnerRepos);
+  return rows.map((r) => r.orgId);
+}
+
+/**
+ * A new leader: whatever a previous one was spawning is assumed dead. Its
+ * creating and booting rows (none of this process's own spawns) go to
+ * reaping, which the pass then finishes.
+ */
+async function recover(): Promise<void> {
+  const from: VmState[] = ['creating', 'booting'];
+  if (!from.every((s) => sourcesOf('reaping').includes(s))) throw new Error('runner_vms: creating/booting may not move to reaping');
+  const mine = [...spawning.keys()];
+  const n = await db.update(runnerVms).set({ state: 'reaping', reason: 'spawn interrupted' })
+    .where(and(inArray(runnerVms.state, from), mine.length ? notInArray(runnerVms.runnerName, mine) : undefined))
+    .returning({ key: runnerVms.sandboxId });
+  if (n.length) console.log(`[runners] leader start: ${n.length} interrupted spawn(s) to reap`);
+}
+
+async function pass(orgs: string[]): Promise<void> {
+  if (!orgs.length) return;
+  const templatesReady = await readyRunnerTemplates();
+  const now = Date.now();
+  for (const orgId of orgs) {
+    if (!leading()) return;
+    try { await passOrg(orgId, templatesReady, now); }
+    catch (e: any) { console.warn(`[runners] pass for ${orgId} failed: ${e?.message ?? e}`); }
+  }
+  woken.clear();
+  for (const [k, c] of cooldown) if (c.until < now - 10 * 60_000) cooldown.delete(k);
+}
+
+let started = false;
+let running: Promise<void> | null = null;
+let again = false;
+let ledLastPass = false;
+let fullDue = true;
+const wokenOrgs = new Set<string>();
+
+async function drive(): Promise<void> {
+  do {
+    again = false;
+    try {
+      if (!ledLastPass) { await recover(); ledLastPass = true; fullDue = true; }
+      const full = fullDue;
+      fullDue = false;
+      const orgs = full ? await orgsToVisit() : [...wokenOrgs];
+      wokenOrgs.clear();
+      await pass(orgs);
+    } catch (e: any) {
+      console.warn(`[runners] controller pass failed: ${e?.message ?? e}`);
+    }
+  } while (again && leading());
+}
+
+/** Run a pass now, or right after the one in flight. Only the leader runs. */
+function kick(): void {
+  if (!leading()) { ledLastPass = false; return; }
+  if (running) { again = true; return; }
+  running = drive().finally(() => { running = null; });
+}
+
+/**
+ * The controller, on the region leader: a pass every PASS_MS, and one as soon
+ * as the webhook records a newly queued job.
+ */
+export function startRunnerController(leader: () => boolean): void {
+  if (started) return;
+  started = true;
+  isLeader = leader;
+  onRunnerWake((j) => {
+    // A follower records the job and keeps nothing: the leader's pass finds the row.
+    if (!leading()) return;
+    if (j.status === 'queued') woken.add(keyOf(j.orgId, j.repo, j.label));
+    wokenOrgs.add(j.orgId);
+    kick();
+  });
+  setInterval(() => { fullDue = true; kick(); }, PASS_MS).unref?.();
+}
+
+// ── test hooks ─────────────────────────────────────────────────────────────
+
+/** One full pass, awaited (after any in flight), as the leader `leader` says. */
+export async function passNow(leader: () => boolean = () => true): Promise<void> {
+  if (!started) isLeader = leader;
+  while (running) await running;
+  fullDue = true;
+  kick();
+  if (running) await running;
+}
+
+/** Resolves once every spawn started so far is done. */
+export async function spawnsSettled(): Promise<void> {
+  while (spawning.size) await Promise.allSettled([...spawning.values()]);
+}
+
+/** Forget all in-process state, as a fresh process would. */
+export function resetRunnerController(): void {
+  spawning.clear(); reapingHere.clear(); cooldown.clear(); woken.clear(); wokenOrgs.clear();
+  ledLastPass = false; fullDue = true;
+}

@@ -1,0 +1,368 @@
+// The runner controller against real Postgres: a queued job's VM from spawn
+// to removal, a spawn that fails after its runner registered, a VM whose
+// sandbox vanished, the per-org cap, an organization's shared runners, and a
+// runner taken by a job of a repository the org does not serve. GitHub is faked at fetch; the
+// sandbox layer at its one entry point (internalRequest), where a create
+// lands a sandbox row and a delete tombstones it, as the real route does.
+// The runner tables, the passes, the state machine and the reaps are real.
+//
+// Installs a module mock: run in its own process.
+
+import { expect, beforeAll, afterAll, beforeEach, mock } from 'bun:test';
+import { generateKeyPairSync } from 'crypto';
+import { dbTest, intPg, DB_READY } from '../test/integration';
+import { makeOrg, makeTemplate, makeSandbox, cleanupOrg } from '../test/factories';
+import { RUN_JOB, RUNNER_TEMPLATES } from './image';
+
+const pg = intPg();
+const INST = 7201;
+const LABEL = 'platinum-2vcpu-ubuntu-2404';
+
+// ── the sandbox layer ──────────────────────────────────────────────────────
+type Call = { method: string; path: string; body?: any };
+const calls: Call[] = [];
+const stdin = new Map<string, string>();                  // sandbox id → what run-job.sh was fed
+let refuseStdin = false;
+const exited = new Set<string>();                          // sandbox ids whose run-job.sh has exited 0
+
+mock.module('../compat/core/dispatch', () => ({
+  internalRequestRaw: async () => { throw new Error('unused'); },
+  internalRequest: async (auth: any, method: string, path: string, body?: any) => {
+    calls.push({ method, path, body });
+    const id = path.split('/')[1] ?? '';
+    if (method === 'POST' && path === '/') {
+      const sid = await makeSandbox(pg, { orgId: auth.orgId, templateId: body.template }, { state: 'running' });
+      await pg`UPDATE sandboxes SET metadata = ${pg.json(body.metadata)} WHERE id = ${sid}`;
+      return { status: 201, body: { id: sid, state: 'provisioning' } };
+    }
+    if (method === 'DELETE' && path === `/${id}`) {
+      const r = await pg`UPDATE sandboxes SET state = 'deleted', deleted_at = now() WHERE id = ${id} AND deleted_at IS NULL RETURNING id`;
+      return r.length ? { status: 200, body: { ok: true } } : { status: 404, body: { code: 'not_found' } };
+    }
+    if (method === 'POST' && path === `/${id}/processes`) return { status: 201, body: { handle: `h-${id}`, pid: 7 } };
+    if (method === 'POST' && path.endsWith('/stdin')) {
+      if (refuseStdin) return { status: 502, body: { error: 'guest unreachable', code: 'guest_unreachable' } };
+      stdin.set(id, body.data);
+      return { status: 200, body: { written: body.data.length, closed: true } };
+    }
+    if (method === 'GET' && path === `/${id}/processes`) return { status: 200, body: { procs: [{ cmd: [RUN_JOB], running: !exited.has(id), exit_code: 0 }] } };
+    return { status: 404, body: { error: 'not faked', code: 'not_found' } };
+  },
+}));
+
+// ── GitHub ─────────────────────────────────────────────────────────────────
+// Runners register at the organization (orgs/acme) or at one repository
+// (repos/acme/<name>); each registration remembers where.
+const registered = new Map<number, { name: string; at: string }>();
+const busyAtGitHub = new Set<string>();                    // runner names GitHub says are running a job
+let nextRunner = 1;
+const json = (body: unknown, status = 200) => new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json' } });
+const realFetch = globalThis.fetch;
+async function fakeGitHub(input: any, init?: RequestInit): Promise<Response> {
+  const url = new URL(typeof input === 'string' ? input : input.url);
+  if (url.host !== 'api.github.com') return realFetch(input, init);
+  const p = url.pathname;
+  const method = init?.method ?? 'GET';
+  let m: RegExpExecArray | null;
+  if ((m = /^\/app\/installations\/(\d+)\/access_tokens$/.exec(p))) {
+    return json({ token: `ghs_${m[1]}`, expires_at: new Date(Date.now() + 3600_000).toISOString() }, 201);
+  }
+  if (!(m = /^\/(orgs\/acme|repos\/acme\/[a-z]+)\/actions\/runners(?:\/(generate-jitconfig|\d+))?$/.exec(p))) {
+    return json({ message: `not faked: ${method} ${p}` }, 404);
+  }
+  const [, at, rest] = m;
+  if (rest === 'generate-jitconfig' && method === 'POST') {
+    const b = JSON.parse(String(init?.body));
+    const id = nextRunner++;
+    registered.set(id, { name: b.name, at: at! });
+    return json({ runner: { id, name: b.name, labels: b.labels }, encoded_jit_config: `jit-for-${b.name}` }, 201);
+  }
+  if (!rest && method === 'GET') {
+    const name = url.searchParams.get('name');
+    return json({ runners: [...registered].filter(([, r]) => r.at === at && r.name === name).map(([id, r]) => ({ id, name: r.name, busy: busyAtGitHub.has(r.name) })) });
+  }
+  if (rest && method === 'DELETE') {
+    const r = registered.get(Number(rest));
+    if (!r || r.at !== at) return json({ message: 'Not Found' }, 404);
+    if (busyAtGitHub.has(r.name)) return json({ message: 'Runner is busy' }, 422);
+    registered.delete(Number(rest));
+    return new Response(null, { status: 204 });
+  }
+  return json({ message: `not faked: ${method} ${p}` }, 404);
+}
+const names = () => [...registered.values()].map((r) => r.name);
+
+const { passNow, spawnsSettled, resetRunnerController } = await import('./controller');
+const { K, loadConfig, setConfig } = await import('../config');
+const { resetRunnerTokens } = await import('./github');
+const { handleDelivery } = await import('./webhooks');
+
+const LIMIT_KEYS = [K.ORG_MAX_CPU, K.ORG_MAX_RAM_MB, K.ORG_MAX_DISK_GB];
+async function configure(on: boolean) {
+  const { privateKey } = generateKeyPairSync('rsa', { modulusLength: 2048, privateKeyEncoding: { type: 'pkcs8', format: 'pem' }, publicKeyEncoding: { type: 'spki', format: 'pem' } });
+  await setConfig(K.RUNNERS_GITHUB_APP_ID, on ? 'Iv23controllertest' : '', 'controller.int.test');
+  await setConfig(K.RUNNERS_GITHUB_APP_PRIVATE_KEY, on ? privateKey : '', 'controller.int.test');
+  // A 2-vCPU runner needs 8 GB and 30 GB: past the free tier's per-machine caps.
+  const limits = on ? [8, 32768, 100] : [2, 2048, 10];
+  for (const [i, k] of LIMIT_KEYS.entries()) await setConfig(k, limits[i], 'controller.int.test');
+  await loadConfig();
+  resetRunnerTokens();
+}
+
+let org = '';
+let templateId = '';
+let jobId = 1000;
+
+async function queue(n = 1, repo = 'acme/api'): Promise<number[]> {
+  const ids: number[] = [];
+  for (let i = 0; i < n; i++) {
+    const id = ++jobId;
+    await pg`INSERT INTO runner_jobs (org_id, id, run_id, repo, name, label, status, created_at, seen_at, seen_via)
+             VALUES (${org}, ${id}, 500, ${repo}, 'test', ${LABEL}, 'queued', now(), now(), 'webhook')`;
+    ids.push(id);
+  }
+  return ids;
+}
+const setJob = (id: number, status: string, runner: string | null) =>
+  pg`UPDATE runner_jobs SET status = ${status}, runner_name = ${runner}, started_at = now() WHERE org_id = ${org} AND id = ${id}`;
+const vms = () => pg`SELECT * FROM runner_vms WHERE org_id = ${org} ORDER BY created_at`;
+const sandboxRow = async (id: string) => (await pg`SELECT state, deleted_at FROM sandboxes WHERE id = ${id}`)[0];
+async function pass() { await passNow(); await spawnsSettled(); }
+
+beforeAll(async () => {
+  if (!DB_READY) return;
+  globalThis.fetch = fakeGitHub as typeof fetch;
+  await configure(true);
+  org = await makeOrg(pg);
+  templateId = await makeTemplate(pg);
+  await pg`UPDATE templates SET name = ${RUNNER_TEMPLATES['2404']!}, org_id = NULL WHERE id = ${templateId}`;
+  await pg`INSERT INTO runner_installations (installation_id, org_id, account_login, account_id, link_method) VALUES (${INST}, ${org}, 'acme', 900, 'verified')`;
+});
+/** acme/api and acme/web enabled, acme/off switched off; all a personal account's unless `ownerType` says otherwise. */
+async function seedRepos(ownerType = 'User') {
+  await pg`DELETE FROM runner_repos WHERE org_id = ${org}`;
+  await pg`INSERT INTO runner_repos (org_id, full_name, repo_id, owner_type, installation_id, enabled) VALUES
+           (${org}, 'acme/api', 11, ${ownerType}, ${INST}, true), (${org}, 'acme/web', 12, ${ownerType}, ${INST}, true),
+           (${org}, 'acme/off', 13, ${ownerType}, ${INST}, false)`;
+}
+beforeEach(async () => {
+  if (!DB_READY) return;
+  await spawnsSettled();
+  resetRunnerController();
+  await pg`DELETE FROM runner_spawn_failures WHERE org_id = ${org}`;
+  await pg`DELETE FROM runner_vms WHERE org_id = ${org}`;
+  await pg`DELETE FROM runner_jobs WHERE org_id = ${org}`;
+  await pg`UPDATE sandboxes SET state = 'deleted', deleted_at = now() WHERE org_id = ${org} AND deleted_at IS NULL`;
+  await seedRepos();
+  calls.length = 0; stdin.clear(); registered.clear(); busyAtGitHub.clear(); exited.clear(); refuseStdin = false;
+});
+afterAll(async () => {
+  globalThis.fetch = realFetch;
+  if (!DB_READY) return;
+  await spawnsSettled();
+  await configure(false);
+  for (const t of ['runner_spawn_failures', 'runner_vms', 'runner_jobs', 'runner_repos', 'runner_installations']) {
+    await pg.unsafe(`DELETE FROM ${t} WHERE org_id = $1`, [org]);
+  }
+  await pg`DELETE FROM sandbox_billing_watermark WHERE sandbox_id IN (SELECT id FROM sandboxes WHERE org_id = ${org})`;
+  await pg`DELETE FROM sandboxes WHERE org_id = ${org}`;
+  await pg`DELETE FROM templates WHERE id = ${templateId}`;
+  await cleanupOrg(pg, org);
+  await pg.end();
+});
+
+dbTest('a queued job gets exactly one VM, which its job binds and its completion removes', async () => {
+  const [job] = await queue();
+  await pass();
+  let [vm] = await vms();
+  expect((await vms()).length).toBe(1);
+  expect(vm).toMatchObject({ state: 'idle', repo: 'acme/api', label: LABEL, spawn_why: 'pass' });
+  for (const k of ['decided_at', 'create_requested_at', 'running_at', 'ready_at']) expect(vm[k]).toBeInstanceOf(Date);
+  // The sandbox was made from the runner template at the label's size, and run-job.sh got the config on stdin.
+  const create = calls.find((c) => c.method === 'POST' && c.path === '/')!;
+  expect(create.body).toMatchObject({ template: templateId, cpu: 2, ram_mb: 8192, disk_gb: 30, metadata: { runner_name: vm.runner_name } });
+  expect(calls.some((c) => c.path === `/${vm.sandbox_id}/processes` && c.body.cmd[0] === RUN_JOB)).toBe(true);
+  expect(stdin.get(vm.sandbox_id)).toBe(`jit-for-${vm.runner_name}\n`);
+  // A personal account's repository: registered at the repository.
+  expect([...registered.values()]).toEqual([{ name: vm.runner_name, at: 'repos/acme/api' }]);
+  expect(Number(vm.gh_runner_id)).toBe([...registered.keys()][0]!);
+
+  // A second pass: the job is covered, nothing more starts.
+  await pass();
+  expect((await vms()).length).toBe(1);
+
+  await setJob(job!, 'in_progress', vm.runner_name);
+  await pass();
+  [vm] = await vms();
+  expect(vm).toMatchObject({ state: 'busy', job_id: String(job) });
+  expect(vm.busy_at).toBeInstanceOf(Date);
+
+  await setJob(job!, 'completed', vm.runner_name);
+  await pass();
+  [vm] = await vms();
+  expect(vm).toMatchObject({ state: 'done', reason: 'job finished' });
+  expect(vm.finished_at).toBeInstanceOf(Date);
+  expect((await sandboxRow(vm.sandbox_id)).deleted_at).toBeInstanceOf(Date);
+  expect(registered.size).toBe(0);
+  // Nothing is queued any more: no new VM.
+  expect((await vms()).length).toBe(1);
+}, 30_000);
+
+dbTest('a spawn that fails after its runner registered leaves no registration and no sandbox, and says why', async () => {
+  refuseStdin = true;
+  await queue();
+  await pass();
+  const [vm] = await vms();
+  expect(vm.state).toBe('failed');
+  expect(vm.reason).toContain('spawn failed: start: writing the JIT config');
+  expect((await sandboxRow(vm.sandbox_id)).deleted_at).toBeInstanceOf(Date);
+  expect(registered.size).toBe(0);
+  const failures = await pg`SELECT * FROM runner_spawn_failures WHERE org_id = ${org}`;
+  expect(failures.length).toBe(1);
+  expect(failures[0]).toMatchObject({ repo: 'acme/api', label: LABEL, sandbox_id: vm.sandbox_id, attempts: 1 });
+  expect(failures[0].reason).toContain('502 guest_unreachable');
+  // The (repo, label) cools down: the very next pass does not try again.
+  await pass();
+  expect((await vms()).length).toBe(1);
+}, 30_000);
+
+dbTest('a VM whose sandbox vanished is reaped, and its job gets a new one', async () => {
+  await queue();
+  await pass();
+  const [vm] = await vms();
+  expect(vm.state).toBe('idle');
+  await pg`UPDATE sandboxes SET state = 'deleted', deleted_at = now() WHERE id = ${vm.sandbox_id}`;
+  await pass();
+  const rows = await vms();
+  expect(rows[0]).toMatchObject({ sandbox_id: vm.sandbox_id, state: 'failed', reason: 'sandbox gone' });
+  expect(names()).not.toContain(vm.runner_name);
+  // Still queued, so the same pass started a replacement.
+  expect(rows.length).toBe(2);
+  expect(rows[1].state).toBe('idle');
+}, 30_000);
+
+dbTest('an org never has more than its cap of live runner VMs', async () => {
+  await queue(25);
+  await pass();
+  // At most 16 spawns in flight at once: the next pass tops up to the org's 20.
+  expect((await vms()).length).toBe(16);
+  await pass();
+  await pass();
+  const rows = await vms();
+  expect(rows.length).toBe(20);
+  expect(rows.every((r: any) => r.state === 'idle')).toBe(true);
+  expect(new Set(rows.map((r: any) => r.runner_name)).size).toBe(20);
+}, 60_000);
+
+dbTest('a queued job cancelled before pickup leaves a surplus VM, which is reaped', async () => {
+  const [job] = await queue();
+  await pass();
+  await pg`UPDATE runner_jobs SET status = 'completed', conclusion = 'cancelled' WHERE org_id = ${org} AND id = ${job}`;
+  await pass();
+  const [vm] = await vms();
+  expect(vm).toMatchObject({ state: 'done', reason: 'job cancelled before pickup' });
+  expect(registered.size).toBe(0);
+  expect((await sandboxRow(vm.sandbox_id)).deleted_at).toBeInstanceOf(Date);
+}, 30_000);
+
+dbTest('a new leader repairs a spawn its predecessor died in, between the create and recording the sandbox', async () => {
+  await queue();
+  // What the dead leader left: its row still creating, under the placeholder id, and the sandbox it made.
+  const name = 'platinum-deadbeefdeadbeef';
+  await pg`INSERT INTO runner_vms (sandbox_id, org_id, repo, label, runner_name, state, decided_at, create_requested_at)
+           VALUES (${`pending:${name}`}, ${org}, 'acme/api', ${LABEL}, ${name}, 'creating', now(), now())`;
+  const orphan = await makeSandbox(pg, { orgId: org, templateId }, { state: 'running' });
+  await pg`UPDATE sandboxes SET metadata = ${pg.json({ runner_name: name })} WHERE id = ${orphan}`;
+  await pass();
+  const rows = await vms();
+  expect(rows[0]).toMatchObject({ runner_name: name, state: 'failed', reason: 'spawn interrupted' });
+  expect((await sandboxRow(orphan)).deleted_at).toBeInstanceOf(Date);
+  // The job it was for still waits: a replacement started in the same pass.
+  expect(rows.length).toBe(2);
+  expect(rows[1].state).toBe('idle');
+}, 30_000);
+
+dbTest('an organization registers at the organization, and its repositories share their runners', async () => {
+  await seedRepos('Organization');
+  const [apiJob] = await queue(1, 'acme/api');
+  const [webJob] = await queue(1, 'acme/web');
+  await pass();
+  // Both are started in one pass: address them by repository, not by order.
+  const byRepo = async () => Object.fromEntries((await vms()).map((r: any) => [r.repo, r]));
+  let rows = await vms();
+  expect(rows.map((r: any) => `${r.repo}:${r.state}`).sort()).toEqual(['acme/api:idle', 'acme/web:idle']);
+  expect([...registered.values()].map((r) => r.at)).toEqual(['orgs/acme', 'orgs/acme']);
+  const { 'acme/api': forApi, 'acme/web': forWeb } = await byRepo();
+
+  // GitHub gives the VM started for acme/api the acme/web job. Counted per
+  // repository, acme/api would look short (spawn) and acme/web spare (reap);
+  // counted per organization, one job waits and one VM is free for it.
+  await setJob(webJob!, 'in_progress', forApi.runner_name);
+  await pass();
+  expect((await vms()).length).toBe(2);
+  const after = await byRepo();
+  expect(after['acme/api']).toMatchObject({ runner_name: forApi.runner_name, state: 'busy', job_id: String(webJob) });
+  expect(after['acme/web']).toMatchObject({ runner_name: forWeb.runner_name, state: 'idle' });
+
+  // And the other way round: both bound, both freed by their jobs, nothing more started.
+  await setJob(apiJob!, 'in_progress', forWeb.runner_name);
+  await pass();
+  expect((await vms()).map((r: any) => r.state)).toEqual(['busy', 'busy']);
+  await setJob(webJob!, 'completed', forApi.runner_name);
+  await setJob(apiJob!, 'completed', forWeb.runner_name);
+  await pass();
+  rows = await vms();
+  expect(rows.map((r: any) => `${r.state}:${r.reason}`)).toEqual(['done:job finished', 'done:job finished']);
+  expect(registered.size).toBe(0);
+}, 30_000);
+
+dbTest('a runner taken by a job of a repository the org does not serve is bound to it, and the waiting job gets another', async () => {
+  await seedRepos('Organization');
+  const [apiJob] = await queue(1, 'acme/api');
+  await pass();
+  const [first] = await vms();
+
+  // A switched-off repository of the same organization: its job is recorded
+  // because it ran on our runner, binds that VM, and the acme/api job, still
+  // waiting, gets a new one.
+  const offJob = (status: string) => ({
+    action: status, installation: { id: INST }, repository: { id: 13, full_name: 'acme/off', owner: { id: 900, type: 'Organization' } },
+    workflow_job: {
+      id: 9001, run_id: 9000, name: 'build', status, conclusion: status === 'completed' ? 'success' : null, labels: [LABEL],
+      created_at: new Date().toISOString(), started_at: new Date().toISOString(), runner_name: first.runner_name,
+    },
+  });
+  expect(await handleDelivery({ id: `dlv-off-1-${org}`, event: 'workflow_job', payload: offJob('in_progress') }))
+    .toMatchObject({ ok: true, job: 9001, status: 'in_progress' });
+  await pass();
+  let rows = await vms();
+  expect(rows[0]).toMatchObject({ runner_name: first.runner_name, state: 'busy', job_id: '9001' });
+  // The job names the VM that ran it, though the VM was started for acme/api.
+  expect((await pg`SELECT sandbox_id FROM runner_jobs WHERE org_id = ${org} AND id = 9001`)[0].sandbox_id).toBe(first.sandbox_id);
+  expect(rows.length).toBe(2);
+  const second = rows[1];
+  expect(second.state).toBe('idle');
+  await handleDelivery({ id: `dlv-off-2-${org}`, event: 'workflow_job', payload: offJob('completed') });
+  await pass();
+  expect((await vms())[0]).toMatchObject({ state: 'done', reason: 'job finished' });
+
+  // A repository the installation does not even grant: no delivery ever
+  // comes. GitHub says the runner is busy, so it is, and the waiting job
+  // gets yet another VM; when run-job.sh exits, the VM goes.
+  busyAtGitHub.add(second.runner_name);
+  await pg`UPDATE runner_vms SET ready_at = now() - interval '2 minutes' WHERE sandbox_id = ${second.sandbox_id}`;
+  await pass();
+  rows = await vms();
+  expect(rows[1]).toMatchObject({ runner_name: second.runner_name, state: 'busy', job_id: null });
+  expect(rows.length).toBe(3);
+  expect(rows[2].state).toBe('idle');
+  busyAtGitHub.delete(second.runner_name);
+  exited.add(second.sandbox_id);
+  await pass();
+  rows = await vms();
+  expect(rows[1]).toMatchObject({ state: 'done', reason: 'runner exited 0' });
+  expect(names()).not.toContain(second.runner_name);
+  // The acme/api job is still queued and has its VM: nothing more.
+  expect(rows.length).toBe(3);
+  expect((await pg`SELECT status FROM runner_jobs WHERE org_id = ${org} AND id = ${apiJob!}`)[0].status).toBe('queued');
+}, 30_000);

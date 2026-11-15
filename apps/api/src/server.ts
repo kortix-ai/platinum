@@ -87,6 +87,7 @@ import { browsersRoute, browsersGate } from './api/browsers';
 import { runnersRoute } from './api/runners';
 import { startRunnerGuard } from './runners/abuse';
 import { startAppDeployReaper } from './apps/rollout';
+import { startRunnerController } from './runners/controller';
 import { daytonaCompatRoute } from './compat/daytona/router';
 import { daytonaToolboxRoute } from './compat/daytona/toolbox';
 import { daytonaConfig } from './compat/daytona/config';
@@ -3474,6 +3475,11 @@ startAppDeployReaper(() => regionLeader.isLeader());
 // job time limit and flags mining-like ones. Region leader: the runner tables
 // are regional.
 startRunnerGuard(() => regionLeader.isLeader());
+// Runners (runners/controller.ts): a runner VM per queued GitHub Actions job,
+// removed once its job is done. Region leader: the runner tables are regional.
+// Its own leadership check per pass and per spawn step; a webhook landing on a
+// follower costs at most one pass of delay (the job row is the truth).
+startRunnerController(() => regionLeader.isLeader());
 // The capacity plan: this region's allocation per org every 5 minutes, and the
 // hosts it must own against the limits its orgs hold (capacitySampler.ts).
 startCapacityPlanner(() => regionLeader.isLeader());

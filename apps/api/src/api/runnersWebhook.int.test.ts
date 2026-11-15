@@ -10,7 +10,7 @@ import { dbTest, intPg, DB_READY } from '../test/integration';
 import { makeOrg, cleanupOrg } from '../test/factories';
 import { K, loadConfig, setConfig } from '../config';
 import { runnersWebhookHandler } from './runnersWebhook';
-import { onRunnerJobQueued, type QueuedJob } from '../runners/wake';
+import { onRunnerWake, type RunnerWake } from '../runners/wake';
 
 const pg = intPg();
 const SECRET = 'whsec-runners-test';
@@ -44,7 +44,7 @@ const job = (id: number, status: string, o: { labels?: string[]; repo?: string; 
 });
 
 let org = '';
-const woken: QueuedJob[] = [];
+const woken: RunnerWake[] = [];
 let stopListening = () => {};
 
 async function seed() {
@@ -71,7 +71,7 @@ async function configure(secret: string) {
 beforeAll(async () => {
   if (!DB_READY) return;
   org = await makeOrg(pg);
-  stopListening = onRunnerJobQueued((j) => { if (j.orgId === org) woken.push(j); });
+  stopListening = onRunnerWake((j) => { if (j.orgId === org) woken.push(j); });
 });
 afterAll(async () => {
   stopListening();
@@ -115,7 +115,7 @@ dbTest('a redelivery is acknowledged and changes nothing', async () => {
     .toMatchObject({ kind: 'workflow_job', action: 'queued' });
 });
 
-dbTest('a job only moves forward, and only a newly queued one wakes the controller', async () => {
+dbTest('a job only moves forward, and each forward move wakes the controller once', async () => {
   await configure(SECRET);
   await seed();
   expect((await deliver('workflow_job', job(3, 'waiting'))).body.status).toBe('waiting');
@@ -129,12 +129,16 @@ dbTest('a job only moves forward, and only a newly queued one wakes the controll
   const row = await jobRow(3);
   expect(row).toMatchObject({ status: 'completed', conclusion: 'success', seen_via: 'webhook' });
   expect(row.seen_at.getTime()).toBe(seen.seen_at.getTime());
-  expect(woken).toEqual([{ orgId: org, repo: 'acme/api', label: LABEL, jobId: 3 }]);
+  // waiting wakes nothing; queued and completed each once; the late replays none.
+  expect(woken).toEqual([
+    { orgId: org, repo: 'acme/api', label: LABEL, jobId: 3, status: 'queued' },
+    { orgId: org, repo: 'acme/api', label: LABEL, jobId: 3, status: 'completed' },
+  ]);
 
-  // Completed before it was ever seen queued: recorded, but no sighting and no wake.
+  // Completed before it was ever seen queued: recorded, no sighting, and one wake (a runner may be spare).
   await deliver('workflow_job', job(4, 'completed'));
   expect(await jobRow(4)).toMatchObject({ status: 'completed', seen_via: null });
-  expect(woken.length).toBe(1);
+  expect(woken.map((w) => `${w.jobId}:${w.status}`)).toEqual(['3:queued', '3:completed', '4:completed']);
 });
 
 dbTest('a job for GitHub\'s own runners, or in a disabled repository, is ignored', async () => {

@@ -1,5 +1,6 @@
 // Runners: the runner GitHub App (runners.github_app_*), and the few calls the
-// installation flow and repository sync make with it. The HTTP, JWT and OAuth
+// installation flow, repository sync and the controller's runner registration
+// make with it. The HTTP, JWT and OAuth
 // plumbing is github/client.ts, shared with the apps feature's own App.
 
 import { cfgString, K } from '../config';
@@ -95,6 +96,57 @@ export type GhRunOrigin = {
 /** One workflow run as GitHub reports it now (GET /repos/{repo}/actions/runs/{id}), read as the installation. Throws GitHubError. */
 export async function installationRun(installationId: number, repo: string, runId: number): Promise<GhRunOrigin> {
   return gh(`/repos/${repo}/actions/runs/${runId}`, await installationToken(installationId));
+}
+
+// ── runners ────────────────────────────────────────────────────────────────
+//
+// Where a repository's runners register. An organization's repositories
+// register at the organization, which needs only the App's narrow
+// "Self-hosted runners" organization permission; a personal account's
+// register at the repository, which needs Administration: write. Either way
+// in the Default runner group (id 1). An organization's runner can take a
+// queued job of ANY of its repositories with the same label: the controller
+// counts demand per scope (scopeKey), not per repository.
+
+export type RunnerScope = { kind: 'org'; owner: string } | { kind: 'repo'; repo: string };
+
+/** The scope a repository's runners register in, from its owner's account type ('Organization' | 'User'). */
+export function runnerScope(repo: string, ownerType: string): RunnerScope {
+  return ownerType === 'Organization' ? { kind: 'org', owner: repo.split('/')[0]! } : { kind: 'repo', repo };
+}
+/** One key per scope: every repository with the same key shares its runners. */
+export const scopeKey = (s: RunnerScope): string => (s.kind === 'org' ? `org:${s.owner.toLowerCase()}` : `repo:${s.repo}`);
+const runnersPath = (s: RunnerScope) => (s.kind === 'org' ? `/orgs/${s.owner}/actions/runners` : `/repos/${s.repo}/actions/runners`);
+const DEFAULT_GROUP = 1;
+
+export type JitConfig = { encoded_jit_config: string; runner: { id: number } };
+
+/**
+ * A just-in-time config for one runner named `name` with the one `label`: it
+ * registers a runner that takes exactly one job, offline until the VM starts it.
+ */
+export async function generateJitConfig(installationId: number, scope: RunnerScope, name: string, label: string, workFolder: string): Promise<JitConfig> {
+  const r = await gh(`${runnersPath(scope)}/generate-jitconfig`, await installationToken(installationId), {
+    method: 'POST', body: { name, runner_group_id: DEFAULT_GROUP, labels: [label], work_folder: workFolder },
+  });
+  if (typeof r?.encoded_jit_config !== 'string' || typeof r?.runner?.id !== 'number') {
+    throw new Error('GitHub answered generate-jitconfig without a config or runner id');
+  }
+  return r;
+}
+
+export type GhRunner = { id: number; name: string; status?: string; busy?: boolean };
+
+/** The scope's runner named `name`, or null when there is none. */
+export async function runnerByName(installationId: number, scope: RunnerScope, name: string): Promise<GhRunner | null> {
+  const r = await gh(`${runnersPath(scope)}?name=${encodeURIComponent(name)}`, await installationToken(installationId));
+  const hit = (Array.isArray(r?.runners) ? r.runners : []).find((x: any) => x?.name === name && typeof x.id === 'number');
+  return hit ?? null;
+}
+
+/** Remove a runner registration. GitHubError 404: already gone; 422: it is running a job. */
+export async function deleteRunner(installationId: number, scope: RunnerScope, runnerId: number): Promise<void> {
+  await gh(`${runnersPath(scope)}/${runnerId}`, await installationToken(installationId), { method: 'DELETE' });
 }
 
 /** The installer's user token for an OAuth code (used once, never stored), or null. */

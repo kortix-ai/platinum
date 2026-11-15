@@ -98,8 +98,13 @@ export async function recordJob(tx: DbTx, repo: RepoRef, j: GhJob, via: 'webhook
   return { id: j.id, label: row!.label, prev: p?.status ?? null, status: row!.status };
 }
 
-/** The change put a job in the queue: the controller has a runner to start. */
-export const newlyQueued = (c: JobChange): boolean => c.status === 'queued' && statusRank(c.prev) < 1;
+/**
+ * The change is one the controller acts on: the job entered the queue (a
+ * runner to start), or started or finished (a runner to bind, or to remove;
+ * a job finished before pickup leaves a runner spare).
+ */
+export const wakesController = (c: JobChange): boolean =>
+  statusRank(c.status) >= 1 && statusRank(c.status) > statusRank(c.prev);
 
 /**
  * Record a run (its latest attempt). False for a payload without the basics
