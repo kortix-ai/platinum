@@ -49,6 +49,14 @@
       "without_change": "with sync matching repositories by name (fe765ceb0 reverted), renaming the disabled acme/cli (id 4) to acme/tool minted acme/tool enabled beside a disabled acme/cli, its job stayed under acme/cli, and swapping acme/left (disabled) and acme/right moved the off switch to the wrong repository"
     },
     {
+      "id": "apps/api/src/api/runners.int.test.ts: an installation counts only its own repositories, whatever other installations and orgs hold",
+      "kind": "integration",
+      "command": "cd apps/api && DATABASE_URL=postgres://localhost:5432/platinum_runners_audit bun test src/api/runners.int.test.ts (Postgres 16, bun 1.3.14, GitHub faked at fetch): 5/5",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with the counts as correlated subqueries in the select list (d7170c20f reverted), org A's installations 7001 and 7003 each answered 6 repositories and 4 enabled, every repository of both orgs, instead of 2/2 and 1/0"
+    },
+    {
       "id": "verify/giga/checks_runners.py::runners.label_catalog",
       "kind": "giga",
       "command": "the check function driven against a local control plane with a session cookie (python3 -I run_check.py verify/giga http://localhost:3222 pt.session_token=...)",
@@ -78,6 +86,13 @@
       "result": "pass",
       "detail": "after the rename fix: typecheck exit 0, migration index lint clean over 270 files, runners.int.test.ts 4/4, ownership.test.ts 5/5, labels.test.ts 4/4, config.secretRedaction.test.ts 6/6, each file in its own process on a fresh migrated database",
       "source": "cd apps/api && DATABASE_URL=postgres://localhost:5432/platinum_runners_fixcore bun run db:migrate && bunx tsc --noEmit -p . && bun src/db/lint-migrations.ts && for f in src/api/runners.int.test.ts src/db/ownership.test.ts src/runners/labels.test.ts src/config.secretRedaction.test.ts; do bun test $f; done"
+    },
+    {
+      "kind": "ci",
+      "commit": "d7170c20ffefee07e3aeebbb476a40f1be5d5059",
+      "result": "pass",
+      "detail": "after the count fix: typecheck exit 0, migration index lint clean over 270 files, runners.int.test.ts 5/5, ownership.test.ts 5/5, labels.test.ts 4/4, config.secretRedaction.test.ts 6/6, each in its own process",
+      "source": "cd apps/api && DATABASE_URL=postgres://localhost:5432/platinum_runners_audit bunx tsc --noEmit -p . && bun src/db/lint-migrations.ts && for f in src/api/runners.int.test.ts src/db/ownership.test.ts src/runners/labels.test.ts src/config.secretRedaction.test.ts; do bun test $f; done"
     }
   ],
   "not_measured": [
