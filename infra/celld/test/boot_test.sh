@@ -221,7 +221,8 @@ n=$(echo "$out" | grep -c "CELLD_ARGV:")
 mem=$(echo "$out" | grep "CELLD_MEM:" | sort -u)
 if [ -r /proc/meminfo ]; then
   MB=$(awk '/^MemTotal:/ {print int($2 / 1024)}' /proc/meminfo)
-  want="CELLD_MEM: ab=$((MB / 2 / 2)) guard=$((MB * 85 / 100 / 2))"
+  LINE=$((MB * 85 / 100)); [ $((MB - 384)) -lt "$LINE" ] && LINE=$((MB - 384))
+  want="CELLD_MEM: ab=$((MB / 2 / 2)) guard=$((LINE / 2))"
   [ "$mem" = "$want" ] && pass "two nodes split the memory limits ($want)" || fail "two nodes split the memory limits" "got '$mem', want '$want'"
   out=$(run_boot "10.42.3.7/16" "02:42:00:00:03:07" CELLD_BUCKET=s3://b AWS_ACCESS_KEY_ID=k CELLD_NODES=2 CELLD_MEMORY_LIMIT_MB=500)
   case "$(echo "$out" | grep "CELLD_MEM:" | sort -u)" in

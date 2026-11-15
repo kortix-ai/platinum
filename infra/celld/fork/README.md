@@ -1,4 +1,4 @@
-# Platinum's celld: upstream plus four patches
+# Platinum's celld: upstream plus five patches
 
 `pt-celld` runs celld **v0.6.3 plus the patches in this directory**. It is built
 by `build.sh` and published as a release of
@@ -98,6 +98,21 @@ The pt.3 run where every attack was caught shows the guard working on that
 cell: rab was terminated at 3550/3524 MiB, rabmany by the floor at 380/391 MiB
 available, and wasm and wasmmany at 3525 and 3528 MiB. The node never
 restarted, and a 600 MiB job passed after them.
+
+**`0005-memory-returns.patch`** (pt.5) is for prod's 2 GiB cells. There, pt.4
+fenced itself (rc=3) four times in three minutes. After budget-refused attacks,
+the process still held the gigabyte the budget had refused: glibc keeps freed
+blocks of 256 KiB and up, and jemalloc keeps freed Rust pages (fetch bodies,
+storage reads) for 10 s. The next attack then pushed the guest into zram
+thrash past its lease. The changes:
+- ArrayBuffers of 256 KiB and up get their own pages, and `munmap` returns
+  them on free.
+- The guard purges jemalloc after its GC.
+- The defaults keep 384 MiB for dockerd, the agent and the kernel: the line
+  is min(85%, memory − 384 MiB) and the floor is max(15%, 384 MiB).
+
+Measured on the build box: a 2 GiB cgroup with a resident 350 MiB hog, at a
+2 GiB cell's 983/1582 MiB. All 8 attacks were handled, with 0 deaths.
 
 Measured on the build box: a 2 GiB cgroup with zram (the shape of a 2 GiB
 cell), budget 1024 MiB, guard 1843 MiB. The hostile Worker and the runner

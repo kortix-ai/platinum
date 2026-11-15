@@ -94,7 +94,7 @@ NODES="${CELLD_NODES:-1}"
 # MEMORY LIMITS ARE PER PROCESS, SO TWO LOCAL NODES SPLIT THEM.
 #
 # celld (kortix-ai/celld pt.2) sizes its ArrayBuffer budget (half the memory)
-# and its memory guard (85%) from the guest's memory, per process. Two nodes in
+# and its memory guard (85%, at least 384 MiB below all) from the guest's memory, per process. Two nodes in
 # one guest would each claim that whole share, and together reach the kernel's
 # OOM kill the limits exist to prevent. With CELLD_NODES>1, each node gets an
 # equal part, unless the cell's env already sets the knob.
@@ -102,7 +102,8 @@ if [ "$NODES" -gt 1 ]; then
   MEM_MB=$(awk '/^MemTotal:/ {print int($2 / 1024)}' /proc/meminfo 2>/dev/null)
   if [ "${MEM_MB:-0}" -gt 0 ]; then
     : "${CELLD_ARRAY_BUFFER_LIMIT_MB:=$((MEM_MB / 2 / NODES))}"
-    : "${CELLD_MEMORY_LIMIT_MB:=$((MEM_MB * 85 / 100 / NODES))}"
+    LINE_MB=$((MEM_MB * 85 / 100)); [ $((MEM_MB - 384)) -lt "$LINE_MB" ] && LINE_MB=$((MEM_MB - 384))
+    : "${CELLD_MEMORY_LIMIT_MB:=$((LINE_MB / NODES))}"
     export CELLD_ARRAY_BUFFER_LIMIT_MB CELLD_MEMORY_LIMIT_MB
     echo "[boot] $NODES nodes share ${MEM_MB} MiB: ArrayBuffer budget ${CELLD_ARRAY_BUFFER_LIMIT_MB} MiB, memory guard ${CELLD_MEMORY_LIMIT_MB} MiB per node"
   fi
