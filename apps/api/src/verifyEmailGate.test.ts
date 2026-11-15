@@ -215,7 +215,6 @@ describe('body handling', () => {
     ['no content-type',     { ct: null }],
     ['JSON without an email field', { body: JSON.stringify({ callbackURL: '/x' }) }],
     ['email of the wrong type', { body: JSON.stringify({ email: { a: 1 } }) }],
-    ['oversize body',       { body: JSON.stringify({ email: 'x@y.z', pad: 'p'.repeat(MAX_PEEK_BYTES * 2) }) }],
   ] as const) {
     test(`${label} degrades to IP-only limiting, never a rejection`, async () => {
       const ip = `198.51.100.${60 + label.length % 30}`;
@@ -227,6 +226,18 @@ describe('body handling', () => {
       expect(req.bodyUsed).toBe(false);
     });
   }
+
+  test('an oversize body is refused 413, not waved through on the IP bucket alone', async () => {
+    // It used to read as "no address" and skip the per-address bucket: padding
+    // a sign-in past the peek cap left only the rotatable IP bucket counting it.
+    const req = post(undefined, { ip: '198.51.100.98', body: JSON.stringify({ email: 'x@y.z', pad: 'p'.repeat(MAX_PEEK_BYTES * 2) }), origin: 'https://platinum.dev' });
+    expect(await verifySendTargetEmail(req)).toBeNull();
+    const res = await call(req, T0);
+    expect(res?.status).toBe(413);
+    expect(await res!.json()).toEqual({ error: 'request body too large', code: 'payload_too_large', max_bytes: MAX_PEEK_BYTES });
+    expect(res!.headers.get('access-control-allow-origin')).toBe('https://platinum.dev');
+    expect(req.bodyUsed).toBe(false);
+  });
 
   test('an unparseable body still counts against the IP bucket', async () => {
     const ip = '198.51.100.99';
