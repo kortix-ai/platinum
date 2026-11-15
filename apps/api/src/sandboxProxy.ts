@@ -73,6 +73,16 @@ function sbxDomainValue(): string {
   return _sbxDomain;
 }
 /** Test-only: drop the memo so a suite can set the env and re-read it. */
+// A streamed response body is aborted with a one-line string, not the Error: Bun.serve prints a
+// body stream's error itself (its error() handler is not called), and an Error prints with a source
+// excerpt, nine log lines per truncated response (prod 2026-11-15: 24 in 6 h at
+// sandboxProxy.ts:1575, each a block of code lines in Better Stack). The client sees the same abort
+// (ECONNRESET) either way.
+export function bodyAbortReason(tag: string, reason: unknown, upstream: string): string {
+  const why = reason instanceof Error ? reason.message : String(reason);
+  return `[${tag}] response body aborted: ${why.replace(/\s+/g, ' ').slice(0, 200)} (upstream ${upstream})`;
+}
+
 export function __resetSbxDomainForTests(): void { _sbxDomain = null; }
 
 // Where each sandbox host's edge-proxy lives: PT_EDGE_PORT, default :80
@@ -1248,7 +1258,7 @@ export function forwardOverTcp(opts: {
     const errorBody = (reason: unknown) => {
       if (body !== 'open') return;
       body = 'settled';
-      try { controller!.error(reason); } catch {}
+      try { controller!.error(bodyAbortReason('proxy', reason, `${hostname}:${port}`)); } catch {}
       finishForward(true);
     };
     // Every terminal failure: settle whatever exists, then drop the socket.

@@ -19,6 +19,16 @@ const MAX_CHUNK_METADATA_BYTES = 64 * 1024;
  * writable edge (bunRuntime.ts), so a stalled reader holds this queue, one
  * socket read beyond it and the kernel buffers; never the rest of the response.
  */
+// A streamed response body is aborted with a one-line string, not the Error: Bun.serve prints a
+// body stream's error itself (its error() handler is not called), and an Error prints with a source
+// excerpt, nine log lines per truncated response (prod 2026-11-15: 24 in 6 h at
+// sandboxProxy.ts:1575, each a block of code lines in Better Stack). The client sees the same abort
+// (ECONNRESET) either way.
+export function bodyAbortReason(tag: string, reason: unknown, upstream: string): string {
+  const why = reason instanceof Error ? reason.message : String(reason);
+  return `[${tag}] response body aborted: ${why.replace(/\s+/g, ' ').slice(0, 200)} (upstream ${upstream})`;
+}
+
 export const EDGE_RESPONSE_HIGH_WATER_BYTES = 256 * 1024;
 /** Each enqueued chunk is a fresh allocation of at most this size. */
 export const EDGE_RESPONSE_MAX_CHUNK_BYTES = 64 * 1024;
@@ -218,7 +228,7 @@ export function forwardViaRawSocketInner(opts: {
     const errorBody = (reason: unknown) => {
       if (body !== 'open') return;
       body = 'settled';
-      try { controller!.error(reason); } catch {}
+      try { controller!.error(bodyAbortReason('edge', reason, `${opts.hostname}:${opts.port}`)); } catch {}
       finish(true);
     };
     // Every terminal failure: settle whatever exists, then drop the socket.
