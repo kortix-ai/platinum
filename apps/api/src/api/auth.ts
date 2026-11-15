@@ -140,6 +140,17 @@ export function apiKeysPerOrgMax(): number {
   return Number.isFinite(v) && v > 0 ? v : API_KEYS_PER_ORG_DEFAULT;
 }
 
+/**
+ * The shape of an invitation id. Both mint paths make `inv_<ulid>` (invites.ts
+ * createInvite since the 2026-05-22 cutover; the better-auth
+ * beforeCreateInvitation hook since #1888, before which that route could not
+ * create a row), and the dashboard opens only codes matching
+ * /^inv_[A-Za-z0-9]+$/. This is that dashboard rule with the length capped at
+ * 128, so it is looser than the ulid shape and no id the dashboard can open is
+ * ever turned away by it.
+ */
+export const INVITE_ID_SHAPE = /^inv_[A-Za-z0-9]{1,124}$/;
+
 export const authRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
 
   // Public — drives the login form's signup gating + OAuth button rendering.
@@ -1069,8 +1080,15 @@ export const authRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     return c.json(p);
   })
 
+  // Public, so throttled per IP like the promo preview above: an unauthenticated
+  // id probe was otherwise a free primary-key read at any rate. An id that is not
+  // an invitation id's shape is answered as not found WITHOUT a query, with the
+  // exact body a well-formed unknown id gets, so nothing tells the two apart.
   .get('/orgs/invites/:id/preview', async (c) => {
+    const ip = clientIp(c.req.raw.headers) || 'noip';
+    if (!rateAllow(`invite-preview:ip:${ip}`, 1, 20)) return c.json({ error: 'too many requests', code: 'rate_limited' }, 429);
     const id = c.req.param('id');
+    if (!INVITE_ID_SHAPE.test(id)) return c.json({ valid: false, status: 'not_found', expired: false });
     const [inv] = await db.select().from(bauthInvitation).where(eq(bauthInvitation.id, id)).limit(1);
     if (!inv || inv.status !== 'pending' || inv.expiresAt.getTime() < Date.now()) {
       return c.json({
