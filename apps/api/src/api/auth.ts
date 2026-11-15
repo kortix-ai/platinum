@@ -37,6 +37,16 @@ import { orgLimits, orgSpecLimits, orgPoolLimits, orgMaxSandboxes, rootDiskCapGb
 import { residentialProxyConfigured } from '../residentialProxy';
 import { rateAllow, clientIp } from '../rateLimit';
 
+
+/**
+ * True when this caller may only see and revoke API keys they minted: an
+ * org member (a session, or a key minted by a member). Owners, admins,
+ * platform admins and legacy unattributed org keys manage every org key.
+ */
+export function onlyOwnKeys(auth: { role?: string; orgRole?: string; userId?: string | null }): boolean {
+  return auth.role !== 'admin' && auth.orgRole === 'member' && !!auth.userId;
+}
+
 export const TEMPLATE_QUOTA_CAPABILITIES = Object.freeze({
   atomicAdmission: true as const,
 });
@@ -1199,7 +1209,11 @@ export const authRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       scopes: apiKeys.scopes, createdAt: apiKeys.createdAt,
       lastUsedAt: apiKeys.lastUsedAt, revokedAt: apiKeys.revokedAt,
       expiresAt: apiKeys.expiresAt,
-    }).from(apiKeys).where(eq(apiKeys.orgId, auth.orgId))
+    }).from(apiKeys).where(and(
+      eq(apiKeys.orgId, auth.orgId),
+      // A member sees the keys they minted; owners and admins see the org's.
+      onlyOwnKeys(auth) ? eq(apiKeys.userId, auth.userId!) : undefined,
+    ))
       .orderBy(desc(apiKeys.createdAt));
     return c.json(rows);
   })
@@ -1282,6 +1296,9 @@ export const authRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       const rows = await tx.update(apiKeys).set({ revokedAt: new Date() }).where(and(
         eq(apiKeys.id, keyId),
         eq(apiKeys.orgId, auth.orgId),
+        // A member revokes only their own keys: revoking the owner's would lock
+        // the org's services out (and a member key reads as "not found" here).
+        onlyOwnKeys(auth) ? eq(apiKeys.userId, auth.userId!) : undefined,
       )).returning({ prefix: apiKeys.prefix });
       await recordAuthInvalidations(tx, rows.map((r) => authCacheKey.apiKey(r.prefix)));
       return rows;
