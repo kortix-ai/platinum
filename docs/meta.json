@@ -33,6 +33,8 @@
     "dev-sandbox",
     "---Self-hosting---",
     "self-hosting",
+    "---Compare---",
+    "compare",
     "---API Reference---",
     "api"
   ]
