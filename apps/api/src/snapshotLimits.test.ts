@@ -9,6 +9,8 @@ import { SQL, Param } from 'drizzle-orm';
 import {
   SNAPSHOTS_PER_ORG_DEFAULT, SNAPSHOTS_PER_SANDBOX_DEFAULT, countUserSnapshots, snapshotLimitRefusal,
   snapshotsPerOrgMax, snapshotsPerSandboxMax, SnapshotLimitError,
+  ALL_SNAPSHOTS_PER_ORG_DEFAULT, ALL_SNAPSHOTS_PER_SANDBOX_DEFAULT, allSnapshotLimitRefusal, allSnapshotsPerOrgMax,
+  allSnapshotsPerSandboxMax, countAllSnapshots,
 } from './snapshotLimits';
 
 test('defaults are 32 per sandbox and 256 per org (prod max today: 10 and 10)', () => {
@@ -96,4 +98,42 @@ test('countUserSnapshots: one statement, user snapshots + queued user captures, 
 
 test('countUserSnapshots: an empty answer counts as zero', async () => {
   expect(await countUserSnapshots({ execute: async () => [] }, 's', 'o')).toEqual({ sandbox: 0, org: 0 });
+});
+
+// ── the all-kinds cap a fork checks ──
+
+test('all-kinds defaults are 64 per sandbox and 2048 per org; the env overrides them', () => {
+  expect(ALL_SNAPSHOTS_PER_SANDBOX_DEFAULT).toBe(64);
+  expect(ALL_SNAPSHOTS_PER_ORG_DEFAULT).toBe(2048);
+  expect(allSnapshotsPerSandboxMax({})).toBe(64);
+  expect(allSnapshotsPerOrgMax({})).toBe(2048);
+  expect(allSnapshotsPerSandboxMax({ PT_ALL_SNAPSHOTS_PER_SANDBOX_MAX: '10' })).toBe(10);
+  expect(allSnapshotsPerOrgMax({ PT_ALL_SNAPSHOTS_PER_ORG_MAX: '9000' })).toBe(9000);
+  for (const bad of ['', 'abc', '0', '-1']) {
+    expect(allSnapshotsPerSandboxMax({ PT_ALL_SNAPSHOTS_PER_SANDBOX_MAX: bad }), bad).toBe(64);
+    expect(allSnapshotsPerOrgMax({ PT_ALL_SNAPSHOTS_PER_ORG_MAX: bad }), bad).toBe(2048);
+  }
+});
+
+test("all-kinds cap: today's prod maxima (32 per sandbox, 736 per org) stay allowed; 64 / 2048 refuse", () => {
+  const limits = { sandbox: 64, org: 2048 };
+  expect(allSnapshotLimitRefusal({ sandbox: 32, org: 736 }, limits)).toBeNull();
+  expect(allSnapshotLimitRefusal({ sandbox: 63, org: 2047 }, limits)).toBeNull();
+  expect(allSnapshotLimitRefusal({ sandbox: 64, org: 64 }, limits)).toMatchObject({ code: 'snapshot_limit', scope: 'sandbox', limit: 64, used: 64 });
+  expect(allSnapshotLimitRefusal({ sandbox: 1, org: 2048 }, limits)).toMatchObject({ code: 'snapshot_limit', scope: 'org', limit: 2048, used: 2048 });
+});
+
+test('countAllSnapshots: one statement, every kind, every queued capture, live sandboxes only for the org', async () => {
+  let seen: { text: string; params: any[] } | null = null;
+  const tx = { execute: async (q: any) => { seen = render(q); return [{ sandbox_used: '21', org_used: '700' }]; } };
+  expect(await countAllSnapshots(tx, 'sbx_1', 'org_1')).toEqual({ sandbox: 21, org: 700 });
+  const { text, params } = seen!;
+  expect(params).toEqual(['sbx_1', 'sbx_1', 'org_1']);
+  expect(text).toContain('FROM snapshots WHERE sandbox_id = $1)');
+  expect(text).toContain("op = 'sandbox.snapshot'");
+  expect(text).toContain("status IN ('pending', 'in_progress')");
+  expect(text).toContain('sb.deleted_at IS NULL');
+  // No kind filter anywhere: a fork's NULL-kind snapshot counts.
+  expect(text).not.toContain('kind');
+  expect(await countAllSnapshots({ execute: async () => [] }, 's', 'o')).toEqual({ sandbox: 0, org: 0 });
 });
