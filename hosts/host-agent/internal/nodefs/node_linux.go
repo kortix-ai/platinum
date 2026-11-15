@@ -221,18 +221,43 @@ func (n *node) Getattr(ctx context.Context, f fs.FileHandle, out *fuse.AttrOut) 
 		return 0
 	})
 	if errno == syscall.ESTALE && fh != nil {
-		// The path is gone but the guest has the file open. The kernel
-		// sends no handle for stat(2) or fstat(2), so the two look the
-		// same here. If the guest still reaches the node by a name, it
-		// may be a stat through a stale name (another guest removed it),
-		// which must fail: ESTALE makes the guest look the name up again
-		// and find it gone. If this guest unlinked it itself, no name is
-		// left and only fstat(2) can be asking: answer from the open fd.
-		if _, parent := n.Parent(); parent == nil {
+		// The node's path no longer names its inode, but the guest has the
+		// file open. The kernel sends no handle for stat(2) or fstat(2),
+		// so the two look the same here.
+		//   - This guest unlinked it itself: no name is left and only
+		//     fstat(2) can be asking. Answer from the open fd.
+		//   - The path names another file now (renamed over: a peer's
+		//     atomic save, or the node replica putting another host's
+		//     version in place). An fstat must keep working on the inode
+		//     the guest has open, as on a local file system; a stat through
+		//     the stale name gets the old file's attributes until the
+		//     invalidation drops the name (an open by name still answers
+		//     ESTALE, so the guest opens the new file).
+		//   - The path names nothing (another guest removed it): a stat
+		//     through the stale name must fail, so ESTALE makes the guest
+		//     look the name up again and find it gone.
+		if _, parent := n.Parent(); parent == nil || n.replaced() {
 			return fh.Getattr(ctx, out)
 		}
 	}
 	return errno
+}
+
+// replaced reports whether n's path names an object (n's withFd having
+// found it is not n's inode): the file was replaced, not removed.
+func (n *node) replaced() bool {
+	if n.IsRoot() {
+		return false
+	}
+	fd, err := unix.Openat2(n.s.rootFd, n.rel(), &unix.OpenHow{
+		Flags:   unix.O_PATH | unix.O_NOFOLLOW | unix.O_CLOEXEC,
+		Resolve: resolveFlags,
+	})
+	if err != nil {
+		return false
+	}
+	unix.Close(fd)
+	return true
 }
 
 func (n *node) Setattr(ctx context.Context, f fs.FileHandle, in *fuse.SetAttrIn, out *fuse.AttrOut) syscall.Errno {
