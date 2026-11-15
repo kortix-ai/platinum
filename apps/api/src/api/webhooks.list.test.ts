@@ -1,6 +1,8 @@
 // The webhook list routes, against a stub DB that records what reaches it.
 //   GET /  — `?limit=abc` was parseInt → NaN, and drizzle drops a NaN
 //            LIMIT/OFFSET, so the list ran without either.
+//   GET /:id/deliveries — offset was unbounded and every page ran count(*)
+//            over the hook's whole (kept-forever) history.
 import { test, expect, mock, beforeEach } from 'bun:test';
 import { Hono } from 'hono';
 import { PgDialect } from 'drizzle-orm/pg-core';
@@ -34,7 +36,7 @@ mock.module('../db/client', () => ({ db, sql: {}, url: '' }));
 const audits: string[] = [];
 mock.module('../audit', () => ({ audit: async (_c: any, action: string) => { audits.push(action); } }));
 
-const { webhooksRoute } = await import('./webhooks');
+const { webhooksRoute, DELIVERIES_OFFSET_MAX, DELIVERIES_COUNT_CAP } = await import('./webhooks');
 const { __resetBucketsForTest } = await import('../rateLimit');
 
 let currentAuth: any;
@@ -77,4 +79,74 @@ test('GET / clamps as before: limit 1..200, offset >= 0; paginated echoes the pa
   executeResult = () => [{ count: 3 }];
   const r = await send('GET', '/?paginated=true&limit=abc');
   expect(await r.json()).toEqual({ rows: [], total: 3, offset: 0, limit: 50, has_more: true });
+});
+
+// ── GET /:id/deliveries ────────────────────────────────────────────────────
+const HOOK = { id: 'wh_1', orgId: 'org_a', url: 'https://example.com/h', enabled: true };
+const dlv = (i: number) => ({ id: `whd_${i}`, event: 'ping', status: 'success' });
+/** Answer the page query with `pageRows` rows and the capped count with `count`. */
+function deliveries(pageRows: number, count: number) {
+  selectRows = [HOOK];
+  executeResult = (q) => (/count\(\*\)/.test(q.sql)
+    ? [{ count }]
+    : Array.from({ length: pageRows }, (_, i) => dlv(i)));
+}
+const pageQuery = () => executed.find((q) => /FROM webhook_deliveries\s+WHERE/.test(q.sql) && !/count\(\*\)/.test(q.sql))!;
+const countQuery = () => executed.find((q) => /count\(\*\)/.test(q.sql))!;
+
+test('deliveries: offset past 10000 is refused 400 pagination_limit, before any query', async () => {
+  expect(DELIVERIES_OFFSET_MAX).toBe(10_000);
+  deliveries(0, 0);
+  const r = await send('GET', '/wh_1/deliveries?offset=10001');
+  expect(r.status).toBe(400);
+  expect(((await r.json()) as any).code).toBe('pagination_limit');
+  expect(executed.length).toBe(0);
+  expect(selects.length).toBe(0);
+  expect((await send('GET', '/wh_1/deliveries?offset=99999999999999999999999')).status).toBe(400);
+  // The edge itself is a page.
+  expect((await send('GET', '/wh_1/deliveries?offset=10000')).status).toBe(200);
+});
+
+test('deliveries: the count is capped at 10001 rows; total and total_exact say what it proved', async () => {
+  deliveries(51, DELIVERIES_COUNT_CAP + 1);
+  const r = await send('GET', '/wh_1/deliveries');
+  const b = await r.json() as any;
+  expect(r.status).toBe(200);
+  expect(countQuery().sql).toMatch(/SELECT 1 FROM webhook_deliveries WHERE .* LIMIT \$\d+\) capped/s);
+  expect(countQuery().params).toContain(DELIVERIES_COUNT_CAP + 1);
+  expect(b.rows.length).toBe(50);
+  expect(b).toMatchObject({ total: DELIVERIES_COUNT_CAP, total_exact: false, offset: 0, limit: 50, has_more: true });
+});
+
+test('deliveries: under the cap the envelope is what it always was, total exact', async () => {
+  deliveries(3, 3);
+  const b = await (await send('GET', '/wh_1/deliveries?status=success')).json() as any;
+  expect(b).toEqual({ rows: [dlv(0), dlv(1), dlv(2)], total: 3, total_exact: true, offset: 0, limit: 50, has_more: false });
+  expect(pageQuery().params).toEqual(['wh_1', 'success', 51, 0]);
+  expect(countQuery().params).toEqual(['wh_1', 'success', DELIVERIES_COUNT_CAP + 1]);
+});
+
+test('deliveries: has_more comes from one row past the page', async () => {
+  deliveries(11, 40);
+  const b = await (await send('GET', '/wh_1/deliveries?limit=10&offset=20')).json() as any;
+  expect(b.rows.length).toBe(10);
+  expect(b).toMatchObject({ total: 40, total_exact: true, offset: 20, limit: 10, has_more: true });
+});
+
+test('deliveries: limit/offset garbage falls back, out of range clamps to 1..200', async () => {
+  for (const [q, lim, off] of [['?limit=abc&offset=xyz', 50, 0], ['?limit=0', 1, 0], ['?limit=500&offset=-4', 200, 0]] as const) {
+    executed.length = 0;
+    deliveries(0, 0);
+    const r = await send('GET', `/wh_1/deliveries${q}`);
+    expect(r.status).toBe(200);
+    expect(pageQuery().params.slice(-2)).toEqual([lim + 1, off]);
+    expect(((await r.json()) as any).limit).toBe(lim);
+  }
+});
+
+test('deliveries: another org\'s hook is still 404 (lookup before any delivery query)', async () => {
+  selectRows = [];
+  const r = await send('GET', '/wh_other/deliveries');
+  expect(r.status).toBe(404);
+  expect(executed.length).toBe(0);
 });
