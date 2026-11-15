@@ -50,7 +50,7 @@ import { maybeEvaluateOrg, grantEmailMilestone } from '../tierUpgrade';
 import { sendEmail, appBaseUrl } from '../email/client';
 import { renderVerifyEmail } from '../email/templates/verify';
 import { renderResetPasswordEmail } from '../email/templates/reset';
-import { INVITE_TTL_MS, takeInviteSend } from '../invites';
+import { INVITE_EMAIL_UNVERIFIED, INVITE_TTL_MS, inviterEmailVerified, takeInviteSend } from '../invites';
 import {
   OAUTH_SUPPORTED_SCOPES,
   oauthIssuer,
@@ -1293,7 +1293,16 @@ export const auth = betterAuth({
         // `resend` returns before it), as on /v1, and /v1 never calls into
         // better-auth (createInvite inserts the row itself), so nothing is
         // charged twice.
+        //
+        // An inviter whose own address is unverified is refused first, as on
+        // /v1 (invites.ts INVITE_EMAIL_UNVERIFIED), so they spend no budget.
         beforeCreateInvitation: async ({ invitation, inviter, organization }: any) => {
+          if (!await inviterEmailVerified(String(inviter?.id ?? ''))) {
+            throw new APIError('FORBIDDEN', {
+              message: INVITE_EMAIL_UNVERIFIED.error,
+              code: INVITE_EMAIL_UNVERIFIED.code,
+            });
+          }
           const sent = takeInviteSend(String(organization?.id), String(inviter?.id), String(invitation?.email ?? ''));
           if (!sent.ok) {
             throw new APIError('TOO_MANY_REQUESTS', {
