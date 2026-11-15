@@ -270,6 +270,8 @@ func TestReplayVerdict(t *testing.T) {
 		{"a named journal verdict", ctx, named, nil, true},
 		{"wrapped", ctx, fmt.Errorf("start: %w", named), nil, true},
 		{"libext2fs refuses the superblock", ctx, verdict("replay", syscall.EIO, "Bad magic number in super-block"), nil, true},
+		{"a feature the helper's library lacks", ctx, verdict("open", syscall.EIO, "Filesystem has unsupported feature(s)"), nil, false},
+		{"a read-only feature it lacks", ctx, verdict("replay", syscall.EIO, "Filesystem has unsupported read-only feature(s)"), nil, false},
 		{"the open of the replayed image refuses it", ctx, verdict("open", syscall.EIO, "The ext2 superblock is corrupt"), nil, true},
 		{"too large for the scratch", ctx, named, ErrReplayTooLarge, true},
 		{"an image read failed under it", ctx, named, errors.New("s3: 503"), false},
@@ -291,9 +293,10 @@ func TestReplayVerdict(t *testing.T) {
 	}
 }
 
-// More volumes than unreplayStormVolumes refused within the window is the
-// helper, not their journals: the host stops taking the verdict as final,
-// alerts once, and neither sets aside nor drops anything.
+// More orgs than unreplayStormOrgs refused within the window is the helper,
+// not their journals: the host stops taking the verdict as final, alerts
+// once, and neither sets aside nor drops anything. One org refused again and
+// again never trips it, and the window ends.
 func TestUnreplayStormIsNotFinal(t *testing.T) {
 	ctx := context.Background()
 	m, cp, _ := newFastMount(t, 8*BlockSize, true)
@@ -301,9 +304,14 @@ func TestUnreplayStormIsNotFinal(t *testing.T) {
 	m.d.cfg.Journal = rs
 	var alerts []string
 	m.d.cfg.Alert = func(_ error, tags map[string]string) { alerts = append(alerts, tags["where"]) }
-	for i := 1; i <= unreplayStormVolumes; i++ {
-		if !m.d.unreplayTrusted(fmt.Sprintf("vol_%d", i)) {
-			t.Fatalf("volume %d: not trusted yet", i)
+	for i := 0; i < 50; i++ {
+		if !m.d.unreplayTrusted("org_noisy") {
+			t.Fatal("one org's verdicts tripped the valve")
+		}
+	}
+	for i := 2; i <= unreplayStormOrgs; i++ {
+		if !m.d.unreplayTrusted(fmt.Sprintf("org_%d", i)) {
+			t.Fatalf("org %d: not trusted yet", i)
 		}
 	}
 	if err := m.writeAt(ctx, unitOf("data"), 3*unitsPerBlock*UnitSize); err != nil {
@@ -322,6 +330,15 @@ func TestUnreplayStormIsNotFinal(t *testing.T) {
 	}
 	if _, err := m.runCommit(ctx, CommitOpts{Reason: "close", NoFreeze: true}); err == nil || rs.calls.Load() != 2 {
 		t.Fatalf("the retry: %v, %d replays (want it replayed again)", err, rs.calls.Load())
+	}
+	// The window ends: the orgs it counted age out, re-refusals included.
+	m.d.unreplay.mu.Lock()
+	for o := range m.d.unreplay.seen {
+		m.d.unreplay.seen[o] = time.Now().Add(-unreplayStormWindow - time.Minute)
+	}
+	m.d.unreplay.mu.Unlock()
+	if m.d.unreplayStorm() || !m.d.unreplayTrusted("org") {
+		t.Fatal("the valve stayed shut past its window")
 	}
 }
 
@@ -540,6 +557,11 @@ func TestKeepDroppedBudget(t *testing.T) {
 	if _, err := m.keepDropped(e3, st, errHelperRefuses); err == nil || !exists(p2) || !exists(keep.path(".ovl")) {
 		t.Fatalf("a copy too large for the budget: %v; it displaced %v / %v", err, !exists(p2), !exists(keep.path(".ovl")))
 	}
+	bad := st
+	bad.VolumeID = "../../m"
+	if _, err := m.keepDropped(e3, bad, errHelperRefuses); err == nil {
+		t.Fatal("a volume id that is a path was joined into one")
+	}
 }
 
 // volfsReplay is the host's replayer (cmd/host-agent volJournal) for a test:
@@ -733,4 +755,127 @@ func TestRealHelperUnreplayableCrashEpoch(t *testing.T) {
 		t.Fatal(err)
 	}
 	run("e2fsck", "-fn", out)
+}
+
+// A drop whose copy cannot be kept (the budget is spent) does not drop: the
+// epoch stays on the mount, unsaved, as it did before any of this, and its
+// commit fails, named, alerted once, until a copy fits; then it is dropped
+// and kept.
+func TestUnkeptEpochIsNeverDropped(t *testing.T) {
+	ctx := context.Background()
+	m, cp, _ := newFastMount(t, 8*BlockSize, true)
+	rs := &scriptedReplay{fail: func(int32) error { return errHelperRefuses }}
+	m.d.cfg.Journal = rs
+	var alerts []string
+	m.d.cfg.Alert = func(_ error, tags map[string]string) { alerts = append(alerts, tags["where"]) }
+	if err := m.writeAt(ctx, unitOf("the only copy"), 3*unitsPerBlock*UnitSize); err != nil {
+		t.Fatal(err)
+	}
+	m.closed.Store(true)
+	defer func(b int64) { droppedVolumeBudget = b }(droppedVolumeBudget)
+	droppedVolumeBudget = 0
+	for i := 0; i < 2; i++ {
+		_, err := m.runCommit(ctx, CommitOpts{Reason: "close", NoFreeze: true})
+		if !unreplayable(err) || !strings.Contains(err.Error(), "no copy of them can be kept") {
+			t.Fatalf("try %d: %v", i, err)
+		}
+		if e := m.oldestFrozen(); e == nil || m.journalLost.Load() || m.settled() || len(cp.reqs) != 0 {
+			t.Fatalf("try %d: the epoch was dropped without a copy", i)
+		}
+		if got := readUnit(t, m, nil, 3*unitsPerBlock); got != "the only copy" {
+			t.Fatalf("try %d: the mount reads %q", i, got)
+		}
+	}
+	n := 0
+	for _, a := range alerts {
+		if a == "vold.journal_unreplayable_unkept" {
+			n++
+		}
+	}
+	if n != 1 || rs.calls.Load() != 1 {
+		t.Fatalf("alerts %v, %d replays", alerts, rs.calls.Load())
+	}
+	droppedVolumeBudget = 2 << 30
+	if _, err := m.runCommit(ctx, CommitOpts{Reason: "close", NoFreeze: true}); !unreplayable(err) || !strings.Contains(err.Error(), "kept on the host at") {
+		t.Fatalf("with room: %v", err)
+	}
+	if !m.journalLost.Load() || !m.settled() {
+		t.Fatal("not dropped once a copy fits")
+	}
+	kept, _ := filepath.Glob(filepath.Join(m.d.cfg.DataDir, "unreplayable", "vol_fast", "*.ovl"))
+	if len(kept) != 1 {
+		t.Fatalf("kept %v", kept)
+	}
+	f, err := os.Open(kept[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	b := make([]byte, 13)
+	_, _ = f.ReadAt(b, 3*unitsPerBlock*UnitSize)
+	f.Close()
+	if string(b) != "the only copy" {
+		t.Fatalf("the kept copy holds %q", b)
+	}
+}
+
+// lookupCP answers LookupCommit as the control plane does for a deleted
+// volume.
+type lookupCP struct {
+	*fastCP
+	deleted map[string]bool
+}
+
+func (c lookupCP) LookupCommit(_ context.Context, volumeID, _, _ string, _ bool) (*CommitRef, error) {
+	if c.deleted[volumeID] {
+		return nil, errors.New(`lookup commit: status=404 body={"error":"volume was deleted","code":"volume_not_found"}`)
+	}
+	return nil, nil
+}
+
+// The sweep removes kept epochs past their time and those of deleted
+// volumes, keeps the rest, and runs from the daemon's start; a volume this
+// host learns was deleted loses its copies at once.
+func TestSweepDropped(t *testing.T) {
+	m, cp, _ := newFastMount(t, 8*BlockSize, true)
+	m.d.cfg.CP = lookupCP{fastCP: cp, deleted: map[string]bool{"vol_deleted": true}}
+	root := droppedRoot(m.d)
+	put := func(vol string, at time.Time) droppedCopy {
+		t.Helper()
+		c := droppedCopy{dir: filepath.Join(root, vol), name: "vm_x-g1-e2", rec: droppedRecord{VolumeID: vol, MountID: "vm_x", DroppedAt: at.UnixNano()}}
+		_ = os.MkdirAll(c.dir, 0o700)
+		b, _ := json.Marshal(c.rec)
+		for ext, body := range map[string][]byte{".json": b, ".ovl": []byte("units"), ".bitmap": []byte("bits")} {
+			if err := os.WriteFile(c.path(ext), body, 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}
+		return c
+	}
+	exists := func(c droppedCopy) bool { _, err := os.Stat(c.path(".ovl")); return err == nil }
+	expired := put("vol_old", time.Now().Add(-droppedKeepFor-time.Hour))
+	deleted := put("vol_deleted", time.Now())
+	live := put("vol_live", time.Now())
+	if _, err := m.d.Recover(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	for end := time.Now().Add(5 * time.Second); exists(expired) || exists(deleted); {
+		if time.Now().After(end) {
+			t.Fatalf("the sweep did not run from the start: expired %v, deleted %v", exists(expired), exists(deleted))
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if !exists(live) {
+		t.Fatal("the sweep removed a live volume's copy")
+	}
+	if _, err := os.Stat(expired.dir); err == nil {
+		t.Fatal("an emptied volume directory is left")
+	}
+	m.d.dropKept("vol_live")
+	if exists(live) {
+		t.Fatal("dropKept left the deleted volume's copy")
+	}
+	m.d.dropKept("../m") // never a path
+	if _, err := os.Stat(m.dir); err != nil {
+		t.Fatalf("dropKept reached outside its directory: %v", err)
+	}
 }

@@ -779,7 +779,7 @@ func (m *Mount) noFreeze(err error) (*epoch, time.Duration, error) {
 func (m *Mount) noFreezeFor(o CommitOpts, err error) (*epoch, time.Duration, error) {
 	if o.wantFrozen {
 		// Another crash cut would only meet the same journal.
-		return nil, 0, fmt.Errorf("%w: a frozen save must carry an earlier crash-consistent one, and the guest did not freeze: %w", ErrJournalUnreplayable, err)
+		return nil, 0, m.waitFrozen(err)
 	}
 	_, _, rpo := m.rpoBudget(o)
 	return m.noFreezeAs(err, false, rpo)
@@ -4869,6 +4869,7 @@ func (m *Mount) loop() {
 			st := m.snapshotState()
 			m.d.alert("vold.mount_dropped", fmt.Errorf("volume %s was deleted; the unflushed data of mount %s generation %d is dropped: %w", st.VolumeID, st.MountID, st.Generation, err),
 				map[string]string{"mountId": st.MountID, "volumeId": st.VolumeID, "generation": fmt.Sprint(st.Generation)})
+			m.d.dropKept(st.VolumeID)
 			m.volGone.Store(true) // its end report says the data was dropped
 			m.closeStop()
 			m.retireReporting()
@@ -4902,6 +4903,7 @@ func (m *Mount) markVolumeGone(cause error) {
 	m.lastErr.Store(&msg)
 	m.dropped.Store(&msg)
 	m.d.alert("vold.mount_volume_deleted", err, map[string]string{"mountId": st.MountID, "volumeId": st.VolumeID, "generation": fmt.Sprint(st.Generation)})
+	m.d.dropKept(st.VolumeID)
 	go func() {
 		rctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()

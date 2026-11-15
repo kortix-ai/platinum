@@ -88,53 +88,56 @@ func ReplayVerdict(ctx context.Context, err, ioErr error) error {
 
 // replayRefusals are libext2fs's messages (its com_err table, which the
 // helper sends as the reply's text) for a superblock it will not open: what
-// the image says, never how it was read.
+// the image says, never how it was read. Not its "unsupported feature(s)":
+// that is what the helper's library can do, which an upgrade changes.
 var replayRefusals = []string{
 	"Bad magic number in super-block",
 	"Filesystem revision too high",
 	"The ext2 superblock is corrupt",
-	"Filesystem has unsupported feature(s)",
-	"Filesystem has unsupported read-only feature(s)",
 	"Superblock checksum does not match superblock",
 }
 
 const (
-	// unreplayStormVolumes and unreplayStormWindow: more distinct volumes
-	// than this with a final verdict within the window is the helper.
-	unreplayStormVolumes = 3
-	unreplayStormWindow  = time.Hour
+	// unreplayStormOrgs and unreplayStormWindow: final verdicts for more
+	// distinct orgs than this within the window is the helper, not their
+	// journals. An org counts from its first verdict in the window, not its
+	// latest, so one tenant's volumes, refused again and again, never hold
+	// the valve shut: it takes many tenants at once.
+	unreplayStormOrgs   = 3
+	unreplayStormWindow = time.Hour
 )
 
-// unreplayState is a daemon's record of final replay verdicts, by volume.
+// unreplayState is a daemon's record of final replay verdicts, by org.
 type unreplayState struct {
 	mu        sync.Mutex
-	seen      map[string]time.Time
+	seen      map[string]time.Time // org -> its first verdict in the window
 	alertedAt time.Time
 	sweepOnce sync.Once
 }
 
-// unreplayTrusted records a final verdict for volumeID and reports whether
-// the host still takes such verdicts as final.
-func (d *Daemon) unreplayTrusted(volumeID string) bool {
+// unreplayTrusted records a final verdict for org and reports whether the
+// host still takes such verdicts as final.
+func (d *Daemon) unreplayTrusted(org string) bool {
 	s := &d.unreplay
 	s.mu.Lock()
 	now := time.Now()
-	if s.seen == nil {
-		s.seen = map[string]time.Time{}
-	}
-	if volumeID != "" {
-		s.seen[volumeID] = now
-	}
 	n := s.countLocked(now)
-	alert := n > unreplayStormVolumes && now.Sub(s.alertedAt) > unreplayStormWindow
+	if _, ok := s.seen[org]; !ok {
+		if s.seen == nil {
+			s.seen = map[string]time.Time{}
+		}
+		s.seen[org] = now
+		n++
+	}
+	alert := n > unreplayStormOrgs && now.Sub(s.alertedAt) > unreplayStormWindow
 	if alert {
 		s.alertedAt = now
 	}
 	s.mu.Unlock()
 	if alert {
-		d.alert("vold.journal_replay_storm", fmt.Errorf("%d volumes on this host had their journal replays refused within %s: taken as a fault of the replay helper, not of their journals; their commits are retried and nothing is set aside or dropped", n, unreplayStormWindow), nil)
+		d.alert("vold.journal_replay_storm", fmt.Errorf("the journal replays of %d orgs' volumes on this host were refused within %s: taken as a fault of the replay helper, not of their journals; their commits are retried and nothing is set aside or dropped", n, unreplayStormWindow), nil)
 	}
-	return n <= unreplayStormVolumes
+	return n <= unreplayStormOrgs
 }
 
 // unreplayStorm reports whether the host no longer takes final verdicts as
@@ -143,19 +146,17 @@ func (d *Daemon) unreplayStorm() bool {
 	s := &d.unreplay
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return s.countLocked(time.Now()) > unreplayStormVolumes
+	return s.countLocked(time.Now()) > unreplayStormOrgs
 }
 
+// countLocked drops the orgs whose window ended and counts the rest.
 func (s *unreplayState) countLocked(now time.Time) int {
-	n := 0
-	for v, at := range s.seen {
+	for o, at := range s.seen {
 		if now.Sub(at) > unreplayStormWindow {
-			delete(s.seen, v)
-			continue
+			delete(s.seen, o)
 		}
-		n++
 	}
-	return n
+	return len(s.seen)
 }
 
 // replayFailed is the commit's error for a failed replay of e (rerr, the
@@ -165,11 +166,11 @@ func (s *unreplayState) countLocked(now time.Time) int {
 // and alerted once per mount.
 func (m *Mount) replayFailed(e *epoch, rerr error) error {
 	if unreplayable(rerr) {
-		if m.d.unreplayTrusted(m.st.VolumeID) {
+		if m.d.unreplayTrusted(m.st.OrgID) {
 			e.unreplayable.Store(&rerr)
 			return rerr // it leads with its code
 		}
-		rerr = fmt.Errorf("%v (not taken as final: too many volumes on this host had theirs refused)", rerr)
+		rerr = fmt.Errorf("%v (not taken as final: too many orgs on this host had theirs refused)", rerr)
 	}
 	err := fmt.Errorf("journal replay: %w", rerr)
 	if m.replayFaultAlerted.CompareAndSwap(false, true) {
@@ -202,6 +203,8 @@ func (m *Mount) supersedeUnreplayable(e *epoch) (done bool, err error) {
 	}
 	m.mergeDown(e, ls.base)
 	_ = m.saveState()
+	m.frozenWaitSince.Store(0)
+	m.frozenWaitAlerted.Store(false)
 	cause := *e.unreplayable.Load()
 	log.Printf("[vold] %s epoch %d (commit %s, crash-consistent, %d units) set aside: its journal cannot be replayed (%v); epoch %d (crash=%v), cut after it, carries its writes",
 		m.key(), e.id, e.commitID, units, cause, next.id, next.crash)
@@ -211,6 +214,27 @@ func (m *Mount) supersedeUnreplayable(e *epoch) (done bool, err error) {
 			map[string]string{"mountId": st.MountID, "volumeId": st.VolumeID, "generation": fmt.Sprint(st.Generation), "epoch": fmt.Sprint(e.id)})
 	}
 	return true, nil
+}
+
+// frozenWaitAlertAfter is how long a mount waits for a frozen cut to carry
+// a set-aside crash epoch (its guest does not freeze) before it is alerted:
+// the unflushed alert's own bound.
+const frozenWaitAlertAfter = 15 * time.Minute
+
+// waitFrozen is the error of a try that wanted a frozen cut and whose guest
+// did not freeze (err), alerted once per mount when the wait passes
+// frozenWaitAlertAfter.
+func (m *Mount) waitFrozen(err error) error {
+	now := time.Now().UnixNano()
+	m.frozenWaitSince.CompareAndSwap(0, now)
+	waited := time.Duration(now - m.frozenWaitSince.Load())
+	werr := fmt.Errorf("%w: a frozen save must carry an earlier crash-consistent one, and the guest did not freeze (waiting %s): %w", ErrJournalUnreplayable, waited.Round(time.Second), err)
+	if waited > frozenWaitAlertAfter && m.frozenWaitAlerted.CompareAndSwap(false, true) {
+		st := m.snapshotState()
+		m.d.alert("vold.journal_unreplayable_waiting", werr,
+			map[string]string{"mountId": st.MountID, "volumeId": st.VolumeID, "generation": fmt.Sprint(st.Generation)})
+	}
+	return werr
 }
 
 // unreplayableFinal is err, unless it is a crash epoch's replay failing for
@@ -225,12 +249,14 @@ func (m *Mount) unreplayableFinal(err error) error {
 
 // dropUnreplayable ends a closed mount whose only frozen epoch is a crash
 // epoch that cannot be replayed and has nothing after it: its writes since
-// the last landed commit are dropped (the epoch kept on the host, see
-// keepDropped), and the final error says so and where. Callers hold
-// commitMu.
+// the last landed commit are dropped from the mount, once they are kept on
+// the host (keepDropped), and the final error says so and where. What cannot
+// be kept is never dropped: the epoch stays where it is, as it did before
+// any of this, and its commit keeps failing, named and alerted, until a copy
+// fits. Callers hold commitMu.
 func (m *Mount) dropUnreplayable(cause error) error {
 	if m.d.unreplayStorm() {
-		return fmt.Errorf("journal replay: %v (not dropped: too many volumes on this host had theirs refused)", cause)
+		return fmt.Errorf("journal replay: %v (not dropped: too many orgs on this host had theirs refused)", cause)
 	}
 	ls := m.acquire()
 	if len(ls.frozen) != 1 || ls.frozen[0].unreplayable.Load() == nil || !m.closed.Load() {
@@ -240,15 +266,21 @@ func (m *Mount) dropUnreplayable(cause error) error {
 	e := ls.frozen[0]
 	st := m.snapshotState()
 	where, kerr := m.keepDropped(e, st, cause)
+	if kerr != nil {
+		m.release(ls)
+		err := fmt.Errorf("%w: mount %s generation %d closed with a crash-consistent save no replay can make clean and no later save to carry it; its writes since commit %s stay on this host, unsaved, because no copy of them can be kept (%v); retried: %w",
+			ErrJournalUnreplayable, st.MountID, st.Generation, st.LastCommitID, kerr, cause)
+		if m.keepAlerted.CompareAndSwap(false, true) {
+			m.d.alert("vold.journal_unreplayable_unkept", err,
+				map[string]string{"mountId": st.MountID, "volumeId": st.VolumeID, "generation": fmt.Sprint(st.Generation), "lastCommitId": st.LastCommitID, "dir": m.dir})
+		}
+		return err
+	}
 	m.mergeDown(e, ls.base)
 	m.release(ls)
 	_ = m.saveState()
-	kept := "kept on the host at " + where
-	if kerr != nil {
-		kept = "not kept: " + kerr.Error()
-	}
-	err := fmt.Errorf("%w: mount %s generation %d closed with a crash-consistent save no replay can make clean and no later save to carry it; its writes since commit %s are dropped (%s): %w",
-		ErrJournalUnreplayable, st.MountID, st.Generation, st.LastCommitID, kept, cause)
+	err := fmt.Errorf("%w: mount %s generation %d closed with a crash-consistent save no replay can make clean and no later save to carry it; its writes since commit %s are dropped (kept on the host at %s): %w",
+		ErrJournalUnreplayable, st.MountID, st.Generation, st.LastCommitID, where, cause)
 	msg := err.Error()
 	m.dropped.Store(&msg)
 	m.journalLost.Store(true)
@@ -262,19 +294,26 @@ func (m *Mount) dropUnreplayable(cause error) error {
 // commit, so the host keeps it for an operator to recover: its overlay and
 // bitmap (the units it wrote, as the guest wrote them) and a record of where
 // it came from, in DataDir/unreplayable/<volume>/<mount>-g<gen>-e<epoch>.
-// Copies stay droppedKeepFor, and all of them together at most
-// droppedBudget bytes on disk. A new copy that does not fit first displaces
-// older copies of its own volume; another volume's copy is never displaced
-// within its time, and a copy that still does not fit is not kept (the
-// health notice says so). A volume's copies go when the control plane says
-// the volume was deleted (sweepDropped, hourly), or once their time is up.
+//
+// A copy stays droppedKeepFor. On disk, one volume's copies hold at most
+// droppedVolumeBudget, one org's droppedOrgBudget, and the host's
+// droppedBudget, so no tenant can fill what another's drop needs. A new copy
+// that does not fit displaces older copies of its own volume, never another
+// volume's; one that still does not fit is not kept, and then its epoch is
+// not dropped either (dropUnreplayable). A volume's copies go when the
+// volume is deleted (dropKept, and sweepDropped every droppedSweep from the
+// daemon's start) and once their time is up.
 const (
 	droppedKeepFor = 7 * 24 * time.Hour
 	droppedSweep   = time.Hour
 )
 
-// droppedBudget bounds the kept epochs' bytes on disk (a var for tests).
-var droppedBudget = int64(16) << 30
+// The kept epochs' budgets on disk (vars for tests).
+var (
+	droppedBudget       = int64(16) << 30
+	droppedOrgBudget    = int64(4) << 30
+	droppedVolumeBudget = int64(2) << 30
+)
 
 // droppedRecord is the record beside a kept epoch.
 type droppedRecord struct {
@@ -305,41 +344,61 @@ func (c droppedCopy) remove() {
 	_ = os.Remove(c.dir) // only once empty
 }
 
+// safeID reports whether id (from the control plane) can name a file:
+// letters, digits, '_' and '-', at most 128 of them.
+func safeID(id string) bool {
+	if id == "" || len(id) > 128 {
+		return false
+	}
+	for _, r := range id {
+		if !(r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' || r == '_' || r == '-') {
+			return false
+		}
+	}
+	return true
+}
+
+func droppedRoot(d *Daemon) string { return filepath.Join(d.cfg.DataDir, "unreplayable") }
+
 // keepDropped moves e's overlay and bitmap into the volume's directory of
-// kept epochs before the epoch is dropped (its removal then finds nothing at
-// its paths), and returns the overlay's new path.
+// kept epochs, so the epoch's removal finds nothing at its paths, and
+// returns the overlay's new path. An error leaves both where they were.
 func (m *Mount) keepDropped(e *epoch, st mountState, cause error) (string, error) {
-	root := filepath.Join(m.d.cfg.DataDir, "unreplayable")
-	m.d.unreplay.sweepOnce.Do(func() { go m.d.sweepDroppedLoop(root) })
+	if !safeID(st.VolumeID) || !safeID(st.MountID) {
+		return "", fmt.Errorf("volume %q or mount %q cannot name a file", st.VolumeID, st.MountID)
+	}
+	root := droppedRoot(m.d)
+	m.d.startDroppedSweep()
 	op, bp := epochPaths(m.dir, e.id)
 	size := allocated(op) + allocated(bp)
-	all := listDropped(root)
 	now := time.Now()
-	var used int64
+	var host, org, vol int64
 	var own []droppedCopy
-	for _, c := range all {
+	for _, c := range listDropped(root) {
 		if now.Sub(time.Unix(0, c.rec.DroppedAt)) > droppedKeepFor {
 			c.remove()
 			continue
 		}
-		used += c.bytes
+		host += c.bytes
+		if c.rec.OrgID == st.OrgID {
+			org += c.bytes
+		}
 		if c.rec.VolumeID == st.VolumeID {
+			vol += c.bytes
 			own = append(own, c)
 		}
 	}
-	var ownBytes int64
-	for _, c := range own {
-		ownBytes += c.bytes
-	}
-	if used-ownBytes+size > droppedBudget {
-		// Not even in place of its own volume's older copies: those stay.
-		return "", fmt.Errorf("%d bytes, past the host's budget of %d for kept epochs", size, droppedBudget)
+	// Room it would have in place of all its volume's older copies: if
+	// not even that, those stay and it is not kept.
+	if size > droppedVolumeBudget || org-vol+size > droppedOrgBudget || host-vol+size > droppedBudget {
+		return "", fmt.Errorf("%d bytes, past the budget for kept epochs (%d per volume, %d per org, %d per host; this org holds %d, this host %d)",
+			size, droppedVolumeBudget, droppedOrgBudget, droppedBudget, org, host)
 	}
 	sort.Slice(own, func(i, j int) bool { return own[i].rec.DroppedAt < own[j].rec.DroppedAt })
-	for len(own) > 0 && used+size > droppedBudget {
+	for len(own) > 0 && (vol+size > droppedVolumeBudget || org+size > droppedOrgBudget || host+size > droppedBudget) {
 		log.Printf("[vold] %s: the kept epoch %s gives way to a newer one of its volume", m.key(), own[0].path(".ovl"))
 		own[0].remove()
-		used -= own[0].bytes
+		host, org, vol = host-own[0].bytes, org-own[0].bytes, vol-own[0].bytes
 		own = own[1:]
 	}
 	c := droppedCopy{dir: filepath.Join(root, st.VolumeID), name: fmt.Sprintf("%s-g%d-e%d", st.MountID, st.Generation, e.id),
@@ -350,6 +409,7 @@ func (m *Mount) keepDropped(e *epoch, st mountState, cause error) (string, error
 	}
 	b, _ := json.Marshal(c.rec)
 	if err := writeFileDurable(c.path(".json"), b); err != nil {
+		c.remove()
 		return "", err
 	}
 	if err := os.Rename(op, c.path(".ovl")); err != nil {
@@ -357,10 +417,33 @@ func (m *Mount) keepDropped(e *epoch, st mountState, cause error) (string, error
 		return "", err
 	}
 	if err := os.Rename(bp, c.path(".bitmap")); err != nil {
-		log.Printf("[vold] %s keep epoch %d: its bitmap: %v", m.key(), e.id, err)
+		if rerr := os.Rename(c.path(".ovl"), op); rerr != nil {
+			log.Printf("[vold] %s keep epoch %d: put its overlay back: %v", m.key(), e.id, rerr)
+		}
+		c.remove()
+		return "", err
 	}
 	log.Printf("[vold] %s epoch %d dropped and kept at %s (%d bytes)", m.key(), e.id, c.path(".ovl"), size)
 	return c.path(".ovl"), nil
+}
+
+// dropKept removes the kept epochs of a volume this host learned was
+// deleted.
+func (d *Daemon) dropKept(volumeID string) {
+	if !safeID(volumeID) {
+		return
+	}
+	for _, c := range listDropped(droppedRoot(d)) {
+		if c.rec.VolumeID == volumeID {
+			log.Printf("[vold] volume %s was deleted: its kept epoch %s goes", volumeID, c.path(".ovl"))
+			c.remove()
+		}
+	}
+}
+
+// startDroppedSweep starts sweepDropped, once per daemon.
+func (d *Daemon) startDroppedSweep() {
+	d.unreplay.sweepOnce.Do(func() { go d.sweepDroppedLoop(droppedRoot(d)) })
 }
 
 // allocated is the bytes path holds on disk (a sparse overlay's written part).

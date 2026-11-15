@@ -433,6 +433,12 @@ type Mount struct {
 	// unreplayAlerted, replayFaultAlerted: the alerts of a set-aside crash
 	// epoch and of a replay that fails on the host's side, once per mount.
 	unreplayAlerted, replayFaultAlerted atomic.Bool
+	// keepAlerted: a drop refused for want of room to keep its copy was
+	// alerted (dropUnreplayable). frozenWaitSince (unix ns) is when the
+	// mount began to wait for a frozen cut to carry such an epoch, and
+	// frozenWaitAlerted that the wait was alerted (waitFrozen).
+	keepAlerted, frozenWaitAlerted atomic.Bool
+	frozenWaitSince                atomic.Int64
 
 	ra   readahead
 	meta metaState
