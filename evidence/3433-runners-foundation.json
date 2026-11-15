@@ -1,0 +1,82 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "runners-foundation",
+  "pr": 3433,
+  "commit": "bd52e88e57e7221fc9712d545c915a0466b08758",
+  "claim": "An org can read the 20 runs-on labels with machine size and per-minute price, link a runner GitHub App installation it administers, and enable its repositories.",
+  "metrics": [
+    {
+      "name": "HTTP status of GET /v1/runners/labels for a signed-in org owner",
+      "unit": "status",
+      "before": 404,
+      "after": 200,
+      "n": 1,
+      "where": "local",
+      "source": "curl -b jar localhost:3212/v1/runners/labels and localhost:3222/v1/runners/labels with a session cookie jar, against a control plane built from origin/main 389f4635e (before) and from this branch (after), same scratch Postgres 16 database"
+    },
+    {
+      "name": "labels returned by GET /v1/runners/labels",
+      "unit": "labels",
+      "after": 20,
+      "n": 1,
+      "where": "local",
+      "source": "curl -b jar localhost:3222/v1/runners/labels | python3 -c 'import sys,json; print(len(json.load(sys.stdin)[\"labels\"]))'"
+    },
+    {
+      "name": "labels a free-tier org can run (its per-sandbox memory limit is 2 GB; the smallest runner needs 8 GB)",
+      "unit": "labels",
+      "after": 0,
+      "n": 1,
+      "where": "local",
+      "source": "same response, count of entries with available == true; every entry carried an unavailable_reason"
+    }
+  ],
+  "tests": [
+    {
+      "id": "apps/api/src/api/runners.int.test.ts: an installation links only for an installer GitHub vouches for, and to one org",
+      "kind": "integration",
+      "command": "cd apps/api && DATABASE_URL=postgres://localhost:5432/platinum_runners_proto bun test src/api/runners.int.test.ts (Postgres 16, bun 1.3.14, GitHub faked at fetch)",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with the repository-admin rule removed from verifyInstaller, the non-admin installer's callback returned 200 and linked the installation (expected 403 not_verified)"
+    },
+    {
+      "id": "verify/giga/checks_runners.py::runners.label_catalog",
+      "kind": "giga",
+      "command": "the check function driven against a local control plane with a session cookie (python3 -I run_check.py verify/giga http://localhost:3222 pt.session_token=...)",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "against a control plane built from origin/main: GET /v1/runners/labels -> 404 no such route"
+    },
+    {
+      "id": "apps/api/src/runners/labels.test.ts, apps/api/src/db/ownership.test.ts, apps/api/src/config.secretRedaction.test.ts",
+      "kind": "unit",
+      "command": "cd apps/api && bun test on each file, one file per process (4/4, 5/5, and the redaction list)",
+      "result": "pass",
+      "fails_without_change": false
+    }
+  ],
+  "eval": [
+    {
+      "kind": "ci",
+      "commit": "bd52e88e57e7221fc9712d545c915a0466b08758",
+      "result": "pass",
+      "detail": "0190_runners applied on a fresh database (182 journal entries, assert-journal-applied clean, a second migrate applied nothing); typecheck exit 0; migration index lint clean over 270 files",
+      "source": "cd apps/api && DATABASE_URL=postgres://localhost:5432/platinum_runners_core_verify bun run db:migrate && bun src/db/assert-journal-applied.ts && bunx tsc --noEmit -p . && bun src/db/lint-migrations.ts"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "the install callback and repository sync against real GitHub",
+      "why": "no deployment has a runner GitHub App configured yet; both are covered only with GitHub faked at the fetch boundary"
+    },
+    {
+      "what": "the pre-prod gate and a live-dev eval on this head",
+      "why": "the lane run posts after this file lands; no job runs on a runner until the controller PR, so there is no runtime path to load yet"
+    }
+  ],
+  "rollback": "git revert of the PR; the seven runner_* tables are new and referenced by nothing else, so they can stay or be dropped by hand",
+  "links": [
+    "https://github.com/kortix-ai/platinum/pull/3433"
+  ]
+}
