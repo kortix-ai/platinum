@@ -554,6 +554,25 @@ export type SandboxProxyWSData = {
 };
 
 const SANDBOX_PROXY_PENDING_BUFFER_BYTES = 4 * 1024 * 1024;
+/**
+ * Largest single guest message relayed to the client. Bun's WebSocket client
+ * takes a message of any size, and Bun.serve's send() queues the first one
+ * whole however slowly the client reads, so one multi-GiB guest message was
+ * that much control-plane memory (MemoryMax=7G). Bun.serve refuses client
+ * messages over 16 MiB (maxPayloadLength); the guest gets the same bound.
+ */
+export const SANDBOX_PROXY_WS_MAX_MESSAGE_BYTES = 16 * 1024 * 1024;
+/**
+ * Client bytes the upstream socket may hold unsent. A guest that stops reading
+ * left everything the client sent queued on the control plane: Bun's client
+ * reported 64.8 MB buffered after 64 MiB sent to a non-reading peer.
+ */
+export const SANDBOX_PROXY_WS_MAX_UPSTREAM_BUFFERED_BYTES = 32 * 1024 * 1024;
+function wsMessageBytes(m: unknown): number {
+  if (typeof m === 'string') return Buffer.byteLength(m);
+  if (m instanceof ArrayBuffer || ArrayBuffer.isView(m)) return m.byteLength;
+  return 0;
+}
 // No wall-clock dial timer on the CP → host-edge WS leg either. The
 // client's WS close propagates here via the outer ws's `close` handler,
 // which closes the upstream WS in turn. TCP RTO bounds the worst-case
@@ -815,6 +834,13 @@ export function openSandboxProxyUpstream(ws: import('bun').ServerWebSocket<Sandb
     data.pendingBytes = 0;
   };
   upstream.onmessage = (e: MessageEvent) => {
+    const size = wsMessageBytes(e.data);
+    if (size > SANDBOX_PROXY_WS_MAX_MESSAGE_BYTES) {
+      console.warn(`[sbx-proxy-ws] ${data.sbxId}: dropped a ${size}-byte guest message (cap ${SANDBOX_PROXY_WS_MAX_MESSAGE_BYTES}); closing both legs 1009`);
+      try { ws.close(1009, 'upstream message too big'); } catch {}
+      try { upstream.close(1009, 'message too big'); } catch {}
+      return;
+    }
     try {
       // ArrayBuffer (binary) → forward as-is; string → forward as text.
       ws.send(e.data as any);
@@ -859,6 +885,17 @@ export function forwardSandboxProxyMessage(
 ): void {
   const upstream = ws.data.upstream;
   if (upstream && upstream.readyState === WebSocket.OPEN) {
+    if (upstream.bufferedAmount > SANDBOX_PROXY_WS_MAX_UPSTREAM_BUFFERED_BYTES) {
+      console.warn(`[sbx-proxy-ws] ${ws.data.sbxId}: guest is not reading (${upstream.bufferedAmount} bytes queued); closing both legs 1009`);
+      try { ws.close(1009, 'upstream not reading'); } catch {}
+      // A close frame would queue behind the backlog the guest is not reading,
+      // and the socket would hold it in CLOSING: drop the connection instead.
+      try {
+        const t = (upstream as any).terminate;
+        if (typeof t === 'function') t.call(upstream); else upstream.close(1009, 'not reading');
+      } catch {}
+      return;
+    }
     try { upstream.send(msg as any); } catch {}
     return;
   }
