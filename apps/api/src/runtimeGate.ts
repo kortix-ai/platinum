@@ -149,9 +149,15 @@ export interface CreateRefusal {
   body: { error: string; code: string; runtime: string; capability: keyof RuntimeCapabilities };
 }
 
+/** True for a non-empty `volumes` value in either accepted shape (array or map). */
+function asksForVolumes(volumes: unknown): boolean {
+  if (Array.isArray(volumes)) return volumes.length > 0;
+  return volumes != null && typeof volumes === 'object' && Object.keys(volumes).length > 0;
+}
+
 export function createCapabilityRefusal(
   runtimeKey: string | null | undefined,
-  req: { gpus?: number | null; image?: unknown },
+  req: { gpus?: number | null; image?: unknown; volumes?: unknown; rootVolume?: unknown },
 ): CreateRefusal | null {
   const runtime = runtimeKey || DEFAULT_RUNTIME;
   const def = RUNTIMES[runtime];
@@ -167,6 +173,22 @@ export function createCapabilityRefusal(
         code: 'runtime_capability_unsupported',
         runtime,
         capability: 'gpu',
+      },
+    };
+  }
+  // A cell declares volumes:false, and nothing used to enforce it: the create
+  // path parsed and mounted `volumes` whatever the runtime, and the host mounts
+  // a disk into any guest. Nothing in a cell can use one (Worker code has a
+  // virtual filesystem, celld gives containers no mounts), so a mount there is
+  // a disk nobody reads and a volume slot held for nothing.
+  if ((asksForVolumes(req.volumes) || (req.rootVolume != null && req.rootVolume !== false)) && !def.capabilities.volumes) {
+    return {
+      status: 400,
+      body: {
+        error: `runtime '${runtime}' (${def.label}) does not support volume attachment`,
+        code: 'runtime_capability_unsupported',
+        runtime,
+        capability: 'volumes',
       },
     };
   }
