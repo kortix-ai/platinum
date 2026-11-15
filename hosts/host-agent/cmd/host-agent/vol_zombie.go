@@ -12,11 +12,13 @@ package main
 // fails that I/O by hand.
 //
 // The agent fails it: a zombie daemon counts as exited, and before a new
-// daemon starts, every ublk device the zombie still serves (GET_DEV_INFO's
-// server pid) is stopped: on a device with no live server the kernel fails
-// its held requests with EIO, the stuck threads return, the zombie goes and
-// releases the lock, and the new daemon recovers the rest as after a crash.
-// Only devices whose server is that exact zombie are touched.
+// daemon starts, each ublk device the zombie still serves (GET_DEV_INFO's
+// server pid) AND that is mounted on the host (a node replica's ext4: the
+// only kind the daemon's own threads make syscalls on) is stopped: the
+// kernel fails its held requests with EIO, the stuck threads return, the
+// zombie goes and releases the lock, and the new daemon recovers every other
+// device (sandboxes' own volumes, whose guests only see their I/O wait) by
+// user recovery, as after a crash. A guest's own device is never stopped.
 
 import (
 	"bytes"
@@ -26,7 +28,10 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
+
+	"golang.org/x/sys/unix"
 
 	"github.com/kortix-ai/platinum/hosts/host-agent/internal/vold/ublk"
 )
@@ -53,15 +58,34 @@ func volLockHolder() int {
 	return pid
 }
 
-// ublkDev is a device as GET_DEV_INFO answers it.
-type ublkDev struct{ id, srvPid int }
+// ublkDev is a device as GET_DEV_INFO answers it; mounted: its block node
+// is mounted on the host (a node replica).
+type ublkDev struct {
+	id, srvPid int
+	mounted    bool
+}
 
-// zombieDevices: the devices whose server is pid.
+// zombieDevices: the host-mounted devices whose server is pid.
 func zombieDevices(devs []ublkDev, pid int) []int {
 	var out []int
 	for _, d := range devs {
-		if pid > 0 && d.srvPid == pid {
+		if pid > 0 && d.srvPid == pid && d.mounted {
 			out = append(out, d.id)
+		}
+	}
+	return out
+}
+
+// hostMountedDevs: the device numbers ("maj:min") mounted on the host.
+func hostMountedDevs() map[string]bool {
+	out := map[string]bool{}
+	b, err := os.ReadFile("/proc/self/mountinfo")
+	if err != nil {
+		return out
+	}
+	for _, line := range strings.Split(string(b), "\n") {
+		if f := strings.Fields(line); len(f) > 2 {
+			out[f[2]] = true
 		}
 	}
 	return out
@@ -70,6 +94,7 @@ func zombieDevices(devs []ublkDev, pid int) []int {
 var (
 	volUblkDevices = func() []ublkDev {
 		paths, _ := filepath.Glob("/dev/ublkc*")
+		mounted := hostMountedDevs()
 		var out []ublkDev
 		for _, p := range paths {
 			id, err := strconv.Atoi(strings.TrimPrefix(filepath.Base(p), "ublkc"))
@@ -80,7 +105,12 @@ var (
 			if err != nil {
 				continue
 			}
-			out = append(out, ublkDev{id: id, srvPid: int(info.SrvPid)})
+			d := ublkDev{id: id, srvPid: int(info.SrvPid)}
+			var st syscall.Stat_t
+			if syscall.Stat(fmt.Sprintf("/dev/ublkb%d", id), &st) == nil {
+				d.mounted = mounted[fmt.Sprintf("%d:%d", unix.Major(uint64(st.Rdev)), unix.Minor(uint64(st.Rdev)))]
+			}
+			out = append(out, d)
 		}
 		return out
 	}
@@ -105,7 +135,7 @@ func volFreeZombieDaemon() bool {
 		return false
 	}
 	ids := zombieDevices(volUblkDevices(), pid)
-	log.Printf("[host-agent] volumes: daemon pid=%d is a zombie holding the daemon lock (threads stuck on I/O to its own devices); stopping its ublk devices %v", pid, ids)
+	log.Printf("[host-agent] volumes: daemon pid=%d is a zombie holding the daemon lock (threads stuck on I/O to its own devices); stopping its host-mounted ublk devices %v", pid, ids)
 	for _, id := range ids {
 		if err := volUblkStop(id); err != nil {
 			log.Printf("[host-agent] volumes: stop ublk device %d of zombie daemon %d: %v", id, pid, err)

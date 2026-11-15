@@ -24,8 +24,8 @@ func TestStatIsZombie(t *testing.T) {
 	}
 }
 
-// Only the devices whose server is the zombie holding the lock are stopped;
-// a live holder, or none, stops nothing.
+// Only the host-mounted devices whose server is the zombie holding the lock
+// are stopped; a live holder, or none, stops nothing.
 func TestVolFreeZombieDaemon(t *testing.T) {
 	prevRoot, prevDevs, prevStop, prevZ := volRunBase, volUblkDevices, volUblkStop, volIsZombie
 	t.Cleanup(func() { volRunBase, volUblkDevices, volUblkStop, volIsZombie = prevRoot, prevDevs, prevStop, prevZ })
@@ -36,7 +36,11 @@ func TestVolFreeZombieDaemon(t *testing.T) {
 	if err := os.WriteFile(volLockPath(), []byte(strconv.Itoa(4242)+"\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	volUblkDevices = func() []ublkDev { return []ublkDev{{0, 4242}, {1, 999}, {2, 4242}} }
+	// 0 and 2: the zombie's replicas (host-mounted); 1: another daemon's;
+	// 3: the zombie's, a sandbox's own volume (not mounted here).
+	volUblkDevices = func() []ublkDev {
+		return []ublkDev{{0, 4242, true}, {1, 999, true}, {2, 4242, true}, {3, 4242, false}}
+	}
 	var stopped []int
 	volUblkStop = func(id int) error { stopped = append(stopped, id); return nil }
 
@@ -49,7 +53,7 @@ func TestVolFreeZombieDaemon(t *testing.T) {
 		t.Fatal("the zombie lock holder was not found")
 	}
 	if len(stopped) != 2 || stopped[0] != 0 || stopped[1] != 2 {
-		t.Fatalf("stopped %v, want [0 2] (never another daemon's device 1)", stopped)
+		t.Fatalf("stopped %v, want [0 2] (never another daemon's device 1, never a guest's own device 3)", stopped)
 	}
 	_ = os.Remove(volLockPath())
 	stopped = nil
