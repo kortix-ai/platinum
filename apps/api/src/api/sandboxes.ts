@@ -181,7 +181,7 @@ import type { AuthCtx } from '../auth';
 import { claimAndEnqueueSandboxStop } from '../sandboxStopAdmission';
 import { claimAndEnqueueSandboxArchive, ROOT_VOLUME_ARCHIVED } from '../sandboxArchiveAdmission';
 import { COLD_FALLBACK_KEY } from '../restoreColdFallback';
-import { specSteps } from './templateSpecSteps';
+import { specSteps, templateCmd } from './templateSpecSteps';
 import { createPhaseClock } from '../createPhaseClock';
 import { recordCreateTiming } from '../createTimingLog';
 import {
@@ -202,8 +202,9 @@ import {
 const ImageSpecZ = z.object({
   base_image:      z.string().min(1).max(256),
   steps:           specSteps.default([]),
-  entrypoint:      z.string().optional(),
-  ready_cmd:       z.string().optional(),
+  // Same 16 KiB bound as the template routes (templateSpecSteps.ts).
+  entrypoint:      templateCmd.optional(),
+  ready_cmd:       templateCmd.optional(),
   default_cpu:     z.number().int().min(1).max(16).optional(),
   default_ram_mb:  z.number().int().min(128).max(32768).optional(),
   default_disk_gb: z.number().int().min(1).max(100).optional(),
