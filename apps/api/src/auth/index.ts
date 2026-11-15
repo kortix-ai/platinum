@@ -170,6 +170,32 @@ function assertNoReservedOrgMetadata(md: unknown): void {
   }
 }
 
+// Field caps on the better-auth org routes (/organization/create, /update),
+// which otherwise stored name, slug, logo and metadata of any size up to the
+// 1 MiB /api/auth body cap, and every member's sidebar, /me and invite email
+// then carried them. The name cap is the one POST /v1/auth/orgs already uses
+// and the dashboard's rename field enforces (maxLength 80). No client sets a
+// logo (the dashboard has no org logo upload), so 2048 is a URL's room, not a
+// data: image's. Prod (2026-11-15): longest name 36, no logos, metadata 62 B.
+export const ORG_FIELD_CAPS = Object.freeze({ name: 80, slug: 80, logo: 2048, metadataBytes: 4096 });
+function assertOrgFieldCaps(org: any): void {
+  if (!org || typeof org !== 'object') return;
+  const C = ORG_FIELD_CAPS;
+  for (const field of ['name', 'slug', 'logo'] as const) {
+    const v = org[field];
+    if (typeof v === 'string' && v.length > C[field]) {
+      throw new APIError('BAD_REQUEST', { message: `organization ${field} must be at most ${C[field]} characters` });
+    }
+  }
+  if (org.metadata !== undefined && org.metadata !== null) {
+    let bytes = 0;
+    try { bytes = Buffer.byteLength(JSON.stringify(org.metadata) ?? '', 'utf8'); } catch { bytes = Infinity; }
+    if (bytes > C.metadataBytes) {
+      throw new APIError('BAD_REQUEST', { message: `organization metadata must be at most ${C.metadataBytes} bytes as JSON` });
+    }
+  }
+}
+
 // Orgs are never hard-deleted. Every financial table (billing_customers,
 // credit_accounts, credit_ledger, billing_orders, topup_attempts,
 // billing_notifications) declares org_id ON DELETE NO ACTION — the accounting
@@ -1166,8 +1192,12 @@ export const auth = betterAuth({
         // undefined and fails OPEN. Never return { data } from here either:
         // crud-org re-merges ctx.body over it, re-adding fields the route
         // deliberately stripped. Throw.
-        beforeCreateOrganization: async ({ organization }) => { assertNoReservedOrgMetadata(organization?.metadata); },
+        beforeCreateOrganization: async ({ organization }) => {
+          assertOrgFieldCaps(organization);
+          assertNoReservedOrgMetadata(organization?.metadata);
+        },
         beforeUpdateOrganization: async ({ organization, member }: any) => {
+          assertOrgFieldCaps(organization);
           assertNoReservedOrgMetadata(organization?.metadata);
           // A soft-deleted org may not be renamed or re-tagged. /api/auth/* is
           // mounted before the /v1 middleware that carries the write gate, so
