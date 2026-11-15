@@ -579,7 +579,7 @@ pub async fn dialog(title: String, body: String) -> bool {
             "-e",
             "on run argv",
             "-e",
-            "set r to display dialog (item 2 of argv) with title (item 1 of argv) buttons {\"No\", \"Yes\"} default button \"Yes\" cancel button \"No\" giving up after 60",
+            "set r to display dialog (item 2 of argv) with title (item 1 of argv) buttons {\"No\", \"Yes\"} default button \"No\" cancel button \"No\" giving up after 60",
             "-e",
             "if gave up of r then error number -128",
             "-e",

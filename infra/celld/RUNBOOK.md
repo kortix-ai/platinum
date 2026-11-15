@@ -419,6 +419,40 @@ stopped folder, never an old binary on an upgraded one.
 `pt-celld.spec.json` together (`test/boot_test.sh` fails if any is dropped),
 then rebuild. Re-run `verify/workers-parity/live.sh` against the environment.
 
+### Moving an existing cell onto the new template, same id
+
+A cell keeps the template it was created from: a stop is disk-only and a start
+boots that same disk. So a rebuilt template reaches only NEW cells, until each
+existing one is recreated:
+
+```sh
+pt sandbox stop <id>
+pt api POST /v1/sandboxes/<id>/recreate      # ?wait_for_state=running to hold
+```
+
+Recreate boots the cell fresh from the template `POST /v1/sandboxes` would give
+a new cell of its org (the org's own `pt-celld` ahead of the global one), under
+the same id. Its preview URLs, their tokens, its Worker and its env stay. It
+lands where its Worker's live cells run, else on its own last host. The answer
+names `template_id` and `previous_template_id`. It refuses a running cell
+(`sandbox_not_stopped`), anything that is not a cell (501), and a cell below the
+template's minimum shape (`below_template_minimum`: a cell cannot be resized).
+
+**Swapping the global `pt-celld` under live cells.** The schema allows one live
+global row per name (`templates_global_name_live_idx`), and a tenant cannot
+build its own `pt-celld` beside a global one (the build answers with the global
+row, `existing: true`). So the global runner is replaced in place:
+
+1. `DELETE /v1/templates/<old id>` as admin. Cells do not count as users of a
+   template (`SANDBOX_PINS_TEMPLATE_AGAINST_DELETE`, templatePins.ts): they keep
+   running on their own disks, and any fresh boot takes the current runner.
+   A microVM on it still refuses the delete. The retention sweep still counts
+   cells, so nothing automatic ever does this.
+2. Build the new one from the spec: `POST /v1/templates/from-spec` with
+   `global: true`, as admin. Until it is ready, new cells have no runner.
+3. Stop and recreate each cell (above). A cell lost with its host in the
+   meantime is recreated from the new runner by the reconciler.
+
 ## Would the L1/L2 CAS cache make cell spawns faster? No.
 
 Measured on dev 2026-09-07. A spawn is FLAT in the size of the cell:

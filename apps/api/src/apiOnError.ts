@@ -31,6 +31,10 @@ export async function apiOnError(err: any, c: any): Promise<Response> {
     const msg = first ? (field ? `${field}: ${first.message}` : first.message) : 'invalid request body';
     return c.json({ error: msg, code: 'bad_request', issues: err.issues ?? null }, 400);
   }
+  // An over-cap JSON body (jsonBodyCap.ts): refused before it was parsed.
+  if (err?.name === 'JsonBodyTooLargeError') {
+    return c.json({ error: 'request body too large', code: 'payload_too_large', max_bytes: err.maxBytes }, 413);
+  }
   // Bun / SyntaxError from c.req.json() on bad payload — caller's bug, not ours.
   const m = String(err?.message || err);
   if (err?.name === 'SyntaxError' || m.startsWith('JSON Parse error') || m.startsWith('Unexpected token')) {
