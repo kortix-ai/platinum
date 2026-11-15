@@ -93,6 +93,8 @@ import { cpuFeaturesGate, cpuFeaturesMissing, cpuFeaturesOf, type CpuFeatures } 
 import { reserveResidentStart, startAdmissionEnabled, startAdmissionWaitMs } from '../startAdmission';
 import { hostReportsWedged, wedgedStartDecision, wedgedRefusalBody, WEDGED_RETRY_AFTER_S } from '../wedgedSandbox';
 import { brakeShed, shedRetryAfterSeconds, spreadRetryAfterSeconds } from '../sheddingBrake';
+import { acquireSandboxHold, sandboxHoldRefusalBody, SANDBOX_HOLD_STREAM_GRACE_MS, SANDBOX_HOLDS_RETRY_AFTER_S, type SandboxHoldKind } from '../sandboxHolds';
+import type { SSEStreamingApi } from 'hono/streaming';
 import { cellRuntimeEnabled, cfgBool, cfgNumber, orgLimits, orgSpecLimits, rootDiskCapGb, orgPoolLimits, shouldSkipSpawnLock, sandboxSpecMin, K, billingSinks, orgMayUseRegion, orgMayUsePool, volLimits, volumesAvailable, orgVolumesEnabled, VOLUMES_UNAVAILABLE_MESSAGE, rootVolumeEnabled, exclusiveMountsEnabled, scratchDiskEnabled } from '../config';
 import { RUNTIMES, DEFAULT_RUNTIME, knownRuntime, runtimeAvailable } from '../runtimes';
 import { normalizePool, poolFallbackSchema, poolNameSchema, poolPlacementOf, poolTiers } from '../hostPools';
@@ -3157,6 +3159,28 @@ function sbxRpcRefusal(c: any, what: string): Response {
   c.header('Retry-After', String(spreadRetryAfterSeconds(1)));
   return c.json({ error: `${what} rate limit exceeded for this sandbox`, code: 'rate_limited', bucket: 'sandbox_rpc',
     limit_per_s: sbxRpcRatePerS(), burst: sbxRpcBurst() }, 429);
+}
+
+// One slot of the per-sandbox cap on long-held calls (sandboxHolds.ts): the
+// release function, or the 429 to return unchanged. Call it only after
+// ownership is proven, so a caller can neither spend nor probe the slots of a
+// sandbox it cannot see. Braked like every other refusal decided from memory.
+async function holdOr429(c: any, sandboxId: string, kind: SandboxHoldKind, auth: AuthCtx, deadlineMs?: number): Promise<(() => void) | Response> {
+  const h = acquireSandboxHold(sandboxId, kind, auth, deadlineMs);
+  if (h.ok) return h.release;
+  await brakeShed('ratelimit');
+  c.header('Retry-After', String(spreadRetryAfterSeconds(SANDBOX_HOLDS_RETRY_AFTER_S)));
+  return c.json(sandboxHoldRefusalBody(h), 429);
+}
+
+// An SSE body run under a hold: released when the body returns or throws, and
+// as soon as the client cancels the response (onAbort), not one poll later.
+// streamSSE calls this synchronously, so onAbort is armed before any await.
+function sseUnderHold(release: () => void, body: (stream: SSEStreamingApi) => Promise<void>) {
+  return async (stream: SSEStreamingApi) => {
+    stream.onAbort(release);
+    try { await body(stream); } finally { release(); }
+  };
 }
 
 // Spawn admission for every endpoint that creates a brand-new billed VM.
@@ -6975,9 +6999,21 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       if (!Number.isInteger(waitMs) || waitMs < 0 || waitMs > PROC_HTTP_WAIT_MAX_MS) {
         return err(c, 400, 'bad_request', `wait_ms must be an integer between 0 and ${PROC_HTTP_WAIT_MAX_MS}`);
       }
+      // A wait holds one outbound fetch for up to ~57 s, so it takes a slot
+      // (sandboxHolds.ts); wait_ms=0 is an ordinary poll and does not. The slot
+      // is held until the fetch settles, NOT released on client abort: the
+      // guest RPC is not cancelled by a hang-up, and releasing early would let
+      // a caller open, abandon and reopen past the cap.
+      let release: (() => void) | null = null;
+      if (waitMs > 0) {
+        const h = await holdOr429(c, t.sbx.id, 'proc_wait', t.auth);
+        if (h instanceof Response) return h;
+        release = h;
+      }
       let w: Awaited<ReturnType<typeof procWait>>;
       try { w = await procWait(t.sbx.id, handle, waitMs); }
       catch (e: any) { return guestTransportError(c, e); }
+      finally { release?.(); }
       if (!w.ok) return procError(c, w);
       waitTimedOut = w.timed_out === true;
     }
@@ -7197,6 +7233,12 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     let stdoutOffset = startOffset('stdout_offset');
     let stderrOffset = startOffset('stderr_offset');
 
+    // One slot of the per-sandbox long-held cap (sandboxHolds.ts) for the whole
+    // stream, first poll included. Released on each early answer below, then
+    // by sseUnderHold on every way the stream ends.
+    const hold = await holdOr429(c, t.sbx.id, 'proc_stream', t.auth, maxSeconds * 1000 + SANDBOX_HOLD_STREAM_GRACE_MS);
+    if (hold instanceof Response) return hold;
+
     // The FIRST poll happens before the stream opens, so an old guest and a bad
     // handle come back as a real 409/404 with a body. Once streamSSE has
     // answered 200 the status is spent, and the only way left to report "your
@@ -7204,12 +7246,12 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     // already been told is fine.
     let first: ProcLogs;
     try { first = await procLogs(t.sbx.id, handle, { offset: stdoutOffset, stderrOffset, limit: PROC_TAIL_WINDOW }); }
-    catch (e: any) { return guestTransportError(c, e); }
-    if (!first.ok) return procError(c, first);
+    catch (e: any) { hold(); return guestTransportError(c, e); }
+    if (!first.ok) { hold(); return procError(c, first); }
     const firstAt = Date.now();
 
     const { streamSSE } = await import('hono/streaming');
-    return streamSSE(c, async (stream) => {
+    return streamSSE(c, sseUnderHold(hold, async (stream) => {
       let seq = 0;
       let aborted = false;
       // ONE abort subscriber for the whole stream, which then wakes whatever
@@ -7349,7 +7391,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
         bumpActivity(t.id);
         await nap(interval);
       }
-    });
+    }));
   })
 
   // ── file ops (streaming via invm-agent) ──
@@ -7613,8 +7655,12 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     const maxSeconds = Math.max(5, Math.min(parseInt(c.req.query('max_seconds') ?? '300') || 300, 3600));
     const ref = `/tmp/.aec-watch-${Math.random().toString(36).slice(2, 10)}`;
     const watchAuth: AuthCtx = c.get('auth');
+    // One slot of the per-sandbox long-held cap (sandboxHolds.ts) for the life
+    // of the watch, released by sseUnderHold on every way it ends.
+    const hold = await holdOr429(c, sbx.id, 'files_watch', watchAuth, maxSeconds * 1000 + SANDBOX_HOLD_STREAM_GRACE_MS);
+    if (hold instanceof Response) return hold;
     const { streamSSE } = await import('hono/streaming');
-    return streamSSE(c, async (stream) => {
+    return streamSSE(c, sseUnderHold(hold, async (stream) => {
       // Touch the baseline timestamp file so subsequent -newer compares are
       // bounded to events that happen during this watch session. Use the
       // retry helper because watch is one of the first ops a fresh sandbox
@@ -7669,7 +7715,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       }
       // Clean up the marker
       execInvm(sbx.id, ['rm', '-f', ref, `${ref}.next`], 2000).catch(() => {});
-    });
+    }));
   })
 
   // GET /:id/metrics — per-sandbox stats (allocated resources + live usage).

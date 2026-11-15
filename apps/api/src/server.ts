@@ -6,6 +6,7 @@ import { ensureVsockCaFile } from './vsockCa';
 import { assertSupportedBunRuntime } from './bunRuntime';
 import { bodyBudgetStats } from './bodyBudget';
 import { proxyAdmissionStats } from './proxyAdmission';
+import { releaseSocketHold, sandboxHoldStats, SANDBOX_HOLD_KINDS, upgradeUnderHold } from './sandboxHolds';
 import { bindServerRequest, responseStreamDiagnostics, suspendServerIdleTimeout } from './responseStream';
 import { canonicalSandboxRequest } from './sandboxIdPath';
 import { Hono } from 'hono';
@@ -2404,6 +2405,7 @@ app.get('/metrics', async (c) => {
   const responseStreams = responseStreamDiagnostics();
   const bodyTransfers = bodyBudgetStats();
   const proxyResponses = proxyAdmissionStats();
+  const holds = sandboxHoldStats();
   const orgGate = spendGateDiagnostics();
   const userGate = userSpendGateDiagnostics();
   // ledgerGuardReport() serves a CACHE. Nothing refreshes it on its own — the
@@ -2905,6 +2907,22 @@ app.get('/metrics', async (c) => {
     `# HELP platinum_cp_proxy_responses_busiest_sandbox Active proxied responses of the busiest sandbox (no sandbox label, by design).`,
     `# TYPE platinum_cp_proxy_responses_busiest_sandbox gauge`,
     `platinum_cp_proxy_responses_busiest_sandbox ${proxyResponses.busiestSandbox}`,
+    `# HELP platinum_cp_sandbox_holds Long-held guest calls open now (process waits, process streams, file watches, terminals); see sandboxHolds.ts.`,
+    `# TYPE platinum_cp_sandbox_holds gauge`,
+    ...SANDBOX_HOLD_KINDS.map((k) => `platinum_cp_sandbox_holds{kind="${k}"} ${holds.active[k]}`),
+    `# HELP platinum_cp_sandbox_holds_busiest_sandbox Long-held calls open on the busiest sandbox (no sandbox label, by design).`,
+    `# TYPE platinum_cp_sandbox_holds_busiest_sandbox gauge`,
+    `platinum_cp_sandbox_holds_busiest_sandbox ${holds.busiestSandbox}`,
+    `# HELP platinum_cp_sandbox_holds_busiest_org Long-held calls open for the busiest organization (no org label, by design).`,
+    `# TYPE platinum_cp_sandbox_holds_busiest_org gauge`,
+    `platinum_cp_sandbox_holds_busiest_org ${holds.busiestOrg}`,
+    `# HELP platinum_cp_sandbox_holds_refused_total Long-held calls refused 429 at a cap since boot.`,
+    `# TYPE platinum_cp_sandbox_holds_refused_total counter`,
+    `platinum_cp_sandbox_holds_refused_total{scope="sandbox"} ${holds.refusedSandboxCap}`,
+    `platinum_cp_sandbox_holds_refused_total{scope="org"} ${holds.refusedOrgCap}`,
+    `# HELP platinum_cp_sandbox_holds_expired_total Stream slots released by their deadline instead of their own exit; nonzero means a missed release path.`,
+    `# TYPE platinum_cp_sandbox_holds_expired_total counter`,
+    `platinum_cp_sandbox_holds_expired_total ${holds.expired}`,
     `# HELP platinum_cp_memory_peak_bytes High-water mark of this process's cgroup memory since boot. Never falls.`,
     `# TYPE platinum_cp_memory_peak_bytes gauge`,
     `platinum_cp_memory_peak_bytes ${memorySnapshot().peakBytes}`,
@@ -3702,7 +3720,15 @@ const server = Bun.serve(scopeServe({
         const refused = terminalPreflight(sandboxId, row, auth, req.headers.get('upgrade'));
         if (refused) return refused;
       }
-      const ok = srv.upgrade(req, { data: { sandboxId, authRole: auth.role, authOrgId: auth.orgId } as any });
+      // The per-sandbox cap on long-held calls (sandboxHolds.ts). No Hono
+      // limiter sees this branch, and each open costs two sandbox reads, a TLS
+      // dial and a guest `bash -l`, so the cap is taken HERE, after ownership is
+      // proven and before the 101: a refusal is an HTTP 429 with a body, not a
+      // socket that opens and dies. The slot rides on ws.data and is released
+      // in websocket.close, which Bun runs for every upgraded socket.
+      const ok = await upgradeUnderHold(sandboxId, 'terminal', auth, (releaseHold) =>
+        srv.upgrade(req, { data: { sandboxId, authRole: auth.role, authOrgId: auth.orgId, releaseHold } as any }));
+      if (ok instanceof Response) return ok;
       // The Upgrade header was checked above, so a refused upgrade is a malformed
       // handshake (no Sec-WebSocket-Key, wrong version): the caller's, not ours.
       return ok ? (undefined as any) : new Response(JSON.stringify({ error: 'invalid websocket handshake', code: 'bad_request' }),
@@ -3908,6 +3934,9 @@ const server = Bun.serve(scopeServe({
     },
     close(ws, code, reason) {
       liveWS.delete(ws);
+      // The terminal's long-held slot (upgradeUnderHold). Idempotent, and a
+      // no-op on every other kind of socket.
+      releaseSocketHold(ws.data);
       // Paired with the keepalive interval started in open(). Must run for EVERY
       // kind (including the early-return sandbox-proxy path) — a surviving timer
       // pins its ws forever and leaks one interval per closed connection.
