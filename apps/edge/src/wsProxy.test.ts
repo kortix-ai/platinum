@@ -1,7 +1,7 @@
 // The edge's WebSocket proxy against a fake upstream that counts its sockets.
 import { test, expect } from 'bun:test';
 import { readFileSync } from 'node:fs';
-import { makeWsProxyHandlers, prepareWsProxy, relayedClose, WS_UPSTREAM_MAX_BUFFERED_BYTES, type ClientSocket, type WsProxyData } from './wsProxy';
+import { makeWsProxyHandlers, prepareWsProxy, relayedClose, WS_GUEST_MAX_MESSAGE_BYTES, WS_UPSTREAM_MAX_BUFFERED_BYTES, type ClientSocket, type WsProxyData } from './wsProxy';
 
 const seen = { open: 0, closed: 0, messages: [] as string[], closeCodes: [] as number[] };
 const upstream = Bun.serve<{ path: string }>({
@@ -18,6 +18,7 @@ const upstream = Bun.serve<{ path: string }>({
       if (ws.data.path === '/close-immediate') ws.close(4001, 'policy');
       if (ws.data.path === '/immediate') ws.send('guest-ready');
       if (ws.data.path === '/drop') setTimeout(() => ws.terminate(), 50);   // the guest dies: no close frame at all
+      if (ws.data.path === '/big') { ws.send('ok'); ws.send(new Uint8Array(WS_GUEST_MAX_MESSAGE_BYTES + 1)); }
     },
     message(ws, m) { seen.messages.push(String(m)); ws.send(`echo:${m}`); },
     close(_ws, code) { seen.closed++; seen.closeCodes.push(code); },
@@ -165,4 +166,13 @@ test('a guest that stops reading closes both legs once 32 MiB are queued for it,
   expect(sent).toEqual(['fits']);
   expect(slow.closed?.[0]).toBe(1009);
   expect(upstreamClosed.code).toBe(1001);
+});
+
+test('a guest message over 16 MiB closes both legs with 1009 instead of being queued to the client whole', async () => {
+  // Before: any size went to ws.send(), which queues the first oversized message whole (and the CP did it again).
+  const ws = client('/big'); h.open(ws);
+  await settle(); await settle();
+  expect(ws.sent).toContain('echo:ok'.slice(5));
+  expect(ws.sent.some((m) => m.startsWith('bin:'))).toBe(false);
+  expect(ws.closed?.[0]).toBe(1009);
 });
