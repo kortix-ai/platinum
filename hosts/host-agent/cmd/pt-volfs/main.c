@@ -1675,7 +1675,7 @@ static int fc_len_ok(uint16_t tag, int len)
  * refuses the journal (a head for end_seq with no valid tail behind it,
  * fast-commit features it does not know, a block it cannot read).
  */
-static int fc_scan(struct jrnl *j, uint32_t end_seq)
+static int fc_scan(struct jrnl *j, uint32_t end_seq, errcode_t *ioerr)
 {
 	if (!(j->incompat & JBD2_INCOMPAT_FAST_COMMIT) || j->fc_first > j->fc_last)
 		return 0;
@@ -1684,10 +1684,16 @@ static int fc_scan(struct jrnl *j, uint32_t end_seq)
 	for (uint32_t b = j->fc_first; b <= j->fc_last; b++) {
 		/*
 		 * fc_last is s_maxlen, one past the journal: an area valid to its
-		 * end fails the kernel's read there, and so the recovery.
+		 * end fails the kernel's read there, and so the recovery. A read
+		 * that failed is the host's: it goes back as itself (*ioerr).
 		 */
-		if (jread(j, b, j->buf))
+		errcode_t rerr = jread(j, b, j->buf);
+		if (rerr == EXT2_ET_BAD_BLOCK_NUM)
 			return -1;
+		if (rerr) {
+			*ioerr = rerr;
+			return -2;
+		}
 		const uint8_t *start = j->buf, *end = j->buf + j->bs;
 		if (b == j->fc_first && le16(start) != EXT4_FC_TAG_HEAD)
 			return 0;
@@ -1843,7 +1849,13 @@ static errcode_t replay_journal(uint32_t *replayed, uint32_t *flags)
 	 * drops the fast commits; so does this: the log is sound, and only what
 	 * was fsynced after its last commit is in doubt.
 	 */
-	if (fc_scan(&j, end_seq) != 0)
+	errcode_t fcerr = 0;
+	int fc = fc_scan(&j, end_seq, &fcerr);
+	if (fc == -2) {
+		err = fcerr;
+		goto out;
+	}
+	if (fc != 0)
 		*flags |= REPLAY_FC_SKIPPED;
 	/*
 	 * Mark the log empty as the kernel leaves it after recovery and a clean
