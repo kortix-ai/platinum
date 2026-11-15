@@ -1364,6 +1364,37 @@ async function poolViolation(
   return orgPoolViolation(exec, orgId, addCpu, addRamMb, addDiskGb, excludeSbxId);
 }
 
+/** Thrown inside a clone or fork insert transaction when its locked pool re-check refuses. */
+class PoolRefusedError extends Error {
+  constructor(readonly refusal: PoolRefusal) { super('org resource pool exhausted'); }
+}
+
+/**
+ * The org pool for a clone or fork, re-checked INSIDE its insert transaction,
+ * under the per-org, per-region spawn lock a create takes (the
+ * `sbx-spawn:<org>:<region>` key, POST / above). The route's early check runs
+ * on a plain read with no lock, and a fork then waits up to 180 s for its
+ * snapshot before inserting, so N concurrent clones or forks of an org at its
+ * pool all read the same sum and all inserted. Under the lock they serialize
+ * with each other and with every locked create, and each one's count sees the
+ * rows the others committed. Throws PoolRefusedError; the caller gives back the
+ * capacity it reserved and answers 429 with poolExceededBody.
+ *
+ * Callers read the region supply (regionSupply, cached 30 s) just before the
+ * transaction, so the in-lock count does not ask the pool for a second
+ * connection while this one waits on, or holds, the lock (the nested-checkout
+ * class scheduler.ts CapacityReconcileDeferral describes).
+ */
+async function lockedPoolRecheck(
+  tx: { execute: (q: any) => Promise<any> },
+  sbx: { orgId: string; region: string | null; cpu: number; ramMb: number; diskGb: number },
+): Promise<void> {
+  const key = `sbx-spawn:${sbx.orgId}:${normalizeToPublicRegion(sbx.region) ?? 'any'}`;
+  await tx.execute(sqlExpr`select pg_advisory_xact_lock(hashtext(${key}))`);
+  const pv = await poolViolation(tx, sbx.orgId, sbx.cpu, sbx.ramMb, sbx.diskGb);
+  if (pv) throw new PoolRefusedError(pv);
+}
+
 // Reject path inputs that escape the intended subtree. The actual filesystem
 // is jailed to the VM, so an attacker can't read host files via these — but
 // `..` lets a sandbox user reach across `/workspace` into `/etc` or `/root`
@@ -10091,8 +10122,10 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     // transaction per attempt: no billed orphan child can escape if the
     // enqueue fails.
     let newCid: number;
+    await regionSupply();   // lockedPoolRecheck: warm before the lock
     try {
       newCid = await writeWithVsockCid(sbx.hostId!, (cid) => db.transaction(async (tx) => {
+        await lockedPoolRecheck(tx, sbx);
         await tx.insert(sandboxes).values({
           id: newId,
           // Operators may act across orgs. The child always belongs to its
@@ -10127,6 +10160,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       }));
     } catch (error: any) {
       await releaseCapacity(sbx.hostId!, sbx.cpu, sbx.ramMb, sbx.diskGb, sbx.gpus ?? 0).catch(() => {});
+      if (error instanceof PoolRefusedError) return c.json(poolExceededBody(error.refusal), 429);
       return c.json({ error: 'could not admit clone', detail: String(error?.message ?? error).slice(0, 200) }, 500);
     }
     wakeHost(sbx.hostId!);
@@ -10281,8 +10315,11 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       await releaseCapacity(sbx.hostId!, sbx.cpu, sbx.ramMb, sbx.diskGb, sbx.gpus ?? 0).catch(() => {});
       return c.json({ error: 'template missing', snapshot_id: snapId }, 500);
     }
+    await regionSupply();   // lockedPoolRecheck: warm before the lock
     try {
       await writeWithVsockCid(sbx.hostId!, (cid) => db.transaction(async (tx) => {
+        // The early check above ran before a wait of up to 180 s.
+        await lockedPoolRecheck(tx, sbx);
         await tx.insert(sandboxes).values({
           id: newId, orgId: sbx.orgId, createdBy: auth.userId ?? null, templateId: sbx.templateId, hostId: sbx.hostId,
           region: childRegion(sbx),
@@ -10305,6 +10342,8 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       }));
     } catch (error: any) {
       await releaseCapacity(sbx.hostId!, sbx.cpu, sbx.ramMb, sbx.diskGb, sbx.gpus ?? 0).catch(() => {});
+      // The snapshot stays, as on the capacity 503 above: clone it later.
+      if (error instanceof PoolRefusedError) return c.json({ ...poolExceededBody(error.refusal), snapshot_id: snapId }, 429);
       return c.json({ error: 'could not admit fork', detail: String(error?.message ?? error).slice(0, 200), snapshot_id: snapId }, 500);
     }
     wakeHost(sbx.hostId!);
@@ -10520,14 +10559,6 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
         return c.json({ error: "the sandbox creator's personal spend cap for this period is reached", code: 'user_usage_limit_exceeded' }, 402);
       }
     }
-    // The org pool, as on /start, for every caller including the edge's
-    // auto-resume (orgPool.ts). Checked before the claim, so a refusal moves
-    // nothing. 429 is one of the edge's REFUSED statuses (apps/edge/src/autoResume.ts):
-    // it answers the visitor at once instead of polling a box that will not come up.
-    {
-      const pv = await poolViolation(db, sbx.orgId, sbx.cpu, sbx.ramMb, sbx.diskGb, id);
-      if (pv) return c.json(poolExceededBody(pv), 429);
-    }
     // Atomic claim — serialize concurrent resumes (same race as /start: each
     // would reserve capacity + enqueue a start). Loser 409s; winner owns the row.
     // Every refusal below gives back exactly this claim (dropStartClaim, by its
@@ -10547,6 +10578,24 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     const claim: StartClaim = { state: (resumeClaim as any[])[0].state, token: (resumeClaim as any[])[0].claim_token };
     invalidateSbx(id);   // the claim moved the row — see invalidateSbx()
     await settleArchivedTail(sbx, (resumeClaim as any[])[0]);
+    // The org pool, as on /start, for every caller including the edge's
+    // auto-resume (orgPool.ts). Checked AFTER the claim, as /start does: the
+    // claimed row is in the org's running sum, so concurrent resumes of an
+    // org's boxes see each other. Checked before it, concurrent resumes of
+    // different stopped boxes all read the same sum and all passed, so an org
+    // at its pool could resume any number of boxes at once. This box is
+    // excluded from the sum and its size added.
+    // A refusal gives the claim back where it came from (after the archived
+    // tail was settled, as the other archived refusals below do). 429 is one of
+    // the edge's REFUSED statuses (apps/edge/src/autoResume.ts): it answers the
+    // visitor at once instead of polling a box that will not come up.
+    {
+      const pv = await poolViolation(db, sbx.orgId, sbx.cpu, sbx.ramMb, sbx.diskGb, id);
+      if (pv) {
+        await dropStartClaim(id, claim, claim.state === 'unarchiving' ? 'archived' : 'stopped');
+        return c.json(poolExceededBody(pv), 429);
+      }
+    }
     const minSecretPolicyV = await requiredSecretPolicyVForSandbox(id);
     const volNeeds = await sandboxMountPlacement(id);
     if (await (await import('../vol/rootVolume')).isRootSandbox(id)) {
