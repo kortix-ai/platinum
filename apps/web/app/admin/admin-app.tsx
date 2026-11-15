@@ -23,7 +23,7 @@ import {
   ChevronRight, Cpu, MemoryStick, HardDrive,
   Gauge, AlertTriangle, AlertCircle, CheckCircle2, Users,
   ShieldOff, SlidersHorizontal, Truck, Search, Sun, Moon, Monitor,
-  Mail, Send, Copy, Plus, RotateCcw, CreditCard, Square, ScrollText,
+  Mail, Send, Copy, Plus, RotateCcw, CreditCard, Square, ScrollText, UserPlus,
 } from 'lucide-react';
 import './cache-statistics.css';
 import { DateTimePicker } from '@/components/date-picker';
@@ -45,6 +45,7 @@ import { PANEL_BACKOFF_MS, tripsPanelBackoff } from './admin-backoff';
 import { ptxpStartInstructions, searchPtxpOrgs, setPtxpOrg } from './ptxp-beta-client';
 import UserAgentsView from './admin-user-agents';
 import CardLinksView from './admin-card-links';
+import GrowthView from './admin-growth';
 
 // Heavy tools are fetched only when their view or dialog is opened.
 const LazyTerminalModal = React.lazy(() => import('./admin-terminal'));
@@ -7429,6 +7430,12 @@ const NAV = [
     { id: 'audit',     label: 'audit' },
     { id: 'user-agents', label: 'user agents' },
   ] },
+  // New users, whether they came back, how they got credit, and every campaign
+  // (promotion codes + mailed-card QR links). Tables only (admin-growth.tsx).
+  { id: 'growth',        label: 'growth',        icon: UserPlus, subs: [
+    { id: 'signups',   label: 'signups' },
+    { id: 'campaigns', label: 'campaigns' },
+  ] },
   { id: 'finance',       label: 'finance',       icon: TrendingUp },
   { id: 'settings',      label: 'settings',      icon: SlidersHorizontal, bottom: true, subs: [
     { id: 'runtime',        label: 'runtime config' },
@@ -7577,6 +7584,9 @@ const Shell = ({ token, onLogout, theme, onSetTheme }) => {
         if (activeSub === 'audit')  return html`<${Card} title="audit log"><${AuditView} token=${token} /><//>`;
         if (activeSub === 'user-agents') return html`<${Card} title="user agents · raw client headers"><${UserAgentsView} token=${token} apiJSON=${apiJSON} Pager=${Pager} /><//>`;
         return html`<${Card} title="host commands · all hosts"><${CommandsTab} token=${token} /><//>`;
+      case 'growth':
+        if (activeSub === 'campaigns') return html`<${Card} title="campaigns · promo codes + mailed cards"><${GrowthView} key="campaigns" token=${token} view="campaigns" apiJSON=${apiJSON} /><//>`;
+        return html`<${Card} title="signups · new users, came back, paid or promo"><${GrowthView} key="signups" token=${token} view="signups" apiJSON=${apiJSON} /><//>`;
       case 'metrics':   return html`<${Card} title="metrics · op latency, avg + p99"><${MetricsView} token=${token} /><//>`;
       case 'finance':   return html`<${Card} title="finance · pricing vs competitor + profitability"><${ProfitabilityView} token=${token} /><//>`;
       case 'inference': return html`<${Card} title="inference · every request, by upstream, model and org"><${InferenceAdminView} token=${token} /><//>`;
