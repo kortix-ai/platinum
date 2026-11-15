@@ -748,9 +748,6 @@ func volSync(ctx context.Context, sandboxID, mountID string) (_ map[string]any, 
 		return nil, fmt.Errorf("sync: diff: %w", err)
 	}
 	steps.mark("diff")
-	if changes, err = volSyncPublishable(ctx, st, mi, volimgRef(m), mIdx, volimgRef(h), hIdx, changes); err != nil {
-		return nil, fmt.Errorf("sync: %w", err)
-	}
 	// Paths the drive change log brought further than head has yet.
 	changes, logHeld := volLogHoldBack(mountID, changes, volLogHoldClock(time.Now(), hr.Behind))
 	remade := volLogRemadeFolders(changes, mi.LogApplied)
@@ -1409,9 +1406,6 @@ func volSyncView(ctx context.Context, sandboxID string, mi vold.MountInfo, steps
 		}
 		if changes, err = volViewChanges(ctx, sIdx, hIdx, toward); err != nil {
 			return nil, fmt.Errorf("sync: diff: %w", err)
-		}
-		if changes, err = volSyncPublishable(ctx, st, mi, volimgRef(shown), sIdx, volimgRef(h), hIdx, changes); err != nil {
-			return nil, fmt.Errorf("sync: %w", err)
 		}
 	}
 	steps.mark("diff")
@@ -2556,71 +2550,6 @@ func volGoneDirs(writes []volimg.Change, locals map[string]volLocal) map[string]
 // that removed first showed the guest such a tree until its writes landed,
 // and a pass cut short kept it until the next one: a folder's index naming
 // files already gone, a repo with refs and no objects ("missing blob").
-// volSyncPublishable keeps the changes from commit from to commit to that
-// the ext4 guard lets the host publish (volimg.Ext4Guard.Publishable, as the
-// drive log does: volPublishable): a write is judged in to's image and
-// index, a delete in from's. A case-only rename in a case-folded directory
-// is a put and a delete of what the guest sees as one name: the late delete
-// would remove the file just written, so nothing inside one is published.
-func volSyncPublishable(ctx context.Context, st volimg.BlockStore, mi vold.MountInfo, from volimg.CommitRef, fromIdx *volimg.Index, to volimg.CommitRef, toIdx *volimg.Index, changes []volimg.Change) ([]volimg.Change, error) {
-	if len(changes) == 0 {
-		return changes, nil
-	}
-	guardOf := func(ref volimg.CommitRef) (*volimg.Ext4Guard, error) {
-		m, err := volimg.LoadImage(ctx, st, mi.OrgID, mi.VolumeID, ref)
-		if err != nil {
-			return nil, fmt.Errorf("image of %s: %w", ref.CommitID, err)
-		}
-		return volimg.ImageGuard(ctx, st, mi.OrgID, m)
-	}
-	var dels, writes []volimg.Change
-	for _, ch := range changes {
-		if ch.Del {
-			dels = append(dels, ch)
-		} else {
-			writes = append(writes, ch)
-		}
-	}
-	keep := map[string]bool{}
-	mark := func(ch volimg.Change) { keep[ch.Path+"\x00"+strconv.FormatBool(ch.Del)] = true }
-	// A write is judged in to's image and index: its own inode and its
-	// directories.
-	tg, err := guardOf(to)
-	if err != nil {
-		return nil, err
-	}
-	in := func(idx *volimg.Index) func(string) *volimg.Entry {
-		return func(p string) *volimg.Entry {
-			if e, ok, err := idx.Lookup(ctx, p); err == nil && ok {
-				return e
-			}
-			return nil
-		}
-	}
-	for _, ch := range volPublishable(ctx, tg, in(toIdx), writes, func(ch volimg.Change) (string, string, *volimg.Entry) { return ch.Path, "", ch.M }) {
-		mark(ch)
-	}
-	// A delete carries no bytes: only its directories in from's image are
-	// asked, and only where the volume has encrypt or casefold.
-	if len(dels) > 0 && tg.Folders() {
-		fg, err := guardOf(from)
-		if err != nil {
-			return nil, err
-		}
-		dels = volPublishable(ctx, fg, in(fromIdx), dels, func(ch volimg.Change) (string, string, *volimg.Entry) { return ch.Path, "", nil })
-	}
-	for _, ch := range dels {
-		mark(ch)
-	}
-	out := changes[:0]
-	for _, ch := range changes {
-		if keep[ch.Path+"\x00"+strconv.FormatBool(ch.Del)] {
-			out = append(out, ch)
-		}
-	}
-	return out, nil
-}
-
 func volSyncLateDels(dels, writes []volimg.Change) (first, later []volimg.Change) {
 	notDir := map[string]bool{}
 	for _, ch := range writes {

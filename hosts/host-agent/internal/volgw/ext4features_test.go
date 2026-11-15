@@ -222,10 +222,9 @@ func TestAnInlineFileIsRefusedNotReadAsZeros(t *testing.T) {
 	}
 }
 
-// An encrypted directory's names and files are ciphertext: listing it, a
-// recursive listing past it, a stat and a read of its file are refused by
-// name; the rest of the filesystem lists and reads as always.
-func TestAnEncryptedDirectoryIsNeverPresentedAsNames(t *testing.T) {
+// An encrypted file's bytes are ciphertext: a read of it is refused by name;
+// a plain file of the same filesystem reads as written.
+func TestAnEncryptedFileIsRefusedNotReadAsCiphertext(t *testing.T) {
 	r := newMergeRig(t, 0)
 	if _, err := exec.LookPath("debugfs"); err != nil {
 		t.Skip("debugfs is not installed")
@@ -234,17 +233,8 @@ func TestAnEncryptedDirectoryIsNeverPresentedAsNames(t *testing.T) {
 	r.must(err)
 	ref, ents := realImage(t, r, "encrypt", map[string]int{"secret/f": 5000, "open/f": 5000},
 		"sif /secret flags 0x80800", "sif /secret/f flags 0x80800")
-	_, err = g.List(r.ctx, r.org, r.vol, ref, "secret", false, 100, "")
-	wantExt4Refused(t, "list of the encrypted directory", err, "encrypt")
-	_, err = g.List(r.ctx, r.org, r.vol, ref, "", true, 100, "")
-	wantExt4Refused(t, "recursive list past it", err, "encrypt")
-	_, err = g.Stat(r.ctx, r.org, r.vol, ref, "secret/f")
-	wantExt4Refused(t, "stat of its file", err, "encrypt")
 	_, err = readAll(r, g, ref, ents["secret/f"])
-	wantExt4Refused(t, "read of its file", err, "encrypt")
-	if _, err := g.List(r.ctx, r.org, r.vol, ref, "open", false, 100, ""); err != nil {
-		t.Fatalf("list of a plain directory: %v", err)
-	}
+	wantExt4Refused(t, "read of the encrypted file", err, "encrypt")
 	got, err := readAll(r, g, ref, ents["open/f"])
 	r.must(err)
 	if !bytes.Equal(got, benchBytes(5000, 5000)) {

@@ -34,7 +34,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
-	"log"
 	"net/http"
 	"net/url"
 	"sort"
@@ -336,87 +335,6 @@ func volLogInline(ctx context.Context, img vold.ImageView, ops []volimg.EntryOp,
 }
 
 const volSQLiteMagic = "SQLite format 3\x00"
-
-// volLogPublishable drops from a commit's change log every change the ext4
-// guard refuses to publish (volimg.Ext4Guard.Publishable): an encrypted
-// entry, anything inside an encrypted or case-folded directory, a file whose
-// bytes the host cannot read. The other mounts get none of it from the log,
-// and the sync and the merge refuse it the same way.
-func volLogPublishable(ctx context.Context, img vold.ImageView, base *volimg.Index, ops []volimg.EntryOp, changes []vold.LogChange) []vold.LogChange {
-	if len(changes) == 0 || img == nil {
-		return changes
-	}
-	guard := volImageGuard(ctx, img)
-	ents := make(map[string]*volimg.Entry, len(ops))
-	for i := range ops {
-		if !ops[i].Del && ops[i].Entry != nil {
-			ents[ops[i].Entry.Path] = ops[i].Entry
-		}
-	}
-	return volPublishable(ctx, guard, func(p string) *volimg.Entry {
-		if e := ents[p]; e != nil {
-			return e
-		}
-		if base != nil {
-			if e, ok, err := base.Lookup(ctx, p); err == nil && ok {
-				return e
-			}
-		}
-		return nil
-	}, changes, func(c vold.LogChange) (string, string, *volimg.Entry) {
-		var e *volimg.Entry
-		if c.Op != "del" && c.Op != "rmdir" {
-			e = ents[c.Path]
-		}
-		return c.Path, c.SrcPath, e
-	})
-}
-
-// volPublishable keeps the changes guard lets the host publish: what each
-// names (at, from, and the version it puts, nil for a delete), checked with
-// its parent directories (dir looks an entry up in the version the change
-// comes from). A guard of an image without the features costs no read but
-// for a file without extents.
-func volPublishable[C any](ctx context.Context, guard *volimg.Ext4Guard, dir func(string) *volimg.Entry, changes []C, of func(C) (at, from string, e *volimg.Entry)) []C {
-	out := changes[:0]
-	dirs := map[string]error{}
-	parent := func(p string) error {
-		if !guard.Folders() {
-			return nil // no directory flag to read: no lookup
-		}
-		d := volimg.ParentOf(p)
-		if err, ok := dirs[d]; ok {
-			return err
-		}
-		err := guard.Publishable(nil, dir(d))
-		dirs[d] = err
-		return err
-	}
-	dropped := 0
-	var first error
-	for _, c := range changes {
-		at, from, e := of(c)
-		err := guard.Publishable(e, nil)
-		if err == nil {
-			err = parent(at)
-		}
-		if err == nil && from != "" {
-			err = parent(from)
-		}
-		if err != nil {
-			if first == nil {
-				first = err
-			}
-			dropped++
-			continue
-		}
-		out = append(out, c)
-	}
-	if dropped > 0 {
-		log.Printf("[host-agent] %d changes not published: %v", dropped, first)
-	}
-	return out
-}
 
 // volImageGuard is the ext4 guard (volimg.Ext4Guard) of a frozen image.
 func volImageGuard(ctx context.Context, img vold.ImageView) *volimg.Ext4Guard {

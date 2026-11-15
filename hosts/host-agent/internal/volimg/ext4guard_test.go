@@ -45,27 +45,23 @@ const inlineFeature, encryptFeature = 0x8000, 0x10000
 
 // Per inode: a non-empty file without extents has its flags read whatever
 // the superblock says, and is refused when it is kept inside its inode; an
-// encrypted inode is refused (and an encrypted directory's names) on a
-// filesystem with encrypt; a case-folded directory refuses publishing on one
-// with casefold. Everything else is allowed.
+// encrypted file is refused on a filesystem with encrypt. Everything else is
+// allowed.
 func TestExt4GuardRefusesByTheInodesOwnFlags(t *testing.T) {
 	bare := &Entry{Path: "/f", Type: TypeFile, Ino: 12, Size: 100}
 	withExtents := &Entry{Path: "/g", Type: TypeFile, Ino: 12, Size: 100, Extents: []Extent{{Len: 100}}}
 	dir := &Entry{Path: "/d", Type: TypeDir, Ino: 12}
-	const casefoldFeature = 0x20000
 	cases := []struct {
-		name                         string
-		incompat, fl                 uint32
-		bare, extents, names, folded string // "" allowed, else a word the refusal names
+		name          string
+		incompat, fl  uint32
+		bare, extents string // "" allowed, else a word the refusal names
 	}{
-		{"no feature bit, inline flag on a file without extents", 0, ext4FlagInlineData, "inline_data", "", "", ""},
-		{"inline_data, an inline inode", inlineFeature, ext4FlagInlineData, "inline_data", "", "", ""},
-		{"inline_data, an extents inode", inlineFeature, 0x80000, "", "", "", ""},
-		{"encrypt, an encrypted inode", encryptFeature, ext4FlagEncrypt | 0x80000, "encrypt", "encrypt", "encrypt", ""},
-		{"encrypt, a plain inode", encryptFeature, 0x80000, "", "", "", ""},
-		{"no feature bit, encrypt flag", 0, ext4FlagEncrypt | 0x80000, "", "", "", ""},
-		{"casefold, a folded directory", casefoldFeature, ext4FlagCasefold | 0x80000, "", "", "", "casefold"},
-		{"no feature bit, casefold flag", 0, ext4FlagCasefold | 0x80000, "", "", "", ""},
+		{"no feature bit, inline flag on a file without extents", 0, ext4FlagInlineData, "inline_data", ""},
+		{"inline_data, an inline inode", inlineFeature, ext4FlagInlineData, "inline_data", ""},
+		{"inline_data, an extents inode", inlineFeature, 0x80000, "", ""},
+		{"encrypt, an encrypted inode", encryptFeature, ext4FlagEncrypt | 0x80000, "encrypt", "encrypt"},
+		{"encrypt, a plain inode", encryptFeature, 0x80000, "", ""},
+		{"no feature bit, encrypt flag", 0, ext4FlagEncrypt | 0x80000, "", ""},
 	}
 	for _, c := range cases {
 		g := guardOf(guardImage(c.incompat, c.fl))
@@ -73,14 +69,14 @@ func TestExt4GuardRefusesByTheInodesOwnFlags(t *testing.T) {
 			what string
 			got  error
 			want string
-		}{{"bare", g.Content(bare), c.bare}, {"extents", g.Content(withExtents), c.extents}, {"names", g.Names(dir), c.names}, {"folded", g.Casefolded(dir), c.folded}} {
+		}{{"bare", g.Content(bare), c.bare}, {"extents", g.Content(withExtents), c.extents}, {"dir", g.Content(dir), ""}} {
 			if (x.got == nil) != (x.want == "") || x.got != nil && (!errors.Is(x.got, ErrUnsupportedExt4) || !strings.Contains(x.got.Error(), x.want)) {
 				t.Errorf("%s, %s: %v, want %q", c.name, x.what, x.got, x.want)
 			}
 		}
 	}
 	var none *Ext4Guard
-	if none.Content(bare) != nil || none.Names(dir) != nil || none.Encrypted(bare) != nil || none.Publishable(bare, dir) != nil {
+	if none.Content(bare) != nil {
 		t.Error("a nil guard refused")
 	}
 }

@@ -8,22 +8,18 @@ import (
 	"sync"
 )
 
-// Ext4Guard says, per inode, whether the host may answer for or publish an
-// index entry. The index is pt-volfs's walk through the library, which lists
-// a file kept inside its inode (EXT4_INLINE_DATA_FL) with its size and no
-// extents, so a read by extents gives zeros; on a filesystem with encrypt, an
-// encrypted inode's bytes and names are ciphertext; in a case-folded
-// directory (EXT4_CASEFOLD_FL) two names that differ only in case are one,
-// so a sync's put and delete of a case-only rename removes the file. Those
+// Ext4Guard says, per inode, whether the host may answer for a file's bytes
+// by its index entry's extents. The index is pt-volfs's walk through the
+// library, which lists a file kept inside its inode (EXT4_INLINE_DATA_FL)
+// with its size and no extents, so a read by extents gives zeros; on a
+// filesystem with encrypt, an encrypted file's bytes are ciphertext. Both
 // are flags of the inode, read here from the image itself:
 //
 //   - every non-empty file the index lists without extents (the only way an
 //     inline file appears) has its flags read, whatever the superblock says;
 //     a file with extents is not inline and costs nothing;
-//   - encrypt and casefold are read only on a filesystem whose superblock
-//     carries the feature: the guest's kernel refuses an inode with either
-//     flag on a filesystem without it, so without the feature its names are
-//     the bytes the guest wrote and reads back.
+//   - encrypt is read only on a filesystem whose superblock carries the
+//     feature: the guest's kernel refuses an encrypted inode on one without.
 //
 // Every superblock and descriptor field is the guest's: each is bounded
 // before use, nothing is allocated from one, a geometry the guard does not
@@ -38,7 +34,7 @@ type Ext4Guard struct {
 type ext4Super struct {
 	err                      error // the superblock did not read: every inode question is refused
 	features                 []string
-	encrypt, casefold        bool
+	encrypt                  bool
 	geomErr                  error
 	bs, inodeSize, ipg       int64
 	descSize, gdtOff, inodes int64
@@ -48,7 +44,6 @@ type ext4Super struct {
 const (
 	ext4FlagEncrypt    = 0x800
 	ext4FlagInlineData = 0x10000000
-	ext4FlagCasefold   = 0x40000000
 	guardMaxGroups     = 1 << 22
 	guardMinPerGroup   = 256
 )
@@ -146,7 +141,6 @@ func parseExt4Super(sb []byte, size int64) *ext4Super {
 	s.features = Ext4Unsupported(sb)
 	for _, f := range s.features {
 		s.encrypt = s.encrypt || f == "encrypt"
-		s.casefold = s.casefold || f == "casefold"
 	}
 	s.geomErr = s.geometry(sb)
 	return s
@@ -262,7 +256,7 @@ func (g *Ext4Guard) Content(e *Entry) error {
 		return nil
 	}
 	if e.Size == 0 || len(e.Extents) > 0 {
-		return g.Encrypted(e) // not inline: only ciphertext is left to refuse
+		return g.encrypted(e) // not inline: only ciphertext is left to refuse
 	}
 	fl, err := g.inodeFlags(e)
 	if err != nil {
@@ -281,10 +275,9 @@ func encryptedErr(e *Entry) error {
 	return fmt.Errorf("%w: encrypt (turned on inside the guest): %s is encrypted, and the host would present its bytes and names as ciphertext", ErrUnsupportedExt4, e.Path)
 }
 
-// Encrypted is the refusal to present or publish e (any type) when its inode
-// is encrypted: its bytes, its children's names and (inside an encrypted
-// directory) its own are ciphertext. Only on a filesystem with encrypt.
-func (g *Ext4Guard) Encrypted(e *Entry) error {
+// encrypted is the refusal of e when its inode is encrypted (its bytes are
+// ciphertext). Only on a filesystem with encrypt.
+func (g *Ext4Guard) encrypted(e *Entry) error {
 	if g == nil || e == nil || !g.sup.encrypt {
 		return nil
 	}
@@ -296,51 +289,4 @@ func (g *Ext4Guard) Encrypted(e *Entry) error {
 		return encryptedErr(e)
 	}
 	return nil
-}
-
-// Names is the refusal to present directory e's children by the names its
-// index gives, or nil: an encrypted directory's are ciphertext.
-func (g *Ext4Guard) Names(e *Entry) error {
-	if e == nil || e.Type != TypeDir {
-		return nil
-	}
-	return g.Encrypted(e)
-}
-
-// Casefolded is the refusal to publish a change of an entry inside directory
-// dir when dir folds case: a case-only rename arrives as a put and a delete
-// of one name. Only on a filesystem with casefold.
-func (g *Ext4Guard) Casefolded(dir *Entry) error {
-	if g == nil || dir == nil || dir.Type != TypeDir || !g.sup.casefold {
-		return nil
-	}
-	fl, err := g.inodeFlags(dir)
-	if err != nil {
-		return err
-	}
-	if fl&ext4FlagCasefold != 0 {
-		return fmt.Errorf("%w: casefold (turned on inside the guest): %s matches names without case, so the host does not publish changes inside it", ErrUnsupportedExt4, dir.Path)
-	}
-	return nil
-}
-
-// Folders reports whether a change's directories need asking (Publishable
-// with its parent): only on a filesystem with encrypt or casefold.
-func (g *Ext4Guard) Folders() bool { return g != nil && (g.sup.encrypt || g.sup.casefold) }
-
-// Publishable is the refusal to publish a change of e (the version the
-// change names; nil when it has none) inside directory parent, or nil:
-// nothing encrypted, nothing inside an encrypted or case-folded directory,
-// and no file whose bytes the host cannot read.
-func (g *Ext4Guard) Publishable(e, parent *Entry) error {
-	if err := g.Encrypted(e); err != nil {
-		return err
-	}
-	if err := g.Encrypted(parent); err != nil {
-		return err
-	}
-	if err := g.Content(e); err != nil {
-		return err
-	}
-	return g.Casefolded(parent)
 }

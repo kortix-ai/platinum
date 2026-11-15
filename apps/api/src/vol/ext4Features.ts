@@ -4,11 +4,13 @@
 // encrypt, casefold: hosts/host-agent/internal/volimg/ext4features.go), and
 // the kernel never sets one on a mounted filesystem, so a volume carries one
 // only if its guest ran tune2fs or mke2fs. Such a volume is saved block for
-// block like any other. What the host cannot do with the last three is read,
-// write or merge its files: the gateway answers those calls 409
-// ext4_feature_unsupported (a small file kept in its inode would read as
-// zeros, an encrypted one as ciphertext; a write would put plaintext into an
-// encrypted directory; a merge would read a renamed case as a delete).
+// block like any other. With the last three the host refuses what it would
+// get wrong: reads of a file kept inside its inode or encrypted, drive merges
+// and writes through the files API (409 ext4_feature_unsupported). What it
+// does not handle is said in the volume's health: such a sandbox's small
+// inline files are not shared (others may keep an older copy), and names and
+// case-only renames in encrypted or case-folded folders reach other
+// sandboxes as the index has them.
 //
 // Each writer's host reads its image's superblock as commits land and reports
 // the set the first time and whenever it changes (vold ext4features.go). The
@@ -107,13 +109,6 @@ export async function readExt4Features(volumeId: string, withinS: number): Promi
   }));
 }
 
-/** What the files path would do, for the health notice. */
-const FILES_COST: Record<Exclude<Ext4Unread, 'fast_commit'>, string> = {
-  inline_data: 'inline_data keeps small files inside their inodes',
-  encrypt: 'encrypt stores names and contents as ciphertext',
-  casefold: 'casefold matches names without case',
-};
-
 export type Ext4Notice = { code: string; severity: 'degraded' | 'notice'; message: string; mounts: string[]; at: Date };
 
 /** The health notices of the writers' latest reports (the union of their sets): none when no report names a feature. */
@@ -132,9 +127,16 @@ export function ext4Notices(reports: Ext4Report[]): Ext4Notice[] {
   const files = (['inline_data', 'encrypt', 'casefold'] as const).filter((f) => by(f).length);
   if (files.length) {
     const rs = reports.filter((r) => r.features.some((f) => f !== 'fast_commit'));
+    const what: string[] = [];
+    if (files.includes('inline_data')) what.push(`small files from ${rs.length === 1 ? 'that sandbox' : 'those sandboxes'} are not shared and other sandboxes may keep an older copy`);
+    const named = files.filter((f) => f !== 'inline_data');
+    if (named.length) what.push(`names and case-only renames inside ${named.join(' or ')} folders are not handled, and files there can be wrong or missing on other sandboxes`);
+    const fix = files.includes('casefold') && files.length === 1
+      ? 'turn it off with tune2fs -O ^casefold (once no folder uses it) or copy the data to a volume made without it'
+      : `copy the data to a volume made without ${files.length === 1 ? 'it' : 'them'} (tune2fs cannot turn ${files.filter((f) => f !== 'casefold').join(' or ')} off)`;
     out.push({
       code: 'ext4_files_api_refused', severity: 'degraded', mounts: rs.map((r) => r.mountId), at: newest(rs),
-      message: `the volume's ext4 has ${files.join(', ')} on (turned on inside the guest, ${seen(rs)}): its blocks are saved as before, but the host cannot handle that format (${files.map((f) => FILES_COST[f]).join('; ')}), so reads of the files it changes, writes and uploads through the files API, and drive merges are refused with 409 ext4_feature_unsupported, and changes inside encrypted or case-folded folders are not passed to the volume's other mounts. Copy the data to a volume made without ${files.length === 1 ? 'it' : 'them'} to use the files API on it`,
+      message: `the volume's ext4 has ${files.join(', ')} on (turned on inside the guest, ${seen(rs)}): its blocks are saved as before, but ${what.join('; ')}; drive merges and writes through the files API are refused with 409 ext4_feature_unsupported. To fix it, ${fix}`,
     });
   }
   return out;

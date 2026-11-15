@@ -64,7 +64,7 @@ func Ext4Unsupported(sb []byte) []string {
 func FilesRefusal(features []string) error {
 	for _, f := range features {
 		if why, ok := filesCost[f]; ok {
-			return fmt.Errorf("%w: %s (turned on inside the guest): reads, writes and merges of its files through the host are refused, since %s", ErrUnsupportedExt4, f, why)
+			return fmt.Errorf("%w: %s (turned on inside the guest): writes and merges of its files through the host are refused, since %s", ErrUnsupportedExt4, f, why)
 		}
 	}
 	return nil

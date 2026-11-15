@@ -266,7 +266,6 @@ func (x volIndexer) build(ctx, outer context.Context, r vold.IndexReq) (res vold
 			}
 		}
 		res.LogChanges = volLogChanges(ctx, base, volIgnoreOps(ops, volIgnoreOfImage(ctx, fs, r.Image)), r.CommitID, gone)
-		res.LogChanges = volLogPublishable(ctx, r.Image, base, ops, res.LogChanges)
 		volLogInline(ctx, r.Image, ops, res.LogChanges)
 	}
 	if r.NoUpload {

@@ -79,15 +79,6 @@ func (g *Gateway) List(ctx context.Context, org, vol string, ref volimg.CommitRe
 	if d.Type != volimg.TypeDir {
 		return nil, notADir(p)
 	}
-	// An encrypted directory's children are named in ciphertext: refused,
-	// never presented as names (recursive listings check each entry below).
-	guard, err := g.nameGuard(ctx, org, vol, ref)
-	if err != nil {
-		return nil, err
-	}
-	if err := guardRefusal(guard.Names(d), d); err != nil {
-		return nil, err
-	}
 	after := ""
 	if cursor != "" {
 		c, err := volimg.CleanPath(cursor)
@@ -145,9 +136,6 @@ func (g *Gateway) List(ctx context.Context, org, vol string, ref volimg.CommitRe
 			res.NextCursor = &c
 			break
 		}
-		if err := guardRefusal(guard.Encrypted(e), e); err != nil {
-			return nil, err
-		}
 		res.Entries = append(res.Entries, fileEntry(e))
 		last = e.Path
 	}
@@ -166,13 +154,6 @@ func (g *Gateway) Stat(ctx context.Context, org, vol string, ref volimg.CommitRe
 	}
 	if !ok {
 		return nil, pathNotFound(p)
-	}
-	guard, err := g.nameGuard(ctx, org, vol, ref)
-	if err != nil {
-		return nil, err
-	}
-	if err := guardRefusal(guard.Encrypted(e), e); err != nil {
-		return nil, err
 	}
 	st := &Stat{FileEntry: fileEntry(e), Mode: e.Mode & 0o7777, UID: e.UID, GID: e.GID,
 		Version: volimg.VidString(e.Vid), CommitID: ref.CommitID}
@@ -221,16 +202,6 @@ func (g *Gateway) contentRefusal(ctx context.Context, org string, img *volimg.Im
 		return err
 	}
 	return guardRefusal(guard.Content(e), e)
-}
-
-// nameGuard is the guard of a commit's image for presenting names: nil (which
-// refuses nothing) unless the image carries encrypt or inline_data.
-func (g *Gateway) nameGuard(ctx context.Context, org, vol string, ref volimg.CommitRef) (*volimg.Ext4Guard, error) {
-	img, err := volimg.LoadImage(ctx, g.cfg.Store, org, vol, ref)
-	if err != nil {
-		return nil, err
-	}
-	return volimg.ImageGuard(ctx, g.cfg.Store, org, img)
 }
 
 // guardRefusal is a guard's refusal as the gateway's answer.

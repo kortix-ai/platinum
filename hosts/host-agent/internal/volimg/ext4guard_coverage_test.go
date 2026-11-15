@@ -13,11 +13,11 @@ import (
 // scanFuncs parses the packages that read volume files by their index
 // entries (this one, the gateway, vold and the host agent's commands) and
 // reports, per function, whether it ranges over an entry's Extents and
-// whether it calls the ext4 guard (Ext4Guard.Content, Names, Encrypted, or
-// the gateway's contentRefusal and guardRefusal).
-func scanFuncs(t *testing.T) (extents, sources, guarded map[string]bool) {
+// whether it calls the ext4 guard (Ext4Guard.Content, or the gateway's
+// contentRefusal and guardRefusal).
+func scanFuncs(t *testing.T) (extents, guarded map[string]bool) {
 	t.Helper()
-	extents, sources, guarded = map[string]bool{}, map[string]bool{}, map[string]bool{}
+	extents, guarded = map[string]bool{}, map[string]bool{}
 	for _, dir := range []string{".", "../volgw", "../vold", "../../cmd/host-agent", "../../cmd/volscan"} {
 		files, err := filepath.Glob(filepath.Join(dir, "*.go"))
 		if err != nil {
@@ -63,11 +63,8 @@ func scanFuncs(t *testing.T) (extents, sources, guarded map[string]bool) {
 							name = fun.Name
 						}
 						switch name {
-						case "Content", "Names", "Encrypted", "Publishable", "FilesRefusal", "contentRefusal", "guardRefusal",
-							"volPublishable", "volSyncPublishable", "volLogPublishable":
+						case "Content", "contentRefusal", "guardRefusal":
 							guarded[key] = true
-						case "Diff", "DiffIndexes", "volViewChanges", "volLogChanges":
-							sources[key] = true
 						}
 					}
 					return true
@@ -75,20 +72,17 @@ func scanFuncs(t *testing.T) (extents, sources, guarded map[string]bool) {
 			}
 		}
 	}
-	return extents, sources, guarded
+	return extents, guarded
 }
 
-// mustGuard are the readers that answer for a file's bytes or a directory's
-// names from the index: each checks the guard itself. Every other host
+// mustGuard are the readers that answer for a file's bytes from the index:
+// each checks the guard itself. Every other host
 // reader of file bytes goes through one of them (the sync, the log apply and
 // the SQLite-aware copy call Gateway.Read; merges and sub_path images copy
 // through putFromSide).
 var mustGuard = []string{
 	"volgw/read.go:Gateway.Read",
 	"volgw/http.go:Gateway.serveRead",
-	"volgw/read.go:Gateway.List",
-	"volgw/read.go:Gateway.Stat",
-	"volgw/diff.go:Gateway.Diff",
 	"volgw/merge.go:session.putFromSide",
 	"host-agent/vol_drivelog.go:volReadSmall",
 	"host-agent/vol_ignore.go:volIgnoreOfImage",
@@ -119,12 +113,12 @@ var notBytes = map[string]string{
 	"volgw/merge.go:edgeReads.add":                       "read-ahead hints",
 }
 
-// Every reader that answers for a file's bytes or a directory's names from
-// the index calls the ext4 guard, and every other function that ranges over
+// Every reader that answers for a file's bytes from the index calls the ext4
+// guard, and every other function that ranges over
 // an entry's extents is listed with why it is not one: a new reader fails
 // here until it is guarded or explained.
 func TestEveryContentReaderCallsTheExt4Guard(t *testing.T) {
-	extents, sources, guarded := scanFuncs(t)
+	extents, guarded := scanFuncs(t)
 	for _, k := range mustGuard {
 		if !guarded[k] {
 			t.Errorf("%s does not call the ext4 guard", k)
@@ -149,27 +143,6 @@ func TestEveryContentReaderCallsTheExt4Guard(t *testing.T) {
 			t.Errorf("notBytes lists %s, which no longer ranges over extents", k)
 		}
 	}
-	// Every function that makes a list of changes to publish or apply (a
-	// diff of two indexes, a commit's change log) passes it through the
-	// guard, or is listed in notPublished with why.
-	for k := range sources {
-		if !guarded[k] && notPublished[k] == "" {
-			t.Errorf("%s makes a list of changes and does not pass it through the ext4 guard (volPublishable and friends)", k)
-		}
-	}
-	for k := range notPublished {
-		if !sources[k] {
-			t.Errorf("notPublished lists %s, which no longer makes a list of changes", k)
-		}
-	}
-}
-
-// notPublished are the change-list makers whose lists are judged elsewhere.
-var notPublished = map[string]string{
-	"volgw/fold.go:foldInput.changes":       "folds jobs whose inputs loadJob already judged (side refused whole, puts guarded per inode)",
-	"volgw/diff.go:DiffIndexes":             "the diff itself; Gateway.Diff guards the page it answers",
-	"volgw/http.go:Gateway.serveHTTP":       "dispatches to Gateway.Diff, which guards",
-	"host-agent/vol_sync.go:volViewChanges": "the view's diff; volSyncView passes it through volSyncPublishable",
 }
 
 func exprName(e ast.Expr) string {
