@@ -188,21 +188,37 @@ export function storageIsHostManaged(runtimeKey: string): boolean {
 export const CELLD_TTL_MS_MIN = 3_000;
 export const CELLD_TTL_MS_MAX = 600_000;
 
-/** Why this cell env's CELLD_TTL_MS cannot be used, or null. */
+// The same class, by name: celld timing knobs whose period drives bucket I/O
+// through the shared gateway (celld 0.6.3 sources: wake.rs run_periodic scans
+// the bucket every CELLD_WAKER_TICK_MS, default 60 s; the fleet sample and
+// rebalance tick every CELLD_REBALANCE_INTERVAL_MS, 0 = off; the managed-plane
+// presence heartbeat every CELLD_PRESENCE_HEARTBEAT_MS, default 30 s). A floor
+// keeps them tunable and keeps a 1 ms value from becoming a loop.
+export const CELLD_TIMING_BOUNDS: ReadonlyArray<{ key: string; min: number; max: number; zeroOff?: boolean; why: string }> = [
+  { key: 'CELLD_TTL_MS', min: CELLD_TTL_MS_MIN, max: CELLD_TTL_MS_MAX, why: 'celld renews its lease every third of it, a bucket write each time' },
+  { key: 'CELLD_WAKER_TICK_MS', min: 1_000, max: 3_600_000, why: 'each tick scans the bucket for alarms to wake' },
+  { key: 'CELLD_REBALANCE_INTERVAL_MS', min: 1_000, max: 3_600_000, zeroOff: true, why: 'each tick reads and writes the fleet sample in the bucket' },
+  { key: 'CELLD_PRESENCE_HEARTBEAT_MS', min: 1_000, max: 3_600_000, why: 'each beat is a heartbeat to the managed control plane' },
+];
+
+/** Why one of this cell env's celld timing knobs cannot be used, or null. */
 export function celldEnvValueRefusal(
   runtimeKey: string | null | undefined,
   envVars: Record<string, string | null> | null | undefined,
 ): string | null {
   const runtime = runtimeKey || DEFAULT_RUNTIME;
   if (!storageIsHostManaged(runtime) || !envVars) return null;
-  if (!Object.prototype.hasOwnProperty.call(envVars, 'CELLD_TTL_MS')) return null;
-  const raw = envVars.CELLD_TTL_MS;
-  if (raw === null) return null;                       // a PATCH removing it
-  const v = String(raw).trim();
-  if (!/^[0-9]+$/.test(v)) return `CELLD_TTL_MS must be a whole number of milliseconds, got '${v.slice(0, 32)}'`;
-  const n = Number(v);
-  if (n < CELLD_TTL_MS_MIN || n > CELLD_TTL_MS_MAX) {
-    return `CELLD_TTL_MS must be ${CELLD_TTL_MS_MIN}-${CELLD_TTL_MS_MAX} ms (celld renews its lease every third of it, a bucket write each time), got ${n}`;
+  for (const b of CELLD_TIMING_BOUNDS) {
+    if (!Object.prototype.hasOwnProperty.call(envVars, b.key)) continue;
+    const raw = envVars[b.key];
+    if (raw === null) continue;                        // a PATCH removing it
+    const v = String(raw).trim();
+    if (!/^[0-9]+$/.test(v)) return `${b.key} must be a whole number of milliseconds, got '${v.slice(0, 32)}'`;
+    const n = Number(v);
+    if (n === 0 && b.zeroOff) continue;
+    if (n < b.min || n > b.max) {
+      return `${b.key} must be ${b.min}-${b.max} ms${b.zeroOff ? ' (or 0 for off)' : ''} (${b.why}), got ${n}`;
+    }
   }
   return null;
 }
