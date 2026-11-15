@@ -23,10 +23,10 @@ if (S3) {
   process.env.PT_S3_SECRET_KEY = process.env.PT_INT_S3_SECRET_KEY ?? '';
   process.env.PT_S3_REGION = process.env.PT_INT_S3_REGION ?? 'us-east-1';
 }
-const { handleWorkerStorage, _setKeyStatusForTests, _setSpoolHoldForTests, OBJECT_BUFFER_MAX, workerStorageServeOptions } = await import('./api/workerStorage');
+const { handleWorkerStorage, _setKeyStatusForTests, _setMemberStatusForTests, _setSpoolHoldForTests, OBJECT_BUFFER_MAX, workerStorageServeOptions } = await import('./api/workerStorage');
 const { MAX_REQUEST_BODY_BYTES } = await import('./limits');
 const { _setFileUploadSpoolDirForTests, _setFileUploadSpoolLimitsForTests, _resetFileUploadSpoolForTests, FILE_UPLOAD_SPOOL_DIR } = await import('./fileUploadSpool');
-const { mintWorkerStorageCredential, WORKER_STORAGE_REGION } = await import('./workerStorage');
+const { mintWorkerStorageCredential, WORKER_STORAGE_REGION, userIsOrgMember } = await import('./workerStorage');
 const { s3Cfg, makeClient } = await import('./s3');
 const { patchOrgOverride } = await import('./config');
 const s3Test = S3 ? dbTest : ((name: string, _fn: any) => test.skip(`SKIP: PT_INT_S3_ENDPOINT not set — ${name}`, () => {}));
@@ -72,6 +72,28 @@ dbTest('a credential stops working the moment its org loses Workers', async () =
     expect(await r.text()).toContain('AccessDenied');
   } finally {
     await patchOrgOverride(orgId, { set: { cell: true } }, 'workerStorage.int');
+  }
+});
+
+s3Test('a credential minted from a dashboard session dies with the membership, not at its expiry', async () => {
+  // A session mint carries the user and no API key. It used to be accepted
+  // outright, so a member removed from the org kept read, write and delete on
+  // the Worker folder until expiry (up to 12 h).
+  const userId = `u_wsmember_${Date.now()}`;
+  const memberId = `mem_${userId}`;
+  await pg!`INSERT INTO bauth_user (id, email) VALUES (${userId}, ${`${userId}@test.invalid`})`;
+  await pg!`INSERT INTO bauth_member (id, organization_id, user_id, role) VALUES (${memberId}, ${orgId}, ${userId}, 'member')`;
+  try {
+    const c = mintWorkerStorageCredential({ orgId, worker: 'shop', expiresAt: exp(), apiKeyId: null, userId });
+    expect((await call(c, 'GET', '/shop?list-type=2')).status).toBe(200);
+    await pg!`DELETE FROM bauth_member WHERE id = ${memberId}`;
+    _setMemberStatusForTests(userIsOrgMember);   // drop the 30 s cache, as waiting it out would
+    const r = await call(c, 'GET', '/shop?list-type=2');
+    expect(r.status).toBe(403);
+    expect(await r.text()).toContain('AccessDenied');
+  } finally {
+    await pg!`DELETE FROM bauth_member WHERE id = ${memberId}`.catch(() => {});
+    await pg!`DELETE FROM bauth_user WHERE id = ${userId}`.catch(() => {});
   }
 });
 
