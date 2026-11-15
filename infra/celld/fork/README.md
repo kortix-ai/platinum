@@ -1,4 +1,4 @@
-# Platinum's celld: upstream plus one security patch
+# Platinum's celld: upstream plus two patches
 
 `pt-celld` runs celld **v0.6.3 plus the patches in this directory**. It is built
 by `build.sh` and published as a release of
@@ -64,10 +64,60 @@ A stock celld ignores the variable and starts normally (checked on 0.6.2 and
 7. `celld-stop.sh preserve` stops both nodes cleanly in 0.33 s, and a restart reads the state back.
 8. Under `nodejs_compat`, Worker code sees an empty `process.env`, no `Deno.env` and no matching globals, so neither the token nor the storage keys are visible to it.
 
+## The patch (`0002-memory-limits.patch`): one request cannot OOM-kill the node
+
+V8's heap limit (`CELLD_V8_HEAP_LIMIT_MB`, 128 MB) does not count ArrayBuffer
+memory. Stock celld therefore lets one request take the whole node down: an
+OOM kill, or a swap stall past its lease and a self-fence (rc=3). Every cell
+on the node goes down with it. The patch adds two limits per process:
+
+| limit | knob (default) | what it does |
+| --- | --- | --- |
+| ArrayBuffer budget (`array_buffer_budget.rs`) | `CELLD_ARRAY_BUFFER_LIMIT_MB` (half of memory) | Every isolate allocates ArrayBuffers through one budgeted allocator. The allocation that would cross the budget throws `RangeError: Array buffer allocation failed`. An async op's bytes (fetch body, storage read) reject with the same error. Other Rust→JS bytes are charged but not refused, because their routes cap their size. |
+| memory guard (`memory_guard.rs`) | `CELLD_MEMORY_LIMIT_MB` (90%; 0 disables) | Resizable ArrayBuffers and WebAssembly memory never reach the allocator. A thread samples resident plus swapped memory every 25 ms. Over the line, it interrupts the running JavaScript, runs a GC, waits up to 100 ms for the sweeper, and then terminates the request with `Worker exceeded its memory limit` (like the CPU watchdog). If memory is still over the line 10 s after a termination, it is held across requests, so the node shuts down gracefully and its supervisor starts a fresh one. |
+
+`celld-boot.sh` splits both limits between nodes when `CELLD_NODES>1`, because
+each node is its own process.
+
+Measured on the build box: a 2 GiB cgroup with zram (the shape of a 2 GiB
+cell), budget 1024 MiB, guard 1843 MiB. The hostile Worker and the runner
+are in `infra/celld/test/memattack/`. Pings went to the same Worker while each attack ran.
+
+| attack (one request) | stock v0.6.3-pt.1 | patched |
+| --- | --- | --- |
+| 4096 × `new Uint8Array(1 MiB).fill(1)` | OOM-killed | RangeError, node up |
+| 64 × `await (await fetch(64 MiB)).arrayBuffer()` kept | OOM-killed | RangeError at 1.1 GiB, pings 15/15 |
+| 64 × AES-GCM encrypt of 64 MiB kept | OOM-killed | RangeError, node up |
+| 64 × `structuredClone(64 MiB)` kept | OOM-killed | refused (`Unable to deserialize`), node up |
+| resizable ArrayBuffer grown to 4 GiB | OOM-killed | memory-limit termination, pings 7/7 |
+| 4096 small resizable buffers kept | OOM-killed | memory-limit termination, pings 8/8 |
+| `WebAssembly.Memory` grown to 4 GiB | OOM-killed | memory-limit termination, pings 7/7 |
+| 4096 wasm memories kept | OOM-killed | memory-limit termination, pings 8/8 |
+| 64 MiB kept in module scope per request | — | every request over the line terminated, then a clean self-shutdown 10 s later (no OOM kill) |
+
+After every attack, a 32 MiB allocation in the same Worker succeeds, so no
+innocent request is blamed. Process deaths: 8 of 8 attacks on stock, 0 patched. Overhead,
+as medians of 7 (stock → patched): 200k small allocations 270 → 261 ms;
+2000 SHA-256 digests 531 → 532 ms; a legitimate 600 MiB job 419 → 432 ms;
+streaming 256 MiB 541 → 547 ms.
+
+Three things in V8 shaped the code:
+- `v8::ArrayBuffer::new` called from Rust aborts the process when the allocator
+  refuses it. So allocations of 64 bytes or less are never refused, and
+  `webcrypto_return_bytes` builds its store from bytes instead.
+- An isolate moves between threads under its `Locker`, and an interrupt
+  requested while it is unlocked can lose its flag. The guard therefore
+  re-requests every 50 ms, and a check in progress blocks new requests, so
+  requests never pile up faster than V8 drains them.
+- A collection does not lower RSS at once (the backing-store sweeper runs in
+  the background), and `malloc_trim` stalled a guest that was at its limit.
+  The guard waits for the sweeper instead, and celld collects once more when it
+  hands a memory termination back.
+
 ## Rebasing onto a new upstream tag
 
 1. In `build.sh`, set `TAG` to the new tag and `RUST` to that tag's `release.yml` `RUST_VERSION`.
-2. Re-apply the patch onto the tag (`git am`). If it no longer applies, re-check `handle_internal` for new operator routes and gate them too.
+2. Re-apply the patches onto the tag (`git am`). If 0001 no longer applies, re-check `handle_internal` for new operator routes and gate them too. If 0002 no longer applies, re-check every `v8::Isolate::new`, `bytes_value` caller and `ArrayBuffer::new` from Rust.
 3. Run `build.sh`.
 4. Publish `<tag>-pt.N` on `kortix-ai/celld` with the `.gz`.
 5. Update the URL, `SHA` and the `--version` line in `pt-celld.spec.json`.
