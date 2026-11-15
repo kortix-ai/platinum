@@ -16,6 +16,7 @@
 
 import React, { useEffect, useState, useCallback, useRef } from 'react';
 import { createPortal } from 'react-dom';
+import { InlineError } from '@/components/inline-error';
 
 const h = React.createElement as any;
 
@@ -574,8 +575,9 @@ function NewBrowserModal({ api, ui, onClose, onCreated }) {
       h('input', { className: 'input w-full', value: name, disabled: busy, maxLength: 64, autoFocus: true,
         placeholder: 'checkout-bot', onChange: (e) => setName(e.target.value),
         onKeyDown: (e) => { if (e.key === 'Enter' && !busy) create(); } })),
-    busy && h('div', { className: 'text-[12px] text-zinc-500' }, 'This can take up to a minute and a half.'),
-    err && h('div', { className: 'text-[12px] text-red-300 mt-2' }, err),
+    // Always shown: a hint that mounted only while busy snapped the modal open and shut.
+    h('div', { className: 'text-[12px] text-zinc-500' }, 'Starting a browser can take up to a minute and a half.'),
+    h(InlineError, { msg: err, busy, className: 'text-[12px] text-red-300 mt-2' }),
   );
 }
 

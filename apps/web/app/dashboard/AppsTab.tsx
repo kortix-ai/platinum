@@ -21,6 +21,7 @@
 // the core dashboard never depends on this module.
 
 import React, { useEffect, useState, useMemo, useCallback } from 'react';
+import { InlineError } from '@/components/inline-error';
 
 const h = React.createElement as any;
 
@@ -541,7 +542,7 @@ function NewAppModal({ api, ui, onClose, onCreated }) {
             h(EnvEditor, { ui, rows: buildRows, onChange: setBuildRows, kind: 'build' }))),
       ),
 
-      err && h('div', { className: 'text-[12px] text-red-400 frame border-red-900/60 bg-red-950/20 px-3 py-2 mt-3' }, err),
+      h(InlineError, { msg: err, busy: busy || connBusy, className: 'text-[12px] text-red-400 frame border-red-900/60 bg-red-950/20 px-3 py-2 mt-3' }),
     ),
   );
 }
@@ -639,7 +640,7 @@ function AppDetailModal({ api, ui, appId, onClose, onChanged, initialView }) {
             h('button', { className: 'btn-secondary text-[12px]', disabled: !!busy, onClick: start }, 'start'),
             h('button', { className: 'btn-secondary text-[12px]', disabled: !!busy, onClick: restart }, 'restart'),
           ),
-          err && h('div', { className: 'frame border-red-900/60 bg-red-950/20 text-red-300 text-[12px] px-3 py-2 mb-3' }, err),
+          h(InlineError, { msg: err, busy: !!busy, className: 'frame border-red-900/60 bg-red-950/20 text-red-300 text-[12px] px-3 py-2 mb-3' }),
 
           // sub-nav (git apps get a "deploy hook" tab for push-to-deploy)
           h('div', { className: 'inline-flex frame overflow-hidden mb-3' },
@@ -759,6 +760,6 @@ function EditEnvSection({ api, ui, app, onSaved }) {
       h('button', { type: 'button', className: 'btn-primary', disabled: busy, onClick: save }, busy ? 'saving…' : 'save + redeploy'),
       msg && h('span', { className: 'text-[12px] text-brand-400' }, msg),
     ),
-    err && h('div', { className: 'text-[12px] text-red-400 frame border-red-900/60 bg-red-950/20 px-3 py-2' }, err),
+    h(InlineError, { msg: err, busy, className: 'text-[12px] text-red-400 frame border-red-900/60 bg-red-950/20 px-3 py-2' }),
   );
 }

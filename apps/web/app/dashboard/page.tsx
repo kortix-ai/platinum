@@ -10,6 +10,7 @@
 /* eslint-disable @typescript-eslint/no-explicit-any, @typescript-eslint/no-unused-vars, react-hooks/exhaustive-deps, react/no-unescaped-entities, @next/next/no-html-link-for-pages */
 
 import { PlatinumSelect } from '@/components/platinum-select';
+import { InlineError } from '@/components/inline-error';
 import React, { useEffect, useState, useRef, useCallback, useMemo } from 'react';
 import { createPortal } from 'react-dom';
 import { SpawnSandboxModal } from '@/components/spawn-sandbox-modal';
@@ -541,8 +542,7 @@ function ConfirmHost() {
         className: 'input',
       }),
     ),
-    actionErr && h('div', { className: 'mt-4 frame border-red-900/60 bg-red-950/20 text-red-300 text-[13px] px-3 py-2 whitespace-pre-line' },
-      actionErr),
+    h(InlineError, { msg: actionErr, busy, className: 'mt-4 frame border-red-900/60 bg-red-950/20 text-red-300 text-[13px] px-3 py-2 whitespace-pre-line' }),
   );
 }
 
@@ -872,7 +872,7 @@ function InferencePlayground({ models, model, onModel, onRan }) {
       busy
         ? h('button', { className: 'btn-ghost text-[12px]', onClick: () => ctl.current?.abort() }, 'Stop')
         : h('button', { className: 'btn-primary', disabled: !prompt.trim(), onClick: run }, 'Send')),
-    err && h('div', { className: 'mt-3 frame border-red-900/60 bg-red-950/20 text-red-300 text-[13px] px-3 py-2' }, err,
+    h(InlineError, { msg: err, busy, className: 'mt-3 frame border-red-900/60 bg-red-950/20 text-red-300 text-[13px] px-3 py-2' },
       err === INFERENCE_402 && h('a', { href: '#billing', className: 'ml-2 underline' }, 'Add credits')),
     reasoning && h('details', { className: 'mt-3' },
       h('summary', { className: 'text-[11px] uppercase tracking-wider text-zinc-500 cursor-pointer' }, 'Reasoning'),
@@ -1878,7 +1878,7 @@ function Login({ onAuthed, launching = false, cold = false, onLaunchDone }) {
         }, 'Forgot password?'),
       ),
 
-      err && h('div', { className: 'text-[13px] text-red-400 mb-3' }, err),
+      h(InlineError, { msg: err, busy, className: 'text-[13px] text-red-400 mb-3' }),
 
       mode !== 'forgot' && h('button', {
         disabled: !canCreds || busy,
@@ -3936,7 +3936,7 @@ function PortsModal({ api, sandbox }) {
   };
 
   const body = h(React.Fragment, null,
-    err && h('div', { className: 'frame border-red-900/60 bg-red-950/20 text-red-300 text-[12px] px-3 py-2 mb-4' }, err),
+    h(InlineError, { msg: err, busy, className: 'frame border-red-900/60 bg-red-950/20 text-red-300 text-[12px] px-3 py-2 mb-4' }),
 
     // ─ list of currently exposed ports ─
     h('div', { className: 'mb-5' },
@@ -4757,7 +4757,7 @@ function EditTemplateModal({ api, template, onClose, onSaved }) {
         h('div', { className: 'label' }, 'ready command (optional — must exit 0 before the sandbox is marked ready)'),
         h('input', { value: readyCmd, onChange: e => setReadyCmd(e.target.value), placeholder: 'curl -fsS http://localhost:8000/health', className: 'input font-mono' }),
       ),
-      err && h('div', { className: 'frame border-red-900/60 bg-red-950/20 text-red-300 text-[12px] px-3 py-2' }, err),
+      h(InlineError, { msg: err, busy, className: 'frame border-red-900/60 bg-red-950/20 text-red-300 text-[12px] px-3 py-2' }),
     ),
   );
 }
@@ -4883,7 +4883,7 @@ function NewTemplateModal({ api, onClose, onCreated, appsEnabled }) {
       mobile && h(PaneTabs, { tabs: mobileTabs, active: mtab, onSelect: pickMobileTab }),
       // ── LEFT pane: core config (source · name · image/repo · resources) ──
       (!mobile || mtab === 'basics') && h('div', { className: (mobile ? 'flex-1 min-h-0' : 'w-full md:w-[400px] md:shrink-0 md:border-r border-zinc-900') + ' overflow-y-auto p-5 space-y-5' },
-        err && h('div', { className: 'text-[12px] text-red-400 frame border-red-900/60 bg-red-950/20 px-3 py-2' }, err),
+        h(InlineError, { msg: err, busy, className: 'text-[12px] text-red-400 frame border-red-900/60 bg-red-950/20 px-3 py-2' }),
 
         regions.length > 1 && h('label', { className: 'block' },
           h('span', { className: 'label' }, 'Region'),
@@ -6077,7 +6077,7 @@ function CreditsPanel({ api, authedAt, canManage, orgId, onCardsChanged, spend }
               type: 'button', onClick: redeemPromo, disabled: promoBusy || !promoCode.trim(), className: 'btn-secondary shrink-0',
             }, promoBusy ? 'redeeming…' : 'Redeem'),
           ),
-      promoErr && h('div', { className: 'text-[12px] text-amber-400 mt-2' }, promoErr),
+      h(InlineError, { msg: promoErr, busy: promoBusy, className: 'text-[12px] text-amber-400 mt-2' }),
     ),
   );
 
@@ -7544,7 +7544,7 @@ function WebhookDrawer({ api, webhook, onClose, onCreated, onSaved }) {
         h('div', { className: 'text-[11px] text-zinc-600 mt-1' }, 'The HMAC key for the x-pt-signature header. Blank → we generate a strong one, shown once.')),
     ),
 
-    err && h('div', { className: 'text-[12px] text-red-400 mt-4' }, err),
+    h(InlineError, { msg: err, busy, className: 'text-[12px] text-red-400 mt-4' }),
   );
 }
 
@@ -8406,7 +8406,7 @@ function CreateKeyDrawer({ api, resources, onClose, onCreated, preset }) {
         )),
       ),
     ),
-    err && h('div', { className: 'text-[12px] text-red-400 mt-4' }, err),
+    h(InlineError, { msg: err, busy, className: 'text-[12px] text-red-400 mt-4' }),
   );
 }
 
@@ -8904,7 +8904,7 @@ function SecretCreateDrawer({ api, onClose, onDone }) {
         onChange: e => setDescription(e.target.value),
       })),
 
-    err && h('div', { className: 'frame border-red-900/60 bg-red-950/20 text-red-300 text-[12px] px-3 py-2 mt-4 leading-relaxed' }, err),
+    h(InlineError, { msg: err, busy, className: 'frame border-red-900/60 bg-red-950/20 text-red-300 text-[12px] px-3 py-2 mt-4 leading-relaxed' }),
   );
 }
 
@@ -9007,7 +9007,7 @@ function SecretEditDrawer({ api, secret, onClose, onDone }) {
         onChange: e => setDescription(e.target.value), placeholder: 'Optional',
       })),
 
-    err && h('div', { className: 'frame border-red-900/60 bg-red-950/20 text-red-300 text-[12px] px-3 py-2 mt-4 leading-relaxed' }, err),
+    h(InlineError, { msg: err, busy, className: 'frame border-red-900/60 bg-red-950/20 text-red-300 text-[12px] px-3 py-2 mt-4 leading-relaxed' }),
   );
 }
 
@@ -9071,7 +9071,7 @@ function SecretRotateDrawer({ api, secret, onClose, onDone }) {
       valueProblem && h('div', { className: 'text-[12px] text-red-400 mt-1.5' }, valueProblem),
     ),
 
-    err && h('div', { className: 'frame border-red-900/60 bg-red-950/20 text-red-300 text-[12px] px-3 py-2 mt-4 leading-relaxed' }, err),
+    h(InlineError, { msg: err, busy, className: 'frame border-red-900/60 bg-red-950/20 text-red-300 text-[12px] px-3 py-2 mt-4 leading-relaxed' }),
   );
 }
 
@@ -9237,7 +9237,7 @@ function SecretBindingsDrawer({ api, secret, canManage, onClose }) {
     canManage && h('div', { className: 'mt-6 pt-5 border-t border-zinc-900' },
       h('div', { className: 'label mb-3' }, 'bind to a sandbox'),
 
-      bindErr && h('div', { className: 'frame border-red-900/60 bg-red-950/20 text-red-300 text-[12px] px-3 py-2 mb-3 leading-relaxed' }, bindErr),
+      h(InlineError, { msg: bindErr, busy, className: 'frame border-red-900/60 bg-red-950/20 text-red-300 text-[12px] px-3 py-2 mb-3 leading-relaxed' }),
 
       h(Field, {
         label: 'Sandbox',
@@ -9461,7 +9461,7 @@ function DangerZone({ api, me, onLogout }) {
         placeholder: `Type your email (${userEmail}) to confirm`,
         className: 'w-full frame bg-black px-3 py-2 text-[13px] mb-2',
       }),
-      err && h('div', { className: 'text-[12px] text-red-400 mb-2' }, err),
+      h(InlineError, { msg: err, busy, className: 'text-[12px] text-red-400 mb-2' }),
       h('button', {
         onClick: submit, disabled: busy || !canSubmit,
         className: 'frame px-4 py-1.5 text-[13px] border-red-700 text-red-300 hover:bg-red-900/30 disabled:opacity-40',

@@ -16,6 +16,7 @@ import { groupHostsByDatacenter } from './datacenter-groups';
 import React, { useEffect, useLayoutEffect, useState, useRef, useCallback, useMemo } from 'react';
 import htm from 'htm';
 import PtLogo from '@/components/pt-logo';
+import { InlineError } from '@/components/inline-error';
 import dynamic from 'next/dynamic';
 import {
   Play, Pause, Camera, GitFork, Archive, Trash2, Terminal as TerminalIcon, X,
@@ -791,7 +792,7 @@ const Login = ({ hint }) => {
           <${Btn} variant="primary" size="lg" onClick=${oauthGoogle} className="w-full" disabled=${busy}>
             ${busy ? html`<${Spinner} /><span class="ml-2">redirecting…</span>` : 'continue with Google'}
           <//>
-          ${err && html`<p class="text-red-400 text-[11px] mt-3 text-center">${err}</p>`}
+          <${InlineError} msg=${err} busy=${busy} className="text-red-400 text-[11px] mt-3 text-center" />
         </div>
         <div class="px-4 py-2 border-t border-zinc-800 text-[10px] text-zinc-600 tracking-wider">${BUILD}</div>
       </div>
@@ -1629,7 +1630,7 @@ const NewTemplateModal = ({ token, onClose, onCreated }) => {
         <p class="text-[10px] text-zinc-600 mt-2 mb-3">
           we'll <span class="text-zinc-400">podman pull</span> the image on a healthy host, extract the rootfs, inject our in-vm agent + kernel modules, and register the template. Build runs async — the templates tab will flip from "building" to "ready" (or "failed" with logs).
         </p>
-        ${err && html`<p class="text-red-400 text-[11px] mb-3">${err}</p>`}
+        <${InlineError} msg=${err} busy=${busy} className="text-red-400 text-[11px] mb-3" />
         <div class="flex gap-2 justify-end">
           <${Btn} variant="ghost" onClick=${onClose} type="button">cancel<//>
           <${Btn} variant="primary" type="submit" disabled=${busy}>${busy ? html`<${Spinner} /><span class="ml-2">queueing build…</span>` : 'build →'}<//>
@@ -1709,7 +1710,7 @@ const NewHostModal = ({ token, onClose, onMinted }) => {
         <p class="text-[10px] text-zinc-600 mt-2 mb-3">
           single-use. mint → copy install command → run on new box as root. host self-registers.
         </p>
-        ${err && html`<p class="text-red-400 text-[11px] mb-3">${err}</p>`}
+        <${InlineError} msg=${err} busy=${busy} className="text-red-400 text-[11px] mb-3" />
         <div class="flex gap-2 justify-end">
           <${Btn} variant="ghost" onClick=${onClose} type="button">cancel<//>
           <${Btn} variant="primary" type="submit" disabled=${busy}>${busy ? html`<${Spinner} /><span class="ml-2">minting…</span>` : 'mint token'}<//>
@@ -1766,7 +1767,7 @@ const ScalewayProvisionModal = ({ token, onClose }) => {
           polls until status=ready (~3–8 min) · host self-registers.
           full design in <span class="text-zinc-400">docs/SCALEWAY-INTEGRATION.md</span>.
         </p>
-        ${err && html`<p class="text-red-400 text-[11px] mb-3">${err}</p>`}
+        <${InlineError} msg=${err} busy=${busy} className="text-red-400 text-[11px] mb-3" />
         ${resp && html`
           <div class="border border-amber-900/60 bg-amber-950/20 text-amber-200 text-[11px] p-2 mb-3">
             <div class="font-medium mb-1">${resp.error || 'response'}</div>
@@ -2061,7 +2062,7 @@ const EditCacheNodeModal = ({ node, token, onClose, onSaved }) => {
           <//>` : html`
           <p class="text-[10px] text-zinc-600 mb-3">Capacity cannot be raised right now: this node has not reported its free space recently enough for the control plane to validate a new budget.</p>`}
         <p class="text-[10px] text-zinc-600 mb-3">Region and endpoint are enrollment attestations and cannot be edited. Capacity can be raised (never lowered) up to 70% of the node's free space.</p>
-        ${err && html`<p class="text-red-400 text-[11px] mb-3">${err}</p>`}
+        <${InlineError} msg=${err} busy=${busy} className="text-red-400 text-[11px] mb-3" />
         <div class="flex gap-2 justify-end"><${Btn} variant="ghost" type="button" onClick=${onClose}>cancel<//><${Btn} variant="primary" type="submit" disabled=${busy}>${busy ? 'saving…' : 'save'}<//></div>
       </form>
     <//>`;
@@ -2138,7 +2139,7 @@ const NewCacheNodeModal = ({ token, onClose, onMinted }) => {
         <p class="text-[10px] text-zinc-600 mt-1 mb-3">
           the box reports its disks and network interfaces after install. endpoint and capacity are picked from that report, not typed here or on the box.
         </p>
-        ${err && html`<p class="text-red-400 text-[11px] mb-3">${err}</p>`}
+        <${InlineError} msg=${err} busy=${busy} className="text-red-400 text-[11px] mb-3" />
         <div class="flex gap-2 justify-end">
           <${Btn} variant="ghost" onClick=${onClose} type="button">cancel<//>
           <${Btn} variant="primary" type="submit" disabled=${busy}>${busy ? 'minting…' : 'mint enrollment token'}<//>
@@ -2398,7 +2399,7 @@ const DiskPickerModal = ({ token, tokenId, nodeId, inventory, inventorySourceIp,
           </div>
         <//>` : html`<p class="text-[11px] text-zinc-500 mb-3">select a filesystem above to continue.</p>`}
 
-      ${dirErr && html`<p class="text-red-400 text-[11px] mb-3">${dirErr}</p>`}
+      <${InlineError} msg=${dirErr} busy=${dirBusy} className="text-red-400 text-[11px] mb-3" />
       <div class="flex gap-2 justify-end mb-5">
         <${Btn} variant="primary" onClick=${submitDirectory} disabled=${dirBusy || !selectedFs || !dirIp}>
           ${dirBusy ? 'enrolling…' : (selectedFs ? `use ${selectedFs.mount} + enroll →` : 'select a filesystem')}
@@ -2486,7 +2487,7 @@ const DiskPickerModal = ({ token, tokenId, nodeId, inventory, inventorySourceIp,
           </div>
         <//>` : html`<p class="text-[11px] text-zinc-500 mb-3">select an eligible disk above to continue.</p>`}
 
-      ${err && html`<p class="text-red-400 text-[11px] mb-3">${err}</p>`}
+      <${InlineError} msg=${err} busy=${busy} className="text-red-400 text-[11px] mb-3" />
       <div class="flex gap-2 justify-end">
         <${Btn} variant="danger" onClick=${submit} disabled=${busy || !selected || !ip}>
           ${busy ? 'enrolling…' : (selected ? `format ${selected.name} + enroll →` : 'select a disk')}
@@ -6162,7 +6163,7 @@ const CreatePromotionModal = ({ token, onClose, onCreated }) => {
             class=${'badge ' + (enabled ? 'b-run' : 'b-mut')}>${enabled ? 'enabled' : 'disabled'}</button>
           <span class="text-zinc-500">live for redemption immediately once saved (when enabled)</span>
         </label>
-        ${err ? html`<div class="text-red-400 text-[11px]">${err}</div>` : null}
+        <${InlineError} msg=${err} busy=${busy} className="text-red-400 text-[11px]" />
         <div class="flex justify-end gap-2 pt-1">
           <${Btn} variant="subtle" onClick=${onClose} disabled=${busy}>cancel<//>
           <${Btn} variant="primary" onClick=${submit} disabled=${busy}>
@@ -6694,7 +6695,7 @@ const InviteCreateModal = ({ token, onClose, onCreated }) => {
           <${OrgPicker} token=${token} mode=${mode} setMode=${setMode}
             orgId=${orgId} setOrgId=${setOrgId} orgName=${orgName} setOrgName=${setOrgName} />
         <//>
-        ${err ? html`<div class="text-red-400 text-[11px]">${err}</div>` : null}
+        <${InlineError} msg=${err} busy=${busy} className="text-red-400 text-[11px]" />
         <div class="flex justify-end gap-2 pt-1">
           <${Btn} variant="subtle" onClick=${onClose} disabled=${busy}>cancel<//>
           <${Btn} variant="primary" onClick=${submit} disabled=${busy}>

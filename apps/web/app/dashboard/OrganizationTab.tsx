@@ -10,6 +10,7 @@
 // it stays decoupled from that file.
 
 import { PlatinumSelect } from '@/components/platinum-select';
+import { InlineError } from '@/components/inline-error';
 import React, { useCallback, useEffect, useState } from 'react';
 import { Check, Copy } from 'lucide-react';
 import { DatePicker } from '@/components/date-picker';
@@ -472,7 +473,7 @@ function InviteModal({ orgName, emailEnabled, onSubmit, onClose, toast }: {
                   </button>
                 ))}
               </div>
-              {err && <div className="frame border-red-900/60 bg-red-950/20 text-red-300 text-[12px] px-3 py-2">{err}</div>}
+              <InlineError msg={err} busy={busy} className="frame border-red-900/60 bg-red-950/20 text-red-300 text-[12px] px-3 py-2" />
             </div>
           )}
         </div>

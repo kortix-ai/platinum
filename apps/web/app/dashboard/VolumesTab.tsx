@@ -5,6 +5,7 @@
 // a workspace on the right with the file browser (served by the volume's
 // gateway, so it works with no sandbox running) and the commit timeline.
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { InlineError } from '@/components/inline-error';
 import { PaneTabs } from '@/components/pane-tabs';
 import { PlatinumSelect } from '@/components/platinum-select';
 import { useIsMobile } from '@/lib/use-is-mobile';
@@ -1183,7 +1184,7 @@ function CreateVolumeModal({ api, ui, onClose, onCreated }: any) {
       h('div', null,
         h('div', { className: labelCls }, 'Sync'),
         h(SyncModePicker, { value: mode, onChange: setMode })),
-      err ? h('div', { className: 'text-[12px] text-red-300' }, err) : null));
+      h(InlineError, { msg: err, busy, className: 'text-[12px] text-red-300' })));
 }
 
 function SyncModeRow({ api, ui, v, onChanged }: any) {
