@@ -39,6 +39,18 @@ ln -s usr/lib "$R/lib"                                 # merged-usr, relative: m
 ln -s ../../../../../../../../../.. "$R/etc/up"        # climbs far above the rootfs
 ln -s loop-b "$R/etc/loop-a"; ln -s loop-a "$R/etc/loop-b"
 ln -s "$H/procdir" "$R/proc"; mkdir -p "$H/procdir"    # a mount point as a link
+# The guest kernel's module dir, as an image with its own DKMS/NVIDIA module ships
+# it, plus links planted exactly where the module copy writes.
+M="$R/usr/lib/modules/6.1.0-pt"
+mkdir -p "$M/updates/dkms" "$M/kernel" "$H/moddir" "$T/src/net"
+printf 'nv\n' > "$M/updates/dkms/nvidia.ko"               # the image's own module: must survive
+ln -s /usr/src/linux-headers-6.1.0-pt "$M/build"           # headers link (DKMS, bcc): must survive
+ln -s "$H/moddir" "$M/kernel/net"                          # planted: kernel/net -> host dir
+ln -s "$H/moddep" "$M/modules.dep"                         # planted: an index -> host file
+printf 'vsock\n' > "$T/src/net/vsock.ko"; printf 'dep\n' > "$T/src/modules.dep"
+# An image that already carries Platinum's own init alias (a re-imported rootfs).
+mkdir -p "$R$H/cron.hourly"; ln -s pt-init "$R$H/cron.hourly/dnah-init"
+DNAH=$(grep -m1 '^ln -sfn pt-init ' "$SCRIPT")
 
 cat > "$T/run.sh" <<EOF
 set -euo pipefail
@@ -52,6 +64,13 @@ echo "mods=\$(rfs_d /lib/modules/6.1.0-pt/kernel)"
 printf 'up\n' > "\$(rfs_w /etc/up/etc/cron.d/x)";     echo "up=\$?"
 out=\$(rfs_w /etc/loop-a/x 2>/dev/null);              echo "loop=\$? [\$out]"
 _rfs_kfs_dirs "\$WORK/rfs";                           echo "kfs=\$?"
+base=\$(rfs_d /lib/modules/6.1.0-pt); _rfs_modtree_unlink "\$base"; echo "unlink=\$?"
+kdir=\$(rfs_d /lib/modules/6.1.0-pt/kernel)
+cp -a '$T/src/net' "\$kdir/";                          echo "modcp=\$?"
+cp -a '$T/src/modules.dep' "\$base/";                  echo "depcp=\$?"
+_pt_init=\$(rfs_w /sbin/pt-init); printf '#!/bin/sh\\n' > "\$_pt_init"; chmod +x "\$_pt_init"
+$DNAH;                                                  echo "dnah=\$?"
+( set -e; find() { echo /proc/2147483646; }; sleep() { :; }; _kill_rfs_procs; echo "killrc=\$?" )
 EOF
 bash "$T/run.sh" > "$T/out" 2>&1
 
@@ -75,6 +94,29 @@ else bad "loop: $(grep loop= "$T/out")"; fi
 if grep -qx 'kfs=0' "$T/out" && [ -d "$R/proc" ] && [ ! -L "$R/proc" ] && [ -z "$(ls -A "$H/procdir")" ]; then
   pass "a /proc link is replaced by a real mount point before anything mounts on it"
 else bad "kfs dirs: $(ls -ld "$R/proc" 2>&1)"; fi
+
+if [ ! -e "$H/moddir/vsock.ko" ] && [ ! -e "$H/moddep" ] && [ -f "$M/kernel/net/vsock.ko" ] && [ ! -L "$M/kernel/net" ] \
+   && [ "$(cat "$M/modules.dep" 2>/dev/null)" = dep ] && grep -qx 'modcp=0' "$T/out"; then
+  pass "links planted in the module tree are dropped before the copy, which lands in the rootfs"
+else bad "module tree: $(grep -E 'unlink=|modcp=|depcp=' "$T/out" | tr '\n' ' ') host: $(ls -A "$H/moddir" 2>&1)"; fi
+if [ "$(cat "$M/updates/dkms/nvidia.ko" 2>/dev/null)" = nv ] && [ "$(readlink "$M/build")" = /usr/src/linux-headers-6.1.0-pt ]; then
+  pass "the image's own guest-kernel modules (DKMS/NVIDIA) and its build/ headers link are kept"
+else bad "the image's module tree was not kept: $(ls -lA "$M" 2>&1 | tr '\n' ' ')"; fi
+P="$R$H/cron.hourly"
+if grep -qx 'dnah=0' "$T/out" && [ -f "$P/pt-init" ] && [ ! -L "$P/pt-init" ] && [ "$(readlink "$P/dnah-init")" = pt-init ]; then
+  pass "an existing dnah-init -> pt-init alias leaves pt-init a real file (no self-loop)"
+else bad "dnah-init: $(ls -l "$P" 2>&1 | tr '\n' ' ')"; fi
+if grep -qx 'killrc=0' "$T/out"; then pass "a rootfs process that exits before the kill does not abort a set -e build"
+else bad "_kill_rfs_procs under set -e: $(grep -c killrc "$T/out") lines, out: $(tail -3 "$T/out" | tr '\n' ' ')"; fi
+
+# The module section keeps the image's tree: it drops only the planted links
+# (the function proven above), never the whole guest-kernel module dir.
+if grep -qE '^_rfs_modtree_unlink "\$_pt_guest_modbase"' "$SCRIPT" && ! grep -qE '^[^#]*rm -rf[^#]*_pt_guest_modbase' "$SCRIPT"; then
+  pass "the build keeps the image's guest-kernel module tree and only unlinks inside it"
+else bad "the module section must call _rfs_modtree_unlink and never rm -rf the module dir"; fi
+kbody=$(sed -n '/^_kill_rfs_procs() {/,/^}/p' "$SCRIPT")
+if printf '%s\n' "$kbody" | grep -E '\bkill\b' | grep -vqE '\|\| true'; then bad "a kill in _kill_rfs_procs can fail a set -e build (no || true)"
+else pass "every kill in _kill_rfs_procs tolerates a process that is already gone"; fi
 
 # No raw write into the rootfs outside the resolver: a redirect, chmod, ln, cp,
 # install, mkdir, rm, tee or mv whose target is "$WORK/rfs/..." on a non-comment

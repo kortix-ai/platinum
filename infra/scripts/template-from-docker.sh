@@ -284,14 +284,35 @@ _rfs_kfs_dirs() {
 # a tenant's background loop racing the host-side writes below): killed once the
 # last chroot run is over. Best effort; the namespaced userns path already kills
 # its whole PID namespace.
+#
+# One find per pass reads every /proc/<pid>/root link itself (a readlink fork per
+# host process was seconds on a busy host). A process that exits between the
+# read and the kill is not an error: under `set -e` a failed kill at the end of
+# an && list used to abort the whole build.
 _kill_rfs_procs() {
-  local r p i
+  local r pids i
   r=$(readlink -f -- "$WORK/rfs") || return 0
   for i in 1 2 3; do
-    for p in /proc/[0-9]*; do
-      [ "$(readlink -- "$p/root" 2>/dev/null)" = "$r" ] && kill -9 "${p#/proc/}" 2>/dev/null
-    done
+    pids=$(find /proc -mindepth 2 -maxdepth 2 -name root -lname "$r" -printf '%h\n' 2>/dev/null | sed 's|^/proc/||') || true
+    [ -n "$pids" ] || return 0
+    # shellcheck disable=SC2086 # one pid per word
+    kill -9 $pids 2>/dev/null || true
+    sleep 0.2
   done
+  return 0
+}
+# _rfs_modtree_unlink <module dir of the guest kernel version>: drop the links an
+# image planted where the module copy writes, so `cp -a`, the .ko.zst
+# decompression and the modules.* indexes write real files in real directories
+# (as host root, a planted `kernel/net -> /etc` would land on the host). Only
+# kernel/ and the top-level modules.* indexes are touched: no distro ships a link
+# there. The image's own modules (updates/, extra/, a DKMS or NVIDIA build) and
+# its build/ and source/ header links stay, exactly as before.
+_rfs_modtree_unlink() {
+  local base="$1"
+  [ -n "$base" ] && [ -d "$base" ] && [ ! -L "$base" ] || return 0
+  find "$base/kernel" -type l -delete 2>/dev/null || true
+  find "$base" -mindepth 1 -maxdepth 1 -name 'modules.*' -type l -delete 2>/dev/null || true
   return 0
 }
 # The environment a chroot run gets: nothing of the build host's (the agent's
@@ -818,13 +839,13 @@ GUEST_MODROOT="${GUEST_MODROOT%/}"
 log "Embedding kernel modules for GUEST kernel $GUEST_KVER (from $GUEST_MODROOT; build host runs $(uname -r))"
 HOST_MOD_DIR="$GUEST_MODROOT/kernel"
 # In-root: an image's `lib -> /lib` (absolute) must not point the module copy,
-# the .ko.zst decompression and its `rm -f` at the HOST's module tree. Whatever
-# the image ships for exactly this guest kernel version is replaced (rm -rf never
-# follows a link inside the tree), so every write below lands in real directories.
+# the .ko.zst decompression and its `rm -f` at the HOST's module tree. The tree
+# the image ships for this guest kernel version is KEPT (a DKMS or NVIDIA module
+# for the guest kernel lives there, and modprobe.go loads it); only the links in
+# the places written below are dropped, so every write lands in real directories.
 [ -n "$GUEST_KVER" ] || { echo "ERROR: no guest kernel version" >&2; exit 1; }
-_pt_guest_modbase=$(_rfs_resolve "/lib/modules/$GUEST_KVER" 1)
-case "$_pt_guest_modbase" in "$WORK/rfs/"*/modules/"$GUEST_KVER") rm -rf -- "$_pt_guest_modbase" ;; esac
 _pt_guest_modbase=$(rfs_d "/lib/modules/$GUEST_KVER")
+_rfs_modtree_unlink "$_pt_guest_modbase"
 GUEST_MOD_DIR=$(rfs_d "/lib/modules/$GUEST_KVER/kernel")
 # Hard guard: without a vsock module for the guest kernel the template is DOA
 # (agent never binds). Fail the build loudly instead of shipping a brick.
@@ -1362,7 +1383,11 @@ chmod +x "$_pt_init"
 # `pt-init` → kernel "Requested init /sbin/pt-init failed (error -2)" panic loop,
 # surfacing only as the cryptic "in-VM agent didn't respond". Keeping the legacy
 # name a symlink means a rename in EITHER direction can never strand an init.
-ln -sfn pt-init "$(rfs_w /sbin/dnah-init)"
+# Beside pt-init, in the directory it was written to (already resolved in-root):
+# never through the link itself, or an image that already carries
+# `dnah-init -> pt-init` (a re-imported Platinum rootfs) would resolve it to
+# pt-init and replace the init with a link to itself.
+ln -sfn pt-init "${_pt_init%/*}/dnah-init"
 # Never ship a rootfs the kernel will panic on at PID 1: the init we just wrote
 # MUST exist and be executable. Fail the build loudly instead (mirrors the
 # invm-agent + kmod hard guards above).
