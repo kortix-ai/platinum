@@ -2,7 +2,7 @@
   "schema": "platinum.feature-evidence/v1",
   "feature": "runners-webhooks",
   "pr": 3434,
-  "commit": "edff5a17903471d508a90f719e27da2a7879f1e8",
+  "commit": "42d77b6cd9c4b413acd5cc308d423b7aca1fa404",
   "claim": "The runner GitHub App's signed webhook deliveries record runner jobs and runs once each (3 redeliveries leave 1 row) and keep linked installations in step with GitHub.",
   "metrics": [
     {
@@ -12,7 +12,7 @@
       "after": 2,
       "n": 2,
       "where": "local",
-      "source": "python3 -I run_check2.py verify/giga http://localhost:3250 runners_webhook_signature against a control plane built from b73fa9ed39c0 (before: the route does not exist; the auth middleware answers 401 unauthorized) and from this commit (after), scratch Postgres 16"
+      "source": "python3 -I run_check2.py verify/giga http://localhost:3254 runners_webhook_signature (control plane built from 5c5fd57a7dac: the route does not exist; the auth middleware answers 401 unauthorized) and http://localhost:3253 (this commit), scratch Postgres 16"
     },
     {
       "name": "runner_jobs rows after the same signed queued delivery (one X-GitHub-Delivery id) is sent 3 times",
@@ -20,7 +20,7 @@
       "after": 1,
       "n": 3,
       "where": "local",
-      "source": "python3 deliver.py http://localhost:3250 $WEBHOOK_SECRET dlv-ev-1 9001 queued, three times (HMAC-SHA256 signed); the first answered job 9001 queued, the next two duplicate true; psql: select count(*) from runner_jobs where org_id = 'org_evidence_wh'"
+      "source": "python3 deliver.py http://localhost:3253 $WEBHOOK_SECRET dlv-ev2-1 9001 queued, three times (HMAC-SHA256 signed); the first answered job 9001 queued, the next two duplicate true; psql: select count(*) from runner_jobs where org_id = 'org_evidence_wh'"
     },
     {
       "name": "status of a recorded queued job after its repository is switched off and GitHub reports it completed",
@@ -28,14 +28,14 @@
       "after": 1,
       "n": 1,
       "where": "local",
-      "source": "update runner_repos set enabled = false; python3 deliver.py ... dlv-ev-2 9001 completed answered status completed; psql: select status, conclusion from runner_jobs where id = 9001 gave completed, success; a new job (9002) in the same repository answered ignored: repository not enabled"
+      "source": "update runner_repos set enabled = false; python3 deliver.py ... dlv-ev2-2 9001 completed answered status completed; psql: select status, conclusion from runner_jobs where id = 9001 gave completed, success; a new job (9002) in the same repository answered ignored: repository not enabled"
     }
   ],
   "tests": [
     {
       "id": "apps/api/src/api/runnersWebhook.int.test.ts: switching a repository off admits no new job, but one already recorded is followed to its end",
       "kind": "integration",
-      "command": "cd apps/api && DATABASE_URL=postgres://localhost:5432/platinum_runners_fixwh bun test src/api/runnersWebhook.int.test.ts (Postgres 16, bun 1.3.14)",
+      "command": "cd apps/api && DATABASE_URL=postgres://localhost:5432/platinum_runners_audit bun test src/api/runnersWebhook.int.test.ts (Postgres 16, bun 1.3.14)",
       "result": "pass",
       "fails_without_change": true,
       "without_change": "without the admission fix the completed delivery for the recorded job answered ignored: repository not enabled, and the job stayed queued"
@@ -57,17 +57,25 @@
       "without_change": "with removal matched by name, acme/api (id 11) removed as acme/core stayed on and granted"
     },
     {
-      "id": "verify/giga/checks_runners.py::runners.webhook_signature",
-      "kind": "giga",
-      "command": "the check function driven against a local control plane (python3 -I run_check2.py verify/giga http://localhost:3250 runners_webhook_signature)",
+      "id": "apps/api/src/api/runnersWebhook.int.test.ts: a job names the runner VM it ran on, though the VM was started for another of the org's repositories",
+      "kind": "integration",
+      "command": "same file, 10/10",
       "result": "pass",
       "fails_without_change": true,
-      "without_change": "against a control plane built from b73fa9ed39c0: unsigned delivery -> 401 unauthorized, want 401 bad_signature"
+      "without_change": "with the VM matched by repository and label (42d77b6cd reverted), the acme/web job that ran on the VM started for acme/api recorded sandbox_id null (expected sbx_pool_1)"
+    },
+    {
+      "id": "verify/giga/checks_runners.py::runners.webhook_signature",
+      "kind": "giga",
+      "command": "the check function driven against a local control plane (python3 -I run_check2.py verify/giga http://localhost:3253 runners_webhook_signature)",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "against a control plane built from 5c5fd57a7dac: unsigned delivery -> 401 unauthorized, want 401 bad_signature"
     },
     {
       "id": "apps/api/src/api/runnersWebhook.int.test.ts (signature, dedupe, forward-only status, ignored jobs, suspend, rename), runners.int.test.ts, ownership.test.ts, labels.test.ts, config.secretRedaction.test.ts",
       "kind": "integration",
-      "command": "cd apps/api && bun test on each file, one file per process, DATABASE_URL a fresh scratch database: 9/9, 4/4, 5/5, 4/4, 6/6",
+      "command": "cd apps/api && bun test on each file, one file per process, DATABASE_URL a migrated scratch database: runnersWebhook.int 10/10, runners.int 5/5, ownership 5/5, labels 4/4, secretRedaction 6/6",
       "result": "pass",
       "fails_without_change": false
     }
@@ -75,10 +83,10 @@
   "eval": [
     {
       "kind": "ci",
-      "commit": "edff5a17903471d508a90f719e27da2a7879f1e8",
+      "commit": "42d77b6cd9c4b413acd5cc308d423b7aca1fa404",
       "result": "pass",
       "detail": "typecheck exit 0; migration index lint clean over 270 files; no migration in this PR; the five test files above pass",
-      "source": "cd apps/api && DATABASE_URL=postgres://localhost:5432/platinum_runners_fixwh bunx tsc --noEmit -p . && bun src/db/lint-migrations.ts && bun test per file"
+      "source": "cd apps/api && DATABASE_URL=postgres://localhost:5432/platinum_runners_audit bunx tsc --noEmit -p . && bun src/db/lint-migrations.ts && bun test per file"
     }
   ],
   "not_measured": [
