@@ -64,10 +64,12 @@ export async function recordJob(tx: DbTx, repo: RepoRef, j: GhJob, via: 'webhook
   const seenQueued = j.status === 'queued';
   const [p] = await tx.select({ status: runnerJobs.status }).from(runnerJobs)
     .where(and(eq(runnerJobs.orgId, repo.orgId), eq(runnerJobs.id, j.id))).for('update');
-  // The runner VM the job landed on, when it is one of ours.
+  // The runner VM the job landed on, when it is one of ours: by runner name
+  // alone (each VM's is unique), since an organization's runner takes any of
+  // its repositories' jobs. Not before its sandbox exists.
   const sandbox = j.runner_name
-    ? sql`(SELECT ${runnerVms.sandboxId} FROM ${runnerVms} WHERE ${runnerVms.orgId} = ${repo.orgId} AND ${runnerVms.repo} = ${repo.fullName}
-            AND ${runnerVms.label} = ${label} AND ${runnerVms.runnerName} = ${j.runner_name} LIMIT 1)`
+    ? sql`(SELECT ${runnerVms.sandboxId} FROM ${runnerVms} WHERE ${runnerVms.orgId} = ${repo.orgId}
+            AND ${runnerVms.runnerName} = ${j.runner_name} AND ${runnerVms.sandboxId} NOT LIKE 'pending:%' LIMIT 1)`
     : null;
   const forward = sql`${rankSql(sql`excluded.status`)} >= ${rankSql(runnerJobs.status)}`;
   const firstSighting = sql`${runnerJobs.seenAt} IS NULL AND ${rankSql(runnerJobs.status)} <= 1`;
