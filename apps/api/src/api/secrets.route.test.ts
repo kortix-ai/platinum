@@ -12,7 +12,8 @@
 // buys real WHERE-clause semantics - without it the cross-org tests would pass
 // vacuously, which is the exact failure mode they exist to rule out.
 
-import { test, expect, mock } from 'bun:test';
+import { test, expect, mock, beforeEach } from 'bun:test';
+import { __resetBucketsForTest } from '../rateLimit';
 import { Hono } from 'hono';
 import { SQL, Param, getTableColumns, getTableName } from 'drizzle-orm';
 import { orgSecrets, orgSecretVersions, sandboxSecretBindings } from '../orgSecrets/schema';
@@ -369,6 +370,9 @@ const epochBumps = () =>
 // ---------------------------------------------------------------------------
 // 1. A VALUE IS NEVER RETURNED
 // ---------------------------------------------------------------------------
+
+// The per-org binding pace (secretBindPace.ts) is in-memory; each test starts with a full bucket.
+beforeEach(() => __resetBucketsForTest());
 
 test('the value never appears in ANY response body: create, get, list, update, rotate, delete', async () => {
   reset();

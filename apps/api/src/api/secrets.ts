@@ -124,6 +124,7 @@ import { audit } from '../audit';
 import { scopeAllows } from '../scopes';
 import { OAUTH_EXCLUDED_SCOPE_RESOURCES } from '../oauth';
 import type { AuthCtx } from '../auth';
+import { secretBindPaceWait, secretBindPacedResponse, spendSecretBindPace } from '../secretBindPace';
 
 // ---------------------------------------------------------------------------
 // Limits + charsets. All of them are STORE-time (design v2 §3, §5).
@@ -1015,6 +1016,8 @@ export const secretsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const auth = c.get('auth');
     const deny = denyUnlessManager(c, auth);
     if (deny) return deny;
+    const paced = secretBindPaceWait(auth);
+    if (paced !== null) return secretBindPacedResponse(paced);
 
     const body = await jsonBody(c);
     const sandboxId = typeof body.sandbox_id === 'string' ? body.sandbox_id
@@ -1124,6 +1127,7 @@ export const secretsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       };
     });
 
+    if (out.kind === 'ok') spendSecretBindPace(auth);
     if (out.kind === 'no_secret') return notFound(c);
     if (out.kind === 'no_sandbox') return c.json({ error: 'sandbox not found', code: 'not_found' }, 404);
     if (out.kind === 'env_taken') {
