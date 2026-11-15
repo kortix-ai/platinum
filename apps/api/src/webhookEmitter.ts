@@ -271,6 +271,41 @@ export async function assertDeliverableUrl(url: string): Promise<string[]> {
   return addrs;
 }
 
+// A receiver's reply is kept only as a 500-character sample, so read at most
+// this much of it. `res.text()` read the whole body, on the control plane's
+// one thread, inflating whatever Content-Encoding the receiver chose: a 1 MB
+// gzip of zeros became a 1 GB string per attempt, five retries each.
+const RESPONSE_READ_MAX_BYTES = 4096;
+export const COMPRESSED_BODY_NOTE = '[compressed response body]';
+
+async function readResponseSample(res: Response): Promise<string> {
+  const body = res.body;
+  if (!body) return '';
+  const reader = body.getReader();
+  // Fetched with decompress: false and accept-encoding: identity, so an encoded
+  // body is a receiver that ignored that: its bytes are not text, say so instead.
+  const enc = (res.headers.get('content-encoding') ?? '').trim().toLowerCase();
+  if (enc && enc !== 'identity') { reader.cancel().catch(() => {}); return COMPRESSED_BODY_NOTE; }
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  try {
+    while (total < RESPONSE_READ_MAX_BYTES) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (!value?.byteLength) continue;
+      const take = Math.min(value.byteLength, RESPONSE_READ_MAX_BYTES - total);
+      chunks.push(take === value.byteLength ? value : value.subarray(0, take));
+      total += take;
+    }
+  } catch { /* reset or timed out mid-body: keep what arrived */ }
+  // Stop pulling: the rest is never read, and cancelling closes the connection.
+  reader.cancel().catch(() => {});
+  const out = new Uint8Array(total);
+  let off = 0;
+  for (const ch of chunks) { out.set(ch, off); off += ch.byteLength; }
+  return new TextDecoder().decode(out);
+}
+
 async function deliver(
   webhookId: string, deliveryId: string, url: string, secret: string,
   event: string, body: string,
@@ -313,15 +348,19 @@ async function deliver(
         // and logging, the body copy is the one a receiver may trust.
         'x-pt-delivery-id': deliveryId,
         'x-pt-signature': `sha256=${sig}`,
+        'accept-encoding': 'identity',
         ...extraHeaders,
       },
       // manual: do NOT auto-follow redirects — a target that 302s to
       // 169.254.169.254 would otherwise bypass assertDeliverableUrl (which
       // only vetted the original url). A 3xx is just a non-2xx delivery.
       body, signal: ctrl.signal, redirect: 'manual',
+      // Never inflate the reply (readResponseSample): a gzip bomb stays its
+      // compressed size.
+      decompress: false,
       ...(tls.serverName ? { tls } as any : {}),
     });
-    const text = await res.text().catch(() => '');
+    const text = await readResponseSample(res).catch(() => '');
     if (res.ok) return { ok: true, code: res.status, body: text };
     return { ok: false, code: res.status, body: text, err: `HTTP ${res.status}` };
   } catch (e: any) {
@@ -330,6 +369,8 @@ async function deliver(
     clearTimeout(timer);
   }
 }
+
+export const __deliverForTests = deliver;
 
 // Insert delivery rows for every matching subscription, then attempt each.
 // The row exists from t=0 so even a process crash before fetch() leaves a
