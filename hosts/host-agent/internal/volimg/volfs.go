@@ -165,6 +165,10 @@ type Volfs struct {
 	settle bool
 	Info   FSOpenInfo
 	Replay uint32 // journal blocks replayed at start
+	// ReplayFastCommitsSkipped: the journal held fast commits past its last
+	// full commit, which the replay does not apply (the kernel would). The
+	// changes the guest fsynced since that commit are missing from the image.
+	ReplayFastCommitsSkipped bool
 }
 
 const (
@@ -187,6 +191,9 @@ const (
 	opClose    = 17
 	opReplay   = 18
 )
+
+// replayFCSkipped is the opReplay result flag for fast commits not replayed.
+const replayFCSkipped = 1
 
 // helperAcksWrites is the first helper version that settles a command's
 // image writes before replying to it.
@@ -280,6 +287,9 @@ func StartVolfs(ctx context.Context, opts VolfsOptions, img ImageIO) (*Volfs, er
 			return nil, err
 		}
 		v.Replay = binary.LittleEndian.Uint32(resp)
+		if len(resp) >= 8 {
+			v.ReplayFastCommitsSkipped = binary.LittleEndian.Uint32(resp[4:])&replayFCSkipped != 0
+		}
 	}
 	rw := byte(0)
 	if opts.RW {

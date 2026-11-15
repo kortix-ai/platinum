@@ -338,6 +338,9 @@ func (volJournal) Replay(ctx context.Context, sc *vold.Scratch, helper string) e
 	if err != nil {
 		return vold.ReplayVerdict(ctx, err, img.imageErr())
 	}
+	if fs.ReplayFastCommitsSkipped {
+		log.Printf("[vold] journal replay: the journal holds fast commits the replay does not apply; changes fsynced since the last full journal commit are missing from this commit")
+	}
 	return fs.Close()
 }
 
