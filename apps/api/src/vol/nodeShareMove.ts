@@ -41,7 +41,7 @@
 import { and, eq, inArray, isNull, sql } from 'drizzle-orm';
 import { db } from '../db/client';
 import { hostCommands, hosts, sandboxes, volumeMounts, volumeNodeReplicas, volumes } from '../db/schema';
-import { cfgBool, cfgNumber, K, volNodeShareEnabled, volNodeShareXnode } from '../config';
+import { cfgBool, K, retiredNumber, volNodeShareEnabled, volNodeShareXnode } from '../config';
 import { hostVolV } from './fastack';
 import { VOL_V_SHARE_MOVE } from './meta';
 import { liveReplicas, mayReplicateOn, releaseReplica, replicaById, type ReplicaRow } from './nodeReplicas';
@@ -602,15 +602,22 @@ export const rebalanceSeams = {
   procList: async (sandboxId: string) => (await import('../invmAgent')).procList(sandboxId, 5_000),
   move: (sandboxId: string, to: MoveTargetSpec, opts: { by?: string }) => moveSandbox(sandboxId, to, opts),
 };
-const num = (k: string, d: number) => { const n = Math.floor(cfgNumber(k)); return Number.isFinite(n) && n > 0 ? n : d; };
+/**
+ * The rebalancer's limits: a replica host serving at most `small` attachments
+ * of a volume is a consolidation source; `movesPerCycle` moves a pass (one a
+ * minute); a sandbox with API activity within `idleS`, or moved within
+ * `cooldownS`, is never moved.
+ */
+export const REBALANCE = { small: 4, movesPerCycle: 2, idleS: 600, cooldownS: 3600 } as const;
+const num = (k: string, d: number) => { const n = Math.floor(retiredNumber(k, d)); return Number.isFinite(n) && n > 0 ? n : d; };
 
 /** Why a sandbox is busy (not movable by the rebalancer), or null. */
 export async function busyReason(s: { id: string; state: string; lastActivityAt: Date | null; metadata: unknown }, now = Date.now()): Promise<string | null> {
   if (s.state !== 'running') return `state ${s.state}`;
-  const idleS = num(K.VOL_NODE_SHARE_REBALANCE_IDLE_S, 600);
+  const idleS = num(K.VOL_NODE_SHARE_REBALANCE_IDLE_S, REBALANCE.idleS);
   if (s.lastActivityAt && now - new Date(s.lastActivityAt).getTime() < idleS * 1000) return 'recent activity';
   const mv = (s.metadata as any)?.nodeShareMove;
-  const coolS = num(K.VOL_NODE_SHARE_REBALANCE_COOLDOWN_S, 3600);
+  const coolS = num(K.VOL_NODE_SHARE_REBALANCE_COOLDOWN_S, REBALANCE.cooldownS);
   if (mv?.at && now - Date.parse(mv.at) < coolS * 1000) return 'moved recently';
   const [cmd] = await db.select({ id: hostCommands.id }).from(hostCommands)
     .where(and(eq(hostCommands.sandboxId, s.id), inArray(hostCommands.status, ['pending', 'in_progress']))).limit(1);
@@ -664,8 +671,8 @@ export async function rebalanceNodeShares(opts: { force?: boolean; dryRun?: bool
       for (const { s } of rows as Array<{ s: SandboxRow }>) {
         // Busy is asked only of sandboxes on small replica hosts (the only
         // ones the planner moves): a proc_list per sandbox of a big fan-out is waste.
-        const why = rows.length <= num(K.VOL_NODE_SHARE_REBALANCE_SMALL, 4) ? await busyReason(s) : 'on a large replica host';
-        if (why && rows.length <= num(K.VOL_NODE_SHARE_REBALANCE_SMALL, 4)) out.skipped[s.id] = why;
+        const why = rows.length <= num(K.VOL_NODE_SHARE_REBALANCE_SMALL, REBALANCE.small) ? await busyReason(s) : 'on a large replica host';
+        if (why && rows.length <= num(K.VOL_NODE_SHARE_REBALANCE_SMALL, REBALANCE.small)) out.skipped[s.id] = why;
         atts.push({ sandboxId: s.id, movable: !why, cpu: s.cpu, ramMb: s.ramMb, diskGb: s.diskGb });
       }
       rv.replicas.push({ replicaId: r.id, hostId: r.hostId, attachments: atts });
@@ -697,7 +704,7 @@ export async function rebalanceNodeShares(opts: { force?: boolean; dryRun?: bool
     }
   }
   const plan = planNodeShareRebalance(vols, room, {
-    cap: replicaHostCap(), small: num(K.VOL_NODE_SHARE_REBALANCE_SMALL, 4), maxMoves: num(K.VOL_NODE_SHARE_REBALANCE_MOVES, 2),
+    cap: replicaHostCap(), small: num(K.VOL_NODE_SHARE_REBALANCE_SMALL, REBALANCE.small), maxMoves: num(K.VOL_NODE_SHARE_REBALANCE_MOVES, REBALANCE.movesPerCycle),
   }).filter((m) => {
     const src = byId.get(m.from), dst = byId.get(m.to);
     const ok = !!src && !!dst && migrationCompatReason(src, dst) === null;

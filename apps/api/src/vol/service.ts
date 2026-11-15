@@ -12,7 +12,7 @@ import { and, desc, eq, inArray, isNull, lt, or, sql, type SQL } from 'drizzle-o
 import { db } from '../db/client';
 import { retentionDb } from '../retentionDb';
 import { regionState, volumes, volumeCommits, volumeMergeJobs, volumeMounts, volumeTags } from '../db/schema';
-import { cfgBool, cfgNumber, K, volLimits } from '../config';
+import { K, retiredBool, retiredNumber, volLimits, volStoredBytesFactor } from '../config';
 import { publicRegionForDatacenter } from '../regions';
 import { enqueueHostCommand } from '../hostCommandPolicy';
 import { COMMIT_ID_RE, VOLUME_ID_RE, TAG_NAME_RULE, newCommitId, newVolumeId, tempVolumeName, volumeNameProblem, validTagName } from './paths';
@@ -354,7 +354,7 @@ export async function forkVolume(src: VolumeRecord, at: CommitRecord, name: stri
   const dstDir = commitDir(s3.cfg, src.orgId, id, commitId);
   // Grown to the org's current per-volume size (vol/grow.ts). A root disk
   // keeps its sandbox's size: that is /resize's to change.
-  const growTo = opts.root || !cfgBool(K.VOL_FORK_GROW) ? 0 : volLimits(src.orgId).volMaxGiB * GIB;
+  const growTo = opts.root || !retiredBool(K.VOL_FORK_GROW, true) ? 0 : volLimits(src.orgId).volMaxGiB * GIB;
   const grown = growTo > Number(at.sizeBytes) ? await growImage({
     image: () => readWithMetaFallback(s3, `${srcDir}image.json`, src.orgId, 'image', at.imageSha, at.id),
     // Where a mount reads it (volimg getObject): the org, its trash, then
@@ -674,13 +674,16 @@ async function rewriteTagsJson(vol: VolumeRecord): Promise<void> {
 
 export const serializeTag = (t: typeof volumeTags.$inferSelect) => ({ name: t.name, commit_id: t.commitId, created_at: iso(t.createdAt) });
 
+/** Tags per volume. Each tag pins its commit (and its blocks) forever. */
+export const MAX_TAGS = 100;
+
 export async function putTag(vol: VolumeRecord, name: string, commit: CommitRecord) {
   if (!validTagName(name)) throw new VolConflict(400, 'bad_request', TAG_NAME_RULE, { tag: name });
   // Each tag pins its commit's blocks forever, and tags.json is rewritten
   // whole on every change: bounded per volume. Moving an existing tag is free.
   // The count and the insert run under one per-volume lock: checked apart,
   // concurrent new tags each saw room for themselves and the cap was passed.
-  const max = Math.max(1, cfgNumber(K.VOL_MAX_TAGS) || 100);
+  const max = Math.max(1, retiredNumber(K.VOL_MAX_TAGS, MAX_TAGS) || MAX_TAGS);
   const row = await db.transaction(async (tx: Tx) => {
     await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtext(${`voltags:${vol.id}`}))`);
     const [{ n }] = await tx.execute(sql`
@@ -1204,7 +1207,7 @@ export async function recordSweep(measured: Array<{ id: string; bytes: number }>
  * refusal would drop them rather than defer them.
  */
 export async function assertStoredBudget(vol: VolumeRecord, adding: number, ex: Tx = db): Promise<void> {
-  const factor = Math.max(1, cfgNumber(K.VOL_STORED_BYTES_FACTOR) || 4);
+  const factor = volStoredBytesFactor();
   const cap = Number(vol.maxBytes ?? vol.sizeGb * GIB) * factor;
   const est = await storedBytesEstimate(vol, ex);
   if (est + Math.max(0, adding) > cap) {

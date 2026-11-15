@@ -25,7 +25,7 @@
 import { eq, sql } from 'drizzle-orm';
 import { db } from '../db/client';
 import { hosts } from '../db/schema';
-import { cfgBool, cfgNumber, K, volPrewarmEnabled } from '../config';
+import { cfgBool, K, retiredNumber, volPrewarmEnabled } from '../config';
 import type { CommitRef } from './format';
 
 type Tx = any;
@@ -50,8 +50,10 @@ export async function hostTakesPrewarm(hostId: string, ex: Tx = db): Promise<boo
  * policy (flags.vol_l2_enabled), so a prewarm reads through and fills the
  * regional cache exactly when a mount would.
  */
+/** The most one volume.prewarm pulls into a host block cache; the host also caps it at a quarter of its cache. */
+export const PREWARM_MAX_BYTES = 8 * 1024 ** 3;
 export function prewarmPayload(t: PrewarmTarget, opts: { drop?: boolean; maxBytes?: number } = {}): Record<string, unknown> {
-  const maxBytes = opts.maxBytes ?? cfgNumber(K.VOL_PREWARM_MAX_BYTES);
+  const maxBytes = opts.maxBytes ?? retiredNumber(K.VOL_PREWARM_MAX_BYTES, PREWARM_MAX_BYTES);
   return {
     orgId: t.orgId, volumeId: t.volumeId, commit: t.commit, l2: cfgBool(K.VOL_L2_ENABLED),
     ...(maxBytes > 0 ? { maxBytes } : {}), ...(opts.drop ? { drop: true } : {}),

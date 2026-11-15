@@ -25,7 +25,8 @@ import { db } from '../db/client';
 import { regionState, sandboxes, templates, volumes, volumeMounts } from '../db/schema';
 import { mountKey, notifyVol } from './events';
 import { enqueueHostCommand } from '../hostCommandPolicy';
-import { cfgBool, cfgNumber, K, platformSweepMode, rootSeedPolicy, rootVolumeEnabled } from '../config';
+import { cfgBool, K, platformSweepMode, retiredNumber, rootSeedPolicy, rootVolumeEnabled } from '../config';
+import { historyPolicy } from './policy';
 import { volS3, volStorageFingerprint, commitDir, deleteObject, isNotFound, platformRootfsDir } from './s3';
 import { pickGatewayHost } from './gateway';
 import { appendHead, commitById, refOf, VolConflict, writeCommitJson, type CommitRecord, type VolumeRecord } from './commits';
@@ -89,14 +90,15 @@ const seedStateKey = (fp: string, key: string) => `${SEED_PREFIX}${fp}.${key}`;
  * it again. Prod 2026-11-05: 1,098 seeds of 894 templates, ~1.4 TB of blocks
  * under _platform, built by every template build for two live root volumes.
  */
-export const seedIdleMs = (): number => Math.max(1, cfgNumber(K.VOL_ROOT_SEED_IDLE_DAYS) || 7) * DAY;
+export const SEED_IDLE_DAYS = 7;
+export const seedIdleMs = (): number => Math.max(1, retiredNumber(K.VOL_ROOT_SEED_IDLE_DAYS, SEED_IDLE_DAYS) || SEED_IDLE_DAYS) * DAY;
 /**
  * How long a retired seed keeps its image.json and index.bin: the block
  * sweep's trash window. A create that read the seed's row before it was
  * retired copies them seconds later and is a volume, walked by every _platform
  * sweep, long before they go; the _platform sweep roots every seed dir there is.
  */
-export const seedGraceMs = (): number => Math.max(48, cfgNumber(K.VOL_GC_TRASH_HOURS) || 48) * HOUR;
+export const seedGraceMs = (): number => historyPolicy().trashMs;
 /**
  * Whether a seed is retired in two steps (marked, then its files a grace
  * period later): under the lazy policy, and whenever the _platform sweep runs,

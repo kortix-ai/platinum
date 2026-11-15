@@ -18,7 +18,7 @@ import { drainBeforeRefusal } from '../drainBody';
 import { audit } from '../audit';
 import { creditGateBlockReason } from '../billingGate';
 import { suspendedResponse } from '../orgSuspension';
-import { volLimits, volumesAvailable, orgVolumesEnabled, VOLUMES_UNAVAILABLE_MESSAGE, cfgNumber, K, rootVolumeEnabled, volNodeShareEnabled, volNodeShareDraining } from '../config';
+import { volLimits, volumesAvailable, orgVolumesEnabled, VOLUMES_UNAVAILABLE_MESSAGE, volStoredBytesFactor, rootVolumeEnabled, volNodeShareEnabled, volNodeShareDraining } from '../config';
 import { enqueueHostCommand, enqueueHostCommandUnless } from '../hostCommandPolicy';
 import { inOrder } from '../db/pipeline';
 import { wakeHost } from '../commandWake';
@@ -425,7 +425,7 @@ export const volumesRoute = new Hono<Env>()
   .get('/:v', wrap(async (c) => {
     const vol = await loadVolume(c);
     const [counts, stored, folders, dur] = await Promise.all([liveMountCounts([vol.id]), storedBytesEstimate(vol), mountedFolderSizes(vol), volumeDurabilityEffective(vol)]);
-    const factor = Math.max(1, cfgNumber(K.VOL_STORED_BYTES_FACTOR) || 4);
+    const factor = volStoredBytesFactor();
     const size = volumeSizeCap(vol);
     return c.json({
       ...serializeVolume(vol, counts.get(vol.id) ?? 0),
