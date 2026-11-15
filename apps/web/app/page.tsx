@@ -118,8 +118,8 @@ export default async function Home() {
 
         {/* bottom bar — quiet CTA left, scene quote right (same baseline) */}
         <div
-          className="px-6 pb-8 sm:px-12 sm:pb-12 flex items-end justify-between"
-          style={{ flexShrink: 0, position: 'relative', zIndex: 3, gap: '1.5rem' }}
+          className="pt-pane-bar px-6 pb-8 sm:px-12 sm:pb-12 flex items-end justify-between"
+          style={{ flexShrink: 0, position: 'relative', zIndex: 3, columnGap: '1.5rem' }}
         >
           <div>
             <a id="hero-cta-primary" href="/dashboard#login" className="pt-cta-quiet" style={{ whiteSpace: 'nowrap' }}>
