@@ -31,6 +31,7 @@ import { apiKeys } from '../db/schema';
 import { authCacheKey } from '../authCache';
 import { cookieCacheGuard } from './cookieCacheGuard';
 import { invalidateMember, invalidateUserBan, revokeDepartedMember } from './departedMember';
+import { assertActingOwner, changeRoleUnderOwnerLock } from './ownerGuard';
 import { recordAuthInvalidations } from '../authInvalidation';
 import { routeGlobalWrites } from '../db/globalWrites';
 import { invalidateOrgTombstone, isOrgTombstoned } from '../orgTombstone';
@@ -1238,6 +1239,18 @@ export const auth = betterAuth({
         // middleware above covers it.
         afterRemoveMember: async ({ member }: any) => {
           await revokeDepartedMember(String(member.organizationId), String(member.userId));
+        },
+        // A role change is an OWNER's to make, as on PATCH /v1/auth/orgs/members/
+        // :userId. better-auth gates it on `member:update`, which its default
+        // `admin` role holds, so an admin could promote members to admin and
+        // demote other admins. A demotion that takes an owner away is written
+        // here under the owner row lock, so two owners demoting each other at
+        // once cannot leave the org with none (auth/ownerGuard.ts). better-auth
+        // passes the member being changed, not the acting user; the acting user
+        // comes from the request's endpoint context.
+        beforeUpdateMemberRole: async ({ member, newRole }: any) => {
+          await assertActingOwner(String(member.organizationId));
+          await changeRoleUnderOwnerLock(member, String(newRole));
         },
         // The cached member row carries the role; drop it everywhere.
         afterUpdateMemberRole: async ({ member }: any) => {
