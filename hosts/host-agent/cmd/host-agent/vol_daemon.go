@@ -644,7 +644,7 @@ func startVolSupervisor(ctx context.Context) {
 				return
 			case <-t.C:
 			}
-			if pid := volDaemonPid.Load(); pid > 0 && volClient() != nil && syscall.Kill(int(pid), 0) == syscall.ESRCH {
+			if pid := volDaemonPid.Load(); pid > 0 && volClient() != nil && (syscall.Kill(int(pid), 0) == syscall.ESRCH || volIsZombie(int(pid))) {
 				log.Printf("[host-agent] volumes: daemon pid=%d exited; restarting it", pid)
 				volSetClient(nil)
 				volDaemonPid.Store(0)
@@ -824,6 +824,9 @@ func volEnsureDaemon(ctx context.Context) error {
 	if pid := volHandoffPid(); pid > 0 && volAwaitHandoff(pid) {
 		return volHandingOff(pid)
 	}
+	// A dead daemon that cannot finish exiting would refuse every new one
+	// its lock (vol_zombie.go).
+	volFreeZombieDaemon()
 	c := vold.NewClient(volSocketPath())
 	envFP := voldEnvFingerprint(os.Environ())
 	want := voldBuildID(agentVersion, envFP)
