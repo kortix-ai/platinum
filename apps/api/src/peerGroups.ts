@@ -7,7 +7,7 @@
 // the entire membership policy, and it is deliberately the narrowest one that
 // makes a cross-microVM celld ensemble possible:
 //
-//     same org  ·  same worker  ·  runtime = 'cell'  ·  state = 'running'  ·  same host
+//     same org  ·  same worker  ·  runtime = 'cell'  ·  state running or stopping  ·  same host
 //
 // Nothing else. There is no "same template", no opt-in flag, and no cross-host
 // case: a group only ever authorises traffic that stays on one bridge, because
@@ -110,7 +110,15 @@ async function refresh(): Promise<Map<string, PeerGroupWire[]>> {
     SELECT id, host_id, org_id, worker
       FROM ${sandboxes}
      WHERE deleted_at IS NULL
-       AND state = 'running'
+       -- 'stopping' too: a stopping cell's celld is alive and HANDING OFF to
+       -- its peers until the host reports it stopped (which drops this cache,
+       -- api/hosts.ts). With 'running' alone, the heartbeat that delivered the
+       -- stop could carry a group without it, and the agent withdrew its
+       -- peering as the handoff began: celld then sat out its 15 s
+       -- no-progress window (Dev 2026-11-15: "+0/-4 pairs" in the same second
+       -- as op=sandbox.stop, "handoff stop finished in 15.503s", the Worker's
+       -- objects unwritable 11.5 s).
+       AND state IN ('running', 'stopping')
        AND runtime = 'cell'
        AND host_id IS NOT NULL
      LIMIT 5000

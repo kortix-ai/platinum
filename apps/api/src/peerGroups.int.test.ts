@@ -63,6 +63,29 @@ dbTest('two running cells of one org on one host become one group', async () => 
   expect(g[0].sandboxes.sort()).toEqual([a, b].sort());
 });
 
+// A stopping cell is handing its cells off to its peers: it keeps its peering
+// until the host reports it stopped. Dropping it at 'stopping' withdrew the
+// peering as the handoff began, and the handoff sat out celld's 15 s
+// no-progress window (Dev 2026-11-15).
+dbTest('a stopping cell stays in its group until it has stopped', async () => {
+  const org = await makeOrg(pg!);
+  const host = await makeHost(pg!, { state: 'ready' });
+  try {
+    const running = await cell({ orgId: org, hostId: host, worker: 'shop' });
+    const stopping = await cell({ orgId: org, hostId: host, worker: 'shop', state: 'stopping' });
+    const g = await groups(host);
+    expect(g.length, JSON.stringify(g)).toBe(1);
+    expect(g[0].sandboxes.sort()).toEqual([running, stopping].sort());
+    await pg!`UPDATE sandboxes SET state = 'stopped' WHERE id = ${stopping}`;
+    expect(await groups(host), 'stopped: the lone running cell authorises nothing').toEqual([]);
+  } finally {
+    await pg!`DELETE FROM sandbox_billing_watermark WHERE sandbox_id IN (SELECT id FROM sandboxes WHERE org_id = ${org})`.catch(() => {});
+    await pg!`DELETE FROM sandboxes WHERE org_id = ${org}`.catch(() => {});
+    await pg!`DELETE FROM hosts WHERE id = ${host}`.catch(() => {});
+    await cleanupOrg(pg!, org).catch(() => {});
+  }
+});
+
 dbTest('the query filters on all four predicates, and each one alone excludes', async () => {
   // Baseline: a real pair, so every case below is "the pair plus one that must
   // not join it" rather than "nothing happened".
