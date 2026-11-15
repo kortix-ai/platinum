@@ -1,0 +1,74 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "runners-controller",
+  "pr": 3436,
+  "commit": "90f87f68e08ca6091ec206d4a6347ed99958d9c7",
+  "claim": "A queued runner job now gets one runner VM from the controller, or, when its label cannot run here, one recorded refusal with the reason (0 before, 1 per job after).",
+  "metrics": [
+    {
+      "name": "spawn refusals recorded within 20 s for one job queued on a label whose runner template is not built",
+      "unit": "refusals",
+      "before": 0,
+      "after": 1,
+      "n": 1,
+      "where": "local",
+      "source": "python3 deliver.py $CP_URL $WEBHOOK_SECRET $DELIVERY_ID $JOB_ID queued (signed workflow_job for an enabled repository of org_evidence_wh), wait 20 s, then psql -c \"select job_id, reason from runner_spawn_failures where org_id = 'org_evidence_wh'\" against localhost:3254 built from 7335b81b8b78 (0 rows, 0 runner_vms) and localhost:3253 built from this commit (one row per queued job, 9201 and 9202: 'no Ubuntu 24.04 runner template is built on this deployment: the job stays queued')"
+    },
+    {
+      "name": "runner VMs started per queued job in the integration test (the sandbox API and GitHub faked)",
+      "unit": "VMs per job",
+      "after": 1,
+      "n": 1,
+      "where": "local",
+      "source": "cd apps/api && DATABASE_URL=postgres://localhost:5432/platinum_runners_audit4 bun test src/runners/controller.int.test.ts: 'a queued job gets exactly one VM, which its job binds and its completion removes', 8/8 in 3 consecutive runs on a fresh database"
+    }
+  ],
+  "tests": [
+    {
+      "id": "apps/api/src/runners/controller.int.test.ts: a runner taken by a job of a repository the org does not serve is bound to it, and the waiting job gets another",
+      "kind": "integration",
+      "command": "cd apps/api && DATABASE_URL=postgres://localhost:5432/platinum_runners_audit4 bun test src/runners/controller.int.test.ts (Postgres 16, bun 1.3.14, GitHub and the sandbox API faked): 8/8",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with the ranOnOurRunner admission removed from webhooks.ts, the switched-off repository's job that ran on the org's VM was ignored and the VM never bound to it (7 pass, 1 fail)"
+    },
+    {
+      "id": "verify/giga/checks_runners.py::runners.controller_refusals",
+      "kind": "giga",
+      "command": "the check function driven against a local control plane with a session cookie (python3 -I run_check2.py verify/giga http://localhost:3253 runners_controller_refusals $SESSION_COOKIE), 65 s after a signed queued job on a label whose runner template is not built",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "against a control plane built from 7335b81b8b78 (no controller), same database and job: 1 queued job(s) on a label this org cannot run have no recorded refusal: [9303]"
+    },
+    {
+      "id": "apps/api/src/runners/vm.test.ts, runnersWebhook.int.test.ts, runnersHistory.int.test.ts, runners.int.test.ts, ownership.test.ts, labels.test.ts, config.secretRedaction.test.ts",
+      "kind": "integration",
+      "command": "cd apps/api && bun test on each file, one file per process: 3/3, 10/10, 5/5, 5/5, 5/5, 4/4, 6/6",
+      "result": "pass",
+      "fails_without_change": false
+    }
+  ],
+  "eval": [
+    {
+      "kind": "ci",
+      "commit": "90f87f68e08ca6091ec206d4a6347ed99958d9c7",
+      "result": "pass",
+      "detail": "no migration in this PR (0191 is #3442's); typecheck exit 0; migration index lint clean over 271 files; the test files above pass",
+      "source": "cd apps/api && DATABASE_URL=postgres://localhost:5432/platinum_runners_audit4 bunx tsc --noEmit -p . && bun src/db/lint-migrations.ts && bun test per file"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "a real job run end to end on a live host with a real runner GitHub App",
+      "why": "no runner template under the expected names exists and no runner App is configured; the live-rig test is planned as its own step and was not run"
+    },
+    {
+      "what": "delivery of the just-in-time config into the guest and GitHub's organisation runner listing",
+      "why": "both need a booted runner image and a real App; covered only with the sandbox API and GitHub faked"
+    }
+  ],
+  "rollback": "git revert of the PR; it adds no migration. The controller loop stops with the revert; live runner sandboxes carry auto_delete_days 1 as a backstop",
+  "links": [
+    "https://github.com/kortix-ai/platinum/pull/3436"
+  ]
+}
