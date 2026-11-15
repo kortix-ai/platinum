@@ -19,6 +19,7 @@ import { GitHubError } from '../github/client';
 import { runnerInstallations, runnerJobs, runnerRepos, runnerRuns, runnerSpawnFailures, runnerVms } from './schema';
 import { CANONICAL_LABELS, catalogEntry, parseLabel } from './labels';
 import { readyRunnerTemplates } from './image';
+import { labelUsage, repoActivity } from './insights';
 import { LIVE_STATES, isPendingId } from './vm';
 import {
   administeredRepoIds, forgetRunnerToken, getInstallation, installationRepos, runnerAppOAuth, runnerAppSlug,
@@ -39,10 +40,16 @@ export function canManageRunners(auth: AuthCtx): boolean {
 
 // ── labels ─────────────────────────────────────────────────────────────────
 
+/** Every label with its machine, price and availability, and the org's jobs on it over 7 days. */
 export async function labelCatalog(auth: AuthCtx) {
   const limits = orgSpecLimits(auth.orgId);
-  const ready = await readyRunnerTemplates();
-  return { labels: CANONICAL_LABELS.map((name) => { const l = parseLabel(name)!; return catalogEntry(l, limits, ready.has(l.image)); }) };
+  const [ready, used] = await Promise.all([readyRunnerTemplates(), labelUsage(auth.orgId)]);
+  return {
+    labels: CANONICAL_LABELS.map((name) => {
+      const l = parseLabel(name)!, u = used.get(name);
+      return { ...catalogEntry(l, limits, ready.has(l.image)), jobs_7d: u?.jobs ?? 0, queue_p50_ms: u?.queueP50Ms ?? null };
+    }),
+  };
 }
 
 // ── runner VMs ─────────────────────────────────────────────────────────────
@@ -392,10 +399,18 @@ function repoView(r: typeof runnerRepos.$inferSelect) {
   };
 }
 
+/** The org's repositories, enabled first, each with its jobs over 7 days. */
 export async function listRepos(auth: AuthCtx) {
-  const rows = await db.select().from(runnerRepos).where(eq(runnerRepos.orgId, auth.orgId))
-    .orderBy(desc(runnerRepos.enabled), asc(runnerRepos.fullName));
-  return { repos: rows.map(repoView) };
+  const [rows, activity] = await Promise.all([
+    db.select().from(runnerRepos).where(eq(runnerRepos.orgId, auth.orgId)).orderBy(desc(runnerRepos.enabled), asc(runnerRepos.fullName)),
+    repoActivity(auth.orgId),
+  ]);
+  return {
+    repos: rows.map((r) => {
+      const a = activity.get(r.fullName);
+      return { ...repoView(r), jobs_7d: a?.jobs ?? 0, last_job_at: a?.lastJobAt ?? null };
+    }),
+  };
 }
 
 /**
