@@ -107,8 +107,9 @@ test('a guest that stops reading: past the buffered cap both legs close 1009 and
   let sent = 0;
   for (; sent < 64 && ws.closed === null; sent++) forwardSandboxProxyMessage(ws, chunk);
   expect(ws.closed?.[0]).toBe(1009);
-  // Closed on the first message after the backlog passed 32 MiB, not after 64.
-  expect(sent).toBeLessThanOrEqual(34);
+  // Closed soon after the backlog passed 32 MiB, not after 64. The kernel's
+  // socket buffer absorbs a few MiB first, more on a loaded machine (35 seen).
+  expect(sent).toBeLessThanOrEqual(40);
   await until(() => ws.data.upstream.readyState === WebSocket.CLOSED);
   expect(ws.data.upstream.readyState).toBe(WebSocket.CLOSED);
   // Nothing more is queued for a guest that has gone.
