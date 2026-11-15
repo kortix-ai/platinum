@@ -30,7 +30,6 @@ import { CasTierTotalsBody, ingestHostCasTierTotals } from '../hostCasTierStats'
 import { getAdminOrgId } from '../auth';
 import { audit } from '../audit';
 import { recordHostEvent } from '../hostEvents';
-import { recordExt4Features } from '../vol/ext4Features';
 import { HOST_REPORTED_TRANSITIONS, effectiveHostState, stateOnHeartbeat, transitionHost } from '../hostState';
 import {
   LAST_START_KEY, LAST_STOP_KEY, lastStartRecord, lastStopRecord, startRestoreFromResult, stopMemorySavedFromResult,
@@ -3204,15 +3203,6 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const guard = hostSelfGuard(c, id); if (guard) return guard;
     const r = await hostReportMount(id, c.req.param('mountId'), await c.req.json().catch(() => null));
     return c.json(r.body, r.status as any);
-  })
-  // A writer's image carries ext4 features the host does not read (vol/ext4Features.ts).
-  .post('/:id/vol/mounts/:mountId/ext4-features', async (c) => {
-    const id = c.req.param('id');
-    const guard = hostSelfGuard(c, id); if (guard) return guard;
-    const r = await recordExt4Features(id, c.req.param('mountId'), await c.req.json().catch(() => null));
-    if (r === 'bad') return c.json({ error: 'features must list ext4 feature names', code: 'bad_request' }, 400);
-    if (r === 'denied') return c.json({ error: 'this host does not serve that mount', code: 'forbidden' }, 403);
-    return c.json({}, 200);
   })
   .post('/:id/vol/merges/complete', async (c) => {
     const id = c.req.param('id');

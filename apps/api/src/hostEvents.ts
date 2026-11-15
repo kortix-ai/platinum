@@ -93,7 +93,6 @@ export type HostEventKind =
   | 'template_build_stall_detected'  // OBSERVE-ONLY: stall-detector matched a build but enforcement is disabled (rollout gate) — logged, NOT terminalized
   | 'build_output_rejected_obsolete' // /build-logs POST rejected (409): the requesting host has no LIVE producing command for this template — a superseded/historical attempt tried to update current progress/logs
   | 'cgroup_isolation_degraded' // host reports per-VM cgroup isolation unavailable (pt-vms.slice/systemd-run missing) → cordoned by /heartbeat. Deliberately NOT self_test_fail: that kind is in the reconciler's auto-DRAIN allow-list and draining cold-migrates live VMs.
-  | 'vol_ext4_features'       // a volume writer's image carries ext4 features the host does not read (fast_commit, inline_data, encrypt, casefold), or no longer does: one row per change of the volume's set (vol/ext4Features.ts). Its volume's health names the latest for the event's retention
   | 'idle_hard_cap_stop'      // historical: emitted by the removed 7-day override; retained so stored events remain representable
   | 'sealing_key_rotated';    // host advertised a DIFFERENT org-secret sealing pubkey than the one on file. Error severity on purpose: it is either a deliberate rotation someone must be able to point at, or the first symptom of a stolen vsock TLS key. Credentials are quarantined (lease → 423) for the trust soak, which is the window this alert has to be read in.
 
