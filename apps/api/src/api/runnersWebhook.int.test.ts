@@ -49,6 +49,7 @@ let stopListening = () => {};
 
 async function seed() {
   await pg`DELETE FROM runner_jobs WHERE org_id = ${org}`;
+  await pg`DELETE FROM runner_runs WHERE org_id = ${org}`;
   await pg`DELETE FROM runner_repos WHERE org_id = ${org}`;
   await pg`DELETE FROM runner_installations WHERE org_id = ${org}`;
   await pg`INSERT INTO runner_installations (installation_id, org_id, account_login, account_id, link_method)
@@ -77,6 +78,7 @@ afterAll(async () => {
   await configure('');
   await pg`DELETE FROM runner_webhook_deliveries WHERE org_id = ${org}`;
   await pg`DELETE FROM runner_jobs WHERE org_id = ${org}`;
+  await pg`DELETE FROM runner_runs WHERE org_id = ${org}`;
   await pg`DELETE FROM runner_repos WHERE org_id = ${org}`;
   await pg`DELETE FROM runner_installations WHERE org_id = ${org}`;
   await cleanupOrg(pg, org);
@@ -171,4 +173,51 @@ dbTest('a rename moves the repository and its jobs to the new name', async () =>
   expect((await jobRow(9)).repo).toBe('acme/core');
   // GitHub now reports the job under the new name; it is the same job.
   expect((await deliver('workflow_job', job(9, 'in_progress', { repo: 'core' }))).body.status).toBe('in_progress');
+});
+
+const run = (id: number, status: string) => ({
+  action: status === 'completed' ? 'completed' : 'in_progress', installation: { id: INST }, repository: repository('api', 11),
+  workflow_run: {
+    id, name: 'CI', run_number: 1, run_attempt: 1, event: 'push', status, conclusion: status === 'completed' ? 'success' : null,
+    head_branch: 'main', head_sha: 'abc', created_at: '2026-11-15T10:00:00Z', run_started_at: '2026-11-15T10:00:00Z',
+    updated_at: '2026-11-15T10:02:00Z',
+  },
+});
+
+dbTest('switching a repository off admits no new job, but one already recorded is followed to its end', async () => {
+  await configure(SECRET);
+  await seed();
+  await deliver('workflow_job', job(20, 'queued'));
+  await deliver('workflow_run', run(600, 'in_progress'));
+  await pg`UPDATE runner_repos SET enabled = false WHERE org_id = ${org} AND full_name = 'acme/api'`;
+
+  expect((await deliver('workflow_job', job(20, 'completed'))).body).toMatchObject({ ok: true, job: 20, status: 'completed' });
+  expect(await jobRow(20)).toMatchObject({ status: 'completed', conclusion: 'success' });
+  expect((await deliver('workflow_run', run(600, 'completed'))).body).toMatchObject({ ok: true, event: 'workflow_run' });
+  expect((await pg`SELECT status, conclusion FROM runner_runs WHERE org_id = ${org} AND id = 600`)[0])
+    .toMatchObject({ status: 'completed', conclusion: 'success' });
+
+  expect((await deliver('workflow_job', job(21, 'queued'))).body).toEqual({ ok: true, ignored: 'repository not enabled' });
+  expect((await deliver('workflow_run', run(601, 'in_progress'))).body).toEqual({ ok: true, ignored: 'repository not enabled' });
+  expect(await jobRow(21)).toBeUndefined();
+});
+
+dbTest('a repository renamed while suspended is switched back on under its new name', async () => {
+  await configure(SECRET);
+  await seed();
+  const inst = { id: INST, account: { login: 'acme', id: 900, type: 'Organization' }, suspended_at: '2026-11-15T11:00:00Z' };
+  await deliver('installation', { action: 'suspend', installation: inst });
+  await deliver('repository', { action: 'renamed', installation: { id: INST }, repository: repository('core', 11), changes: { repository: { name: { from: 'api' } } } });
+  await deliver('installation', { action: 'unsuspend', installation: { ...inst, suspended_at: null } });
+  expect(await repos()).toEqual([`acme/core:on:${INST}`, `acme/off:off:${INST}`, `acme/web:on:${INST}`]);
+});
+
+dbTest('a repository removed under a name this side never heard is still found by its id', async () => {
+  await configure(SECRET);
+  await seed();
+  await deliver('installation_repositories', {
+    action: 'removed', installation: { id: INST }, repository_selection: 'selected',
+    repositories_added: [], repositories_removed: [{ id: 11, full_name: 'acme/core' }],
+  });
+  expect(await repos()).toEqual(['acme/api:off:-', `acme/off:off:${INST}`, `acme/web:on:${INST}`]);
 });

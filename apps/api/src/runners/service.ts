@@ -8,7 +8,7 @@
 // round trip to the org and user that started it, for 30 minutes.
 
 import { createHmac, timingSafeEqual } from 'crypto';
-import { and, asc, desc, eq, inArray, isNotNull, isNull, notInArray, sql } from 'drizzle-orm';
+import { and, asc, desc, eq, inArray, isNotNull, isNull, notInArray, or, sql } from 'drizzle-orm';
 import { db } from '../db/client';
 import type { DbTx } from '../db/global';
 import { orgSpecLimits } from '../config';
@@ -400,6 +400,7 @@ export async function setRepoEnabled(auth: AuthCtx, fullName: string, enabled: b
 //
 //   suspended  suspended_at set, its enabled repositories switched off and
 //              remembered in suspended_repos, so unsuspending restores those
+//              (by name: carryRenames rewrites the list with every rename)
 //   deleted    the row is gone; its repositories stay for their history,
 //              disabled and without an installation
 //
@@ -426,9 +427,16 @@ export async function reposGranted(tx: DbTx, i: LinkedInstallation, repos: GhRep
   return repos.length;
 }
 
-/** GitHub no longer grants these repositories. */
-export const reposUngranted = (tx: DbTx, i: LinkedInstallation, names: string[]): Promise<number> =>
-  ungrantRepos(tx, i.orgId, i.installationId, { names });
+/** GitHub no longer grants these repositories: found by id, so one renamed since it was last heard of is still found. */
+export async function reposUngranted(tx: DbTx, i: LinkedInstallation, repos: GhRepo[]): Promise<number> {
+  if (!repos.length) return 0;
+  const rows = await tx.select({ fullName: runnerRepos.fullName }).from(runnerRepos).where(and(
+    eq(runnerRepos.orgId, i.orgId), eq(runnerRepos.installationId, i.installationId),
+    or(inArray(runnerRepos.repoId, repos.map((r) => r.id)),
+      and(isNull(runnerRepos.repoId), inArray(runnerRepos.fullName, repos.map((r) => r.full_name)))),
+  ));
+  return ungrantRepos(tx, i.orgId, i.installationId, { names: rows.map((r) => r.fullName) });
+}
 
 export async function suspendInstallation(tx: DbTx, i: LinkedInstallation, at: Date): Promise<boolean> {
   const [won] = await tx.update(runnerInstallations).set({ suspendedAt: at })
@@ -481,37 +489,21 @@ async function repoRow(tx: DbTx, orgId: string, repoId: number, name: string | n
 
 /**
  * Renamed or transferred on GitHub: the org's row, and everything that names
- * the repository (its jobs, runs and runner VMs), take the new name, so it
- * is one repository with one history. A row already under the new name
- * absorbs the old one. The installation that reported it is the one that
- * grants it now (GitHub only tells installations that can see the
- * repository), by applyGrant's rule. `from` is the old name GitHub reports,
- * for a row with no repository id yet. Returns the old name, or null when
- * the org has no such repository.
+ * the repository, take the new name (carryRenames, through grantRepos). The
+ * installation that reported it is the one that grants it now (GitHub only
+ * tells installations that can see the repository), by applyGrant's rule.
+ * `from` is the old name GitHub reports, for a row with no repository id
+ * yet. Returns the old name, or null when the org has no such repository.
  */
 export async function repoRenamed(tx: DbTx, i: LinkedInstallation, repo: GhRepo, from: string | null): Promise<string | null> {
   const row = await repoRow(tx, i.orgId, repo.id, from);
   if (!row) return null;
-  const old = row.fullName, to = repo.full_name;
-  if (old !== to) {
-    const [target] = await tx.select().from(runnerRepos)
-      .where(and(eq(runnerRepos.orgId, i.orgId), eq(runnerRepos.fullName, to))).limit(1).for('update');
-    if (target) {
-      await tx.update(runnerRepos).set({
-        enabled: target.enabled || row.enabled,
-        repoId: target.repoId ?? row.repoId,
-        defaultBranch: target.defaultBranch ?? row.defaultBranch,
-      }).where(and(eq(runnerRepos.orgId, i.orgId), eq(runnerRepos.fullName, to)));
-      await tx.delete(runnerRepos).where(and(eq(runnerRepos.orgId, i.orgId), eq(runnerRepos.fullName, old)));
-    } else {
-      await tx.update(runnerRepos).set({ fullName: to }).where(and(eq(runnerRepos.orgId, i.orgId), eq(runnerRepos.fullName, old)));
-    }
-    for (const t of [runnerJobs, runnerRuns, runnerVms]) {
-      await tx.update(t).set({ repo: to }).where(and(eq(t.orgId, i.orgId), eq(t.repo, old)));
-    }
+  if (row.repoId === null) {
+    await tx.update(runnerRepos).set({ repoId: repo.id })
+      .where(and(eq(runnerRepos.orgId, i.orgId), eq(runnerRepos.fullName, row.fullName)));
   }
   await grantRepos(tx, i.orgId, grantOf(i), [repo], !i.suspendedAt);
-  return old;
+  return row.fullName;
 }
 
 /** Deleted on GitHub: the installation no longer grants it. */
