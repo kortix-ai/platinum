@@ -407,6 +407,17 @@ export async function revokeKeysAfterUnverifiedReset(
   return revoked.length;
 }
 
+// What a failed sign-in's audit row keeps of the address it named. The row is
+// org-less and never pruned, and the address is whatever the caller sent (up to
+// the 1 MiB body cap, through the 16 KiB audit metadata cap). No address is
+// longer than 320 characters (RFC 5321: 64 + 1 + 255), so a longer one is kept
+// as its length only, and a non-string not at all.
+export const AUDIT_SIGN_IN_EMAIL_MAX = 320;
+export function signInFailedEmailMeta(email: unknown): Record<string, unknown> {
+  if (typeof email !== 'string') return { email: null };
+  return email.length <= AUDIT_SIGN_IN_EMAIL_MAX ? { email } : { email_len: email.length };
+}
+
 export const AUTH_DISABLED_PATHS = ['/verify-password'];
 
 export const auth = betterAuth({
@@ -947,7 +958,7 @@ export const auth = betterAuth({
               // land org-less and are visible in the super-admin view only.
               await emit('auth.sign_in_failed', {
                 orgId: null, status: 'denied',
-                metadata: { email: (ctx.body as any)?.email ?? null },
+                metadata: signInFailedEmailMeta((ctx.body as any)?.email),
               });
             } else {
               await emit('auth.sign_in', { metadata: { method: 'password' } });
