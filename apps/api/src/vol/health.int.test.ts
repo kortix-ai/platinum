@@ -387,3 +387,53 @@ dbTest('p50 < 50 ms and p95 < 200 ms on a volume with 10,000 commits, mounts far
   // At most 1,000 commits are counted per mount; every 10th is a merge of another mount's side commit.
   expect(behind).toEqual([0, 1000, 1000]);
 }, 120_000);
+
+dbTest('writers reporting ext4 features the host does not handle: health names the union, a repeat adds nothing, another host is refused, one writer off clears only its own', async () => {
+  await beat();
+  const { recordExt4Features } = await import('./ext4Features');
+  const { newReplicaId } = await import('./nodeReplicas');
+  const v = await volume();
+  gw.set(v.id, { lock: { held: false } });
+  const a = await addMount(v.id, { mountedCommitId: v.head });
+  const b = await addMount(v.id, { mountedCommitId: v.head });
+  const events = async () => (await pg`SELECT severity, context FROM host_events WHERE kind = 'vol_ext4_features' AND context->>'volumeId' = ${v.id} ORDER BY ts`) as any[];
+  const reasons = async () => (await health(v.id)).body.reasons.map((r: any) => [r.code, r.ref?.mounts, r.ref?.features]);
+  try {
+    expect(await recordExt4Features(hostId, a, { features: ['bogus'] })).toBe('bad');
+    expect(await recordExt4Features(deadHostId, a, { features: ['encrypt'] })).toBe('denied');
+    // Every writer's first report of none, on a volume that never carried one, keeps nothing.
+    expect(await recordExt4Features(hostId, a, { features: [] })).toBe('ok');
+    expect(await recordExt4Features(hostId, b, { features: [] })).toBe('ok');
+    expect(await events()).toEqual([]);
+
+    expect(await recordExt4Features(hostId, a, { features: ['casefold', 'encrypt'] })).toBe('ok');
+    expect(await recordExt4Features(hostId, a, { features: ['encrypt', 'casefold'] })).toBe('ok'); // the same set: nothing new
+    expect((await events()).length).toBe(1);
+    let h = (await health(v.id)).body;
+    expect(h.status).toBe('degraded');
+    expect(await reasons()).toEqual([['ext4_files_api_refused', a, 'encrypt,casefold']]);
+
+    // A second writer's own set joins it; its none later clears only its own.
+    expect(await recordExt4Features(hostId, b, { features: ['fast_commit'] })).toBe('ok');
+    expect((await reasons()).sort()).toEqual([['ext4_fast_commit_on', b, 'fast_commit'], ['ext4_files_api_refused', a, 'encrypt,casefold']]);
+    expect(await recordExt4Features(hostId, b, { features: [] })).toBe('ok');
+    expect(await reasons()).toEqual([['ext4_files_api_refused', a, 'encrypt,casefold']]);
+
+    // A node replica reports for its host only.
+    const r = newReplicaId();
+    await pg`INSERT INTO volume_node_replicas (id, volume_id, org_id, host_id, epoch, state) VALUES (${r}, ${v.id}, ${orgId}, ${hostId}, 1, 'open')`;
+    expect(await recordExt4Features(deadHostId, r, { features: ['inline_data'] })).toBe('denied');
+    expect(await recordExt4Features(hostId, r, { features: ['inline_data'] })).toBe('ok');
+    expect((await reasons())[0]).toEqual(['ext4_files_api_refused', `${r},${a}`, 'inline_data,encrypt,casefold']);
+
+    // The first writer turns its off: only the replica's is left.
+    expect(await recordExt4Features(hostId, a, { features: [] })).toBe('ok');
+    expect(await reasons()).toEqual([['ext4_files_api_refused', r, 'inline_data']]);
+    expect((await events()).map((e) => [e.severity, e.context.mountId, e.context.features])).toEqual([
+      ['warn', a, ['encrypt', 'casefold']], ['warn', b, ['fast_commit']], ['info', b, []], ['warn', r, ['inline_data']], ['info', a, []],
+    ]);
+  } finally {
+    await pg`DELETE FROM host_events WHERE kind = 'vol_ext4_features' AND context->>'volumeId' = ${v.id}`;
+    await pg`DELETE FROM volume_node_replicas WHERE volume_id = ${v.id}`;
+  }
+});

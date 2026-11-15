@@ -190,6 +190,24 @@ const readAhead = 16
 // immutable zeros, including allocated file extents in all-hole image blocks.
 var readZeros [volimg.BlockSize]byte
 
+// readRefusal is why a read of e must not be answered from img's blocks, or
+// nil: never zeros or ciphertext for bytes the guest reads otherwise. An
+// encrypted filesystem's files are refused; on one with inline_data, a small
+// file the index lists without extents may be kept inside its inode, and is
+// refused (a file with extents, or too large to be inline, reads as always).
+func (g *Gateway) readRefusal(ctx context.Context, org string, img *volimg.ImageMap, e *volimg.Entry) error {
+	on, err := volimg.ImageExt4Unsupported(ctx, g.cfg.Store, org, img)
+	if err != nil {
+		return err
+	}
+	for _, f := range on {
+		if f == "encrypt" || f == "inline_data" && e.Size > 0 && len(e.Extents) == 0 && e.Size < volimg.BlockSize {
+			return ext4Refused(volimg.FilesRefusal([]string{f}), map[string]any{"path": e.Path})
+		}
+	}
+	return nil
+}
+
 // Read streams file bytes [off, off+n) of e straight from image blocks,
 // fetching up to readAhead blocks ahead in parallel.
 func (g *Gateway) Read(ctx context.Context, org string, img *volimg.ImageMap, e *volimg.Entry, off, n int64, w io.Writer) error {

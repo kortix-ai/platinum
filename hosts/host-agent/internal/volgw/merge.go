@@ -411,6 +411,11 @@ func jobFailed(jobID string, err error) error {
 		return batchFailed(fmt.Errorf("volgw: merge job %s: %w", jobID, err))
 	}
 	extra := map[string]any{"failedJobId": jobID, "retryable": false}
+	if errors.Is(err, volimg.ErrUnsupportedExt4) {
+		// The side carries what the merge cannot read right: charged to
+		// its job (parked after its failures), never retried as an outage.
+		return ext4Refused(fmt.Errorf("merge job %s: %w", jobID, err), extra)
+	}
 	if errors.Is(err, syscall.ENOSPC) || errors.Is(err, volimg.ErrScratchFull) {
 		extra["reason"] = "no_space"
 	}
@@ -565,6 +570,17 @@ func (g *Gateway) loadJob(ctx context.Context, s *session, job MergeJob, sub str
 		in.err = fmt.Errorf("side image: %w", iErr)
 	}
 	if in.err != nil {
+		return in
+	}
+	// The head is checked when the merge opens it read-write (StartVolfs);
+	// the side is only read, and a side the files path cannot read right
+	// (a small file kept in its inode reads as zeros, a renamed case as a
+	// delete) must not be merged into it.
+	if on, err := volimg.ImageExt4Unsupported(ctx, st, s.org, in.sideMap); err != nil {
+		in.err = fmt.Errorf("side image: %w", err)
+		return in
+	} else if err := volimg.FilesRefusal(on); err != nil {
+		in.err = fmt.Errorf("side image: %w", err)
 		return in
 	}
 	if err := volimg.PrefetchDiff(ctx, in.b, in.m); err != nil {

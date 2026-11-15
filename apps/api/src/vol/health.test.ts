@@ -169,6 +169,30 @@ describe('judgeHealth', () => {
     expect(codes(facts({ blocks: { pending: 0, commits: 0, oldest: null, hosts: [], lost: 4, lastLost: ago(8 * 86_400) } }))).toEqual([]);
   });
 
+  test('ext4 features a writer turned on: the files-path ones are degraded, fast_commit a notice, every writer as one set, never stuck', () => {
+    const r = (mountId: string, features: any[], at = ago(60)) => ({ at, hostId: 'h1', mountId, features });
+    const fc = judgeHealth(facts({ ext4: [r('vm_1', ['fast_commit'])] }), NOW);
+    expect(fc.status).toBe('ok');
+    expect(fc.reasons.map((x) => [x.code, x.severity])).toEqual([['ext4_fast_commit_on', 'notice']]);
+    expect(fc.reasons[0]!.message).toContain('tune2fs -O ^fast_commit');
+    for (const f of ['inline_data', 'encrypt', 'casefold']) {
+      const v = judgeHealth(facts({ ext4: [r('vm_1', [f])] }), NOW);
+      expect(v.status, f).toBe('degraded');
+      expect(v.reasons.map((x) => [x.code, x.severity]), f).toEqual([['ext4_files_api_refused', 'degraded']]);
+      expect(v.reasons[0]!.message, f).toContain(`has ${f} on`);
+      expect(v.reasons[0]!.message, f).toContain('refused with 409 ext4_feature_unsupported');
+      expect(v.reasons[0]!.ref, f).toMatchObject({ mounts: 'vm_1', features: f });
+    }
+    // Two writers: the union, each named; one writer's none (absent here: reads skip it) hides nothing.
+    const two = judgeHealth(facts({ ext4: [r('vm_a', ['encrypt']), r('vm_b', ['casefold', 'fast_commit'])] }), NOW);
+    expect(two.reasons.map((x) => x.code)).toEqual(['ext4_files_api_refused', 'ext4_fast_commit_on']);
+    expect(two.reasons[0]!.message).toContain('has encrypt, casefold on');
+    expect(two.reasons[0]!.ref).toMatchObject({ mounts: 'vm_a,vm_b', features: 'encrypt,casefold,fast_commit' });
+    // Older than the events are kept, or none at all: nothing.
+    expect(codes(facts({ ext4: [r('vm_1', ['encrypt'], ago(HEALTH_LIMITS.lostRecentS + 1))] }))).toEqual([]);
+    expect(codes(facts({ ext4: [] }))).toEqual([]);
+  });
+
   test('an unhealthy gateway host is degraded: the next file call moves the volume', () => {
     const f = facts({ gateway: { hostId: 'h_dead', healthy: false, probe: 'skipped' } });
     expect(judgeHealth(f, NOW)).toMatchObject({ status: 'degraded', reason: 'gateway_unhealthy' });

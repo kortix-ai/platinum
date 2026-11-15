@@ -145,6 +145,17 @@ func apiErr(status int, code, msg string, extra map[string]any) *Error {
 
 func badRequest(msg string) *Error { return apiErr(400, "bad_request", msg, nil) }
 
+// ext4Refused is the answer to a files call on an image whose ext4 the host
+// cannot handle (volimg.FilesRefusal): final until the guest turns the
+// feature off, so never retryable; extra adds to it (a merge's job).
+func ext4Refused(err error, extra map[string]any) *Error {
+	x := map[string]any{"retryable": false}
+	for k, v := range extra {
+		x[k] = v
+	}
+	return apiErr(http.StatusConflict, "ext4_feature_unsupported", err.Error(), x)
+}
+
 func pathNotFound(p string) *Error {
 	return apiErr(404, "path_not_found", "path not found", map[string]any{"path": "/" + p})
 }
@@ -291,6 +302,9 @@ func (g *Gateway) openOn(ctx context.Context, org, vol string, base volimg.Commi
 	s.steps.mark("")
 	s.img = volimg.NewLayered(ctx, g.cfg.Store, org, img, g.cfg.ScratchLimit)
 	fs, err := volimg.StartVolfs(ctx, volimg.VolfsOptions{Helper: g.cfg.Helper, RW: true}, s.img)
+	if errors.Is(err, volimg.ErrUnsupportedExt4) {
+		return nil, ext4Refused(err, nil)
+	}
 	if err != nil {
 		return nil, fmt.Errorf("volgw: pt-volfs: %w", err)
 	}

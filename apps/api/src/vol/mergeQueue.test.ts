@@ -20,6 +20,13 @@ describe('classifyMergeFailure', () => {
       { code: 'merge_job_failed', failedJobId: VJ, retryable: false }, { failedJobId: VJ, transient: false }],
     ['retryable:false wins over "internal error" and 500', `merge job ${VJ}: internal error 500`,
       { failedJobId: VJ, retryable: false }, { failedJobId: VJ, transient: false }],
+    // A side (or head) whose guest turned on an ext4 feature the files path
+    // cannot handle: the gateway's 409 is the job's, charged and parked, never
+    // retried as an outage.
+    ['an unhandled ext4 feature on the side is that job\'s', `ext4_feature_unsupported: merge job ${VJ}: side image: ext4 feature the host does not handle: casefold`,
+      { code: 'ext4_feature_unsupported', failedJobId: VJ, retryable: false }, { failedJobId: VJ, transient: false }],
+    ['an unhandled ext4 feature on the head is not an outage', 'ext4_feature_unsupported: volfs: ext4 feature the host does not handle: encrypt',
+      { code: 'ext4_feature_unsupported', retryable: false }, { failedJobId: null, transient: false }],
     ['the gateway marks an outage retryable', 'volgw: merge job x: GET blocks/ab: connection reset', { code: 'unavailable', retryable: true }, { failedJobId: null, transient: true }],
     ['no gateway on the host yet', 'this host serves no volume gateway', null, { failedJobId: null, transient: true }],
     ['the hand-off to the CP failed', 'volgw: merge complete: connection refused', null, { failedJobId: null, transient: true, guessed: true }],
