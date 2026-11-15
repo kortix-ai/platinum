@@ -2,6 +2,7 @@ package vold
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"sort"
@@ -24,6 +25,19 @@ const MaxReplayBytes = 2 << 30
 
 // ErrReplayTooLarge fails a replay that rewrites more than MaxReplayBytes.
 var ErrReplayTooLarge = &CodedError{Code: "commit_failed", Msg: "the journal replay rewrites more than the host allows"}
+
+// JournalUnreplayableCode classifies a commit whose crash-consistent image
+// cannot be made clean: its journal replay failed for good.
+const JournalUnreplayableCode = "journal_unreplayable"
+
+// ErrJournalUnreplayable is what a JournalReplayer wraps a failure in that
+// no retry of the same image changes (the helper's own refusal of the
+// journal, or a replay larger than MaxReplayBytes). Anything else (I/O,
+// a timeout, a helper that did not start or died) is retried as before.
+var ErrJournalUnreplayable = coded(JournalUnreplayableCode, "the journal of a crash-consistent save cannot be replayed")
+
+// unreplayable reports a commit that failed on such a replay.
+func unreplayable(err error) bool { return errors.Is(err, ErrJournalUnreplayable) }
 
 // Scratch collects a helper's writes (journal replay) at 4 KiB granularity
 // over an image. The units live in a sparse file next to the epoch, not on

@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"log"
 	"sort"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -98,20 +99,30 @@ func (v volImageIO) Size() int64 { return v.img.Size() }
 type volScratchIO struct {
 	ctx context.Context
 	sc  *vold.Scratch
+	// failed, when set, keeps the first error the image gave the helper: a
+	// replay that met one failed on the host's side, not on the journal.
+	failed *atomic.Pointer[error]
 }
 
 func (v volScratchIO) Size() int64 { return v.sc.Size() }
 
+func (v volScratchIO) note(err error) error {
+	if v.failed != nil {
+		v.failed.CompareAndSwap(nil, &err)
+	}
+	return err
+}
+
 func (v volScratchIO) ReadAt(p []byte, off int64) (int, error) {
 	if err := v.sc.ReadAt(v.ctx, p, off); err != nil {
-		return 0, err
+		return 0, v.note(err)
 	}
 	return len(p), nil
 }
 
 func (v volScratchIO) WriteAt(p []byte, off int64) (int, error) {
 	if err := v.sc.WriteAt(v.ctx, p, off); err != nil {
-		return 0, err
+		return 0, v.note(err)
 	}
 	return len(p), nil
 }
@@ -314,11 +325,43 @@ const (
 func (volJournal) Replay(ctx context.Context, sc *vold.Scratch, helper string) error {
 	ctx, cancel := context.WithTimeout(ctx, volReplayWall)
 	defer cancel()
-	fs, err := volimg.StartVolfs(ctx, volimg.VolfsOptions{Helper: helper, ReplayJournal: true, CPUSeconds: volReplayCPU}, volScratchIO{ctx: ctx, sc: sc})
+	img := volScratchIO{ctx: ctx, sc: sc, failed: new(atomic.Pointer[error])}
+	fs, err := volimg.StartVolfs(ctx, volimg.VolfsOptions{Helper: helper, ReplayJournal: true, CPUSeconds: volReplayCPU}, img)
 	if err != nil {
-		return err
+		var ioErr error
+		if p := img.failed.Load(); p != nil {
+			ioErr = *p
+		}
+		return volReplayVerdict(ctx, err, ioErr)
 	}
 	return fs.Close()
+}
+
+// volReplayVerdict marks a replay failure that no retry of the same image
+// changes (vold.ErrJournalUnreplayable), so the commit stops waiting on it:
+// the helper ran the replay and refused the journal itself (a bad journal
+// superblock, a block size or target it cannot take, a corrupt journal
+// inode), or the replay rewrites more than the scratch allows. The epoch's
+// image is frozen, so both are the same on every try. Anything else is
+// retried as before: an image read or write that failed under the helper, a
+// helper that did not start, died or was killed (its CPU or wall time, the
+// commit's own deadline), and the helper's ENOMEM, EINTR and EAGAIN.
+func volReplayVerdict(ctx context.Context, err, ioErr error) error {
+	if errors.Is(ioErr, vold.ErrReplayTooLarge) {
+		return fmt.Errorf("%w: %w", vold.ErrJournalUnreplayable, ioErr)
+	}
+	if ioErr != nil || ctx.Err() != nil {
+		return err
+	}
+	var ve *volimg.VolfsError
+	if !errors.As(err, &ve) || ve.Op != "replay" {
+		return err
+	}
+	switch ve.Errno {
+	case syscall.ENOMEM, syscall.EINTR, syscall.EAGAIN:
+		return err
+	}
+	return fmt.Errorf("%w: %w", vold.ErrJournalUnreplayable, err)
 }
 
 // volDropTransient keeps the temp file of an atomic replace (a drive sync's

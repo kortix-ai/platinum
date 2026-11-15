@@ -426,6 +426,10 @@ type Mount struct {
 	// mount whose volume was deleted (markVolumeGone). The close answers it,
 	// so the host reports the mount ended instead of unflushed.
 	dropped atomic.Pointer[string]
+	// journalLost: a closed mount dropped a crash epoch whose journal no
+	// replay can make clean, with no later epoch to carry it
+	// (dropUnreplayable). It ends failed, with that code.
+	journalLost atomic.Bool
 
 	ra   readahead
 	meta metaState

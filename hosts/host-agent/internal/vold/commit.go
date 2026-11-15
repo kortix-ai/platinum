@@ -46,6 +46,10 @@ type CommitOpts struct {
 	// flight (cutAhead). The try that answers it commits up to that epoch
 	// and freezes nothing of its own (commitAhead).
 	ahead *epoch
+	// cutAny: the try needs an epoch cut now even if the guest left only
+	// bookkeeping (thaw noise) on the device: a crash epoch below waits
+	// for one to carry its writes (unreplayable.go).
+	cutAny bool
 }
 
 // commandIDsMax is the most commands one submit names (the control plane
@@ -266,6 +270,10 @@ func (m *Mount) commitPinned(ctx context.Context, e *epoch, fin *commitFinish) (
 	if !slices.Contains(ls.frozen, e) {
 		return CommitResult{}, ErrClosed
 	}
+	if p := e.unreplayable.Load(); p != nil {
+		// Its replay failed for good: no try commits it (unreplayable.go).
+		return CommitResult{}, *p
+	}
 	return m.commitEpochFinish(ctx, e, fin)
 }
 
@@ -296,6 +304,17 @@ func (m *Mount) drainFrozen(ctx context.Context) (CommitResult, error) {
 			return res, nil
 		}
 		r, err := m.commitPinned(ctx, e, nil)
+		if err != nil && e.unreplayable.Load() != nil {
+			// A crash epoch no replay makes clean: the epoch cut after it
+			// carries its writes, if there is one yet.
+			done, ferr := m.supersedeUnreplayable(e)
+			if ferr != nil {
+				return r, ferr
+			}
+			if done {
+				continue
+			}
+		}
 		if err != nil {
 			return r, err
 		}
@@ -481,10 +500,11 @@ func (m *Mount) commitAhead(ctx context.Context, o CommitOpts, switched, relock 
 			f = fin
 		}
 		r, err := m.commitPinned(ctx, e, f)
-		if treeTooLarge(err) {
-			// An older epoch holds a tree too large to index: the usual
-			// path folds it into a newer one (taking a fresh epoch when
-			// there is none), rather than failing the caller with it.
+		if treeTooLarge(err) || unreplayable(err) {
+			// An older epoch holds a tree too large to index, or is a
+			// crash epoch no replay makes clean: the usual path folds it
+			// into a newer one (taking a fresh epoch when there is none),
+			// rather than failing the caller with it.
 			relock()
 			return r, nil, false
 		}
@@ -558,7 +578,7 @@ func (m *Mount) freezeSwitch(ctx context.Context, o CommitOpts) (*epoch, time.Du
 		// The guest unmounted the filesystem: everything it did is on the
 		// device.
 		cut := time.Now().UnixNano()
-		if m.activeClean(true) {
+		if m.activeClean(!o.cutAny) {
 			m.cleanCut.Store(cut)
 			return nil, 0, nil
 		}
@@ -664,7 +684,7 @@ func (m *Mount) freezeSwitch(ctx context.Context, o CommitOpts) (*epoch, time.Du
 					Msg: "the guest's own sync timed out (it writes faster than its device takes it), so the volume is not frozen for this sync: " + serr.Error()}
 			}
 			log.Printf("[vold] %s guest sync: %v; freezing without it", m.key(), serr)
-		} else if m.activeClean(true) {
+		} else if m.activeClean(true) && !o.cutAny {
 			m.guestBack("synced")
 			m.deferSince = time.Time{}
 			m.putOff.Store(nil)
@@ -703,7 +723,7 @@ func (m *Mount) freezeSwitch(ctx context.Context, o CommitOpts) (*epoch, time.Du
 	tFrozen := time.Since(t0)
 	var e *epoch
 	var err error
-	if !m.activeClean(true) {
+	if !m.activeClean(!o.cutAny) {
 		if e, err = m.switchEpoch(false); e != nil {
 			e.cut = t0.UnixNano()
 		}
@@ -1371,10 +1391,21 @@ func (m *Mount) runCommit(ctx context.Context, o CommitOpts) (res CommitResult, 
 	}
 	res, err = m.drainFrozen(ctx)
 	var stuck error
-	if err != nil {
-		if !treeTooLarge(err) || !o.syncsGuest() && m.activeClean(true) {
-			return res, err
+	switch {
+	case err == nil:
+	case unreplayable(err):
+		// The oldest epoch is a crash epoch no replay makes clean, with no
+		// epoch after it: cut one now, which carries its writes. A frozen
+		// cut is one even when the guest wrote nothing since but the
+		// freeze's own bookkeeping. A closed mount gets no newer cut once
+		// its device is clean: its writes are dropped, loudly.
+		if m.closed.Load() && m.activeClean(true) {
+			return res, m.unreplayableFinal(err)
 		}
+		stuck, o.cutAny = err, true
+	case !treeTooLarge(err) || !o.syncsGuest() && m.activeClean(true):
+		return res, err
+	default:
 		// The oldest epoch holds a tree too large to index, and no newer
 		// one to fold it into: take the guest as it is now (it may have
 		// shrunk the tree), which drainFrozen then folds that epoch into.
@@ -1386,7 +1417,7 @@ func (m *Mount) runCommit(ctx context.Context, o CommitOpts) (res CommitResult, 
 	// freezeSwitch writes it back.
 	// A clean device may still owe a removed copy (carrierWanted): only a
 	// guest sync or freeze can say it is clean as of now.
-	if !o.syncsGuest() && m.activeClean(true) && !m.carrierWanted(time.Now().UnixNano()) {
+	if !o.syncsGuest() && !o.cutAny && m.activeClean(true) && !m.carrierWanted(time.Now().UnixNano()) {
 		return res, stuck
 	}
 	t0 := time.Now()
@@ -1408,11 +1439,13 @@ func (m *Mount) runCommit(ctx context.Context, o CommitOpts) (res CommitResult, 
 		return res, err
 	}
 	if stuck != nil {
-		if e == nil {
-			return res, stuck
+		if e != nil {
+			e.pause = pause
+			res, err = m.drainFrozen(ctx)
+		} else {
+			err = stuck
 		}
-		e.pause = pause
-		return m.drainFrozen(ctx)
+		return res, m.unreplayableFinal(err)
 	}
 	// The epoch taken now is this try's answer to its waiters: its commit
 	// can end their commands at the head CAS (commitFinish).
@@ -1424,7 +1457,7 @@ func (m *Mount) runCommit(ctx context.Context, o CommitOpts) (res CommitResult, 
 		e.pause = pause
 		res, err = m.commitUploading(ctx, e, fin)
 		if err != nil {
-			return res, err
+			return res, m.unreplayableFinal(err)
 		}
 	} else if cut := m.cleanCut.Load(); m.carrierWanted(cut) {
 		// Nothing new on the device, and a copy placed before it was
@@ -2139,6 +2172,13 @@ func (m *Mount) commitEpochFinish(ctx context.Context, e *epoch, fin *commitFini
 		}
 		if rerr := safely(func() error { return m.d.cfg.Journal.Replay(ctx, sc, m.d.cfg.Helper) }); rerr != nil {
 			sc.Remove()
+			if unreplayable(rerr) && ctx.Err() == nil {
+				// Final for this image: kept as the epoch's answer, and
+				// an epoch cut after it commits its writes instead
+				// (drainFrozen). The error leads with its code.
+				e.unreplayable.Store(&rerr)
+				return failIntent(rerr)
+			}
 			return failIntent(fmt.Errorf("journal replay: %w", rerr))
 		}
 		if e.live.Load() && sc.Len() > 0 {
@@ -4269,6 +4309,8 @@ func (m *Mount) endReport() (MountReport, bool) {
 		if r.Error == "" {
 			r.Error = ErrVolumeDeleted.Msg
 		}
+	case m.journalLost.Load():
+		r.State, r.Code, r.Error = "failed", JournalUnreplayableCode, m.Dropped()
 	case m.settled():
 		r.State = "unmounted"
 	default:
@@ -4329,6 +4371,10 @@ func (m *Mount) report(ctx context.Context) error {
 	if m.tooLarge.Load() {
 		r.Code = TreeTooLargeCode
 		r.Error = treeTooLargeMsg + ": " + r.Error
+	} else if e := m.oldestFrozen(); e != nil && e.unreplayable.Load() != nil {
+		// Degraded: a crash-consistent save waits for a later one to carry
+		// its writes (unreplayable.go).
+		r.Code = JournalUnreplayableCode
 	}
 	if m.volGone.Load() {
 		// Nothing it holds can land: the row ends (failed), so the control
