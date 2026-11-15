@@ -101,3 +101,14 @@ test('the 3D scene and the backdrop are wired to it', () => {
   assert.match(noise, /\{moving === false && still\}/, 'reduced: the still field');
   assert.match(noise, /\{moving && \(\s*<WebGLOnly fallback=\{still\}>\s*<GrainGradient/, 'the shader only when moving');
 });
+
+test('the stopped clock still reaches the satellite: no per-t dedupe, the manager updates an instance once', () => {
+  // The satellite is registered for two bands. It used to skip update() when t equalled the last frame's t (to
+  // run once during its own crossfade); with the clock stopped at STILL_T that skipped EVERY frame after the
+  // first, so under reduced motion it ignored the scroll through both its bands and its engine never lit.
+  const sat = src('app/_landing/journey/scene1-satellite.ts');
+  assert.doesNotMatch(sat, /t === this\.lastFrameT/);
+  assert.doesNotMatch(sat, /lastFrameT/);
+  const mgr = src('app/_landing/journey/scene-manager.ts');
+  assert.match(mgr, /if \(b !== a && this\.scenes\[b\] !== this\.scenes\[a\]\) this\.scenes\[b\]\.update\(/);
+});
