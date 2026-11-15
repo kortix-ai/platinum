@@ -1,9 +1,9 @@
 // GitHub REST plumbing shared by every feature that talks to a GitHub App:
-// the API call, the App's RS256 JWT, the OAuth code exchange, and the check
-// that a user can access an installation. Each feature owns its own App
+// the API call, the App's RS256 JWT, the OAuth code exchange, the check
+// that a user can access an installation, and the webhook signature. Each feature owns its own App
 // credentials and passes them in; nothing here reads config.
 
-import { createSign } from 'crypto';
+import { createHmac, createSign, timingSafeEqual } from 'crypto';
 
 const GH_API = 'https://api.github.com';
 
@@ -81,4 +81,12 @@ export async function userHasInstallation(userToken: string, installationId: num
     if (list.length < 100) return false;
   }
   return false;
+}
+
+/** X-Hub-Signature-256 is the HMAC-SHA256 of exactly these bytes under `secret`. Constant time. */
+export function webhookSignatureValid(body: Uint8Array, header: string | null | undefined, secret: string): boolean {
+  if (!secret || !header?.startsWith('sha256=')) return false;
+  const want = Buffer.from('sha256=' + createHmac('sha256', secret).update(body).digest('hex'));
+  const got = Buffer.from(header);
+  return want.length === got.length && timingSafeEqual(want, got);
 }
