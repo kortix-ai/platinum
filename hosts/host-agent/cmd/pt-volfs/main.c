@@ -1365,6 +1365,17 @@ static errcode_t jfail(const char *msg)
 	return EUCLEAN;
 }
 
+/*
+ * jread for the replay: a block the journal does not have (a hole, past its
+ * end) is the image's fault and fails it by name; a read that failed is the
+ * host's, and its own error goes back to be retried.
+ */
+static errcode_t jget(struct jrnl *j, uint32_t lblk, uint8_t *buf, const char *what)
+{
+	errcode_t err = jread(j, lblk, buf);
+	return err == EXT2_ET_BAD_BLOCK_NUM ? jfail(what) : err;
+}
+
 static size_t tag_size(uint32_t incompat)
 {
 	if (incompat & JBD2_INCOMPAT_CSUM_V3)
@@ -1524,8 +1535,9 @@ static errcode_t jpass(struct jrnl *j, int pass, uint32_t start, uint32_t seq, u
 			break;
 		if (++walked > lap)
 			return jfail("journal replay: the log is longer than the journal");
-		if (jread(j, blk, j->buf))
-			return jfail("journal replay: a log block cannot be read");
+		errcode_t rerr = jget(j, blk, j->buf, "journal replay: a log block is not in the journal");
+		if (rerr)
+			return rerr;
 		if (be32(j->buf) != JBD2_MAGIC || be32(j->buf + 8) != seq)
 			break;
 		uint32_t type = be32(j->buf + 4);
@@ -1556,8 +1568,9 @@ static errcode_t jpass(struct jrnl *j, int pass, uint32_t start, uint32_t seq, u
 				if (!(flags & JBD2_FLAG_SAME_UUID))
 					off += 16;
 				if (pass == 2 && !revoked(rv, target, seq)) {
-					if (jread(j, blk, data))
-						return jfail("journal replay: a logged block cannot be read");
+					errcode_t rerr = jget(j, blk, data, "journal replay: a logged block is not in the journal");
+					if (rerr)
+						return rerr;
 					if (!jtag_csum_ok(j, t, data, seq))
 						return jfail("journal replay: a logged block's checksum is bad");
 					if (flags & JBD2_FLAG_ESCAPE)
@@ -1747,15 +1760,15 @@ static errcode_t replay_journal(uint32_t *replayed, uint32_t *flags)
 				    NULL, jmap_cb, &j);
 	if (err)
 		goto out;
-	err = jread(&j, 0, sb);
+	err = jget(&j, 0, sb, "journal replay: the journal has no superblock");
 	if (err)
 		goto out;
 	if (be32(sb) != JBD2_MAGIC || (be32(sb + 4) != JBD2_SB_V1 && be32(sb + 4) != JBD2_SB_V2)) {
-		err = EXT2_ET_BAD_MAGIC;
+		err = jfail("journal replay: the journal superblock has no journal magic");
 		goto out;
 	}
 	if (be32(sb + 12) != j.bs) {
-		err = EXT2_ET_UNEXPECTED_BLOCK_SIZE;
+		err = jfail("journal replay: the journal's block size is not the filesystem's");
 		goto out;
 	}
 	seq = be32(sb + 24);

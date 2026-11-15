@@ -471,7 +471,7 @@ func TestJournalReplayRefusesHostileJournals(t *testing.T) {
 			j.block(5, j.desc(seq, 102))
 			j.block(7, j.hdr(2, seq))
 			j.punch(5)
-		}, "journal replay: a log block cannot be read"},
+		}, "journal replay: a log block is not in the journal"},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
