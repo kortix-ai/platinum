@@ -610,7 +610,7 @@ export async function resolveSandboxWebSocketUpgrade(req: Request): Promise<
   if (!route)          return { kind: 'response', response: notFound(appHost ? 'no-such-app' : 'no-such-sandbox') };
   if (!route.publicIp) return { kind: 'response', response: notFound('sandbox-not-placed-on-a-host-yet', 503) };
 
-  const denial = await previewRevocationDenial(req, !!appHost || route.exposures[String(parsed!.port)]?.public === true);
+  const denial = await previewRevocationDenial(req, !!appHost || route.exposures[String(parsed!.port)]?.public === true, route.sbxId);
   if (denial) return { kind: 'response', response: denial };
 
   // Judge a private port's token BEFORE the 101. The edge judges it too, but by
@@ -909,7 +909,7 @@ export async function proxySandboxRequest(req: Request, signal?: AbortSignal, su
   marks.route = performance.now();
   if (!route)             return notFound(appHost ? 'no-such-app' : 'no-such-sandbox');
   if (!route.publicIp)    return notFound('sandbox-not-placed-on-a-host-yet', 503);
-  const denial = await previewRevocationDenial(req, !!appHost || route.exposures[String(parsed!.port)]?.public === true);
+  const denial = await previewRevocationDenial(req, !!appHost || route.exposures[String(parsed!.port)]?.public === true, route.sbxId);
   marks.denial = performance.now();
   if (denial) return denial;
   // The route lookups above hit Postgres before we dial. A client that gave
