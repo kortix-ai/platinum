@@ -9,22 +9,23 @@ import {
   PROXY_ADMISSION_DEFAULT_MAX_PER_IP,
 } from './proxyAdmission';
 
-test('defaults: 1024 per process, 256 per sandbox, 256 per client address', () => {
-  expect(proxyAdmissionLimitsFromEnv({})).toEqual({ maxActive: 1024, maxPerSandbox: 256, maxPerIp: 256 });
+test('defaults: 1024 per process, 256 per sandbox, no per-address cap until PT_PROXY_MAX_PER_IP is set', () => {
+  expect(proxyAdmissionLimitsFromEnv({})).toEqual({ maxActive: 1024, maxPerSandbox: 256, maxPerIp: 0 });
   expect(PROXY_ADMISSION_DEFAULT_MAX_ACTIVE).toBe(1024);
   expect(PROXY_ADMISSION_DEFAULT_MAX_PER_SANDBOX).toBe(256);
-  expect(PROXY_ADMISSION_DEFAULT_MAX_PER_IP).toBe(256);
+  expect(PROXY_ADMISSION_DEFAULT_MAX_PER_IP).toBe(0);
 });
 
 test('env overrides are clamped: garbage falls back, the ceiling holds, per-sandbox never exceeds the process cap', () => {
   expect(proxyAdmissionLimitsFromEnv({ PT_PROXY_MAX_ACTIVE_RESPONSES: '4096', PT_PROXY_MAX_ACTIVE_PER_SANDBOX: '512' }))
-    .toEqual({ maxActive: 4096, maxPerSandbox: 512, maxPerIp: 256 });
+    .toEqual({ maxActive: 4096, maxPerSandbox: 512, maxPerIp: 0 });
   for (const bad of ['', ' ', '0', '-5', 'abc', 'NaN', 'Infinity']) {
     expect(proxyAdmissionLimitsFromEnv({ PT_PROXY_MAX_ACTIVE_RESPONSES: bad, PT_PROXY_MAX_ACTIVE_PER_SANDBOX: bad }))
-      .toEqual({ maxActive: 1024, maxPerSandbox: 256, maxPerIp: 256 });
+      .toEqual({ maxActive: 1024, maxPerSandbox: 256, maxPerIp: 0 });
   }
   expect(proxyAdmissionLimitsFromEnv({ PT_PROXY_MAX_ACTIVE_RESPONSES: '1e12' }).maxActive).toBe(PROXY_ADMISSION_CEILING);
-  expect(proxyAdmissionLimitsFromEnv({ PT_PROXY_MAX_ACTIVE_RESPONSES: '64' })).toEqual({ maxActive: 64, maxPerSandbox: 64, maxPerIp: 64 });
+  expect(proxyAdmissionLimitsFromEnv({ PT_PROXY_MAX_ACTIVE_RESPONSES: '64' })).toEqual({ maxActive: 64, maxPerSandbox: 64, maxPerIp: 0 });
+  expect(proxyAdmissionLimitsFromEnv({ PT_PROXY_MAX_ACTIVE_RESPONSES: '64', PT_PROXY_MAX_PER_IP: '256' }).maxPerIp).toBe(64);
   expect(proxyAdmissionLimitsFromEnv({ PT_PROXY_MAX_ACTIVE_PER_SANDBOX: '9999' }).maxPerSandbox).toBe(1024);
   expect(proxyAdmissionLimitsFromEnv({ PT_PROXY_MAX_ACTIVE_PER_SANDBOX: '2.9' }).maxPerSandbox).toBe(2);
 });
@@ -66,11 +67,12 @@ test('a release is idempotent and only ever returns its own slot', () => {
   expect(a.stats()).toMatchObject({ active: 0, sandboxes: 0 });
 });
 
-test('PT_PROXY_MAX_PER_IP: 0 turns the per-address cap off, garbage falls back, the process cap clamps it', () => {
+test('PT_PROXY_MAX_PER_IP: unset or 0 is off, a set value that does not parse is the suggested 256, the process cap clamps it', () => {
   expect(proxyAdmissionLimitsFromEnv({ PT_PROXY_MAX_PER_IP: '0' }).maxPerIp).toBe(0);
   expect(proxyAdmissionLimitsFromEnv({ PT_PROXY_MAX_PER_IP: ' 0 ' }).maxPerIp).toBe(0);
   expect(proxyAdmissionLimitsFromEnv({ PT_PROXY_MAX_PER_IP: '512' }).maxPerIp).toBe(512);
-  for (const bad of ['', ' ', '-5', 'abc', 'NaN', 'Infinity']) expect(proxyAdmissionLimitsFromEnv({ PT_PROXY_MAX_PER_IP: bad }).maxPerIp).toBe(256);
+  for (const unset of ['', ' ']) expect(proxyAdmissionLimitsFromEnv({ PT_PROXY_MAX_PER_IP: unset }).maxPerIp).toBe(0);
+  for (const bad of ['-5', 'abc', 'NaN', 'Infinity']) expect(proxyAdmissionLimitsFromEnv({ PT_PROXY_MAX_PER_IP: bad }).maxPerIp).toBe(256);
   expect(proxyAdmissionLimitsFromEnv({ PT_PROXY_MAX_PER_IP: '9999' }).maxPerIp).toBe(1024);
 });
 

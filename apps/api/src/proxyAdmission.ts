@@ -43,15 +43,17 @@
 // platinum_cp_proxy_responses_refused_sandbox_cap_total on /metrics: alert on
 // their rate.
 //
-// Per client address (rateIpKey(clientIp)), 256 by default: with only the two
-// caps above, one address slow-reading four sandboxes held all 1024 slots and
-// every preview on the CP answered 503. A client fanning out from one address
-// (a backend proxying many sandboxes' streams) holds at most this many open
-// responses; PT_PROXY_MAX_PER_IP raises it, 0 turns it off. Refusals:
-// platinum_cp_proxy_responses_refused_ip_cap_total.
+// Per client address (rateIpKey(clientIp)): with only the two caps above, one
+// address slow-reading four sandboxes held all 1024 slots and every preview on
+// the CP answered 503. OFF until PT_PROXY_MAX_PER_IP is set (256 is the
+// suggested value): a backend proxying many sandboxes' streams from one address
+// (a customer, or Kortix) could hold more, so read
+// platinum_cp_proxy_responses_busiest_client on prod before turning it on.
+// Refusals: platinum_cp_proxy_responses_refused_ip_cap_total.
 export const PROXY_ADMISSION_DEFAULT_MAX_ACTIVE = 1024;
 export const PROXY_ADMISSION_DEFAULT_MAX_PER_SANDBOX = 256;
-export const PROXY_ADMISSION_DEFAULT_MAX_PER_IP = 256;
+export const PROXY_ADMISSION_DEFAULT_MAX_PER_IP = 0;
+export const PROXY_ADMISSION_SUGGESTED_MAX_PER_IP = 256;
 /** Upper bound on every knob; a typo must not remove the cap. */
 export const PROXY_ADMISSION_CEILING = 65_536;
 export const PROXY_ADMISSION_RETRY_AFTER_S = 1;
@@ -71,10 +73,11 @@ export function proxyAdmissionLimitsFromEnv(env: Record<string, string | undefin
   const maxActive = parseCap(env.PT_PROXY_MAX_ACTIVE_RESPONSES, PROXY_ADMISSION_DEFAULT_MAX_ACTIVE);
   // A per-sandbox cap above the process cap is meaningless; clamp it.
   const maxPerSandbox = Math.min(maxActive, parseCap(env.PT_PROXY_MAX_ACTIVE_PER_SANDBOX, PROXY_ADMISSION_DEFAULT_MAX_PER_SANDBOX));
-  // 0 is a deliberate off switch here; anything else unparsable is the default.
-  const maxPerIp = env.PT_PROXY_MAX_PER_IP?.trim() === '0'
-    ? 0
-    : Math.min(maxActive, parseCap(env.PT_PROXY_MAX_PER_IP, PROXY_ADMISSION_DEFAULT_MAX_PER_IP));
+  // Off (0) unless set; a set value that does not parse gets the suggested cap.
+  const rawIp = env.PT_PROXY_MAX_PER_IP?.trim() ?? '';
+  const maxPerIp = rawIp === '' || rawIp === '0'
+    ? PROXY_ADMISSION_DEFAULT_MAX_PER_IP
+    : Math.min(maxActive, parseCap(rawIp, PROXY_ADMISSION_SUGGESTED_MAX_PER_IP));
   return { maxActive, maxPerSandbox, maxPerIp };
 }
 
