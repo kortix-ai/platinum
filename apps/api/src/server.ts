@@ -156,6 +156,7 @@ import { startTcpIngress, stopTcpIngress } from './tcpIngress';
 import { fleetModulesBundle } from './guestKernelVersion';
 import { hostDeployKeyStage } from './hostDeployKey';
 import { scopeServe } from './db/backgroundStatements';
+import { InternalReqStats, quietInternalRequest } from './internalReqStats';
 
 type Variables = { auth: AuthCtx };
 
@@ -187,6 +188,11 @@ const app = new Hono<{ Variables: Variables }>();
 // without a trace. c.get('auth') is read AFTER next(), so the later auth
 // middleware has already populated it.
 const REQLOG_SKIP = /^\/(health|metrics|telemetry\/user-agent)$|^\/internal\/hosts\/[^/]+\/(heartbeat|commands\/poll)$/;
+// Fast, successful host and cache-node calls are summed per route, one line a
+// minute (internalReqStats.ts); a failure or a slow one keeps its own line.
+const internalReq = new InternalReqStats();
+const INTERNAL_REQ_FLUSH_S = 60;
+setInterval(() => { for (const l of internalReq.flush(INTERNAL_REQ_FLUSH_S)) console.log(l); }, INTERNAL_REQ_FLUSH_S * 1000).unref?.();
 app.use('*', async (c: any, next: any) => {
   const started = performance.now();
   // Request arrival, for the inference hot-path phase timings (api/inference.ts).
@@ -228,7 +234,8 @@ app.use('*', async (c: any, next: any) => {
       const clean = scrub(raw);
       const path = clean.length > 120 ? clean.slice(0, 120) + '…' : clean;
       const method = scrub(String(c.req.method)).slice(0, 12);
-      console.log(`[req] ${method} ${path} ${c.res?.status ?? 0} ${ms}ms ${who}`);
+      if (quietInternalRequest(clean, c.res?.status ?? 0, ms)) internalReq.note(method, clean, ms);
+      else console.log(`[req] ${method} ${path} ${c.res?.status ?? 0} ${ms}ms ${who}`);
     }
   }
 });
