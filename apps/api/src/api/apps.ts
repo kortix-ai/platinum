@@ -32,13 +32,15 @@ import { isOverLimit } from '../spendLimits';
 import { isUserOverLimit } from '../userSpendLimits';
 import type { AuthCtx } from '../auth';
 import { resolveAppsRootSecret } from '../bootSecrets';
+import { FOREIGN_CONTEXT_KEY, buildContextKeyField, isForeignBuildContextKey } from '../buildContextKey';
 
 // ── source union. image requires a PINNED ref (no :latest etc.); the template
 // build rejects floating tags too, but we surface it as a clean app error. ──
 const FLOATING = new Set(['latest', 'lts', 'stable', 'main', 'master', 'edge', 'rolling']);
 const SourceZ = z.discriminatedUnion('kind', [
   z.object({ kind: z.literal('image'), image: z.string().min(1).max(256) }),
-  z.object({ kind: z.literal('source'), context_s3_key: z.string().min(1).max(256).regex(/^build-contexts\//), dockerfile: z.string().min(1).max(256).optional() }),
+  // A key from /v1/templates/from-build/presign, minted for this org (buildContextKey.ts).
+  z.object({ kind: z.literal('source'), context_s3_key: buildContextKeyField(), dockerfile: z.string().min(1).max(256).optional() }),
   // git: clone a PUBLIC repo (private auth is a later phase) + build it. subdir
   // scopes a monorepo package; dockerfile forces a path, else auto (Dockerfile
   // if present, otherwise nixpacks framework detection).
@@ -310,6 +312,7 @@ export const appsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     if (body.source?.kind === 'image' && !isPinned(body.source.image)) {
       return c.json({ error: 'image must be pinned (:x.y.z or @sha256:...) — floating tags rejected', code: 'floating_tag_rejected', rejected: body.source.image }, 400);
     }
+    if (body.source?.kind === 'source' && isForeignBuildContextKey(auth, body.source.context_s3_key)) return c.json(FOREIGN_CONTEXT_KEY, 400);
 
     // Per-org live-app quota.
     if (auth.role !== 'admin') {
@@ -532,6 +535,7 @@ export const appsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     if (body.source?.kind === 'image' && !isPinned(body.source.image)) {
       return c.json({ error: 'image must be pinned', code: 'floating_tag_rejected', rejected: body.source.image }, 400);
     }
+    if (body.source?.kind === 'source' && isForeignBuildContextKey(auth, body.source.context_s3_key)) return c.json(FOREIGN_CONTEXT_KEY, 400);
     const sealed = sealSource(body.source);
     if (sealed) await db.update(apps).set({ source: sealed as AppSource, updatedAt: new Date() }).where(eq(apps.id, app.id));
     await audit(auth, 'app.deploy', app.id, c);
