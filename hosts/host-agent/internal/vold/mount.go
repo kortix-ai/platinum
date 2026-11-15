@@ -329,11 +329,12 @@ type Mount struct {
 	closeMu sync.Mutex
 	// reportMu serializes report.
 	reportMu sync.Mutex
-	// ext4Seen: the ext4 features the host does not read that the image
-	// carried when a commit last read its superblock and the control plane
-	// took the report ("" for none); nil until then. ext4Mu: held by the
-	// report in flight (noteExt4Features).
-	ext4Seen atomic.Pointer[string]
+	// ext4Want: the ext4 features the host does not handle that the image
+	// carried when a commit last read its superblock ("" for none); nil
+	// until a commit read it. ext4Sent: the last set the control plane
+	// took. ext4Mu: held by the report in flight (flushExt4).
+	ext4Want atomic.Pointer[string]
+	ext4Sent atomic.Pointer[string]
 	ext4Mu   sync.Mutex
 	// fenced: the control plane refused this generation's commits for good
 	// (a root disk started elsewhere). It commits nothing more.

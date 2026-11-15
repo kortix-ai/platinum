@@ -1,19 +1,20 @@
-// The ext4 features a volume's guest turned on that the host does not read.
+// The ext4 features a volume's guest turned on that the host does not handle.
 //
 // pt-volfs mkfs makes every volume without them (fast_commit, inline_data,
 // encrypt, casefold: hosts/host-agent/internal/volimg/ext4features.go), and
 // the kernel never sets one on a mounted filesystem, so a volume carries one
 // only if its guest ran tune2fs or mke2fs. Such a volume is still saved block
 // for block. What each one costs: fast_commit, a commit taken without freezing
-// the guest replays the journal, and that replay refuses it (it would drop the
-// fast-commit blocks); the other three, the file index (the files API, file
-// history, drive sync) does not read what they change.
+// the guest replays only the journal's full transactions, so its image can
+// miss the guest's last fsynced changes; the other three, writes through the
+// files path (file writes, uploads, drive merges) are refused, and the file
+// index does not understand what they change.
 //
-// A mount's host reads the superblock as it commits and reports the set when
-// it differs from what it reported last (vold ext4features.go). The report is
+// A mount's host reads the superblock as it commits and reports the set the
+// first time and whenever it changes (vold ext4features.go). The report is
 // kept as a host_events row (kind vol_ext4_features), one per change of the
-// volume's set, for the table's retention; GET /v1/volumes/:v/health names
-// the latest one (health.ts).
+// volume's set, and none for a volume that never carried one, for the
+// table's retention; GET /v1/volumes/:v/health names the latest (health.ts).
 
 import { sql } from 'drizzle-orm';
 import { ulid } from 'ulid';
@@ -56,13 +57,17 @@ export async function recordExt4Features(hostId: string, mountId: string, raw: u
     ? `volume ${w.volumeId} (mount ${mountId}) carries ext4 ${features.join(', ')}, which the host does not read`
     : `volume ${w.volumeId} (mount ${mountId}) no longer carries an ext4 feature the host does not read`;
   const context = { volumeId: w.volumeId, mountId, features };
-  // host_events_kind_time_idx: (kind, ts).
+  // host_events_kind_time_idx: (kind, ts). A report of none for a volume with
+  // no row (every mount's first) adds none.
   const rows = await db.execute(sql`
+    WITH latest AS (
+      SELECT (SELECT context->'features' FROM host_events
+                WHERE kind = 'vol_ext4_features' AND context->>'volumeId' = ${w.volumeId}
+                ORDER BY ts DESC LIMIT 1) AS f)
     INSERT INTO host_events (id, host_id, sandbox_id, kind, severity, message, context)
     SELECT ${`evt_${ulid()}`}, ${hostId}, ${w.sandboxId}, 'vol_ext4_features', ${features.length ? 'warn' : 'info'}, ${message}, ${JSON.stringify(context)}::jsonb
-     WHERE (SELECT context->'features' FROM host_events
-             WHERE kind = 'vol_ext4_features' AND context->>'volumeId' = ${w.volumeId}
-             ORDER BY ts DESC LIMIT 1) IS DISTINCT FROM ${set}::jsonb
+      FROM latest
+     WHERE latest.f IS DISTINCT FROM ${set}::jsonb AND (${features.length > 0} OR latest.f IS NOT NULL)
     RETURNING id`) as unknown as Array<{ id: string }>;
   if (rows.length && features.length) console.warn(`[vol] ${message} (host ${hostId})`);
   return 'ok';
@@ -80,11 +85,11 @@ export async function readExt4Features(volumeId: string, withinS: number): Promi
   return { at: r.ts instanceof Date ? r.ts : new Date(r.ts), hostId: r.host_id, mountId: String(c.mountId ?? ''), features };
 }
 
-/** What a feature does to the file index, for the health notice. */
-const INDEX_COST: Record<Exclude<Ext4Unread, 'fast_commit'>, string> = {
+/** What a write through the host's library would do, for the health notice. */
+const WRITE_COST: Record<Exclude<Ext4Unread, 'fast_commit'>, string> = {
   inline_data: 'inline_data keeps small files inside their inodes',
-  encrypt: 'encrypt makes names and contents unreadable to it',
-  casefold: 'casefold makes names match without case',
+  encrypt: 'encrypt stores names and contents as ciphertext',
+  casefold: 'casefold matches names without case',
 };
 
 /** The health notices of a report: none when it lists no feature. */
@@ -92,15 +97,15 @@ export function ext4Notices(r: Ext4Report): Array<{ code: string; severity: 'deg
   const out: Array<{ code: string; severity: 'degraded' | 'notice'; message: string }> = [];
   if (r.features.includes('fast_commit')) {
     out.push({
-      code: 'ext4_fast_commit_unsaveable', severity: 'degraded',
-      message: `the volume's ext4 has fast_commit on (turned on inside the guest, seen on mount ${r.mountId}): a commit taken without freezing the guest replays the journal, and that replay refuses fast_commit because it would drop the fast-commit blocks, so those commits fail until it is off; unmount the filesystem in the guest and run tune2fs -O ^fast_commit on it`,
+      code: 'ext4_fast_commit_unreplayed', severity: 'degraded',
+      message: `the volume's ext4 has fast_commit on (turned on inside the guest, seen on mount ${r.mountId}): a commit taken without freezing the guest (a VM already down at stop, a crash cut, the no-freeze fallback) replays only the journal's full transactions, so its image can miss the guest's last fsynced changes; frozen commits are whole. Turn it off: unmount the filesystem in the guest and run tune2fs -O ^fast_commit on it`,
     });
   }
   const idx = r.features.filter((f): f is Exclude<Ext4Unread, 'fast_commit'> => f !== 'fast_commit');
   if (idx.length) {
     out.push({
-      code: 'ext4_index_partial', severity: 'notice',
-      message: `the volume's ext4 has ${idx.join(', ')} on (turned on inside the guest, seen on mount ${r.mountId}): its blocks are saved as before, but the host's file index does not read them (${idx.map((f) => INDEX_COST[f]).join('; ')}), so the files API, file history and drive sync can miss or misname the files they touch; copy the data to a volume made without ${idx.length === 1 ? 'it' : 'them'} to read every file through the host`,
+      code: 'ext4_files_api_refused', severity: 'degraded',
+      message: `the volume's ext4 has ${idx.join(', ')} on (turned on inside the guest, seen on mount ${r.mountId}): its blocks are saved as before, but the host cannot write that format (${idx.map((f) => WRITE_COST[f]).join('; ')}), so file writes and uploads through the files API and drive merges are refused (409 ext4_feature_unsupported), and file listings, history and reads by path can miss or misname the files it changes. Copy the data to a volume made without ${idx.length === 1 ? 'it' : 'them'} to use the files API on it`,
     });
   }
   return out;

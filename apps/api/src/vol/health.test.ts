@@ -169,20 +169,21 @@ describe('judgeHealth', () => {
     expect(codes(facts({ blocks: { pending: 0, commits: 0, oldest: null, hosts: [], lost: 4, lastLost: ago(8 * 86_400) } }))).toEqual([]);
   });
 
-  test('ext4 features the guest turned on: fast_commit is degraded, the index-only ones a notice, neither fails the volume as stuck', () => {
+  test('ext4 features the guest turned on: each is degraded with what it costs and what to do, never stuck', () => {
     const rep = (features: any[], at = ago(60)) => facts({ ext4: { at, hostId: 'h1', mountId: 'vm_1', features } });
     const fc = judgeHealth(rep(['fast_commit']), NOW);
-    expect(fc).toMatchObject({ status: 'degraded', reason: 'ext4_fast_commit_unsaveable' });
+    expect(fc).toMatchObject({ status: 'degraded', reason: 'ext4_fast_commit_unreplayed' });
     expect(fc.reasons[0]!.message).toContain('tune2fs -O ^fast_commit');
     expect(fc.reasons[0]!.ref).toMatchObject({ mount_id: 'vm_1', host_id: 'h1', features: 'fast_commit' });
     for (const f of ['inline_data', 'encrypt', 'casefold']) {
       const v = judgeHealth(rep([f]), NOW);
-      expect(v.status, f).toBe('ok');
-      expect(v.reasons.map((r) => [r.code, r.severity]), f).toEqual([['ext4_index_partial', 'notice']]);
+      expect(v.status, f).toBe('degraded');
+      expect(v.reasons.map((r) => [r.code, r.severity]), f).toEqual([['ext4_files_api_refused', 'degraded']]);
       expect(v.reasons[0]!.message, f).toContain(`has ${f} on`);
       expect(v.reasons[0]!.message, f).toContain('its blocks are saved as before');
+      expect(v.reasons[0]!.message, f).toContain('uploads through the files API and drive merges are refused');
     }
-    expect(codes(rep(['fast_commit', 'inline_data', 'encrypt', 'casefold']))).toEqual(['ext4_fast_commit_unsaveable', 'ext4_index_partial']);
+    expect(codes(rep(['fast_commit', 'inline_data', 'encrypt', 'casefold']))).toEqual(['ext4_fast_commit_unreplayed', 'ext4_files_api_refused']);
     // Turned off again, or reported longer ago than the events are kept: nothing.
     expect(codes(rep([]))).toEqual([]);
     expect(codes(rep(['fast_commit'], ago(HEALTH_LIMITS.lostRecentS + 1)))).toEqual([]);

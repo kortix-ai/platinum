@@ -291,6 +291,12 @@ func (g *Gateway) openOn(ctx context.Context, org, vol string, base volimg.Commi
 	s.steps.mark("")
 	s.img = volimg.NewLayered(ctx, g.cfg.Store, org, img, g.cfg.ScratchLimit)
 	fs, err := volimg.StartVolfs(ctx, volimg.VolfsOptions{Helper: g.cfg.Helper, RW: true}, s.img)
+	if errors.Is(err, volimg.ErrUnsupportedExt4) {
+		// Final for this volume until its guest turns the feature off: a
+		// file write, an upload or a merge answers it (a merge job is
+		// charged with it, not retried as an outage).
+		return nil, apiErr(http.StatusConflict, "ext4_feature_unsupported", err.Error(), nil)
+	}
 	if err != nil {
 		return nil, fmt.Errorf("volgw: pt-volfs: %w", err)
 	}

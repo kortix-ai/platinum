@@ -51,7 +51,7 @@ func TestExt4UnsupportedNamesWhatTheHostDoesNotRead(t *testing.T) {
 		if on := Ext4Unsupported(img[1024:2048]); on != nil {
 			t.Errorf("%s: %v", name, on)
 		}
-		if err := CheckExt4Features(img[1024:2048]); err != nil {
+		if err := volfsRefusal(img[1024:2048], true); err != nil {
 			t.Errorf("%s: %v", name, err)
 		}
 	}
@@ -70,24 +70,26 @@ var unreadImages = map[string][3]uint32{ // compat, incompat, ro_compat on top o
 	"casefold":    {0, 0x20000, 0},
 }
 
-// Only the journal replay refuses one, and only fast_commit: its blocks lie
-// past the jbd2 transactions it applies. Every other start, and the replay of
-// the other three, goes on as before (the volume is saved block for block),
-// so here it reaches the helper, which does not exist.
-func TestStartVolfsRefusesOnlyTheReplayOfFastCommit(t *testing.T) {
+// Only a read-write open (the files gateway's) refuses one, and only the
+// three the host's library cannot write: a write through it would corrupt
+// what the guest reads. Reads, the index and the journal replay go on as
+// before (the volume is saved block for block), so here they reach the
+// helper, which does not exist.
+func TestStartVolfsRefusesOnlyReadWriteOpensOfWhatItCannotWrite(t *testing.T) {
 	for name, f := range unreadImages {
 		img := craftedExt4(pinnedCompat|f[0], pinnedIncompat|f[1], pinnedROCompat|f[2])
-		for _, replay := range []bool{false, true} {
-			_, err := StartVolfs(context.Background(), VolfsOptions{Helper: "/nonexistent/pt-volfs", ReplayJournal: replay}, bytesIO(img))
+		for _, o := range []VolfsOptions{{}, {ReplayJournal: true}, {RW: true}} {
+			o.Helper = "/nonexistent/pt-volfs"
+			_, err := StartVolfs(context.Background(), o, bytesIO(img))
 			refused := errors.Is(err, ErrUnsupportedExt4)
-			if want := replay && name == "fast_commit"; refused != want {
-				t.Errorf("%s, replay %v: %v (refused %v, want %v)", name, replay, err, refused, want)
+			if want := o.RW && name != "fast_commit"; refused != want {
+				t.Errorf("%s, %+v: %v (refused %v, want %v)", name, o, err, refused, want)
 			}
-			if refused && !strings.Contains(err.Error(), "tune2fs -O ^fast_commit") {
-				t.Errorf("%s: the refusal does not say what to do: %v", name, err)
+			if refused && !strings.Contains(err.Error(), name) || refused && !strings.Contains(err.Error(), "writes through the files API are refused") {
+				t.Errorf("%s: the refusal does not name the feature and what is refused: %v", name, err)
 			}
 			if err == nil {
-				t.Errorf("%s, replay %v: started a helper that does not exist", name, replay)
+				t.Errorf("%s, %+v: started a helper that does not exist", name, o)
 			}
 		}
 	}
@@ -113,8 +115,9 @@ func TestStartVolfsFailsOnAnUnreadableSuperblock(t *testing.T) {
 }
 
 // An existing volume whose guest turned one of the four on still opens for
-// the index and the gateway, and its replay too, but for fast_commit's,
-// which is refused by name. Real images made by mke2fs with the feature.
+// reads and the index, and its journal replays; a read-write open is refused
+// by name for the three the host cannot write, and goes on for fast_commit.
+// Real images made by mke2fs with the feature.
 // Needs a built pt-volfs and mke2fs: PT_VOLFS_TEST_HELPER=<path>.
 func TestAnExistingImageWithAnUnreadFeatureStillOpens(t *testing.T) {
 	helper := os.Getenv("PT_VOLFS_TEST_HELPER")
@@ -147,20 +150,30 @@ func TestAnExistingImageWithAnUnreadFeatureStillOpens(t *testing.T) {
 			}
 			fs, err := StartVolfs(ctx, VolfsOptions{Helper: helper}, fileIO{f})
 			if err != nil {
-				t.Fatalf("open for the index: %v", err)
+				t.Fatalf("open for reads and the index: %v", err)
+			}
+			if _, err := FullIndex(ctx, fs, VidOf("vc_ext4features")); err != nil {
+				t.Fatalf("index: %v", err)
 			}
 			fs.Kill()
 			fs, err = StartVolfs(ctx, VolfsOptions{Helper: helper, ReplayJournal: true}, fileIO{f})
-			if name == "fast_commit" {
-				if !errors.Is(err, ErrUnsupportedExt4) {
-					t.Fatalf("replay: %v, want ErrUnsupportedExt4", err)
-				}
-				return
-			}
 			if err != nil {
 				t.Fatalf("replay: %v", err)
 			}
-			fs.Kill()
+			if err := fs.Close(); err != nil {
+				t.Fatalf("replay: %v", err)
+			}
+			fs, err = StartVolfs(ctx, VolfsOptions{Helper: helper, RW: true}, fileIO{f})
+			if name == "fast_commit" {
+				if err != nil {
+					t.Fatalf("read-write open: %v", err)
+				}
+				fs.Kill()
+				return
+			}
+			if !errors.Is(err, ErrUnsupportedExt4) {
+				t.Fatalf("read-write open: %v, want ErrUnsupportedExt4", err)
+			}
 		})
 	}
 }

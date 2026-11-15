@@ -224,9 +224,9 @@ func StartVolfs(ctx context.Context, opts VolfsOptions, img ImageIO) (*Volfs, er
 	if helper == "" {
 		helper = DefaultHelper
 	}
-	// Refused before the helper replays anything: libext2fs opens
-	// fast_commit, and the replay would then drop its blocks. A superblock
-	// that cannot be read is an error, not an image without features.
+	// Refused before the helper writes anything (ReadWriteRefused). A
+	// superblock that cannot be read is an error, not an image without
+	// features.
 	sb := make([]byte, 1024)
 	if n, err := img.ReadAt(sb, 1024); n < len(sb) {
 		if err == nil {
@@ -234,7 +234,7 @@ func StartVolfs(ctx context.Context, opts VolfsOptions, img ImageIO) (*Volfs, er
 		}
 		return nil, fmt.Errorf("volfs: read the superblock (%d of %d bytes): %w", n, len(sb), err)
 	}
-	if err := volfsRefusal(sb, opts.ReplayJournal); err != nil {
+	if err := volfsRefusal(sb, opts.RW); err != nil {
 		log.Printf("[volfs] refused image: %v", err)
 		return nil, fmt.Errorf("volfs: %w", err)
 	}

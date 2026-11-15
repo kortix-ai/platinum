@@ -401,20 +401,24 @@ dbTest('a writer reporting ext4 features the host does not read: health names th
     expect(await recordExt4Features(deadHostId, m, { features: ['fast_commit'] })).toBe('denied');
     expect(await events()).toEqual([]);
 
-    // The three the index does not read: the volume is still ok, with a notice.
+    // A mount's first report of none, for a volume that never carried one, keeps nothing.
+    expect(await recordExt4Features(hostId, m, { features: [] })).toBe('ok');
+    expect(await events()).toEqual([]);
+
+    // The three the host cannot write: degraded, writes through the files path refused.
     expect(await recordExt4Features(hostId, m, { features: ['casefold', 'inline_data', 'encrypt'] })).toBe('ok');
     let h = (await health(v.id)).body;
-    expect(h.status).toBe('ok');
-    expect(h.reasons.map((r: any) => [r.code, r.severity])).toEqual([['ext4_index_partial', 'notice']]);
+    expect(h.status).toBe('degraded');
+    expect(h.reasons.map((r: any) => [r.code, r.severity])).toEqual([['ext4_files_api_refused', 'degraded']]);
     expect(h.reasons[0].message).toContain('inline_data, encrypt, casefold on');
     expect(h.reasons[0].ref).toMatchObject({ mount_id: m, host_id: hostId });
     expect(await recordExt4Features(hostId, m, { features: ['inline_data', 'encrypt', 'casefold'] })).toBe('ok');
     expect((await events()).length).toBe(1);
 
-    // fast_commit: the replay refuses it, so the volume is degraded and says what to do.
+    // fast_commit: a commit without a freeze can miss the last fsyncs; says what to do.
     expect(await recordExt4Features(hostId, m, { features: ['fast_commit'] })).toBe('ok');
     h = (await health(v.id)).body;
-    expect(h).toMatchObject({ status: 'degraded', reason: 'ext4_fast_commit_unsaveable' });
+    expect(h).toMatchObject({ status: 'degraded', reason: 'ext4_fast_commit_unreplayed' });
     expect(h.reasons[0].message).toContain('tune2fs -O ^fast_commit');
 
     // A node replica reports for its host only.
