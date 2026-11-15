@@ -1008,6 +1008,9 @@ func lowPrioBuildCommand(argv ...string) *exec.Cmd {
 		cmd.SysProcAttr = &syscall.SysProcAttr{}
 	}
 	cmd.SysProcAttr.Setpgid = true
+	// Never the agent's own environment: every build child runs tenant code or
+	// hands it a shell (buildenv.go). systemd-run --scope passes this on.
+	cmd.Env = buildChildEnv()
 	return cmd
 }
 

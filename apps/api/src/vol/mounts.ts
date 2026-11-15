@@ -31,6 +31,7 @@ import { newsToMount, shownJoins, shownSeq } from './staleSql';
 import { enforceShareFallback, parseShare, parseShareFallback, platformOffShareColumns, requestedShare, type ShareColumns, type ShareFallback, type ShareMode } from './nodeShare';
 import { classifyMountFailure, DERIVE_RETRY_S, holdBackoffMs, withHoldCode, type HoldDecision } from './mountHolds';
 import { nodeBootEntry, nodeShareColumns, releaseReplicasOf, type VolShareMount } from './nodeReplicas';
+import { heldUnsavedWrites, recordHostLostWrites, type LostMountRow } from './hostLostWrites';
 
 type Tx = any;
 export type MountRow = typeof volumeMounts.$inferSelect;
@@ -1590,6 +1591,16 @@ export function hostMeetsVol(host: { volV?: number | null; volConfigFingerprint?
  * volume did not resolve gets no row (volume_mounts.volume_id): the caller
  * answers it from the hold itself (serializeUnresolvedHold).
  */
+/** The fresh row shape, shared by ordinary insertion and terminal plan validation. */
+export function freshMountRow(p: PreparedMount, sandboxId: string, orgId: string, hostId: string, share: Partial<ShareColumns> = {}) {
+  return {
+    id: newMountId(), volumeId: p.vol.id, orgId, sandboxId, hostId, mountPath: p.mountPath, subPath: p.subPath,
+    readOnly: p.readOnly, generation: 1, baseCommitId: p.baseCommitId, mountedCommitId: p.commit.commitId, state: 'pending',
+    pinnedCommitId: p.pinnedCommitId ?? null, exclusive: p.exclusive === true,
+    ...(p.optional ? { required: false } : {}), ...share,
+  };
+}
+
 export async function insertMountRows(
   tx: Tx, sandboxId: string, orgId: string, hostId: string, prepared: PreparedMount[], templateId?: string | null, held: HeldMount[] = [],
   // Create only: called once after all INSERTs are queued, even for empty input.
@@ -1626,13 +1637,7 @@ export async function insertMountRows(
     } else if (p.share) {
       share = await nodeShareColumns(orgId, p.share, shareCtx, tx);
     }
-    values.push({
-      id: newMountId(), volumeId: p.vol.id, orgId, sandboxId, hostId, mountPath: p.mountPath, subPath: p.subPath,
-      readOnly: p.readOnly, generation: 1, baseCommitId: p.baseCommitId, mountedCommitId: p.commit.commitId, state: 'pending',
-      pinnedCommitId: p.pinnedCommitId ?? null, exclusive: p.exclusive === true,
-      ...(p.optional ? { required: false } : {}),
-      ...share,
-    });
+    values.push(freshMountRow(p, sandboxId, orgId, hostId, share));
   }
   // A node request this host cannot serve runs private: count it here, where
   // the share is decided. Mounts that asked to be private past the cap are
@@ -3094,12 +3099,38 @@ export const HOST_LOST_ERROR = 'its host stopped answering; the mount is lost un
  * deleted under it. If the host never returns the row stays unflushed and
  * vol_unflushed pages; if its overlays did not survive, the host reports the
  * mount lost itself.
+ *
+ * What a writable mount's last report held unsaved (its dirty bytes and the
+ * age of its oldest unsaved write) is recorded before anything overwrites it
+ * (hostLostWrites.ts): under the commit durability those writes may have been
+ * fsync-acknowledged, and the takeover that follows starts at the last commit.
  */
 export async function markHostMountsLost(hostId: string): Promise<number> {
-  const rows = await db.update(volumeMounts).set({ state: 'lost', error: HOST_LOST_ERROR, updatedAt: new Date() })
-    .where(and(eq(volumeMounts.hostId, hostId), isNull(volumeMounts.unmountedAt),
-      inArray(volumeMounts.state, [...HOST_LOSABLE_STATES])))
-    .returning({ id: volumeMounts.id });
+  // One transaction: a record that fails leaves the rows as they were, and
+  // the next reaper pass marks them (and records them) again.
+  const rows = await db.transaction(async (tx: any) => {
+    const got = await tx.execute(sql`
+      WITH prev AS MATERIALIZED (
+        SELECT id, state FROM volume_mounts
+         WHERE host_id = ${hostId} AND unmounted_at IS NULL
+           AND state IN (${sql.join(HOST_LOSABLE_STATES.map((s) => sql`${s}`), sql`, `)})
+         ORDER BY id FOR NO KEY UPDATE)
+      UPDATE volume_mounts m SET state = 'lost', error = ${HOST_LOST_ERROR}, updated_at = now()
+        FROM prev WHERE m.id = prev.id
+      RETURNING m.id, m.volume_id AS "volumeId", m.sandbox_id AS "sandboxId", m.mount_path AS "mountPath", m.generation,
+                m.read_only AS "readOnly", prev.state AS "prevState", m.opened_durability AS "openedDurability",
+                m.dirty_bytes AS "dirtyBytes", m.unsaved_since AS "unsavedSince", m.last_commit_id AS "lastCommitId",
+                m.last_commit_at AS "lastCommitAt"`) as any[];
+    const lost: LostMountRow[] = got.map((r) => ({
+      ...r, generation: Number(r.generation), dirtyBytes: Number(r.dirtyBytes ?? 0), readOnly: r.readOnly === true,
+      unsavedSince: r.unsavedSince ? new Date(r.unsavedSince) : null, lastCommitAt: r.lastCommitAt ? new Date(r.lastCommitAt) : null,
+    }));
+    if (lost.some(heldUnsavedWrites)) {
+      const [h] = await tx.execute(sql`SELECT last_heartbeat FROM hosts WHERE id = ${hostId}`) as any[];
+      await recordHostLostWrites(hostId, h?.last_heartbeat ? new Date(h.last_heartbeat) : null, lost, tx);
+    }
+    return lost;
+  });
   for (const r of rows) notifyVol(mountKey(r.id));
   return rows.length;
 }

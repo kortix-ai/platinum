@@ -22,6 +22,7 @@
     "webhooks",
     "billing",
     "audit",
+    "secrets",
     "api-keys",
     "---Inference---",
     "inference",

@@ -73,6 +73,16 @@ function sbxDomainValue(): string {
   return _sbxDomain;
 }
 /** Test-only: drop the memo so a suite can set the env and re-read it. */
+// A streamed response body is aborted with a one-line string, not the Error: Bun.serve prints a
+// body stream's error itself (its error() handler is not called), and an Error prints with a source
+// excerpt, nine log lines per truncated response (prod 2026-11-15: 24 in 6 h at
+// sandboxProxy.ts:1575, each a block of code lines in Better Stack). The client sees the same abort
+// (ECONNRESET) either way.
+export function bodyAbortReason(tag: string, reason: unknown, upstream: string): string {
+  const why = reason instanceof Error ? reason.message : String(reason);
+  return `[${tag}] response body aborted: ${why.replace(/\s+/g, ' ').slice(0, 200)} (upstream ${upstream})`;
+}
+
 export function __resetSbxDomainForTests(): void { _sbxDomain = null; }
 
 // Where each sandbox host's edge-proxy lives: PT_EDGE_PORT, default :80
@@ -352,7 +362,20 @@ function routeUnavailable(err: unknown): Response {
   });
 }
 
+/**
+ * A preview host's id is a sandbox id without its `sbx_`: a ULID (26 Crockford
+ * base32 characters; every id minted is `sbx_${ulid()}`, and Dev's 141,516 rows
+ * since 2026-07-11 all match). Preview hosts take no credential and the
+ * pre-auth gate skips them, so every other shape was a three-table lookup per
+ * request with a 1 s miss cache: a free way to keep the shared pool busy.
+ */
+const SANDBOX_SHORT_ID = /^[0-9a-hjkmnp-tv-z]{26}$/i;
+export function isSandboxShortId(shortId: string): boolean {
+  return SANDBOX_SHORT_ID.test(shortId);
+}
+
 async function lookupRoute(shortId: string, opts: { fresh?: boolean } = {}): Promise<RouteRow | null> {
+  if (!isSandboxShortId(shortId)) return null;
   const now = Date.now();
   const c = routeCache.get(shortId);
   if (c && c.until > now && !opts.fresh) return c.row;
@@ -597,7 +620,7 @@ export async function resolveSandboxWebSocketUpgrade(req: Request): Promise<
   if (!route)          return { kind: 'response', response: notFound(appHost ? 'no-such-app' : 'no-such-sandbox') };
   if (!route.publicIp) return { kind: 'response', response: notFound('sandbox-not-placed-on-a-host-yet', 503) };
 
-  const denial = await previewRevocationDenial(req, !!appHost || route.exposures[String(parsed!.port)]?.public === true);
+  const denial = await previewRevocationDenial(req, !!appHost || route.exposures[String(parsed!.port)]?.public === true, route.sbxId);
   if (denial) return { kind: 'response', response: denial };
 
   // Judge a private port's token BEFORE the 101. The edge judges it too, but by
@@ -896,7 +919,7 @@ export async function proxySandboxRequest(req: Request, signal?: AbortSignal, su
   marks.route = performance.now();
   if (!route)             return notFound(appHost ? 'no-such-app' : 'no-such-sandbox');
   if (!route.publicIp)    return notFound('sandbox-not-placed-on-a-host-yet', 503);
-  const denial = await previewRevocationDenial(req, !!appHost || route.exposures[String(parsed!.port)]?.public === true);
+  const denial = await previewRevocationDenial(req, !!appHost || route.exposures[String(parsed!.port)]?.public === true, route.sbxId);
   marks.denial = performance.now();
   if (denial) return denial;
   // The route lookups above hit Postgres before we dial. A client that gave
@@ -1235,7 +1258,7 @@ export function forwardOverTcp(opts: {
     const errorBody = (reason: unknown) => {
       if (body !== 'open') return;
       body = 'settled';
-      try { controller!.error(reason); } catch {}
+      try { controller!.error(bodyAbortReason('proxy', reason, `${hostname}:${port}`)); } catch {}
       finishForward(true);
     };
     // Every terminal failure: settle whatever exists, then drop the socket.

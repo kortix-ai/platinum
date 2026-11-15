@@ -708,7 +708,7 @@ def journey(c, tag):
         rb = r.body if isinstance(r.body, dict) else {}
         out["refusals"].append({"code": r.code, "ms": round(r.ms), "machine_code": rb.get("code"),
                                 "why": str(rb.get("error"))[:80],
-                                "excluded": sorted({x.get("reason", "?") for x in (rb.get("excluded_hosts") or [])})})
+                                "resource": rb.get("resource")})
         if r.code not in (429, 503) or time.time() > end:
             out["errors"].append(f"create {r.code}: {str(r.body)[:120]}")
             return out

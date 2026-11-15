@@ -39,7 +39,8 @@ import { deleteTailOptions, deleteTerminalTail } from '../billingDeleteTail';
 import { createAuditTail, deleteAuditTail, audit as writeAudit, auditRaw, ctxActor, type AuditRow } from '../audit';
 import { desc, inArray, isNull, ne, or, getTableColumns, is } from 'drizzle-orm';
 import { PgDatabase } from 'drizzle-orm/pg-core';
-import { mintHmacToken } from '../hmac';
+import { mintHmacToken, previewTokenSecret } from '../hmac';
+import { previewTokenSignedFor } from '../../../edge/src/previewToken';
 import { execInvm, statFile, listDir, deletePath, mkdir, readFileStream, writeFile, writeFileStream, probeReadinessInvm, WriteTooLargeForTransport, maxWriteFilePayloadBytes, hostHeartbeating, primeReadinessProxy } from '../invmAgent';
 import { retryWhileHostAgentRestarts, isConnectionRefused, isConnectionReset, RESTART_RETRY_BUDGET_MS, RESTART_RETRY_DELAY_MS } from '../hostAgentRestartRetry';
 import {
@@ -101,13 +102,14 @@ import { lookupTemplate } from '../templateLookup';
 import { lookupFreshTemplate, hasFreshTemplateObservation } from '../templateLookup';
 import { consumeSandboxCreateOpening } from '../sandboxCreateOpening';
 import { snapshotRefusal } from '../snapshotRefusal';
+import { countUserSnapshots, snapshotLimitRefusal, SnapshotLimitError } from '../snapshotLimits';
 import { requiredCapability, runtimeRefusal, createCapabilityRefusal } from '../runtimeGate';
 import { resolveLogSource, parseTailQuery, tailArgv, parseLogTail, MAX_TAIL, LOG_MISSING_EXIT } from '../sandboxLogs';
-import { EnvKeyError, envArgv, envUnsetKeys, nextEnvUnset } from '../sandboxEnvExec';
+import { EnvKeyError, envArgv, envUnsetKeys, nextEnvUnset, ENV_KEY_RE } from '../sandboxEnvExec';
 import { regionKeys, isPublicRegion, isKnownDatacenter, normalizeToPublicRegion, publicRegionForDatacenter, apiOriginForRegion, landingRegionFor } from '../regions';
 import { previewHostname, previewRegionLabel } from '../previewHost';
 import { PT_REGION } from '../cpRegion';
-import { exposeReqSchema, pickTcpPublicPort, tcpPublicPortRange, tcpAllocationState, tcpExposuresPerOrg, TCP_EXPOSURES_PER_SANDBOX, TcpPortsExhausted, TcpExposureLimit } from '../tcpExpose';
+import { exposeReqSchema, pickTcpPublicPort, tcpPublicPortRange, tcpAllocationState, tcpExposuresPerOrg, TCP_EXPOSURES_PER_SANDBOX, TcpPortsExhausted, TcpExposureLimit, EXPOSURES_PER_SANDBOX, ExposureLimit } from '../tcpExpose';
 import { refreshTcpIngress } from '../tcpIngress';
 import { servedHere, forwardCreateToRegion, PROXY_HEADER } from '../crossRegionProxy';
 import { residencyFor, requestResidency, FAILED_RETRY_MS } from '../templateResidency';
@@ -118,11 +120,12 @@ import { sandboxListPeers, regionalSandboxPages, mergeRows } from '../regionFano
 import { regionalCreate } from '../regionalCreate';
 import { directoryMatters, volumeInOtherRegion } from '../vol/directory';
 import { resolveVolume } from '../vol/service';
-import { scopedSandboxIds, confinementRoots, confinedCopyParent } from '../sandboxScope';
+import { scopedSandboxIds, confinementRoots, confinedCopyParent, inScope } from '../sandboxScope';
 import { sweepFailedSandboxes } from '../sweepFailed';
 import { isGuestIpConflict } from '../buildRetry';
 import { scheduleAvoidingGuestIp } from '../guestIpPlacement';
 import { workerFleetHost, roomiestCellHost } from '../workerFleetHost';
+import { recreateCell, CELL_RECREATABLE_STATES, type CellRecreateSource } from '../cellRecreate';
 
 // The re-place lifecycle paths (start / clone / fork) all use the same atomic
 // fail-closed reserveCapacity() that cold-boot uses — 503 rather than physically
@@ -153,6 +156,7 @@ import { publicRestartFields, requestRestart, RestartRefused } from '../boxResta
 import { parseScratchCreate, insertScratchRow, ScratchError, withScratchDisks, scratchDiskFor, scratchReserveGb, scratchDisksFromRows } from '../scratchDisk';
 import { VOLUME_ID_RE, VolPathError } from '../vol/paths';
 import { writeCreateMounts, type CreateMounts } from '../vol/createMounts';
+import { terminalCreateMountPlan, writeTerminalCreateMounts } from '../vol/terminalCreateMounts';
 import { platformOffShareColumns } from '../vol/nodeShare';
 import { settleBootImages, hostMeetsVol, privateMountRefusal, mayWriteVolumes, mountScopeAllowed, mountsBlockingMemoryClone, mountPlacement, mountsHomeElsewhere, resolveMountVolumes, openingVolumeAffinity, type ResolvedVolumes, parseSandboxVolumes, sandboxMountPlacement, prepareMountSet, sandboxMounts, sandboxMountsQuery, serializeNamedMountRows, templateVolumeSupport, volumeSupportFromCaps, volumeAffinityHosts, holdFor, isOptionalSpec, serializeUnresolvedHold, type HeldMount, type MountSpec, type PreparedMount } from '../vol/mounts';
 // proveBackupObject lives in s3.ts, not here: api/admin.ts's orphan-adopt path
@@ -178,7 +182,7 @@ import type { AuthCtx } from '../auth';
 import { claimAndEnqueueSandboxStop } from '../sandboxStopAdmission';
 import { claimAndEnqueueSandboxArchive, ROOT_VOLUME_ARCHIVED } from '../sandboxArchiveAdmission';
 import { COLD_FALLBACK_KEY } from '../restoreColdFallback';
-import { specSteps } from './templateSpecSteps';
+import { specSteps, templateCmd } from './templateSpecSteps';
 import { createPhaseClock } from '../createPhaseClock';
 import { recordCreateTiming } from '../createTimingLog';
 import {
@@ -199,8 +203,9 @@ import {
 const ImageSpecZ = z.object({
   base_image:      z.string().min(1).max(256),
   steps:           specSteps.default([]),
-  entrypoint:      z.string().optional(),
-  ready_cmd:       z.string().optional(),
+  // Same 16 KiB bound as the template routes (templateSpecSteps.ts).
+  entrypoint:      templateCmd.optional(),
+  ready_cmd:       templateCmd.optional(),
   default_cpu:     z.number().int().min(1).max(16).optional(),
   default_ram_mb:  z.number().int().min(128).max(32768).optional(),
   default_disk_gb: z.number().int().min(1).max(100).optional(),
@@ -568,6 +573,42 @@ const sbxNameSchema = z.string().trim().min(1).max(SBX_NAME_MAX).regex(SBX_NAME_
 const SandboxEnvPatchBody = z.object({
   env: z.record(z.string(), z.string().nullable()),
 });
+
+/** Most keys one PATCH /:id/env names. A real patch names a handful. */
+export const ENV_PATCH_MAX_KEYS = 1024;
+/** Keys the PATCH /:id/env log line names before it says "+N more". */
+const ENV_PATCH_LOG_KEYS = 64;
+
+/**
+ * Why a PATCH /:id/env body is refused before the row is touched, or null.
+ * A key that is SET must be a name env(1) and the guest can carry
+ * (ENV_KEY_RE): a stored key outside it makes every later /exec and /run-code
+ * of the sandbox a 400 (envArgv). A REMOVED (null) key is judged against the
+ * stored env instead (envPatchUnknownRemovals), so a box that already holds
+ * such a key from create can still drop it.
+ */
+export function envPatchRefusal(env: Record<string, string | null>): string | null {
+  const keys = Object.keys(env);
+  if (keys.length > ENV_PATCH_MAX_KEYS) return `env names ${keys.length} keys; one PATCH takes at most ${ENV_PATCH_MAX_KEYS}`;
+  const bad = keys.find((k) => env[k] !== null && !ENV_KEY_RE.test(k));
+  return bad === undefined ? null : `invalid env var key ${JSON.stringify(bad.slice(0, 64))}: letters, digits and _ only, not starting with a digit`;
+}
+
+/** The null (remove) keys of a patch that are neither valid names nor stored: refused. */
+export function envPatchUnknownRemovals(current: Record<string, string>, env: Record<string, string | null>): string[] {
+  return Object.keys(env).filter((k) => env[k] === null && !ENV_KEY_RE.test(k) && !Object.hasOwn(current, k));
+}
+
+/** POST /:id/ssh-keys: at most this many keys, each 1..SSH_KEY_MAX_CHARS chars. */
+export const SSH_KEYS_MAX = 64;
+export const SSH_KEY_MAX_CHARS = 16 * 1024;
+
+/** Why a POST /:id/ssh-keys `keys` array is refused, or null. */
+export function sshKeysRefusal(keys: unknown[]): string | null {
+  if (keys.length > SSH_KEYS_MAX) return `keys[] holds ${keys.length} keys; at most ${SSH_KEYS_MAX}`;
+  const i = keys.findIndex((k) => typeof k !== 'string' || k.length < 1 || k.length > SSH_KEY_MAX_CHARS);
+  return i === -1 ? null : `keys[${i}] must be a string of 1 to ${SSH_KEY_MAX_CHARS} characters`;
+}
 
 /**
  * Ceiling on the RESULT of a patch, not on the patch itself — otherwise a
@@ -1970,12 +2011,12 @@ const ROOT_GROW_WAIT_MS = 45_000;
  */
 async function growRootDiskLive(c: any, auth: AuthCtx, sbx: SandboxRow, newDisk: number) {
   const id = sbx.id;
-  const meta = (sbx.metadata ?? {}) as any;
-  if (meta?.diskGrow?.unsupported) {
-    return err(c, 409, 'disk_grow_unsupported', `this sandbox cannot grow its disk while running (${meta.diskGrow.unsupported})`);
+  const { growRunningDisk, hostGrowsRootDisks, growWaitsForStart, GROW_UNSUPPORTED, liveGrowRefusal } = await import('../diskGrow');
+  const refused = liveGrowRefusal(sbx.metadata);
+  if (refused) {
+    return err(c, 409, 'disk_grow_unsupported', `this sandbox cannot grow its disk while running (${refused})`);
   }
   const { hostMetadataOf } = await import('../liveResize');
-  const { growRunningDisk, hostGrowsRootDisks, growWaitsForStart, GROW_UNSUPPORTED } = await import('../diskGrow');
   if (!sbx.hostId || !hostGrowsRootDisks(await hostMetadataOf(sbx.hostId))) {
     return err(c, 409, 'sandbox_not_resizable',
       "this box's host cannot grow a root disk live yet; resize it while it is stopped (the disk grows at its next start)",
@@ -2319,6 +2360,10 @@ async function exposePorts(
       const [h] = await tx.execute(sqlExpr`SELECT h.public_ip AS public_ip FROM sandboxes s JOIN hosts h ON h.id = s.host_id WHERE s.id = ${sbxId}`) as unknown as Array<{ public_ip: string | null }>;
       return (hostIp = h?.public_ip ?? null);
     };
+    const adding = new Set(reqs.map((r) => String(r.port)).filter((p) => !(p in meta.exposures)));
+    if (adding.size > 0 && Object.keys(meta.exposures).length + adding.size > EXPOSURES_PER_SANDBOX) {
+      throw new ExposureLimit(`a sandbox can hold at most ${EXPOSURES_PER_SANDBOX} exposed ports`);
+    }
     for (const req of reqs) {
       ports.add(req.port);
       const prev = meta.exposures[String(req.port)] ?? {};
@@ -2907,11 +2952,19 @@ export function liveUtil(sbx: any): {
 // Fresh owner/state/address guard for file and SSH routes. These callers never
 // consume metadata, environment or lifecycle fields; do not load/decode them.
 // Keep the activity bump and immediate state/deletion checks, not the exec cache.
-async function loadRunning(c: any): Promise<RunningSandboxRow | Response> {
+//
+// `meter: 'file_read'` (GET /files/stat, list, find, grep, watch) also charges
+// the per-sandbox file-read bucket (sbxFileReadFlood) once ownership is proven,
+// so a caller can only spend the budget of a sandbox it can see.
+async function loadRunning(c: any, meter?: 'file_read'): Promise<RunningSandboxRow | Response> {
   const sbx = await sandboxRunningRowById(c.get('auth'), c.req.param('id'));
   if (!sbx || sbx.deletedAt) return err(c, 404, 'sandbox_not_found', 'sandbox not found');
   if (sbx.state !== 'running') return c.json({ error: 'sandbox not running', code: 'sandbox_not_running', state: sbx.state }, 409);
   if (!sbx.internalIp) return c.json({ error: 'sandbox has no internal ip' }, 409);
+  if (meter === 'file_read' && sbxFileReadFlood(sbx.id, c.get('auth'))) {
+    await brakeShed('ratelimit');
+    return sbxRpcRefusal(c, 'file read');
+  }
   bumpActivity(sbx.id);
   return sbx;
 }
@@ -3083,6 +3136,19 @@ export function execFlood(id: string, auth: AuthCtx): boolean {
   const rate = sbxRpcRatePerS();
   if (rate <= 0) return false;
   return !rateAllow(`exec:${id}`, rate, sbxRpcBurst());
+}
+
+// The same guard for the guest file READ routes (GET /files/stat, list, find,
+// grep and every poll of /files/watch). Each is a guest RPC through the shared
+// host-agent like /exec, and they used to skip every limiter. Same knobs
+// (PT_SBX_RPC_RATE / PT_SBX_RPC_BURST: 50/s, burst 100), its OWN bucket
+// (`sbxfile:<id>`): a process's stdin traffic must not starve the file browser,
+// which lists once per navigation, nor a list storm a terminal's stdin.
+export function sbxFileReadFlood(id: string, auth: AuthCtx): boolean {
+  if (auth.role === 'admin') return false;
+  const rate = sbxRpcRatePerS();
+  if (rate <= 0) return false;
+  return !rateAllow(`sbxfile:${id}`, rate, sbxRpcBurst());
 }
 
 // The one refusal body every execFlood site answers with: a code SDKs can switch
@@ -3362,6 +3428,30 @@ async function putSandboxFile(c: any, atomic: boolean): Promise<Response> {
     if (upload) await upload.cancel().catch(() => {});
     await spool?.dispose();
   }
+}
+
+/** Longest token POST /:id/expose/revoke takes. A minted token is ~135 chars. */
+export const REVOKE_TOKEN_MAX_CHARS = 512;
+
+/**
+ * What POST /:id/expose/revoke may do with a token whose payload names `sandboxId`:
+ *   'revoke'  signed by this CP for this sandbox and unexpired: store it
+ *   'expired' signed for this sandbox but past its expiry: already refused by
+ *             every verifier, nothing to store
+ *   'invalid' anything else (a non-canonical spelling, a bad or foreign
+ *             signature, no usable expiry, or no secret to check with)
+ * Both checks are the edge's own previewTokenSignedFor, so the CP stores
+ * exactly the tokens the edge would otherwise serve.
+ */
+export async function revokeTokenVerdict(
+  token: string, secret: string | null, sandboxId: string, nowSec: number = Math.floor(Date.now() / 1000),
+): Promise<'revoke' | 'expired' | 'invalid'> {
+  if (!secret) return 'invalid';
+  if (await previewTokenSignedFor(token, secret, sandboxId, nowSec)) return 'revoke';
+  // Signature, sandbox and a finite expiry, at any time: true here means the
+  // only thing that failed above was the clock.
+  if (await previewTokenSignedFor(token, secret, sandboxId, -Infinity)) return 'expired';
+  return 'invalid';
 }
 
 type SandboxRouteVars = { auth: AuthCtx; rootVolumeGrant?: string; volumeGrants?: string[] };
@@ -4436,6 +4526,15 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     // another sandbox (scratch_from, a fork) prefers that sandbox's host, the
     // only place its file can be copied from.
     timing.mark('p_mounts');
+    // A `sandbox:<id>` key reaches only its sandbox and its children (the
+    // parent_id rule above); scratch_from must not reach past that, or code in
+    // a box could copy any org sandbox's scratch disk into a child and read it.
+    if (raw.scratch_from && keyRoots.length && !(await inScope(String(raw.scratch_from), keyRoots))) {
+      return c.json({
+        error: `this API key is scoped to sandbox ${keyRoots.join(', ')} — scratch_from must be that sandbox or one of its children`,
+        code: 'sandbox_out_of_scope',
+      }, 403);
+    }
     let scratchReq: Awaited<ReturnType<typeof parseScratchCreate>> = null;
     try { scratchReq = await parseScratchCreate(auth.orgId, raw); }
     catch (e: any) {
@@ -4607,6 +4706,8 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     // Set once a spawn transaction has begun; see the finally.
     let spawnTxBegan = false;
     let plainIdentityAttempt = false;
+    let optimisticMounts = true;
+    let optimisticMountAttempt = false;
     let keyOnlyTransaction = false;
     let gateRefusal: Response | null = null;
     let gateError: { error: unknown } | null = null;
@@ -4737,6 +4838,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       keyOnlyTransaction = false;
       spawnTxBegan = true;
       plainIdentityAttempt = false;
+      optimisticMountAttempt = false;
       let tm: CreateMounts = { prepared: preparedMounts, held: heldMounts };
       cm = tm;
       // The placed host's row and the name-collision check are independent, so
@@ -5041,6 +5143,10 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
         return;
       }
       const sbxId = `sbx_${ulid()}`;
+      const terminalMountPlan = terminalGates && terminalPrivateMounts && optimisticMounts
+        ? terminalCreateMountPlan(sbxId, auth.orgId, placement.hostId, preparedMounts) : null;
+      optimisticMountAttempt = !!terminalMountPlan;
+      let pendingTerminalMounts: Promise<void> | null = null;
 
       // Name uniqueness pre-check. The per-org advisory lock above (non-admins)
       // serializes same-org spawns, so this read-then-insert can't race within
@@ -5397,7 +5503,10 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       if (preparedMounts.length || heldMounts.some((h) => h.vol)) {
         // Short lock_timeout, optional mounts isolated (vol/createMounts.ts); per attempt.
         const passAt = spawnAt ? performance.now() - spawnAt.t0 : null;
-        tm = await writeCreateMounts(tx, sbxId, auth.orgId, placement.hostId, preparedMounts, tpl.id, heldMounts, mayWriteVolumes(auth));
+        if (terminalMountPlan) {
+          pendingTerminalMounts = writeTerminalCreateMounts(tx, terminalMountPlan);
+          pendingTerminalMounts.catch(() => {});
+        } else tm = await writeCreateMounts(tx, sbxId, auth.orgId, placement.hostId, preparedMounts, tpl.id, heldMounts, mayWriteVolumes(auth));
         cm = tm;
         if (tm.ms) {
           timing.charge('wm_insert', tm.ms.insert); timing.charge('wm_writer', tm.ms.writer);
@@ -5415,9 +5524,9 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
         // Also on a snapshot/read/check failure before the mount pass finishes:
         // no row query outlives its transaction callback, and the first row
         // failure remains authoritative rather than a later 25P02.
-        if (pendingMountRows) await pendingMountRows;
+        if (pendingMountRows && !terminalMountPlan) await pendingMountRows;
       }
-      if (terminalGates && terminalPrivateMounts) {
+      if (terminalGates && terminalPrivateMounts && !terminalMountPlan) {
         // Mount SQL above used the transaction-local host expression. Its pass
         // (including optional-savepoint recovery) and every row reply are now
         // joined, so RETURNING is already in hand, without another read flight.
@@ -5531,6 +5640,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
               // holds it, and starts empty otherwise.
               ...(scratchReq?.from ? { scratch: { sizeGb: scratchReq.sizeGb, from: scratchReq.from } } : {}) },
         createBootSnapshot: tm.bootSnapshot,
+        ...(terminalMountPlan ? { terminalMountPlan } : {}),
         replayKnown: { metadata: sbxMetadata, hasLiveSecrets: attachSet.length > 0,
           hasVolMounts: tm.prepared.length > 0, secretPolicyV: hostRow?.secretPolicyV ?? null },
         // Breaks the enqueue's wait (below, before 'writes') into its reads.
@@ -5545,6 +5655,8 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       enqueueWrite.catch(() => {}); // observed below, even on a row failure
       try {
         if (pendingSpawnWrites) { await pendingSpawnWrites; timing.mark('w_pending'); }
+        if (pendingMountRows && terminalMountPlan) await pendingMountRows;
+        if (pendingTerminalMounts) await pendingTerminalMounts;
       } catch (e) {
         // A failed row aborts the transaction; wait for the terminal batch's
         // failure too before its connection is released or the body is retried.
@@ -5566,6 +5678,11 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       }
     }));
     }, { alsoRetry: (e) => {
+      // A server SQLSTATE plus the completed transaction rejection proves a
+      // whole rollback. Never retry a lost COMMIT acknowledgement here.
+      if (optimisticMountAttempt && (e?.code === 'PTA05' || e?.code === '55P03')) {
+        optimisticMounts = false; early = undefined; return true;
+      }
       if (terminalGates && (e?.code === 'PTA01' || e?.code === 'PTA04')) {
         terminalGates = false; early = undefined; inflightGated = false; return true;
       }
@@ -5799,10 +5916,14 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     }
 
     if (outcome.kind === 'no_capacity') {
-      // Say which ready hosts were skipped and why. "no capacity" is the same
-      // answer whether the fleet is full or a healthy host is cordoned, and the
-      // second case sends an operator looking for a resource problem that does
-      // not exist. Best-effort; a diagnostic failure preserves the 503.
+      // Record which ready hosts were skipped and why. "no capacity" is the
+      // same answer whether the fleet is full or a healthy host is cordoned,
+      // and the second case sends an operator looking for a resource problem
+      // that does not exist. Best-effort; a diagnostic failure preserves the
+      // 503. The per-host list goes to the audit record (the admin capacity
+      // view reads it there), never to the caller: it names hosts and carries
+      // their allocation counters, i.e. every tenant's aggregate usage. The
+      // caller gets `resource`, the one answer derived from it.
       const excluded = await placementExclusions(effectiveRegion, db, {
         cpu: body.cpu, ramMb: body.ram_mb, diskGb: placeDiskGb, gpus: body.gpus,
         pinnedHostId: outcome.pinnedHostId,
@@ -5836,7 +5957,6 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
         // pool is full", not as "the fleet is full".
         ...(reqPool ? { pool: reqPool, pool_fallback: reqPoolFallback } : {}),
         ...(mountNeeds.minVolV ? { requires_volume_host: true, ...(mountNeeds.minVolChunkV ? { requires_vol_chunk_v: mountNeeds.minVolChunkV } : {}) } : {}),
-        ...(excluded.length ? { excluded_hosts: excluded } : {}),
       }, 503);
     }
 
@@ -5928,6 +6048,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
         // caller retry POST /:id/expose rather than 500 a successful create.
         if (e instanceof TcpPortsExhausted) return err(c, 503, 'tcp_ports_exhausted', `${e.message}; sandbox ${sbxId} was created without its exposures`, { sandbox_id: sbxId });
         if (e instanceof TcpExposureLimit) return err(c, 409, 'tcp_exposure_limit', `${e.message}; sandbox ${sbxId} was created without its exposures`, { sandbox_id: sbxId });
+        if (e instanceof ExposureLimit) return err(c, 409, 'exposure_limit', `${e.message}; sandbox ${sbxId} was created without its exposures`, { sandbox_id: sbxId });
         throw e;
       }
       if (exposed.some((x) => x.protocol === 'tcp')) refreshTcpIngress();
@@ -6362,6 +6483,8 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
         400,
       );
     }
+    const envRefused = envPatchRefusal(body.env);
+    if (envRefused) return c.json({ error: 'invalid body', code: 'invalid_env', detail: envRefused }, 400);
 
     // Parse the body before locking: a slow client must not pin a database row.
     // Read, validate and merge the current values under the same row lock so
@@ -6373,7 +6496,18 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
         state: sandboxes.state, deletedAt: sandboxes.deletedAt,
       }).from(sandboxes).where(and(eq(sandboxes.id, id), orgScope(auth, sandboxes))).limit(1).for('update');
       if (!current || current.deletedAt) return err(c, 404, 'sandbox_not_found', 'sandbox not found');
-      const next = mergeSandboxEnv(current.envVars ?? {}, body.env);
+      const stored = current.envVars ?? {};
+      const unknownRemovals = envPatchUnknownRemovals(stored, body.env);
+      if (unknownRemovals.length) {
+        return c.json({
+          error: 'invalid body', code: 'invalid_env',
+          detail: `invalid env var key ${JSON.stringify(unknownRemovals[0].slice(0, 64))}: letters, digits and _ only, not starting with a digit`,
+        }, 400);
+      }
+      // What this patch really removes: a null for a key the sandbox does not
+      // hold changes nothing, and is not logged or audited as a removal.
+      const removedKeys = Object.keys(body.env).filter((k) => body.env[k] === null && Object.hasOwn(stored, k)).sort();
+      const next = mergeSandboxEnv(stored, body.env);
 
       // Keep the create-time gates on the complete, currently stored result.
       const trustEnvConflicts = secretTrustEnvConflicts(next);
@@ -6426,18 +6560,18 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
           ? sqlExpr`jsonb_set(coalesce(${sandboxes.metadata}, '{}'::jsonb), '{envUnset}', ${JSON.stringify(unset)}::jsonb)`
           : sqlExpr`coalesce(${sandboxes.metadata}, '{}'::jsonb) - 'envUnset'`,
       }).where(eq(sandboxes.id, id));
-      return { envKeys: Object.keys(next).sort(), state: current.state };
+      return { envKeys: Object.keys(next).sort(), state: current.state, removedKeys };
     });
     if (updated instanceof Response) return updated;
     // This node's row and env caches drop now; every other control plane sees the
     // trigger's env_version bump on its next row read (at most CACHE_TTL_MS).
     invalidateSbx(id);
-    console.log(`[env] sandbox ${id} envVars patched by ${auth?.orgId ?? 'unknown'}: ${Object.keys(body.env).sort().join(',')}`);
+    const setKeys = Object.keys(body.env).filter((k) => body.env[k] !== null).sort();
+    const changed = [...setKeys, ...updated.removedKeys].sort();
+    const shown = changed.slice(0, ENV_PATCH_LOG_KEYS).map((k) => k.slice(0, 64)).join(',');
+    console.log(`[env] sandbox ${id} envVars patched by ${auth?.orgId ?? 'unknown'}: ${shown}${changed.length > ENV_PATCH_LOG_KEYS ? ` (+${changed.length - ENV_PATCH_LOG_KEYS} more)` : ''}`);
     // Keys only, never values: this column holds credentials.
-    await audit(auth, 'sandbox.env_update', id, c, {
-      set: Object.keys(body.env).filter((k) => body.env[k] !== null).sort(),
-      removed: Object.keys(body.env).filter((k) => body.env[k] === null).sort(),
-    });
+    await audit(auth, 'sandbox.env_update', id, c, { set: setKeys, removed: updated.removedKeys });
 
     // Never echo values back — this column holds credentials. Keys only, the
     // same shape `withPublicRegion` already exposes as `env_var_keys`.
@@ -7362,7 +7496,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
   // is the point: an atomic request can never be answered by a non-atomic write.
   .put('/:id/files/atomic', drainBeforeRefusal((c) => putSandboxFile(c, true)))
   .get('/:id/files/stat', async (c) => {
-    const sbx = await loadRunning(c);
+    const sbx = await loadRunning(c, 'file_read');
     if (sbx instanceof Response) return sbx;
     const path = c.req.query('path');
     if (!path) return c.json({ error: 'path required' }, 400);
@@ -7381,7 +7515,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     return c.json({ ...r, size: r.size ?? 0, mode: r.mode ?? 0, is_dir: r.is_dir ?? false, mtime: r.mtime ?? 0 });
   })
   .get('/:id/files/list', async (c) => {
-    const sbx = await loadRunning(c);
+    const sbx = await loadRunning(c, 'file_read');
     if (sbx instanceof Response) return sbx;
     let path: string;
     try { path = sanitiseGuestPath(c.req.query('path'), '/'); }
@@ -7421,7 +7555,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
   // Search files under a path. Shell-wraps `find`; the
   // pattern is whatever `find -name` accepts.
   .get('/:id/files/find', async (c) => {
-    const sbx = await loadRunning(c);
+    const sbx = await loadRunning(c, 'file_read');
     if (sbx instanceof Response) return sbx;
     let path: string;
     try { path = sanitiseGuestPath(c.req.query('path'), '/'); }
@@ -7439,7 +7573,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
   // matching the /files/replace contract (sed -E) and what the MCP search tool
   // advertises to callers. busybox grep and GNU grep both accept -E.
   .get('/:id/files/grep', async (c) => {
-    const sbx = await loadRunning(c);
+    const sbx = await loadRunning(c, 'file_read');
     if (sbx instanceof Response) return sbx;
     let path: string;
     try { path = sanitiseGuestPath(c.req.query('path'), '/'); }
@@ -7489,7 +7623,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
   // by default): every interval_ms we exec `find -newer <ref>` against a stamp
   // file and emit one SSE message per modified path. E2B parity (watchDir).
   .get('/:id/files/watch', async (c) => {
-    const sbx = await loadRunning(c);
+    const sbx = await loadRunning(c, 'file_read');
     if (sbx instanceof Response) return sbx;
     let path: string;
     try { path = sanitiseGuestPath(c.req.query('path'), '/workspace'); }
@@ -7497,6 +7631,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     const intervalMs = Math.max(500, Math.min(parseInt(c.req.query('interval_ms') ?? '1000') || 1000, 10000));
     const maxSeconds = Math.max(5, Math.min(parseInt(c.req.query('max_seconds') ?? '300') || 300, 3600));
     const ref = `/tmp/.aec-watch-${Math.random().toString(36).slice(2, 10)}`;
+    const watchAuth: AuthCtx = c.get('auth');
     const { streamSSE } = await import('hono/streaming');
     return streamSSE(c, async (stream) => {
       // Touch the baseline timestamp file so subsequent -newer compares are
@@ -7520,6 +7655,14 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       let aborted = false;
       stream.onAbort(() => { aborted = true; });
       while (!aborted && Date.now() < deadline) {
+        // Opening the stream was one admission, not a lifetime pass: every poll
+        // is a guest RPC and draws on the same file-read bucket as one GET
+        // /files/list (a single watch polls at most 2/s against 50/s). Refused,
+        // the stream says why and ends; the client reconnects when it wants.
+        if (sbxFileReadFlood(sbx.id, watchAuth)) {
+          await stream.writeSSE({ event: 'error', id: String(++id), data: 'file read rate limit exceeded for this sandbox; watch ended, reconnect to resume' }).catch(() => {});
+          break;
+        }
         // One poll (filesWatch.ts): the next watermark is taken before the
         // scan, so a write that lands while find runs is never lost.
         // CAUTION: do NOT add an idempotency retry around this exec — each
@@ -7663,6 +7806,8 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     if (sbx instanceof Response) return sbx;
     const body = await c.req.json().catch(() => null) as { keys?: string[] } | null;
     if (!body?.keys || !Array.isArray(body.keys) || body.keys.length === 0) return c.json({ error: 'keys[] required' }, 400);
+    const refused = sshKeysRefusal(body.keys);
+    if (refused) return c.json({ error: refused }, 400);
     const keys = body.keys.join('\n') + '\n';
     try {
       await writeFile(sbx.id, '/root/.ssh/authorized_keys', new TextEncoder().encode(keys), 0o600);
@@ -8007,6 +8152,54 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     if (undelete) await audit(auth, 'sandbox.undelete', id, c);
     return c.json({ id, state: 'restoring', host_id: sched.hostId, prev_host_id: sbx.hostId,
                     ...(undelete ? { undeleted: true } : {}) });
+  })
+
+  // Boot a stopped cell again from the runner template a new cell would get,
+  // keeping its id, its preview URLs and its Worker. A cell's disk is a cache,
+  // so this is how a celld fix reaches a cell that already exists
+  // (cellRecreate.ts).
+  .post('/:id/recreate', async (c) => {
+    const auth = c.get('auth');
+    const waitSince = Date.now(); // maybeWait: our own write starts here
+    const { sbx } = await loadSbxWithEnv(c);
+    if (!sbx || sbx.deletedAt) return err(c, 404, 'sandbox_not_found', 'sandbox not found');
+    // It boots a cell, so it answers to the switch that lets an org run cells at
+    // all, exactly as create does: an org switched off keeps what is running and
+    // boots nothing new.
+    if (storageIsHostManaged(sbx.runtime ?? '') && !cellRuntimeEnabled(sbx.orgId)) {
+      return c.json({ error: `runtime '${sbx.runtime}' is not enabled in this environment`, code: 'runtime_not_enabled' }, 501);
+    }
+    // It boots billable compute: the same gate as /start and restore-from-backup,
+    // on the sandbox's org.
+    const gateReason = await creditGateBlockReason(sbx.orgId);
+    if (gateReason === 'org_deleted') {
+      return c.json({ error: 'this organization has been deleted', code: 'organization_deleted' }, 410);
+    }
+    if (gateReason === 'org_suspended') return suspendedResponse(c, sbx.orgId);
+    if (gateReason === 'insufficient_credits') {
+      return c.json({ error: 'insufficient credits — add credits to recreate sandboxes', code: 'insufficient_credits' }, 402);
+    }
+    // It boots a stopped cell, so the cell joins the org's running pool exactly
+    // as a /start does (orgPool.ts, every allocating path). A stopped cell holds
+    // none of it: without this, create -> stop -> recreate grew an org past any
+    // limit. Asked only of a cell recreateCell would boot, so a microVM or a
+    // running cell still gets its own, more specific refusal.
+    if (storageIsHostManaged(sbx.runtime ?? '') && CELL_RECREATABLE_STATES.has(sbx.state)) {
+      const pv = await poolViolation(db, sbx.orgId, sbx.cpu, sbx.ramMb, sbx.diskGb, sbx.id);
+      if (pv) return c.json(poolExceededBody(pv), 429);
+    }
+    const out = await recreateCell(sbx as CellRecreateSource);
+    if (!out.ok) return c.json(out.body, out.status);
+    invalidateSbx(sbx.id);
+    wakeHost(out.hostId);
+    await audit(auth, 'sandbox.recreate', sbx.id, c, {
+      template_id: out.templateId, previous_template_id: out.previousTemplateId, host_id: out.hostId,
+    });
+    const finalState = await maybeWait(c, sbx.id, 'provisioning', undefined, { since: waitSince });
+    return waitedLifecycleResponse(c, {
+      id: sbx.id, state: finalState, host_id: out.hostId,
+      template: out.templateName, template_id: out.templateId, previous_template_id: out.previousTemplateId,
+    }, ['provisioning', ...START_JOINABLE_STATES]);
   })
 
   // ── migration (cross-host) ──
@@ -9370,10 +9563,11 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       return c.json({ id, state: sbx.state, cpu: newCpu, ram_mb: newRam, disk_gb: newDisk, applies_at: 'next_start' });
     }
     if (live) {
-      if ((sbx.metadata as any)?.diskGrow?.unsupported) {
-        return err(c, 409, 'disk_grow_unsupported', `this sandbox cannot grow its disk while running (${(sbx.metadata as any).diskGrow.unsupported}); stop it and resize`);
+      const { growRunningDisk, liveGrowRefusal } = await import('../diskGrow');
+      const refused = liveGrowRefusal(sbx.metadata);
+      if (refused) {
+        return err(c, 409, 'disk_grow_unsupported', `this sandbox cannot grow its disk while running (${refused}); stop it and resize`);
       }
-      const { growRunningDisk } = await import('../diskGrow');
       const r = await growRunningDisk({
         id, orgId: sbx.orgId, hostId: sbx.hostId!, cpu: sbx.cpu, ramMb: sbx.ramMb,
         diskGb: sbx.diskGb, createdBy: sbx.createdBy ?? null,
@@ -9539,6 +9733,13 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
         if (!locked || locked.deletedAt || locked.state !== 'running' || !locked.hostId) {
           throw new AdmissionConflictError('sandbox_not_running', 'sandbox is no longer running');
         }
+        // How many a sandbox and an org may hold (snapshotLimits.ts). Counted
+        // under the row lock, so concurrent POSTs on this sandbox see each
+        // other's queued captures. Admin exempt, like the rate limit above.
+        if (auth.role !== 'admin') {
+          const over = snapshotLimitRefusal(await countUserSnapshots(tx, id, locked.orgId));
+          if (over) throw new SnapshotLimitError(over);
+        }
         const cmdId = await enqueueHostCommand({
           hostId: locked.hostId,
           sandboxId: id,
@@ -9558,6 +9759,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       });
     } catch (error) {
       if (error instanceof AdmissionConflictError) return c.json({ error: error.message, code: error.code }, 409);
+      if (error instanceof SnapshotLimitError) return c.json(error.body, 409);
       throw error;
     }
     wakeHost(capture.hostId);
@@ -11001,6 +11203,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     catch (e) {
       if (e instanceof TcpPortsExhausted) return err(c, 503, 'tcp_ports_exhausted', e.message);
       if (e instanceof TcpExposureLimit) return err(c, 409, 'tcp_exposure_limit', e.message);
+      if (e instanceof ExposureLimit) return err(c, 409, 'exposure_limit', e.message);
       throw e;
     }
     // A real change is recorded, but not waited for: /exec does the same.
@@ -11088,10 +11291,16 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
   // exposure. Useful when a token leaks but other clients are still using
   // their own valid tokens against the same port. Edge proxy checks the
   // token_revocations table on every request and 404s revoked ones.
+  //
+  // Only a token this CP signed for this sandbox, and that has not expired, is
+  // stored. Every row lives forever and every host edge reloads the whole table
+  // every 30 s, so an unsigned string (any >=8 chars whose payload named the
+  // sandbox used to be accepted, with no length cap) was a write that grew the
+  // fleet's reload for good. A real token is ~135 chars (prod: 21 rows, all 135).
   .post('/:id/expose/revoke', async (c) => {
     const auth = c.get('auth');
     const id = c.req.param('id');
-    const body = z.object({ token: z.string().min(8), reason: z.string().max(200).optional() }).parse(await c.req.json());
+    const body = z.object({ token: z.string().min(8).max(REVOKE_TOKEN_MAX_CHARS), reason: z.string().max(200).optional() }).parse(await c.req.json());
     const { sbx } = await loadSbx(c);
     if (!sbx || sbx.deletedAt) return err(c, 404, 'sandbox_not_found', 'sandbox not found');
     // The token's payload includes the sandbox id — verify the caller is
@@ -11102,6 +11311,15 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       const payload = JSON.parse(atob(parts[0].replace(/-/g, '+').replace(/_/g, '/').padEnd(parts[0].length + (4 - parts[0].length % 4) % 4, '=')));
       if (payload.s !== id) return c.json({ error: 'token does not belong to sandbox' }, 403);
     } catch { return c.json({ error: 'malformed token' }, 400); }
+    // The payload names this sandbox; now prove the CP minted it. An expired
+    // token that is otherwise genuine is already refused by every verifier, so
+    // it answers ok without a row (nothing left to revoke).
+    const verdict = await revokeTokenVerdict(body.token, previewTokenSecret(), id);
+    if (verdict === 'invalid') return err(c, 400, 'invalid_token', 'invalid token');
+    if (verdict === 'expired') {
+      await audit(auth, 'sandbox.revoke_token', id, c, { expired: true });
+      return c.json({ ok: true });
+    }
     const { tokenRevocations } = await import('../db/schema');
     await dbGlobal.insert(tokenRevocations)
       .values({ token: body.token, reason: body.reason ?? null })

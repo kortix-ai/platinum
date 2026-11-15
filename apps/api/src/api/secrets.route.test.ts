@@ -107,7 +107,7 @@ const DEFAULTS: Record<string, Row> = {
  *  ('db' or 'tx<n>'). The one-transaction proof reads this. */
 type Write = { op: 'insert' | 'update'; table: string; via: string; rows?: Row[]; set?: Row; matched?: number; ids?: string[] };
 const writes: Write[] = [];
-const executed: Array<{ via: string; text: string; params: any[] }> = [];
+const executed: Array<{ via: string; text: string; params: any[]; raw?: any }> = [];
 
 function makeHandle(via: string) {
   const select = (proj?: any) => {
@@ -202,7 +202,7 @@ function makeHandle(via: string) {
     // exactly that and is not observable any other way.
     __via: via,
     select, insert, update,
-    execute: async (q: any) => { executed.push({ via, ...render(q) }); return []; },
+    execute: async (q: any) => { executed.push({ via, ...render(q), raw: q }); return []; },
   };
 }
 
@@ -264,7 +264,7 @@ const pushedRule = (host: string) =>
     ?.find((r) => r.host === host);
 const placeholders = () => store.sandbox_secret_bindings.map((b) => b.placeholder as string);
 
-const { secretsRoute, ERASED_ENVELOPE } = await import('./secrets');
+const { secretsRoute, ERASED_ENVELOPE, secretsPerOrgMax, DEFAULT_SECRETS_PER_ORG_MAX } = await import('./secrets');
 const { openSecret, SecretCryptoError } = await import('../orgSecrets/crypto');
 
 // ---------------------------------------------------------------------------
@@ -1447,4 +1447,73 @@ test('when the compensating push ALSO fails, the answer says the policy state is
   expect(body.restored).toBe(false);
   // Actionable, because the operator is the only one who can converge it now.
   expect(body.error).toContain('POST /v1/sandboxes/:id/network');
+});
+
+// ---------------------------------------------------------------------------
+// ORG SECRET COUNT LIMIT
+// ---------------------------------------------------------------------------
+
+async function withSecretsMax<T>(v: string | undefined, fn: () => Promise<T>): Promise<T> {
+  const prev = process.env.PT_SECRETS_PER_ORG_MAX;
+  if (v === undefined) delete process.env.PT_SECRETS_PER_ORG_MAX; else process.env.PT_SECRETS_PER_ORG_MAX = v;
+  try { return await fn(); }
+  finally { if (prev === undefined) delete process.env.PT_SECRETS_PER_ORG_MAX; else process.env.PT_SECRETS_PER_ORG_MAX = prev; }
+}
+
+test('the per-org secret cap defaults to 1000 (prod max is 49) and PT_SECRETS_PER_ORG_MAX overrides it', async () => {
+  expect(DEFAULT_SECRETS_PER_ORG_MAX).toBe(1000);
+  await withSecretsMax(undefined, async () => expect(secretsPerOrgMax()).toBe(1000));
+  await withSecretsMax('', async () => expect(secretsPerOrgMax()).toBe(1000));
+  await withSecretsMax('banana', async () => expect(secretsPerOrgMax()).toBe(1000));
+  await withSecretsMax('0', async () => expect(secretsPerOrgMax()).toBe(1000));
+  await withSecretsMax('5', async () => expect(secretsPerOrgMax()).toBe(5));
+});
+
+test('create at the cap is 409 secret_limit {limit, used}, and nothing is written', async () => {
+  reset();
+  await withSecretsMax('3', async () => {
+    for (const n of ['s1', 's2', 's3']) await seedSecret({ name: n });
+    const before = { secrets: store.org_secrets.length, versions: store.org_secret_versions.length };
+    as(OWNER_A);
+    const r = await post('/', { ...CREATE, name: 's4' });
+    expect(r.status).toBe(409);
+    const body = await jsonOf(r);
+    expect(body.code).toBe('secret_limit');
+    expect(body.limit).toBe(3);
+    expect(body.used).toBe(3);
+    expect(typeof body.error).toBe('string');
+    expect(JSON.stringify(body)).not.toContain(VALUE);
+    expect(store.org_secrets.length).toBe(before.secrets);
+    expect(store.org_secret_versions.length).toBe(before.versions);
+    expect(audits.filter((a) => a.action === 'secret.create').length).toBe(3);
+    // Another org has its own count.
+    as(OWNER_B);
+    expect((await post('/', { ...CREATE, name: 's1' })).status).toBe(201);
+  });
+});
+
+test('a deleted secret no longer counts toward the cap', async () => {
+  reset();
+  await withSecretsMax('2', async () => {
+    const a = await seedSecret({ name: 'a1' });
+    await seedSecret({ name: 'a2' });
+    as(OWNER_A);
+    expect((await post('/', { ...CREATE, name: 'a3' })).status).toBe(409);
+    expect((await del(`/${a}`)).status).toBe(200);
+    expect((await post('/', { ...CREATE, name: 'a3' })).status).toBe(201);
+  });
+});
+
+test('the count runs under a per-org advisory lock, in the same transaction as the insert', async () => {
+  reset();
+  await seedSecret({ name: 'locked' });
+  const lock = executed.find((e) => /pg_advisory_xact_lock\(hashtext\(/.test(e.text));
+  expect(lock).toBeDefined();
+  const { PgDialect } = await import('drizzle-orm/pg-core');
+  expect(new PgDialect().sqlToQuery(lock!.raw)).toMatchObject({
+    sql: 'SELECT pg_advisory_xact_lock(hashtext($1))', params: ['secret-create:org_a'],
+  });
+  expect(lock!.via).toMatch(/^tx\d+$/);
+  const insert = writes.find((w) => w.op === 'insert' && w.table === 'org_secrets');
+  expect(insert?.via).toBe(lock!.via);
 });

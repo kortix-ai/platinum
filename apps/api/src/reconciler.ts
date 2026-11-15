@@ -45,6 +45,7 @@ import { myDatacenters, normalizeToPublicRegion } from './regions';
 import { pingInvm, hasInFlightExec, type PingResult } from './invmAgent';
 import { BACKUP_ELIGIBLE_RUNTIMES } from './runtimes';
 import { TEMPLATE_RECOVERABLE_RUNTIMES } from './cellStorage';
+import { ENV_BY_REF_KEY } from './hostCommandEnv';
 import { BUILDER_ORG_ID, inflightBuilders } from './seedBaker';
 import { releaseCapacity, requiredSecretPolicyVForSandbox } from './scheduler';
 import { poolPlacementForSandbox, poolTiers } from './hostPools';
@@ -3560,14 +3561,34 @@ const PARKED_SEGMENT_CLOSE_SECS = 3600;
  * accumulating into a closed row. Nothing else on the watermark moves.
  *
  * `only` scopes it to specific ids, the same test seam closeOrphanWatermarks has.
+ *
+ * THE PARKED SANDBOXES ARE READ FIRST, ON THEIR OWN, and nothing else is read
+ * when there are none. Parked boxes are a handful (prod 2026-11-14: 17 of
+ * 73,112 live, 16 failed-start + 1 archiving), but open segments belong to
+ * every live box. Asked in one statement, the planner walked every open
+ * watermark against every open segment and looked at the sandbox state last:
+ * 73,182 open segments fetched from an 8 GB table to find none parked, 3.7 s
+ * and ~11.5k cold page reads every BILLING_NET_EVERY_MS, and over 5 s (a
+ * [db.silent] line) whenever the disk was busy. Reading the parked ids first
+ * took 252 ms with ~1.1k reads, and the segment probe then runs for those ids
+ * only. The UPDATE re-checks the state, because a box can leave its parked
+ * state between the two statements.
  */
 export async function closeParkedSegments(only?: readonly string[]): Promise<number> {
   if (only && only.length === 0) return 0;
   // Segments are written only in the accumulator modes; an events-mode
   // generation that resumes closes whatever is open with 'reanchor'.
   if (!billingSinks().accumulators) return 0;
-  const scope = only ? sql` AND w.sandbox_id IN (${sql.raw(only.map(lit).join(','))})` : sql``;
+  const scope = only ? sql` AND s.id IN (${sql.raw(only.map(lit).join(','))})` : sql``;
   try {
+    const candidates = (await db.execute(sql`
+      SELECT s.id FROM ${sandboxes} s
+       WHERE s.deleted_at IS NULL
+         AND s.state NOT IN ('running', 'stopping', 'stopped', 'archived')${scope}
+    `) as any as any[]).map((row: any) => String(row.id));
+    if (candidates.length === 0) return 0;
+    // Inlined, VALIDATED ids, as in closeOrphanWatermarks above.
+    const ids = sql.raw(candidates.map(lit).join(','));
     return await db.transaction(async (tx) => {
       const parked = await tx.execute(sql`
         UPDATE sandbox_billing_watermark
@@ -3576,7 +3597,8 @@ export async function closeParkedSegments(only?: readonly string[]): Promise<num
                  SELECT w.sandbox_id
                    FROM sandbox_billing_watermark w
                    JOIN ${sandboxes} s ON s.id = w.sandbox_id
-                  WHERE w.finalized_at IS NULL
+                  WHERE w.sandbox_id IN (${ids})
+                    AND w.finalized_at IS NULL
                     -- Deleted rows belong to the close-out above.
                     AND s.deleted_at IS NULL
                     AND s.state NOT IN ('running', 'stopping', 'stopped', 'archived')
@@ -3584,7 +3606,7 @@ export async function closeParkedSegments(only?: readonly string[]): Promise<num
                       SELECT 1 FROM billing_usage_segments g
                        WHERE g.sandbox_id = w.sandbox_id
                          AND g.ended_at IS NULL
-                         AND g.settled_through < now() - ${sql.raw(`interval '${PARKED_SEGMENT_CLOSE_SECS} seconds'`)})${scope}
+                         AND g.settled_through < now() - ${sql.raw(`interval '${PARKED_SEGMENT_CLOSE_SECS} seconds'`)})
                   ORDER BY w.sandbox_id
                   LIMIT ${RESIDUAL_CLOSE_PER_CYCLE})
         RETURNING sandbox_id
@@ -4451,12 +4473,32 @@ export async function recreateHostManagedReaped(): Promise<void> {
       console.warn(`[reconciler] recreate ${sbxId}: template ${row.template_id} missing — skipping`);
       continue;
     }
+    let boot: {
+      id: string; guestKernel: string | null; kernelPath: string | null; rootfsPath: string | null;
+      hostId: string | null; manifestS3Key: string | null; manifestS3Bucket: string | null; totalSizeBytes: number | null;
+    } = {
+      id: tplRow.id, guestKernel: tplRow.guestKernel, kernelPath: (tplRow as any).kernelPath ?? null, rootfsPath: (tplRow as any).rootfsPath ?? null,
+      hostId: tplRow.hostId ?? null, manifestS3Key: tplRow.manifestS3Key ?? null, manifestS3Bucket: tplRow.manifestS3Bucket ?? null,
+      totalSizeBytes: tplRow.totalSizeBytes ?? null,
+    };
+    // A retired runner (DELETE ignores cells, templatePins.ts) has had its rootfs
+    // evicted from the hosts, and a cell's disk is a cache: boot the runner a new
+    // cell of this org would get, as POST /:id/recreate does (cellRecreate.ts).
+    if (tplRow.state === 'deprecated') {
+      const { currentCellRunnerTemplate } = await import('./cellRecreate');
+      const current = await currentCellRunnerTemplate(row.org_id, db);
+      if (!current) {
+        console.warn(`[reconciler] recreate ${sbxId}: template ${row.template_id} is retired and no runner template replaces it — will retry`);
+        continue;
+      }
+      boot = current;
+    }
     const minSecretPolicyV = await requiredSecretPolicyVForSandbox(sbxId, db);
     const shape = {
       cpu: row.cpu, ramMb: row.ram_mb, diskGb: row.disk_gb, gpus: row.gpus ?? 0,
       runtime: row.runtime,
       minSecretPolicyV,
-      guestKernel: tplRow.guestKernel,
+      guestKernel: boot.guestKernel,
     };
     // A Worker's cells run on ONE host (workerFleetHost.ts): celld calls each
     // object's owner at its guest IP, and guest IPs are unique only per host.
@@ -4465,10 +4507,20 @@ export async function recreateHostManagedReaped(): Promise<void> {
     // from its own fleet. With no live sibling (they died with the host) the
     // first recreate places freely and the rest follow it here.
     const fleetHost = row.worker ? await workerFleetHost(db, row.org_id, row.worker, sbxId) : null;
+    // A runner never chunked to S3 exists only where it was built: boot it there
+    // or not at all (cellRecreate.ts runnerBuiltOnlyOn). The host that died is
+    // usually the one that had it, so this waits for a runner that can travel.
+    const { runnerBuiltOnlyOn, runnerFetchPayload } = await import('./cellRecreate');
+    const builtOn = runnerBuiltOnlyOn(boot);
+    if (builtOn && fleetHost && builtOn !== fleetHost) {
+      console.warn(`[reconciler] recreate ${sbxId}: runner ${boot.id} exists only on ${builtOn}, but Worker ${row.worker}'s cells run on ${fleetHost} — will retry`);
+      continue;
+    }
+    const target = builtOn ?? fleetHost;
     // Re-place onto a host that can RUN this runtime, not merely fit it — the
     // runner-kind gate is what keeps a cell off a host with no isolate runner.
-    const sched = fleetHost
-      ? await scheduleOnHost(fleetHost, { ...shape, pools: poolTiers(await poolPlacementForSandbox(sbxId, db)) })
+    const sched = target
+      ? await scheduleOnHost(target, { ...shape, pools: poolTiers(await poolPlacementForSandbox(sbxId, db)) })
       : await schedule({
         // Same host pool as before (src/hostPools.ts).
         ...(await poolPlacementForSandbox(sbxId, db)),
@@ -4476,7 +4528,7 @@ export async function recreateHostManagedReaped(): Promise<void> {
         region: normalizeToPublicRegion(row.region) ?? undefined,
       });
     if (!sched) {
-      console.warn(`[reconciler] recreate ${sbxId}: no capacity for runtime ${row.runtime}${fleetHost ? ` on ${fleetHost}, where Worker ${row.worker}'s cells run` : ''} — will retry`);
+      console.warn(`[reconciler] recreate ${sbxId}: no capacity for runtime ${row.runtime}${target ? ` on ${target}${builtOn ? ', the only host its runner is on' : `, where Worker ${row.worker}'s cells run`}` : ''} — will retry`);
       continue;
     }
     try {
@@ -4494,7 +4546,7 @@ export async function recreateHostManagedReaped(): Promise<void> {
         }
         await tx.update(sandboxes).set({
           state: 'provisioning', prevHostId: current.host_id, hostId: sched.hostId,
-          vsockCid: sched.vsockCid, internalIp: null, errorMessage: null,
+          vsockCid: sched.vsockCid, internalIp: null, errorMessage: null, templateId: boot.id,
           metadata: sql`COALESCE(metadata, '{}'::jsonb) || jsonb_build_object('autoRestoredAt', NOW())`,
         }).where(eq(sandboxes.id, sbxId));
         await enqueueHostCommand({
@@ -4503,10 +4555,20 @@ export async function recreateHostManagedReaped(): Promise<void> {
             sandboxId: sbxId,
             cpu: row.cpu, ramMb: row.ram_mb, diskGb: row.disk_gb, gpus: row.gpus ?? 0,
             vsockCid: sched.vsockCid,
-            kernelPath: (tplRow as any).kernelPath ?? undefined,
-            rootfsPath: (tplRow as any).rootfsPath ?? undefined,
-            templateId: row.template_id,
-            envVars: {},
+            kernelPath: boot.kernelPath ?? undefined,
+            rootfsPath: boot.rootfsPath ?? undefined,
+            // What the new host needs to FETCH the runner: it is rarely already
+            // there (the host that had it is the one that died). Without it the
+            // boot failed "template rootfs ... missing on this host".
+            ...runnerFetchPayload(boot),
+            templateId: boot.id,
+            // The cell's env, read from its row when the poll delivers this
+            // command (hostCommandEnv.ts attachEnvByRef), not copied here. It
+            // was `envVars: {}`: a cell brought back after host loss booted
+            // with none of what its owner set — the same "came back
+            // unconfigured" a resume had before #1214. A reference also keeps a
+            // big env out of this transaction and out of host_commands.
+            [ENV_BY_REF_KEY]: 1,
             // The fields the host needs to mint this sandbox's storage
             // identity. orgId and worker come from the ROW, never from anything
             // a caller supplied, so nothing can move the prefix. The WORKER is
@@ -4520,7 +4582,7 @@ export async function recreateHostManagedReaped(): Promise<void> {
         }, tx);
       });
       wakeHost(sched.hostId);
-      console.log(`[reconciler] recreate ${sbxId}: ${row.runtime} re-provisioned on ${sched.hostId} from template ${row.template_id}`);
+      console.log(`[reconciler] recreate ${sbxId}: ${row.runtime} re-provisioned on ${sched.hostId} from template ${boot.id}${boot.id !== row.template_id ? ` (its own, ${row.template_id}, is retired)` : ''}`);
     } catch (error: any) {
       await releaseCapacity(sched.hostId, row.cpu, row.ram_mb, row.disk_gb, row.gpus ?? 0).catch(() => {});
       console.warn(`[reconciler] recreate ${sbxId}: ${error?.message ?? error}`);
@@ -4912,10 +4974,12 @@ export async function reapNeverUsedTemplates(): Promise<void> {
 //                                     sweepUnusedSnapshotTemplates; its snapshot
 //                                     dirs need the explicit drop the DELETE path
 //                                     does, which this sweep does not perform.
-//   - nothing PINS it               — SANDBOX_PINS_TEMPLATE, the same predicate
-//                                     DELETE /v1/templates/:id refuses on, so the
-//                                     sweep can never deprecate a template a user
-//                                     would be told is still in use.
+//   - nothing PINS it               — SANDBOX_PINS_TEMPLATE, which is STRICTER
+//                                     than what DELETE /v1/templates/:id refuses
+//                                     on (that one ignores cells), so the sweep
+//                                     can never deprecate a template a user would
+//                                     be told is still in use, and never retires
+//                                     a runner template its cells still run on.
 //
 // Age is measured from COALESCE(last_used_at, created_at): "not used since", with
 // a never-booted template falling back to its build date rather than to NULL.

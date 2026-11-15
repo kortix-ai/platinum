@@ -27,7 +27,7 @@ process.env.PT_CACHE_GRANT_ACTIVE_KID = 'vol-health-int';
 process.env.PT_CACHE_GRANT_PRIVATE_KEY = Buffer.alloc(32, 47).toString('base64url');
 
 const { dbTest, intPg, DB_READY } = await import('../test/integration');
-const { cleanupOrg, makeHost, makeOrg } = await import('../test/factories');
+const { cleanupOrg, makeHost, makeOrg, makeSandbox, makeTemplate } = await import('../test/factories');
 const { newCommitId, newIntentId, newMergeJobId, newMountId, newVolumeId } = await import('./paths');
 const { loadConfig } = await import('../config');
 
@@ -387,3 +387,76 @@ dbTest('p50 < 50 ms and p95 < 200 ms on a volume with 10,000 commits, mounts far
   // At most 1,000 commits are counted per mount; every 10th is a merge of another mount's side commit.
   expect(behind).toEqual([0, 1000, 1000]);
 }, 120_000);
+
+dbTest("a lost host's unsaved writes are recorded when its mounts are marked lost, and named by the volume's health after the takeover", async () => {
+  await beat();
+  const { markHostMountsLost } = await import('./mounts');
+  const { publicSandboxEvent } = await import('../sandboxTimeline');
+  const v = await volume();
+  gw.set(v.id, { lock: { held: false } });
+  const lastBeat = new Date(Date.now() - 20 * 60_000);
+  const lost = await makeHost(pg, { state: 'lost', unarchiveRefsV: 1, lastHeartbeat: lastBeat });
+  try {
+    // Its last report: 24 KiB unsaved since 40 s before it went silent, at the
+    // default durability (fsyncs acknowledged before a commit holds them).
+    const since = new Date(lastBeat.getTime() - 40_000);
+    const dirty = await addMount(v.id, { mountedCommitId: v.head });
+    const clean = await addMount(v.id, { mountedCommitId: v.head });
+    await pg`UPDATE volume_mounts SET host_id = ${lost}, last_commit_id = ${v.head}, last_commit_at = ${new Date(since.getTime() - 5_000)} WHERE id IN (${dirty}, ${clean})`;
+    await pg`UPDATE volume_mounts SET dirty_bytes = 24576, unsaved_since = ${since} WHERE id = ${dirty}`;
+    expect(await markHostMountsLost(lost)).toBe(2);
+    // A pass that finds them lost already records nothing again.
+    expect(await markHostMountsLost(lost)).toBe(0);
+    const evs = await pg`SELECT sandbox_id, severity, context FROM host_events WHERE host_id = ${lost} AND kind = 'vol_mount_host_lost'` as any[];
+    expect(evs.length).toBe(1);
+    expect(evs[0].context).toMatchObject({ volumeId: v.id, mountId: dirty, generation: 1, durability: 'commit', dirtyBytes: 24_576,
+      unsavedSince: since.toISOString(), lastReportAt: lastBeat.toISOString(), lastCommitId: v.head });
+    // The sandbox's own timeline says it too, with no host in it.
+    const pub = publicSandboxEvent({ id: 'evt_x', ts: new Date(), host_id: lost, sandbox_id: evs[0].sandbox_id, kind: 'vol_mount_host_lost', severity: 'warn', message: '', context: evs[0].context });
+    expect(pub).toMatchObject({ type: 'unsaved_writes_lost', severity: 'warn', detail: { lost_bytes: 24_576, unsaved_since_s: Math.floor(since.getTime() / 1000) } });
+    expect(JSON.stringify(pub)).not.toContain(lost);
+    // The sandbox starts elsewhere: the next generation takes the row and the
+    // next beat its figures. The loss is still named.
+    await pg`UPDATE volume_mounts SET generation = 2, host_id = ${hostId}, state = 'mounted', error = NULL, dirty_bytes = 0, unsaved_since = NULL WHERE id IN (${dirty}, ${clean})`;
+    const { status, body } = await health(v.id);
+    expect(status).toBe(200);
+    expect(body.status).toBe('ok');
+    expect(body.reasons).toEqual([expect.objectContaining({
+      code: 'mount_host_lost_writes_dropped', severity: 'notice',
+      ref: expect.objectContaining({ mount_id: dirty, host_id: lost, generation: 1, lost_bytes: 24_576, unsaved_since: since.toISOString(), last_report_at: lastBeat.toISOString(), last_commit_id: v.head }),
+    })]);
+    expect(body.reasons[0].message).toContain(`24576 bytes written since ${since.toISOString()} were not saved at its last report (${lastBeat.toISOString()}) and are gone`);
+  } finally {
+    await pg`DELETE FROM host_events WHERE host_id = ${lost}`;
+    await pg`DELETE FROM volume_mounts WHERE volume_id = ${v.id}`;
+    await pg`DELETE FROM hosts WHERE id = ${lost}`;
+  }
+});
+
+dbTest('a host that comes back still serving the mount lost nothing: the record is withdrawn', async () => {
+  await beat();
+  const { markHostMountsLost } = await import('./mounts');
+  const { hostVolSave } = await import('./hostApi');
+  const v = await volume();
+  gw.set(v.id, { lock: { held: false } });
+  const back = await makeHost(pg, { state: 'lost', unarchiveRefsV: 1, lastHeartbeat: new Date(Date.now() - 20 * 60_000) });
+  const tpl = await makeTemplate(pg);
+  const sbx = await makeSandbox(pg, { orgId, templateId: tpl, hostId: back }, { state: 'running' });
+  try {
+    const m = await addMount(v.id, { mountedCommitId: v.head, sandboxId: sbx });
+    await pg`UPDATE volume_mounts SET host_id = ${back}, dirty_bytes = 8192, unsaved_since = now() - interval '21 minutes' WHERE id = ${m}`;
+    expect(await markHostMountsLost(back)).toBe(1);
+    expect((await pg`SELECT count(*)::int AS n FROM host_events WHERE host_id = ${back} AND kind = 'vol_mount_host_lost'` as any[])[0].n).toBe(1);
+    await hostVolSave(back, [{ mountId: m, generation: 1, dirtyBytes: 8192, unsavedSince: new Date(Date.now() - 60_000).toISOString() }]);
+    expect((await pg`SELECT state FROM volume_mounts WHERE id = ${m}` as any[])[0].state).toBe('mounted');
+    expect((await pg`SELECT count(*)::int AS n FROM host_events WHERE host_id = ${back} AND kind = 'vol_mount_host_lost'` as any[])[0].n).toBe(0);
+    expect((await health(v.id)).body.reasons.map((r: any) => r.code)).not.toContain('mount_host_lost_writes_dropped');
+  } finally {
+    await pg`DELETE FROM host_events WHERE host_id = ${back}`;
+    await pg`DELETE FROM volume_mounts WHERE volume_id = ${v.id}`;
+    await pg`DELETE FROM sandbox_billing_watermark WHERE sandbox_id = ${sbx}`;
+    await pg`DELETE FROM sandboxes WHERE id = ${sbx}`;
+    await pg`DELETE FROM templates WHERE id = ${tpl}`;
+    await pg`DELETE FROM hosts WHERE id = ${back}`;
+  }
+});
