@@ -92,3 +92,38 @@ def runners_vm_reads(ctx):
             raise Fail(f"a spawn failure without a reason or a label: {str(x)[:200]}")
     ctx.metric("runner_vms", len(b["vms"]))
     ctx.metric("runner_spawn_failures_24h", len(f["failures"]))
+
+
+RUN_STATES = {"ok", "fail", "cancelled", "running", "queued"}
+
+
+@check("runners.run_history", "meta", kind="correctness", cost="light")
+def runners_run_history(ctx):
+    """An org reads its runner history: the run list, the chart's summary, performance over a
+    range, and each label's 7-day use. Without the runner App: 503 runners_unconfigured."""
+    code, b, _ = ctx.req("GET", "/v1/runners/runs?range=1d&limit=20", retry_503=False)
+    if code == 503:
+        if not isinstance(b, dict) or b.get("code") != "runners_unconfigured":
+            raise Fail(f"GET /v1/runners/runs -> 503 without runners_unconfigured: {str(b)[:200]}")
+        ctx.note("no runner GitHub App on this target: asserted the unconfigured contract")
+        return
+    if code != 200 or not isinstance(b, dict) or b.get("view") not in ("jobs", "workflows") or not isinstance(b.get("rows"), list):
+        raise Fail(f"GET /v1/runners/runs -> {code}: {str(b)[:200]}")
+    for r in b["rows"]:
+        if r.get("state") not in RUN_STATES or not r.get("repo"):
+            raise Fail(f"a run row without a state or a repository: {str(r)[:200]}")
+    if not b["rows"] and b.get("empty") not in ("never", "range"):
+        raise Fail(f"an empty first page without saying why: {str(b)[:200]}")
+    code, s, _ = ctx.req("GET", "/v1/runners/runs/summary?range=1d", retry_503=False)
+    if code != 200 or set((s or {}).get("counts", {})) != RUN_STATES:
+        raise Fail(f"GET /v1/runners/runs/summary -> {code}: {str(s)[:200]}")
+    if sum(s["counts"].values()) < len(b["rows"]):
+        raise Fail(f"the summary counts {s['counts']} fewer than the {len(b['rows'])} rows listed")
+    code, p, _ = ctx.req("GET", "/v1/runners/performance?range=7d", retry_503=False)
+    if code != 200 or not isinstance(p, dict) or len(p.get("buckets") or []) != 7:
+        raise Fail(f"GET /v1/runners/performance?range=7d -> {code}, want 7 daily buckets: {str(p)[:200]}")
+    code, lb, _ = ctx.req("GET", "/v1/runners/labels")
+    if code != 200 or any(not isinstance(l.get("jobs_7d"), int) for l in lb.get("labels", [])):
+        raise Fail(f"GET /v1/runners/labels -> {code} without jobs_7d on every label: {str(lb)[:200]}")
+    ctx.metric("runner_history_rows", len(b["rows"]))
+    ctx.metric("runner_runs_7d", p["current"]["runs"])

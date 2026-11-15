@@ -70,19 +70,24 @@ export const CANONICAL_LABELS: string[] = Object.keys(IMAGES)
 export type SpecLimits = { maxCpu: number; maxRamMb: number; maxDiskGb: number };
 
 /**
- * Why a label's jobs cannot get a machine for this org, or null. Platinum
+ * Why a label's jobs cannot get a machine for this org, or null: `long` for
+ * the catalog and a run's detail, `short` for a row of the run list. Platinum
  * hosts are x64 only, so arm64 labels wait rather than land on x64; a size
  * past the org's per-sandbox caps waits too, and so does an image whose
  * runner template is not built on this deployment (`templateReady` false).
  */
-export function unavailable(l: Label, limits: SpecLimits, templateReady = true): string | null {
-  if (l.arch === 'arm64') return 'no arm64 machines: the job stays queued';
-  if (!templateReady) return `no ${l.os} runner template is built on this deployment: the job stays queued`;
-  if (l.size.vcpu > limits.maxCpu) return `${l.vcpu} vCPU is over this org's ${limits.maxCpu} vCPU per-machine limit: the job stays queued`;
-  if (l.size.ramMb > limits.maxRamMb) return `${l.size.ramMb / 1024} GB of memory is over this org's ${Math.floor(limits.maxRamMb / 1024)} GB per-machine limit: the job stays queued`;
-  if (l.size.diskGb > limits.maxDiskGb) return `${l.size.diskGb} GB of disk is over this org's ${limits.maxDiskGb} GB per-machine limit: the job stays queued`;
+export function whyUnavailable(l: Label, limits: SpecLimits, templateReady = true): { short: string; long: string } | null {
+  if (l.arch === 'arm64') return { short: 'No arm64 machines', long: 'no arm64 machines: the job stays queued' };
+  if (!templateReady) return { short: 'Image not built', long: `no ${l.os} runner template is built on this deployment: the job stays queued` };
+  const over = (long: string) => ({ short: 'Over the machine limit', long });
+  if (l.size.vcpu > limits.maxCpu) return over(`${l.vcpu} vCPU is over this org's ${limits.maxCpu} vCPU per-machine limit: the job stays queued`);
+  if (l.size.ramMb > limits.maxRamMb) return over(`${l.size.ramMb / 1024} GB of memory is over this org's ${Math.floor(limits.maxRamMb / 1024)} GB per-machine limit: the job stays queued`);
+  if (l.size.diskGb > limits.maxDiskGb) return over(`${l.size.diskGb} GB of disk is over this org's ${limits.maxDiskGb} GB per-machine limit: the job stays queued`);
   return null;
 }
+
+export const unavailable = (l: Label, limits: SpecLimits, templateReady = true): string | null =>
+  whyUnavailable(l, limits, templateReady)?.long ?? null;
 
 /** The catalog row GET /v1/runners/labels answers with. */
 export function catalogEntry(l: Label, limits: SpecLimits, templateReady = true) {
