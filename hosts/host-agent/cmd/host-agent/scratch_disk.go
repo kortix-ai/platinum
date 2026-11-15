@@ -216,17 +216,24 @@ func scratchMkfs(path string) error {
 // file's new size, offline on the host before it is attached: a preen first
 // (a host loss leaves it unclean), then resize2fs. Best effort: a failure
 // leaves the filesystem at its old size, which mounts and works.
+//
+// The image was written by a guest (root inside it can dd anything onto the
+// device), so both tools run in the guestfs jail (guestfs_jail.go): a parser
+// bug in e2fsprogs then reaches an empty, network-less namespace holding only
+// this image, never the host root with the agent's credentials.
 func scratchGrowFS(sandboxID, path string) {
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
-	defer cancel()
-	if out, err := exec.CommandContext(ctx, "e2fsck", "-p", "-f", path).CombinedOutput(); err != nil {
+	fsck := guestFS(path, "e2fsck", "-p", "-f", path)
+	fsck.Timeout = 5 * time.Minute
+	if out, err := fsck.combinedOutput(); err != nil {
 		// 1: fixed. Anything else: do not resize what may be damaged.
 		if ee, ok := err.(*exec.ExitError); !ok || ee.ExitCode() > 1 {
 			log.Printf("[scratch] %s: e2fsck before grow: %v %s (left at its size)", sandboxID, err, strings.TrimSpace(string(out)))
 			return
 		}
 	}
-	if out, err := exec.CommandContext(ctx, "resize2fs", path).CombinedOutput(); err != nil {
+	grow := guestFS(path, "resize2fs", path)
+	grow.Timeout = 5 * time.Minute
+	if out, err := grow.combinedOutput(); err != nil {
 		log.Printf("[scratch] %s: resize2fs: %v %s (left at its size)", sandboxID, err, strings.TrimSpace(string(out)))
 	}
 }

@@ -155,16 +155,45 @@ export async function verifyEmailSendGate(
   if (isPreviewHost) return null;
 
   // Bucket keys live in the in-process Map only and are never logged.
-  const email = await verifySendTargetEmail(req);
+  const refused = await takeAttempt(gate, await verifySendTargetEmail(req), req.headers, now);
+  return refused ? denied(req, refused.retryAfterS, refused.reason, gate.what) : null;
+}
+
+/**
+ * Both buckets of one gated path, email first (see verifyEmailSendGate). The
+ * refusal is braked, like every other refusal decided from an in-memory
+ * bucket: it answers without sending mail or touching the database, so
+ * unbraked it is the cheapest possible reply to a mail-bombing or
+ * password-guessing script. Nothing is held: the token is already taken or
+ * refused.
+ */
+async function takeAttempt(
+  gate: { bucket: string; reason: string; email: Rate; ip: Rate },
+  email: string | null, headers: Headers, now: number,
+): Promise<{ retryAfterS: number; reason: string } | null> {
   if (email) {
     const d = rateCheck(`${gate.bucket}:addr:${email}`, gate.email.ratePerS, gate.email.burst, now);
-    // Braked, like every other refusal decided from an in-memory bucket: this
-    // one answers without sending mail or touching the database, so unbraked it
-    // is the cheapest possible reply to a mail-bombing script. Nothing is held —
-    // the token has already been taken or refused.
-    if (!d.ok) { await brakeShed('ratelimit'); return denied(req, d.retryAfterS, `${gate.reason}_addr`, gate.what); }
+    if (!d.ok) { await brakeShed('ratelimit'); return { retryAfterS: d.retryAfterS, reason: `${gate.reason}_addr` }; }
   }
-  const d = rateCheck(`${gate.bucket}:ip:${clientIp(req.headers)}`, gate.ip.ratePerS, gate.ip.burst, now);
-  if (!d.ok) { await brakeShed('ratelimit'); return denied(req, d.retryAfterS, `${gate.reason}_ip`, gate.what); }
+  const d = rateCheck(`${gate.bucket}:ip:${clientIp(headers)}`, gate.ip.ratePerS, gate.ip.burst, now);
+  if (!d.ok) { await brakeShed('ratelimit'); return { retryAfterS: d.retryAfterS, reason: `${gate.reason}_ip` }; }
   return null;
+}
+
+/**
+ * The sign-in gate for a password sign-in that does not arrive at
+ * SIGN_IN_PATH. The OAuth login screen (POST /oauth/login, server.ts) takes a
+ * form and hands it to Better Auth's sign-in IN-PROCESS, so it never passes
+ * verifyEmailSendGate: with an anonymously registered client and the signed
+ * oauth_query its authorize step hands out, it was an unthrottled password
+ * oracle (one argon2 verify per guess, any rate). Same buckets as
+ * SIGN_IN_PATH, so the two doors share one allowance per address and per IP.
+ * Returns the Retry-After seconds of a refusal, or null to go ahead.
+ */
+export async function signInAttemptGate(email: string, headers: Headers, now: number = Date.now()): Promise<number | null> {
+  const gate = GATED.get(SIGN_IN_PATH)!;
+  const refused = await takeAttempt(gate, email.trim().toLowerCase() || null, headers, now);
+  if (!refused) return null;
+  noteRateDenial(refused.reason);
+  return spreadRetryAfterSeconds(refused.retryAfterS);
 }

@@ -2,7 +2,7 @@
 // other caller is untouched.
 
 import { describe, it, expect } from 'bun:test';
-import { isPreviewCsrf } from './previewCsrf';
+import { isPreviewCsrf, isPreviewTerminalHijack } from './previewCsrf';
 
 const env = { PT_SBX_DOMAIN: 'sbx.platinum.dev' } as NodeJS.ProcessEnv;
 const h = (o: Record<string, string>) => new Headers(o);
@@ -45,7 +45,45 @@ describe('isPreviewCsrf', () => {
     }
     expect(isPreviewCsrf('POST', h({}), env)).toBe(false);                       // CLI, SDK, server-side sandbox code
     expect(isPreviewCsrf('POST', h({ referer: '/relative' }), env)).toBe(false);
-    expect(isPreviewCsrf('POST', h({ origin: 'null' }), env)).toBe(false);       // opaque origin carries no Lax cookie
+    expect(isPreviewCsrf('POST', h({ origin: 'null' }), env)).toBe(false);       // no cookie: nothing to ride
+  });
+
+  const first = () => ['https://dev.platinum.dev'];
+  const cookie = 'pt.session_token=abc.sig';
+
+  it('refuses a cookie-authenticated POST with an opaque Origin (no-referrer fetch, sandboxed iframe)', () => {
+    expect(isPreviewCsrf('POST', h({ origin: 'null', cookie }), env, first)).toBe(true);
+    expect(isPreviewCsrf('POST', h({ origin: 'null', cookie, 'sec-fetch-site': 'same-site' }), env, first)).toBe(true);
+    expect(isPreviewCsrf('DELETE', h({ origin: 'NULL', cookie }), env, first)).toBe(true);
+  });
+
+  it('refuses a cookie-authenticated POST the browser marks same-site or cross-site from a non-first-party origin', () => {
+    expect(isPreviewCsrf('POST', h({ cookie, 'sec-fetch-site': 'same-site' }), env, first)).toBe(true);
+    expect(isPreviewCsrf('POST', h({ origin: 'https://other.platinum.dev', cookie, 'sec-fetch-site': 'same-site' }), env, first)).toBe(true);
+    expect(isPreviewCsrf('POST', h({ origin: 'https://evil.example', cookie, 'sec-fetch-site': 'cross-site' }), env, first)).toBe(true);
+  });
+
+  it('keeps the dashboard (same-origin rewrite or a first-party origin), bearer callers and server-side callers', () => {
+    // apps/web rewrites /v1 through its own origin: the browser marks it same-origin.
+    expect(isPreviewCsrf('POST', h({ origin: 'https://platinum.dev', cookie, 'sec-fetch-site': 'same-origin' }), env, first)).toBe(false);
+    expect(isPreviewCsrf('POST', h({ origin: 'https://dev.platinum.dev', cookie, 'sec-fetch-site': 'same-site' }), env, first)).toBe(false);
+    expect(isPreviewCsrf('POST', h({ origin: 'null', authorization: 'Bearer pt_live_x', cookie }), env, first)).toBe(false);
+    expect(isPreviewCsrf('POST', h({ cookie }), env, first)).toBe(false);          // SSR forwarding the cookie
+    expect(isPreviewCsrf('GET', h({ origin: 'null', cookie, 'sec-fetch-site': 'same-site' }), env, first)).toBe(false);
+  });
+});
+
+describe('isPreviewTerminalHijack', () => {
+  const cookie = 'pt.session_token=abc.sig';
+  it('refuses a cookie-authenticated upgrade from a preview or an opaque origin', () => {
+    expect(isPreviewTerminalHijack(h({ origin: PREVIEWS[0], cookie }), env)).toBe(true);
+    expect(isPreviewTerminalHijack(h({ origin: 'null', cookie }), env)).toBe(true);
+  });
+  it('keeps the dashboard, bearer callers and non-browser callers', () => {
+    expect(isPreviewTerminalHijack(h({ origin: 'https://dev.platinum.dev', cookie }), env)).toBe(false);
+    expect(isPreviewTerminalHijack(h({ origin: PREVIEWS[0], authorization: 'Bearer pt_live_x' }), env)).toBe(false);
+    expect(isPreviewTerminalHijack(h({ cookie }), env)).toBe(false);
+    expect(isPreviewTerminalHijack(h({ origin: PREVIEWS[0] }), env)).toBe(false);   // no session to ride
   });
 
   it('does not mistake a look-alike for a preview', () => {
@@ -56,6 +94,16 @@ describe('isPreviewCsrf', () => {
 });
 
 describe('server wiring', () => {
+  it('the terminal upgrade refuses a preview hijack before the upgrade', async () => {
+    const src = await Bun.file(new URL('../server.ts', import.meta.url)).text();
+    const start = src.indexOf("if (url.pathname.endsWith('/terminal')");
+    const gate = src.indexOf('isPreviewTerminalHijack(req.headers)', start);
+    const upgrade = src.indexOf('srv.upgrade(req', start);
+    expect(start).toBeGreaterThan(-1);
+    expect(gate).toBeGreaterThan(start);
+    expect(upgrade).toBeGreaterThan(gate);
+  });
+
   it('the /v1 and /internal auth middleware refuses a preview CSRF before reading any credential', async () => {
     const src = await Bun.file(new URL('../server.ts', import.meta.url)).text();
     const start = src.indexOf('const authMiddleware = async');

@@ -23,6 +23,8 @@ import { makeOrg, makeTemplate, makeHost, makeSandbox, cleanupOrg } from './test
 
 let pg: ReturnType<typeof postgres> | null = null;
 let ORG = '', TPL = '', DEAD = '', FLEET = '', OTHER = '', SIBLING = '', REAPED = '', LONE = '';
+let RETIRED_TPL = '', RUNNER = '', ON_RETIRED = '';
+const REAPED_ENV = { SHOP_API_URL: 'https://shop.example/api', SHOP_MODE: 'live' };
 
 const readyHost = (id: string, ramTotal: number, ramAllocated: number) => pg!`
   UPDATE hosts SET cpu_total = 40, ram_total_mb = ${ramTotal}, disk_total_gb = 500,
@@ -52,16 +54,28 @@ beforeAll(async () => {
   await pg`UPDATE sandboxes SET worker = 'shop', ram_mb = 2048 WHERE id = ${SIBLING}`;
   REAPED = await makeSandbox(pg, { orgId: ORG, templateId: TPL, hostId: DEAD }, { runtime: 'cell' });
   await reap(REAPED, 'shop');
+  await pg`UPDATE sandboxes SET env_vars = ${pg.json(REAPED_ENV)} WHERE id = ${REAPED}`;
   LONE = await makeSandbox(pg, { orgId: ORG, templateId: TPL, hostId: DEAD }, { runtime: 'cell' });
   await reap(LONE, 'solo');
+
+  // A cell whose runner was retired (DELETE ignores cells): its rootfs is gone
+  // from the hosts, so it must boot the runner a new cell would get.
+  RETIRED_TPL = await makeTemplate(pg, { state: 'ready', hostId: null });
+  await pg`UPDATE templates SET state = 'deprecated', name = ${`pt-celld__deleted_${RETIRED_TPL.slice(4, 12)}`},
+           rootfs_path = '/var/platinum/data/templates/pt-celld-old/rootfs.ext4' WHERE id = ${RETIRED_TPL}`;
+  RUNNER = await makeTemplate(pg, { state: 'ready', hostId: null });
+  await pg`UPDATE templates SET name = 'pt-celld', org_id = NULL,
+           rootfs_path = '/var/platinum/data/templates/pt-celld/rootfs.ext4' WHERE id = ${RUNNER}`;
+  ON_RETIRED = await makeSandbox(pg, { orgId: ORG, templateId: RETIRED_TPL, hostId: DEAD }, { runtime: 'cell' });
+  await reap(ON_RETIRED, 'retired');
 });
 
 afterAll(async () => {
   if (!pg) return;
-  await pg`DELETE FROM host_commands WHERE sandbox_id IN (${SIBLING}, ${REAPED}, ${LONE})`.catch(() => {});
-  await pg`DELETE FROM sandbox_billing_watermark WHERE sandbox_id IN (${SIBLING}, ${REAPED}, ${LONE})`.catch(() => {});
+  await pg`DELETE FROM host_commands WHERE sandbox_id IN (${SIBLING}, ${REAPED}, ${LONE}, ${ON_RETIRED})`.catch(() => {});
+  await pg`DELETE FROM sandbox_billing_watermark WHERE sandbox_id IN (${SIBLING}, ${REAPED}, ${LONE}, ${ON_RETIRED})`.catch(() => {});
   await pg`DELETE FROM sandboxes WHERE org_id = ${ORG}`.catch(() => {});
-  await pg`DELETE FROM templates WHERE id = ${TPL}`.catch(() => {});
+  await pg`DELETE FROM templates WHERE id IN (${TPL}, ${RETIRED_TPL}, ${RUNNER})`.catch(() => {});
   await pg`DELETE FROM hosts WHERE id IN (${DEAD}, ${FLEET}, ${OTHER})`.catch(() => {});
   await cleanupOrg(pg, ORG).catch(() => {});
   await pg.end();
@@ -93,4 +107,26 @@ dbTest('a recreated cell with no live sibling is placed freely, and still carrie
   const cmd = await createCommand(LONE);
   expect(cmd?.payload?.worker).toBe('solo');
   expect(cmd?.payload?.orgId).toBe(ORG);
+});
+
+dbTest('a cell on a retired runner is recreated from the current one, and its row says so', async () => {
+  const [row] = await pg!`SELECT state, template_id FROM sandboxes WHERE id = ${ON_RETIRED}`;
+  expect(row.state).toBe('provisioning');
+  expect(row.template_id, 'moved onto the runner a new cell would get').toBe(RUNNER);
+  const cmd = await createCommand(ON_RETIRED);
+  expect(cmd?.payload?.templateId).toBe(RUNNER);
+  expect(cmd?.payload?.rootfsPath).toBe('/var/platinum/data/templates/pt-celld/rootfs.ext4');
+  expect(cmd?.payload?.worker).toBe('retired');
+});
+
+// The recreate used to send `envVars: {}`: the cell came back after host loss
+// with none of the env its owner set. It now sends a reference, and the poll
+// fills it from the row at delivery — checked here the way the host receives it.
+dbTest('a recreated cell boots with its own env, delivered from its row', async () => {
+  const cmd = await createCommand(REAPED);
+  const { ENV_BY_REF_KEY, attachEnvByRef } = await import('./hostCommandEnv');
+  expect(cmd?.payload?.[ENV_BY_REF_KEY], 'the env travels by reference').toBe(1);
+  const [delivered] = await attachEnvByRef([{ sandbox_id: REAPED, payload: cmd!.payload }]);
+  expect(delivered.payload.envVars).toEqual(REAPED_ENV);
+  expect(delivered.payload[ENV_BY_REF_KEY]).toBeUndefined();
 });
