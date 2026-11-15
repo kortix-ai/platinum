@@ -22,7 +22,7 @@ import { highlight } from '../_landing/highlight';
 import { SNIPPETS, type Tab } from '../_landing/snippets';
 import {
   CODE_ROLES, GROUNDS, KIT_ZIP, LOGOS, LOGO_COLORS, SCALE_ROLES, VIOLET_FIELD, WALLPAPERS,
-  hexOf, parseLandingTokens, parseMetal,
+  TEXT_CONTRAST, hexOf, parseLandingTokens, parseMetal, textContrast,
 } from '@/lib/brand-kit';
 import { BRAND_BYTES, BRAND_SVG } from '@/lib/brand-files.generated';
 import { Copy, LogoGrid, RangeDemo, SegDemo, TabsDemo, Toc } from './islands';
@@ -94,6 +94,8 @@ export default async function DesignSystemPage() {
   ) as Record<Tab, string>;
   const scale = Object.keys(SCALE_ROLES).filter((k) => hexOf(tokens.dark[k]));
   const code = Object.keys(CODE_ROLES).filter((k) => hexOf(tokens.dark[k]));
+  const cr = textContrast(tokens, scale);
+  const fmt = (n: number | undefined) => (n === undefined ? '' : (Math.floor(n * 10) / 10).toFixed(1));   // floor: never round a 4.46 up to a pass
 
   return (
     <div className="landing-root pt-ds">
@@ -287,18 +289,32 @@ export default async function DesignSystemPage() {
             </div>
 
             <h3 className="pt-ds-h3">Interface scale</h3>
+            <p className="pt-ds-hint pt-ds-cr-note">
+              The figure after each value is its contrast with the page, {'--pt-950'}, in that theme. Text needs {TEXT_CONTRAST}:1, a unit or a label as much as a sentence.
+              {cr.dimmest ? <> <code>{cr.dimmest}</code> is the dimmest tone for text.</> : null}
+              {cr.next ? <> <code>{cr.next}</code> ({fmt(cr.ratio('dark', cr.next))}:1 dark, {fmt(cr.ratio('light', cr.next))}:1 light) and below draw borders and marks, never words.</> : null}
+            </p>
             <div className="pt-ds-scale" role="table" aria-label="Interface color tokens">
               <div className="pt-ds-scale-head" role="row"><span role="columnheader">Token</span><span role="columnheader" className="role-h">Use</span><span role="columnheader">Dark</span><span role="columnheader">Light</span></div>
               {scale.map((k) => (
                 <div key={k} className="pt-ds-scale-row" role="row" data-token={k}>
                   <span className="tok" role="cell"><Copy text={`var(${k})`} label={k} className="pt-ds-var" /></span>
                   <span className="role" role="cell">{SCALE_ROLES[k]}</span>
-                  {(['dark', 'light'] as const).map((th) => (
-                    <span key={th} className="pt-ds-val" role="cell" data-theme={th}>
-                      <i style={{ background: tokens[th][k] }} />
-                      <Copy text={hexOf(tokens[th][k])!} label={hexOf(tokens[th][k])} className="pt-ds-var" />
-                    </span>
-                  ))}
+                  {(['dark', 'light'] as const).map((th) => {
+                    const r = k === '--pt-950' ? undefined : cr.ratio(th, k);
+                    return (
+                      <span key={th} className="pt-ds-val" role="cell" data-theme={th}>
+                        <i style={{ background: tokens[th][k] }} />
+                        <Copy text={hexOf(tokens[th][k])!} label={hexOf(tokens[th][k])} className="pt-ds-var" />
+                        {r === undefined ? null : (
+                          <span className="pt-ds-cr" data-text={r >= TEXT_CONTRAST || undefined}
+                            title={`Contrast with --pt-950 (${th}): ${fmt(r)}:1${r >= TEXT_CONTRAST ? '' : ', not for text'}`}>
+                            {fmt(r)}<span className="pt-ds-sr">:1 contrast</span>
+                          </span>
+                        )}
+                      </span>
+                    );
+                  })}
                 </div>
               ))}
             </div>

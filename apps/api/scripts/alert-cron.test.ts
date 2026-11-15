@@ -4,7 +4,7 @@ import { join } from 'node:path';
 import {
   readConfig, evaluate, formatPayload, gather, probeDb, probeDbWithRetry, dbUnreachableAlert, run,
   alertRegion, alertFingerprint,
-  markCordonsAnnounced, decideDeliveries, BACKUP_STALE_MIN, cpRootDiskAlerts, VOL_FENCED_CRIT_MIN,
+  markCordonsAnnounced, decideDeliveries, BACKUP_STALE_MIN, cpRootDiskAlerts, VOL_FENCED_CRIT_MIN, guestDiskReason,
   type Metrics, type Config,
 } from './alert-cron';
 
@@ -1625,5 +1625,32 @@ describe('edge route source (kortix-ai/platinum#3249)', () => {
   test('hosts on hints raise nothing', () => {
     const a = evaluate({ ...zero, edgeRoutesFromDb: 0, edgeRoutesDead: 0 } as any, cfg);
     expect(a.some((x) => x.key.startsWith('edge_routes'))).toBe(false);
+  });
+});
+
+// guest_disk_full names why autogrow left a box full. Prod 2026-11-14: three boxes
+// paged for hours with "at its cap, its host short of disk, autogrow off, or a grow
+// that does not land"; each was an own-disk box under limits.disk_autogrow_max_gb = 0.
+describe('guestDiskReason mirrors config.ts diskAutogrowMaxGb', () => {
+  const box = (o: Partial<{ root: boolean; ownMaxGb: number | null; unsupported: boolean; diskGb: number }> = {}) =>
+    ({ root: false, ownMaxGb: null, unsupported: false, diskGb: 80, ...o });
+  test('an own disk under the fleet-wide 0 with no limit of its own: autogrow off, and says which knob', () => {
+    expect(guestDiskReason(box(), 0, true)).toBe('autogrow off: limits.disk_autogrow_max_gb is 0 and the box set no limit of its own');
+  });
+  test("the box's own limit wins both ways", () => {
+    expect(guestDiskReason(box({ ownMaxGb: 0 }), 200, true)).toBe('autogrow off: the box turned it off (diskAutogrow.maxGb 0)');
+    expect(guestDiskReason(box({ ownMaxGb: 200 }), 0, true)).toBeNull();
+    expect(guestDiskReason(box({ ownMaxGb: 80 }), 0, true)).toBe('at its autogrow cap of 80 GB');
+  });
+  test('the fleet limit is a cap once the disk reaches it', () => {
+    expect(guestDiskReason(box({ diskGb: 100 }), 100, true)).toBe('at its autogrow cap of 100 GB');
+    expect(guestDiskReason(box({ diskGb: 40 }), 100, true)).toBeNull();
+  });
+  test('a root volume follows limits.root_disk_autogrow; its plan cap is unknown here, so it says nothing', () => {
+    expect(guestDiskReason(box({ root: true }), 0, false)).toBe('autogrow off: limits.root_disk_autogrow is false');
+    expect(guestDiskReason(box({ root: true }), 0, true)).toBeNull();
+  });
+  test('a guest that cannot grow online says so first', () => {
+    expect(guestDiskReason(box({ unsupported: true }), 0, true)).toBe('its guest cannot grow its filesystem online');
   });
 });
