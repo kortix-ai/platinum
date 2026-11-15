@@ -104,7 +104,7 @@ import { lookupTemplate } from '../templateLookup';
 import { lookupFreshTemplate, hasFreshTemplateObservation } from '../templateLookup';
 import { consumeSandboxCreateOpening } from '../sandboxCreateOpening';
 import { snapshotRefusal } from '../snapshotRefusal';
-import { countUserSnapshots, snapshotLimitRefusal, SnapshotLimitError } from '../snapshotLimits';
+import { allSnapshotLimitRefusal, countAllSnapshots, countUserSnapshots, snapshotLimitRefusal, SnapshotLimitError } from '../snapshotLimits';
 import { requiredCapability, runtimeRefusal, createCapabilityRefusal } from '../runtimeGate';
 import { resolveLogSource, parseTailQuery, tailArgv, parseLogTail, MAX_TAIL, LOG_MISSING_EXIT } from '../sandboxLogs';
 import { EnvKeyError, envArgv, envUnsetKeys, nextEnvUnset, ENV_KEY_RE } from '../sandboxEnvExec';
@@ -10211,6 +10211,12 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     if (gateReason === 'insufficient_credits') {
       return c.json({ error: 'insufficient credits — add credits to fork sandboxes', code: 'insufficient_credits' }, 402);
     }
+    // A fork takes a snapshot, so it draws on the same per-sandbox snapshot
+    // bucket as POST /:id/snapshot (burst 5, then 1/s). Without it a fork loop
+    // was bounded only by the org-wide spawn budget.
+    if (auth.role !== 'admin' && !rateAllow(`snapshot:${id}`, 1, 5)) {
+      return c.json({ error: 'snapshot rate limit exceeded for this sandbox; slow down', code: 'rate_limited' }, 429);
+    }
     // Same spawn budget as POST /, and checked BEFORE the snapshot enqueue:
     // this path blocks for up to 180s per call, so it is the most expensive
     // request in the group and must not be reachable unthrottled.
@@ -10232,6 +10238,14 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
         if (!locked || locked.deletedAt || locked.state !== 'running' || !locked.hostId) {
           throw new AdmissionConflictError('sandbox_not_running', 'sandbox is no longer running');
         }
+        // A fork's snapshot (kind NULL) is not a user snapshot, so the user cap
+        // does not see it. The all-kinds cap does (snapshotLimits.ts), counted
+        // under the row lock like the user cap, so concurrent forks of this
+        // sandbox see each other's queued captures. Admin exempt, as there.
+        if (auth.role !== 'admin') {
+          const over = allSnapshotLimitRefusal(await countAllSnapshots(tx, id, locked.orgId));
+          if (over) throw new SnapshotLimitError(over);
+        }
         const cmdId = await enqueueHostCommand({
           hostId: locked.hostId, sandboxId: id, op: 'sandbox.snapshot',
           payload: { sandboxId: id, snapshotId: snapId },
@@ -10240,6 +10254,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       });
     } catch (error) {
       if (error instanceof AdmissionConflictError) return c.json({ error: error.message, code: error.code }, 409);
+      if (error instanceof SnapshotLimitError) return c.json(error.body, 409);
       throw error;
     }
     wakeHost(forkCapture.hostId);
