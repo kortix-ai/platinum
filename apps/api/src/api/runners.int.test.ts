@@ -23,6 +23,7 @@ let granted: Repo[] = [];
 const access: Record<string, { installations: number[]; admin: boolean }> = {
   ghu_owner: { installations: [INST], admin: true },
   ghu_outsider: { installations: [], admin: false },
+  ghu_member: { installations: [INST], admin: false },
 };
 
 const json = (body: unknown, status = 200) => new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json' } });
@@ -133,6 +134,12 @@ dbTest('an installation links only for an installer GitHub vouches for, and to o
   const spoofed = await link(ownerA(), 'outsider');
   expect(spoofed.status).toBe(403);
   expect(spoofed.body.code).toBe('not_verified');
+  expect((await pg`SELECT 1 FROM runner_installations WHERE installation_id = ${INST}`).length).toBe(0);
+
+  // A GitHub user who can see the installation but administers none of what it grants.
+  const member = await link(ownerA(), 'member');
+  expect(member.status).toBe(403);
+  expect(member.body.code).toBe('not_verified');
   expect((await pg`SELECT 1 FROM runner_installations WHERE installation_id = ${INST}`).length).toBe(0);
 
   // Another user's state is refused.
