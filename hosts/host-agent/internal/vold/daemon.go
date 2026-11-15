@@ -182,10 +182,11 @@ func (d *Daemon) lane(ctx context.Context, lane string) context.Context {
 
 // Daemon owns every mount on the host.
 type Daemon struct {
-	cfg    Config
-	l1     *L1
-	segs   *segCache // decoded map segments, shared by every mount
-	bootID string
+	cfg      Config
+	l1       *L1
+	segs     *segCache // decoded map segments, shared by every mount
+	segsOnce sync.Once
+	bootID   string
 
 	mu     sync.Mutex
 	mounts map[string]*Mount // mountId/gN
@@ -339,7 +340,7 @@ func New(cfg Config) (*Daemon, error) {
 	l1.passMax.Store(cfg.L1EvictPassBytes)
 	l1.admit = cfg.CacheAdmit
 	d := &Daemon{cfg: cfg, l1: l1, bootID: BootID(), mounts: map[string]*Mount{},
-		segs: newSegCache(segCacheBytes), raSem: make(chan struct{}, 128), metaSem: make(chan struct{}, metaSlots(cfg.Parallelism)), s3Queue: make(chan fastAckPut, 4096), fa: map[string]*faCommit{},
+		raSem: make(chan struct{}, 128), metaSem: make(chan struct{}, metaSlots(cfg.Parallelism)), s3Queue: make(chan fastAckPut, 4096), fa: map[string]*faCommit{},
 		metaQ: make(chan string, 1024), shares: NewShares(nodefs.Config{})}
 	d.ctx, d.cancel = context.WithCancel(context.Background())
 	d.l2 = newL2Tier(d.ctx, cfg.L2)
@@ -1098,9 +1099,15 @@ func (d *Daemon) loadImage(ctx context.Context, org, volumeID string, ref Commit
 	return newImageMap(desc, d.segSource(org, volumeID)), desc, nil
 }
 
+// segCache is the host's map segment cache.
+func (d *Daemon) segCache() *segCache {
+	d.segsOnce.Do(func() { d.segs = newSegCache(segCacheBytes) })
+	return d.segs
+}
+
 // segSource reads an image's map segments of org through the host's cache.
 func (d *Daemon) segSource(org, volumeID string) *segSource {
-	return &segSource{cache: d.segs, org: org, fetch: func(ctx context.Context, sha string) ([]byte, error) {
+	return &segSource{cache: d.segCache(), org: org, fetch: func(ctx context.Context, sha string) ([]byte, error) {
 		return d.getSegment(ctx, org, volumeID, sha)
 	}}
 }
