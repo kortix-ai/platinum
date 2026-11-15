@@ -43,7 +43,12 @@ test('a token this CP did not sign for this sandbox, or an expired one, never to
   for (const t of junk) expect(await previewRevocationDenial(request('?t=' + encodeURIComponent(t)), false, id)).toBeNull();
   expect(seen).toHaveLength(0);
   // A re-spelled signed token (non-canonical base64url) is not looked up either; the verifier refuses it.
-  const t = await mintHmacToken(id, 8080, 600);
+  // It needs a '-' to re-spell: about one signature in two has none, and then the "re-spelled" token was
+  // the token itself, looked up and denied (Dev deploy-cp 43719660439, 2026-11-15). Each ttl is another
+  // payload, so another signature.
+  let t = '';
+  for (let ttl = 600; ttl < 856 && !t.includes('-'); ttl++) t = await mintHmacToken(id, 8080, ttl);
+  expect(t).toContain('-');
   expect(await previewRevocationDenial(request('?t=' + encodeURIComponent(t.replace(/-/g, '+'))), false, id)).toBeNull();
   // The WS path still answers the junk with the verifier's 404 bad-token, before any upgrade.
   const ws = await resolveSandboxWebSocketUpgrade(request('?t=fixture'));
