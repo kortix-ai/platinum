@@ -81,9 +81,9 @@ export const SCALE_ROLES: Record<string, string> = {
   '--pt-200': 'Primary text',
   '--pt-300': 'Body copy, descriptions',
   '--pt-400': 'Secondary text, quiet links',
-  '--pt-500': 'Labels, muted code',
-  '--pt-600': 'Faint marks: units, chevrons',
-  '--pt-700': 'Underlines, the dimmest text',
+  '--pt-500': 'Labels, muted code: the dimmest text',
+  '--pt-600': 'Control borders and chevrons. Never text',
+  '--pt-700': 'Underlines and list markers',
   '--pt-800': 'Hairline borders',
   '--pt-850': 'Row rules',
   '--pt-900': 'Raised surface',
@@ -170,4 +170,36 @@ export function parseMetal(css: string): { dark: string; light: string } {
 /** "#c2c2c9" for a plain hex token; undefined for anything else (a var() reference, a shorthand). */
 export function hexOf(v: string | undefined): string | undefined {
   return v && /^#[0-9a-f]{3,8}$/i.test(v) ? v.toLowerCase() : undefined;
+}
+
+/** WCAG AA for body-size text: what a sentence needs against its background. */
+export const TEXT_CONTRAST = 4.5;
+
+function luminance(hex: string): number {
+  const h = hex.length === 4 ? hex.replace(/[0-9a-f]/gi, (c) => c + c) : hex.slice(0, 7);
+  const [r, g, b] = [1, 3, 5].map((i) => {
+    const c = parseInt(h.slice(i, i + 2), 16) / 255;
+    return c <= 0.03928 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4;
+  });
+  return 0.2126 * r + 0.7152 * g + 0.0722 * b;
+}
+
+/** WCAG 2 contrast ratio of two hex colours, 1 to 21. */
+export function contrast(a: string, b: string): number {
+  const [x, y] = [luminance(a), luminance(b)].sort((m, n) => n - m);
+  return (x + 0.05) / (y + 0.05);
+}
+
+/** Each scale token's contrast with the page background (--pt-950) in each theme, and the dimmest token (the last
+ *  in scale order) that a sentence can use in both themes. The page states these; they are read from the CSS. */
+export function textContrast(tokens: Tokens, keys: string[]) {
+  const ratio = (th: 'dark' | 'light', k: string) => {
+    const fg = hexOf(tokens[th][k]), bg = hexOf(tokens[th]['--pt-950']);
+    return fg && bg ? contrast(fg, bg) : undefined;
+  };
+  const steps = keys.filter((k) => /^--pt-\d+$/.test(k));
+  const passes = (k: string) => (['dark', 'light'] as const).every((th) => (ratio(th, k) ?? 0) >= TEXT_CONTRAST);
+  const dimmest = steps.filter(passes).pop();
+  const next = dimmest ? steps[steps.indexOf(dimmest) + 1] : undefined;
+  return { ratio, dimmest, next };
 }

@@ -25,6 +25,8 @@
 // manifests), so a copy is a byte-for-byte object copy at the SAME key — no key
 // rewriting, and a chunk already present in the target (shared with another
 // template) is skipped, which is most of them once a few templates are over.
+// A skipped chunk is still CLAIMED (claimed()): the target's sweep may already
+// have judged it unreferenced, and the copy is about to reference it.
 import { db } from './db/client';
 import { sql } from 'drizzle-orm';
 import type { SQL } from 'drizzle-orm';
@@ -173,11 +175,24 @@ export function peerS3Cfg(): S3Cfg | null {
   };
 }
 
-/** The minimal client surface replicateTemplate needs (Bun.S3Client has it). */
+/**
+ * The minimal client surface replicateTemplate needs (Bun.S3Client has it).
+ *
+ * `stat` and `touch` are what let the copy skip a chunk the target already
+ * holds (claimed()); the stores pickStores() builds always have both. A store
+ * without them still copies correctly: every chunk it holds is copied again.
+ */
 export interface ObjectStore {
-  file(key: string): { exists(): Promise<boolean>; arrayBuffer(): Promise<ArrayBuffer>; text(): Promise<string> };
+  file(key: string): {
+    exists(): Promise<boolean>;
+    arrayBuffer(): Promise<ArrayBuffer>;
+    text(): Promise<string>;
+    stat?(): Promise<{ lastModified: Date | string | number }>;
+  };
   write(key: string, data: ArrayBuffer | Uint8Array | string): Promise<number | void>;
   list(opts: { prefix: string; maxKeys?: number; continuationToken?: string }): Promise<{ contents?: Array<{ key: string; size?: number }>; isTruncated?: boolean; nextContinuationToken?: string }>;
+  /** Bump `key`'s LastModified in place, bytes and ETag unchanged (see touchObject). */
+  touch?(key: string): Promise<void>;
 }
 
 /** Pick which configured bucket is the source and which the target. */
@@ -190,7 +205,67 @@ export function pickStores(homeBucket: string, targetBucket: string): { source: 
     throw new Error(`cannot copy ${homeBucket} → ${targetBucket} from this control plane: configured buckets are ${have}. ` +
       `Run this on the control plane whose PT_S3_BUCKET is one of them and whose PT_S3_PEER_* names the other.`);
   }
-  return { source: makeClient(src), target: makeClient(dst) };
+  const client = makeClient(dst);
+  const target: ObjectStore = {
+    file: (key) => client.file(key),
+    write: (key, data) => client.write(key, data),
+    list: (opts) => client.list(opts),
+    touch: (key) => touchObject(dst, key),
+  };
+  return { source: makeClient(src), target };
+}
+
+/**
+ * How old a chunk the target already holds may be before the copy must claim
+ * it. The same rule, and the same number, as a writer's dedup hit
+ * (dedupRefreshMaxAge in hosts/host-agent/internal/cas/upload.go,
+ * DEDUP_REFRESH_MAX_AGE_MS in casGC.ts): the sweep only classifies a chunk
+ * whose LastModified is at least 48 h old, so one younger than 24 h cannot be
+ * classified by any sweep that starts within the next day, and one older may
+ * already have been.
+ */
+export const CLAIM_REFRESH_MAX_AGE_MS = 24 * 60 * 60 * 1000;
+
+/**
+ * Claim an object for a new reference: copy it onto itself with the metadata
+ * REPLACE directive, which moves LastModified to now and leaves the bytes and
+ * the ETag as they were. The sweep re-reads a classified chunk's LastModified
+ * just before it moves it (casGC.ts quarantineChunk / quarantineChunkCopyOnly)
+ * and refuses on any change, and its next listing sees the chunk as too young
+ * to classify. This is the host writer's refreshChunkMTime (cas/upload.go),
+ * signed the way casGC.ts signs its server-side copies.
+ *
+ * Throws on any failure; the caller then copies the bytes instead.
+ */
+async function touchObject(cfg: S3Cfg, key: string): Promise<void> {
+  const aws = await signerFor(cfg);
+  const enc = (k: string) => k.split('/').map(encodeURIComponent).join('/');
+  const res = await aws.fetch(`${cfg.endpoint}/${cfg.bucket}/${enc(key)}`, {
+    method: 'PUT',
+    headers: {
+      'x-amz-copy-source': `/${cfg.bucket}/${enc(key)}`,
+      'x-amz-metadata-directive': 'REPLACE',
+      'content-type': 'application/octet-stream',
+    },
+  });
+  const body = await res.text();
+  if (!res.ok) throw new Error(`refresh ${key}: CopyObject HTTP ${res.status}: ${body.slice(0, 200)}`);
+  // A copy can fail after its 200 status line, inside the body.
+  if (!body.includes('<CopyObjectResult')) throw new Error(`refresh ${key}: CopyObject 200 with no CopyObjectResult: ${body.slice(0, 200)}`);
+}
+
+const signers = new Map<string, Promise<any>>();
+/** One SigV4 signer per credential set: the copy can target the peer bucket. */
+function signerFor(cfg: S3Cfg): Promise<any> {
+  const id = `${cfg.endpoint}|${cfg.region}|${cfg.access}`;
+  let p = signers.get(id);
+  if (!p) {
+    p = import('aws4fetch').then(({ AwsClient }) => new AwsClient({
+      accessKeyId: cfg.access, secretAccessKey: cfg.secret, region: cfg.region, service: 's3',
+    }));
+    signers.set(id, p);
+  }
+  return p;
 }
 
 type ReplicateIdentity = { templateId: string; region: string; bucket: string; manifestKey: string };
@@ -240,9 +315,41 @@ async function withRetries<T>(what: string, fn: () => Promise<T>, sleep: (ms: nu
 }
 
 /**
+ * May the copy skip a chunk the target already holds?
+ *
+ * Holding it is not enough. The target region's sweep may have classified that
+ * chunk as unreferenced before this copy existed (nothing in that bucket named
+ * it), and a HEAD does not move LastModified, so a skip would leave the copy's
+ * manifest naming a chunk the sweep is about to move. So, as a writer's dedup
+ * hit does: a chunk younger than CLAIM_REFRESH_MAX_AGE_MS is safe as it is; an
+ * older one is claimed with touchObject(). If its age cannot be read or the
+ * claim fails, answer no and let the caller copy the bytes, which lands a fresh
+ * object: always safe, and the source is right there.
+ */
+async function claimed(target: ObjectStore, key: string, now: number = Date.now()): Promise<boolean> {
+  const file = target.file(key);
+  if (!file.stat || !target.touch) return false;
+  let mtime: number;
+  try {
+    mtime = new Date((await file.stat()).lastModified).getTime();
+  } catch {
+    return false;
+  }
+  if (Number.isFinite(mtime) && now - mtime < CLAIM_REFRESH_MAX_AGE_MS) return true;
+  try {
+    await target.touch(key);
+    return true;
+  } catch (e: unknown) {
+    console.warn(`[residency] could not claim ${key} in place (${(e instanceof Error ? e.message : String(e)).slice(0, 200)}); copying it instead`);
+    return false;
+  }
+}
+
+/**
  * Copy one template into `region`'s bucket after atomically claiming its row.
- * Existing chunks are skipped; stale copies and cooled-down failures can resume.
- * Only the exact started_at owner may publish progress, ready, or failed.
+ * Existing chunks are skipped once claimed (see claimed()); stale copies and
+ * cooled-down failures can resume. Only the exact started_at owner may publish
+ * progress, ready, or failed.
  */
 export async function replicateTemplate(
   tpl: TemplateLike, region: string,
@@ -365,7 +472,9 @@ export async function replicateTemplate(
         const i = next++;
         if (i >= keys.length) return;
         const key = keys[i];
-        if (await withRetries(`exists ${key}`, () => target.file(key).exists(), sleep)) { chunksSkipped++; advanced(); continue; }
+        if (await withRetries(`exists ${key}`, () => target.file(key).exists(), sleep) && await claimed(target, key)) {
+          chunksSkipped++; advanced(); continue;
+        }
         const body = await withRetries(`read ${key}`, () => source.file(key).arrayBuffer(), sleep);
         await withRetries(`write ${key}`, () => target.write(key, body), sleep);
         chunksCopied++; bytesCopied += body.byteLength; advanced();

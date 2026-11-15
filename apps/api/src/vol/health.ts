@@ -19,6 +19,8 @@
 //   fast-ack blocks  volume_pending_blocks not yet in S3
 //   fenced writers   mount generations another one took over, and what they
 //                    dropped (host_events vol_mount_fenced, fencedDrops.ts)
+//   lost hosts       unsaved writes a lost host took with it (host_events
+//                    vol_mount_host_lost, hostLostWrites.ts)
 //
 // gatherHealth reads (one round of parallel indexed queries and one gateway
 // probe of at most PROBE_TIMEOUT_MS); judgeHealth is a pure function of what
@@ -33,6 +35,7 @@ import { UPLOAD_MAX_LIFETIME_MS } from './files';
 import { VOL_BOOT_OPS } from '../hostCommandPolicy';
 import { newsToMount, shownJoins, shownSeq } from './staleSql';
 import { readFencedDrops, type FencedDrop } from './fencedDrops';
+import { hostLostWritesMessage, readHostLostWrites, type HostLostWrites } from './hostLostWrites';
 
 /** Thresholds, in seconds. Each is the point past which the normal path would have ended the state. */
 export const HEALTH_LIMITS = {
@@ -53,7 +56,7 @@ export const HEALTH_LIMITS = {
   mountUnmountingS: 300,
   /** Fast-acked blocks still not in S3: a silent writer's are copied from L2 after 30 s, checked against S3 after 120 s. */
   pendingBlocksS: 300,
-  /** Lost fast-acked blocks and fenced writers' drops are reported for this long (their rows are kept 7 days). */
+  /** Lost fast-acked blocks, fenced writers' drops and a lost host's unsaved writes are reported for this long (their rows are kept 7 days). */
   lostRecentS: 7 * 86_400,
 } as const;
 
@@ -95,6 +98,8 @@ export type HealthFacts = {
   blocks: { pending: number; commits: number; oldest: Date | null; hosts: string[]; lost: number; lastLost: Date | null };
   /** Fenced mount generations of the last lostRecentS, newest first. Absent: not read. */
   fenced?: FencedDrop[];
+  /** Unsaved writes lost with their host in the last lostRecentS, newest first. Absent: not read. */
+  hostLost?: HostLostWrites[];
 };
 
 export type Reason = {
@@ -273,6 +278,15 @@ export function judgeHealth(f: HealthFacts, now: number): { status: HealthStatus
       d.at, { mount_id: d.mountId, sandbox_id: d.sandboxId, host_id: d.hostId, generation: d.generation, dropped_bytes: d.bytes, dropped_blocks: d.blocks, since_commit_id: d.sinceCommitId });
   }
 
+  // ── unsaved writes a lost host took with it ──
+  for (const w of f.hostLost ?? []) {
+    if ((now - w.at.getTime()) / 1000 >= L.lostRecentS) continue;
+    add('mount_host_lost_writes_dropped', 'notice', hostLostWritesMessage(w), w.at, {
+      mount_id: w.mountId, sandbox_id: w.sandboxId, host_id: w.hostId, generation: w.generation, lost_bytes: w.bytes,
+      unsaved_since: iso(w.unsavedSince), last_report_at: iso(w.lastReportAt), last_commit_id: w.lastCommitId,
+    });
+  }
+
   out.sort((x, y) => SEVERITY_RANK[x.severity] - SEVERITY_RANK[y.severity] || (y.age_seconds ?? -1) - (x.age_seconds ?? -1));
   const status: HealthStatus = out.some((r) => r.severity === 'stuck') ? 'stuck' : out.some((r) => r.severity === 'degraded') ? 'degraded' : 'ok';
   const reason = status === 'ok' ? null : out[0]!.code;
@@ -402,14 +416,14 @@ async function readBlocks(volumeId: string): Promise<HealthFacts['blocks']> {
 /** Everything judgeHealth needs, read in parallel. `probe: false` skips the gateway call. */
 export async function gatherHealth(vol: VolumeRecord, opts: { probe?: boolean } = {}): Promise<HealthFacts> {
   const probe = probeGatewayHealth(vol, PROBE_TIMEOUT_MS, opts.probe !== false);
-  const [gateway, intents, merge, mounts, blocks, fenced] = await Promise.all([probe, readIntents(vol), readMerge(vol.id), readMounts(vol.id), readBlocks(vol.id),
-    readFencedDrops(vol.id, HEALTH_LIMITS.lostRecentS)]);
+  const [gateway, intents, merge, mounts, blocks, fenced, hostLost] = await Promise.all([probe, readIntents(vol), readMerge(vol.id), readMounts(vol.id), readBlocks(vol.id),
+    readFencedDrops(vol.id, HEALTH_LIMITS.lostRecentS), readHostLostWrites(vol.id, HEALTH_LIMITS.lostRecentS)]);
   return {
     volume: {
       id: vol.id, headCommitId: vol.headCommitId ?? null, commitSeq: num(vol.commitSeq), durableSeq: num(vol.durableSeq),
       lastCommitAt: toDate(vol.lastCommitAt), syncMode: vol.syncMode ?? 'git',
     },
-    gateway, intents, merge, mounts, blocks, fenced,
+    gateway, intents, merge, mounts, blocks, fenced, hostLost,
   };
 }
 

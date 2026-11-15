@@ -2270,15 +2270,20 @@ export function boxShape(cfg: Pick<Config, 'boxCpu' | 'boxRamMb' | 'boxDiskGb'>)
  * diskGrow.ts guestDiskUsedPct: the bytes the guest reports (total minus
  * available) or its own usedPct, whichever is fuller. A sample older than 5
  * minutes is no evidence either way and keeps the box's earlier entry.
- * Never throws: a failure is no alert, logged.
+ * Each listed box names why autogrow left it full when that is known
+ * (guestDiskReason). Never throws: a failure is no alert, logged.
  */
 export async function trackGuestDiskFull(sql: postgres.Sql, cfg: Config, nowMs: number = Date.now()): Promise<{ count: number; detail: string; ids: string[] }> {
   try {
     // A box below the line is listed too while it is in the map, so the map
     // can drop it; every other box below the line is left out.
     const rows = await sql`
-      SELECT id, disk_gb, used_pct, fresh FROM (
+      SELECT id, disk_gb, used_pct, fresh, root, own_max, unsupported FROM (
         SELECT s.id, s.disk_gb,
+               EXISTS (SELECT 1 FROM volume_mounts m WHERE m.sandbox_id = s.id
+                         AND m.mount_path = '/' AND m.unmounted_at IS NULL) AS root,
+               (s.metadata->'diskAutogrow'->>'maxGb')::int AS own_max,
+               (s.metadata->'diskGrow'->>'unsupported') IS NOT NULL AS unsupported,
                GREATEST((s.metadata->'vmDisk'->>'usedPct')::int,
                  CASE WHEN (s.metadata->'vmDisk'->>'totalBytes')::bigint > 0 AND (s.metadata->'vmDisk'->>'availBytes')::bigint >= 0
                       THEN floor(((s.metadata->'vmDisk'->>'totalBytes')::bigint - (s.metadata->'vmDisk'->>'availBytes')::bigint) * 100.0
@@ -2287,7 +2292,7 @@ export async function trackGuestDiskFull(sql: postgres.Sql, cfg: Config, nowMs: 
           FROM sandboxes s
          WHERE s.state = 'running' AND s.deleted_at IS NULL AND s.metadata ? 'vmDisk') g
        WHERE used_pct >= ${cfg.guestDiskFullPct}
-          OR id IN (SELECT jsonb_object_keys(value) FROM region_state WHERE key = 'alert.guest_disk_full_since')` as unknown as Array<{ id: string; disk_gb: number; used_pct: number | null; fresh: boolean }>;
+          OR id IN (SELECT jsonb_object_keys(value) FROM region_state WHERE key = 'alert.guest_disk_full_since')` as unknown as Array<{ id: string; disk_gb: number; used_pct: number | null; fresh: boolean; root: boolean; own_max: number | null; unsupported: boolean }>;
     const prevRows = await sql`SELECT value FROM region_state WHERE key = 'alert.guest_disk_full_since'` as unknown as Array<{ value: unknown }>;
     const prev = (prevRows[0]?.value && typeof prevRows[0].value === 'object' ? prevRows[0].value : {}) as Record<string, string>;
     const next: Record<string, string> = {};
@@ -2300,13 +2305,47 @@ export async function trackGuestDiskFull(sql: postgres.Sql, cfg: Config, nowMs: 
       VALUES ('alert.guest_disk_full_since', ${sql.json(next)}, 'alert-cron')
       ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = now(), updated_by = 'alert-cron'`;
     const over = rows.filter((r) => next[r.id] && nowMs - Date.parse(next[r.id]) >= cfg.guestDiskFullMin * 60_000);
-    const detail = over.slice(0, 5).map((r) => `${r.id} ${r.used_pct}% of ${r.disk_gb} GB`).join(', ')
+    const knobs = over.length ? await sql`SELECT key, value #>> '{}' AS v FROM app_config
+      WHERE key IN ('limits.disk_autogrow_max_gb', 'limits.root_disk_autogrow')` as unknown as Array<{ key: string; v: string | null }> : [];
+    const knob = (k: string) => knobs.find((x) => x.key === k)?.v;
+    const fleetMaxGb = Number(knob('limits.disk_autogrow_max_gb') ?? 0) || 0;     // config.ts default 0 (off)
+    const rootOn = knob('limits.root_disk_autogrow') !== 'false';                   // config.ts default true
+    const detail = over.slice(0, 5).map((r) => {
+      const why = guestDiskReason({ root: !!r.root, ownMaxGb: r.own_max == null ? null : Number(r.own_max), unsupported: !!r.unsupported, diskGb: Number(r.disk_gb) }, fleetMaxGb, rootOn);
+      return `${r.id} ${r.used_pct}% of ${r.disk_gb} GB${why ? ` [${why}]` : ''}`;
+    }).join(', ')
       + (over.length > 5 ? `, +${over.length - 5} more` : '');
     return { count: over.length, detail, ids: over.map((r) => r.id) };
   } catch (e) {
     console.error('[alert-cron] guest disk check failed:', (e as any)?.message ?? e);
     return { count: 0, detail: '', ids: [] };
   }
+}
+
+/**
+ * Why autogrow left a full box full, when the box's own row says (null when it
+ * does not: its host short of disk, a grow that did not land, a cap from its
+ * plan). Mirrors config.ts diskAutogrowMaxGb, which diskGrow.ts grows to.
+ * Prod 2026-11-14: three boxes paged guest_disk_full for hours with the
+ * generic "at its cap, its host short of disk, autogrow off, or a grow that
+ * does not land", and every one was simply the fleet-wide 0.
+ */
+export function guestDiskReason(
+  b: { root: boolean; ownMaxGb: number | null; unsupported: boolean; diskGb: number },
+  fleetMaxGb: number, rootAutogrow: boolean,
+): string | null {
+  if (b.unsupported) return 'its guest cannot grow its filesystem online';
+  // config.ts diskAutogrowMaxGb: the box's own limit (0 = off) wins; else a root
+  // volume grows to its plan cap when root autogrow is on; else the fleet limit.
+  // The plan cap is not known here, so a box under an unknown cap says nothing.
+  const max = b.ownMaxGb != null ? b.ownMaxGb : b.root ? (rootAutogrow ? Infinity : 0) : fleetMaxGb;
+  if (!(max > 0)) {
+    if (b.ownMaxGb != null) return 'autogrow off: the box turned it off (diskAutogrow.maxGb 0)';
+    return b.root ? 'autogrow off: limits.root_disk_autogrow is false'
+      : 'autogrow off: limits.disk_autogrow_max_gb is 0 and the box set no limit of its own';
+  }
+  if (Number.isFinite(max) && b.diskGb >= max) return `at its autogrow cap of ${max} GB`;
+  return null;
 }
 
 /** Live volumes one PT_ALERT_VOL_SWEEP_STALE_HOURS window covers: each further block of them adds a window to the ceiling. */
@@ -2520,7 +2559,7 @@ export function evaluate(m: Metrics, cfg: Config, fleetStreak: number = Number.M
   if ((m.guestDiskFull ?? 0) > 0)
     alerts.push({ key: 'guest_disk_full', severity: 'warning', count: m.guestDiskFull!,
       message: `${m.guestDiskFull} running box(es) at >=${cfg.guestDiskFullPct}% of their own disk for over ${cfg.guestDiskFullMin}m`
-        + `${guestDiskDetail ? ` (${guestDiskDetail})` : ''}: autogrow did not help (at its cap, its host short of disk, autogrow off, or a grow that does not land); `
+        + `${guestDiskDetail ? ` (${guestDiskDetail})` : ''}: autogrow did not help (the reason is in brackets where the box's row says; otherwise its host short of disk or a grow that does not land); `
         + `the guest is about to ENOSPC. Check the box's host_events (vm_disk_grown, vm_disk_pressure) and metadata.diskGrow` });
   // DISK EQUILIBRIUM. Every other disk check is a level; this is the slope.
   // On 2026-08-17 the fleet sat at 63/62/52% — every level check green — while

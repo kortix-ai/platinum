@@ -39,7 +39,7 @@ const card = cache((id: string) => resolveCmLink(id));
 export async function generateMetadata({ params }: { params: Promise<{ id: string }> }) {
   const { id } = await params;
   if (!(await card(id))) return { title: 'Page not found' };
-  return { title: 'Platinum', robots: { index: false, follow: false } };
+  return { title: { absolute: 'Platinum' }, robots: { index: false, follow: false } };   // not "Platinum — Platinum"
 }
 
 export default async function CmPage({ params }: { params: Promise<{ id: string }> }) {

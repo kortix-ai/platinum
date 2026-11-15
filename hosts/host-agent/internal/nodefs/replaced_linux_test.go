@@ -1,0 +1,181 @@
+package nodefs
+
+import (
+	"bytes"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"sync"
+	"testing"
+	"time"
+
+	"golang.org/x/sys/unix"
+)
+
+// replaceOnHost puts data at name the way the node replica's stream applier
+// puts another host's version in place: a temp file renamed over the name,
+// then the guests told (Hub.Changed).
+func replaceOnHost(t testing.TB, root, name string, data []byte) {
+	t.Helper()
+	tmp := filepath.Join(root, ".pt-repl."+name+".tmp")
+	if err := os.WriteFile(tmp, data, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(tmp, filepath.Join(root, name)); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// A file the host renames another version over while a guest holds it open:
+// reads and fstat(2) through the open fd keep working on the file the guest
+// opened, and an open by name gets the new one.
+func TestAFileReplacedWhileOpenKeepsItsHandle(t *testing.T) {
+	root, a, b := pair(t, Options{})
+	for _, by := range []string{"host", "peer"} {
+		t.Run(by, func(t *testing.T) {
+			name := "f-" + by
+			if err := os.WriteFile(filepath.Join(root, name), []byte("old version"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			fd := mustOpen(t, b.path(name), unix.O_RDONLY)
+			defer unix.Close(fd)
+			if by == "host" {
+				replaceOnHost(t, root, name, []byte("new"))
+			} else {
+				if err := writeFile(a.path(name+".tmp"), []byte("new"), 0o644); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Rename(a.path(name+".tmp"), a.path(name)); err != nil {
+					t.Fatal(err)
+				}
+			}
+			var st unix.Stat_t
+			if err := unix.Fstat(fd, &st); err != nil {
+				t.Fatalf("fstat of the open file after it was replaced: %v", err)
+			}
+			if st.Size != int64(len("old version")) {
+				t.Fatalf("fstat size %d, want the open file's %d", st.Size, len("old version"))
+			}
+			buf := make([]byte, 64)
+			if n, err := unix.Pread(fd, buf, 0); err != nil || string(buf[:n]) != "old version" {
+				t.Fatalf("read of the open file: %q, %v", buf[:n], err)
+			}
+			if got, err := readFile(b.path(name)); err != nil || string(got) != "new" {
+				t.Fatalf("open by name after the replace: %q, %v", got, err)
+			}
+		})
+	}
+}
+
+// The replace lands between the guest's lookup of the name and its open: the
+// open gets the new file.
+func TestAFileReplacedBetweenLookupAndOpenOpensTheNewOne(t *testing.T) {
+	root, _, b := pair(t, Options{})
+	for i := range 50 {
+		want := []byte(fmt.Sprintf("version %d", i+1))
+		if i == 0 {
+			replaceOnHost(t, root, "f", []byte("version 0"))
+		}
+		if _, err := os.Stat(b.path("f")); err != nil { // the lookup
+			t.Fatal(err)
+		}
+		replaceOnHost(t, root, "f", want)
+		fd, err := openFd(b.path("f"), unix.O_RDONLY, 0)
+		if err != nil {
+			t.Fatalf("round %d: open after the replace: %v", i, err)
+		}
+		var st unix.Stat_t
+		ferr := unix.Fstat(fd, &st)
+		got, rerr := readAllFd(fd, b.path("f"))
+		unix.Close(fd)
+		if ferr != nil || rerr != nil || !bytes.Equal(got, want) || st.Size != int64(len(want)) {
+			t.Fatalf("round %d: fstat %v (size %d), read %q %v, want %q", i, ferr, st.Size, got, rerr, want)
+		}
+	}
+}
+
+// A file rewritten in place on the host while a guest holds it open: fstat
+// and reads through the fd see the new bytes; nothing answers ESTALE.
+func TestAFileOverwrittenInPlaceWhileOpen(t *testing.T) {
+	root, _, b := pair(t, Options{})
+	p := filepath.Join(root, "f")
+	if err := os.WriteFile(p, []byte("aaaa"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	fd := mustOpen(t, b.path("f"), unix.O_RDONLY)
+	defer unix.Close(fd)
+	if err := os.WriteFile(p, []byte("bbbbbbbb"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	b.sess.hub.Changed(root, []string{"f"})
+	var st unix.Stat_t
+	if err := unix.Fstat(fd, &st); err != nil || st.Size != 8 {
+		t.Fatalf("fstat after an in-place rewrite: size %d, %v", st.Size, err)
+	}
+	buf := make([]byte, 16)
+	if n, err := unix.Pread(fd, buf, 0); err != nil || string(buf[:n]) != "bbbbbbbb" {
+		t.Fatalf("read after an in-place rewrite: %q, %v", buf[:n], err)
+	}
+}
+
+// A reader that opens, fstats and reads a file (what every Python open()
+// does) while the host renames a new version over it every 20 ms (2.5 times
+// the rate of a guest rewriting a file every 50 ms on another host) never
+// sees ESTALE, and always reads a whole version. Not covered: two replaces
+// inside one open's lookup-and-open retry, which the guest kernel makes
+// once (about 1 open in 3,000 when the host replaces every 2 ms).
+func TestAReaderOfAFileTheHostKeepsReplacingNeverSeesESTALE(t *testing.T) {
+	root, _, b := pair(t, Options{})
+	replaceOnHost(t, root, "f", []byte("version 0000"))
+	stop := make(chan struct{})
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for i := 1; ; i++ {
+			select {
+			case <-stop:
+				return
+			default:
+			}
+			tmp := filepath.Join(root, ".pt-repl.f.tmp")
+			if os.WriteFile(tmp, []byte(fmt.Sprintf("version %04d", i%10000)), 0o644) != nil || os.Rename(tmp, filepath.Join(root, "f")) != nil {
+				t.Error("replace on the host failed")
+				return
+			}
+			b.sess.hub.Changed(root, []string{"f"})
+			time.Sleep(20 * time.Millisecond)
+		}
+	}()
+	var stale, staleOpen, other int
+	for range 3000 {
+		fd, err := openFd(b.path("f"), unix.O_RDONLY, 0)
+		if err != nil {
+			if errors.Is(err, unix.ESTALE) {
+				staleOpen++
+			} else {
+				other++
+			}
+			continue
+		}
+		var st unix.Stat_t
+		if err := unix.Fstat(fd, &st); err != nil {
+			if errors.Is(err, unix.ESTALE) {
+				stale++
+			} else {
+				other++
+			}
+		}
+		got, err := readAllFd(fd, b.path("f"))
+		unix.Close(fd)
+		if err != nil || len(got) != len("version 0000") || !bytes.HasPrefix(got, []byte("version ")) {
+			other++
+		}
+	}
+	close(stop)
+	wg.Wait()
+	if stale+staleOpen != 0 || other != 0 {
+		t.Fatalf("of 3000 open+fstat+read: %d ESTALE from open, %d from fstat, %d other failures", staleOpen, stale, other)
+	}
+}

@@ -458,7 +458,7 @@ class SandboxEvent(BaseModel):
     """
     id: str = Field(..., description='Opaque event id; pass the last one as ?before= for the next page.')
     time: AwareDatetime
-    type: str = Field(..., description='start_failed | start_retried | restore_refused | vm_exited | vm_lost | agent_unreachable | resume_deferred | resume_retried | memory_not_restored | memory_not_saved | stop_not_saved | archived | disk_pressure | disk_space_freed | disk_resized | resized_live. New types may be added; treat an unknown one as informational.')
+    type: str = Field(..., description='start_failed | start_retried | restore_refused | vm_exited | vm_lost | agent_unreachable | resume_deferred | resume_retried | memory_not_restored | memory_not_saved | stop_not_saved | archived | disk_pressure | disk_space_freed | disk_resized | resized_live | unsaved_writes_lost. New types may be added; treat an unknown one as informational.')
     severity: Severity
     message: str = Field(..., description='A short sentence for people. Do not parse it; use `type`.')
     detail: dict[str, float] = Field(..., description='Numeric facts for some types, e.g. used_pct and avail_bytes on disk_pressure, disk_gb and from_gb on disk_resized, freed_bytes on disk_space_freed. Empty otherwise.')

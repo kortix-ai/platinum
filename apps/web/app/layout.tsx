@@ -36,7 +36,10 @@ export const metadata: Metadata = {
     "AI agent sandbox", "code execution sandbox", "microVM sandbox", "code interpreter API",
     "AI sandbox cloud", "run AI-generated code", "agent infrastructure", "E2B alternative",
   ],
-  alternates: { canonical: "/" },
+  // No canonical and no og:url here: every page inherits this object, so a value here names the home page as
+  // the original of every page that sets none. Until 2026-11-14 it did: /contact and all ~185 docs pages told
+  // search engines they were copies of "/", and a shared link to any page without its own openGraph previewed
+  // as the home page. Each page names itself (alternates.canonical); test/seo-metadata.test.ts holds it.
   icons: {
     icon:
       "data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Crect x='5' y='5' width='14' height='14' fill='%23fafafb'/%3E%3C/svg%3E",
@@ -48,7 +51,6 @@ export const metadata: Metadata = {
     description:
       "400 ms cold starts, stop/resume, snapshot & fork — a third cheaper than other sandbox clouds.",
     type: "website",
-    url: `${SITE_ORIGIN}/`,
     images: ["/aec-cover.png"],
   },
   twitter: {
