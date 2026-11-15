@@ -1,9 +1,25 @@
 // Memory attacks on one celld process: every route tries to make the node hold
 // more than its budget, and reports what happened instead of throwing.
 const j = (o, s = 200) => Response.json(o, { status: s });
+
+// A Durable Object that fills its own SQLite storage: the cell's local disk
+// (and the bucket behind it). /diskfill writes mb x 512 KiB values; /diskinfo
+// reports what it holds; /diskclear deletes everything.
+export class Obj {
+  constructor(state) { this.state = state; }
+  async fetch(req) {
+    const u = new URL(req.url), q = (k, d) => Number(u.searchParams.get(k) ?? d);
+    const st = this.state.storage;
+    if (u.pathname === "/diskclear") { await st.deleteAll(); return j({ ok: true, cleared: true }); }
+    if (u.pathname === "/diskinfo") { const n = (await st.list({ prefix: "f-" })).size; return j({ ok: true, values: n, approx_mb: n / 2 }); }
+    const chunk = "x".repeat(512 * 1024); let n = 0;
+    try { for (let i = 0; i < q("mb", 64) * 2; i++) { await st.put(`f-${crypto.randomUUID()}`, chunk); n++; } return j({ ok: true, wrote_mb: n / 2 }); }
+    catch (e) { return j({ ok: false, wrote_mb: n / 2, e: String(e).slice(0, 200) }); }
+  }
+}
 async function tryIt(f) { const t = Date.now(); try { const v = await f(); return { ok: true, v, ms: Date.now() - t }; } catch (e) { return { ok: false, e: String(e).slice(0, 160), ms: Date.now() - t }; } }
 export default {
-  async fetch(req) {
+  async fetch(req, env) {
     const u = new URL(req.url), q = (k, d) => Number(u.searchParams.get(k) ?? d);
     switch (u.pathname) {
       case "/ping": return j({ pong: true });
@@ -43,6 +59,14 @@ export default {
       case "/churn": { let x = 0; for (let i = 0; i < q("n", 200000); i++) { const b = new Uint8Array(1024); b[i & 1023] = 1; x += b[0]; } return j({ ok: true, x }); }
       // Many 64 KiB fetch-free op results: TextEncoder output (JS) and crypto digests (op path).
       case "/digest": return j(await tryIt(async () => { const data = new Uint8Array(65536); let n = 0; for (let i = 0; i < q("n", 2000); i++) { const d = await crypto.subtle.digest("SHA-256", data); n += d.byteLength; } return n; }));
+      case "/diskfill": case "/diskinfo": case "/diskclear": return env.OBJ.get(env.OBJ.idFromName(u.searchParams.get("o") ?? "disk")).fetch(req);
+      // A log flood: n lines of 1 KiB through console.log.
+      case "/logflood": { const line = "L".repeat(1024); for (let i = 0; i < q("n", 100000); i++) console.log(i, line); return j({ ok: true, lines: q("n", 100000) }); }
+      // Retained promises and closures: the V8 heap (128 MB limit), not ArrayBuffers.
+      case "/promises": return j(await tryIt(async () => { const keep = []; for (let i = 0; i < q("n", 20000000); i++) keep.push(new Promise(() => {}), { i, s: "p" + i }); return keep.length; }));
+      // CPU: spin for g billion loop iterations (~1 s each). Not a clock: inside a
+      // request Date.now() and performance.now() stand still.
+      case "/spin": { let x = 0; const n = q("g", 10) * 1e9; for (let i = 0; i < n; i++) x = (x + i) | 0; return j({ ok: true, x }); }
       // After an attack: can the Worker still allocate a modest buffer?
       case "/after": return j(await tryIt(async () => new Uint8Array(q("mb", 32) << 20).fill(1).length >> 20));
     }
