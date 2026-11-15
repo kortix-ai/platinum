@@ -96,6 +96,7 @@ import { cellRuntimeEnabled, cfgBool, cfgNumber, orgLimits, orgSpecLimits, rootD
 import { RUNTIMES, DEFAULT_RUNTIME, knownRuntime, runtimeAvailable } from '../runtimes';
 import { normalizePool, poolFallbackSchema, poolNameSchema, poolPlacementOf, poolTiers } from '../hostPools';
 import { rejectedCellEnvKeys, celldRefusedEnvKeys, cellTemplateRefusal, defaultCellTemplate, storageIsHostManaged, templateRefusesRemovedCelldEnv, celldInternalPortRefusal, CELLD_INTERNAL_PORTS } from '../cellStorage';
+import { workerAccessAllowed, workerScopeRefusal } from '../scopes';
 import { defaultImageSpec, defaultTemplateName, isDefaultTemplateRequest } from '../defaultTemplate';
 import { lookupTemplate } from '../templateLookup';
 import { lookupFreshTemplate, hasFreshTemplateObservation } from '../templateLookup';
@@ -3782,6 +3783,12 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
         error: `runtime '${runtime}' is not enabled in this environment`,
         code: 'runtime_not_enabled',
       }, 501);
+    }
+    // A cell joins its Worker's fleet and holds the gateway identity for the
+    // Worker's folder: what /v1/workers guards with full access (scopes.ts
+    // workerAccessAllowed). A key scoped to sandboxes cannot reach it here.
+    if (storageIsHostManaged(runtime) && !workerAccessAllowed(auth)) {
+      return c.json(workerScopeRefusal(auth, 'a cell'), 403);
     }
     // A Worker is a folder under the org's storage prefix; only a runtime whose
     // storage the host manages has one. Refused by name for anything else.
@@ -8036,6 +8043,11 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     const waitSince = Date.now(); // maybeWait: our own write starts here
     const { sbx } = await loadSbxWithEnv(c);
     if (!sbx || sbx.deletedAt) return err(c, 404, 'sandbox_not_found', 'sandbox not found');
+    // It boots the org's current runner with the Worker's identity: Worker
+    // access, as a create of a cell is (scopes.ts workerAccessAllowed).
+    if (storageIsHostManaged(sbx.runtime ?? '') && !workerAccessAllowed(auth)) {
+      return c.json(workerScopeRefusal(auth, 'recreating a cell'), 403);
+    }
     // It boots a cell, so it answers to the switch that lets an org run cells at
     // all, exactly as create does: an org switched off keeps what is running and
     // boots nothing new.
