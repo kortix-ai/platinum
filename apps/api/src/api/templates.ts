@@ -40,6 +40,7 @@ import { specSteps } from './templateSpecSteps';
 import { s3Cfg, clientS3Cfg, presignObjectUrl } from '../s3';
 import { regionalCreate, regionalTemplateMutation } from '../regionalCreate';
 import { residencyFor, requestResidency, FAILED_RETRY_MS } from '../templateResidency';
+import { finiteInt } from './queryInt';
 
 // Per-org limits for customer-built templates. Admins are unbounded.
 // MAX_PER_ORG counts only non-deleted, non-deprecated templates owned by the org.
@@ -751,8 +752,10 @@ export function templateDirName(orgId: string | null, name: string): string {
 export const templatesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
   .get('/', async (c) => {
     const auth = c.get('auth');
-    const limit  = Math.min(Math.max(parseInt(c.req.query('limit')  ?? '50'), 1), 200);
-    const offset = Math.max(parseInt(c.req.query('offset') ?? '0'), 0);
+    // finiteInt, not parseInt: `?limit=abc` was NaN, and drizzle drops a NaN
+    // LIMIT/OFFSET (the whole catalogue) instead of failing.
+    const limit  = finiteInt(c.req.query('limit'),  { min: 1, max: 200, fallback: 50 })!;
+    const offset = finiteInt(c.req.query('offset'), { min: 0, max: 2_000_000_000, fallback: 0 })!;
     const paginated = c.req.query('paginated') === 'true';
     // Org users see: their own templates + global templates (org_id IS NULL).
     // Cookie-session super-admins use the same view (so dashboard org switch

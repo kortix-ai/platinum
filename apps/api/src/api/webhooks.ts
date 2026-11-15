@@ -24,6 +24,7 @@ import { sealWebhookSecret } from '../webhookSecret';
 import { cfgBool, K } from '../config';
 import type { AuthCtx } from '../auth';
 import { rateCheck } from '../rateLimit';
+import { finiteInt } from './queryInt';
 
 // Subscription events: the canonical lifecycle names plus '*' (all). Validated
 // at create/update so a typo'd event is a 400 instead of a subscription that
@@ -54,6 +55,10 @@ export function takeWebhookTest(orgId: string, hookId: string, now: number = Dat
   if (!o.ok) return { ok: false, retryAfterS: o.retryAfterS };
   return { ok: true };
 }
+// The largest offset a list honours: far past any real page, and a finite
+// integer Postgres takes.
+const LIST_OFFSET_MAX = 2_000_000_000;
+
 // A new webhook with no events listed gets every event; an update never does.
 // zod 4 (#3186) applies an inner .default() under .optional(), unlike zod 3:
 // with the default shared, PATCH {} answered 200 and set events to ["*"]
@@ -107,8 +112,10 @@ export const webhooksRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
 
   .get('/', async (c) => {
     const auth = c.get('auth');
-    const limit  = Math.min(Math.max(parseInt(c.req.query('limit')  ?? '50'), 1), 200);
-    const offset = Math.max(parseInt(c.req.query('offset') ?? '0'), 0);
+    // finiteInt, not parseInt: `?limit=abc` was NaN, and drizzle drops a NaN
+    // LIMIT/OFFSET instead of failing.
+    const limit  = finiteInt(c.req.query('limit'),  { min: 1, max: 200, fallback: 50 })!;
+    const offset = finiteInt(c.req.query('offset'), { min: 0, max: LIST_OFFSET_MAX, fallback: 0 })!;
     const paginated = c.req.query('paginated') === 'true';
     // orgScope: cross-org only for the bare ADMIN_TOKEN (SDK super-admin, no
     // session). A session-scoped dashboard admin stays pinned to their active
