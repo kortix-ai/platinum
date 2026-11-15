@@ -2,7 +2,7 @@
   "schema": "platinum.feature-evidence/v1",
   "feature": "runners-read",
   "pr": 3446,
-  "commit": "68cb0d6da17ad3d1a87728aa6788cad0d4d40dcc",
+  "commit": "1acb725499d401c3df4fc86458b5985cf8c65d1e",
   "claim": "An org can read its runner history, one run with its jobs, performance, 7-day label and repository use, runner VMs and spawn failures; with 100k jobs the run list answers in about 15 ms.",
   "metrics": [
     {
@@ -91,10 +91,17 @@
   "eval": [
     {
       "kind": "ci",
-      "commit": "68cb0d6da17ad3d1a87728aa6788cad0d4d40dcc",
+      "commit": "1acb725499d401c3df4fc86458b5985cf8c65d1e",
       "result": "pass",
-      "detail": "0191 applied on a migrated scratch database; typecheck exit 0; migration index lint clean over 271 files; the test files above pass",
+      "detail": "the spawn-failure migration (then 0191) applied on a migrated scratch database; typecheck exit 0; migration index lint clean over 271 files; the test files above pass",
       "source": "cd apps/api && DATABASE_URL=postgres://localhost:5432/platinum_runners_audit2 bun run db:migrate && bunx tsc --noEmit -p . && bun src/db/lint-migrations.ts && bun test per file"
+    },
+    {
+      "kind": "ci",
+      "commit": "1acb725499d401c3df4fc86458b5985cf8c65d1e",
+      "result": "pass",
+      "detail": "rebased onto main 3cc6169e8 with #3433 and #3434, the migration renumbered 0192_runner_spawn_failure_job: on a fresh database migrate applied 184 entries through 0192, assert-journal-applied clean (watermark 1794752668579), a second migrate applied nothing, db:gen reported no schema changes, migration lint clean over 272 files; typecheck exit 0; ownership 5/5, secretRedaction 6/6, labels 4/4, runners.int 5/5, runnersWebhook.int 10/10, runnersHistory.int 5/5",
+      "source": "cd apps/api && DATABASE_URL=postgres://localhost:5432/platinum_runners_mig2 bun run db:migrate && bun src/db/assert-journal-applied.ts && bun run db:migrate && bun run db:gen && bun src/db/lint-migrations.ts && bunx tsc --noEmit -p . && bun test per file"
     }
   ],
   "not_measured": [
@@ -111,7 +118,7 @@
       "why": "Dev has no runner App, so the giga checks assert the unconfigured 503 contract there"
     }
   ],
-  "rollback": "git revert of the PR; 0191 only adds the nullable runner_spawn_failures.job_id, which can stay; the reads write nothing",
+  "rollback": "git revert of the PR; 0192 only adds the nullable runner_spawn_failures.job_id, which can stay; the reads write nothing",
   "links": [
     "https://github.com/kortix-ai/platinum/pull/3446"
   ]
