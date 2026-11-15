@@ -14,7 +14,7 @@ import { createHash } from 'node:crypto';
 import { s3Cfg } from '../s3';
 import { acquireBodyTransfer, acquireBodyBudget, BodyBudgetExhausted } from '../bodyBudget';
 import { releaseOnSettle } from '../responseStream';
-import { spoolFileUpload, FileUploadSpoolExhausted, FILE_UPLOAD_SPOOL_BYTES, type FileUploadSpool } from '../fileUploadSpool';
+import { spoolFileUpload, splitBodyChunks, FileUploadSpoolExhausted, FILE_UPLOAD_SPOOL_BYTES, type FileUploadSpool } from '../fileUploadSpool';
 import { auditRaw } from '../audit';
 import { SERVER_IDLE_TIMEOUT_S } from '../limits';
 import { forgetWorkerList } from './workers';
@@ -337,7 +337,9 @@ async function serveWorkerStorage(req: Request): Promise<Response> {
       release();
       let spool: FileUploadSpool;
       try {
-        spool = await spoolFileUpload(upstream.body, decoded ? null : declared, req.signal, { orgId: grant.orgId, maxBytes: FILE_UPLOAD_SPOOL_BYTES });
+        // The upstream's chunks are already in memory; the spool's per-chunk cap is
+        // for client bodies, so re-cut them rather than fail on a large one.
+        spool = await spoolFileUpload(splitBodyChunks(upstream.body), decoded ? null : declared, req.signal, { orgId: grant.orgId, maxBytes: FILE_UPLOAD_SPOOL_BYTES });
       } catch (e: any) {
         await upstream.body.cancel().catch(() => {});
         if (e instanceof FileUploadSpoolExhausted) return s3Error(503, 'SlowDown', 'the control plane is at capacity', { 'retry-after': '1' });
