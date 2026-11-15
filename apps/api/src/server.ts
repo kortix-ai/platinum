@@ -1346,8 +1346,9 @@ const healthProbe = cachedProbe(HEALTH_TTL_MS, async (): Promise<{ ok: boolean; 
   }
 });
 // Caddy's on-demand TLS asks here before issuing a certificate for a preview
-// hostname (infra/caddy/install-sbx-edge.sh). Loopback-only in practice; the
-// answer is a 200/403 with nothing in it. See src/tlsAsk.ts.
+// hostname (infra/caddy/install-sbx-edge.sh). Caddy asks from loopback; the
+// answer is a 200/403 with nothing in it, and a caller from anywhere else is
+// held to a per-IP rate (429). See src/tlsAsk.ts.
 app.get('/internal/tls-ask', tlsAsk);
 
 app.get('/health', async (c) => {

@@ -42,6 +42,7 @@ import { connect as bunConnect } from 'bun';
 import { previewRevocationDenial } from './previewRevocation';
 import { extractPreviewToken, verifyPreviewToken } from '../../edge/src/previewToken';
 import { parseSandboxHost } from '../../edge/src/sandboxHost';
+import { matchEnvdHost } from './compat/e2b/host';
 import { resolveRouteHintSecret } from '../../edge/src/routeHint';
 import { classifyEdgeResponse, makeEdgeFailureWatch, EDGE_FAILURE_WINDOW_MS } from './edgeFailureWatch';
 import { recordHostEvent } from './hostEvents';
@@ -1648,9 +1649,10 @@ function indexOfCRLF(buf: Uint8Array): number {
 }
 
 /**
- * Does a preview hostname name a sandbox that exists? For Caddy's on-demand
- * TLS permission endpoint (src/tlsAsk.ts): the route cache and the same lookup
- * the proxy itself uses, so the answer cannot drift from what would be served.
+ * Does a preview hostname name a sandbox that exists, on a port it exposes?
+ * For Caddy's on-demand TLS permission endpoint (src/tlsAsk.ts): the route
+ * cache and the same lookup the proxy itself uses, so the answer cannot drift
+ * from what would be served.
  */
 export async function sandboxHostServable(hostHeader: string): Promise<boolean> {
   const m = matchSandboxHost(hostHeader);
@@ -1658,5 +1660,19 @@ export async function sandboxHostServable(hostHeader: string): Promise<boolean> 
   // Fresh, not from the route cache: issuance is rare and a stale row let a
   // sandbox deleted seconds earlier keep earning certificates (measured on dev).
   const row = await lookupRoute(m.shortId, { fresh: true });
-  return !!row && !row.deleted;
+  return !!row && !row.deleted && tlsPortServable(row.exposedPorts, m.port, !!matchEnvdHost(hostHeader));
+}
+
+/**
+ * Whether a certificate may be issued for this port of a sandbox: one it
+ * exposes (public or token-gated), which is every port the proxy and the edge
+ * will serve (privatePortVerdict, the edge's port-not-exposed). Any other port
+ * only ever answers 404, and a yes for all 65,535 let one sandbox owner spend
+ * the domain's Let's Encrypt allowance (50 certificates a week) on names that
+ * serve nothing. Kept: e2b's envd channel (<49983>-<id>.<PT_E2B_DOMAIN>, which
+ * matches this grammar when that domain is one label under the sandbox domain);
+ * it is the CP's own RPC surface, never an exposed port.
+ */
+export function tlsPortServable(exposedPorts: readonly number[], port: number, isEnvdHost: boolean): boolean {
+  return exposedPorts.includes(port) || isEnvdHost;
 }
