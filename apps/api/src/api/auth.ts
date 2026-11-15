@@ -900,6 +900,10 @@ export const authRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       if (res.code === 'already_member') {
         return c.json({ error: `${res.email} is already a member of this org`, code: 'already_member' }, 409);
       }
+      if (res.code === 'rate_limited') {
+        c.header('retry-after', String(res.retryAfterS));
+        return c.json({ error: 'too many invitations sent, try again later', code: 'invite_rate_limited' }, 429);
+      }
       // cap_reached
       return c.json({ error: `too many pending invites (max ${res.cap}) — revoke some first`, code: 'invite_cap_reached' }, 429);
     }
