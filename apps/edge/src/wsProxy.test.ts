@@ -1,7 +1,7 @@
 // The edge's WebSocket proxy against a fake upstream that counts its sockets.
 import { test, expect } from 'bun:test';
 import { readFileSync } from 'node:fs';
-import { makeWsProxyHandlers, prepareWsProxy, relayedClose, type ClientSocket, type WsProxyData } from './wsProxy';
+import { makeWsProxyHandlers, prepareWsProxy, relayedClose, WS_UPSTREAM_MAX_BUFFERED_BYTES, type ClientSocket, type WsProxyData } from './wsProxy';
 
 const seen = { open: 0, closed: 0, messages: [] as string[], closeCodes: [] as number[] };
 const upstream = Bun.serve<{ path: string }>({
@@ -148,4 +148,21 @@ test('every code relayedClose can emit survives a real Bun server→client hop u
     });
     expect({ original, seen }).toEqual({ original, seen: relayed });
   }
+});
+
+test('a guest that stops reading closes both legs once 32 MiB are queued for it, instead of growing the edge', () => {
+  // Before: every client frame went to u.send() whatever the guest leg had buffered.
+  const sent: unknown[] = [];
+  const upstreamClosed: { code: number | null } = { code: null };
+  const fake = (buffered: number) => ({ readyState: WebSocket.OPEN, bufferedAmount: buffered,
+    send(m: unknown) { sent.push(m); }, close(code: number) { upstreamClosed.code = code; } });
+  const ok = client('/ok'); ok.data.upstream = fake(WS_UPSTREAM_MAX_BUFFERED_BYTES) as any;
+  h.message(ok, 'fits');
+  expect(sent).toEqual(['fits']);
+  expect(ok.closed).toBeNull();
+  const slow = client('/ok'); slow.data.upstream = fake(WS_UPSTREAM_MAX_BUFFERED_BYTES + 1) as any;
+  h.message(slow, 'one too many');
+  expect(sent).toEqual(['fits']);
+  expect(slow.closed?.[0]).toBe(1009);
+  expect(upstreamClosed.code).toBe(1001);
 });

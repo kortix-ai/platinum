@@ -1,5 +1,5 @@
 import { expect, test } from 'bun:test';
-import { bodyAbortReason, forwardViaRawSocket, forwardViaRawSocketInner } from './rawHttpForward';
+import { bodyAbortReason, forwardViaRawSocket, forwardViaRawSocketInner, MAX_INTERIM_RESPONSES } from './rawHttpForward';
 import { edgeTransportDiagnostics } from './transportAdmission';
 
 function patternedStream(total: number, chunkSize = 64 * 1024) {
@@ -258,6 +258,51 @@ test('an interim 100 Continue is skipped and the final response is served', asyn
     expect(await res.text()).toBe('ok');
     await Bun.sleep(30);
     expect(c.n).toBe(1);
+  } finally { g.stop(); }
+});
+
+test('8 interim responses are skipped; a 9th fails the forward instead of being copied forever', async () => {
+  // Before: every interim response copied the rest of the buffer and recursed, with no count; a guest packing
+  // thousands into one read kept the edge's event loop copying.
+  const early = 'HTTP/1.1 103 Early Hints\r\nlink: </a.css>; rel=preload\r\n\r\n';
+  for (const [n, want] of [[MAX_INTERIM_RESPONSES, 200], [MAX_INTERIM_RESPONSES + 1, 502], [5000, 502]] as const) {
+    const g = guest((s) => s.write(enc(early.repeat(n) + 'HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\nok')));
+    const c = counter();
+    try {
+      const res = await inner(g.port, c);
+      expect(res.status).toBe(want);
+      if (want === 200) expect(await res.text()).toBe('ok');
+    } finally { g.stop(); }
+  }
+});
+
+test('a head trickled across many reads, its terminator split between them, parses once', async () => {
+  // The head buffer grows by doubling and the terminator search resumes 3 bytes back, instead of
+  // re-joining and re-scanning the whole head on every read.
+  const wire = enc(`HTTP/1.1 200 OK\r\nx-a: ${'a'.repeat(300)}\r\nx-b: b\r\ncontent-length: 5\r\n\r\nhello`);
+  const g = guest(async (s) => {
+    for (let off = 0; off < wire.length; off += 7) { s.write(wire.subarray(off, off + 7)); s.flush?.(); await Bun.sleep(1); }
+  });
+  const c = counter();
+  try {
+    const res = await inner(g.port, c);
+    expect(res.status).toBe(200);
+    expect(res.headers.get('x-a')).toBe('a'.repeat(300));
+    expect(res.headers.get('x-b')).toBe('b');
+    expect(await res.text()).toBe('hello');
+  } finally { g.stop(); }
+});
+
+test('a head past the 1 MiB cap is refused, however it arrives', async () => {
+  const g = guest(async (s) => {
+    s.write(enc('HTTP/1.1 200 OK\r\n'));
+    const line = enc(`x-pad: ${'p'.repeat(64 * 1024 - 10)}\r\n`);
+    for (let i = 0; i < 17; i++) { s.write(line); await Bun.sleep(1); }
+  });
+  const c = counter();
+  try {
+    const res = await inner(g.port, c);
+    expect(res.status).toBe(502);
   } finally { g.stop(); }
 });
 

@@ -125,6 +125,9 @@ export function relayedClose(code: number | undefined, reason: string | undefine
   return { code, reason: reason || fallbackReason };
 }
 
+/** Client→guest bytes the edge holds for a guest that is not reading (PT_EDGE_WS_MAX_BUFFERED_BYTES). */
+export const WS_UPSTREAM_MAX_BUFFERED_BYTES = Number.parseInt(process.env.PT_EDGE_WS_MAX_BUFFERED_BYTES ?? '') || 32 * 1024 * 1024;
+
 export function makeWsProxyHandlers(opts: { pendingBufferBytes: number; log?: (line: string) => void }) {
   const log = opts.log ?? ((l: string) => console.log(l));
   return {
@@ -176,6 +179,17 @@ export function makeWsProxyHandlers(opts: { pendingBufferBytes: number; log?: (l
     message(ws: ClientSocket, message: string | Buffer | Uint8Array | ArrayBuffer) {
       const u = ws.data.upstream;
       if (u && u.readyState === WebSocket.OPEN) {
+        // The guest leg buffers whatever the guest has not read yet, without
+        // limit: a client streaming frames at a guest that reads slowly (or not
+        // at all) grew the edge by the client's send rate until the edge was
+        // OOM-killed with every preview on the host. Past the cap both legs
+        // close, as the TCP tunnel's MAX_QUEUED does.
+        if (u.bufferedAmount > WS_UPSTREAM_MAX_BUFFERED_BYTES) {
+          log(`[edge-ws] guest is ${u.bufferedAmount} B behind (> ${WS_UPSTREAM_MAX_BUFFERED_BYTES}) — closing`);
+          try { ws.close(1009, 'guest not reading'); } catch {}
+          try { u.close(1001, 'client backlog'); } catch {}
+          return;
+        }
         try { u.send(message as any); }
         catch (e: any) { log(`[edge-ws] upstream send err: ${e.message}`); }
         return;
