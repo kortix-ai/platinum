@@ -4124,7 +4124,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     // at 4 (runtime), and every spawn missed the 6 warm VMs sitting full.
     // Template defaults remain authoritative for templates that don't have
     // a pool config, and any explicit caller spec always wins.
-    const pool = snapshotConfigForTemplate(tpl.name, tpl.id);
+    const pool = snapshotConfigForTemplate(tpl.name, tpl.id, tpl.orgId);
     const body = {
       ...raw,
       cpu:     raw.cpu     ?? pool?.cpu   ?? tpl.defaultCpu     ?? 1,
@@ -4655,7 +4655,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     // publishes a stateful template's config from its background capture), and
     // a create that admitted terminally with no config then found one inside its
     // spawn transaction committed the sandbox and answered 500 (2026-11-13).
-    const poolPref = snapshotConfigForTemplate(tpl.name, tpl.id);
+    const poolPref = snapshotConfigForTemplate(tpl.name, tpl.id, tpl.orgId);
     const preferSnapshotName =
       poolPref?.stateful && cfgBool(K.STATEFUL_TEMPLATES)
         // A stateful cfg is resolved by id, so its templateId is tpl.id by
