@@ -50,6 +50,10 @@ export const RESET_PATH = '/api/auth/reset-password';
 // argon2 verify, a guess for whoever holds a stolen session or bearer token.
 export const CHANGE_PASSWORD_PATH = '/api/auth/change-password';
 export const DELETE_USER_PATH = '/api/auth/delete-user';
+// Starts an OAuth sign-in: better-auth stores a state row (with the request's
+// callback URLs) in the global verification table for 10 minutes before the
+// redirect, so an unthrottled caller wrote rows to the primary at request rate.
+export const SOCIAL_SIGN_IN_PATH = '/api/auth/sign-in/social';
 
 // Rates. A human who did not get the mail resends once, waits, maybe twice
 // more: 3/hour per address covers that with nothing left over for a flood, and
@@ -90,6 +94,9 @@ const GATED = new Map<string, Gate>([
   // account, far below a guessing run.
   [CHANGE_PASSWORD_PATH, { bucket: 'chpw', reason: 'change_password', what: 'password change attempts', email: ATTEMPT_RATES.signIn.email, ip: ATTEMPT_RATES.signIn.ip }],
   [DELETE_USER_PATH,     { bucket: 'deluser', reason: 'delete_user', what: 'account deletion attempts', email: ATTEMPT_RATES.signIn.email, ip: ATTEMPT_RATES.signIn.ip }],
+  // No address in the body either: per IP, at the sign-in rate (60, then 1 per
+  // 10 s), far above a person clicking "Sign in with Google" again.
+  [SOCIAL_SIGN_IN_PATH,  { bucket: 'social', reason: 'social_sign_in', what: 'social sign-in attempts', email: ATTEMPT_RATES.signIn.email, ip: ATTEMPT_RATES.signIn.ip }],
 ]);
 
 // Ceiling on what the address peek will buffer, and on the body a gated path
