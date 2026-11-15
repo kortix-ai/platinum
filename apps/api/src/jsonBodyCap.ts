@@ -12,8 +12,10 @@
 // webhooks' text, inference passthrough) never call it, so their own limits
 // are untouched. The cap applies to tenant credentials and to callers with none
 // (the public /v1 routes); host agents, cache nodes and platform admins keep
-// the old ceiling (a busy host's heartbeat is not a tenant's to shape), and so
-// does /v1/inference, whose JSON carries base64 audio and images.
+// the old ceiling (a busy host's heartbeat is not a tenant's to shape).
+// /v1/inference is not held to this cap (its JSON carries base64 audio and
+// images) but to its own, inferenceJsonMaxBytes, which api/inference.ts reads
+// its bodies through.
 //
 // An over-cap body never reaches JSON.parse: a declared Content-Length over the
 // cap is refused before a byte is buffered, a chunked one once the count passes
@@ -31,6 +33,20 @@ export const V1_JSON_MAX_BYTES_DEFAULT = 8 * 1024 * 1024;
 export function v1JsonMaxBytes(env: NodeJS.ProcessEnv = process.env): number {
   const n = Number(env.PT_V1_JSON_MAX_BYTES);
   return Number.isFinite(n) && n >= 64 * 1024 ? Math.floor(n) : V1_JSON_MAX_BYTES_DEFAULT;
+}
+
+/**
+ * Largest body a /v1/inference handler reads (chat completions, the GPU-box
+ * passthrough, speech). It parsed up to Bun's 128 MiB request cap before any
+ * spend gate ran: ten parallel ~100 MB bodies from a zero-balance org cost the
+ * CP thread ~3x their size each and then got a 402.
+ */
+export const V1_INFERENCE_JSON_MAX_BYTES_DEFAULT = 32 * 1024 * 1024;
+
+/** PT_V1_INFERENCE_JSON_MAX_BYTES; anything non-numeric or under 1 MiB is the default. */
+export function inferenceJsonMaxBytes(env: NodeJS.ProcessEnv = process.env): number {
+  const n = Number(env.PT_V1_INFERENCE_JSON_MAX_BYTES);
+  return Number.isFinite(n) && n >= 1024 * 1024 ? Math.floor(n) : V1_INFERENCE_JSON_MAX_BYTES_DEFAULT;
 }
 
 export class JsonBodyTooLargeError extends Error {
@@ -51,13 +67,23 @@ export function jsonCapApplies(path: string, role: string | undefined): boolean 
 
 /** Reads the body as UTF-8 text, refusing past maxBytes (declared or counted). */
 export async function readTextCapped(req: Request, maxBytes: number): Promise<string> {
+  return new TextDecoder().decode(await readBytesCapped(req, maxBytes));
+}
+
+/**
+ * Reads the body's bytes, refusing past maxBytes: a declared Content-Length
+ * over it before a byte is buffered, a chunked body once the count passes it.
+ * Either way the rest is read and thrown away (drainBody.ts says why) and it
+ * rejects with JsonBodyTooLargeError, which apiOnError answers 413.
+ */
+export async function readBytesCapped(req: Request, maxBytes: number): Promise<Uint8Array> {
   const declared = Number(req.headers.get('content-length') ?? '');
   if (Number.isFinite(declared) && declared > maxBytes) {
     await discardUnreadBody(req);
     throw new JsonBodyTooLargeError(maxBytes);
   }
   const body = req.body;
-  if (!body) return '';
+  if (!body) return new Uint8Array(0);
   const reader = body.getReader();
   const chunks: Uint8Array[] = [];
   let seen = 0;
@@ -72,7 +98,7 @@ export async function readTextCapped(req: Request, maxBytes: number): Promise<st
     }
     chunks.push(value);
   }
-  return new TextDecoder().decode(Buffer.concat(chunks));
+  return chunks.length === 1 ? chunks[0] : Buffer.concat(chunks);
 }
 
 // The rest of a body already being read, thrown away so the 413 reaches the

@@ -1,7 +1,7 @@
 // A webhook test delivery is a real outbound POST to a URL the caller chose,
 // so it is paced; the URL and the event list are bounded.
 import { test, expect, beforeEach } from 'bun:test';
-import { takeWebhookTest, WEBHOOK_TEST_PACE, webhookPatchBody } from './webhooks';
+import { takeWebhookTest, WEBHOOK_TEST_PACE, takeWebhookRetry, WEBHOOK_RETRY_PACE, webhookPatchBody } from './webhooks';
 import { WEBHOOK_EVENTS } from '../webhookEmitter';
 import { __resetBucketsForTest } from '../rateLimit';
 
@@ -42,4 +42,36 @@ test('the test route takes the pace before it delivers; admins are not held', as
   expect(route.slice(0, route.indexOf('takeWebhookTest('))).toContain("auth.role !== 'admin'");
   const create = src.slice(src.indexOf(".post('/'"), src.indexOf(".post('/'") + 600);
   expect(create).toContain('url:    hookUrl');
+});
+
+test('manual retries, one webhook: 10, then one per 10 s', () => {
+  expect(WEBHOOK_RETRY_PACE.hook).toEqual({ ratePerS: 1 / 10, burst: 10 });
+  for (let i = 0; i < 10; i++) expect(takeWebhookRetry('org_r', 'wh_r', T0).ok).toBe(true);
+  const r = takeWebhookRetry('org_r', 'wh_r', T0);
+  expect(r.ok).toBe(false);
+  if (!r.ok) expect(r.retryAfterS).toBeGreaterThan(0);
+  expect(takeWebhookRetry('org_r', 'wh_r', T0 + 5_000).ok).toBe(false);
+  expect(takeWebhookRetry('org_r', 'wh_r', T0 + 10_500).ok).toBe(true);
+});
+
+test('manual retries, one org across many webhooks: 60, then one per second (60 a minute)', () => {
+  expect(WEBHOOK_RETRY_PACE.org).toEqual({ ratePerS: 1, burst: 60 });
+  let sent = 0;
+  for (let i = 0; i < 100; i++) if (takeWebhookRetry('org_s', `wh_s${i}`, T0).ok) sent++;
+  expect(sent).toBe(60);
+  expect(takeWebhookRetry('org_s', 'wh_new', T0).ok).toBe(false);
+  expect(takeWebhookRetry('org_s', 'wh_new', T0 + 1_100).ok).toBe(true);
+  // Retries and test sends are separate budgets.
+  expect(takeWebhookTest('org_s', 'wh_s0', T0).ok).toBe(true);
+});
+
+test('the retry route takes the pace after the webhook lookup and before the re-arm; admins are not held', async () => {
+  const src = await Bun.file(new URL('./webhooks.ts', import.meta.url)).text();
+  const route = src.slice(src.indexOf(".post('/:id/deliveries/:dlvId/retry'"));
+  const lookup = route.indexOf("return c.json({ error: 'webhook not found' }, 404)");
+  const take = route.indexOf('takeWebhookRetry(');
+  expect(lookup).toBeGreaterThan(0);
+  expect(take).toBeGreaterThan(lookup);
+  expect(take).toBeLessThan(route.indexOf('UPDATE webhook_deliveries'));
+  expect(route.slice(lookup, take)).toContain("auth.role !== 'admin'");
 });

@@ -46,6 +46,7 @@ import { audit } from '../audit';
 import { rateAllow, clientIp } from '../rateLimit';
 import { ulid } from 'ulid';
 import type { AuthCtx } from '../auth';
+import { refuseOAuth } from './_helpers';
 
 // Upper bound (USD) for any spend cap/alert we accept. Keeps a fat-fingered
 // value from overflowing the bigint µ$ column ($1B × 1e6 = 1e15, well within int8).
@@ -290,7 +291,25 @@ export async function pendingTrialUsd(orgId: string): Promise<number> {
   }
 }
 
+// Methods that only read. Every other method on this router changes money or
+// policy: cards, checkout, auto-topup, spend limits, promo redemption.
+const BILLING_READ_METHODS = new Set(['GET', 'HEAD', 'OPTIONS']);
+
 export const billingRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
+
+  // An OAuth app's token never changes billing. A `*` grant comes from a consent
+  // screen any anonymously registered client can show (oauth.ts), and with an
+  // owner's consent canManageBilling() let it buy credits on the saved card,
+  // switch auto-topup on, lift the spend limits and remove cards. Refused by
+  // METHOD here rather than route by route, so a mutation added later is covered
+  // too; reads stay open to it exactly as before. No MCP tool calls billing.
+  .use('*', async (c, next) => {
+    if (!BILLING_READ_METHODS.has(c.req.method)) {
+      const no = refuseOAuth(c as any, 'changing billing');
+      if (no) return no;
+    }
+    await next();
+  })
 
   .get('/account', async (c) => {
     const auth = c.get('auth');
@@ -1498,11 +1517,17 @@ export const billingRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
   })
   .get('/usage', async (c) => {
     const auth = c.get('auth');
+    const series = c.req.query('series');
     // `?since_ms=9999999999999999` used to reach `new Date(ms).toISOString()` and
     // throw `RangeError: Invalid time value` → 500. Clamped to [0, now].
-    const since = finiteInt(c.req.query('since_ms'), { ...sinceBounds(), fallback: undefined });
+    // And not older than 93 days for ?series=hour, 400 days otherwise: since_ms=1
+    // read an org's whole usage history (hourly: one point per hour of it).
+    // Clamped silently; 0 and absent still mean the reader's default window.
+    // The dashboard asks for at most 30 days.
+    const sinceRaw = finiteInt(c.req.query('since_ms'), { ...sinceBounds(), fallback: undefined });
+    const sinceFloor = Date.now() - (series === 'hour' ? 93 : 400) * 86_400_000;
+    const since = sinceRaw ? Math.max(sinceRaw, sinceFloor) : sinceRaw;
     const orgId = auth.role === 'admin' && c.req.query('org_id') ? c.req.query('org_id')! : auth.orgId;
-    const series = c.req.query('series');
     if (series === 'hour' || series === 'day') {
       return c.json(await getOrgUsageSeries(orgId, since, series, usageReadDb()));
     }

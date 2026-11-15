@@ -83,6 +83,34 @@ export async function verifyPreviewToken(
   } catch { return false; }
 }
 
+/**
+ * Whether `token` is one the CP minted for this sandbox and has not expired:
+ * canonical encoding, a valid HMAC, `s` = sandboxId and a future `x`. Port and
+ * generation are NOT judged (the verifier above does that against the route).
+ * The CP gateway asks this before it reads token_revocations, so a request
+ * carrying a junk or foreign token never costs a database round trip: only a
+ * token the sandbox's owner was handed can be on the revocation list.
+ */
+export async function previewTokenSignedFor(
+  token: string, secret: string, sandboxId: string, nowSec: number = Math.floor(Date.now() / 1000),
+): Promise<boolean> {
+  const parts = token.split('.');
+  if (parts.length !== 2 || !parts.every(isCanonicalB64u)) return false;
+  const fromB64u = (v: string) => {
+    v = v.replace(/-/g, '+').replace(/_/g, '/'); while (v.length % 4) v += '=';
+    const raw = atob(v); const u = new Uint8Array(raw.length);
+    for (let i = 0; i < raw.length; i++) u[i] = raw.charCodeAt(i); return u;
+  };
+  try {
+    const payloadBytes = fromB64u(parts[0]);
+    const key = await crypto.subtle.importKey('raw', new TextEncoder().encode(secret),
+      { name: 'HMAC', hash: 'SHA-256' }, false, ['verify']);
+    if (!(await crypto.subtle.verify('HMAC', key, fromB64u(parts[1]), payloadBytes))) return false;
+    const payload = JSON.parse(new TextDecoder().decode(payloadBytes));
+    return payload?.s === sandboxId && typeof payload.x === 'number' && Number.isFinite(payload.x) && payload.x >= nowSec;
+  } catch { return false; }
+}
+
 // ── the secret the EDGE verifies with ────────────────────────────────────────
 //
 // This literal is in the public source (and in apps/api/src/hmac.ts, which

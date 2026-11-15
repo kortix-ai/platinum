@@ -39,7 +39,8 @@ import { deleteTailOptions, deleteTerminalTail } from '../billingDeleteTail';
 import { createAuditTail, deleteAuditTail, audit as writeAudit, auditRaw, ctxActor, type AuditRow } from '../audit';
 import { desc, inArray, isNull, ne, or, getTableColumns, is } from 'drizzle-orm';
 import { PgDatabase } from 'drizzle-orm/pg-core';
-import { mintHmacToken } from '../hmac';
+import { mintHmacToken, previewTokenSecret } from '../hmac';
+import { previewTokenSignedFor } from '../../../edge/src/previewToken';
 import { execInvm, statFile, listDir, deletePath, mkdir, readFileStream, writeFile, writeFileStream, probeReadinessInvm, WriteTooLargeForTransport, maxWriteFilePayloadBytes, hostHeartbeating, primeReadinessProxy } from '../invmAgent';
 import { retryWhileHostAgentRestarts, isConnectionRefused, isConnectionReset, RESTART_RETRY_BUDGET_MS, RESTART_RETRY_DELAY_MS } from '../hostAgentRestartRetry';
 import {
@@ -101,9 +102,10 @@ import { lookupTemplate } from '../templateLookup';
 import { lookupFreshTemplate, hasFreshTemplateObservation } from '../templateLookup';
 import { consumeSandboxCreateOpening } from '../sandboxCreateOpening';
 import { snapshotRefusal } from '../snapshotRefusal';
+import { countUserSnapshots, snapshotLimitRefusal, SnapshotLimitError } from '../snapshotLimits';
 import { requiredCapability, runtimeRefusal, createCapabilityRefusal } from '../runtimeGate';
 import { resolveLogSource, parseTailQuery, tailArgv, parseLogTail, MAX_TAIL, LOG_MISSING_EXIT } from '../sandboxLogs';
-import { EnvKeyError, envArgv, envUnsetKeys, nextEnvUnset } from '../sandboxEnvExec';
+import { EnvKeyError, envArgv, envUnsetKeys, nextEnvUnset, ENV_KEY_RE } from '../sandboxEnvExec';
 import { regionKeys, isPublicRegion, isKnownDatacenter, normalizeToPublicRegion, publicRegionForDatacenter, apiOriginForRegion, landingRegionFor } from '../regions';
 import { previewHostname, previewRegionLabel } from '../previewHost';
 import { PT_REGION } from '../cpRegion';
@@ -179,7 +181,7 @@ import type { AuthCtx } from '../auth';
 import { claimAndEnqueueSandboxStop } from '../sandboxStopAdmission';
 import { claimAndEnqueueSandboxArchive, ROOT_VOLUME_ARCHIVED } from '../sandboxArchiveAdmission';
 import { COLD_FALLBACK_KEY } from '../restoreColdFallback';
-import { specSteps } from './templateSpecSteps';
+import { specSteps, templateCmd } from './templateSpecSteps';
 import { createPhaseClock } from '../createPhaseClock';
 import { recordCreateTiming } from '../createTimingLog';
 import {
@@ -200,8 +202,9 @@ import {
 const ImageSpecZ = z.object({
   base_image:      z.string().min(1).max(256),
   steps:           specSteps.default([]),
-  entrypoint:      z.string().optional(),
-  ready_cmd:       z.string().optional(),
+  // Same 16 KiB bound as the template routes (templateSpecSteps.ts).
+  entrypoint:      templateCmd.optional(),
+  ready_cmd:       templateCmd.optional(),
   default_cpu:     z.number().int().min(1).max(16).optional(),
   default_ram_mb:  z.number().int().min(128).max(32768).optional(),
   default_disk_gb: z.number().int().min(1).max(100).optional(),
@@ -569,6 +572,42 @@ const sbxNameSchema = z.string().trim().min(1).max(SBX_NAME_MAX).regex(SBX_NAME_
 const SandboxEnvPatchBody = z.object({
   env: z.record(z.string(), z.string().nullable()),
 });
+
+/** Most keys one PATCH /:id/env names. A real patch names a handful. */
+export const ENV_PATCH_MAX_KEYS = 1024;
+/** Keys the PATCH /:id/env log line names before it says "+N more". */
+const ENV_PATCH_LOG_KEYS = 64;
+
+/**
+ * Why a PATCH /:id/env body is refused before the row is touched, or null.
+ * A key that is SET must be a name env(1) and the guest can carry
+ * (ENV_KEY_RE): a stored key outside it makes every later /exec and /run-code
+ * of the sandbox a 400 (envArgv). A REMOVED (null) key is judged against the
+ * stored env instead (envPatchUnknownRemovals), so a box that already holds
+ * such a key from create can still drop it.
+ */
+export function envPatchRefusal(env: Record<string, string | null>): string | null {
+  const keys = Object.keys(env);
+  if (keys.length > ENV_PATCH_MAX_KEYS) return `env names ${keys.length} keys; one PATCH takes at most ${ENV_PATCH_MAX_KEYS}`;
+  const bad = keys.find((k) => env[k] !== null && !ENV_KEY_RE.test(k));
+  return bad === undefined ? null : `invalid env var key ${JSON.stringify(bad.slice(0, 64))}: letters, digits and _ only, not starting with a digit`;
+}
+
+/** The null (remove) keys of a patch that are neither valid names nor stored: refused. */
+export function envPatchUnknownRemovals(current: Record<string, string>, env: Record<string, string | null>): string[] {
+  return Object.keys(env).filter((k) => env[k] === null && !ENV_KEY_RE.test(k) && !Object.hasOwn(current, k));
+}
+
+/** POST /:id/ssh-keys: at most this many keys, each 1..SSH_KEY_MAX_CHARS chars. */
+export const SSH_KEYS_MAX = 64;
+export const SSH_KEY_MAX_CHARS = 16 * 1024;
+
+/** Why a POST /:id/ssh-keys `keys` array is refused, or null. */
+export function sshKeysRefusal(keys: unknown[]): string | null {
+  if (keys.length > SSH_KEYS_MAX) return `keys[] holds ${keys.length} keys; at most ${SSH_KEYS_MAX}`;
+  const i = keys.findIndex((k) => typeof k !== 'string' || k.length < 1 || k.length > SSH_KEY_MAX_CHARS);
+  return i === -1 ? null : `keys[${i}] must be a string of 1 to ${SSH_KEY_MAX_CHARS} characters`;
+}
 
 /**
  * Ceiling on the RESULT of a patch, not on the patch itself — otherwise a
@@ -2912,11 +2951,19 @@ export function liveUtil(sbx: any): {
 // Fresh owner/state/address guard for file and SSH routes. These callers never
 // consume metadata, environment or lifecycle fields; do not load/decode them.
 // Keep the activity bump and immediate state/deletion checks, not the exec cache.
-async function loadRunning(c: any): Promise<RunningSandboxRow | Response> {
+//
+// `meter: 'file_read'` (GET /files/stat, list, find, grep, watch) also charges
+// the per-sandbox file-read bucket (sbxFileReadFlood) once ownership is proven,
+// so a caller can only spend the budget of a sandbox it can see.
+async function loadRunning(c: any, meter?: 'file_read'): Promise<RunningSandboxRow | Response> {
   const sbx = await sandboxRunningRowById(c.get('auth'), c.req.param('id'));
   if (!sbx || sbx.deletedAt) return err(c, 404, 'sandbox_not_found', 'sandbox not found');
   if (sbx.state !== 'running') return c.json({ error: 'sandbox not running', code: 'sandbox_not_running', state: sbx.state }, 409);
   if (!sbx.internalIp) return c.json({ error: 'sandbox has no internal ip' }, 409);
+  if (meter === 'file_read' && sbxFileReadFlood(sbx.id, c.get('auth'))) {
+    await brakeShed('ratelimit');
+    return sbxRpcRefusal(c, 'file read');
+  }
   bumpActivity(sbx.id);
   return sbx;
 }
@@ -3088,6 +3135,19 @@ export function execFlood(id: string, auth: AuthCtx): boolean {
   const rate = sbxRpcRatePerS();
   if (rate <= 0) return false;
   return !rateAllow(`exec:${id}`, rate, sbxRpcBurst());
+}
+
+// The same guard for the guest file READ routes (GET /files/stat, list, find,
+// grep and every poll of /files/watch). Each is a guest RPC through the shared
+// host-agent like /exec, and they used to skip every limiter. Same knobs
+// (PT_SBX_RPC_RATE / PT_SBX_RPC_BURST: 50/s, burst 100), its OWN bucket
+// (`sbxfile:<id>`): a process's stdin traffic must not starve the file browser,
+// which lists once per navigation, nor a list storm a terminal's stdin.
+export function sbxFileReadFlood(id: string, auth: AuthCtx): boolean {
+  if (auth.role === 'admin') return false;
+  const rate = sbxRpcRatePerS();
+  if (rate <= 0) return false;
+  return !rateAllow(`sbxfile:${id}`, rate, sbxRpcBurst());
 }
 
 // The one refusal body every execFlood site answers with: a code SDKs can switch
@@ -3367,6 +3427,30 @@ async function putSandboxFile(c: any, atomic: boolean): Promise<Response> {
     if (upload) await upload.cancel().catch(() => {});
     await spool?.dispose();
   }
+}
+
+/** Longest token POST /:id/expose/revoke takes. A minted token is ~135 chars. */
+export const REVOKE_TOKEN_MAX_CHARS = 512;
+
+/**
+ * What POST /:id/expose/revoke may do with a token whose payload names `sandboxId`:
+ *   'revoke'  signed by this CP for this sandbox and unexpired: store it
+ *   'expired' signed for this sandbox but past its expiry: already refused by
+ *             every verifier, nothing to store
+ *   'invalid' anything else (a non-canonical spelling, a bad or foreign
+ *             signature, no usable expiry, or no secret to check with)
+ * Both checks are the edge's own previewTokenSignedFor, so the CP stores
+ * exactly the tokens the edge would otherwise serve.
+ */
+export async function revokeTokenVerdict(
+  token: string, secret: string | null, sandboxId: string, nowSec: number = Math.floor(Date.now() / 1000),
+): Promise<'revoke' | 'expired' | 'invalid'> {
+  if (!secret) return 'invalid';
+  if (await previewTokenSignedFor(token, secret, sandboxId, nowSec)) return 'revoke';
+  // Signature, sandbox and a finite expiry, at any time: true here means the
+  // only thing that failed above was the clock.
+  if (await previewTokenSignedFor(token, secret, sandboxId, -Infinity)) return 'expired';
+  return 'invalid';
 }
 
 type SandboxRouteVars = { auth: AuthCtx; rootVolumeGrant?: string; volumeGrants?: string[] };
@@ -6380,6 +6464,8 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
         400,
       );
     }
+    const envRefused = envPatchRefusal(body.env);
+    if (envRefused) return c.json({ error: 'invalid body', code: 'invalid_env', detail: envRefused }, 400);
 
     // Parse the body before locking: a slow client must not pin a database row.
     // Read, validate and merge the current values under the same row lock so
@@ -6391,7 +6477,18 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
         state: sandboxes.state, deletedAt: sandboxes.deletedAt,
       }).from(sandboxes).where(and(eq(sandboxes.id, id), orgScope(auth, sandboxes))).limit(1).for('update');
       if (!current || current.deletedAt) return err(c, 404, 'sandbox_not_found', 'sandbox not found');
-      const next = mergeSandboxEnv(current.envVars ?? {}, body.env);
+      const stored = current.envVars ?? {};
+      const unknownRemovals = envPatchUnknownRemovals(stored, body.env);
+      if (unknownRemovals.length) {
+        return c.json({
+          error: 'invalid body', code: 'invalid_env',
+          detail: `invalid env var key ${JSON.stringify(unknownRemovals[0].slice(0, 64))}: letters, digits and _ only, not starting with a digit`,
+        }, 400);
+      }
+      // What this patch really removes: a null for a key the sandbox does not
+      // hold changes nothing, and is not logged or audited as a removal.
+      const removedKeys = Object.keys(body.env).filter((k) => body.env[k] === null && Object.hasOwn(stored, k)).sort();
+      const next = mergeSandboxEnv(stored, body.env);
 
       // Keep the create-time gates on the complete, currently stored result.
       const trustEnvConflicts = secretTrustEnvConflicts(next);
@@ -6444,18 +6541,18 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
           ? sqlExpr`jsonb_set(coalesce(${sandboxes.metadata}, '{}'::jsonb), '{envUnset}', ${JSON.stringify(unset)}::jsonb)`
           : sqlExpr`coalesce(${sandboxes.metadata}, '{}'::jsonb) - 'envUnset'`,
       }).where(eq(sandboxes.id, id));
-      return { envKeys: Object.keys(next).sort(), state: current.state };
+      return { envKeys: Object.keys(next).sort(), state: current.state, removedKeys };
     });
     if (updated instanceof Response) return updated;
     // This node's row and env caches drop now; every other control plane sees the
     // trigger's env_version bump on its next row read (at most CACHE_TTL_MS).
     invalidateSbx(id);
-    console.log(`[env] sandbox ${id} envVars patched by ${auth?.orgId ?? 'unknown'}: ${Object.keys(body.env).sort().join(',')}`);
+    const setKeys = Object.keys(body.env).filter((k) => body.env[k] !== null).sort();
+    const changed = [...setKeys, ...updated.removedKeys].sort();
+    const shown = changed.slice(0, ENV_PATCH_LOG_KEYS).map((k) => k.slice(0, 64)).join(',');
+    console.log(`[env] sandbox ${id} envVars patched by ${auth?.orgId ?? 'unknown'}: ${shown}${changed.length > ENV_PATCH_LOG_KEYS ? ` (+${changed.length - ENV_PATCH_LOG_KEYS} more)` : ''}`);
     // Keys only, never values: this column holds credentials.
-    await audit(auth, 'sandbox.env_update', id, c, {
-      set: Object.keys(body.env).filter((k) => body.env[k] !== null).sort(),
-      removed: Object.keys(body.env).filter((k) => body.env[k] === null).sort(),
-    });
+    await audit(auth, 'sandbox.env_update', id, c, { set: setKeys, removed: updated.removedKeys });
 
     // Never echo values back — this column holds credentials. Keys only, the
     // same shape `withPublicRegion` already exposes as `env_var_keys`.
@@ -7380,7 +7477,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
   // is the point: an atomic request can never be answered by a non-atomic write.
   .put('/:id/files/atomic', drainBeforeRefusal((c) => putSandboxFile(c, true)))
   .get('/:id/files/stat', async (c) => {
-    const sbx = await loadRunning(c);
+    const sbx = await loadRunning(c, 'file_read');
     if (sbx instanceof Response) return sbx;
     const path = c.req.query('path');
     if (!path) return c.json({ error: 'path required' }, 400);
@@ -7399,7 +7496,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     return c.json({ ...r, size: r.size ?? 0, mode: r.mode ?? 0, is_dir: r.is_dir ?? false, mtime: r.mtime ?? 0 });
   })
   .get('/:id/files/list', async (c) => {
-    const sbx = await loadRunning(c);
+    const sbx = await loadRunning(c, 'file_read');
     if (sbx instanceof Response) return sbx;
     let path: string;
     try { path = sanitiseGuestPath(c.req.query('path'), '/'); }
@@ -7439,7 +7536,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
   // Search files under a path. Shell-wraps `find`; the
   // pattern is whatever `find -name` accepts.
   .get('/:id/files/find', async (c) => {
-    const sbx = await loadRunning(c);
+    const sbx = await loadRunning(c, 'file_read');
     if (sbx instanceof Response) return sbx;
     let path: string;
     try { path = sanitiseGuestPath(c.req.query('path'), '/'); }
@@ -7457,7 +7554,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
   // matching the /files/replace contract (sed -E) and what the MCP search tool
   // advertises to callers. busybox grep and GNU grep both accept -E.
   .get('/:id/files/grep', async (c) => {
-    const sbx = await loadRunning(c);
+    const sbx = await loadRunning(c, 'file_read');
     if (sbx instanceof Response) return sbx;
     let path: string;
     try { path = sanitiseGuestPath(c.req.query('path'), '/'); }
@@ -7507,7 +7604,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
   // by default): every interval_ms we exec `find -newer <ref>` against a stamp
   // file and emit one SSE message per modified path. E2B parity (watchDir).
   .get('/:id/files/watch', async (c) => {
-    const sbx = await loadRunning(c);
+    const sbx = await loadRunning(c, 'file_read');
     if (sbx instanceof Response) return sbx;
     let path: string;
     try { path = sanitiseGuestPath(c.req.query('path'), '/workspace'); }
@@ -7515,6 +7612,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     const intervalMs = Math.max(500, Math.min(parseInt(c.req.query('interval_ms') ?? '1000') || 1000, 10000));
     const maxSeconds = Math.max(5, Math.min(parseInt(c.req.query('max_seconds') ?? '300') || 300, 3600));
     const ref = `/tmp/.aec-watch-${Math.random().toString(36).slice(2, 10)}`;
+    const watchAuth: AuthCtx = c.get('auth');
     const { streamSSE } = await import('hono/streaming');
     return streamSSE(c, async (stream) => {
       // Touch the baseline timestamp file so subsequent -newer compares are
@@ -7538,6 +7636,14 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       let aborted = false;
       stream.onAbort(() => { aborted = true; });
       while (!aborted && Date.now() < deadline) {
+        // Opening the stream was one admission, not a lifetime pass: every poll
+        // is a guest RPC and draws on the same file-read bucket as one GET
+        // /files/list (a single watch polls at most 2/s against 50/s). Refused,
+        // the stream says why and ends; the client reconnects when it wants.
+        if (sbxFileReadFlood(sbx.id, watchAuth)) {
+          await stream.writeSSE({ event: 'error', id: String(++id), data: 'file read rate limit exceeded for this sandbox; watch ended, reconnect to resume' }).catch(() => {});
+          break;
+        }
         // One poll (filesWatch.ts): the next watermark is taken before the
         // scan, so a write that lands while find runs is never lost.
         // CAUTION: do NOT add an idempotency retry around this exec — each
@@ -7681,6 +7787,8 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     if (sbx instanceof Response) return sbx;
     const body = await c.req.json().catch(() => null) as { keys?: string[] } | null;
     if (!body?.keys || !Array.isArray(body.keys) || body.keys.length === 0) return c.json({ error: 'keys[] required' }, 400);
+    const refused = sshKeysRefusal(body.keys);
+    if (refused) return c.json({ error: refused }, 400);
     const keys = body.keys.join('\n') + '\n';
     try {
       await writeFile(sbx.id, '/root/.ssh/authorized_keys', new TextEncoder().encode(keys), 0o600);
@@ -9605,6 +9713,13 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
         if (!locked || locked.deletedAt || locked.state !== 'running' || !locked.hostId) {
           throw new AdmissionConflictError('sandbox_not_running', 'sandbox is no longer running');
         }
+        // How many a sandbox and an org may hold (snapshotLimits.ts). Counted
+        // under the row lock, so concurrent POSTs on this sandbox see each
+        // other's queued captures. Admin exempt, like the rate limit above.
+        if (auth.role !== 'admin') {
+          const over = snapshotLimitRefusal(await countUserSnapshots(tx, id, locked.orgId));
+          if (over) throw new SnapshotLimitError(over);
+        }
         const cmdId = await enqueueHostCommand({
           hostId: locked.hostId,
           sandboxId: id,
@@ -9624,6 +9739,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       });
     } catch (error) {
       if (error instanceof AdmissionConflictError) return c.json({ error: error.message, code: error.code }, 409);
+      if (error instanceof SnapshotLimitError) return c.json(error.body, 409);
       throw error;
     }
     wakeHost(capture.hostId);
@@ -11155,10 +11271,16 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
   // exposure. Useful when a token leaks but other clients are still using
   // their own valid tokens against the same port. Edge proxy checks the
   // token_revocations table on every request and 404s revoked ones.
+  //
+  // Only a token this CP signed for this sandbox, and that has not expired, is
+  // stored. Every row lives forever and every host edge reloads the whole table
+  // every 30 s, so an unsigned string (any >=8 chars whose payload named the
+  // sandbox used to be accepted, with no length cap) was a write that grew the
+  // fleet's reload for good. A real token is ~135 chars (prod: 21 rows, all 135).
   .post('/:id/expose/revoke', async (c) => {
     const auth = c.get('auth');
     const id = c.req.param('id');
-    const body = z.object({ token: z.string().min(8), reason: z.string().max(200).optional() }).parse(await c.req.json());
+    const body = z.object({ token: z.string().min(8).max(REVOKE_TOKEN_MAX_CHARS), reason: z.string().max(200).optional() }).parse(await c.req.json());
     const { sbx } = await loadSbx(c);
     if (!sbx || sbx.deletedAt) return err(c, 404, 'sandbox_not_found', 'sandbox not found');
     // The token's payload includes the sandbox id — verify the caller is
@@ -11169,6 +11291,15 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       const payload = JSON.parse(atob(parts[0].replace(/-/g, '+').replace(/_/g, '/').padEnd(parts[0].length + (4 - parts[0].length % 4) % 4, '=')));
       if (payload.s !== id) return c.json({ error: 'token does not belong to sandbox' }, 403);
     } catch { return c.json({ error: 'malformed token' }, 400); }
+    // The payload names this sandbox; now prove the CP minted it. An expired
+    // token that is otherwise genuine is already refused by every verifier, so
+    // it answers ok without a row (nothing left to revoke).
+    const verdict = await revokeTokenVerdict(body.token, previewTokenSecret(), id);
+    if (verdict === 'invalid') return err(c, 400, 'invalid_token', 'invalid token');
+    if (verdict === 'expired') {
+      await audit(auth, 'sandbox.revoke_token', id, c, { expired: true });
+      return c.json({ ok: true });
+    }
     const { tokenRevocations } = await import('../db/schema');
     await dbGlobal.insert(tokenRevocations)
       .values({ token: body.token, reason: body.reason ?? null })

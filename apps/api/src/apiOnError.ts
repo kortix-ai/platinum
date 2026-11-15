@@ -6,6 +6,7 @@
 // reached a Daytona/E2B caller as Hono's default 500 instead of native's 400
 // (giga C3, 2026-10-16).
 
+import { BodyBudgetExhausted } from './bodyBudget';
 import type { AuthCtx } from './auth';
 import { AuthOverloadedError, AuthUnavailableError } from './authSemaphore';
 import { brakeShed, shedRetryAfterSeconds } from './sheddingBrake';
@@ -30,6 +31,14 @@ export async function apiOnError(err: any, c: any): Promise<Response> {
     const field = first?.path?.length ? first.path.join('.') : '';
     const msg = first ? (field ? `${field}: ${first.message}` : first.message) : 'invalid request body';
     return c.json({ error: msg, code: 'bad_request', issues: err.issues ?? null }, 400);
+  }
+  // The in-memory body budget (bodyBudget.ts) is full: a large guest reply or
+  // body could not be admitted in time. Nothing was buffered; retry shortly.
+  // (exec answers its own 504 first: its command already ran, so it must not
+  // invite a blind retry.)
+  if (err instanceof BodyBudgetExhausted) {
+    c.header('retry-after', String(err.retryAfterS));
+    return c.json({ error: 'control plane is at its in-memory body budget, retry shortly', code: err.code, retry_after_s: err.retryAfterS }, 503);
   }
   // An over-cap JSON body (jsonBodyCap.ts): refused before it was parsed.
   if (err?.name === 'JsonBodyTooLargeError') {

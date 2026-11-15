@@ -36,10 +36,13 @@ import { GENERAL_POOL } from '../hostPools';
 import { lineageAvoidHosts } from '../buildScheduler';
 import { PT_REGION, PT_HOME_REGION } from '../cpRegion';
 import { inlineTemplateName } from '../inlineTemplateName';
-import { specSteps } from './templateSpecSteps';
+import { specSteps, templateCmd, TEMPLATE_CMD_MAX } from './templateSpecSteps';
+// ready_cmd / entrypoint cap (templateSpecSteps.ts), re-exported for callers of this route module.
+export { TEMPLATE_CMD_MAX, templateCmd };
 import { s3Cfg, clientS3Cfg, presignObjectUrl } from '../s3';
 import { regionalCreate, regionalTemplateMutation } from '../regionalCreate';
 import { residencyFor, requestResidency, FAILED_RETRY_MS } from '../templateResidency';
+import { finiteInt } from './queryInt';
 
 // Per-org limits for customer-built templates. Admins are unbounded.
 // MAX_PER_ORG counts only non-deleted, non-deprecated templates owned by the org.
@@ -751,8 +754,10 @@ export function templateDirName(orgId: string | null, name: string): string {
 export const templatesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
   .get('/', async (c) => {
     const auth = c.get('auth');
-    const limit  = Math.min(Math.max(parseInt(c.req.query('limit')  ?? '50'), 1), 200);
-    const offset = Math.max(parseInt(c.req.query('offset') ?? '0'), 0);
+    // finiteInt, not parseInt: `?limit=abc` was NaN, and drizzle drops a NaN
+    // LIMIT/OFFSET (the whole catalogue) instead of failing.
+    const limit  = finiteInt(c.req.query('limit'),  { min: 1, max: 200, fallback: 50 })!;
+    const offset = finiteInt(c.req.query('offset'), { min: 0, max: 2_000_000_000, fallback: 0 })!;
     const paginated = c.req.query('paginated') === 'true';
     // Org users see: their own templates + global templates (org_id IS NULL).
     // Cookie-session super-admins use the same view (so dashboard org switch
@@ -975,7 +980,7 @@ export const templatesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       global:         z.boolean().optional(),   // admin-only global; see resolveTemplateScope
       name:           z.string().min(1).max(64).regex(/^[a-z0-9][a-z0-9._-]*$/, 'lowercase + . _ - only'),
       image:          z.string().min(1).max(256),
-      entrypoint:     z.string().optional(),
+      entrypoint:     templateCmd.optional(),
       version:        z.string().default('1.0.0'),
       default_cpu:    z.number().int().min(1).max(16).default(1),
       default_ram_mb: z.number().int().min(128).max(32768).default(512),
@@ -1107,8 +1112,8 @@ export const templatesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       version:        z.string().default('1.0.0'),
       base_image:     z.string().min(1).max(256),
       steps:          specSteps.default([]),
-      entrypoint:     z.string().optional(),
-      ready_cmd:      z.string().optional(),
+      entrypoint:     templateCmd.optional(),
+      ready_cmd:      templateCmd.optional(),
       default_cpu:    z.number().int().min(1).max(16).default(1),
       default_ram_mb: z.number().int().min(128).max(32768).default(512),
       default_disk_gb:z.number().int().min(1).max(100).default(2),
@@ -1239,7 +1244,7 @@ export const templatesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       default_cpu:     z.number().int().min(1).max(16).default(1),
       default_ram_mb:  z.number().int().min(128).max(32768).default(512),
       default_disk_gb: z.number().int().min(1).max(100).default(2),
-      entrypoint:      z.string().optional(),
+      entrypoint:      templateCmd.optional(),
       region:          z.string().min(1).max(64).optional(),
       // Stateful capture, same shape as register/derive — lets ANY client mark
       // its built base template warm-bakeable without admin help (parity with
@@ -1396,6 +1401,10 @@ export const templatesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
   // and get a fresh warm-capture (the memory dump still runs the OLD files).
   .post('/from-patch', async (c) => {
     const auth = c.get('auth');
+    // A patch runs on the shared build hosts like every other build path, so
+    // it is spend-gated like them (it was the one route that skipped this).
+    const gate = await buildCreditGate(c, auth);
+    if (gate) return gate;
     const body = z.object({
       global:               z.boolean().optional(), // admin-only global; see resolveTemplateScope
       name:                 z.string().min(1).max(64).regex(/^[a-z0-9][a-z0-9._-]*$/, 'lowercase + . _ - only'),
@@ -1637,8 +1646,8 @@ export const templatesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       default_cpu:    z.number().int().min(1).max(16).optional(),
       default_ram_mb: z.number().int().min(128).max(32768).optional(),
       default_disk_gb:z.number().int().min(1).max(100).optional(),
-      ready_cmd:      z.string().nullable().optional(),
-      entrypoint:     z.string().nullable().optional(),
+      ready_cmd:      templateCmd.nullable().optional(),
+      entrypoint:     templateCmd.nullable().optional(),
     }).parse(await c.req.json());
     const [tpl] = await db.select().from(templates).where(eq(templates.id, id)).limit(1);
     if (!tpl) return c.json({ error: 'template not found', code: 'template_not_found' }, 404);
