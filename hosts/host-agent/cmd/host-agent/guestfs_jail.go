@@ -203,9 +203,21 @@ func (o *guestFSOutput) done() []byte {
 	if len(tail) > guestFSOutputKeep {
 		tail = tail[len(tail)-guestFSOutputKeep:]
 	}
-	out := append([]byte(nil), o.head...)
-	if omitted := o.total - int64(len(o.head)) - int64(len(tail)); omitted > 0 {
-		out = fmt.Appendf(out, "\n[... %d bytes of output omitted ...]\n", omitted)
+	head := o.head
+	if o.total-int64(len(head))-int64(len(tail)) > 0 {
+		// Cut both ends at a line boundary: a caller that parses the output
+		// (debugfs stat's extent list) must never read half a line as a whole
+		// one, e.g. "(0-16383):108" from "(0-16383):1081344-1097727".
+		if i := bytes.LastIndexByte(head, '\n'); i >= 0 {
+			head = head[:i+1]
+		}
+		if i := bytes.IndexByte(tail, '\n'); i >= 0 {
+			tail = tail[i+1:]
+		}
+	}
+	out := append([]byte(nil), head...)
+	if omitted := o.total - int64(len(head)) - int64(len(tail)); omitted > 0 {
+		out = fmt.Appendf(out, "[... %d bytes of output omitted ...]\n", omitted)
 	}
 	return append(out, tail...)
 }
