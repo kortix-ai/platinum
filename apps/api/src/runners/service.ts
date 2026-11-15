@@ -8,12 +8,13 @@
 // round trip to the org and user that started it, for 30 minutes.
 
 import { createHmac, timingSafeEqual } from 'crypto';
-import { and, asc, desc, eq, notInArray, sql } from 'drizzle-orm';
+import { and, asc, desc, eq, inArray, notInArray, sql } from 'drizzle-orm';
 import { db } from '../db/client';
+import type { DbTx } from '../db/global';
 import { orgSpecLimits } from '../config';
 import type { AuthCtx } from '../auth';
 import { GitHubError } from '../github/client';
-import { runnerInstallations, runnerRepos } from './schema';
+import { runnerInstallations, runnerJobs, runnerRepos, runnerRuns, runnerSpawnFailures, runnerVms } from './schema';
 import { CANONICAL_LABELS, catalogEntry, parseLabel } from './labels';
 import {
   administeredRepoIds, getInstallation, installationRepos, runnerAppOAuth, runnerAppSlug,
@@ -205,17 +206,86 @@ export async function listInstallations(auth: AuthCtx) {
 // ── repositories ───────────────────────────────────────────────────────────
 
 type Grant = { installationId: number; accountType: string; accountId: number | null };
+type Ex = typeof db | DbTx;
 const CHUNK = 500;
+
+/**
+ * A repository is GitHub's repository id; its name is only what its rows
+ * carry. Every row of the org whose id GitHub now reports under another name
+ * takes that name, with everything that names it (jobs, runs, runner VMs,
+ * spawn failures, a suspension's saved list), so a rename keeps the row's
+ * switch and history. A row already under the new name belongs to no
+ * repository GitHub still calls that (a name names one repository at a
+ * time): it is absorbed, its history merging into the renamed one. Rows go
+ * through a placeholder name first so repositories can swap names.
+ */
+export async function carryRenames(ex: Ex, orgId: string, repos: Pick<GhRepo, 'id' | 'full_name'>[]): Promise<void> {
+  const to = new Map<number, string>();
+  for (const r of repos) if (typeof r.id === 'number') to.set(r.id, r.full_name);
+  if (!to.size) return;
+  const rows = await ex.select({ fullName: runnerRepos.fullName, repoId: runnerRepos.repoId, installationId: runnerRepos.installationId })
+    .from(runnerRepos).where(and(eq(runnerRepos.orgId, orgId), inArray(runnerRepos.repoId, [...to.keys()]))).for('update');
+  const moving: { id: number; from: string; to: string }[] = [];
+  const stale: { from: string; to: string }[] = [];
+  for (const [id, name] of to) {
+    const mine = rows.filter((r) => r.repoId === id);
+    if (!mine.length) continue;
+    // The row to keep: one already under the name, else a granted one.
+    const keep = mine.find((r) => r.fullName === name) ?? mine.find((r) => r.installationId !== null) ?? mine[0]!;
+    if (keep.fullName !== name) moving.push({ id, from: keep.fullName, to: name });
+    for (const r of mine) if (r !== keep) stale.push({ from: r.fullName, to: name });
+  }
+  if (!moving.length && !stale.length) return;
+  const placeholder = (id: number) => `#${id}`;            // no GitHub name has a '#'
+  for (const m of moving) await renameRepoEverywhere(ex, orgId, m.from, placeholder(m.id));
+  for (const s of stale) await absorbRepo(ex, orgId, s.from, s.to);
+  for (const m of moving) {
+    await absorbRepo(ex, orgId, m.to, null);
+    await renameRepoEverywhere(ex, orgId, placeholder(m.id), m.to);
+  }
+}
+
+/** Every row naming repository `from` (and the row itself) now names `to`. */
+async function renameRepoEverywhere(ex: Ex, orgId: string, from: string, to: string): Promise<void> {
+  await ex.update(runnerRepos).set({ fullName: to }).where(and(eq(runnerRepos.orgId, orgId), eq(runnerRepos.fullName, from)));
+  await renameHistory(ex, orgId, from, to);
+}
+
+async function renameHistory(ex: Ex, orgId: string, from: string, to: string): Promise<void> {
+  for (const t of [runnerJobs, runnerRuns, runnerVms, runnerSpawnFailures]) {
+    await ex.update(t).set({ repo: to }).where(and(eq(t.orgId, orgId), eq(t.repo, from)));
+  }
+  await ex.update(runnerInstallations)
+    .set({ suspendedRepos: sql`array_replace(${runnerInstallations.suspendedRepos}, ${from}, ${to})` })
+    .where(and(eq(runnerInstallations.orgId, orgId), sql`${from} = ANY(${runnerInstallations.suspendedRepos})`));
+}
+
+/**
+ * Drop the stale row `name`; its history follows to `into` (null: it stays
+ * under `name`, for the repository about to take that name). A suspension
+ * forgets it, so unsuspending never switches on the repository taking its name.
+ */
+async function absorbRepo(ex: Ex, orgId: string, name: string, into: string | null): Promise<void> {
+  const gone = await ex.delete(runnerRepos).where(and(eq(runnerRepos.orgId, orgId), eq(runnerRepos.fullName, name)))
+    .returning({ fullName: runnerRepos.fullName });
+  if (!gone.length) return;
+  await ex.update(runnerInstallations)
+    .set({ suspendedRepos: sql`array_remove(${runnerInstallations.suspendedRepos}, ${name})` })
+    .where(and(eq(runnerInstallations.orgId, orgId), sql`${name} = ANY(${runnerInstallations.suspendedRepos})`));
+  if (into) await renameHistory(ex, orgId, name, into);
+}
 
 /**
  * Make the org's repositories for an (unsuspended) installation exactly
  * `granted`. A repository new to the installation starts enabled; one it
- * already served keeps its switch. One it no longer
+ * already served keeps its switch, under whatever name GitHub now gives it
+ * (carryRenames). One it no longer
  * grants is disabled and loses the installation, and stays for its history.
  */
 async function applyGrant(orgId: string, g: Grant, granted: GhRepo[]): Promise<number> {
   const now = new Date();
   await db.transaction(async (tx) => {
+    await carryRenames(tx, orgId, granted);
     for (let i = 0; i < granted.length; i += CHUNK) {
       await tx.insert(runnerRepos).values(granted.slice(i, i + CHUNK).map((r) => ({
         orgId, fullName: r.full_name, repoId: r.id ?? null, ownerId: r.owner?.id ?? g.accountId,

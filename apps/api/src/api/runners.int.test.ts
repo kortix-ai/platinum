@@ -99,6 +99,7 @@ afterAll(async () => {
   if (!DB_READY) return;
   await configure(false);
   for (const org of [orgA, orgB]) {
+    await pg`DELETE FROM runner_jobs WHERE org_id = ${org}`;
     await pg`DELETE FROM runner_repos WHERE org_id = ${org}`;
     await pg`DELETE FROM runner_installations WHERE org_id = ${org}`;
     await cleanupOrg(pg, org);
@@ -196,4 +197,26 @@ dbTest('repositories: list, enable, and a sync that follows what GitHub grants',
   expect((await call(ownerB(), 'GET', '/v1/runners/repos')).body.repos).toEqual([]);
   expect((await call(ownerB(), 'PATCH', '/v1/runners/repos/acme/web', { enabled: true })).status).toBe(404);
   expect(await names(ownerA())).toContain(`acme/web:off:${INST}`);
+}, 30_000);
+
+dbTest('a repository renamed on GitHub keeps its row, its switch and its history', async () => {
+  await configure(true);
+  granted = [repo(4, 'cli'), repo(5, 'left'), repo(6, 'right')];
+  expect((await link(ownerA(), 'owner')).status).toBe(200);
+  expect((await call(ownerA(), 'POST', '/v1/runners/repos/sync')).status).toBe(200);
+  expect((await call(ownerA(), 'PATCH', '/v1/runners/repos/acme/cli', { enabled: false })).status).toBe(200);
+  expect((await call(ownerA(), 'PATCH', '/v1/runners/repos/acme/left', { enabled: false })).status).toBe(200);
+  await pg`INSERT INTO runner_jobs (org_id, id, run_id, repo, name, label, status, created_at)
+           VALUES (${orgA}, 4001, 4000, 'acme/cli', 'build', 'platinum-2vcpu-ubuntu-2404', 'completed', now())`;
+
+  // cli is renamed to tool; left and right swap names.
+  granted = [repo(4, 'tool'), repo(5, 'right'), repo(6, 'left')];
+  expect((await call(ownerA(), 'POST', '/v1/runners/repos/sync')).status).toBe(200);
+  const rows = await pg`SELECT full_name, repo_id::int AS id, enabled FROM runner_repos
+                        WHERE org_id = ${orgA} AND repo_id IN (4, 5, 6) ORDER BY repo_id`;
+  expect(rows.map((r: any) => `${r.id}:${r.full_name}:${r.enabled ? 'on' : 'off'}`))
+    .toEqual(['4:acme/tool:off', '5:acme/right:off', '6:acme/left:on']);
+  expect((await pg`SELECT 1 FROM runner_repos WHERE org_id = ${orgA} AND full_name = 'acme/cli'`).length).toBe(0);
+  expect((await pg`SELECT repo FROM runner_jobs WHERE org_id = ${orgA} AND id = 4001`)[0].repo).toBe('acme/tool');
+  await pg`DELETE FROM runner_jobs WHERE org_id = ${orgA}`;
 }, 30_000);
