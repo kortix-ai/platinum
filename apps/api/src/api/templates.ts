@@ -40,6 +40,7 @@ import { specSteps, templateCmd, TEMPLATE_CMD_MAX } from './templateSpecSteps';
 // ready_cmd / entrypoint cap (templateSpecSteps.ts), re-exported for callers of this route module.
 export { TEMPLATE_CMD_MAX, templateCmd };
 import { s3Cfg, clientS3Cfg, presignObjectUrl } from '../s3';
+import { FOREIGN_CONTEXT_KEY, buildContextKeyField, isForeignBuildContextKey, mintBuildContextKey } from '../buildContextKey';
 import { regionalCreate, regionalTemplateMutation } from '../regionalCreate';
 import { residencyFor, requestResidency, FAILED_RETRY_MS } from '../templateResidency';
 import { finiteInt } from './queryInt';
@@ -1206,7 +1207,9 @@ export const templatesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     if (!s3) {
       return c.json({ error: 'from-build requires object storage (PT_S3_* not configured)', code: 'unavailable' }, 503);
     }
-    const contextS3Key = `build-contexts/${ulid()}.tar.gz`;
+    // Bound to this org: /from-build, /from-patch and apps refuse it from any
+    // other (buildContextKey.ts).
+    const contextS3Key = mintBuildContextKey(String(auth.orgId ?? ''));
     // 1h to upload — generous for a multi-100MB context over a slow link.
     // presignObjectUrl, not Bun's presign(): that one 403s for an access key
     // holding a reserved character (Scaleway's key@project form), see s3.ts. Signed for the
@@ -1230,7 +1233,7 @@ export const templatesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const body = z.object({
       global:          z.boolean().optional(),  // admin-only global; see resolveTemplateScope
       name:            z.string().min(1).max(64).regex(/^[a-z0-9][a-z0-9._-]*$/, 'lowercase + . _ - only'),
-      context_s3_key:  z.string().min(1).max(256).regex(/^build-contexts\//, 'must be a build-contexts/ key from /from-build/presign'),
+      context_s3_key:  buildContextKeyField('must be a build-contexts/ key from /from-build/presign'),
       // Inside the uploaded context, never a ../ or absolute path (LM1, buildPaths.ts).
       dockerfile:      z.string().min(1).max(256).default('Dockerfile').superRefine((v, ctx) => {
         const e = buildPathError(v);
@@ -1257,6 +1260,7 @@ export const templatesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       }).optional(),
       capture_env: z.record(z.string(), z.string()).optional(),
     }).parse(await c.req.json());
+    if (isForeignBuildContextKey(auth, body.context_s3_key)) return c.json(FOREIGN_CONTEXT_KEY, 400);
 
     // sizeMb 0 when omitted → the host auto-sizes; pickBuildHost's cap check is
     // a no-op for 0 (the host enforces maxSizeMb against the computed size).
@@ -1410,7 +1414,7 @@ export const templatesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       name:                 z.string().min(1).max(64).regex(/^[a-z0-9][a-z0-9._-]*$/, 'lowercase + . _ - only'),
       source_template_name: z.string().min(1).max(64),
       files: z.array(z.object({
-        s3_key:     z.string().min(1).max(256).regex(/^build-contexts\//, 'must be a key from /from-build/presign'),
+        s3_key:     buildContextKeyField('must be a key from /from-build/presign'),
         // Strict allowlist: an absolute path of [A-Za-z0-9._-/] only. The value is
         // interpolated into the host's debugfs patch script, so a permissive check
         // (e.g. just /^\//) would let a newline/space smuggle extra debugfs commands
@@ -1421,6 +1425,7 @@ export const templatesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         mode:       z.number().int().min(0).max(0o177777).optional(),
       })).min(1).max(32),
     }).parse(await c.req.json());
+    if (body.files.some((f) => isForeignBuildContextKey(auth, f.s3_key))) return c.json(FOREIGN_CONTEXT_KEY, 400);
 
     // Predecessor lookup, scoped to what the caller can see (own org for tenants,
     // anything for admins). Must be READY + CAS-chunked — the patch materializes

@@ -31,11 +31,15 @@ import { refuseOAuth } from './_helpers';
 import { normalizeScopes, SCOPE_RESOURCES, SCOPE_PRESETS } from '../scopes';
 import { emailEnabled } from '../email/client';
 import { renderInviteEmail } from '../email/templates/invite';
-import { createInvite, receivedInvitesPredicate, INVITE_TTL_MS } from '../invites';
+import { createInvite, receivedInvitesPredicate, INVITE_TTL_MS, INVITE_EMAIL_UNVERIFIED, inviterEmailVerified } from '../invites';
 import { getOrgSuspension } from '../orgSuspension';
 import { orgLimits, orgSpecLimits, orgPoolLimits, orgMaxSandboxes, rootDiskCapGb, cellRuntimeEnabled, cfgBool, cfgJson, cfgNumber, K, appsEnabled, browsersEnabled, orgVolumesEnabled, inferenceEnabled, namedInferenceAllowed, ptxpEnabled, signupsPaused } from '../config';
 import { residentialProxyConfigured } from '../residentialProxy';
 import { rateAllow, clientIp } from '../rateLimit';
+// Count an org's owners behind a row lock on every owner row, inside the
+// caller's transaction. Shared with better-auth's own organization routes
+// (auth/ownerGuard.ts), so both surfaces hold the last owner the same way.
+import { lockOwnersAndCount } from '../auth/ownerGuard';
 
 
 /**
@@ -50,28 +54,6 @@ export function onlyOwnKeys(auth: { role?: string; orgRole?: string; userId?: st
 export const TEMPLATE_QUOTA_CAPABILITIES = Object.freeze({
   atomicAdmission: true as const,
 });
-
-/**
- * Count an org's owners while holding a row lock on every owner row, inside the
- * caller's transaction.
- *
- * The plain `SELECT count(*)` this replaces is only correct single-threaded:
- * two owners leaving (or being removed, or demoting each other) at the same
- * moment each read a count of 2, each conclude they are not the last, and each
- * commit — leaving an org with zero owners, which nothing in the product can
- * undo. `FOR UPDATE` serializes those transactions on the owner rows, so the
- * second one re-reads after the first commits and sees the truth.
- *
- * Must be called inside a transaction: outside one, the lock is released the
- * moment the statement returns and the race is exactly as wide as before.
- */
-async function lockOwnersAndCount(tx: any, orgId: string): Promise<number> {
-  const rows = await tx.execute(sql`
-    SELECT id FROM bauth_member
-     WHERE organization_id = ${orgId} AND role = 'owner'
-     FOR UPDATE`);
-  return (rows as any[]).length;
-}
 
 /**
  * How many LIVE organizations this user OWNS, and the ceiling that applies.
@@ -934,6 +916,8 @@ export const authRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       email: z.string().email().transform(s => s.toLowerCase().trim()),
       role:  z.enum(['admin', 'member']).default('member'),
     }).parse(await c.req.json());
+    // After the body check, so a malformed request is still a 400 for anyone.
+    if (!await inviterEmailVerified(auth.userId)) return c.json({ ...INVITE_EMAIL_UNVERIFIED }, 403);
 
     const res = await createInvite(c, {
       orgId: auth.orgId, email: body.email, role: body.role, inviterUserId: auth.userId,

@@ -61,6 +61,9 @@ export const WEBHOOK_EVENTS = [
 export type WebhookEvent = (typeof WEBHOOK_EVENTS)[number] | 'ping';
 
 const REQUEST_TIMEOUT_MS = 5_000;
+// One delivery's whole deadline: DNS, connect, request and the reply sample.
+let requestTimeoutMs = REQUEST_TIMEOUT_MS;
+export function __setRequestTimeoutForTests(ms: number | null): void { requestTimeoutMs = ms ?? REQUEST_TIMEOUT_MS; }
 // Total delivery attempts before dead-letter. The initial fire is attempt 0,
 // then the loop retries through BACKOFF_S, dead-lettering once an attempt's
 // index reaches MAX_ATTEMPTS. With BACKOFF_S below that's 1 initial + 5 retries
@@ -237,6 +240,11 @@ export async function platformHostIps(now: number = Date.now()): Promise<Set<str
 // NEVER set this in multi-tenant prod — it re-opens the SSRF hole.
 const ALLOW_PRIVATE = process.env.PT_WEBHOOK_ALLOW_PRIVATE === '1';
 
+type DnsLookup = (host: string) => Promise<{ address: string }[]>;
+const systemLookup: DnsLookup = async (host) => (await import('node:dns/promises')).lookup(host, { all: true });
+let dnsLookup: DnsLookup = systemLookup;
+export function __setDnsLookupForTests(fn: DnsLookup | null): void { dnsLookup = fn ?? systemLookup; }
+
 // Validate a webhook URL and return the vetted IP addresses it resolves to.
 // Callers pin the connection to one of these (see deliver) so the address that
 // was checked is the address that's dialed — closing the DNS-rebind TOCTOU
@@ -250,8 +258,7 @@ export async function assertDeliverableUrl(url: string): Promise<string[]> {
   if (/^\d{1,3}(\.\d{1,3}){3}$/.test(host) || host.includes(':')) {
     addrs = [host];
   } else {
-    const { lookup } = await import('node:dns/promises');
-    const res = await lookup(host, { all: true }).catch(() => [] as { address: string }[]);
+    const res = await dnsLookup(host).catch(() => [] as { address: string }[]);
     addrs = res.map((r) => r.address);
     if (!addrs.length) throw new Error(`webhook host does not resolve: ${host}`);
   }
@@ -306,6 +313,24 @@ async function readResponseSample(res: Response): Promise<string> {
   return new TextDecoder().decode(out);
 }
 
+// `p`, or an AbortError the moment `signal` aborts, whichever is first. The DNS
+// lookup takes no signal, so without this a receiver's tarpit nameserver held a
+// delivery (and, before the retry loop ran deliveries concurrently, every
+// delivery queued behind it) for as long as the resolver kept trying. The
+// lookup itself runs on; only the wait for it ends.
+function beforeAbort<T>(p: Promise<T>, signal: AbortSignal): Promise<T> {
+  const aborted = () => Object.assign(new Error('aborted'), { name: 'AbortError' });
+  if (signal.aborted) return Promise.reject(aborted());
+  return new Promise<T>((resolve, reject) => {
+    const onAbort = () => reject(aborted());
+    signal.addEventListener('abort', onAbort, { once: true });
+    p.then(
+      (v) => { signal.removeEventListener('abort', onAbort); resolve(v); },
+      (e) => { signal.removeEventListener('abort', onAbort); reject(e); },
+    );
+  });
+}
+
 async function deliver(
   webhookId: string, deliveryId: string, url: string, secret: string,
   event: string, body: string,
@@ -318,9 +343,11 @@ async function deliver(
   if (!secret) return { ok: false, code: null, body: '', err: 'no usable signing secret (decrypt failed?)' };
   const sig = createHmac('sha256', secret).update(body).digest('hex');
   const ctrl = new AbortController();
-  const timer = setTimeout(() => ctrl.abort(), REQUEST_TIMEOUT_MS);
+  const timeoutMs = requestTimeoutMs;
+  const timer = setTimeout(() => ctrl.abort(), timeoutMs);
   try {
-    const addrs = await assertDeliverableUrl(url);   // SSRF guard — re-checked every attempt
+    // SSRF guard — re-checked every attempt, inside the same deadline as the request.
+    const addrs = await beforeAbort(assertDeliverableUrl(url), ctrl.signal);
     // Pin the connection to the vetted IP so fetch() can't re-resolve the
     // hostname to an internal address between the check and the connect (DNS
     // rebind). Keep the original Host header + TLS SNI so vhosts / cert
@@ -364,7 +391,7 @@ async function deliver(
     if (res.ok) return { ok: true, code: res.status, body: text };
     return { ok: false, code: res.status, body: text, err: `HTTP ${res.status}` };
   } catch (e: any) {
-    return { ok: false, code: null, body: '', err: e?.name === 'AbortError' ? `timeout after ${REQUEST_TIMEOUT_MS}ms` : String(e?.message ?? e) };
+    return { ok: false, code: null, body: '', err: e?.name === 'AbortError' ? `timeout after ${timeoutMs}ms` : String(e?.message ?? e) };
   } finally {
     clearTimeout(timer);
   }
@@ -486,6 +513,19 @@ export const __retryDueOnceForTests = (): Promise<void> => retryDueOnce();
 // Lease window for a claimed row: long enough to cover the per-attempt request
 // timeout with margin, short enough that a crashed delivery re-arms quickly.
 const CLAIM_LEASE_S = 60;
+// One cycle claims at most RETRY_CYCLE_MAX due rows, at most
+// RETRY_PER_ORG_PER_CYCLE of them from any one org, and delivers them
+// RETRY_CONCURRENCY at a time. Before, it delivered up to 100 rows one after
+// another, each up to 5 s, oldest first: one org whose receivers tarpit every
+// request (or whose manual retries kept its rows at the front) held every other
+// org's retries for minutes per cycle, and past the 60 s lease. Now an org gets
+// at most 5 of the 16 lanes for at most one request deadline each, and the
+// claimed 100 finish within ceil(100 / 16) deadlines, inside the lease.
+export const RETRY_CYCLE_MAX = 100;
+export const RETRY_PER_ORG_PER_CYCLE = 5;
+export const RETRY_CONCURRENCY = 16;
+
+type ClaimedDelivery = { id: string; webhook_id: string; org_id: string; event: string; payload: unknown; attempt: number | null; lease: string };
 
 async function retryDueOnce(): Promise<void> {
   // (0) Re-arm orphans: a row stuck in 'pending' (process died between the
@@ -505,61 +545,89 @@ async function retryDueOnce(): Promise<void> {
   // and the lease bump means a row isn't due again until we've written its real
   // outcome. If we crash mid-delivery the lease expires and it retries. Hard cap
   // per cycle so a backlog doesn't pin the DB.
+  //
+  // Fair share: the innermost read ranks each org's due rows oldest first and
+  // keeps the first RETRY_PER_ORG_PER_CYCLE; the locking SELECT around it
+  // re-checks that each row is still due and takes the oldest RETRY_CYCLE_MAX
+  // of those. The ranking sits in its own subquery because Postgres refuses
+  // FOR UPDATE on a query level with a window function; the lock and the due
+  // re-check stay on the same level as before, so a row another claimer locked
+  // is skipped and one it already leased is no longer due.
   const due = await db.execute(sql`
     UPDATE ${webhookDeliveries}
        SET next_retry_at = now() + ${`${CLAIM_LEASE_S} seconds`}::interval
      WHERE id IN (
        SELECT id FROM ${webhookDeliveries}
-        WHERE status = 'failed' AND next_retry_at IS NOT NULL AND next_retry_at <= now()
+        WHERE id IN (
+                SELECT ranked.id FROM (
+                  SELECT id, row_number() OVER (PARTITION BY org_id ORDER BY next_retry_at ASC, id ASC) AS org_rank
+                    FROM ${webhookDeliveries}
+                   WHERE status = 'failed' AND next_retry_at IS NOT NULL AND next_retry_at <= now()
+                ) ranked
+                 WHERE ranked.org_rank <= ${sql.raw(String(RETRY_PER_ORG_PER_CYCLE))}
+              )
+          AND status = 'failed' AND next_retry_at IS NOT NULL AND next_retry_at <= now()
         ORDER BY next_retry_at ASC
-        LIMIT 100
+        LIMIT ${sql.raw(String(RETRY_CYCLE_MAX))}
         FOR UPDATE SKIP LOCKED
      )
     RETURNING id, webhook_id, org_id, event, payload, attempt, next_retry_at::text AS lease
-  `) as any[];
+  `) as ClaimedDelivery[];
   if (!due.length) return;
   // Hydrate the matching webhook rows in one go.
   const ids = Array.from(new Set(due.map(d => d.webhook_id)));
   const subs = await db.select().from(webhooks).where(inArray(webhooks.id, ids));
   const subById = new Map(subs.map(s => [s.id, s]));
-  for (const d of due) {
-    const sub = subById.get(d.webhook_id);
-    // Every outcome below is fenced on THIS claim (state, attempt, lease): if
-    // the lease ran out mid-request and another claimer took the row, its
-    // outcome stands and this one is dropped (webhookDeliveryState.ts).
-    const fence = { kind: 'retry' as const, id: d.id as string, attempt: Number(d.attempt ?? 0), lease: String(d.lease) };
-    if (!sub || !sub.enabled) {
-      // Subscription gone or disabled — mark dead_letter so we don't loop.
-      await recordDeliveryOutcome(fence, 'dead_letter', {
-        errorMessage: sub ? 'webhook disabled' : 'webhook deleted',
-        nextRetryAt: null, finishedAt: new Date(),
-      }).catch(() => {});
-      continue;
+  // (2) Deliver RETRY_CONCURRENCY at a time, in claim order. Each row's outcome
+  // is written as soon as its own attempt ends, exactly as before.
+  let next = 0;
+  const lane = async () => {
+    while (next < due.length) {
+      const d = due[next++]!;
+      await retryClaimed(d, subById.get(d.webhook_id)).catch((e: any) => {
+        console.warn(`[webhooks] retry ${d.id}: ${e?.message ?? e}`);
+      });
     }
-    const nextAttempt = (d.attempt ?? 0) + 1;
-    const body = deliveryBody(d.id, d.event, d.org_id, d.payload);
-    const r = await deliver(sub.id, d.id, sub.url, whSecret(sub), d.event, body);
-    if (r.ok) {
-      await recordDeliveryOutcome(fence, 'success', {
-        attempt: nextAttempt, responseCode: r.code,
-        responseBodySample: sample(r.body), errorMessage: null,
-        nextRetryAt: null, finishedAt: new Date(),
-      }).catch(() => {});
-      continue;
-    }
-    if (nextAttempt >= MAX_ATTEMPTS) {
-      await recordDeliveryOutcome(fence, 'dead_letter', {
-        attempt: nextAttempt, responseCode: r.code,
-        responseBodySample: sample(r.body), errorMessage: sample(r.err, 256),
-        nextRetryAt: null, finishedAt: new Date(),
-      }).catch(() => {});
-    } else {
-      const retryAt = new Date(Date.now() + (BACKOFF_S[nextAttempt] ?? BACKOFF_S[BACKOFF_S.length - 1]) * 1000);
-      await recordDeliveryOutcome(fence, 'failed', {
-        attempt: nextAttempt, responseCode: r.code,
-        responseBodySample: sample(r.body), errorMessage: sample(r.err, 256),
-        nextRetryAt: retryAt,
-      }).catch(() => {});
-    }
+  };
+  await Promise.all(Array.from({ length: Math.min(RETRY_CONCURRENCY, due.length) }, lane));
+}
+
+async function retryClaimed(d: ClaimedDelivery, sub: typeof webhooks.$inferSelect | undefined): Promise<void> {
+  // Every outcome below is fenced on THIS claim (state, attempt, lease): if
+  // the lease ran out mid-request and another claimer took the row, its
+  // outcome stands and this one is dropped (webhookDeliveryState.ts).
+  const fence = { kind: 'retry' as const, id: d.id as string, attempt: Number(d.attempt ?? 0), lease: String(d.lease) };
+  if (!sub || !sub.enabled) {
+    // Subscription gone or disabled — mark dead_letter so we don't loop.
+    await recordDeliveryOutcome(fence, 'dead_letter', {
+      errorMessage: sub ? 'webhook disabled' : 'webhook deleted',
+      nextRetryAt: null, finishedAt: new Date(),
+    }).catch(() => {});
+    return;
+  }
+  const nextAttempt = (d.attempt ?? 0) + 1;
+  const body = deliveryBody(d.id, d.event, d.org_id, d.payload);
+  const r = await deliver(sub.id, d.id, sub.url, whSecret(sub), d.event, body);
+  if (r.ok) {
+    await recordDeliveryOutcome(fence, 'success', {
+      attempt: nextAttempt, responseCode: r.code,
+      responseBodySample: sample(r.body), errorMessage: null,
+      nextRetryAt: null, finishedAt: new Date(),
+    }).catch(() => {});
+    return;
+  }
+  if (nextAttempt >= MAX_ATTEMPTS) {
+    await recordDeliveryOutcome(fence, 'dead_letter', {
+      attempt: nextAttempt, responseCode: r.code,
+      responseBodySample: sample(r.body), errorMessage: sample(r.err, 256),
+      nextRetryAt: null, finishedAt: new Date(),
+    }).catch(() => {});
+  } else {
+    const retryAt = new Date(Date.now() + (BACKOFF_S[nextAttempt] ?? BACKOFF_S[BACKOFF_S.length - 1]) * 1000);
+    await recordDeliveryOutcome(fence, 'failed', {
+      attempt: nextAttempt, responseCode: r.code,
+      responseBodySample: sample(r.body), errorMessage: sample(r.err, 256),
+      nextRetryAt: retryAt,
+    }).catch(() => {});
   }
 }

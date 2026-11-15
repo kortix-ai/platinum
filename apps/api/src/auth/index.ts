@@ -28,9 +28,12 @@ import { db } from '../db/client';
 // died there with 42501 (auth.betterauth.regional.int.test.ts).
 import { dbGlobal } from '../db/global';
 import { apiKeys } from '../db/schema';
-import { authCacheKey } from '../authCache';
+import { authCacheKey, evict } from '../authCache';
 import { cookieCacheGuard } from './cookieCacheGuard';
 import { invalidateMember, invalidateUserBan, revokeDepartedMember } from './departedMember';
+import {
+  assertActingOwner, changeRoleUnderOwnerLock, lastOwnerError, removeUnderOwnerLock, restoreLeaverIfOrphaned,
+} from './ownerGuard';
 import { recordAuthInvalidations } from '../authInvalidation';
 import { routeGlobalWrites } from '../db/globalWrites';
 import { invalidateOrgTombstone, isOrgTombstoned } from '../orgTombstone';
@@ -47,7 +50,7 @@ import { maybeEvaluateOrg, grantEmailMilestone } from '../tierUpgrade';
 import { sendEmail, appBaseUrl } from '../email/client';
 import { renderVerifyEmail } from '../email/templates/verify';
 import { renderResetPasswordEmail } from '../email/templates/reset';
-import { INVITE_TTL_MS, takeInviteSend } from '../invites';
+import { INVITE_EMAIL_UNVERIFIED, INVITE_TTL_MS, inviterEmailVerified, takeInviteSend } from '../invites';
 import {
   OAUTH_SUPPORTED_SCOPES,
   oauthIssuer,
@@ -55,6 +58,7 @@ import {
 } from '../oauth';
 import * as schema from './schema';
 import { surfaceInfrastructureFailures } from './dbAdapterInfra';
+import { oauthClientPrivileges } from './oauthClientPrivileges';
 import { sandboxCallbackField, trustedOriginsFor } from './sandboxOrigins';
 
 // Thrown by the signup gate as an APIError, not a plain Error: better-auth
@@ -319,6 +323,47 @@ async function oauthOrganizationForSession(
   return membership.organizationId;
 }
 
+// A password reset on an UNVERIFIED account revokes that user's API keys.
+//
+// Sign-up needs no proof of the address, so anyone can register
+// victim@co.com and mint a pt_live_ key before the address's real owner shows
+// up. When the owner then resets the password (the emailed link is the first
+// proof of the mailbox), verifies and adds a card, revokeSessionsOnPasswordReset
+// ends the squatter's sessions, but its keys kept working on the account the
+// owner now pays for. A reset of an unverified account is that takeover
+// moment, so its live keys are revoked with the sessions, in one transaction
+// with their auth_invalidations rows, as deleteUser.beforeDelete revokes them,
+// and each revocation is audited against its key's org. A verified account's
+// keys are left alone: its reset is routine.
+//
+// better-auth passes the user row it read before resetting the password
+// (password.mjs, resetPassword), so emailVerified is the value at reset time.
+export async function revokeKeysAfterUnverifiedReset(
+  user: { id: string; emailVerified?: boolean | null },
+  request?: Request,
+): Promise<number> {
+  if (user.emailVerified) return 0;
+  const revoked = await dbGlobal.transaction(async (tx) => {
+    const rows = await tx.update(apiKeys).set({ revokedAt: new Date() })
+      .where(and(eq(apiKeys.userId, user.id), isNull(apiKeys.revokedAt)))
+      .returning({ id: apiKeys.id, orgId: apiKeys.orgId, prefix: apiKeys.prefix });
+    if (rows.length) await recordAuthInvalidations(tx, rows.map((r) => authCacheKey.apiKey(r.prefix)));
+    return rows;
+  });
+  // After commit, as everywhere else: an evict inside the transaction could be
+  // refilled from the pre-commit row.
+  for (const r of revoked) evict(authCacheKey.apiKey(r.prefix));
+  const ip = request ? clientIp(request.headers) : null;
+  for (const r of revoked) {
+    await auditRaw({
+      orgId: r.orgId, action: 'apikey.revoked', resourceType: 'apikey', resourceId: r.id,
+      actorUserId: user.id, actorType: 'user', status: 'ok', source: 'web', ip,
+      metadata: { reason: 'password_reset_unverified_email' },
+    }, { sync: true });
+  }
+  return revoked.length;
+}
+
 export const AUTH_DISABLED_PATHS = ['/verify-password'];
 
 export const auth = betterAuth({
@@ -392,6 +437,13 @@ export const auth = betterAuth({
     // password must end the thief's session too.
     resetPasswordTokenExpiresIn: RESET_PASSWORD_TTL_SECONDS,
     revokeSessionsOnPasswordReset: true,
+    // On an account whose address was never verified, the API keys go too
+    // (revokeKeysAfterUnverifiedReset below). Runs after the new password is
+    // committed; a failure answers 500 rather than leave keys live, and the
+    // next reset link repeats it.
+    onPasswordReset: async ({ user }, request) => {
+      await revokeKeysAfterUnverifiedReset(user, request);
+    },
     sendResetPassword: async ({ user, url }) => {
       try {
         const { subject, html, text } = renderResetPasswordEmail({
@@ -756,9 +808,23 @@ export const auth = betterAuth({
       }
     }),
     after: createAuthMiddleware(async (ctx) => {
+      // Last-owner guard for /organization/leave, which offers no hook before
+      // its delete: if two owners left at once and the org has no owner now,
+      // the leaver is put back and the leave answers 409 last_owner, the /v1
+      // text (auth/ownerGuard.ts). Before the credential follow-up, so a
+      // restored member keeps their keys. Thrown at the end of this hook, after
+      // the audit tap below.
+      let lastOwnerRefusal: APIError | null = null;
+      if (ctx.path === '/organization/leave' && !(ctx.context.returned instanceof APIError)) {
+        try {
+          if (await restoreLeaverIfOrphaned(ctx.context.returned)) lastOwnerRefusal = lastOwnerError('leave');
+        } catch (e: any) {
+          console.error(`[bauth] last-owner check after /organization/leave failed: ${e?.message ?? e}`);
+        }
+      }
       // Credential follow-ups for the two routes that offer no organization
       // hook (leave) or no hook at all (ban). See auth/departedMember.ts.
-      if (!(ctx.context.returned instanceof APIError)) {
+      if (!lastOwnerRefusal && !(ctx.context.returned instanceof APIError)) {
         try {
           if (ctx.path === '/organization/leave') {
             const m = ctx.context.returned as any;
@@ -975,6 +1041,7 @@ export const auth = betterAuth({
         // The tap must never break an auth flow.
         console.warn('[bauth] audit hook failed:', e?.message);
       }
+      if (lastOwnerRefusal) throw lastOwnerRefusal;
     }),
   },
 
@@ -1124,6 +1191,10 @@ export const auth = betterAuth({
         user?.id,
         session as unknown as Record<string, unknown> | undefined,
       ),
+      // An org-owned client (the reference above) is updated, rotated or
+      // deleted only by that org's owner or admin, not by every member whose
+      // active org matches (auth/oauthClientPrivileges.ts).
+      clientPrivileges: oauthClientPrivileges,
       postLogin: {
         page: `${BASE_URL}/oauth/consent`,
         shouldRedirect: () => false,
@@ -1222,7 +1293,16 @@ export const auth = betterAuth({
         // `resend` returns before it), as on /v1, and /v1 never calls into
         // better-auth (createInvite inserts the row itself), so nothing is
         // charged twice.
+        //
+        // An inviter whose own address is unverified is refused first, as on
+        // /v1 (invites.ts INVITE_EMAIL_UNVERIFIED), so they spend no budget.
         beforeCreateInvitation: async ({ invitation, inviter, organization }: any) => {
+          if (!await inviterEmailVerified(String(inviter?.id ?? ''))) {
+            throw new APIError('FORBIDDEN', {
+              message: INVITE_EMAIL_UNVERIFIED.error,
+              code: INVITE_EMAIL_UNVERIFIED.code,
+            });
+          }
           const sent = takeInviteSend(String(organization?.id), String(inviter?.id), String(invitation?.email ?? ''));
           if (!sent.ok) {
             throw new APIError('TOO_MANY_REQUESTS', {
@@ -1232,12 +1312,31 @@ export const auth = betterAuth({
           }
           return { data: { id: `inv_${ulid()}` } };
         },
+        // Removing an owner: the delete is committed here under the owner row
+        // lock, so two owners removing each other at once cannot leave the org
+        // with none (409 last_owner, the /v1 text). The library's own delete
+        // that follows finds no row (auth/ownerGuard.ts).
+        beforeRemoveMember: async ({ member }: any) => {
+          await removeUnderOwnerLock(member);
+        },
         // Revoke the removed member's keys and sessions in this org and tell
         // every process, as DELETE /v1/auth/orgs/members/:userId does
         // (auth/departedMember.ts). /organization/leave has no hook; the after
         // middleware above covers it.
         afterRemoveMember: async ({ member }: any) => {
           await revokeDepartedMember(String(member.organizationId), String(member.userId));
+        },
+        // A role change is an OWNER's to make, as on PATCH /v1/auth/orgs/members/
+        // :userId. better-auth gates it on `member:update`, which its default
+        // `admin` role holds, so an admin could promote members to admin and
+        // demote other admins. A demotion that takes an owner away is written
+        // here under the owner row lock, so two owners demoting each other at
+        // once cannot leave the org with none (auth/ownerGuard.ts). better-auth
+        // passes the member being changed, not the acting user; the acting user
+        // comes from the request's endpoint context.
+        beforeUpdateMemberRole: async ({ member, newRole }: any) => {
+          await assertActingOwner(String(member.organizationId));
+          await changeRoleUnderOwnerLock(member, String(newRole));
         },
         // The cached member row carries the role; drop it everywhere.
         afterUpdateMemberRole: async ({ member }: any) => {

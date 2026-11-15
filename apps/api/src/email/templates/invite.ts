@@ -57,7 +57,18 @@ function preheader(text: string): string {
   return `<div style="display:none;font-size:1px;line-height:1px;max-height:0;max-width:0;opacity:0;overflow:hidden;mso-hide:all;color:${C.bg};">${esc(text)}${spacer}</div>`;
 }
 
-export function renderInviteEmail(p: InviteEmailProps): { subject: string; html: string; text: string } {
+// The inviter's name and the org's name are text a tenant chooses, and both
+// land in the SUBJECT of a mail from our domain. An org name is capped at 80
+// on write (ORG_FIELD_CAPS in auth/index.ts) but older rows and user names are
+// not, so both are clipped here, at render, for subject and body alike.
+export const INVITE_NAME_MAX = 80;
+export function clipName(s: string, max: number = INVITE_NAME_MAX): string {
+  const chars = [...String(s).replace(/[\r\n\t]+/g, ' ')];   // whole code points; no line break in a subject
+  return chars.length <= max ? chars.join('') : `${chars.slice(0, max - 1).join('')}…`;
+}
+
+export function renderInviteEmail(input: InviteEmailProps): { subject: string; html: string; text: string } {
+  const p = { ...input, orgName: clipName(input.orgName), inviterName: clipName(input.inviterName) };
   const role: InviteEmailProps['role'] = p.role === 'admin' ? 'admin' : 'member';
   const org = esc(p.orgName);
   const inviter = esc(p.inviterName);
