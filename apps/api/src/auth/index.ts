@@ -40,7 +40,7 @@ import { invalidateOrgTombstone, isOrgTombstoned } from '../orgTombstone';
 import { auditRaw } from '../audit';
 import { grantTrialCredits } from '../credits';
 import { signupsPaused } from '../config';
-import { clientIp } from '../rateLimit';
+import { clientIp, rateIpKey } from '../rateLimit';
 import {
   OAUTH_CLIENT_CAPS, OAUTH_CLIENT_WRITE_PATHS, OAUTH_REGISTER_PATH,
   oauthClientMetadataRefusal, oauthRegisterAdmit, wildcardRedirectUri,
@@ -59,7 +59,8 @@ import {
 import * as schema from './schema';
 import { surfaceInfrastructureFailures } from './dbAdapterInfra';
 import { oauthClientPrivileges } from './oauthClientPrivileges';
-import { sandboxCallbackField, trustedOriginsFor } from './sandboxOrigins';
+import { AUTH_CALLBACK_MAX_CHARS, oversizeCallbackField, sandboxCallbackField, trustedOriginsFor } from './sandboxOrigins';
+import { authLogger } from './logger';
 
 // Thrown by the signup gate as an APIError, not a plain Error: better-auth
 // replaces a plain Error from a user.create hook with a bare "Failed to create
@@ -198,6 +199,48 @@ function assertOrgFieldCaps(org: any): void {
       throw new APIError('BAD_REQUEST', { message: `organization metadata must be at most ${C.metadataBytes} bytes as JSON` });
     }
   }
+}
+
+// Field caps on bauth_user. better-auth's schema bounds neither field, so
+// sign-up (and /update-user) stored a name or image of any size up to the 1 MiB
+// /api/auth body cap, and both then ride in the session cookie cache, /me, every
+// roster and the invite email. Prod (2026-11-15): longest name 22, longest image
+// 100 (a provider avatar URL). The dashboard's avatar upload never comes here:
+// /v1/auth/profile stores the bytes aside and a short URL in image (api/auth.ts).
+export const USER_FIELD_CAPS = Object.freeze({ name: 80, image: 2048 });
+
+// Where the PROVIDER, not the caller, supplied name and image: an OAuth sign-in
+// (redirect callback, or the idToken flow). An over-cap value there is clipped
+// (name) or dropped (image) instead of refused, so a long provider display name
+// cannot lock a person out of their account.
+const PROVIDER_PROFILE_PATHS = new Set(['/callback/:id', '/sign-in/social', '/oauth2/callback/:providerId']);
+
+/** At most `max` UTF-16 units, never ending on half a surrogate pair. */
+function clipChars(s: string, max: number): string {
+  if (s.length <= max) return s;
+  const cut = s.slice(0, max);
+  const last = cut.charCodeAt(cut.length - 1);
+  return last >= 0xd800 && last <= 0xdbff ? cut.slice(0, -1) : cut;
+}
+
+/**
+ * The patch that brings a user row's name and image within USER_FIELD_CAPS, or
+ * a 400 when the caller typed the over-cap value (sign-up, /update-user, admin).
+ */
+export function userFieldCapsPatch(user: unknown, path: string | undefined): { name?: string; image?: null } {
+  const u = (user && typeof user === 'object' ? user : {}) as { name?: unknown; image?: unknown };
+  const C = USER_FIELD_CAPS;
+  const fromProvider = !!path && PROVIDER_PROFILE_PATHS.has(path);
+  const patch: { name?: string; image?: null } = {};
+  if (typeof u.name === 'string' && u.name.length > C.name) {
+    if (!fromProvider) throw new APIError('BAD_REQUEST', { message: `name must be at most ${C.name} characters` });
+    patch.name = clipChars(u.name, C.name);
+  }
+  if (typeof u.image === 'string' && u.image.length > C.image) {
+    if (!fromProvider) throw new APIError('BAD_REQUEST', { message: `image must be at most ${C.image} characters` });
+    patch.image = null;
+  }
+  return patch;
 }
 
 // Orgs are never hard-deleted. Every financial table (billing_customers,
@@ -364,11 +407,26 @@ export async function revokeKeysAfterUnverifiedReset(
   return revoked.length;
 }
 
+// What a failed sign-in's audit row keeps of the address it named. The row is
+// org-less and never pruned, and the address is whatever the caller sent (up to
+// the 1 MiB body cap, through the 16 KiB audit metadata cap). No address is
+// longer than 320 characters (RFC 5321: 64 + 1 + 255), so a longer one is kept
+// as its length only, and a non-string not at all.
+export const AUDIT_SIGN_IN_EMAIL_MAX = 320;
+export function signInFailedEmailMeta(email: unknown): Record<string, unknown> {
+  if (typeof email !== 'string') return { email: null };
+  return email.length <= AUDIT_SIGN_IN_EMAIL_MAX ? { email } : { email_len: email.length };
+}
+
 export const AUTH_DISABLED_PATHS = ['/verify-password'];
 
 export const auth = betterAuth({
   baseURL: BASE_URL,
   secret: SECRET,
+  // Its messages carry caller-sent URLs (the origin check logs any untrusted
+  // callbackURL verbatim, up to the 1 MiB body cap, newlines included): warn
+  // and error only, scrubbed and clipped, extra arguments dropped (auth/logger.ts).
+  logger: authLogger,
   // POST /verify-password answers "is this the session user's password" with
   // nothing limiting it: an unthrottled password oracle for anyone holding a
   // session or bearer token. Nothing calls it (apps/web, packages, verify), so
@@ -588,7 +646,9 @@ export const auth = betterAuth({
         // account. Runs on EVERY new account (email/password AND OAuth
         // first-sign-in). Existing users sign in unaffected: this fires only on
         // user.create, never on session create.
-        before: async (user) => {
+        before: async (user, ctx) => {
+          // Before every return below, the founder's included.
+          user = { ...user, ...userFieldCapsPatch(user, ctx?.path) };
           const email = (user.email ?? '').toLowerCase();
           const list = (v?: string) =>
             (v ?? '').toLowerCase().split(',').map((s) => s.trim()).filter(Boolean);
@@ -644,7 +704,10 @@ export const auth = betterAuth({
               .replace(/[^a-z0-9-]/g, '-').slice(0, 32) || 'user';
             const slug = `${slugBase}-${ulid().slice(-6).toLowerCase()}`;
             const orgId = `org_${ulid()}`;
-            const orgName = user.name ? `${user.name}'s Workspace` : `${slugBase}'s Workspace`;
+            // Clipped to the org name cap (ORG_FIELD_CAPS): this insert skips the
+            // org hooks that enforce it, and an 80-character name plus the suffix
+            // is over it.
+            const orgName = clipChars(user.name ? `${user.name}'s Workspace` : `${slugBase}'s Workspace`, ORG_FIELD_CAPS.name);
             // personal:true is recorded on the ROW, not inferred later. The
             // sidebar used to detect personal orgs by slug shape
             // (`<something>-<6 chars>`), but POST /orgs builds the SAME shape for
@@ -699,6 +762,15 @@ export const auth = betterAuth({
           }
         },
       },
+      // The same name/image caps on every update (/update-user, admin
+      // update-user, an OAuth sign-in that refreshes the profile). A partial
+      // update without either field passes untouched.
+      update: {
+        before: async (data, ctx) => {
+          const patch = userFieldCapsPatch(data, ctx?.path);
+          return Object.keys(patch).length ? { data: { ...data, ...patch } } : undefined;
+        },
+      },
     },
   },
 
@@ -728,7 +800,7 @@ export const auth = betterAuth({
       // NODE_ENV is unset). ctx.request is absent for in-process auth.api.*
       // calls, which are trusted and not counted.
       if (ctx.path === OAUTH_REGISTER_PATH && ctx.request) {
-        const verdict = oauthRegisterAdmit(clientIp(ctx.request.headers));
+        const verdict = oauthRegisterAdmit(rateIpKey(clientIp(ctx.request.headers)));
         if (!verdict.ok) {
           // Braked like every other in-memory refusal (sheddingBrake.ts); the
           // token is already refused, nothing is held.
@@ -778,6 +850,16 @@ export const auth = betterAuth({
             message: 'a redirect URI host must be an exact host name, not a wildcard',
           });
         }
+      }
+      // A callback URL is a URL, not storage: a social sign-in keeps its
+      // callbackURL, errorCallbackURL and newUserCallbackURL in a verification
+      // row, and each was bounded only by the 1 MiB body cap.
+      const longField = oversizeCallbackField(ctx.body, ctx.query);
+      if (longField) {
+        throw new APIError('BAD_REQUEST', {
+          code: 'CALLBACK_URL_TOO_LONG',
+          message: `${longField} must be at most ${AUTH_CALLBACK_MAX_CHARS} characters`,
+        });
       }
       // A sandbox preview is never a callback target (M4). The trustedOrigins
       // function cannot see the body these arrive in, and better-auth would
@@ -886,7 +968,7 @@ export const auth = betterAuth({
               // land org-less and are visible in the super-admin view only.
               await emit('auth.sign_in_failed', {
                 orgId: null, status: 'denied',
-                metadata: { email: (ctx.body as any)?.email ?? null },
+                metadata: signInFailedEmailMeta((ctx.body as any)?.email),
               });
             } else {
               await emit('auth.sign_in', { metadata: { method: 'password' } });

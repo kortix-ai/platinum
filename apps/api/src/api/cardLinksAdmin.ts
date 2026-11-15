@@ -34,7 +34,7 @@ import { db } from '../db/client';
 import { dbGlobal } from '../db/global';
 import { cardLinks } from '../db/schema';
 import { auditRaw } from '../audit';
-import { rateAllow, clientIp } from '../rateLimit';
+import { rateAllow, clientIp, rateIpKey } from '../rateLimit';
 import {
   CARD_LINK_ID_RE, SCANS_PER_MINUTE, SCAN_CHOICES, SCAN_LIST_LIMIT, generateCardLinkId, isCardLinkId, scanFields,
 } from '../cardLinks';
@@ -199,7 +199,7 @@ export const cardLinksAdminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
 // Per-IP courtesy buckets (in memory, never stored). The web server is the
 // real caller, so its egress IPs share them: sized well above a person's rate.
 const throttled = (c: any, kind: string, ratePerS: number, burst: number) =>
-  !rateAllow(`card-link-${kind}:ip:${clientIp(c.req.raw.headers) || 'noip'}`, ratePerS, burst);
+  !rateAllow(`card-link-${kind}:ip:${rateIpKey(clientIp(c.req.raw.headers)) || 'noip'}`, ratePerS, burst);
 const MAX_SCAN_BODY = 2048;
 
 export const cardLinksPublicRoute = new Hono()

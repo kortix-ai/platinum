@@ -151,6 +151,7 @@ import {
 } from './sandboxProxy';
 import { edgeListenPort, edgeAuthority } from './edgePort';
 import { tlsAsk } from './tlsAsk';
+import { cachedProbe } from './probeCache';
 import { workersRoute } from './api/workers';
 import { handleWorkerStorage, WORKER_STORAGE_PATH, workerStorageServeOptions } from './api/workerStorage';
 import { startTcpIngress, stopTcpIngress } from './tcpIngress';
@@ -1333,24 +1334,26 @@ fi
 // incident), so its cost is bounded here instead: the `select 1` is memoized for
 // 500ms. Unmemoized it takes a pool connection per hit, which makes an exempt
 // endpoint a free way to drain the pool. 500ms keeps it a live liveness signal.
-let _healthProbe: { ts: number; ok: boolean; err: string } = { ts: 0, ok: false, err: '' };
+// Single-flight too (probeCache.ts): while the probe is pending, every hit waits
+// on it rather than starting its own, which a stalled database used to invite.
 const HEALTH_TTL_MS = 500;
+const healthProbe = cachedProbe(HEALTH_TTL_MS, async (): Promise<{ ok: boolean; err: string }> => {
+  try {
+    await sql`select 1`;
+    return { ok: true, err: '' };
+  } catch (e) {
+    return { ok: false, err: String(e) };
+  }
+});
 // Caddy's on-demand TLS asks here before issuing a certificate for a preview
-// hostname (infra/caddy/install-sbx-edge.sh). Loopback-only in practice; the
-// answer is a 200/403 with nothing in it. See src/tlsAsk.ts.
+// hostname (infra/caddy/install-sbx-edge.sh). Caddy asks from loopback; the
+// answer is a 200/403 with nothing in it, and a caller from anywhere else is
+// held to a per-IP rate (429). See src/tlsAsk.ts.
 app.get('/internal/tls-ask', tlsAsk);
 
 app.get('/health', async (c) => {
-  const now = Date.now();
-  if (now - _healthProbe.ts >= HEALTH_TTL_MS) {
-    try {
-      await sql`select 1`;
-      _healthProbe = { ts: Date.now(), ok: true, err: '' };
-    } catch (e) {
-      _healthProbe = { ts: Date.now(), ok: false, err: String(e) };
-    }
-  }
-  if (!_healthProbe.ok) return c.json({ status: 'error', error: _healthProbe.err }, 500);
+  const probe = await healthProbe();
+  if (!probe.ok) return c.json({ status: 'error', error: probe.err }, 500);
   return c.json({ status: 'ok', ts: new Date().toISOString() });
 });
 
@@ -1369,36 +1372,36 @@ app.get('/health', async (c) => {
 // The probe is two reads, not a scratch write — `pg_is_in_recovery()` plus the
 // session's `transaction_read_only` tell us the same thing with no side effects
 // and no table to maintain.
-let _deepProbe: { ts: number; body: any; code: 200 | 503 } | null = null;
 const HEALTH_DEEP_TTL_MS = 2000;
-app.get('/health/deep', async (c) => {
-  if (!_deepProbe || Date.now() - _deepProbe.ts >= HEALTH_DEEP_TTL_MS) {
-    try {
-      const [r] = await sql`
-        SELECT pg_is_in_recovery() AS in_recovery,
-               current_setting('transaction_read_only') AS read_only`;
-      const inRecovery = r.in_recovery === true;
-      const readOnly = String(r.read_only) === 'on';
-      const writable = !inRecovery && !readOnly;
-      _deepProbe = {
-        ts: Date.now(),
-        code: writable ? 200 : 503,
-        body: {
-          status: writable ? 'ok' : 'degraded',
-          db: { writable, in_recovery: inRecovery, transaction_read_only: readOnly },
-          ...(writable ? {} : {
-            reason: inRecovery
-              ? 'connected node is a standby in recovery — writes will be refused'
-              : 'default_transaction_read_only is on — writes will be refused',
-          }),
-          ts: new Date().toISOString(),
-        },
-      };
-    } catch (e) {
-      _deepProbe = { ts: Date.now(), code: 503, body: { status: 'error', error: String(e) } };
-    }
+// Cached and single-flight like /health (probeCache.ts).
+const deepProbe = cachedProbe(HEALTH_DEEP_TTL_MS, async (): Promise<{ body: any; code: 200 | 503 }> => {
+  try {
+    const [r] = await sql`
+      SELECT pg_is_in_recovery() AS in_recovery,
+             current_setting('transaction_read_only') AS read_only`;
+    const inRecovery = r.in_recovery === true;
+    const readOnly = String(r.read_only) === 'on';
+    const writable = !inRecovery && !readOnly;
+    return {
+      code: writable ? 200 : 503,
+      body: {
+        status: writable ? 'ok' : 'degraded',
+        db: { writable, in_recovery: inRecovery, transaction_read_only: readOnly },
+        ...(writable ? {} : {
+          reason: inRecovery
+            ? 'connected node is a standby in recovery — writes will be refused'
+            : 'default_transaction_read_only is on — writes will be refused',
+        }),
+        ts: new Date().toISOString(),
+      },
+    };
+  } catch (e) {
+    return { code: 503, body: { status: 'error', error: String(e) } };
   }
-  return c.json(_deepProbe.body, _deepProbe.code);
+});
+app.get('/health/deep', async (c) => {
+  const probe = await deepProbe();
+  return c.json(probe.body, probe.code);
 });
 
 // Public status page — no auth. /status renders HTML (server-side, survives

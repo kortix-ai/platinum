@@ -35,7 +35,7 @@ import { createInvite, receivedInvitesPredicate, INVITE_TTL_MS, INVITE_EMAIL_UNV
 import { getOrgSuspension } from '../orgSuspension';
 import { orgLimits, orgSpecLimits, orgPoolLimits, orgMaxSandboxes, rootDiskCapGb, cellRuntimeEnabled, cfgBool, cfgJson, cfgNumber, K, appsEnabled, browsersEnabled, orgVolumesEnabled, inferenceEnabled, namedInferenceAllowed, ptxpEnabled, signupsPaused } from '../config';
 import { residentialProxyConfigured } from '../residentialProxy';
-import { rateAllow, clientIp } from '../rateLimit';
+import { rateAllow, clientIp, rateIpKey } from '../rateLimit';
 // Count an org's owners behind a row lock on every owner row, inside the
 // caller's transaction. Shared with better-auth's own organization routes
 // (auth/ownerGuard.ts), so both surfaces hold the last owner the same way.
@@ -1054,7 +1054,7 @@ export const authRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
   // same 404 as one that does not exist, so a private code stays unfindable.
   // Never the campaign's name, cap or count. Throttled per IP.
   .get('/promotions/:code/preview', async (c) => {
-    const ip = clientIp(c.req.raw.headers) || 'noip';
+    const ip = rateIpKey(clientIp(c.req.raw.headers)) || 'noip';
     if (!rateAllow(`promo-preview:ip:${ip}`, 1, 20)) return c.json({ error: 'too many requests', code: 'rate_limited' }, 429);
     if (!cfgBool(K.PROMOTIONS)) return c.json({ error: 'not found', code: 'not_found' }, 404);
     const { publicPromotionPreview } = await import('../promotions');
@@ -1069,7 +1069,7 @@ export const authRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
   // an invitation id's shape is answered as not found WITHOUT a query, with the
   // exact body a well-formed unknown id gets, so nothing tells the two apart.
   .get('/orgs/invites/:id/preview', async (c) => {
-    const ip = clientIp(c.req.raw.headers) || 'noip';
+    const ip = rateIpKey(clientIp(c.req.raw.headers)) || 'noip';
     if (!rateAllow(`invite-preview:ip:${ip}`, 1, 20)) return c.json({ error: 'too many requests', code: 'rate_limited' }, 429);
     const id = c.req.param('id');
     if (!INVITE_ID_SHAPE.test(id)) return c.json({ valid: false, status: 'not_found', expired: false });
