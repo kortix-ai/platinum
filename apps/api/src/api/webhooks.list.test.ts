@@ -3,6 +3,7 @@
 //            LIMIT/OFFSET, so the list ran without either.
 //   GET /:id/deliveries — offset was unbounded and every page ran count(*)
 //            over the hook's whole (kept-forever) history.
+//   POST /:id/deliveries/:d/retry — unpaced; now paced like POST /:id/test.
 import { test, expect, mock, beforeEach } from 'bun:test';
 import { Hono } from 'hono';
 import { PgDialect } from 'drizzle-orm/pg-core';
@@ -149,4 +150,39 @@ test('deliveries: another org\'s hook is still 404 (lookup before any delivery q
   const r = await send('GET', '/wh_other/deliveries');
   expect(r.status).toBe(404);
   expect(executed.length).toBe(0);
+});
+
+// ── POST /:id/deliveries/:dlvId/retry ──────────────────────────────────────
+const rearmed = () => executed.filter((q) => /UPDATE webhook_deliveries/.test(q.sql)).length;
+
+test('retry: 10 per webhook, then 429 rate_limited with retry_after (body and header), nothing re-armed', async () => {
+  selectRows = [HOOK];
+  executeResult = (q) => (/UPDATE webhook_deliveries/.test(q.sql) ? [{ id: 'whd_1', status: 'failed', next_retry_at: 'now' }] : []);
+  for (let i = 0; i < 10; i++) expect((await send('POST', '/wh_1/deliveries/whd_1/retry', {})).status).toBe(200);
+  expect(rearmed()).toBe(10);
+  const r = await send('POST', '/wh_1/deliveries/whd_1/retry', {});
+  expect(r.status).toBe(429);
+  const b = await r.json() as any;
+  expect(b.code).toBe('rate_limited');
+  expect(b.retry_after).toBeGreaterThan(0);
+  expect(r.headers.get('retry-after')).toBe(String(b.retry_after));
+  expect(rearmed()).toBe(10);
+  expect(audits.filter((a) => a === 'webhook.delivery_retried').length).toBe(10);
+});
+
+test('retry: an unknown or foreign webhook is still 404, and spends nothing', async () => {
+  selectRows = [];
+  for (let i = 0; i < 15; i++) expect((await send('POST', '/wh_x/deliveries/whd_1/retry', {})).status).toBe(404);
+  expect(rearmed()).toBe(0);
+  // An unknown delivery on a real hook is 404 from the re-arm, as before.
+  selectRows = [HOOK];
+  executeResult = () => [];
+  expect((await send('POST', '/wh_1/deliveries/dlv_nope/retry', {})).status).toBe(404);
+});
+
+test('retry: a platform admin is not paced', async () => {
+  currentAuth = { role: 'admin', orgId: 'org_a', apiKeyId: null };
+  selectRows = [HOOK];
+  executeResult = (q) => (/UPDATE webhook_deliveries/.test(q.sql) ? [{ id: 'whd_1', status: 'failed', next_retry_at: 'now' }] : []);
+  for (let i = 0; i < 25; i++) expect((await send('POST', '/wh_1/deliveries/whd_1/retry', {})).status).toBe(200);
 });

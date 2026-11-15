@@ -56,6 +56,23 @@ export function takeWebhookTest(orgId: string, hookId: string, now: number = Dat
   if (!o.ok) return { ok: false, retryAfterS: o.retryAfterS };
   return { ok: true };
 }
+/**
+ * Manual delivery retries: each one re-arms a row for an immediate outbound
+ * POST (and resets its attempt budget), so unpaced it was the same flood as
+ * an unpaced test send. A person retrying after fixing their endpoint needs a
+ * handful; per webhook 10 then one per 10 s, per org 60 a minute.
+ */
+export const WEBHOOK_RETRY_PACE = Object.freeze({
+  hook: { ratePerS: 1 / 10, burst: 10 },
+  org:  { ratePerS: 1, burst: 60 },
+});
+export function takeWebhookRetry(orgId: string, hookId: string, now: number = Date.now()): { ok: true } | { ok: false; retryAfterS: number } {
+  const h = rateCheck(`whretry:hook:${hookId}`, WEBHOOK_RETRY_PACE.hook.ratePerS, WEBHOOK_RETRY_PACE.hook.burst, now);
+  if (!h.ok) return { ok: false, retryAfterS: h.retryAfterS };
+  const o = rateCheck(`whretry:org:${orgId}`, WEBHOOK_RETRY_PACE.org.ratePerS, WEBHOOK_RETRY_PACE.org.burst, now);
+  if (!o.ok) return { ok: false, retryAfterS: o.retryAfterS };
+  return { ok: true };
+}
 // The largest offset a list honours: far past any real page, and a finite
 // integer Postgres takes.
 const LIST_OFFSET_MAX = 2_000_000_000;
@@ -271,6 +288,13 @@ export const webhooksRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       orgScope(auth, webhooks),
     )).limit(1);
     if (!w) return c.json({ error: 'webhook not found' }, 404);
+    if (auth.role !== 'admin') {
+      const paced = takeWebhookRetry(w.orgId, w.id);
+      if (!paced.ok) {
+        c.header('retry-after', String(paced.retryAfterS));
+        return c.json({ error: 'too many delivery retries, try again shortly', code: 'rate_limited', retry_after: paced.retryAfterS }, 429);
+      }
+    }
     // Reset attempt to 0 so a fixed endpoint gets the full retry budget again,
     // not a single shot. Without this, retrying a dead_letter row (attempt=5)
     // computes nextAttempt=6 >= MAX and re-dead-letters after one POST, while
