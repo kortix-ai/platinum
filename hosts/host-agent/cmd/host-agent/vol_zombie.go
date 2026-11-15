@@ -16,21 +16,27 @@ package main
 // minutes under load (ublk.Recover's note). So the agent acts only when the
 // daemon truly cannot exit, and only on what keeps it:
 //   - identity: the pid the daemon lock names, with the start time the lock
-//     records, is the process now (no reused pid), its comm is the agent's,
-//     and the lock's flock is actually held;
-//   - stuck: its leader has been a zombie for volZombieStuckAfter, and on
-//     every look in between at least one of its threads was in
-//     uninterruptible sleep (D);
-//   - target: only the devices that zombie still serves AND whose block
-//     node is mounted on the host (a node replica: the only kind the
-//     daemon's own threads make syscalls on). A guest's own volume device is
-//     never touched: once the zombie is gone the new daemon recovers it by
-//     user recovery, and its guest's I/O only waited.
-// Each such device is stopped and deleted (vold.StopStuckDevice: bounded,
-// never sent twice while one is in the kernel). Its replica's host
-// filesystem aborts: page-cache data not yet written to the device is lost,
-// so this is alerted, naming the device and its mountpoint. A zombie that is
-// stuck with no such device is alerted too (another cause), once.
+//     records, is the process now (no reused pid), and the lock's flock is
+//     actually held (the flock alone is the exclusion);
+//   - stuck: its leader has been a zombie for volZombieStuckAfter (longer
+//     than the daemon's own deviceRecoverWait, so an ordinary recovery
+//     always gets its full chance first), and on every look in between at
+//     least one of its threads was in uninterruptible sleep (D);
+//   - target: only the devices that zombie still serves, whose block node
+//     is mounted on the host (a node replica: the only kind the daemon's own
+//     threads make syscalls on), and that have requests in flight
+//     (/sys/block/ublkbN/inflight). A guest's own volume device is never
+//     touched: once the zombie is gone the new daemon recovers it by user
+//     recovery, and its guest's I/O only waited.
+// Each such device gets STOP_DEV alone (vold.StopStuckDevice: bounded, never
+// sent twice while one is in the kernel; a stop that timed out is tried again
+// one bound later). The kernel fails the device's held I/O, the stuck threads
+// return, the zombie goes; the next daemon replaces the dead device with a
+// fresh one and keeps the mount and its overlays. Lost: that replica's
+// page-cache data not yet written to the device, and the writes in flight
+// (its host filesystem aborts and is mounted again). Alerted, naming the
+// device and mountpoint. A zombie stuck with no such device is alerted too
+// (another cause), once.
 //
 // It all runs off the agent's main path, one look at a time.
 
@@ -55,11 +61,19 @@ import (
 )
 
 // volZombieStuckAfter: how long a daemon's leader may stay a zombie with a
-// thread in D before the agent takes it for one that cannot exit. Longer
-// than any ordinary exit of a busy daemon (the fleet's longest observed
-// handoff exit was seconds; the overlays' fsyncs under load are bounded by
-// the data disk), and short against a volume service that is down.
-var volZombieStuckAfter = 3 * time.Minute
+// thread in D before the agent takes it for one that cannot exit: past the
+// daemon's own deviceRecoverWait (5 min), so any recovery the ordinary path
+// can make has had its chance.
+var volZombieStuckAfter = volZombieBound()
+
+// volZombieBound is the bound: 6 minutes (the daemon's deviceRecoverWait is
+// 5). PT_VOL_ZOMBIE_STUCK_AFTER_TEST shortens it, for a rig's test only.
+func volZombieBound() time.Duration {
+	if d, err := time.ParseDuration(os.Getenv("PT_VOL_ZOMBIE_STUCK_AFTER_TEST")); err == nil && d > 0 {
+		return d
+	}
+	return 6 * time.Minute
+}
 
 // daemonStat is what /proc/<pid>/stat says that matters here.
 type daemonStat struct {
@@ -156,13 +170,14 @@ var volLockHeld = func() bool {
 type ublkDev struct {
 	id, srvPid int
 	mountpoint string
+	inflight   bool // /sys/block/ublkbN/inflight is not "0 0"
 }
 
 // zombieDevices: the host-mounted devices whose server is pid.
 func zombieDevices(devs []ublkDev, pid int) []ublkDev {
 	var out []ublkDev
 	for _, d := range devs {
-		if pid > 0 && d.srvPid == pid && d.mountpoint != "" {
+		if pid > 0 && d.srvPid == pid && d.mountpoint != "" && d.inflight {
 			out = append(out, d)
 		}
 	}
@@ -203,6 +218,10 @@ var (
 			if syscall.Stat(fmt.Sprintf("/dev/ublkb%d", id), &st) == nil {
 				d.mountpoint = mounts[fmt.Sprintf("%d:%d", unix.Major(uint64(st.Rdev)), unix.Minor(uint64(st.Rdev)))]
 			}
+			if b, err := os.ReadFile(fmt.Sprintf("/sys/block/ublkb%d/inflight", id)); err == nil {
+				f := strings.Fields(string(b))
+				d.inflight = len(f) == 2 && (f[0] != "0" || f[1] != "0")
+			}
 			out = append(out, d)
 		}
 		return out
@@ -220,7 +239,7 @@ type volZombieState struct {
 	pid     int
 	since   time.Time
 	alerted bool
-	stopped map[int]bool
+	stopped map[int]time.Time // when each device's stop was last sent
 }
 
 var (
@@ -243,7 +262,7 @@ func volZombieLook() bool {
 	// one without it (an older daemon's lock) is not acted on.
 	if start == 0 || volStartOf(pid) != start {
 		if volZombieSeen == nil || volZombieSeen.pid != pid {
-			volZombieSeen = &volZombieState{pid: pid, since: volZombieNow(), stopped: map[int]bool{}}
+			volZombieSeen = &volZombieState{pid: pid, since: volZombieNow(), stopped: map[int]time.Time{}}
 		}
 		if !volZombieSeen.alerted && volZombieNow().Sub(volZombieSeen.since) >= volZombieStuckAfter {
 			volZombieSeen.alerted = true
@@ -252,7 +271,7 @@ func volZombieLook() bool {
 		return false
 	}
 	if volZombieSeen == nil || volZombieSeen.pid != pid {
-		volZombieSeen = &volZombieState{pid: pid, since: volZombieNow(), stopped: map[int]bool{}}
+		volZombieSeen = &volZombieState{pid: pid, since: volZombieNow(), stopped: map[int]time.Time{}}
 		log.Printf("[host-agent] volumes: daemon pid=%d is a zombie with threads in uninterruptible sleep; waiting %s for it to exit", pid, volZombieStuckAfter)
 		return false
 	}
@@ -270,13 +289,19 @@ func volZombieLook() bool {
 	}
 	acted := false
 	for _, d := range devs {
-		if volZombieSeen.stopped[d.id] {
+		// Once per bound: a stop that timed out (or did not free the
+		// zombie) is sent again one bound later, never sooner.
+		if at, ok := volZombieSeen.stopped[d.id]; ok && volZombieNow().Sub(at) < volZombieStuckAfter {
 			continue
 		}
-		volZombieSeen.stopped[d.id] = true
+		volZombieSeen.stopped[d.id] = volZombieNow()
 		err := volUblkStop(d.id)
-		volAlert(fmt.Errorf("volume daemon pid %d could not exit (a zombie with threads stuck on I/O to its own host-mounted device for over %s): stopped ublk device %d mounted at %s; that replica's unwritten page cache is lost (stop: %v)",
-			pid, volZombieStuckAfter, d.id, d.mountpoint, err), map[string]string{"pid": strconv.Itoa(pid), "device": strconv.Itoa(d.id), "mountpoint": d.mountpoint})
+		what := "stopped it"
+		if err != nil {
+			what = fmt.Sprintf("its stop did not finish (%v; tried again in %s)", err, volZombieStuckAfter)
+		}
+		volAlert(fmt.Errorf("volume daemon pid %d could not exit for %s (a zombie with threads stuck on I/O to its own host-mounted ublk device %d, mounted at %s): %s. The next daemon replaces the device and keeps the replica's committed data and overlays; lost: its page-cache data not yet written to the device and the writes in flight (its host filesystem aborts and is mounted again)",
+			pid, volZombieStuckAfter, d.id, d.mountpoint, what), map[string]string{"pid": strconv.Itoa(pid), "device": strconv.Itoa(d.id), "mountpoint": d.mountpoint})
 		acted = true
 	}
 	return acted

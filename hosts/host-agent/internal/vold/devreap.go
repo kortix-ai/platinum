@@ -347,8 +347,33 @@ func reapStopDevice(id int) error {
 	}
 }
 
-// StopStuckDevice stops and deletes a device whose server cannot exit (the
-// host agent's recovery of a zombie daemon), bounded, and never sent again
-// while an earlier stop of the same device is still in the kernel
-// (reapKernelBusy).
-func StopStuckDevice(id int) error { return reapStopDevice(id) }
+// StopStuckDevice sends STOP_DEV alone to a device whose server cannot exit
+// (the host agent's recovery of a zombie daemon), bounded by reapStopWait,
+// and never again while an earlier stop or delete of it is in the kernel
+// (reapKernelBusy). Not DEL_DEV: that waits for the last opener, and a node
+// replica's host mount is one, so the device would be left half deleted and
+// the next daemon would find it unreadable and give the mount up (its
+// overlays with it). Stopped, the device is DEAD: the next daemon replaces
+// it with a fresh one and keeps the mount and its overlays (Mount.startDevice).
+func StopStuckDevice(id int) error {
+	if _, busy := reapKernelBusy.LoadOrStore(id, true); busy {
+		return fmt.Errorf("dev %d: an earlier stop or delete of it is still in the kernel", id)
+	}
+	done := make(chan error, 1)
+	go func() {
+		defer reapKernelBusy.Delete(id)
+		err := ublk.StopDev(id)
+		if errors.Is(err, ublk.ErrNoDevice) {
+			err = nil
+		}
+		done <- err
+	}()
+	t := time.NewTimer(reapStopWait)
+	defer t.Stop()
+	select {
+	case err := <-done:
+		return err
+	case <-t.C:
+		return fmt.Errorf("dev %d: STOP_DEV still in the kernel after %s", id, reapStopWait)
+	}
+}
