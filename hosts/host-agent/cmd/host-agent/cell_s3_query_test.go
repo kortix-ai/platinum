@@ -9,7 +9,8 @@ import (
 // Only the query parameters an object get/put/list/delete and a multipart
 // upload need reach the provider. `?acl` on a key made the object public in a
 // bucket every org shares; `?retention`/`?legal-hold` locked it; the bucket's
-// `?policy`/`?acl` were readable.
+// `?policy`/`?acl` were readable. Every key is inside the cell's fleet
+// (workers/w), so a refusal here can only be the query parameter.
 func TestGatewayForwardsOnlyTheSubresourcesItNeeds(t *testing.T) {
 	resetCellS3(t)
 	fp := newFakeProvider(t)
@@ -17,15 +18,15 @@ func TestGatewayForwardsOnlyTheSubresourcesItNeeds(t *testing.T) {
 	id := mustMintCellS3(t, "sbx_A", "org_1", "10.42.0.5")
 
 	refused := []struct{ method, target string }{
-		{"PUT", "/bkt/log/x?acl"},
-		{"PUT", "/bkt/log/x?retention"},
-		{"PUT", "/bkt/log/x?legal-hold"},
-		{"PUT", "/bkt/log/x?tagging"},
+		{"PUT", "/bkt/workers/w/log/x?acl"},
+		{"PUT", "/bkt/workers/w/log/x?retention"},
+		{"PUT", "/bkt/workers/w/log/x?legal-hold"},
+		{"PUT", "/bkt/workers/w/log/x?tagging"},
 		{"GET", "/bkt/?policy"},
 		{"GET", "/bkt/?acl"},
 		{"GET", "/bkt/?lifecycle"},
-		{"GET", "/bkt/log/x?acl"},
-		{"DELETE", "/bkt/log/x?tagging"},
+		{"GET", "/bkt/workers/w/log/x?acl"},
+		{"DELETE", "/bkt/workers/w/log/x?tagging"},
 	}
 	for _, c := range refused {
 		fp.reset()
@@ -40,12 +41,12 @@ func TestGatewayForwardsOnlyTheSubresourcesItNeeds(t *testing.T) {
 	}
 
 	allowed := []struct{ method, target string }{
-		{"GET", "/bkt/?list-type=2&prefix=log%2F&delimiter=%2F&max-keys=100"},
-		{"GET", "/bkt/log/x"},
-		{"GET", "/bkt/log/x?versionId=abc&x-id=GetObject"},
-		{"PUT", "/bkt/log/x?partNumber=1&uploadId=u1"},
-		{"POST", "/bkt/log/x?uploads"},
-		{"DELETE", "/bkt/log/x?uploadId=u1"},
+		{"GET", "/bkt/?list-type=2&prefix=workers%2Fw%2Flog%2F&delimiter=%2F&max-keys=100"},
+		{"GET", "/bkt/workers/w/log/x"},
+		{"GET", "/bkt/workers/w/log/x?versionId=abc&x-id=GetObject"},
+		{"PUT", "/bkt/workers/w/log/x?partNumber=1&uploadId=u1"},
+		{"POST", "/bkt/workers/w/log/x?uploads"},
+		{"DELETE", "/bkt/workers/w/log/x?uploadId=u1"},
 	}
 	for _, c := range allowed {
 		fp.reset()
