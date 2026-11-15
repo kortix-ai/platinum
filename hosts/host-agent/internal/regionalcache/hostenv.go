@@ -356,11 +356,6 @@ func validateHostEndpointTransport(raw string) error {
 	return fmt.Errorf("plain HTTP endpoint must use loopback; use HTTPS for network endpoints")
 }
 
-func isCGNAT(ip net.IP) bool {
-	_, block, _ := net.ParseCIDR("100.64.0.0/10")
-	return block.Contains(ip)
-}
-
 func hostHTTPClient(caFile, certFile, keyFile string) (*http.Client, error) {
 	if (certFile == "") != (keyFile == "") {
 		return nil, fmt.Errorf("%s and %s must be set together", hostClientCertFileEnv, hostClientKeyFileEnv)

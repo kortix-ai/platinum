@@ -95,7 +95,7 @@ var (
 	// then template-from-docker.sh), each its own pgroup, so a template maps to a
 	// SET. This is the load-bearing mapping for build CANCEL (template.build_cancel):
 	// the CP knows only the templateId, so the host must resolve it to the live
-	// pgroup(s) to SIGKILL. Populated/cleared alongside buildPGs in runLowPrioBuild
+	// pgroup(s) to SIGKILL. Populated/cleared alongside buildPGs in runLowPrioBuildTemplate
 	// under the same mutex, so a cancel racing a subprocess handoff sees a coherent set.
 	buildTplPGs = map[string]map[int]struct{}{}
 )
@@ -160,7 +160,7 @@ func unregisterBuildPG(pgid int, templateID string) {
 // cancelTemplateBuild SIGKILLs every live build for a templateId. Returns how many
 // build roots it targeted; 0 means no build is currently running for that template
 // (already finished, never started here, or a stale/duplicate cancel) — a SUCCESS
-// for an idempotent cancel, not an error. The killed runLowPrioBuild returns an
+// for an idempotent cancel, not an error. The killed runLowPrioBuildTemplate returns an
 // error → the build command completes 'failed', but the CP has already terminalized
 // the template, so the completion is a no-op ratify against a non-'building' row.
 //
@@ -1014,25 +1014,8 @@ func lowPrioBuildCommand(argv ...string) *exec.Cmd {
 	return cmd
 }
 
-// runLowPrioBuild runs a build command to completion, registering its process
-// group with the pause watcher for the duration so it's frozen while any guest
-// is booting. Returns combined stdout+stderr, like cmd.CombinedOutput().
-//
-// A deadline monitor enforces the build's own kill ceiling on ACTIVE (unpaused)
-// time: paused-for-boot seconds are added back before the check, so a build that's
-// slow only because it kept getting frozen for boots is NEVER killed for it. This
-// is what stops the 2026-07-22 failure where a build was killed ~30 min in during
-// pip install purely because it had been paused past the CP's visibility timeout.
-// A hung build (active runtime > ceiling, or absolute wall-clock past the backstop)
-// IS killed — SIGKILL the whole pgroup — and the returned error propagates up so
-// the command completes 'failed' → /commands/complete marks the template failed
-// (the CP wedge-reaper is a backstop, not the primary path).
-func runLowPrioBuild(cmd *exec.Cmd) ([]byte, error) {
-	return runLowPrioBuildTemplate("", nil, cmd)
-}
-
-// runLowPrioBuildTemplate is runLowPrioBuild with the templateId threaded through
-// so the process group is indexed for template.build_cancel AND (when sink != nil)
+// runLowPrioBuildTemplate runs a build command to completion with the templateId threaded
+// through, so the process group is indexed for template.build_cancel AND (when sink != nil)
 // its output is STREAMED incrementally to the CP as it's produced — instead of only
 // being returned at completion. Streaming is what turns the admin build panel from
 // "Build queued — waiting for the first output…" (for the whole 30-46 min of a heavy
