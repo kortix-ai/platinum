@@ -28,7 +28,7 @@ import { db } from '../db/client';
 // died there with 42501 (auth.betterauth.regional.int.test.ts).
 import { dbGlobal } from '../db/global';
 import { apiKeys } from '../db/schema';
-import { authCacheKey } from '../authCache';
+import { authCacheKey, evict } from '../authCache';
 import { cookieCacheGuard } from './cookieCacheGuard';
 import { invalidateMember, invalidateUserBan, revokeDepartedMember } from './departedMember';
 import {
@@ -323,6 +323,47 @@ async function oauthOrganizationForSession(
   return membership.organizationId;
 }
 
+// A password reset on an UNVERIFIED account revokes that user's API keys.
+//
+// Sign-up needs no proof of the address, so anyone can register
+// victim@co.com and mint a pt_live_ key before the address's real owner shows
+// up. When the owner then resets the password (the emailed link is the first
+// proof of the mailbox), verifies and adds a card, revokeSessionsOnPasswordReset
+// ends the squatter's sessions, but its keys kept working on the account the
+// owner now pays for. A reset of an unverified account is that takeover
+// moment, so its live keys are revoked with the sessions, in one transaction
+// with their auth_invalidations rows, as deleteUser.beforeDelete revokes them,
+// and each revocation is audited against its key's org. A verified account's
+// keys are left alone: its reset is routine.
+//
+// better-auth passes the user row it read before resetting the password
+// (password.mjs, resetPassword), so emailVerified is the value at reset time.
+export async function revokeKeysAfterUnverifiedReset(
+  user: { id: string; emailVerified?: boolean | null },
+  request?: Request,
+): Promise<number> {
+  if (user.emailVerified) return 0;
+  const revoked = await dbGlobal.transaction(async (tx) => {
+    const rows = await tx.update(apiKeys).set({ revokedAt: new Date() })
+      .where(and(eq(apiKeys.userId, user.id), isNull(apiKeys.revokedAt)))
+      .returning({ id: apiKeys.id, orgId: apiKeys.orgId, prefix: apiKeys.prefix });
+    if (rows.length) await recordAuthInvalidations(tx, rows.map((r) => authCacheKey.apiKey(r.prefix)));
+    return rows;
+  });
+  // After commit, as everywhere else: an evict inside the transaction could be
+  // refilled from the pre-commit row.
+  for (const r of revoked) evict(authCacheKey.apiKey(r.prefix));
+  const ip = request ? clientIp(request.headers) : null;
+  for (const r of revoked) {
+    await auditRaw({
+      orgId: r.orgId, action: 'apikey.revoked', resourceType: 'apikey', resourceId: r.id,
+      actorUserId: user.id, actorType: 'user', status: 'ok', source: 'web', ip,
+      metadata: { reason: 'password_reset_unverified_email' },
+    }, { sync: true });
+  }
+  return revoked.length;
+}
+
 export const AUTH_DISABLED_PATHS = ['/verify-password'];
 
 export const auth = betterAuth({
@@ -396,6 +437,13 @@ export const auth = betterAuth({
     // password must end the thief's session too.
     resetPasswordTokenExpiresIn: RESET_PASSWORD_TTL_SECONDS,
     revokeSessionsOnPasswordReset: true,
+    // On an account whose address was never verified, the API keys go too
+    // (revokeKeysAfterUnverifiedReset below). Runs after the new password is
+    // committed; a failure answers 500 rather than leave keys live, and the
+    // next reset link repeats it.
+    onPasswordReset: async ({ user }, request) => {
+      await revokeKeysAfterUnverifiedReset(user, request);
+    },
     sendResetPassword: async ({ user, url }) => {
       try {
         const { subject, html, text } = renderResetPasswordEmail({
