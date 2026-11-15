@@ -257,7 +257,10 @@ func (w *writeBehind) upload(m *Mount, ls *layerSet, a *epoch, blk int64) {
 	ctx, cancel := context.WithTimeout(m.d.lane(m.d.ctx, "wb/"+m.key()), time.Minute)
 	defer cancel()
 	q := a.bm.wseqOf(blk)
-	base := ls.base.Blocks[blk]
+	base, err := ls.base.Get(ctx, blk)
+	if err != nil {
+		return
+	}
 	buf := make([]byte, BlockSize)
 	sha, err := m.composeBlock(ctx, a, ls.base, blk, buf)
 	if err != nil {
@@ -314,7 +317,7 @@ func (m *Mount) wbReuse(ctx context.Context, e *epoch, base *ImageMap, blk int64
 	s.mu.Lock()
 	r, ok := s.recs[blk]
 	s.mu.Unlock()
-	if !ok || r.epoch != e.id || r.wseq != e.bm.wseqOf(blk) || r.base != base.Blocks[blk] || time.Since(r.at) > wbMaxAge {
+	if !ok || r.epoch != e.id || r.wseq != e.bm.wseqOf(blk) || r.base != base.at(blk) || time.Since(r.at) > wbMaxAge {
 		return Sha{}, false
 	}
 	if w.verifyPct > 0 && rand.IntN(100) < w.verifyPct {

@@ -538,7 +538,7 @@ func (m *Mount) putFlushBlocks(ctx context.Context, ls *layerSet, blks []int64) 
 		}
 		sha := sum(buf)
 		shas[i] = sha
-		if blk < int64(len(ls.base.Blocks)) && ls.base.Blocks[blk] == sha {
+		if was, ok := ls.base.Peek(blk); ok && was == sha {
 			return nil
 		}
 		l2, err := m.putFlushObject(ctx, sha.String(), buf)
@@ -761,14 +761,25 @@ func loadFlushManifests(head string, after int, get func(sha string) ([]byte, er
 // baseEpoch (0: no epoch of the generation was committed, base is the image
 // it was opened on); mfs are the generation's manifests oldest first. The
 // manifests of epochs up to baseEpoch are already in base.
-func RebuildFromFlushes(base *ImageMap, baseEpoch int, mfs []*FlushManifest) (*ImageMap, error) {
+func RebuildFromFlushes(ctx context.Context, base *ImageMap, baseEpoch int, mfs []*FlushManifest) (*ImageMap, error) {
 	next := base.Clone()
+	var blks []int64
+	for _, mf := range mfs {
+		if mf.Epoch > baseEpoch {
+			for blk := range mf.Blocks {
+				blks = append(blks, blk)
+			}
+		}
+	}
+	if err := next.Own(ctx, blks); err != nil {
+		return nil, err
+	}
 	for _, mf := range mfs {
 		if mf.Epoch <= baseEpoch {
 			continue
 		}
 		for blk, s := range mf.Blocks {
-			if blk < 0 || blk >= int64(len(next.Blocks)) {
+			if blk < 0 || blk >= next.NBlocks() {
 				return nil, fmt.Errorf("manifest %d: block %d outside the image", mf.Seq, blk)
 			}
 			var sha Sha
@@ -779,10 +790,7 @@ func RebuildFromFlushes(base *ImageMap, baseEpoch int, mfs []*FlushManifest) (*I
 				}
 				sha = p
 			}
-			next.Blocks[blk] = sha
-			if seg := blk / SegmentBlocks; seg < int64(len(next.segShas)) {
-				next.segShas[seg] = nil
-			}
+			next.Set(blk, sha)
 		}
 	}
 	return next, nil

@@ -2230,7 +2230,19 @@ func (m *Mount) commitEpochFinish(ctx context.Context, e *epoch, fin *commitFini
 	// time: the commit is invisible until the head CAS below, so their order
 	// is free.
 	enterStage(ctx, "compose")
+	// The dirty blocks' map segments, loaded before any worker runs: the
+	// base's kept with it (the compose reads them), the new map's copied
+	// into it (the workers Set them in parallel).
+	if err := base.Hold(ctx, dirty); err != nil {
+		return failIntent(fmt.Errorf("base map: %w", err))
+	}
 	newMap := base.Clone()
+	if err := newMap.Own(ctx, dirty); err != nil {
+		return failIntent(fmt.Errorf("base map: %w", err))
+	}
+	// The map cache keeps the segments it names until it is the base.
+	m.commitMap.Store(newMap)
+	defer m.commitMap.CompareAndSwap(newMap, nil)
 	reused := make([]bool, len(dirty))
 	var nReused atomic.Int64
 	keep := m.composeKeep(e, dirty, chunked)
@@ -2294,7 +2306,7 @@ func (m *Mount) commitEpochFinish(ctx context.Context, e *epoch, fin *commitFini
 		// staged (stagebehind.go): the block is on L1, and its pins are the
 		// ack's below.
 		if sha, ok := m.wbReuse(ctx, e, base, dirty[i], buf); ok && (!chunked || behindOK) {
-			newMap.Blocks[dirty[i]] = sha
+			newMap.Set(dirty[i], sha)
 			reused[i] = true
 			nReused.Add(1)
 			return nil
@@ -2303,7 +2315,7 @@ func (m *Mount) commitEpochFinish(ctx context.Context, e *epoch, fin *commitFini
 		if err != nil {
 			return fmt.Errorf("block %d: %w", dirty[i], err)
 		}
-		newMap.Blocks[dirty[i]] = sha
+		newMap.Set(dirty[i], sha)
 		if upCh != nil && !sha.IsZero() {
 			if _, dup := claimed.LoadOrStore(sha, struct{}{}); !dup {
 				upCh <- upJob{sha, dirty[i]}
@@ -2349,11 +2361,12 @@ func (m *Mount) commitEpochFinish(ctx context.Context, e *epoch, fin *commitFini
 			}
 		}
 	}
-	dirtySegs := map[int]bool{}
-	for _, blk := range dirty {
-		dirtySegs[int(blk/SegmentBlocks)] = true
+	desc, bodies, derr := newMap.Describe(ctx)
+	if derr != nil {
+		upCancel()
+		wg.Wait()
+		return failIntent(fmt.Errorf("describe: %w", derr))
 	}
-	desc, bodies := newMap.Describe(dirtySegs)
 	imgJSON := desc.Canonical()
 	imageSha := sum(imgJSON).String()
 	tCompose := time.Since(t0)
@@ -2549,7 +2562,7 @@ func (m *Mount) commitEpochFinish(ctx context.Context, e *epoch, fin *commitFini
 				}
 				wdirty = nil
 				for _, blk := range dirty {
-					if !in[newMap.Blocks[blk]] {
+					if !in[newMap.at(blk)] {
 						wdirty = append(wdirty, blk)
 					}
 				}
@@ -2702,9 +2715,18 @@ func (m *Mount) commitEpochFinish(ctx context.Context, e *epoch, fin *commitFini
 	// index on every commit read as a 14 MB/s drain).
 	m.noteDrain(e.bm.setUnits.Load()*UnitSize, uploadTime(chunked, tWave, tIndex))
 	// The image and its segments are this host's own from now on.
-	_ = writeFile(filepath.Join(m.d.cfg.DataDir, "images", imageSha), imgJSON)
-	for _, b := range bodies {
-		_ = writeFile(filepath.Join(m.d.cfg.DataDir, "maps", sum(b).String()), b)
+	// A segment whose file is not written stays the map's own (seal): the
+	// map never reads through a segment this host may not have.
+	if err := writeFile(filepath.Join(m.d.cfg.DataDir, "images", imageSha), imgJSON); err != nil {
+		log.Printf("[vold] %s commit %s: image not cached on this host: %v", m.key(), e.commitID, err)
+	}
+	storedSegs := map[int]bool{}
+	for i, b := range bodies {
+		if err := writeFile(filepath.Join(m.d.cfg.DataDir, "maps", sum(b).String()), b); err != nil {
+			log.Printf("[vold] %s commit %s: map segment %d not cached on this host: %v", m.key(), e.commitID, i, err)
+			continue
+		}
+		storedSegs[i] = true
 	}
 	req := CommitReq{
 		VolumeID: st.VolumeID, MountID: st.MountID, CommitID: e.commitID, Generation: st.Generation,
@@ -2806,7 +2828,7 @@ func (m *Mount) commitEpochFinish(ctx context.Context, e *epoch, fin *commitFini
 		return fail(fmt.Errorf("begin intent: %w", ierr))
 	}
 	req.IntentID = intentID
-	newMap.adoptSegments(desc)
+	newMap.seal(desc, storedSegs)
 	stats.UploadedBlocks = int(uploaded.Load())
 	stats.UploadedBytes = uploaded.Load() * BlockSize
 	if chunked {
@@ -2919,15 +2941,11 @@ func (m *Mount) commitEpochFinish(ctx context.Context, e *epoch, fin *commitFini
 	if m.tooLarge.Swap(false) {
 		log.Printf("[vold] %s commit %s saved the folder tree again: no longer degraded", m.key(), e.commitID)
 	}
-	baseImage := m.st.BaseRef.ImageSha
 	_ = m.saveStateLocked()
 	m.stMu.Unlock()
 	if pruneSealed {
 		m.pruneSealedChains()
 	}
-	// base.bin follows behind: a restart that finds it older than the state
-	// rebuilds it from the image (see load).
-	m.persistBase(newMap, baseImage)
 	if resp.Outcome != "noop" {
 		if !traceEarly {
 			m.carryTrace(ref, m.recentAfter(newMap, dirty))
@@ -3026,15 +3044,17 @@ func unchangedIndex(idxErr error, indexPending, carrier bool, indexSha, baseInde
 // and that cur no longer holds anywhere: cache entries the committing
 // lineage will not read again. A block another volume or an older fork
 // still reads only goes earlier under pressure, and comes back on its next
-// read.
+// read. Only the segments of cur in memory are searched (the dirty ones
+// always are): a block still named in one that is not is demoted the same
+// way, and comes back on its next read too.
 func superseded(old, cur *ImageMap, dirty []int64) []Sha {
 	gone := map[Sha]bool{}
 	for _, blk := range dirty {
-		if blk >= int64(len(old.Blocks)) {
+		if blk >= old.NBlocks() {
 			continue
 		}
-		s := old.Blocks[blk]
-		if s.IsZero() || (blk < int64(len(cur.Blocks)) && cur.Blocks[blk] == s) {
+		s := old.at(blk)
+		if s.IsZero() || (blk < cur.NBlocks() && cur.at(blk) == s) {
 			continue
 		}
 		gone[s] = true
@@ -3042,9 +3062,15 @@ func superseded(old, cur *ImageMap, dirty []int64) []Sha {
 	if len(gone) == 0 {
 		return nil
 	}
-	for _, s := range cur.Blocks {
-		if gone[s] {
-			delete(gone, s)
+	for i := range cur.segs {
+		shas, ok := cur.resident(i)
+		if !ok {
+			continue
+		}
+		for _, s := range shas {
+			if gone[s] {
+				delete(gone, s)
+			}
 		}
 	}
 	out := make([]Sha, 0, len(gone))
@@ -3052,27 +3078,6 @@ func superseded(old, cur *ImageMap, dirty []int64) []Sha {
 		out = append(out, s)
 	}
 	return out
-}
-
-// persistBase writes base.bin and its tag behind a commit. A write that a
-// later commit (or makeDurable, or retire) overtook is skipped.
-func (m *Mount) persistBase(img *ImageMap, imageSha string) {
-	if m.superseded.Load() {
-		return
-	}
-	gen := m.baseGen.Add(1)
-	m.baseWG.Add(1)
-	go func() {
-		defer m.baseWG.Done()
-		m.baseMu.Lock()
-		defer m.baseMu.Unlock()
-		if m.baseGen.Load() != gen || m.superseded.Load() {
-			return
-		}
-		if err := writeBase(m.dir, img, imageSha, false); err != nil {
-			log.Printf("[vold] %s persist base: %v", m.key(), err)
-		}
-	}()
 }
 
 // metaFits reports whether a commit's metadata is small enough to send
@@ -3340,7 +3345,11 @@ func (m *Mount) composeBlockL1(ctx context.Context, e *epoch, base *ImageMap, bl
 		}
 	}
 	if !full {
-		if sha := base.Blocks[blk]; sha.IsZero() {
+		sha, err := base.Get(ctx, blk)
+		if err != nil {
+			return Sha{}, err
+		}
+		if sha.IsZero() {
 			clear(buf)
 		} else if _, err := m.d.readBlock(m.readCtx(ctx), m.org(), sha, buf, 0, m.st.Policy.L2); err != nil {
 			return Sha{}, err
@@ -5153,11 +5162,7 @@ func (m *Mount) makeDurable() error {
 			}
 		}
 	}
-	m.baseMu.Lock()
-	m.baseGen.Add(1) // any write still queued behind a commit is older
-	err := writeBase(m.dir, ls.base, m.BaseRef().ImageSha, true)
-	m.baseMu.Unlock()
-	if err != nil {
+	if err := writeBase(m.dir, true); err != nil {
 		return err
 	}
 	m.stMu.Lock()
@@ -5310,11 +5315,6 @@ func (d *Daemon) retireOnce(m *Mount) {
 	cur := m.ls.Load()
 	m.publish(&layerSet{base: cur.base})
 	m.lsMu.Unlock()
-	// A base.bin write still queued behind the last commit must not land in
-	// the directory of a later mount of the same generation.
-	m.baseMu.Lock()
-	m.baseGen.Add(1)
-	m.baseMu.Unlock()
 	// Out of the way at once, so a new mount of the same generation can take
 	// the directory while readers of this one drain.
 	dir := m.dir

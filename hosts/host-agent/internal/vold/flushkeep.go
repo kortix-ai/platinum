@@ -269,7 +269,7 @@ func (m *Mount) recallFlushRecords(f *flushState, head string) {
 			if s == "" || seen[s] {
 				continue
 			}
-			if blk >= 0 && blk < int64(len(base.Blocks)) && base.Blocks[blk].String() == s {
+			if was, ok := base.Peek(blk); ok && !was.IsZero() && was.String() == s {
 				continue
 			}
 			seen[s] = true

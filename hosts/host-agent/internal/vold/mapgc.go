@@ -13,7 +13,7 @@ import (
 // Map segments are cached under <DataDir>/maps/<sha>. Each commit writes the
 // segments it changed and nothing removed them, so a host that commits all day
 // grew the directory by ~150k files/day. The cache is only a cache: a segment
-// is read back solely by loadImage, which falls back to the object store on a
+// is read back solely by a map's segment load, which falls back to the object store on a
 // miss. The pass below therefore removes a segment only when no image this
 // host may still open names it, and only once it is old enough that no commit
 // or open that is writing it can still be racing the pass.
@@ -133,6 +133,17 @@ func (d *Daemon) gcMaps(now time.Time, minAge time.Duration, limit int) int {
 	}
 	imgDir := filepath.Join(d.cfg.DataDir, "images")
 	keep := map[string]bool{}
+	// Every segment a map in memory reads through, whatever image files
+	// this host has: a mount reads its map lazily, from these files first.
+	for _, m := range d.All() {
+		add := func(sha string) { keep[sha] = true }
+		if ls := m.ls.Load(); ls != nil && ls.base != nil {
+			ls.base.segmentShas(add)
+		}
+		if nm := m.commitMap.Load(); nm != nil {
+			nm.segmentShas(add)
+		}
+	}
 	mark := func(path string) bool {
 		raw, err := os.ReadFile(path)
 		if err != nil {

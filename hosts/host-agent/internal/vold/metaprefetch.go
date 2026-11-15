@@ -121,14 +121,13 @@ func (m *Mount) noteMetaMiss(blk int64) {
 func (m *Mount) prefetchMeta(base *ImageMap, blocks []int64, i int) {
 	org := m.org()
 	issue := func(j int) bool {
+		// On the read path: a block whose map segment is not in memory is
+		// not prefetched.
+		sha, ok := base.Peek(blocks[j])
+		if !ok || sha.IsZero() {
+			return true
+		}
 		b := blocks[j]
-		if b >= int64(len(base.Blocks)) {
-			return true
-		}
-		sha := base.Blocks[b]
-		if sha.IsZero() {
-			return true
-		}
 		return m.d.prefetchMetaBlock(m, org, sha, base, b)
 	}
 	ahead, behind := metaPrefetchWindow, max(1, metaPrefetchWindow/4)
@@ -170,7 +169,7 @@ func (d *Daemon) prefetchMetaBlock(m *Mount, org string, sha Sha, base *ImageMap
 			return
 		}
 		_ = safely(func() error {
-			_, err := d.ensureImageBlock(ctx, org, base, sha, m.policy().Format, func(c context.Context) ([]byte, error) {
+			_, err := d.ensureImageBlock(ctx, org, base, blk, sha, m.policy().Format, func(c context.Context) ([]byte, error) {
 				b, err := d.fetch(c, org, h, useL2)
 				if err != nil && !useL2 && errors.Is(err, fs.ErrNotExist) && d.l2.c != nil {
 					// A fast-acked block is on the L2 before it is in S3.
@@ -203,7 +202,7 @@ func (m *Mount) metaReader(ctx context.Context, base *ImageMap) func(off int64, 
 				return ctx.Err()
 			}
 		}
-		_, err := m.d.readImageBlock(ctx, org, base, s, p, in, useL2, m.policy().Format)
+		_, err := m.d.readImageBlock(ctx, org, base, blk, s, p, in, useL2, m.policy().Format)
 		return err
 	}
 	return func(off int64, p []byte) error {
@@ -215,12 +214,16 @@ func (m *Mount) metaReader(ctx context.Context, base *ImageMap) func(off int64, 
 				return err
 			}
 			blk := off / BlockSize
-			if blk >= int64(len(base.Blocks)) {
+			if blk >= base.NBlocks() {
 				return errors.New("read past the image")
 			}
 			in := off % BlockSize
 			n := min(int64(len(p)), BlockSize-in)
-			if s := base.Blocks[blk]; s.IsZero() {
+			s, err := base.Get(ctx, blk)
+			if err != nil {
+				return err
+			}
+			if s.IsZero() {
 				clear(p[:n])
 			} else if err := read(s, blk, p[:n], in); err != nil {
 				return err
@@ -269,10 +272,10 @@ func (m *Mount) scanDirs(base *ImageMap, mm *mountMeta) {
 	}
 	org := m.org()
 	for _, b := range mm.tables {
-		if b < int64(len(base.Blocks)) {
-			if s := base.Blocks[b]; !s.IsZero() && !m.d.l1.Has(org, s.String()) {
-				return
-			}
+		// On the read path: a table whose map segment is not in memory is
+		// taken as not cached yet.
+		if s, ok := base.Peek(b); !ok || !s.IsZero() && !m.d.l1.Has(org, s.String()) {
+			return
 		}
 	}
 	if !m.meta.loading.CompareAndSwap(false, true) {

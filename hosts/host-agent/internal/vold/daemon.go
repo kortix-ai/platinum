@@ -184,6 +184,7 @@ func (d *Daemon) lane(ctx context.Context, lane string) context.Context {
 type Daemon struct {
 	cfg    Config
 	l1     *L1
+	segs   *segCache // decoded map segments, shared by every mount
 	bootID string
 
 	mu     sync.Mutex
@@ -338,7 +339,7 @@ func New(cfg Config) (*Daemon, error) {
 	l1.passMax.Store(cfg.L1EvictPassBytes)
 	l1.admit = cfg.CacheAdmit
 	d := &Daemon{cfg: cfg, l1: l1, bootID: BootID(), mounts: map[string]*Mount{},
-		raSem: make(chan struct{}, 128), metaSem: make(chan struct{}, metaSlots(cfg.Parallelism)), s3Queue: make(chan fastAckPut, 4096), fa: map[string]*faCommit{},
+		segs: newSegCache(segCacheBytes), raSem: make(chan struct{}, 128), metaSem: make(chan struct{}, metaSlots(cfg.Parallelism)), s3Queue: make(chan fastAckPut, 4096), fa: map[string]*faCommit{},
 		metaQ: make(chan string, 1024), shares: NewShares(nodefs.Config{})}
 	d.ctx, d.cancel = context.WithCancel(context.Background())
 	d.l2 = newL2Tier(d.ctx, cfg.L2)
@@ -569,10 +570,8 @@ func (d *Daemon) openGated(ctx context.Context, spec MountSpec, key string, rele
 		// before it would bring them back).
 		adoptStash.Delete(old.adoptStashKey())
 		old.stashAdopt()
-		// The base.bin write queued behind its last commit lands before the
-		// load reads it, and from here the directory is the new Mount's:
-		// nothing of the old one writes to it.
-		old.baseWG.Wait()
+		// From here the directory is the new Mount's: nothing of the old
+		// one writes to it.
 		old.superseded.Store(true)
 		old.releaseStaged(0, true)
 	}
@@ -917,7 +916,7 @@ func (d *Daemon) create(ctx context.Context, dir string, spec MountSpec) (*Mount
 	}
 	_ = desc
 	m.ls.Store(ls)
-	if err := writeBase(dir, img, spec.Commit.ImageSha, false); err != nil {
+	if err := writeBase(dir, false); err != nil {
 		m.closeFiles()
 		return nil, err
 	}
@@ -1013,62 +1012,48 @@ func (d *Daemon) load(dir string) (*Mount, error) {
 	return m, m.saveState()
 }
 
-// base.bin is written behind a commit (Mount.persistBase), so it can be
-// older than state.json: base.tag names the image base.bin holds. When it
-// names another image than the state's base, base.bin missed a commit that
-// landed, and the base is rebuilt from that image. A base.bin without a tag
-// predates the tag and is always current.
+// A mount's base is the image of its state's base commit (BaseRef), read
+// lazily like any image, grown to the device's size. base.tag holds
+// lazyBaseTag, which names no image: a daemon from before the lazy map
+// takes that as a base.bin that fell behind and rebuilds it from the image,
+// so a downgrade reopens the mount. base.bin, the map such a daemon wrote,
+// is removed.
+const lazyBaseTag = "lazy"
 
-func writeBase(dir string, img *ImageMap, imageSha string, synced bool) error {
+// writeBase records that the mount's base is read from its image.
+func writeBase(dir string, synced bool) error {
 	write := writeFileDurable
 	if synced {
 		write = writeFileSynced
 	}
-	if err := write(filepath.Join(dir, "base.bin"), img.marshal()); err != nil {
+	if err := write(filepath.Join(dir, "base.tag"), []byte(lazyBaseTag)); err != nil {
 		return err
 	}
-	if imageSha == "" {
-		_ = os.Remove(filepath.Join(dir, "base.tag"))
-		return nil
+	if err := os.Remove(filepath.Join(dir, "base.bin")); err != nil && !os.IsNotExist(err) {
+		return err
 	}
-	return write(filepath.Join(dir, "base.tag"), []byte(imageSha))
+	return nil
 }
 
-// loadBase reads a mount's base map, rebuilding it from its image when
-// base.bin fell behind the state.
+// loadBase opens a mount's base map from the state's base image.
 func (d *Daemon) loadBase(dir string, st mountState) (*ImageMap, error) {
-	var desc *ImageDesc
-	if raw, err := os.ReadFile(filepath.Join(d.cfg.DataDir, "images", st.BaseRef.ImageSha)); err == nil && sum(raw).String() == st.BaseRef.ImageSha {
-		desc, _ = ParseImageDesc(raw)
-	}
-	tag, terr := os.ReadFile(filepath.Join(dir, "base.tag"))
-	if terr == nil && string(tag) != st.BaseRef.ImageSha && st.BaseRef.ImageSha != "" {
-		ctx, cancel := context.WithTimeout(d.ctx, 2*time.Minute)
-		defer cancel()
-		img, _, err := d.loadImage(ctx, st.OrgID, st.VolumeID, st.BaseRef)
-		if err != nil {
-			return nil, fmt.Errorf("%s: base.bin holds %.12s, the state's base is %.12s, and its image cannot be read: %w", dir, tag, st.BaseRef.ImageSha, err)
-		}
-		img.growTo(st.DeviceBytes)
-		log.Printf("[vold] %s: base.bin was behind the last commit; rebuilt from image %.12s", dir, st.BaseRef.ImageSha)
-		if err := writeBase(dir, img, st.BaseRef.ImageSha, false); err != nil {
-			return nil, err
-		}
-		return img, nil
-	}
-	bb, err := os.ReadFile(filepath.Join(dir, "base.bin"))
+	ctx, cancel := context.WithTimeout(d.ctx, 2*time.Minute)
+	defer cancel()
+	img, _, err := d.loadImage(ctx, st.OrgID, st.VolumeID, st.BaseRef)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("%s: base image %.12s cannot be read: %w", dir, st.BaseRef.ImageSha, err)
 	}
-	m, err := unmarshalImageMap(bb, desc)
-	if err != nil {
-		return nil, err
+	img.growTo(st.DeviceBytes)
+	if tag, err := os.ReadFile(filepath.Join(dir, "base.tag")); err != nil || string(tag) != lazyBaseTag {
+		if err := writeBase(dir, false); err != nil {
+			log.Printf("[vold] %s: base tag: %v", dir, err)
+		}
 	}
-	m.growTo(st.DeviceBytes)
-	return m, nil
+	return img, nil
 }
 
-// loadImage reads image.json and its map segments, through the local caches.
+// loadImage reads image.json through the local cache. Its map segments are
+// read on first use (ImageMap).
 func (d *Daemon) loadImage(ctx context.Context, org, volumeID string, ref CommitRef) (*ImageMap, *ImageDesc, error) {
 	if ref.ImageSha == "" || ref.SizeBytes <= 0 {
 		return nil, nil, fmt.Errorf("vold: commit %q has no image", ref.CommitID)
@@ -1099,7 +1084,9 @@ func (d *Daemon) loadImage(ctx context.Context, org, volumeID string, ref Commit
 		if got := sum(raw).String(); got != ref.ImageSha {
 			return nil, nil, fmt.Errorf("image.json of %s hashes to %s, want %s", ref.CommitID, got, ref.ImageSha)
 		}
-		_ = writeFileDurable(cachePath, raw)
+		if err := writeFileDurable(cachePath, raw); err != nil {
+			log.Printf("[vold] image %.12s: not cached on this host: %v", ref.ImageSha, err)
+		}
 	}
 	desc, err := ParseImageDesc(raw)
 	if err != nil {
@@ -1108,52 +1095,14 @@ func (d *Daemon) loadImage(ctx context.Context, org, volumeID string, ref Commit
 	if desc.SizeBytes != ref.SizeBytes {
 		return nil, nil, fmt.Errorf("image %s is %d bytes, commit says %d", ref.ImageSha, desc.SizeBytes, ref.SizeBytes)
 	}
-	nb := desc.SizeBytes / BlockSize
-	m := &ImageMap{SizeBytes: desc.SizeBytes, FS: desc.FS, Blocks: make([]Sha, nb)}
-	m.adoptSegments(desc)
-	var wg sync.WaitGroup
-	errs := make(chan error, len(desc.Segments))
-	// One wave for a 100 GiB image (25 segments of 4 GiB); 16 lanes took two,
-	// a second S3 round trip on a cold open. Each GET still takes a host-wide
-	// slot of the store, so concurrent opens do not widen the total.
-	sem := make(chan struct{}, 32)
-	for i, s := range desc.Segments {
-		if s == nil {
-			continue
-		}
-		wg.Add(1)
-		go func(i int, sha string) {
-			defer wg.Done()
-			sem <- struct{}{}
-			defer func() { <-sem }()
-			// Outside the caller's recover: a segment that trips a decoder
-			// bug fails this open, never the daemon.
-			if err := safely(func() error {
-				body, err := d.getSegment(ctx, org, volumeID, sha)
-				if err != nil {
-					return err
-				}
-				shas, err := DecodeSegment(body)
-				if err != nil {
-					return fmt.Errorf("segment %s: %w", sha, err)
-				}
-				lo := int64(i) * SegmentBlocks
-				if lo+int64(len(shas)) > nb {
-					return fmt.Errorf("segment %s overruns the image", sha)
-				}
-				copy(m.Blocks[lo:], shas)
-				return nil
-			}); err != nil {
-				errs <- err
-			}
-		}(i, *s)
-	}
-	wg.Wait()
-	close(errs)
-	if err := <-errs; err != nil {
-		return nil, nil, err
-	}
-	return m, desc, nil
+	return newImageMap(desc, d.segSource(org, volumeID)), desc, nil
+}
+
+// segSource reads an image's map segments of org through the host's cache.
+func (d *Daemon) segSource(org, volumeID string) *segSource {
+	return &segSource{cache: d.segs, org: org, fetch: func(ctx context.Context, sha string) ([]byte, error) {
+		return d.getSegment(ctx, org, volumeID, sha)
+	}}
 }
 
 func validSha(s string) error {
@@ -1189,7 +1138,9 @@ func (d *Daemon) getSegment(ctx context.Context, org, volumeID, sha string) ([]b
 	if got := sum(b).String(); got != sha {
 		return nil, fmt.Errorf("map segment %s hashes to %s", sha, got)
 	}
-	_ = writeFileDurable(p, b)
+	if err := writeFileDurable(p, b); err != nil {
+		log.Printf("[vold] map segment %.12s: not cached on this host: %v", sha, err)
+	}
 	return b, nil
 }
 
@@ -1672,4 +1623,22 @@ func (d *Daemon) clearNoFreeze(m *Mount) {
 	d.noFreezeMu.Lock()
 	defer d.noFreezeMu.Unlock()
 	delete(d.noFreeze, m)
+}
+
+// loadSegmentBehind loads block blk's map segment of img in the background,
+// within the readahead's bound: a sequential reader reaching it finds it in
+// memory.
+func (d *Daemon) loadSegmentBehind(img *ImageMap, blk int64) {
+	select {
+	case d.raSem <- struct{}{}:
+	default:
+		return
+	}
+	go func() {
+		defer func() { <-d.raSem }()
+		_ = safely(func() error {
+			_, err := img.Get(d.ctx, blk)
+			return err
+		})
+	}()
 }

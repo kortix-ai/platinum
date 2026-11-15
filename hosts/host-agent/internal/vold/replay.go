@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"log"
+	"slices"
 	"time"
 
 	"github.com/kortix-ai/platinum/hosts/host-agent/internal/volimg"
@@ -263,17 +264,32 @@ func (m *Mount) replayLostGeneration(ctx context.Context, r *FlushReplay) (Repla
 		return res, nil
 	}
 	res.BaseEpoch = be
-	next, err := RebuildFromFlushes(base, be, mfs)
+	next, err := RebuildFromFlushes(ctx, base, be, mfs)
 	if err != nil {
 		return res, err
 	}
+	// Only the manifests' blocks can differ from the base, in block order.
+	var blks []int64
+	seen := map[int64]bool{}
+	for _, mf := range mfs {
+		for blk := range mf.Blocks {
+			if mf.Epoch > be && !seen[blk] {
+				seen[blk] = true
+				blks = append(blks, blk)
+			}
+		}
+	}
+	slices.Sort(blks)
+	if err := base.Hold(ctx, blks); err != nil {
+		return res, err
+	}
 	zero := make([]byte, BlockSize)
-	for blk := range next.Blocks {
-		if blk < len(base.Blocks) && next.Blocks[blk] == base.Blocks[blk] {
+	for _, blk := range blks {
+		if next.at(blk) == base.at(blk) {
 			continue
 		}
 		data := zero
-		if s := next.Blocks[blk]; !s.IsZero() {
+		if s := next.at(blk); !s.IsZero() {
 			b, err := get(s.String())
 			if err != nil {
 				return res, fmt.Errorf("replay block %d (%s): %w", blk, s.String()[:12], err)

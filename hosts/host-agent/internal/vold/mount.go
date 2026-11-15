@@ -217,14 +217,13 @@ type Mount struct {
 	wmu      sync.RWMutex // writes vs the epoch switch
 	stripes  [512]sync.Mutex
 	inflight atomic.Int64 // writes in flight
+	// commitMap is the map a commit is composing, until it lands: the map
+	// cache (mapgc.go) keeps every segment it names.
+	commitMap atomic.Pointer[ImageMap]
 
 	// gone: retire took the mount out of the registry (under d.mu). It
 	// commits nothing more.
-	gone atomic.Bool
-	// baseMu orders base.bin writes; baseGen names the newest one wanted.
-	baseMu   sync.Mutex
-	baseGen  atomic.Int64
-	baseWG   sync.WaitGroup
+	gone     atomic.Bool
 	freezeMu sync.Mutex // one guest freeze sequence at a time
 	// thawUnconfirmed: a thaw that ended a freeze timed out, and may still
 	// be queued in the guest (see freezeGuest). Guarded by freezeMu.
@@ -855,7 +854,7 @@ func (m *Mount) readBaseOf(ctx context.Context, sha Sha, blk int64, p []byte, of
 	if traced {
 		t0 = m.coldStart()
 	}
-	miss, err := m.d.readImageBlock(m.readCtx(m.d.lane(ctx, "r/"+m.key())), m.org(), m.ls.Load().base, sha, p, off, m.st.Policy.L2, m.policy().Format)
+	miss, err := m.d.readImageBlock(m.readCtx(m.d.lane(ctx, "r/"+m.key())), m.org(), m.ls.Load().base, blk, sha, p, off, m.st.Policy.L2, m.policy().Format)
 	if miss {
 		m.coldReads.Add(1)
 		m.noteMetaMiss(blk)
@@ -1032,6 +1031,15 @@ func (m *Mount) preReadEdges(ctx context.Context, p []byte, off int64) *edgeRead
 // asked for that to be reported instead of read under the locks; nothing was
 // written.
 func (m *Mount) writeAtWith(ctx context.Context, p []byte, off int64, pre *edgeReads, retry bool) (stale bool, err error) {
+	if end := off + int64(len(p)); off%UnitSize != 0 || end%UnitSize != 0 {
+		// A partial unit may be completed from the base under the locks
+		// below: its map segments are loaded first, never under them.
+		pins, err := m.ls.Load().base.PinRange(ctx, off/BlockSize, (end-1)/BlockSize)
+		if err != nil {
+			return false, err
+		}
+		defer pins.release()
+	}
 	m.wmu.RLock()
 	defer m.wmu.RUnlock()
 	m.inflight.Add(1)
@@ -1147,6 +1155,11 @@ func (m *Mount) zeroRange(ctx context.Context, off, n int64) error {
 }
 
 func (m *Mount) punch(u0, u1 int64) error {
+	// What reads as zeros is asked of the base under the locks below: its
+	// map segments are loaded first (a failed load only punches more).
+	if pins, err := m.ls.Load().base.PinRange(m.d.ctx, u0/unitsPerBlock, (u1-1)/unitsPerBlock); err == nil {
+		defer pins.release()
+	}
 	m.wmu.RLock()
 	defer m.wmu.RUnlock()
 	ls := m.acquire()
@@ -1439,22 +1452,35 @@ func (r *readahead) unschedule(blk, from int64) {
 
 func (m *Mount) noteBaseRead(blk int64) {
 	ls := m.ls.Load()
-	nb := int64(len(ls.base.Blocks))
-	from, to, _ := m.ra.note(blk, nb)
-	if from <= to {
-		if bb := m.d.batcher(m.policy().Format, false); bb != nil {
-			if done := m.d.prefetchBatch(bb, m.org(), ls.base.Blocks[from:to+1]); done < int(to-from+1) {
-				m.ra.unschedule(blk, from+int64(done))
-			}
-			return
-		}
+	from, to, _ := m.ra.note(blk, ls.base.NBlocks())
+	if from > to {
+		return
 	}
+	// The read path loads no map segment: the readahead stops at the first
+	// block whose segment is not in memory, and that segment is loaded in
+	// the background for the next one.
+	shas := make([]Sha, 0, to-from+1)
 	for b := from; b <= to; b++ {
-		sha := ls.base.Blocks[b]
-		if sha.IsZero() {
-			continue
+		s, ok := ls.base.Peek(b)
+		if !ok {
+			m.d.loadSegmentBehind(ls.base, b)
+			break
 		}
-		m.d.prefetch(m.org(), sha)
+		shas = append(shas, s)
+	}
+	if n := from + int64(len(shas)); n <= to {
+		m.ra.unschedule(blk, n)
+	}
+	if bb := m.d.batcher(m.policy().Format, false); bb != nil {
+		if done := m.d.prefetchBatch(bb, m.org(), shas); done < len(shas) {
+			m.ra.unschedule(blk, from+int64(done))
+		}
+		return
+	}
+	for _, sha := range shas {
+		if !sha.IsZero() {
+			m.d.prefetch(m.org(), sha)
+		}
 	}
 }
 

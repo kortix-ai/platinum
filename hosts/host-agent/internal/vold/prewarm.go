@@ -276,7 +276,6 @@ func (d *Daemon) prewarm(ctx context.Context, req PrewarmReq) (PrewarmResult, er
 		return PrewarmResult{}, err
 	}
 	res := PrewarmResult{ImageSha: req.Commit.ImageSha}
-	d.hintBase(req.OrgID, m, req.Format)
 
 	budget := req.MaxBytes
 	if budget <= 0 {
@@ -295,7 +294,7 @@ func (d *Daemon) prewarm(ctx context.Context, req PrewarmReq) (PrewarmResult, er
 		fetchedBytes, reserved       atomic.Int64
 		stop                         atomic.Bool
 	)
-	seen := make(map[Sha]bool, len(m.Blocks))
+	seen := map[Sha]bool{}
 	// pick turns image blocks into the distinct non-zero blocks not yet
 	// taken by an earlier phase (with the first block each is at: a format
 	// 3 image reads it through that block's pack).
@@ -306,10 +305,12 @@ func (d *Daemon) prewarm(ctx context.Context, req PrewarmReq) (PrewarmResult, er
 	pick := func(blks []int64) []pickedBlock {
 		var out []pickedBlock
 		for _, blk := range blks {
-			if blk < 0 || blk >= int64(len(m.Blocks)) {
+			s, err := m.Get(ctx, blk)
+			if err != nil {
+				failed.Add(1)
 				continue
 			}
-			if s := m.Blocks[blk]; !s.IsZero() && !seen[s] {
+			if !s.IsZero() && !seen[s] {
 				seen[s] = true
 				out = append(out, pickedBlock{s, blk})
 			}
@@ -430,7 +431,7 @@ func (d *Daemon) prewarm(ctx context.Context, req PrewarmReq) (PrewarmResult, er
 						continue
 					}
 					for _, t := range todo {
-						raw, err := d.ensureImageBlock(lctx, req.OrgID, m, t.sha, req.Format, fallback(req.OrgID, t.sha.String()))
+						raw, err := d.ensureImageBlock(lctx, req.OrgID, m, t.blk, t.sha, req.Format, fallback(req.OrgID, t.sha.String()))
 						if err != nil {
 							failed.Add(1)
 							continue
@@ -481,12 +482,14 @@ func (d *Daemon) prewarm(ctx context.Context, req PrewarmReq) (PrewarmResult, er
 	} else if plan.dirs == nil && metaOK {
 		res.DirMs = res.MetaMs
 	}
-	all := make([]int64, len(m.Blocks))
-	for i := range all {
-		all[i] = int64(i)
+	// The rest a segment at a time: its map is read as the walk reaches it.
+	for lo := int64(0); lo < m.NBlocks() && !stop.Load() && ctx.Err() == nil; lo += SegmentBlocks {
+		seg := make([]int64, min(SegmentBlocks, m.NBlocks()-lo))
+		for i := range seg {
+			seg[i] = lo + int64(i)
+		}
+		run(pick(seg))
 	}
-	rest := pick(all)
-	run(rest)
 	res.Blocks = len(seen)
 	res.Local, res.Fetched, res.Failed, res.Skipped = int(local.Load()), int(fetched.Load()), int(failed.Load()), int(skip.Load())
 	res.FetchedBytes = fetchedBytes.Load()
@@ -517,7 +520,11 @@ func (d *Daemon) prewarmDrop(ctx context.Context, req PrewarmReq) (PrewarmResult
 	}
 	res := PrewarmResult{ImageSha: req.Commit.ImageSha}
 	seen := map[Sha]bool{}
-	for _, s := range m.Blocks {
+	for blk := int64(0); blk < m.NBlocks(); blk++ {
+		s, err := m.Get(ctx, blk)
+		if err != nil {
+			return res, err
+		}
 		if s.IsZero() || seen[s] {
 			continue
 		}
@@ -537,12 +544,16 @@ func (d *Daemon) readImage(ctx context.Context, req PrewarmReq, m *ImageMap, off
 	lctx := d.lane(ctx, "pw/"+req.VolumeID)
 	for len(p) > 0 {
 		blk := off / BlockSize
-		if blk >= int64(len(m.Blocks)) {
+		if blk >= m.NBlocks() {
 			return fmt.Errorf("read past the image")
 		}
 		in := off % BlockSize
 		n := min(int64(len(p)), BlockSize-in)
-		if s := m.Blocks[blk]; s.IsZero() {
+		s, err := m.Get(ctx, blk)
+		if err != nil {
+			return err
+		}
+		if s.IsZero() {
 			clear(p[:n])
 		} else if _, err := d.readBlock(d.format(lctx, req.Format), req.OrgID, s, p[:n], in, req.L2); err != nil {
 			return err

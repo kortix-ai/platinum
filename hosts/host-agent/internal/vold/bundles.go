@@ -27,33 +27,40 @@ type RecipeBundler interface {
 
 // readImageBlock reads p at off within block sha of base through L1, naming
 // base's blocks to the store first (hintBase).
-func (d *Daemon) readImageBlock(ctx context.Context, org string, base *ImageMap, sha Sha, p []byte, off int64, useL2 bool, format int) (bool, error) {
-	d.hintBase(org, base, format)
+func (d *Daemon) readImageBlock(ctx context.Context, org string, base *ImageMap, blk int64, sha Sha, p []byte, off int64, useL2 bool, format int) (bool, error) {
+	d.hintBase(org, base, format, blk)
 	return d.readBlock(ctx, org, sha, p, off, useL2)
 }
 
 // ensureImageBlock makes block sha of base present in L1, naming base's
 // blocks to the store first. raw is set when this call fetched it.
-func (d *Daemon) ensureImageBlock(ctx context.Context, org string, base *ImageMap, sha Sha, format int, fallback func(context.Context) ([]byte, error)) ([]byte, error) {
-	d.hintBase(org, base, format)
+func (d *Daemon) ensureImageBlock(ctx context.Context, org string, base *ImageMap, blk int64, sha Sha, format int, fallback func(context.Context) ([]byte, error)) ([]byte, error) {
+	d.hintBase(org, base, format, blk)
 	return d.l1.Ensure(ctx, org, sha.String(), fallback)
 }
 
-// hintBase names base's blocks to the store, once per image and hint
-// generation, before a read of a format 2 block of it: the store takes the
-// recipes of a group from its bundle.
-func (d *Daemon) hintBase(org string, base *ImageMap, format int) {
-	if format != FormatChunked || base == nil || len(base.Blocks) == 0 {
+// hintBase names the blocks of blk's map segment of base to the store, once
+// per segment and hint generation, before a read of a format 2 block in it:
+// the store takes the recipes of a group from its bundle. A segment not in
+// memory is not loaded for it (the read that resolved blk loaded it). Bundle
+// groups never cross a segment (SegmentBlocks is a multiple of their size).
+func (d *Daemon) hintBase(org string, base *ImageMap, format int, blk int64) {
+	if format != FormatChunked || base == nil || blk < 0 || blk >= base.NBlocks() {
 		return
 	}
 	rb, ok := d.cfg.Store.(RecipeBundler)
 	if !ok {
 		return
 	}
-	if g := rb.BundleGen() + 1; base.hint.Load() != g {
-		blocks := base.Blocks
-		g = rb.HintImage(org, len(blocks), func(i int) [32]byte { return blocks[i] }) + 1
-		base.hint.Store(g)
+	i := int(blk / SegmentBlocks)
+	s := &base.segs[i]
+	if g := rb.BundleGen() + 1; s.hint.Load() != g {
+		shas, ok := base.resident(i)
+		if !ok {
+			return
+		}
+		g = rb.HintImage(org, len(shas), func(i int) [32]byte { return shas[i] }) + 1
+		s.hint.Store(g)
 	}
 }
 
@@ -72,7 +79,6 @@ func (d *Daemon) bundleCommit(org, key string, next *ImageMap, changed []int64) 
 	if !ok || next == nil || len(changed) == 0 || d.ctx.Err() != nil {
 		return
 	}
-	blocks := next.Blocks
 	changed = append([]int64(nil), changed...)
 	select {
 	case bundleSlots <- struct{}{}:
@@ -85,7 +91,14 @@ func (d *Daemon) bundleCommit(org, key string, next *ImageMap, changed []int64) 
 		defer cancel()
 		start := time.Now()
 		_ = safely(func() error {
-			n, err := rb.PutRecipeBundles(ctx, org, len(blocks), func(i int) [32]byte { return blocks[i] }, changed)
+			// A group never crosses a segment: the changed blocks' segments
+			// hold every member of their groups.
+			pins, err := next.Pin(ctx, changed)
+			if err != nil {
+				return nil
+			}
+			defer pins.release()
+			n, err := rb.PutRecipeBundles(ctx, org, int(next.NBlocks()), func(i int) [32]byte { return pins.must(int64(i)) }, changed)
 			if err != nil && ctx.Err() == nil {
 				log.Printf("[vold] %s: recipe bundles: %d written, %v", key, n, err)
 			} else if n > 0 {

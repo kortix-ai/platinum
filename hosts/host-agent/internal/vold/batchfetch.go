@@ -194,6 +194,9 @@ func (d *Daemon) prefetchBatch(bb BlockBatcher, org string, shas []Sha) int {
 // their recipes itself.)
 var recipeWarmBlocks = int(envInt("VOLD_RECIPE_WARM_BLOCKS", 4096))
 
+// recipeWarmSegs bounds the map segments warmRecipes reads, from the first.
+const recipeWarmSegs = 8
+
 // warmRecipes reads the recipes of the first blocks of base into the host's
 // recipe cache, in the background and in a lane of their own, so a cold read
 // of any of them is one ranged read instead of two dependent ones. It ends
@@ -212,12 +215,26 @@ func (d *Daemon) warmRecipes(org, key string, base *ImageMap, stop <-chan struct
 	case <-d.ctx.Done():
 		return
 	}
-	d.hintBase(org, base, FormatChunked)
 	var shas []string
 	seen := map[Sha]bool{}
-	for _, s := range base.Blocks {
+	// The first segments only: a sparse image is not read to its end for
+	// a warm-up.
+	mctx, mcancel := context.WithCancel(d.lane(d.ctx, "ra/recipes/"+key))
+	defer mcancel()
+	go func() {
+		select {
+		case <-stop:
+			mcancel()
+		case <-mctx.Done():
+		}
+	}()
+	for blk := int64(0); blk < min(base.NBlocks(), recipeWarmSegs*SegmentBlocks); blk++ {
 		if len(shas) >= recipeWarmBlocks {
 			break
+		}
+		s, err := base.Get(mctx, blk)
+		if err != nil {
+			return
 		}
 		if !s.IsZero() && !seen[s] {
 			seen[s] = true
