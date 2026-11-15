@@ -87,7 +87,7 @@ export function guestDeleteErrorResponse(path: string, error: string | undefined
 
 // One line for the journal when a file op turns into that 503. The answer says
 // only "the host did not answer", and nothing else logged it: prod 2026-11-14
-// 03:08:46-03:09:15, 13 VULCAN PUT /files on the fast host answered 503 in
+// 03:08:46-03:09:15, 13 CI-runner PUT /files on the fast host answered 503 in
 // ~35 ms (refused connects) while process calls to the same host and agent
 // succeeded, and no log on the CP or the host named the address or the error.
 // The line carries the error's code, the address it dialed (Bun puts the URL in

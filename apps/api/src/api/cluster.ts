@@ -935,7 +935,7 @@ export const clusterRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       zone:         z.string().min(1).max(64).optional(),
       // Host pool the new host joins (src/hostPools.ts). Omitted/'general' =
       // the shared fleet; anything else is a DEDICATED pool that only creates
-      // naming it are placed into (e.g. 'fast' for the Vulcan CI hosts).
+      // naming it are placed into (e.g. 'fast' for the CI-runner hosts).
       pool:         poolNameSchema.optional(),
       ttl_seconds:  z.number().int().min(60).max(TOKEN_MAX_TTL_MS / 1000).optional(),
     }).parse(await c.req.json().catch(() => ({})));

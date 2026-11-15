@@ -2,7 +2,7 @@
 --
 -- The status page's provisioning SLI (status.ts computeComponents) counts the
 -- last 15 minutes of create commands. host_cmd_created_idx gives it every
--- command of those 15 minutes, and three in four are not creates (VULCAN's
+-- command of those 15 minutes, and three in four are not creates (the CI runners'
 -- deletes, stops, starts, mount and volume ops): each is a heap fetch the
 -- filter then throws away. Recent rows are spread over the whole 566 MB heap
 -- (the retention purge frees space everywhere), so the fetches are random

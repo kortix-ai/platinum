@@ -82,7 +82,7 @@
 //        policy. Checked: 201, one sandbox.create on the host, one audit row;
 //        the fake host then reports it running.
 // Real traffic shapes (operator's Nov 7 sample) are included by default:
-// create_named             named, unkeyed, no mounts (VULCAN)
+// create_named             named, unkeyed, no mounts (CI runners)
 // create_named_idem        named AND keyed, no mounts
 // create_named_idem_mounts named AND keyed, optional folder drives (Kortix)
 //                         Both named creates and mounted creates resolve the
@@ -705,7 +705,7 @@ async function deleteOnce(label: string, t: Tenant, id: string): Promise<Result>
   return r;
 }
 
-// Legacy unnamed creates remain controls. Nov 7 traffic is named: VULCAN
+// Legacy unnamed creates remain controls. Nov 7 traffic is named: CI runners
 // unkeyed, Kortix keyed AND named (almost always mounted).
 async function createOnce(label: string, t: Tenant, idem = false, named = false): Promise<Result> {
   await resetHost();
