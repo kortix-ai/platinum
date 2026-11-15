@@ -104,6 +104,7 @@ import { lookupTemplate } from '../templateLookup';
 import { lookupFreshTemplate, hasFreshTemplateObservation } from '../templateLookup';
 import { consumeSandboxCreateOpening } from '../sandboxCreateOpening';
 import { snapshotRefusal } from '../snapshotRefusal';
+import { JsonBodyTooLargeError, readTextCapped } from '../jsonBodyCap';
 import { allSnapshotLimitRefusal, countAllSnapshots, countUserSnapshots, snapshotLimitRefusal, SnapshotLimitError } from '../snapshotLimits';
 import { requiredCapability, runtimeRefusal, createCapabilityRefusal } from '../runtimeGate';
 import { resolveLogSource, parseTailQuery, tailArgv, parseLogTail, MAX_TAIL, LOG_MISSING_EXIT } from '../sandboxLogs';
@@ -604,11 +605,11 @@ export function envPatchUnknownRemovals(current: Record<string, string>, env: Re
 export const SSH_KEYS_MAX = 64;
 export const SSH_KEY_MAX_CHARS = 16 * 1024;
 
-/** Why a POST /:id/ssh-keys `keys` array is refused, or null. */
-export function sshKeysRefusal(keys: unknown[]): string | null {
-  if (keys.length > SSH_KEYS_MAX) return `keys[] holds ${keys.length} keys; at most ${SSH_KEYS_MAX}`;
+/** Why a POST /:id/ssh-keys `keys` array (or a create's `ssh_keys`, named by `field`) is refused, or null. */
+export function sshKeysRefusal(keys: unknown[], field = 'keys'): string | null {
+  if (keys.length > SSH_KEYS_MAX) return `${field}[] holds ${keys.length} keys; at most ${SSH_KEYS_MAX}`;
   const i = keys.findIndex((k) => typeof k !== 'string' || k.length < 1 || k.length > SSH_KEY_MAX_CHARS);
-  return i === -1 ? null : `keys[${i}] must be a string of 1 to ${SSH_KEY_MAX_CHARS} characters`;
+  return i === -1 ? null : `${field}[${i}] must be a string of 1 to ${SSH_KEY_MAX_CHARS} characters`;
 }
 
 /**
@@ -3587,16 +3588,17 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     //
     // Still bounded, and still far below anything that threatens the process.
     const SPAWN_BODY_MAX = 1024 * 1024;
+    const spawnTooLarge = {
+      error: 'request body too large',
+      code: 'payload_too_large',
+      max_bytes: SPAWN_BODY_MAX,
+      // Say what to DO about it: a 413 with only a number leaves the caller
+      // guessing which field to shrink.
+      hint: 'metadata is capped at 16 KiB; upload bulk data with the /files API after the sandbox is running rather than passing it in env vars',
+    };
     const declaredLen = parseInt(c.req.header('content-length') ?? '0');
     if (Number.isFinite(declaredLen) && declaredLen > SPAWN_BODY_MAX) {
-      return c.json({
-        error: 'request body too large',
-        code: 'payload_too_large',
-        max_bytes: SPAWN_BODY_MAX,
-        // Say what to DO about it: a 413 with only a number leaves the caller
-        // guessing which field to shrink.
-        hint: 'metadata is capped at 16 KiB; upload bulk data with the /files API after the sandbox is running rather than passing it in env vars',
-      }, 413);
+      return c.json(spawnTooLarge, 413);
     }
     // Rate-limit before parsing body — cheaper than zod-validating a
     // spam request. Admins (ADMIN_TOKEN bearer) skip the limit entirely
@@ -3605,7 +3607,28 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     // still apply to admin spawns.
     const throttled = await spawnThrottled(c, auth);
     if (throttled) return throttled;
-    const raw = CreateBody.parse(await c.req.json());
+    // The Content-Length check above sees only a declared length: a chunked
+    // body carries none and was read up to the /v1 JSON cap (8 MiB,
+    // jsonBodyCap.ts), or Bun's 128 MiB for an admin. Read it through the
+    // capped reader at SPAWN_BODY_MAX instead, which stops counting at the cap
+    // and refuses with the same 413. Seeding Hono's body cache keeps every
+    // later c.req.json()/text() on this request reading the same text.
+    if (Object.keys((c.req as any).bodyCache).length === 0) {
+      (c.req as any).bodyCache.text = readTextCapped(c.req.raw, SPAWN_BODY_MAX);
+    }
+    let createJson: unknown;
+    try { createJson = await c.req.json(); }
+    catch (e) {
+      if (e instanceof JsonBodyTooLargeError) return c.json(spawnTooLarge, 413);
+      throw e;
+    }
+    const raw = CreateBody.parse(createJson);
+    // The same bounds as POST /:id/ssh-keys: at most 64 keys of 1..16 KiB each.
+    // Create took any number of any length and wrote them all to the guest.
+    {
+      const refused = sshKeysRefusal(raw.ssh_keys, 'ssh_keys');
+      if (refused) return err(c, 400, 'bad_request', refused);
+    }
     const regional = await regionalCreate(c, raw.region ?? undefined, !!raw.image);
     if (regional) return regional;
 
@@ -5204,9 +5227,11 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
 
       // The row's metadata, kept so the enqueue below replays it without reading
       // the row back (EnqueueArgs.replayKnown).
+      // ssh_keys are not stored here: the injection after boot takes them from
+      // the request, and nothing reads them back from the row. Kept here they
+      // also escaped the 16 KiB metadata cap, which ran before this merge.
       const sbxMetadata = {
         ...body.metadata,
-        ...(body.ssh_keys.length ? { ssh_keys: body.ssh_keys } : {}),
         // Persisted so the policy can be REPLAYED byte-identically on every
         // later transition that hands the sandbox a fresh TAP (start, resume,
         // unarchive, host migration). Without this a stop→start silently
@@ -5252,7 +5277,6 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
         // lease"; shipping the rows at 0 would leave the first lease cycle with
         // an epoch it already believes it holds.
         ...(attachSet.length ? { secretsEpoch: 1 } : {}),
-        // Stash ssh_keys in metadata so the post-running poller (outside tx) can inject them.
         metadata: sbxMetadata,
       });
       const sandboxInsert = plainIdentity
@@ -6002,10 +6026,13 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       (async () => {
         const deadline = Date.now() + 30000;
         while (Date.now() < deadline) {
-          const [s] = await db.select().from(sandboxes).where(eq(sandboxes.id, sbxId)).limit(1);
+          // Three columns, not the row: this runs every 50 ms for up to 30 s,
+          // and a full row carries env_vars and metadata, hundreds of KB on some.
+          const [s] = await db.select({ state: sandboxes.state, internalIp: sandboxes.internalIp, deletedAt: sandboxes.deletedAt })
+            .from(sandboxes).where(eq(sandboxes.id, sbxId)).limit(1);
           if (s?.state === 'running' && s.internalIp) {
             const keys = body.ssh_keys.join('\n') + '\n';
-            await writeFile(s.id, '/root/.ssh/authorized_keys', new TextEncoder().encode(keys), 0o600).catch((e) =>
+            await writeFile(sbxId, '/root/.ssh/authorized_keys', new TextEncoder().encode(keys), 0o600).catch((e) =>
               console.warn(`[ssh] inject failed for ${sbxId}: ${e.message}`));
             return;
           }
