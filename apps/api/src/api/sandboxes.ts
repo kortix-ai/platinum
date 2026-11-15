@@ -1188,8 +1188,10 @@ async function applyNetworkPolicy(c: any, id: string, policy: NetworkPolicy): Pr
   // across a host round trip AND asks the pool for a second connection from
   // inside itself (the enqueue below), so enough concurrent applies deadlock the
   // request pool outright. See policyApplyGate.ts.
+  // One slot per org (policyApplyGate.ts): the caller's org, which orgScope
+  // below makes the sandbox's for every tenant.
   try {
-    return await withPolicyApplySlot(async () => {
+    return await withPolicyApplySlot(String(auth?.orgId ?? ''), async () => {
   // A lost race for the per-sandbox serializer is a 409, not a 500: the caller
   // did nothing wrong and the operation is safe to repeat.
   return db.transaction(async (tx): Promise<

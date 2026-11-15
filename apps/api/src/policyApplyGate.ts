@@ -43,10 +43,21 @@
 // This wraps the ENTIRE entry point, not just the wait. The second checkout
 // happens inside the transaction, so a gate around the inner part would not
 // bound it.
+//
+// ONE SLOT PER ORG. The two slots were one counter for every org, so a single
+// org could hold both: two of its applies against a host that has stopped
+// draining host_commands sit out the 15 s wait, it sends the next two as they
+// return, and every other org's /network, /egress-policy and secret pushes are
+// shed with 409 the whole time.
+// Now no org holds more than one of the two: another org always finds the other
+// one. Callers pass the org the apply is for (the sandbox's org; the caller's
+// for a tenant request, which orgScope makes the same thing).
 const MAX_CONCURRENT = 2;
+const MAX_PER_ORG = 1;
 
 let inFlight = 0;
 let shed = 0;
+const perOrg = new Map<string, number>();
 
 export class PolicyApplyBusyError extends Error {
   readonly code = 'policy_apply_busy';
@@ -56,28 +67,33 @@ export class PolicyApplyBusyError extends Error {
   }
 }
 
-/** Run fn holding one of the policy-apply slots, or throw PolicyApplyBusyError. */
-export async function withPolicyApplySlot<T>(fn: () => Promise<T>): Promise<T> {
-  if (inFlight >= MAX_CONCURRENT) {
+/** Run fn holding one of the policy-apply slots for orgId, or throw PolicyApplyBusyError. */
+export async function withPolicyApplySlot<T>(orgId: string, fn: () => Promise<T>): Promise<T> {
+  const mine = perOrg.get(orgId) ?? 0;
+  if (inFlight >= MAX_CONCURRENT || mine >= MAX_PER_ORG) {
     shed++;
     throw new PolicyApplyBusyError();
   }
   inFlight++;
+  perOrg.set(orgId, mine + 1);
   try {
     return await fn();
   } finally {
     // finally, not after the await: a throw inside fn must return the slot, or
     // the cap leaks down to zero and every later apply is shed for ever.
     inFlight--;
+    const left = (perOrg.get(orgId) ?? 1) - 1;
+    if (left > 0) perOrg.set(orgId, left); else perOrg.delete(orgId);
   }
 }
 
 /** For /metrics and tests. */
-export function policyApplyCounters(): { inFlight: number; shed: number; max: number } {
-  return { inFlight, shed, max: MAX_CONCURRENT };
+export function policyApplyCounters(): { inFlight: number; shed: number; max: number; maxPerOrg: number; orgs: number } {
+  return { inFlight, shed, max: MAX_CONCURRENT, maxPerOrg: MAX_PER_ORG, orgs: perOrg.size };
 }
 
 export function __resetPolicyGateForTest(): void {
   inFlight = 0;
   shed = 0;
+  perOrg.clear();
 }

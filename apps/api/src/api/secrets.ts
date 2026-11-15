@@ -609,7 +609,7 @@ function capRefusal(e: PolicyCapError): SecretInputError {
  * the ones left installed. Held, the next pusher cannot even read until this
  * one's command has reached a terminal state.
  */
-export async function pushEffectivePolicy(sandboxId: string, waitMs: number): Promise<boolean> {
+export async function pushEffectivePolicy(sandboxId: string, waitMs: number, out?: { shed: boolean }): Promise<boolean> {
   // Capped concurrency around the WHOLE entry — this transaction stays open
   // across a host round trip and asks the pool for a second connection from
   // inside itself (the enqueue below). armWhenRunning fires this per sandbox
@@ -619,8 +619,15 @@ export async function pushEffectivePolicy(sandboxId: string, waitMs: number): Pr
   // Shed returns FALSE rather than throwing: every caller here is a background
   // arm/refresh that already treats false as "not pushed", and they retry. A
   // throw would surface as an unhandled rejection in a fire-and-forget path.
+  // `out.shed` says it was the gate (armWhenRunning tries again on its next poll).
+  //
+  // The slot is the sandbox's org's (one per org, policyApplyGate.ts), read
+  // here on its own short statement, outside the transaction the slot guards.
+  const [owner] = await db.select({ orgId: sandboxes.orgId }).from(sandboxes)
+    .where(eq(sandboxes.id, sandboxId)).limit(1);
+  if (!owner) return false;   // the transaction below would find no target either
   try {
-    return await withPolicyApplySlot(async () => {
+    return await withPolicyApplySlot(owner.orgId, async () => {
   return db.transaction(async (tx): Promise<boolean> => {
     await lockSandboxPolicy(tx, sandboxId);
     const t = await policyTarget(tx, sandboxId);
@@ -657,6 +664,7 @@ export async function pushEffectivePolicy(sandboxId: string, waitMs: number): Pr
   } catch (e: any) {
     if (e instanceof PolicyApplyBusyError) {
       console.warn(`[secrets] policy push for ${sandboxId} shed (apply gate busy) — will retry`);
+      if (out) out.shed = true;
       return false;
     }
     throw e;
@@ -774,8 +782,12 @@ export function armWhenRunning(sandboxId: string): void {
         // this: the wait is what keeps the policy lock held until the command
         // has run, and releasing it at the enqueue would let a request-path
         // apply overtake this one on the host and lose to it.
-        await pushEffectivePolicy(sandboxId, POLICY_APPLY_WAIT_MS);
-        return;
+        const out = { shed: false };
+        await pushEffectivePolicy(sandboxId, POLICY_APPLY_WAIT_MS, out);
+        // Shed by the apply gate: another apply of this org holds its one slot
+        // (sub-100 ms on a healthy host), so try again on the next poll rather
+        // than leave the credential for the next start. Anything else is final.
+        if (!out.shed) return;
       }
       await Bun.sleep(ARM_POLL_MS);
     }
