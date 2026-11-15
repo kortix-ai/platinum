@@ -18,7 +18,7 @@ import { ZodError } from 'zod';
 import { dbTest, intPg, DB_READY } from '../test/integration';
 import { makeOrg, makeTemplate, makeHost, makeSandbox, cleanupOrg } from '../test/factories';
 import { sandboxesRoute } from './sandboxes';
-import { K, setConfig, loadConfig } from '../config';
+import { K, setConfig, loadConfig, cfgJson } from '../config';
 
 let pg: ReturnType<typeof postgres> | null = null;
 let ORG = '', OWN = '', HOME = '', FLEET = '', SPARE = '';
@@ -153,6 +153,28 @@ dbTest('a running cell is refused, and nothing is written', async () => {
   expect(row.state).toBe('running');
   expect(row.template_id).toBe(OLD);
   expect(await createCommand(RUNNING)).toBeUndefined();
+});
+
+// A recreate boots a stopped cell into the org's running pool, as /start does.
+// A stopped cell holds no pool, so without the check create -> stop -> recreate
+// grew an org past any limit (found by the 2026-11-15 abuse audit).
+dbTest('a recreate past the org\'s resource pool is refused like /start, and nothing is written', async () => {
+  const pooled = await cell(HOME, 'pooled', 'stopped');
+  const cur = cfgJson<Record<string, unknown>>(K.ORG_OVERRIDES) ?? {};
+  await setConfig(K.ORG_OVERRIDES, { ...cur, [ORG]: { tier: 'enterprise', inflight: 1000, maxTotalCpu: 1 } }, 'sandboxes.cell-recreate.int.test');
+  try {
+    const res = await recreate(pooled);
+    const body = await res.json() as any;
+    expect(res.status, JSON.stringify(body)).toBe(429);
+    expect(body.code).toBe('pool_exceeded');
+    expect(body.resource).toBe('cpu');
+    const [row] = await pg!`SELECT state, template_id FROM sandboxes WHERE id = ${pooled}`;
+    expect(row.state).toBe('stopped');
+    expect(row.template_id).toBe(OLD);
+    expect(await createCommand(pooled)).toBeUndefined();
+  } finally {
+    await setConfig(K.ORG_OVERRIDES, cur, 'sandboxes.cell-recreate.int.test');
+  }
 });
 
 dbTest('a microVM is refused: its disk is its data, not a cache', async () => {

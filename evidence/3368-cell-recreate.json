@@ -8,9 +8,9 @@
     {
       "name": "failing tests in sandboxes.cell-recreate.int.test.ts",
       "unit": "tests",
-      "before": 7,
+      "before": 8,
       "after": 0,
-      "n": 8,
+      "n": 9,
       "where": "local",
       "source": "cd apps/api && DATABASE_URL=postgres://platinum:platinum@127.0.0.1:55433/platinum_test bun --no-env-file test src/api/sandboxes.cell-recreate.int.test.ts, on a migrated postgres:16 (db:migrate + migrations/*.sql), before = main's apps/api/src/api/sandboxes.ts swapped in"
     },
@@ -90,6 +90,14 @@
       "result": "pass",
       "fails_without_change": true,
       "without_change": "main's reconciler sends envVars: {} in the host-loss recreate, so the command carries no env reference and attachEnvByRef delivers an empty env: Expected 1, Received undefined. With the change the host receives the row's env."
+    },
+    {
+      "id": "apps/api/src/api/sandboxes.cell-recreate.int.test.ts::a recreate past the org's resource pool is refused like /start, and nothing is written",
+      "kind": "integration",
+      "command": "cd apps/api && bun test src/api/sandboxes.cell-recreate.int.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "Without the pool check (this PR's previous head 37e44ffad) the recreate of a stopped cell in an org at its vCPU pool returns 200 and boots it: Expected 429, Received 200. A stopped cell holds no pool, so create, stop, recreate grew an org past any limit."
     }
   ],
   "eval": [

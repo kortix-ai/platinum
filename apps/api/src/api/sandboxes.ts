@@ -123,7 +123,7 @@ import { sweepFailedSandboxes } from '../sweepFailed';
 import { isGuestIpConflict } from '../buildRetry';
 import { scheduleAvoidingGuestIp } from '../guestIpPlacement';
 import { workerFleetHost, roomiestCellHost } from '../workerFleetHost';
-import { recreateCell, type CellRecreateSource } from '../cellRecreate';
+import { recreateCell, CELL_RECREATABLE_STATES, type CellRecreateSource } from '../cellRecreate';
 
 // The re-place lifecycle paths (start / clone / fork) all use the same atomic
 // fail-closed reserveCapacity() that cold-boot uses — 503 rather than physically
@@ -8004,6 +8004,15 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     if (gateReason === 'org_suspended') return suspendedResponse(c, sbx.orgId);
     if (gateReason === 'insufficient_credits') {
       return c.json({ error: 'insufficient credits — add credits to recreate sandboxes', code: 'insufficient_credits' }, 402);
+    }
+    // It boots a stopped cell, so the cell joins the org's running pool exactly
+    // as a /start does (orgPool.ts, every allocating path). A stopped cell holds
+    // none of it: without this, create -> stop -> recreate grew an org past any
+    // limit. Asked only of a cell recreateCell would boot, so a microVM or a
+    // running cell still gets its own, more specific refusal.
+    if (storageIsHostManaged(sbx.runtime ?? '') && CELL_RECREATABLE_STATES.has(sbx.state)) {
+      const pv = await poolViolation(db, sbx.orgId, sbx.cpu, sbx.ramMb, sbx.diskGb, sbx.id);
+      if (pv) return c.json(poolExceededBody(pv), 429);
     }
     const out = await recreateCell(sbx as CellRecreateSource);
     if (!out.ok) return c.json(out.body, out.status);
