@@ -65,7 +65,9 @@ beforeAll(async () => {
            rootfs_path = '/var/platinum/data/templates/pt-celld-old/rootfs.ext4' WHERE id = ${RETIRED_TPL}`;
   RUNNER = await makeTemplate(pg, { state: 'ready', hostId: null });
   await pg`UPDATE templates SET name = 'pt-celld', org_id = NULL,
-           rootfs_path = '/var/platinum/data/templates/pt-celld/rootfs.ext4' WHERE id = ${RUNNER}`;
+           rootfs_path = '/var/platinum/data/templates/pt-celld/rootfs.ext4',
+           manifest_s3_key = 'templates/pt-celld/manifest.json', manifest_s3_bucket = 'pt-int-templates',
+           total_size_bytes = 2147483648 WHERE id = ${RUNNER}`;
   ON_RETIRED = await makeSandbox(pg, { orgId: ORG, templateId: RETIRED_TPL, hostId: DEAD }, { runtime: 'cell' });
   await reap(ON_RETIRED, 'retired');
 });
@@ -116,6 +118,11 @@ dbTest('a cell on a retired runner is recreated from the current one, and its ro
   const cmd = await createCommand(ON_RETIRED);
   expect(cmd?.payload?.templateId).toBe(RUNNER);
   expect(cmd?.payload?.rootfsPath).toBe('/var/platinum/data/templates/pt-celld/rootfs.ext4');
+  // The new host rarely has the runner (the one that did just died): it fetches
+  // it from these, or fails "template rootfs ... missing on this host".
+  expect(cmd?.payload?.manifestS3Key).toBe('templates/pt-celld/manifest.json');
+  expect(cmd?.payload?.manifestS3Bucket).toBe('pt-int-templates');
+  expect(cmd?.payload?.totalSizeBytes).toBe(2147483648);
   expect(cmd?.payload?.worker).toBe('retired');
 });
 

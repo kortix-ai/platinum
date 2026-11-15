@@ -25,6 +25,9 @@ let ORG = '', OWN = '', HOME = '', FLEET = '', SPARE = '';
 let OLD = '', NEW = '';
 let CELL = '', SIBLING = '', JOINER = '', RUNNING = '', VM = '', SMALL = '';
 let wasEnabled: unknown = false;
+// The runner is chunked to S3, as every built template is: a host that does
+// not have it fetches it from this manifest.
+const MANIFEST = { key: 'templates/pt-celld/manifest-new.json', bucket: 'pt-int-templates', size: 2_147_483_648 };
 
 const app = new Hono<{ Variables: { auth: any } }>();
 app.use('*', async (c, next) => { c.set('auth', { role: 'org', orgId: ORG, apiKeyId: null, userId: 'u_cell_recreate' }); await next(); });
@@ -75,7 +78,8 @@ beforeAll(async () => {
   // NEW: this org's own runner (the patched celld), older than the global.
   NEW = await makeTemplate(pg, { state: 'ready', hostId: null });
   await pg`UPDATE templates SET name = 'pt-celld', org_id = ${ORG}, rootfs_path = ${`/t/${ORG.toLowerCase()}__pt-celld/rootfs.ext4`},
-           default_ram_mb = 2048, created_at = now() - interval '2 days' WHERE id = ${NEW}`;
+           default_ram_mb = 2048, created_at = now() - interval '2 days',
+           manifest_s3_key = ${MANIFEST.key}, manifest_s3_bucket = ${MANIFEST.bucket}, total_size_bytes = ${MANIFEST.size} WHERE id = ${NEW}`;
 
   CELL = await cell(HOME, 'demo', 'stopped');
   SIBLING = await cell(FLEET, 'shop', 'running');
@@ -130,6 +134,11 @@ dbTest('a stopped cell boots its org\'s current runner template under the same i
   expect(cmd?.payload?.worker).toBe('demo');
   // Unlike the reconciler's recreate, the creator's env comes along.
   expect(cmd?.payload?.envVars).toEqual({ CELLD_IDLE_EVICT_S: '120', SHOP_MODE: 'demo' });
+  // What the host needs to FETCH a runner it does not have. Without these the
+  // boot failed "template rootfs ... missing on this host" (Dev 2026-11-15).
+  expect(cmd?.payload?.manifestS3Key).toBe(MANIFEST.key);
+  expect(cmd?.payload?.manifestS3Bucket).toBe(MANIFEST.bucket);
+  expect(cmd?.payload?.totalSizeBytes).toBe(MANIFEST.size);
 
   const [audit] = await pg!`SELECT action, metadata FROM audit_events WHERE resource_id = ${CELL} AND action = 'sandbox.recreate'`;
   expect(audit?.metadata?.template_id).toBe(NEW);
@@ -143,6 +152,37 @@ dbTest('a cell whose Worker has a live cell is recreated on that cell\'s host', 
   expect(row.state).toBe('provisioning');
   expect(row.host_id, 'with its fleet, not on its own last host or the roomiest one').toBe(FLEET);
   expect((await createCommand(JOINER))?.host_id).toBe(FLEET);
+});
+
+// A runner never chunked to S3 exists only on the host that built it. Create
+// pins to that host; so must a recreate, or the boot fails "rootfs missing".
+dbTest('a runner with no S3 manifest boots only on the host that built it', async () => {
+  await pg!`UPDATE templates SET manifest_s3_key = NULL, manifest_s3_bucket = NULL, host_id = ${FLEET} WHERE id = ${NEW}`;
+  try {
+    // No live sibling: free placement would pick SPARE (roomiest) or its own HOME.
+    const lone = await cell(HOME, 'pinned-lone', 'stopped');
+    const res = await recreate(lone);
+    expect(res.status, JSON.stringify(await res.clone().json())).toBeLessThan(300);
+    const [row] = await pg!`SELECT host_id FROM sandboxes WHERE id = ${lone}`;
+    expect(row.host_id, 'on the build host').toBe(FLEET);
+    expect((await createCommand(lone))?.payload?.manifestS3Key).toBeUndefined();
+
+    // Its Worker's live cells are elsewhere: refused, nothing written.
+    await pg!`UPDATE templates SET host_id = ${SPARE} WHERE id = ${NEW}`;
+    const joiner = await cell(HOME, 'shop', 'stopped');   // shop's live cell runs on FLEET
+    const r2 = await recreate(joiner);
+    const b2 = await r2.json() as any;
+    expect(r2.status, JSON.stringify(b2)).toBe(409);
+    expect(b2.code).toBe('runner_template_host_mismatch');
+    expect(b2.template_host).toBe(SPARE);
+    expect(b2.worker_host).toBe(FLEET);
+    const [j] = await pg!`SELECT state, template_id FROM sandboxes WHERE id = ${joiner}`;
+    expect(j.state).toBe('stopped');
+    expect(j.template_id).toBe(OLD);
+    expect(await createCommand(joiner)).toBeUndefined();
+  } finally {
+    await pg!`UPDATE templates SET manifest_s3_key = ${MANIFEST.key}, manifest_s3_bucket = ${MANIFEST.bucket}, host_id = NULL WHERE id = ${NEW}`;
+  }
 });
 
 dbTest('a running cell is refused, and nothing is written', async () => {

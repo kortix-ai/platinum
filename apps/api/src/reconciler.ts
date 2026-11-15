@@ -4452,8 +4452,13 @@ export async function recreateHostManagedReaped(): Promise<void> {
       console.warn(`[reconciler] recreate ${sbxId}: template ${row.template_id} missing — skipping`);
       continue;
     }
-    let boot: { id: string; guestKernel: string | null; kernelPath: string | null; rootfsPath: string | null } = {
+    let boot: {
+      id: string; guestKernel: string | null; kernelPath: string | null; rootfsPath: string | null;
+      hostId: string | null; manifestS3Key: string | null; manifestS3Bucket: string | null; totalSizeBytes: number | null;
+    } = {
       id: tplRow.id, guestKernel: tplRow.guestKernel, kernelPath: (tplRow as any).kernelPath ?? null, rootfsPath: (tplRow as any).rootfsPath ?? null,
+      hostId: tplRow.hostId ?? null, manifestS3Key: tplRow.manifestS3Key ?? null, manifestS3Bucket: tplRow.manifestS3Bucket ?? null,
+      totalSizeBytes: tplRow.totalSizeBytes ?? null,
     };
     // A retired runner (DELETE ignores cells, templatePins.ts) has had its rootfs
     // evicted from the hosts, and a cell's disk is a cache: boot the runner a new
@@ -4465,7 +4470,7 @@ export async function recreateHostManagedReaped(): Promise<void> {
         console.warn(`[reconciler] recreate ${sbxId}: template ${row.template_id} is retired and no runner template replaces it — will retry`);
         continue;
       }
-      boot = { id: current.id, guestKernel: current.guestKernel, kernelPath: current.kernelPath, rootfsPath: current.rootfsPath };
+      boot = current;
     }
     const minSecretPolicyV = await requiredSecretPolicyVForSandbox(sbxId, db);
     const shape = {
@@ -4481,10 +4486,20 @@ export async function recreateHostManagedReaped(): Promise<void> {
     // from its own fleet. With no live sibling (they died with the host) the
     // first recreate places freely and the rest follow it here.
     const fleetHost = row.worker ? await workerFleetHost(db, row.org_id, row.worker, sbxId) : null;
+    // A runner never chunked to S3 exists only where it was built: boot it there
+    // or not at all (cellRecreate.ts runnerBuiltOnlyOn). The host that died is
+    // usually the one that had it, so this waits for a runner that can travel.
+    const { runnerBuiltOnlyOn, runnerFetchPayload } = await import('./cellRecreate');
+    const builtOn = runnerBuiltOnlyOn(boot);
+    if (builtOn && fleetHost && builtOn !== fleetHost) {
+      console.warn(`[reconciler] recreate ${sbxId}: runner ${boot.id} exists only on ${builtOn}, but Worker ${row.worker}'s cells run on ${fleetHost} — will retry`);
+      continue;
+    }
+    const target = builtOn ?? fleetHost;
     // Re-place onto a host that can RUN this runtime, not merely fit it — the
     // runner-kind gate is what keeps a cell off a host with no isolate runner.
-    const sched = fleetHost
-      ? await scheduleOnHost(fleetHost, { ...shape, pools: poolTiers(await poolPlacementForSandbox(sbxId, db)) })
+    const sched = target
+      ? await scheduleOnHost(target, { ...shape, pools: poolTiers(await poolPlacementForSandbox(sbxId, db)) })
       : await schedule({
         // Same host pool as before (src/hostPools.ts).
         ...(await poolPlacementForSandbox(sbxId, db)),
@@ -4492,7 +4507,7 @@ export async function recreateHostManagedReaped(): Promise<void> {
         region: normalizeToPublicRegion(row.region) ?? undefined,
       });
     if (!sched) {
-      console.warn(`[reconciler] recreate ${sbxId}: no capacity for runtime ${row.runtime}${fleetHost ? ` on ${fleetHost}, where Worker ${row.worker}'s cells run` : ''} — will retry`);
+      console.warn(`[reconciler] recreate ${sbxId}: no capacity for runtime ${row.runtime}${target ? ` on ${target}${builtOn ? ', the only host its runner is on' : `, where Worker ${row.worker}'s cells run`}` : ''} — will retry`);
       continue;
     }
     try {
@@ -4521,6 +4536,10 @@ export async function recreateHostManagedReaped(): Promise<void> {
             vsockCid: sched.vsockCid,
             kernelPath: boot.kernelPath ?? undefined,
             rootfsPath: boot.rootfsPath ?? undefined,
+            // What the new host needs to FETCH the runner: it is rarely already
+            // there (the host that had it is the one that died). Without it the
+            // boot failed "template rootfs ... missing on this host".
+            ...runnerFetchPayload(boot),
             templateId: boot.id,
             // The cell's env, read from its row when the poll delivers this
             // command (hostCommandEnv.ts attachEnvByRef), not copied here. It

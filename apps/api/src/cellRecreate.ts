@@ -106,13 +106,39 @@ const CELL_RUNNER_TEMPLATE_COLUMNS = {
   id: templates.id, name: templates.name, region: templates.region,
   kernelPath: templates.kernelPath, rootfsPath: templates.rootfsPath, guestKernel: templates.guestKernel,
   defaultCpu: templates.defaultCpu, defaultRamMb: templates.defaultRamMb, defaultDiskGb: templates.defaultDiskGb,
+  hostId: templates.hostId, manifestS3Key: templates.manifestS3Key, manifestS3Bucket: templates.manifestS3Bucket,
+  totalSizeBytes: templates.totalSizeBytes,
 };
 
-type CellRunnerTemplate = {
+export type CellRunnerTemplate = {
   id: string; name: string; region: string | null;
   kernelPath: string | null; rootfsPath: string | null; guestKernel: string | null;
   defaultCpu: number | null; defaultRamMb: number | null; defaultDiskGb: number | null;
+  hostId: string | null; manifestS3Key: string | null; manifestS3Bucket: string | null; totalSizeBytes: number | null;
 };
+
+/**
+ * What a host needs to boot a runner it does not have yet. A fresh boot of a
+ * cell lands on whatever host fits, and a runner is usually NOT there: it was
+ * built on one host and chunked to S3. Without the manifest the host can only
+ * stat the rootfs path, and failed every such boot "template rootfs ... missing
+ * on this host (not built here)" (Dev 2026-11-15: every recreate onto a freshly
+ * built runner). With it, the host fetches the bytes, and its ETag sidecar
+ * (cas.Materializer.Fresh) also refuses a stale copy left at the same
+ * name-derived path by a retired runner. Same fields create sends (sandboxes.ts).
+ */
+export function runnerFetchPayload(t: Pick<CellRunnerTemplate, 'manifestS3Key' | 'manifestS3Bucket' | 'totalSizeBytes'>) {
+  return {
+    manifestS3Key: t.manifestS3Key ?? undefined,
+    manifestS3Bucket: t.manifestS3Bucket ?? undefined,
+    totalSizeBytes: t.totalSizeBytes ?? undefined,
+  };
+}
+
+/** A runner never chunked to S3 exists only on the host that built it: it boots there or nowhere (create pins it the same way). */
+export function runnerBuiltOnlyOn(t: Pick<CellRunnerTemplate, 'hostId' | 'manifestS3Key'>): string | null {
+  return t.hostId && !t.manifestS3Key ? t.hostId : null;
+}
 
 /**
  * Re-place `sbx` and queue its fresh boot. The row moves to 'provisioning' on
@@ -167,16 +193,23 @@ export async function recreateCell(sbx: CellRecreateSource): Promise<CellRecreat
     capacityReconcileExcludeSandboxId: sbx.id,
   };
   const fleetHost = await workerFleetHost(db, sbx.orgId, sbx.worker, sbx.id);
-  let placement = fleetHost
-    ? await scheduleOnHost(fleetHost, { ...shape, pools: poolTiers(pool) })
+  const builtOn = runnerBuiltOnlyOn(tpl);
+  if (builtOn && fleetHost && builtOn !== fleetHost) {
+    return refuse(409, 'runner_template_host_mismatch',
+      `runner template ${tpl.id} exists only on ${builtOn} (it has no S3 manifest), but Worker ${sbx.worker}'s live cells run on ${fleetHost}`,
+      { template_id: tpl.id, template_host: builtOn, worker_host: fleetHost });
+  }
+  const target = builtOn ?? fleetHost;
+  let placement = target
+    ? await scheduleOnHost(target, { ...shape, pools: poolTiers(pool) })
     : await schedule({ ...shape, ...pool, region: region ?? undefined, preferHostId: sbx.hostId });
   // No live sibling and nowhere else fits: its own last host, where its disk is.
-  if (!placement && !fleetHost && sbx.hostId) {
+  if (!placement && !target && sbx.hostId) {
     placement = await scheduleOnHost(sbx.hostId, { ...shape, pools: poolTiers(pool) });
   }
   if (!placement) {
-    return refuse(503, 'capacity', fleetHost
-      ? `no room to boot this cell on ${fleetHost}, where Worker ${sbx.worker}'s live cells run`
+    return refuse(503, 'capacity', target
+      ? `no room to boot this cell on ${target}, ${builtOn ? `the only host its runner template is on` : `where Worker ${sbx.worker}'s live cells run`}`
       : 'no capacity to boot this cell right now', { state: sbx.state, retry_after: 5 });
   }
   const hostId = placement.hostId;
@@ -207,6 +240,7 @@ export async function recreateCell(sbx: CellRecreateSource): Promise<CellRecreat
           kernelPath: tpl.kernelPath ?? undefined,
           rootfsPath: tpl.rootfsPath ?? undefined,
           templateId: tpl.id,
+          ...runnerFetchPayload(tpl),
           // The env its creator set. A big one goes by reference: the poll reads
           // it from this row at delivery (hostCommandEnv.ts).
           ...createEnvPayload(sbx.envVars),
