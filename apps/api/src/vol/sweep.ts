@@ -49,6 +49,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { CHUNK_REC } from './format';
 import type { ObjKind } from './s3';
+import { sameLastModified } from '../lastModified';
 import { captureMessage } from '../observability';
 
 export class SweepAbort extends Error {}
@@ -1781,7 +1782,8 @@ export async function sweepSharded(io: SweepIO, opts: SweepOpts): Promise<SweepO
             return;
           }
           const st = await io.stat(c.key);
-          if (st && st.mtimeMs !== c.mtimeMs) {
+          // Compared at whole seconds: a store may list milliseconds and answer HEAD in seconds.
+          if (st && !sameLastModified(st.mtimeMs, c.mtimeMs)) {
             // Claimed by a deduping writer since it was listed: withdraw the copy.
             await io.del(tk);
             counters.skippedRelive++;
