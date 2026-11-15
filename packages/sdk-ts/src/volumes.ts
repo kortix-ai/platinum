@@ -47,10 +47,19 @@ export interface VolumeData {
   /**
    * What an acknowledged fsync survives: 'async' (a host loss loses at most
    * the RPO) or 'fsync' (it survives losing the host, on a sandbox's root
-   * disk or an exclusive mount). Set with PATCH; applies from each mount's
-   * next start. Absent from older control planes.
+   * disk or an exclusive mount only; every other mount runs `'commit'`). Set
+   * with PATCH; applies from each mount's next start. Absent from older
+   * control planes.
    */
   durability?: 'async' | 'fsync';
+  /**
+   * GET and PATCH of one volume: what `durability` gets on the live writable
+   * mounts. `'fsync'` when every one runs `'peer'`, `'async'` when any runs
+   * `'commit'`, null when an `'fsync'` volume has none. Absent from an older API.
+   */
+  durability_effective?: 'async' | 'fsync' | null;
+  /** Why `durability_effective` is not `'fsync'` for an `'fsync'` volume (`'shared_mount'`, `'not_mounted'`, ...); null otherwise. */
+  durability_fallback_reason?: string | null;
   created_at: string;
   updated_at: string;
   last_commit_at: string | null;
@@ -229,8 +238,16 @@ export interface VolumeMount {
    * pinned or ended mounts. Absent from an older API.
    */
   stale?: boolean;
-  /** When a write through the mount survives the loss of its host; `'commit'` for every mount today. Absent from an older API. */
+  /** When a write through the mount survives the loss of its host. Absent from an older API. */
   durability?: VolumeDurability;
+  /**
+   * Why a mount of an `'fsync'` volume runs `'commit'`: `'read_only'`,
+   * `'sub_path'`, `'shared_mount'` (only a root disk or an exclusive mount is
+   * the volume's single writer), `'no_host'`, `'host_too_old'`,
+   * `'restart_pending'` (opened before the volume asked for `'fsync'`; its
+   * next start runs `'peer'`). null otherwise.
+   */
+  durability_fallback_reason?: string | null;
   /**
    * `false`: asked for with `required: false` (`VolumeMountSpec.optional()`):
    * the mount never fails its create or attach. While it cannot be mounted
@@ -253,7 +270,8 @@ export interface VolumeMount {
 
 /**
  * `'commit'`: a write is safe once a commit carrying it is stored, not when
- * fsync returns. `'node'` and `'peer'` are reserved for later levels.
+ * fsync returns. `'peer'`: an acknowledged fsync is already off the host (a
+ * root disk or exclusive mount of an `'fsync'` volume). `'node'` is reserved.
  */
 export type VolumeDurability = 'commit' | 'node' | 'peer';
 

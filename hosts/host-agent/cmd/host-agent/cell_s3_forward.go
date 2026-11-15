@@ -17,6 +17,7 @@ import (
 	"bytes"
 	"crypto/md5"
 	"encoding/base64"
+	"encoding/json"
 	"encoding/xml"
 	"fmt"
 	"io"
@@ -336,7 +337,7 @@ func (g *cellS3Gateway) buildProviderRequest(r *http.Request, id *cellS3Identity
 	}
 	u.Path = strings.TrimRight(u.Path, "/") + "/" + g.config.Bucket
 	if key != "" {
-		scoped, serr := cellS3ScopeKey(id.OrgID, key)
+		scoped, serr := cellS3ScopeKey(id.fleet(), key)
 		if serr != nil {
 			return nil, serr
 		}
@@ -350,7 +351,7 @@ func (g *cellS3Gateway) buildProviderRequest(r *http.Request, id *cellS3Identity
 		// `prefix` is the only one that may name a partial segment; the others
 		// are whole keys, and scoping a whole key through the prefix cleaner is
 		// still correct because a key has no trailing separator.
-		scoped, serr := cellS3CleanPrefixArg(id.OrgID, q.Get(name))
+		scoped, serr := cellS3CleanPrefixArg(id.fleet(), q.Get(name))
 		if serr != nil {
 			return nil, serr
 		}
@@ -359,8 +360,9 @@ func (g *cellS3Gateway) buildProviderRequest(r *http.Request, id *cellS3Identity
 	if r.Method == http.MethodGet && key == "" && !q.Has("prefix") {
 		// A LIST with no prefix must still be scoped, or it enumerates the
 		// bucket. The absence of the parameter is exactly the dangerous case,
-		// so it is filled in rather than passed along.
-		q.Set("prefix", cellS3Prefix(id.OrgID))
+		// so it is filled in rather than passed along — with the FLEET's
+		// folder, not the org's, which would list every sibling Worker.
+		q.Set("prefix", cellS3Prefix(id.fleet()))
 	}
 	u.RawQuery = q.Encode()
 
@@ -378,7 +380,7 @@ func (g *cellS3Gateway) buildProviderRequest(r *http.Request, id *cellS3Identity
 		if len(raw) > cellS3DeleteBodyMax {
 			return nil, fmt.Errorf("DeleteObjects body is over %d bytes", cellS3DeleteBodyMax)
 		}
-		scoped, serr := scopeCellS3DeleteBody(raw, id.OrgID)
+		scoped, serr := scopeCellS3DeleteBody(raw, id.fleet())
 		if serr != nil {
 			return nil, serr
 		}
@@ -473,7 +475,7 @@ func (g *cellS3Gateway) writeResponse(w http.ResponseWriter, r *http.Request, re
 			s3GatewayError(w, http.StatusBadGateway, "InternalError", "upstream truncated")
 			return
 		}
-		out, err := rewriteCellS3XMLKeys(raw, id.OrgID)
+		out, err := rewriteCellS3XMLKeys(raw, id.fleet())
 		if err != nil {
 			// A response we cannot translate must not be forwarded: untranslated
 			// keys are the leak.
@@ -506,12 +508,12 @@ func (g *cellS3Gateway) writeResponse(w http.ResponseWriter, r *http.Request, re
 			// it on a redirect — but metadata the guest set is echoed too, so this
 			// unscopes every value rather than a listed few.
 			if cellS3LeaksScopedPrefix(v) {
-				v = cellS3UnscopeEmbedded(id.OrgID, v)
+				v = cellS3UnscopeEmbedded(id.fleet(), v)
 				if cellS3LeaksScopedPrefix(v) {
 					// What is left names a namespace that is not this guest's.
 					// Same rule as the body: a response that cannot be translated
 					// is not forwarded.
-					log.Printf("[cell-s3] refusing a response for sandbox %s: header %s names a prefix outside its org", id.SandboxID, name)
+					log.Printf("[cell-s3] refusing a response for sandbox %s: header %s names a prefix outside its fleet", id.SandboxID, name)
 					s3GatewayError(w, http.StatusBadGateway, "InternalError", "unreadable upstream listing")
 					return
 				}
@@ -630,11 +632,20 @@ var cellS3EmbeddedKeyElements = map[string]bool{
 	"Resource": true,
 }
 
-// cellS3UnscopeEmbedded removes the org prefix wherever it appears in a longer
-// string. Used only for the elements above; a bare key still goes through the
-// strict path, which refuses anything not under the prefix.
-func cellS3UnscopeEmbedded(orgID, v string) string {
-	return strings.ReplaceAll(v, cellS3Prefix(orgID), "")
+// cellS3UnscopeEmbedded translates the fleet's own fence wherever it appears in
+// a longer string. Used only for the elements above; a bare key still goes
+// through the strict path, which refuses anything not under the fence.
+//
+// It replaces the whole FENCE (org root + the fleet's folder), never the org
+// root alone. Stripping only `orgs/<org>/` would turn a sibling Worker's
+// `orgs/<org>/workers/<other>/k` into `workers/<other>/k` — a string that no
+// longer trips the backstop below and still names the neighbour. Replacing the
+// fence leaves anything else under `orgs/` in place, where the backstop sees it.
+func cellS3UnscopeEmbedded(f cellS3Fleet, v string) string {
+	if f.validate() != nil {
+		return v
+	}
+	return strings.ReplaceAll(v, cellS3Prefix(f), f.guestRoot())
 }
 
 // cellS3LeaksScopedPrefix reports whether a string bound for the GUEST still
@@ -653,11 +664,14 @@ func cellS3LeaksScopedPrefix(v string) bool {
 	return strings.Contains(v, cellS3OrgPrefixRoot+"/")
 }
 
-func rewriteCellS3XMLKeys(raw []byte, orgID string) ([]byte, error) {
+func rewriteCellS3XMLKeys(raw []byte, f cellS3Fleet) ([]byte, error) {
+	if err := f.validate(); err != nil {
+		return nil, err
+	}
 	dec := xml.NewDecoder(bytes.NewReader(raw))
 	var out bytes.Buffer
 	enc := xml.NewEncoder(&out)
-	prefix := cellS3Prefix(orgID)
+	prefix := cellS3Prefix(f)
 	var stack []string
 	for {
 		tok, err := dec.Token()
@@ -701,13 +715,13 @@ func rewriteCellS3XMLKeys(raw []byte, orgID string) ([]byte, error) {
 			tok = t
 		case xml.CharData:
 			if len(stack) > 0 && cellS3EmbeddedKeyElements[stack[len(stack)-1]] {
-				tok = xml.CharData([]byte(cellS3UnscopeEmbedded(orgID, string(t))))
+				tok = xml.CharData([]byte(cellS3UnscopeEmbedded(f, string(t))))
 			} else if len(stack) > 0 && cellS3KeyElements[stack[len(stack)-1]] {
 				v := string(t)
 				if trimmed := strings.TrimSpace(v); trimmed != "" {
-					stripped, ok := cellS3UnscopeKey(orgID, trimmed)
+					stripped, ok := cellS3UnscopeKey(f, trimmed)
 					if !ok {
-						return nil, fmt.Errorf("upstream returned a key outside the org prefix")
+						return nil, fmt.Errorf("upstream returned a key outside the fleet's folder")
 					}
 					tok = xml.CharData([]byte(stripped))
 				}
@@ -723,7 +737,7 @@ func rewriteCellS3XMLKeys(raw []byte, orgID string) ([]byte, error) {
 				// version passed through untouched. Depending on a separator the
 				// document does not have to contain is exactly the kind of
 				// assumption this translator cannot afford.
-				tok = xml.CharData([]byte(strings.Replace(string(t), prefix, "", 1)))
+				tok = xml.CharData([]byte(strings.Replace(string(t), prefix, f.guestRoot(), 1)))
 			}
 		}
 		if err := enc.EncodeToken(tok); err != nil {
@@ -761,7 +775,7 @@ var cellS3DeleteElements = map[string]bool{
 // too. Character data is collected per element before it is scoped: the
 // decoder may hand one key back in pieces, and scoping a fragment would build a
 // different key.
-func scopeCellS3DeleteBody(raw []byte, orgID string) ([]byte, error) {
+func scopeCellS3DeleteBody(raw []byte, f cellS3Fleet) ([]byte, error) {
 	dec := xml.NewDecoder(bytes.NewReader(raw))
 	var out bytes.Buffer
 	enc := xml.NewEncoder(&out)
@@ -815,7 +829,7 @@ func scopeCellS3DeleteBody(raw []byte, orgID string) ([]byte, error) {
 				return nil, fmt.Errorf("unbalanced DeleteObjects body")
 			}
 			if stack[len(stack)-1] == "Key" {
-				scoped, serr := cellS3ScopeKey(orgID, key.String())
+				scoped, serr := cellS3ScopeKey(f, key.String())
 				if serr != nil {
 					return nil, serr
 				}
@@ -1034,13 +1048,16 @@ func cellNodePrefix(sandboxID string) string {
 	return string(out)
 }
 
-// A WORKER IS A FOLDER. celld reads one deploy/current.json from its bucket
-// root, so the org prefix alone means one Worker per org and every cell in the
-// org serving it. Naming a worker roots the guest's bucket at workers/<name>
-// under the org prefix the gateway already enforces — its own deploy/, cells/
-// and fleet/ — with no change to the gateway's key rewriting: the org stays
-// the trust boundary, the folder is the deployment boundary. Empty keeps the
-// org root, which is what every existing cell has.
+// A WORKER IS A FOLDER, AND THE FOLDER IS THE TRUST BOUNDARY. celld reads one
+// deploy/current.json from its bucket root, so a Worker's cells are rooted at
+// workers/<name> under the org prefix — its own deploy/, cells/ and fleet/.
+//
+// This used to say "the org stays the trust boundary, the folder is the
+// deployment boundary", and the gateway fenced at the org. That made every
+// cell a holder of every sibling Worker's fleet bucket, which celld names as
+// control of that fleet (docs/security.md, "Protect the fleet bucket"). The
+// gateway now fences at the folder (cellS3Prefix), so the folder is both.
+// There is no worker-less cell any more: an empty name is refused.
 func validCellWorkerName(name string) bool {
 	if name == "" || len(name) > 63 {
 		return false
@@ -1056,21 +1073,20 @@ func validCellWorkerName(name string) bool {
 	return true
 }
 
-func cellWorkerBucket(bucket, worker string) string {
-	if worker == "" {
-		return "s3://" + bucket
-	}
-	return "s3://" + bucket + "/workers/" + worker
+// cellWorkerBucket is the guest's bucket URL: the bucket plus the fleet's folder
+// (cellS3Fleet.guestRoot without its trailing separator). The gateway admits
+// keys under exactly that folder, so this and the fence must agree.
+func cellWorkerBucket(bucket string, f cellS3Fleet) string {
+	return "s3://" + bucket + "/" + strings.TrimSuffix(f.guestRoot(), "/")
 }
 
+// cellS3GuestEnv takes the Worker from the IDENTITY, not from a separate
+// argument, so the folder the guest is told to use and the folder the gateway
+// admits cannot disagree.
 func cellS3GuestEnv(id *cellS3Identity, cfg cellS3Config) map[string]string {
-	return cellS3GuestEnvFor(id, cfg, "")
-}
-
-func cellS3GuestEnvFor(id *cellS3Identity, cfg cellS3Config, worker string) map[string]string {
 	endpoint := fmt.Sprintf("http://%s:%d", hostGwIP, cellS3Port)
 	env := map[string]string{
-		"CELLD_BUCKET": cellWorkerBucket(cfg.Bucket, worker),
+		"CELLD_BUCKET": cellWorkerBucket(cfg.Bucket, id.fleet()),
 		// BOTH spellings of the endpoint.
 		//
 		// celld's own `--help` lists `S3_ENDPOINT` as the variable it reads;
@@ -1089,6 +1105,13 @@ func cellS3GuestEnvFor(id *cellS3Identity, cfg cellS3Config, worker string) map[
 		// Fleet-unique node id. Without this celld-boot.sh falls back to the
 		// guest address, which repeats on every host — see cellNodePrefix.
 		"CELLD_NODE_PREFIX": cellNodePrefix(id.SandboxID),
+	}
+	// The operator token a patched celld requires on its operator routes
+	// (cell_operator.go). Absent only if the host secret is unreadable, and
+	// then the mint above has already failed; prepareCellStorage refuses the
+	// spawn rather than boot a node whose operator API is open.
+	if tok, err := cellOperatorToken(id.SandboxID); err == nil {
+		env["CELLD_OPERATOR_TOKEN"] = tok
 	}
 	// NO CELLD_VAR_* — not one. celld 0.5+ refuses to START while any is set
 	// (`celld --version` included), and these used to carry this identity to
@@ -1117,17 +1140,20 @@ func cellRuntimeManagesStorage(runtime string) bool { return runtime == "cell" }
 // environment reads the ambient one instead — which on this host is nothing, so
 // it would come up, report healthy, and silently never replicate. Refusing to
 // start is the only outcome that surfaces the problem while it is still cheap.
-func prepareCellStorage(sandboxID, orgID string) (map[string]string, error) {
-	return prepareCellStorageFor(sandboxID, orgID, "")
-}
-
-func prepareCellStorageFor(sandboxID, orgID, worker string) (map[string]string, error) {
+func prepareCellStorage(sandboxID, orgID, worker string) (map[string]string, error) {
 	if orgID == "" {
 		// Without an org there is no prefix, and without a prefix the fence has
 		// nothing to fence against. A CP too old to send it lands here.
-		return nil, fmt.Errorf("no org on the create payload — cannot scope this sandbox's storage")
+		return nil, fmt.Errorf("no org on the payload — cannot scope this sandbox's storage")
 	}
-	if worker != "" && !validCellWorkerName(worker) {
+	if worker == "" {
+		// The org root holds every Worker's folder, so a worker-less cell could
+		// only be scoped to all of them. The CP refuses to create one
+		// (worker_required); this refuses to START one, which is what an older
+		// row or an older CP would ask for.
+		return nil, fmt.Errorf("no worker on the payload — a cell's storage is its Worker's folder, and the org root would reach every other Worker's")
+	}
+	if !validCellWorkerName(worker) {
 		return nil, fmt.Errorf("worker %q: a worker name is 1-63 of [a-z0-9-], not starting with '-'", worker)
 	}
 	cfg := cellS3ConfigFromEnv()
@@ -1143,35 +1169,131 @@ func prepareCellStorageFor(sandboxID, orgID, worker string) (map[string]string, 
 	// yet — allocIP runs later, in startVM. bindCellS3IdentityIP closes it the
 	// moment the TAP exists, which is before cloud-hypervisor launches and
 	// therefore before the guest could send anything.
-	id, err := mintCellS3Identity(sandboxID, orgID, "")
+	id, err := mintCellS3Identity(sandboxID, orgID, worker, "")
 	if err != nil {
 		return nil, err
 	}
-	// The marker recovery reads after a restart. It holds the ORG and nothing
-	// else — the credential is derived, so there is no secret material on disk
-	// per sandbox. It lives in the jaildir, which means it dies with the
-	// sandbox: a marker cannot outlive the thing it describes, so recovery can
-	// never resurrect a credential for a sandbox that is gone.
-	if err := writeCellOrgMarker(sandboxID, orgID); err != nil {
+	// The record recovery reads after a restart: the FLEET and nothing else —
+	// the credential is derived, so there is no secret material on disk per
+	// sandbox. See cellFleetMarkerPath for why it is outside the jail.
+	if err := writeCellFleetMarker(sandboxID, id.fleet()); err != nil {
 		return nil, err
 	}
-	return cellS3GuestEnvFor(id, cfg, worker), nil
+	env := cellS3GuestEnv(id, cfg)
+	if env["CELLD_OPERATOR_TOKEN"] == "" {
+		return nil, fmt.Errorf("no celld operator token could be derived for %s", sandboxID)
+	}
+	return env, nil
 }
 
-// cellOrgMarkerPath is inside the sandbox's jaildir on purpose. See above.
-func cellOrgMarkerPath(sandboxID string) string {
+// cellFleetMarkerDir holds one file per running cell naming its fleet.
+//
+// OUTSIDE THE JAIL, and that is the fix, not a tidy-up. It used to be
+// <jail>/cell-org, and the per-VM uid allocator lchowns the WHOLE jail tree to
+// that VM's cloud-hypervisor uid before every launch (ch_pervm_uid.go). So the
+// file that decided which org a credential reaches was writable by the one
+// process the per-VM uid exists to contain: a guest that escaped into its VMM
+// could name any org, and the next agent restart (every deploy) re-minted the
+// same derived credential inside that org's prefix. Root-owned, 0700, beside
+// the host's other root-only state.
+func cellFleetMarkerDir() string { return filepath.Join(dataRoot, "cell-fleet") }
+
+// cellFleetMarkerPath maps a sandbox id onto its marker. The id names a file,
+// so it must be one plain segment; sandbox ids are `sbx_` + a ULID.
+func cellFleetMarkerPath(sandboxID string) (string, error) {
+	if !validCellS3OrgID(sandboxID) {
+		return "", fmt.Errorf("sandbox id %q is not usable as a file name", sandboxID)
+	}
+	return filepath.Join(cellFleetMarkerDir(), sandboxID), nil
+}
+
+// legacyCellOrgMarkerPath is where agents before the fleet fence recorded the
+// org, inside the jail. Read only to say why such a cell is not recovered, and
+// removed whenever this sandbox is prepared again.
+func legacyCellOrgMarkerPath(sandboxID string) string {
 	return filepath.Join(dataRoot, "vms", sandboxID, "cell-org")
 }
 
-func writeCellOrgMarker(sandboxID, orgID string) error {
-	p := cellOrgMarkerPath(sandboxID)
-	if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
-		return fmt.Errorf("cell org marker dir: %w", err)
+type cellFleetMarker struct {
+	Org    string `json:"org"`
+	Worker string `json:"worker"`
+}
+
+func writeCellFleetMarker(sandboxID string, f cellS3Fleet) error {
+	p, err := cellFleetMarkerPath(sandboxID)
+	if err != nil {
+		return err
 	}
-	if err := os.WriteFile(p, []byte(orgID), 0o600); err != nil {
-		return fmt.Errorf("cell org marker: %w", err)
+	if err := f.validate(); err != nil {
+		return fmt.Errorf("cell fleet marker: %w", err)
 	}
+	dir := filepath.Dir(p)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return fmt.Errorf("cell fleet marker dir: %w", err)
+	}
+	// MkdirAll leaves an existing directory's mode alone; this one must be
+	// root-only whatever created it.
+	if err := os.Chmod(dir, 0o700); err != nil {
+		return fmt.Errorf("cell fleet marker dir: %w", err)
+	}
+	b, err := json.Marshal(cellFleetMarker{Org: f.Org, Worker: f.Worker})
+	if err != nil {
+		return err
+	}
+	// Write-then-rename: recovery must never read half a marker, because half a
+	// marker is either a refusal (a cell that stops replicating) or, worse, a
+	// shorter worker name that is somebody else's folder.
+	tmp := p + ".tmp"
+	if err := os.WriteFile(tmp, b, 0o600); err != nil {
+		return fmt.Errorf("cell fleet marker: %w", err)
+	}
+	if err := fsyncFileAndParent(tmp); err != nil {
+		return fmt.Errorf("cell fleet marker sync: %w", err)
+	}
+	if err := os.Rename(tmp, p); err != nil {
+		return fmt.Errorf("cell fleet marker: %w", err)
+	}
+	if err := fsyncFileAndParent(p); err != nil {
+		return fmt.Errorf("cell fleet marker sync: %w", err)
+	}
+	// The pre-fence marker is not consulted any more; leaving it would only
+	// mislead whoever reads the jail.
+	_ = os.Remove(legacyCellOrgMarkerPath(sandboxID))
 	return nil
+}
+
+// readCellFleetMarker returns the fleet a running cell was prepared for. A
+// marker that does not parse into a valid fleet is an error, never a guess.
+func readCellFleetMarker(sandboxID string) (cellS3Fleet, error) {
+	p, err := cellFleetMarkerPath(sandboxID)
+	if err != nil {
+		return cellS3Fleet{}, err
+	}
+	b, err := os.ReadFile(p)
+	if err != nil {
+		return cellS3Fleet{}, err
+	}
+	var m cellFleetMarker
+	dec := json.NewDecoder(bytes.NewReader(b))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&m); err != nil {
+		return cellS3Fleet{}, fmt.Errorf("cell fleet marker %s: %w", p, err)
+	}
+	f := cellS3Fleet{Org: m.Org, Worker: m.Worker}
+	if err := f.validate(); err != nil {
+		return cellS3Fleet{}, fmt.Errorf("cell fleet marker %s: %w", p, err)
+	}
+	return f, nil
+}
+
+func removeCellFleetMarker(sandboxID string) {
+	p, err := cellFleetMarkerPath(sandboxID)
+	if err != nil {
+		return
+	}
+	if err := os.Remove(p); err != nil && !os.IsNotExist(err) {
+		log.Printf("[cell-s3] WARN could not remove the fleet marker for %s: %v", sandboxID, err)
+	}
 }
 
 // recoverCellS3Identities re-registers every cell this host is still running.
@@ -1183,30 +1305,57 @@ func writeCellOrgMarker(sandboxID, orgID string) error {
 // request forever — replication silently stopped while the cell kept serving
 // reads from memory and reporting healthy.
 //
+// MUST RUN BEFORE the command loop: it removes the markers of sandboxes that
+// are not running, and a create in flight would be one of those.
+//
 // It is safe to run when there are no cells: it starts nothing and touches
 // nothing.
 func recoverCellS3Identities() {
 	vmsMu.Lock()
 	type cell struct{ id, ip string }
 	var found []cell
+	running := map[string]bool{}
 	for id, v := range vms {
 		if v == nil {
 			continue
 		}
 		found = append(found, cell{id: id, ip: v.ip})
+		running[id] = true
 	}
 	vmsMu.Unlock()
 
+	// A marker for a sandbox that is not running is a leftover — a stop or a
+	// delete the agent did not live to finish. The next start writes a fresh
+	// one, so removing it costs nothing, and keeping it is a fleet record for a
+	// sandbox this host may never run again.
+	if entries, err := os.ReadDir(cellFleetMarkerDir()); err == nil {
+		for _, e := range entries {
+			name := strings.TrimSuffix(e.Name(), ".tmp")
+			if !running[name] || name != e.Name() {
+				_ = os.Remove(filepath.Join(cellFleetMarkerDir(), e.Name()))
+			}
+		}
+	}
+
 	recovered := 0
 	for _, c := range found {
-		b, err := os.ReadFile(cellOrgMarkerPath(c.id))
+		f, err := readCellFleetMarker(c.id)
 		if err != nil {
+			if !os.IsNotExist(err) {
+				log.Printf("[cell-s3] ERROR %s: %v — its storage stays closed; restart the cell to re-scope it", c.id, err)
+				continue
+			}
+			if _, lerr := os.Stat(legacyCellOrgMarkerPath(c.id)); lerr == nil {
+				// Spawned by an agent that fenced at the ORG and recorded only
+				// that, in a file its own VMM could rewrite. Neither half can be
+				// trusted to rebuild a FLEET scope: the worker was never written
+				// down, and the org came from a jail file. So its storage stays
+				// closed — it keeps serving from memory and stops replicating —
+				// until a stop/start, which re-mints from the sandbox row.
+				log.Printf("[cell-s3] ERROR %s was spawned before the fleet fence and recorded only an org, inside its jail; "+
+					"its storage stays closed until it is restarted (stop + start re-scopes it to its Worker)", c.id)
+			}
 			continue // not a cell; the overwhelmingly common case
-		}
-		org := strings.TrimSpace(string(b))
-		if org == "" {
-			log.Printf("[cell-s3] WARN %s has an empty org marker — cannot scope its storage, leaving it unregistered", c.id)
-			continue
 		}
 		if recovered == 0 {
 			// This host HAS cells on disk. If the secret was minted by this
@@ -1243,7 +1392,7 @@ func recoverCellS3Identities() {
 				return
 			}
 		}
-		if _, err := mintCellS3Identity(c.id, org, c.ip); err != nil {
+		if _, err := mintCellS3Identity(c.id, f.Org, f.Worker, c.ip); err != nil {
 			log.Printf("[cell-s3] WARN could not restore the credential for %s: %v", c.id, err)
 			continue
 		}

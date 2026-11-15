@@ -33,22 +33,37 @@ BASE_IMAGE = "debian:12-slim"
 
 # ---- shared by checks_deep_* ------------------------------------------------------------------
 
-def rq(ctx, method, path, data=None, headers=None, timeout=60, absolute=False):
+def rq(ctx, method, path, data=None, headers=None, timeout=60, absolute=False, retry_429=True):
     """(status, body bytes, lower-cased headers) for a raw request; recorded for coverage unless
-    absolute (a presigned object-store URL carries its own auth and is not the API)."""
+    absolute (a presigned object-store URL carries its own auth and is not the API).
+
+    A 429 is the org write budget (20/s sustained) that the suite's parallel checks share, not the
+    answer under test: it is retried the way ctx.req retries it (core._req: up to 6 tries, 1.5-7.5 s
+    apart, counted as rate-limit wait) unless retry_429=False. Lane 2026-11-11 20:02 (#3217's run):
+    volume.deep.files_api_matrix failed on "PUT -> 429 ... too many write requests for this org"
+    because this helper alone did not retry."""
     url = path if absolute else ctx.t.api + path
     h = {"User-Agent": "giga-eval/1", **(headers or {})}
     if not absolute:
         h["Authorization"] = f"Bearer {ctx.t.key}"
-    r = urllib.request.Request(url, data=data, method=method, headers=h)
-    try:
-        with urllib.request.urlopen(r, timeout=timeout) as resp:
-            code, body, hdrs = resp.status, resp.read(), dict(resp.headers)
-    except urllib.error.HTTPError as e:
-        code, body, hdrs = e.code, e.read(), dict(e.headers or {})
-    except Exception as e:  # noqa: BLE001 — a dropped connection is a result too
-        got = g.early_answer(url, method, data, h, timeout) if data and g.reset_while_sending(e) else None
-        code, body, hdrs = got if got else (0, str(e).encode()[:300], {})
+    for attempt in range(6):
+        r = urllib.request.Request(url, data=data, method=method, headers=h)
+        try:
+            with urllib.request.urlopen(r, timeout=timeout) as resp:
+                code, body, hdrs = resp.status, resp.read(), dict(resp.headers)
+        except urllib.error.HTTPError as e:
+            code, body, hdrs = e.code, e.read(), dict(e.headers or {})
+        except Exception as e:  # noqa: BLE001 — a dropped connection is a result too
+            got = g.early_answer(url, method, data, h, timeout) if data and g.reset_while_sending(e) else None
+            code, body, hdrs = got if got else (0, str(e).encode()[:300], {})
+        if code == 429 and retry_429 and not absolute and attempt < 5:
+            t0 = time.perf_counter()
+            try:
+                core.request_pause(ctx, min(10.0, 1.5 * (attempt + 1)))
+            finally:
+                core._record_rate_limit(ctx, (time.perf_counter() - t0) * 1000.0)
+            continue
+        break
     if not absolute:
         ctx.calls.append((method.upper(), path.split("?")[0], code))
     return code, body, {k.lower(): v for k, v in hdrs.items()}
@@ -223,7 +238,7 @@ def _global_template(ctx):
 
 # ---- checks -----------------------------------------------------------------------------------
 
-@check("template.deep.contract_and_errors", "template")
+@check("template.deep.contract_and_errors", "template", needs=("fleet",))
 def contract_and_errors(ctx):
     """List/get contract (no build logs or recipe in the list, none of a global template's in its
     detail), pagination and ?name=, and the error contract of all 15 template operations: unknown
@@ -313,7 +328,7 @@ def contract_and_errors(ctx):
     raise_bad(bad)
 
 
-@check("template.deep.from_image_contract_and_warmth", "template", cost="heavy")
+@check("template.deep.from_image_contract_and_warmth", "template", cost="heavy", needs=("fleet",))
 def from_image_contract(ctx):
     """The run's from-image template: detail contract (owner sees build logs), a same-name rebuild
     adopts the existing row (200, existing:true, same id), ?name= finds exactly it, and the first
@@ -350,12 +365,12 @@ def from_image_contract(ctx):
     raise_bad(bad)
 
 
-@check("template.deep.edit_defaults_running_sandbox_keeps", "template", cost="heavy")
+@check("template.deep.edit_defaults_running_sandbox_keeps", "template", cost="heavy", needs=("fleet",))
 def edit_defaults(ctx):
     """PATCH version/defaults on a ready template: the answer and GET reflect it, a sandbox already
     running from it keeps its shape and template, a new defaults-only create gets the new default,
     DELETE refuses while sandboxes use it (template_in_use), bad PATCH bodies are 400; materialize
-    and prepare answer their contracts (repeat materialize reuses the in-flight command)."""
+    and prepare answer their contracts (a repeat while one is in flight queues nothing)."""
     tid, name = shared_template(ctx)
     bad = []
     code, d0, _ = ctx.req("GET", f"/v1/templates/{tid}")
@@ -389,17 +404,23 @@ def edit_defaults(ctx):
             code, b, _ = ctx.req("PATCH", f"/v1/templates/{tid}", body, retry_503=False)
             err_ok(bad, f"PATCH {what}", code, b, {400})
 
-        cmds = []
+        # The contract is `queued`: a repeat while a materialization is in flight queues nothing (0).
+        # Its command_id is NOT stable: templatePrewarm warms the template host by host, one command
+        # at a time, so a repeat may report the next host's in-flight command (lane 2026-11-11 14:46:
+        # cmd_01M75H5V9JB3 then cmd_01M75H5VHSAV on another host, both answers queued=0, and the old
+        # id comparison failed the release gate on a correct API).
+        answers = []
         for i in range(2):
             t0 = clock()
             code, b, _ = ctx.req("POST", f"/v1/templates/{tid}/materialize", {}, timeout=60, retry_503=False)
             ctx.time("materialize_answer", (clock() - t0) * 1000)
             if code not in (200, 202) or (b or {}).get("template_id") != tid or "status" not in (b or {}):
                 bad.append(f"materialize #{i + 1}: {code} {str(b)[:160]}")
-            elif code == 202:
-                cmds.append((b or {}).get("command_id"))
-        if len(cmds) == 2 and cmds[0] and cmds[1] and cmds[0] != cmds[1]:
-            bad.append(f"a repeated materialize queued a second command ({cmds[0]} then {cmds[1]})")
+            else:
+                answers.append((code, (b or {}).get("queued"), (b or {}).get("command_id")))
+        if len(answers) == 2 and answers[0][0] == 202 and answers[1][1] not in (0, None):
+            bad.append(f"a repeated materialize queued another command while one was in flight "
+                       f"({answers[0][2]} queued={answers[0][1]}, then {answers[1][2]} queued={answers[1][1]})")
         code, b, _ = ctx.req("POST", f"/v1/templates/{tid}/prepare", {"region": "eu-west"}, timeout=60, retry_503=False)
         if code == 200:
             if (b or {}).get("template_id") != tid or (b or {}).get("state") != "ready":
@@ -418,7 +439,7 @@ def edit_defaults(ctx):
     raise_bad(bad)
 
 
-@check("template.deep.from_spec_bytes_env_workdir", "template", cost="heavy")
+@check("template.deep.from_spec_bytes_env_workdir", "template", cost="heavy", needs=("fleet",))
 def from_spec(ctx):
     """from-spec with env, workdir, run and an inline binary copy (mode 0755): the sandbox has the
     exact bytes and mode, the run step's output, the env var; DELETE drops it from the list."""
@@ -455,7 +476,7 @@ def from_spec(ctx):
         raise Fail("a deleted template is still listed by name")
 
 
-@check("template.deep.from_build_context", "template", cost="heavy")
+@check("template.deep.from_build_context", "template", cost="heavy", needs=("fleet",))
 def from_build(ctx):
     """presign -> PUT a Dockerfile context to object storage -> from-build: the sandbox carries the
     context's payload byte for byte (sha256 computed in the build matches the client's)."""
@@ -490,7 +511,7 @@ def from_build(ctx):
         drop_template(ctx, tid)
 
 
-@check("template.deep.from_patch_new_template_source_untouched", "template", cost="heavy")
+@check("template.deep.from_patch_new_template_source_untouched", "template", cost="heavy", needs=("fleet",))
 def from_patch(ctx):
     """from-patch puts an uploaded (gzip'd) file into a copy of the run's template: the patched
     template boots with the exact bytes and mode, the source template's sandboxes do not have it."""
@@ -526,7 +547,7 @@ def from_patch(ctx):
         drop_template(ctx, tid)
 
 
-@check("template.deep.derive_child_lifecycle", "template", cost="heavy")
+@check("template.deep.derive_child_lifecycle", "template", cost="heavy", needs=("fleet",))
 def derive(ctx):
     """derive: 201 ready child naming its parent; the same name again adopts it (200, existing);
     the child boots; deleting the child (it shares the parent's rootfs) leaves the parent bootable."""
@@ -561,7 +582,7 @@ def derive(ctx):
     raise_bad(bad)
 
 
-@check("template.deep.cancel_inflight_build", "template", cost="heavy")
+@check("template.deep.cancel_inflight_build", "template", cost="heavy", needs=("fleet",))
 def cancel(ctx):
     """An in-flight build: DELETE refuses (build_in_progress), cancel flips it to failed with a
     cancel note, a second cancel is an idempotent no-op, then DELETE frees the name."""

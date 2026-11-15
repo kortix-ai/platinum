@@ -89,6 +89,27 @@ run_alert PT_SENTRY_DSN="$DSN" PT_ONFAILURE_URL="$HOOK" -- platinum-vol-sweep
 [ "$(calls)" = 2 ] || fail "both: expected two POSTs, got $(calls)"
 ok 'both destinations are told'
 
+# A caller that is not reporting its own failure names what happened ($2):
+# platinum-edge-watchdog reports a hung edge it restarted (#3249). Quotes and
+# backslashes in it must not break either body.
+run_alert PT_SENTRY_DSN="$DSN" PT_ONFAILURE_URL="$HOOK" -- platinum-edge-watchdog 'edge on "node-7" hung\; restarted it'
+[ "$(calls)" = 2 ] || fail "message: expected two POSTs, got $(calls)"
+python3 - "$CAP/1.body" "$CAP/2.body" <<'PY' || fail "a custom message broke a body or was not used"
+import json, sys
+ev = json.loads(open(sys.argv[1]).read().splitlines()[2])
+assert ev["message"] == "edge on node-7 hung; restarted it", ev
+assert ev["fingerprint"] == ["onfailure-alert", "platinum-edge-watchdog", "testhost"], ev
+hook = json.load(open(sys.argv[2]))
+assert hook["text"].endswith("edge on node-7 hung; restarted it"), hook
+PY
+ok 'a custom message ($2) reaches both destinations as valid JSON'
+
+# Every unit that calls the script with a unit of its own name must load the DSN
+# too: the watchdog is not an -alert unit, so the loop below would miss it.
+grep -Eq '^EnvironmentFile=-?/etc/platinum/host\.env$' "$ROOT/infra/systemd/platinum-edge-watchdog.service" \
+  || fail 'platinum-edge-watchdog.service loads no env file that carries PT_SENTRY_DSN'
+ok 'the edge watchdog can see the DSN'
+
 run_alert --
 [ "$(calls)" = 0 ] || fail 'neither set: nothing to post'
 ok 'neither set is a no-op'

@@ -33,9 +33,9 @@ import { emailEnabled } from '../email/client';
 import { renderInviteEmail } from '../email/templates/invite';
 import { createInvite, receivedInvitesPredicate, INVITE_TTL_MS } from '../invites';
 import { getOrgSuspension } from '../orgSuspension';
-import { orgLimits, orgSpecLimits, orgPoolLimits, orgMaxSandboxes, rootDiskCapGb, cellRuntimeEnabled, cfgBool, cfgJson, cfgNumber, K, appsEnabled, orgVolumesEnabled, inferenceEnabled, namedInferenceAllowed, ptxpEnabled, signupsPaused } from '../config';
+import { orgLimits, orgSpecLimits, orgPoolLimits, orgMaxSandboxes, rootDiskCapGb, cellRuntimeEnabled, cfgBool, cfgJson, cfgNumber, K, appsEnabled, browsersEnabled, orgVolumesEnabled, inferenceEnabled, namedInferenceAllowed, ptxpEnabled, signupsPaused } from '../config';
 import { residentialProxyConfigured } from '../residentialProxy';
-import { rateAllow, clientIpFromHeaders } from '../rateLimit';
+import { rateAllow, clientIp } from '../rateLimit';
 
 export const TEMPLATE_QUOTA_CAPABILITIES = Object.freeze({
   atomicAdmission: true as const,
@@ -226,6 +226,9 @@ export const authRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       // EXPERIMENTAL on-demand app deployments. Gates the dashboard Apps tab
       // (flags.apps_enabled). Removable with the feature — delete this line.
       appsEnabled: appsEnabled(auth.orgId, auth.role === 'admin'),
+      // Platinum Browsers (flags.browsers_enabled): the same predicate the
+      // /v1/browsers namespace 404s behind, so the tab and the API agree.
+      browsersEnabled: browsersEnabled(auth.orgId, auth.role === 'admin'),
       // Volumes: object storage on this control plane and no volV1: false
       // opt-out for the org. Gates the dashboard Volumes tab; the same
       // predicate every /v1/volumes route answers behind. volV1Enabled is the
@@ -1025,7 +1028,7 @@ export const authRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
   // same 404 as one that does not exist, so a private code stays unfindable.
   // Never the campaign's name, cap or count. Throttled per IP.
   .get('/promotions/:code/preview', async (c) => {
-    const ip = clientIpFromHeaders(c.req.raw.headers) || 'noip';
+    const ip = clientIp(c.req.raw.headers) || 'noip';
     if (!rateAllow(`promo-preview:ip:${ip}`, 1, 20)) return c.json({ error: 'too many requests', code: 'rate_limited' }, 429);
     if (!cfgBool(K.PROMOTIONS)) return c.json({ error: 'not found', code: 'not_found' }, 404);
     const { publicPromotionPreview } = await import('../promotions');

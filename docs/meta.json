@@ -12,6 +12,7 @@
     "declarative-builder",
     "snapshots",
     "volumes",
+    "browsers",
     "---Work inside---",
     "exec",
     "processes",
