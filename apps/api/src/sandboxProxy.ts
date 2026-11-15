@@ -1066,12 +1066,13 @@ export async function proxySandboxRequest(req: Request, signal?: AbortSignal, su
   // State filtering (deleted, archived, etc.) is the edge-proxy's job — it
   // also handles auto-resume on inbound HTTP. We just route.
 
-  // Touch last_activity_at so the reconciler's auto-stop timer resets on
-  // preview-URL HTTP traffic. By design, proxied
-  // requests count as activity (Modal doesn't, and Modal users complain).
-  // Debounced (see touchActivity) so a busy preview doesn't hammer the hot
-  // sandboxes table — fire-and-forget, never blocks the proxy hot path.
-  touchActivity(route.sbxId);
+  // last_activity_at (the reconciler's auto-stop clock) is touched by
+  // forwardOverTcp's onActivity below, once the edge has answered without a
+  // verdict. By design, proxied requests count as activity (Modal doesn't, and
+  // Modal users complain), but only requests the edge let through: touching
+  // here, before the edge judged the port and token, let anyone keep any
+  // sandbox awake and billing with anonymous requests to a port it never
+  // exposed (the edge answers those 404 port-not-exposed / token-required).
 
   // Build forwarded headers. Preserve original Host so the downstream
   // edge-proxy's regex (`<port>-<shortid>.<anything>`) keeps matching.
@@ -1188,12 +1189,16 @@ export async function proxySandboxRequest(req: Request, signal?: AbortSignal, su
     });
   }
   const timing: { connectedAt?: number } = {};
+  const sbxId = route.sbxId;
   marks.dial = performance.now();
   try {
     const res = await forwardOverTcp({
       hostname: route.publicIp!,
       port: EDGE_PORT,
       onServed: () => reservation.served(),
+      // Debounced (see touchActivity) so a busy preview doesn't hammer the hot
+      // sandboxes table; fire-and-forget, never blocks the proxy hot path.
+      onActivity: () => touchActivity(sbxId),
       requestMethod: req.method,
       reqBytes,
       reqBodyBytes: null,
@@ -1276,6 +1281,12 @@ export type ProxyIdleControl = {
 export function forwardOverTcp(opts: {
   /** Called once guest response headers arrive. Edge verdicts are never served. */
   onServed?: () => void;
+  /**
+   * Called once response headers arrive without an edge verdict: the guest
+   * answered, or an edge too old to mark either case did. Never for a verdict
+   * (port-not-exposed, token-required, ...) or a failure of this forward.
+   */
+  onActivity?: () => void;
   /** Called once when the request bytes are fully sent or abandoned. */
   onRequestBytesReleased?: () => void;
   /**
@@ -1615,6 +1626,7 @@ export function forwardOverTcp(opts: {
       // genuine guest 502). The edge strips guest-forged markers before stamping.
       if (respHeaders.get(EDGE_SERVED_HEADER) === '1') onServed?.();
       else if (!respHeaders.has(EDGE_VERDICT_HEADER)) ambiguousLegacyEdgeResponses++;
+      if (!respHeaders.has(EDGE_VERDICT_HEADER)) opts.onActivity?.();
       if (!uploadFinished) cancelRequestUpload(new Error('upstream responded before request upload completed'));
       const noBody = opts.requestMethod?.toUpperCase() === 'HEAD' || status === 204 || status === 304
         || (!chunked && identityRemaining === 0);
