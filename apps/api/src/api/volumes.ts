@@ -54,6 +54,7 @@ import {
 import { withHoldCode } from '../vol/mountHolds';
 import { headKey, mountKey, waitUntil } from '../vol/events';
 import { HANDOFF_MAX_WAIT_MS, containingSeq, waitApplied } from '../vol/handoff';
+import { envInt } from '../rateLimit';
 import { assertNotLostFound, boolField, isLostFound, jsonObjectBody, parseModeParam, pinCursor, pinDiffCursor, unpinCursor, unpinDiffCursor, usableRange } from '../vol/validate';
 import { throwIfElsewhere } from '../vol/directory';
 import { volumeHealth } from '../vol/health';
@@ -974,15 +975,42 @@ async function holdingRequest<T>(c: any, wait: () => Promise<T>): Promise<T> {
   }
 }
 
-async function handoffWait(c: any, volumeId: string, mountId: string | null) {
+/**
+ * HANDOFF WAITS IN FLIGHT, PER ORG, ON THIS CONTROL PLANE PROCESS. One wait
+ * holds its request for up to 50 s and reads the main pool every 250 ms while
+ * it does (vol/handoff.ts), and nothing bounded how many one org ran at once:
+ * a script looping waitFor over many commits held as many pool readers as it
+ * had requests open. Same in-memory counter as the audit log's reads
+ * (api/audit.ts). A slot is released when the wait ends, however it ends; a
+ * client that hangs up ends its wait at the next read, within one backstop.
+ * PT_VOL_WAIT_PER_ORG_MAX, read per call (rateLimit.ts envInt), at least 1.
+ */
+const HANDOFF_WAITS_PER_ORG_DEFAULT = 8;
+const handoffWaitsInFlight = new Map<string, number>();
+export const handoffWaitsPerOrg = (): number => Math.max(1, envInt('PT_VOL_WAIT_PER_ORG_MAX', HANDOFF_WAITS_PER_ORG_DEFAULT));
+
+export async function handoffWait(c: any, volumeId: string, mountId: string | null) {
   const commit = c.req.query('commit');
   if (!commit || !COMMIT_ID_RE.test(commit)) return err(c, 400, 'bad_request', 'commit must be a commit id of this volume');
   const raw = c.req.query('timeout');
   const secs = raw == null || raw === '' ? 30 : Number(raw);
   if (!Number.isFinite(secs) || secs < 0) return err(c, 400, 'bad_request', 'timeout is a number of seconds');
-  const r = await waitApplied(volumeId, commit, mountId, Math.min(secs * 1000, HANDOFF_MAX_WAIT_MS));
-  if (!r.applied) return c.json({ error: 'the commit was not applied before the timeout', code: 'wait_timeout', retryable: true, ...r }, 408);
-  return c.json(r);
+  const org = String(c.get('auth')?.orgId ?? '');
+  const busy = handoffWaitsInFlight.get(org) ?? 0;
+  const max = handoffWaitsPerOrg();
+  if (busy >= max) {
+    c.header('Retry-After', '1');
+    return err(c, 429, 'rate_limited', `this organization already has ${max} volume waits in flight on this server; retry when one finishes`, { retry_after: 1 });
+  }
+  handoffWaitsInFlight.set(org, busy + 1);
+  try {
+    const r = await waitApplied(volumeId, commit, mountId, Math.min(secs * 1000, HANDOFF_MAX_WAIT_MS), c.req.raw?.signal);
+    if (!r.applied) return c.json({ error: 'the commit was not applied before the timeout', code: 'wait_timeout', retryable: true, ...r }, 408);
+    return c.json(r);
+  } finally {
+    const n = (handoffWaitsInFlight.get(org) ?? 1) - 1;
+    if (n > 0) handoffWaitsInFlight.set(org, n); else handoffWaitsInFlight.delete(org);
+  }
 }
 
 /**
