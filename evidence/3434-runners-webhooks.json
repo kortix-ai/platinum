@@ -2,7 +2,7 @@
   "schema": "platinum.feature-evidence/v1",
   "feature": "runners-webhooks",
   "pr": 3434,
-  "commit": "42d77b6cd9c4b413acd5cc308d423b7aca1fa404",
+  "commit": "5d8ca84d0f90ab51bdd07462e95bd3b075481d67",
   "claim": "The runner GitHub App's signed webhook deliveries record runner jobs and runs once each (3 redeliveries leave 1 row) and keep linked installations in step with GitHub.",
   "metrics": [
     {
@@ -83,10 +83,17 @@
   "eval": [
     {
       "kind": "ci",
-      "commit": "42d77b6cd9c4b413acd5cc308d423b7aca1fa404",
+      "commit": "5d8ca84d0f90ab51bdd07462e95bd3b075481d67",
       "result": "pass",
       "detail": "typecheck exit 0; migration index lint clean over 270 files; no migration in this PR; the five test files above pass",
       "source": "cd apps/api && DATABASE_URL=postgres://localhost:5432/platinum_runners_audit bunx tsc --noEmit -p . && bun src/db/lint-migrations.ts && bun test per file"
+    },
+    {
+      "kind": "ci",
+      "commit": "5d8ca84d0f90ab51bdd07462e95bd3b075481d67",
+      "result": "pass",
+      "detail": "rebased onto main 3cc6169e8 with #3433 (its migration now 0191_runners): typecheck exit 0, migration lint clean over 271 files, ownership 5/5, secretRedaction 6/6, labels 4/4, runners.int 5/5, runnersWebhook.int 10/10",
+      "source": "cd apps/api && DATABASE_URL=postgres://localhost:5432/platinum_runners_mig1 bunx tsc --noEmit -p . && bun src/db/lint-migrations.ts && bun test per file"
     }
   ],
   "not_measured": [
