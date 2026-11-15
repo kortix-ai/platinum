@@ -348,6 +348,14 @@
 :root:not(.dark) .pt-method-put    { color: #b45309; }
 :root:not(.dark) .pt-method-patch  { color: #be185d; }
 :root:not(.dark) .pt-method-delete { color: #b91c1c; }
+/* fumadocs-openapi's method labels on an operation page (MethodLabel: Tailwind -600 on light) are the same
+   colours as the chips above: GET's green-600 is 3.2:1 on the light page, PUT's yellow-600 and PATCH's
+   orange-600 are worse. */
+:root:not(.dark) .pt-docs-root .font-mono.text-green-600  { color: #047857; }
+:root:not(.dark) .pt-docs-root .font-mono.text-blue-600   { color: #1d4ed8; }
+:root:not(.dark) .pt-docs-root .font-mono.text-yellow-600 { color: #b45309; }
+:root:not(.dark) .pt-docs-root .font-mono.text-orange-600 { color: #c2410c; }
+:root:not(.dark) .pt-docs-root .font-mono.text-red-600    { color: #b91c1c; }
 
 /* thin machined scrollbars */
 .pt-docs-root ::-webkit-scrollbar { width: 8px; height: 8px; }
