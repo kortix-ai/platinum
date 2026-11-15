@@ -361,13 +361,20 @@ func writeJSON(c net.Conn, v any) error {
 }
 
 func readJSON(c net.Conn, v any, deadline time.Duration) error {
+	return readJSONMax(c, v, deadline, 16*1024*1024)
+}
+
+// readJSONMax is readJSON with the frame bound the caller's messages need,
+// checked before the frame's buffer is allocated. A guest-facing listener
+// passes its own small bound: the length prefix is the guest's to choose.
+func readJSONMax(c net.Conn, v any, deadline time.Duration, max uint32) error {
 	c.SetReadDeadline(time.Now().Add(deadline))
 	hdr := make([]byte, 4)
 	if _, err := io.ReadFull(c, hdr); err != nil {
 		return err
 	}
 	n := binary.BigEndian.Uint32(hdr)
-	if n > 16*1024*1024 {
+	if n > max {
 		return fmt.Errorf("response too large: %d", n)
 	}
 	buf := make([]byte, n)
