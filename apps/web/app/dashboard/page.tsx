@@ -9883,8 +9883,14 @@ function App() {
   // card → unreadable grey-on-grey. false ⇒ the Login gate is showing ⇒ dark body.
   useEffect(() => {
     const bootLight = resolvedTheme === 'light' && sessionAuthed !== false;
-    try { document.documentElement.classList.toggle('pt-boot-light', bootLight); } catch {}
-    return () => { try { document.documentElement.classList.remove('pt-boot-light'); } catch {} };
+    // The signed-in app in dark: globals.css lifts the two muted greys to AA (html.pt-dash-dark). The sign-in gate
+    // (sessionAuthed false) is styled on its own.
+    const dashDark = resolvedTheme !== 'light' && sessionAuthed === true;
+    try {
+      document.documentElement.classList.toggle('pt-boot-light', bootLight);
+      document.documentElement.classList.toggle('pt-dash-dark', dashDark);
+    } catch {}
+    return () => { try { document.documentElement.classList.remove('pt-boot-light', 'pt-dash-dark'); } catch {} };
   }, [resolvedTheme, sessionAuthed]);
 
   // Probe cookie auth on mount + every authedAt bump (post-login / post-org-switch).
