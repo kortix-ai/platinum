@@ -19,6 +19,7 @@ import (
 
 	"golang.org/x/sys/unix"
 
+	"github.com/kortix-ai/platinum/hosts/host-agent/internal/monoclock"
 	"github.com/kortix-ai/platinum/hosts/host-agent/internal/vold/ublk"
 )
 
@@ -2008,7 +2009,7 @@ func (m *Mount) HoldFor(holder string, d time.Duration) {
 		return
 	}
 	d = min(d, MaxHold)
-	renew := m.holds[holder] > time.Now().UnixNano()
+	renew := m.holds[holder] > monoclock.Now()
 	m.setHoldLocked(holder, d) // no cadence commit starts meanwhile
 	m.holdMu.Unlock()
 	if renew {
@@ -2113,13 +2114,13 @@ func (m *Mount) setHoldLocked(holder string, d time.Duration) {
 	if m.holds == nil {
 		m.holds = map[string]int64{}
 	}
-	m.holds[holder] = time.Now().Add(d).UnixNano()
+	m.holds[holder] = monoclock.Now() + int64(d)
 	m.storeHoldUntilLocked()
 }
 
 // storeHoldUntilLocked drops lapsed holds and publishes the latest end.
 func (m *Mount) storeHoldUntilLocked() {
-	now := time.Now().UnixNano()
+	now := monoclock.Now()
 	var until int64
 	for h, u := range m.holds {
 		if u <= now {
@@ -2142,5 +2143,5 @@ func (o CommitOpts) cadenceCommit() bool {
 }
 
 func (m *Mount) held(now time.Time) bool {
-	return !m.closed.Load() && now.UnixNano() < m.holdUntil.Load()
+	return !m.closed.Load() && monoclock.FromTime(now) < m.holdUntil.Load()
 }

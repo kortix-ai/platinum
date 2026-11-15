@@ -10,6 +10,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/kortix-ai/platinum/hosts/host-agent/internal/monoclock"
 )
 
 // The tests that predate M0 assert the older behaviour (the five-minute
@@ -167,7 +169,7 @@ func rpoWrite(t *testing.T, m *Mount, u int64, s string) {
 
 // age makes the active epoch's oldest unsaved write d old.
 func age(m *Mount, d time.Duration) {
-	m.ls.Load().active.firstWrite.Store(time.Now().Add(-d).UnixNano())
+	m.ls.Load().active.firstWrite.Store(monoclock.Now() - int64(d))
 }
 
 // Past the cut deadline a cadence commit asks the guest for nothing: no

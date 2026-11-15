@@ -48,6 +48,8 @@ import (
 	"math"
 	"sync/atomic"
 	"time"
+
+	"github.com/kortix-ai/platinum/hosts/host-agent/internal/monoclock"
 )
 
 const (
@@ -223,7 +225,7 @@ func (m *Mount) noteWrite(e *epoch) {
 		}
 		return
 	}
-	if e.firstWrite.CompareAndSwap(0, time.Now().UnixNano()) && m.rpoOn.Load() {
+	if e.firstWrite.CompareAndSwap(0, monoclock.Now()) && m.rpoOn.Load() {
 		go m.persistFirstWrite(e)
 	}
 }
@@ -265,18 +267,18 @@ func (m *Mount) unsavedSince(v *stView, skip *epoch) time.Time {
 		}
 		fw := e.firstWrite.Load()
 		if fw == 0 && v != nil {
-			if fw = v.LastCommitAt.UnixNano(); v.LastCommitAt.IsZero() || fw <= 0 {
-				fw = time.Now().UnixNano()
+			if fw = monoclock.FromTime(v.LastCommitAt); v.LastCommitAt.IsZero() || fw <= 0 {
+				fw = monoclock.Now()
 			}
 		} else if fw == 0 {
 			// Written before this process knew (an epoch recovered without
 			// a record): as old as the last commit, which is the most it
 			// could be.
 			m.stMu.Lock()
-			fw = m.st.LastCommitAt.UnixNano()
+			last := m.st.LastCommitAt
 			m.stMu.Unlock()
-			if fw <= 0 {
-				fw = time.Now().UnixNano()
+			if fw = monoclock.FromTime(last); last.IsZero() || fw <= 0 {
+				fw = monoclock.Now()
 			}
 			e.firstWrite.CompareAndSwap(0, fw)
 		}
@@ -296,7 +298,7 @@ func (m *Mount) unsavedSince(v *stView, skip *epoch) time.Time {
 	if a := ls.active; a != nil {
 		// Read before the look: a write that lands while it reads the
 		// units is not moved past.
-		looked := time.Now().UnixNano()
+		looked := monoclock.Now()
 		if !m.thawNoiseIn(ls) {
 			// A write that landed during the look that took noise off the
 			// record, and found the flag still clear.
@@ -322,7 +324,7 @@ func (m *Mount) unsavedSince(v *stView, skip *epoch) time.Time {
 	if oldest == 0 {
 		return time.Time{}
 	}
-	return time.Unix(0, oldest)
+	return monoclock.Time(oldest)
 }
 
 // dirtyBytes is the bytes written and not yet committed (Stats' figure,
@@ -417,7 +419,7 @@ func (m *Mount) judgedAge(now, since time.Time) time.Duration {
 		return age
 	}
 	if at := m.loadedAt.Load(); at > 0 {
-		return min(age, now.Sub(time.Unix(0, at)))
+		return min(age, now.Sub(monoclock.Time(at)))
 	}
 	return age
 }
@@ -432,7 +434,7 @@ func (m *Mount) judgedAge(now, since time.Time) time.Duration {
 // TestFlushPaceSkippedUnderBackpressure, 2026-11-04).
 func (m *Mount) setRate(rate int64, age time.Duration) {
 	m.bpRate.Store(rate)
-	now := time.Now().UnixNano()
+	now := monoclock.Now()
 	if rate > 0 {
 		m.bpZeroAt.Store(0)
 		m.bp.Store(true)
@@ -458,7 +460,7 @@ const bpLiftAfter = time.Second
 
 // alertOnce raises where at most once an hour per mount (last).
 func (m *Mount) alertOnce(last *atomic.Int64, now time.Time, where string, err error, age time.Duration) {
-	n := now.UnixNano()
+	n := monoclock.FromTime(now)
 	if l := last.Load(); n-l > int64(time.Hour) && last.CompareAndSwap(l, n) {
 		m.d.alert(where, err, m.rpoTags(age))
 	}
@@ -475,7 +477,7 @@ func (m *Mount) lastErrText() string {
 	case p != nil:
 		return "no commit error; commits put off: " + *p
 	case m.held(now):
-		return fmt.Sprintf("no commit error; commits held by a sync for another %s", time.Duration(m.holdUntil.Load()-now.UnixNano()).Round(time.Second))
+		return fmt.Sprintf("no commit error; commits held by a sync for another %s", time.Duration(m.holdUntil.Load()-monoclock.FromTime(now)).Round(time.Second))
 	case m.mergeBehind():
 		return fmt.Sprintf("no commit error; commits wait for %d earlier side commit(s) to merge", len(m.pendingJobs()))
 	}

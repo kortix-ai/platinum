@@ -45,6 +45,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/kortix-ai/platinum/hosts/host-agent/internal/monoclock"
 	"github.com/kortix-ai/platinum/hosts/host-agent/internal/nodefs"
 	"github.com/kortix-ai/platinum/hosts/host-agent/internal/vold"
 	"github.com/kortix-ai/platinum/hosts/host-agent/internal/volimg"
@@ -75,7 +76,7 @@ type volSeqHost struct {
 	// wake is closed (and replaced) whenever a producer queues ops: every
 	// pull waiting then looks again.
 	wake chan struct{}
-	// lastPull: when the last poll came (unix ns).
+	// lastPull: when the last poll came (a monoclock stamp).
 	lastPull atomic.Int64
 }
 
@@ -119,11 +120,17 @@ func (h *volSeqHost) init() {
 	})
 }
 
+// idle reports whether no control plane has polled this host for volSeqIdle
+// (false before the first poll).
+func (h *volSeqHost) idle() bool {
+	last := h.lastPull.Load()
+	return last != 0 && monoclock.Since(last) >= volSeqIdle
+}
+
 // idleWatch stops every stream of this host once no control plane polls it.
 func (h *volSeqHost) idleWatch() {
 	for range time.Tick(10 * time.Second) {
-		last := h.lastPull.Load()
-		if last == 0 || time.Since(time.Unix(0, last)) < volSeqIdle {
+		if !h.idle() {
 			continue
 		}
 		h.mu.Lock()
@@ -379,8 +386,8 @@ func volSeqReply(w http.ResponseWriter, status int, body any) {
 
 func (h *volSeqHost) pull(w http.ResponseWriter, r *http.Request) {
 	volSeqPulls.Add(1)
-	h.lastPull.Store(time.Now().UnixNano())
-	defer func() { h.lastPull.Store(time.Now().UnixNano()) }()
+	h.lastPull.Store(monoclock.Now())
+	defer func() { h.lastPull.Store(monoclock.Now()) }()
 	var req volseq.PullReq
 	if err := json.NewDecoder(io.LimitReader(r.Body, 4<<20)).Decode(&req); err != nil {
 		volSeqReply(w, http.StatusBadRequest, map[string]any{"code": "invalid_request", "error": err.Error()})
