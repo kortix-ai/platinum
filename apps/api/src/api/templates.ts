@@ -36,7 +36,9 @@ import { GENERAL_POOL } from '../hostPools';
 import { lineageAvoidHosts } from '../buildScheduler';
 import { PT_REGION, PT_HOME_REGION } from '../cpRegion';
 import { inlineTemplateName } from '../inlineTemplateName';
-import { specSteps } from './templateSpecSteps';
+import { specSteps, templateCmd, TEMPLATE_CMD_MAX } from './templateSpecSteps';
+// ready_cmd / entrypoint cap (templateSpecSteps.ts), re-exported for callers of this route module.
+export { TEMPLATE_CMD_MAX, templateCmd };
 import { s3Cfg, clientS3Cfg, presignObjectUrl } from '../s3';
 import { regionalCreate, regionalTemplateMutation } from '../regionalCreate';
 import { residencyFor, requestResidency, FAILED_RETRY_MS } from '../templateResidency';
@@ -245,12 +247,6 @@ async function buildCreditGate(c: Context, auth: AuthCtx): Promise<Response | nu
   }
   return null;
 }
-
-// ready_cmd and entrypoint are stored on the template row, copied into every
-// sandbox created from it, and run by the guest. They had no bound at all;
-// the longest on prod is 914 characters (entrypoint) and 41 (ready_cmd).
-export const TEMPLATE_CMD_MAX = 16_384;
-export const templateCmd = z.string().max(TEMPLATE_CMD_MAX, `at most ${TEMPLATE_CMD_MAX} characters`);
 
 // Shared prelude for every base-template build path: size cap + cheap collision
 // precheck + floating-tag rejection + healthy-host pick. The atomic admission
