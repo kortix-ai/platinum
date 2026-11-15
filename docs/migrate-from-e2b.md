@@ -15,7 +15,7 @@ npm install @platinum-dev/sdk
 ```
 
 ```python
-pip install platinum-sdk
+pip install "platinum-sdk>=0.7"
 ```
 
 ```bash
@@ -39,7 +39,7 @@ export PT_API_URL=https://api.platinum.dev
 |---|---|---|
 | `PT_TOKEN` | TypeScript SDK, Python SDK, `pt` CLI | The API key. |
 | `PLATINUM_API_KEY` | `pt` CLI only | The API key. It wins over `PT_TOKEN`. |
-| `PT_API_URL` | TypeScript SDK, Python SDK, `pt` CLI | The API base URL. Set it for the Python SDK: version 0.5.0 reads only `PT_API_URL` and has no hosted default. The TypeScript SDK and the CLI default to `https://api.platinum.dev`, and `PLATINUM_API_URL` wins over `PT_API_URL` for them. |
+| `PLATINUM_API_URL`, else `PT_API_URL` | TypeScript SDK, Python SDK, `pt` CLI | The API base URL. The default is `https://api.platinum.dev`. The cURL examples below read `PT_API_URL`. `platinum-sdk` before 0.7.0 has no hosted default and reads only `PT_API_URL`: upgrade it. |
 
 With `PT_TOKEN` set, `new Platinum()` (TypeScript) and `Platinum()` (Python) need no arguments. To pass the key in code, use `token` where E2B uses `apiKey` or `api_key`.
 
@@ -200,8 +200,7 @@ await sbx.start({ waitForRunning: true });  // resume() also works, without the 
 ```
 
 ```python
-sbx.pause()                       # returns while the sandbox is still stopping
-sbx.wait_state("stopped")
+sbx.pause()                       # returns once the sandbox is stopped
 sbx.start(wait_for_running=True)  # resume() also works, without the wait
 ```
 
