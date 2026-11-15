@@ -95,7 +95,7 @@ import { brakeShed, shedRetryAfterSeconds, spreadRetryAfterSeconds } from '../sh
 import { cellRuntimeEnabled, cfgBool, cfgNumber, orgLimits, orgSpecLimits, rootDiskCapGb, orgPoolLimits, shouldSkipSpawnLock, sandboxSpecMin, K, billingSinks, orgMayUseRegion, orgMayUsePool, volLimits, volumesAvailable, orgVolumesEnabled, VOLUMES_UNAVAILABLE_MESSAGE, rootVolumeEnabled, exclusiveMountsEnabled, scratchDiskEnabled } from '../config';
 import { RUNTIMES, DEFAULT_RUNTIME, knownRuntime, runtimeAvailable } from '../runtimes';
 import { normalizePool, poolFallbackSchema, poolNameSchema, poolPlacementOf, poolTiers } from '../hostPools';
-import { rejectedCellEnvKeys, celldRefusedEnvKeys, cellTemplateRefusal, defaultCellTemplate, storageIsHostManaged, templateRefusesRemovedCelldEnv, celldInternalPortRefusal, CELLD_INTERNAL_PORTS } from '../cellStorage';
+import { rejectedCellEnvKeys, celldEnvValueRefusal, celldRefusedEnvKeys, cellTemplateRefusal, defaultCellTemplate, storageIsHostManaged, templateRefusesRemovedCelldEnv, celldInternalPortRefusal, CELLD_INTERNAL_PORTS } from '../cellStorage';
 import { defaultImageSpec, defaultTemplateName, isDefaultTemplateRequest } from '../defaultTemplate';
 import { lookupTemplate } from '../templateLookup';
 import { lookupFreshTemplate, hasFreshTemplateObservation } from '../templateLookup';
@@ -3811,6 +3811,9 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
         keys: rejectedEnv,
       }, 400);
     }
+    // celld's lease lifetime, within the bounds cellStorage.ts explains.
+    const ttlRefusal = celldEnvValueRefusal(runtime, raw.envVars);
+    if (ttlRefusal) return c.json({ error: ttlRefusal, code: 'celld_env_value', key: 'CELLD_TTL_MS' }, 400);
     // Refused here, in milliseconds, rather than by the guest after ~4 minutes
     // of boots that cannot succeed on any host.
     const oversizedEnv = oversizedGuestEnv(raw.envVars);
@@ -6410,6 +6413,8 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
           keys: rejectedEnv,
         }, 409);
       }
+      const ttlRefusal = celldEnvValueRefusal(current.runtime ?? DEFAULT_RUNTIME, body.env);
+      if (ttlRefusal) return c.json({ error: ttlRefusal, code: 'celld_env_value', key: 'CELLD_TTL_MS' }, 400);
       const added = Object.fromEntries(Object.entries(body.env).filter((entry): entry is [string, string] => entry[1] !== null));
       let refusesRemovedEnv = false;
       if (storageIsHostManaged(current.runtime ?? DEFAULT_RUNTIME) && current.templateId) {

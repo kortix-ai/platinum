@@ -175,6 +175,38 @@ export function storageIsHostManaged(runtimeKey: string): boolean {
   return RUNTIMES[runtimeKey]?.runnerKind === 'isolate';
 }
 
+// celld's lease lifetime, CELLD_TTL_MS, is the tenant's to tune, within bounds.
+// A crashed node's objects become writable again after about TTL + takeover:
+// 12.2 s at celld's default 10 s and 7.8 s at 5 s (Dev fleet.sh with a real
+// SIGKILL, 2026-11-15, 0 acknowledged writes lost either way). Below a floor it
+// is not a tuning: celld renews every max(TTL/3, 1 ms), each renewal a
+// compare-and-swap on the bucket through this host's SHARED gateway, so
+// CELLD_TTL_MS=1 is a tight loop of unmetered bucket writes and a node that
+// fences itself every lease. Above a ceiling, a crash leaves the Worker's
+// objects unwritable for that long. Not a whole number, celld exits at startup
+// and the cell never serves.
+export const CELLD_TTL_MS_MIN = 3_000;
+export const CELLD_TTL_MS_MAX = 600_000;
+
+/** Why this cell env's CELLD_TTL_MS cannot be used, or null. */
+export function celldEnvValueRefusal(
+  runtimeKey: string | null | undefined,
+  envVars: Record<string, string | null> | null | undefined,
+): string | null {
+  const runtime = runtimeKey || DEFAULT_RUNTIME;
+  if (!storageIsHostManaged(runtime) || !envVars) return null;
+  if (!Object.prototype.hasOwnProperty.call(envVars, 'CELLD_TTL_MS')) return null;
+  const raw = envVars.CELLD_TTL_MS;
+  if (raw === null) return null;                       // a PATCH removing it
+  const v = String(raw).trim();
+  if (!/^[0-9]+$/.test(v)) return `CELLD_TTL_MS must be a whole number of milliseconds, got '${v.slice(0, 32)}'`;
+  const n = Number(v);
+  if (n < CELLD_TTL_MS_MIN || n > CELLD_TTL_MS_MAX) {
+    return `CELLD_TTL_MS must be ${CELLD_TTL_MS_MIN}-${CELLD_TTL_MS_MAX} ms (celld renews its lease every third of it, a bucket write each time), got ${n}`;
+  }
+  return null;
+}
+
 // Names in `envVars` that this runtime will not accept. Compared
 // case-INSENSITIVELY: `aws_access_key_id` is not read by any current SDK, so
 // accepting it would be harmless today and a latent hole the first time one
