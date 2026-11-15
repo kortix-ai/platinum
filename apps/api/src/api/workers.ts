@@ -359,6 +359,18 @@ export const workersRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const auth = c.get('auth');
     const name = c.req.param('name');
     if (!NAME.test(name)) return c.json({ error: 'a worker name is 1-63 of [a-z0-9-], not starting with -', code: 'bad_request' }, 400);
+    // Not through an OAuth grant. Such a credential carried apiKeyId
+    // `oauth:<client>`, which the worker-storage gateway looks up as an API key,
+    // never finds, and refuses: it was dead on arrival (2026-11-15 abuse audit).
+    // Making it live would open a worse hole: revoking the app could not reach
+    // a credential that only names the client, and it lives up to 12 h. Refused
+    // here, by name, so the app is told instead of handed something that fails.
+    if (auth.oauth || (auth.apiKeyId ?? '').startsWith('oauth:')) {
+      return c.json({
+        error: 'Worker storage credentials cannot be minted through an OAuth grant: revoking the app could not reach them. Use an API key or the dashboard.',
+        code: 'oauth_storage_credential',
+      }, 403);
+    }
     if (!s3Cfg()) return c.json({ error: 'object storage is not configured', code: 'storage_unconfigured' }, 503);
     const body = z.object({ ttl_seconds: z.number().int().min(60).max(CREDENTIAL_TTL_MAX_S).optional() })
       .safeParse(await c.req.json().catch(() => ({})));
