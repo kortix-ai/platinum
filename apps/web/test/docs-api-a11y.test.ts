@@ -1,9 +1,11 @@
-// Three WCAG failures axe found on prod docs pages (2026-11-15), each fixed outside the code we render ourselves:
+// Four WCAG failures axe found on prod docs pages (2026-11-15), three of them in code we do not render ourselves:
 //  1. Every API reference page: the copy-link button beside each parameter (@fumadocs/api-docs, ObjectProperty) is an
 //     icon with no accessible name, so a screen reader says only "button", 1 to 27 times a page. patches/ names it.
 //  2. Light theme: fumadocs-openapi's method labels (text-<hue>-600) are 2.7-3.5:1 on the docs card and page. docs.css
 //     darkens them under .pt-docs-root.
 //  3. Dark theme: mermaid's edge labels are #ccc on #585858, 4.43:1. components/mermaid.tsx sets the chip colour.
+//  4. 32 guide pages: a table wider than its column scrolls in a box the keyboard cannot reach in Safari.
+//     components/scroll-table.tsx makes that box a named, focusable region while it overflows.
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
@@ -71,4 +73,17 @@ test('mermaid edge labels in the dark theme pass AA: #ccc text on the chip the c
   // #ccc on #585858 is what mermaid's dark theme computed on prod (it lightens its label background by 25%).
   assert.ok(contrast('#cccccc', '#585858') < AA, 'the stock chip fails, so the override matters');
   assert.ok(contrast('#cccccc', bg) >= AA, `#ccc on ${bg}: ${contrast('#cccccc', bg).toFixed(2)}:1`);
+});
+
+test('docs tables render through ScrollTable, which keeps fumadocs\' box and is a focusable region only while it scrolls', () => {
+  const page = read('app/docs/(guides)/[[...slug]]/page.tsx');
+  const comps = page.slice(page.indexOf('components={{'), page.indexOf('}}', page.indexOf('components={{')));
+  assert.ok(comps.indexOf('...defaultMdxComponents') < comps.indexOf('table: ScrollTable'), 'the override comes after the defaults');
+  const src = read('components/scroll-table.tsx');
+  const fuma = /function Table\(props\) \{[\s\S]*?className: "([^"]+)"/.exec(read('node_modules/fumadocs-ui/dist/mdx.js'))?.[1];
+  assert.equal(fuma, 'relative overflow-auto prose-no-margin my-6', 'fumadocs\' Table box is unchanged upstream');
+  assert.match(src, new RegExp(`className="${fuma} pt-table-scroll"`));
+  assert.match(src, /\.\.\.\(scrolls \? \{ tabIndex: 0, role: 'region', 'aria-label': '[^']+' \} : \{\}\)/);
+  assert.match(src, /new ResizeObserver\(measure\)/);
+  assert.match(CSS, /\.pt-docs-root \.pt-table-scroll:focus-visible \{[^}]*outline:\s*2px solid/);
 });

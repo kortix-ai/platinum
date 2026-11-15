@@ -603,6 +603,12 @@
   height: auto;
 }
 
+/* A docs table wider than its column (components/scroll-table.tsx) is a focusable region; show where focus is. */
+.pt-docs-root .pt-table-scroll:focus-visible {
+  outline: 2px solid var(--color-fd-ring);
+  outline-offset: 2px;
+}
+
 /* Expandable long tables (lib/remark-expandable-tables + ExpandableTable).
    Collapsed by default: clip to a peek height so the last row fades + blurs
    out, with a centered down-chevron to expand. Themed via the fd tokens for
