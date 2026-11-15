@@ -215,13 +215,13 @@ out=$(run_boot "10.42.3.7/16" "02:42:00:00:03:07" CELLD_BUCKET=s3://b AWS_ACCESS
 n=$(echo "$out" | grep -c "CELLD_ARGV:")
 [ "$n" = "2" ] && pass "CELLD_NODES=2 still starts two" || fail "CELLD_NODES=2" "started $n"
 
-# celld's ArrayBuffer budget (half the memory) and memory guard (90%) are per
+# celld's ArrayBuffer budget (half the memory) and memory guard (85%) are per
 # process: two nodes in one guest split them, one node keeps celld's defaults,
 # and a value the cell's env sets wins.
 mem=$(echo "$out" | grep "CELLD_MEM:" | sort -u)
 if [ -r /proc/meminfo ]; then
   MB=$(awk '/^MemTotal:/ {print int($2 / 1024)}' /proc/meminfo)
-  want="CELLD_MEM: ab=$((MB / 2 / 2)) guard=$((MB * 9 / 10 / 2))"
+  want="CELLD_MEM: ab=$((MB / 2 / 2)) guard=$((MB * 85 / 100 / 2))"
   [ "$mem" = "$want" ] && pass "two nodes split the memory limits ($want)" || fail "two nodes split the memory limits" "got '$mem', want '$want'"
   out=$(run_boot "10.42.3.7/16" "02:42:00:00:03:07" CELLD_BUCKET=s3://b AWS_ACCESS_KEY_ID=k CELLD_NODES=2 CELLD_MEMORY_LIMIT_MB=500)
   case "$(echo "$out" | grep "CELLD_MEM:" | sort -u)" in

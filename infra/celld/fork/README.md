@@ -1,4 +1,4 @@
-# Platinum's celld: upstream plus three patches
+# Platinum's celld: upstream plus four patches
 
 `pt-celld` runs celld **v0.6.3 plus the patches in this directory**. It is built
 by `build.sh` and published as a release of
@@ -74,7 +74,7 @@ on the node goes down with it. The patch adds two limits per process:
 | limit | knob (default) | what it does |
 | --- | --- | --- |
 | ArrayBuffer budget (`array_buffer_budget.rs`) | `CELLD_ARRAY_BUFFER_LIMIT_MB` (half of memory) | Every isolate allocates ArrayBuffers through one budgeted allocator. The allocation that would cross the budget throws `RangeError: Array buffer allocation failed`. An async op's bytes (fetch body, storage read) reject with the same error. Other Rust→JS bytes are charged but not refused, because their routes cap their size. |
-| memory guard (`memory_guard.rs`) | `CELLD_MEMORY_LIMIT_MB` (90%; 0 disables) | Resizable ArrayBuffers and WebAssembly memory never reach the allocator. A thread samples resident plus swapped memory every 25 ms. Over the line, it interrupts the running JavaScript, runs a GC, waits up to 100 ms for the sweeper, and then terminates the request with `Worker exceeded its memory limit` (like the CPU watchdog). If memory is still over the line 10 s after a termination, it is held across requests, so the node shuts down gracefully and its supervisor starts a fresh one. |
+| memory guard (`memory_guard.rs`) | `CELLD_MEMORY_LIMIT_MB` (85% since pt.4; 0 disables) | Resizable ArrayBuffers and WebAssembly memory never reach the allocator. A thread samples resident plus swapped memory every 10 ms (25 ms before pt.4). Over the line, it interrupts the running JavaScript, runs a GC, waits up to 100 ms for the sweeper, and then terminates the request with `Worker exceeded its memory limit` (like the CPU watchdog). If memory is still over the line 10 s after a termination, it is held across requests, so the node shuts down gracefully and its supervisor starts a fresh one. |
 
 `celld-boot.sh` splits both limits between nodes when `CELLD_NODES>1`, because
 each node is its own process.
@@ -88,6 +88,16 @@ OOM-killed by 4096 small resizable buffers while it held less than its 90%
 line, because dockerd, the agent and the kernel hold the rest of the guest.
 The half-line condition keeps a guest that is short of memory for another
 reason (a Worker's containers) from having every request terminated.
+
+**`0004-guard-headroom.patch`** (pt.4) gives the guard more room on a real guest:
+it samples every 10 ms (was 25 ms), and the defaults move to an 85% process
+line and a 15% machine floor (were 90% and 10%). On a real 4 GiB Dev cell,
+about one guard-handled attack in four still won pt.3's race: a fill grows
+2–5 GB/s, and the lines sat a few hundred MiB from the kernel's OOM kill.
+The pt.3 run where every attack was caught shows the guard working on that
+cell: rab was terminated at 3550/3524 MiB, rabmany by the floor at 380/391 MiB
+available, and wasm and wasmmany at 3525 and 3528 MiB. The node never
+restarted, and a 600 MiB job passed after them.
 
 Measured on the build box: a 2 GiB cgroup with zram (the shape of a 2 GiB
 cell), budget 1024 MiB, guard 1843 MiB. The hostile Worker and the runner
