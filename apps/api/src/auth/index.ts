@@ -38,7 +38,10 @@ import { auditRaw } from '../audit';
 import { grantTrialCredits } from '../credits';
 import { signupsPaused } from '../config';
 import { clientIp } from '../rateLimit';
-import { OAUTH_REGISTER_PATH, oauthRegisterAdmit, wildcardRedirectUri } from '../oauthRegisterLimit';
+import {
+  OAUTH_CLIENT_CAPS, OAUTH_CLIENT_WRITE_PATHS, OAUTH_REGISTER_PATH,
+  oauthClientMetadataRefusal, oauthRegisterAdmit, wildcardRedirectUri,
+} from '../oauthRegisterLimit';
 import { brakeShed, spreadRetryAfterSeconds } from '../sheddingBrake';
 import { maybeEvaluateOrg, grantEmailMilestone } from '../tierUpgrade';
 import { sendEmail, appBaseUrl } from '../email/client';
@@ -649,6 +652,31 @@ export const auth = betterAuth({
             code: 'rate_limited',
             message: 'too many client registrations, try again shortly',
           }, { 'retry-after': String(spreadRetryAfterSeconds(verdict.retryAfterS)) });
+        }
+      }
+      // Size caps on client metadata (oauthRegisterLimit.ts): better-auth's
+      // schema bounds no field, so a registration could store up to the 1 MiB
+      // body cap for every consent screen to render. After the limiter, so an
+      // oversized flood still spends its IP's tokens. In-process calls too.
+      if (OAUTH_CLIENT_WRITE_PATHS.has(ctx.path)) {
+        const declared = Number(ctx.request?.headers.get('content-length') ?? NaN);
+        const refusal = oauthClientMetadataRefusal(ctx.body, Number.isFinite(declared) ? declared : undefined);
+        if (refusal?.status === 413) {
+          // The shape of the /api/auth body cap (auth/bodyLimit.ts), at a lower line.
+          throw new APIError('PAYLOAD_TOO_LARGE', {
+            error: 'request body too large',
+            code: 'payload_too_large',
+            max_bytes: OAUTH_CLIENT_CAPS.bodyBytes,
+            message: refusal.description,
+          });
+        }
+        if (refusal) {
+          // RFC 7591 §3.2.2, the shape of the wildcard refusal below.
+          throw new APIError('BAD_REQUEST', {
+            error: 'invalid_client_metadata',
+            error_description: refusal.description,
+            message: refusal.description,
+          });
         }
       }
       // better-auth's SafeUrlSchema already refuses javascript:/data:/vbscript:,
