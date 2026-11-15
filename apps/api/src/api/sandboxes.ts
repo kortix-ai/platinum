@@ -1971,12 +1971,12 @@ const ROOT_GROW_WAIT_MS = 45_000;
  */
 async function growRootDiskLive(c: any, auth: AuthCtx, sbx: SandboxRow, newDisk: number) {
   const id = sbx.id;
-  const meta = (sbx.metadata ?? {}) as any;
-  if (meta?.diskGrow?.unsupported) {
-    return err(c, 409, 'disk_grow_unsupported', `this sandbox cannot grow its disk while running (${meta.diskGrow.unsupported})`);
+  const { growRunningDisk, hostGrowsRootDisks, growWaitsForStart, GROW_UNSUPPORTED, liveGrowRefusal } = await import('../diskGrow');
+  const refused = liveGrowRefusal(sbx.metadata);
+  if (refused) {
+    return err(c, 409, 'disk_grow_unsupported', `this sandbox cannot grow its disk while running (${refused})`);
   }
   const { hostMetadataOf } = await import('../liveResize');
-  const { growRunningDisk, hostGrowsRootDisks, growWaitsForStart, GROW_UNSUPPORTED } = await import('../diskGrow');
   if (!sbx.hostId || !hostGrowsRootDisks(await hostMetadataOf(sbx.hostId))) {
     return err(c, 409, 'sandbox_not_resizable',
       "this box's host cannot grow a root disk live yet; resize it while it is stopped (the disk grows at its next start)",
@@ -9436,10 +9436,11 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       return c.json({ id, state: sbx.state, cpu: newCpu, ram_mb: newRam, disk_gb: newDisk, applies_at: 'next_start' });
     }
     if (live) {
-      if ((sbx.metadata as any)?.diskGrow?.unsupported) {
-        return err(c, 409, 'disk_grow_unsupported', `this sandbox cannot grow its disk while running (${(sbx.metadata as any).diskGrow.unsupported}); stop it and resize`);
+      const { growRunningDisk, liveGrowRefusal } = await import('../diskGrow');
+      const refused = liveGrowRefusal(sbx.metadata);
+      if (refused) {
+        return err(c, 409, 'disk_grow_unsupported', `this sandbox cannot grow its disk while running (${refused}); stop it and resize`);
       }
-      const { growRunningDisk } = await import('../diskGrow');
       const r = await growRunningDisk({
         id, orgId: sbx.orgId, hostId: sbx.hostId!, cpu: sbx.cpu, ramMb: sbx.ramMb,
         diskGb: sbx.diskGb, createdBy: sbx.createdBy ?? null,

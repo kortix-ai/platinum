@@ -68,8 +68,31 @@ const GIB = 2 ** 30;
 export const AUTOGROW_AT_PCT = 90;
 /** Minutes between grows of one box: the heartbeat needs a turn to report the new size. */
 const GROW_COOLDOWN_MIN = 5;
-/** Sends of one grow before it is undone. */
+/** Sends of one grow, answered by a host that acted on them, before it is undone. */
 const GROW_MAX_TRIES = 3;
+/**
+ * Deferred answers ({"deferred":"busy"}: a stop, backup or snapshot owns the VM, or the root
+ * volume's commit is still merging) one grow may get back without spending a try. Past this
+ * (36 x GROW_COOLDOWN_MIN = 3 h busy) they count, and the grow is undone after GROW_MAX_TRIES.
+ */
+const GROW_MAX_DEFERRALS = 36;
+/** Starts the reason undoGrow records for a grow that never landed. */
+export const GROW_NOT_LANDED = 'the grow did not land';
+/** Hours before the reconciler grows again a box whose grow did not land. */
+const GROW_NOT_LANDED_RETRY_H = 24;
+
+/**
+ * Why a live grow of this box is refused, or null when it may be asked. A grow that did not
+ * land says nothing about the box: prod 2026-11-13, a PTXP machine's three sends were all
+ * answered {"deferred":"busy"} (its root volume's commit was merging), the reconciler counted
+ * each as a try, and the box could never grow again, by hand or by itself, at 96% full.
+ * So that reason is never a refusal; a real one (the guest cannot grow its filesystem) is.
+ */
+export function liveGrowRefusal(metadata: unknown): string | null {
+  const u = (metadata as any)?.diskGrow?.unsupported;
+  if (u == null || u === '') return null;
+  return String(u).startsWith(GROW_NOT_LANDED) ? null : String(u);
+}
 
 /** The size an auto-grow moves a disk to: +50%, at least +10 GB, never past maxGb. */
 export function autoGrowTargetGb(diskGb: number, maxGb: number): number | null {
@@ -249,7 +272,20 @@ export async function settleDiskGrow(
   const diskGb = Number((cmd.payload as any)?.diskGb);
   if (!cmd.sandboxId || !Number.isFinite(diskGb)) return;
   if (status === 'done') {
-    if (result?.deferred) return; // the VM was busy; the reconciler re-sends
+    if (result?.deferred) {
+      // The VM was busy and the host did nothing: the reconciler re-sends, and this send gives its
+      // try back, so only sends a host acted on count toward GROW_MAX_TRIES (liveGrowRefusal).
+      await db.execute(sql`
+        UPDATE ${sandboxes}
+           SET metadata = metadata || jsonb_build_object('diskGrow', (metadata->'diskGrow') || jsonb_build_object(
+                 'tries', GREATEST(COALESCE((metadata->'diskGrow'->>'tries')::int, 1) - 1, 0),
+                 'deferred', COALESCE((metadata->'diskGrow'->>'deferred')::int, 0) + 1))
+         WHERE id = ${cmd.sandboxId} AND disk_gb = ${diskGb}
+           AND (metadata->'diskGrow'->>'to')::int = ${diskGb}
+           AND (metadata->'diskGrow'->>'unsupported') IS NULL
+           AND COALESCE((metadata->'diskGrow'->>'deferred')::int, 0) < ${GROW_MAX_DEFERRALS}`);
+      return;
+    }
     recordHostEvent({
       hostId: cmd.hostId, sandboxId: cmd.sandboxId, kind: 'vm_disk_grown', severity: 'info',
       message: `disk grown live to ${diskGb} GB`, context: result ?? {},
@@ -288,7 +324,10 @@ export async function autoGrowDisks(): Promise<void> {
                             AND m.mount_path = '/' AND m.unmounted_at IS NULL) AS root) r
      WHERE s.state = 'running' AND s.deleted_at IS NULL
        AND ${regionScope(sql`h.region`)}
-       AND (s.metadata->'diskGrow'->>'unsupported') IS NULL
+       AND ((s.metadata->'diskGrow'->>'unsupported') IS NULL
+            -- A grow that did not land is asked again a day later (liveGrowRefusal).
+            OR (starts_with(s.metadata->'diskGrow'->>'unsupported', ${GROW_NOT_LANDED})
+                AND COALESCE((s.metadata->'diskGrow'->>'at')::timestamptz, 'epoch') < now() - make_interval(hours => ${GROW_NOT_LANDED_RETRY_H})))
        AND COALESCE(s.metadata->'diskGrow'->>'waitStart', '-') IS DISTINCT FROM COALESCE(s.started_at::text, '')
        AND COALESCE((s.metadata->'diskGrow'->>'at')::timestamptz, 'epoch') < now() - make_interval(mins => ${GROW_COOLDOWN_MIN})
        AND (NOT r.root OR COALESCE((h.metadata->>${ROOT_DISK_GROW_CAP_KEY})::int, 0) >= 1)
@@ -305,7 +344,7 @@ export async function autoGrowDisks(): Promise<void> {
     try {
       if (r.grown_before && growNotLanded(r.disk_gb, Number(r.fs_bytes))) {
         if (r.tries >= GROW_MAX_TRIES) {
-          await undoGrow(r.id, r.disk_gb, `the grow did not land after ${r.tries} tries`);
+          await undoGrow(r.id, r.disk_gb, `${GROW_NOT_LANDED} after ${r.tries} tries`);
           continue;
         }
         await db.execute(sql`
