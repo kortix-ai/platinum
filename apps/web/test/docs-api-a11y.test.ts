@@ -46,6 +46,13 @@ test('the copy-link button patch is registered, names the button, and is what bu
   assert.match(installed, /jsx\("button", \{\s*type: "button",\s*"aria-label": `Copy link to \$\{name\}`,\s*className: cn\(buttonVariants\(\{\s*size: "icon-xs"/);
 });
 
+test('the console image copies the patches before its frozen install, or the image build fails', () => {
+  const docker = read('Dockerfile');
+  const install = docker.indexOf('RUN bun install --frozen-lockfile');
+  const copy = docker.indexOf('COPY apps/web/patches ./patches');
+  assert.ok(install > 0 && copy > 0 && copy < install, 'COPY apps/web/patches before bun install (images workflow, PR #3464)');
+});
+
 test('fumadocs-openapi still colours its method labels with the -600 classes docs.css overrides', () => {
   const label = read('node_modules/fumadocs-openapi/dist/ui/components/method-label.js');
   for (const hue of ['green', 'yellow', 'red', 'blue', 'orange']) assert.match(label, new RegExp(`${hue}: "text-${hue}-600 dark:text-${hue}-400"`));
