@@ -260,7 +260,14 @@ details > summary::-webkit-details-marker { display: none; }
 .ierr-clip { min-height: 0; overflow: hidden; }
 .ierr-clip > * { animation: ierr-in .3s cubic-bezier(.2, .7, .2, 1); transition: opacity .18s ease-out; }
 .ierr-out { grid-template-rows: 0fr; opacity: 0; }
-.ierr-stale { opacity: .55; }
+/* Dims only once a retry has been in flight 150ms: a quick refusal never flickers. */
+.ierr-stale { opacity: .55; transition: opacity .18s ease-out .15s; }
+
+/* A busy/idle button label pair in one grid cell (components/busy-label.tsx):
+ * the button keeps the longer label's width, so a swap moves nothing. */
+.busy-label { display: inline-grid; }
+.busy-label > span, .busy-label::after { grid-area: 1 / 1; text-align: center; }
+.busy-label::after { content: attr(data-alt); content: attr(data-alt) / ""; visibility: hidden; }
 @media (prefers-reduced-motion: reduce) {
   .ierr, .ierr-clip > * { animation: none; transition: none; }
 }

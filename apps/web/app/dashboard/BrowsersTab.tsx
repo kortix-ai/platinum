@@ -17,6 +17,7 @@
 import React, { useEffect, useState, useCallback, useRef } from 'react';
 import { createPortal } from 'react-dom';
 import { InlineError } from '@/components/inline-error';
+import { BusyLabel } from '@/components/busy-label';
 
 const h = React.createElement as any;
 
@@ -568,7 +569,7 @@ function NewBrowserModal({ api, ui, onClose, onCreated }) {
     onClose: busy ? () => {} : onClose,
     footer: h(React.Fragment, null,
       h('button', { className: 'btn-ghost', disabled: busy, onClick: onClose }, 'Cancel'),
-      h('button', { className: 'btn-primary', disabled: busy, onClick: create }, busy ? 'Starting browser…' : 'Create'),
+      h('button', { className: 'btn-primary', disabled: busy, onClick: create }, h(BusyLabel, { busy, idle: 'Create', working: 'Starting…' })),
     ),
   },
     h(Field, { label: 'Name (optional)' },
@@ -635,7 +636,12 @@ export function BrowsersTab({ api, me, ui }) {
     h(TopToasts),
     h('div', { className: 'flex items-center gap-2 mb-4' },
       h('div', { className: 'flex-1' }),
-      h('button', { className: 'btn-primary whitespace-nowrap', onClick: () => setShowNew(true) }, 'New browser'),
+      // An empty list's own empty state carries the one "New browser"; while
+      // loading the header keeps its place hidden so nothing flashes or shifts.
+      // A failed load keeps it, so there is always a way to create.
+      h('button', { className: 'btn-primary whitespace-nowrap' + (rows.length === 0 && !err ? ' invisible' : ''),
+        'aria-hidden': rows.length === 0 && !err ? true : undefined, tabIndex: rows.length === 0 && !err ? -1 : undefined,
+        onClick: () => setShowNew(true) }, 'New browser'),
     ),
     err && h('div', { className: 'frame border-red-900/60 bg-red-950/20 text-red-300 text-[13px] px-3 py-2 mb-4' }, err),
 

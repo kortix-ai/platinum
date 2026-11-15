@@ -11,6 +11,7 @@
 
 import { PlatinumSelect } from '@/components/platinum-select';
 import { InlineError } from '@/components/inline-error';
+import { BusyLabel } from '@/components/busy-label';
 import React, { useCallback, useEffect, useState } from 'react';
 import { Check, Copy } from 'lucide-react';
 import { DatePicker } from '@/components/date-picker';
@@ -480,7 +481,7 @@ function InviteModal({ orgName, emailEnabled, onSubmit, onClose, toast }: {
         {!result && (
           <div className="drawer-foot">
             <button className="btn-ghost" onClick={close} disabled={busy}>Cancel</button>
-            <button className="btn-primary" onClick={submit} disabled={!email.trim() || busy}>{busy ? '…' : 'Send invite'}</button>
+            <button className="btn-primary" onClick={submit} disabled={!email.trim() || busy}><BusyLabel busy={busy} idle="Send invite" working="…" /></button>
           </div>
         )}
       </div>
