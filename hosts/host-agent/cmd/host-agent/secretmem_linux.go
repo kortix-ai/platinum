@@ -15,6 +15,14 @@ import (
 	"golang.org/x/sys/unix"
 )
 
+// The kernel calls secretMemAlloc makes, as seams for its failure paths' tests.
+// Written as calls: TestProductionArenaIsThePinnedOne reads this file for unix.Mlock(.
+var (
+	secretMlock     = func(b []byte) error { return unix.Mlock(b) }
+	secretGetrlimit = func(r int, l *unix.Rlimit) error { return unix.Getrlimit(r, l) }
+	secretSetrlimit = func(r int, l *unix.Rlimit) error { return unix.Setrlimit(r, l) }
+)
+
 // secretMemAlloc maps n bytes of anonymous memory and pins it into RAM.
 //
 // mlock, not a plain make([]byte): a Go heap allocation holding a live
@@ -26,20 +34,25 @@ import (
 // is root and the default limit (often 8 MiB, sometimes 64 KiB in a container)
 // is a configuration accident rather than a decision anyone made about
 // credential handling.
+//
+// The error is the pinning's, both tries: until 2026-11-15 the first try's err
+// was declared in the if statement and the check below read mmap's (nil) err,
+// so an mlock that failed twice returned unpinned memory as success, and
+// arenaInit logged "pinned" for an arena that could be swapped.
 func secretMemAlloc(n int) ([]byte, error) {
 	b, err := unix.Mmap(-1, 0, n, unix.PROT_READ|unix.PROT_WRITE, unix.MAP_PRIVATE|unix.MAP_ANONYMOUS)
 	if err != nil {
 		return nil, fmt.Errorf("mmap %d bytes: %w", n, err)
 	}
-	if err := unix.Mlock(b); err != nil {
+	if err = secretMlock(b); err != nil {
 		var lim unix.Rlimit
-		if unix.Getrlimit(unix.RLIMIT_MEMLOCK, &lim) == nil && lim.Cur < uint64(n)*4 {
+		if secretGetrlimit(unix.RLIMIT_MEMLOCK, &lim) == nil && lim.Cur < uint64(n)*4 {
 			raised := unix.Rlimit{Cur: lim.Max, Max: lim.Max}
 			if lim.Max < uint64(n)*4 {
 				raised = unix.Rlimit{Cur: unix.RLIM_INFINITY, Max: unix.RLIM_INFINITY}
 			}
-			if unix.Setrlimit(unix.RLIMIT_MEMLOCK, &raised) == nil {
-				err = unix.Mlock(b)
+			if secretSetrlimit(unix.RLIMIT_MEMLOCK, &raised) == nil {
+				err = secretMlock(b)
 			}
 		}
 	}
