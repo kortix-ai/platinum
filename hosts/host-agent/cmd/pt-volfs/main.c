@@ -2418,6 +2418,9 @@ static int mkfs(int argc, char **argv)
 	 * mke2fs falls back to its built-in profile when MKE2FS_CONFIG names no
 	 * file, so neither /etc/mke2fs.conf nor the caller's environment can add
 	 * a feature, a default mount option or anything else to the image.
+	 * It must stay ahead of every mke2fs this function starts, a forked
+	 * first attempt included: one run without it reads the host's
+	 * mke2fs.conf, and the pinned features are lost without a word.
 	 */
 	if (setenv("MKE2FS_CONFIG", "/proc/self/pt-volfs-no-mke2fs.conf", 1) != 0) {
 		perror("pt-volfs mkfs: setenv");

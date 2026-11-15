@@ -17,6 +17,8 @@
 //   mounts           volume_mounts: a transition that never finished, and
 //                    mounts behind the head on commits they did not write
 //   fast-ack blocks  volume_pending_blocks not yet in S3
+//   ext4 features    ext4 features the guest turned on that the host does
+//                    not read (host_events vol_ext4_features, ext4Features.ts)
 //
 // gatherHealth reads (one round of parallel indexed queries and one gateway
 // probe of at most PROBE_TIMEOUT_MS); judgeHealth is a pure function of what
@@ -30,6 +32,7 @@ import { probeGatewayHealth, type GatewayHealth } from './gateway';
 import { UPLOAD_MAX_LIFETIME_MS } from './files';
 import { VOL_BOOT_OPS } from '../hostCommandPolicy';
 import { newsToMount, shownJoins, shownSeq } from './staleSql';
+import { ext4Notices, readExt4Features, type Ext4Report } from './ext4Features';
 
 /** Thresholds, in seconds. Each is the point past which the normal path would have ended the state. */
 export const HEALTH_LIMITS = {
@@ -50,7 +53,7 @@ export const HEALTH_LIMITS = {
   mountUnmountingS: 300,
   /** Fast-acked blocks still not in S3: a silent writer's are copied from L2 after 30 s, checked against S3 after 120 s. */
   pendingBlocksS: 300,
-  /** Lost fast-acked blocks are reported for this long (their rows are kept 7 days). */
+  /** Lost fast-acked blocks and ext4 feature reports are named for this long (their rows are kept 7 days). */
   lostRecentS: 7 * 86_400,
 } as const;
 
@@ -90,6 +93,8 @@ export type HealthFacts = {
   merge: { pending: number; running: number; parked: number; oldestPending: JobFact | null; runningJob: JobFact | null; runningCommand: CommandFact | null; oldestParked: JobFact | null };
   mounts: { total: number; rows: MountFact[] };
   blocks: { pending: number; commits: number; oldest: Date | null; hosts: string[]; lost: number; lastLost: Date | null };
+  /** The latest report of the volume's unread ext4 features within lostRecentS; null or absent: none. */
+  ext4?: Ext4Report | null;
 };
 
 export type Reason = {
@@ -260,6 +265,13 @@ export function judgeHealth(f: HealthFacts, now: number): { status: HealthStatus
     add('fast_ack_lost', 'notice', `${plural(b.lost, 'acknowledged block')} never reached object storage; the head was rewound to the last durable commit`, b.lastLost);
   }
 
+  // ── ext4 features the host does not read ──
+  if (f.ext4 && (now - f.ext4.at.getTime()) / 1000 < L.lostRecentS) {
+    for (const n of ext4Notices(f.ext4)) {
+      add(n.code, n.severity, n.message, f.ext4.at, { mount_id: f.ext4.mountId, host_id: f.ext4.hostId, features: f.ext4.features.join(',') });
+    }
+  }
+
   out.sort((x, y) => SEVERITY_RANK[x.severity] - SEVERITY_RANK[y.severity] || (y.age_seconds ?? -1) - (x.age_seconds ?? -1));
   const status: HealthStatus = out.some((r) => r.severity === 'stuck') ? 'stuck' : out.some((r) => r.severity === 'degraded') ? 'degraded' : 'ok';
   const reason = status === 'ok' ? null : out[0]!.code;
@@ -389,13 +401,14 @@ async function readBlocks(volumeId: string): Promise<HealthFacts['blocks']> {
 /** Everything judgeHealth needs, read in parallel. `probe: false` skips the gateway call. */
 export async function gatherHealth(vol: VolumeRecord, opts: { probe?: boolean } = {}): Promise<HealthFacts> {
   const probe = probeGatewayHealth(vol, PROBE_TIMEOUT_MS, opts.probe !== false);
-  const [gateway, intents, merge, mounts, blocks] = await Promise.all([probe, readIntents(vol), readMerge(vol.id), readMounts(vol.id), readBlocks(vol.id)]);
+  const [gateway, intents, merge, mounts, blocks, ext4] = await Promise.all([probe, readIntents(vol), readMerge(vol.id), readMounts(vol.id), readBlocks(vol.id),
+    readExt4Features(vol.id, HEALTH_LIMITS.lostRecentS)]);
   return {
     volume: {
       id: vol.id, headCommitId: vol.headCommitId ?? null, commitSeq: num(vol.commitSeq), durableSeq: num(vol.durableSeq),
       lastCommitAt: toDate(vol.lastCommitAt), syncMode: vol.syncMode ?? 'git',
     },
-    gateway, intents, merge, mounts, blocks,
+    gateway, intents, merge, mounts, blocks, ext4,
   };
 }
 

@@ -34,36 +34,134 @@ func craftedExt4(compat, incompat, ro uint32) []byte {
 	return img
 }
 
-// An image with a feature the host would misread is refused before any
-// helper runs; what images already carry (the pinned set, plus the
+// Ext4Unsupported names what an image carries of the four features the host
+// does not read; what images already carry (the pinned set, plus the
 // orphan_file and metadata_csum_seed newer mke2fs.conf defaults add) and
-// bigalloc, which the delta reads as an unmapped layout, are not.
-func TestStartVolfsRefusesUnsupportedExt4Features(t *testing.T) {
+// bigalloc, which the delta reads as an unmapped layout, are none of them.
+func TestExt4UnsupportedNamesWhatTheHostDoesNotRead(t *testing.T) {
 	const orphanFile, orphanPresent, csumSeed = 0x1000, 0x10000, 0x2000
-	ok := map[string][]byte{
+	for name, img := range map[string][]byte{
 		"pinned":                    craftedExt4(pinnedCompat, pinnedIncompat, pinnedROCompat),
 		"orphan_file, csum_seed":    craftedExt4(pinnedCompat|orphanFile, pinnedIncompat|csumSeed, pinnedROCompat|orphanPresent),
 		"needs recovery":            craftedExt4(pinnedCompat, pinnedIncompat|0x4, pinnedROCompat),
 		"bigalloc":                  craftedExt4(pinnedCompat, pinnedIncompat, pinnedROCompat|0x200),
 		"bigalloc, sparse_super2":   craftedExt4(pinnedCompat|0x200, pinnedIncompat, pinnedROCompat|0x200),
 		"not ext4 (left to the fs)": make([]byte, 4096),
-	}
-	for name, img := range ok {
+	} {
+		if on := Ext4Unsupported(img[1024:2048]); on != nil {
+			t.Errorf("%s: %v", name, on)
+		}
 		if err := CheckExt4Features(img[1024:2048]); err != nil {
 			t.Errorf("%s: %v", name, err)
 		}
 	}
-	for want, img := range map[string][]byte{
-		"fast_commit": craftedExt4(pinnedCompat|0x400, pinnedIncompat, pinnedROCompat),
-		"inline_data": craftedExt4(pinnedCompat, pinnedIncompat|0x8000, pinnedROCompat),
-		"encrypt":     craftedExt4(pinnedCompat, pinnedIncompat|0x10000, pinnedROCompat),
-		"casefold":    craftedExt4(pinnedCompat, pinnedIncompat|0x20000, pinnedROCompat),
-	} {
-		// No helper exists at this path: only the refusal can answer.
-		_, err := StartVolfs(context.Background(), VolfsOptions{Helper: "/nonexistent/pt-volfs", ReplayJournal: true}, bytesIO(img))
-		if !errors.Is(err, ErrUnsupportedExt4) || !strings.Contains(err.Error(), want) {
-			t.Errorf("%s: %v, want ErrUnsupportedExt4 naming it", want, err)
+	all := craftedExt4(pinnedCompat|0x400, pinnedIncompat|0x8000|0x10000|0x20000, pinnedROCompat)
+	if on := strings.Join(Ext4Unsupported(all[1024:2048]), ","); on != "fast_commit,inline_data,encrypt,casefold" {
+		t.Errorf("all four: %q", on)
+	}
+}
+
+// unreadImages are an existing image that carries each feature the host does
+// not read, as a guest's tune2fs leaves it.
+var unreadImages = map[string][3]uint32{ // compat, incompat, ro_compat on top of the pinned set
+	"fast_commit": {0x400, 0, 0},
+	"inline_data": {0, 0x8000, 0},
+	"encrypt":     {0, 0x10000, 0},
+	"casefold":    {0, 0x20000, 0},
+}
+
+// Only the journal replay refuses one, and only fast_commit: its blocks lie
+// past the jbd2 transactions it applies. Every other start, and the replay of
+// the other three, goes on as before (the volume is saved block for block),
+// so here it reaches the helper, which does not exist.
+func TestStartVolfsRefusesOnlyTheReplayOfFastCommit(t *testing.T) {
+	for name, f := range unreadImages {
+		img := craftedExt4(pinnedCompat|f[0], pinnedIncompat|f[1], pinnedROCompat|f[2])
+		for _, replay := range []bool{false, true} {
+			_, err := StartVolfs(context.Background(), VolfsOptions{Helper: "/nonexistent/pt-volfs", ReplayJournal: replay}, bytesIO(img))
+			refused := errors.Is(err, ErrUnsupportedExt4)
+			if want := replay && name == "fast_commit"; refused != want {
+				t.Errorf("%s, replay %v: %v (refused %v, want %v)", name, replay, err, refused, want)
+			}
+			if refused && !strings.Contains(err.Error(), "tune2fs -O ^fast_commit") {
+				t.Errorf("%s: the refusal does not say what to do: %v", name, err)
+			}
+			if err == nil {
+				t.Errorf("%s, replay %v: started a helper that does not exist", name, replay)
+			}
 		}
+	}
+}
+
+// failingIO fails every read.
+type failingIO struct{ bytesIO }
+
+func (failingIO) ReadAt(p []byte, off int64) (int, error) { return 0, errors.New("disk on fire") }
+
+// A superblock that cannot be read is an error, never an image without
+// features: the start fails on it before any helper runs.
+func TestStartVolfsFailsOnAnUnreadableSuperblock(t *testing.T) {
+	for name, img := range map[string]ImageIO{
+		"read error":  failingIO{},
+		"short image": bytesIO(make([]byte, 1500)),
+	} {
+		_, err := StartVolfs(context.Background(), VolfsOptions{Helper: "/nonexistent/pt-volfs", ReplayJournal: true}, img)
+		if err == nil || !strings.Contains(err.Error(), "read the superblock") {
+			t.Errorf("%s: %v, want the superblock read's error", name, err)
+		}
+	}
+}
+
+// An existing volume whose guest turned one of the four on still opens for
+// the index and the gateway, and its replay too, but for fast_commit's,
+// which is refused by name. Real images made by mke2fs with the feature.
+// Needs a built pt-volfs and mke2fs: PT_VOLFS_TEST_HELPER=<path>.
+func TestAnExistingImageWithAnUnreadFeatureStillOpens(t *testing.T) {
+	helper := os.Getenv("PT_VOLFS_TEST_HELPER")
+	if helper == "" {
+		t.Skip("PT_VOLFS_TEST_HELPER is not set")
+	}
+	if _, err := exec.LookPath("mke2fs"); err != nil {
+		t.Skip("mke2fs is not installed")
+	}
+	ctx := context.Background()
+	for name := range unreadImages {
+		t.Run(name, func(t *testing.T) {
+			img := filepath.Join(t.TempDir(), "img")
+			cmd := exec.Command("mke2fs", "-q", "-F", "-t", "ext4", "-b", "4096", "-O", name, img, "65536k")
+			cmd.Env = append(os.Environ(), "MKE2FS_CONFIG=/nonexistent")
+			if out, err := cmd.CombinedOutput(); err != nil {
+				t.Fatalf("mke2fs -O %s: %v %s", name, err, out)
+			}
+			f, err := os.OpenFile(img, os.O_RDWR, 0)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer f.Close()
+			sb := make([]byte, 1024)
+			if _, err := f.ReadAt(sb, 1024); err != nil {
+				t.Fatal(err)
+			}
+			if on := Ext4Unsupported(sb); len(on) != 1 || on[0] != name {
+				t.Fatalf("mke2fs -O %s made an image carrying %v", name, on)
+			}
+			fs, err := StartVolfs(ctx, VolfsOptions{Helper: helper}, fileIO{f})
+			if err != nil {
+				t.Fatalf("open for the index: %v", err)
+			}
+			fs.Kill()
+			fs, err = StartVolfs(ctx, VolfsOptions{Helper: helper, ReplayJournal: true}, fileIO{f})
+			if name == "fast_commit" {
+				if !errors.Is(err, ErrUnsupportedExt4) {
+					t.Fatalf("replay: %v, want ErrUnsupportedExt4", err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("replay: %v", err)
+			}
+			fs.Kill()
+		})
 	}
 }
 
@@ -124,12 +222,4 @@ func TestVolfsMkfsPinsExt4Features(t *testing.T) {
 		t.Fatalf("the pinned image: %v", err)
 	}
 	fs.Kill()
-	// The same image once something turned fast_commit on.
-	le.PutUint32(sb[0x5C:], pinnedCompat|0x400)
-	if _, err := f.WriteAt(sb, 1024); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := StartVolfs(ctx, VolfsOptions{Helper: helper, ReplayJournal: true}, fileIO{f}); !errors.Is(err, ErrUnsupportedExt4) {
-		t.Fatalf("fast_commit image: %v, want ErrUnsupportedExt4", err)
-	}
 }

@@ -54,7 +54,6 @@ func TestExt4GeomRefusesCraftedSuperblocks(t *testing.T) {
 		"inode size past a block":  le16(0x58, 8192),
 		"inode size not a power":   le16(0x58, 300),
 		"more blocks than the img": le32(0x04, 1<<30),
-		"fast_commit":              le32(0x5C, 0x400),
 	} {
 		if g, err := readExt4Geom(craftedSB(edit), size); err == nil {
 			t.Errorf("%s: accepted (%d groups, %d bytes of descriptors)", name, len(g.groups), g.gdtLen)

@@ -169,6 +169,26 @@ describe('judgeHealth', () => {
     expect(codes(facts({ blocks: { pending: 0, commits: 0, oldest: null, hosts: [], lost: 4, lastLost: ago(8 * 86_400) } }))).toEqual([]);
   });
 
+  test('ext4 features the guest turned on: fast_commit is degraded, the index-only ones a notice, neither fails the volume as stuck', () => {
+    const rep = (features: any[], at = ago(60)) => facts({ ext4: { at, hostId: 'h1', mountId: 'vm_1', features } });
+    const fc = judgeHealth(rep(['fast_commit']), NOW);
+    expect(fc).toMatchObject({ status: 'degraded', reason: 'ext4_fast_commit_unsaveable' });
+    expect(fc.reasons[0]!.message).toContain('tune2fs -O ^fast_commit');
+    expect(fc.reasons[0]!.ref).toMatchObject({ mount_id: 'vm_1', host_id: 'h1', features: 'fast_commit' });
+    for (const f of ['inline_data', 'encrypt', 'casefold']) {
+      const v = judgeHealth(rep([f]), NOW);
+      expect(v.status, f).toBe('ok');
+      expect(v.reasons.map((r) => [r.code, r.severity]), f).toEqual([['ext4_index_partial', 'notice']]);
+      expect(v.reasons[0]!.message, f).toContain(`has ${f} on`);
+      expect(v.reasons[0]!.message, f).toContain('its blocks are saved as before');
+    }
+    expect(codes(rep(['fast_commit', 'inline_data', 'encrypt', 'casefold']))).toEqual(['ext4_fast_commit_unsaveable', 'ext4_index_partial']);
+    // Turned off again, or reported longer ago than the events are kept: nothing.
+    expect(codes(rep([]))).toEqual([]);
+    expect(codes(rep(['fast_commit'], ago(HEALTH_LIMITS.lostRecentS + 1)))).toEqual([]);
+    expect(codes(facts({ ext4: null }))).toEqual([]);
+  });
+
   test('an unhealthy gateway host is degraded: the next file call moves the volume', () => {
     const f = facts({ gateway: { hostId: 'h_dead', healthy: false, probe: 'skipped' } });
     expect(judgeHealth(f, NOW)).toMatchObject({ status: 'degraded', reason: 'gateway_unhealthy' });

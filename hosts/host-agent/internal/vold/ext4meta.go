@@ -17,8 +17,6 @@ import (
 	"sort"
 	"sync"
 	"sync/atomic"
-
-	"github.com/kortix-ai/platinum/hosts/host-agent/internal/volimg"
 )
 
 // ext4 on-disk constants (fs/ext4/ext4.h).
@@ -82,8 +80,8 @@ type ext4Geom struct {
 }
 
 // readExt4Geom parses the superblock and the descriptor table. read reads
-// the image. An image that is not ext4, uses meta_bg (descriptors spread
-// over the disk) or a feature volimg.CheckExt4Features refuses is an error.
+// the image. An image that is not ext4, or uses meta_bg (descriptors spread
+// over the disk), is an error.
 func readExt4Geom(read func(off int64, p []byte) error, size int64) (*ext4Geom, error) {
 	sb := make([]byte, 1024)
 	if err := read(1024, sb); err != nil {
@@ -93,9 +91,6 @@ func readExt4Geom(read func(off int64, p []byte) error, size int64) (*ext4Geom, 
 	le32 := func(b []byte, o int) uint64 { return uint64(binary.LittleEndian.Uint32(b[o:])) }
 	if le16(sb, 0x38) != ext4Magic {
 		return nil, fmt.Errorf("not ext4")
-	}
-	if err := volimg.CheckExt4Features(sb); err != nil {
-		return nil, err
 	}
 	logBS := le32(sb, 0x18)
 	if logBS > 6 {

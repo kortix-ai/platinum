@@ -2116,6 +2116,9 @@ func (m *Mount) commitEpochFinish(ctx context.Context, e *epoch, fin *commitFini
 		}
 	}()
 	base := m.ls.Load().base
+	if !e.carrier {
+		m.noteExt4Features(e, view{ls: &layerSet{frozen: []*epoch{e}, base: base}, br: commitReader{m}}, st.MountID)
+	}
 	if e.crash && e.rp() == nil && m.d.cfg.Journal != nil {
 		enterStage(ctx, "replay")
 		// The replay becomes part of the base once this commit lands. A VM

@@ -387,3 +387,50 @@ dbTest('p50 < 50 ms and p95 < 200 ms on a volume with 10,000 commits, mounts far
   // At most 1,000 commits are counted per mount; every 10th is a merge of another mount's side commit.
   expect(behind).toEqual([0, 1000, 1000]);
 }, 120_000);
+
+dbTest('a writer reporting ext4 features the host does not read: health names them, a repeat adds nothing, another host is refused, off again clears', async () => {
+  await beat();
+  const { recordExt4Features } = await import('./ext4Features');
+  const { newReplicaId } = await import('./nodeReplicas');
+  const v = await volume();
+  gw.set(v.id, { lock: { held: false } });
+  const m = await addMount(v.id, { mountedCommitId: v.head });
+  const events = async () => (await pg`SELECT severity, context FROM host_events WHERE kind = 'vol_ext4_features' AND context->>'volumeId' = ${v.id} ORDER BY ts`) as any[];
+  try {
+    expect(await recordExt4Features(hostId, m, { features: ['bogus'] })).toBe('bad');
+    expect(await recordExt4Features(deadHostId, m, { features: ['fast_commit'] })).toBe('denied');
+    expect(await events()).toEqual([]);
+
+    // The three the index does not read: the volume is still ok, with a notice.
+    expect(await recordExt4Features(hostId, m, { features: ['casefold', 'inline_data', 'encrypt'] })).toBe('ok');
+    let h = (await health(v.id)).body;
+    expect(h.status).toBe('ok');
+    expect(h.reasons.map((r: any) => [r.code, r.severity])).toEqual([['ext4_index_partial', 'notice']]);
+    expect(h.reasons[0].message).toContain('inline_data, encrypt, casefold on');
+    expect(h.reasons[0].ref).toMatchObject({ mount_id: m, host_id: hostId });
+    expect(await recordExt4Features(hostId, m, { features: ['inline_data', 'encrypt', 'casefold'] })).toBe('ok');
+    expect((await events()).length).toBe(1);
+
+    // fast_commit: the replay refuses it, so the volume is degraded and says what to do.
+    expect(await recordExt4Features(hostId, m, { features: ['fast_commit'] })).toBe('ok');
+    h = (await health(v.id)).body;
+    expect(h).toMatchObject({ status: 'degraded', reason: 'ext4_fast_commit_unsaveable' });
+    expect(h.reasons[0].message).toContain('tune2fs -O ^fast_commit');
+
+    // A node replica reports for its host only.
+    const r = newReplicaId();
+    await pg`INSERT INTO volume_node_replicas (id, volume_id, org_id, host_id, epoch, state) VALUES (${r}, ${v.id}, ${orgId}, ${hostId}, 1, 'open')`;
+    expect(await recordExt4Features(deadHostId, r, { features: [] })).toBe('denied');
+
+    // Turned off again: one more row, and nothing to say.
+    expect(await recordExt4Features(hostId, r, { features: [] })).toBe('ok');
+    h = (await health(v.id)).body;
+    expect(h).toMatchObject({ status: 'ok', reasons: [] });
+    expect((await events()).map((e) => [e.severity, e.context.features])).toEqual([
+      ['warn', ['inline_data', 'encrypt', 'casefold']], ['warn', ['fast_commit']], ['info', []],
+    ]);
+  } finally {
+    await pg`DELETE FROM host_events WHERE kind = 'vol_ext4_features' AND context->>'volumeId' = ${v.id}`;
+    await pg`DELETE FROM volume_node_replicas WHERE volume_id = ${v.id}`;
+  }
+});
