@@ -12,20 +12,71 @@
 // /v1/auth/orgs/members/invite {email: attacker, role: admin} and take the org.
 //
 // Better Auth's own routes already refuse a preview Origin (sandboxOrigins.ts,
-// M4). This is the same rule for /v1: a state-changing request whose Origin
-// (or, as browsers fall back, Referer) is a sandbox preview is refused before
-// authentication. No legitimate caller is lost:
-// - server-side code in a sandbox sends no Origin;
-// - a browser cannot add an Authorization header cross-origin without a
-//   preflight, which the API never grants a preview (dashboardOrigins.ts).
+// M4). This is the same rule for /v1, in three layers:
+//
+// 1. A state-changing request whose Origin (or, as browsers fall back,
+//    Referer) is a sandbox preview is refused, whatever credential it carries.
+// 2. A cookie-authenticated one with `Origin: null` is refused. A preview page
+//    gets an opaque origin for free (`referrerPolicy: 'no-referrer'`, a
+//    sandboxed iframe, a data: URL) while the browser still decides the
+//    cookie on the real, same-site initiator, so a denylist of preview hosts
+//    alone was bypassed by one fetch option.
+// 3. A cookie-authenticated one the browser itself marks `Sec-Fetch-Site:
+//    same-site` or `cross-site` is refused unless its Origin is a configured
+//    first-party origin. The dashboard reaches /v1 through its own origin's
+//    rewrite (apps/web/lib/api-proxy.ts), which the browser marks
+//    `same-origin`, so it never meets this rule.
+//
+// No legitimate caller is lost:
+// - server-side code (a sandbox, the web app's SSR, the CLI, the SDK) sends no
+//   Origin and no Sec-Fetch-Site;
+// - a bearer cannot be added cross-origin without a preflight the API never
+//   grants a preview (dashboardOrigins.ts), so a request carrying one is not a
+//   ridden cookie.
 // The lasting fix is serving previews from their own registrable domain.
 
+import { dashboardOrigins } from '../dashboardOrigins';
+import { baseTrustedOrigins, configuredTrustedOrigins } from '../publicUrl';
 import { isSandboxPreviewUrl } from './sandboxOrigins';
 
 const SAFE_METHODS = new Set(['GET', 'HEAD', 'OPTIONS']);
 
+/** The configured first-party browser origins (exact strings, no wildcards, no preview). */
+export function firstPartyOrigins(env: NodeJS.ProcessEnv = process.env): string[] {
+  const base = baseTrustedOrigins(env);
+  return [...base, ...configuredTrustedOrigins(base), ...dashboardOrigins()]
+    .filter((o) => o && !o.includes('*') && !o.includes('?') && !isSandboxPreviewUrl(o, env));
+}
+
 /** True when this request is a state change sent from a sandbox preview page. */
-export function isPreviewCsrf(method: string, headers: Headers, env: NodeJS.ProcessEnv = process.env): boolean {
+export function isPreviewCsrf(
+  method: string,
+  headers: Headers,
+  env: NodeJS.ProcessEnv = process.env,
+  firstParty: () => readonly string[] = () => firstPartyOrigins(env),
+): boolean {
   if (SAFE_METHODS.has(method.toUpperCase())) return false;
-  return isSandboxPreviewUrl(headers.get('origin') || headers.get('referer'), env);
+  const origin = headers.get('origin');
+  if (isSandboxPreviewUrl(origin || headers.get('referer'), env)) return true;
+  // Past here only a ridden session cookie is at stake.
+  if (headers.get('authorization') || !headers.get('cookie')) return false;
+  if (origin?.trim().toLowerCase() === 'null') return true;
+  if (origin && firstParty().includes(origin)) return false;
+  const site = headers.get('sec-fetch-site')?.trim().toLowerCase();
+  return site === 'same-site' || site === 'cross-site';
+}
+
+/**
+ * The terminal WebSocket upgrade, cookie-authenticated, from a page that is a
+ * sandbox preview or has an opaque origin. A WebSocket is outside CORS and the
+ * upgrade runs before the /v1 middleware (server.ts), so without this a
+ * preview page could open `wss://api…/v1/sandboxes/<id>/terminal` with the
+ * visitor's session and drive a root shell.
+ */
+export function isPreviewTerminalHijack(headers: Headers, env: NodeJS.ProcessEnv = process.env): boolean {
+  if (headers.get('authorization') || !headers.get('cookie')) return false;
+  const origin = headers.get('origin');
+  if (origin === null) return false;               // not a browser
+  if (origin.trim().toLowerCase() === 'null') return true;
+  return isSandboxPreviewUrl(origin, env);
 }

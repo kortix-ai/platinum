@@ -77,6 +77,36 @@ var cellS3KeyValuedParams = []string{"prefix", "start-after", "marker", "key-mar
 // one key or many — KV blob sweeps, facet deletes and LTX/node-log GC all send
 // it, and refusing it made every native R2 delete throw "removed 0 of N keys"
 // (measured on dev, 2026-10-19) while the GC paths left garbage behind.
+// cellS3AllowedQuery is every query parameter the gateway forwards: what an
+// object get/put/list/delete and a multipart upload need (celld's object_store
+// client, and any S3 SDK doing the same operations: `x-id` is the AWS SDK v3's
+// operation tag, `response-*` the standard GET overrides). Everything else is a
+// sub-resource nobody has reasoned about here, and several are dangerous on a
+// bucket every org shares: `?acl` (make an object public), `?retention` and
+// `?legal-hold` (lock an object against deletion), `?tagging`, and on GET the
+// bucket's `?policy`, `?acl`, `?lifecycle`, `?cors`. Refused before anything is
+// forwarded.
+var cellS3AllowedQuery = map[string]bool{
+	"list-type": true, "prefix": true, "delimiter": true, "continuation-token": true,
+	"start-after": true, "max-keys": true, "encoding-type": true, "fetch-owner": true,
+	"marker": true, "key-marker": true, "upload-id-marker": true, "max-uploads": true,
+	"uploads": true, "uploadId": true, "partNumber": true, "part-number-marker": true, "max-parts": true,
+	"versionId": true, "delete": true, "x-id": true,
+	"response-content-type": true, "response-content-disposition": true, "response-content-encoding": true,
+	"response-content-language": true, "response-cache-control": true, "response-expires": true,
+}
+
+// cellS3QueryAllowed names the first query parameter the gateway does not
+// forward, or "" when every one is allowed.
+func cellS3QueryAllowed(q url.Values) string {
+	for name := range q {
+		if !cellS3AllowedQuery[name] {
+			return name
+		}
+	}
+	return ""
+}
+
 func cellS3OperationAllowed(r *http.Request, key string) (bool, string) {
 	q := r.URL.Query()
 	switch r.Method {
@@ -272,6 +302,11 @@ func (g *cellS3Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		// The guest is handed exactly one bucket name. Naming another is either
 		// a misconfiguration or a probe, and both get the same answer as an
 		// unknown key would.
+		s3GatewayError(w, http.StatusForbidden, "AccessDenied", "access denied")
+		return
+	}
+	if name := cellS3QueryAllowed(r.URL.Query()); name != "" {
+		log.Printf("[cell-s3] refused %s %s for sandbox %s: query parameter %q is not forwarded", r.Method, key, id.SandboxID, name)
 		s3GatewayError(w, http.StatusForbidden, "AccessDenied", "access denied")
 		return
 	}

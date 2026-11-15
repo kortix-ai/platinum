@@ -25,6 +25,20 @@ export function extractPreviewToken(headers: Headers, url: URL): string | null {
     ?? headers.get('x-daytona-preview-token');
 }
 
+const B64U = /^[A-Za-z0-9_-]+$/;
+const B64U_ALPHABET = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_';
+
+/** One spelling per byte string: what the CP mints (hmac.ts) and nothing else. */
+export function isCanonicalB64u(v: string): boolean {
+  if (!B64U.test(v) || v.length % 4 === 1) return false;
+  // The last character's unused low bits must be zero (2 chars → 4 spare bits, 3 chars → 2).
+  const rem = v.length % 4;
+  if (rem === 0) return true;
+  const last = B64U_ALPHABET.indexOf(v[v.length - 1]!);
+  const spare = rem === 2 ? 0b1111 : 0b11;
+  return (last & spare) === 0;
+}
+
 // The one HMAC verifier for preview tokens. The edge runs it on every private
 // preview request; the CP runs it too, before it answers a private port's
 // WebSocket upgrade, so a missing or bad token is a clean 404 instead of a 101
@@ -37,6 +51,12 @@ export async function verifyPreviewToken(
 ): Promise<boolean> {
   const parts = token.split('.');
   if (parts.length !== 2) return false;
+  // Canonical base64url only: the alphabet, no padding, no whitespace, and
+  // nothing left in the unused low bits of the last character. Revocation is
+  // an exact-string match on the token (server.ts, previewRevocation.ts), and
+  // atob() also accepts `+`, `/`, `=`, spaces and non-zero trailing bits, so
+  // one token had many spellings and a revoked one came back by re-spelling it.
+  if (!parts.every(isCanonicalB64u)) return false;
   const fromB64u = (v: string) => {
     v = v.replace(/-/g, '+').replace(/_/g, '/'); while (v.length % 4) v += '=';
     const raw = atob(v); const u = new Uint8Array(raw.length);

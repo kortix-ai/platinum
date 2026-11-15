@@ -154,3 +154,29 @@ describe('an expired invite does not block a re-invite', () => {
     expect(r.status).toBe(200);
   });
 });
+
+describe('revoking an invite does not refill the mail budget', () => {
+  dbTest('invite -> revoke -> re-invite to one address stops at the per-org mailbox budget', async () => {
+    const { INVITE_SEND_LIMITS } = await import('./invites');
+    const o = await org();
+    const owner = await user();
+    await pg`INSERT INTO bauth_member (id, organization_id, user_id, role, created_at)
+             VALUES (${uniq('mem')}, ${o}, ${owner.id}, 'owner', now())`;
+    const as = { orgId: o, userId: owner.id, orgRole: 'owner' as const };
+    const email = `${uniq('bomb')}@example.test`;
+    for (let i = 0; i < INVITE_SEND_LIMITS.orgMailbox.burst; i++) {
+      const r = await post(as, '/orgs/members/invite', { email });
+      expect(r.status).toBe(200);
+      const { id, deduped } = await r.json() as any;
+      expect(deduped).toBeUndefined();
+      const del = await appAs(as).request(`/v1/auth/orgs/invites/${id}`, { method: 'DELETE' });
+      expect(del.status).toBeLessThan(300);
+    }
+    const r = await post(as, '/orgs/members/invite', { email });
+    expect(r.status).toBe(429);
+    expect(((await r.json()) as any).code).toBe('invite_rate_limited');
+    expect(Number(r.headers.get('retry-after'))).toBeGreaterThan(0);
+    // nothing was written for the refused one
+    expect((await pg`SELECT count(*)::int AS n FROM bauth_invitation WHERE organization_id = ${o}`)[0].n).toBe(0);
+  });
+});
