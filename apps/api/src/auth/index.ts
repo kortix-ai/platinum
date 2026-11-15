@@ -60,6 +60,7 @@ import * as schema from './schema';
 import { surfaceInfrastructureFailures } from './dbAdapterInfra';
 import { oauthClientPrivileges } from './oauthClientPrivileges';
 import { sandboxCallbackField, trustedOriginsFor } from './sandboxOrigins';
+import { authLogger } from './logger';
 
 // Thrown by the signup gate as an APIError, not a plain Error: better-auth
 // replaces a plain Error from a user.create hook with a bare "Failed to create
@@ -369,6 +370,10 @@ export const AUTH_DISABLED_PATHS = ['/verify-password'];
 export const auth = betterAuth({
   baseURL: BASE_URL,
   secret: SECRET,
+  // Its messages carry caller-sent URLs (the origin check logs any untrusted
+  // callbackURL verbatim, up to the 1 MiB body cap, newlines included): warn
+  // and error only, scrubbed and clipped, extra arguments dropped (auth/logger.ts).
+  logger: authLogger,
   // POST /verify-password answers "is this the session user's password" with
   // nothing limiting it: an unthrottled password oracle for anyone holding a
   // session or bearer token. Nothing calls it (apps/web, packages, verify), so
