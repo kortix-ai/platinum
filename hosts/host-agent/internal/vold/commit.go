@@ -46,10 +46,11 @@ type CommitOpts struct {
 	// flight (cutAhead). The try that answers it commits up to that epoch
 	// and freezes nothing of its own (commitAhead).
 	ahead *epoch
-	// cutAny: the try needs an epoch cut now even if the guest left only
-	// bookkeeping (thaw noise) on the device: a crash epoch below waits
-	// for one to carry its writes (unreplayable.go).
-	cutAny bool
+	// wantFrozen: a crash epoch below, whose journal cannot be replayed,
+	// waits for a frozen cut to carry its writes (unreplayable.go). The try
+	// of a running guest takes no crash cut in its place, and cuts even
+	// when the freeze left only bookkeeping (thaw noise) on the device.
+	wantFrozen bool
 }
 
 // commandIDsMax is the most commands one submit names (the control plane
@@ -578,7 +579,7 @@ func (m *Mount) freezeSwitch(ctx context.Context, o CommitOpts) (*epoch, time.Du
 		// The guest unmounted the filesystem: everything it did is on the
 		// device.
 		cut := time.Now().UnixNano()
-		if m.activeClean(!o.cutAny) {
+		if m.activeClean(!o.wantFrozen) {
 			m.cleanCut.Store(cut)
 			return nil, 0, nil
 		}
@@ -601,7 +602,7 @@ func (m *Mount) freezeSwitch(ctx context.Context, o CommitOpts) (*epoch, time.Du
 	// decides, and a guest writing hard (or not answering) is exactly the
 	// one whose save must not wait on it.
 	cut, age, rpo := m.rpoBudget(o)
-	if rpo && age >= cut {
+	if rpo && age >= cut && !o.wantFrozen {
 		return m.rpoCrashCut(errNoFreeze(fmt.Sprintf("unsaved for %s, past the RPO's cut deadline of %s", age.Round(time.Second), cut)))
 	}
 	g := m.guest()
@@ -645,7 +646,7 @@ func (m *Mount) freezeSwitch(ctx context.Context, o CommitOpts) (*epoch, time.Du
 			// A sync that ran out of time is the guest writing faster than
 			// its device takes it: a freeze now would write all of that back
 			// with the guest's writers held, and outrun its own deadline.
-			if isTimeout(serr) && rpo {
+			if isTimeout(serr) && rpo && !o.wantFrozen {
 				// Under a bounded RPO a guest that cannot sync in time is
 				// saved from the host side at once: it is writing hard, and
 				// every retry of the sync would only cost more of the bound.
@@ -684,7 +685,7 @@ func (m *Mount) freezeSwitch(ctx context.Context, o CommitOpts) (*epoch, time.Du
 					Msg: "the guest's own sync timed out (it writes faster than its device takes it), so the volume is not frozen for this sync: " + serr.Error()}
 			}
 			log.Printf("[vold] %s guest sync: %v; freezing without it", m.key(), serr)
-		} else if m.activeClean(true) && !o.cutAny {
+		} else if m.activeClean(true) && !o.wantFrozen {
 			m.guestBack("synced")
 			m.deferSince = time.Time{}
 			m.putOff.Store(nil)
@@ -723,7 +724,7 @@ func (m *Mount) freezeSwitch(ctx context.Context, o CommitOpts) (*epoch, time.Du
 	tFrozen := time.Since(t0)
 	var e *epoch
 	var err error
-	if !m.activeClean(!o.cutAny) {
+	if !m.activeClean(!o.wantFrozen) {
 		if e, err = m.switchEpoch(false); e != nil {
 			e.cut = t0.UnixNano()
 		}
@@ -776,6 +777,10 @@ func (m *Mount) noFreeze(err error) (*epoch, time.Duration, error) {
 // Any other commit (an explicit one, a drive sync, which must hold the
 // guest's page cache) keeps the older run of failures.
 func (m *Mount) noFreezeFor(o CommitOpts, err error) (*epoch, time.Duration, error) {
+	if o.wantFrozen {
+		// Another crash cut would only meet the same journal.
+		return nil, 0, fmt.Errorf("%w: a frozen save must carry an earlier crash-consistent one, and the guest did not freeze: %w", ErrJournalUnreplayable, err)
+	}
 	_, _, rpo := m.rpoBudget(o)
 	return m.noFreezeAs(err, false, rpo)
 }
@@ -1402,7 +1407,7 @@ func (m *Mount) runCommit(ctx context.Context, o CommitOpts) (res CommitResult, 
 		if m.closed.Load() && m.activeClean(true) {
 			return res, m.unreplayableFinal(err)
 		}
-		stuck, o.cutAny = err, true
+		stuck, o.wantFrozen = err, true
 	case !treeTooLarge(err) || !o.syncsGuest() && m.activeClean(true):
 		return res, err
 	default:
@@ -1417,7 +1422,7 @@ func (m *Mount) runCommit(ctx context.Context, o CommitOpts) (res CommitResult, 
 	// freezeSwitch writes it back.
 	// A clean device may still owe a removed copy (carrierWanted): only a
 	// guest sync or freeze can say it is clean as of now.
-	if !o.syncsGuest() && !o.cutAny && m.activeClean(true) && !m.carrierWanted(time.Now().UnixNano()) {
+	if !o.syncsGuest() && !o.wantFrozen && m.activeClean(true) && !m.carrierWanted(time.Now().UnixNano()) {
 		return res, stuck
 	}
 	t0 := time.Now()
@@ -2172,14 +2177,7 @@ func (m *Mount) commitEpochFinish(ctx context.Context, e *epoch, fin *commitFini
 		}
 		if rerr := safely(func() error { return m.d.cfg.Journal.Replay(ctx, sc, m.d.cfg.Helper) }); rerr != nil {
 			sc.Remove()
-			if unreplayable(rerr) && ctx.Err() == nil {
-				// Final for this image: kept as the epoch's answer, and
-				// an epoch cut after it commits its writes instead
-				// (drainFrozen). The error leads with its code.
-				e.unreplayable.Store(&rerr)
-				return failIntent(rerr)
-			}
-			return failIntent(fmt.Errorf("journal replay: %w", rerr))
+			return failIntent(m.replayFailed(e, rerr))
 		}
 		if e.live.Load() && sc.Len() > 0 {
 			n, serr := m.shieldReplay(ctx, e, sc, pv)

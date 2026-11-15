@@ -193,6 +193,9 @@ type Daemon struct {
 
 	// retiring: the retireUnrecovered goroutines.
 	retiring sync.WaitGroup
+	// unreplay: the final journal replay verdicts of this host's volumes
+	// (unreplayable.go).
+	unreplay unreplayState
 
 	driveLogQs sync.Map // mountId -> *driveLogQueue (drivelog.go)
 

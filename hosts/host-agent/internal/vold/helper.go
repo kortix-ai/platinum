@@ -31,9 +31,9 @@ var ErrReplayTooLarge = &CodedError{Code: "commit_failed", Msg: "the journal rep
 const JournalUnreplayableCode = "journal_unreplayable"
 
 // ErrJournalUnreplayable is what a JournalReplayer wraps a failure in that
-// no retry of the same image changes (the helper's own refusal of the
-// journal, or a replay larger than MaxReplayBytes). Anything else (I/O,
-// a timeout, a helper that did not start or died) is retried as before.
+// is the helper's own statement that the image cannot be replayed, or a
+// replay larger than MaxReplayBytes (ReplayVerdict). Anything else is
+// retried as before.
 var ErrJournalUnreplayable = coded(JournalUnreplayableCode, "the journal of a crash-consistent save cannot be replayed")
 
 // unreplayable reports a commit that failed on such a replay.

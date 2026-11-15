@@ -430,6 +430,9 @@ type Mount struct {
 	// replay can make clean, with no later epoch to carry it
 	// (dropUnreplayable). It ends failed, with that code.
 	journalLost atomic.Bool
+	// unreplayAlerted, replayFaultAlerted: the alerts of a set-aside crash
+	// epoch and of a replay that fails on the host's side, once per mount.
+	unreplayAlerted, replayFaultAlerted atomic.Bool
 
 	ra   readahead
 	meta metaState
