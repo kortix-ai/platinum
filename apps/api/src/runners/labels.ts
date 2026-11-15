@@ -72,10 +72,12 @@ export type SpecLimits = { maxCpu: number; maxRamMb: number; maxDiskGb: number }
 /**
  * Why a label's jobs cannot get a machine for this org, or null. Platinum
  * hosts are x64 only, so arm64 labels wait rather than land on x64; a size
- * past the org's per-sandbox caps waits too.
+ * past the org's per-sandbox caps waits too, and so does an image whose
+ * runner template is not built on this deployment (`templateReady` false).
  */
-export function unavailable(l: Label, limits: SpecLimits): string | null {
+export function unavailable(l: Label, limits: SpecLimits, templateReady = true): string | null {
   if (l.arch === 'arm64') return 'no arm64 machines: the job stays queued';
+  if (!templateReady) return `no ${l.os} runner template is built on this deployment: the job stays queued`;
   if (l.size.vcpu > limits.maxCpu) return `${l.vcpu} vCPU is over this org's ${limits.maxCpu} vCPU per-machine limit: the job stays queued`;
   if (l.size.ramMb > limits.maxRamMb) return `${l.size.ramMb / 1024} GB of memory is over this org's ${Math.floor(limits.maxRamMb / 1024)} GB per-machine limit: the job stays queued`;
   if (l.size.diskGb > limits.maxDiskGb) return `${l.size.diskGb} GB of disk is over this org's ${limits.maxDiskGb} GB per-machine limit: the job stays queued`;
@@ -83,8 +85,8 @@ export function unavailable(l: Label, limits: SpecLimits): string | null {
 }
 
 /** The catalog row GET /v1/runners/labels answers with. */
-export function catalogEntry(l: Label, limits: SpecLimits) {
-  const reason = unavailable(l, limits);
+export function catalogEntry(l: Label, limits: SpecLimits, templateReady = true) {
+  const reason = unavailable(l, limits, templateReady);
   return {
     label: l.label, vcpu: l.vcpu, memory_gb: l.size.ramMb / 1024, disk_gb: freeDiskGb(l.vcpu),
     os: l.os, arch: l.arch,
