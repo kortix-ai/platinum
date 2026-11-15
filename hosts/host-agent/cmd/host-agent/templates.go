@@ -634,7 +634,11 @@ func buildTemplateFromContext(ctx context.Context, templateID, name, contextS3Ke
 	sink := buildLogSink(templateID)
 	// Idle-class I/O: extracting a large build context (baked binaries) is heavy
 	// disk write that must not starve a co-resident guest boot (lowPrioBuildCommand).
-	if out, err := runLowPrioBuildTemplate(templateID, sink, lowPrioBuildCommand("tar", "-xzf", tarPath, "-C", ctxDir)); err != nil {
+	// The gunzip runs here, capped at the org's template size (decompresscap.go),
+	// and feeds tar's stdin: one pass, as `tar -xzf` was, but never past the cap.
+	if out, err := extractContextCapped(tarPath, ctxDir, contextInflateLimit(maxSizeMb), func(cmd *exec.Cmd) ([]byte, error) {
+		return runLowPrioBuildTemplate(templateID, sink, cmd)
+	}); err != nil {
 		return string(out), fmt.Errorf("extract build context: %w: %s", err, out)
 	}
 
