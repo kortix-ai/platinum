@@ -51,6 +51,7 @@ import { hosts as hostsT } from './db/schema';
 import { isPlatformSetCookie, stripPlatformCookies } from '../../edge/src/platformCookies';
 import { previewTokenSecret } from './hmac';
 import { edgeListenPort } from './edgePort';
+import { clientIp, rateAllow, rateIpKey, rateRefund } from './rateLimit';
 
 // Hostname suffix the gateway responds to. Set PT_SBX_DOMAIN=sbx.your.dom.
 // Anything not ending with this suffix falls through to the normal API.
@@ -157,11 +158,15 @@ function edgeHostForApp(route: RouteRow): string {
 // same 1 s cache as sandbox routes; the app's fixed port overrides exposedPorts
 // so the edge forwards to the right in-guest port regardless of what the VM
 // registered. Returns null when the app/slug is unknown or has no live VM yet.
-async function lookupAppRoute(slug: string): Promise<RouteRow | null> {
-  const now = Date.now();
+async function lookupAppRoute(slug: string, missKey?: string): Promise<RouteRow | null> {
   const key = 'app:' + slug;
   const c = routeCache.get(key);
-  if (c && c.until > now) return c.row;
+  if (c && c.until > Date.now()) return c.row;
+  return budgetedRouteQuery(key, missKey, () => queryAppRoute(slug, key, c));
+}
+
+async function queryAppRoute(slug: string, key: string, c: RouteCacheEntry | undefined): Promise<RouteQueryResult> {
+  const now = Date.now();
   // LIMIT 2, not 1, so an ambiguous slug is DETECTABLE rather than silently
   // resolved. `apps` is unique on (org_id, slug) — per-org, not global (see
   // apps/schema.ts `apps_org_slug_uniq`) — but this hostname carries no org, so
@@ -203,7 +208,7 @@ async function lookupAppRoute(slug: string): Promise<RouteRow | null> {
   } catch (e) {
     // Same last-known-good fallback as sandbox routes: an app URL is the
     // public face of a customer's deployment, and a DB stall must not 500 it.
-    return serveStaleRoute(key, c, e);
+    return { row: serveStaleRoute(key, c, e), miss: false };
   }
   // `s.deleted_at IS NULL` is part of the JOIN, not an afterthought: only a
   // claimant that can actually SERVE counts as a claimant. Without it, an org
@@ -216,7 +221,7 @@ async function lookupAppRoute(slug: string): Promise<RouteRow | null> {
   if (rows.length > 1 && (rows[0] as any).app_org_id !== (rows[1] as any).app_org_id) {
     console.error(`[app-route] REFUSING ambiguous slug ${JSON.stringify(slug)} — claimed by multiple orgs; routing nowhere until it is resolved`);
     cacheRoute(key, { row: null, until: now + ROUTE_CACHE_TTL_MS });
-    return null;
+    return { row: null, miss: false };
   }
   const r = rows[0] as any;
   const row: RouteRow | null = r ? {
@@ -232,7 +237,7 @@ async function lookupAppRoute(slug: string): Promise<RouteRow | null> {
     autoResume: r.auto_resume !== false,
   } : null;
   cacheRoute(key, { row, until: now + ROUTE_CACHE_TTL_MS });
-  return row;
+  return { row, miss: !r };
 }
 
 // True when the Host header is a proxied host — either a sandbox preview URL
@@ -256,7 +261,8 @@ type RouteRow = {
   // stopped? Forwarded in the route hint; the CP's /resume enforces it too.
   autoResume: boolean;
 };
-const routeCache = new Map<string, { row: RouteRow | null; until: number }>();
+type RouteCacheEntry = { row: RouteRow | null; until: number };
+const routeCache = new Map<string, RouteCacheEntry>();
 export const ROUTE_CACHE_TTL_MS = 1000;
 
 // What users get from each host edge (edgeFailureWatch.ts, kortix-ai/platinum#3249).
@@ -284,7 +290,7 @@ const edgeFailureWatch = makeEdgeFailureWatch({
   },
 });
 export const ROUTE_CACHE_MAX_ENTRIES = 50_000;
-function cacheRoute(key: string, value: { row: RouteRow | null; until: number }): void {
+function cacheRoute(key: string, value: RouteCacheEntry): void {
   routeCache.delete(key);
   routeCache.set(key, value);
   while (routeCache.size > ROUTE_CACHE_MAX_ENTRIES) {
@@ -330,7 +336,7 @@ export class RouteUnavailableError extends Error {}
  */
 export function serveStaleRoute(
   key: string,
-  cached: { row: RouteRow | null; until: number } | undefined,
+  cached: RouteCacheEntry | undefined,
   err: unknown,
 ): RouteRow | null {
   const ageMs = cached ? Date.now() - (cached.until - ROUTE_CACHE_TTL_MS) : Infinity;
@@ -351,7 +357,7 @@ export function serveStaleRoute(
  * their working sandbox was gone.
  */
 function routeUnavailable(err: unknown): Response {
-  console.error(`[proxy] route lookup unavailable: ${(err as any)?.message ?? err}`);
+  if (!(err instanceof PreviewLookupBusy)) console.error(`[proxy] route lookup unavailable: ${(err as any)?.message ?? err}`);
   return new Response(`<!doctype html><meta charset=utf-8><title>503</title>
 <body style="font-family:ui-monospace,monospace;background:#0a0a0a;color:#999;padding:40px">
   <h1 style="color:#fff">503</h1>
@@ -375,11 +381,83 @@ export function isSandboxShortId(shortId: string): boolean {
   return SANDBOX_SHORT_ID.test(shortId);
 }
 
-async function lookupRoute(shortId: string, opts: { fresh?: boolean } = {}): Promise<RouteRow | null> {
+/**
+ * Not-found lookups one client address may cost the database. Preview hosts
+ * take no credential, the pre-auth gate skips them, and server.ts answers them
+ * before Hono's in-flight cap, so a fresh random ULID per request was a SELECT
+ * on the request pool per request (its 1 s miss cache never hit). A lookup
+ * that finds a sandbox (or an app) costs nothing; one that finds none keeps
+ * its token. With the bucket empty the same 404 is answered without a query.
+ */
+export const PREVIEW_MISS_RATE_PER_S = 10;
+export const PREVIEW_MISS_BURST = 50;
+/** The bucket a preview request's not-found lookups are charged to. */
+export function previewMissKey(headers: Headers): string {
+  return 'preview-miss:' + rateIpKey(clientIp(headers));
+}
+
+/**
+ * Out of budget only because the client's own lookups are still running: 503
+ * route-lookup-unavailable (retry), never "no such sandbox", which would tell a
+ * client fanning out over many live sandboxes during a slow database that they
+ * are gone.
+ */
+class PreviewLookupBusy extends RouteUnavailableError {}
+
+type RouteQueryResult = { row: RouteRow | null; miss: boolean };
+/** The route query running for a cache key: concurrent requests for one id share it. */
+const routeQueries = new Map<string, Promise<RouteRow | null>>();
+/** Budget tokens held by queries still running, per budget key. */
+const missTokensHeld = new Map<string, number>();
+
+/**
+ * Run a route query on a cache miss. Concurrent misses on one key share one
+ * query and never touch a budget. Otherwise, with `missKey`, the query takes a
+ * token up front (so a burst of concurrent misses is bounded by the bucket, not
+ * by how many arrive before the first answer) and gives it back unless the
+ * query found nothing. A client fetching a page of a live, uncached preview
+ * runs one query and keeps its whole budget.
+ */
+function budgetedRouteQuery(key: string, missKey: string | undefined, query: () => Promise<RouteQueryResult>): Promise<RouteRow | null> {
+  const running = routeQueries.get(key);
+  if (running) return running;
+  if (missKey !== undefined) {
+    if (!rateAllow(missKey, PREVIEW_MISS_RATE_PER_S, PREVIEW_MISS_BURST)) {
+      if (missTokensHeld.has(missKey)) return Promise.reject(new PreviewLookupBusy('this client\'s route lookups are in flight'));
+      return Promise.resolve(null);
+    }
+    missTokensHeld.set(missKey, (missTokensHeld.get(missKey) ?? 0) + 1);
+  }
+  const p = (async () => {
+    let miss = false;
+    try {
+      const r = await query();
+      miss = r.miss;
+      return r.row;
+    } finally {
+      routeQueries.delete(key);
+      if (missKey !== undefined) {
+        if (!miss) rateRefund(missKey, PREVIEW_MISS_BURST);
+        const held = (missTokensHeld.get(missKey) ?? 1) - 1;
+        if (held > 0) missTokensHeld.set(missKey, held); else missTokensHeld.delete(missKey);
+      }
+    }
+  })();
+  routeQueries.set(key, p);
+  return p;
+}
+
+async function lookupRoute(shortId: string, opts: { fresh?: boolean; missKey?: string } = {}): Promise<RouteRow | null> {
   if (!isSandboxShortId(shortId)) return null;
-  const now = Date.now();
   const c = routeCache.get(shortId);
-  if (c && c.until > now && !opts.fresh) return c.row;
+  if (c && c.until > Date.now() && !opts.fresh) return c.row;
+  // Fresh (tlsAsk's issuance check): its own query, never one already running.
+  if (opts.fresh) return (await queryRoute(shortId, c)).row;
+  return budgetedRouteQuery(shortId, opts.missKey, () => queryRoute(shortId, c));
+}
+
+async function queryRoute(shortId: string, c: RouteCacheEntry | undefined): Promise<RouteQueryResult> {
+  const now = Date.now();
 
   // Raw SQL — one query, joins a nullable FK, drizzle inference would just
   // add noise. Pull everything the host edge needs so we can hint-forward
@@ -406,7 +484,7 @@ async function lookupRoute(shortId: string, opts: { fresh?: boolean } = {}): Pro
        LIMIT 1
     `;
   } catch (e) {
-    return serveStaleRoute(shortId, c, e);
+    return { row: serveStaleRoute(shortId, c, e), miss: false };
   }
   const r = rows[0] as any;
   const row: RouteRow | null = r ? {
@@ -421,7 +499,7 @@ async function lookupRoute(shortId: string, opts: { fresh?: boolean } = {}): Pro
     autoResume: r.auto_resume !== false,
   } : null;
   cacheRoute(shortId, { row, until: now + ROUTE_CACHE_TTL_MS });
-  return row;
+  return { row, miss: !r };
 }
 
 /**
@@ -642,7 +720,8 @@ export async function resolveSandboxWebSocketUpgrade(req: Request): Promise<
 
   let route: RouteRow | null;
   try {
-    route = appHost ? await lookupAppRoute(appHost.slug) : await lookupRoute(parsed!.shortId);
+    const missKey = previewMissKey(req.headers);
+    route = appHost ? await lookupAppRoute(appHost.slug, missKey) : await lookupRoute(parsed!.shortId, { missKey });
   } catch (e) {
     if (!(e instanceof RouteUnavailableError)) throw e;
     return { kind: 'response', response: routeUnavailable(e) };
@@ -959,7 +1038,8 @@ export async function proxySandboxRequest(req: Request, signal?: AbortSignal, su
 
   let route: RouteRow | null;
   try {
-    route = appHost ? await lookupAppRoute(appHost.slug) : await lookupRoute(parsed!.shortId);
+    const missKey = previewMissKey(req.headers);
+    route = appHost ? await lookupAppRoute(appHost.slug, missKey) : await lookupRoute(parsed!.shortId, { missKey });
   } catch (e) {
     if (!(e instanceof RouteUnavailableError)) throw e;
     return routeUnavailable(e);
