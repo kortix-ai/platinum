@@ -42,3 +42,25 @@ def runners_label_catalog(ctx):
     if code != 200 or not isinstance(b, dict) or not isinstance(b.get("repos"), list):
         raise Fail(f"GET /v1/runners/repos -> {code}: {str(b)[:200]}")
     ctx.metric("runners_configured", True)
+
+
+@check("runners.webhook_signature", "meta", kind="correctness", cost="light")
+def runners_webhook_signature(ctx):
+    """The runner App's webhook is public, so it reads nothing GitHub did not sign: an unsigned
+    or wrongly signed delivery is a 401 (or 503 runners_unconfigured where no secret is set),
+    and is never applied."""
+    body = b'{"action":"queued","installation":{"id":1}}'
+    for name, sig in (("unsigned", None), ("wrongly signed", "sha256=" + "0" * 64)):
+        h = {"X-GitHub-Event": "workflow_job", "X-GitHub-Delivery": f"giga-{name.replace(' ', '-')}"}
+        if sig:
+            h["X-Hub-Signature-256"] = sig
+        code, b, _ = ctx.req("POST", "/v1/runners/webhook/github", data=body, headers=h, retry_503=False)
+        if code == 503:
+            if not isinstance(b, dict) or b.get("code") != "runners_unconfigured":
+                raise Fail(f"{name} delivery -> 503 without runners_unconfigured: {str(b)[:200]}")
+            ctx.metric("runners_webhook_configured", False)
+            ctx.note("no webhook secret on this target: asserted the unconfigured contract")
+            return
+        if code != 401 or not isinstance(b, dict) or b.get("code") != "bad_signature":
+            raise Fail(f"{name} delivery -> {code}, want 401 bad_signature: {str(b)[:200]}")
+    ctx.metric("runners_webhook_configured", True)
