@@ -11,6 +11,7 @@ import dynamic from 'next/dynamic';
 import { useEffect, useRef, useState } from 'react';
 import { GROUNDS } from '@/lib/brand-kit';
 import { subscribeProgress } from './journey-store';
+import { fieldOpacity } from './journey/bands';
 import { prefersReducedMotion } from './motion';
 import WebGLOnly from './webgl-only';
 
@@ -18,11 +19,6 @@ const GrainGradient = dynamic(
   () => import('@paper-design/shaders-react').then((m) => m.GrainGradient),
   { ssr: false },
 );
-
-const smoothstep = (a: number, b: number, x: number) => {
-  const t = Math.min(1, Math.max(0, (x - a) / (b - a)));
-  return t * t * (3 - 2 * t);
-};
 
 export default function JourneyNoiseBg() {
   const ref = useRef<HTMLDivElement | null>(null);
@@ -34,10 +30,10 @@ export default function JourneyNoiseBg() {
     return subscribeProgress((p) => {
       // hide the backdrop while in the atom band; at full fade also drop it
       // from compositing entirely so the shader canvas stops costing GPU
-      const atom = smoothstep(0.45, 0.52, p) * (1 - smoothstep(0.64, 0.71, p));
+      const op = fieldOpacity(p);
       if (ref.current) {
-        ref.current.style.opacity = String(1 - atom);
-        ref.current.style.visibility = atom > 0.98 ? 'hidden' : 'visible';
+        ref.current.style.opacity = String(op);
+        ref.current.style.visibility = op < 0.02 ? 'hidden' : 'visible';
       }
     });
   }, []);

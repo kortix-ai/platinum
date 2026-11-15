@@ -145,7 +145,9 @@ promotions. `bash infra/scripts/web-deploy-status.sh <main|staging|prod>` proves
   `next/image` appears once (`app/cm/[id]/page.tsx`). No `images` config, no custom CDN: Vercel serves
   `public/` from its edge.
 - Brand files in `public/brand/` are **generated**, never hand-edited: `scripts/build-brand-assets.mjs` (logo
-  SVG/PNG via sharp, the zip) and `scripts/build-brand-wallpapers.mjs` (wallpapers from the landing shader).
+  SVG/PNG via sharp, the zip), `scripts/build-brand-wallpapers.mjs` (wallpapers from the landing shader) and
+  `scripts/build-brand-3d.mjs` (the 3D renders in `public/brand/3d/`: each journey line and the launch tower,
+  rendered through the landing's own scene code by `scripts/brand-3d/render.tsx`).
   Both rewrite `lib/brand-files.generated.ts`.
 - Optimise by hand before committing: SVG for flat art, palette PNG for flat raster, JPEG (mozjpeg, 4:4:4)
   for photos and grain. Show a small preview on the page and link the full file.
@@ -199,7 +201,7 @@ app/
 components/             shared React (pt-logo, brand-menu, selects, modals, tabs/)
 lib/                    pure TS (brand-kit.ts, site.ts, api-proxy.ts, …), testable without React
 public/                 static assets by feature; public/brand is generated
-scripts/                build-time generators (docs sync, brand assets, wallpapers)
+scripts/                build-time generators (docs sync, brand assets, wallpapers, 3D renders)
 test/                   bun tests (*.test.ts|mjs)
 ```
 

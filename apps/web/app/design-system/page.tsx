@@ -23,9 +23,13 @@ import { SNIPPETS, type Tab } from '../_landing/snippets';
 import {
   CODE_ROLES, GROUNDS, KIT_ZIP, LOGOS, LOGO_COLORS, SCALE_ROLES, VIOLET_FIELD, WALLPAPERS,
   TEXT_CONTRAST, hexOf, parseLandingTokens, parseMetal, textContrast,
+  RENDERS,
 } from '@/lib/brand-kit';
 import { BRAND_BYTES, BRAND_SVG } from '@/lib/brand-files.generated';
 import { Copy, LogoGrid, RangeDemo, SegDemo, TabsDemo, Toc } from './islands';
+import SceneViewer, { Scale, type ViewerChoice } from './scene-viewer';
+import FeatureArt, { HallmarkArt, NotFoundArt, UseCaseArt } from '../_landing/feature-art';
+import { LINES, SCENES, lineAt, sceneProgress } from '../_landing/journey/bands';
 
 export const metadata: Metadata = {
   title: 'Brand and design system',   // layout.tsx template: "Brand and design system — Platinum"
@@ -47,6 +51,7 @@ const SECTIONS = [
   { id: 'type', label: 'Type' },
   { id: 'surfaces', label: 'Surfaces' },
   { id: 'components', label: 'Components' },
+  { id: 'three-d', label: '3D' },
   { id: 'voice', label: 'Voice' },
 ];
 
@@ -81,6 +86,32 @@ function Spec({ name, classes, note, wide, stage = '', children }: {
     </div>
   );
 }
+
+// The voxel set, drawn by the same components as the landing (app/_landing/feature-art.tsx).
+const VOXELS: { name: string; where: string; art: React.ReactNode; wide?: boolean }[] = [
+  { name: 'Isolate', where: 'Features', art: <FeatureArt kind="isolate" /> },
+  { name: 'Pause', where: 'Features', art: <FeatureArt kind="pause" /> },
+  { name: 'Fork', where: 'Features', art: <FeatureArt kind="fork" /> },
+  { name: 'Boot', where: 'Features', art: <FeatureArt kind="migrate" /> },
+  { name: 'Scale', where: 'Features', art: <FeatureArt kind="scale" /> },
+  { name: 'Hallmark', where: 'Features', art: <HallmarkArt /> },
+  { name: 'Coding agents', where: 'Use cases', art: <UseCaseArt kind="agent" /> },
+  { name: 'Code interpreter', where: 'Use cases', art: <UseCaseArt kind="exec" /> },
+  { name: 'AI evaluations', where: 'Use cases', art: <UseCaseArt kind="evals" /> },
+  { name: 'Data analysis', where: 'Use cases', art: <UseCaseArt kind="data" /> },
+  { name: 'Deep research agents', where: 'Use cases', art: <UseCaseArt kind="research" /> },
+  { name: 'Vibe coding', where: 'Use cases', art: <UseCaseArt kind="preview" /> },
+  { name: '404', where: 'Not found', art: <NotFoundArt />, wide: true },
+];
+
+// The live viewer: each scene starts where its first render is, so turning it on shows the picture it replaces.
+const viewerChoices: ViewerChoice[] = [
+  ...SCENES.map((sc) => {
+    const r = RENDERS.find((x) => x.scene === sc.key)!;
+    return { key: sc.key, name: sc.name, start: r.s, still: r.preview };
+  }),
+  ...RENDERS.filter((r) => r.scene === 'launch').map((r) => ({ key: 'launch' as const, name: r.name, start: r.s, still: r.preview })),
+];
 
 export default async function DesignSystemPage() {
   const css = LANDING_CSS();
@@ -455,6 +486,58 @@ export default async function DesignSystemPage() {
                 <div className="pt-band" style={{ margin: 0, width: '100%' }}><span className="pt-label">Pricing</span></div>
               </Spec>
             </div>
+          </Section>
+
+          {/* ── 3D ── */}
+          <Section id="three-d" label="3D" title="Voxels and scenes."
+            lead="Two kinds of depth. Voxel art is flat SVG drawn in true cubes. The scenes are the landing's WebGL journey, from a satellite down to the Planck length.">
+            <h3 className="pt-ds-h3">Voxel art</h3>
+            <div className="pt-ds-vox">
+              {VOXELS.map((v) => (
+                <figure key={v.name} className={`pt-ds-vox-cell${v.wide ? ' wide' : ''}`}>
+                  <div className="pt-fcard-art">{v.art}</div>
+                  <figcaption><span className="pt-ds-name">{v.name}</span><span className="pt-ds-vox-where">{v.where}</span></figcaption>
+                </figure>
+              ))}
+            </div>
+            <ul className="pt-ds-rules">
+              <li>True cubes: the vertical edge is as long as the horizontal ones (14.8 against 13 and 7), or the cubes read squashed.</li>
+              <li>A filled, fat-stroked silhouette sits under the faces, so only the outer contour shows. A stroke-only underlay reads as wireframe.</li>
+              <li>Three face tints and a brighter accent set, from the <code>--vox-*</code> tokens. Never violet.</li>
+              <li>One scale per set: every use-case scene shares one cube size.</li>
+            </ul>
+
+            <h3 className="pt-ds-h3">Scenes</h3>
+            <div className="pt-ds-grid2 pt-ds-renders">
+              {RENDERS.map((r) => {
+                const p = r.scene === 'launch' ? null : sceneProgress(r.scene, r.s);
+                return (
+                  <figure key={r.id} className={`pt-ds-render${r.darkOnly ? ' dark-only' : ''}`}>
+                    {/* eslint-disable-next-line @next/next/no-img-element */}
+                    <img src={r.preview} width={1200} height={750} loading="lazy" decoding="async"
+                      alt={p === null ? `${r.name}: the sign-in launch tower on its pad` : `${r.name}: the landing's scene where it reads "${LINES[lineAt(p)]}"`} />
+                    <figcaption>
+                      <span className="pt-ds-name">{r.name}</span>
+                      {p === null
+                        ? <span className="pt-ds-render-meta">The sign-in screen. Dark in both themes.</span>
+                        : <span className="pt-ds-render-meta"><Scale p={p} /><q>{LINES[lineAt(p)]}</q></span>}
+                      <span className="pt-ds-acts">
+                        <a className="pt-ds-chip" href={r.href} download title={`${r.w}×${r.h}`}>JPG · {r.w}×{r.h} · {size(bytes(r.href))}</a>
+                      </span>
+                    </figcaption>
+                  </figure>
+                );
+              })}
+            </div>
+
+            <h3 className="pt-ds-h3">Live</h3>
+            <SceneViewer choices={viewerChoices} />
+            <ul className="pt-ds-rules">
+              <li>The scenes are decoration. A browser without WebGL gets the render, never an error.</li>
+              <li>Reduce motion holds every scene still. It moves only with the scroll, or with Depth here.</li>
+              <li>The light theme shows the scenes inverted, as engraving on paper. The launch tower stays dark.</li>
+              <li>The field is violet and so is the glow. Words on a scene are platinum, never violet.</li>
+            </ul>
           </Section>
 
           {/* ── VOICE ── */}

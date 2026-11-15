@@ -4,6 +4,8 @@
 // what the site renders. test/brand-kit.test.ts checks every path below exists at the stated size and that the
 // zip carries every logo file.
 
+import { STILLS } from '../app/_landing/journey/bands';
+
 export const BRAND_DIR = '/brand';
 export const KIT_ZIP = `${BRAND_DIR}/platinum-brand-assets.zip`;
 export const DESIGN_SYSTEM_PATH = '/design-system';
@@ -59,6 +61,18 @@ export const WALLPAPERS: Wallpaper[] = [
   { id: 'ink', name: 'Ink', note: 'The paper square on ink.', files: wp('ink', 'png') },
   { id: 'paper', name: 'Paper', note: 'The ink square on paper.', files: wp('paper', 'png') },
 ];
+
+/**
+ * Renders of the site's 3D scenes (scripts/build-brand-3d.mjs), one per line of the landing's journey and the
+ * sign-in launch tower, from app/_landing/journey/bands.ts STILLS. darkOnly: the sign-in screen has no light
+ * theme, so the page never inverts that one (the landing's light theme shows its scenes inverted).
+ */
+export type Render = (typeof STILLS)[number] & { href: string; preview: string; w: number; h: number; darkOnly: boolean };
+export const RENDERS: Render[] = STILLS.map((st) => {
+  const name = `platinum-3d-${st.id}-1920x1200`;
+  return { ...st, w: 1920, h: 1200, darkOnly: st.scene === 'launch',
+    href: `${BRAND_DIR}/3d/${name}.jpg`, preview: `${BRAND_DIR}/3d/preview/${name}.jpg` };
+});
 
 /** The violet field with no square on it (1600 px), for laying the wordmark or a swatch on the field. */
 export const GROUNDS = {

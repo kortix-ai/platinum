@@ -8,10 +8,11 @@ import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { inflateRawSync } from 'node:zlib';
 import {
-  GROUNDS, KIT_ZIP, LOGOS, SCALE_ROLES, CODE_ROLES, TEXT_CONTRAST, VIOLET_FIELD, WALLPAPERS, contrast, hexOf,
+  GROUNDS, KIT_ZIP, LOGOS, RENDERS, SCALE_ROLES, CODE_ROLES, TEXT_CONTRAST, VIOLET_FIELD, WALLPAPERS, contrast, hexOf,
   parseLandingTokens, parseMetal, textContrast,
 } from '../lib/brand-kit';
 import { BRAND_BYTES, BRAND_SVG } from '../lib/brand-files.generated';
+import { STILLS } from '../app/_landing/journey/bands';
 
 const WEB = resolve(import.meta.dirname, '..');
 const pub = (href: string) => join(WEB, 'public', href);
@@ -65,6 +66,16 @@ test('every wallpaper and its preview exists; the download is the stated size', 
     }
   }
   for (const g of Object.values(GROUNDS)) assert.ok(existsSync(pub(g)), g);
+});
+
+test('every 3D render and its preview exists at the stated size, one per still in bands.ts', () => {
+  assert.deepEqual(RENDERS.map((r) => r.id), STILLS.map((s) => s.id));
+  for (const r of RENDERS) {
+    assert.deepEqual(dims(pub(r.href)), [r.w, r.h], r.href);
+    assert.deepEqual(dims(pub(r.preview)), [1200, 750], r.preview);
+    assert.ok(BRAND_BYTES[r.href] > 50_000, `${r.href} is in the manifest`);
+  }
+  assert.deepEqual(RENDERS.filter((r) => r.darkOnly).map((r) => r.id), ['launch'], 'only the sign-in scene is dark in both themes');
 });
 
 test('the logo kit zip carries README.txt and every logo file, byte for byte', () => {
