@@ -36,7 +36,7 @@ import { GENERAL_POOL } from '../hostPools';
 import { lineageAvoidHosts } from '../buildScheduler';
 import { PT_REGION, PT_HOME_REGION } from '../cpRegion';
 import { inlineTemplateName } from '../inlineTemplateName';
-import { specSteps, templateCmd, TEMPLATE_CMD_MAX } from './templateSpecSteps';
+import { specSteps, templateCmd, TEMPLATE_CMD_MAX, TEMPLATE_VERSION_MAX, captureCondition, captureEnv } from './templateSpecSteps';
 // ready_cmd / entrypoint cap (templateSpecSteps.ts), re-exported for callers of this route module.
 export { TEMPLATE_CMD_MAX, templateCmd };
 import { s3Cfg, clientS3Cfg, presignObjectUrl } from '../s3';
@@ -460,15 +460,11 @@ const CreateBody = z.object({
   // Stateful capture (experimental, opt-in). 'stateful' → the template is
   // snapshotted WARM and spawns CoW-fork it (see docs/stateful-templates.md).
   capture: z.enum(['none', 'stateful']).default('none'),
-  captureCondition: z.object({
-    http: z.object({ port: z.number().int(), path: z.string(), timeoutSec: z.number().int().optional() }).optional(),
-    cmd: z.string().optional(),
-    timeoutSec: z.number().int().optional(),
-  }).optional(),
+  captureCondition: captureCondition.optional(),
   // Capture-builder env (capture=stateful): bakes per-project state (cloned
   // repo, tokens) into the warm snapshot. INHERITED BY EVERY FORK of the
   // template — scope secrets accordingly.
-  captureEnv: z.record(z.string(), z.string()).optional(),
+  captureEnv: captureEnv.optional(),
 });
 
 // Shape callers pass when they want a template materialized from a spec.
@@ -862,14 +858,10 @@ export const templatesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const body = z.object({
       global: z.boolean().optional(),   // admin-only global; see resolveTemplateScope
       name: z.string().min(1).max(128).regex(/^[a-zA-Z0-9._-]+$/),
-      capture_condition: z.object({
-        http: z.object({ port: z.number().int(), path: z.string(), timeoutSec: z.number().int().optional() }).optional(),
-        cmd: z.string().optional(),
-        timeoutSec: z.number().int().optional(),
-      }).optional(),
+      capture_condition: captureCondition.optional(),
       // INHERITED BY EVERY FORK of the derived template — scope secrets to the
       // project the seed serves.
-      capture_env: z.record(z.string(), z.string()).optional(),
+      capture_env: captureEnv.optional(),
       default_cpu:     z.number().int().min(1).max(16).optional(),
       default_ram_mb:  z.number().int().min(128).max(32768).optional(),
       default_disk_gb: z.number().int().min(1).max(100).optional(),
@@ -982,7 +974,7 @@ export const templatesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       name:           z.string().min(1).max(64).regex(/^[a-z0-9][a-z0-9._-]*$/, 'lowercase + . _ - only'),
       image:          z.string().min(1).max(256),
       entrypoint:     templateCmd.optional(),
-      version:        z.string().default('1.0.0'),
+      version:        z.string().max(TEMPLATE_VERSION_MAX, `at most ${TEMPLATE_VERSION_MAX} characters`).default('1.0.0'),
       default_cpu:    z.number().int().min(1).max(16).default(1),
       default_ram_mb: z.number().int().min(128).max(32768).default(512),
       default_disk_gb:z.number().int().min(1).max(100).default(2),
@@ -994,12 +986,8 @@ export const templatesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       // captureCondition matches; spawns CoW-fork that running state.
       // See docs/stateful-templates.md. Same shape as POST /v1/templates.
       capture:        z.enum(['none', 'stateful']).default('none'),
-      captureCondition: z.object({
-        http: z.object({ port: z.number().int(), path: z.string(), timeoutSec: z.number().int().optional() }).optional(),
-        cmd: z.string().optional(),
-        timeoutSec: z.number().int().optional(),
-      }).optional(),
-      capture_env:    z.record(z.string(), z.string()).optional(),
+      captureCondition: captureCondition.optional(),
+      capture_env:    captureEnv.optional(),
     }).parse(await c.req.json());
     // Resolve the registry now so the stored image == the one we pull (podman
     // on the hosts won't auto-qualify a bare `oven/bun` or `python`).
@@ -1110,7 +1098,7 @@ export const templatesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const body = z.object({
       global:         z.boolean().optional(),   // admin-only global; see resolveTemplateScope
       name:           z.string().min(1).max(64).regex(/^[a-z0-9][a-z0-9._-]*$/),
-      version:        z.string().default('1.0.0'),
+      version:        z.string().max(TEMPLATE_VERSION_MAX, `at most ${TEMPLATE_VERSION_MAX} characters`).default('1.0.0'),
       base_image:     z.string().min(1).max(256),
       steps:          specSteps.default([]),
       entrypoint:     templateCmd.optional(),
@@ -1253,12 +1241,8 @@ export const templatesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       // its built base template warm-bakeable without admin help (parity with
       // what kortix gets via /derive; see docs/stateful-templates.md).
       capture: z.enum(['none', 'stateful']).default('none'),
-      capture_condition: z.object({
-        http: z.object({ port: z.number().int(), path: z.string(), timeoutSec: z.number().int().optional() }).optional(),
-        cmd: z.string().optional(),
-        timeoutSec: z.number().int().optional(),
-      }).optional(),
-      capture_env: z.record(z.string(), z.string()).optional(),
+      capture_condition: captureCondition.optional(),
+      capture_env: captureEnv.optional(),
     }).parse(await c.req.json());
     if (isForeignBuildContextKey(auth, body.context_s3_key)) return c.json(FOREIGN_CONTEXT_KEY, 400);
 
