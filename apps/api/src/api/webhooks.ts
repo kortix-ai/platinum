@@ -18,7 +18,7 @@ import { dbGlobal } from '../db/global';
 import { webhooks } from '../db/schema';
 import { eq, and, sql as sqlExpr } from 'drizzle-orm';
 import { audit } from '../audit';
-import { orgScope } from './_helpers';
+import { orgScope, refuseOAuth } from './_helpers';
 import { assertDeliverableUrl, deliverToHook, invalidateWebhookSubs, WEBHOOK_EVENTS } from '../webhookEmitter';
 import { sealWebhookSecret } from '../webhookSecret';
 import { cfgBool, K } from '../config';
@@ -45,6 +45,7 @@ export const webhookPatchBody = z.object({
 
 export const webhooksRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
   .post('/', async (c) => {
+    { const no = refuseOAuth(c as any, 'creating a webhook'); if (no) return no; }
     const auth = c.get('auth');
     const body = z.object({
       url:    z.string().url(),
@@ -96,6 +97,7 @@ export const webhooksRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
   })
 
   .delete('/:id', async (c) => {
+    { const no = refuseOAuth(c as any, 'deleting a webhook'); if (no) return no; }
     const auth = c.get('auth');
     const id = c.req.param('id');
     const deleted = await dbGlobal.delete(webhooks).where(and(
@@ -113,6 +115,7 @@ export const webhooksRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
   // The `enabled` column gates fireWebhook's fan-out and the retry loop, but
   // nothing could SET it until this endpoint existed — pausing was unreachable.
   .patch('/:id', async (c) => {
+    { const no = refuseOAuth(c as any, 'changing a webhook'); if (no) return no; }
     const auth = c.get('auth');
     const id = c.req.param('id');
     const body = webhookPatchBody.parse(await c.req.json());

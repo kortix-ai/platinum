@@ -156,7 +156,7 @@ installed and still enforcing, just no longer reconciled; remove it with
 - WebSocket upgrade goes through the same auth path.
 
 **Gaps**:
-- No automatic revocation list — token expiry is the only revocation mechanism.
+- Revocation: `POST /:id/expose/revoke` adds one token to a revocation list (matched as an exact string); revoking a port and exposing it again bumps its generation, which retires every older token. Only canonical base64url verifies (`apps/edge/src/previewToken.ts`), so a revoked token cannot come back re-spelled.
 - Tokens currently have a long default TTL (1 day). Should be a per-org policy.
 - No TLS yet (edge proxy is HTTP only). Need a Caddy/nginx fronting layer with Let's Encrypt for production.
 
@@ -226,6 +226,8 @@ installed and still enforcing, just no longer reconciled; remove it with
 - **Opt-in user namespace for the wrapper's chroot**: every build path, plain from-image included, ends in `template-from-docker.sh`, which chroots into the rootfs and runs the image's own `/bin/sh` and package manager there. `PT_BUILD_USERNS=1` in `/etc/platinum/host.env` runs that chroot as root of a user namespace mapped onto an unprivileged host range (`root:2147483647:4194304` in `/etc/subuid` and `/etc/subgid`, one 65536-id slot per concurrent build), in its own PID namespace, through an idmapped bind of the rootfs, so on-disk ownership is unchanged. `/sys` is read-only and `/dev` stays synthetic; network and cgroup are unchanged. A host without the range refuses the build instead of falling back to root.
 - **Opt-in rootless `podman build`**: `PT_BUILD_ROOTLESS=1` in `/etc/platinum/host.env` runs the spec, build-context and repository builds' `podman build` as the unprivileged system user `pt-builder` through `infra/scripts/pt-builder-podman.sh` (rootless podman, `setpriv`, no PAM session), with its own image store on the data volume bind-mounted at `/var/lib/pt-builder` (`/var/platinum` stays closed to it) and its config root-owned in `/etc/pt-builder`. A `RUN` step is root of a user namespace whose host ids are `pt-builder`'s uid and `pt-builder:1073741824:268435456`. Rootless storage keeps container ids in the layers, and `template-from-docker.sh --rootless` exports from that store, so the rootfs is identical in owner, group, mode and type to a rootful build's (Dev, 2026-10-29). `--network=host` is kept, and each build runs in its own leaf `pt.slice/pt-builds.slice/r-<n>`, under the cgroup the egress guard matches, so the guard pairs it only with its own listeners, as it does a rootful build's `--cgroup-parent` leaf. `infra/scripts/ensure-build-rootless.sh` provisions it; a host without it refuses the build. From-image builds run no `RUN` step and stay rootful.
 
+- **Build children get an allowlisted environment** (`hosts/host-agent/cmd/host-agent/buildenv.go`), never the agent's own (`/etc/platinum/host.env`: the fleet S3 key, the vsock token); the image's own binaries run under `env -i`. Every host-side write into an extracted rootfs resolves the path in-root first (absolute links restart at the rootfs, `..` stops there), and heredoc bodies are created `O_EXCL|O_NOFOLLOW`.
+
 **Gaps**:
 - With `PT_BUILD_ROOTLESS` unset, Dockerfile `RUN` steps (spec, build context, repository) still run as root in rootful podman in the host network namespace, on a host that runs other tenants' sandboxes. The guard filters where build traffic may go; it is not a container-escape boundary. With `PT_BUILD_USERNS` unset the wrapper's chroot is host root too, in the host PID namespace with its `/proc` mounted.
 - With `PT_BUILD_ROOTLESS=1`, every tenant's build shares `pt-builder` and its store: a `RUN` step that escapes its container is `pt-builder` and can alter the cached layers a later build reuses (cross-tenant cache poisoning on that host). It stays in the host network namespace, so it can bind ports from 1024 up and reach the host's abstract unix sockets.
@@ -235,6 +237,32 @@ installed and still enforcing, just no longer reconciled; remove it with
 - No image signature verification (cosign/sigstore).
 - No content addressing (see GAPS.md N5).
 - Users can't verify which template version their sandbox was built from.
+
+### 8. Same-site previews and the dashboard session
+
+**Threat**: a tenant's preview page (`*.sbx.platinum.dev`) runs in a visitor's browser. It is **same-site** with `api.platinum.dev` (both under `platinum.dev`, which is not on the Public Suffix List), so the browser attaches the `SameSite=Lax` session cookie to the requests it sends to the API.
+
+**Posture**:
+- `/v1` and `/internal` refuse a state-changing, cookie-authenticated request whose Origin is a preview, is `null` (an opaque origin: `referrerPolicy: 'no-referrer'`, a sandboxed iframe), or that the browser marks `Sec-Fetch-Site: same-site|cross-site` from a non-first-party origin (`apps/api/src/auth/previewCsrf.ts`). The dashboard reaches the API through its own origin's rewrite, so it is `same-origin`.
+- The terminal WebSocket upgrade refuses a cookie-authenticated handshake from a preview or an opaque origin (WebSockets are outside CORS).
+- Both proxy hops drop `Set-Cookie: pt.*` from guest responses.
+
+**Gaps**:
+- A preview's script can still set `document.cookie` for `Domain=.platinum.dev` (login CSRF when the visitor has no session) and `Domain=.sbx.platinum.dev` (cookie fixation into other tenants' previews). The fix is serving previews from their own registrable domain, or the sandbox domain on the PSL, and a host-only `__Host-` API session cookie.
+
+### Audit 2026-11-11: known open items
+
+Fixed in the same change: the PTXP link's rename/symlink/case bypasses and its fail-open policy file, the bearer over plain http, `Origin: null` CSRF, terminal WebSocket hijack from a preview, OAuth `*` minting API keys and changing membership, `provision-host` shipping `ADMIN_TOKEN` to hosts, the inference proxy forwarding the session cookie, `scratch_from` escaping a `sandbox:<id>` key, cross-org template-name lookups, GitHub App installation binding by a spoofed id, preview-token re-spelling, ptxp releases published from a commit not on `prod`, and four template-build paths from a tenant to host root: heredoc bodies written through a planted symlink, `template-from-docker.sh` writing through an image's own symlinks (`/sbin -> /etc/cron.hourly`), build children inheriting the agent's environment (fleet S3 key, vsock token), and scratch-disk `e2fsck`/`resize2fs` parsing a guest-written image outside the guestfs jail.
+
+Still open, by priority:
+- **PTXP releases are not signed.** The updater and `install.sh` check a SHA256 served from the same place as the archive. Sign releases (minisign/cosign) with a key in a protected Environment and verify against a public key compiled in.
+- **The PTXP link defaults** (`exec`, `localhost`, write under `~`) let any process in a box act as the user on their computer. This is the founder's 2026-11-04 decision; with `exec` off, writes still need an allowlist of folders rather than a denylist to be a boundary.
+- **Admin surface**: the admin IP allowlist covers `/internal/admin/*` but not `/v1/admin` (`clusterRoute`, `cacheNodesAdminRoute`), and takes the client IP from the leftmost `X-Forwarded-For`.
+- **Host bootstrap**: `/install.sh` hands a bootstrap-token holder `EDGE_HMAC_SECRET`, fleet S3 keys and (without `PT_EDGE_DATABASE_URL`) the CP's `DATABASE_URL`; the token is reusable until `/register` and accepted as `?token=`.
+- **`PT_SECRETS_KEY` rotation** re-seals webhook secrets only; app secret env, app git tokens, GitHub PATs and cloud-provider credentials stay under the old key.
+- **Org roles**: any member can list and revoke every org API key and manage webhooks.
+- **Fleet trust**: one CP→host bearer (`PT_VSOCK_PROXY_TOKEN`) and one shared, unconstrained trust bundle; root on one host can impersonate others to the CP.
+- **Guest → private networks**: the guard chain blocks metadata, link-local and loopback only; the egress proxy dials as the host and does not refuse the host's own or CGNAT addresses.
 
 ## Cryptographic primitives in use
 

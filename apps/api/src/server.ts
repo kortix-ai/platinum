@@ -11,7 +11,7 @@ import { canonicalSandboxRequest } from './sandboxIdPath';
 import { Hono } from 'hono';
 import type { Server } from 'bun';
 import { authBodyLimit } from './auth/bodyLimit';
-import { isPreviewCsrf } from './auth/previewCsrf';
+import { isPreviewCsrf, isPreviewTerminalHijack } from './auth/previewCsrf';
 import { db, dbControl, sql, preflightDB, sqlControl } from './db/client';
 import { applyWarmCap, seedWarmFromSnapshot, warmSnapshotPath, writeWarmSnapshot, WARM_SNAPSHOT_EVERY_MS } from './db/warmOnOpen';
 import { egressMetricsLines, startEgressReporter } from './db/egressMeter';
@@ -3637,6 +3637,13 @@ const server = Bun.serve(scopeServe({
         throw e;
       }
       if (!auth) return new Response('unauthorized', { status: 401 });
+      // A preview page riding the visitor's session cookie (auth/previewCsrf.ts):
+      // a WebSocket is outside CORS and this branch runs before authMiddleware.
+      // A `?token=` exempts nothing: the cookie is tried first, so a junk token
+      // would still ride the session.
+      if (isPreviewTerminalHijack(req.headers)) {
+        return new Response('forbidden: a sandbox preview cannot open a terminal with your session', { status: 403 });
+      }
       // Host confinement. This branch short-circuits BEFORE app.fetch(), so the
       // authMiddleware check never runs here — enforce it explicitly. A host
       // credential has no business opening an interactive PTY: /terminal is not
