@@ -1,0 +1,118 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "runners-read",
+  "pr": 3442,
+  "commit": "68cb0d6da17ad3d1a87728aa6788cad0d4d40dcc",
+  "claim": "An org can read its runner history, one run with its jobs, performance, 7-day label and repository use, runner VMs and spawn failures; with 100k jobs the run list answers in about 15 ms.",
+  "metrics": [
+    {
+      "name": "HTTP status of GET /v1/runners/runs and GET /v1/runners/vms for a signed-in org owner",
+      "unit": "status",
+      "before": 404,
+      "after": 200,
+      "n": 2,
+      "where": "local",
+      "source": "python3 -I run_check2.py verify/giga $CP_URL runners_run_history and runners_vm_reads with $SESSION_COOKIE against localhost:3254 (built from b4b79d383e06: 404 no such route) and localhost:3253 (this commit: pass), same scratch database and session"
+    },
+    {
+      "name": "GET /v1/runners/runs?range=1d&limit=50 latency (workflows view), median of 5 after one warm-up",
+      "unit": "ms",
+      "after": 14.6,
+      "n": 5,
+      "where": "local",
+      "source": "curl -w %{time_total} -b $SESSION_COOKIE localhost:3253/v1/runners/runs?range=1d&limit=50: 14.6 16.1 14.7 11.7 12.5 ms, against a control plane built from this commit on localhost:3253, scratch Postgres 16 holding 100,004 runner jobs and 33,336 runs over 7 days"
+    },
+    {
+      "name": "GET /v1/runners/runs/summary?range=1d latency, median of 5",
+      "unit": "ms",
+      "after": 22.9,
+      "n": 5,
+      "where": "local",
+      "source": "curl -w %{time_total} localhost:3253/v1/runners/runs/summary?range=1d: 24.5 21.2 25.6 21.9 22.9 ms, against a control plane built from this commit on localhost:3253, scratch Postgres 16 holding 100,004 runner jobs and 33,336 runs over 7 days"
+    },
+    {
+      "name": "GET /v1/runners/performance?range=30d latency, median of 5",
+      "unit": "ms",
+      "after": 103.3,
+      "n": 5,
+      "where": "local",
+      "source": "curl -w %{time_total} localhost:3253/v1/runners/performance?range=30d: 103.3 106.6 94.1 118.6 102.5 ms, against a control plane built from this commit on localhost:3253, scratch Postgres 16 holding 100,004 runner jobs and 33,336 runs over 7 days"
+    },
+    {
+      "name": "GET /v1/runners/labels latency with the 7-day usage, median of 5",
+      "unit": "ms",
+      "after": 87.9,
+      "n": 5,
+      "where": "local",
+      "source": "curl -w %{time_total} localhost:3253/v1/runners/labels: 83.0 107.0 90.3 76.1 87.9 ms, against a control plane built from this commit on localhost:3253, scratch Postgres 16 holding 100,004 runner jobs and 33,336 runs over 7 days"
+    }
+  ],
+  "tests": [
+    {
+      "id": "apps/api/src/api/runnersHistory.int.test.ts: the jobs view lists, filters, searches and pages the org's jobs",
+      "kind": "integration",
+      "command": "cd apps/api && DATABASE_URL=postgres://localhost:5432/platinum_runners_audit2 bun test src/api/runnersHistory.int.test.ts (Postgres 16, bun 1.3.14): 5/5",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with a job's start taken as GitHub's started_at (the never-started rule removed), the job cancelled before pickup came back with a start, a queue time and a duration; with the org predicate dropped from the jobs view, org A's list showed the second org's jobs under the same ids; without the change at all the routes answer 404"
+    },
+    {
+      "id": "apps/api/src/api/runnersHistory.int.test.ts: runner VMs and spawn failures: each org reads its own",
+      "kind": "integration",
+      "command": "same file",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "before this PR GET /v1/runners/vms and /spawn-failures do not exist (404)"
+    },
+    {
+      "id": "verify/giga/checks_runners.py::runners.run_history",
+      "kind": "giga",
+      "command": "python3 -I run_check2.py verify/giga http://localhost:3253 runners_run_history $SESSION_COOKIE",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "against a control plane built from b4b79d383e06: GET /v1/runners/runs -> 404 no such route"
+    },
+    {
+      "id": "verify/giga/checks_runners.py::runners.vm_reads",
+      "kind": "giga",
+      "command": "python3 -I run_check2.py verify/giga http://localhost:3253 runners_vm_reads $SESSION_COOKIE",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "against a control plane built from b4b79d383e06: GET /v1/runners/vms -> 404 no such route"
+    },
+    {
+      "id": "apps/api/src/api/runners.int.test.ts, runnersWebhook.int.test.ts, runners/labels.test.ts, db/ownership.test.ts, config.secretRedaction.test.ts",
+      "kind": "integration",
+      "command": "cd apps/api && bun test on each file, one file per process: 5/5, 10/10, 4/4, 5/5, 6/6",
+      "result": "pass",
+      "fails_without_change": false
+    }
+  ],
+  "eval": [
+    {
+      "kind": "ci",
+      "commit": "68cb0d6da17ad3d1a87728aa6788cad0d4d40dcc",
+      "result": "pass",
+      "detail": "0191 applied on a migrated scratch database; typecheck exit 0; migration index lint clean over 271 files; the test files above pass",
+      "source": "cd apps/api && DATABASE_URL=postgres://localhost:5432/platinum_runners_audit2 bun run db:migrate && bunx tsc --noEmit -p . && bun src/db/lint-migrations.ts && bun test per file"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "the same reads on real customer history",
+      "why": "no deployment records runner jobs yet; the 100k rows are generated locally, until the importer brings existing history over"
+    },
+    {
+      "what": "runner VMs and spawn failures with real rows on a live deployment",
+      "why": "only the controller (#3436, a draft until it runs a job on a live host) writes runner_vms and spawn failures; until then both lists answer empty"
+    },
+    {
+      "what": "the pre-prod gate and a live-dev eval on this head",
+      "why": "Dev has no runner App, so the giga checks assert the unconfigured 503 contract there"
+    }
+  ],
+  "rollback": "git revert of the PR; 0191 only adds the nullable runner_spawn_failures.job_id, which can stay; the reads write nothing",
+  "links": [
+    "https://github.com/kortix-ai/platinum/pull/3442"
+  ]
+}
