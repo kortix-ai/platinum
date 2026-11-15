@@ -717,6 +717,10 @@ export function stripReservedMetadata(m: Record<string, unknown>): Record<string
   return rest;
 }
 
+/** The create's ceilings on auto_stop_minutes and on auto_archive_days / auto_delete_days. */
+const AUTO_STOP_MAX_MINUTES = 43200;
+const AUTO_DAYS_MAX = 365;
+
 const CreateBody = z.object({
   template: z.string().optional(),
   // A cell's Worker: one plain path segment, its folder under the org prefix.
@@ -780,9 +784,9 @@ const CreateBody = z.object({
   // Auto-lifecycle — the sole description of a sandbox's lifecycle. 0 = disabled
   // (never make that transition). Omitted fields fall back to the defaults in the
   // transform below; explicit caller values (including 0) always win.
-  auto_stop_minutes:  z.number().int().min(0).max(43200).optional(),
-  auto_archive_days:  z.number().int().min(0).max(365).optional(),
-  auto_delete_days:   z.number().int().min(0).max(365).optional(),
+  auto_stop_minutes:  z.number().int().min(0).max(AUTO_STOP_MAX_MINUTES).optional(),
+  auto_archive_days:  z.number().int().min(0).max(AUTO_DAYS_MAX).optional(),
+  auto_delete_days:   z.number().int().min(0).max(AUTO_DAYS_MAX).optional(),
   // Whether an inbound preview request may wake this sandbox when it is
   // stopped or archived. Omitted = true (the historical behavior). false = only
   // an explicit /start or /resume by the owner brings it back.
@@ -1976,6 +1980,38 @@ function carriedMetadata(meta: unknown): Record<string, unknown> {
 }
 
 /**
+ * A copy keeps the source's lifecycle: its idle-stop, archive and delete
+ * timers and auto_resume. A fork of a box set to stop after 30 idle minutes
+ * used to get the create defaults instead (never stop) and billed until
+ * someone deleted it. These are the row's fields, which the memory fork/clone
+ * writes directly.
+ */
+function copiedLifecycle(sbx: SandboxRow) {
+  return {
+    autoStopMinutes: sbx.autoStopMinutes, autoArchiveDays: sbx.autoArchiveDays,
+    autoDeleteDays: sbx.autoDeleteDays, autoResume: sbx.autoResume,
+  };
+}
+
+/**
+ * copiedLifecycle in the create's terms, for the root-volume copy that goes
+ * through the create. A timer written outside the create (the compat planes'
+ * setLifecycleTimers) can be negative or past the create's ceiling: negative
+ * is sent as 0, which is what the reconciler makes of it (it acts on > 0 only),
+ * and past the ceiling is sent at the ceiling, so the copy is never refused
+ * for a value its caller did not send.
+ */
+function copiedLifecycleBody(sbx: SandboxRow) {
+  const fit = (v: number | null, max: number) => Math.min(max, Math.max(0, v ?? 0));
+  return {
+    auto_stop_minutes: fit(sbx.autoStopMinutes, AUTO_STOP_MAX_MINUTES),
+    auto_archive_days: fit(sbx.autoArchiveDays, AUTO_DAYS_MAX),
+    auto_delete_days: fit(sbx.autoDeleteDays, AUTO_DAYS_MAX),
+    auto_resume: sbx.autoResume,
+  };
+}
+
+/**
  * The source's live mounts other than its root disk, as the create body's
  * `volumes` map: same volume, path, read_only, subdir and pinned ref, and the
  * share mode it ASKED for (the copy's placement decides the effective one).
@@ -2093,11 +2129,12 @@ async function forkRootVolumeSandbox(c: any, auth: AuthCtx, sbx: SandboxRow, via
     throw e;
   }
   // The copy is the same box: it mounts what the source mounts and carries its
-  // metadata. Both go through the create below, so its scope and single-writer
-  // rules grade them as if the caller had asked for them.
+  // metadata and lifecycle. All of it goes through the create below, so its
+  // scope and single-writer rules grade them as if the caller had asked for them.
   const carried = opts.volumes === undefined ? await carriedMounts(sbx.id) : null;
   const body: Record<string, unknown> = {
     template: sbx.templateId, cpu: sbx.cpu, ram_mb: sbx.ramMb, disk_gb: sbx.diskGb,
+    ...copiedLifecycleBody(sbx),
     root_volume: { volume: fork.id, delete_with_sandbox: true },
     metadata: { ...carriedMetadata(sbx.metadata), ...(opts.metadata ?? {}), [via === 'clone' ? 'clonedFrom' : 'forkedFrom']: sbx.id },
   };
@@ -10060,6 +10097,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
           lifecycleClaimedAt: sqlExpr`NOW()`,
           cpu: sbx.cpu, ramMb: sbx.ramMb, diskGb: sbx.diskGb,
           vsockCid: cid,
+          ...copiedLifecycle(sbx),
           ...(cloneParent ? { parentId: cloneParent } : {}),
           metadata: { clonedFrom: id, snapshotId: snapId, ...inheritedNetworkMetadata(sbx) },
         });
@@ -10246,6 +10284,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
           language: sbx.language ?? null,
           envVars: (sbx as any).envVars ?? {},
           lastActivityAt: new Date(),
+          ...copiedLifecycle(sbx),
           metadata: { forkedFrom: id, snapshotId: snapId, ...inheritedNetworkMetadata(sbx) },
         });
         await enqueueHostCommand({

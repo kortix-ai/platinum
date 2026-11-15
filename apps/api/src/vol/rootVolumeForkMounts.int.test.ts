@@ -179,6 +179,52 @@ for (const via of ['fork', 'clone'] as const) {
   });
 }
 
+for (const via of ['fork', 'clone'] as const) {
+  dbTest(`a ${via} keeps the source's lifecycle timers and auto_resume`, async () => {
+    // It used to get the create's defaults (never stop, archive after 7 days,
+    // never delete, auto_resume on): a copy of a box that stops after 30 idle
+    // minutes ran and billed until someone deleted it.
+    const { R } = await box();
+    await pg`UPDATE sandboxes SET auto_stop_minutes = 30, auto_archive_days = 3, auto_delete_days = 9, auto_resume = false,
+                                  metadata = metadata || ${pg.json({ team: 'a' })}::jsonb
+             WHERE id = ${R}`;
+    const forkVol = await volume(true);
+    forkResult = { id: forkVol.id };
+    try {
+      auth = keyAuth(null);
+      const r = await fork(R, via);
+      expect(r.status, JSON.stringify(r.body)).toBe(201);
+      const [row] = await pg`SELECT auto_stop_minutes, auto_archive_days, auto_delete_days, auto_resume, metadata
+                               FROM sandboxes WHERE id = ${r.body.id}`;
+      const { metadata, ...lifecycle } = row;
+      expect(lifecycle).toEqual({ auto_stop_minutes: 30, auto_archive_days: 3, auto_delete_days: 9, auto_resume: false });
+      expect(metadata.team).toBe('a');
+      expect(metadata[via === 'clone' ? 'clonedFrom' : 'forkedFrom']).toBe(R);
+      for (const k of ['exposures', 'network']) expect(metadata[k], k).toBeUndefined();
+    } finally {
+      forkResult = null;
+    }
+  });
+}
+
+dbTest('a timer the create would refuse (written by a compat plane) is fitted, not a failed copy', async () => {
+  // setLifecycleTimers writes the columns directly: -1 there is "off" to the
+  // reconciler (it acts on > 0), and 400 days is past the create's 365.
+  const { R } = await box();
+  await pg`UPDATE sandboxes SET auto_stop_minutes = -1, auto_delete_days = 400 WHERE id = ${R}`;
+  const forkVol = await volume(true);
+  forkResult = { id: forkVol.id };
+  try {
+    auth = keyAuth(null);
+    const r = await fork(R, 'fork');
+    expect(r.status, JSON.stringify(r.body)).toBe(201);
+    const [row] = await pg`SELECT auto_stop_minutes, auto_delete_days FROM sandboxes WHERE id = ${r.body.id}`;
+    expect(row).toEqual({ auto_stop_minutes: 0, auto_delete_days: 365 });
+  } finally {
+    forkResult = null;
+  }
+});
+
 dbTest('a key that may fork but not mount volumes is refused, naming the mounts; volumes: {} forks without them', async () => {
   const { R } = await box();
   const forkVol = await volume(true);
