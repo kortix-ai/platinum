@@ -5,7 +5,7 @@
 // So these tests are about a security boundary, not a data shape: what must
 // never appear on the wire matters more than what must.
 import { test, expect } from 'bun:test';
-import { buildPeerGroups, peerFleetKey, PEER_GROUP_MAX_MEMBERS, PEER_GROUP_MAX_GROUPS } from './peerGroups';
+import { buildPeerGroups, peerFleetKey, PEER_GROUP_MAX_MEMBERS, PEER_GROUP_MAX_GROUPS, PEER_GROUP_ELEMENT_BUDGET, peerElemCost } from './peerGroups';
 
 const m = (id: string, orgId: string | null) => ({ id, orgId });
 
@@ -124,6 +124,28 @@ test('an org whose id sorts first cannot crowd another org off the host', () => 
   // same whatever order the rows come in.
   expect(g[0].id).toBe('org_aaa/workers/w000');
   expect(buildPeerGroups([...rows].reverse())).toEqual(g);
+});
+
+// The bound is what groups cost the agent, not a count: a host holds hundreds
+// of small Workers' groups, and fewer big ones, never past half the agent's
+// own ceiling (8192, l2iso.go).
+test('groups are bounded by their element cost, so a host peers hundreds of small Workers', () => {
+  const small: { id: string; orgId: string; worker: string }[] = [];
+  for (let i = 0; i < 300; i++) {
+    const worker = `w${String(i).padStart(3, '0')}`;
+    small.push({ id: `sbx_s${i}a`, orgId: `org_${i % 7}`, worker }, { id: `sbx_s${i}b`, orgId: `org_${i % 7}`, worker });
+  }
+  expect(buildPeerGroups(small).length, '300 two-cell Workers, 1200 elements: all of them').toBe(300);
+  const big: { id: string; orgId: string; worker: string }[] = [];
+  for (let i = 0; i < 50; i++) {
+    for (let m = 0; m < PEER_GROUP_MAX_MEMBERS; m++) big.push({ id: `sbx_b${i}_${m}`, orgId: `org_big${i % 5}`, worker: `w${i}` });
+  }
+  const g = buildPeerGroups(big);
+  const cost = g.reduce((n, x) => n + peerElemCost(x.sandboxes.length), 0);
+  expect(g.length, '8-member groups cost 112 each').toBe(Math.floor(PEER_GROUP_ELEMENT_BUDGET / peerElemCost(PEER_GROUP_MAX_MEMBERS)));
+  expect(cost).toBeLessThanOrEqual(PEER_GROUP_ELEMENT_BUDGET);
+  expect(PEER_GROUP_ELEMENT_BUDGET * 2).toBeLessThanOrEqual(8192);   // half the agent's maxPeerElemsPerHost
+  expect(buildPeerGroups([...big].reverse())).toEqual(g);
 });
 
 test('no group ever contains a self-pair-able single member', () => {
