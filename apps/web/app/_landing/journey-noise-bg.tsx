@@ -3,11 +3,14 @@
 // Frosted-glass noise backdrop (@paper-design GrainGradient), our violet
 // palette. Fades OUT over scene 4's band so the atom scene is just the
 // gradient-shader atoms with no backdrop behind. Driven from the progress
-// store (no re-render).
+// store (no re-render). Without WebGL it shows the same field as a still
+// (GROUNDS.field, rendered from this palette by scripts/build-brand-wallpapers.mjs).
 
 import dynamic from 'next/dynamic';
 import { useEffect, useRef } from 'react';
+import { GROUNDS } from '@/lib/brand-kit';
 import { subscribeProgress } from './journey-store';
+import WebGLOnly from './webgl-only';
 
 const GrainGradient = dynamic(
   () => import('@paper-design/shaders-react').then((m) => m.GrainGradient),
@@ -36,18 +39,22 @@ export default function JourneyNoiseBg() {
 
   return (
     <div ref={ref} style={{ position: 'absolute', inset: 0, zIndex: 0 }}>
-      <GrainGradient
-        style={{ position: 'absolute', inset: 0 }}
-        colors={['#6e5ac4', '#352766', '#15102a']}
-        colorBack="#0a0a0c"
-        softness={1}
-        intensity={0.6}
-        noise={0.55}
-        speed={0.5}
-        shape="corners"
-        minPixelRatio={1}
-        maxPixelCount={1920 * 1080}
-      />
+      <WebGLOnly
+        fallback={<div className="pt-field-still" style={{ position: 'absolute', inset: 0, background: `#0a0a0c url(${GROUNDS.field}) center / cover no-repeat` }} />}
+      >
+        <GrainGradient
+          style={{ position: 'absolute', inset: 0 }}
+          colors={['#6e5ac4', '#352766', '#15102a']}
+          colorBack="#0a0a0c"
+          softness={1}
+          intensity={0.6}
+          noise={0.55}
+          speed={0.5}
+          shape="corners"
+          minPixelRatio={1}
+          maxPixelCount={1920 * 1080}
+        />
+      </WebGLOnly>
     </div>
   );
 }

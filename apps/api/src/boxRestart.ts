@@ -250,7 +250,7 @@ export function restartStep(r: RestartRecord, state: string, now = Date.now(), h
  * everything on the disk is kept, and a hung guest's restart is
  * crash-consistent (what was only in its memory is gone).
  */
-export function dataStatement(r: Pick<RestartRecord, 'hung' | 'hung_since'> & Partial<Pick<RestartRecord, 'losses' | 'host_saved'>>, mounts: Array<{ error: string | null; lastCommitAt: Date | string | null }>): Pick<RestartRecord, 'data' | 'saved_at' | 'note'> {
+export function dataStatement(r: Pick<RestartRecord, 'hung' | 'hung_since'> & Partial<Pick<RestartRecord, 'losses' | 'host_saved' | 'reason'>>, mounts: Array<{ error: string | null; lastCommitAt: Date | string | null }>): Pick<RestartRecord, 'data' | 'saved_at' | 'note'> {
   // A release is recorded on the record when it happens (the start's repoint
   // clears the mount's error right after), and read from the mounts too.
   const lost = [
@@ -260,6 +260,10 @@ export function dataStatement(r: Pick<RestartRecord, 'hung' | 'hung_since'> & Pa
   if (lost.length) {
     const at = lost.map((m) => m.saved_at).filter(Boolean).sort()[0] ?? null;
     return { data: 'lost', saved_at: at, note: `changes after ${at ? at.slice(11, 19) + ' UTC' : 'the last save'} could not be saved; the disk is as it was then` };
+  }
+  if (r.reason === 'host_lost') {
+    // Every disk it wrote ran at the peer level: what was fsynced is kept.
+    return { data: 'crash_consistent', saved_at: null, note: 'everything fsynced to disk is kept; writes not fsynced, running programs and memory are gone with its host' };
   }
   if (r.hung || r.host_saved === 'crash_consistent') {
     const since = r.hung_since ? ` (it stopped answering at ${r.hung_since.slice(11, 16)} UTC)` : '';
@@ -400,8 +404,11 @@ async function stepOnce(id: string): Promise<RestartRecord | null> {
     switch (step.do) {
       case 'wait':
         return r;
-      case 'fence':
-        return await fence(id, row, r, step.why);
+      case 'fence': {
+        // A lost host took the writes its disks had not saved.
+        const lost = row.host_state === 'lost' ? await lostWithHost(id, row.host_id) : [];
+        return await fence(id, row, lost.length ? { ...r, losses: [...(r.losses ?? []), ...lost] } : r, step.why);
+      }
       case 'restop': {
         if (row.host_id) await claimAndEnqueueSandboxStop(db, { sandboxId: id, hostId: row.host_id, hints: { guestHung: r.hung } });
         const next = { ...r, attempts: r.attempts + 1 };
@@ -594,6 +601,22 @@ export function publicRestartFields(row: { state?: string; metadata?: unknown })
 }
 
 /**
+ * The root and work mounts of `id` that its lost host `hostId` served: what
+ * they wrote after their last save went with the host, whatever state the
+ * minute reaper has moved their rows to since (markHostMountsLost). Under the
+ * commit durability that includes fsynced writes. A peer mount's fsynced
+ * writes are replayed onto its next generation, so it is not one of them.
+ */
+async function lostWithHost(id: string, hostId: string): Promise<NonNullable<RestartRecord['losses']>> {
+  const rows = (await db.execute(sql`
+    SELECT mount_path, last_commit_at FROM volume_mounts
+     WHERE sandbox_id = ${id} AND host_id = ${hostId} AND unmounted_at IS NULL AND NOT read_only
+       AND (mount_path = '/' OR exclusive) AND opened_durability IS DISTINCT FROM 'peer'
+       AND state IN ('mounted', 'pulling', 'unmounting', 'lost')`)) as any[];
+  return rows.map((m) => ({ mount_path: m.mount_path, saved_at: m.last_commit_at ? new Date(m.last_commit_at).toISOString() : null }));
+}
+
+/**
  * HOST LOSS. A PTXP box on a root volume whose host has stopped reporting for
  * longer than `graceMs` (the reconciler's HOST_LOST_GRACE_MS) comes back on
  * another host by itself, with the same volumes: it is fenced off the dead
@@ -627,6 +650,7 @@ export async function recoverLostHostBoxes(graceMs: number, scope: SQL = sql`TRU
       id: `rst_${Date.now().toString(36)}${Math.random().toString(36).slice(2, 6)}`,
       reason: 'host_lost', phase: 'stopping', requested_at: iso(), move: true, hung: true,
       hung_since: agent?.at ?? null, host_from: row.host_id, attempts: 0,
+      losses: await lostWithHost(row.id, row.host_id),
     };
     await setRestart(row.id, rec);
     const next = await fence(row.id, row, rec, 'its host stopped reporting');

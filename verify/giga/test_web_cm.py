@@ -47,7 +47,7 @@ class WebCmQrLink(unittest.TestCase):
         seen = []
 
         @c.contextlib.contextmanager
-        def local():
+        def local(note=None):
             seen.append(1); yield "http://127.0.0.1:1"
         with patch.object(c, "_local_origin", local):
             ctx = self.run_check(api="https://78.232.61.154")
@@ -154,6 +154,93 @@ class WebCmQrLink(unittest.TestCase):
             self.assertEqual(errs, [])
             self.assertEqual(len(set(out)), 1)
             self.assertEqual(builds, ["--frozen-lockfile", "build"])   # installed and built once
+
+    # Next 16 / Turbopack's output for a missing module, then the import trace: the trace alone is longer than the
+    # 300 characters the old message kept, so that message held only the docs link (gate on 3d4bf8355, 2026-11-14).
+    TURBO_FAIL = ("$ node scripts/sync-docs.mjs\nsynced 41 docs\n\x1b[1m> Build error occurred\x1b[0m\n"
+                  "Error: Turbopack build failed with 1 errors:\n./app/x/page.tsx:3:1\nModule not found: Can't resolve '@/lib/gone'\n"
+                  "  1 | import a from 'a'\n> 3 | import g from '@/lib/gone'\n\nhttps://nextjs.org/docs/messages/module-not-found\n\n"
+                  "Import trace:\n" + "".join(f"  ./app/layer{i}/page.tsx [Server Component]\n" for i in range(12)))
+
+    def build_in_cache(self, outcomes):
+        """Run _built on a one-file repo with `bun run build` answering outcomes[i] on its i-th call
+        (None = builds); returns (path or the exception, the commands run, the notes, the cache dir)."""
+        import os, tempfile
+        d = tempfile.mkdtemp()
+        repo = pathlib.Path(d) / "repo"
+        (repo / "apps/web").mkdir(parents=True); (repo / "apps/web/package.json").write_text("{}")
+        cmds, notes, left = [], [], list(outcomes)
+        def fake_run(cmd, cwd=None, **kw):
+            cmds.append(cmd[-1])
+            if cmd[-1] != "build":
+                return Mock(returncode=0, stdout="installed", stderr="")
+            out = left.pop(0)
+            if out is None:
+                (pathlib.Path(cwd) / ".next").mkdir(exist_ok=True); (pathlib.Path(cwd) / ".next/BUILD_ID").write_text("x")
+                return Mock(returncode=0, stdout="built", stderr="")
+            return Mock(returncode=1, stdout="", stderr=out)
+        with patch.dict(os.environ, {"XDG_CACHE_HOME": str(pathlib.Path(d) / "cache")}), \
+                patch.object(c, "_bun", return_value="/usr/local/bin/bun"), \
+                patch.object(c.subprocess, "run", side_effect=fake_run):
+            try:
+                res = c._built(repo, notes.append)
+            except Fail as e:
+                res = e
+        return res, cmds, notes, pathlib.Path(d) / "cache"
+
+    def test_a_build_that_fails_once_is_built_again_and_said(self):
+        res, cmds, notes, cache = self.build_in_cache([self.TURBO_FAIL, None])
+        self.assertTrue((res / ".next/BUILD_ID").exists())
+        self.assertEqual(cmds, ["--frozen-lockfile", "build", "--frozen-lockfile", "build"])   # fresh copy, installed again
+        self.assertEqual(len(notes), 1)
+        self.assertIn("failed once", notes[0]); self.assertIn("Can't resolve '@/lib/gone'", notes[0])
+        log = (cache / c.BUILD_LOG).read_text()
+        self.assertIn("== attempt 1: --bun run build failed", log)
+        self.assertIn("layer11", log)                                  # the whole output, not a tail
+        self.assertEqual([p.name for p in (cache / "giga-web").iterdir()], [res.parents[1].name])   # one build kept
+
+    def test_a_build_that_fails_twice_fails_with_the_missing_module(self):
+        res, cmds, notes, cache = self.build_in_cache([self.TURBO_FAIL, self.TURBO_FAIL])
+        self.assertIsInstance(res, Fail)
+        msg = str(res)
+        self.assertIn("failed twice at --bun run build", msg)
+        self.assertIn("./app/x/page.tsx:3:1 | Module not found: Can't resolve '@/lib/gone'", msg)   # the file and the module
+        self.assertIn(str(cache / c.BUILD_LOG), msg)
+        self.assertNotIn("Can't resolve", self.TURBO_FAIL[-300:])     # what the old [-300:] message kept
+        self.assertEqual(cmds.count("build"), 2)                      # one retry, not more
+        self.assertEqual(notes, [])
+        self.assertIn("== attempt 2", (cache / c.BUILD_LOG).read_text())
+        self.assertEqual(list((cache / "giga-web").iterdir()), [])    # no half build left to be reused
+
+    def test_a_build_that_works_is_not_retried_or_noted(self):
+        res, cmds, notes, cache = self.build_in_cache([None])
+        self.assertEqual(cmds, ["--frozen-lockfile", "build"])
+        self.assertEqual(notes, [])
+        self.assertFalse((cache / c.BUILD_LOG).exists())
+
+    def test_build_excerpt_names_the_error(self):
+        webpack = ("Creating an optimized production build ...\nFailed to compile.\n\n./app/y.tsx\n"
+                   "Module not found: Can't resolve '../z'\n\nhttps://nextjs.org/docs/messages/module-not-found\n")
+        self.assertTrue(c.build_excerpt(webpack).startswith("Creating an optimized production build ... | Failed to compile. | ./app/y.tsx | Module not found"))
+        tsc = "Linting...\n./app/a.tsx:9:3\nType error: Property 'x' does not exist on type 'Y'.\n"
+        self.assertIn("./app/a.tsx:9:3 | Type error: Property 'x'", c.build_excerpt(tsc))
+        install = "bun install v1.3.0\nerror: lockfile had changes, but lockfile is frozen\n"
+        self.assertIn("error: lockfile had changes", c.build_excerpt(install))
+        quiet = "x" * 2000                                             # no marker: the tail, marked as cut
+        self.assertEqual(c.build_excerpt(quiet, 50), "…" + "x" * 50)
+        self.assertNotIn("\x1b", c.build_excerpt(self.TURBO_FAIL))
+        self.assertLessEqual(len(c.build_excerpt(self.TURBO_FAIL)), 701)
+
+    def test_the_lane_checks_pass_their_note_to_the_build(self):
+        seen = []
+
+        @c.contextlib.contextmanager
+        def local(note=None):
+            seen.append(note); yield "http://127.0.0.1:1"
+        ctx = Mock(); ctx.t.api = "https://78.232.61.154"
+        with patch.object(c, "_local_origin", local), patch.object(c, "_get", side_effect=web()):
+            c.web_cm_qr_link(ctx)
+        self.assertEqual(seen, [ctx.note])
 
     def test_card_id_and_offer_match_the_web_app(self):
         src = LIB.read_text()

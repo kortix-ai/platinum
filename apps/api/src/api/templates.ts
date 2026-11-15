@@ -17,14 +17,15 @@ import {
 } from '../regions';
 import type { AuthCtx } from '../auth';
 import { err } from '../apiError';
-import { cellRuntimeEnabled, orgLimits, orgTemplateSizeCapMb, cfgBool, K } from '../config';
+import { cellRuntimeEnabled, orgLimits, orgSpecLimits, orgTemplateSizeCapMb, cfgBool, K } from '../config';
+import { rateCheck } from '../rateLimit';
 import { cellTemplateAllowlist } from '../cellStorage';
 import { GUEST_CONTRACT, contractedSpecHash, previousSpecHashes } from '../guestContract';
 import { enqueueHostCommand } from '../hostCommandPolicy';
 import { BUILD_PRODUCING_OPS_SQL, BUILD_GATED_OPS_SQL, HOST_BUILD_SLOTS_SQL } from '../buildOps';
 import { creditGateBlockReason } from '../billingGate';
 import { suspendedResponse } from '../orgSuspension';
-import { SANDBOX_PINS_TEMPLATE } from '../templatePins';
+import { SANDBOX_PINS_TEMPLATE_AGAINST_DELETE } from '../templatePins';
 import { isCrossOrgActor } from './_helpers';
 import { audit } from '../audit';
 import { createHash } from 'node:crypto';
@@ -219,6 +220,20 @@ export async function pickHealthyBuildHost(
 // Admin builds (cluster-wide/global images) are exempt, like create. Returns a
 // Response to short-circuit, or null to proceed. Kept here, not only in the
 // middleware, so a future non-/v1 build caller inherits the same floor.
+/** Build-context upload URLs per org: 30 at once, then one every 20 s (4,320 a day). */
+export const PRESIGN_PACE = Object.freeze({ ratePerS: 1 / 20, burst: 30 });
+
+/** The first default a derive asks for that its org's plan does not allow, or null. */
+export function derivedSpecOverPlan(
+  orgId: string, body: { default_cpu?: number; default_ram_mb?: number; default_disk_gb?: number },
+): { field: 'default_cpu' | 'default_ram_mb' | 'default_disk_gb'; value: number; cap: number } | null {
+  const lim = orgSpecLimits(orgId);
+  if (body.default_cpu != null && body.default_cpu > lim.maxCpu) return { field: 'default_cpu', value: body.default_cpu, cap: lim.maxCpu };
+  if (body.default_ram_mb != null && body.default_ram_mb > lim.maxRamMb) return { field: 'default_ram_mb', value: body.default_ram_mb, cap: lim.maxRamMb };
+  if (body.default_disk_gb != null && body.default_disk_gb > lim.maxDiskGb) return { field: 'default_disk_gb', value: body.default_disk_gb, cap: lim.maxDiskGb };
+  return null;
+}
+
 async function buildCreditGate(c: Context, auth: AuthCtx): Promise<Response | null> {
   if (auth.role === 'admin') return null;
   const reason = await creditGateBlockReason(auth.orgId);
@@ -853,6 +868,19 @@ export const templatesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       default_ram_mb:  z.number().int().min(128).max(32768).optional(),
       default_disk_gb: z.number().int().min(1).max(100).optional(),
     }).parse(await c.req.json());
+    // A derived template is baked on the platform's own builder VMs (seedBaker:
+    // four slots every tenant shares), at the size asked for here. That needs
+    // what a build needs: credit, and sizes inside the org's plan, the same caps
+    // a create from it would hit (spec_over_tier_cap, sandboxes.ts overSpecCap).
+    if (auth.role !== 'admin') {
+      const gate = await buildCreditGate(c, auth);
+      if (gate) return gate;
+      const over = derivedSpecOverPlan(auth.orgId, body);
+      if (over) return c.json({
+        error: `${over.field}=${over.value} exceeds your plan's per-sandbox limit (${over.cap})`,
+        code: 'spec_over_tier_cap', field: over.field, requested: over.value, cap: over.cap,
+      }, 400);
+    }
     const [parent] = await db.select().from(templates).where(eq(templates.id, parentId)).limit(1);
     if (!parent || (auth.role !== 'admin' && parent.orgId != null && parent.orgId !== auth.orgId)) {
       return c.json({ error: 'template not found', code: 'template_not_found' }, 404);
@@ -862,7 +890,16 @@ export const templatesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     }
     // Name collision: callers use content-addressed names (seed-<proj>-<sha>),
     // so an existing ready row under the same name IS the answer — return it.
-    const [collision] = await db.select().from(templates).where(eq(templates.name, body.name)).limit(1);
+    // Only in the org the row would land in (names are unique per org,
+    // 0013_template_name_per_org.sql): a lookup across every org leaked another
+    // org's template id and state for a guessed name, and let a pre-claimed
+    // name hand the victim the claimer's row.
+    const targetScope = resolveTemplateScope(c, auth, body.global);
+    if ('deny' in targetScope) return targetScope.deny;
+    const [collision] = await db.select().from(templates).where(and(
+      eq(templates.name, body.name),
+      targetScope.orgId == null ? isNull(templates.orgId) : eq(templates.orgId, targetScope.orgId),
+    )).limit(1);
     if (collision) {
       return c.json({ id: collision.id, name: collision.name, state: collision.state, existing: true },
                     collision.state === 'ready' ? 200 : 409);
@@ -1139,6 +1176,21 @@ export const templatesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
   // PUT (no gateway in the path, no size cap), then calls /from-build with the
   // returned key. Same pattern large-artifact builders use.
   .post('/from-build/presign', async (c) => {
+    // An upload URL is up to 5 GiB in the platform's bucket, signed with no size
+    // and kept until storage.build_context_reap deletes it (off by default). It
+    // used to need nothing at all: an org at $0 could mint them at the write
+    // budget. Same credit gate as the build it is for, and a per-org pace well
+    // above any build pipeline (PRESIGN_PACE).
+    const auth = c.get('auth');
+    const gate = await buildCreditGate(c, auth);
+    if (gate) return gate;
+    if (auth.role !== 'admin') {
+      const d = rateCheck(`presign:${auth.orgId}`, PRESIGN_PACE.ratePerS, PRESIGN_PACE.burst);
+      if (!d.ok) {
+        c.header('retry-after', String(d.retryAfterS));
+        return c.json({ error: 'too many build uploads requested, try again shortly', code: 'rate_limited' }, 429);
+      }
+    }
     // Both phases use the same region so the build reads its own object store.
     // An empty body retains the original home-region presign contract.
     const text = await c.req.text();
@@ -1754,13 +1806,13 @@ export const templatesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       }
     }
     // Refuse if sandboxes that could still need this template's ROOTFS reference
-    // it. Which rows those are is SANDBOX_PINS_TEMPLATE's job, shared with the
-    // reconciler's retention sweep — see templatePins.ts for why an archived box
+    // it. Which rows those are is templatePins.ts's job: an archived box
     // (self-contained tarball, never reads the template) and a never-run
-    // failed-start corpse are excluded.
+    // failed-start corpse are excluded, and so is a CELL, whose every fresh
+    // boot takes the current runner template (SANDBOX_PINS_TEMPLATE_AGAINST_DELETE).
     const r = await db.execute(sqlExpr`
       SELECT count(*)::int AS count FROM sandboxes
-       WHERE template_id = ${id} AND ${SANDBOX_PINS_TEMPLATE}`) as any[];
+       WHERE template_id = ${id} AND ${SANDBOX_PINS_TEMPLATE_AGAINST_DELETE}`) as any[];
     const using = Number(r[0]?.count ?? 0);
     if (using > 0) {
       return c.json({ error: `template still in use by ${using} sandbox(es); delete those first`, code: 'template_in_use', in_use: using }, 409);

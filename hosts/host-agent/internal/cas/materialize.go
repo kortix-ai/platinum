@@ -1654,48 +1654,95 @@ func (m *Materializer) fetchChunkLeader(ctx context.Context, bucket, sha string,
 		knownChunks.forget(kid)
 	}
 	trashKey := TrashChunkKey(chunkPrefix, sha)
-	if blob, terr := m.s3GetChunkBlob(ctx, bucket, trashKey, chunkGetTimeout(chunkFetchTries-1)); terr == nil {
-		if data, derr := m.decodeVerifyCache(blob, sha, expectedLen, localPath); derr == nil {
-			log.Printf("[cas] chunk %s served from quarantine (%s) — it was swept while still referenced", sha, trashKey)
-			// Put it back. Every precondition for doing so is already proven at
-			// this line and nowhere else: the chunk is REFERENCED (a live manifest
-			// is being materialized from it right now), and the bytes are VERIFIED
-			// (decodeVerifyCache just checked them against sha). The restored
-			// object lands with a fresh LastModified, so the sweep's 48 h window
-			// covers it from here on.
-			//
-			// Without this, a chunk that lost its live copy stays dependent on the
-			// trash FOREVER — every future spawn takes the same slow path, and the
-			// day anything reclaims chunks-trash/ they all become unbootable at
-			// once. With it, each residual race is a one-time event, and the
-			// existing 27,866-chunk backlog drains lazily as those templates get
-			// used.
-			restoreFromQuarantine(m.mc, bucket, trashKey, key, sha)
-			// Reported, not just logged. Reaching here proves the sweep's live
-			// set was wrong about a chunk somebody still needs, and the only
-			// reason this was survivable is that this host happens to run a
-			// binary that knows to look here. On the fleet that does not, the
-			// same event is a failed materialize with no explanation. It is
-			// also the one signal that tells an operator a sweep is
-			// misclassifying BEFORE the trash is ever reclaimed.
-			//
-			// KEPT despite the restore above, deliberately. The restore repairs the
-			// damage; it does not make the sweep stop misclassifying. This alert's
-			// rate is the only measurement of whether the writer-side fix worked,
-			// and it must fall to zero on its own rather than be silenced.
-			reportQuarantineHit(sha, trashKey)
-			tr.trash = true
-			noteRefetch(sha, ChunkSourceTrash)
-			return data, ChunkSourceTrash, tr, nil
-		} else {
-			log.Printf("[cas] quarantined chunk %s failed verification: %v", sha, derr)
-			// Worse than the branch above: the chunk was found and is not
-			// usable, so this materialize fails with the bytes in hand.
-			Report(fmt.Errorf("quarantined cas chunk %s failed verification: %w", sha, derr),
-				"cas-quarantine-corrupt", map[string]string{"sha": sha, "key": trashKey})
-		}
+	data, outcome := m.fetchFromQuarantine(ctx, bucket, trashKey, sha, expectedLen, localPath)
+	if outcome == "" {
+		log.Printf("[cas] chunk %s served from quarantine (%s) — it was swept while still referenced", sha, trashKey)
+		// Put it back. Every precondition for doing so is already proven at
+		// this line and nowhere else: the chunk is REFERENCED (a live manifest
+		// is being materialized from it right now), and the bytes are VERIFIED
+		// (decodeVerifyCache just checked them against sha). The restored
+		// object lands with a fresh LastModified, so the sweep's 48 h window
+		// covers it from here on.
+		//
+		// Without this, a chunk that lost its live copy stays dependent on the
+		// trash FOREVER — every future spawn takes the same slow path, and the
+		// day anything reclaims chunks-trash/ they all become unbootable at
+		// once. With it, each residual race is a one-time event, and the
+		// existing 27,866-chunk backlog drains lazily as those templates get
+		// used.
+		restoreFromQuarantine(m.mc, bucket, trashKey, key, sha)
+		// Reported, not just logged. Reaching here proves the sweep's live
+		// set was wrong about a chunk somebody still needs, and the only
+		// reason this was survivable is that this host happens to run a
+		// binary that knows to look here. On the fleet that does not, the
+		// same event is a failed materialize with no explanation. It is
+		// also the one signal that tells an operator a sweep is
+		// misclassifying BEFORE the trash is ever reclaimed.
+		//
+		// KEPT despite the restore above, deliberately. The restore repairs the
+		// damage; it does not make the sweep stop misclassifying. This alert's
+		// rate is the only measurement of whether the writer-side fix worked,
+		// and it must fall to zero on its own rather than be silenced.
+		reportQuarantineHit(sha, trashKey)
+		tr.trash = true
+		noteRefetch(sha, ChunkSourceTrash)
+		return data, ChunkSourceTrash, tr, nil
 	}
-	return nil, ChunkSourceS3, tr, fmt.Errorf("chunk fetch (key=%s) after retry: %w", key, lastErr)
+	// The live key's error alone reads "does not exist" whatever happened in
+	// the quarantine, so an alert could not tell a chunk that is gone from one
+	// whose quarantined copy was merely unreadable for a moment. Say both.
+	return nil, ChunkSourceS3, tr, fmt.Errorf("chunk fetch (key=%s) after retry: %w; %s", key, lastErr, outcome)
+}
+
+// fetchFromQuarantine reads a chunk's quarantined copy with the same rounds,
+// backoff and per-attempt timeouts as the live read above. It returns the
+// verified bytes and "", or nil and what the quarantine said, for the final
+// error: not there either, found but corrupt, or a read that kept failing.
+func (m *Materializer) fetchFromQuarantine(ctx context.Context, bucket, trashKey, sha string, expectedLen int, localPath string) ([]byte, string) {
+	var lastErr error
+	corrupt := false
+	attempts := 0
+	for attempt := 0; attempt < pts3.Rounds(lastErr, chunkFetchTries); attempt++ {
+		if attempt > 0 {
+			if err := retryWait(ctx, lastErr, attempt); err != nil {
+				return nil, quarantineOutcome(trashKey, attempts, lastErr, corrupt, err)
+			}
+		}
+		attempts++
+		blob, err := m.s3GetChunkBlob(ctx, bucket, trashKey, chunkGetTimeout(min(attempt, chunkFetchTries-1)))
+		if err != nil {
+			lastErr, corrupt = err, false
+			continue
+		}
+		data, derr := m.decodeVerifyCache(blob, sha, expectedLen, localPath)
+		if derr != nil {
+			lastErr, corrupt = derr, true
+			continue
+		}
+		return data, ""
+	}
+	if corrupt {
+		log.Printf("[cas] quarantined chunk %s failed verification: %v", sha, lastErr)
+		// Worse than a miss: the chunk was found and is not usable, so this
+		// materialize fails with the bytes in hand.
+		Report(fmt.Errorf("quarantined cas chunk %s failed verification: %w", sha, lastErr),
+			"cas-quarantine-corrupt", map[string]string{"sha": sha, "key": trashKey})
+	}
+	return nil, quarantineOutcome(trashKey, attempts, lastErr, corrupt, nil)
+}
+
+// quarantineOutcome is the quarantine half of a failed chunk fetch's error.
+func quarantineOutcome(trashKey string, attempts int, lastErr error, corrupt bool, cancelled error) string {
+	switch {
+	case cancelled != nil:
+		return fmt.Sprintf("quarantine (key=%s): cancelled after %d attempt(s): %v (last: %v)", trashKey, attempts, cancelled, lastErr)
+	case corrupt:
+		return fmt.Sprintf("quarantine (key=%s): found but failed verification after %d attempt(s): %v", trashKey, attempts, lastErr)
+	case isNoSuchKey(lastErr):
+		return fmt.Sprintf("quarantine (key=%s): not there either (%d attempt(s))", trashKey, attempts)
+	default:
+		return fmt.Sprintf("quarantine (key=%s): read failed after %d attempt(s): %v", trashKey, attempts, lastErr)
+	}
 }
 
 // quarantineRestoreTimeout bounds one restore copy. Server-side, 1 MiB, no

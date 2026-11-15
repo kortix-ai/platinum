@@ -160,7 +160,7 @@ def web_design_system(ctx):
     every colour it states is what the served CSS applies; /brand and /designsystem land on it."""
     origin = web.web_origin(ctx.t.api)
     if not origin:
-        with web._local_origin() as local:
+        with web._local_origin(ctx.note) as local:
             ctx.note("design system page served by this checkout: local next start (no public web on this target)")
             return _assert_design_system(ctx, local)
     return _assert_design_system(ctx, origin)

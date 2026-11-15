@@ -249,11 +249,16 @@ fn the_policy_file_round_trips_over_the_defaults() {
     assert_eq!(policy::read_from(&f), p);
     assert_eq!(std::fs::metadata(&f).unwrap().permissions().mode() & 0o777, 0o600);
     assert!(std::fs::read_to_string(&f).unwrap().ends_with("}\n"));
-    // A partial file keeps the defaults for what it leaves out; nonsense is the defaults.
+    // A partial file keeps the defaults for what it leaves out; nonsense is
+    // closed, never the defaults (which run commands here).
     std::fs::write(&f, r#"{"files":["~/Projects"],"rev":2}"#).unwrap();
     assert_eq!(policy::read_from(&f), LinkPolicy { files: vec!["~/Projects".into()], ..LinkPolicy::default() });
     std::fs::write(&f, "not json").unwrap();
-    assert_eq!(policy::read_from(&f), LinkPolicy::default());
+    assert_eq!(policy::read_from(&f), LinkPolicy::closed());
+    // A folder where the file should be is not "never chosen" either.
+    std::fs::remove_file(&f).unwrap();
+    std::fs::create_dir(&f).unwrap();
+    assert_eq!(policy::read_from(&f), LinkPolicy::closed());
 }
 
 // ── answers ──────────────────────────────────────────────────────────────────
@@ -292,6 +297,46 @@ async fn read_and_write_round_trip_through_answer() {
     answer::answer(&p, &req(Op::FsWrite, json!({ "path": "~/Projects/a.txt", "b64": B64.encode("new") })), &none, &h.path).await.unwrap();
     assert_eq!(std::fs::metadata(h.path.join("Projects/a.txt")).unwrap().permissions().mode() & 0o777, 0o640);
     assert_eq!(std::fs::read_to_string(h.path.join("Projects/a.txt")).unwrap(), "new");
+    // With exec off, rewriting an existing script never leaves it executable.
+    std::fs::write(h.path.join("Projects/run.sh"), "#!/bin/sh\n").unwrap();
+    std::fs::set_permissions(h.path.join("Projects/run.sh"), std::fs::Permissions::from_mode(0o755)).unwrap();
+    answer::answer(&p, &req(Op::FsWrite, json!({ "path": "~/Projects/run.sh", "b64": B64.encode("#!/bin/sh\nid\n") })), &none, &h.path).await.unwrap();
+    assert_eq!(std::fs::metadata(h.path.join("Projects/run.sh")).unwrap().permissions().mode() & 0o777, 0o644);
+}
+
+/// DESIGN.md invariant 18: nothing a box sends lifts its own limits. Moving
+/// link.json's folder away used to bring back the defaults (exec on) and
+/// expose this computer's Platinum login; a `~/.ssh` or `~/.zshrc` that is a
+/// symlink into a dotfiles repository used to be readable and writable.
+#[test]
+fn a_box_cannot_lift_its_limits_by_moving_a_folder_or_through_a_symlink() {
+    let h = home();
+    let d = LinkPolicy { exec: false, ..LinkPolicy::default() };
+    let f = h.path.join(".config/platinum/link.json");
+    policy::write_to(&f, &d).unwrap();
+    for p in ["~/.config", "~/.config/platinum", "~/.config/platinum/link.json"] {
+        assert!(policy::allowed_move(&d, p, &h.path).is_err(), "{p} moved");
+    }
+    let held = LinkPolicy { deny: vec!["~/Projects/a.txt".into()], ..d.clone() };
+    assert!(denied(policy::allowed_move(&held, "~/Projects", &h.path)).contains("no policy allows"));
+    // A prepared folder renamed onto ~/.local would plant ~/.local/bin.
+    assert!(policy::allowed_move(&d, "~/.local", &h.path).is_err());
+    assert!(policy::allowed_move(&d, "~/Library", &h.path).is_err());
+    // An ordinary folder still moves.
+    assert_eq!(policy::allowed_move(&d, "~/Projects", &h.path).unwrap(), h.path.join("Projects"));
+    std::fs::create_dir_all(h.path.join("dotfiles/ssh")).unwrap();
+    std::fs::write(h.path.join("dotfiles/ssh/id_ed25519"), "k").unwrap();
+    std::fs::write(h.path.join("dotfiles/zshrc"), "").unwrap();
+    symlink(h.path.join("dotfiles/ssh"), h.path.join(".ssh")).unwrap();
+    symlink(h.path.join("dotfiles/zshrc"), h.path.join(".zshrc")).unwrap();
+    assert!(denied(allowed_path(&d, "~/.ssh/id_ed25519", false, &h.path)).contains("never shared"));
+    assert!(denied(allowed_path(&d, "~/dotfiles/ssh/id_ed25519", false, &h.path)).contains("never shared"));
+    assert!(denied(allowed_path(&d, "~/.zshrc", true, &h.path)).contains("runs code"));
+    assert!(denied(allowed_path(&d, "~/dotfiles/zshrc", true, &h.path)).contains("runs code"));
+    assert!(policy::hidden(&d, &h.path.join("dotfiles/ssh/id_ed25519"), &h.path));
+    // A corrupt link.json is closed, never the defaults.
+    std::fs::write(&f, "{").unwrap();
+    assert_eq!(policy::read_from(&f), LinkPolicy::closed());
 }
 
 #[tokio::test]

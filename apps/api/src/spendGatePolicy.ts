@@ -68,9 +68,6 @@ export function staleGatePolicy(): StaleGatePolicy {
  * nothing anybody reads said a word.
  */
 const lastWarnAt = new Map<string, number>();
-
-/** Test seam. */
-export function __resetStaleGateWarnings(): void { lastWarnAt.clear(); }
 export function warnStaleGate(scope: string, key: string, ageMs: number, policy: StaleGatePolicy, now = Date.now()): boolean {
   const k = `${scope}:${key}`;
   const prev = lastWarnAt.get(k) ?? 0;
@@ -84,6 +81,8 @@ export function warnStaleGate(scope: string, key: string, ageMs: number, policy:
   return true;
 }
 
+/** Test seam. */
+export function __resetStaleGateWarnings(): void { lastWarnAt.clear(); }
 
 /**
  * Writes an over-limit org may still make, because they can only LOWER spend

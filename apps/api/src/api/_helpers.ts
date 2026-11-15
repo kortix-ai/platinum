@@ -141,3 +141,19 @@ export async function waitForCommand(
   return null;
 }
 
+
+/**
+ * A 403 for an OAuth-app credential on an account-control route, else null.
+ *
+ * An OAuth `*` grant is "full account access" through a consent screen any
+ * anonymously registered client can show (oauth.ts). It must not turn into a
+ * credential that outlives the grant or changes who controls the org: a minted
+ * `pt_live_` key survives OAuth and session revocation and carries the
+ * `secrets`/`inference` reach OAuth never grants; an invite or role change
+ * plants a permanent admin; a repointed webhook hands over the event stream.
+ */
+export function refuseOAuth(c: { get(k: 'auth'): AuthCtx | undefined; json(b: unknown, s: 403): Response }, what: string): Response | null {
+  const auth = c.get('auth');
+  if (!auth?.oauth) return null;
+  return c.json({ error: `${what} needs an API key or a dashboard session, not an OAuth app's token`, code: 'oauth_forbidden' }, 403);
+}

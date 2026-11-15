@@ -138,7 +138,7 @@ class WebDesignSystem(unittest.TestCase):
         seen = []
 
         @web.contextlib.contextmanager
-        def local():
+        def local(note=None):
             seen.append(1); yield "http://127.0.0.1:1"
         with patch.object(web, "_local_origin", local):
             self.run_check(api="https://78.232.61.154")
