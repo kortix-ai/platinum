@@ -572,6 +572,16 @@ const SANDBOX_PROXY_MAX_HEADER_BYTES = parseInt(
 );
 
 /**
+ * Distinct response header names (Set-Cookie aside) a forward accepts. Bun's
+ * Headers.append costs O(names already present), so a head of ~60,000 distinct
+ * names (~550 KB, under the 1 MiB cap) held the control plane's single thread
+ * for seconds per request (Bun 1.3: 20,000 names 2.2 s; Bun 1.4.2: 60,000 names
+ * 12.5 s). Real responses carry a few dozen; repeated names (Link, Vary) and
+ * Set-Cookie lines do not count.
+ */
+export const SANDBOX_PROXY_MAX_HEADER_NAMES = 256;
+
+/**
  * WebSocket upgrade for sandbox preview URLs. Mirrors the HTTP path in
  * `proxySandboxRequest` for routing (Host parsing + route lookup + route
  * hint), then bridges the client→CP WS to a CP→host-edge WS. Both ends
@@ -1203,7 +1213,14 @@ export function forwardOverTcp(opts: {
   let requestEndRead = !requestReader;
   let uploadFinished = false;
   return new Promise<Response>((resolve) => {
-    let headerBuf = new Uint8Array(0);
+    // The response head accumulates in a buffer that grows by doubling, and the
+    // CRLFCRLF search resumes where the last read's search stopped (as the host
+    // edge does, apps/edge/src/rawHttpForward.ts). Each socket read used to copy
+    // the whole head so far and re-scan it from byte 0: O(n^2) on the control
+    // plane's single thread for a head trickled in small segments.
+    let headerBuf: Uint8Array = new Uint8Array(0);
+    let headerLen = 0;
+    let headerScan = 0;
     let headersDone = false;
     let resolved = false;
     // Set on every teardown. After this nothing is enqueued and any socket
@@ -1413,11 +1430,13 @@ export function forwardOverTcp(opts: {
       if (chunkBuf.length && chunkBuf.byteLength !== chunkBuf.buffer.byteLength) chunkBuf = chunkBuf.slice();
     };
 
-    const finishHeaders = (raw: Uint8Array): boolean => {
-      // Parse status line + headers from `raw` (everything before the CRLF CRLF
-      // delimiter). Anything after goes into the body machine.
-      const headerEnd = indexOfCRLFCRLF(raw);
-      if (headerEnd < 0) return false;
+    const finishHeaders = (): boolean => {
+      // Parse status line + headers from the accumulated head (everything before
+      // the CRLF CRLF delimiter). Anything after goes into the body machine.
+      const raw = headerBuf.subarray(0, headerLen);
+      const headerEnd = indexOfCRLFCRLF(raw, headerScan);
+      // A terminator can straddle two reads: resume 3 bytes back.
+      if (headerEnd < 0) { headerScan = Math.max(0, headerLen - 3); return false; }
       const headBytes = raw.subarray(0, headerEnd);
       const rest = raw.subarray(headerEnd + 4);
 
@@ -1428,18 +1447,25 @@ export function forwardOverTcp(opts: {
       if (status >= 100 && status < 200) {
         // Interim response (100 Continue, 103 Early Hints): not forwarded; the
         // final response follows on the same socket.
-        headerBuf = new Uint8Array(rest);
-        return finishHeaders(headerBuf);
+        headerBuf.copyWithin(0, headerEnd + 4, headerLen);
+        headerLen -= headerEnd + 4;
+        headerScan = 0;
+        return finishHeaders();
       }
       if (status < 200 || status > 599) { fail('upstream-invalid-status', 502); return true; }
       const respHeaders = new Headers();
       let upstreamChunked = false;
       let upstreamContentLength = -1;
+      const names = new Set<string>();
       for (let i = 1; i < lines.length; i++) {
         const idx = lines[i].indexOf(':');
         if (idx < 0) continue;
         const k = lines[i].slice(0, idx).trim().toLowerCase();
         const v = lines[i].slice(idx + 1).trim();
+        if (k !== 'set-cookie' && !names.has(k)) {
+          names.add(k);
+          if (names.size > SANDBOX_PROXY_MAX_HEADER_NAMES) { fail('upstream-too-many-headers', 502); return true; }
+        }
         if (k === 'transfer-encoding' && v.toLowerCase().includes('chunked')) {
           upstreamChunked = true;
           continue;                    // strip — we decode and re-frame
@@ -1466,6 +1492,7 @@ export function forwardOverTcp(opts: {
       headersDone = true;
       resolved = true;
       headerBuf = new Uint8Array(0);
+      headerLen = 0;
       // Only a current edge can prove a guest answered. Old edges have no marker:
       // preserve their response but never bill an ambiguous reply (including a
       // genuine guest 502). The edge strips guest-forged markers before stamping.
@@ -1566,11 +1593,18 @@ export function forwardOverTcp(opts: {
               feedBody(new Uint8Array(chunk));
               return;
             }
-            const merged = new Uint8Array(headerBuf.length + chunk.length);
-            merged.set(headerBuf, 0); merged.set(chunk, headerBuf.length);
-            headerBuf = merged;
-            if (headerBuf.length > SANDBOX_PROXY_MAX_HEADER_BYTES) return fail('upstream-headers-too-large', 502);
-            finishHeaders(headerBuf);
+            const total = headerLen + chunk.length;
+            if (total > SANDBOX_PROXY_MAX_HEADER_BYTES) return fail('upstream-headers-too-large', 502);
+            if (total > headerBuf.length) {
+              const want = Math.max(total, headerBuf.length * 2, 4096);
+              // An unparsable cap (NaN) leaves the head unbounded, as it always did.
+              const grown = new Uint8Array(total <= SANDBOX_PROXY_MAX_HEADER_BYTES ? Math.min(want, SANDBOX_PROXY_MAX_HEADER_BYTES) : want);
+              grown.set(headerBuf.subarray(0, headerLen));
+              headerBuf = grown;
+            }
+            headerBuf.set(chunk, headerLen);
+            headerLen = total;
+            finishHeaders();
           } catch (e) {
             // A response head Headers refuses, or a body the consumer already
             // tore down: either way this forward is over and must settle.
@@ -1633,9 +1667,9 @@ export function forwardOverTcp(opts: {
   });
 }
 
-// Find index of '\r\n\r\n' in a Uint8Array, or -1 if not present.
-function indexOfCRLFCRLF(buf: Uint8Array): number {
-  for (let i = 0; i + 3 < buf.length; i++) {
+// Find index of '\r\n\r\n' in a Uint8Array at or after `from`, or -1 if not present.
+function indexOfCRLFCRLF(buf: Uint8Array, from = 0): number {
+  for (let i = from; i + 3 < buf.length; i++) {
     if (buf[i] === 0x0d && buf[i + 1] === 0x0a && buf[i + 2] === 0x0d && buf[i + 3] === 0x0a) return i;
   }
   return -1;
