@@ -301,7 +301,13 @@ async function serveWorkerStorage(req: Request): Promise<Response> {
     const declared = Number(upstream.headers.get('content-length') ?? NaN);
     const decoded = viaCloudflare && upstream.headers.has('content-encoding');
     if (Number.isSafeInteger(declared) && declared >= 0 && declared <= OBJECT_BUFFER_MAX) {
-      const lease = await acquireBodyBudget(Math.max(declared, 1)).catch(() => null);
+      // Reserve what this will HOLD. A decoded body is not its declared length:
+      // Bun inflates it and readCapped takes up to OBJECT_BUFFER_MAX. Reserving
+      // the compressed length let a 64 KB gzip of 64 MiB pass as 64 KB, so one
+      // org's 64 concurrent GETs of such an object held ~4 GiB against a budget
+      // that saw ~4 MB (2026-11-15 abuse audit). `decoded` is also reachable
+      // off Cloudflare: it keys on a cf-ray header any client can send.
+      const lease = await acquireBodyBudget(decoded ? OBJECT_BUFFER_MAX : Math.max(declared, 1)).catch(() => null);
       if (!lease) { await upstream.body.cancel().catch(() => {}); return s3Error(503, 'SlowDown', 'the control plane is at capacity', { 'retry-after': '1' }); }
       try {
         const bytes = await readCapped(upstream.body, decoded ? OBJECT_BUFFER_MAX : declared);
