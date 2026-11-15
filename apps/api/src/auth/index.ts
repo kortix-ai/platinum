@@ -31,7 +31,9 @@ import { apiKeys } from '../db/schema';
 import { authCacheKey } from '../authCache';
 import { cookieCacheGuard } from './cookieCacheGuard';
 import { invalidateMember, invalidateUserBan, revokeDepartedMember } from './departedMember';
-import { assertActingOwner, changeRoleUnderOwnerLock } from './ownerGuard';
+import {
+  assertActingOwner, changeRoleUnderOwnerLock, lastOwnerError, removeUnderOwnerLock, restoreLeaverIfOrphaned,
+} from './ownerGuard';
 import { recordAuthInvalidations } from '../authInvalidation';
 import { routeGlobalWrites } from '../db/globalWrites';
 import { invalidateOrgTombstone, isOrgTombstoned } from '../orgTombstone';
@@ -757,9 +759,23 @@ export const auth = betterAuth({
       }
     }),
     after: createAuthMiddleware(async (ctx) => {
+      // Last-owner guard for /organization/leave, which offers no hook before
+      // its delete: if two owners left at once and the org has no owner now,
+      // the leaver is put back and the leave answers 409 last_owner, the /v1
+      // text (auth/ownerGuard.ts). Before the credential follow-up, so a
+      // restored member keeps their keys. Thrown at the end of this hook, after
+      // the audit tap below.
+      let lastOwnerRefusal: APIError | null = null;
+      if (ctx.path === '/organization/leave' && !(ctx.context.returned instanceof APIError)) {
+        try {
+          if (await restoreLeaverIfOrphaned(ctx.context.returned)) lastOwnerRefusal = lastOwnerError('leave');
+        } catch (e: any) {
+          console.error(`[bauth] last-owner check after /organization/leave failed: ${e?.message ?? e}`);
+        }
+      }
       // Credential follow-ups for the two routes that offer no organization
       // hook (leave) or no hook at all (ban). See auth/departedMember.ts.
-      if (!(ctx.context.returned instanceof APIError)) {
+      if (!lastOwnerRefusal && !(ctx.context.returned instanceof APIError)) {
         try {
           if (ctx.path === '/organization/leave') {
             const m = ctx.context.returned as any;
@@ -976,6 +992,7 @@ export const auth = betterAuth({
         // The tap must never break an auth flow.
         console.warn('[bauth] audit hook failed:', e?.message);
       }
+      if (lastOwnerRefusal) throw lastOwnerRefusal;
     }),
   },
 
@@ -1232,6 +1249,13 @@ export const auth = betterAuth({
             }, { 'retry-after': String(sent.retryAfterS) });
           }
           return { data: { id: `inv_${ulid()}` } };
+        },
+        // Removing an owner: the delete is committed here under the owner row
+        // lock, so two owners removing each other at once cannot leave the org
+        // with none (409 last_owner, the /v1 text). The library's own delete
+        // that follows finds no row (auth/ownerGuard.ts).
+        beforeRemoveMember: async ({ member }: any) => {
+          await removeUnderOwnerLock(member);
         },
         // Revoke the removed member's keys and sessions in this org and tell
         // every process, as DELETE /v1/auth/orgs/members/:userId does
