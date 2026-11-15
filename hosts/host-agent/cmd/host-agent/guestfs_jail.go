@@ -70,6 +70,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -104,6 +105,9 @@ type guestFSTool struct {
 	Argv     []string // program and arguments, as exec.Command would take them
 	Env      []string // added to the environment
 	Stdin    []byte   // nil: none
+	// Timeout kills the tool (the whole jail: its PID namespace dies with its
+	// init) once it has run this long; 0 never does.
+	Timeout time.Duration
 }
 
 // guestFS is the common case: a tool that may write the image it names.
@@ -156,7 +160,13 @@ func (t guestFSTool) combinedOutput() ([]byte, error) {
 
 // direct is the run as it was before the jail.
 func (t guestFSTool) direct() ([]byte, error) {
-	cmd := exec.Command(t.Argv[0], t.Argv[1:]...)
+	ctx := context.Background()
+	if t.Timeout > 0 {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, t.Timeout)
+		defer cancel()
+	}
+	cmd := exec.CommandContext(ctx, t.Argv[0], t.Argv[1:]...)
 	if len(t.Env) > 0 {
 		cmd.Env = append(os.Environ(), t.Env...)
 	}
@@ -272,6 +282,10 @@ func (t guestFSTool) jailed(bin string) ([]byte, error) {
 	statusW.Close()
 	if err != nil {
 		return nil, &guestFSJailError{fmt.Errorf("spawn: %w", err)}
+	}
+	if t.Timeout > 0 {
+		timer := time.AfterFunc(t.Timeout, func() { _ = cmd.Process.Kill() })
+		defer timer.Stop()
 	}
 	werr := cmd.Wait()
 	// The child has exited: whatever it wrote is in the pipe buffer.

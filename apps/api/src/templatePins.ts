@@ -37,6 +37,7 @@
 // is no equivalent proof for it, so it keeps pinning until someone produces one.
 
 import { sql } from 'drizzle-orm';
+import { TEMPLATE_RECOVERABLE_RUNTIMES } from './cellStorage';
 
 // Sandbox states that never need the template rootfs again. Exported as data so
 // a test can assert the list rather than re-parse the SQL.
@@ -55,4 +56,26 @@ export const SANDBOX_PINS_TEMPLATE = sql`(
   deleted_at IS NULL
   AND state NOT IN (${NON_PINNING_SQL})
   AND NOT (state = 'failed-start' AND started_at IS NULL)
+)`;
+
+// WHAT AN EXPLICIT DELETE COUNTS: the same, minus CELLS.
+//
+// A cell's rootfs is a cache: its state lives in its fleet's bucket folder, and
+// every fresh boot it can get (POST /v1/sandboxes/:id/recreate, the reconciler's
+// host-loss recreate) boots the CURRENT runner template, not the one it was
+// created from (cellRecreate.ts). A running or stopped cell boots its own
+// reflinked disk, which a template eviction does not touch. So a cell never
+// needs its template's rootfs again, and counting it as a pin made a runner
+// impossible to replace: prod 2026-11-14, the global pt-celld could not be
+// deleted while its one cell lived, and only one live global row per name is
+// allowed (templates_global_name_live_idx), so the fixed celld could not be
+// built beside it either.
+//
+// ONLY for DELETE /v1/templates/:id, a deliberate act. The retention sweep keeps
+// SANDBOX_PINS_TEMPLATE: an automatic sweep must never retire an org's only
+// runner template while its cells run, because that org's next cell would then
+// get a different runner (or none) without anyone having decided it.
+export const SANDBOX_PINS_TEMPLATE_AGAINST_DELETE = sql`(
+  ${SANDBOX_PINS_TEMPLATE}
+  AND runtime NOT IN (${sql.join(TEMPLATE_RECOVERABLE_RUNTIMES.map((r) => sql`${r}`), sql`, `)})
 )`;

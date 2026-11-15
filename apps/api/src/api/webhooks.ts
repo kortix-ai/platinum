@@ -18,17 +18,42 @@ import { dbGlobal } from '../db/global';
 import { webhooks } from '../db/schema';
 import { eq, and, sql as sqlExpr } from 'drizzle-orm';
 import { audit } from '../audit';
-import { orgScope } from './_helpers';
+import { orgScope, refuseOAuth } from './_helpers';
 import { assertDeliverableUrl, deliverToHook, invalidateWebhookSubs, WEBHOOK_EVENTS } from '../webhookEmitter';
 import { sealWebhookSecret } from '../webhookSecret';
 import { cfgBool, K } from '../config';
 import type { AuthCtx } from '../auth';
+import { rateCheck } from '../rateLimit';
 
 // Subscription events: the canonical lifecycle names plus '*' (all). Validated
 // at create/update so a typo'd event is a 400 instead of a subscription that
 // silently never fires.
 const eventsList = z.array(z.enum([...WEBHOOK_EVENTS, '*'] as [string, ...string[]]))
-  .min(1, 'subscribe to at least one event (or ["*"])');
+  .min(1, 'subscribe to at least one event (or ["*"])')
+  // Every name is from the list, so more entries than the list are repeats;
+  // the array is stored and copied into the audit row as sent.
+  .max(WEBHOOK_EVENTS.length + 1, 'too many events (each name once)');
+// A URL is stored, copied into audit rows and dialled on every delivery.
+const hookUrl = z.string().max(2048, 'url too long (2048 max)').url();
+
+/**
+ * Test deliveries: each is a real outbound POST from our addresses to a URL the
+ * caller chose, and a delivery row that is kept. At the org write budget (20/s)
+ * that was a request flood pointed at any public endpoint, from every free org.
+ * A person clicking "send test" needs a few; per webhook 5 then one per 10 s,
+ * per org 20 then one per 3 s.
+ */
+export const WEBHOOK_TEST_PACE = Object.freeze({
+  hook: { ratePerS: 1 / 10, burst: 5 },
+  org:  { ratePerS: 1 / 3, burst: 20 },
+});
+export function takeWebhookTest(orgId: string, hookId: string, now: number = Date.now()): { ok: true } | { ok: false; retryAfterS: number } {
+  const h = rateCheck(`whtest:hook:${hookId}`, WEBHOOK_TEST_PACE.hook.ratePerS, WEBHOOK_TEST_PACE.hook.burst, now);
+  if (!h.ok) return { ok: false, retryAfterS: h.retryAfterS };
+  const o = rateCheck(`whtest:org:${orgId}`, WEBHOOK_TEST_PACE.org.ratePerS, WEBHOOK_TEST_PACE.org.burst, now);
+  if (!o.ok) return { ok: false, retryAfterS: o.retryAfterS };
+  return { ok: true };
+}
 // A new webhook with no events listed gets every event; an update never does.
 // zod 4 (#3186) applies an inner .default() under .optional(), unlike zod 3:
 // with the default shared, PATCH {} answered 200 and set events to ["*"]
@@ -39,15 +64,19 @@ const eventsSchema = eventsList.default(['*']);
 /** PATCH /v1/webhooks/:id body: only the fields sent change. */
 export const webhookPatchBody = z.object({
   enabled: z.boolean().optional(),
-  url:     z.string().url().optional(),
+  url:     hookUrl.optional(),
   events:  eventsList.optional(),
 });
 
 export const webhooksRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
   .post('/', async (c) => {
+    { const no = refuseOAuth(c as any, 'creating a webhook'); if (no) return no; }
     const auth = c.get('auth');
+    // A webhook carries the org's signed event stream to a URL: an owner or admin
+    // decides where it goes (a member repointing one hands the stream to anyone).
+    if (auth.orgRole === 'member') return c.json({ error: 'owner/admin only', code: 'forbidden' }, 403);
     const body = z.object({
-      url:    z.string().url(),
+      url:    hookUrl,
       secret: z.string().min(16, 'use a strong secret (>=16 chars)').default(() => crypto.randomUUID()),
       events: eventsSchema,
     }).parse(await c.req.json());
@@ -96,7 +125,11 @@ export const webhooksRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
   })
 
   .delete('/:id', async (c) => {
+    { const no = refuseOAuth(c as any, 'deleting a webhook'); if (no) return no; }
     const auth = c.get('auth');
+    // A webhook carries the org's signed event stream to a URL: an owner or admin
+    // decides where it goes (a member repointing one hands the stream to anyone).
+    if (auth.orgRole === 'member') return c.json({ error: 'owner/admin only', code: 'forbidden' }, 403);
     const id = c.req.param('id');
     const deleted = await dbGlobal.delete(webhooks).where(and(
       eq(webhooks.id, id),
@@ -113,7 +146,11 @@ export const webhooksRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
   // The `enabled` column gates fireWebhook's fan-out and the retry loop, but
   // nothing could SET it until this endpoint existed — pausing was unreachable.
   .patch('/:id', async (c) => {
+    { const no = refuseOAuth(c as any, 'changing a webhook'); if (no) return no; }
     const auth = c.get('auth');
+    // A webhook carries the org's signed event stream to a URL: an owner or admin
+    // decides where it goes (a member repointing one hands the stream to anyone).
+    if (auth.orgRole === 'member') return c.json({ error: 'owner/admin only', code: 'forbidden' }, 403);
     const id = c.req.param('id');
     const body = webhookPatchBody.parse(await c.req.json());
     if (body.url) {
@@ -148,6 +185,13 @@ export const webhooksRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       orgScope(auth, webhooks),
     )).limit(1);
     if (!w) return c.json({ error: 'webhook not found' }, 404);
+    if (auth.role !== 'admin') {
+      const paced = takeWebhookTest(w.orgId, w.id);
+      if (!paced.ok) {
+        c.header('retry-after', String(paced.retryAfterS));
+        return c.json({ error: 'too many test deliveries, try again shortly', code: 'rate_limited' }, 429);
+      }
+    }
     const dlvId = await deliverToHook(w, w.orgId, 'ping', {
       test: true, webhook_id: id, message: 'Platinum webhook test event',
     });
