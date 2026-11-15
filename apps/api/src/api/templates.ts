@@ -1912,6 +1912,15 @@ export const templatesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // (and its templateId) intact for audit while releasing the original name.
     const freedName = `${tpl.name}__deleted_${id.slice(4, 12)}`;
     await dbGlobal.update(templates).set({ state: 'deprecated', name: freedName }).where(eq(templates.id, id));
+    // A build no host ever worked on left nothing on any host: it never became
+    // ready (so no warm snapshot and no derived child), has no CAS manifest,
+    // and no host ever posted /build-logs for it (every accepted post stamps
+    // build_last_heartbeat_at, output stamps build_last_output_at, and a build
+    // writes its rootfs only after producing output; template.patch works in a
+    // temp dir). Deleting one, the tail of a build→cancel loop, sent
+    // template.evict, cas.gc and drop_snapshot to every ready host anyway.
+    const neverOnAHost = (tpl.state === 'building' || tpl.state === 'failed')
+      && !tpl.manifestS3Key && tpl.buildLastHeartbeatAt == null && tpl.buildLastOutputAt == null;
     // Stateful templates carry warm snapshots (snapshot-templates/stateful-<id>)
     // on every host — those dirs are NOT covered by the orphan-template disk
     // reaper (different directory tree), so drop them explicitly.
@@ -1928,7 +1937,7 @@ export const templatesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         }
       }
     };
-    await dropSnapshots(tpl.capture === 'stateful' ? [id] : []);
+    await dropSnapshots(tpl.capture === 'stateful' && !neverOnAHost ? [id] : []);
     // Cascade to DERIVED children (warm seeds). They share this template's
     // rootfsPath — once the parent is deprecated the disk reaper removes the
     // rootfs, and every still-ready child becomes an unbakeable zombie whose
@@ -1956,6 +1965,7 @@ export const templatesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // dir, so one evict covers them. A still-running sandbox's rootfs is a
     // SEPARATE reflinked inode in vms/<id> that survives the template-dir removal.
     const evictRootfs = async () => {
+      if (neverOnAHost) return;
       const dir = tpl.rootfsPath?.match(/\/templates\/([^/]+)\/[^/]+$/)?.[1];
       if (!dir || dir === '_kernel') return;
       // THE DIR MAY NOT BE THIS TEMPLATE'S TO EVICT. A derived child (/derive,
