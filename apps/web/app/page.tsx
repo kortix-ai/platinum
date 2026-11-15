@@ -200,11 +200,18 @@ export default async function Home() {
         {/* ── ABOUT (Built by the Kortix team) — sits just above Get started ── */}
         <section id="about" className="px-6 sm:px-10 lg:px-14 py-16 pt-frame-t" style={{ scrollMarginTop: 60 }}>
           <div className="pt-band"><span className="pt-label">About</span></div>
-          {/* full-width team photo (transparent cut-out PNG) — no backdrop, just a
-              smooth vertical vignette so it dissolves into the page. */}
+          {/* full-width team photo (transparent cut-out) — no backdrop, just a
+              smooth vertical vignette so it dissolves into the page. team.webp is team.png at 1600px, greyscale,
+              alpha kept (sharp: resize 1600, grayscale, webp q80): 65 KB instead of 566 KB, the heaviest file on
+              the page, which loaded eagerly although it sits six screens down. Lazy now; width/height reserve its
+              box. team.png stays in public/ for links that already point at it. */}
           {/* eslint-disable-next-line @next/next/no-img-element */}
           <img
-            src="/team.png"
+            src="/team.webp"
+            width={1600}
+            height={900}
+            loading="lazy"
+            decoding="async"
             alt="The Kortix team"
             style={{
               width: '100%',
