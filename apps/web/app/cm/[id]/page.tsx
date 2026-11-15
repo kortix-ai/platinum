@@ -22,7 +22,7 @@ import { highlight } from '../../_landing/highlight';
 import { SNIPPETS, type Tab } from '../../_landing/snippets';
 import { CM_EMAIL, cmBookingUrl, cmMailto } from '@/lib/cm-links';
 import { API_ORIGIN, resolveCmLink } from '@/lib/cm-api';
-import { isRealOpen, recordScan, scanMessage, scanRecord, sendScanPing } from '@/lib/cm-scan';
+import { isRealOpen, recordAndPing, scanMessage, scanRecord } from '@/lib/cm-scan';
 import CmClient from './cm-client';
 
 // The page line's key facts in white, like the site's README ("They boot in 400 ms"): numbers, prices, times and
@@ -62,10 +62,7 @@ export default async function CmPage({ params }: { params: Promise<{ id: string 
     const text = scanMessage(link.label, ua, city, country);
     after(async () => {
       console.log(`[cm-scan] ${id} ${text}`);
-      await Promise.all([
-        sendScanPing(text),
-        recorded ? recordScan(id, scanRecord(ua, city, country), API_ORIGIN) : null,
-      ]);
+      await recordAndPing(id, scanRecord(ua, city, country), text, recorded ? 'api' : 'printed', API_ORIGIN);
     });
   }
 
