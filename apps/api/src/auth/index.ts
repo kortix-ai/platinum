@@ -47,7 +47,7 @@ import { maybeEvaluateOrg, grantEmailMilestone } from '../tierUpgrade';
 import { sendEmail, appBaseUrl } from '../email/client';
 import { renderVerifyEmail } from '../email/templates/verify';
 import { renderResetPasswordEmail } from '../email/templates/reset';
-import { INVITE_TTL_MS } from '../invites';
+import { INVITE_TTL_MS, takeInviteSend } from '../invites';
 import {
   OAUTH_SUPPORTED_SCOPES,
   oauthIssuer,
@@ -1175,7 +1175,24 @@ export const auth = betterAuth({
         // crud-invites.mjs merges `data` over the invitation it is about to
         // create and the org adapter creates it with forceAllowId, so this id
         // is the row's id. Nothing else is returned, so nothing else changes.
-        beforeCreateInvitation: async () => ({ data: { id: `inv_${ulid()}` } }),
+        //
+        // The send budgets too (invites.ts takeInviteSend): this route never
+        // passes createInvite, so per mailbox, per inviter and per org were
+        // unbounded here while /v1 held them. Same 429 code as the /v1 route.
+        // Only a NEW invitation reaches this hook (a duplicate is refused and a
+        // `resend` returns before it), as on /v1, and /v1 never calls into
+        // better-auth (createInvite inserts the row itself), so nothing is
+        // charged twice.
+        beforeCreateInvitation: async ({ invitation, inviter, organization }: any) => {
+          const sent = takeInviteSend(String(organization?.id), String(inviter?.id), String(invitation?.email ?? ''));
+          if (!sent.ok) {
+            throw new APIError('TOO_MANY_REQUESTS', {
+              message: 'too many invitations sent, try again later',
+              code: 'invite_rate_limited',
+            }, { 'retry-after': String(sent.retryAfterS) });
+          }
+          return { data: { id: `inv_${ulid()}` } };
+        },
         // Revoke the removed member's keys and sessions in this org and tell
         // every process, as DELETE /v1/auth/orgs/members/:userId does
         // (auth/departedMember.ts). /organization/leave has no hook; the after
