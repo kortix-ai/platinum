@@ -18,6 +18,8 @@ import { getTableName } from 'drizzle-orm';
 import { apiOnError } from '../apiOnError';
 import { ensureErrorCode } from '../apiError';
 
+const jsonOf = async (r: { json(): Promise<unknown> }): Promise<any> => r.json();
+
 const tableName = (t: any) => { try { return getTableName(t); } catch { return 'other'; } };
 
 const ORG = 'org_caps';
@@ -70,7 +72,7 @@ app.use('*', async (c, next) => { c.set('auth', { role: 'org', orgId: ORG, userI
 app.onError(apiOnError);
 app.route('/', sandboxesRoute);
 
-const send = (method: string, path: string, body: unknown) => app.request(path, {
+const send = async (method: string, path: string, body: unknown): Promise<Response> => app.request(path, {
   method, headers: { 'content-type': 'application/json' }, body: JSON.stringify(body),
 });
 const KEY = 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIGigaGigaGigaGigaGigaGigaGigaGigaGigaGigaGiga giga';
@@ -89,7 +91,7 @@ beforeEach(() => {
 test('ssh-keys: a normal call (the SDKs send keys:[pub]) and 64 keys pass and reach the guest', async () => {
   const one = await send('POST', `/${ID}/ssh-keys`, { keys: [KEY] });
   expect(one.status).toBe(200);
-  expect(await one.json()).toEqual({ ok: true, count: 1 });
+  expect(await jsonOf(one)).toEqual({ ok: true, count: 1 });
   const many = await send('POST', `/${ID}/ssh-keys`, { keys: Array.from({ length: SSH_KEYS_MAX }, () => KEY) });
   expect(many.status).toBe(200);
   expect(writes.map((w) => w.path)).toEqual(['/root/.ssh/authorized_keys', '/root/.ssh/authorized_keys']);
@@ -104,7 +106,7 @@ test('ssh-keys: 65 keys, an empty key, an over-long key or a non-string is 400 {
   ]) {
     const r = await send('POST', `/${ID}/ssh-keys`, { keys });
     expect(r.status).toBe(400);
-    const b = await r.json();
+    const b = await jsonOf(r);
     expect(typeof b.error).toBe('string');
     expect(b.code).toBe('bad_request');             // same shape as `keys[] required`
   }
@@ -113,7 +115,7 @@ test('ssh-keys: 65 keys, an empty key, an over-long key or a non-string is 400 {
   // The existing refusal is unchanged.
   const none = await send('POST', `/${ID}/ssh-keys`, { keys: [] });
   expect(none.status).toBe(400);
-  expect((await none.json()).error).toBe('keys[] required');
+  expect((await jsonOf(none)).error).toBe('keys[] required');
 });
 
 test('ssh-keys: a key of exactly 16384 chars passes', () => {
@@ -127,8 +129,8 @@ test('env: the giga shape (add, change, null-remove) passes and audits only real
   const log = spyOn(console, 'log').mockImplementation(() => {});
   try {
     const r = await send('PATCH', `/${ID}/env`, { env: { NEW: 'n', KEEP: 'k2', DROP: null, NEVER_SET: null } });
-    expect(r.status, JSON.stringify(await r.clone().json())).toBe(200);
-    expect((await r.json()).env_var_keys).toEqual(['KEEP', 'NEW']);
+    expect(r.status, JSON.stringify(await jsonOf(r.clone()))).toBe(200);
+    expect((await jsonOf(r)).env_var_keys).toEqual(['KEEP', 'NEW']);
     expect(updates.find((u) => u.table === 'sandboxes')?.set.envVars).toEqual({ KEEP: 'k2', NEW: 'n' });
     // NEVER_SET was not stored: removing it changed nothing, so it is not listed.
     expect(audits).toEqual([{ action: 'sandbox.env_update', meta: { set: ['KEEP', 'NEW'], removed: ['DROP'] } }]);
@@ -141,7 +143,7 @@ test('env: a SET key outside the env-name rule is 400 invalid_env and nothing is
   for (const k of ['A B', '1ABC', 'FOO-BAR', 'a.b', '', 'X=Y']) {
     const r = await send('PATCH', `/${ID}/env`, { env: { OK: '1', [k]: 'v' } });
     expect(r.status, k).toBe(400);
-    const b = await r.json();
+    const b = await jsonOf(r);
     expect(b.code).toBe('invalid_env');
     expect(b.error).toBe('invalid body');
   }
@@ -153,7 +155,7 @@ test('env: more than 1024 keys is 400 invalid_env; exactly 1024 passes', async (
   const over = Object.fromEntries(Array.from({ length: ENV_PATCH_MAX_KEYS + 1 }, (_, i) => [`K_${i}`, null]));
   const r = await send('PATCH', `/${ID}/env`, { env: over });
   expect(r.status).toBe(400);
-  expect((await r.json()).code).toBe('invalid_env');
+  expect((await jsonOf(r)).code).toBe('invalid_env');
   expect(updates).toEqual([]);
   const at = Object.fromEntries(Array.from({ length: ENV_PATCH_MAX_KEYS }, (_, i) => [`K_${i}`, 'v']));
   expect(envPatchRefusal(at)).toBeNull();
@@ -179,7 +181,7 @@ test('env: a null for an invalid key the box already holds removes it; one it do
   updates = []; audits = [];
   const junk = await send('PATCH', `/${ID}/env`, { env: { 'NOT-THERE': null } });
   expect(junk.status).toBe(400);
-  expect((await junk.json()).code).toBe('invalid_env');
+  expect((await jsonOf(junk)).code).toBe('invalid_env');
   expect(updates).toEqual([]);
 });
 

@@ -14,6 +14,8 @@ import { test, expect, mock, beforeEach, afterEach } from 'bun:test';
 import { Hono } from 'hono';
 import { SQL } from 'drizzle-orm';
 
+const jsonOf = async (r: { json(): Promise<unknown> }): Promise<any> => r.json();
+
 const ORG = 'org_snapcap';
 let seq = 0;
 let ID = 'sbx_snapcap0';
@@ -72,7 +74,7 @@ app.use('*', async (c, next) => { c.set('auth', currentAuth); await next(); });
 app.onError((e: any, c: any) => c.json({ error: String(e?.message ?? e), code: 'internal' }, 500));
 app.route('/', sandboxesRoute);
 
-const snap = (auth: any = { role: 'org', orgId: ORG, userId: 'usr_a', apiKeyId: 'key_a' }) => {
+const snap = async (auth: any = { role: 'org', orgId: ORG, userId: 'usr_a', apiKeyId: 'key_a' }): Promise<Response> => {
   currentAuth = auth;
   return app.request(`/${ID}/snapshot`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: '{}' });
 };
@@ -93,8 +95,8 @@ afterEach(() => {
 test('under both caps the capture is counted under the lock, then queued, then answered', async () => {
   counts = { sandbox_used: 31, org_used: 255 };
   const r = await snap();
-  expect(r.status, JSON.stringify(await r.clone().json())).toBe(200);
-  expect((await r.json()).sandbox_id).toBe(ID);
+  expect(r.status, JSON.stringify(await jsonOf(r.clone()))).toBe(200);
+  expect((await jsonOf(r)).sandbox_id).toBe(ID);
   expect(trace).toEqual(['lock:tx', 'count:tx', 'enqueue:tx']);
   expect(enqueued[0].payload.snapshotKind).toBe('user');
 });
@@ -103,7 +105,7 @@ test('at 32 on the sandbox: 409 snapshot_limit scope=sandbox, and nothing is que
   counts = { sandbox_used: 32, org_used: 32 };
   const r = await snap();
   expect(r.status).toBe(409);
-  const b = await r.json();
+  const b = await jsonOf(r);
   expect(b).toMatchObject({ code: 'snapshot_limit', scope: 'sandbox', limit: 32, used: 32 });
   expect(typeof b.error).toBe('string');
   expect(enqueued).toEqual([]);
@@ -114,7 +116,7 @@ test('at 256 in the org: 409 snapshot_limit scope=org, and nothing is queued', a
   counts = { sandbox_used: 2, org_used: 256 };
   const r = await snap();
   expect(r.status).toBe(409);
-  expect(await r.json()).toMatchObject({ code: 'snapshot_limit', scope: 'org', limit: 256, used: 256 });
+  expect(await jsonOf(r)).toMatchObject({ code: 'snapshot_limit', scope: 'org', limit: 256, used: 256 });
   expect(enqueued).toEqual([]);
 });
 
@@ -126,7 +128,7 @@ test('the env knobs move both caps', async () => {
   counts = { sandbox_used: 50, org_used: 3 };
   const r = await snap();
   expect(r.status).toBe(409);
-  expect(await r.json()).toMatchObject({ scope: 'org', limit: 3, used: 3 });
+  expect(await jsonOf(r)).toMatchObject({ scope: 'org', limit: 3, used: 3 });
 });
 
 test('admins are exempt and are not counted', async () => {
@@ -144,6 +146,6 @@ test('a sandbox that stopped meanwhile is still 409 sandbox_not_running, not a l
   try {
     const r = await snap();
     expect(r.status).toBe(409);
-    expect((await r.json()).code).toBe('sandbox_not_running');
+    expect((await jsonOf(r)).code).toBe('sandbox_not_running');
   } finally { dbFake.transaction = async (cb: any) => cb(mkHandle('tx')); }
 });

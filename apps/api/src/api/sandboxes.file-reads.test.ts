@@ -18,6 +18,8 @@
 import { test, expect, mock, beforeEach, afterEach } from 'bun:test';
 import { Hono } from 'hono';
 
+const jsonOf = async (r: { json(): Promise<unknown> }): Promise<any> => r.json();
+
 const ORG = 'org_fread';
 let seq = 0;
 let ID = 'sbx_fread0';
@@ -65,7 +67,7 @@ app.onError((e: any, c: any) => c.json({ error: String(e?.message ?? e), code: '
 app.route('/', sandboxesRoute);
 
 const OWNER = { role: 'org', orgId: ORG, userId: 'usr_a', apiKeyId: 'key_a' };
-const get = (path: string, auth: any = OWNER) => { currentAuth = auth; return app.request(path); };
+const get = async (path: string, auth: any = OWNER): Promise<Response> => { currentAuth = auth; return app.request(path); };
 const READS = ['files/stat?path=/root/a', 'files/list?path=/root', 'files/find?path=/root&pattern=*', 'files/grep?path=/root&pattern=x'];
 
 const KNOBS = ['PT_SBX_RPC_RATE', 'PT_SBX_RPC_BURST', 'PT_SHED_DELAY_MS'] as const;
@@ -98,7 +100,7 @@ test('past the burst every read route is the shared 429, and the guest is not ca
     for (let i = 0; i < 4; i++) {
       const r = await get(`/${ID}/${route}`);
       codes.push(r.status);
-      if (r.status === 429 && !refusal) { refusal = await r.json(); retryAfter = r.headers.get('retry-after'); }
+      if (r.status === 429 && !refusal) { refusal = await jsonOf(r); retryAfter = r.headers.get('retry-after'); }
     }
     expect(codes, route).toEqual([200, 200, 429, 429]);
     expect(refusal).toMatchObject({ code: 'rate_limited', bucket: 'sandbox_rpc', limit_per_s: 0.001, burst: 2 });
@@ -148,7 +150,7 @@ test('a refused watch never opens; a watch whose poll is refused emits error, st
   expect((await get(`/${ID}/files/watch?path=/root`)).status).toBe(200);   // admission: the one token
   const refused = await get(`/${ID}/files/watch?path=/root`);
   expect(refused.status).toBe(429);
-  expect((await refused.json()).code).toBe('rate_limited');
+  expect((await jsonOf(refused)).code).toBe('rate_limited');
 
   // A fresh sandbox, burst 3: admission + 2 polls, then the third poll is refused.
   ID = `sbx_fread${++seq}`; row.id = ID; guest = [];

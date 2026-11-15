@@ -21,6 +21,8 @@ import { mintHmacToken, previewTokenSecret } from '../hmac';
 import { apiOnError } from '../apiOnError';
 import { ensureErrorCode } from '../apiError';
 
+const jsonOf = async (r: { json(): Promise<unknown> }): Promise<any> => r.json();
+
 const tableName = (t: any) => { try { return getTableName(t); } catch { return 'other'; } };
 
 let row: any = null;
@@ -70,7 +72,7 @@ app.use('*', async (c, next) => { c.set('auth', { role: 'org', orgId: ORG, userI
 app.onError(apiOnError);
 app.route('/', sandboxesRoute);
 
-const revoke = (body: unknown, id = ID) => app.request(`/${id}/expose/revoke`, {
+const revoke = async (body: unknown, id = ID): Promise<Response> => app.request(`/${id}/expose/revoke`, {
   method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body),
 });
 const b64u = (s: string | Uint8Array) => Buffer.from(s).toString('base64url');
@@ -98,7 +100,7 @@ test('a real token for this sandbox is stored and pushed to the edges: 200 {ok:t
   expect(token.length).toBeLessThan(REVOKE_TOKEN_MAX_CHARS);
   const r = await revoke({ token, reason: 'leaked' });
   expect(r.status).toBe(200);
-  expect(await r.json()).toEqual({ ok: true });
+  expect(await jsonOf(r)).toEqual({ ok: true });
   expect(stored()).toEqual([{ table: 'token_revocations', values: { token, reason: 'leaked' } }]);
   expect(notifies).toBe(1);
   expect(audits.map((a) => a.action)).toEqual(['sandbox.revoke_token']);
@@ -108,7 +110,7 @@ test('giga contract: short, dotless and undecodable tokens and a missing token a
   for (const body of [{ token: 'short' }, { token: 'notatoken12345' }, { token: 'abcdefgh.ijkl' }, {}]) {
     const r = await revoke(body);
     expect(r.status, JSON.stringify(body)).toBe(400);
-    expect(typeof (await r.json()).code).toBe('string');
+    expect(typeof (await jsonOf(r)).code).toBe('string');
   }
   expect(stored()).toEqual([]);
 });
@@ -117,7 +119,7 @@ test('giga contract: a payload naming another sandbox is still 403 (signed or no
   const foreign = b64u(JSON.stringify({ s: 'sbx_00000000000000000000000000', p: 8080, g: 0, x: 2 ** 31 }));
   const r1 = await revoke({ token: `${foreign}.c2lnbmF0dXJl` });
   expect(r1.status).toBe(403);
-  expect((await r1.json()).error).toBe('token does not belong to sandbox');
+  expect((await jsonOf(r1)).error).toBe('token does not belong to sandbox');
   // p1-wave3-e2e.sh: a REAL token of sandbox A revoked through sandbox B.
   const realOfOther = await mintHmacToken('sbx_01OTHER00000000000000000AA', 8080, 3600);
   const r2 = await revoke({ token: realOfOther });
@@ -131,7 +133,7 @@ test('a token over 512 chars is refused before anything is stored', async () => 
   expect(token.length).toBeGreaterThan(REVOKE_TOKEN_MAX_CHARS);
   const r = await revoke({ token });
   expect(r.status).toBe(400);
-  expect((await r.json()).code).toBe('bad_request');
+  expect((await jsonOf(r)).code).toBe('bad_request');
   expect(stored()).toEqual([]);
   expect(notifies).toBe(0);
 });
@@ -140,7 +142,7 @@ test('a payload naming this sandbox with a made-up signature is 400 invalid_toke
   const forged = `${b64u(JSON.stringify({ s: ID, p: 8080, g: 0, x: 2 ** 31 }))}.c2lnbmF0dXJl`;
   const r = await revoke({ token: forged });
   expect(r.status).toBe(400);
-  expect(await r.json()).toEqual({ error: 'invalid token', code: 'invalid_token' });
+  expect(await jsonOf(r)).toEqual({ error: 'invalid token', code: 'invalid_token' });
   expect(stored()).toEqual([]);
   expect(notifies).toBe(0);
   expect(audits).toEqual([]);
@@ -154,7 +156,7 @@ test('a token signed by another key, or a real token with its signature altered,
   for (const token of [other, flipped]) {
     const r = await revoke({ token });
     expect(r.status).toBe(400);
-    expect((await r.json()).code).toBe('invalid_token');
+    expect((await jsonOf(r)).code).toBe('invalid_token');
   }
   expect(stored()).toEqual([]);
 });
@@ -164,7 +166,7 @@ test('a non-canonical spelling of a real token is invalid_token (the edge never 
   const padded = real.replace('.', '=.');          // atob() tolerates the `=`; canonical b64url does not
   const r = await revoke({ token: padded });
   expect(r.status).toBe(400);
-  expect((await r.json()).code).toBe('invalid_token');
+  expect((await jsonOf(r)).code).toBe('invalid_token');
   expect(stored()).toEqual([]);
 });
 
@@ -172,7 +174,7 @@ test('an expired but genuine token answers 200 {ok:true} and stores nothing', as
   const expired = await mintHmacToken(ID, 8080, -60);
   const r = await revoke({ token: expired });
   expect(r.status).toBe(200);
-  expect(await r.json()).toEqual({ ok: true });
+  expect(await jsonOf(r)).toEqual({ ok: true });
   expect(stored()).toEqual([]);
   expect(notifies).toBe(0);
   expect(audits).toEqual([{ action: 'sandbox.revoke_token', meta: { expired: true } }]);
@@ -182,7 +184,7 @@ test('an unknown or deleted sandbox is 404 sandbox_not_found (giga ghost check)'
   row = null;
   const r = await revoke({ token: `${b64u(JSON.stringify({ s: 'x', x: 1 }))}.c2ln` });
   expect(r.status).toBe(404);
-  expect((await r.json()).code).toBe('sandbox_not_found');
+  expect((await jsonOf(r)).code).toBe('sandbox_not_found');
 });
 
 test('revokeTokenVerdict: revoke / expired / invalid, and invalid with no secret', async () => {
