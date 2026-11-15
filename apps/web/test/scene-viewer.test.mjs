@@ -73,10 +73,17 @@ test('turned on without WebGL, the render stays: a journey scene and the launch 
   expect(m.$('input[type="range"]')).not.toBeNull();
   expect(m.$('.pt-ds-stage .pt-ds-stage-still').getAttribute('src')).toBe(CHOICES[0].still);   // WebGLOnly's fallback
   expect(m.$('.pt-ds-stage canvas')).toBeNull();
+  expect([...m.host.querySelectorAll('button')].map((b) => b.textContent)).not.toContain('Save PNG');   // no scene, no frame
   const sel = m.$('select');
   await act(async () => { sel.value = 'launch'; sel.dispatchEvent(new m.window.Event('change', { bubbles: true })); });
   for (let i = 0; i < 20 && m.$('.pt-ds-stage canvas'); i++) await m.settle();   // mountLaunch returns null: no WebGL2
   expect(m.$('.pt-ds-stage .pt-ds-stage-still').getAttribute('src')).toBe(CHOICES[2].still);
   expect(m.$('.pt-ds-stage').className).toContain('dark-only');
   expect(m.errors).toEqual([]);
+});
+
+test('a saved frame is named for its scene and depth', async () => {
+  const { snapshotName } = await import('../app/design-system/scene-viewer.tsx');
+  expect(snapshotName('quark', 0.5)).toBe('platinum-3d-quark-50.png');
+  expect(snapshotName('satellite', 0.004)).toBe('platinum-3d-satellite-0.png');
 });

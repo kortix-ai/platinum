@@ -36,6 +36,12 @@ export type Specimen = {
   setPointer(x: number, y: number): void;
   /** A click on the stage at -1..1: the landing's click burst (the quarks' pair flash). Ignored when reduced. */
   pointerDown(x: number, y: number): void;
+  /**
+   * The scene as it stands, as a PNG with its transparency: the present pass writes coverage into alpha, so
+   * nothing but the scene is opaque (no field, no vignette). Drawn and read in one task, which is when a WebGL
+   * canvas without preserveDrawingBuffer still holds the frame.
+   */
+  snapshot(): Promise<Blob | null>;
   dispose(): void;
 };
 
@@ -60,7 +66,9 @@ export function mountSpecimen(
   const apply = () => setProgress(sceneProgress(key, local));
   apply();
   const mouse = { x: 0, y: 0 };
+  let last = { t: 0, dt: 0 };
   const loop = frameLoop(reduced, (t, dt) => {
+    last = { t, dt };
     mgr.update(local, mouse, t, dt);
     mgr.render();
   });
@@ -87,6 +95,11 @@ export function mountSpecimen(
     pointerDown(x, y) {
       if (reduced) return;   // so is the click burst
       mgr.pointerDown({ x, y });
+    },
+    snapshot() {
+      mgr.update(local, mouse, last.t, 0);
+      mgr.render();
+      return new Promise((resolve) => canvas.toBlob(resolve, 'image/png'));
     },
     dispose() {
       loop.stop();

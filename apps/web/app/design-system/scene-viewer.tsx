@@ -35,7 +35,12 @@ function useBox(ref: React.RefObject<HTMLElement | null>, on: (w: number, h: num
   }, []);
 }
 
-function JourneyCanvas({ scene, s }: { scene: SceneKey; s: number }) {
+/** What a saved frame is called: the scene and how deep into it, e.g. platinum-3d-quark-50.png. */
+export const snapshotName = (scene: string, s: number) => `platinum-3d-${scene}-${Math.round(s * 100)}.png`;
+
+function JourneyCanvas({ scene, s, saveRef, onReady }: {
+  scene: SceneKey; s: number; saveRef: React.MutableRefObject<(() => Promise<Blob | null>) | null>; onReady: (ready: boolean) => void;
+}) {
   const canvas = useRef<HTMLCanvasElement | null>(null);
   const handle = useRef<import('../_landing/journey/specimen').Specimen | null>(null);
   const first = useRef(s);
@@ -47,11 +52,13 @@ function JourneyCanvas({ scene, s }: { scene: SceneKey; s: number }) {
       if (dead || !el) return;
       const r = el.getBoundingClientRect();
       handle.current = mountSpecimen(el, scene, { width: r.width || 1, height: r.height || 1, dpr: window.devicePixelRatio || 1, s: first.current, reduced: prefersReducedMotion() });
+      saveRef.current = () => handle.current?.snapshot() ?? Promise.resolve(null);
+      onReady(true);
       io = new IntersectionObserver(([e]) => handle.current?.setVisible(e.isIntersecting));
       io.observe(el);
     });
-    return () => { dead = true; io?.disconnect(); handle.current?.dispose(); handle.current = null; };
-  }, [scene]);
+    return () => { dead = true; io?.disconnect(); handle.current?.dispose(); handle.current = null; saveRef.current = null; onReady(false); };
+  }, [scene, saveRef, onReady]);
   useEffect(() => { handle.current?.setPoint(s); }, [s]);
   useBox(canvas, (w, h) => handle.current?.resize(w, h));
   return (
@@ -110,6 +117,19 @@ export default function SceneViewer({ choices }: { choices: ViewerChoice[] }) {
   const [s, setS] = useState(choice.start);
   const pick = (k: string) => { const c = choices.find((x) => x.key === k)!; setKey(c.key); setS(c.start); };
   const launch = key === 'launch';
+  const save = useRef<(() => Promise<Blob | null>) | null>(null);
+  const [saved, setSaved] = useState('');
+  const [canSave, setCanSave] = useState(false);   // a scene is mounted: without WebGL there is no frame to save
+  const savePng = async () => {
+    const blob = await save.current?.();
+    if (!blob) return;
+    const a = document.createElement('a');
+    a.href = URL.createObjectURL(blob);
+    a.download = snapshotName(key, s);
+    a.click();
+    setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+    setSaved(a.download);
+  };
   const p = launch ? 0 : sceneProgress(key as SceneKey, s);
   // eslint-disable-next-line @next/next/no-img-element
   const still = <img className="pt-ds-stage-still" src={choice.still} alt="" />;
@@ -120,7 +140,7 @@ export default function SceneViewer({ choices }: { choices: ViewerChoice[] }) {
         {!on ? still : launch ? <LaunchCanvas throttle={s} fallback={still} /> : (
           <>
             <JourneyNoiseBg />
-            <WebGLOnly fallback={still}><JourneyCanvas key={key} scene={key as SceneKey} s={s} /></WebGLOnly>
+            <WebGLOnly fallback={still}><JourneyCanvas key={key} scene={key as SceneKey} s={s} saveRef={save} onReady={setCanSave} /></WebGLOnly>
             <div className="pt-vignette" style={{ position: 'absolute', inset: 0, zIndex: 2, pointerEvents: 'none' }} />
           </>
         )}
@@ -149,6 +169,11 @@ export default function SceneViewer({ choices }: { choices: ViewerChoice[] }) {
                 backgroundRepeat: 'no-repeat', backgroundSize: '100% 2px', backgroundPosition: 'center' }} />
           </label>
         )}
+        {on && !launch && canSave && (
+          <button type="button" className="pt-btn-secondary" onClick={savePng} title="The frame as it stands, transparent around the scene">
+            Save PNG
+          </button>
+        )}
         <button type="button" className={on ? 'pt-btn-secondary' : 'pt-btn-primary'} aria-pressed={on} onClick={() => setOn((v) => !v)}>
           {on ? 'Turn off 3D' : 'Turn on 3D'}
         </button>
@@ -156,7 +181,7 @@ export default function SceneViewer({ choices }: { choices: ViewerChoice[] }) {
       <p className="pt-ds-viewer-note">
         {!on ? 'Off: the render. Turning it on loads three.js (146 KB) and opens one WebGL context.'
           : launch ? 'Live: the sign-in scene. Drag Throttle to run the engines up.'
-          : 'Live: the landing’s own scene code. Drag Depth to move through it; reduce motion holds it still otherwise.'}
+          : `Live: the landing’s own scene code. Drag Depth to move through it; reduce motion holds it still otherwise. Save PNG keeps the frame, transparent around the scene${saved ? ` (saved ${saved})` : ''}.`}
       </p>
     </div>
   );
