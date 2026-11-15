@@ -43,8 +43,11 @@ test('a token this CP did not sign for this sandbox, or an expired one, never to
   for (const t of junk) expect(await previewRevocationDenial(request('?t=' + encodeURIComponent(t)), false, id)).toBeNull();
   expect(seen).toHaveLength(0);
   // A re-spelled signed token (non-canonical base64url) is not looked up either; the verifier refuses it.
+  // Padding is a re-spelling every token admits (a '-' -> '+' swap is a no-op for a token without '-').
   const t = await mintHmacToken(id, 8080, 600);
-  expect(await previewRevocationDenial(request('?t=' + encodeURIComponent(t.replace(/-/g, '+'))), false, id)).toBeNull();
+  for (const respelled of [t + '=', t.replace('.', '=.'), ' ' + t]) {
+    expect(await previewRevocationDenial(request('?t=' + encodeURIComponent(respelled)), false, id)).toBeNull();
+  }
   // The WS path still answers the junk with the verifier's 404 bad-token, before any upgrade.
   const ws = await resolveSandboxWebSocketUpgrade(request('?t=fixture'));
   expect(ws.kind).toBe('response');
