@@ -313,3 +313,14 @@ test('the claim page stays dark under the light theme: it restates every token l
   for (const k of changed) assert.equal(pinned[k], t.dark[k], k);
   assert.ok(contrast(pinned['--pt-200'], '#0b0b0d') >= TEXT_CONTRAST, 'Sign in reads on the claim page');
 });
+
+test('nothing on the site moves on hover: hover changes colour only (DESIGN_SYSTEM.md hard rules)', () => {
+  // The primary button lifted 1px and the "Start building" arrows slid right; the owner: "not in branding".
+  const css = ['app/_landing/landing.css', 'app/design-system/design-system.css', 'app/contact/contact.css', 'app/[code]/claim.css', 'app/cm/[id]/cm.css']
+    .map((f) => src(f).replace(/\/\*[\s\S]*?\*\//g, '')).join('\n');
+  const moving = [...css.matchAll(/([^{}]*:hover[^{}]*)\{([^}]*)\}/g)].filter(([, , body]) => /transform|translate|scale\(/.test(body)).map(([, sel]) => sel.trim());
+  assert.deepEqual(moving, [], 'a hover rule moves something');
+  for (const f of ['app/page.tsx', 'app/design-system/page.tsx', 'app/contact/page.tsx', 'app/not-found.tsx']) {
+    assert.doesNotMatch(src(f), /(group-)?hover:-?(translate|scale|rotate)/, f);
+  }
+});

@@ -523,6 +523,19 @@ export default async function DesignSystemPage() {
               })}
             </div>
 
+            <h3 className="pt-ds-h3">How they are built</h3>
+            <p className="pt-ds-p">Every scene is code in <code>app/_landing/journey/</code>, drawn live; nothing is a video or a baked model.</p>
+            <ul className="pt-ds-facts">
+              <li><b>Pipeline</b><span>One WebGL renderer and <code>SceneManager</code>. Each scene renders to a half-float target with 4× MSAA; neighbouring bands crossfade; a bright pass and two blur passes make the bloom; the present pass applies ACES, sRGB and grain and writes coverage to alpha, so the canvas is transparent over the violet field (Paper Shaders <code>GrainGradient</code>). On this page three.js loads only when the viewer below is turned on.</span></li>
+              <li><b>Satellite</b><span>Landing, bands 1 and 2 (&ldquo;{LINES[0]}&rdquo;, &ldquo;{LINES[1]}&rdquo;). An isometric CAD wireframe, platinum edges over dark fills: a multi-module bus, trussed solar wings, a high-gain dish, antennae and a gridded ion engine. Scrolling freezes the spin, turns the engine to the camera and dollies in, and the engine lights: violet grid, chamber glow, plume. Follows the mouse.</span></li>
+              <li><b>Catalyst lattice</b><span>Landing, band 3 (&ldquo;{LINES[2]}&rdquo;). An open platinum crystal: dark spheres with a violet Fresnel rim, faint bonds, and bright ion streaks through the channels.</span></li>
+              <li><b>Atomic lattice</b><span>Landing, band 4 (&ldquo;{LINES[3]}&rdquo;). One hydrogen atom from a single shader on a plane: a noisy radial electron density mapped through the violet ramp, with grain in the density so the speckle is coloured. The shells breathe; the field clears to black around it.</span></li>
+              <li><b>Quark confinement</b><span>Landing, band 5 (&ldquo;{LINES[4]}&rdquo;). A 2D physics simulation, head-on: quarks and antiquarks as glossy balls marked u and d, bound by gluon springs into baryons and mesons. A click injects a quark&ndash;antiquark pair; a pair that meets annihilates.</span></li>
+              <li><b>Planck foam and cube</b><span>Landing, band 6 (&ldquo;{LINES[5]}&rdquo;, &ldquo;{LINES[6]}&rdquo;). A 2D foam lattice coarsens to one square, which becomes the front face of a wireframe cube that then turns. An orthographic camera keeps the hand-off seamless.</span></li>
+              <li><b>Launch tower</b><span>The sign-in screen. Raw WebGL2, no three.js: a CAD-wireframe tower and stack with PLATINUM stencilled upright on the booster, over one exhaust cloud of 320 puffs rolling on a vortex ring. It lifts off on sign-in. Capped at 30 fps; without float render targets it is skipped.</span></li>
+              <li><b>Voxel art</b><span>Features, use cases and the 404. Flat SVG from <code>app/_landing/feature-art.tsx</code>, true isometric cubes in the <code>--vox-*</code> tones; no WebGL.</span></li>
+            </ul>
+
             <h3 className="pt-ds-h3">Live</h3>
             <SceneViewer choices={viewerChoices} />
             <ul className="pt-ds-rules">
