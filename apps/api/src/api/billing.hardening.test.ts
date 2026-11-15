@@ -332,6 +332,45 @@ test('GET /usage?series=hour&since_ms=-5 → 200 (negative clamps to 0)', async 
   expect(state.usageCalls[0]).toEqual(['series', 0]);
 });
 
+// since_ms=1 read an org's whole usage history. Clamped silently: hourly series
+// to 93 days back, everything else to 400; 0 / absent keep the default window.
+const DAY = 86_400_000;
+const near = (got: number, want: number) => expect(Math.abs(got - want)).toBeLessThan(5_000);
+
+test('GET /usage?series=hour&since_ms=1 → since clamped to 93 days ago, still 200', async () => {
+  const r = await get('/usage?series=hour&since_ms=1');
+  expect(r.status).toBe(200);
+  const [kind, since] = state.usageCalls[0];
+  expect(kind).toBe('series');
+  near(since, Date.now() - 93 * DAY);
+});
+
+test('GET /usage?series=day / group=sandbox / plain with an ancient since_ms → clamped to 400 days ago', async () => {
+  for (const q of ['?series=day&since_ms=1', '?group=sandbox&since_ms=1000', '?since_ms=1']) {
+    state.usageCalls = [];
+    expect((await get(`/usage${q}`)).status).toBe(200);
+    near(state.usageCalls[0][1], Date.now() - 400 * DAY);
+  }
+});
+
+test('GET /usage within the window is untouched (the dashboard asks <= 30 days)', async () => {
+  const thirty = Date.now() - 30 * DAY;
+  expect((await get(`/usage?series=hour&since_ms=${thirty}`)).status).toBe(200);
+  expect(state.usageCalls[0]).toEqual(['series', thirty]);
+  state.usageCalls = [];
+  const year = Date.now() - 365 * DAY;
+  expect((await get(`/usage?series=day&since_ms=${year}`)).status).toBe(200);
+  expect(state.usageCalls[0]).toEqual(['series', year]);
+  state.usageCalls = [];
+  // 100 days is inside the 400-day window for the roll-up, outside the hourly one.
+  const hundred = Date.now() - 100 * DAY;
+  expect((await get(`/usage?since_ms=${hundred}`)).status).toBe(200);
+  expect(state.usageCalls[0]).toEqual(['usage', hundred]);
+  state.usageCalls = [];
+  expect((await get(`/usage?series=hour&since_ms=${hundred}`)).status).toBe(200);
+  near(state.usageCalls[0][1], Date.now() - 93 * DAY);
+});
+
 // ── checkout: the money gate ──────────────────────────────────────────────
 
 test('a pack with bonus_pct:"oops" is REFUSED with a 400 and NEVER reaches Stripe', async () => {

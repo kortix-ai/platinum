@@ -1517,11 +1517,17 @@ export const billingRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
   })
   .get('/usage', async (c) => {
     const auth = c.get('auth');
+    const series = c.req.query('series');
     // `?since_ms=9999999999999999` used to reach `new Date(ms).toISOString()` and
     // throw `RangeError: Invalid time value` → 500. Clamped to [0, now].
-    const since = finiteInt(c.req.query('since_ms'), { ...sinceBounds(), fallback: undefined });
+    // And not older than 93 days for ?series=hour, 400 days otherwise: since_ms=1
+    // read an org's whole usage history (hourly: one point per hour of it).
+    // Clamped silently; 0 and absent still mean the reader's default window.
+    // The dashboard asks for at most 30 days.
+    const sinceRaw = finiteInt(c.req.query('since_ms'), { ...sinceBounds(), fallback: undefined });
+    const sinceFloor = Date.now() - (series === 'hour' ? 93 : 400) * 86_400_000;
+    const since = sinceRaw ? Math.max(sinceRaw, sinceFloor) : sinceRaw;
     const orgId = auth.role === 'admin' && c.req.query('org_id') ? c.req.query('org_id')! : auth.orgId;
-    const series = c.req.query('series');
     if (series === 'hour' || series === 'day') {
       return c.json(await getOrgUsageSeries(orgId, since, series, usageReadDb()));
     }
