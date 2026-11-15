@@ -35,7 +35,7 @@ import { UPLOAD_MAX_LIFETIME_MS } from './files';
 import { VOL_BOOT_OPS } from '../hostCommandPolicy';
 import { newsToMount, shownJoins, shownSeq } from './staleSql';
 import { hostLostWritesMessage, readHostLostWrites, type HostLostWrites } from './hostLostWrites';
-import { ext4Notices, readExt4Features, type Ext4Report } from './ext4Features';
+import { EXT4_UNREAD, ext4Notices, readExt4Features, type Ext4Report } from './ext4Features';
 
 /** Thresholds, in seconds. Each is the point past which the normal path would have ended the state. */
 export const HEALTH_LIMITS = {
@@ -282,7 +282,7 @@ export function judgeHealth(f: HealthFacts, now: number): { status: HealthStatus
   // ── ext4 features the host does not handle (every writer's, as one set) ──
   const ext4 = f.ext4 ?? []; // already the live writers' and the last week's (readExt4Features)
   for (const n of ext4Notices(ext4)) {
-    add(n.code, n.severity, n.message, n.at, { mounts: n.mounts.join(','), features: [...new Set(ext4.filter((r) => n.mounts.includes(r.mountId)).flatMap((r) => r.features))].join(',') });
+    add(n.code, n.severity, n.message, n.at, { mounts: n.mounts.join(','), features: EXT4_UNREAD.filter((x) => ext4.some((r) => n.mounts.includes(r.mountId) && r.features.includes(x))).join(',') });
   }
 
   out.sort((x, y) => SEVERITY_RANK[x.severity] - SEVERITY_RANK[y.severity] || (y.age_seconds ?? -1) - (x.age_seconds ?? -1));
