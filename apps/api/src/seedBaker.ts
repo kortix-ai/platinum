@@ -251,6 +251,19 @@ const statefulResolved = new Map<string, SnapshotConfig>(); // template ID → c
 // template failed so a doomed capture condition can't churn builders forever.
 const captureAborts = new Map<string, number>();
 
+/**
+ * A capture waits at most this long for its ready check. The value is the
+ * tenant's (derive, from-build and register take it unbounded), and the wait
+ * holds one of the builder slots every tenant shares, so an hour-long or
+ * year-long timeout parked a slot. Clamped, never refused: callers keep working.
+ */
+export const MAX_CAPTURE_TIMEOUT_S = 1800;
+export function captureTimeoutSec(v: unknown): number {
+  const n = Math.floor(Number(v));
+  if (!Number.isFinite(n) || n < 1) return 180;
+  return Math.min(n, MAX_CAPTURE_TIMEOUT_S);
+}
+
 function statefulCfgFor(tpl: { id: string; name: string; defaultCpu: number; defaultRamMb: number; defaultDiskGb: number; captureCondition: any; captureEnv?: any }): SnapshotConfig {
   const cc = tpl.captureCondition ?? {};
   return {
@@ -259,9 +272,9 @@ function statefulCfgFor(tpl: { id: string; name: string; defaultCpu: number; def
     snapshotName: `stateful-${tpl.id}`,
     stateful: true,
     templateId: tpl.id,
-    readyHttp: cc.http ? { port: cc.http.port, path: cc.http.path, timeoutSec: cc.http.timeoutSec ?? 180 } : undefined,
+    readyHttp: cc.http ? { port: cc.http.port, path: cc.http.path, timeoutSec: captureTimeoutSec(cc.http.timeoutSec ?? 180) } : undefined,
     readyCmd: cc.cmd,
-    readyCmdTimeoutSec: cc.timeoutSec,
+    readyCmdTimeoutSec: cc.timeoutSec == null ? cc.timeoutSec : captureTimeoutSec(cc.timeoutSec),
     // Capture-time builder env: bakes per-project state (repo, tokens) into
     // the warm snapshot so forks start with it already present.
     envVars: (tpl.captureEnv ?? undefined) as Record<string, string> | undefined,

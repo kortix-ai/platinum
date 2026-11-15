@@ -8,7 +8,8 @@
 import postgres from 'postgres';
 import { extractPreviewToken, resolveEdgePreviewSecret, verifyPreviewToken } from './previewToken';
 import { buildForwardHeaders, buildForwardHeadersWs } from './forwardHeaders';
-import { decodeRouteHint, HINT_MAX_AGE_MS_DEFAULT, maxAgeMsFromEnv } from './routeHint';
+import { decodeRouteHint, HINT_MAX_AGE_MS_DEFAULT, maxAgeMsFromEnv, resolveRouteHintSecret } from './routeHint';
+import { makeRouteLookup, msFromEnv, withDeadline, isTimedOut, LOOKUP_TIMEOUT_MS_DEFAULT, LOOKUP_BREAKER_MS_DEFAULT } from './routeLookup';
 import { edgeVerdict } from './verdict';
 import { makeAutoResume, parseResumeMs, type ResumeRoute } from './autoResume';
 import { gatePreviewRequest } from './previewGate';
@@ -42,7 +43,7 @@ const PORT = parseInt(process.env.EDGE_PORT ?? '8080');
 // can't be reused across pooled connections. Harmless on a direct connection
 // (small per-query parse cost). The timeouts stop a slow query from pinning a
 // pooled connection forever and exhausting the shared connection budget.
-const DB = postgres(process.env.DATABASE_URL ?? 'postgres://platinum_admin:devpass_change_me@127.0.0.1:5432/platinum', {
+const makeDb = () => postgres(process.env.DATABASE_URL ?? 'postgres://platinum_admin:devpass_change_me@127.0.0.1:5432/platinum', {
   // 2, not 16. This pool is PER HOST and multiplies by fleet size, against a
   // server whose max_connections is 25. Three hosts at the old ceiling is 48
   // potential connections — more than the whole budget, before the CP takes its
@@ -68,6 +69,17 @@ const DB = postgres(process.env.DATABASE_URL ?? 'postgres://platinum_admin:devpa
   // already cover connection hygiene. (Same pooler constraint the CP hit.)
   connection: { application_name: 'platinum-edge' } as any,
 });
+// `let`: a route lookup that times out replaces the pool (routeLookup.ts). The
+// old pool is closed at once, which fails every query still waiting on one of
+// its sockets instead of leaving it to the kernel's retransmit timeout (490 s
+// on 2026-11-11). Every reader below reads DB at call time.
+let DB = makeDb();
+function resetDb(): void {
+  const old = DB;
+  DB = makeDb();
+  subscribeRevocations();
+  old.end({ timeout: 0 }).catch(() => {});
+}
 const CACHE_TTL_MS = 200;
 
 type Route = {
@@ -89,7 +101,10 @@ const cache = new Map<string, { route: Route | null; until: number }>();
 // lookup it forwards the resolved internal-ip + exposed-ports + state +
 // per-port public-flag, signed with EDGE_HINT_SECRET. Edge skips the DB
 // query entirely if the hint is valid.
-const HINT_SECRET = process.env.EDGE_HINT_SECRET ?? '';
+// The key comes from routeHint.ts resolveRouteHintSecret, the same function
+// the CP signs with: EDGE_HINT_SECRET, else derived from EDGE_HMAC_SECRET.
+const HINT_SECRET = resolveRouteHintSecret(process.env);
+console.log(`[edge] route hints ${HINT_SECRET ? `ON (${(process.env.EDGE_HINT_SECRET ?? '').trim() ? 'EDGE_HINT_SECRET' : 'derived from EDGE_HMAC_SECRET'})` : 'OFF: no EDGE_HINT_SECRET and no real EDGE_HMAC_SECRET, every route is a database lookup'}`);
 
 // How long a signed route hint stays usable after the CP issued it. A hint is
 // built per request and consumed on the next hop in milliseconds, so this only
@@ -124,14 +139,35 @@ async function routeFromHint(hintB64: string | null, sigB64u: string | null, exp
   };
 }
 
-async function lookup(shortId: string): Promise<Route | null> {
+// The database lookup, bounded (routeLookup.ts): an answer, `none`, or
+// `unavailable` within EDGE_DB_LOOKUP_TIMEOUT_MS. Never a hang.
+const routeLookup = makeRouteLookup<Route>({
+  query: (shortId) => lookupDB(shortId, Date.now()),
+  timeoutMs: msFromEnv(process.env.EDGE_DB_LOOKUP_TIMEOUT_MS, LOOKUP_TIMEOUT_MS_DEFAULT),
+  breakerMs: msFromEnv(process.env.EDGE_DB_BREAKER_MS, LOOKUP_BREAKER_MS_DEFAULT),
+  resetPool: resetDb,
+});
+
+// Where routes came from, logged once a minute when there was traffic. On a
+// host where the CP's hints verify, db stays near 0; a jump in db or any
+// timeout means the database is back on the request path.
+const routeSources = { hint: 0 };
+setInterval(() => {
+  const s = routeLookup.drainStats();
+  const hint = routeSources.hint; routeSources.hint = 0;
+  if (hint || s.db || s.shed) {
+    console.log(`[edge-route] last 60 s: hint=${hint} db=${s.db} none=${s.none} timeouts=${s.timeouts} errors=${s.errors} shed=${s.shed}`);
+  }
+}, 60_000).unref?.();
+
+async function lookup(shortId: string): Promise<Route | null | 'unavailable'> {
   const now = Date.now();
   const c = cache.get(shortId);
   if (c && c.until > now) return c.route;
-
-  // Hosts are firewalled away from Postgres — a throwing DB client must not
-  // 500 the request (the CP-signed hint is the primary route source there).
-  try { return await lookupDB(shortId, now); } catch { return null; }
+  const r = await routeLookup.lookup(shortId);
+  if (r.kind === 'route') return r.route;
+  if (r.kind === 'none') return null;
+  return 'unavailable';
 }
 
 async function lookupDB(shortId: string, now: number): Promise<Route | null> {
@@ -221,14 +257,23 @@ console.log(`[edge] host check ${!EDGE_HOST_ID ? 'OFF: no EDGE_HOST_ID (render-e
 // polled every 5 s on every sandbox host, which was 17 280 unnecessary DB
 // round-trips per host per day in the steady state (revokes are rare).
 const revokedTokens = new Set<string>();
+// One refresh at a time, each bounded: a hung query used to stay pending for
+// ever and every 30 s tick added another behind it on the same 2-connection pool.
+let revokedInFlight = false;
+const REVOKED_TIMEOUT_MS = msFromEnv(process.env.EDGE_DB_REVOCATIONS_TIMEOUT_MS, 5_000);
 async function refreshRevoked() {
+  if (revokedInFlight) return;
+  revokedInFlight = true;
   try {
-    const rows = await DB`SELECT token FROM token_revocations`;
+    const q = DB`SELECT token FROM token_revocations`;
+    q.catch(() => {});
+    const rows = await withDeadline(q, REVOKED_TIMEOUT_MS);
+    if (isTimedOut(rows)) { console.error(`[edge] token_revocations refresh gave no answer in ${REVOKED_TIMEOUT_MS} ms; keeping the last set (${revokedTokens.size})`); return; }
     const next = new Set<string>();
     for (const r of rows) next.add(r.token as string);
     revokedTokens.clear();
     for (const t of next) revokedTokens.add(t);
-  } catch {}
+  } catch {} finally { revokedInFlight = false; }
 }
 refreshRevoked();
 // 30s poll is the PRIMARY revocation path. LISTEN/NOTIFY (below) does NOT work
@@ -240,10 +285,13 @@ setInterval(refreshRevoked, 30 * 1000);
 // Best-effort push (works on a direct connection; no-op/dropped behind a pooler,
 // caught below so it's non-fatal). CP's POST /:id/revoke-token emits
 //   NOTIFY pt_token_revoked, '<token>'
-DB.listen('pt_token_revoked', (payload?: string) => {
-  if (payload) revokedTokens.add(payload);
-  refreshRevoked();
-}).catch((e) => console.warn('[edge] LISTEN pt_token_revoked failed:', e?.message));
+function subscribeRevocations(): void {
+  DB.listen('pt_token_revoked', (payload?: string) => {
+    if (payload) revokedTokens.add(payload);
+    refreshRevoked();
+  }).catch((e) => console.warn('[edge] LISTEN pt_token_revoked failed:', e?.message));
+}
+subscribeRevocations();
 
 async function verifyHmac(token: string, sandboxId: string, port: number, expectGeneration = 0): Promise<boolean> {
   if (!HMAC_SECRET || revokedTokens.has(token)) return false;
@@ -394,8 +442,15 @@ const server = Bun.serve<WSData>({
       req.headers.get('x-pt-route-sig'),
       parsed.shortId,
     );
+    if (route) routeSources.hint++;
     if (!route) {
-      route = await lookup(parsed.shortId);
+      const looked = await lookup(parsed.shortId);
+      // The database did not answer in time: say so in milliseconds. A 503 the
+      // CP can retry or report beats a request held until the idle timeout.
+      if (looked === 'unavailable') {
+        return edgeVerdict('Route lookup unavailable', 503, 'route-lookup-unavailable', { 'retry-after': '1' });
+      }
+      route = looked;
       // Our own database knows every sandbox in the region, not only ours: one
       // placed on another host is that host's to dial (hostBinding.ts). Refused
       // before the gate, so it is never woken from here either.

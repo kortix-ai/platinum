@@ -2981,6 +2981,14 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       // billing.mode moves several rows at once; the audit row records all of it.
       const change = key === K.BILLING_MODE ? await setBillingMode(body.value, by) : null;
       const { old, value } = change ?? await setConfig(key, body.value, by);
+      // Turning Browsers on is the only step: the pinned browser template is
+      // built with this admin's own authority if it is missing (a no-op when it
+      // is ready or already building). It runs in the background, ~1-2 min.
+      if (key === K.BROWSERS_ENABLED && value === true && auth) {
+        import('../browsers/service').then(({ buildTemplate }) => buildTemplate(auth))
+          .then((r) => { if (r.status >= 400) console.warn(`[browsers] template build on enable -> ${r.status}: ${JSON.stringify(r.body).slice(0, 200)}`); })
+          .catch((e) => console.warn(`[browsers] template build on enable: ${(e as Error).message}`));
+      }
       // A secret's old and new values are never echoed or audited: only whether each is set.
       const secret = isSecretKey(key);
       const shownOld = redactConfigValue(key, old);
@@ -3414,12 +3422,13 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     orgId = orgId!;
 
     const res = await createInvite(c, {
-      orgId, email: body.email, role: body.role, inviterUserId,
+      orgId, email: body.email, role: body.role, inviterUserId, bypassSendLimits: true,
     });
     if (!res.ok) {
       if (res.code === 'already_member') {
         return c.json({ error: `${res.email} is already a member of this org`, code: 'already_member', orgId, orgCreated }, 409);
       }
+      if (res.code === 'rate_limited') return c.json({ error: 'too many invitations sent', code: 'invite_rate_limited', orgId, orgCreated }, 429);
       return c.json({ error: `too many pending invites (max ${res.cap})`, code: 'invite_cap_reached', orgId, orgCreated }, 429);
     }
     return c.json({

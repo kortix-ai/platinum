@@ -14,11 +14,14 @@ import UseCases from './_landing/use-cases';
 import Economics from './_landing/economics';
 import WheelForwarder from './_landing/wheel-forwarder';
 import ThemeToggle from './_landing/theme-toggle';
-import PtLogo from '@/components/pt-logo';
+import BrandMenu from '@/components/brand-menu';
 import Faq, { FAQ_ITEMS } from './_landing/faq';
 import { highlight } from './_landing/highlight';
 import { SNIPPETS, type Tab } from './_landing/snippets';
 import { SITE_ORIGIN } from '@/lib/site';
+import type { Metadata } from 'next';
+
+export const metadata: Metadata = { alternates: { canonical: '/' } };
 
 export default async function Home() {
   // Shiki runs server-side; the client gets pre-rendered token HTML only.
@@ -106,9 +109,8 @@ export default async function Home() {
           className="flex items-center px-8"
           style={{ height: 60, flexShrink: 0, position: 'relative', zIndex: 3 }}
         >
-          <a href="/" style={{ color: 'var(--pt-100)' }}>
-            <PtLogo />
-          </a>
+          {/* right-click: copy the logo as SVG, download the kit, open /design-system */}
+          <BrandMenu style={{ color: 'var(--pt-100)' }} />
         </header>
 
         {/* the journey owns the whole pane */}
@@ -123,9 +125,6 @@ export default async function Home() {
             <a id="hero-cta-primary" href="/dashboard#login" className="pt-cta-quiet" style={{ whiteSpace: 'nowrap' }}>
               Get Started <span style={{ marginLeft: 5 }}>→</span>
             </a>
-            {/* probe-managed CTA swap target — kept hidden so the probe's
-                classList toggle has something to grab without changing layout. */}
-            <a id="hero-signup" href="/dashboard#signup" className="hidden" />
           </div>
           <div className="flex items-center gap-4" style={{ minWidth: 0 }}>
             <JourneyQuote />

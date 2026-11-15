@@ -88,5 +88,6 @@ An organization secret is never placed inside the sandbox. There is no environme
 - Exec and files have no network path. Nothing on the bridge or the internet can reach the in-VM agent.
 - A host's API key reaches only the host routes. But every host holds its database URL, bucket credentials and `EDGE_HMAC_SECRET`, so treat a compromised host as a compromised deployment.
 - Guests cannot reach metadata endpoints unless you set `PT_EGRESS_GUARD_MODE=counter`.
+- Guests cannot open outbound port 25 unless you set `PT_GUEST_SMTP=allow`. See [Networking](networking.md#refuse-outbound-mail-relay).
 
 See also: [Networking](networking.md) · [Components](components.md)

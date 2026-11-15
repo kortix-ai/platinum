@@ -68,7 +68,9 @@ dbTest('a LIVE allocation (counter says full, a provisioning box behind it) stil
   const res = await create();
   expect(res.status, await res.clone().text()).toBe(503);
   const body = await res.json() as any;
-  expect(body.error).toBe('no capacity');
+  expect(body.code).toBe('capacity');
+  expect(body.resource).toBe('ram');
+  expect(body.error).toBe('no capacity: not enough free memory (RAM) on the host this template is pinned to');
   expect(body.pinned_host).toBe(HOST);
   expect(await allocated()).toBe(512);
 });

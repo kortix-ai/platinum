@@ -42,6 +42,11 @@ import { connect as bunConnect } from 'bun';
 import { previewRevocationDenial } from './previewRevocation';
 import { extractPreviewToken, verifyPreviewToken } from '../../edge/src/previewToken';
 import { parseSandboxHost } from '../../edge/src/sandboxHost';
+import { resolveRouteHintSecret } from '../../edge/src/routeHint';
+import { classifyEdgeResponse, makeEdgeFailureWatch, EDGE_FAILURE_WINDOW_MS } from './edgeFailureWatch';
+import { recordHostEvent } from './hostEvents';
+import { capabilityLost } from './capabilityLoss';
+import { hosts as hostsT } from './db/schema';
 import { isPlatformSetCookie, stripPlatformCookies } from '../../edge/src/platformCookies';
 import { previewTokenSecret } from './hmac';
 import { edgeListenPort } from './edgePort';
@@ -242,6 +247,31 @@ type RouteRow = {
 };
 const routeCache = new Map<string, { row: RouteRow | null; until: number }>();
 export const ROUTE_CACHE_TTL_MS = 1000;
+
+// What users get from each host edge (edgeFailureWatch.ts, kortix-ai/platinum#3249).
+// A host edge that fails real previews across several sandboxes raises one
+// error event, `edge_preview_failing`, which alert-cron pages on. The event is
+// keyed to the host by its public address: the route carries no host id.
+const edgeFailureWatch = makeEdgeFailureWatch({
+  report: (r) => {
+    console.error(`[sbx-proxy] host edge ${r.edge} failed ${r.failed} of ${r.failed + r.served} previews for ${r.sandboxes} sandboxes in ${Math.round(r.windowMs / 1000)} s`);
+    void (async () => {
+      try {
+        const [row] = (await db.select({ id: hostsT.id }).from(hostsT).where(sqlExpr`${hostsT.publicIp} = ${r.edge}`).limit(1)) as Array<{ id: string }>;
+        if (!row) return;
+        recordHostEvent({
+          hostId: row.id, kind: 'edge_preview_failing', severity: 'error',
+          // The window, not the spread: a hang releases every held request at once
+          // when the edge restarts, and the spread then reads "0 s" (#3249 fault test).
+          message: `host edge failed ${r.failed} of ${r.failed + r.served} preview requests for ${r.sandboxes} sandboxes within ${EDGE_FAILURE_WINDOW_MS / 1000} s: `
+            + 'no response head from the edge, or 503 route-lookup-unavailable. Every preview on this host may be down; '
+            + 'the host edge watchdog restarts a hung edge on its own (infra/scripts/edge-watchdog.sh), else infra/restart-edge-proxy.sh',
+          context: { edge: r.edge, failed: r.failed, served: r.served, sandboxes: r.sandboxes, windowMs: r.windowMs },
+        });
+      } catch (e: any) { console.warn(`[sbx-proxy] edge failure event: ${e?.message ?? e}`); }
+    })();
+  },
+});
 export const ROUTE_CACHE_MAX_ENTRIES = 50_000;
 function cacheRoute(key: string, value: { row: RouteRow | null; until: number }): void {
   routeCache.delete(key);
@@ -322,7 +352,20 @@ function routeUnavailable(err: unknown): Response {
   });
 }
 
+/**
+ * A preview host's id is a sandbox id without its `sbx_`: a ULID (26 Crockford
+ * base32 characters; every id minted is `sbx_${ulid()}`, and Dev's 141,516 rows
+ * since 2026-07-11 all match). Preview hosts take no credential and the
+ * pre-auth gate skips them, so every other shape was a three-table lookup per
+ * request with a 1 s miss cache: a free way to keep the shared pool busy.
+ */
+const SANDBOX_SHORT_ID = /^[0-9a-hjkmnp-tv-z]{26}$/i;
+export function isSandboxShortId(shortId: string): boolean {
+  return SANDBOX_SHORT_ID.test(shortId);
+}
+
 async function lookupRoute(shortId: string, opts: { fresh?: boolean } = {}): Promise<RouteRow | null> {
+  if (!isSandboxShortId(shortId)) return null;
   const now = Date.now();
   const c = routeCache.get(shortId);
   if (c && c.until > now && !opts.fresh) return c.row;
@@ -408,8 +451,22 @@ export function touchActivity(sbxId: string): void {
 }
 
 // Sign the hint payload so the host edge can trust it without round-tripping
-// to Postgres. Shared secret is EDGE_HINT_SECRET (same on CP + every host).
-const HINT_SECRET = process.env.EDGE_HINT_SECRET ?? '';
+// to Postgres. The key is the one the edge verifies with: EDGE_HINT_SECRET,
+// else derived from EDGE_HMAC_SECRET (apps/edge/src/routeHint.ts
+// resolveRouteHintSecret). Prod set neither until kortix-ai/platinum#3249, so
+// it signed nothing and every preview was a Postgres lookup on the host.
+// PT_EDGE_ROUTE_HINTS=off stops signing (the edge then uses its database).
+const HINT_SECRET = process.env.PT_EDGE_ROUTE_HINTS === 'off' ? '' : resolveRouteHintSecret(process.env);
+// Hints off is a silent degradation: every preview still works, through a
+// database query on the host. That is how prod ran for four months before a
+// database reset hung two hosts (#3249). A production CP says so at boot.
+if (!HINT_SECRET && process.env.PT_PRODUCTION === '1') {
+  capabilityLost('edge.route_hints_off',
+    'This control plane signs no route hints (PT_EDGE_ROUTE_HINTS=off, or no EDGE_HINT_SECRET and no real EDGE_HMAC_SECRET). '
+    + 'Every preview request is a Postgres lookup on the sandbox host, so a database stall stalls previews on every host '
+    + '(bounded to a fast 503 by the edge since #3278, but every preview still fails while it lasts).',
+    { routeHints: process.env.PT_EDGE_ROUTE_HINTS === 'off' ? 'off by switch' : 'no key' });
+}
 let hintKeyPromise: Promise<CryptoKey> | null = null;
 function hintKey(): Promise<CryptoKey> {
   if (!hintKeyPromise) {
@@ -553,7 +610,7 @@ export async function resolveSandboxWebSocketUpgrade(req: Request): Promise<
   if (!route)          return { kind: 'response', response: notFound(appHost ? 'no-such-app' : 'no-such-sandbox') };
   if (!route.publicIp) return { kind: 'response', response: notFound('sandbox-not-placed-on-a-host-yet', 503) };
 
-  const denial = await previewRevocationDenial(req, !!appHost || route.exposures[String(parsed!.port)]?.public === true);
+  const denial = await previewRevocationDenial(req, !!appHost || route.exposures[String(parsed!.port)]?.public === true, route.sbxId);
   if (denial) return { kind: 'response', response: denial };
 
   // Judge a private port's token BEFORE the 101. The edge judges it too, but by
@@ -804,7 +861,13 @@ export function closeSandboxProxyUpstream(ws: import('bun').ServerWebSocket<Sand
   const upstream = ws.data.upstream;
   if (!upstream) return;
   if (upstream.readyState === WebSocket.OPEN || upstream.readyState === WebSocket.CONNECTING) {
-    try { upstream.close(code ?? 1000, reason ?? ''); } catch {}
+    // 1005 (the client closed without a status) and 1006 (it dropped) are
+    // report-only codes no frame may carry, and Bun throws when asked to send
+    // them. That throw used to be swallowed here, which left the upstream, the
+    // guest socket and the app's session behind it open for good: an app that
+    // keeps per-connection state (a CDP session) then waits on a client that left.
+    const sendable = code !== undefined && code !== 1005 && code !== 1006;
+    try { sendable ? upstream.close(code, reason ?? '') : upstream.close(); } catch {}
   }
 }
 
@@ -846,7 +909,7 @@ export async function proxySandboxRequest(req: Request, signal?: AbortSignal, su
   marks.route = performance.now();
   if (!route)             return notFound(appHost ? 'no-such-app' : 'no-such-sandbox');
   if (!route.publicIp)    return notFound('sandbox-not-placed-on-a-host-yet', 503);
-  const denial = await previewRevocationDenial(req, !!appHost || route.exposures[String(parsed!.port)]?.public === true);
+  const denial = await previewRevocationDenial(req, !!appHost || route.exposures[String(parsed!.port)]?.public === true, route.sbxId);
   marks.denial = performance.now();
   if (denial) return denial;
   // The route lookups above hit Postgres before we dial. A client that gave
@@ -1006,10 +1069,12 @@ export async function proxySandboxRequest(req: Request, signal?: AbortSignal, su
     marks.headers = performance.now();
     marks.connected = timing.connectedAt;
     if (marks.headers - marks.start > PROXY_SLOW_LOG_MS) console.warn(proxySlowLine(route.sbxId, route.publicIp!, marks, `status=${res.status}`));
+    edgeFailureWatch.note(route.publicIp!, route.sbxId, classifyEdgeResponse(res.status, res.headers, marks.headers - marks.dial));
     return res;
   } catch (e) {
     marks.connected = timing.connectedAt;
     if (performance.now() - marks.start > PROXY_SLOW_LOG_MS) console.warn(proxySlowLine(route.sbxId, route.publicIp!, marks, `error=${(e as Error)?.message ?? e}`));
+    edgeFailureWatch.note(route.publicIp!, route.sbxId, 'failed');
     releaseTransfer();
     throw e;
   } finally {

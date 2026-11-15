@@ -38,6 +38,40 @@ const ImageSpec: JSON = {
 
 // ── shared component schemas (referenced by $ref) ──
 export const COMPONENTS: Record<string, JSON> = {
+  // ── Platinum Browsers (/v1/browsers) ──
+  Browser: {
+    type: 'object',
+    properties: {
+      id: { type: 'string', description: 'brw_<ulid>' },
+      name: { type: ['string', 'null'] },
+      status: {
+        type: 'string', enum: ['starting', 'running', 'pausing', 'paused', 'resuming', 'failed', 'deleted'],
+        description: 'Derived from the browser sandbox. `deleted` also when the sandbox was deleted through the sandbox API.',
+      },
+      sandbox_id: { type: ['string', 'null'] },
+      region: { type: ['string', 'null'] },
+      idle_timeout_minutes: { type: 'integer', minimum: 0, description: '0 = never paused for idleness. A CDP session does not count as activity.' },
+      last_error: { type: ['string', 'null'] },
+      created_at: { type: 'string' },
+      updated_at: { type: 'string' },
+    },
+    required: ['id', 'name', 'status', 'sandbox_id', 'region', 'idle_timeout_minutes', 'last_error', 'created_at', 'updated_at'],
+  },
+  BrowserCdpUrl: {
+    type: 'object',
+    properties: {
+      cdp_url: { type: 'string', description: 'wss://… with ?t=<token>. Pass to Playwright `chromium.connectOverCDP(cdp_url)`. Connecting to a paused browser resumes it.' },
+      expires_at: { type: 'string' },
+    },
+    required: ['cdp_url', 'expires_at'],
+  },
+  BrowserWithCdpUrl: {
+    allOf: [ref('Browser'), {
+      type: 'object',
+      properties: { cdp_url: { type: 'string' }, cdp_url_expires_at: { type: 'string' } },
+      required: ['cdp_url', 'cdp_url_expires_at'],
+    }],
+  },
   // ── Inference (OpenAI-compatible, /v1/inference) ──
   InferenceModel: {
     type: 'object',
@@ -390,7 +424,7 @@ export const COMPONENTS: Record<string, JSON> = {
       time: { type: 'string', format: 'date-time' },
       type: {
         type: 'string',
-        description: 'start_failed | start_retried | restore_refused | vm_exited | vm_lost | agent_unreachable | resume_deferred | resume_retried | memory_not_restored | memory_not_saved | stop_not_saved | archived | disk_pressure | disk_space_freed | disk_resized | resized_live. New types may be added; treat an unknown one as informational.',
+        description: 'start_failed | start_retried | restore_refused | vm_exited | vm_lost | agent_unreachable | resume_deferred | resume_retried | memory_not_restored | memory_not_saved | stop_not_saved | archived | disk_pressure | disk_space_freed | disk_resized | resized_live | unsaved_writes_lost. New types may be added; treat an unknown one as informational.',
       },
       severity: { type: 'string', enum: ['info', 'warn', 'error'] },
       message: { type: 'string', description: 'A short sentence for people. Do not parse it; use `type`.' },
@@ -566,6 +600,9 @@ export const COMPONENTS: Record<string, JSON> = {
       updated_at: { type: 'string' },
       last_commit_at: { type: ['string', 'null'] },
       live_mounts: { type: 'integer' },
+      durability: { type: 'string', description: 'The volume\'s setting (PATCH): "async" (default) or "fsync". "fsync" makes an acknowledged fsync survive losing the host only on a sandbox\'s root disk or an exclusive mount, on a host that supports it, from the mount\'s next start; every other mount runs "commit". Each mount\'s durability says what it gets.' },
+      durability_effective: { type: ['string', 'null'], description: 'GET and PATCH /v1/volumes/{v} only: what the volume\'s live writable mounts run now. "fsync" when every one runs "peer"; "async" when any runs "commit" (see durability_fallback_reason); null when an "fsync" volume has none. A running mount keeps the level it was opened with until its next start, so after a change to durability this reads the old level until then.' },
+      durability_fallback_reason: { type: ['string', 'null'], description: 'GET and PATCH /v1/volumes/{v} only: why durability_effective is not "fsync" for an "fsync" volume (read_only, sub_path, shared_mount, no_host, host_too_old, restart_pending: the first such mount\'s reason; not_mounted); null otherwise.' },
     },
     required: ['id', 'name', 'kind', 'temporary', 'head_commit_id', 'size_limit_bytes', 'created_at'],
   },
@@ -688,7 +725,8 @@ export const COMPONENTS: Record<string, JSON> = {
       share_effective: { type: 'string', enum: ['node', 'private'], description: 'The share mode the mount actually runs.' },
       share_fallback_reason: { type: ['string', 'null'], description: 'Why a "node" request runs private (flag_off, draining, root, not_drive, host_too_old, guest_lacks_nodefs, not_implemented, replica_elsewhere, replica_closing, replica_host_full); null otherwise.' },
       stale: { type: 'boolean', description: 'The volume\'s head holds a commit after the one this mount shows that the mount did not write: it does not see that change until a pull. A commit from a stale private mount is merged. Always false for node-shared, pinned and ended mounts.' },
-      durability: { type: 'string', enum: ['commit', 'node', 'peer'], description: 'When a write through the mount is safe from the loss of its host. "commit" (every mount today): once a commit carrying it is stored, not when fsync returns.' },
+      durability: { type: 'string', enum: ['commit', 'node', 'peer'], description: 'When a write through the mount is safe from the loss of its host. "commit": once a commit carrying it is stored, not when fsync returns. "peer": an acknowledged fsync is already off the host; only a root disk or exclusive mount of a volume with durability "fsync", on a host that supports it. The level the mount was opened with: a change to the volume\'s durability reaches a running mount at its next start.' },
+      durability_fallback_reason: { type: ['string', 'null'], description: 'Why a mount of a volume with durability "fsync" runs "commit": read_only, sub_path, shared_mount (not the volume\'s single writer: only a root disk or exclusive mount can be), no_host, host_too_old, restart_pending (opened before the volume asked for "fsync"; its next start runs "peer"). null otherwise.' },
       exclusive: { type: 'boolean', description: 'The volume\'s one writer (create option exclusive): no other mount of the volume exists while this one does, and its commits only move the head forward.' },
       required: { type: 'boolean', description: 'false: the mount was asked for with required: false, and never fails its create or attach. While it cannot be mounted it is held by the platform: state "pending" or "failed" with a code.' },
       code: { type: ['string', 'null'], description: 'Machine code of the mount\'s last failure; null when it never failed or is mounted since. For an optional mount held "pending" (retried with backoff): sub_path_deriving, sub_path_derive_failed, volume_head_missing, gateway_unavailable, volume_flushing, volume_busy, volume_locked, volume_in_use, root_volume_in_use, quota_exceeded, host_cannot_mount, device_open_failed, guest_mount_failed, volume_daemon_unavailable, attach_failed, unavailable. Held "failed" (retried when the volume\'s head or the size cap changes): sub_path_too_large, sub_path_not_found, not_a_directory, ref_not_found, ref_expired, conflict, template_lacks_volume_support, volume_store_mismatch, mount_path_in_use, mount_path_not_directory, mount_path_invalid. An optional mount whose volume does not resolve (volume_not_found, volume_in_other_region) has no mount: see the create response\'s volume_mount_failures.' },
@@ -1066,6 +1104,21 @@ const CreateRequest: JSON = {
 
 // ── request bodies, keyed "METHOD path" ──
 export const REQUEST_BODIES: Record<string, JSON> = {
+  'POST /v1/browsers': {
+    type: 'object',
+    properties: {
+      name: { type: 'string', minLength: 1, maxLength: 64 },
+      idle_timeout_minutes: { type: 'integer', minimum: 0, maximum: 43200, default: 0, description: 'Pause after this many idle minutes; 0 = never. Open CDP traffic is not counted as activity.' },
+      region: { type: 'string', description: 'Public region, as GET /v1/regions lists them.' },
+    },
+  },
+  'POST /v1/browsers/{id}/cdp-url': {
+    type: 'object',
+    properties: {
+      ttl_seconds: { type: 'integer', minimum: 60, maximum: 86400, default: 3600 },
+      rotate: { type: 'boolean', default: false, description: 'Invalidate every earlier CDP URL of this browser. Needs a running browser.' },
+    },
+  },
   'POST /v1/inference/chat/completions': ref('ChatCompletionRequest'),
   'POST /v1/workers/{name}/versions': {
     type: 'object',
@@ -1351,6 +1404,25 @@ export const RESPONSE_MEDIA_TYPES: Record<string, Record<string, string>> = {
 
 // ── responses: "METHOD path" -> { status -> schema } ──
 export const RESPONSES: Record<string, Record<string, JSON>> = {
+  'POST /v1/browsers': { '201': ref('BrowserWithCdpUrl'), '200': ref('BrowserWithCdpUrl') },
+  'GET /v1/browsers': {
+    '200': {
+      type: 'object',
+      properties: { rows: { type: 'array', items: ref('Browser') }, total: { type: 'integer' }, has_more: { type: 'boolean' } },
+      required: ['rows', 'total', 'has_more'],
+    },
+  },
+  'GET /v1/browsers/{id}': { '200': ref('Browser') },
+  'POST /v1/browsers/{id}/pause': { '200': ref('Browser') },
+  'POST /v1/browsers/{id}/resume': { '200': ref('BrowserWithCdpUrl') },
+  'POST /v1/browsers/{id}/cdp-url': { '200': ref('BrowserCdpUrl') },
+  'DELETE /v1/browsers/{id}': {
+    '200': {
+      type: 'object',
+      properties: { id: { type: 'string' }, status: { type: 'string', enum: ['deleted'] } },
+      required: ['id', 'status'],
+    },
+  },
   'POST /v1/inference/chat/completions': {
     '200': ref('ChatCompletion'),
     '400': ref('InferenceError'),
@@ -1658,7 +1730,7 @@ export const RESPONSES: Record<string, Record<string, JSON>> = {
           items: {
             type: 'object',
             properties: {
-              code: { type: 'string', description: 'gateway_lock_held, upload_intent_stale, write_intent_stale, commit_intent_stale, merge_queue_stalled, merge_backing_off, merge_job_parked, mount_stuck_pending, mount_stuck_pulling, mount_stuck_unmounting, mount_unflushed, mount_lost, mount_failed, mount_held, mount_stale, fast_ack_blocks_stuck, fast_ack_lost, gateway_unhealthy, gateway_probe_failed' },
+              code: { type: 'string', description: 'gateway_lock_held, upload_intent_stale, write_intent_stale, commit_intent_stale, merge_queue_stalled, merge_backing_off, merge_job_parked, mount_stuck_pending, mount_stuck_pulling, mount_stuck_unmounting, mount_unflushed, mount_lost, mount_failed, mount_held, mount_stale, fast_ack_blocks_stuck, fast_ack_lost, mount_host_lost_writes_dropped, gateway_unhealthy, gateway_probe_failed' },
               severity: { type: 'string', enum: ['stuck', 'degraded', 'notice'] },
               message: { type: 'string' },
               since: { type: ['string', 'null'], format: 'date-time' },
@@ -1799,6 +1871,7 @@ const q = (name: string, type = 'string', required = false, extra: JSON = {}): J
   ({ name, in: 'query', required, schema: { type, ...extra } });
 
 export const QUERY_PARAMS: Record<string, JSON[]> = {
+  'GET /v1/browsers': [q('limit', 'integer', false, { minimum: 1, maximum: 200, description: 'Default 50.' }), q('offset', 'integer', false, { minimum: 0 })],
   'GET /v1/inference/usage': [q('hours', 'integer', false, { minimum: 1, maximum: 2160, description: 'Window in hours (default 720 = 30 days).' })],
   'GET /v1/billing/events': [
     q('cursor', 'string', false, { description: 'The `cursor` of the last event you processed.' }),
@@ -1862,6 +1935,7 @@ export const QUERY_PARAMS: Record<string, JSON[]> = {
 };
 
 export const HEADER_PARAMS: Record<string, JSON[]> = {
+  'POST /v1/browsers': [{ name: 'Idempotency-Key', in: 'header', required: false, schema: { type: 'string', minLength: 8, maxLength: 255 }, description: 'Replaying the same key returns the same browser (200) with a fresh CDP URL.' }],
   'GET /v1/volumes/{v}/files/content': [{ name: 'Range', in: 'header', required: false, schema: { type: 'string' } }],
   'PUT /v1/volumes/{v}/files/content': [{ name: 'If-Match', in: 'header', required: false, schema: { type: 'string' }, description: 'Write only while the file is at this version (the ETag a read returned, or * for any existing file); otherwise 412 and nothing is written.' }],
 };

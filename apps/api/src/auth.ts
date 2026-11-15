@@ -26,6 +26,8 @@ import { isOrgTombstoned } from './orgTombstone';
 import { getOrgSuspension } from './orgSuspension';
 import { prefetchSandboxRegion } from './crossRegionProxy';
 import { prefetchSandboxStartOpening } from './sandboxStartOpening';
+import { prefetchSandboxListOpening } from './sandboxListOpening';
+import { prefetchSandboxGetOpening } from './sandboxGetOpening';
 import { prefetchSandboxCreateOpening } from './sandboxCreateOpening';
 import { cached, cachedPositive, evict, evictPrefix, authCacheKey, TTL_SESSION_MS, SESSION_CACHE_ENABLED } from './authCache';
 import { ulid } from 'ulid';
@@ -33,6 +35,7 @@ import { timingSafeEqual } from 'node:crypto';
 import { withAuthSlot, AuthUnavailableError, type AuthLane } from './authSemaphore';
 import { isInfrastructureDbError } from './dbErrors';
 import { oauthIssuer, oauthResource, platinumScopesFromOAuth } from './oauth';
+import { clientIp } from './rateLimit';
 import { resolveAdminToken } from './bootSecrets';
 
 // Constant-time string compare — avoids leaking how many leading bytes matched
@@ -488,6 +491,8 @@ async function authenticateInner(token: string, lane: AuthLane, write = false, r
       if (req) {
         prefetchSandboxRegion(req);
         prefetchSandboxStartOpening(req, key.orgId);
+        prefetchSandboxListOpening(req, key.orgId, scopes.length ? scopes : ['*']);
+        prefetchSandboxGetOpening(req, key.orgId);
         prefetchSandboxCreateOpening(req, key.orgId, scopes.length ? scopes : ['*'], key.id);
       }
       const [tombstoned] = await Promise.all([isOrgTombstoned(key.orgId), write ? getOrgSuspension(key.orgId) : null]);
@@ -539,10 +544,7 @@ setInterval(() => {
 }, ADMIN_TOKEN_AUDIT_TTL_MS).unref();
 function logAdminTokenUse(req: Request | undefined): void {
   if (!req) return;
-  const ip = req.headers.get('x-pt-peer-ip')
-    ?? req.headers.get('cf-connecting-ip')
-    ?? req.headers.get('x-real-ip')
-    ?? 'unknown';
+  const ip = clientIp(req.headers);
   // Route prefix only — `/v1/sandboxes/sbx_…/exec` collapses to
   // `/v1/sandboxes` so the audit bucket doesn't explode per sandbox id.
   let routePrefix = 'unknown';
@@ -650,6 +652,11 @@ async function authenticateOAuthAccessToken(token: string): Promise<AuthCtx | nu
   }
 }
 
+/** An API key, host bootstrap or cache-node token by its prefix (never a session token). */
+export function isOwnKeyFormat(token: string): boolean {
+  return token.startsWith('pt_live_') || token.startsWith('htok_') || token.startsWith('ctok_');
+}
+
 // authenticateRequest is the single entry-point the middleware uses. It tries
 // (in priority): API/admin/host bearer → OAuth resource JWT → Better Auth
 // session (cookie or bearer) → nothing. Returns null if no path resolves.
@@ -677,6 +684,12 @@ export async function authenticateRequest(authHeader: string | undefined, _cooki
       const oauth = await withAuthSlot(lane, () => authenticateOAuthAccessToken(bearer));
       if (oauth) return oauth;
     }
+    // A bearer in one of our own key formats that did not authenticate is not a
+    // Better Auth session token: falling through made every junk `pt_live_…`
+    // cost a second database read (the session lookup Better Auth's bearer
+    // plugin makes of it) in the session lane, 12 slots that dashboard
+    // sign-ins share. With a cookie the session path still runs, as before.
+    if (isOwnKeyFormat(bearer) && !rawReq?.headers.get('cookie')) return null;
   }
   // Better Auth session (cookie). Falls through to the bearer path if the
   // header doesn't carry one we recognise.

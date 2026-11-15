@@ -30,6 +30,7 @@ mock.module('../hostCommandPolicy', () => ({
   stageCloneBudgetS: () => 0,
 }));
 mock.module('../audit', () => ({
+  deleteAuditTail: () => ({ token: 'delete-audit-test', query: {} as any, finish: async () => {} }),
   auditRaw: async () => undefined,
   ctxActor: () => ({ actorUserId: null, actorType: 'admin_token', source: null, ip: '127.0.0.1', apiKeyId: null }),
   audit: async () => undefined,

@@ -94,7 +94,8 @@ function rowsFor(op: OpenOp): string {
  * it won — the plans were built against the pre-claim view of the open segments,
  * and the claim is what makes that view still true.
  */
-export async function applySegmentPlans(ex: Executor, plans: readonly SegmentPlan[]): Promise<void> {
+function segmentStatements(plans: readonly SegmentPlan[]): { query: SQL; op: string; expected: number }[] {
+  const statements: { query: SQL; op: string; expected: number }[] = [];
   const accumulate = plans.flatMap((p) => p.accumulate);
   const close = plans.flatMap((p) => p.close);
   const open = plans.flatMap((p) => p.open);
@@ -115,7 +116,7 @@ export async function applySegmentPlans(ex: Executor, plans: readonly SegmentPla
     // by hope — it is what keeps this update HOT, and a HOT update is the whole
     // reason an open segment can absorb 1,440 settlements a day without the heap
     // growing by 1,440 tuples.
-    const res = await ex.execute(sql`
+    const query = sql`
       UPDATE billing_usage_segments seg
          SET cpu_secs         = seg.cpu_secs         + v.cpu_secs::bigint,
              ram_gib_secs     = seg.ram_gib_secs     + v.ram_gib_secs::bigint,
@@ -127,8 +128,8 @@ export async function applySegmentPlans(ex: Executor, plans: readonly SegmentPla
         FROM (VALUES ${sql.raw(values)})
           AS v(id, cpu_secs, ram_gib_secs, storage_gib_secs, micros, secs, settled_through)
        WHERE seg.id = v.id AND seg.ended_at IS NULL
-      RETURNING seg.id`) as any[];
-    if (res.length !== accumulate.length) throw new SegmentPlanMismatch('accumulate', accumulate.length, res.length);
+      RETURNING seg.id`;
+    statements.push({ query, op: 'accumulate', expected: accumulate.length });
   }
 
   if (close.length > 0) {
@@ -139,27 +140,49 @@ export async function applySegmentPlans(ex: Executor, plans: readonly SegmentPla
     // would leave ended_at a few hundred microseconds below settled_through and
     // trip the CHECK; and the segment must end where it last BILLED, not where
     // the settlement that noticed the discontinuity happens to start.
-    const res = await ex.execute(sql`
+    const query = sql`
       UPDATE billing_usage_segments seg
          SET ended_at = seg.settled_through, close_reason = v.reason
         FROM (VALUES ${sql.raw(values)}) AS v(id, reason)
        WHERE seg.id = v.id AND seg.ended_at IS NULL
-      RETURNING seg.id`) as any[];
-    if (res.length !== close.length) throw new SegmentPlanMismatch('close', close.length, res.length);
+      RETURNING seg.id`;
+    statements.push({ query, op: 'close', expected: close.length });
   }
 
   if (open.length > 0) {
     const values = open.map(rowsFor).join(',');
-    const res = await ex.execute(sql`
+    const query = sql`
       INSERT INTO billing_usage_segments
         (id, sandbox_id, org_id, user_id, started_at, ended_at, period_start, bill_state,
          cpu, ram_mb, disk_gb, cpu_price_micros, ram_price_micros, storage_price_micros,
          cpu_secs, ram_gib_secs, storage_gib_secs, accrued_micros, billed_secs,
          settle_count, settled_through, close_reason, segment_version)
       VALUES ${sql.raw(values)}
-      RETURNING id`) as any[];
-    if (res.length !== open.length) throw new SegmentPlanMismatch('open', open.length, res.length);
+      RETURNING id`;
+    statements.push({ query, op: 'open', expected: open.length });
   }
+  return statements;
+}
+
+export async function applySegmentPlans(ex: Executor, plans: readonly SegmentPlan[]): Promise<void> {
+  for (const { query, op, expected } of segmentStatements(plans)) {
+    const res = await ex.execute(query) as any[];
+    if (res.length !== expected) throw new SegmentPlanMismatch(op, expected, res.length);
+  }
+}
+
+/** Ordered plan SQL with count assertions enforced BEFORE a following COMMIT.
+ * A mismatch raises division_by_zero and aborts the transaction. The denominator
+ * depends on the aggregate (never a constant-foldable 1/0 in a dead CASE arm).
+ * Keep the mutations as separate statements: closes must precede opens, and
+ * each following statement must see the previous one's writes.
+ * Only for a settlement owner that has already won its locked watermark claim.
+ */
+export function guardedSegmentPlanQueries(plans: readonly SegmentPlan[]): SQL[] {
+  return segmentStatements(plans).map(({ query, expected }) => sql`
+    WITH changed AS (${query})
+    SELECT 1 / CASE WHEN count(*) = ${expected} THEN 1 ELSE 0 END AS checked
+      FROM changed`);
 }
 
 /**

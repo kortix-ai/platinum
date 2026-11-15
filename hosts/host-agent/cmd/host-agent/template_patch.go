@@ -19,11 +19,9 @@ package main
 // client can patch any files (a daemon, a config, …) at any absolute guest paths.
 
 import (
-	"compress/gzip"
 	"context"
 	"errors"
 	"fmt"
-	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -92,7 +90,7 @@ func patchTemplateFiles(ctx context.Context, newTemplateID, sourceTemplateID, so
 	// 2. Replace each file inside the raw ext4 via debugfs (no mount).
 	for i, f := range files {
 		local := filepath.Join(work, fmt.Sprintf("patch-%d", i))
-		if err := downloadAndGunzip(ctx, f.S3Key, local); err != nil {
+		if err := downloadAndGunzip(ctx, f.S3Key, local, sourceTotalSize); err != nil {
 			return nil, fmt.Errorf("template.patch: stage files[%d] (%s): %w", i, f.S3Key, err)
 		}
 		// A 0-byte payload (e.g. an interrupted build) gzips/gunzips cleanly, and a
@@ -549,7 +547,7 @@ func truncateBytes(b []byte, n int) string {
 // downloadAndGunzip fetches a gzip-compressed S3 object and writes the
 // decompressed bytes to destPath. Patched files are shipped as .gz to keep the
 // upload small over the cross-cloud link.
-func downloadAndGunzip(ctx context.Context, s3Key, destPath string) error {
+func downloadAndGunzip(ctx context.Context, s3Key, destPath string, limit int64) error {
 	gzPath := destPath + ".gz"
 	if _, err := s3Client.Download(ctx, s3Key, gzPath); err != nil {
 		return fmt.Errorf("download %s: %w", s3Key, err)
@@ -561,19 +559,13 @@ func downloadAndGunzip(ctx context.Context, s3Key, destPath string) error {
 		return err
 	}
 	defer gzf.Close()
-	zr, err := gzip.NewReader(gzf)
-	if err != nil {
-		return fmt.Errorf("gunzip %s: %w", s3Key, err)
-	}
-	defer zr.Close()
 
 	out, err := os.OpenFile(destPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o755)
 	if err != nil {
 		return err
 	}
 	defer out.Close()
-	if _, err := io.Copy(out, zr); err != nil {
-		return fmt.Errorf("decompress %s: %w", s3Key, err)
-	}
-	return nil
+	// No patched file can be larger than the rootfs it is written into
+	// (decompresscap.go); limit 0 (size unknown) leaves it unbounded as before.
+	return gunzipCapped(out, gzf, limit, s3Key)
 }

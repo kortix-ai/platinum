@@ -185,6 +185,14 @@ export const MAX_HEADER_NAMES = MAX_HEADERS_PER_HOST;
  *  occurrence per binding per request, i.e. ≤16 total. */
 export const MAX_BINDINGS_PER_SANDBOX = 16;
 const MAX_DESCRIPTION_CHARS = 500;
+/** Live (not deleted) secrets one org may hold. Every one is a row, a sealed
+ *  version and a list entry, and nothing bounded the count; prod's largest org
+ *  holds 49. PT_SECRETS_PER_ORG_MAX overrides it, read per call. */
+export const DEFAULT_SECRETS_PER_ORG_MAX = 1000;
+export function secretsPerOrgMax(): number {
+  const n = Number(process.env.PT_SECRETS_PER_ORG_MAX);
+  return Number.isInteger(n) && n > 0 ? n : DEFAULT_SECRETS_PER_ORG_MAX;
+}
 const LIST_DEFAULT_LIMIT = 50;
 const LIST_MAX_LIMIT = 200;
 
@@ -1279,6 +1287,20 @@ export const secretsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const envelope = sealSecret(value, ctxFor({ orgId: auth.orgId, id, allow, headers, onEcho }, gen));
 
     const row: SecretRow = await dbGlobal.transaction(async (tx) => {
+      // The count and the insert under one per-org lock: two concurrent
+      // creates at limit - 1 must not both see room.
+      await tx.execute(sqlExpr`SELECT pg_advisory_xact_lock(hashtext(${`secret-create:${auth.orgId}`}))`);
+      const max = secretsPerOrgMax();
+      const [live] = await tx.select({ n: sqlExpr<number>`count(*)::int` })
+        .from(orgSecrets)
+        .where(and(eq(orgSecrets.orgId, auth.orgId), isNull(orgSecrets.deletedAt)));
+      const used = Number(live?.n ?? 0);
+      if (used >= max) {
+        throw new SecretInputError(
+          `this organization has ${used} secrets, the most it may hold (${max}); delete one first`,
+          'secret_limit', 409, { limit: max, used },
+        );
+      }
       const [created] = await tx.insert(orgSecrets).values({
         id, orgId: auth.orgId, name, description,
         currentGen: gen, allow, headers, onEcho,
