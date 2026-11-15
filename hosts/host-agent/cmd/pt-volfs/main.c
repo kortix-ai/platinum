@@ -1799,7 +1799,12 @@ static errcode_t replay_journal(uint32_t *replayed, uint32_t *flags)
 		uint32_t compat = be32(sb + 36);
 		j.incompat = be32(sb + 40);
 		if (be32(sb + 44) || (j.incompat & ~JBD2_KNOWN_INCOMPAT)) {
-			err = jfail("journal replay: the journal has features this replay does not know");
+			/*
+			 * What this helper can do, not what the journal is: a newer
+			 * one may replay it, so it is not a named (final) refusal.
+			 */
+			errmsg = "journal replay: the journal has features this replay does not know";
+			err = EOPNOTSUPP;
 			goto out;
 		}
 		uint32_t num_fc = 0;

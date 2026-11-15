@@ -244,11 +244,12 @@ func (x osImage) Size() int64 {
 }
 
 // Each superblock libext2fs refuses, as the real helper reports it, is a
-// final verdict (vold.ReplayVerdict's replayRefusals): the replay's own open
-// for the four it checks there, a writable open for the two only a writer
-// meets (unknown read-only features, a bad superblock checksum).
+// final verdict (vold.ReplayVerdict's replayRefusals), except an unsupported
+// feature, which is the helper's library and not the image: retried. The
+// replay's own open meets the ones it checks; a writable open meets the two
+// only a writer does (unknown read-only features, a bad superblock checksum).
 // PT_VOLFS_TEST_HELPER names the helper (skipped without it and mkfs.ext4).
-func TestVolJournalSuperblockRefusalsAreFinal(t *testing.T) {
+func TestVolJournalSuperblockRefusals(t *testing.T) {
 	helper := os.Getenv("PT_VOLFS_TEST_HELPER")
 	if helper == "" {
 		t.Skip("PT_VOLFS_TEST_HELPER is not set")
@@ -262,14 +263,15 @@ func TestVolJournalSuperblockRefusalsAreFinal(t *testing.T) {
 		want     string
 		features string
 		rw       bool
+		final    bool
 		edit     func(p []byte) // the superblock's 1024 bytes
 	}{
-		{"Bad magic number in super-block", "metadata_csum", false, func(p []byte) { p[0x38], p[0x39] = 0, 0 }},
-		{"Filesystem revision too high", "metadata_csum", false, func(p []byte) { put32(p[0x4c:], 7) }},
-		{"The ext2 superblock is corrupt", "metadata_csum", false, func(p []byte) { put32(p[0x18:], 20) }},
-		{"Filesystem has unsupported feature(s)", "metadata_csum", false, func(p []byte) { put32(p[0x60:], binary.LittleEndian.Uint32(p[0x60:])|1<<30) }},
-		{"Filesystem has unsupported read-only feature(s)", "^metadata_csum", true, func(p []byte) { put32(p[0x64:], binary.LittleEndian.Uint32(p[0x64:])|1<<30) }},
-		{"Superblock checksum does not match superblock", "metadata_csum", true, func(p []byte) { p[0x34]++ }},
+		{"Bad magic number in super-block", "metadata_csum", false, true, func(p []byte) { p[0x38], p[0x39] = 0, 0 }},
+		{"Filesystem revision too high", "metadata_csum", false, true, func(p []byte) { put32(p[0x4c:], 7) }},
+		{"The ext2 superblock is corrupt", "metadata_csum", false, true, func(p []byte) { put32(p[0x18:], 20) }},
+		{"Filesystem has unsupported feature(s)", "metadata_csum", false, false, func(p []byte) { put32(p[0x60:], binary.LittleEndian.Uint32(p[0x60:])|1<<30) }},
+		{"Filesystem has unsupported read-only feature(s)", "^metadata_csum", true, false, func(p []byte) { put32(p[0x64:], binary.LittleEndian.Uint32(p[0x64:])|1<<30) }},
+		{"Superblock checksum does not match superblock", "metadata_csum", true, true, func(p []byte) { p[0x34]++ }},
 	}
 	for _, c := range cases {
 		t.Run(c.want, func(t *testing.T) {
@@ -312,8 +314,8 @@ func TestVolJournalSuperblockRefusalsAreFinal(t *testing.T) {
 			if c.rw {
 				refused = vold.ReplayVerdict(context.Background(), refused, nil)
 			}
-			if !errors.Is(refused, vold.ErrJournalUnreplayable) {
-				t.Fatalf("%v: not a final verdict", refused)
+			if errors.Is(refused, vold.ErrJournalUnreplayable) != c.final {
+				t.Fatalf("%v: final=%t, want %t", refused, !c.final, c.final)
 			}
 		})
 	}
