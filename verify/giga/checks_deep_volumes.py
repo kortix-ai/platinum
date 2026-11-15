@@ -1477,18 +1477,37 @@ def node_share_publish_commits_each_replica_once(ctx):
             vols.cleanup()
 
 
-def _node_share_publish(ctx, v, tpl):
-    sids = []
-    for _ in range(3):
-        sid, _ = ctx.create(template=tpl, volumes={"/shared": {"volume": v, "share": "node"}})
-        sids.append(sid)
-    for sid in sids:
+# A node-share create that lands where the volume's replica cannot serve it runs private
+# (share_fallback_reason replica_elsewhere, replica_host_full or draining): create has no host
+# pin, so such a sandbox is deleted and made again, NODE_PLACE_TRIES times at most.
+NODE_PLACE_TRIES = 4
+_NODE_PLACEMENT = ("replica_elsewhere", "replica_host_full", "draining")
+
+
+def _node_shared_sandbox(ctx, tpl, v):
+    """A sandbox whose /shared mount of v is node-shared. It never skips: a reason that is not
+    placement (flag_off: node sharing is off for the org) fails at once naming it, and placement
+    that never works fails with where each try landed."""
+    landed = []
+    for _ in range(NODE_PLACE_TRIES):
+        sid, _ = ctx.create(template=tpl, volumes={"/shared": {"volume": v, "share": "node", "share_fallback": "private"}})
         m = mount_of(ctx, sid, "/shared")
         if not m:
             raise Fail(f"{sid} has no /shared mount")
-        if m.get("share_effective") != "node":
-            raise Skip(f"node share is not on for this org on {ctx.t.name} (share_effective {m.get('share_effective')!r})")
-        wait_mounted(ctx, sid, m["id"])
+        if m.get("share_effective") == "node":
+            wait_mounted(ctx, sid, m["id"])
+            return sid
+        why = m.get("share_fallback_reason")
+        if why not in _NODE_PLACEMENT:
+            raise Fail(f"precondition missing on {ctx.t.name}: a node share of {v} runs {m.get('share_effective')!r} "
+                       f"(share_fallback_reason {why!r}); the lane's org needs node sharing on")
+        landed.append(f"{m.get('host_id') or '?'}:{why}")
+        ctx.delete(sid)
+    raise Fail(f"precondition missing on {ctx.t.name}: {NODE_PLACE_TRIES} node-share creates of {v} all ran private ({landed})")
+
+
+def _node_share_publish(ctx, v, tpl):
+    sids = [_node_shared_sandbox(ctx, tpl, v) for _ in range(3)]
     stamp = uuid.uuid4().hex.encode()
     ctx.exec(sids[0], f"printf %s {stamp.decode()} > /shared/publish.txt")
     t0 = clock()
