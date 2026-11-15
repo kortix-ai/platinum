@@ -293,9 +293,18 @@ async function oauthOrganizationForSession(
   return membership.organizationId;
 }
 
+export const AUTH_DISABLED_PATHS = ['/verify-password'];
+
 export const auth = betterAuth({
   baseURL: BASE_URL,
   secret: SECRET,
+  // POST /verify-password answers "is this the session user's password" with
+  // nothing limiting it: an unthrottled password oracle for anyone holding a
+  // session or bearer token. Nothing calls it (apps/web, packages, verify), so
+  // the HTTP router answers 404 for it, every URL form the router would match
+  // included (better-auth normalizes the path before this check). The in-process
+  // auth.api.verifyPassword stays available.
+  disabledPaths: AUTH_DISABLED_PATHS,
   // A function, not the array: a request coming FROM a sandbox preview gets
   // the list without its wildcards, so `https://*.platinum.dev` cannot admit
   // tenant code as the dashboard (M4, sandboxOrigins.ts). Every other request
