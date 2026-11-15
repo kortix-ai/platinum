@@ -11,6 +11,7 @@ import { canonicalSandboxRequest } from './sandboxIdPath';
 import { Hono } from 'hono';
 import type { Server } from 'bun';
 import { authBodyLimit } from './auth/bodyLimit';
+import { jsonBodyCap } from './jsonBodyCap';
 import { isPreviewCsrf } from './auth/previewCsrf';
 import { db, dbControl, sql, preflightDB, sqlControl } from './db/client';
 import { applyWarmCap, seedWarmFromSnapshot, warmSnapshotPath, writeWarmSnapshot, WARM_SNAPSHOT_EVERY_MS } from './db/warmOnOpen';
@@ -1739,6 +1740,10 @@ app.all('/mcp', (c: any) => handleMcpHttp(c.req.raw));
 // Stripe webhook — PUBLIC, registered BEFORE the /v1/* authMiddleware so it
 // bypasses auth (Stripe authenticates via its signature, verified inside the
 // handler against the raw body). Must come before the app.use below.
+// The JSON a /v1 handler parses is capped (jsonBodyCap.ts), for tenants and
+// for the public routes below alike. Before every /v1 route, so none parses
+// past it; raw-body routes never call c.req.json() and are untouched.
+app.use('/v1/*', jsonBodyCap());
 app.post('/v1/billing/webhook/stripe', stripeWebhookHandler);
 
 // EXPERIMENTAL apps git push-to-deploy — PUBLIC, registered BEFORE the /v1/*
