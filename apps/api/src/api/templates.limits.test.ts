@@ -119,3 +119,39 @@ test('from-image / from-spec / from-build refuse an over-long ready_cmd or entry
   expect((await send('POST', '/from-spec', { name: 'spec-b', base_image: 'node:20', entrypoint: MAXED, ready_cmd: MAXED })).status).toBe(202);
 });
 
+// ── item: from-patch credit gate ───────────────────────────────────────────
+const PATCH_BODY = { name: 'patched', source_template_name: 'src', files: [{ s3_key: 'build-contexts/x', guest_path: '/opt/x' }] };
+
+test('from-patch refuses a broke org exactly like from-build (402 insufficient_credits)', async () => {
+  gateReason = 'insufficient_credits';
+  try {
+    const r = await send('POST', '/from-patch', PATCH_BODY);
+    expect(r.status).toBe(402);
+    expect(await r.json()).toEqual({ error: 'insufficient credits — add credits to build templates', code: 'insufficient_credits' });
+    const b = await send('POST', '/from-build', { name: 'build-a', context_s3_key: 'build-contexts/x.tar.gz' });
+    expect(b.status).toBe(402);
+    gateReason = 'org_deleted';
+    expect((await send('POST', '/from-patch', PATCH_BODY)).status).toBe(410);
+  } finally { gateReason = null; }
+});
+
+test('from-patch: the gate runs before the body is parsed or the source is looked up; admins skip it', async () => {
+  gateCalls.length = 0;
+  const r = await send('POST', '/from-patch', PATCH_BODY);
+  expect(r.status).toBe(404);   // the stub has no source template
+  expect(((await r.json()) as any).code).toBe('source_not_found');
+  expect(gateCalls).toEqual(['org_test']);
+
+  gateCalls.length = 0;
+  currentAuth = { role: 'admin', orgId: 'org_test', apiKeyId: null };
+  try {
+    gateReason = 'insufficient_credits';
+    expect((await send('POST', '/from-patch', PATCH_BODY)).status).toBe(404);
+    expect(gateCalls).toEqual([]);
+  } finally { gateReason = null; currentAuth = { role: 'org', orgId: 'org_test', apiKeyId: 'key_test' }; }
+
+  const src = await Bun.file(new URL('./templates.ts', import.meta.url)).text();
+  const route = src.slice(src.indexOf(".post('/from-patch'"), src.indexOf(".post('/:id/prepare'"));
+  expect(route.indexOf('buildCreditGate(c, auth)')).toBeGreaterThan(0);
+  expect(route.indexOf('buildCreditGate(c, auth)')).toBeLessThan(route.indexOf('.parse(await c.req.json())'));
+});

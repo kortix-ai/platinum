@@ -1405,6 +1405,10 @@ export const templatesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
   // and get a fresh warm-capture (the memory dump still runs the OLD files).
   .post('/from-patch', async (c) => {
     const auth = c.get('auth');
+    // A patch runs on the shared build hosts like every other build path, so
+    // it is spend-gated like them (it was the one route that skipped this).
+    const gate = await buildCreditGate(c, auth);
+    if (gate) return gate;
     const body = z.object({
       global:               z.boolean().optional(), // admin-only global; see resolveTemplateScope
       name:                 z.string().min(1).max(64).regex(/^[a-z0-9][a-z0-9._-]*$/, 'lowercase + . _ - only'),
