@@ -34,6 +34,7 @@
 import { rateCheck, clientIp, noteRateDenial } from './rateLimit';
 import { dashboardCorsHeaders } from './dashboardOrigins';
 import { brakeShed, spreadRetryAfterSeconds } from './sheddingBrake';
+import { mailboxHash } from './credits';
 
 // Exact paths. Looked up whole, never as a prefix, so no other route can be
 // caught by this gate however the router later changes.
@@ -65,11 +66,17 @@ export const ATTEMPT_RATES = {
 // Path → bucket prefix, the denial reason's stem, the 429's wording, and the
 // two rates. A Map, so a path like `/__proto__` can never resolve to anything.
 type Rate = { ratePerS: number; burst: number };
-const GATED = new Map<string, { bucket: string; reason: string; what: string; email: Rate; ip: Rate }>([
-  [VERIFY_SEND_PATH, { bucket: 'vemail', reason: 'verify_email', what: 'verification emails requested', email: PER_EMAIL, ip: PER_IP }],
-  [RESET_SEND_PATH,  { bucket: 'preset', reason: 'password_reset', what: 'password reset emails requested', email: PER_EMAIL, ip: PER_IP }],
+// `fold`: the paths that SEND mail key the address bucket on the mailbox it
+// lands in (credits.ts mailboxHash: +tags, gmail dots, googlemail), the way the
+// trial and promo codes count a person. Keyed on the lowercased string, every
+// `a.b+1@gmail.com`, `a.b+2@…` variant was a fresh bucket for one inbox.
+// Sign-in and reset-token attempts stay on the exact address: they mail nothing.
+type Gate = { bucket: string; reason: string; what: string; email: Rate; ip: Rate; fold?: true };
+const GATED = new Map<string, Gate>([
+  [VERIFY_SEND_PATH, { bucket: 'vemail', reason: 'verify_email', what: 'verification emails requested', email: PER_EMAIL, ip: PER_IP, fold: true }],
+  [RESET_SEND_PATH,  { bucket: 'preset', reason: 'password_reset', what: 'password reset emails requested', email: PER_EMAIL, ip: PER_IP, fold: true }],
   [SIGN_IN_PATH,     { bucket: 'signin', reason: 'sign_in', what: 'sign-in attempts', ...ATTEMPT_RATES.signIn }],
-  [SIGN_UP_PATH,     { bucket: 'signup', reason: 'sign_up', what: 'sign-up attempts', ...ATTEMPT_RATES.signUp }],
+  [SIGN_UP_PATH,     { bucket: 'signup', reason: 'sign_up', what: 'sign-up attempts', ...ATTEMPT_RATES.signUp, fold: true }],
   [RESET_PATH,       { bucket: 'pwreset', reason: 'password_reset_use', what: 'password reset attempts', email: ATTEMPT_RATES.signIn.email, ip: ATTEMPT_RATES.signIn.ip }],
 ]);
 
@@ -155,16 +162,45 @@ export async function verifyEmailSendGate(
   if (isPreviewHost) return null;
 
   // Bucket keys live in the in-process Map only and are never logged.
-  const email = await verifySendTargetEmail(req);
+  const refused = await takeAttempt(gate, await verifySendTargetEmail(req), req.headers, now);
+  return refused ? denied(req, refused.retryAfterS, refused.reason, gate.what) : null;
+}
+
+/**
+ * Both buckets of one gated path, email first (see verifyEmailSendGate). The
+ * refusal is braked, like every other refusal decided from an in-memory
+ * bucket: it answers without sending mail or touching the database, so
+ * unbraked it is the cheapest possible reply to a mail-bombing or
+ * password-guessing script. Nothing is held: the token is already taken or
+ * refused.
+ */
+async function takeAttempt(
+  gate: Gate, email: string | null, headers: Headers, now: number,
+): Promise<{ retryAfterS: number; reason: string } | null> {
   if (email) {
-    const d = rateCheck(`${gate.bucket}:addr:${email}`, gate.email.ratePerS, gate.email.burst, now);
-    // Braked, like every other refusal decided from an in-memory bucket: this
-    // one answers without sending mail or touching the database, so unbraked it
-    // is the cheapest possible reply to a mail-bombing script. Nothing is held —
-    // the token has already been taken or refused.
-    if (!d.ok) { await brakeShed('ratelimit'); return denied(req, d.retryAfterS, `${gate.reason}_addr`, gate.what); }
+    const addr = gate.fold && email.includes('@') ? mailboxHash(email) : email;
+    const d = rateCheck(`${gate.bucket}:addr:${addr}`, gate.email.ratePerS, gate.email.burst, now);
+    if (!d.ok) { await brakeShed('ratelimit'); return { retryAfterS: d.retryAfterS, reason: `${gate.reason}_addr` }; }
   }
-  const d = rateCheck(`${gate.bucket}:ip:${clientIp(req.headers)}`, gate.ip.ratePerS, gate.ip.burst, now);
-  if (!d.ok) { await brakeShed('ratelimit'); return denied(req, d.retryAfterS, `${gate.reason}_ip`, gate.what); }
+  const d = rateCheck(`${gate.bucket}:ip:${clientIp(headers)}`, gate.ip.ratePerS, gate.ip.burst, now);
+  if (!d.ok) { await brakeShed('ratelimit'); return { retryAfterS: d.retryAfterS, reason: `${gate.reason}_ip` }; }
   return null;
+}
+
+/**
+ * The sign-in gate for a password sign-in that does not arrive at
+ * SIGN_IN_PATH. The OAuth login screen (POST /oauth/login, server.ts) takes a
+ * form and hands it to Better Auth's sign-in IN-PROCESS, so it never passes
+ * verifyEmailSendGate: with an anonymously registered client and the signed
+ * oauth_query its authorize step hands out, it was an unthrottled password
+ * oracle (one argon2 verify per guess, any rate). Same buckets as
+ * SIGN_IN_PATH, so the two doors share one allowance per address and per IP.
+ * Returns the Retry-After seconds of a refusal, or null to go ahead.
+ */
+export async function signInAttemptGate(email: string, headers: Headers, now: number = Date.now()): Promise<number | null> {
+  const gate = GATED.get(SIGN_IN_PATH)!;
+  const refused = await takeAttempt(gate, email.trim().toLowerCase() || null, headers, now);
+  if (!refused) return null;
+  noteRateDenial(refused.reason);
+  return spreadRetryAfterSeconds(refused.retryAfterS);
 }

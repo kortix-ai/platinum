@@ -27,6 +27,7 @@ import { eq, and, desc, isNull, sql } from 'drizzle-orm';
 import { ulid } from 'ulid';
 import { sha256Hex, b32 } from '../crypto';
 import type { AuthCtx } from '../auth';
+import { refuseOAuth } from './_helpers';
 import { normalizeScopes, SCOPE_RESOURCES, SCOPE_PRESETS } from '../scopes';
 import { emailEnabled } from '../email/client';
 import { renderInviteEmail } from '../email/templates/invite';
@@ -35,6 +36,16 @@ import { getOrgSuspension } from '../orgSuspension';
 import { orgLimits, orgSpecLimits, orgPoolLimits, orgMaxSandboxes, rootDiskCapGb, cellRuntimeEnabled, cfgBool, cfgJson, cfgNumber, K, appsEnabled, browsersEnabled, orgVolumesEnabled, inferenceEnabled, namedInferenceAllowed, ptxpEnabled, signupsPaused } from '../config';
 import { residentialProxyConfigured } from '../residentialProxy';
 import { rateAllow, clientIp } from '../rateLimit';
+
+
+/**
+ * True when this caller may only see and revoke API keys they minted: an
+ * org member (a session, or a key minted by a member). Owners, admins,
+ * platform admins and legacy unattributed org keys manage every org key.
+ */
+export function onlyOwnKeys(auth: { role?: string; orgRole?: string; userId?: string | null }): boolean {
+  return auth.role !== 'admin' && auth.orgRole === 'member' && !!auth.userId;
+}
 
 export const TEMPLATE_QUOTA_CAPABILITIES = Object.freeze({
   atomicAdmission: true as const,
@@ -603,6 +614,7 @@ export const authRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
   // Remove a member from the active org. Caller must be owner/admin AND not
   // be removing the last owner (would orphan the org).
   .delete('/orgs/members/:userId', async (c) => {
+    { const no = refuseOAuth(c as any, 'removing a member'); if (no) return no; }
     const auth = c.get('auth');
     if (auth.orgRole !== 'owner' && auth.orgRole !== 'admin') return c.json({ error: 'owner/admin only' }, 403);
     const target = c.req.param('userId');
@@ -689,6 +701,7 @@ export const authRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
 
   // Change a member's role within the active org.
   .patch('/orgs/members/:userId', async (c) => {
+    { const no = refuseOAuth(c as any, 'changing a member role'); if (no) return no; }
     const auth = c.get('auth');
     if (auth.orgRole !== 'owner') return c.json({ error: 'owner only' }, 403);
     const target = c.req.param('userId');
@@ -885,6 +898,7 @@ export const authRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
   })
 
   .post('/orgs/members/invite', async (c) => {
+    { const no = refuseOAuth(c as any, 'inviting a member'); if (no) return no; }
     const auth = c.get('auth');
     if (!auth.userId) return c.json({ error: 'user-scoped tokens only' }, 403);
     if (auth.orgRole !== 'owner' && auth.orgRole !== 'admin') return c.json({ error: 'owner/admin only' }, 403);
@@ -899,6 +913,10 @@ export const authRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     if (!res.ok) {
       if (res.code === 'already_member') {
         return c.json({ error: `${res.email} is already a member of this org`, code: 'already_member' }, 409);
+      }
+      if (res.code === 'rate_limited') {
+        c.header('retry-after', String(res.retryAfterS));
+        return c.json({ error: 'too many invitations sent, try again later', code: 'invite_rate_limited' }, 429);
       }
       // cap_reached
       return c.json({ error: `too many pending invites (max ${res.cap}) — revoke some first`, code: 'invite_cap_reached' }, 429);
@@ -933,6 +951,7 @@ export const authRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
   // The accept URL is unchanged by an edit, so nothing is re-sent here. An admin
   // who does want the recipient re-notified has /internal/admin/invites/:id/resend.
   .patch('/orgs/invites/:id', async (c) => {
+    { const no = refuseOAuth(c as any, 'changing an invite'); if (no) return no; }
     const auth = c.get('auth');
     if (auth.orgRole !== 'owner' && auth.orgRole !== 'admin') return c.json({ error: 'owner/admin only' }, 403);
     const id = c.req.param('id');
@@ -1190,7 +1209,11 @@ export const authRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       scopes: apiKeys.scopes, createdAt: apiKeys.createdAt,
       lastUsedAt: apiKeys.lastUsedAt, revokedAt: apiKeys.revokedAt,
       expiresAt: apiKeys.expiresAt,
-    }).from(apiKeys).where(eq(apiKeys.orgId, auth.orgId))
+    }).from(apiKeys).where(and(
+      eq(apiKeys.orgId, auth.orgId),
+      // A member sees the keys they minted; owners and admins see the org's.
+      onlyOwnKeys(auth) ? eq(apiKeys.userId, auth.userId!) : undefined,
+    ))
       .orderBy(desc(apiKeys.createdAt));
     return c.json(rows);
   })
@@ -1202,6 +1225,7 @@ export const authRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
   })
 
   .post('/api-keys', async (c) => {
+    { const no = refuseOAuth(c as any, 'minting an API key'); if (no) return no; }
     const auth = c.get('auth');
     const body = z.object({
       name:   z.string().min(1).max(120),
@@ -1262,6 +1286,7 @@ export const authRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
   })
 
   .delete('/api-keys/:id', async (c) => {
+    { const no = refuseOAuth(c as any, 'revoking an API key'); if (no) return no; }
     const auth = c.get('auth');
     const keyId = c.req.param('id');
     // One transaction with the invalidation row, so every other control-plane
@@ -1271,6 +1296,9 @@ export const authRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       const rows = await tx.update(apiKeys).set({ revokedAt: new Date() }).where(and(
         eq(apiKeys.id, keyId),
         eq(apiKeys.orgId, auth.orgId),
+        // A member revokes only their own keys: revoking the owner's would lock
+        // the org's services out (and a member key reads as "not found" here).
+        onlyOwnKeys(auth) ? eq(apiKeys.userId, auth.userId!) : undefined,
       )).returning({ prefix: apiKeys.prefix });
       await recordAuthInvalidations(tx, rows.map((r) => authCacheKey.apiKey(r.prefix)));
       return rows;

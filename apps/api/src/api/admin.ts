@@ -3422,12 +3422,13 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     orgId = orgId!;
 
     const res = await createInvite(c, {
-      orgId, email: body.email, role: body.role, inviterUserId,
+      orgId, email: body.email, role: body.role, inviterUserId, bypassSendLimits: true,
     });
     if (!res.ok) {
       if (res.code === 'already_member') {
         return c.json({ error: `${res.email} is already a member of this org`, code: 'already_member', orgId, orgCreated }, 409);
       }
+      if (res.code === 'rate_limited') return c.json({ error: 'too many invitations sent', code: 'invite_rate_limited', orgId, orgCreated }, 429);
       return c.json({ error: `too many pending invites (max ${res.cap})`, code: 'invite_cap_reached', orgId, orgCreated }, 429);
     }
     return c.json({

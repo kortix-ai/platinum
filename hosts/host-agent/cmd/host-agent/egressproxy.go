@@ -897,7 +897,9 @@ func pumpHTTP(client net.Conn, ent *proxyEntry, sniVerdict egresspolicy.Verdict,
 	}
 	defer active.remove(activeID)
 
-	br := bufio.NewReader(client)
+	// Request heads are bounded (egresshead.go); bodies are not.
+	clientHead := newHeadCapReader(client)
+	br := bufio.NewReader(clientHead)
 	bw := bufio.NewWriter(client)
 
 	var (
@@ -909,9 +911,11 @@ func pumpHTTP(client net.Conn, ent *proxyEntry, sniVerdict egresspolicy.Verdict,
 		// is why one wrapper is used instead of a SetDeadline at each of those
 		// call sites (three of which are inside net/http, where there is no
 		// call site to reach).
-		upDL  *deadlineConn
-		upBr  *bufio.Reader
-		upKey string
+		upDL *deadlineConn
+		upBr *bufio.Reader
+		// upHead bounds each response head read through upBr (egresshead.go).
+		upHead *headCapReader
+		upKey  string
 		// sticky is the last armed credential set seen on this connection. It
 		// is never cleared: revoking a lease mid-connection must stop INJECTION
 		// (which reads the registry fresh, below) without ever turning the
@@ -927,16 +931,18 @@ func pumpHTTP(client net.Conn, ent *proxyEntry, sniVerdict egresspolicy.Verdict,
 	closeUp := func() {
 		if up != nil {
 			up.Close()
-			up, upDL, upBr, upKey = nil, nil, nil, ""
+			up, upDL, upBr, upHead, upKey = nil, nil, nil, nil, ""
 		}
 	}
 	defer closeUp()
 
 	for {
 		_ = client.SetReadDeadline(time.Now().Add(idleTimeout))
+		clientHead.arm(maxProxyRequestHead)
 		req, err := http.ReadRequest(br)
+		clientHead.disarm()
 		if err != nil {
-			return // EOF, idle timeout, or a malformed request head
+			return // EOF, idle timeout, a malformed request head, or one over maxProxyRequestHead
 		}
 		// The head is in. Everything left in this iteration is bounded from
 		// here: req.Write below READS the guest's body, and resp.Write WRITES
@@ -1215,7 +1221,8 @@ func pumpHTTP(client net.Conn, ent *proxyEntry, sniVerdict egresspolicy.Verdict,
 				}
 				nc = tc
 			}
-			up, upDL, upBr, upKey = nc, dl, bufio.NewReader(nc), key
+			hc := newHeadCapReader(nc)
+			up, upDL, upBr, upHead, upKey = nc, dl, bufio.NewReader(hc), hc, key
 		}
 		// Re-armed for every exchange, on a fresh connection and a reused one
 		// alike: the ceiling is per request/response, not per connection, so a
@@ -1254,7 +1261,9 @@ func pumpHTTP(client net.Conn, ent *proxyEntry, sniVerdict egresspolicy.Verdict,
 			proxyLog(ent, "upstream-write-fail", host, dst, detail)
 			return
 		}
+		upHead.arm(maxProxyResponseHead)
 		resp, err := readFinalResponse(bw, upBr, req, hygiene)
+		upHead.disarm()
 		if err != nil {
 			closeUp()
 			// Fixed text, for the reason above the dial: http.ReadResponse

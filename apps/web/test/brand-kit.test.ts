@@ -8,7 +8,8 @@ import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { inflateRawSync } from 'node:zlib';
 import {
-  GROUNDS, KIT_ZIP, LOGOS, SCALE_ROLES, CODE_ROLES, VIOLET_FIELD, WALLPAPERS, hexOf, parseLandingTokens, parseMetal,
+  GROUNDS, KIT_ZIP, LOGOS, SCALE_ROLES, CODE_ROLES, TEXT_CONTRAST, VIOLET_FIELD, WALLPAPERS, contrast, hexOf,
+  parseLandingTokens, parseMetal, textContrast,
 } from '../lib/brand-kit';
 import { BRAND_BYTES, BRAND_SVG } from '../lib/brand-files.generated';
 
@@ -185,4 +186,119 @@ test('the brand page and the logo kit offer no app icon (owner 2026-11-14: the t
   assert.ok(![...unzip(pub(KIT_ZIP)).keys()].some((k) => k.includes('app-icon')), 'the kit zip has no app icon');
   const page = readFileSync(new URL('../app/design-system/page.tsx', import.meta.url), 'utf8');
   assert.doesNotMatch(page, /App icon/);
+});
+
+test('contrast() is WCAG 2: black on white 21, a colour on itself 1, short hex expands', () => {
+  assert.ok(Math.abs(contrast('#000000', '#ffffff') - 21) < 1e-9);
+  assert.equal(contrast('#5e5e64', '#5e5e64'), 1);
+  assert.ok(Math.abs(contrast('#fff', '#000') - 21) < 1e-9);
+  assert.equal(contrast('#767676', '#ffffff').toFixed(2), '4.54');   // the classic AA grey
+});
+
+test('on the real landing.css --pt-500 is the dimmest text tone and --pt-600 is below text contrast in both themes', () => {
+  const cr = textContrast(parseLandingTokens(src('app/_landing/landing.css')), Object.keys(SCALE_ROLES));
+  assert.equal(cr.dimmest, '--pt-500');
+  assert.equal(cr.next, '--pt-600');
+  for (const th of ['dark', 'light'] as const) assert.ok(cr.ratio(th, '--pt-600')! < TEXT_CONTRAST, th);
+});
+
+test('a role that offers a tone for text or copy names a tone text can use, in both themes', () => {
+  // The old table called --pt-700 "the dimmest text": 1.8:1 on the dark page, 1.7:1 on paper.
+  const cr = textContrast(parseLandingTokens(src('app/_landing/landing.css')), Object.keys(SCALE_ROLES));
+  const textRoles = Object.entries(SCALE_ROLES)
+    .filter(([, role]) => /\btext\b|\bcopy\b/i.test(role) && !/\b(never|not for) text\b/i.test(role));
+  assert.ok(textRoles.length >= 4, `${textRoles.length} text roles`);
+  const low = textRoles.flatMap(([k]) => (['dark', 'light'] as const)
+    .filter((th) => (cr.ratio(th, k) ?? 0) < TEXT_CONTRAST).map((th) => `${k} ${th} ${cr.ratio(th, k)?.toFixed(2)}`));
+  assert.deepEqual(low, []);
+});
+
+test('the page states each tone\'s contrast from textContrast and hides the right-click tip on touch screens', () => {
+  const page = src('app/design-system/page.tsx'), css = src('app/design-system/design-system.css');
+  assert.match(page, /textContrast\(tokens, scale\)/);
+  assert.match(page, /className="pt-ds-cr"/);
+  assert.match(css, /@media \(hover: none\) and \(pointer: coarse\) \{ \.landing-root \.pt-ds-tip \{ display: none; \} \}/);
+});
+
+// Rules in landing.css whose text sits below 4.5:1 on purpose, each with why. `on` names the fill the text
+// really sits on (checked at 4.5:1 there); `dead` rules style a component nothing imports (checked below).
+const DIM_TEXT_OK: Record<string, { on?: string; dead?: string; why: string }> = {
+  ".landing-root .pt-seg[data-on='true'] .pt-seg-unit": { on: '--pt-100', why: 'the unit inside a selected segment sits on its --pt-100 fill' },
+  '.landing-root .pt-fcard-idx': { why: 'the 01-06 on the feature cards: pure decoration, the cards are not a sequence' },
+  '.landing-root .pt-modal-val .chev': { dead: 'console-preview', why: 'a chevron glyph in the console mock' },
+};
+const DEAD_PREFIXES: [string, string][] = [['.landing-root .pt-console', 'console-preview'], ['.landing-root .pt-modal', 'console-preview']];
+
+/** Each selector's last `color: var(--pt-N)` and `background: var(--pt-N)` in cascade order (top level and
+ *  inside @media alike), so a later pass that lifts a rule counts. */
+function lastColors(css: string) {
+  const out = new Map<string, { color?: string; bg?: string }>();
+  const body = css.replace(/\/\*[\s\S]*?\*\//g, '');
+  for (const m of body.matchAll(/([^{}]+)\{([^{}]*)\}/g)) {
+    const color = [...m[2].matchAll(/(?<![-\w])color\s*:\s*var\((--pt-\d+)\)/g)].pop()?.[1];
+    const bg = [...m[2].matchAll(/(?<![-\w])background(?:-color)?\s*:\s*var\((--pt-\d+)\)/g)].pop()?.[1];
+    if (!color && !bg) continue;
+    for (const s of m[1].split(',').map((x) => x.trim().replace(/\s+/g, ' ')).filter(Boolean)) {
+      const cur = out.get(s) ?? {};
+      out.set(s, { color: color ?? cur.color, bg: bg ?? cur.bg });
+    }
+  }
+  return out;
+}
+
+test('every landing.css rule that colours text reads 4.5:1 on its fill in both themes, or says why not', () => {
+  // Live on 2026-11-14 (axe 4.10, platinum.dev): the copy button and the pricing units sat at 3.1:1 dark,
+  // 2.7:1 light; the /ptxp band notes at 1.8:1. They are --pt-500 now; a new dim rule fails here.
+  const tokens = parseLandingTokens(src('app/_landing/landing.css'));
+  const ratio = (th: 'dark' | 'light', fg: string, bg: string) => {
+    const a = hexOf(tokens[th][fg]), b = hexOf(tokens[th][bg]);
+    return a && b ? contrast(a, b) : 0;
+  };
+  const low: string[] = [];
+  for (const [sel, { color, bg }] of lastColors(src('app/_landing/landing.css'))) {
+    if (!color) continue;
+    const ok = DIM_TEXT_OK[sel];
+    const dead = ok?.dead ?? DEAD_PREFIXES.find(([p]) => sel.startsWith(p))?.[1];
+    if (dead || (ok && !ok.on)) continue;
+    const fill = ok?.on ?? bg ?? '--pt-950';
+    for (const th of ['dark', 'light'] as const) {
+      const r = ratio(th, color, fill);
+      if (r < TEXT_CONTRAST) low.push(`${sel}: ${color} on ${fill} ${th} ${r.toFixed(2)}`);
+    }
+  }
+  assert.deepEqual(low, []);
+  for (const sel of Object.keys(DIM_TEXT_OK)) assert.ok(lastColors(src('app/_landing/landing.css')).has(sel), `stale exception: ${sel}`);
+});
+
+test('the dim rules excused as dead style a component nothing imports', () => {
+  const files = (dir: string): string[] => readdirSync(join(WEB, dir), { withFileTypes: true }).flatMap((d) =>
+    d.isDirectory() ? (d.name === 'node_modules' ? [] : files(join(dir, d.name))) : /\.tsx?$/.test(d.name) ? [join(dir, d.name)] : []);
+  const all = [...files('app'), ...files('components')];
+  for (const name of new Set([...DEAD_PREFIXES.map(([, n]) => n), ...Object.values(DIM_TEXT_OK).flatMap((o) => o.dead ?? [])])) {
+    const importers = all.filter((f) => !f.endsWith(`${name}.tsx`) && readFileSync(join(WEB, f), 'utf8').includes(`/${name}'`));
+    assert.deepEqual(importers, [], `${name} is imported again: its dim text rules need 4.5:1`);
+  }
+});
+
+test('site pages set no text in --pt-600 or --pt-700 inline, and the hero has no empty link', () => {
+  for (const f of ['app/_legal/legal-shell.tsx', 'app/page.tsx', 'app/contact/page.tsx', 'app/design-system/page.tsx', 'app/cm/[id]/page.tsx', 'app/[code]/page.tsx']) {
+    assert.doesNotMatch(src(f), /(?<![-\w])color:\s*'var\(--pt-(600|700)\)'/, f);
+  }
+  // axe link-name, live: <a id="hero-signup" href="/dashboard#signup"></a>, un-hidden whenever signups were open.
+  assert.doesNotMatch(src('app/page.tsx'), /<a\b[^>]*\/>/);
+  assert.doesNotMatch(src('app/_landing/cta-probe.tsx'), /getElementById\('hero-signup'\)/);
+});
+
+test('the claim page stays dark under the light theme: it restates every token light changes, at its dark value', () => {
+  // Live 2026-11-14 with pt-theme=light: /G4J42's "Sign in" was #1f1f24 on the page's own #0b0b0d (1.19:1).
+  const t = parseLandingTokens(src('app/_landing/landing.css'));
+  const claim = src('app/[code]/claim.css').replace(/\/\*[\s\S]*?\*\//g, '');
+  const at = claim.indexOf("[data-pt-theme='light'] .landing-root.pt-claim {");
+  assert.ok(at >= 0, 'claim.css pins the dark tokens under the light theme');
+  const pinned = Object.fromEntries([...claim.slice(at, claim.indexOf('}', at)).matchAll(/(--[a-z0-9-]+)\s*:\s*([^;]+);/g)].map((m) => [m[1], m[2].trim()]));
+  const changed = Object.keys(t.light).filter((k) => t.light[k] !== t.dark[k]);
+  assert.ok(changed.length >= 12, `${changed.length} tokens change with the theme`);
+  assert.deepEqual(Object.keys(pinned).sort(), changed.sort(), 'the pin lists exactly the tokens the light theme changes');
+  for (const k of changed) assert.equal(pinned[k], t.dark[k], k);
+  assert.ok(contrast(pinned['--pt-200'], '#0b0b0d') >= TEXT_CONTRAST, 'Sign in reads on the claim page');
 });

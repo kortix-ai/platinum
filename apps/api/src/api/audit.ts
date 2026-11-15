@@ -84,6 +84,20 @@ export function canReadAudit(auth: AuthCtx): boolean {
   return auth.role === 'admin' || auth.orgRole === 'owner' || auth.orgRole === 'admin';
 }
 
+// Audit metadata keys that are operator-only. `excluded_hosts` (a create's
+// no-capacity diagnosis) names fleet hosts and carries their allocation
+// counters, which sum every tenant's usage; operators read it through the
+// admin routes, and an org's own log keeps the rest of the row.
+const OPERATOR_ONLY_METADATA = ['excluded_hosts'] as const;
+
+export function orgVisibleMetadata(metadata: unknown): unknown {
+  if (!metadata || typeof metadata !== 'object' || Array.isArray(metadata)) return metadata;
+  if (!OPERATOR_ONLY_METADATA.some((k) => k in metadata)) return metadata;
+  const out: Record<string, unknown> = { ...(metadata as Record<string, unknown>) };
+  for (const k of OPERATOR_ONLY_METADATA) delete out[k];
+  return out;
+}
+
 // parseInt that rejects NaN/negatives → fallback. Bare parseInt('abc') is NaN,
 // and Drizzle emits no LIMIT clause for a NaN limit, dumping the whole table.
 function intParam(raw: string | undefined, def: number, lo: number, hi: number): number {
@@ -186,7 +200,8 @@ export const auditRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       }, { accessMode: 'read only' });
 
       const { total, exact } = auditTotal({ counted: page.counted, cap: auditLimits.countCap, offset, rows: page.rows.length, hasMore: page.hasMore });
-      return c.json({ rows: page.rows, total, total_exact: exact, offset, limit, has_more: page.hasMore });
+      const rows = page.rows.map((r) => ({ ...r, metadata: orgVisibleMetadata(r.metadata) }));
+      return c.json({ rows, total, total_exact: exact, offset, limit, has_more: page.hasMore });
     } catch (e) {
       if (!isStatementTimeout(e)) throw e;
       return c.json({

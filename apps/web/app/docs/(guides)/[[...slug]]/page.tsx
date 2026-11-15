@@ -71,17 +71,19 @@ export async function generateMetadata(props: {
   const { slug } = await props.params;
   if (!slug || slug.length === 0) {
     return {
-      title: 'Platinum — Documentation',
+      title: 'Documentation',   // layout.tsx template: "Documentation — Platinum"
       description: 'Hardware-isolated sandboxes for AI agents. Guides and interactive API reference.',
+      alternates: { canonical: '/docs' },
     };
   }
   const page = source.getPage(slug);
-  if (!page) return { title: 'Platinum — Docs' };
+  if (!page) return { title: 'Page not found' };
   const image = getPageImage(page);
   const title = `${page.data.title ?? slug.join('/')} — Platinum Docs`;
   return {
-    title,
+    title: { absolute: title },   // the layout template would add a second "— Platinum"
     description: page.data.description,
+    alternates: { canonical: page.url },
     openGraph: {
       title,
       description: page.data.description,
