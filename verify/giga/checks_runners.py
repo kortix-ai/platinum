@@ -325,3 +325,34 @@ def admin_runners_view(ctx):
         status, b, _ = _req(ctx, method, path, body, token=admin)
         if status != want:
             raise Fail(f"{method} {path} -> {status}, wanted {want}: {str(b)[:200]}")
+
+
+@check("runners.controller_refusals", "meta", kind="correctness", cost="light")
+def runners_controller_refusals(ctx):
+    """The controller never leaves a job waiting silently: a job queued for over a minute on a
+    label the catalog says this org cannot run has a recorded spawn failure saying why.
+    Without the runner App: 503 runners_unconfigured."""
+    import datetime
+    code, cat, _ = ctx.req("GET", "/v1/runners/labels")
+    if code != 200:
+        raise Fail(f"GET /v1/runners/labels -> {code}: {str(cat)[:200]}")
+    unavailable = {l["label"] for l in cat.get("labels", []) if l.get("available") is False}
+    code, b, _ = ctx.req("GET", "/v1/runners/runs?view=jobs&range=1h&status=queued&limit=200", retry_503=False)
+    if code == 503:
+        if not isinstance(b, dict) or b.get("code") != "runners_unconfigured":
+            raise Fail(f"GET /v1/runners/runs -> 503 without runners_unconfigured: {str(b)[:200]}")
+        ctx.note("no runner GitHub App on this target: asserted the unconfigured contract")
+        return
+    if code != 200 or not isinstance(b, dict):
+        raise Fail(f"GET /v1/runners/runs -> {code}: {str(b)[:200]}")
+    now = datetime.datetime.now(datetime.timezone.utc)
+    age = lambda iso: (now - datetime.datetime.fromisoformat(iso.replace("Z", "+00:00"))).total_seconds()
+    waiting = [r for r in b.get("rows", []) if r.get("kind") == "job" and r.get("label") in unavailable and age(r["created_at"]) > 60]
+    code, f, _ = ctx.req("GET", "/v1/runners/spawn-failures", retry_503=False)
+    if code != 200:
+        raise Fail(f"GET /v1/runners/spawn-failures -> {code}: {str(f)[:200]}")
+    refused = {x.get("job_id") for x in f.get("failures", [])}
+    silent = [r["id"] for r in waiting if r["id"] not in refused]
+    if silent:
+        raise Fail(f"{len(silent)} queued job(s) on a label this org cannot run have no recorded refusal: {silent[:5]}")
+    ctx.metric("runner_jobs_waiting_on_unavailable_labels", len(waiting))
