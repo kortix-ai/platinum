@@ -1848,10 +1848,11 @@ func proxyLog(ent *proxyEntry, event, host string, dst netip.AddrPort, detail st
 		if !proxyVerbose {
 			return
 		}
-	case "deny", "deny-resolved", "dial-fail":
-		// The guest chooses how often these happen: a denied request keeps its
-		// connection alive for the next one, and a dial to a dead address
-		// fails as fast as it can be retried.
+	case "deny", "deny-resolved", "dial-fail",
+		"transform-refused-plaintext", "secret-unavailable", "secret-unsubstituted":
+		// The guest chooses how often these happen: a denied or refused request
+		// keeps its connection alive for the next one, and a dial to a dead
+		// address fails as fast as it can be retried.
 		var ok bool
 		if ok, suppressed = proxyNoisyLogAdmit(ent.sandboxID); !ok {
 			return

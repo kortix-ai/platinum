@@ -75,13 +75,17 @@ func TestProxyDenyLogIsBoundedAndRateLimited(t *testing.T) {
 	// A dial failure draws on the same bucket; a second later there is one
 	// token, and the line it buys reports what was dropped.
 	proxyLog(ent, "dial-fail", "example.com", dst, "connect: connection refused")
+	// The refusals that keep the connection open are the guest's to repeat too.
+	for _, ev := range []string{"transform-refused-plaintext", "secret-unavailable", "secret-unsubstituted"} {
+		proxyLog(ent, ev, "example.com", dst, proxyLogRequest(req))
+	}
 	if l := proxyLogLines(buf); len(l) != 0 {
 		t.Fatalf("an empty bucket still logged: %q", l)
 	}
 	*now = now.Add(proxyNoisyLogEvery)
 	proxyLog(ent, "dial-fail", "example.com", dst, "connect: connection refused")
 	lines = proxyLogLines(buf)
-	want := " (981 deny/dial-fail lines suppressed before this one)"
+	want := " (984 deny/dial-fail lines suppressed before this one)"
 	if len(lines) != 1 || !strings.HasSuffix(lines[0], want) {
 		t.Fatalf("after a refill got %q, want one line ending %q", lines, want)
 	}
