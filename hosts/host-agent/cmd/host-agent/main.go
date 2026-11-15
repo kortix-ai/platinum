@@ -4087,6 +4087,13 @@ func handle(ctx context.Context, c hostCommand) {
 		// This used to ALSO captureErr 'backup-fsck-rejected' here — two error
 		// events per refusal, and on 2026-08-21 the pair fired every reconciler
 		// cycle for one unfreezable guest until Better Stack called it a spike.
+		if errors.Is(ferr, errFsckTimedOut) {
+			// The check did not finish, so it is neither a refusal nor damage
+			// to repair at the next cold boot: this backup fails, the next
+			// one tries again.
+			errMsg = fmt.Sprintf("backup rootfs integrity check: %v", ferr)
+			break
+		}
 		if ferr != nil {
 			// Name the capture's consistency in the refusal, because it decides
 			// who needs to hear about it. An UNFROZEN capture (old guest agent,

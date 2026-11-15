@@ -28,6 +28,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/kortix-ai/platinum/hosts/host-agent/internal/chunkclass"
 )
@@ -281,18 +282,46 @@ func fsckExt4(ext4Path string) (fsckOutcome, error) {
 // priority. Restore uses fsckExt4 directly because a user is waiting; a backup
 // is hourly maintenance and must yield to foreground VM work.
 func fsckExt4Idle(ext4Path string) (fsckOutcome, error) {
-	return fsckExt4Command(ext4Path, "nice", "-n", "19", "ionice", "-c", "3", "e2fsck", "-fy", "-E", "no_optimize_extents", ext4Path)
+	return fsckExt4CommandWithin(ext4Path, backupFsckTimeout, "nice", "-n", "19", "ionice", "-c", "3", "e2fsck", "-fy", "-E", "no_optimize_extents", ext4Path)
 }
+
+// backupFsckTimeout bounds each e2fsck pass of the backup integrity gate. The
+// pass parses a clone of the guest's own rootfs while holding the host's
+// background reflink slot and backupPauseGate, so an image that kept e2fsck
+// busy (crafted to, or just vast) held every other backup on the host for as
+// long as it ran. A pass killed at the bound fails that sandbox's backup only,
+// with errFsckTimedOut: not a verdict on the image.
+var backupFsckTimeout = 30 * time.Minute
+
+// errFsckTimedOut is an e2fsck run killed at its timeout.
+var errFsckTimedOut = errors.New("e2fsck timed out")
 
 // fsckExt4Command runs the check in the guestfs jail (guestfs_jail.go): the
 // image is the guest's, and so is every byte e2fsck parses. The jail hands back
 // e2fsck's own exit status, so the bitmask below reads exactly as before.
 func fsckExt4Command(ext4Path, program string, args ...string) (fsckOutcome, error) {
+	return fsckExt4CommandWithin(ext4Path, 0, program, args...)
+}
+
+// fsckExt4CommandWithin is fsckExt4Command with a timeout (0: none).
+func fsckExt4CommandWithin(ext4Path string, timeout time.Duration, program string, args ...string) (fsckOutcome, error) {
 	t := guestFS(ext4Path, append([]string{program}, args...)...)
-	// structuralFsckFindings deliberately matches e2fsck's stable English
+	// structuralFsckLine deliberately matches e2fsck's stable English
 	// diagnostics; do not let an operator locale turn a structural repair into
 	// an unclassified/benign-looking line.
 	t.Env = []string{"LC_ALL=C"}
+	t.Timeout = timeout
+	// Every line is classified as it streams past, so the verdict reads the
+	// FULL output even though combinedOutput returns only its two ends.
+	var structural []string
+	t.Lines = func(line []byte, cut bool) {
+		if len(structural) < fsckStructuralMax {
+			if f, ok := structuralFsckLine(string(line), cut); ok {
+				structural = append(structural, f)
+			}
+		}
+	}
+	start := time.Now()
 	out, cerr := t.combinedOutput()
 	code := 0
 	if cerr != nil {
@@ -301,17 +330,22 @@ func fsckExt4Command(ext4Path, program string, args ...string) (fsckOutcome, err
 			return fsckOutcome{}, fmt.Errorf("e2fsck failed to run on %s: %w", ext4Path, cerr)
 		}
 		code = ee.ExitCode()
+		// Killed by its timeout (a signal death, at or past it): the check did
+		// not finish, which says nothing about the image either way.
+		if timeout > 0 && code < 0 && time.Since(start) >= timeout {
+			return fsckOutcome{}, fmt.Errorf("%w after %s on %s: %s", errFsckTimedOut, timeout, ext4Path, truncateBytes(out, 400))
+		}
 	}
 	if code < 0 || code > 2 {
 		return fsckOutcome{}, fmt.Errorf("e2fsck exit=%d (uncorrected corruption / operational error) on %s: %s", code, ext4Path, truncateBytes(out, 400))
 	}
 	o := fsckOutcome{Repaired: code != 0, Output: truncateBytes(out, 400)}
 	if o.Repaired {
-		// Classify against the FULL output, never the truncated copy: the bound
-		// exists so an alert cannot carry a whole fsck log, and classifying the
-		// truncated text would let a structural finding past simply by being the
-		// 401st byte.
-		o.Structural = structuralFsckFindings(string(out))
+		// Classified against the FULL output (t.Lines above), never the
+		// truncated copy: the bound exists so an alert cannot carry a whole fsck
+		// log, and classifying the truncated text would let a structural finding
+		// past simply by being the 401st byte.
+		o.Structural = structural
 	}
 	return o, nil
 }
@@ -507,17 +541,32 @@ var fsckNoiseLine = regexp.MustCompile(`^(` +
 func structuralFsckFindings(full string) []string {
 	var found []string
 	for _, line := range strings.Split(full, "\n") {
-		l := strings.TrimSpace(line)
-		if l == "" || fsckNoiseLine.MatchString(l) || benignFsckFix.MatchString(l) {
-			continue
-		}
-		found = append(found, l)
-		if len(found) >= 20 {
-			// Enough to identify the failure; the host journal keeps the rest.
-			break
+		if f, ok := structuralFsckLine(line, false); ok {
+			found = append(found, f)
+			if len(found) >= fsckStructuralMax {
+				break
+			}
 		}
 	}
 	return found
+}
+
+// fsckStructuralMax is how many findings are kept: enough to identify the
+// failure; the host journal keeps the rest.
+const fsckStructuralMax = 20
+
+// structuralFsckLine judges one line of e2fsck output, returning the finding
+// when it is one. A line cut at guestFSLineMax is one: the allowlist judges
+// whole lines, and no correction a live capture explains is that long.
+func structuralFsckLine(line string, cut bool) (string, bool) {
+	if cut {
+		return fmt.Sprintf("%s (a line of more than %d bytes)", truncateBytes([]byte(strings.TrimSpace(line)), 200), guestFSLineMax), true
+	}
+	l := strings.TrimSpace(line)
+	if l == "" || fsckNoiseLine.MatchString(l) || benignFsckFix.MatchString(l) {
+		return "", false
+	}
+	return l, true
 }
 
 var debugfsSizeRe = regexp.MustCompile(`Size:\s+(\d+)`)
