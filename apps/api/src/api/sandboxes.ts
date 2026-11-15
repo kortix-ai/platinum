@@ -102,6 +102,7 @@ import { lookupTemplate } from '../templateLookup';
 import { lookupFreshTemplate, hasFreshTemplateObservation } from '../templateLookup';
 import { consumeSandboxCreateOpening } from '../sandboxCreateOpening';
 import { snapshotRefusal } from '../snapshotRefusal';
+import { countUserSnapshots, snapshotLimitRefusal, SnapshotLimitError } from '../snapshotLimits';
 import { requiredCapability, runtimeRefusal, createCapabilityRefusal } from '../runtimeGate';
 import { resolveLogSource, parseTailQuery, tailArgv, parseLogTail, MAX_TAIL, LOG_MISSING_EXIT } from '../sandboxLogs';
 import { EnvKeyError, envArgv, envUnsetKeys, nextEnvUnset, ENV_KEY_RE } from '../sandboxEnvExec';
@@ -9681,6 +9682,13 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
         if (!locked || locked.deletedAt || locked.state !== 'running' || !locked.hostId) {
           throw new AdmissionConflictError('sandbox_not_running', 'sandbox is no longer running');
         }
+        // How many a sandbox and an org may hold (snapshotLimits.ts). Counted
+        // under the row lock, so concurrent POSTs on this sandbox see each
+        // other's queued captures. Admin exempt, like the rate limit above.
+        if (auth.role !== 'admin') {
+          const over = snapshotLimitRefusal(await countUserSnapshots(tx, id, locked.orgId));
+          if (over) throw new SnapshotLimitError(over);
+        }
         const cmdId = await enqueueHostCommand({
           hostId: locked.hostId,
           sandboxId: id,
@@ -9700,6 +9708,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       });
     } catch (error) {
       if (error instanceof AdmissionConflictError) return c.json({ error: error.message, code: error.code }, 409);
+      if (error instanceof SnapshotLimitError) return c.json(error.body, 409);
       throw error;
     }
     wakeHost(capture.hostId);
