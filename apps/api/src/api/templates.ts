@@ -1681,9 +1681,13 @@ export const templatesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // The template is visible (own-org or global), but its build internals are
     // owner/admin-only — strip them for everyone else (e.g. a tenant viewing a
     // global vendor template) so we don't disclose the build recipe or logs.
+    // The capture env and condition too: the env is what a stateful template
+    // bakes into its warm snapshot (a cloned repo's token, project secrets),
+    // and it was returned whole to every tenant who could see a global one.
     // Standardized public region only — never the raw datacenter (see list view).
     const shaped = publicTemplate(auth, { ...tpl, region: publicRegionForDatacenter(tpl.region) });
-    return c.json(ownsTemplate(auth, shaped) ? shaped : { ...shaped, buildLogs: null, buildSpec: null });
+    return c.json(ownsTemplate(auth, shaped) ? shaped
+      : { ...shaped, buildLogs: null, buildSpec: null, captureEnv: null, captureCondition: null });
   })
 
   // PATCH /v1/templates/:id  — edit defaults, version, ready_cmd, entrypoint.
