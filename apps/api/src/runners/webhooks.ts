@@ -1,17 +1,20 @@
 // Runners: what the runner GitHub App's webhook deliveries change. The HTTP
 // shell (signature, body, status codes) is api/runnersWebhook.ts.
 //
-//   workflow_job               a job that asked for a runner label, in an
-//                              enabled repository: recorded (runners/jobs.ts);
-//                              newly queued, the controller is woken
-//   workflow_run               a run of an enabled repository: recorded
+//   workflow_job               a job that asked for a runner label: recorded
+//                              (runners/jobs.ts); newly queued, the controller
+//                              is woken
+//   workflow_run               a run: recorded
 //   installation               created / deleted / suspend / unsuspend
 //   installation_repositories  repositories added / removed
 //   repository                 renamed / transferred / deleted
 //
 // Only installations an org has linked count: news of any other changes
-// nothing (linking reads the installation from GitHub itself), and neither
-// does a job or run of a repository that is not enabled.
+// nothing (linking reads the installation from GitHub itself).
+//
+// Admission (admitted): a job or run already recorded is followed to
+// its end, under the repository its row names, whatever that repository's
+// switch now says; switching a repository off admits no new ones.
 //
 // Deduplicated on X-GitHub-Delivery. The receipt is written in the same
 // transaction as the delivery's changes, so a redelivery of one that was
@@ -23,7 +26,7 @@ import { db } from '../db/client';
 import type { DbTx } from '../db/global';
 import type { GhRepo } from './github';
 import { newlyQueued, recordJob, recordRun, runnerLabelOf, type GhJob, type GhRun, type RepoRef } from './jobs';
-import { runnerRepos, runnerWebhookDeliveries } from './schema';
+import { runnerJobs, runnerRepos, runnerRuns, runnerWebhookDeliveries } from './schema';
 import {
   linkedInstallation, repoDeleted, repoRenamed, reposGranted, reposUngranted, suspendInstallation, unlinkInstallation,
   unsuspendInstallation, type LinkedInstallation,
@@ -57,9 +60,9 @@ export async function handleDelivery(d: Delivery): Promise<Outcome> {
 
   switch (d.event) {
     case 'workflow_job': {
-      const repo = await enabledRepo(inst, p.repository);
-      if (!repo) return ignored('repository not enabled');
       const j = p.workflow_job as GhJob;
+      const repo = await admitted(runnerJobs, inst, j.id, p.repository);
+      if (!repo) return ignored('repository not enabled');
       const change = await once(d, inst, { action, jobId: j.id }, async (tx) => {
         await rememberRepoIds(tx, repo, p.repository);
         return recordJob(tx, repo, j, 'webhook');
@@ -72,7 +75,7 @@ export async function handleDelivery(d: Delivery): Promise<Outcome> {
     case 'workflow_run': {
       const run = p.workflow_run as GhRun | undefined;
       if (typeof run?.id !== 'number') return ignored('malformed workflow_run');
-      const repo = await enabledRepo(inst, p.repository);
+      const repo = await admitted(runnerRuns, inst, run.id, p.repository);
       if (!repo) return ignored('repository not enabled');
       const r = await once(d, inst, { action }, (tx) => recordRun(tx, repo, run));
       return r === DUPLICATE ? { ok: true, duplicate: true } : done();
@@ -115,7 +118,7 @@ function lifecycle(event: string, action: string | null, p: any): ((tx: DbTx, i:
     if (action !== 'added' && action !== 'removed') return null;
     return async (tx, i) => {
       await reposGranted(tx, i, validRepos(p.repositories_added), p.repository_selection);
-      await reposUngranted(tx, i, validRepos(p.repositories_removed).map((r) => r.full_name));
+      await reposUngranted(tx, i, validRepos(p.repositories_removed));
     };
   }
   const [repo] = validRepos([p.repository]);
@@ -137,8 +140,18 @@ function lifecycle(event: string, action: string | null, p: any): ((tx: DbTx, i:
   }
 }
 
+/** The repository a job's or run's delivery is recorded under: the one its row names, else an enabled one admitting it as new. */
+const admitted = async (t: typeof runnerJobs | typeof runnerRuns, inst: LinkedInstallation, id: number, r: any): Promise<RepoRef | null> =>
+  await recorded(t, inst, id) ?? await enabledRepo(inst, r);
+
+/** The repository the org's row for this job or run names, when there is one. */
+async function recorded(t: typeof runnerJobs | typeof runnerRuns, inst: LinkedInstallation, id: number): Promise<RepoRef | null> {
+  const [row] = await db.select({ repo: t.repo }).from(t).where(and(eq(t.orgId, inst.orgId), eq(t.id, id))).limit(1);
+  return row ? { orgId: inst.orgId, fullName: row.repo } : null;
+}
+
 /**
- * The org's enabled repository a job or run belongs to, under this
+ * The org's enabled repository a new job or run belongs to, under this
  * installation (which pins it to the one org that linked it). By GitHub's
  * repository id first, so a rename this side has not heard of yet still finds it.
  */
