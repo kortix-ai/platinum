@@ -6,7 +6,7 @@
 // cannot be re-executed), which is why the retry must rebuild per attempt.
 
 import { test, expect, describe, beforeEach } from 'bun:test';
-import { withReadOnlyRetry, readOnlyRetryStats , ATTEMPTS, DROP_ATTEMPTS, droppedReadRetryStats, isPureRead, hedgeStats, _setHedgeForTests, recycleSilent, silentStats } from './readOnlyRetry';
+import { withReadOnlyRetry, readOnlyRetryStats , ATTEMPTS, DROP_ATTEMPTS, droppedReadRetryStats, isPureRead, hedgeStats, _setHedgeForTests, recycleSilent, silentStats, watchTransaction } from './readOnlyRetry';
 
 /** A plan entry that answers `value` after `ms` (Infinity: never — a query on a silent connection). */
 class Later { constructor(public ms: number, public value: unknown) {} }
@@ -561,6 +561,41 @@ describe('a hedge that wins ends the first send\'s connection when the server sa
     expect(lines.join('\n')).toContain('the server reports it active, waiting on Lock/transactionid, 7210ms into: UPDATE sandboxes SET state = $1 WHERE id = $2');
   });
 
+  test('active on the server but waiting on Client/ClientRead: our statement never arrived whole, the socket is ended', async () => {
+    // Prod 2026-11-11 17:52:44: backend 1924472 `active` / ClientRead on an UPDATE volume_commits, its socket quiet
+    // for 117 s, was left alone, and 87 GETs queued behind it answered after 40-227 s.
+    const c = conn(0);
+    const lines: string[] = [];
+    const warn = console.warn; console.warn = (...a: unknown[]) => { lines.push(a.join(' ')); };
+    try {
+      await recycleSilent(checker([{ state: 'active', wait_event_type: 'Client', wait_event: 'ClientRead', ms: 1437,
+        q: 'update "volume_commits" set "meta_flushed" = $1 where "volume_commits"."id" = $2' }]), stuck(c), performance.now());
+    } finally { console.warn = warn; }
+    expect(c.destroyed).toBe(1);
+    expect(silentStats.recycled).toBe(1);
+    expect(silentStats.busy).toBe(0);
+    expect(lines.join('\n')).toContain('active on the server waiting for the rest of its statement (Client/ClientRead, 1437ms into: update "volume_commits"');
+  });
+
+  test('idle in transaction while a statement of it waits here: the statement or its reply was lost, the socket is ended', async () => {
+    // Prod 2026-11-11 18:49-18:51: backend 1935292 idle in transaction for 265 s, holding a write, blocking a request.
+    for (const state of ['idle in transaction', 'idle in transaction (aborted)']) {
+      const c = conn(0);
+      await quiet(() => recycleSilent(checker([{ state }]), stuck(c), performance.now()));
+      expect(c.destroyed).toBe(1);
+    }
+    expect(silentStats.recycled).toBe(2);
+  });
+
+  test('active and waiting on anything else (a lock, ClientWrite): still a statement at work, left alone', async () => {
+    for (const [type, ev] of [['Lock', 'transactionid'], ['Client', 'ClientWrite'], ['IO', 'DataFileRead']]) {
+      const c = conn(0);
+      await quiet(() => recycleSilent(checker([{ state: 'active', wait_event_type: type, wait_event: ev }]), stuck(c), performance.now()));
+      expect(c.destroyed).toBe(0);
+    }
+    expect(silentStats.busy).toBe(3);
+  });
+
   test('active on the server (a slow statement ahead): left alone', async () => {
     const c = conn(0);
     await recycleSilent(checker([{ state: 'active' }]), stuck(c), performance.now());
@@ -651,5 +686,82 @@ describe('a hedge that wins ends the first send\'s connection when the server sa
     expect(asked).toEqual([[77]]);
     expect(c.destroyed).toBe(1);
     expect([hedgeStats.won, silentStats.recycled]).toEqual([1, 1]);
+  });
+});
+
+describe('a transaction statement with no answer gets the silent check; one that answers does not', () => {
+  beforeEach(() => _setHedgeForTests({ ms: 30, maxInFlight: 4, perMinute: 30, checkMs: 60 }));
+
+  /** A postgres.js Query stand-in: settles when told, .values() returns itself. */
+  const query = () => {
+    let ok!: (v: any) => void; let err!: (e: any) => void;
+    const settled = new Promise((a, b) => { ok = a; err = b; });
+    const q: any = {
+      ptConnection: { lastData: 0 }, state: { pid: 4242 },
+      then: (a: any, b: any) => settled.then(a, b),
+      values() { return q; },
+    };
+    return { q, ok, err };
+  };
+  /** A transaction client: tagged template and unsafe() both hand out `next()`. */
+  const txOf = (next: () => any) => {
+    const tx: any = (strings: TemplateStringsArray, ..._v: unknown[]) => next();
+    tx.unsafe = (_text: string, _p?: unknown[]) => next();
+    return tx;
+  };
+
+  test('unanswered past HEDGE_MS: recycle is asked about that very statement, and told it is still unanswered', async () => {
+    const { q } = query();
+    const asked: Array<{ q: any; unanswered: boolean }> = [];
+    const tx = watchTransaction(txOf(() => q), (sq, _since, unanswered) => asked.push({ q: sq, unanswered: unanswered() }));
+    void tx.unsafe('update volume_commits set meta_flushed = $1 where id = $2', [true, 'vc_1']).values().then(() => {});
+    await Bun.sleep(80);
+    expect(asked).toEqual([{ q, unanswered: true }]);
+  });
+
+  test('answered in time: no check', async () => {
+    const { q, ok } = query();
+    let asked = 0;
+    const tx = watchTransaction(txOf(() => q), () => { asked++; });
+    const r = tx`select 1`.then((v: any) => v);
+    ok([{ n: 1 }]);
+    expect(await r).toEqual([{ n: 1 }]);
+    await Bun.sleep(80);
+    expect(asked).toBe(0);
+  });
+
+  test('a failed statement settles it too, and the error reaches the caller unchanged', async () => {
+    const { q, err } = query();
+    let asked = 0;
+    const tx = watchTransaction(txOf(() => q), () => { asked++; });
+    const boom = Object.assign(new Error('duplicate key'), { code: '23505' });
+    const r = tx.unsafe('insert into t values ($1)', [1]).then(() => 'no', (e: any) => e);
+    err(boom);
+    expect(await r).toBe(boom);
+    await Bun.sleep(80);
+    expect(asked).toBe(0);
+  });
+
+  test('never awaited: never armed', async () => {
+    const { q } = query();
+    let asked = 0;
+    const tx = watchTransaction(txOf(() => q), () => { asked++; });
+    tx.unsafe('select 1');
+    await Bun.sleep(80);
+    expect(asked).toBe(0);
+  });
+
+  test('end to end with recycleSilent: idle in transaction on the server -> the socket is ended', async () => {
+    const { q } = query();
+    let destroyed = 0;
+    q.ptConnection = { lastData: 0, destroySilent() { destroyed++; return true; } };
+    const db = { unsafe: () => Promise.resolve([{ state: 'idle in transaction' }]) };
+    const warn = console.warn; console.warn = () => {};
+    try {
+      const tx = watchTransaction(txOf(() => q), (sq, since, unanswered) => { void recycleSilent(db, sq, since, unanswered); });
+      void tx.unsafe('select 1').then(() => {});
+      await Bun.sleep(150);
+    } finally { console.warn = warn; }
+    expect(destroyed).toBe(1);
   });
 });

@@ -16,23 +16,16 @@
 // touch the DB. Hot-path cost is one IP parse + list scan (≤ 64 entries,
 // microseconds).
 //
-// Client-IP extraction is intentionally simple:
-//   - X-Forwarded-For leftmost  (Vercel + Caddy both populate this with
-//     the original client at position 0)
-//   - X-Real-IP                 (Caddy sets this from its peer when no
-//     XFF chain exists — direct-to-Caddy access)
-//   - fallback "0.0.0.0"        (will never match an allowlist; denies
-//     when the gate is active and headers are missing)
-//
-// Spoofing X-Forwarded-For requires the attacker to reach Bun without
-// going through Caddy. Bun binds 127.0.0.1 in our prod systemd unit; if
-// someone has shell on the box they've already won. This level of trust
-// matches Caddy/Vercel best-practice and keeps the surface tiny.
+// The client IP is rateLimit.ts clientIp: the TCP peer, or, behind one of
+// our own proxy layers, the hop that proxy recorded. Never the leftmost
+// X-Forwarded-For entry, which is whatever the caller typed. An address that
+// cannot be resolved is "0.0.0.0", which never matches an allowlist entry.
 
 import type { Context, MiddlewareHandler } from 'hono';
 import { db } from './db/client';
 import { dbGlobal } from './db/global';
 import { auditEvents } from './db/schema';
+import { clientIp } from './rateLimit';
 
 type CidrV4 = { base: number; mask: number };
 type Rule   = { kind: 'cidr4'; v: CidrV4 } | { kind: 'exact'; v: string };
@@ -86,15 +79,8 @@ export function adminAllowlistEnabled(): boolean {
 }
 
 function extractClientIp(c: Context): string {
-  const xff = c.req.header('x-forwarded-for');
-  if (xff) {
-    // Leftmost = original client; rest are proxy hops added on the way in.
-    const left = xff.split(',')[0]?.trim();
-    if (left) return left;
-  }
-  const xri = c.req.header('x-real-ip');
-  if (xri) return xri.trim();
-  return '0.0.0.0';
+  const ip = clientIp(c.req.raw.headers);
+  return ip === 'unknown' ? '0.0.0.0' : ip;
 }
 
 // Fire-and-forget audit. Swallow errors — the admin gate MUST NOT fail

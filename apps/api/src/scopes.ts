@@ -52,6 +52,7 @@ export const SCOPE_RESOURCES = [
   { key: 'volumes',   label: 'Volumes',   blurb: 'Persistent disks to mount.',   actions: ['read', 'write'],        presetable: true },
   { key: 'apps',      label: 'Apps',      blurb: 'Long-running deployments.',    actions: ['read', 'write'],        presetable: true },
   { key: 'inference', label: 'Inference', blurb: 'Run model inference.',          actions: ['read', 'write'],        presetable: true },
+  { key: 'browsers',  label: 'Browsers',  blurb: 'Headless browsers over CDP.',   actions: ['read', 'write'],        presetable: true },
   // Organization secrets. `use` = bind a secret to a sandbox, i.e. authorize the
   // egress proxy to write the plaintext onto that sandbox's outbound requests.
   // It is deliberately NOT reachable from `secrets:write`, and deliberately not

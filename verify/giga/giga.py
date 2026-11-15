@@ -200,6 +200,8 @@ def cmd_run(a):
     # ones (host-side tricks, fleet-wide accounting) and perf checks run one at a time
     # afterwards so they neither disturb nor measure each other.
     corr = [c for c in checks if c.kind == "correctness" and c.cost != "destructive" and not c.serial]
+    if getattr(a, "longest_first", None):
+        corr = longest_first(corr, a.longest_first)
     serial = [c for c in checks if c.kind == "correctness" and (c.cost == "destructive" or c.serial)]
     perf = [c for c in checks if c.kind == "perf"]
     with cf.ThreadPoolExecutor(max(1, a.parallel)) as ex:
@@ -224,6 +226,26 @@ def cmd_run(a):
             r["status"] != "pass" and r["check"] in requested for r in results):
         return 2
     return 0
+
+
+def longest_first(checks, path):
+    """The parallel checks ordered by a past run's wall time, longest first, so the pool never starts its longest
+    check last. A check the file does not name goes first (a new check may be long); an unreadable file keeps the
+    order. 2026-11-13, six lane full runs: 98 heavy checks, about 40 min of work, finished 4-wide in 11.6-11.9 min in
+    registry order and would in 9.9-10.1 min longest-first, the floor (billing.usage_tracks_a_run alone is 281 s)."""
+    walls = {}
+    try:
+        with open(path) as fh:
+            for line in fh:
+                try:
+                    r = json.loads(line)
+                except ValueError:
+                    continue
+                if isinstance(r, dict) and isinstance(r.get("check"), str) and isinstance(r.get("wall_ms"), (int, float)):
+                    walls[r["check"]] = max(walls.get(r["check"], 0), r["wall_ms"])
+    except OSError:
+        return checks
+    return sorted(checks, key=lambda c: -walls.get(c.id, float("inf")))
 
 
 def _series(results, path):
@@ -695,6 +717,8 @@ def main():
     r.add_argument("--feature", action="append", help="baseline plus feature IDs; repeatable or comma-separated; conflicts with --check")
     r.add_argument("--cost", help="comma list; default = what the target allows")
     r.add_argument("--parallel", type=int, default=4)
+    r.add_argument("--longest-first", metavar="JSONL",
+                   help="start the parallel checks longest first, by their wall_ms in this past run's output")
     r.add_argument("--out")
     r.add_argument("--sha", help="record this as the target's version instead of reading GET /")
     r.add_argument("--rerun-of", help="this run retries checks of an earlier run (report folds it in)")

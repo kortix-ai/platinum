@@ -76,6 +76,18 @@ const volSyncMaxPasses = 3
 // mount's last commit, which a sync's own writes may not be in yet.)
 var volSynced sync.Map // mountID -> map[string]volSyncedFile
 
+// volSyncedForget drops a mount's synced files, and the stream's notes for
+// them, once the mount has closed: its final commit holds what they
+// describe, and its next open starts from a commit, as after an agent
+// restart (the map is memory only). Kept, every mount a host ever had held
+// one entry per path a sync wrote into it.
+func volSyncedForget(mountID string) {
+	volSynced.Delete(mountID)
+	volSyncedPendMu.Lock()
+	delete(volSyncedPend, mountID)
+	volSyncedPendMu.Unlock()
+}
+
 // volOwnCopy reports whether the guest holds exactly the copy an earlier sync
 // (or change-log batch) wrote at p, untouched since: same stat line as right
 // after its rename.

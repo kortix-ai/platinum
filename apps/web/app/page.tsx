@@ -14,7 +14,7 @@ import UseCases from './_landing/use-cases';
 import Economics from './_landing/economics';
 import WheelForwarder from './_landing/wheel-forwarder';
 import ThemeToggle from './_landing/theme-toggle';
-import PtLogo from '@/components/pt-logo';
+import BrandMenu from '@/components/brand-menu';
 import Faq, { FAQ_ITEMS } from './_landing/faq';
 import { highlight } from './_landing/highlight';
 import { SNIPPETS, type Tab } from './_landing/snippets';
@@ -106,9 +106,8 @@ export default async function Home() {
           className="flex items-center px-8"
           style={{ height: 60, flexShrink: 0, position: 'relative', zIndex: 3 }}
         >
-          <a href="/" style={{ color: 'var(--pt-100)' }}>
-            <PtLogo />
-          </a>
+          {/* right-click: copy the logo as SVG, download the kit, open /design-system */}
+          <BrandMenu style={{ color: 'var(--pt-100)' }} />
         </header>
 
         {/* the journey owns the whole pane */}

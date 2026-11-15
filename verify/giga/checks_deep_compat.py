@@ -275,7 +275,42 @@ def _run_flow(ctx, flow, env, timeout=1500):
 
 # ---------------------------------------------------------------- the real vendor SDKs
 
-@check("compat.daytona_ts_sdk", "compat", cost="heavy")
+
+def page_two_verdict(p1: dict, p2: dict) -> str:
+    """'ok', 'shifted' (page 2 repeats page 1 while the org's total grew between the reads: a sandbox created
+    meanwhile moved the offset cursor, which is the cursor's contract, not a bug) or 'repeat' (it repeats page 1
+    with the set unchanged: a real paging bug). PR #3355's lane run 2026-11-14: a parallel check created a box in
+    the lane org between the two reads and this check failed 'repeats page 1'."""
+    a = ((p1 or {}).get("items") or [{}])[0].get("id")
+    b = ((p2 or {}).get("items") or [{}])[0].get("id")
+    if a is None or a != b:
+        return "ok"
+    t1, t2 = (p1 or {}).get("total"), (p2 or {}).get("total")
+    return "shifted" if isinstance(t1, int) and isinstance(t2, int) and t2 > t1 else "repeat"
+
+
+def _check_page_two(ctx, m, tries=3):
+    """List limit=1, then page 2 by its cursor: page 2 must not repeat page 1. The lane org is shared with checks
+    creating boxes in parallel, so a repeat the org's growth explains is read again (up to `tries`)."""
+    for _ in range(tries):
+        code, p1, _ = ctx.req("GET", f"{m}/sandbox?limit=1", timeout=60)
+        if code != 200 or len((p1 or {}).get("items") or []) != 1:
+            raise Fail(f"list limit=1 -> HTTP {code}: {str(p1)[:160]}")
+        cur = p1.get("nextCursor") or p1.get("cursor")
+        if not cur:
+            return
+        code, p2, _ = ctx.req("GET", f"{m}/sandbox?limit=1&cursor={_q(cur)}", timeout=60)
+        if code != 200:
+            raise Fail(f"list page 2 -> HTTP {code}: {str(p2)[:160]}")
+        v = page_two_verdict(p1, p2)
+        if v == "ok":
+            return
+        if v == "repeat":
+            raise Fail(f"list page 2 repeats page 1 with the set unchanged (total {p1.get('total')}): {str(p2)[:160]}")
+        ctx.note(f"{m} page 2 repeated page 1 while the org grew {p1.get('total')} -> {p2.get('total')}: read again")
+    raise Fail(f"list page 2 kept repeating page 1 over {tries} reads while the org kept growing")
+
+@check("compat.daytona_ts_sdk", "compat", cost="heavy", needs=("compat",))
 def daytona_ts_sdk(ctx):
     """The real @daytona/sdk (TS, pinned by verify/compat/run.sh) through verify/compat/daytona_ts.mjs:
     create, exec, codeRun, sessions, fs incl. move/upload/permissions, preview link, autostop,
@@ -303,7 +338,7 @@ def daytona_ts_sdk(ctx):
     _judge_rows(ctx, rows, r.returncode, r.stdout, r.stderr, "daytona_ts")
 
 
-@check("compat.daytona_py_sdk", "compat", cost="heavy")
+@check("compat.daytona_py_sdk", "compat", cost="heavy", needs=("compat",))
 def daytona_py_sdk(ctx):
     """The real `daytona` Python SDK (pip, pinned in the docstring) as a migrating user runs it:
     create from a snapshot, exec/code_run, fs upload/download/list/info/move/permissions/find/
@@ -315,7 +350,7 @@ def daytona_py_sdk(ctx):
     _judge_rows(ctx, _rows(out), rc, out, err, "daytona_py")
 
 
-@check("compat.e2b_py_sdk", "compat", cost="heavy")
+@check("compat.e2b_py_sdk", "compat", cost="heavy", needs=("compat",))
 def e2b_py_sdk(ctx):
     """The real `e2b` Python SDK against /api/e2b: create, get_info, list, set_timeout, pause,
     connect (which resumes in E2B), kill -> get_info raises. The envd half (commands, files)
@@ -325,7 +360,7 @@ def e2b_py_sdk(ctx):
     _judge_rows(ctx, _rows(out), rc, out, err, "e2b_py")
 
 
-@check("compat.e2b_envd_domain", "compat", cost="heavy")
+@check("compat.e2b_envd_domain", "compat", cost="heavy", needs=("compat",))
 def e2b_envd_domain(ctx):
     """The real E2B SDKs reach a sandbox's process/filesystem API at https://49983-<id>.<domain>.
     With E2B compat enabled, create must name that domain and it must answer envd /health;
@@ -360,7 +395,7 @@ def e2b_envd_domain(ctx):
 
 # ---------------------------------------------------------------- Daytona REST, every operation
 
-@check("compat.daytona_rest_sandbox", "compat", cost="heavy")
+@check("compat.daytona_rest_sandbox", "compat", cost="heavy", needs=("compat",))
 def daytona_rest_sandbox(ctx):
     """Every Daytona sandbox read/settings operation on BOTH mounts (/api/daytona/sandbox and
     /sandbox): get, list + label filter + paging, the three lifecycle timers, preview-url,
@@ -390,14 +425,7 @@ def daytona_rest_sandbox(ctx):
         items = lst.get("items") if isinstance(lst, dict) else lst
         if code != 200 or not isinstance(items, list) or sid not in {i.get("id") for i in items}:
             raise Fail(f"list {m}/sandbox?labels=giga_run -> HTTP {code}, {sid} missing: {str(lst)[:200]}")
-        code, p1, _ = ctx.req("GET", f"{m}/sandbox?limit=1", timeout=60)
-        if code != 200 or len((p1 or {}).get("items") or []) != 1:
-            raise Fail(f"list limit=1 -> HTTP {code}: {str(p1)[:160]}")
-        cur = p1.get("nextCursor") or p1.get("cursor")
-        if cur:
-            code, p2, _ = ctx.req("GET", f"{m}/sandbox?limit=1&cursor={_q(cur)}", timeout=60)
-            if code != 200 or (p2.get("items") or [{}])[0].get("id") == p1["items"][0].get("id"):
-                raise Fail(f"list page 2 -> HTTP {code} or repeats page 1: {str(p2)[:160]}")
+        _check_page_two(ctx, m)
     if seen[D] != seen[""]:
         raise Fail(f"the two mounts disagree: {seen}")
     # lifecycle timers (Daytona minutes; archive/delete round up to whole days on Platinum)
@@ -472,7 +500,7 @@ def daytona_rest_sandbox(ctx):
         _typed(code, g, 404, "GET a deleted sandbox")
 
 
-@check("compat.daytona_rest_lifecycle", "compat", cost="heavy")
+@check("compat.daytona_rest_lifecycle", "compat", cost="heavy", needs=("compat",))
 def daytona_rest_lifecycle(ctx):
     """Daytona stop -> resize (stopped) -> start -> pause -> start, alternating mounts: the file
     written before survives every transition, the resize is visible in the guest (nproc), and
@@ -522,7 +550,7 @@ def daytona_rest_lifecycle(ctx):
         _typed(code, r, 409, "start on a started sandbox")
 
 
-@check("compat.daytona_rest_fork_archive", "compat", cost="heavy")
+@check("compat.daytona_rest_fork_archive", "compat", cost="heavy", needs=("compat",))
 def daytona_rest_fork_archive(ctx):
     """Daytona fork (both mounts' route) and archive -> start: the fork carries the parent's files and
     then diverges from it; the archived sandbox comes back with its files."""
@@ -696,7 +724,7 @@ def _toolbox_suite(ctx, sid, mount, base):
         raise Fail(f"system/metrics -> HTTP {code}: {str(sm)[:160]}")
 
 
-@check("compat.daytona_rest_toolbox", "compat", cost="heavy")
+@check("compat.daytona_rest_toolbox", "compat", cost="heavy", needs=("compat",))
 def daytona_rest_toolbox(ctx):
     """Every Daytona toolbox file/process/port/info operation, on BOTH mounts (/api/daytona/toolbox
     and /toolbox): multipart + raw + bulk upload, download + bulk-download byte-exact, list/info/
@@ -707,7 +735,7 @@ def daytona_rest_toolbox(ctx):
         _toolbox_suite(ctx, sid, m, base)
 
 
-@check("compat.daytona_rest_sessions", "compat", cost="heavy")
+@check("compat.daytona_rest_sessions", "compat", cost="heavy", needs=("compat",))
 def daytona_rest_sessions(ctx):
     """Daytona process sessions on both mounts: create, list, get, sync exec with exit code, shell
     state carried between commands, async exec polled to its exit code, logs, delete -> typed 404."""
@@ -754,7 +782,7 @@ def daytona_rest_sessions(ctx):
         _typed(code, g, 404, "command of an unknown session")
 
 
-@check("compat.daytona_preview_token", "compat", cost="heavy")
+@check("compat.daytona_preview_token", "compat", cost="heavy", needs=("compat",))
 def daytona_preview_token(ctx):
     """A Daytona user opens a private preview the way Daytona documents it: GET the bare preview url
     with header `x-daytona-preview-token: <token>`. The edge must treat that header like its own
@@ -792,7 +820,7 @@ def daytona_preview_token(ctx):
         raise Fail(f"the preview url as returned does not serve the page: HTTP {as_given[0]} {as_given[1][:100]!r}")
 
 
-@check("compat.daytona_toolbox_throughput", "compat", kind="perf", cost="heavy")
+@check("compat.daytona_toolbox_throughput", "compat", kind="perf", cost="heavy", needs=("compat",))
 def daytona_toolbox_throughput(ctx):
     """User-felt file throughput through the Daytona toolbox: a 16 MB upload-v2, download and
     bulk-download, byte-exact (sha256), MB/s as metrics. Boundary: one write is capped by the host
@@ -826,7 +854,7 @@ def daytona_toolbox_throughput(ctx):
 
 # ---------------------------------------------------------------- E2B REST, every operation
 
-@check("compat.e2b_rest", "compat", cost="heavy")
+@check("compat.e2b_rest", "compat", cost="heavy", needs=("compat",))
 def e2b_rest(ctx):
     """Every E2B control-plane operation: create (201, the SDK's required fields, envVars reach the
     guest), get (SandboxDetail fields non-null), list + v2 list + metadata filter, timeout,
@@ -918,7 +946,7 @@ def _e2b_safe(b):
     return str({k: ("<redacted>" if "token" in k.lower() else v) for k, v in b.items()})[:200]
 
 
-@check("compat.e2b_v2_create_connect", "compat", cost="heavy")
+@check("compat.e2b_v2_create_connect", "compat", cost="heavy", needs=("compat",))
 def e2b_v2_create_connect(ctx):
     """The v2 paths the Python e2b SDK (>= 2.x) posts to. POST /api/e2b/v2/sandboxes makes a RUNNING
     sandbox (201 with every field Sandbox.create() reads; envVars reach the guest) that runs a
@@ -971,7 +999,7 @@ def e2b_v2_create_connect(ctx):
         raise Fail(f"kill a v2-created sandbox -> HTTP {code}: {str(r)[:160]}")
 
 
-@check("compat.daytona_config", "compat", cost="light")
+@check("compat.daytona_config", "compat", cost="light", needs=("compat",))
 def daytona_config(ctx):
     """GET /api/daytona/config, which both Daytona SDKs read before Sandbox.getMetrics(): served with
     NO key (like Daytona's own) and the same with one (nothing tenant-specific in it), 200 with
@@ -1017,7 +1045,7 @@ def daytona_config(ctx):
 
 # ---------------------------------------------------------------- contracts across surfaces
 
-@check("compat.errors", "compat", cost="light")
+@check("compat.errors", "compat", cost="light", needs=("compat",))
 def compat_errors(ctx):
     """Error contracts with no sandbox: no/bad key -> 401; every id-taking Daytona sandbox and toolbox
     route (both mounts) and every E2B route answers a TYPED 404 for an unknown id, never 500;
@@ -1081,7 +1109,7 @@ def compat_errors(ctx):
         raise Fail(f"{len(problems)} error-contract breaks: " + " | ".join(problems[:12]))
 
 
-@check("compat.native_parity", "compat", cost="heavy")
+@check("compat.native_parity", "compat", cost="heavy", needs=("compat",))
 def native_parity(ctx):
     """One sandbox, three surfaces: a native create is the same sandbox through Daytona and E2B
     (id, shape, template, state mapping); a native file write reads back byte-exact through the
@@ -1126,7 +1154,7 @@ def native_parity(ctx):
                 60, 1.0, "native GET 404 after e2b kill")
 
 
-@check("compat.metadata_roundtrip", "compat", cost="heavy")
+@check("compat.metadata_roundtrip", "compat", cost="heavy", needs=("compat",))
 def metadata_roundtrip(ctx):
     """What a user puts in comes back, and only that: labels set at Daytona create read back as
     exactly those labels, and the same sandbox's E2B `metadata` is exactly the user's
@@ -1150,7 +1178,7 @@ def metadata_roundtrip(ctx):
                    f"non-string e2b metadata values {nonstr}")
 
 
-@check("compat.own_clients_core_flow", "compat", cost="heavy")
+@check("compat.own_clients_core_flow", "compat", cost="heavy", needs=("compat",))
 def own_clients_core_flow(ctx):
     """Our published clients drive the core flow on ONE sandbox and agree with the compat surface:
     platinum-sdk (Python) creates + execs + writes a file; @platinum-dev/sdk (TS, the documented

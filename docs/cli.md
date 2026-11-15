@@ -175,6 +175,18 @@ pt vol log data                               # history, newest first
 
 Inside a sandbox, `pt-vol commit|pull|status /data` does the same for a mount without naming the sandbox. `pt vol commit /data` works too when the CLI is installed in the sandbox.
 
+## Manage browsers
+
+`pt browser` manages headless Chromium browsers. Create, resume, and `cdp-url` print the CDP URL, which is a credential. See [Browsers](browsers.md).
+
+| Command | What it does |
+|---|---|
+| `pt browser create [--name n] [--idle-timeout minutes] [--region r]` | Create a browser and print its CDP URL. |
+| `pt browser list` / `get <id>` | List browsers / show one. |
+| `pt browser pause <id>` / `resume <id>` | Pause (closes every CDP connection) / resume and print a fresh CDP URL. |
+| `pt browser cdp-url <id> [--ttl seconds] [--rotate]` | Mint a CDP URL. `--rotate` invalidates every earlier URL. |
+| `pt browser rm <id>` | Delete the browser and its profile permanently. |
+
 ## Deploy apps
 
 `pt app` is feature-gated per org. Apps deploy an image behind a public URL — on-demand, with releases and rollback.
