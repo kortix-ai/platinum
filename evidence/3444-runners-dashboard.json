@@ -2,7 +2,7 @@
   "schema": "platinum.feature-evidence/v1",
   "feature": "runners-dashboard",
   "pr": 3444,
-  "commit": "2e4092c9d3d7233c495c04a0af46aeae58511d73",
+  "commit": "9969a1c01381a9212e49378f00ccd67df56190bf",
   "claim": "An org owner sees runner history, live VMs, labels, repositories and performance in 5 dashboard pages on live API data, shown only when the runner App is configured.",
   "metrics": [
     {
@@ -52,7 +52,7 @@
   "eval": [
     {
       "kind": "ci",
-      "commit": "2e4092c9d3d7233c495c04a0af46aeae58511d73",
+      "commit": "9969a1c01381a9212e49378f00ccd67df56190bf",
       "result": "pass",
       "detail": "web typecheck 0 errors, web unit tests 339/339, eslint clean on RunnersTab.tsx; api typecheck exit 0 and every runner test file passes on this head",
       "source": "cd apps/web && bun run typecheck && bun test test && bunx eslint app/dashboard/RunnersTab.tsx; cd apps/api && bunx tsc --noEmit -p . && bun test per file"
