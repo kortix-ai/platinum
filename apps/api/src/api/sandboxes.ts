@@ -104,7 +104,7 @@ import { consumeSandboxCreateOpening } from '../sandboxCreateOpening';
 import { snapshotRefusal } from '../snapshotRefusal';
 import { requiredCapability, runtimeRefusal, createCapabilityRefusal } from '../runtimeGate';
 import { resolveLogSource, parseTailQuery, tailArgv, parseLogTail, MAX_TAIL, LOG_MISSING_EXIT } from '../sandboxLogs';
-import { EnvKeyError, envArgv, envUnsetKeys, nextEnvUnset } from '../sandboxEnvExec';
+import { EnvKeyError, envArgv, envUnsetKeys, nextEnvUnset, ENV_KEY_RE } from '../sandboxEnvExec';
 import { regionKeys, isPublicRegion, isKnownDatacenter, normalizeToPublicRegion, publicRegionForDatacenter, apiOriginForRegion, landingRegionFor } from '../regions';
 import { previewHostname, previewRegionLabel } from '../previewHost';
 import { PT_REGION } from '../cpRegion';
@@ -570,6 +570,42 @@ const sbxNameSchema = z.string().trim().min(1).max(SBX_NAME_MAX).regex(SBX_NAME_
 const SandboxEnvPatchBody = z.object({
   env: z.record(z.string(), z.string().nullable()),
 });
+
+/** Most keys one PATCH /:id/env names. A real patch names a handful. */
+export const ENV_PATCH_MAX_KEYS = 1024;
+/** Keys the PATCH /:id/env log line names before it says "+N more". */
+const ENV_PATCH_LOG_KEYS = 64;
+
+/**
+ * Why a PATCH /:id/env body is refused before the row is touched, or null.
+ * A key that is SET must be a name env(1) and the guest can carry
+ * (ENV_KEY_RE): a stored key outside it makes every later /exec and /run-code
+ * of the sandbox a 400 (envArgv). A REMOVED (null) key is judged against the
+ * stored env instead (envPatchUnknownRemovals), so a box that already holds
+ * such a key from create can still drop it.
+ */
+export function envPatchRefusal(env: Record<string, string | null>): string | null {
+  const keys = Object.keys(env);
+  if (keys.length > ENV_PATCH_MAX_KEYS) return `env names ${keys.length} keys; one PATCH takes at most ${ENV_PATCH_MAX_KEYS}`;
+  const bad = keys.find((k) => env[k] !== null && !ENV_KEY_RE.test(k));
+  return bad === undefined ? null : `invalid env var key ${JSON.stringify(bad.slice(0, 64))}: letters, digits and _ only, not starting with a digit`;
+}
+
+/** The null (remove) keys of a patch that are neither valid names nor stored: refused. */
+export function envPatchUnknownRemovals(current: Record<string, string>, env: Record<string, string | null>): string[] {
+  return Object.keys(env).filter((k) => env[k] === null && !ENV_KEY_RE.test(k) && !Object.hasOwn(current, k));
+}
+
+/** POST /:id/ssh-keys: at most this many keys, each 1..SSH_KEY_MAX_CHARS chars. */
+export const SSH_KEYS_MAX = 64;
+export const SSH_KEY_MAX_CHARS = 16 * 1024;
+
+/** Why a POST /:id/ssh-keys `keys` array is refused, or null. */
+export function sshKeysRefusal(keys: unknown[]): string | null {
+  if (keys.length > SSH_KEYS_MAX) return `keys[] holds ${keys.length} keys; at most ${SSH_KEYS_MAX}`;
+  const i = keys.findIndex((k) => typeof k !== 'string' || k.length < 1 || k.length > SSH_KEY_MAX_CHARS);
+  return i === -1 ? null : `keys[${i}] must be a string of 1 to ${SSH_KEY_MAX_CHARS} characters`;
+}
 
 /**
  * Ceiling on the RESULT of a patch, not on the patch itself — otherwise a
@@ -6405,6 +6441,8 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
         400,
       );
     }
+    const envRefused = envPatchRefusal(body.env);
+    if (envRefused) return c.json({ error: 'invalid body', code: 'invalid_env', detail: envRefused }, 400);
 
     // Parse the body before locking: a slow client must not pin a database row.
     // Read, validate and merge the current values under the same row lock so
@@ -6416,7 +6454,18 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
         state: sandboxes.state, deletedAt: sandboxes.deletedAt,
       }).from(sandboxes).where(and(eq(sandboxes.id, id), orgScope(auth, sandboxes))).limit(1).for('update');
       if (!current || current.deletedAt) return err(c, 404, 'sandbox_not_found', 'sandbox not found');
-      const next = mergeSandboxEnv(current.envVars ?? {}, body.env);
+      const stored = current.envVars ?? {};
+      const unknownRemovals = envPatchUnknownRemovals(stored, body.env);
+      if (unknownRemovals.length) {
+        return c.json({
+          error: 'invalid body', code: 'invalid_env',
+          detail: `invalid env var key ${JSON.stringify(unknownRemovals[0].slice(0, 64))}: letters, digits and _ only, not starting with a digit`,
+        }, 400);
+      }
+      // What this patch really removes: a null for a key the sandbox does not
+      // hold changes nothing, and is not logged or audited as a removal.
+      const removedKeys = Object.keys(body.env).filter((k) => body.env[k] === null && Object.hasOwn(stored, k)).sort();
+      const next = mergeSandboxEnv(stored, body.env);
 
       // Keep the create-time gates on the complete, currently stored result.
       const trustEnvConflicts = secretTrustEnvConflicts(next);
@@ -6469,18 +6518,18 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
           ? sqlExpr`jsonb_set(coalesce(${sandboxes.metadata}, '{}'::jsonb), '{envUnset}', ${JSON.stringify(unset)}::jsonb)`
           : sqlExpr`coalesce(${sandboxes.metadata}, '{}'::jsonb) - 'envUnset'`,
       }).where(eq(sandboxes.id, id));
-      return { envKeys: Object.keys(next).sort(), state: current.state };
+      return { envKeys: Object.keys(next).sort(), state: current.state, removedKeys };
     });
     if (updated instanceof Response) return updated;
     // This node's row and env caches drop now; every other control plane sees the
     // trigger's env_version bump on its next row read (at most CACHE_TTL_MS).
     invalidateSbx(id);
-    console.log(`[env] sandbox ${id} envVars patched by ${auth?.orgId ?? 'unknown'}: ${Object.keys(body.env).sort().join(',')}`);
+    const setKeys = Object.keys(body.env).filter((k) => body.env[k] !== null).sort();
+    const changed = [...setKeys, ...updated.removedKeys].sort();
+    const shown = changed.slice(0, ENV_PATCH_LOG_KEYS).map((k) => k.slice(0, 64)).join(',');
+    console.log(`[env] sandbox ${id} envVars patched by ${auth?.orgId ?? 'unknown'}: ${shown}${changed.length > ENV_PATCH_LOG_KEYS ? ` (+${changed.length - ENV_PATCH_LOG_KEYS} more)` : ''}`);
     // Keys only, never values: this column holds credentials.
-    await audit(auth, 'sandbox.env_update', id, c, {
-      set: Object.keys(body.env).filter((k) => body.env[k] !== null).sort(),
-      removed: Object.keys(body.env).filter((k) => body.env[k] === null).sort(),
-    });
+    await audit(auth, 'sandbox.env_update', id, c, { set: setKeys, removed: updated.removedKeys });
 
     // Never echo values back — this column holds credentials. Keys only, the
     // same shape `withPublicRegion` already exposes as `env_var_keys`.
@@ -7706,6 +7755,8 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     if (sbx instanceof Response) return sbx;
     const body = await c.req.json().catch(() => null) as { keys?: string[] } | null;
     if (!body?.keys || !Array.isArray(body.keys) || body.keys.length === 0) return c.json({ error: 'keys[] required' }, 400);
+    const refused = sshKeysRefusal(body.keys);
+    if (refused) return c.json({ error: refused }, 400);
     const keys = body.keys.join('\n') + '\n';
     try {
       await writeFile(sbx.id, '/root/.ssh/authorized_keys', new TextEncoder().encode(keys), 0o600);
