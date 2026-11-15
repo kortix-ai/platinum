@@ -201,6 +201,48 @@ function assertOrgFieldCaps(org: any): void {
   }
 }
 
+// Field caps on bauth_user. better-auth's schema bounds neither field, so
+// sign-up (and /update-user) stored a name or image of any size up to the 1 MiB
+// /api/auth body cap, and both then ride in the session cookie cache, /me, every
+// roster and the invite email. Prod (2026-11-15): longest name 22, longest image
+// 100 (a provider avatar URL). The dashboard's avatar upload never comes here:
+// /v1/auth/profile stores the bytes aside and a short URL in image (api/auth.ts).
+export const USER_FIELD_CAPS = Object.freeze({ name: 80, image: 2048 });
+
+// Where the PROVIDER, not the caller, supplied name and image: an OAuth sign-in
+// (redirect callback, or the idToken flow). An over-cap value there is clipped
+// (name) or dropped (image) instead of refused, so a long provider display name
+// cannot lock a person out of their account.
+const PROVIDER_PROFILE_PATHS = new Set(['/callback/:id', '/sign-in/social', '/oauth2/callback/:providerId']);
+
+/** At most `max` UTF-16 units, never ending on half a surrogate pair. */
+function clipChars(s: string, max: number): string {
+  if (s.length <= max) return s;
+  const cut = s.slice(0, max);
+  const last = cut.charCodeAt(cut.length - 1);
+  return last >= 0xd800 && last <= 0xdbff ? cut.slice(0, -1) : cut;
+}
+
+/**
+ * The patch that brings a user row's name and image within USER_FIELD_CAPS, or
+ * a 400 when the caller typed the over-cap value (sign-up, /update-user, admin).
+ */
+export function userFieldCapsPatch(user: unknown, path: string | undefined): { name?: string; image?: null } {
+  const u = (user && typeof user === 'object' ? user : {}) as { name?: unknown; image?: unknown };
+  const C = USER_FIELD_CAPS;
+  const fromProvider = !!path && PROVIDER_PROFILE_PATHS.has(path);
+  const patch: { name?: string; image?: null } = {};
+  if (typeof u.name === 'string' && u.name.length > C.name) {
+    if (!fromProvider) throw new APIError('BAD_REQUEST', { message: `name must be at most ${C.name} characters` });
+    patch.name = clipChars(u.name, C.name);
+  }
+  if (typeof u.image === 'string' && u.image.length > C.image) {
+    if (!fromProvider) throw new APIError('BAD_REQUEST', { message: `image must be at most ${C.image} characters` });
+    patch.image = null;
+  }
+  return patch;
+}
+
 // Orgs are never hard-deleted. Every financial table (billing_customers,
 // credit_accounts, credit_ledger, billing_orders, topup_attempts,
 // billing_notifications) declares org_id ON DELETE NO ACTION — the accounting
@@ -593,7 +635,9 @@ export const auth = betterAuth({
         // account. Runs on EVERY new account (email/password AND OAuth
         // first-sign-in). Existing users sign in unaffected: this fires only on
         // user.create, never on session create.
-        before: async (user) => {
+        before: async (user, ctx) => {
+          // Before every return below, the founder's included.
+          user = { ...user, ...userFieldCapsPatch(user, ctx?.path) };
           const email = (user.email ?? '').toLowerCase();
           const list = (v?: string) =>
             (v ?? '').toLowerCase().split(',').map((s) => s.trim()).filter(Boolean);
@@ -649,7 +693,10 @@ export const auth = betterAuth({
               .replace(/[^a-z0-9-]/g, '-').slice(0, 32) || 'user';
             const slug = `${slugBase}-${ulid().slice(-6).toLowerCase()}`;
             const orgId = `org_${ulid()}`;
-            const orgName = user.name ? `${user.name}'s Workspace` : `${slugBase}'s Workspace`;
+            // Clipped to the org name cap (ORG_FIELD_CAPS): this insert skips the
+            // org hooks that enforce it, and an 80-character name plus the suffix
+            // is over it.
+            const orgName = clipChars(user.name ? `${user.name}'s Workspace` : `${slugBase}'s Workspace`, ORG_FIELD_CAPS.name);
             // personal:true is recorded on the ROW, not inferred later. The
             // sidebar used to detect personal orgs by slug shape
             // (`<something>-<6 chars>`), but POST /orgs builds the SAME shape for
@@ -702,6 +749,15 @@ export const auth = betterAuth({
           } catch (e: any) {
             console.warn('[bauth] personal-org auto-create failed:', e?.message);
           }
+        },
+      },
+      // The same name/image caps on every update (/update-user, admin
+      // update-user, an OAuth sign-in that refreshes the profile). A partial
+      // update without either field passes untouched.
+      update: {
+        before: async (data, ctx) => {
+          const patch = userFieldCapsPatch(data, ctx?.path);
+          return Object.keys(patch).length ? { data: { ...data, ...patch } } : undefined;
         },
       },
     },
