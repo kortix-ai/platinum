@@ -968,7 +968,12 @@ func (d *Daemon) load(dir string) (*Mount, error) {
 		e.commitID = r.CommitID
 		e.crash = r.Crash || r.LiveCrash
 		e.live.Store(r.LiveCrash)
-		e.firstWrite.Store(recordStamp(r.FirstWrite))
+		fw, future := recordStamp(r.FirstWrite)
+		if future {
+			log.Printf("[vold] %s epoch %d: its first write is on record %s in the future (the clock stepped back); counting it from now",
+				dir, r.E, time.Until(time.Unix(0, r.FirstWrite)).Round(time.Second))
+		}
+		e.firstWrite.Store(fw)
 		switch r.State {
 		case epActive:
 			e.ageUnknown.Store(r.FirstWrite == 0)

@@ -205,7 +205,7 @@ type Mount struct {
 	// (held across a state.json write that a loaded disk can stall).
 	view atomic.Pointer[stView]
 	// logView: LogApplied's last answer, for the same reason (adoptMu);
-	// logSeen: when adoptMu was last seen free (unix ns), which dates it.
+	// logSeen: when adoptMu was last seen free (a monoclock stamp), which dates it.
 	logView atomic.Pointer[[]AdoptEntry]
 	logSeen atomic.Int64
 
@@ -580,7 +580,7 @@ func (m *Mount) publishView() {
 	m.stMu.Lock()
 	m.viewLocked()
 	m.stMu.Unlock()
-	m.logSeen.CompareAndSwap(0, time.Now().UnixNano())
+	m.logSeen.CompareAndSwap(0, monoclock.Now())
 }
 
 // viewNow is the reported state without waiting on stMu: current when the
@@ -1626,7 +1626,7 @@ func (m *Mount) LogApplied() []AdoptEntry {
 }
 
 func (m *Mount) logAppliedLocked() []AdoptEntry {
-	m.logSeen.Store(time.Now().UnixNano())
+	m.logSeen.Store(monoclock.Now())
 	if len(m.logRecs) == 0 {
 		m.logView.Store(nil)
 		return nil
@@ -1654,7 +1654,7 @@ func (m *Mount) logAppliedNow() ([]AdoptEntry, bool) {
 		return nil, true
 	}
 	defer m.adoptMu.Unlock()
-	m.logSeen.Store(time.Now().UnixNano())
+	m.logSeen.Store(monoclock.Now())
 	if len(m.logRecs) == 0 {
 		return nil, false
 	}

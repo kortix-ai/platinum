@@ -146,6 +146,125 @@ func TestFirstWriteRecordAcrossARestart(t *testing.T) {
 	}
 }
 
+// A step after the record was written moves the first write's wall time:
+// the next RPO check records it again, so a restart reads the age right.
+// Restarted before any check, a record left in the future by a step back
+// counts from the restart: never a negative age, which kept the brake, the
+// cut and the alerts off.
+func TestFirstWriteRecordStepThenRestart(t *testing.T) {
+	for _, step := range []time.Duration{-clockStep, clockStep} {
+		for _, checked := range []bool{true, false} {
+			if !checked && step > 0 {
+				continue // read as older by the step until it commits: no wall time says otherwise
+			}
+			t.Run(fmt.Sprintf("step %s checked %v", step, checked), func(t *testing.T) {
+				clockApart(t)
+				m, _ := newRpoRestartMount(t)
+				writeUnits(t, m, map[int64][]byte{1000: unitOf("a file")})
+				e := m.ls.Load().active
+				deadline := time.Now().Add(5 * time.Second)
+				for firstWriteRecord(m, e.id) == 0 {
+					if time.Now().After(deadline) {
+						t.Fatal("no first write on record")
+					}
+					time.Sleep(5 * time.Millisecond)
+				}
+				stepWall(t, step) // after the record
+				pass(t, 30*time.Second)
+				if checked {
+					m.rpoCheck(time.Now())
+				}
+				t.Cleanup(monoclock.Restart())
+				got := reloadMount(t, m)
+				age := monoclock.Since(got.unsavedAt(nil, nil))
+				if checked && !near(age, 30*time.Second) {
+					t.Fatalf("the next daemon reads the write as unsaved for %s, want 30 s", age.Round(time.Second))
+				}
+				if !checked && (age < 0 || age > 2*time.Second) {
+					t.Fatalf("a record left in the future reads as unsaved for %s, want from the restart", age.Round(time.Second))
+				}
+			})
+		}
+	}
+}
+
+// The first-write record is not rewritten for the clock's jitter: a second
+// call with nothing changed saves no state.
+func TestFirstWriteRecordNotRewrittenForJitter(t *testing.T) {
+	m, _ := newRpoRestartMount(t)
+	writeUnits(t, m, map[int64][]byte{1000: unitOf("a file")})
+	e := m.ls.Load().active
+	m.persistFirstWrite(e)
+	rec := firstWriteRecord(m, e.id)
+	m.stMu.Lock()
+	for i := range m.st.Epochs {
+		if m.st.Epochs[i].E == e.id {
+			m.st.Epochs[i].FirstWrite = rec + 1000 // a microsecond off
+		}
+	}
+	m.stMu.Unlock()
+	m.persistFirstWrite(e)
+	if got := firstWriteRecord(m, e.id); got != rec+1000 {
+		t.Fatalf("record rewritten for a microsecond: %d, was %d", got, rec+1000)
+	}
+}
+
+// A stats poll that finds adoptMu held dates it by when it was last seen
+// free: a step forward used to read that as the step, and the host's
+// liveness check fenced a healthy mount.
+func TestLogStaleAcrossAStepForward(t *testing.T) {
+	clockApart(t)
+	m, _ := rpoMount(t, &fakeGuest{caps: []string{GuestCap}}, GuestCap)
+	m.logAppliedNow() // seen free now
+	m.adoptMu.Lock()
+	defer m.adoptMu.Unlock()
+	stepWall(t, clockStep)
+	if mi := m.InfoNow(); mi.StaleMs > 1000 {
+		t.Fatalf("held just now, stale %d ms after a step forward", mi.StaleMs)
+	}
+	pass(t, 6*time.Minute)
+	if mi := m.InfoNow(); !near(time.Duration(mi.StaleMs)*time.Millisecond, 6*time.Minute) {
+		t.Fatalf("held for 6 minutes, stale %d ms", mi.StaleMs)
+	}
+}
+
+// renew is what keeps a live hold's holder from waiting out the commit in
+// flight (stopCut, then commitMu) each time it renews; a lapsed hold is a
+// new one and waits.
+func TestHoldRenewAcrossAStepBack(t *testing.T) {
+	clockApart(t)
+	m, _ := rpoMount(t, &fakeGuest{caps: []string{GuestCap}}, GuestCap)
+	m.HoldFor("sync", 10*time.Second)
+	m.commitMu.Lock() // a commit in flight
+	locked := true
+	defer func() {
+		if locked {
+			m.commitMu.Unlock()
+		}
+	}()
+	hold := func() chan struct{} {
+		done := make(chan struct{})
+		go func() { m.HoldFor("sync", 10*time.Second); close(done) }()
+		return done
+	}
+	select {
+	case <-hold():
+	case <-time.After(2 * time.Second):
+		t.Fatal("renewing a live hold waited for the commit in flight")
+	}
+	pass(t, 11*time.Second)
+	stepWall(t, -clockStep)
+	done := hold()
+	select {
+	case <-done:
+		t.Fatal("a hold lapsed 1 s ago renewed without waiting for the commit in flight")
+	case <-time.After(200 * time.Millisecond):
+	}
+	m.commitMu.Unlock()
+	locked = false
+	<-done
+}
+
 // What the heartbeat and a commit's SaveAfter carry is wall clock: a stamp
 // formatted as one was off by every step since the daemon started.
 func TestUnsavedSinceReportedAsWallClock(t *testing.T) {
