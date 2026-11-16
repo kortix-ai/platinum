@@ -3711,6 +3711,14 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     const wantsVolumes = raw.volume_ids.length > 0
       || (Array.isArray(raw.volumes) ? raw.volumes.length > 0 : raw.volumes != null && Object.keys(raw.volumes).length > 0);
     let mountSpecs: MountSpec[] = [];
+    // Before any volume work: a runtime without volumes (a cell) is refused
+    // here, not told volumes are unavailable or have its mounts validated.
+    if (wantsVolumes || (raw.root_volume != null && raw.root_volume !== false)) {
+      const volRefusal = createCapabilityRefusal(raw.runtime ?? DEFAULT_RUNTIME, {
+        volumes: raw.volume_ids.length > 0 ? raw.volume_ids : raw.volumes, rootVolume: raw.root_volume,
+      });
+      if (volRefusal) return c.json(volRefusal.body, volRefusal.status);
+    }
     if (wantsVolumes) {
       if (!volumesAvailable()) return err(c, 503, 'unavailable', VOLUMES_UNAVAILABLE_MESSAGE);
       if (!orgVolumesEnabled(auth.orgId)) return err(c, 404, 'not_found', 'volumes are not enabled for this organization');

@@ -116,6 +116,27 @@ test('a cell refuses an inline image BEFORE the build, not after', () => {
   expect(r?.body.error).toContain('template');
 });
 
+test('a cell refuses volumes and a root volume at create; a microVM keeps them', () => {
+  // volumes:false was declared and enforced nowhere: the create path parsed and
+  // mounted `volumes` whatever the runtime.
+  expect(RUNTIMES.cell.capabilities.volumes).toBe(false);
+  for (const req of [
+    { volumes: { '/data': { volume: 'v' } } },
+    { volumes: [{ volume: 'v', mount_path: '/data' }] },
+    { rootVolume: true },
+    { rootVolume: { volume: 'v' } },
+  ]) {
+    const r = createCapabilityRefusal('cell', req);
+    expect(r?.status, JSON.stringify(req)).toBe(400);
+    expect(r?.body.capability).toBe('volumes');
+    expect(r?.body.code).toBe('runtime_capability_unsupported');
+  }
+  for (const req of [{ volumes: {} }, { volumes: [] }, { volumes: null }, { rootVolume: false }, {}]) {
+    expect(createCapabilityRefusal('cell', req), JSON.stringify(req)).toBeNull();
+  }
+  expect(createCapabilityRefusal('microvm', { volumes: { '/data': { volume: 'v' } }, rootVolume: true })).toBeNull();
+});
+
 test('an unknown runtime is left to the create path to reject', () => {
   // Refusing here too would answer with the wrong error for a runtime the
   // registry has never heard of.
