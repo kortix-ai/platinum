@@ -1643,8 +1643,11 @@ func (d *Daemon) loadSegmentBehind(img *ImageMap, blk int64) {
 	}
 	go func() {
 		defer func() { <-d.raSem }()
+		// Bounded: a segment fetch tries again while anyone waits.
+		ctx, cancel := context.WithTimeout(d.ctx, segFetchTimeout)
+		defer cancel()
 		_ = safely(func() error {
-			_, err := img.Get(d.ctx, blk)
+			_, err := img.Get(ctx, blk)
 			return err
 		})
 	}()

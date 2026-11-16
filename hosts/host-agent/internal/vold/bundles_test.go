@@ -71,6 +71,7 @@ func TestHintBaseOncePerImageAndGeneration(t *testing.T) {
 	rec := &bundleRecorder{chunkStore: chunkStore{volimg.NewMemStore()}}
 	m.d.cfg.Store = rec
 	base := m.ls.Load().base
+	setBlock(t, base, 1, testBlockSha(1))
 	m.d.hintBase("org", base, FormatChunked, 0)
 	m.d.hintBase("org", base, FormatChunked, 3)
 	if rec.hintCount() != 1 || rec.hints[0] != 4 {
@@ -91,9 +92,16 @@ func TestHintBaseOncePerImageAndGeneration(t *testing.T) {
 		t.Fatalf("hints for a clone = %d, want 2", rec.hintCount())
 	}
 	// Another image is its own.
-	m.d.hintBase("org", EmptyImage(4*BlockSize), FormatChunked, 0)
+	other := EmptyImage(4 * BlockSize)
+	setBlock(t, other, 2, testBlockSha(2))
+	m.d.hintBase("org", other, FormatChunked, 0)
 	if rec.hintCount() != 3 {
 		t.Fatalf("hints for a second image = %d, want 3", rec.hintCount())
+	}
+	// A segment of holes names nothing.
+	m.d.hintBase("org", EmptyImage(4*BlockSize), FormatChunked, 0)
+	if rec.hintCount() != 3 {
+		t.Fatalf("hints for an image of holes = %d, want 3", rec.hintCount())
 	}
 	// Not format 2, no map, or a store without bundles: nothing, no panic.
 	m.d.hintBase("org", EmptyImage(4*BlockSize), 1, 0)

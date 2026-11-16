@@ -59,7 +59,9 @@ func (d *Daemon) hintBase(org string, base *ImageMap, format int, blk int64) {
 		if !ok {
 			return
 		}
-		g = rb.HintImage(org, len(shas), func(i int) [32]byte { return shas[i] }) + 1
+		if len(shas) > 0 { // a segment of holes names nothing
+			g = rb.HintImage(org, len(shas), func(i int) [32]byte { return shas[i] }) + 1
+		}
 		s.hint.Store(g)
 	}
 }

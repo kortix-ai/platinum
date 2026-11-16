@@ -425,7 +425,7 @@ func (ls *layerSet) readAt(ctx context.Context, br blockReader, p []byte, off in
 				clear(seg)
 				break
 			}
-			sha, err := ls.base.Get(ctx, blk)
+			sha, err := ls.base.getFor(ctx, blk)
 			if err != nil {
 				return err
 			}

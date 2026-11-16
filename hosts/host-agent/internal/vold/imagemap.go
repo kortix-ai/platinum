@@ -118,8 +118,17 @@ func (m *ImageMap) stored(ctx context.Context, i int, load bool) ([]Sha, bool, e
 		shas, ok := m.src.cache.peek(m.src.org, s.sha)
 		return shas, ok, nil
 	}
-	shas, err := m.src.cache.load(ctx, m.src.org, s.sha, s.n, m.src.fetch)
+	shas, _, err := m.src.cache.load(ctx, m.src.org, s.sha, s.n, m.src.fetch, false)
 	return shas, err == nil, err
+}
+
+// entryOf is entry j of a stored segment: a segment shorter than the image
+// names it for reads its tail as holes.
+func entryOf(shas []Sha, j int) Sha {
+	if j < len(shas) {
+		return shas[j]
+	}
+	return Sha{}
 }
 
 // Get returns block blk's sha, loading its segment if no mount of the host
@@ -137,13 +146,13 @@ func (m *ImageMap) Get(ctx context.Context, blk int64) (Sha, error) {
 		return Sha{}, nil
 	}
 	if h := s.held.Load(); h != nil {
-		return (*h)[j], nil
+		return entryOf(*h, j), nil
 	}
 	shas, _, err := m.stored(ctx, i, true)
 	if err != nil {
 		return Sha{}, err
 	}
-	return shas[j], nil
+	return entryOf(shas, j), nil
 }
 
 // Peek returns block blk's sha when it is known without a load: ok is false
@@ -161,13 +170,13 @@ func (m *ImageMap) Peek(blk int64) (Sha, bool) {
 		return Sha{}, true
 	}
 	if h := s.held.Load(); h != nil {
-		return (*h)[j], true
+		return entryOf(*h, j), true
 	}
 	shas, ok, _ := m.stored(nil, i, false)
 	if !ok {
 		return Sha{}, false
 	}
-	return shas[j], true
+	return entryOf(shas, j), true
 }
 
 // at is Peek for a block whose segment the caller holds (Pin, Own): a
@@ -239,17 +248,19 @@ func (m *ImageMap) pinSegs(ctx context.Context, segs []int) (*mapPins, error) {
 		} else if h := s.held.Load(); h != nil {
 			shas = *h
 		} else if s.sha != "" {
-			got, _, err := m.stored(ctx, i, true)
+			if m.src == nil {
+				return fmt.Errorf("vold: map segment %.12s has no source", s.sha)
+			}
+			// Pinned as the load starts: the cache cannot evict it between
+			// the load and the pin.
+			got, e, err := m.src.cache.load(ctx, m.src.org, s.sha, s.n, m.src.fetch, true)
 			if err != nil {
 				return err
 			}
 			shas = got
-			if e := m.src.cache.entry(m.src.org, s.sha); e != nil {
-				e.pins.Add(1)
-				mu.Lock()
-				p.held = append(p.held, e)
-				mu.Unlock()
-			}
+			mu.Lock()
+			p.held = append(p.held, e)
+			mu.Unlock()
 		}
 		mu.Lock()
 		p.segs[i] = shas
@@ -591,6 +602,14 @@ func (m *ImageMap) seal(d *ImageDesc, stored map[int]bool) {
 		}
 		s.sealed.Store(&h)
 	}
+	// d.NonZeroBlocks counts every segment as Describe found it: one still
+	// owned (its body not stored) counts its entries from now on.
+	for i := range m.segs {
+		s := &m.segs[i]
+		if p := s.own.Load(); p != nil && s.sealed.Load() == nil {
+			s.srcNZ = countNonZero(*p)
+		}
+	}
 	m.nonZero = d.NonZeroBlocks
 }
 
@@ -615,8 +634,19 @@ func (m *ImageMap) segmentShas(add func(sha string)) {
 // evicted segment is read again from its file under <DataDir>/maps.
 const segCacheBytes = 1 << 30
 
-// segFetchTimeout bounds one load of a segment, whoever waits for it.
+// segFetchTimeout bounds one try of a segment's fetch. A load tries again,
+// backing off, for as long as anyone waits for it, as a block fetch does: a
+// guest read waits on its own deadline (guestReadTimeout; none on a root
+// disk), never on the store's.
 const segFetchTimeout = 2 * time.Minute
+
+// segRetryMax caps the wait between a segment fetch's tries.
+const segRetryMax = 5 * time.Second
+
+// errSegCorrupt marks a segment that cannot be right whatever is tried
+// again: it does not hash to its name, does not decode, or overruns the
+// image.
+var errSegCorrupt = errors.New("vold: map segment corrupt")
 
 type segKey struct {
 	org string
@@ -630,6 +660,9 @@ type segEntry struct {
 	err  error
 	used atomic.Bool  // CLOCK reference bit
 	pins atomic.Int32 // callers holding it in memory (mapPins): never evicted
+	// waiters are the loads waiting for it to be filled: its fetch tries
+	// again while there are any.
+	waiters atomic.Int32
 }
 
 // segCache is the host's decoded map segments by (org, sha), shared by every
@@ -649,23 +682,6 @@ type segCache struct {
 }
 
 func newSegCache(budget int64) *segCache { return &segCache{budget: budget} }
-
-// entry is the loaded entry of a segment, or nil.
-func (c *segCache) entry(org, sha string) *segEntry {
-	v, ok := c.m.Load(segKey{org, sha})
-	if !ok {
-		return nil
-	}
-	e := v.(*segEntry)
-	select {
-	case <-e.done:
-		if e.err == nil {
-			return e
-		}
-	default:
-	}
-	return nil
-}
 
 func (c *segCache) peek(org, sha string) ([]Sha, bool) {
 	v, ok := c.m.Load(segKey{org, sha})
@@ -687,58 +703,81 @@ func (c *segCache) peek(org, sha string) ([]Sha, bool) {
 	return e.shas, true
 }
 
-// load returns segment sha's n entries, loading it with fetch if no caller
-// has. A failed load is forgotten, so the next caller tries again.
-func (c *segCache) load(ctx context.Context, org, sha string, n int, fetch func(context.Context, string) ([]byte, error)) ([]Sha, error) {
+// load returns segment sha's entries (at most n: a shorter segment's tail
+// reads as holes), loading it with fetch if no caller has. pin holds the
+// entry in memory from before the load (release with pins.Add(-1)). The
+// fetch tries again while anyone waits; a waiter returns on its own
+// context. A load that failed is forgotten, so the next caller starts again.
+func (c *segCache) load(ctx context.Context, org, sha string, n int, fetch func(context.Context, string) ([]byte, error), pin bool) ([]Sha, *segEntry, error) {
 	if ctx == nil {
-		return nil, errors.New("vold: segment load without a context")
+		return nil, nil, errors.New("vold: segment load without a context")
 	}
 	k := segKey{org, sha}
-	v, loaded := c.m.LoadOrStore(k, &segEntry{done: make(chan struct{})})
-	e := v.(*segEntry)
-	if !loaded {
-		// Detached from this caller: the next one waiting must not see its
-		// cancellation.
-		fctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), segFetchTimeout)
-		go func() {
-			defer cancel()
-			c.fill(fctx, k, e, fetch)
-		}()
+	for {
+		var e *segEntry
+		start := false
+		if v, ok := c.m.Load(k); ok {
+			e = v.(*segEntry)
+		} else {
+			v, loaded := c.m.LoadOrStore(k, &segEntry{done: make(chan struct{})})
+			e, start = v.(*segEntry), !loaded
+		}
+		if pin {
+			e.pins.Add(1)
+		}
+		unpin := func() {
+			if pin {
+				e.pins.Add(-1)
+			}
+		}
+		e.waiters.Add(1)
+		if start {
+			// Detached from this caller: the next one waiting must not see
+			// its cancellation.
+			go c.fill(context.WithoutCancel(ctx), k, e, fetch)
+		}
+		select {
+		case <-e.done:
+		case <-ctx.Done():
+		}
+		e.waiters.Add(-1)
+		select {
+		case <-e.done:
+		default:
+			unpin()
+			return nil, nil, ctx.Err()
+		}
+		if e.err != nil {
+			unpin()
+			if errors.Is(e.err, errSegCorrupt) || errors.Is(e.err, ErrStoreDisabled) || ctx.Err() != nil {
+				return nil, nil, e.err
+			}
+			// Its fetch stopped as its last waiter left, just as this one
+			// came: start again.
+			continue
+		}
+		if len(e.shas) > n {
+			unpin()
+			return nil, nil, fmt.Errorf("%w: %s holds %d blocks, the image names it for %d", errSegCorrupt, sha, len(e.shas), n)
+		}
+		e.used.Store(true)
+		return e.shas, e, nil
 	}
-	select {
-	case <-e.done:
-	case <-ctx.Done():
-		return nil, ctx.Err()
-	}
-	if e.err != nil {
-		return nil, e.err
-	}
-	if len(e.shas) != n {
-		return nil, fmt.Errorf("map segment %s holds %d blocks, the image names it for %d", sha, len(e.shas), n)
-	}
-	e.used.Store(true)
-	return e.shas, nil
 }
 
+// fill fetches e, trying again (backing off) while anyone waits for it.
 func (c *segCache) fill(ctx context.Context, k segKey, e *segEntry, fetch func(context.Context, string) ([]byte, error)) {
-	err := safely(func() error {
-		if fetch == nil {
-			return fmt.Errorf("vold: map segment %.12s cannot be loaded here", k.sha)
+	var err error
+	for try := 0; ; try++ {
+		err = safely(func() error { return c.fetchOnce(ctx, k, e, fetch) })
+		if err == nil || errors.Is(err, errSegCorrupt) || errors.Is(err, ErrStoreDisabled) || e.waiters.Load() == 0 {
+			break
 		}
-		body, err := fetch(ctx, k.sha)
-		if err != nil {
-			return err
+		time.Sleep(min(250*time.Millisecond<<min(try, 5), segRetryMax))
+		if e.waiters.Load() == 0 {
+			break
 		}
-		if got := sum(body).String(); got != k.sha {
-			return fmt.Errorf("map segment %s hashes to %s", k.sha, got)
-		}
-		shas, err := DecodeSegment(body)
-		if err != nil {
-			return fmt.Errorf("segment %s: %w", k.sha, err)
-		}
-		e.shas = shas
-		return nil
-	})
+	}
 	if err != nil {
 		e.err = err
 		c.m.CompareAndDelete(k, e)
@@ -748,6 +787,28 @@ func (c *segCache) fill(ctx context.Context, k segKey, e *segEntry, fetch func(c
 	c.loads.Add(1)
 	close(e.done)
 	c.admit(k, int64(len(e.shas))*32)
+}
+
+// fetchOnce is one try of a segment's fetch.
+func (c *segCache) fetchOnce(ctx context.Context, k segKey, e *segEntry, fetch func(context.Context, string) ([]byte, error)) error {
+	if fetch == nil {
+		return fmt.Errorf("%w: %.12s cannot be loaded here", errSegCorrupt, k.sha)
+	}
+	ctx, cancel := context.WithTimeout(ctx, segFetchTimeout)
+	defer cancel()
+	body, err := fetch(ctx, k.sha)
+	if err != nil {
+		return err
+	}
+	if got := sum(body).String(); got != k.sha {
+		return fmt.Errorf("%w: %s hashes to %s", errSegCorrupt, k.sha, got)
+	}
+	shas, err := DecodeSegment(body)
+	if err != nil {
+		return fmt.Errorf("%w: %s: %v", errSegCorrupt, k.sha, err)
+	}
+	e.shas = shas
+	return nil
 }
 
 // put enters a segment this host encoded (a commit's), so that the next
@@ -818,18 +879,47 @@ func (c *segCache) resident() (n int, bytes int64) {
 	return len(c.ring), c.bytes
 }
 
-// resident is segment i's entries when they are in memory, without a load.
+// resident is segment i's entries when they are in memory, without a load
+// (nil for a segment of holes; a stored segment may be shorter than the
+// image names it for, its tail holes).
 func (m *ImageMap) resident(i int) ([]Sha, bool) {
 	s := &m.segs[i]
 	if p := s.own.Load(); p != nil {
 		return *p, true
 	}
 	if s.sha == "" {
-		return make([]Sha, segLenOf(m.NBlocks(), i)), true
+		return nil, true // all holes
 	}
 	if h := s.held.Load(); h != nil {
 		return *h, true
 	}
 	shas, ok, _ := m.stored(nil, i, false)
 	return shas, ok
+}
+
+type noSegLoadKey struct{}
+
+// withoutSegLoads marks ctx as a caller that must not load a map segment (it
+// holds locks, and loading its segments first failed with err): a read
+// through it that needs one fails with err instead.
+func withoutSegLoads(ctx context.Context, err error) context.Context {
+	return context.WithValue(ctx, noSegLoadKey{}, err)
+}
+
+// getFor is Get for ctx: a segment not in memory fails a caller marked
+// withoutSegLoads instead of being loaded.
+func (m *ImageMap) getFor(ctx context.Context, blk int64) (Sha, error) {
+	if err, _ := ctx.Value(noSegLoadKey{}).(error); err != nil {
+		if s, ok := m.Peek(blk); ok {
+			return s, nil
+		}
+		return Sha{}, err
+	}
+	return m.Get(ctx, blk)
+}
+
+// holeSeg reports whether segment i is all holes, without a load.
+func (m *ImageMap) holeSeg(i int) bool {
+	s := &m.segs[i]
+	return s.sha == "" && s.own.Load() == nil
 }

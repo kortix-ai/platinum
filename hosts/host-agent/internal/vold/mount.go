@@ -913,12 +913,23 @@ func (m *Mount) lockBlocks(b0, b1 int64) func() {
 // write falls back to reading under the locks.
 func (m *Mount) writeAt(ctx context.Context, p []byte, off int64) error {
 	for try := 0; ; try++ {
-		pre := m.preReadEdges(ctx, p, off)
-		stale, err := m.writeAtWith(ctx, p, off, pre, try < edgeRereads)
+		stale, err := m.writeAtTry(ctx, p, off, try < edgeRereads)
 		if !stale {
 			return err
 		}
 	}
+}
+
+// writeAtTry is one try of writeAt. The base map segments of the partial
+// units are loaded first (pinEdges); if that fails, the write fails only if
+// it does read the base.
+func (m *Mount) writeAtTry(ctx context.Context, p []byte, off int64, retry bool) (bool, error) {
+	if pins := m.pinEdges(ctx, off, off+int64(len(p))); pins.err != nil {
+		ctx = withoutSegLoads(ctx, pins.err)
+	} else if pins.p != nil {
+		defer pins.p.release()
+	}
+	return m.writeAtWith(ctx, p, off, m.preReadEdges(ctx, p, off), retry)
 }
 
 // edgeRereads is how many times a write reads its partial units again,
@@ -1031,15 +1042,6 @@ func (m *Mount) preReadEdges(ctx context.Context, p []byte, off int64) *edgeRead
 // asked for that to be reported instead of read under the locks; nothing was
 // written.
 func (m *Mount) writeAtWith(ctx context.Context, p []byte, off int64, pre *edgeReads, retry bool) (stale bool, err error) {
-	if end := off + int64(len(p)); off%UnitSize != 0 || end%UnitSize != 0 {
-		// A partial unit may be completed from the base under the locks
-		// below: its map segments are loaded first, never under them.
-		pins, err := m.ls.Load().base.PinRange(ctx, off/BlockSize, (end-1)/BlockSize)
-		if err != nil {
-			return false, err
-		}
-		defer pins.release()
-	}
 	m.wmu.RLock()
 	defer m.wmu.RUnlock()
 	m.inflight.Add(1)
@@ -1124,6 +1126,44 @@ func (m *Mount) writeAtWith(ctx context.Context, p []byte, off int64, pre *edgeR
 	a.bm.bump(off/BlockSize, (end-1)/BlockSize)
 	m.markFlushDirty(off/BlockSize, (end-1)/BlockSize)
 	return false, nil
+}
+
+// edgePins are the base map segments a write's partial units may be
+// completed from, or why they could not be loaded.
+type edgePins struct {
+	p   *mapPins
+	err error
+}
+
+// pinEdges loads, before the write reads its partial units or takes its
+// locks, the base map segments of the partial units the active epoch does
+// not hold yet: those are completed from the base, possibly under the
+// locks, which must load nothing. A unit the epoch holds is never read below, whatever happens to
+// the epoch meanwhile (a switch freezes it above the base). The load waits
+// as a guest read does: on a root disk for as long as it takes, on any
+// other at most guestReadTimeout.
+func (m *Mount) pinEdges(ctx context.Context, off, end int64) edgePins {
+	us, n := partialEdges(off, end)
+	ls := m.ls.Load()
+	if n == 0 || ls == nil || ls.active == nil {
+		return edgePins{}
+	}
+	need := false
+	for i := 0; i < n; i++ {
+		if st := ls.active.bm.state(us[i]); st != unitWritten && st != unitZero {
+			need = true
+		}
+	}
+	if !need {
+		return edgePins{}
+	}
+	if !m.isRoot() {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, guestReadTimeout)
+		defer cancel()
+	}
+	p, err := ls.base.PinRange(ctx, us[0]/unitsPerBlock, us[n-1]/unitsPerBlock)
+	return edgePins{p, err}
 }
 
 var zeroUnit = make([]byte, UnitSize)

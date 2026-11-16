@@ -186,7 +186,9 @@ func TestImageMapFailedLoadIsRetried(t *testing.T) {
 	c := newSegCache(1 << 30)
 	m := lazyMap(desc, c, st)
 	st.fail.Store(true)
-	if _, err := m.Get(context.Background(), 0); err == nil {
+	short, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+	defer cancel()
+	if _, err := m.Get(short, 0); err == nil {
 		t.Fatal("a failed fetch read as a block")
 	}
 	st.fail.Store(false)
