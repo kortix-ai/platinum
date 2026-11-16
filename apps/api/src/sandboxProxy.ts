@@ -615,6 +615,18 @@ const HOP_BY_HOP = new Set([
   'te', 'trailer', 'transfer-encoding', 'upgrade',
 ]);
 
+// Not passed on by the WebSocket path: Host is set explicitly, and Bun's
+// WebSocket client writes the key and version itself. Extensions are the
+// client's offer to THIS hop: the CP terminates that socket and opens its own,
+// so a guest that accepted the client's permessage-deflate would compress
+// frames the upstream socket never negotiated.
+const WS_HANDSHAKE = new Set([
+  'host', 'content-length', 'sec-websocket-key', 'sec-websocket-version', 'sec-websocket-extensions', 'sec-websocket-accept',
+]);
+// The x-pt-* headers the host edge reads on an upgrade: header-borne preview
+// credentials. (x-daytona-preview-token has no prefix and passes as any header.)
+const WS_PREVIEW_CREDENTIALS = new Set(['x-pt-token', 'x-pt-preview-token']);
+
 /**
  * Shape stashed on the Bun WebSocket's `data` field for sandbox-proxy WS
  * tunnels. The server.ts websocket handler reads `kind` and dispatches:
@@ -757,26 +769,36 @@ export async function resolveSandboxWebSocketUpgrade(req: Request): Promise<
   // restarts alone). What flows over it is judged on the box (ptxp agent).
   if (!isPlumbing(req)) touchActivity(route.sbxId);
 
-  // Forward only the headers that influence WS routing / negotiation. Stripping
-  // by allowlist (vs HOP_BY_HOP denylist used on the HTTP path) keeps the
-  // upstream-WS handshake small and predictable — the host edge only needs
-  // Host/origin/cookie/protocol/x-forwarded-* to route + the x-pt-route hint
-  // pair to skip its own DB lookup. `sec-websocket-key`/`-version` are added
-  // by Bun's WebSocket client itself.
+  // Forward what the client sent, as the HTTP path does, minus what this hop
+  // makes itself. This was an allowlist (cookie, sec-websocket-protocol, origin,
+  // user-agent and the preview tokens) and the host edge had a matching one, so
+  // no other header the client sent on an upgrade ever reached the app:
+  // Authorization, an API key header, Accept-Language, a request id. An app that
+  // authenticates its socket by header (HTTP Basic in front of ttyd, a Jupyter
+  // kernel's `Authorization: token`, a server-side client's API key) refused
+  // every upgrade through a preview URL while its HTTP routes worked. Measured
+  // on Dev 2026-11-16 with an echo server behind a preview URL: all four arrived
+  // on a GET and none on the upgrade.
+  //
+  // Not forwarded: hop-by-hop headers, Host (set below), the handshake Bun's
+  // WebSocket client writes itself (WS_HANDSHAKE), and the platform's own x-pt-*
+  // headers except the preview credentials the edge's token gate reads
+  // (apps/edge/src/previewToken.ts). A header-borne token has to reach the edge,
+  // or a client that cannot put it in the URL gets `token-required`. The route
+  // hint is only ever the one this CP signs below.
   const fwd: Record<string, string> = {};
-  // x-pt-token / x-pt-preview-token (and the Daytona SDKs' x-daytona-preview-token)
-  // are preview credentials the edge's HMAC gate
-  // accepts (apps/edge/src/previewToken.ts) for callers that cannot put the
-  // token in the URL. They were missing from this allowlist, so a header-borne
-  // token authenticated over HTTP but was silently dropped on the WS path and
-  // the upgrade 404'd at the edge as `token-required`. Fail-closed, so it was a
-  // correctness gap rather than a hole — but it made `?t=` the only carrier that
-  // worked for WebSockets, which is precisely the case a browser cannot satisfy.
-  for (const h of ['cookie', 'sec-websocket-protocol', 'origin', 'user-agent', 'x-pt-token', 'x-pt-preview-token', 'x-daytona-preview-token']) {
-    // The platform's own session cookies never leave this hop (platformCookies.ts,
-    // C1 2026-10-22): the browser sends them to every *.platinum.dev preview.
-    const v = h === 'cookie' ? stripPlatformCookies(req.headers.get(h)) : req.headers.get(h);
-    if (v) fwd[h] = v;
+  for (const [k, v] of req.headers) {
+    const lk = k.toLowerCase();
+    if (HOP_BY_HOP.has(lk) || WS_HANDSHAKE.has(lk)) continue;
+    if (lk.startsWith('x-pt-') && !WS_PREVIEW_CREDENTIALS.has(lk)) continue;
+    if (lk === 'cookie') {
+      // The platform's own session cookies never leave this hop (platformCookies.ts,
+      // C1 2026-10-22): the browser sends them to every *.platinum.dev preview.
+      const kept = stripPlatformCookies(v);
+      if (kept !== null) fwd[lk] = kept;
+      continue;
+    }
+    fwd[lk] = v;
   }
   // App routes need an edge-parseable Host (see edgeHostForApp / the HTTP path);
   // the .apps. host would 404 'host-format' at the edge before the hint is read.

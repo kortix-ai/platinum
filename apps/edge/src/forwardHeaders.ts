@@ -89,25 +89,44 @@ export function buildForwardHeaders(
   return out;
 }
 
+// What a WebSocket upgrade does NOT pass on: the hop-by-hop headers (RFC 7230,
+// the set rawHttpForward.ts drops on the HTTP path), Host, and the handshake
+// Bun's WebSocket client writes itself. The extensions header is the client's
+// offer to THIS hop: the edge terminates that socket and opens its own, so a
+// guest that accepted the client's permessage-deflate would compress frames the
+// edge's upstream socket never agreed to.
+const WS_NOT_FORWARDED = new Set([
+  'connection', 'keep-alive', 'proxy-authenticate', 'proxy-authorization',
+  'te', 'trailer', 'transfer-encoding', 'upgrade', 'host', 'content-length',
+  'sec-websocket-key', 'sec-websocket-version', 'sec-websocket-extensions', 'sec-websocket-accept',
+]);
+
 /**
- * The WebSocket path can only carry a plain object, and historically carried a
- * SMALLER set of headers than the HTTP path — it never sent x-forwarded-proto at
- * all. Same contract, same source of truth.
+ * The WebSocket path's headers for the guest: the same contract as the HTTP
+ * path (everything the client sent, minus platform-internal headers and the
+ * platform session, plus x-forwarded-*), as the plain object the path carries.
+ *
+ * Until 2026-11-16 it was an allowlist of cookie, origin, user-agent and
+ * sec-websocket-protocol. An app that authenticates its socket by header
+ * (Authorization: Basic in front of ttyd, a Jupyter kernel's
+ * `Authorization: token`, an API key from a server-side client) refused every
+ * upgrade through a preview URL while its HTTP routes worked with the same
+ * headers. Measured on Dev: an echo server behind a preview URL got
+ * Authorization, a custom header, Accept-Language and X-Request-Id on a GET and
+ * none of them on the upgrade.
  */
-export function buildForwardHeadersWs(
-  incoming: Headers,
-  host: string,
-  clientIp: string,
-  carry: readonly string[] = ['cookie', 'sec-websocket-protocol', 'origin', 'user-agent'],
-): Record<string, string> {
+export function buildForwardHeadersWs(incoming: Headers, host: string, clientIp: string): Record<string, string> {
   const out: Record<string, string> = {};
-  for (const h of carry) {
-    // The default carry is a safe allowlist, but a caller could pass an internal
-    // header by name; never let one through regardless of the list.
-    if (isInternalEdgeHeader(h)) continue;
+  for (const [name, value] of incoming) {
+    const n = name.toLowerCase();
+    if (WS_NOT_FORWARDED.has(n) || isInternalEdgeHeader(n)) continue;
     // Same rule as the HTTP path: never hand a guest the platform session.
-    const v = h.toLowerCase() === 'cookie' ? stripPlatformCookies(incoming.get(h)) : incoming.get(h);
-    if (v) out[h] = v;
+    if (n === 'cookie') {
+      const kept = stripPlatformCookies(value);
+      if (kept !== null) out[n] = kept;
+      continue;
+    }
+    out[n] = value;
   }
   out['x-forwarded-for'] = clientIp;
   out['x-forwarded-host'] = host;
