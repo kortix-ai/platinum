@@ -14,7 +14,7 @@ import { setToken, deleteToken } from '../auth';
 import { setProfileSettings, resolveSettings } from '../config';
 import { makeClient } from '../client';
 import { CliError, type Ctx } from '../context';
-import { paint } from '../output';
+import { paint, termSafe } from '../output';
 import { cliAuthUrl, orgLabel, orgMatches } from '../login-org';
 
 function openBrowser(url: string): void {
@@ -98,7 +98,7 @@ export async function performLogin(ctx: Ctx, args: any) {
   await INTERNAL?.checkLogin(me);
   const credPath = setToken(profile, token);
   setProfileSettings(profile, { api_url: args['api-url'] as string | undefined });
-  note(ctx, paint.green('✓') + ` logged in as ${me?.user?.email ?? me?.userId} @ ${me?.activeOrg?.name ?? me?.orgId}`
+  note(ctx, paint.green('✓') + ` logged in as ${termSafe(me?.user?.email ?? me?.userId)} @ ${termSafe(me?.activeOrg?.name ?? me?.orgId)}`
     + paint.dim(`  (key in ${credPath})`));
   return me;
 }

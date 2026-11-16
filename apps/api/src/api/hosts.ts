@@ -3522,7 +3522,8 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // build op is maxAttempts=1. We retry them HERE, on the explicit host 'failed'
     // completion (the build process has already exited → a rerun can't race a live
     // rootfs writer), UNLESS the failure is deterministic (isTerminalBuildFailure:
-    // bad image ref / boot-test fail / EPERM / ENOSPC). This is DELIBERATELY decoupled
+    // bad image ref / boot-test fail / EPERM / ENOSPC) or the tenant's own step
+    // hung past the host's active-time ceiling. This is DELIBERATELY decoupled
     // from hostCommandPolicy.maxAttempts (kept at 1) so the reconciler's
     // visibility-timeout reaper can't re-enqueue a build that's merely PAUSED-for-boots
     // and STILL RUNNING → two builds racing one rootfs write.

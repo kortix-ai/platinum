@@ -7,7 +7,7 @@
 import {
   WORKER_STORAGE_PATH, verifyWorkerStorageSignature, parseWorkerStorageTarget, operationAllowed,
   forwardRequestHeaders, forwardResponseHeaders, isProtocolXml, scopeWorkerKey, scopeWorkerPrefix,
-  unscopeWorkerXml, scopeDeleteBody, workerRoot, awsEncode, apiKeyIsLive, userIsOrgMember, DELETE_BODY_MAX,
+  unscopeWorkerXml, scopeDeleteBody, workerRoot, awsEncode, apiKeyIsLive, DELETE_BODY_MAX,
   type WorkerStorageGrant,
 } from '../workerStorage';
 import { createHash } from 'node:crypto';
@@ -26,6 +26,7 @@ import { billingSinks, cellRuntimeEnabled, configLoaded, K } from '../config';
 import { debitScope, meterPrice, recordCharge } from '../meterCharge';
 import { shipKeys } from '../billingSettlementShip';
 import { db } from '../db/client';
+import { sql } from 'drizzle-orm';
 import { ulid } from 'ulid';
 
 const XML_RESPONSE_MAX = 8 << 20;
@@ -60,30 +61,36 @@ const denied = () => s3Error(403, 'AccessDenied', 'access denied');
 const keyLive = new Map<string, { live: boolean; at: number }>();
 let keyStatus: (id: string) => Promise<boolean> = apiKeyIsLive;
 export function _setKeyStatusForTests(fn: (id: string) => Promise<boolean>) { keyStatus = fn; keyLive.clear(); }
-// The same promise for a credential minted from a dashboard session (no API key):
-// it dies with the member's membership, within the same half minute.
 const memberLive = new Map<string, { live: boolean; at: number }>();
-let memberStatus: (orgId: string, userId: string) => Promise<boolean> = userIsOrgMember;
+let memberStatus: (orgId: string, userId: string) => Promise<boolean> = async (orgId, userId) => {
+  const rows = await db.execute(sql`
+    SELECT u.banned AS banned, u.ban_expires AS ban_expires
+      FROM bauth_member m JOIN bauth_user u ON u.id = m.user_id
+     WHERE m.organization_id = ${orgId} AND m.user_id = ${userId} LIMIT 1`) as any[];
+  const r = rows[0];
+  if (!r) return false;
+  return !(r.banned && (!r.ban_expires || new Date(r.ban_expires).getTime() > Date.now()));
+};
 export function _setMemberStatusForTests(fn: (orgId: string, userId: string) => Promise<boolean>) { memberStatus = fn; memberLive.clear(); }
+async function memberIsLive(orgId: string, userId: string): Promise<boolean> {
+  const k = `${orgId}:${userId}`;
+  const hit = memberLive.get(k);
+  if (hit && Date.now() - hit.at < 30_000) return hit.live;
+  const live = await memberStatus(orgId, userId).catch(() => false);
+  if (memberLive.size > 10_000) memberLive.clear();
+  memberLive.set(k, { live, at: Date.now() });
+  return live;
+}
 async function grantIsLive(g: WorkerStorageGrant): Promise<boolean> {
   if (await isOrgTombstoned(g.orgId)) return false;
   if (await getOrgSuspension(g.orgId)) return false;
   // The org lost Workers: a credential minted before that stops here, not at its expiry.
   if (!cellRuntimeEnabled(g.orgId)) return false;
-  if (!g.apiKeyId) {
-    // Minted from a dashboard session. It carries the user and no key, and it
-    // used to be accepted outright: a member removed from the org kept read,
-    // write and delete on the Worker folder until expiry (up to 12 h), and an
-    // overwritten deploy/current.json runs code in the fleet within 30 s.
-    // No user either is the platform admin token, which has no member row.
-    if (!g.userId) return true;
-    const k = `${g.orgId}\n${g.userId}`;
-    const seen = memberLive.get(k);
-    if (seen && Date.now() - seen.at < 30_000) return seen.live;
-    const member = await memberStatus(g.orgId, g.userId).catch(() => false);
-    memberLive.set(k, { live: member, at: Date.now() });
-    return member;
-  }
+  // Minted from a session: alive while that user is still an unbanned member
+  // of the org. It is stateless, so member removal and bans (which revoke
+  // keys and sessions) never reached it, and a removed member kept deploying
+  // into the org for up to the 12 h TTL (review 2026-11-16).
+  if (!g.apiKeyId) return g.userId ? memberIsLive(g.orgId, g.userId) : true;
   const hit = keyLive.get(g.apiKeyId);
   if (hit && Date.now() - hit.at < 30_000) return hit.live;
   const live = await keyStatus(g.apiKeyId).catch(() => false);

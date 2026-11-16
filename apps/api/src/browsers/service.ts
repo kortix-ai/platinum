@@ -35,7 +35,7 @@ const INTERRUPTED = 'browser creation was interrupted before Chromium was ready'
 export const DEFAULT_CDP_TTL_S = 3600;
 
 export class BrowserError extends Error {
-  constructor(public status: number, public code: string, message: string) { super(message); }
+  constructor(public status: number, public code: string, message: string, public retryAfterS?: number) { super(message); }
 }
 const notFound = () => new BrowserError(404, 'not_found', 'browser not found');
 const initFailed = (why: string) => new BrowserError(502, 'browser_init_failed', `browser failed to start: ${why}`);
@@ -102,11 +102,16 @@ async function steelTemplate() {
   return t ?? null;
 }
 
-async function readyTemplateId(): Promise<string> {
+// A building template is the normal first minutes after browsers are switched
+// on: the caller only waits. A missing one needs an operator, so only an admin
+// reads the template and the route that builds it.
+async function readyTemplateId(auth: AuthCtx): Promise<string> {
   const t = await steelTemplate();
   if (t?.state === 'ready') return t.id;
-  throw new BrowserError(503, 'browser_template_unavailable',
-    `the browser template ${STEEL_TEMPLATE} is ${t ? 'still building' : 'not built'}; an operator builds it with POST /v1/browsers/template`);
+  if (t) throw new BrowserError(503, 'browser_template_unavailable', 'Browsers are being set up. Try again in a minute.', 60);
+  throw new BrowserError(503, 'browser_template_unavailable', auth.role === 'admin'
+    ? `the browser template ${STEEL_TEMPLATE} is not built; build it with POST /v1/browsers/template`
+    : 'Browsers are not available yet. Ask your administrator to finish setting them up.');
 }
 
 /** The operator path: build the pinned global template through the real templates route (admin only, checked there too). */
@@ -217,7 +222,7 @@ export async function createBrowser(auth: AuthCtx, input: CreateInput, idemKey: 
   const replayed = await prior();
   if (replayed) return { status: 200, body: await replay(auth, replayed) };
 
-  const templateId = await readyTemplateId();
+  const templateId = await readyTemplateId(auth);
   const id = `brw_${ulid()}`;
   const inserted = await db.insert(browsers).values({
     id, orgId: auth.orgId, name: input.name ?? null, region: input.region ?? null,

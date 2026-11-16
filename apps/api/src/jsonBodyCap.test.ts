@@ -106,3 +106,27 @@ test('server.ts mounts the cap before the first /v1 route, and apiOnError answer
   const onErr = await Bun.file(new URL('./apiOnError.ts', import.meta.url)).text();
   expect(onErr).toContain("err?.name === 'JsonBodyTooLargeError'");
 });
+
+test('server.ts holds the compat planes (mounted outside /v1/*) to the cap before any of their routes', async () => {
+  const src = await Bun.file(new URL('./server.ts', import.meta.url)).text();
+  const mount = src.indexOf("for (const p of ['/api/e2b/*', '/api/daytona/*', '/sandbox/*', '/toolbox/*']) app.use(p, jsonBodyCap());");
+  expect(mount).toBeGreaterThan(0);
+  for (const r of [
+    "app.route('/api/e2b', e2bControlPlane)", "app.route('/api/daytona/sandbox', daytonaCompatRoute)",
+    "app.route('/api/daytona/toolbox', daytonaToolboxRoute)", "app.route('/sandbox', daytonaCompatRoute)", "app.route('/toolbox', daytonaToolboxRoute)",
+  ]) {
+    expect({ r, after: src.indexOf(r) > mount }).toEqual({ r, after: true });
+  }
+});
+
+test('a route that authenticates in its handler (no auth on the context, as compat) is held to the cap', async () => {
+  const { Hono } = await import('hono');
+  const app = new Hono();
+  app.use('/toolbox/*', jsonBodyCap(() => 64 * 1024));
+  app.post('/toolbox/:id/process/execute', async (c) => c.json({ got: await c.req.json().catch(() => ({})) }));
+  const big = JSON.stringify({ command: 'x'.repeat(70 * 1024) });
+  const r = await app.request('/toolbox/sbx_1/process/execute', { method: 'POST', headers: { 'content-type': 'application/json' }, body: big });
+  expect(await r.json()).toEqual({ got: {} });
+  const ok = await app.request('/toolbox/sbx_1/process/execute', { method: 'POST', headers: { 'content-type': 'application/json' }, body: '{"command":"ls"}' });
+  expect(await ok.json()).toEqual({ got: { command: 'ls' } });
+});

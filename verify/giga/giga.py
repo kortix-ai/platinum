@@ -47,6 +47,15 @@ def select(reg, a, target, required_ids=None):
             continue
         if a.check and c.id not in a.check.split(","):
             continue
+        # --exclude / --match take comma lists of id substrings, the way the bench routes checks that
+        # need lane org B (FEATURE_ORG_CHECKS): its light proof runs the suite on the main lane org
+        # with --exclude, then those checks on org B with --match. 2026-11-15: #3260's
+        # account.capacity_refusal_hides_hosts needs GPU access, which no prod org (and so not the main
+        # lane org) has, and failed every PR's light suite.
+        if getattr(a, "exclude", None) and any(k and k in c.id for k in a.exclude.split(",")):
+            continue
+        if getattr(a, "match", None) and not any(k and k in c.id for k in a.match.split(",")):
+            continue
         allowed = a.cost.split(",") if a.cost else list(target.allow)
         if c.cost not in allowed:
             continue
@@ -714,6 +723,8 @@ def main():
     r.add_argument("--only", choices=["correctness", "perf"])
     r.add_argument("--category")
     r.add_argument("--check")
+    r.add_argument("--exclude", help="comma list of id substrings: leave out every check whose id contains one")
+    r.add_argument("--match", help="comma list of id substrings: run only checks whose id contains one")
     r.add_argument("--feature", action="append", help="baseline plus feature IDs; repeatable or comma-separated; conflicts with --check")
     r.add_argument("--cost", help="comma list; default = what the target allows")
     r.add_argument("--parallel", type=int, default=4)

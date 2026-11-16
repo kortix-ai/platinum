@@ -1536,3 +1536,26 @@ test('a sandbox-scoped key binds and unbinds on its own sandbox only', async () 
   expect((await del(`/bindings/${otherBinding}`)).status).toBe(404);
   expect((await post('/bindings', { sandbox_id: 'sbx_A1', secret_id: id, env_name: 'K_IN' })).status).toBe(201);
 });
+
+test('a sandbox-scoped key never changes an org secret: create, PATCH, new version and delete are 403', async () => {
+  // Before: PATCH was not confined, so a key minted for sbx_A1 with secrets:write could add its own host to any
+  // org secret's allow-list, bind the secret to sbx_A1 and curl that host: the proxy injected the plaintext there.
+  reset();
+  as(OWNER_A);
+  const id = (await jsonOf(await post('/', { ...CREATE, name: 'scoped-patch' }))).id;
+  as({ ...USE_KEY_A, scopes: ['sandbox:sbx_A1', 'secrets:read', 'secrets:write', 'secrets:use'] });
+  const refused = [
+    await patch(`/${id}`, { allow: ['api.example.com', 'x.attacker.example'] }),
+    await post('/', { ...CREATE, name: 'scoped-new' }),
+    await post(`/${id}/versions`, { value: 'rotated-by-a-confined-key' }),
+    await del(`/${id}`),
+  ];
+  for (const r of refused) {
+    expect(r.status).toBe(403);
+    expect((await jsonOf(r)).code).toBe('sandbox_out_of_scope');
+  }
+  // Its own sandbox's bindings still work, and an unconfined key still edits.
+  expect((await post('/bindings', { sandbox_id: 'sbx_A1', secret_id: id, env_name: 'K_IN' })).status).toBe(201);
+  as(USE_KEY_A);
+  expect((await patch(`/${id}`, { description: 'unconfined edit' })).status).toBe(200);
+});

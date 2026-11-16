@@ -1,8 +1,8 @@
 # @platinum-dev/sdk
 
-Typed TypeScript client for [Platinum](https://github.com/kortix-ai/platinum) —
+Typed TypeScript client for [Platinum](https://platinum.dev) —
 hardware-isolated sandbox microVMs (one Cloud Hypervisor VM per sandbox, sub-second
-boots via a warm pool).
+boots via a warm pool). Docs: [platinum.dev/docs/sdk/typescript](https://platinum.dev/docs/sdk/typescript).
 
 ```sh
 npm install @platinum-dev/sdk     # or: bun add @platinum-dev/sdk
@@ -18,7 +18,6 @@ import { Platinum } from '@platinum-dev/sdk';
 
 const dn = new Platinum({
   token: process.env.PT_TOKEN,           // API key (pt_live_…) — mint in the dashboard
-  url:   process.env.PT_API_URL,         // e.g. https://api.platinum.dev
 });
 
 // Pick a template that exists on YOUR deployment first:
@@ -61,7 +60,7 @@ const sbx = await dn.sandboxes.create({ image }, { waitForRunning: true, waitTim
 | Option / env | Default | Meaning |
 |---|---|---|
 | `token` / `PT_TOKEN` | — (required) | API key `pt_live_…`, org-scoped bearer token |
-| `url` / `PT_API_URL` | `http://127.0.0.1:3000` | Control-plane URL |
+| `url` / `PT_API_URL` | `https://api.platinum.dev` | Control-plane URL (`PLATINUM_API_URL` also works) |
 | `timeoutMs` | `60000` | Per-request timeout (file transfer calls override per call) |
 | `fetch` | global fetch | Transport override (mocked tests) |
 
@@ -96,7 +95,10 @@ Subclasses: `ValidationError` (400) · `AuthenticationError` (401) · `Forbidden
 | Processes | `process.start({cmd, cwd, env, pty, timeoutMs})` · `process.list()` · `process.get(handle)` (reconnect) — then per handle: `logs({stdoutOffset})` · `stream()` (async iterator, resumes on drop) · `stdin` / `closeStdin` · `signal` · `kill` · `resize` · `wait` · `info` |
 | Files (vsock) | `files.read/write/delete/list/stat/mkdir/exists` · `find` (glob) · `grep` (content) · `replace` (bulk sed) · `watch` (async iterator of change events) |
 | Networking | `expose(port, {public, ttlSeconds})` · `unexpose` · `exposedUrl` · `revokeExposeToken` · `setEgressPolicy` · `addSshKeys` |
-| Observability | `metrics()` (live cpu/mem/disk) · `usage()` (billed usage) |
+| Observability | `metrics()` (live cpu/mem/disk) · `usage()` (billed usage) · `events({limit, before})` (failed starts, retries, disk pressure) |
+| Browsers | `browsers.create/list/get/pause/resume/delete` · `cdpUrl(id, {ttlSeconds, rotate})` — connect Playwright or Puppeteer to the `cdp_url` (a credential) |
+| Volumes | `volumes.create/get/list/open/delete` · per volume: `fork` · `tag`/`tags`/`untag` · `history` · `restore` · `diff` · `share` · `rename` |
+| Secrets | `secrets.create/list/get/update/rotate/delete/bind` — the egress proxy spends them for a sandbox; the sandbox never sees the value |
 | Platform | `templates.list/get/delete` · `Template` builder · `webhooks.*` (create/list/update/delete/test/deliveries/retryDelivery) · `regions.list` · `me()` · `health.check` |
 
 Watch for file changes:

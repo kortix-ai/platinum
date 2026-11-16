@@ -258,6 +258,32 @@ details > summary::-webkit-details-marker { display: none; }
 .dlg-pop  { animation: dlgPop .14s cubic-bezier(.16,1,.3,1); }
 @media (prefers-reduced-motion: reduce) { .dlg-fade, .dlg-pop { animation: none; } }
 
+/* Inline action error (components/inline-error.tsx). The row grows through a
+ * 0fr -> 1fr grid track so the container eases open instead of snapping; the
+ * line drops in on the nt-rise curve and leaves on the contentIn fade. The
+ * clip holds the line's own margins, so a closed row takes no space. */
+@keyframes ierr-open { from { grid-template-rows: 0fr; } }
+@keyframes ierr-in { from { opacity: 0; transform: translateY(-4px); } }
+.ierr {
+  display: grid; grid-template-rows: 1fr;
+  animation: ierr-open .3s cubic-bezier(.2, .7, .2, 1);
+  transition: grid-template-rows .18s ease-out, opacity .18s ease-out;
+}
+.ierr-clip { min-height: 0; overflow: hidden; }
+.ierr-clip > * { animation: ierr-in .3s cubic-bezier(.2, .7, .2, 1); transition: opacity .18s ease-out; }
+.ierr-out { grid-template-rows: 0fr; opacity: 0; }
+/* Dims only once a retry has been in flight 150ms: a quick refusal never flickers. */
+.ierr-stale { opacity: .55; transition: opacity .18s ease-out .15s; }
+
+/* A busy/idle button label pair in one grid cell (components/busy-label.tsx):
+ * the button keeps the longer label's width, so a swap moves nothing. */
+.busy-label { display: inline-grid; }
+.busy-label > span, .busy-label::after { grid-area: 1 / 1; text-align: center; }
+.busy-label::after { content: attr(data-alt); content: attr(data-alt) / ""; visibility: hidden; }
+@media (prefers-reduced-motion: reduce) {
+  .ierr, .ierr-clip > * { animation: none; transition: none; }
+}
+
 .btn-ghost {
   color: #a1a1aa; padding: .35rem .55rem; font-size: 12px;
   cursor: pointer; background: transparent; border: 0; transition: color .12s;
