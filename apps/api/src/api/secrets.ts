@@ -958,6 +958,21 @@ function denyRoutingEditWithoutUse(c: any, auth: AuthCtx): Response | null {
 // Routes
 // ---------------------------------------------------------------------------
 
+/**
+ * A key confined to sandboxes (`sandbox:<id>` scopes) never changes an org
+ * secret itself: create, PATCH (destinations, headers, echo policy), a new
+ * version, delete. Bind and unbind were confined to the key's own sandboxes
+ * (batch 7), but PATCH was not: a key minted `["sandbox:sbx_A",
+ * "secrets:write","secrets:use"]` could add its own host to any org secret's
+ * allow-list, bind it to sbx_A and curl that host, and the proxy injected the
+ * plaintext there (review 2026-11-16). Reads, and bind/unbind on its own
+ * sandboxes, are unchanged; unconfined sessions and keys are untouched.
+ */
+function denyIfSandboxConfined(c: any, auth: AuthCtx): Response | null {
+  if (scopedSandboxIds(auth.scopes).length === 0) return null;
+  return c.json({ error: 'a key confined to a sandbox cannot change org secrets', code: 'sandbox_out_of_scope' }, 403);
+}
+
 export const secretsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
 
   // Rule 1's transport half. Set on EVERY response including errors and the
@@ -1305,6 +1320,8 @@ export const secretsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const auth = c.get('auth');
     const deny = denyUnlessManager(c, auth);
     if (deny) return deny;
+    const confined = denyIfSandboxConfined(c, auth);
+    if (confined) return confined;
 
     const body = await jsonBody(c);
     const name = parseSecretName(body.name);
@@ -1422,6 +1439,8 @@ export const secretsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     if (!isSecretId(id)) return notFound(c);
     const deny = denyUnlessManager(c, auth);
     if (deny) return deny;
+    const confined = denyIfSandboxConfined(c, auth);
+    if (confined) return confined;
 
     const body = await jsonBody(c);
     if (touchesRouting(body)) {
@@ -1544,6 +1563,8 @@ export const secretsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     if (!isSecretId(id)) return notFound(c);
     const deny = denyUnlessManager(c, auth);
     if (deny) return deny;
+    const confined = denyIfSandboxConfined(c, auth);
+    if (confined) return confined;
 
     const body = await jsonBody(c);
     const value = parseSecretValue(body.value);
@@ -1588,6 +1609,8 @@ export const secretsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     if (!isSecretId(id)) return notFound(c);
     const deny = denyUnlessManager(c, auth);
     if (deny) return deny;
+    const confined = denyIfSandboxConfined(c, auth);
+    if (confined) return confined;
 
     // TWO DATABASES, IN THE ONLY SAFE ORDER. The bindings and the epoch are
     // REGIONAL; the secret and its ciphertext are GLOBAL (db/ownership.ts), so
