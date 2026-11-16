@@ -33,6 +33,7 @@ class _Deliveries(http.server.BaseHTTPRequestHandler):
     ahead = 1
     grow = 0
     reads = 0
+    newer_status = "success"
 
     def do_GET(self):
         path, _, query = self.path.partition("?")
@@ -44,8 +45,10 @@ class _Deliveries(http.server.BaseHTTPRequestHandler):
             ahead = _Deliveries.ahead + _Deliveries.grow * _Deliveries.reads
             _Deliveries.reads += 1
             ping = _Deliveries.after if time.time() >= _Deliveries.flip_at else _Deliveries.before
-            rows = ([{"id": f"whd_newer{i}", "status": "success", "attempt": 0} for i in range(ahead)]
+            rows = ([{"id": f"whd_newer{i}", "status": _Deliveries.newer_status, "attempt": 0} for i in range(ahead)]
                     + [{"id": "whd_ping", "event": "ping", **ping}, {"id": "whd_older", "status": "success", "attempt": 0}])
+            if q.get("status"):
+                rows = [r for r in rows if r.get("status") == q["status"][0]]
             page = rows[offset:offset + limit + 1]
             code, out = _Deliveries.status, {"rows": page[:limit], "has_more": len(page) > limit,
                                              "offset": offset, "limit": limit}
@@ -67,6 +70,7 @@ class WebhookPingWait(unittest.TestCase):
         self.addCleanup(self.srv.server_close)
         self.addCleanup(self.srv.shutdown)
         _Deliveries.status, _Deliveries.ahead, _Deliveries.grow, _Deliveries.reads = 200, 1, 0, 0
+        _Deliveries.newer_status = "success"
         self.ctx = core.Ctx(Target(name="lane", api=f"http://127.0.0.1:{self.srv.server_address[1]}",
                                    key="not-a-credential"), "test")
 
@@ -99,6 +103,17 @@ class WebhookPingWait(unittest.TestCase):
         with self.assertRaises(Fail) as e:
             acct.wait_ping_success(self.ctx, "wh_1", "whd_ping", timeout=0.3, step=0.1)
         self.assertIn(f"not in the newest {acct.DELIVERIES_SCAN_ROWS} deliveries", str(e.exception))
+
+    def test_a_status_filter_reaches_the_api_and_finds_the_row_pages_down(self):
+        # webhooks.failed_delivery_retried: its hook fails every org delete at fail/, so ?status=failed is crowded too.
+        _Deliveries.before = _Deliveries.after = {"status": "failed", "attempt": 0, "response_code": 500}
+        _Deliveries.ahead, _Deliveries.newer_status = 430, "failed"
+        row, first = acct.find_delivery(self.ctx, "wh_1", "whd_ping", status="failed")
+        self.assertEqual((row["id"], row["status"]), ("whd_ping", "failed"))
+        self.assertEqual({r["status"] for r in first["rows"]}, {"failed"})
+        self.assertNotIn("whd_ping", {r["id"] for r in first["rows"]}, "the row was pages down, not on the first page")
+        row, _ = acct.find_delivery(self.ctx, "wh_1", "whd_ping", status="success")
+        self.assertIsNone(row, "the filter reaches the API: a failed row is not listed under ?status=success")
 
     def test_the_page_matches_the_apis_limit(self):
         src = (EMITTER.parents[0] / "api/webhooks.ts").read_text()

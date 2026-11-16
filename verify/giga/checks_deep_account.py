@@ -220,9 +220,9 @@ DELIVERIES_PAGE_OVERLAP = 20
 DELIVERIES_SCAN_ROWS = 2000
 
 
-def find_delivery(ctx, wid, dlv):
-    """(row, first page) for delivery `dlv` of hook `wid`; row is None when it is not in the newest
-    DELIVERIES_SCAN_ROWS, or a string naming a failed read.
+def find_delivery(ctx, wid, dlv, status=None):
+    """(row, first page) for delivery `dlv` of hook `wid` (only rows in `status`, when given); row is None when it
+    is not in the newest DELIVERIES_SCAN_ROWS, or a string naming a failed read.
 
     Reads page after page, newest first, because a hook subscribed to sandbox events gets every event of the run's
     org, and the parallel checks all share that org. On 2026-11-16, heavy tier six wide, 41 sandbox lifecycle calls
@@ -232,7 +232,8 @@ def find_delivery(ctx, wid, dlv):
     the ping can move down between two reads but never up past a page already read."""
     first, off = None, 0
     while off < DELIVERIES_SCAN_ROWS:
-        c, b, _ = call(ctx, "GET", f"/v1/webhooks/{wid}/deliveries?limit={DELIVERIES_PAGE}&offset={off}", record=False)
+        q = f"limit={DELIVERIES_PAGE}&offset={off}" + (f"&status={status}" if status else "")
+        c, b, _ = call(ctx, "GET", f"/v1/webhooks/{wid}/deliveries?{q}", record=False)
         if c != 200 or not isinstance(b, dict):
             return f"GET deliveries {c}", first
         first = b if first is None else first
@@ -1114,16 +1115,19 @@ def webhooks_retry(ctx):
         expect(code, t, 202, "POST test")
         dlv = t["delivery_id"]
 
+        # By id across pages (find_delivery): this hook gets every sandbox.deleted of the org the parallel checks
+        # share, each failing 500 at fail/, so under load the ping is soon below the newest 10 (or 50) rows.
         def row():
-            c, b, _ = call(ctx, "GET", f"/v1/webhooks/{wid}/deliveries?limit=10", record=False)
-            return next((r for r in (b or {}).get("rows", []) if r.get("id") == dlv), None) if c == 200 else None
+            r, _ = find_delivery(ctx, wid, dlv)
+            return r if isinstance(r, dict) else None
         failed = g.until(lambda: (lambda r: r if r and r.get("status") in ("failed", "dead_letter") else None)(row()), 30, 1,
                          "the delivery recorded as failed")
         if failed.get("response_code") != 500:
             raise Fail(f"failed delivery response_code {failed.get('response_code')!r}, wanted 500")
-        code, b, _ = call(ctx, "GET", f"/v1/webhooks/{wid}/deliveries?status=failed")
-        expect(code, b, 200, "GET deliveries ?status=failed")
-        if not any(r.get("id") == dlv for r in b.get("rows", [])):
+        listed, _ = find_delivery(ctx, wid, dlv, status="failed")
+        if isinstance(listed, str):
+            raise Fail(f"GET deliveries ?status=failed: {listed}")
+        if listed is None:
             raise Fail("?status=failed does not list the failed delivery")
         if not [r for r in rcv.records() if r["path"].startswith(f"/fail/{tag}")]:
             raise Fail("the receiver never saw the first (failing) attempt")
@@ -1135,7 +1139,9 @@ def webhooks_retry(ctx):
         expect(code, r, 200, "POST deliveries/{id}/retry")
         if r.get("status") != "failed" or not r.get("next_retry_at"):
             raise Fail(f"retry response: {show(r)}")
-        got = g.until(lambda: [x for x in rcv.records() if x["path"].startswith(f"/fixed/{tag}")], 90, 2,
+        # This delivery by its id: the org's other deletes reach fixed/ too, first-hand and from the retry loop.
+        got = g.until(lambda: [x for x in rcv.records() if x["path"].startswith(f"/fixed/{tag}")
+                               and x["h"].get("x-pt-delivery-id") == dlv], 90, 2,
                       "the retried delivery at the fixed URL")
         ctx.time("manual_retry_redelivery", (got[0]["t"] - t0) * 1000)
         if not sig_ok(got[0], secret):
