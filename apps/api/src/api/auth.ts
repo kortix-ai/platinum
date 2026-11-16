@@ -319,7 +319,10 @@ export const authRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const auth = c.get('auth');
     // user-scoped sessions only — an API key has no single "owner" to attach a
     // face to, and we don't want a leaked key able to rewrite a human's avatar.
+    // The check was only `userId`, which every user-minted key and OAuth token
+    // passes; a session is what this comment meant (review 2026-11-16).
     if (!auth.userId) return c.json({ error: 'user-scoped tokens only' }, 403);
+    if (!auth.sessionId) return c.json({ error: 'session-scoped tokens only', code: 'session_required' }, 403);
     const parsed = z.object({
       // data:image/<png|jpeg|webp|gif>;base64,<payload> — nothing else. We
       // deliberately DON'T accept arbitrary remote URLs: a user-supplied
@@ -438,6 +441,7 @@ export const authRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
   })
 
   .post('/orgs', async (c) => {
+    { const no = refuseOAuth(c as any, 'creating an organization'); if (no) return no; }
     const auth = c.get('auth');
     if (!auth.userId) return c.json({ error: 'user-scoped tokens only' }, 403);
     const body = z.object({ name: z.string().min(2).max(80) }).parse(await c.req.json());
@@ -773,6 +777,9 @@ export const authRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
   .post('/orgs/leave', async (c) => {
     const auth = c.get('auth');
     if (!auth.userId) return c.json({ error: 'user-scoped tokens only' }, 403);
+    // A person leaves an org, not a CI key or an OAuth client acting for them
+    // (leaving also revokes every key they minted there). Prod: never by key.
+    if (!auth.sessionId) return c.json({ error: 'session-scoped tokens only', code: 'session_required' }, 403);
     const me = auth.userId;
     const [m] = await db.select().from(bauthMember).where(and(
       eq(bauthMember.organizationId, auth.orgId), eq(bauthMember.userId, me),
@@ -964,6 +971,7 @@ export const authRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
   })
 
   .delete('/orgs/invites/:id', async (c) => {
+    { const no = refuseOAuth(c as any, 'revoking an invite'); if (no) return no; }
     const auth = c.get('auth');
     if (auth.orgRole !== 'owner' && auth.orgRole !== 'admin') return c.json({ error: 'owner/admin only' }, 403);
     const deleted = await dbGlobal.delete(bauthInvitation).where(and(
@@ -1125,6 +1133,8 @@ export const authRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
   .post('/orgs/invites/accept', async (c) => {
     const auth = c.get('auth');
     if (!auth.userId) return c.json({ error: 'user-scoped tokens only' }, 403);
+    // Joining an org is the person's decision, made signed in (prod: never by key).
+    if (!auth.sessionId) return c.json({ error: 'session-scoped tokens only', code: 'session_required' }, 403);
     const body = z.object({ code: z.string().min(1) }).parse(await c.req.json());
     const code = body.code.trim();
     const [inv] = await db.select().from(bauthInvitation).where(eq(bauthInvitation.id, code)).limit(1);
@@ -1238,6 +1248,7 @@ export const authRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
   .post('/orgs/invites/:id/decline', async (c) => {
     const auth = c.get('auth');
     if (!auth.userId) return c.json({ error: 'user-scoped tokens only' }, 403);
+    if (!auth.sessionId) return c.json({ error: 'session-scoped tokens only', code: 'session_required' }, 403);
     const id = c.req.param('id');
     const [inv] = await db.select().from(bauthInvitation).where(eq(bauthInvitation.id, id)).limit(1);
     if (!inv) return c.json({ error: 'invite not found' }, 404);
