@@ -1638,11 +1638,16 @@ const takeLiftoff = () => {
 // `launching`: signed in, the dashboard is mounting underneath and this
 // screen is the overlay flying the liftoff (`cold`: back from OAuth, no form).
 // `?next=/ptxp/app`: where a page that sent the user here to sign in wants
-// them back. Same-origin paths only (`/x`, never `//host` or a URL).
+// them back. Same-origin paths only (`/x`, never `//host` or a URL), decided
+// by the URL parser the redirect itself uses: `/<TAB>/evil.example` passed a
+// prefix check, and location.replace strips tabs and newlines into
+// `//evil.example` (security review 2026-11-16).
 function safeNext() {
   try {
     const n = new URLSearchParams(window.location.search).get('next');
-    return n && n.startsWith('/') && !n.startsWith('//') && !n.startsWith('/\\') ? n : null;
+    if (!n || !n.startsWith('/')) return null;
+    const u = new URL(n, window.location.origin);
+    return u.origin === window.location.origin ? u.pathname + u.search + u.hash : null;
   } catch { return null; }
 }
 
