@@ -87,12 +87,14 @@ export const GUEST_CONTRACT = 5;
  *  Ubuntu images every command got a PATH with literal quotes that replaced
  *  the image's ENV PATH (infra/test/pt-init-image-environment.test.sh). And
  *  the build creates the image's WORKDIR in the rootfs, which a final
- *  `WORKDIR /app` with no later step left out (pt-image-workdir.test.sh).
+ *  `WORKDIR /app` with no later step left out (pt-image-workdir.test.sh). And
+ *  what the image ships in /tmp, hidden by pt-init's fresh /tmp mount, is
+ *  kept at build and copied in at boot (pt-image-tmp.test.sh).
  *  Guest fixes, but the bump waits: prod hosts get this script by a manual
  *  deploy-hosts dispatch, and a default template rebuilt for a new contract on
  *  a host still running the old script would bake the old pt-init under the
  *  new number, where nothing rebuilds it. Bump once prod hosts run it. */
-export const GUEST_CONTRACT_SCRIPT_SHA256 = '0ba354ba744e09e26631e0773b6bc438bc1ee0b7666fc6609867e7cfc1d5a944';
+export const GUEST_CONTRACT_SCRIPT_SHA256 = 'c7b1f83b686bd6f976fcf8a7a9061749c610a636a82b994c775e7dabc44f5717';
 
 /** The cache-key component a contract adds to an inline template's spec hash. */
 export function contractedSpecHash(specHash: string, contract: number): string {

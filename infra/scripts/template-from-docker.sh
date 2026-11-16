@@ -1014,8 +1014,20 @@ pt_tmp_sweep() {
 # mkfs 81 ms, loop mount 21 ms on a 10 GiB root, more on a larger one), so it
 # runs while the rest of boot does and is waited for just before invm-agent
 # starts -- the moment the sandbox can be reached at all (wait "$PT_TMP_PID").
-( pt_tmp_on_disk >/dev/null 2>&1 \
-  || mount -t tmpfs -o size=50%,mode=1777,nosuid,nodev tmpfs /tmp 2>/dev/null ) &
+#
+# What the image itself shipped in /tmp is hidden by that mount, so
+# template-from-docker.sh moves it to /var/lib/pt-image-tmp at build time and it
+# is copied into the fresh /tmp here, as Docker would show it. Only onto a fresh
+# mount, never into the rootfs's own /tmp directory.
+pt_tmp_seed=${PT_TMP_SEED:-/var/lib/pt-image-tmp}
+pt_tmp_seed() {
+  [ -d "$pt_tmp_seed" ] || return 0
+  awk '$2 == "/tmp" {f = 1} END {exit !f}' "${PT_TMP_MOUNTS:-/proc/mounts}" 2>/dev/null || return 0
+  cp -a "$pt_tmp_seed/." /tmp/ 2>/dev/null
+  chmod 1777 /tmp
+}
+( { pt_tmp_on_disk >/dev/null 2>&1 \
+  || mount -t tmpfs -o size=50%,mode=1777,nosuid,nodev tmpfs /tmp 2>/dev/null; }; pt_tmp_seed ) &
 PT_TMP_PID=$!
 ( while sleep 3600; do pt_tmp_sweep /tmp; done ) >/dev/null 2>&1 &
 # <<< pt-tmp
@@ -1657,6 +1669,25 @@ EOF
     chmod +x "$_pt_app"
     ;;
 esac
+
+# >>> pt-image-tmp
+# pt-init mounts a fresh /tmp at every boot (pt-tmp block), which hides whatever
+# the image itself put in /tmp. Docker shows it, and images rely on that (a
+# Terminal-Bench task copies its documents to /tmp at build; Harbor build,
+# 2026-11-16). Move it aside, in-root, so the mountpoint is empty and nothing is
+# stored twice; pt-init copies it into the fresh /tmp at boot. An image whose
+# /tmp is a symlink or empty is left alone.
+_pt_tmp_dir=$(_rfs_resolve /tmp 0) || _pt_tmp_dir=""
+if [ -n "$_pt_tmp_dir" ] && [ -d "$_pt_tmp_dir" ] && [ ! -L "$_pt_tmp_dir" ] \
+   && [ -n "$(ls -A "$_pt_tmp_dir" 2>/dev/null)" ]; then
+  if _pt_seed=$(rfs_d /var/lib/pt-image-tmp) && chmod 0700 "$_pt_seed" \
+     && find "$_pt_tmp_dir" -mindepth 1 -maxdepth 1 -exec mv -- {} "$_pt_seed"/ \; ; then
+    log "  image /tmp: $(ls -A "$_pt_seed" | wc -l) entries kept for every boot"
+  else
+    log "  WARN: could not keep the image's /tmp contents; the sandbox's /tmp starts empty"
+  fi
+fi
+# <<< pt-image-tmp
 
 # Build ext4.
 #
