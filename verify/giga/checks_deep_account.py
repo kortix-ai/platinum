@@ -929,7 +929,13 @@ def new_webhook(ctx, undo, url, events, secret=None, key=None):
     return wid, b, ms
 
 
-@check("webhooks.signed_complete_and_filtered", "webhooks", cost="heavy")
+# Serial (2026-11-16), with failed_delivery_retried: both wait up to 30 s for a delivery's outcome row to read
+# success, and in a parallel tier the other checks' load kept it from landing in time. Six wide, this one failed
+# 2 of 4 heavy tiers on the lane ("the ping delivery recorded as success not reached in 30s" with the receiver
+# holding the ping in 36 ms); four wide it never did. failed_delivery_retried failed the same way at six and
+# eight wide in a light A/B, and twice at four over days. What they test is signing, filtering and the retry
+# outcome, not delivery under the lane's load. Alone they take ~35 s and a few seconds.
+@check("webhooks.signed_complete_and_filtered", "webhooks", cost="heavy", serial=True)
 def webhooks_e2e(ctx):
     """A receiver (on the runner, or in a sandbox behind the edge) gets the ping and sandbox.created / state_updated(stopped) /
     deleted for a sandbox, each signed (HMAC over the raw body), in the documented
@@ -1039,7 +1045,7 @@ def webhooks_e2e(ctx):
             refusal(code, d, 404, f"{m} a deleted webhook", None)
 
 
-@check("webhooks.failed_delivery_retried", "webhooks")
+@check("webhooks.failed_delivery_retried", "webhooks", serial=True)  # serial: see signed_complete_and_filtered
 def webhooks_retry(ctx):
     """A hook whose endpoint answers 500 records the delivery failed (response_code 500);
     once the endpoint is fixed (PATCH url), a manual retry re-delivers it, signed, and the
