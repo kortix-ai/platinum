@@ -901,7 +901,7 @@ export const volumesRoute = new Hono<Env>()
     // What the plan adds under each mounted folder (overwrites counted in full).
     const release = await assertPlanFits(vol, plan);
     const r = await planUpload(vol, plan).catch((e) => { release(); throw e; });
-    holdPlan(r.upload_id, release, r.expires_at);
+    holdPlan(vol.id, r.upload_id, release, r.expires_at);
     await audit(c, 'volume.upload.plan', { resourceType: 'volume', resourceId: vol.id, metadata: { upload_id: r.upload_id, files: plan.files.length, missing: r.missing.length } });
     return c.json(r);
   }))
@@ -911,7 +911,7 @@ export const volumesRoute = new Hono<Env>()
   .delete('/:v/files/upload/:uploadId', wrap(async (c) => {
     const vol = await loadVolume(c);
     const r = await cancelUpload(vol, c.req.param('uploadId'));
-    releasePlan(c.req.param('uploadId'));
+    releasePlan(vol.id, c.req.param('uploadId'));
     await audit(c, 'volume.upload.cancel', { resourceType: 'volume', resourceId: vol.id, metadata: { upload_id: r.upload_id, staged_bytes: r.staged_bytes } });
     return c.json(r);
   }))
@@ -940,7 +940,7 @@ export const volumesRoute = new Hono<Env>()
     const vol = await loadVolume(c);
     const blocked = await volumeSpendGate(c);
     if (blocked) return blocked;
-    const r = await withVolumeWriteSlot(vol.id, () => commitUpload(vol, authorOf(auth), c.req.param('uploadId'))).finally(() => releasePlan(c.req.param('uploadId')));
+    const r = await withVolumeWriteSlot(vol.id, () => commitUpload(vol, authorOf(auth), c.req.param('uploadId'))).finally(() => releasePlan(vol.id, c.req.param('uploadId')));
     await audit(c, 'volume.upload.commit', { resourceType: 'volume', resourceId: vol.id, metadata: { upload_id: c.req.param('uploadId'), commit_id: r.commit_id, files: r.files } });
     return c.json({ ...withoutExtra(r), files: r.files });
   }))
