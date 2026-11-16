@@ -21,6 +21,7 @@ import { resolveSandboxTcpUpstream } from './sandboxProxy';
 import { reserveRequest } from './requestMeter';
 import { previewTokenSecret } from './hmac';
 import { signProxyClaim, signTcpClaim } from '../../edge/src/tcpTunnel';
+import { TCP_EXPOSURE_JSONPATH } from './tcpExpose';
 
 export type TcpBinding = { sbxId: string; port: number; publicPort: number };
 type Upstream = Awaited<ReturnType<typeof resolveSandboxTcpUpstream>>;
@@ -245,13 +246,11 @@ export function createTcpIngress(deps: TcpIngressDeps) {
 
 // ── the control plane's instance ─────────────────────────────────────────────
 
-/** The row-level test "this sandbox has at least one tcp exposure". It is the
- *  predicate of the partial index sandboxes_tcp_exposure_idx
- *  (migrations/2026-10-28-sandboxes-sweep-indexes.sql) and MUST stay
- *  byte-identical to it: the planner uses a partial index only when it can prove
- *  the query implies the index predicate. It is written into the query below as
- *  literal text, never a bind parameter, for the same reason. */
-export const TCP_EXPOSURE_JSONPATH = `'$.* ? (@.protocol == "tcp")'`;
+/** The partial index predicate (tcpExpose.ts, shared with the allocator). It
+ *  is written into the query below as literal text, never a bind parameter:
+ *  the planner uses a partial index only when it can prove the query implies
+ *  the index predicate. */
+export { TCP_EXPOSURE_JSONPATH };
 
 /** The tcp exposures this control plane serves: its region's, or all of them
  *  on a single-region deployment (PT_REGION unset). */
@@ -281,10 +280,10 @@ export async function listBindingsFromDb(): Promise<TcpBinding[]> {
        -- same rows returned. 'stopped' stays (wake-on-connect at the host edge).
        --
        -- SCOPE: the LISTENER scan only. The public_port ALLOCATOR
-       -- (tcpExpose.ts) runs the same shape but MUST keep archived rows — an
-       -- archived box's port stays reserved so unarchive gets it back — so it is
-       -- deliberately left unchanged. Dropping archived here cannot free a port:
-       -- the allocator, not this query, owns reservation.
+       -- (tcpExpose.ts) states the same index predicate but MUST keep archived
+       -- rows — an archived box's port stays reserved so unarchive gets it
+       -- back — so it has no state clause. Dropping archived here cannot free a
+       -- port: the allocator, not this query, owns reservation.
        AND s.state NOT IN ('archived', 'archiving')
        AND e.value->>'protocol' = 'tcp'
      ORDER BY s.created_at, s.id` as Array<{ sbx_id: string; region: string | null; port: string; public_port: number | null }>;
