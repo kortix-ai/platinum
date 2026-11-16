@@ -1,11 +1,11 @@
 // Account routes a person drives are session-only; two org routes refuse OAuth.
 //
-// PATCH /profile, POST /orgs/leave and invite accept/decline checked only
+// Invite accept/decline checked only
 // `auth.userId`, which every user-minted pt_live_ key and every OAuth token
-// carries: a CI key or an OAuth client could leave the org for its user (and
-// revoke all their keys), join an org or change their avatar. POST /orgs and
-// DELETE /orgs/invites/:id lacked the OAuth refusal their siblings have.
-// Prod (30 d): none of the four session-only routes was ever called by a key;
+// carries: a CI key or an OAuth client could join an org for its user.
+// POST /orgs, POST /orgs/leave, PATCH /profile and DELETE /orgs/invites/:id
+// lacked the OAuth refusal their siblings have (leave revokes all the user's
+// keys). Prod (30 d): accept/decline were never called by a key;
 // invite revokes by key (3) keep working. Review 2026-11-16.
 // Run: bun test src/api/auth.sessiononly.test.ts
 import { expect, mock, test } from 'bun:test';
@@ -35,14 +35,12 @@ const KEY = { orgId: 'org_s', userId: 'usr_s', role: 'org', orgRole: 'owner', ap
 const OAUTH = { ...KEY, apiKeyId: null, oauth: { clientId: 'cli_x' } };
 const json = (body: unknown) => ({ method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) });
 
-test('a key or an OAuth token cannot leave, accept, decline or change the profile', async () => {
+test('a key or an OAuth token cannot accept or decline an invite', async () => {
   for (const auth of [KEY, OAUTH]) {
     const a = appAs(auth);
     const calls: Array<[string, RequestInit]> = [
-      ['/orgs/leave', json({})],
       ['/orgs/invites/accept', json({ code: 'inv_code' })],
       ['/orgs/invites/inv_1/decline', json({})],
-      ['/profile', { ...json({ image: null }), method: 'PATCH' }],
     ];
     for (const [path, init] of calls) {
       const r = await a.request(path, init);
@@ -52,12 +50,14 @@ test('a key or an OAuth token cannot leave, accept, decline or change the profil
   }
 });
 
-test('an OAuth token cannot create an org or revoke an invite; a key still revokes', async () => {
+test('an OAuth token cannot create an org, leave one or revoke an invite; a key still revokes and leaves', async () => {
   const o = appAs(OAUTH);
-  for (const [path, init] of [['/orgs', json({ name: 'via oauth' })], ['/orgs/invites/inv_1', { method: 'DELETE' }]] as const) {
+  for (const [path, init] of [['/orgs', json({ name: 'via oauth' })], ['/orgs/leave', json({})], ['/orgs/invites/inv_1', { method: 'DELETE' }], ['/profile', { ...json({ image: null }), method: 'PATCH' }]] as const) {
     const r = await o.request(path, init as RequestInit);
     expect({ path, status: r.status, code: ((await r.json()) as any).code }).toEqual({ path, status: 403, code: 'oauth_forbidden' });
   }
   const k = await appAs(KEY).request('/orgs/invites/inv_1', { method: 'DELETE' });
   expect(k.status).not.toBe(403);
+  // A user's own key may leave (giga's last-owner check drives it that way).
+  expect(((await (await appAs(KEY).request('/orgs/leave', json({}))).json()) as any).code).not.toBe('oauth_forbidden');
 });

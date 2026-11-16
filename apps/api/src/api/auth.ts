@@ -319,10 +319,11 @@ export const authRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const auth = c.get('auth');
     // user-scoped sessions only — an API key has no single "owner" to attach a
     // face to, and we don't want a leaked key able to rewrite a human's avatar.
-    // The check was only `userId`, which every user-minted key and OAuth token
-    // passes; a session is what this comment meant (review 2026-11-16).
     if (!auth.userId) return c.json({ error: 'user-scoped tokens only' }, 403);
-    if (!auth.sessionId) return c.json({ error: 'session-scoped tokens only', code: 'session_required' }, 403);
+    // Not an OAuth client's to change (review 2026-11-16). A user-scoped key
+    // still may: giga's avatar round trip drives it that way, and only an
+    // uploaded data: image is accepted here.
+    { const no = refuseOAuth(c as any, 'changing the profile'); if (no) return no; }
     const parsed = z.object({
       // data:image/<png|jpeg|webp|gif>;base64,<payload> — nothing else. We
       // deliberately DON'T accept arbitrary remote URLs: a user-supplied
@@ -775,11 +776,11 @@ export const authRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
   // route is owner/admin-gated, and threading a self-exemption through a
   // privilege check is exactly how privilege checks acquire holes.
   .post('/orgs/leave', async (c) => {
+    // Not an OAuth client acting for its user: leaving also revokes every key
+    // the user minted there (review 2026-11-16). A user's own key still may.
+    { const no = refuseOAuth(c as any, 'leaving an organization'); if (no) return no; }
     const auth = c.get('auth');
     if (!auth.userId) return c.json({ error: 'user-scoped tokens only' }, 403);
-    // A person leaves an org, not a CI key or an OAuth client acting for them
-    // (leaving also revokes every key they minted there). Prod: never by key.
-    if (!auth.sessionId) return c.json({ error: 'session-scoped tokens only', code: 'session_required' }, 403);
     const me = auth.userId;
     const [m] = await db.select().from(bauthMember).where(and(
       eq(bauthMember.organizationId, auth.orgId), eq(bauthMember.userId, me),
