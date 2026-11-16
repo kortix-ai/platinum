@@ -20,9 +20,10 @@ echo "[boot] $(date -Is) starting"
 # Once a second, a log over CELLD_LOG_MAX_MB keeps its last CELLD_LOG_MAX_MB in
 # <name>.1 and starts again empty. The writers hold their files with O_APPEND
 # (`>>`), so a truncated file is written from its new end, not at the old
-# offset. Each log stays under twice the cap plus one second of writes. The
-# copy can fail on a full disk; the truncation still frees the space. The loop
-# ends with the boot supervisor, so a test run leaves nothing behind.
+# offset. A log stays under the cap plus one second of writes, its copy under
+# the cap plus 64 KiB. The copy can fail on a full disk; the truncation still
+# frees the space. The loop ends with the boot supervisor, so a test run leaves
+# nothing behind.
 LOG_MAX_MB="${CELLD_LOG_MAX_MB:-64}"
 cap_logs() {
   boot_pid=$1; max=$((LOG_MAX_MB * 1048576))
@@ -31,7 +32,9 @@ cap_logs() {
       [ -f "$f" ] || continue
       size=$(wc -c <"$f" 2>/dev/null | tr -d ' '); size=${size:-0}
       [ "$size" -gt "$max" ] || continue
-      dd if="$f" of="$f.1" bs=65536 skip=$(( (size - max) / 65536 )) 2>/dev/null || rm -f "$f.1"
+      # count bounds the copy: the writer keeps appending while dd reads, and
+      # an unbounded copy chased it (254 MiB kept at 64 on Dev, 2026-11-16).
+      dd if="$f" of="$f.1" bs=65536 skip=$(( (size - max) / 65536 )) count=$(( max / 65536 + 1 )) 2>/dev/null || rm -f "$f.1"
       : >"$f"
       echo "[boot] $(date -Is) $(basename "$f") passed ${LOG_MAX_MB} MiB: its last ${LOG_MAX_MB} MiB are in $(basename "$f").1"
     done
