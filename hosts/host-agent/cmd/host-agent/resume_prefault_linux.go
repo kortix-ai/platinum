@@ -47,11 +47,21 @@ func dataExtents(fd int, size int64) (exts []fileExtent, dataBytes int64) {
 // report holes (SEEK_DATA answers EINVAL); the caller then reads the whole file.
 // A file that is all hole (SEEK_DATA answers ENXIO at 0) reads nothing.
 func warmDataExtents(f *os.File, size int64) (read int64, ok bool) {
+	return warmDataExtentsAdvised(f, size, unix.Fadvise)
+}
+
+// Advice applies only to this warm's private file description. It neither
+// substitutes for synchronous reads nor changes which extents must be resident.
+// Unsupported advice leaves the original sendfile/ReadAt path intact.
+func warmDataExtentsAdvised(f *os.File, size int64, advise func(int, int64, int64, int) error) (read int64, ok bool) {
 	fd := int(f.Fd())
 	if _, err := unix.Seek(fd, 0, unix.SEEK_DATA); err != nil && err != unix.ENXIO {
 		return 0, false
 	}
 	exts, _ := dataExtents(fd, size)
+	if len(exts) > 0 {
+		_ = advise(fd, 0, size, unix.FADV_SEQUENTIAL)
+	}
 	// sendfile obtains the source's pages synchronously, but passes them to
 	// /dev/null inside the kernel instead of copying every data byte into a
 	// userspace buffer. Keep this descriptor local to the warm: no shared file
