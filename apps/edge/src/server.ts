@@ -16,7 +16,7 @@ import { gatePreviewRequest } from './previewGate';
 import { makeWsProxyHandlers, prepareWsProxy, type PreparedWsProxy } from './wsProxy';
 import { forwardWithWakeRetry } from './wakeRetry';
 import { initObservability, captureException, flushSentry } from './observability';
-import { forwardViaRawSocket, suspendServerIdleTimeout, EDGE_RESPONSE_HEAD_TIMEOUT_MS, EDGE_DRAIN_IDLE_TIMEOUT_S } from './rawHttpForward';
+import { forwardViaRawSocket, suspendServerIdleTimeout, EDGE_RESPONSE_HEAD_TIMEOUT_MS, EDGE_RESPONSE_IDLE_MS, EDGE_DRAIN_IDLE_TIMEOUT_S } from './rawHttpForward';
 import { assertSupportedBunRuntime } from './bunRuntime';
 import { isTcpTunnelRequest, isTcpExposure, makeTcpClaimVerifier, prepareTcpTunnel, trustedProxyV1Line, TCP_CLAIM_MAX_AGE_MS } from './tcpTunnel';
 import { isGuestUpstream } from './upstreamPin';
@@ -600,7 +600,7 @@ const server = Bun.serve<WSData>({
         body:      ['GET', 'HEAD'].includes(req.method) ? null : (req.body ?? null),
         signal:    req.signal,
         sandboxKey: parsed.shortId,
-        idle:      { suspend: () => suspendServerIdleTimeout(srv, req), upstreamIdleMs: EDGE_IDLE_TIMEOUT_S * 1000 },
+        idle:      { suspend: () => suspendServerIdleTimeout(srv, req), upstreamIdleMs: EDGE_RESPONSE_IDLE_MS },
         headTimeoutMs: EDGE_RESPONSE_HEAD_TIMEOUT_MS,
       }), { justWoke, method: req.method, log: (l) => console.log(l) });
       const dur = (performance.now() - start).toFixed(1);

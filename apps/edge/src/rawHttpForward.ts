@@ -95,6 +95,16 @@ export const EDGE_DRAIN_IDLE_TIMEOUT_S = 255;
  * streaming response is never cut by this.
  */
 export const EDGE_RESPONSE_HEAD_TIMEOUT_MS = 100_000;
+/**
+ * How long a started response body may send nothing before the edge closes it
+ * (EdgeIdleControl.upstreamIdleMs in production). It was the server idle
+ * timer's 35 s. Measured on Dev 2026-11-16: a response that sent its headers
+ * and then nothing for 45, 70 or 110 s was cut at 35.06 s (curl exit 92). That
+ * is the shape of a reasoning model's stream before its first token, or of a
+ * job reporting only when done. 100 s, like the head: Cloudflare's limit
+ * between two reads from an origin.
+ */
+export const EDGE_RESPONSE_IDLE_MS = 100_000;
 export type EdgeIdleControl = {
   /** Returns the once-only restore: healthy drains stay long, failures are cut. */
   suspend: () => (failed: boolean) => void;

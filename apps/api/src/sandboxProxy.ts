@@ -2,7 +2,6 @@ import { reserveRequest } from './requestMeter';
 import type { RequestReservation } from './requestBuffer';
 import { createBackpressuredWriter } from './socketWrite';
 import { acquireProxyResponse, ProxyAdmissionRefused } from './proxyAdmission';
-import { SERVER_IDLE_TIMEOUT_S } from './limits';
 // Sandbox-traffic gateway. Translates a public preview-URL request into a
 // forwarded HTTP call to whichever sandbox host currently owns the sandbox.
 // The point of running this on the CP is so that:
@@ -914,6 +913,13 @@ export function proxySlowLine(sbxId: string, host: string, marks: { start: numbe
  * (infra/caddy/install-sbx-edge.sh, response_header_timeout) sits above this.
  */
 export const PROXY_RESPONSE_HEAD_TIMEOUT_S = 150;
+/**
+ * How long a started response body may send nothing before this hop closes it.
+ * It was SERVER_IDLE_TIMEOUT_S (60 s). The host edge now allows 100 s
+ * (EDGE_RESPONSE_IDLE_MS, apps/edge/src/rawHttpForward.ts); this outlasts it so
+ * the edge, which sees the guest, is the one that decides.
+ */
+export const PROXY_UPSTREAM_IDLE_MS = 110_000;
 
 export async function proxySandboxRequest(req: Request, signal?: AbortSignal, suspendIdleTimeout?: () => (failed: boolean) => void, holdServerTimeout?: (seconds: number) => void): Promise<Response> {
   const marks: { start: number; route?: number; denial?: number; hint?: number; dial?: number; connected?: number; headers?: number } = { start: performance.now() };
@@ -1091,7 +1097,7 @@ export async function proxySandboxRequest(req: Request, signal?: AbortSignal, su
       requestBodyLength,
       onTransferSettled: releaseTransfer,
       signal,
-      idle: suspendIdleTimeout && { suspend: suspendIdleTimeout, upstreamIdleMs: SERVER_IDLE_TIMEOUT_S * 1000 },
+      idle: suspendIdleTimeout && { suspend: suspendIdleTimeout, upstreamIdleMs: PROXY_UPSTREAM_IDLE_MS },
       timing,
     });
     marks.headers = performance.now();

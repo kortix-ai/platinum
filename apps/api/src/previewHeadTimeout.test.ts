@@ -14,7 +14,7 @@
 import { expect, test } from 'bun:test';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { PROXY_RESPONSE_HEAD_TIMEOUT_S } from './sandboxProxy';
+import { PROXY_RESPONSE_HEAD_TIMEOUT_S, PROXY_UPSTREAM_IDLE_MS } from './sandboxProxy';
 import { bindServerRequest, setServerRequestTimeout, DRAIN_IDLE_TIMEOUT_S } from './responseStream';
 
 const ROOT = join(import.meta.dir, '..', '..', '..');
@@ -37,6 +37,18 @@ test('FENCE: each hop waits longer for a response head than the hop behind it', 
   // Bun's per-request timeout is capped at 255 s: a larger hold silently clamps.
   expect(PROXY_RESPONSE_HEAD_TIMEOUT_S).toBeLessThanOrEqual(DRAIN_IDLE_TIMEOUT_S);
   expect(Math.ceil(edgeHeadMs / 1000) + 10).toBeLessThanOrEqual(DRAIN_IDLE_TIMEOUT_S);
+});
+
+test('FENCE: a started body may be silent 100 s at the edge, and the CP waits longer than the edge', () => {
+  // Dev 2026-11-16: headers, then nothing for 45/70/110 s, was cut at 35.06 s
+  // (the edge's server idle timer). A reasoning model's stream looks like that.
+  const edgeIdleMs = num(read('apps/edge/src/rawHttpForward.ts'), /export const EDGE_RESPONSE_IDLE_MS = ([0-9_]+);/, 'the edge body idle limit');
+  expect(edgeIdleMs).toBe(100_000);
+  expect(PROXY_UPSTREAM_IDLE_MS, 'the CP must not close a body the edge still carries').toBeGreaterThan(edgeIdleMs);
+  expect(read('apps/edge/src/server.ts')).toContain('upstreamIdleMs: EDGE_RESPONSE_IDLE_MS');
+  expect(read('apps/api/src/sandboxProxy.ts')).toContain('upstreamIdleMs: PROXY_UPSTREAM_IDLE_MS');
+  // Body silence is checked against the server's drain hold (255 s), never past it.
+  expect(PROXY_UPSTREAM_IDLE_MS / 1000).toBeLessThan(DRAIN_IDLE_TIMEOUT_S);
 });
 
 test('FENCE: the CP holds its timer before it forwards, at every preview entry', () => {
