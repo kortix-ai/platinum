@@ -613,7 +613,7 @@ export async function resolveImageSpecToTemplate(
 
   if (existing) {
     if (existing.state === 'building') {
-      const ok = await waitForTemplateReady(existing.id, waitMs);
+      const ok = await waitForTemplateReady(existing.id, waitMs, auth);
       if (ok) return { templateId: existing.id, built: true, hash };
       throw new Error(`Template ${existing.id} did not reach ready within ${waitMs}ms`);
     }
@@ -646,7 +646,7 @@ async function buildInlineTemplate(
   const orgScope = auth.orgId;
   const waitFor = async (id: string) => {
     if (waitMs === 0) return { templateId: id, built: true, hash };
-    const ok = await waitForTemplateReady(id, waitMs);
+    const ok = await waitForTemplateReady(id, waitMs, auth);
     if (ok) return { templateId: id, built: true, hash };
     throw new Error(`Template ${id} did not reach ready within ${waitMs}ms`);
   };
@@ -733,15 +733,40 @@ async function buildInlineTemplate(
   return waitFor(tplId);
 }
 
-/** Local-DB poll until template reaches `ready` or `failed`. 500ms tick is
- *  fine here — builds take 30s+ so polling cost is negligible. */
-async function waitForTemplateReady(tplId: string, timeoutMs: number): Promise<boolean> {
+/** A failed build's error carries at most this much of the end of its log, so
+ *  the create's answer stays small however much the build printed. */
+export const INLINE_BUILD_LOG_TAIL_CHARS = 4000;
+
+/**
+ * The build a create waited for ended `failed`: the image did not build, and
+ * its log says why. A wait that ran out is not this; it stays a plain Error.
+ * buildLogs is the log's tail, or null when the caller does not own the
+ * template (build logs go only to the owning org, see ownsTemplate).
+ */
+export class InlineBuildFailedError extends Error {
+  constructor(readonly templateId: string, readonly buildLogs: string | null) {
+    super(`Template ${templateId} build failed`);
+    this.name = 'InlineBuildFailedError';
+  }
+}
+
+/** Local-DB poll until template reaches `ready` (true) or `failed` (throws
+ *  InlineBuildFailedError). false = the row is gone or the wait ran out. 500ms
+ *  tick is fine here — builds take 30s+ so polling cost is negligible. */
+async function waitForTemplateReady(tplId: string, timeoutMs: number, auth: AuthCtx): Promise<boolean> {
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
     const [row] = await db.select({ state: templates.state }).from(templates).where(eq(templates.id, tplId)).limit(1);
     if (!row) return false;
     if (row.state === 'ready') return true;
-    if (row.state === 'failed') return false;
+    if (row.state === 'failed') {
+      // Only the tail crosses the wire: a build log runs to tens of KiB.
+      const [failed] = await db.select({
+        orgId: templates.orgId,
+        tail: sqlExpr<string | null>`right(${templates.buildLogs}, ${INLINE_BUILD_LOG_TAIL_CHARS})`,
+      }).from(templates).where(eq(templates.id, tplId)).limit(1);
+      throw new InlineBuildFailedError(tplId, failed && ownsTemplate(auth, failed) ? failed.tail ?? '' : null);
+    }
     await Bun.sleep(500);
   }
   return false;

@@ -4103,7 +4103,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
           return c.json({ error: 'insufficient credits — add credits to create sandboxes', code: 'insufficient_credits' }, 402);
         }
       }
-      const { resolveImageSpecToTemplate } = await import('./templates');
+      const { resolveImageSpecToTemplate, InlineBuildFailedError } = await import('./templates');
       // A build that misses the cache (the first default create on a new
       // install, 66 s p50 / 146 s p90) sends nothing while it runs, and Bun's
       // 60 s idleTimeout closed the connection mid-build: the caller saw a
@@ -4116,7 +4116,14 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
         raw.template = templateId;
         platformTemplate = true;
       } catch (e) {
-        return c.json({ error: defaultedImage ? 'default template build failed' : 'inline-image build failed', detail: (e as Error).message }, 502);
+        const error = defaultedImage ? 'default template build failed' : 'inline-image build failed';
+        // The build ran and failed: answer with its log, under a status whose
+        // body reaches the caller (Cloudflare replaces a 502's body with its
+        // own page). Anything else (no build host, the wait ran out) is ours.
+        if (e instanceof InlineBuildFailedError) {
+          return c.json({ error, code: 'image_build_failed', template_id: e.templateId, build_logs: e.buildLogs }, 422);
+        }
+        return c.json({ error, detail: (e as Error).message }, 502);
       } finally {
         // Re-arms the held timeout from now, for the create that follows.
         restoreIdle(false);
