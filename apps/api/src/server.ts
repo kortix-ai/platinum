@@ -1702,6 +1702,23 @@ const BA_ORG_WRITE_ALLOW = new Set(['create', 'set-active', 'leave']);
 app.use('/api/auth/*', authBodyLimit);
 app.use('/api/auth/organization/*', async (c: any, next: any) => {
   const m = c.req.method;
+  // An invitation's id is its accept code, so the list of an org's invitations
+  // is for its owners and admins only (as GET /v1/auth/orgs/invites): to any
+  // member it handed out the code of a pending admin invite.
+  if ((m === 'GET' || m === 'HEAD') && new URL(c.req.url).pathname.endsWith('/organization/list-invitations')) {
+    try {
+      const a = await authenticateRequest(c.req.header('authorization'), c.req.header('cookie'), c.req.raw);
+      const orgId = c.req.query('organizationId') || a?.orgId;
+      if (a?.userId && orgId) {
+        const rows = (await sql`SELECT role FROM bauth_member WHERE organization_id = ${orgId} AND user_id = ${a.userId} LIMIT 1`) as any[];
+        const roles = String(rows[0]?.role ?? '').split(',').map((r) => r.trim());
+        if (rows[0] && !roles.includes('owner') && !roles.includes('admin')) {
+          return c.json({ error: 'owner/admin only', code: 'forbidden' }, 403);
+        }
+      }
+    } catch { /* better-auth answers for itself */ }
+    return next();
+  }
   if (m === 'GET' || m === 'HEAD') return next();
   const seg = new URL(c.req.url).pathname.split('/').filter(Boolean).pop() ?? '';
   if (BA_ORG_WRITE_ALLOW.has(seg)) return next();

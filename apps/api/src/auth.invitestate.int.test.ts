@@ -82,6 +82,48 @@ afterAll(async () => {
   await pg.end();
 });
 
+describe('an invite code is for the invited address, proven', () => {
+  // Before: any member listed every pending invite (its id is the accept code), and an account that had only
+  // REGISTERED the invited address (sign-up does not wait for verification) could accept it.
+  const get = (auth: Partial<AuthCtx>, path: string) => appAs(auth).request(`/v1/auth${path}`);
+
+  dbTest('a member cannot list the org\'s invites; an owner or admin can', async () => {
+    const o = await org();
+    const inviter = await user();
+    const inv = await invite(o, inviter.id);
+    const member = await get({ orgId: o, userId: inviter.id, orgRole: 'member' } as any, '/orgs/invites');
+    expect(member.status).toBe(403);
+    for (const orgRole of ['owner', 'admin']) {
+      const r = await get({ orgId: o, userId: inviter.id, orgRole } as any, '/orgs/invites');
+      expect(r.status).toBe(200);
+      expect(((await r.json()) as any[]).map((x) => x.id)).toContain(inv);
+    }
+  });
+
+  dbTest('an unverified account at the invited address cannot accept while mail is on; verified, it can', async () => {
+    const o = await org();
+    const inviter = await user();
+    const u = await user();
+    await pg`UPDATE bauth_user SET email_verified = false WHERE id = ${u.id}`;
+    const inv = await invite(o, inviter.id, { email: u.email });
+    const prev = process.env.RESEND_API_KEY;
+    process.env.RESEND_API_KEY = 're_test_not_used';
+    try {
+      const r = await post({ orgId: 'org_elsewhere', userId: u.id }, '/orgs/invites/accept', { code: inv });
+      expect(r.status).toBe(403);
+      expect(((await r.json()) as any).code).toBe('email_unverified');
+      expect(await memberRows(o, u.id)).toBe(0);
+      expect(await statusOf(inv)).toBe('pending');
+      await pg`UPDATE bauth_user SET email_verified = true WHERE id = ${u.id}`;
+      const ok = await post({ orgId: 'org_elsewhere', userId: u.id }, '/orgs/invites/accept', { code: inv });
+      expect(ok.status).toBe(200);
+      expect(await memberRows(o, u.id)).toBe(1);
+    } finally {
+      if (prev === undefined) delete process.env.RESEND_API_KEY; else process.env.RESEND_API_KEY = prev;
+    }
+  });
+});
+
 describe('accepting an invite is a guarded transition', () => {
   dbTest('ten concurrent accepts of one invite make ONE member and one success', async () => {
     const o = await org();

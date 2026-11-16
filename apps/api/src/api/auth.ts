@@ -842,8 +842,15 @@ export const authRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
 
   // All invites for the active org (pending AND accepted) so the dashboard can
   // render the "pending / past" list. Revoked ones are deleted, so they drop off.
+  //
+  // Owner/admin only, like revoke and edit below: an invitation's id IS its
+  // accept code, so listing them to any member let a member read a pending
+  // admin invite's code, sign up as the invited address (sign-up does not
+  // wait for verification) and accept it: an attacker-held admin account.
+  // The dashboard only asks for this list as an owner or admin.
   .get('/orgs/invites', async (c) => {
     const auth = c.get('auth');
+    if (auth.orgRole !== 'owner' && auth.orgRole !== 'admin') return c.json({ error: 'owner/admin only' }, 403);
     const rows = await db.select().from(bauthInvitation)
       .where(eq(bauthInvitation.organizationId, auth.orgId))
       .orderBy(desc(bauthInvitation.expiresAt));
@@ -1138,6 +1145,18 @@ export const authRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         code: 'invite_email_mismatch',
         invitedEmail: inv.email,
         currentEmail: u?.email ?? null,
+      }, 403);
+    }
+    // The match above binds the invite to an ADDRESS, which only means
+    // something once the account has proven it owns that address: sign-up
+    // hands out a session before verification, so anyone holding an invite
+    // code could register the invited address and accept it. Only when this
+    // deployment sends mail; otherwise nobody could ever verify.
+    if (!u.emailVerified && emailEnabled()) {
+      return c.json({
+        error: `Verify ${inv.email} first: open the link we emailed to that address, then accept this invite.`,
+        code: 'email_unverified',
+        invitedEmail: inv.email,
       }, 403);
     }
     // One transaction, two guards. The invite moves pending -> accepted only if

@@ -47,7 +47,7 @@ import {
 } from '../oauthRegisterLimit';
 import { brakeShed, spreadRetryAfterSeconds } from '../sheddingBrake';
 import { maybeEvaluateOrg, grantEmailMilestone } from '../tierUpgrade';
-import { sendEmail, appBaseUrl } from '../email/client';
+import { sendEmail, appBaseUrl, emailEnabled } from '../email/client';
 import { renderVerifyEmail } from '../email/templates/verify';
 import { renderResetPasswordEmail } from '../email/templates/reset';
 import { INVITE_EMAIL_UNVERIFIED, INVITE_TTL_MS, inviterEmailVerified, takeInviteSend } from '../invites';
@@ -1332,6 +1332,12 @@ export const auth = betterAuth({
       // only opens an invite link whose code matches /^inv_[A-Za-z0-9]+$/, and
       // a better-auth default id (32 random chars, no prefix) never would.
       invitationExpiresIn: INVITE_TTL_MS / 1000,
+      // Accepting (or rejecting) an invitation needs a verified address, as
+      // POST /v1/auth/orgs/invites/accept does: sign-up gives a session before
+      // verification, so the email match alone let whoever held an invite code
+      // register the invited address and take the seat. better-auth's default
+      // for our id scheme is false. Only when this deployment sends mail.
+      requireEmailVerificationOnInvitation: emailEnabled(),
       // metadata.system / .internal / .gpuEnabled / .postpaid carry platform authority
       // (see RESERVED_ORG_METADATA_KEYS above). Refuse them on any user-driven
       // org create/update. Defence in depth: metadata coming through these
