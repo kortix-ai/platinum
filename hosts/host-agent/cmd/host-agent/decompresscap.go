@@ -12,6 +12,7 @@ package main
 // the build or patch fails with a message saying so.
 
 import (
+	"archive/tar"
 	"compress/gzip"
 	"errors"
 	"fmt"
@@ -93,6 +94,17 @@ func gunzipCapped(dst io.Writer, src io.Reader, limit int64, what string) error 
 // extractContextCapped extracts the gzip tarball at tgz into dir with tar,
 // feeding it the gunzipped stream cut at limit (0 = no bound). run starts the
 // command and waits for it (the build path passes its low-priority runner).
+//
+// The stream reaches tar only through filterContextTar, which re-writes the
+// archive with regular files, directories and links and refuses anything else.
+// tar runs as root here, so before this a context could carry a DEVICE NODE:
+// tar mknod'ed it into the build dir and the agent then opened it as the
+// Dockerfile (resolveBuildPath accepts any non-symlink inside the context).
+// Reproduced on Dev 2026-11-16 with a char device 5:0 named Dockerfile:
+// "dockerfile heredoc: open /tmp/aec-ctx-…/ctx/Dockerfile: no such device or
+// address". As 1:5 (/dev/zero) the agent reads without end until it is
+// OOM-killed; as a block device it reads — and expandHeredocs may rewrite in
+// place — the host's disk or another tenant's volume device.
 func extractContextCapped(tgz, dir string, limit int64, run func(*exec.Cmd) ([]byte, error)) ([]byte, error) {
 	f, err := os.Open(tgz)
 	if err != nil {
@@ -105,11 +117,122 @@ func extractContextCapped(tgz, dir string, limit int64, run func(*exec.Cmd) ([]b
 	}
 	defer zr.Close()
 	cr := &cappedReader{r: zr, limit: limit}
+	pr, pw := io.Pipe()
+	filtered := make(chan error, 1)
+	go func() {
+		ferr := filterContextTar(pw, cr, limit)
+		pw.CloseWithError(ferr) // nil = clean EOF for tar
+		filtered <- ferr
+	}()
 	cmd := lowPrioBuildCommand("tar", "-x", "-f", "-", "-C", dir)
-	cmd.Stdin = cr
+	cmd.Stdin = pr
 	out, err := run(cmd)
-	if cr.exceeded {
+	pr.Close() // tar is gone: unblock a filter still writing to it
+	ferr := <-filtered
+	if cr.exceeded || errors.Is(ferr, errInflateLimit) {
 		return out, inflateLimitError("build context", limit)
 	}
-	return out, err
+	var ee *contextEntryError
+	if errors.As(ferr, &ee) {
+		return out, ee
+	}
+	if err != nil {
+		return out, err
+	}
+	if ferr != nil && !errors.Is(ferr, io.ErrClosedPipe) {
+		return out, fmt.Errorf("read build context: %w", ferr)
+	}
+	return out, nil
+}
+
+// contextEntryError names a build-context entry of a kind a context may not carry.
+type contextEntryError struct {
+	name string
+	kind string
+}
+
+func (e *contextEntryError) Error() string {
+	return fmt.Sprintf("build context entry %q is a %s: a context may hold only regular files, directories and links", e.name, e.kind)
+}
+
+func tarEntryKind(t byte) string {
+	switch t {
+	case tar.TypeChar:
+		return "character device"
+	case tar.TypeBlock:
+		return "block device"
+	case tar.TypeFifo:
+		return "named pipe"
+	default:
+		return fmt.Sprintf("tar entry of type %q", t)
+	}
+}
+
+// filterContextTar copies the tar stream src to dst entry by entry, keeping
+// regular files, directories, symlinks and hard links and refusing any other
+// kind (device nodes, FIFOs, unknown types) before tar ever sees it. Names,
+// link targets, modes, owners and mtimes pass through unchanged, so tar
+// extracts exactly what it did before; PAX records (xattrs, ACLs) and PAX
+// global headers are dropped, as tar without --xattrs already ignored the
+// former and the latter only ever carries metadata. A sparse entry is written out
+// whole, so the file bytes written are capped at limit too (0 = no bound).
+//
+// tar parses only what this wrote, never the tenant's bytes, so no difference
+// between Go's and GNU tar's header parsing can smuggle an entry past it.
+func filterContextTar(dst io.Writer, src io.Reader, limit int64) error {
+	tr := tar.NewReader(src)
+	tw := tar.NewWriter(dst)
+	var body int64
+	for {
+		hdr, err := tr.Next()
+		if err == io.EOF {
+			break
+		}
+		// An absolute or ".." name: pass it through and let tar apply its own
+		// rules (strip the "/", skip the member), exactly as before.
+		if err != nil && !(errors.Is(err, tar.ErrInsecurePath) && hdr != nil) {
+			return fmt.Errorf("read build context tar: %w", err)
+		}
+		typ := hdr.Typeflag
+		size := hdr.Size
+		switch typ {
+		case tar.TypeXGlobalHeader, 'V':
+			// A PAX global header (`git archive` writes one with the commit id)
+			// or a GNU volume label: metadata, never a file. Dropped.
+			continue
+		case tar.TypeReg, tar.TypeCont, tar.TypeGNUSparse:
+			typ = tar.TypeReg
+		case tar.TypeDir, tar.TypeSymlink, tar.TypeLink:
+			size = 0
+		default:
+			return &contextEntryError{name: hdr.Name, kind: tarEntryKind(hdr.Typeflag)}
+		}
+		if size < 0 {
+			return fmt.Errorf("build context entry %q has size %d", hdr.Name, size)
+		}
+		body += size
+		if limit > 0 && body > limit {
+			return errInflateLimit
+		}
+		if err := tw.WriteHeader(&tar.Header{
+			Typeflag: typ,
+			Name:     hdr.Name,
+			Linkname: hdr.Linkname,
+			Size:     size,
+			Mode:     hdr.Mode,
+			Uid:      hdr.Uid,
+			Gid:      hdr.Gid,
+			Uname:    hdr.Uname,
+			Gname:    hdr.Gname,
+			ModTime:  hdr.ModTime,
+		}); err != nil {
+			return fmt.Errorf("build context entry %q: %w", hdr.Name, err)
+		}
+		if size > 0 {
+			if _, err := io.CopyN(tw, tr, size); err != nil {
+				return fmt.Errorf("build context entry %q: %w", hdr.Name, err)
+			}
+		}
+	}
+	return tw.Close()
 }
