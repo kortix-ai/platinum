@@ -274,7 +274,7 @@ curl -sS -X POST "$PT_API_URL/v1/sandboxes/$SBX/clone" \
   -d "{\"snapshot_id\":\"$SNAP\"}" | jq -r .id
 ```
 
-A snapshot holds the disk only, so the copy cold-boots. Processes and memory do not carry over. `/tmp` is memory-backed, so its files do not carry over either. Keep files you need under `/workspace`. A snapshot stays until you delete it, and it bills while it exists. `sbx.fork()` takes a snapshot and clones it in one call.
+A snapshot holds the disk only, so the copy cold-boots. Processes and memory do not carry over. `/tmp` starts empty on every cold boot, so its files do not carry over either. Keep files you need under `/workspace`. A snapshot stays until you delete it, and it bills while it exists. `sbx.fork()` takes a snapshot and clones it in one call.
 
 ### Mount a volume
 
