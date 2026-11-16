@@ -1144,10 +1144,12 @@ ln -sf /dev/pts/ptmx /dev/ptmx 2>/dev/null
 # Either way the result is appended to /etc/environment so PAM-style
 # loaders see it, and exported into pt-init's own env below so the
 # entrypoint inherits it on exec.
+_pt_env_seeded=
 if [ -f /etc/pt-env ]; then
   # Already KEY=VALUE per line — copy as-is.
   : > /etc/environment
   cat /etc/pt-env > /etc/environment
+  _pt_env_seeded=1
 else
   for tok in $CMDLINE; do
     case "$tok" in
@@ -1159,6 +1161,7 @@ else
           IFS='&'
           for pair in $decoded; do echo "$pair" >> /etc/environment; done
           unset IFS
+          _pt_env_seeded=1
         fi
         ;;
     esac
@@ -1234,7 +1237,14 @@ _pt_export_env_file() {   # $1 = KEY=VALUE file; export each, no shell eval
 # the same key wins. This is why the entrypoint sees the image's declared PATH
 # (e.g. /home/kortix/.local/share/pnpm/bin) unless a create-time -e PATH was set.
 _pt_export_env_file /etc/pt-image-env
-_pt_export_env_file /etc/environment
+# /etc/environment holds create-time env only when one of the two sources above
+# wrote it this boot. Otherwise it is the image's own file, in pam_env syntax,
+# which Docker never applies to a container's env. Exported raw, Ubuntu's
+#     PATH="/usr/local/sbin:/usr/local/bin:...:/snap/bin"
+# put literal quotes into PATH (its first and last entries stopped resolving)
+# and replaced the image's own ENV PATH (an image's /opt/venv/bin vanished).
+# Seen 2026-11-16 by the Harbor integration build on Terminal-Bench images.
+[ -z "$_pt_env_seeded" ] || _pt_export_env_file /etc/environment
 
 # >>> pt-home
 # HOME: the kernel starts init with HOME=/, and an image rarely declares it;
