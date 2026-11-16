@@ -13,7 +13,7 @@ import { Hono } from 'hono';
 import type { Server } from 'bun';
 import { authBodyLimit } from './auth/bodyLimit';
 import { jsonBodyCap } from './jsonBodyCap';
-import { isPreviewCsrf, isPreviewTerminalHijack } from './auth/previewCsrf';
+import { isAdminCrossSiteRead, isPreviewCsrf, isPreviewTerminalHijack } from './auth/previewCsrf';
 import { PLANTED_SESSION_HEADER, logPlantedSessionCookies, plantedSessionCookies, plantedSessionExpiry, type PlantedSessionCookies } from './auth/plantedSessionCookie';
 import { db, dbControl, sql, preflightDB, sqlControl } from './db/client';
 import { applyWarmCap, seedWarmFromSnapshot, warmSnapshotPath, writeWarmSnapshot, WARM_SNAPSHOT_EVERY_MS } from './db/warmOnOpen';
@@ -69,7 +69,7 @@ import { tierAdminRoute } from './api/tierAdmin';
 import { PTXP_ADMIN_PATH, ptxpAdminRoute } from './api/ptxpAdmin';
 import { PTXP_LINK_PATH, ptxpAgentLinkCheck, ptxpAgentLinkRoute } from './api/ptxpAgentLink';
 import { paymentsAdminRoute } from './api/paymentsAdmin';
-import { makeAdminGate, adminAllowlistEnabled } from './adminGate';
+import { makeAdminGate, adminAllowlistEnabled, adminIpAllowed, adminIpGate } from './adminGate';
 import { providersRoute } from './api/providers';
 import { secretsRoute } from './api/secrets';
 import { inferenceRoute, refreshBoxModels } from './api/inference';
@@ -1646,6 +1646,9 @@ const authMiddleware = async (c: any, next: any) => {
   if (isPreviewCsrf(c.req.method, c.req.raw.headers)) {
     return c.json({ error: 'a sandbox preview cannot make changes with your session', code: 'sandbox_origin_forbidden' }, 403);
   }
+  if (isAdminCrossSiteRead(c.req.method, path, c.req.raw.headers)) {
+    return c.json({ error: 'the admin plane answers your session only from the admin panel', code: 'cross_site_forbidden' }, 403);
+  }
   const authHeader = c.req.header('authorization');
   const auth = await authenticateRequest(authHeader, c.req.header('cookie'), c.req.raw);
   if (!auth) {
@@ -1685,6 +1688,9 @@ const authMiddleware = async (c: any, next: any) => {
     console.warn(`[cache-confinement] ${cacheDenial}`);
     return c.json({ error: 'forbidden', code: 'cache_credential_confined' }, 403);
   }
+  // PT_ADMIN_IP_ALLOWLIST holds every admin-role request, not only
+  // /internal/admin/* (adminGate.ts adminIpAllowed); unset, nothing changes.
+  if (auth.role === 'admin' && !adminIpAllowed(c)) return c.text('forbidden', 403);
   c.set('auth', auth);
   await next();
 };
@@ -1773,6 +1779,9 @@ app.use('/api/auth/organization/*', async (c: any, next: any) => {
   }
   return next();
 });
+// better-auth's admin routes (set-role, set-user-password, impersonate-user,
+// ban-user …) check the admin role themselves; the address check is ours.
+app.use('/api/auth/admin/*', adminIpGate());
 app.all('/api/auth/*', async (c: any) => withAuthSlot('session', () => betterAuth.handler(c.req.raw)));
 
 // Remote MCP transport — authenticated with the same scoped bearer API keys as
@@ -2096,7 +2105,7 @@ app.use('/internal/*', async (c: any, next: any) => {
 // to keep host-agent calls from the sandbox hosts working.
 app.use('/internal/admin/*', makeAdminGate({ logHits: true }));
 if (adminAllowlistEnabled()) {
-  console.log('[admin-gate] IP allowlist active for /_admin/* + /internal/admin/* (PT_ADMIN_IP_ALLOWLIST set)');
+  console.log('[admin-gate] IP allowlist active for every admin-role request and /api/auth/admin/* (PT_ADMIN_IP_ALLOWLIST set)');
 } else {
   console.log('[admin-gate] IP allowlist NOT set (PT_ADMIN_IP_ALLOWLIST empty) — relying on role check only');
 }

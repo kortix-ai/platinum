@@ -1284,6 +1284,11 @@ export const authRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
   .post('/api-keys', async (c) => {
     { const no = refuseOAuth(c as any, 'minting an API key'); if (no) return no; }
     const auth = c.get('auth');
+    // An impersonation is a bounded look at a user's account, never a way to
+    // leave a lasting credential behind as them (review 2026-11-16).
+    if (auth.impersonatedBy) {
+      return c.json({ error: 'an impersonation session cannot mint API keys', code: 'impersonated_session' }, 403);
+    }
     const body = z.object({
       name:   z.string().min(1).max(120),
       scopes: z.array(z.string()).default(['*']),
