@@ -69,7 +69,7 @@ import { tierAdminRoute } from './api/tierAdmin';
 import { PTXP_ADMIN_PATH, ptxpAdminRoute } from './api/ptxpAdmin';
 import { PTXP_LINK_PATH, ptxpAgentLinkCheck, ptxpAgentLinkRoute } from './api/ptxpAgentLink';
 import { paymentsAdminRoute } from './api/paymentsAdmin';
-import { makeAdminGate, adminAllowlistEnabled, adminIpAllowed, adminIpGate } from './adminGate';
+import { makeAdminGate, adminAllowlistEnabled, adminIpAllowed, adminIpAllowedFor, adminIpGate } from './adminGate';
 import { providersRoute } from './api/providers';
 import { secretsRoute } from './api/secrets';
 import { inferenceRoute, refreshBoxModels } from './api/inference';
@@ -3755,6 +3755,11 @@ const server = Bun.serve(scopeServe({
       // only closed because host keys now carry a literal ['host:*']).
       if (hostConfinementDenial(auth, 'GET', url.pathname)) {
         return new Response('forbidden: host credentials cannot open a terminal', { status: 403 });
+      }
+      // PT_ADMIN_IP_ALLOWLIST: an admin opens any tenant's root shell here, and
+      // this branch never reaches authMiddleware's check (adminGate.ts).
+      if (auth.role === 'admin' && !adminIpAllowedFor(reqWithPeer.headers, url.pathname)) {
+        return new Response('forbidden', { status: 403 });
       }
       // Scope guard — this branch short-circuits BEFORE app.fetch(), so Hono's
       // /v1/* scope middleware never runs for the terminal route. Enforce it

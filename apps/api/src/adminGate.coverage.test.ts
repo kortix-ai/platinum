@@ -41,3 +41,14 @@ test('server.ts asks it for every admin-role request and fronts better-auth\'s a
   expect(gate).toBeGreaterThan(0);
   expect(gate).toBeLessThan(src.indexOf("app.all('/api/auth/*'"));
 });
+
+test('the paths that authenticate before Hono ask it too: the terminal WebSocket and the compat planes', async () => {
+  const { adminIpAllowedFor } = await import('./adminGate');
+  expect(adminIpAllowedFor(new Headers({ 'x-pt-peer-ip': '198.51.100.9' }), '/v1/sandboxes/sbx_x/terminal')).toBe(true);
+  expect(adminIpAllowedFor(new Headers({ 'x-pt-peer-ip': '203.0.113.9' }), '/v1/sandboxes/sbx_x/terminal')).toBe(false);
+  const src = await Bun.file(new URL('./server.ts', import.meta.url)).text();
+  const term = src.slice(src.indexOf("// WS upgrades for terminal"), src.indexOf("srv.upgrade(req, { data: { sandboxId"));
+  expect(term).toContain("auth.role === 'admin' && !adminIpAllowedFor(reqWithPeer.headers, url.pathname)");
+  const compat = await Bun.file(new URL('./compat/core/auth.ts', import.meta.url)).text();
+  expect(compat).toContain("auth?.role === 'admin' && !adminIpAllowedFor(req.headers, new URL(req.url).pathname)) return null;");
+});

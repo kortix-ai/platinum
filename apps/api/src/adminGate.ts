@@ -136,10 +136,22 @@ export function makeAdminGate(opts: { logHits: boolean }): MiddlewareHandler {
  * cache-node credentials are never role admin and are never held.
  */
 export function adminIpAllowed(c: Context): boolean {
+  return adminIpAllowedFor(c.req.raw.headers, c.req.path);
+}
+
+/**
+ * adminIpAllowed for the paths that authenticate before Hono: the terminal
+ * WebSocket branch and the compat planes (authenticateCompat). An admin
+ * credential there reaches every tenant's sandboxes (a root shell, exec), so
+ * an allowlist that skipped them did not hold the thing it exists for.
+ * `headers` must be the ingress copy carrying x-pt-peer-ip (server.ts).
+ */
+export function adminIpAllowedFor(headers: Headers, path: string): boolean {
   if (!ADMIN_RULES.length) return true;
-  const ip = extractClientIp(c);
+  const raw = clientIp(headers);
+  const ip = raw === 'unknown' ? '0.0.0.0' : raw;
   if (ipMatches(ip, ADMIN_RULES)) return true;
-  void logAdminHit(ip, c.req.path, false);
+  void logAdminHit(ip, path, false);
   return false;
 }
 
