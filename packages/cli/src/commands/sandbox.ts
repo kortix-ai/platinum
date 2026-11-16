@@ -2,7 +2,7 @@ import { defineCommand } from 'citty';
 import { readFileSync, writeFileSync, statSync } from 'node:fs';
 import { basename, join, posix } from 'node:path';
 import { Sandbox } from '@platinum-dev/sdk';
-import { GLOBAL_ARGS, handler, spinner, note, portSegment, resourceIdSegment, sdk, viaSdk } from '../util';
+import { GLOBAL_ARGS, handler, spinner, note, noFlag, portSegment, resourceIdSegment, sdk, viaSdk } from '../util';
 import { render, paint, type Column } from '../output';
 import { openUrl } from '../browser';
 import { CliError, type Ctx } from '../context';
@@ -1019,7 +1019,7 @@ const network = defineCommand({
     if (allowOut) body.allow_out = allowOut;
     if (denyOut) body.deny_out = denyOut;
     if (Object.keys(rules).length) body.rules = rules;
-    if (args['no-internet']) body.allow_internet_access = false;
+    if (noFlag(args, 'internet')) body.allow_internet_access = false;
     const residential = residentialFlag(args);
     if (residential !== undefined) body.residential_proxy = residential;
     render(await ctx.client.post(`/v1/sandboxes/${args.id}/network`, body), ctx.output);
