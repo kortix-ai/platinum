@@ -3460,6 +3460,8 @@ export interface operations {
                     "application/json": {
                         name: string;
                         deleted_objects: number;
+                        /** @description Unfinished multipart uploads in the folder, aborted. */
+                        aborted_uploads: number;
                     };
                 };
             };
