@@ -77,7 +77,11 @@ export const GUEST_CONTRACT = 5;
  *  guest kernel is kept again (only links planted where the copy writes are
  *  dropped), dnah-init is linked beside pt-init, and a vanished rootfs process
  *  no longer fails the build. The rootfs a well-formed image builds is main's. */
-export const GUEST_CONTRACT_SCRIPT_SHA256 = '665ba2b6d8a74f89d41c7e8351e7901383483fbbd8f6b8b00c373b3d3283a59e';
+/* 2026-11-16 (no GUEST_CONTRACT bump): rfs_w replaces a device node, FIFO or
+ *  socket the image left at a path the build writes, instead of opening it as
+ *  host root. Such an image used to hang or write into a host device; every
+ *  other image's rootfs is byte-identical. */
+export const GUEST_CONTRACT_SCRIPT_SHA256 = 'aeedbb6ed99a9fafa8143dc349a3cb0db0c335e6cef47285fec878a4b6c4b72d';
 
 /** The cache-key component a contract adds to an inline template's spec hash. */
 export function contractedSpecHash(specHash: string, contract: number): string {

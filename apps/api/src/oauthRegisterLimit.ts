@@ -206,6 +206,15 @@ export function oauthClientMetadataRefusal(body: unknown, declaredBytes?: number
     if (tooLong(s.software_statement, C.softwareStatementChars)) {
       return bad('software_statement', `software_statement must be at most ${C.softwareStatementChars} characters`);
     }
+    // Back-channel logout makes the control plane POST to this URL on every
+    // sign-out of a session the client holds a token for, inline, with a 5 s
+    // timeout. The library checks only how the URL is spelled (no DNS, no IP
+    // pin), so an ANONYMOUS registration could name a public host that resolves
+    // to a private address and time its own sign-outs to map internal ports.
+    // No client uses it (prod 2026-11-16: 0 of 137); clearing it stays allowed.
+    if (s.backchannel_logout_uri !== undefined && s.backchannel_logout_uri !== null && s.backchannel_logout_uri !== '') {
+      return bad('backchannel_logout_uri', 'backchannel_logout_uri is not supported');
+    }
   }
   return null;
 }

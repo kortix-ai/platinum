@@ -133,7 +133,7 @@ When a host is lost:
 
 | Operation | You get | Use when |
 |---|---|---|
-| [`stop` / `start`](sandboxes.md) | the same sandbox, memory and processes intact where possible | pause work, save compute |
+| [`stop` / `start`](sandboxes.md) | the same sandbox, its memory and running processes; `restore` says if only the disk came back | pause work, bill only the disk |
 | [`archive`](sandboxes.md#archive) | the same sandbox, restored on next `start` | stopped for days, keep it cheap |
 | `backup` → `restore-from-backup` | the same sandbox on a fresh host | host loss, disaster recovery |
 | `snapshot` → `restore` | the sandbox rolled back to a point in time | checkpoints, undo |

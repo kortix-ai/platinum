@@ -31,7 +31,10 @@ func secretMemAlloc(n int) ([]byte, error) {
 	if err != nil {
 		return nil, fmt.Errorf("mmap %d bytes: %w", n, err)
 	}
-	if err := unix.Mlock(b); err != nil {
+	// err, not a new err: the retry's verdict must reach the check below. A
+	// shadowed err there handed back unpinned memory with a nil error whenever
+	// the retry could not happen or failed too.
+	if err = unix.Mlock(b); err != nil {
 		var lim unix.Rlimit
 		if unix.Getrlimit(unix.RLIMIT_MEMLOCK, &lim) == nil && lim.Cur < uint64(n)*4 {
 			raised := unix.Rlimit{Cur: lim.Max, Max: lim.Max}

@@ -81,7 +81,7 @@ th {
   border-bottom: 1px solid #26262b;
 }
 .pt-light th {
-  color: #71717a;              /* zinc-500 */
+  color: #64646b;              /* the light ramp's zinc-600: 5.3:1 on the header (#71717a was 4.39:1) */
   background: #f4f4f5;         /* zinc-100 */
   border-bottom-color: #e4e4e7; /* zinc-200 */
 }
@@ -115,6 +115,18 @@ input:focus, select:focus, textarea:focus {
 .b-arch { color: #93c5fd; }
 .b-err  { color: #f87171; }
 .b-mut  { color: #71717a; }
+
+/* The signed-in dashboard in dark (html.pt-dash-dark, set by the SPA next to .pt-boot-light). Stock zinc-500
+ * (#71717b) is 4.1:1 on the #0a0a0c page and zinc-600 (#52525c) 2.6:1: together ~445 muted text runs (region,
+ * ids, "created … · never used", empty-state lines, section labels) failed WCAG AA on prod. Same move as the
+ * light ramp below: re-declare the two steps, keep their order, clamp both to AA, here also on a zinc-900 card.
+ * #8a8a93 is the grey the table header already uses. Their few border/bg uses (a selected option's border, a
+ * spinner track) get one step brighter. */
+html.pt-dash-dark {
+  --color-zinc-500: #8a8a93;
+  --color-zinc-600: #808089;
+}
+html.pt-dash-dark .b-mut { color: #8a8a93; }
 
 details > summary { cursor: pointer; list-style: none; }
 details > summary::-webkit-details-marker { display: none; }
