@@ -3112,10 +3112,13 @@ app.route('/internal/admin', paymentsAdminRoute);
 // on platinum.dev — Vercel, served from apps/web (Next.js). The control plane
 // serves the API + raw artifacts (openapi.json, /docs/*.md, og image) only.
 
-// Root → API manifest. (UI is on platinum.dev / Vercel, not the API host.)
+// Root → API manifest. (UI is on platinum.dev / Vercel, not the API host.) Developers and agents that curl the
+// API host read this first: until 2026-11-16 it claimed a "14 ms warm-start" no page publishes (the 14 ms figures
+// in this codebase are the database round trip; the site says 400 ms) and sent `docs` to the private GitHub repo,
+// a 404 for everyone outside the org. src/apiRootManifest.test.ts.
 app.get('/', (c) => c.json({
   name: 'Platinum',
-  description: 'Hardware-isolated sandboxes for AI agents — microVM per sandbox, 14 ms warm-start.',
+  description: 'Hardware-isolated sandboxes for AI agents — one microVM per sandbox.',
   version: '0.1',
   // This is the per-process manifest used by the CP deployment and host-roll
   // gates. It is deliberately non-secret and avoids treating a branch name or
@@ -3126,7 +3129,7 @@ app.get('/', (c) => c.json({
     automation: '/automation.md',
     metrics: '/metrics', sandboxes: '/v1/sandboxes', dashboard: 'https://platinum.dev/dashboard',
   },
-  docs: 'https://github.com/kortix-ai/platinum',
+  docs: 'https://platinum.dev/docs',
 }));
 
 // OpenAPI 3.1 spec — AUTO-GENERATED (100%, no hand-authoring) from the live Hono
