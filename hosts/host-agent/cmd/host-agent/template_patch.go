@@ -575,7 +575,14 @@ var debugfsSizeRe = regexp.MustCompile(`Size:\s+(\d+)`)
 // used to confirm the patch wrote the FULL file (debugfs script mode hides an
 // inner write failure behind a 0 exit code).
 func ext4FileSize(ext4Path, guestPath string) (int64, error) {
-	out, err := guestFS(ext4Path, "debugfs", "-R", "stat "+guestPath, ext4Path).readOnly().combinedOutput()
+	return ext4FileSizeWithin(ext4Path, guestPath, 0)
+}
+
+// ext4FileSizeWithin is ext4FileSize with a timeout (0: none).
+func ext4FileSizeWithin(ext4Path, guestPath string, timeout time.Duration) (int64, error) {
+	t := guestFS(ext4Path, "debugfs", "-R", "stat "+guestPath, ext4Path).readOnly()
+	t.Timeout = timeout
+	out, err := t.combinedOutput()
 	if err != nil {
 		return 0, fmt.Errorf("debugfs stat %s: %w: %s", guestPath, err, truncateBytes(out, 200))
 	}
