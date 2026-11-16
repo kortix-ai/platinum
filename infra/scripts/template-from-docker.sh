@@ -1549,6 +1549,16 @@ print(((d.get("Config",{}) or {}).get("WorkingDir","") or "").strip())' 2>/dev/n
   fi
   [ -n "$IMG_USER" ]    && log "  image USER: $IMG_USER (entrypoint drops privilege to it)"
   [ -n "$IMG_WORKDIR" ] && log "  image WORKDIR: $IMG_WORKDIR"
+  # >>> pt-image-workdir
+  # Docker gives a container its WORKDIR even when no layer created it, and a
+  # build host's buildah leaves a final `WORKDIR /app` with no later step out of
+  # the image: the sandbox had no /app (Harbor integration build, Terminal-Bench
+  # images built from their Dockerfiles, 2026-11-16). Create it in-root, so an
+  # image symlink cannot send it outside the rootfs.
+  if [ -n "$IMG_WORKDIR" ] && [ "$IMG_WORKDIR" != / ]; then
+    rfs_d "$IMG_WORKDIR" >/dev/null || log "  WARN: could not create the image WORKDIR $IMG_WORKDIR in the rootfs"
+  fi
+  # <<< pt-image-workdir
   # Bake the runtime user for pt-app to drop to. Absent file ⇒ run as root.
   if [ -n "$IMG_USER" ]; then
     printf '%s\n' "$IMG_USER" > "$(rfs_w /etc/pt-app-user)"
