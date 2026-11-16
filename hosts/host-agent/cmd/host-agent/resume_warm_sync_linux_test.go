@@ -76,6 +76,40 @@ func residentOf(t *testing.T, dir string) float64 {
 	return residentDataFraction(f, exts, data)
 }
 
+// plainReadResident reads the image's data with plain reads and returns how
+// much of it the page cache holds right after, counted over every page. It is
+// the control for a residency claim: a shared CI runner reclaims pages under
+// other jobs' pressure. On #3440 the warm test below read 0.06-0.40 in 3 of 4
+// full runs, and the sampled test once read 17%, each passing on re-run. A
+// warm is only judged against what a plain read keeps on that host at that
+// moment.
+func plainReadResident(t *testing.T, dir string) float64 {
+	t.Helper()
+	f, err := os.Open(filepath.Join(dir, "memory-ranges"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	fi, err := f.Stat()
+	if err != nil {
+		t.Fatal(err)
+	}
+	exts, data := dataExtents(int(f.Fd()), fi.Size())
+	buf := make([]byte, 8*mib)
+	for _, e := range exts {
+		for off := e.off; off < e.off+e.length; off += int64(len(buf)) {
+			n := int64(len(buf))
+			if rest := e.off + e.length - off; rest < n {
+				n = rest
+			}
+			if _, err := f.ReadAt(buf[:n], off); err != nil && err != io.EOF {
+				t.Fatal(err)
+			}
+		}
+	}
+	return residentDataFraction(f, exts, data)
+}
+
 func TestSyncWarmReadsAColdImageAndLeavesItResident(t *testing.T) {
 	dir, data := coldSparseImage(t)
 	read, before, skipped := warmStopSnapMemorySync("sbx_test", dir, 5*time.Second)
@@ -88,8 +122,22 @@ func TestSyncWarmReadsAColdImageAndLeavesItResident(t *testing.T) {
 	if read != data {
 		t.Fatalf("read %d bytes, want exactly the %d data bytes (holes must not be read)", read, data)
 	}
-	if after := residentOf(t, dir); after < 0.9 {
-		t.Fatalf("resident after the warm = %.2f, want >= 0.9", after)
+	// Pages the host reclaimed between the warm and this look are not the
+	// warm's fault: warm again from cold, up to twice, before judging, and then
+	// judge against a plain read of the same pages (plainReadResident).
+	after := residentOf(t, dir)
+	for i := 0; i < 2 && after < 0.9; i++ {
+		dropCache(t, filepath.Join(dir, "memory-ranges"))
+		warmStopSnapMemorySync("sbx_test", dir, 5*time.Second)
+		after = residentOf(t, dir)
+	}
+	if after < 0.9 {
+		dropCache(t, filepath.Join(dir, "memory-ranges"))
+		control := plainReadResident(t, dir)
+		if control < 0.9 {
+			t.Skipf("this host is evicting page cache now: a plain read of the same pages leaves %.2f resident, the warm %.2f", control, after)
+		}
+		t.Fatalf("resident after the warm = %.2f, want >= 0.9 (a plain read of the same pages leaves %.2f)", after, control)
 	}
 }
 
@@ -194,8 +242,22 @@ func TestResidencyIsSampledOnALargeImage(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if r := residentDataSample(f, exts, data); r < 0.9 {
-		t.Fatalf("a fully read image sampled only %.0f%% resident", 100*r)
+	r := residentDataSample(f, exts, data)
+	for i := 0; i < 2 && r < 0.9; i++ { // reclaimed by the host, not missed by the sample: read again
+		for _, e := range exts {
+			if _, err := f.ReadAt(buf[:e.length], e.off); err != nil {
+				t.Fatal(err)
+			}
+		}
+		r = residentDataSample(f, exts, data)
+	}
+	if r < 0.9 {
+		// The sample is judged against mincore over every page, right now.
+		full := residentDataFraction(f, exts, data)
+		if full < 0.9 {
+			t.Skipf("this host is evicting page cache now: right after a full read %.0f%% of the image is resident (sample %.0f%%)", 100*full, 100*r)
+		}
+		t.Fatalf("a fully read image sampled only %.0f%% resident (every page: %.0f%%)", 100*r, 100*full)
 	}
 }
 
