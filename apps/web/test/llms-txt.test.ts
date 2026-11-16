@@ -25,7 +25,7 @@ test('every migration line names a docs page, and is printed only when that page
   assert.ok(urls.length >= 2, 'Daytona and E2B migration lines are declared');
   for (const url of urls) {
     const rel = url.replace(/^\/docs\//, '');
-    assert.ok(existsSync(join(DOCS, `${rel}.md`)) || rel === 'migrate-from-e2b', `${url} is a docs page (or the pending E2B guide)`);
+    assert.ok(existsSync(join(DOCS, `${rel}.md`)) || ['migrate-from-e2b', 'migrate-from-modal'].includes(rel), `${url} is a docs page (or a pending migration guide: #3379, #3494)`);
   }
   assert.match(route, /if \(urls\.has\(url\)\) lines\.push/, 'a migration line is gated on its page existing');
 });
