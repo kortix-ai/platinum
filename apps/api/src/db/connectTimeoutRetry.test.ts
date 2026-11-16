@@ -148,11 +148,25 @@ describe('nothing that may have run is re-run', () => {
 describe('the real driver', () => {
   // Accepts TCP, reads whatever arrives, never answers: the shape of a
   // connection that does not finish establishing inside connect_timeout.
+  // A connection counts once its first bytes are not HTTP: a PTXP box's port
+  // forwarder probes every new localhost listener with HTTP (User-Agent
+  // ptxp-link-probe), and counting open() read 4 connections for 3 attempts.
   const received: Buffer[] = [];
   let accepted = 0;
-  const server = Bun.listen({
+  const server = Bun.listen<{ first: boolean }>({
     hostname: '127.0.0.1', port: 0,
-    socket: { open() { accepted++; }, data(_s, d) { received.push(Buffer.from(d)); } },
+    socket: {
+      open(s) { s.data = { first: true }; },
+      data(s, d) {
+        const b = Buffer.from(d);
+        if (s.data.first) {
+          s.data.first = false;
+          if (/^[A-Z]+ \//.test(b.toString('latin1', 0, 8))) { s.end(); return; }
+          accepted++;
+        }
+        received.push(b);
+      },
+    },
   });
   afterAll(() => server.stop(true));
 
