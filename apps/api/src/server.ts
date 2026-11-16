@@ -2202,6 +2202,10 @@ app.all('/api/e2b/envd/:id/*', (c: any) => {
   return handleEnvdRequest(c.req.raw, shortId, `/api/e2b/envd/${shortId}`);
 });
 app.use('/api/e2b/*', compatTombstoneGate('e2b'));
+// The /v1 JSON cap for the compat planes' JSON routes: they are mounted
+// outside /v1/*, so their c.req.json() parsed up to Bun's 128 MiB request cap.
+// (Their uploads and envd RPC messages are bounded in compat/core/uploadBody.ts.)
+for (const p of ['/api/e2b/*', '/api/daytona/*', '/sandbox/*', '/toolbox/*']) app.use(p, jsonBodyCap());
 app.route('/api/e2b', e2bControlPlane);
 
 app.use('/api/daytona/sandbox',   (c: any, next: any) => cfgBool(K.COMPAT_DAYTONA_ENABLED) ? next() : c.json({ error: 'no such route', code: 'not_found' }, 404));
