@@ -2,13 +2,17 @@
 retry, and a timeout names the row's last state. A first attempt that did not succeed leaves the row 'failed' until
 the retry loop sends it again, 35-65 s after the ping. On 2026-11-16 four six-wide PR lane runs failed the old 30 s
 wait with every event delivered, and its message (last=None) did not say what the row read. Real loopback HTTP for
-the deliveries list, no network."""
+the deliveries list, no network.
+
+The ping is found by id across pages, not in the newest 50: the lane runs those checks six wide in one org, and its
+row read 'success' at once but under the other checks' sandbox events."""
 import http.server
 import json
 import re
 import threading
 import time
 import unittest
+import urllib.parse
 from pathlib import Path
 
 import checks_deep_account as acct
@@ -19,19 +23,32 @@ EMITTER = Path(__file__).resolve().parents[2] / "apps/api/src/webhookEmitter.ts"
 
 
 class _Deliveries(http.server.BaseHTTPRequestHandler):
-    """GET /v1/webhooks/wh_1/deliveries: the ping row reads `before` until `flip_at`, then `after`."""
+    """GET /v1/webhooks/wh_1/deliveries?limit=&offset=, newest first like the API: `ahead` newer rows (`grow` more on
+    every read, as other checks' events keep arriving), the ping, then one older row. The ping row reads `before`
+    until `flip_at`, then `after`."""
     before: dict = {}
     after: dict = {}
     flip_at = 0.0
     status = 200
+    ahead = 1
+    grow = 0
+    reads = 0
 
     def do_GET(self):
-        if self.path.split("?")[0] != "/v1/webhooks/wh_1/deliveries":
+        path, _, query = self.path.partition("?")
+        if path != "/v1/webhooks/wh_1/deliveries":
             code, out = 404, {"error": "no such route"}
         else:
+            q = urllib.parse.parse_qs(query)
+            limit, offset = int(q.get("limit", ["50"])[0]), int(q.get("offset", ["0"])[0])
+            ahead = _Deliveries.ahead + _Deliveries.grow * _Deliveries.reads
+            _Deliveries.reads += 1
             ping = _Deliveries.after if time.time() >= _Deliveries.flip_at else _Deliveries.before
-            code, out = _Deliveries.status, {"rows": [{"id": "whd_other", "status": "success", "attempt": 0},
-                                                      {"id": "whd_ping", "event": "ping", **ping}]}
+            rows = ([{"id": f"whd_newer{i}", "status": "success", "attempt": 0} for i in range(ahead)]
+                    + [{"id": "whd_ping", "event": "ping", **ping}, {"id": "whd_older", "status": "success", "attempt": 0}])
+            page = rows[offset:offset + limit + 1]
+            code, out = _Deliveries.status, {"rows": page[:limit], "has_more": len(page) > limit,
+                                             "offset": offset, "limit": limit}
         raw = json.dumps(out).encode()
         self.send_response(code)
         self.send_header("Content-Type", "application/json")
@@ -49,7 +66,7 @@ class WebhookPingWait(unittest.TestCase):
         threading.Thread(target=self.srv.serve_forever, daemon=True).start()
         self.addCleanup(self.srv.server_close)
         self.addCleanup(self.srv.shutdown)
-        _Deliveries.status = 200
+        _Deliveries.status, _Deliveries.ahead, _Deliveries.grow, _Deliveries.reads = 200, 1, 0, 0
         self.ctx = core.Ctx(Target(name="lane", api=f"http://127.0.0.1:{self.srv.server_address[1]}",
                                    key="not-a-credential"), "test")
 
@@ -58,9 +75,35 @@ class WebhookPingWait(unittest.TestCase):
                               "error_message": "The operation timed out."}
         _Deliveries.after = {"status": "success", "attempt": 1, "response_code": 200}
         _Deliveries.flip_at = time.time() + 0.6
-        page = acct.wait_ping_success(self.ctx, "wh_1", "whd_ping", timeout=5, step=0.1)
-        ping = next(r for r in page["rows"] if r["id"] == "whd_ping")
+        ping, _ = acct.wait_ping_success(self.ctx, "wh_1", "whd_ping", timeout=5, step=0.1)
         self.assertEqual((ping["status"], ping["attempt"]), ("success", 1))
+
+    def test_a_ping_under_the_other_checks_events_is_found_pages_down(self):
+        # The 2026-11-16 failures: 'success' at once, but more rows above it than the page read.
+        _Deliveries.before = _Deliveries.after = {"status": "success", "attempt": 0, "response_code": 200}
+        _Deliveries.ahead = 430
+        ping, first = acct.wait_ping_success(self.ctx, "wh_1", "whd_ping", timeout=5, step=0.1)
+        self.assertEqual((ping["id"], ping["status"]), ("whd_ping", "success"))
+        self.assertEqual(len(first["rows"]), acct.DELIVERIES_PAGE, "the first page comes back for the secret check")
+        self.assertEqual(first["rows"][0]["id"], "whd_newer0")
+
+    def test_events_arriving_between_reads_do_not_hide_the_ping(self):
+        _Deliveries.before = _Deliveries.after = {"status": "success", "attempt": 0, "response_code": 200}
+        _Deliveries.ahead, _Deliveries.grow = 250, 100   # it moves down 100 rows a read
+        ping, _ = acct.wait_ping_success(self.ctx, "wh_1", "whd_ping", timeout=5, step=0.1)
+        self.assertEqual(ping["id"], "whd_ping")
+
+    def test_a_ping_deeper_than_the_scan_fails_saying_it_was_not_found(self):
+        _Deliveries.before = _Deliveries.after = {"status": "success", "attempt": 0}
+        _Deliveries.ahead = acct.DELIVERIES_SCAN_ROWS + 500
+        with self.assertRaises(Fail) as e:
+            acct.wait_ping_success(self.ctx, "wh_1", "whd_ping", timeout=0.3, step=0.1)
+        self.assertIn(f"not in the newest {acct.DELIVERIES_SCAN_ROWS} deliveries", str(e.exception))
+
+    def test_the_page_matches_the_apis_limit(self):
+        src = (EMITTER.parents[0] / "api/webhooks.ts").read_text()
+        self.assertRegex(src, r"finiteInt\(c\.req\.query\('limit'\),\s*\{ min: 1, max: 200,")
+        self.assertEqual(acct.DELIVERIES_PAGE, 200)
 
     def test_a_ping_never_recorded_fails_naming_the_rows_last_state(self):
         _Deliveries.before = _Deliveries.after = {"status": "failed", "attempt": 0, "response_code": 502,

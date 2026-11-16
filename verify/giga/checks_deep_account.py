@@ -211,23 +211,54 @@ def sweep_webhooks(ctx):
 # and the retry loop picks due rows every RETRY_TICK_MS = 30 s.
 PING_SUCCESS_WAIT_S = 90   # > 5 + 30 + 30: one retry fits
 
+# GET /v1/webhooks/{id}/deliveries lists newest first, at most 200 rows a page (apps/api/src/api/webhooks.ts).
+DELIVERIES_PAGE = 200
+# Rows a page shares with the one before it: rows with the same created_at at a page edge can come back in either
+# order, so a step of a whole page could skip one.
+DELIVERIES_PAGE_OVERLAP = 20
+# How deep one read goes for a delivery: ten pages, ~0.5 s on the lane.
+DELIVERIES_SCAN_ROWS = 2000
+
+
+def find_delivery(ctx, wid, dlv):
+    """(row, first page) for delivery `dlv` of hook `wid`; row is None when it is not in the newest
+    DELIVERIES_SCAN_ROWS, or a string naming a failed read.
+
+    Reads page after page, newest first, because a hook subscribed to sandbox events gets every event of the run's
+    org, and the parallel checks all share that org. On 2026-11-16, heavy tier six wide, 41 sandbox lifecycle calls
+    in the org landed between the test ping and the first read of its hook's deliveries (12:37:40-12:37:45Z), and ~300
+    more over the next 30 s: the ping row read 'success' at once, but below the newest 50 rows, the only page the
+    check read, so four PR lane runs failed with 'not reached in 30s'. New rows only arrive above an older one, so
+    the ping can move down between two reads but never up past a page already read."""
+    first, off = None, 0
+    while off < DELIVERIES_SCAN_ROWS:
+        c, b, _ = call(ctx, "GET", f"/v1/webhooks/{wid}/deliveries?limit={DELIVERIES_PAGE}&offset={off}", record=False)
+        if c != 200 or not isinstance(b, dict):
+            return f"GET deliveries {c}", first
+        first = b if first is None else first
+        row = next((r for r in b.get("rows", []) if r.get("id") == dlv), None)
+        if row is not None or not b.get("has_more"):
+            return row, first
+        off += DELIVERIES_PAGE - DELIVERIES_PAGE_OVERLAP
+    return None, first
+
 
 def wait_ping_success(ctx, wid, dlv, timeout=PING_SUCCESS_WAIT_S, step=1.0):
-    """The deliveries page of hook `wid` once its test ping `dlv` reads 'success'. /test answers after the first
-    attempt's outcome is written, so that is normally at once. A first attempt that did not succeed (a non-2xx
-    answer, or none within the 5 s timeout) leaves the row 'failed' until the retry loop sends it again, 35-65 s
-    after the ping. Fails with the ping row as last read (status, attempt, response code, error), so a timeout
-    says which of those it was."""
+    """(ping row, first deliveries page) of hook `wid` once its test ping `dlv` reads 'success'. /test answers
+    after the first attempt's outcome is written, so that is normally at once. A first attempt that did not succeed
+    (a non-2xx answer, or none within the 5 s timeout) leaves the row 'failed' until the retry loop sends it again,
+    35-65 s after the ping. Fails with the ping row as last read (status, attempt, response code, error, or that it
+    was not found), so a timeout says which of those it was."""
     last: dict = {}
 
     def ping_success():
-        c, b, _ = call(ctx, "GET", f"/v1/webhooks/{wid}/deliveries?limit=50", record=False)
-        if c != 200 or not isinstance(b, dict):
-            last["row"] = f"GET deliveries {c}"
+        row, page = find_delivery(ctx, wid, dlv)
+        if isinstance(row, str):
+            last["row"] = row
             return None
-        row = next((r for r in b.get("rows", []) if r.get("id") == dlv), None)
-        last["row"] = row and {k: row.get(k) for k in ("status", "attempt", "response_code", "error_message")}
-        return b if row and row.get("status") == "success" else None
+        last["row"] = ({k: row.get(k) for k in ("status", "attempt", "response_code", "error_message")} if row
+                       else f"not in the newest {DELIVERIES_SCAN_ROWS} deliveries")
+        return (row, page) if row and row.get("status") == "success" else None
     try:
         return g.until(ping_success, timeout, step, "the ping delivery recorded as success")
     except Fail as e:
@@ -1045,11 +1076,10 @@ def webhooks_e2e(ctx):
         if len(dup) > 1:
             ctx.note(f"sandbox.created delivered {len(dup)} times")
 
-        # Waits out one retry. 2026-11-16, heavy tier six wide: four PR lane runs failed here at 30 s with every event
-        # delivered and /test answering in 68 ms, the row never 'success' in 31 reads; the old message (last=None)
-        # did not say what the row read. Four wide, the same check passed.
-        rows = wait_ping_success(ctx, w1, dlv)["rows"]
-        took = next(r for r in rows if r.get("id") == dlv)
+        # Found by id across pages, not in the newest 50: hook1 gets every sandbox event of the org the parallel
+        # checks share (find_delivery). Waits out one retry, and a retry is noted.
+        took, page = wait_ping_success(ctx, w1, dlv)
+        rows = page["rows"] + [took]
         if took.get("attempt"):
             ctx.note(f"the ping was recorded as success on retry {took['attempt']}, not the first attempt")
         code, b, _ = call(ctx, "GET", f"/v1/webhooks/{w1}/deliveries?status=success&limit=50")
