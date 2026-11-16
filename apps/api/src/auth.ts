@@ -19,6 +19,7 @@ import { db } from './db/client';
 import { dbGlobal } from './db/global';
 import { apiKeys, hostBootstrapTokens, cacheNodeBootstrapTokens, auditEvents } from './db/schema';
 import { bauthMember, bauthOAuthClient, bauthSession, bauthUser } from './auth/schema';
+import { plantedSessionCookies } from './auth/plantedSessionCookie';
 import { eq, and, isNull, asc, sql, gt } from 'drizzle-orm';
 import { oauthProviderResourceClient } from '@better-auth/oauth-provider/resource-client';
 import { sha256Hex } from './crypto';
@@ -713,6 +714,11 @@ async function authBetterAuth(req: Request): Promise<AuthCtx | null> {
 }
 
 async function authBetterAuthInner(req: Request): Promise<AuthCtx | null> {
+  // A session cookie name carried twice was planted by a sibling host (a
+  // sandbox preview page) and better-call would read the planted copy first:
+  // signed out (auth/plantedSessionCookie.ts). Ingress strips these already;
+  // this holds for any caller that hands in a request ingress never saw.
+  if (plantedSessionCookies(req.headers.get('cookie'))) return null;
   try {
     const { auth } = await import('./auth/index');
     const sess = await auth.api.getSession({ headers: req.headers });

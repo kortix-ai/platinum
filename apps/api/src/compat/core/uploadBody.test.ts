@@ -33,7 +33,7 @@ const stream = (total: number, chunk = 64 * KiB, breakAfter = Infinity) => {
     },
   });
 };
-const req = (body: BodyInit | ReadableStream, headers: Record<string, string> = {}) =>
+const req = (body: any, headers: Record<string, string> = {}) =>
   new Request('http://compat.test/upload', { method: 'POST', body: body as any, headers, duplex: 'half' } as any);
 
 test('a declared upload holds a lease of its bytes x factor while it is written, and gives it back', async () => {

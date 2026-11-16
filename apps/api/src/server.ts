@@ -14,6 +14,7 @@ import type { Server } from 'bun';
 import { authBodyLimit } from './auth/bodyLimit';
 import { jsonBodyCap } from './jsonBodyCap';
 import { isPreviewCsrf, isPreviewTerminalHijack } from './auth/previewCsrf';
+import { PLANTED_SESSION_HEADER, logPlantedSessionCookies, plantedSessionCookies, plantedSessionExpiry, type PlantedSessionCookies } from './auth/plantedSessionCookie';
 import { db, dbControl, sql, preflightDB, sqlControl } from './db/client';
 import { applyWarmCap, seedWarmFromSnapshot, warmSnapshotPath, writeWarmSnapshot, WARM_SNAPSHOT_EVERY_MS } from './db/warmOnOpen';
 import { egressMetricsLines, startEgressReporter } from './db/egressMeter';
@@ -195,6 +196,10 @@ const REQLOG_SKIP = /^\/(health|metrics|telemetry\/user-agent)$|^\/internal\/hos
 const internalReq = new InternalReqStats();
 const INTERNAL_REQ_FLUSH_S = 60;
 setInterval(() => { for (const l of internalReq.flush(INTERNAL_REQ_FLUSH_S)) console.log(l); }, INTERNAL_REQ_FLUSH_S * 1000).unref?.();
+// The answer to a request ingress found a planted session cookie on
+// (auth/plantedSessionCookie.ts) expires every copy it could have come from.
+// Outermost, so a refusal from any later middleware carries it too.
+app.use('*', plantedSessionExpiry(() => process.env.PT_COOKIE_DOMAIN || undefined));
 app.use('*', async (c: any, next: any) => {
   const started = performance.now();
   // Request arrival, for the inference hot-path phase timings (api/inference.ts).
@@ -3526,12 +3531,30 @@ const server = Bun.serve(scopeServe({
       // an absolute URL — so reject junk cleanly instead of erroring.
       return new Response('bad request', { status: 400 });
     }
+    // A session cookie name carried twice means a page on a sibling host (a
+    // sandbox preview) planted one (auth/plantedSessionCookie.ts): the request
+    // is signed out. Stripped from the ORIGINAL request, in place, so the
+    // WebSocket branches below that authenticate `req` itself (srv.upgrade
+    // needs it) see the same cookies as Hono does.
+    let planted: PlantedSessionCookies | null = null;
+    try {
+      planted = plantedSessionCookies(req.headers.get('cookie'));
+      if (planted) {
+        if (planted.stripped) req.headers.set('cookie', planted.stripped);
+        else req.headers.delete('cookie');
+        logPlantedSessionCookies(planted.names, url.pathname, req.headers.get('host') ?? '', req.headers.get('origin'), req.headers.get('referer'));
+      }
+    } catch (e: any) {
+      console.warn(`[auth] planted-cookie check error: ${e?.message ?? e}`);
+    }
     // Stamp the *real* TCP peer IP on the request and strip any client-supplied
     // value of the same header. clientIp() trusts this header inside handlers.
     const peerIP = srv.requestIP(req)?.address ?? '';
     const headers = new Headers(req.headers);
     headers.delete('x-pt-peer-ip');
     if (peerIP) headers.set('x-pt-peer-ip', peerIP);
+    headers.delete(PLANTED_SESSION_HEADER);
+    if (planted) headers.set(PLANTED_SESSION_HEADER, planted.names.join(','));
     let reqWithPeer = new Request(req, { headers });
     // Per-request server controls (srv.timeout) need the original; see responseStream.ts.
     bindServerRequest(reqWithPeer, req);
