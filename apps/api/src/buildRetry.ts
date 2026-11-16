@@ -271,13 +271,14 @@ const TENANT_INPUT_UNUSABLE =
  *   podman build: build killed: exceeded active-time ceiling 45m0s (active≈45m3s, wall=46m10s, paused excluded) — treated as hung; signal: killed
  *
  * What ran for those 45 minutes is a RUN step of the tenant's Dockerfile, so it
- * is their step failing, like one that exits non-zero. It used to be neither
- * terminal nor the tenant's: every kill was retried (BUILD_MAX_ATTEMPTS) and
- * none was billed, so a Dockerfile that never finishes bought 3 x 45 minutes
- * of build-fleet compute per build start, free, although buildMetering.ts says
- * "a hang is not free either". It now fails on the first kill and bills that
- * attempt like any failed step. The cost: a step hung on someone else's server
- * (an apt mirror for 45 minutes, prod 2026-08-05) is no longer retried for free.
+ * is their step failing, like one that exits non-zero. It was never the
+ * tenant's: no attempt was billed, so a Dockerfile that never finishes bought
+ * 3 x 45 minutes of build-fleet compute per build start, free, although
+ * buildMetering.ts says "a hang is not free either". It is now a tenant fault:
+ * the attempt that ends the build is billed like any failed step. It is still
+ * RETRIED (not terminal): a step hung on someone else's server (an apt mirror
+ * for 45 minutes, prod 2026-08-05, a Kortix build) is exactly what the retry
+ * exists for. Prod had no such kill in the 30 days before this change.
  *
  * Two kills with the same words stay ours, retried and free:
  *  - the wall backstop (buildWallCeiling, 90 min). With active below the
@@ -316,8 +317,7 @@ export function isTenantBuildFault(errorMessage?: string | null, buildLogs?: str
 }
 
 export function isTerminalBuildFailure(errorMessage?: string | null, buildLogs?: string | null): boolean {
-  // A retry of a step that hung 45 active minutes is 45 more (isTenantBuildTimeout).
-  if (isTenantBuildTimeout(errorMessage)) return true;
+  // A step hung past the active ceiling is retried (isTenantBuildTimeout says why).
   const s = `${errorMessage ?? ''}\n${stripEchoedDockerfile(buildLogs ?? '')}`.toLowerCase();
   return TERMINAL_BUILD_PATTERNS.some((p) => p.re.test(s));
 }

@@ -1,7 +1,7 @@
 // Template build minutes, through the real completion route: a build that ends
 // ready bills the wall-clock of its final attempt once, a build failed by the
 // tenant's own step bills too (a step the host killed at its active-time
-// ceiling included, on the first attempt), a platform fault is forgiven, and
+// ceiling included), a platform fault is forgiven, and
 // the time a build waited for a host build slot is not billed.
 //
 // Run:
@@ -139,24 +139,34 @@ dbTest('the wait for a build slot is not billed', async () => {
 });
 
 // The host kills a build after 45 minutes of unpaused work (buildio.go
-// buildActiveCeiling). That kill was retried twice and never billed, so a
-// Dockerfile whose RUN step never ends bought 3 x 45 minutes of build compute
-// per build start for free. Its first kill now ends the build, billed for the
-// time the host reports it ran. The 90-minute wall backstop, which prints the
-// same words when the host froze the build for guest boots, stays free and
-// retried.
+// buildActiveCeiling). No such kill was ever billed, so a Dockerfile whose RUN
+// step never ends bought 3 x 45 minutes of build compute per build start for
+// free. It is still retried (an apt mirror stall, prod 2026-08-05, is what the
+// retry is for), and the attempt that ends the build is billed for the time the
+// host reports it ran. The 90-minute wall backstop, which prints the same words
+// when the host froze the build for guest boots, stays free.
 const ceilingKill = (active: string, wall: string) =>
   `podman build: build killed: exceeded active-time ceiling 45m0s (active≈${active}, wall=${wall}, paused excluded) — treated as hung; signal: killed`;
 const rowsFor = (tpl: string) => pg!`SELECT id, status, attempts FROM host_commands WHERE payload->>'templateId' = ${tpl}`;
 
-dbTest('a step killed at the active-time ceiling fails on its first attempt and bills it', async () => {
-  const { tpl, cmd } = await build(0);
+dbTest('a step killed at the active-time ceiling is retried; the attempt that ends the build bills', async () => {
+  // First attempt: retried, not billed.
+  const first = await build(0);
+  await complete({ commandId: first.cmd, status: 'failed', errorMessage: ceilingKill('45m3s', '46m10s'),
+    result: { templateId: first.tpl, buildLogs: 'STEP 2/3: RUN apt-get update\n', buildActiveMs: 60_000 } });
+  const [t1] = await pg!`SELECT state FROM templates WHERE id = ${first.tpl}`;
+  expect(t1.state).toBe('building');
+  expect((await rowsFor(first.tpl)).map((r: any) => [r.status, r.attempts])).toEqual([['pending', 1]]);
+  await Bun.sleep(200);
+  expect(await billedSecs(first.tpl)).toEqual([]);
+
+  // Final attempt: the build fails and that attempt is billed.
+  const { tpl, cmd } = await build();
   const res = await complete({ commandId: cmd, status: 'failed', errorMessage: ceilingKill('45m3s', '46m10s'),
     result: { templateId: tpl, buildLogs: 'STEP 2/3: RUN ./run-forever.sh\n', buildActiveMs: 60_000 } });
   expect(res.status).toBe(200);
   const [t] = await pg!`SELECT state FROM templates WHERE id = ${tpl}`;
-  expect(t.state).toBe('failed');                        // not left building for a retry
-  expect((await rowsFor(tpl)).map((r: any) => [r.id, r.status])).toEqual([[cmd, 'failed']]);
+  expect(t.state).toBe('failed');
   await settled(cmd);
   expect(await billedSecs(tpl)).toEqual([60]);           // the run time the host reported
 });

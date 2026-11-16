@@ -288,12 +288,10 @@ describe('deterministic failures measured on the prod corpus', () => {
 // Kortix build that hung 45 minutes on an apt stall reaching archive.ubuntu.com
 // (textbook transient) was marked terminal and never retried.
 describe('a Dockerfile that mentions a terminal phrase is still retryable', () => {
-  // The production build failed with the active-ceiling kill, which is now
-  // terminal by itself (a hung step is the tenant's, see below). A plain failed
-  // build keeps these about the one thing they pin: the echoed text.
-  const FAILED = 'podman build: exit status 1';
+  const HUNG = 'podman build: build killed: exceeded active-time ceiling 45m0s '
+    + '(active≈45m0s, wall=45m0s, paused excluded) — treated as hung; signal: killed';
 
-  test('the verbatim production log is NOT terminal', () => {
+  test('the verbatim production case is NOT terminal', () => {
     const logs = [
       'STEP 7/39: USER kortix',
       'STEP 8/39: RUN case "$(uname -m)" in       x86_64) uv_arch=x86_64 ;;'
@@ -301,7 +299,7 @@ describe('a Dockerfile that mentions a terminal phrase is still retryable', () =
       'Get:1 http://archive.ubuntu.com/ubuntu jammy InRelease [270 kB]',
       'Ign:1 http://archive.ubuntu.com/ubuntu jammy InRelease',
     ].join('\n');
-    expect(isTerminalBuildFailure(FAILED, logs)).toBe(false);
+    expect(isTerminalBuildFailure(HUNG, logs)).toBe(false);
   });
 
   test('every denylist phrase is ignored when it appears only in an echoed STEP', () => {
@@ -315,7 +313,7 @@ describe('a Dockerfile that mentions a terminal phrase is still retryable', () =
       'dockerfile parse error',
     ]) {
       const logs = `STEP 3/12: RUN echo "${phrase}" >&2 && exit 1\nsome real output\n`;
-      expect(isTerminalBuildFailure(FAILED, logs)).toBe(false);
+      expect(isTerminalBuildFailure(HUNG, logs)).toBe(false);
     }
   });
 
@@ -338,9 +336,10 @@ describe('a Dockerfile that mentions a terminal phrase is still retryable', () =
 // ── a step that hangs past the active ceiling is the tenant's step failing ───
 //
 // The host kills a build after 45 minutes of unpaused work (buildio.go
-// buildActiveCeiling). That kill was neither terminal nor a tenant fault, so it
-// was retried twice and never billed: 3 x 45 minutes of build-fleet compute per
-// build start for a Dockerfile that never finishes. Same text, two kills that
+// buildActiveCeiling). That kill was never a tenant fault, so no attempt was
+// billed: 3 x 45 minutes of build-fleet compute per build start for a
+// Dockerfile that never finishes. It stays retried (an apt mirror stall is the
+// case the retry exists for); the attempt that ends the build bills. Same text, two kills that
 // are still ours: the 90-minute wall backstop (the host froze the build for
 // guest boots) and a kill of our own tooling outside `podman build`.
 describe('a podman build killed at the active-time ceiling', () => {
@@ -349,10 +348,10 @@ describe('a podman build killed at the active-time ceiling', () => {
   const HUNG = kill('45m0s', '45m0s');   // the production text, 2026-08-05
   const APT = 'STEP 1/2: RUN apt-get update\nGet:1 http://archive.ubuntu.com/ubuntu jammy InRelease';
 
-  test('fails on the first kill and is the tenant\'s: not retried, billed', () => {
+  test('is the tenant\'s (the attempt that ends the build is billed) and still retried, for the apt-stall case', () => {
     for (const msg of [HUNG, kill('45m3s', '46m10s'), kill('1h0m5s', '1h31m0s'),
       `${kill('45m4s', '45m9s')} — Error: building at STEP "RUN ./run-forever.sh"`]) {
-      expect(isTerminalBuildFailure(msg, APT), msg).toBe(true);
+      expect(isTerminalBuildFailure(msg, APT), msg).toBe(false);
       expect(isTenantBuildFault(msg, APT), msg).toBe(true);
       expect(isTenantBuildFault(msg, null), msg).toBe(true);
     }
