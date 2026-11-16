@@ -255,10 +255,10 @@ export function terminalScopeAllowed(auth: { role?: string | null; scopes?: stri
 // credential. But a CELL of Worker W holds the gateway identity for W's whole
 // folder (its code, every Durable Object's state, fleet/peer-auth.json), and a
 // cell came from POST /v1/sandboxes — graded `sandboxes:write`. So did the
-// runner every cell of the org boots (`pt-celld`, an org row first): a
-// `templates:write` key could plant one that the org's next cell create,
-// recreate or host-loss recreate boots with W's identity (2026-11-15 abuse
-// audit). Creating a cell, recreating one, and creating or editing a runner
+// runner every cell of the org boots (`pt-celld`, an org row first where no
+// global runner exists): a `templates:write` key could plant one that the
+// org's next cell create, recreate or host-loss recreate boots with W's
+// identity (2026-11-15 abuse audit). Creating a cell, recreating one, and creating or editing a runner
 // template are Worker access, whichever route they come through, and ask the
 // same thing /v1/workers asks. Unscoped credentials (cookie sessions,
 // ADMIN_TOKEN) and admins pass, as at the /v1/* gate; host keys never do.

@@ -77,7 +77,9 @@ An unknown runtime in the filter is a `400` that names the known runtimes. It is
 
 A `cell` is a V8 isolate with a private SQLite database. The database replicates to object storage as it runs. A stopped cell holds no memory. A request rebuilds it from object storage.
 
-A cell does not run commands, open a terminal, or expose a filesystem. Read `capabilities` on `GET /v1/runtimes` for the current list.
+A cell does not run commands, open a terminal, or expose a filesystem. That covers `/exec`, `/run-code`, `/processes`, `/terminal`, `/files` and `/ssh-keys`: each answers `501 runtime_capability_unsupported` for a cell. Read `capabilities` on `GET /v1/runtimes` for the current list.
+
+A cell runs Platinum's own `pt-celld` runner. An organization's template of the same name is not used where the platform has one, and naming it by id is a `400 cell_runner_managed`.
 
 The `cell` runtime is switched off by default and granted org by org: `limits.org_overrides[org].cell` (the **workers** toggle under Admin → orgs · flags) wins over `flags.cell_runtime_enabled`. Off for an org means no new cells, `/v1/workers` answers 404, `GET /v1/runtimes` and the template list leave it out, and its storage credentials stop working. Cells already running keep running, and nothing is deleted. This page is not published on the docs site.
 

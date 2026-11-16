@@ -277,6 +277,12 @@ export function defaultCellTemplate(
   return cellTemplateAllowlist()[0] ?? null;
 }
 
+/** A runner template's name without an org-scoped build's `org_X__` prefix. */
+export function cellRunnerName(name: string): string {
+  const n = name.trim();
+  return n.includes('__') ? n.slice(n.lastIndexOf('__') + 2) : n;
+}
+
 // Returns null when the pairing is acceptable, or the reason it is not.
 export function cellTemplateRefusal(
   runtimeKey: string | null | undefined,
@@ -291,7 +297,7 @@ export function cellTemplateRefusal(
   }
   // Templates are addressed by name and by id; an org-scoped inline build is
   // `org_X__<name>`, so compare on the trailing segment as well as the whole.
-  const tail = name.includes('__') ? name.slice(name.lastIndexOf('__') + 2) : name;
+  const tail = cellRunnerName(name);
   if (allowed.includes(name) || allowed.includes(tail)) return null;
   return `runtime '${runtime}' requires a template that runs a cell runner `
     + `(one of: ${allowed.join(', ')}); got '${name}'`;

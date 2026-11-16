@@ -98,11 +98,11 @@ import type { SSEStreamingApi } from 'hono/streaming';
 import { cellRuntimeEnabled, cfgBool, cfgNumber, orgLimits, orgSpecLimits, rootDiskCapGb, orgPoolLimits, shouldSkipSpawnLock, sandboxSpecMin, K, billingSinks, orgMayUseRegion, orgMayUsePool, volLimits, volumesAvailable, orgVolumesEnabled, VOLUMES_UNAVAILABLE_MESSAGE, rootVolumeEnabled, exclusiveMountsEnabled, scratchDiskEnabled } from '../config';
 import { RUNTIMES, DEFAULT_RUNTIME, knownRuntime, runtimeAvailable } from '../runtimes';
 import { normalizePool, poolFallbackSchema, poolNameSchema, poolPlacementOf, poolTiers } from '../hostPools';
-import { rejectedCellEnvKeys, celldEnvValueRefusal, celldRefusedEnvKeys, cellTemplateRefusal, defaultCellTemplate, storageIsHostManaged, templateRefusesRemovedCelldEnv, celldInternalPortRefusal, CELLD_INTERNAL_PORTS } from '../cellStorage';
+import { rejectedCellEnvKeys, celldEnvValueRefusal, celldRefusedEnvKeys, cellTemplateRefusal, cellRunnerName, defaultCellTemplate, storageIsHostManaged, templateRefusesRemovedCelldEnv, celldInternalPortRefusal, CELLD_INTERNAL_PORTS } from '../cellStorage';
 import { workerAccessAllowed, workerScopeRefusal } from '../scopes';
 import { defaultImageSpec, defaultTemplateName, isDefaultTemplateRequest } from '../defaultTemplate';
 import { lookupTemplate } from '../templateLookup';
-import { lookupFreshTemplate, hasFreshTemplateObservation } from '../templateLookup';
+import { lookupFreshTemplate, hasFreshTemplateObservation, lookupGlobalReadyTemplate } from '../templateLookup';
 import { consumeSandboxCreateOpening } from '../sandboxCreateOpening';
 import { snapshotRefusal } from '../snapshotRefusal';
 import { JsonBodyTooLargeError, readTextCapped } from '../jsonBodyCap';
@@ -4148,7 +4148,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     // Resolve template by name OR id (E2B SDK passes templateID, which may be either).
     // Org-scoped: by-name resolves to the CALLER's own-org row or a global one —
     // never a different org's same-named template (per-org names, #88).
-    const tpl = await (tplEarly && raw.template === tplEarlyKey ? tplEarly
+    let tpl = await (tplEarly && raw.template === tplEarlyKey ? tplEarly
       : createOpening && raw.template === createOpening.key ? createOpening.template() : lookupTemplate(raw.template, auth));
     if (!tpl) {
       // AUDIT IT. This 404 used to be silent: no audit row, no host event, no
@@ -4188,6 +4188,29 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     const tplRefusal = cellTemplateRefusal(runtime, tpl.name ?? raw.template);
     if (tplRefusal) {
       return c.json({ error: tplRefusal, code: 'runtime_template_mismatch', runtime }, 400);
+    }
+    // THE RUNNER IS PLATINUM'S. A by-name lookup ranks the org's own row first,
+    // so an org template named pt-celld made every new cell of the org, in any
+    // Worker, boot that image instead of celld: native code of the org's
+    // choosing where the runtime promises Platinum's runner (runtimes.ts
+    // tenantBoundary 'runner'), holding the Worker's storage grant and peered
+    // with its other nodes. Building one needs Worker access (#3417); this
+    // keeps the runner Platinum's even for a key that has it. Where the
+    // platform has its own (global) runner, a cell gets that one. An
+    // environment with no global runner (Dev builds its runners per org) keeps
+    // the org's row.
+    if (storageIsHostManaged(runtime) && tpl.orgId) {
+      const managed = await lookupGlobalReadyTemplate(cellRunnerName(tpl.name ?? ''));
+      if (managed) {
+        const asked = String(raw.template ?? '').trim();
+        if (asked && asked.toLowerCase() !== String(tpl.name ?? '').toLowerCase()) {
+          return c.json({
+            error: `a ${runtime} boots Platinum's managed runner (${managed.id}); this organization's template ${tpl.id} is not used for one`,
+            code: 'cell_runner_managed', runtime, template: managed.id,
+          }, 400);
+        }
+        tpl = managed;
+      }
     }
     // Names this template's celld refuses to START with. Without this the cell
     // boots, celld exits on every restart, and nothing answers on :8080 — see
