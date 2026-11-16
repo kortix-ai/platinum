@@ -214,9 +214,10 @@ PING_SUCCESS_WAIT_S = 90   # > 5 + 30 + 30: one retry fits
 
 def wait_ping_success(ctx, wid, dlv, timeout=PING_SUCCESS_WAIT_S, step=1.0):
     """The deliveries page of hook `wid` once its test ping `dlv` reads 'success'. /test answers after the first
-    attempt's outcome is written, so that is normally at once; a receiver that logs the ping but answers after the
-    5 s timeout leaves the row 'failed' until the retry loop sends it again, 35-65 s after the ping. Fails with the
-    ping row as last read (status, attempt, response code, error), so a timeout says why."""
+    attempt's outcome is written, so that is normally at once. A first attempt that did not succeed (a non-2xx
+    answer, or none within the 5 s timeout) leaves the row 'failed' until the retry loop sends it again, 35-65 s
+    after the ping. Fails with the ping row as last read (status, attempt, response code, error), so a timeout
+    says which of those it was."""
     last: dict = {}
 
     def ping_success():
@@ -1044,7 +1045,9 @@ def webhooks_e2e(ctx):
         if len(dup) > 1:
             ctx.note(f"sandbox.created delivered {len(dup)} times")
 
-        # Waits out one retry: at 30 s, 2 of 6 PR lane runs on 2026-11-16 failed here with every event delivered.
+        # Waits out one retry. 2026-11-16, heavy tier six wide: four PR lane runs failed here at 30 s with every event
+        # delivered and /test answering in 68 ms, the row never 'success' in 31 reads; the old message (last=None)
+        # did not say what the row read. Four wide, the same check passed.
         rows = wait_ping_success(ctx, w1, dlv)["rows"]
         took = next(r for r in rows if r.get("id") == dlv)
         if took.get("attempt"):

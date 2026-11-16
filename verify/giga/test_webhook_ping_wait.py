@@ -1,7 +1,8 @@
 """webhooks.signed_complete_and_filtered waits for the test ping's delivery row to read 'success' long enough for one
-retry. A receiver that logs the ping but answers after the control plane's 5 s request timeout leaves the row
-'failed' until the retry loop sends it again, 35-65 s after the ping; the old 30 s wait failed 2 of 6 PR lane runs on
-2026-11-16 with every event delivered. Real loopback HTTP for the deliveries list, no network."""
+retry, and a timeout names the row's last state. A first attempt that did not succeed leaves the row 'failed' until
+the retry loop sends it again, 35-65 s after the ping. On 2026-11-16 four six-wide PR lane runs failed the old 30 s
+wait with every event delivered, and its message (last=None) did not say what the row read. Real loopback HTTP for
+the deliveries list, no network."""
 import http.server
 import json
 import re
