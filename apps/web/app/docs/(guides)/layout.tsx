@@ -51,7 +51,10 @@ export default function Layout({ children }: { children: ReactNode }) {
           // Default lives in the sidebar footer; we surface our own top-right.
           themeSwitch={{ enabled: false }}
         >
-          <aside className="px-6 py-3 text-xs text-fd-muted-foreground" aria-label="Automation guidance">
+          {/* A direct child of the layout's grid: docs.css .pt-docs-automation gives it a cell. Without one it
+              auto-placed into the phone's zero-width sidebar column and pushed the search and menu buttons off
+              screen (test/docs-mobile-header.test.ts). */}
+          <aside className="pt-docs-automation px-6 py-3 text-xs text-fd-muted-foreground" aria-label="Automation guidance">
             {AUTOMATION_POLICY}{' '}
             <a href="/automation.md" className="underline">Automation guidance</a>.
           </aside>
