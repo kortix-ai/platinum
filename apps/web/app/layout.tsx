@@ -1,17 +1,10 @@
 import type { Metadata, Viewport } from "next";
-import { JetBrains_Mono } from "next/font/google";
 import localFont from "next/font/local";
 import { Analytics } from "@vercel/analytics/next";
 import WebMcpTools from "./_agent/webmcp-tools";
 import { SITE_ORIGIN } from "@/lib/site";
+import { jetbrainsStack, jetbrainsVariables } from "./fonts/jetbrains-mono";
 import "./globals.css";
-
-const jetbrains = JetBrains_Mono({
-  subsets: ["latin"],
-  weight: ["300", "400", "500", "600"],
-  variable: "--font-jetbrains",
-  display: "swap",
-});
 
 const inter = localFont({
   src: "./fonts/inter/Inter.woff2",
@@ -72,7 +65,7 @@ export default function RootLayout({
     // next-themes (via Fumadocs' RootProvider) sets the theme class/style on
     // <html> before React hydrates, so the server markup can't match — suppress
     // the expected one-level warning on this element only.
-    <html lang="en" className={`${jetbrains.variable} ${inter.variable}`} suppressHydrationWarning>
+    <html lang="en" className={`${jetbrainsVariables} ${inter.variable}`} style={{ ["--font-jetbrains" as string]: jetbrainsStack }} suppressHydrationWarning>
       <body className="min-h-screen">
         {/* No-flash theme boot — runs before first paint. For a light-theme
             dashboard/admin refresh it makes <html> light so the body paints

@@ -67,8 +67,11 @@ Fumadocs `--color-fd-*` (HSL) for "showroom" (light) and "night shift" (dark), p
 
 ## 3. Type
 
-Loaded in `app/layout.tsx`: JetBrains Mono via `next/font/google` (`--font-jetbrains`, weights 300–600) and
-Inter from `app/fonts/inter/Inter.woff2` via `next/font/local` (`--font-inter`, 400–600).
+Loaded in `app/layout.tsx`, all through `next/font/local` (no font is fetched from Google at build): JetBrains Mono
+from `app/fonts/jetbrains-mono.ts` (`--font-jetbrains`, weights 300–600, one face per script stacked in the
+variable) and Inter from `app/fonts/inter/Inter.woff2` (`--font-inter`, 400–600). The docs shell adds IBM Plex Sans
+from `app/fonts/ibm-plex-sans.ts` (`--font-plex`, 400–600). `test/self-hosted-fonts.test.ts` refuses a
+`next/font/google` import.
 
 | Role (site) | How | Spec |
 |---|---|---|
