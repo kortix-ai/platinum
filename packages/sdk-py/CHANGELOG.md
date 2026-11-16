@@ -1,5 +1,13 @@
 # platinum-sdk changelog
 
+## 0.7.1
+
+### Fixed
+- The PyPI page's "Homepage" pointed at the source repository, which is private, so it returned 404 for every
+  visitor. It now points at platinum.dev, with a "Documentation" link to platinum.dev/docs/sdk/python.
+- The README gave the default `api_url` as `http://127.0.0.1:3000`; the client defaults to `https://api.platinum.dev`.
+  Its method table now lists `browsers`, `volumes`, `secrets` and `sandbox.events`.
+
 ## 0.7.0
 
 Released 2026-11-14, the first release on PyPI since 0.5.0. It carries everything in 0.6.0 below, which was tagged

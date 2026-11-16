@@ -1,5 +1,12 @@
 # @platinum-dev/cli changelog
 
+## 0.8.1
+
+### Fixed
+- The npm page linked only to the source repository, which is private, so the link returned 404 for every visitor and the
+  page had no link to the docs. `homepage` now points at platinum.dev/docs/cli, and the README links to platinum.dev.
+- The README command table now lists `pt browser`, `pt vol`, `pt secret` and `pt sandbox events`.
+
 ## 0.8.0
 
 ### Added
