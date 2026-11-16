@@ -79,6 +79,12 @@ export function prepareWsProxy(data: WsProxyData, opts: { pendingBufferBytes: nu
     });
     upstream.addEventListener('message', (ev: MessageEvent) => {
       const message = typeof ev.data === 'string' ? ev.data : new Uint8Array(ev.data as ArrayBuffer);
+      if (messageBytes(message) > WS_GUEST_MAX_MESSAGE_BYTES) {
+        log(`[edge-ws] guest message of ${messageBytes(message)} B > ${WS_GUEST_MAX_MESSAGE_BYTES} — closing`);
+        try { upstream.close(1009, 'message too big'); } catch {}
+        if (client) try { client.close(1009, 'guest message too big'); } catch {}
+        return;
+      }
       if (attached && client) { try { client.send(message); } catch {} return; }
       const size = typeof message === 'string' ? message.length : message.byteLength;
       if (guestBytes + size > opts.pendingBufferBytes) {
@@ -126,6 +132,16 @@ export function relayedClose(code: number | undefined, reason: string | undefine
 }
 
 /** Client→guest bytes the edge holds for a guest that is not reading (PT_EDGE_WS_MAX_BUFFERED_BYTES). */
+/**
+ * The largest single guest→client message the edge relays (PT_EDGE_WS_MAX_MESSAGE_BYTES).
+ * Bun's WebSocket client has no message-size limit and Bun.serve's send() queues the
+ * first oversized message whole, so one multi-GiB guest message was assembled here and
+ * again on the control plane (MemoryMax 7G). The other direction already stops at
+ * Bun.serve's 16 MiB maxPayloadLength.
+ */
+export const WS_GUEST_MAX_MESSAGE_BYTES = Number.parseInt(process.env.PT_EDGE_WS_MAX_MESSAGE_BYTES ?? '') || 16 * 1024 * 1024;
+const messageBytes = (m: string | Uint8Array) => typeof m === 'string' ? m.length : m.byteLength;
+
 export const WS_UPSTREAM_MAX_BUFFERED_BYTES = Number.parseInt(process.env.PT_EDGE_WS_MAX_BUFFERED_BYTES ?? '') || 32 * 1024 * 1024;
 
 export function makeWsProxyHandlers(opts: { pendingBufferBytes: number; log?: (line: string) => void }) {
@@ -158,6 +174,13 @@ export function makeWsProxyHandlers(opts: { pendingBufferBytes: number; log?: (l
         data.pendingBytes = 0;
       });
       upstream.addEventListener('message', (ev: MessageEvent) => {
+        const size = typeof ev.data === 'string' ? ev.data.length : (ev.data as ArrayBuffer).byteLength;
+        if (size > WS_GUEST_MAX_MESSAGE_BYTES) {
+          log(`[edge-ws] guest message of ${size} B > ${WS_GUEST_MAX_MESSAGE_BYTES} — closing`);
+          try { ws.close(1009, 'guest message too big'); } catch {}
+          try { upstream.close(1009, 'message too big'); } catch {}
+          return;
+        }
         try {
           if (typeof ev.data === 'string') ws.send(ev.data);
           else ws.send(new Uint8Array(ev.data as ArrayBuffer));

@@ -12,7 +12,8 @@
 // buys real WHERE-clause semantics - without it the cross-org tests would pass
 // vacuously, which is the exact failure mode they exist to rule out.
 
-import { test, expect, mock } from 'bun:test';
+import { test, expect, mock, beforeEach } from 'bun:test';
+import { __resetBucketsForTest } from '../rateLimit';
 import { Hono } from 'hono';
 import { SQL, Param, getTableColumns, getTableName } from 'drizzle-orm';
 import { orgSecrets, orgSecretVersions, sandboxSecretBindings } from '../orgSecrets/schema';
@@ -369,6 +370,9 @@ const epochBumps = () =>
 // ---------------------------------------------------------------------------
 // 1. A VALUE IS NEVER RETURNED
 // ---------------------------------------------------------------------------
+
+// The per-org binding pace (secretBindPace.ts) is in-memory; each test starts with a full bucket.
+beforeEach(() => __resetBucketsForTest());
 
 test('the value never appears in ANY response body: create, get, list, update, rotate, delete', async () => {
   reset();
@@ -1516,4 +1520,19 @@ test('the count runs under a per-org advisory lock, in the same transaction as t
   expect(lock!.via).toMatch(/^tx\d+$/);
   const insert = writes.find((w) => w.op === 'insert' && w.table === 'org_secrets');
   expect(insert?.via).toBe(lock!.via);
+});
+
+test('a sandbox-scoped key binds and unbinds on its own sandbox only', async () => {
+  // Before: POST /bindings checked only that sandbox_id was in the org, so a key minted for sbx_A1 armed a
+  // credential on sbx_A2 (the id rides in the body, which the scope gate never sees).
+  reset();
+  as(OWNER_A);
+  const id = (await jsonOf(await post('/', { ...CREATE, name: 'scoped-bind' }))).id;
+  const other = await post('/bindings', { sandbox_id: 'sbx_A2', secret_id: id, env_name: 'OTHER_BOX' });
+  expect(other.status).toBe(201);
+  const otherBinding = (await jsonOf(other)).id;
+  as({ ...USE_KEY_A, scopes: ['sandbox:sbx_A1', 'secrets:read', 'secrets:write', 'secrets:use'] });
+  expect((await post('/bindings', { sandbox_id: 'sbx_A2', secret_id: id, env_name: 'K_OUT' })).status).toBe(404);
+  expect((await del(`/bindings/${otherBinding}`)).status).toBe(404);
+  expect((await post('/bindings', { sandbox_id: 'sbx_A1', secret_id: id, env_name: 'K_IN' })).status).toBe(201);
 });

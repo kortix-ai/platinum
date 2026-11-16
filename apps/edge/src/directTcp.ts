@@ -18,6 +18,9 @@
 import type { Socket, TCPSocketListener } from 'bun';
 import { proxyV1Line } from './tcpTunnel';
 
+/** Silence before the first TCP keepalive probe on a direct-TCP client socket. */
+export const DIRECT_TCP_KEEPALIVE_MS = 60_000;
+
 export type DirectBinding = {
   sbx_id: string;
   port: number;
@@ -169,6 +172,13 @@ export function createDirectTcp(deps: DirectTcpDeps) {
         open(client) {
           // Read nothing until the guest leg is up: the kernel buffers the first bytes.
           client.pause();
+          // A client that vanishes without a FIN (a dropped NAT mapping, a pulled
+          // cable, a crashed peer) held its slot of the port's 256 and its IP's 64
+          // for good: nothing ever read from or wrote to it again. TCP keepalive
+          // probes it after DIRECT_TCP_KEEPALIVE_MS of silence and drops it when 10
+          // probes go unanswered. A live but idle peer answers the probes in its
+          // kernel, so an idle SSH or database session is never cut.
+          try { client.setKeepAlive(true, DIRECT_TCP_KEEPALIVE_MS); } catch {}
           client.data = { queue: [], queued: 0, ending: false, closed: false };
           const live = listeners.get(binding.public_port)?.binding ?? binding;
           if (connsOn(live.public_port) >= maxConns || connsOn(live.public_port, client.remoteAddress) >= maxPerIp) {

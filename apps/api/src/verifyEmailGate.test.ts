@@ -18,7 +18,7 @@ import { test, expect, describe, beforeEach } from 'bun:test';
 // suite passed alone and failed in the full run. Re-assert per test and clear
 // the memo so the value below wins regardless of collection order.
 process.env.PT_DASHBOARD_ORIGINS = 'https://platinum.dev';
-const { verifyEmailSendGate, verifySendTargetEmail, PER_EMAIL, PER_IP, VERIFY_SEND_PATH, RESET_SEND_PATH, SIGN_IN_PATH, SIGN_UP_PATH, RESET_PATH, CHANGE_PASSWORD_PATH, DELETE_USER_PATH, ATTEMPT_RATES, MAX_PEEK_BYTES } =
+const { verifyEmailSendGate, verifySendTargetEmail, PER_EMAIL, PER_IP, VERIFY_SEND_PATH, RESET_SEND_PATH, SIGN_IN_PATH, SIGN_UP_PATH, RESET_PATH, CHANGE_PASSWORD_PATH, DELETE_USER_PATH, SOCIAL_SIGN_IN_PATH, ATTEMPT_RATES, MAX_PEEK_BYTES } =
   await import('./verifyEmailGate');
 const { __resetDashboardOriginsForTests } = await import('./dashboardOrigins');
 
@@ -390,5 +390,18 @@ describe('password-checking session routes', () => {
     }
     expect(await call(post(undefined, { ip, path: DELETE_USER_PATH, body: '{}' }), T0)).toBeNull();
     expect(await call(post('someone@example.com', { ip, path: SIGN_IN_PATH }), T0)).toBeNull();
+  });
+});
+
+describe('social sign-in', () => {
+  test('POST /api/auth/sign-in/social is held per IP: 60, then 429; another IP is not', async () => {
+    // Before: no limit, and every call stores a 10-minute OAuth state row in the global verification table.
+    const body = JSON.stringify({ provider: 'google', callbackURL: '/dashboard' });
+    for (let i = 0; i < 60; i++) {
+      expect(await call(post(undefined, { ip: '198.51.100.40', path: SOCIAL_SIGN_IN_PATH, body }), T0)).toBeNull();
+    }
+    const r = await call(post(undefined, { ip: '198.51.100.40', path: SOCIAL_SIGN_IN_PATH, body }), T0);
+    expect(r?.status).toBe(429);
+    expect(await call(post(undefined, { ip: '198.51.100.41', path: SOCIAL_SIGN_IN_PATH, body }), T0)).toBeNull();
   });
 });
