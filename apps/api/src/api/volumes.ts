@@ -15,6 +15,7 @@ import { hostCommands, sandboxes, volumeCommits, volumes, volumeMounts } from '.
 import type { AuthCtx } from '../auth';
 import { err } from '../apiError';
 import { drainBeforeRefusal } from '../drainBody';
+import { JsonBodyTooLargeError, readBytesCapped } from '../jsonBodyCap';
 import { audit } from '../audit';
 import { creditGateBlockReason } from '../billingGate';
 import { suspendedResponse } from '../orgSuspension';
@@ -875,8 +876,13 @@ export const volumesRoute = new Hono<Env>()
       // when its host is restarting, which a consumed stream cannot.
       let body: ReadableStream<Uint8Array> | Uint8Array;
       if (len === undefined || len <= BUFFERED_WRITE_MAX_BYTES) {
-        const buf = new Uint8Array(await c.req.arrayBuffer());
-        if (buf.byteLength > SINGLE_PUT_MAX_BYTES) throw new VolConflict(413, 'payload_too_large', 'use the upload protocol', { limit: 'file_bytes', max: SINGLE_PUT_MAX_BYTES, max_bytes: SINGLE_PUT_MAX_BYTES, requested: buf.byteLength });
+        // Read no further than the cap: a body with no Content-Length was
+        // admitted at the cap and must not buffer past it (Bun's request cap
+        // is 128 MiB).
+        const buf = await readBytesCapped(c.req.raw, SINGLE_PUT_MAX_BYTES).catch((e) => {
+          if (e instanceof JsonBodyTooLargeError) throw new VolConflict(413, 'payload_too_large', 'use the upload protocol', { limit: 'file_bytes', max: SINGLE_PUT_MAX_BYTES, max_bytes: SINGLE_PUT_MAX_BYTES });
+          throw e;
+        });
         if (len === undefined) await fits(buf.byteLength);
         body = buf;
       } else {
@@ -927,8 +933,13 @@ export const volumesRoute = new Hono<Env>()
     // Per-MiB data-plane traffic: one audit row per block would bury the log.
     c.set('audited' as any, true);
     await withTransfer(vol.orgId, vol.id, Number.isFinite(len) ? len : BLOCK_MAX_BYTES, async () => {
-      const buf = new Uint8Array(await c.req.arrayBuffer());
-      if (buf.byteLength > BLOCK_MAX_BYTES) throw new VolConflict(413, 'payload_too_large', 'a block is at most 1 MiB', { limit: 'file_bytes', max: BLOCK_MAX_BYTES, max_bytes: BLOCK_MAX_BYTES, requested: buf.byteLength });
+      // Admitted at 1 MiB, so read no more: a chunked body used to buffer up
+      // to Bun's 128 MiB request cap per block while the transfer cap counted
+      // 1 MiB, 128x past the bound vol/transfer.ts promises.
+      const buf = await readBytesCapped(c.req.raw, BLOCK_MAX_BYTES).catch((e) => {
+        if (e instanceof JsonBodyTooLargeError) throw new VolConflict(413, 'payload_too_large', 'a block is at most 1 MiB', { limit: 'file_bytes', max: BLOCK_MAX_BYTES, max_bytes: BLOCK_MAX_BYTES });
+        throw e;
+      });
       await putUploadBlock(vol, c.req.param('uploadId'), sha, buf, codec);
       return buf.byteLength;
     }, (n) => n);

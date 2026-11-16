@@ -45,6 +45,7 @@ import { regionalCreate, regionalTemplateMutation } from '../regionalCreate';
 import { residencyFor, requestResidency, FAILED_RETRY_MS } from '../templateResidency';
 import { finiteInt } from './queryInt';
 import { scopeAllows } from '../scopes';
+import { readTextCapped } from '../jsonBodyCap';
 
 // Per-org limits for customer-built templates. Admins are unbounded.
 // MAX_PER_ORG counts only non-deleted, non-deprecated templates owned by the org.
@@ -227,6 +228,8 @@ export async function pickHealthyBuildHost(
 // middleware, so a future non-/v1 build caller inherits the same floor.
 /** Build-context upload URLs per org: 30 at once, then one every 20 s (4,320 a day). */
 export const PRESIGN_PACE = Object.freeze({ ratePerS: 1 / 20, burst: 30 });
+/** A presign body holds one optional region name. */
+export const PRESIGN_BODY_MAX_BYTES = 64 * 1024;
 
 /**
  * New template builds per org: 30 at once, then one every 20 s (180 an hour).
@@ -1263,7 +1266,9 @@ export const templatesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     }
     // Both phases use the same region so the build reads its own object store.
     // An empty body retains the original home-region presign contract.
-    const text = await c.req.text();
+    // At most a region name: 64 KiB, not Bun's 128 MiB (a text body never
+    // met the /v1 JSON cap, which only covers c.req.json()).
+    const text = await readTextCapped(c.req.raw, PRESIGN_BODY_MAX_BYTES);
     const body = z.object({ region: z.string().min(1).max(64).optional() }).parse(text ? JSON.parse(text) : {});
     const regional = await regionalCreate(c, body.region, true);
     if (regional) return regional;
