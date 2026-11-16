@@ -1355,7 +1355,7 @@ function prefixedStream(
 const MAX_WRITE_FILE_ACK_BYTES = 64 * 1024;
 
 /** Read exactly one bounded framed acknowledgement without r.arrayBuffer(). */
-export async function readWriteFileProxyAck(response: Response): Promise<{ ok: boolean; error?: string }> {
+export async function readWriteFileProxyAck(response: Response): Promise<WriteFileAck> {
   if (!response.body) throw new Error('write_file: missing ack body');
   const reader = response.body.getReader();
   let buffered = new Uint8Array(0);
@@ -1386,11 +1386,11 @@ export async function readWriteFileProxyAck(response: Response): Promise<{ ok: b
       if (extra.done) break;
       if (extra.value?.length) throw new Error('write_file: extra ack bytes');
     }
-    return JSON.parse(new TextDecoder().decode(buffered.subarray(4))) as { ok: boolean; error?: string };
+    return JSON.parse(new TextDecoder().decode(buffered.subarray(4))) as WriteFileAck;
   } finally { finalize(); }
 }
 
-async function sendWriteFileSession(sess: Session, op: WriteOp, path: string, body: ReadableStream<Uint8Array>, size: number, mode: number, watch: WriteDeadline) {
+async function sendWriteFileSession(sess: Session, header: Uint8Array, body: ReadableStream<Uint8Array>, size: number, watch: WriteDeadline): Promise<WriteFileAck> {
   const reader = body.getReader();
   let remaining = size;
   // A source that stops producing must not outlive the session: its deadline,
@@ -1398,7 +1398,7 @@ async function sendWriteFileSession(sess: Session, op: WriteOp, path: string, bo
   const sessionEnded = sess.closed.then((e) => { throw e; });
   sessionEnded.catch(() => {});
   try {
-    await sess.send(jsonHeader({ op, path, size, mode }));
+    await sess.send(header);
     for (;;) {
       const next = await Promise.race([reader.read(), sessionEnded]);
       if (next.done) break;
@@ -1414,8 +1414,9 @@ async function sendWriteFileSession(sess: Session, op: WriteOp, path: string, bo
     }
     if (remaining !== 0) throw new Error(`write_file source truncated: ${size - remaining} < ${size}`);
     watch.payloadSent();
-    const ack = await sess.readJSON<{ ok: boolean; error?: string }>(MAX_STREAM_RPC_ACK_BYTES);
+    const ack = await sess.readJSON<WriteFileAck>(MAX_STREAM_RPC_ACK_BYTES);
     if (!ack.ok) throw new Error(ack.error || 'write_file failed');
+    return ack;
   } catch (caught) {
     // A fired deadline closed the session; report it rather than the close.
     const error = watch.error() ?? caught;
@@ -1493,8 +1494,24 @@ export function assertWriteFitsTransport(payloadBytes: number): void {
  * the ack, the size cap and the deadlines — is identical.
  */
 export type WriteOp = 'write_file' | 'replace_file';
-export type WriteFileMode = { atomic?: boolean };
+/**
+ * `setMode` asks the guest to apply `mode` to the file exactly, new or not
+ * (invm-agent `set_mode`). Without it `mode` is only the mode a NEW file is
+ * created with: an overwrite keeps the file's mode. Sent only when true, so
+ * every other write's header is byte-for-byte what it was; an agent that
+ * predates it ignores the key.
+ */
+export type WriteFileMode = { atomic?: boolean; setMode?: boolean };
+/**
+ * The guest's write_file / replace_file ack. `mode` is the mode that was asked
+ * for. `file_mode` is the permission bits the written file has, read back from
+ * it; an agent that predates it leaves it out, and the caller has to read the
+ * mode back itself (PUT /files does, with a stat).
+ */
+export type WriteFileAck = { ok: boolean; error?: string; size?: number; mode?: number; file_mode?: number; atomic?: boolean };
 const writeOp = (opts: WriteFileMode | undefined): WriteOp => (opts?.atomic ? 'replace_file' : 'write_file');
+const writeHeader = (path: string, size: number, mode: number, opts: WriteFileMode | undefined): Uint8Array =>
+  jsonHeader({ op: writeOp(opts), path, size, mode, ...(opts?.setMode ? { set_mode: true } : {}) });
 
 export const WRITE_FILE_IDLE_MS = 120_000;
 export const WRITE_FILE_CEILING_MS = 300_000;
@@ -1564,7 +1581,7 @@ function absoluteWriteDeadline(timeoutMs: number): WriteDeadline {
  * check the payload against assertWriteFitsTransport first, so a host proxy
  * with a smaller cap refuses the write up front instead of receiving part of it.
  */
-async function postWriteFile(sandboxId: string, body: Uint8Array | ReadableStream<Uint8Array>, deadline: WriteDeadline, signal?: AbortSignal): Promise<void> {
+async function postWriteFile(sandboxId: string, body: Uint8Array | ReadableStream<Uint8Array>, deadline: WriteDeadline, signal?: AbortSignal): Promise<WriteFileAck> {
   const ctl = new AbortController();
   const onAbort = () => ctl.abort();
   signal?.addEventListener('abort', onAbort, { once: true });
@@ -1585,6 +1602,7 @@ async function postWriteFile(sandboxId: string, body: Uint8Array | ReadableStrea
     if (!r.ok) throw new Error(`vsock write_file proxy ${r.status}: ${await r.text().catch(() => '')}`);
     const ack = await readWriteFileProxyAck(r);
     if (!ack.ok) throw new Error(ack.error || 'write_file failed');
+    return ack;
   } catch (error) {
     ctl.abort();
     if (signal?.aborted) throw abortError('file write aborted');
@@ -1609,8 +1627,7 @@ async function postWriteFile(sandboxId: string, body: Uint8Array | ReadableStrea
  * file. The spool above is still what guarantees the guest receives a complete
  * body; atomicity is about what OTHER readers observe while it arrives.
  */
-export async function writeFileStream(sandboxId: string, path: string, body: ReadableStream<Uint8Array>, size: number, mode = 0o644, timeoutMs = 120000, signal?: AbortSignal, limits: WriteFileLimits = {}, opts: WriteFileMode = {}): Promise<void> {
-  const op = writeOp(opts);
+export async function writeFileStream(sandboxId: string, path: string, body: ReadableStream<Uint8Array>, size: number, mode = 0o644, timeoutMs = 120000, signal?: AbortSignal, limits: WriteFileLimits = {}, opts: WriteFileMode = {}): Promise<WriteFileAck> {
   if (!Number.isSafeInteger(size) || size < 0 || size > MAX_BUFFERED_FILE_BYTES) {
     body.cancel().catch(() => {});
     throw new Error(`invalid write_file size ${size}`);
@@ -1623,14 +1640,13 @@ export async function writeFileStream(sandboxId: string, path: string, body: Rea
     try { assertWriteFitsTransport(size); }
     catch (error) { body.cancel(error).catch(() => {}); throw error; }
     const deadline = streamedWriteDeadline(size, timeoutMs, limits);
-    const upload = prefixedStream(jsonHeader({ op, path, size, mode }), body, size, {
+    const upload = prefixedStream(writeHeader(path, size, mode, opts), body, size, {
       onBytes: (n) => deadline.progress(n),
       onEnd: () => deadline.payloadSent(),
     });
-    try { await postWriteFile(sandboxId, upload.stream, deadline, signal); }
+    try { return await postWriteFile(sandboxId, upload.stream, deadline, signal); }
     catch (error) { upload.abort(error); throw error; }
     finally { upload.abort(); }
-    return;
   }
   let sess: Session;
   try { sess = await openSession(sandboxId, timeoutMs, signal); }
@@ -1640,7 +1656,7 @@ export async function writeFileStream(sandboxId: string, path: string, body: Rea
   sess.clearDeadline();
   const deadline = streamedWriteDeadline(size, timeoutMs, limits);
   deadline.start(() => sess.close());
-  try { await sendWriteFileSession(sess, op, path, body, size, mode, deadline); }
+  try { return await sendWriteFileSession(sess, writeHeader(path, size, mode, opts), body, size, deadline); }
   finally { deadline.stop(); sess.close(); }
 }
 

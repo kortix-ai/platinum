@@ -1869,6 +1869,10 @@ export const RESPONSES: Record<string, Record<string, JSON>> = {
 // ── query params: "METHOD path" -> [ parameter objects ] ──
 const q = (name: string, type = 'string', required = false, extra: JSON = {}): JSON =>
   ({ name, in: 'query', required, schema: { type, ...extra } });
+const putFileMode = q('mode', 'string', false, {
+  description: 'Octal permission bits (e.g. `0755`), applied to the file whether it is new or not. Without it a new file is 0644 '
+    + 'and an existing file keeps its mode. The response `mode` is the mode the file has after the write. Not octal, or over 7777: 400 invalid_mode.',
+});
 
 export const QUERY_PARAMS: Record<string, JSON[]> = {
   'GET /v1/browsers': [q('limit', 'integer', false, { minimum: 1, maximum: 200, description: 'Default 50.' }), q('offset', 'integer', false, { minimum: 0 })],
@@ -1890,14 +1894,14 @@ export const QUERY_PARAMS: Record<string, JSON[]> = {
     q('paginated'), q('limit', 'integer'), q('offset', 'integer'), q('state'), q('runtime'), q('worker'),
   ],
   'GET /v1/sandboxes/{id}/files': [q('path', 'string', true), q('offset', 'integer'), q('limit', 'integer')],
-  'PUT /v1/sandboxes/{id}/files': [q('path', 'string', true), q('mode')],
+  'PUT /v1/sandboxes/{id}/files': [q('path', 'string', true), putFileMode],
   // Atomic whole-file replace: the guest writes a temp file and renames it over
   // the destination instead of truncating it in place — the difference a second
   // reader of a shared volume can see. Its OWN route, not a flag on the write
   // above, so a control plane that predates it 404s instead of answering with a
   // successful non-atomic write. 409 atomic_write_unsupported if the CP has the
   // route but the sandbox's guest agent predates the verb.
-  'PUT /v1/sandboxes/{id}/files/atomic': [q('path', 'string', true), q('mode')],
+  'PUT /v1/sandboxes/{id}/files/atomic': [q('path', 'string', true), putFileMode],
   'DELETE /v1/sandboxes/{id}/files': [q('path', 'string', true), q('recurse')],
   'GET /v1/sandboxes/{id}/files/stat': [q('path', 'string', true)],
   'GET /v1/sandboxes/{id}/files/list': [q('path')],

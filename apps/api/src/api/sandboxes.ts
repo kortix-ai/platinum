@@ -41,7 +41,7 @@ import { desc, inArray, isNull, ne, or, getTableColumns, is } from 'drizzle-orm'
 import { PgDatabase } from 'drizzle-orm/pg-core';
 import { mintHmacToken, previewTokenSecret } from '../hmac';
 import { previewTokenSignedFor } from '../../../edge/src/previewToken';
-import { execInvm, statFile, listDir, deletePath, mkdir, readFileStream, writeFile, writeFileStream, probeReadinessInvm, WriteTooLargeForTransport, maxWriteFilePayloadBytes, hostHeartbeating, primeReadinessProxy, MAX_RPC_REPLY_BYTES, FileTooLargeToRead } from '../invmAgent';
+import { execInvm, statFile, listDir, deletePath, mkdir, readFileStream, writeFile, writeFileStream, probeReadinessInvm, WriteTooLargeForTransport, maxWriteFilePayloadBytes, hostHeartbeating, primeReadinessProxy, MAX_RPC_REPLY_BYTES, FileTooLargeToRead, type WriteFileAck } from '../invmAgent';
 import { retryWhileHostAgentRestarts, isConnectionRefused, isConnectionReset, RESTART_RETRY_BUDGET_MS, RESTART_RETRY_DELAY_MS } from '../hostAgentRestartRetry';
 import {
   procStart, procList, procLogs, procStdin, procSignal, procKill, procResize, procWait,
@@ -3422,6 +3422,36 @@ function fileErrorAnswer(c: any, m: GuestFileErrorResponse): Response {
   return c.json(m.body, m.status);
 }
 
+/**
+ * `mode` on PUT /files: octal permission bits up to 7777 (`0755`, `755`,
+ * `04755`). undefined when the caller sent none; null when what it sent is
+ * not that. Before set_mode a garbage value parsed to NaN and was ignored;
+ * now an explicit mode is applied, so it is refused instead (NaN would reach the
+ * guest as 0 and chmod the file to 0000).
+ */
+export function parsePutFileMode(raw: string | undefined): number | undefined | null {
+  if (raw === undefined || raw === '') return undefined;
+  return /^[0-7]{1,5}$/.test(raw) && parseInt(raw, 8) <= 0o7777 ? parseInt(raw, 8) : null;
+}
+
+/**
+ * The mode PUT /files reports: the bits the written file has, never the ones
+ * asked for. Prod 2026-11-16 (docs verification, published clients): PUT
+ * mode=0755 onto a 0644 file answered "755" and the file stayed 644; a PUT with
+ * no mode onto a 0755 file answered "644" and it stayed 755, because the reply
+ * echoed the request. A current agent reads the mode back from the file it
+ * wrote (`file_mode`). One that predates that, which also cannot apply a mode
+ * to an existing file, is asked with a stat. null when even that fails, and the
+ * reply then carries no mode rather than a guess.
+ */
+async function writtenFileMode(sandboxId: string, path: string, ack: WriteFileAck | undefined): Promise<number | null> {
+  if (typeof ack?.file_mode === 'number') return ack.file_mode;
+  try {
+    const st = await statFile(sandboxId, path);
+    return st.ok ? (st.mode ?? 0) : null;
+  } catch { return null; }
+}
+
 async function putSandboxFile(c: any, atomic: boolean): Promise<Response> {
   const sbx = await loadRunning(c);
   if (sbx instanceof Response) return sbx;
@@ -3450,7 +3480,15 @@ async function putSandboxFile(c: any, atomic: boolean): Promise<Response> {
   if (declaredLen !== null && declaredLen > maxWriteFilePayloadBytes()) {
     return c.json({ error: 'file too large for a single write through the host proxy', code: 'payload_too_large', max_bytes: maxWriteFilePayloadBytes() }, 413);
   }
-  const mode = parseInt(c.req.query('mode') ?? '0644', 8);
+  // An explicit mode is applied to the file whether it exists or not
+  // (set_mode). Without one, a new file is 0644 and an existing one keeps its
+  // mode: SDK writes, which never send a mode, must not strip a script's
+  // executable bit by rewriting it.
+  const requestedMode = parsePutFileMode(c.req.query('mode'));
+  if (requestedMode === null) {
+    return err(c, 400, 'invalid_mode', 'mode must be octal permission bits, at most 7777 (for example 0755 or 644)');
+  }
+  const mode = requestedMode ?? 0o644;
   const signal = c.req.raw.signal;
   let spool: FileUploadSpool | undefined;
   let upload: ReadableStream<Uint8Array> | undefined;
@@ -3461,6 +3499,7 @@ async function putSandboxFile(c: any, atomic: boolean): Promise<Response> {
     // would corrupt an existing file.
     spool = await spoolFileUpload(c.req.raw.body, declaredLen, signal, { orgId: c.get('auth')?.orgId });
     const whole = spool;
+    let ack: WriteFileAck | undefined;
     // A host-agent restart (every host roll) refuses new connections and cuts
     // the ones in flight: both answered 500 (prod 2026-11-05 03:51:45, nine
     // uploads in the second the fast host's agent restarted; lane: 25 of 853).
@@ -3469,12 +3508,13 @@ async function putSandboxFile(c: any, atomic: boolean): Promise<Response> {
     // while the host heartbeats, within the restart budget.
     await retryWhileHostAgentRestarts(async () => {
       upload = await whole.openReadable();
-      await writeFileStream(sbx.id, path, upload, whole.size, mode, 120000, signal, {}, { atomic });
+      ack = await writeFileStream(sbx.id, path, upload, whole.size, mode, 120000, signal, {}, { atomic, ...(requestedMode === undefined ? {} : { setMode: true }) });
     }, {
       what: `write_file ${sbx.id}`, hostHeartbeating: hostHeartbeating(sbx.id),
       budgetMs: RESTART_RETRY_BUDGET_MS, delayMs: RESTART_RETRY_DELAY_MS, alsoRetry: isConnectionReset,
     });
-    return c.json({ ok: true, size: spool.size, mode: mode.toString(8), ...(atomic ? { atomic: true } : {}) });
+    const fileMode = await writtenFileMode(sbx.id, path, ack);
+    return c.json({ ok: true, size: spool.size, ...(fileMode === null ? {} : { mode: fileMode.toString(8) }), ...(atomic ? { atomic: true } : {}) });
   } catch (e: any) {
     // A guest that predates replace_file answers `unknown op: replace_file`.
     // Nothing is broken — the request reached a healthy agent that does not

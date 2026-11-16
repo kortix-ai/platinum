@@ -178,9 +178,10 @@ The async Python client (`AsyncPlatinum`) mirrors `sbx.files` with awaited calls
 | A directory where a file is needed (PUT onto a directory) | `409 not_a_file` |
 | A listing over the 16 MiB reply limit | `413 list_too_large`, not retryable. List a subdirectory, use `find` with `max`, or write `ls` output to a file with [exec](exec.md) and download it |
 | The sandbox's own disk is full (PUT or mkdir) | `507 disk_full` — free space in the guest or grow it with `POST /v1/sandboxes/:id/resize {"disk_gb": …}` (a running sandbox grows in place) |
-| Write response | `{ ok, size, mode }` |
+| Write response | `{ ok, size, mode }`. `mode` is octal: the mode the file has after the write |
 | Read response | Bytes; octal mode in `x-pt-mode` header |
-| `mode` on PUT / mkdir | Octal, HTTP-only, default `0644`; SDKs never set it |
+| `mode` on PUT | Octal (`0755`), HTTP-only; SDKs never set it. Applied exactly, to a new or an existing file. Without it, a new file is `0644` and an existing file keeps its mode. Not octal, or over `7777`: `400 invalid_mode` |
+| `mode` on mkdir | Octal, HTTP-only, default `0755` |
 | `stat` response | `{ ok, size, mode, mtime }` — decimal permission bits (493 = `0755`), `mtime` unix ms, `is_dir` only when true |
 | `max` on find / grep | Result cap — default 500, max 5000 |
 | Search timeouts | find 15 s, grep 30 s, replace 60 s |

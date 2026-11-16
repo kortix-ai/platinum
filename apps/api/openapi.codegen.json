@@ -3943,7 +3943,8 @@
             "in": "query",
             "required": false,
             "schema": {
-              "type": "string"
+              "type": "string",
+              "description": "Octal permission bits (e.g. `0755`), applied to the file whether it is new or not. Without it a new file is 0644 and an existing file keeps its mode. The response `mode` is the mode the file has after the write. Not octal, or over 7777: 400 invalid_mode."
             }
           }
         ],
@@ -10664,7 +10665,8 @@
             "in": "query",
             "required": false,
             "schema": {
-              "type": "string"
+              "type": "string",
+              "description": "Octal permission bits (e.g. `0755`), applied to the file whether it is new or not. Without it a new file is 0644 and an existing file keeps its mode. The response `mode` is the mode the file has after the write. Not octal, or over 7777: 400 invalid_mode."
             }
           }
         ],
