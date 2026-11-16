@@ -179,8 +179,8 @@ const kids = await client.sandboxes.children(parent.id);
 ```
 
 ```python
-child = client.sandboxes.create(template="pt-base", parent_id=parent["id"])
-kids = client.sandboxes.children(parent["id"])
+child = client.sandboxes.create(template="pt-base", parent_id=parent.id)
+kids = client.sandboxes.children(parent.id)
 ```
 
 ```bash
@@ -206,7 +206,7 @@ const roots = await client.sandboxes.list({ rootsOnly: true });
 ```
 
 ```python
-children = client.sandboxes.list(parent_id=parent["id"])["rows"]
+children = client.sandboxes.list(parent_id=parent.id)["rows"]
 roots = client.sandboxes.list(roots_only=True)["rows"]
 ```
 

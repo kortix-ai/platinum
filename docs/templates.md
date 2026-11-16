@@ -135,7 +135,7 @@ The image and rootfs are baked in. To change them, rebuild. `PATCH` updates the 
 ```
 
 ```python
-# no typed method — use client.request("PATCH", "/v1/templates/tpl_01K…", ...)
+# no typed method — use client.request("PATCH", "/v1/templates/tpl_01K…", json={"version": "1.1.0", "default_ram_mb": 2048})
 ```
 
 ```bash
