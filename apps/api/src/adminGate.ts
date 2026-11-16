@@ -119,3 +119,46 @@ export function makeAdminGate(opts: { logHits: boolean }): MiddlewareHandler {
     await next();
   };
 }
+
+/**
+ * Whether an admin may act from this request's address: always while
+ * PT_ADMIN_IP_ALLOWLIST is unset. A refusal is logged; an allowed request is
+ * not (this runs on every admin-role request, not just the admin panel's).
+ *
+ * makeAdminGate only ever covered /internal/admin/*, while the strongest
+ * admin actions live elsewhere: host and cache-node bootstrap tokens and host
+ * deletes under /v1/admin, the CAS sweep under /internal/gc, admin-role
+ * cross-tenant /v1 access, and better-auth's /api/auth/admin/* (set-role,
+ * set-user-password, impersonate-user). With the allowlist set, a leaked
+ * admin session or token still had all of those from any address (review
+ * 2026-11-16). authMiddleware now asks this for every admin-role request, and
+ * server.ts puts adminIpGate in front of /api/auth/admin/*. Host and
+ * cache-node credentials are never role admin and are never held.
+ */
+export function adminIpAllowed(c: Context): boolean {
+  return adminIpAllowedFor(c.req.raw.headers, c.req.path);
+}
+
+/**
+ * adminIpAllowed for the paths that authenticate before Hono: the terminal
+ * WebSocket branch and the compat planes (authenticateCompat). An admin
+ * credential there reaches every tenant's sandboxes (a root shell, exec), so
+ * an allowlist that skipped them did not hold the thing it exists for.
+ * `headers` must be the ingress copy carrying x-pt-peer-ip (server.ts).
+ */
+export function adminIpAllowedFor(headers: Headers, path: string): boolean {
+  if (!ADMIN_RULES.length) return true;
+  const raw = clientIp(headers);
+  const ip = raw === 'unknown' ? '0.0.0.0' : raw;
+  if (ipMatches(ip, ADMIN_RULES)) return true;
+  void logAdminHit(ip, path, false);
+  return false;
+}
+
+/** Middleware form of adminIpAllowed, for routes that check the admin role themselves. */
+export function adminIpGate(): MiddlewareHandler {
+  return async (c, next) => {
+    if (!adminIpAllowed(c)) return c.text('forbidden', 403);
+    await next();
+  };
+}

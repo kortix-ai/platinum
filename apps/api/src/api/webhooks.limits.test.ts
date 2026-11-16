@@ -1,6 +1,6 @@
 // A webhook test delivery is a real outbound POST to a URL the caller chose,
 // so it is paced; the URL and the event list are bounded.
-import { test, expect, beforeEach } from 'bun:test';
+import { test, expect, beforeEach, describe } from 'bun:test';
 import { takeWebhookTest, WEBHOOK_TEST_PACE, takeWebhookRetry, WEBHOOK_RETRY_PACE, webhookPatchBody } from './webhooks';
 import { WEBHOOK_EVENTS } from '../webhookEmitter';
 import { __resetBucketsForTest } from '../rateLimit';
@@ -74,4 +74,28 @@ test('the retry route takes the pace after the webhook lookup and before the re-
   expect(take).toBeGreaterThan(lookup);
   expect(take).toBeLessThan(route.indexOf('UPDATE webhook_deliveries'));
   expect(route.slice(lookup, take)).toContain("auth.role !== 'admin'");
+});
+
+// Test sends and retries drive the org's signed event stream at a receiver: the
+// same owner/admin rule as create, patch and delete, and never an OAuth client.
+// A member or an OAuth `*` token re-armed dead-lettered real events before.
+describe('test and retry are the owner\'s and admins\' (review 2026-11-16)', () => {
+  const app = async () => {
+    const { Hono } = await import('hono');
+    const { webhooksRoute } = await import('./webhooks');
+    return (auth: any) => {
+      const a = new Hono<any>();
+      a.use('*', async (c: any, next: any) => { c.set('auth', auth); await next(); });
+      a.route('/v1/webhooks', webhooksRoute);
+      return a;
+    };
+  };
+  test('a member gets 403 before any lookup', async () => {
+    const mk = await app();
+    const member = mk({ role: 'org', orgId: 'org_m', orgRole: 'member', userId: 'u_m', sessionId: 's_m', scopes: undefined });
+    for (const path of ['/v1/webhooks/wh_x/test', '/v1/webhooks/wh_x/deliveries/dlv_x/retry']) {
+      const r = await member.request(path, { method: 'POST' });
+      expect({ path, status: r.status }).toEqual({ path, status: 403 });
+    }
+  });
 });

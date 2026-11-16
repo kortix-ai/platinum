@@ -2,7 +2,7 @@
 // other caller is untouched.
 
 import { describe, it, expect } from 'bun:test';
-import { isPreviewCsrf, isPreviewTerminalHijack } from './previewCsrf';
+import { isAdminCrossSiteRead, isPreviewCsrf, isPreviewTerminalHijack } from './previewCsrf';
 
 const env = { PT_SBX_DOMAIN: 'sbx.platinum.dev' } as NodeJS.ProcessEnv;
 const h = (o: Record<string, string>) => new Headers(o);
@@ -114,5 +114,42 @@ describe('server wiring', () => {
     expect(gate).toBeGreaterThan(-1);
     expect(authn).toBeGreaterThan(gate);
     expect(src).toMatch(/app\.use\('\/v1\/\*', authMiddleware\)/);
+  });
+});
+
+// A cookie-authenticated READ of the admin plane from a page that is not
+// first-party: the read itself is the harm (billing reconcile pages Stripe and
+// runs on the shared pool; a CPU profile runs 30 s). Review 2026-11-16.
+describe('isAdminCrossSiteRead', () => {
+  const cookie = '__Secure-pt.session_token=s.sig';
+  const read = (path: string, o: Record<string, string>, m = 'GET') => isAdminCrossSiteRead(m, path, h({ cookie, ...o }), env, () => ['https://platinum.dev']);
+  const ADMIN = ['/internal/admin/billing/reconcile', '/internal/admin/cpu-profile', '/internal/gc/cas-sweep', '/v1/admin/hosts', '/internal'];
+
+  it('refuses a preview page, an opaque origin and any same-site or cross-site page', () => {
+    for (const p of ADMIN) {
+      expect(read(p, { referer: PREVIEWS[0] + '/x', 'sec-fetch-site': 'same-site' })).toBe(true);
+      expect(read(p, { origin: PREVIEWS[0] })).toBe(true);
+      expect(read(p, { origin: 'null' })).toBe(true);
+      expect(read(p, { 'sec-fetch-site': 'same-site' })).toBe(true);
+      expect(read(p, { 'sec-fetch-site': 'cross-site' }, 'HEAD')).toBe(true);
+    }
+  });
+
+  it('lets the admin panel (same-origin), typed URLs, bearer callers and cookie-less agents through', () => {
+    for (const p of ADMIN) {
+      expect(read(p, { 'sec-fetch-site': 'same-origin', referer: 'https://platinum.dev/_admin' })).toBe(false);
+      expect(read(p, { 'sec-fetch-site': 'none' })).toBe(false);
+      expect(read(p, {})).toBe(false);                                         // no Fetch Metadata: not a browser
+      expect(read(p, { origin: 'https://platinum.dev', 'sec-fetch-site': 'same-site' })).toBe(false);
+      expect(isAdminCrossSiteRead('GET', p, h({ authorization: 'Bearer x', cookie, 'sec-fetch-site': 'cross-site' }), env)).toBe(false);
+      expect(isAdminCrossSiteRead('GET', p, h({ 'sec-fetch-site': 'cross-site' }), env)).toBe(false);
+    }
+  });
+
+  it('leaves tenant /v1 reads and every state change to their own rules', () => {
+    expect(read('/v1/sandboxes', { 'sec-fetch-site': 'same-site' })).toBe(false);
+    expect(read('/v1/administrator', { 'sec-fetch-site': 'same-site' })).toBe(false);
+    expect(read('/internalx', { 'sec-fetch-site': 'same-site' })).toBe(false);
+    expect(read('/internal/admin/x', { 'sec-fetch-site': 'cross-site' }, 'POST')).toBe(false);   // isPreviewCsrf's
   });
 });

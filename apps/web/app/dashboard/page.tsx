@@ -10,6 +10,9 @@
 /* eslint-disable @typescript-eslint/no-explicit-any, @typescript-eslint/no-unused-vars, react-hooks/exhaustive-deps, react/no-unescaped-entities, @next/next/no-html-link-for-pages */
 
 import { PlatinumSelect } from '@/components/platinum-select';
+import { InlineError } from '@/components/inline-error';
+import { BusyLabel } from '@/components/busy-label';
+import { useAnchoredDialog } from '@/components/use-anchored-dialog';
 import React, { useEffect, useState, useRef, useCallback, useMemo } from 'react';
 import { createPortal } from 'react-dom';
 import { SpawnSandboxModal } from '@/components/spawn-sandbox-modal';
@@ -294,6 +297,8 @@ function Modal({ title, subtitle, onClose, children, footer, wide = false }) {
   // Portalling makes that impossible for every caller, not just this one — the
   // next modal opened from inside any transformed subtree cannot regress it.
   const body = typeof document !== 'undefined' ? document.body : null;
+  const shellRef = useRef(null);
+  useAnchoredDialog(shellRef);
   const overlay = h('div', {
     // z-[70] sits ABOVE the drawer (.drawer-backdrop z-60 / .drawer-panel z-61 in
     // globals.css). A confirm() opened from INSIDE the drawer (Snapshots delete/
@@ -308,6 +313,7 @@ function Modal({ title, subtitle, onClose, children, footer, wide = false }) {
     onClick: e => { if (e.target === e.currentTarget) onClose?.(); },
   },
     h('div', {
+      ref: shellRef,
       onClick: e => e.stopPropagation(),
       className: 'modal-shell',
       style: wide ? { maxWidth: '900px' } : {},
@@ -495,7 +501,7 @@ function ConfirmHost() {
         className: danger ? 'btn-danger' : 'btn-primary',
         disabled: !wordOk || !inputOk || busy,
         onClick: onConfirm,
-      }, busy ? '…' : (opts.confirmLabel || (danger ? 'Delete' : 'Confirm'))),
+      }, h(BusyLabel, { busy: busy, idle: opts.confirmLabel || (danger ? 'Delete' : 'Confirm'), working: '…' })),
     ),
   },
     opts.body && h('div', { className: 'text-[13px] text-zinc-300 whitespace-pre-line' }, opts.body),
@@ -541,8 +547,7 @@ function ConfirmHost() {
         className: 'input',
       }),
     ),
-    actionErr && h('div', { className: 'mt-4 frame border-red-900/60 bg-red-950/20 text-red-300 text-[13px] px-3 py-2 whitespace-pre-line' },
-      actionErr),
+    h(InlineError, { msg: actionErr, busy, className: 'mt-4 frame border-red-900/60 bg-red-950/20 text-red-300 text-[13px] px-3 py-2 whitespace-pre-line' }),
   );
 }
 
@@ -872,7 +877,7 @@ function InferencePlayground({ models, model, onModel, onRan }) {
       busy
         ? h('button', { className: 'btn-ghost text-[12px]', onClick: () => ctl.current?.abort() }, 'Stop')
         : h('button', { className: 'btn-primary', disabled: !prompt.trim(), onClick: run }, 'Send')),
-    err && h('div', { className: 'mt-3 frame border-red-900/60 bg-red-950/20 text-red-300 text-[13px] px-3 py-2' }, err,
+    h(InlineError, { msg: err, busy, className: 'mt-3 frame border-red-900/60 bg-red-950/20 text-red-300 text-[13px] px-3 py-2' },
       err === INFERENCE_402 && h('a', { href: '#billing', className: 'ml-2 underline' }, 'Add credits')),
     reasoning && h('details', { className: 'mt-3' },
       h('summary', { className: 'text-[11px] uppercase tracking-wider text-zinc-500 cursor-pointer' }, 'Reasoning'),
@@ -1633,11 +1638,16 @@ const takeLiftoff = () => {
 // `launching`: signed in, the dashboard is mounting underneath and this
 // screen is the overlay flying the liftoff (`cold`: back from OAuth, no form).
 // `?next=/ptxp/app`: where a page that sent the user here to sign in wants
-// them back. Same-origin paths only (`/x`, never `//host` or a URL).
+// them back. Same-origin paths only (`/x`, never `//host` or a URL), decided
+// by the URL parser the redirect itself uses: `/<TAB>/evil.example` passed a
+// prefix check, and location.replace strips tabs and newlines into
+// `//evil.example` (security review 2026-11-16).
 function safeNext() {
   try {
     const n = new URLSearchParams(window.location.search).get('next');
-    return n && n.startsWith('/') && !n.startsWith('//') && !n.startsWith('/\\') ? n : null;
+    if (!n || !n.startsWith('/')) return null;
+    const u = new URL(n, window.location.origin);
+    return u.origin === window.location.origin ? u.pathname + u.search + u.hash : null;
   } catch { return null; }
 }
 
@@ -1884,7 +1894,7 @@ function Login({ onAuthed, launching = false, cold = false, onLaunchDone }) {
         }, 'Forgot password?'),
       ),
 
-      err && h('div', { className: 'text-[13px] text-red-400 mb-3' }, err),
+      h(InlineError, { msg: err, busy, className: 'text-[13px] text-red-400 mb-3' }),
 
       mode !== 'forgot' && h('button', {
         disabled: !canCreds || busy,
@@ -3943,7 +3953,7 @@ function PortsModal({ api, sandbox }) {
   };
 
   const body = h(React.Fragment, null,
-    err && h('div', { className: 'frame border-red-900/60 bg-red-950/20 text-red-300 text-[12px] px-3 py-2 mb-4' }, err),
+    h(InlineError, { msg: err, busy, className: 'frame border-red-900/60 bg-red-950/20 text-red-300 text-[12px] px-3 py-2 mb-4' }),
 
     // ─ list of currently exposed ports ─
     h('div', { className: 'mb-5' },
@@ -3986,7 +3996,7 @@ function PortsModal({ api, sandbox }) {
           tall: true,
         }),
         !pub && h('input', { type: 'number', min: 60, max: 31536000, value: ttl, onChange: e => setTtl(e.target.value), title: 'token TTL (seconds)', placeholder: 'TTL (s)', 'aria-label': 'token TTL seconds', className: 'input', style: { width: 104 } }),
-        h('button', { type: 'submit', disabled: busy || !port, className: 'btn-primary ml-auto' }, busy ? 'exposing…' : '+ Expose'),
+        h('button', { type: 'submit', disabled: busy || !port, className: 'btn-primary ml-auto' }, h(BusyLabel, { busy: busy, idle: '+ Expose', working: 'exposing…' })),
       ),
       // Common-port suggestions — framed chips, click to fill the port field.
       h('div', { className: 'flex items-center flex-wrap gap-1.5 mt-3 text-[11px]' },
@@ -4736,7 +4746,7 @@ function EditTemplateModal({ api, template, onClose, onSaved }) {
     onClose,
     footer: h(React.Fragment, null,
       h('button', { type: 'button', onClick: onClose, disabled: busy, className: 'btn-secondary' }, 'cancel'),
-      h('button', { type: 'submit', form: 'edit-tpl-form', disabled: busy, className: 'btn-primary' }, busy ? 'saving…' : 'save'),
+      h('button', { type: 'submit', form: 'edit-tpl-form', disabled: busy, className: 'btn-primary' }, h(BusyLabel, { busy: busy, idle: 'save', working: 'saving…' })),
     ),
   },
     h('form', { id: 'edit-tpl-form', onSubmit: save, className: 'space-y-4' },
@@ -4764,7 +4774,7 @@ function EditTemplateModal({ api, template, onClose, onSaved }) {
         h('div', { className: 'label' }, 'ready command (optional — must exit 0 before the sandbox is marked ready)'),
         h('input', { value: readyCmd, onChange: e => setReadyCmd(e.target.value), placeholder: 'curl -fsS http://localhost:8000/health', className: 'input font-mono' }),
       ),
-      err && h('div', { className: 'frame border-red-900/60 bg-red-950/20 text-red-300 text-[12px] px-3 py-2' }, err),
+      h(InlineError, { msg: err, busy, className: 'frame border-red-900/60 bg-red-950/20 text-red-300 text-[12px] px-3 py-2' }),
     ),
   );
 }
@@ -4881,7 +4891,7 @@ function NewTemplateModal({ api, onClose, onCreated, appsEnabled }) {
     onClose, width: 'min(1000px, 94vw)', flush: true,
     footer: h(React.Fragment, null,
       h('button', { type: 'button', onClick: onClose, disabled: busy, className: 'btn-secondary' }, 'cancel'),
-      h('button', { type: 'submit', form: 'new-tpl-form', disabled: busy || !name || (gitMode ? !repo : !image), className: 'btn-primary' }, busy ? 'queueing…' : 'Build template'),
+      h('button', { type: 'submit', form: 'new-tpl-form', disabled: busy || !name || (gitMode ? !repo : !image), className: 'btn-primary' }, h(BusyLabel, { busy, working: 'queueing…', idle: 'Build template' })),
     ),
   },
     h('form', { id: 'new-tpl-form', onSubmit: submit, className: 'flex flex-col md:flex-row w-full min-h-0 md:h-full' + (mobile ? ' flex-1' : '') },
@@ -4890,7 +4900,7 @@ function NewTemplateModal({ api, onClose, onCreated, appsEnabled }) {
       mobile && h(PaneTabs, { tabs: mobileTabs, active: mtab, onSelect: pickMobileTab }),
       // ── LEFT pane: core config (source · name · image/repo · resources) ──
       (!mobile || mtab === 'basics') && h('div', { className: (mobile ? 'flex-1 min-h-0' : 'w-full md:w-[400px] md:shrink-0 md:border-r border-zinc-900') + ' overflow-y-auto p-5 space-y-5' },
-        err && h('div', { className: 'text-[12px] text-red-400 frame border-red-900/60 bg-red-950/20 px-3 py-2' }, err),
+        h(InlineError, { msg: err, busy, className: 'text-[12px] text-red-400 frame border-red-900/60 bg-red-950/20 px-3 py-2' }),
 
         regions.length > 1 && h('label', { className: 'block' },
           h('span', { className: 'label' }, 'Region'),
@@ -6082,9 +6092,9 @@ function CreditsPanel({ api, authedAt, canManage, orgId, onCardsChanged, spend }
               })),
             h('button', {
               type: 'button', onClick: redeemPromo, disabled: promoBusy || !promoCode.trim(), className: 'btn-secondary shrink-0',
-            }, promoBusy ? 'redeeming…' : 'Redeem'),
+            }, h(BusyLabel, { busy: promoBusy, idle: 'Redeem', working: 'redeeming…' })),
           ),
-      promoErr && h('div', { className: 'text-[12px] text-amber-400 mt-2' }, promoErr),
+      h(InlineError, { msg: promoErr, busy: promoBusy, className: 'text-[12px] text-amber-400 mt-2' }),
     ),
   );
 
@@ -7521,7 +7531,7 @@ function WebhookDrawer({ api, webhook, onClose, onCreated, onSaved }) {
     title: editing ? 'Edit webhook' : 'New webhook', onClose,
     footer: h(React.Fragment, null,
       h('button', { className: 'btn-secondary', onClick: onClose, disabled: busy }, 'Cancel'),
-      h('button', { className: 'btn-primary', onClick: submit, disabled: !url.trim() || busy }, busy ? (editing ? 'Saving…' : 'Adding…') : (editing ? 'Save' : 'Add webhook'))),
+      h('button', { className: 'btn-primary', onClick: submit, disabled: !url.trim() || busy }, h(BusyLabel, { busy, working: editing ? 'Saving…' : 'Adding…', idle: editing ? 'Save' : 'Add webhook' }))),
   },
     h(Field, { label: 'Endpoint URL', hint: 'We POST signed events here. Must be publicly reachable over https.' },
       h('input', { className: 'input w-full', value: url, autoFocus: true, placeholder: 'https://your.app/webhooks/platinum',
@@ -7551,7 +7561,7 @@ function WebhookDrawer({ api, webhook, onClose, onCreated, onSaved }) {
         h('div', { className: 'text-[11px] text-zinc-600 mt-1' }, 'The HMAC key for the x-pt-signature header. Blank → we generate a strong one, shown once.')),
     ),
 
-    err && h('div', { className: 'text-[12px] text-red-400 mt-4' }, err),
+    h(InlineError, { msg: err, busy, className: 'text-[12px] text-red-400 mt-4' }),
   );
 }
 
@@ -8361,7 +8371,7 @@ function CreateKeyDrawer({ api, resources, onClose, onCreated, preset }) {
     title: 'Create API Key', onClose,
     footer: h(React.Fragment, null,
       h('button', { className: 'btn-secondary', onClick: onClose, disabled: busy }, 'Cancel'),
-      h('button', { className: 'btn-primary', onClick: submit, disabled: !valid || busy }, busy ? 'Creating…' : 'Create key'),
+      h('button', { className: 'btn-primary', onClick: submit, disabled: !valid || busy }, h(BusyLabel, { busy: busy, idle: 'Create key', working: 'Creating…' })),
     ),
   },
     h(Field, { label: 'Name' },
@@ -8413,7 +8423,7 @@ function CreateKeyDrawer({ api, resources, onClose, onCreated, preset }) {
         )),
       ),
     ),
-    err && h('div', { className: 'text-[12px] text-red-400 mt-4' }, err),
+    h(InlineError, { msg: err, busy, className: 'text-[12px] text-red-400 mt-4' }),
   );
 }
 
@@ -8847,7 +8857,7 @@ function SecretCreateDrawer({ api, onClose, onDone }) {
     onClose: () => !busy && onClose(),
     footer: h(React.Fragment, null,
       h('button', { className: 'btn-secondary', onClick: onClose, disabled: busy }, 'Cancel'),
-      h('button', { className: 'btn-primary', onClick: submit, disabled: !ready || busy }, busy ? 'Storing…' : 'Store secret'),
+      h('button', { className: 'btn-primary', onClick: submit, disabled: !ready || busy }, h(BusyLabel, { busy: busy, idle: 'Store secret', working: 'Storing…' })),
     ),
   },
     h(Field, { label: 'Name', hint: 'Lowercase, unique in your org.' },
@@ -8911,7 +8921,7 @@ function SecretCreateDrawer({ api, onClose, onDone }) {
         onChange: e => setDescription(e.target.value),
       })),
 
-    err && h('div', { className: 'frame border-red-900/60 bg-red-950/20 text-red-300 text-[12px] px-3 py-2 mt-4 leading-relaxed' }, err),
+    h(InlineError, { msg: err, busy, className: 'frame border-red-900/60 bg-red-950/20 text-red-300 text-[12px] px-3 py-2 mt-4 leading-relaxed' }),
   );
 }
 
@@ -8972,7 +8982,7 @@ function SecretEditDrawer({ api, secret, onClose, onDone }) {
     footer: h(React.Fragment, null,
       h('button', { className: 'btn-secondary', onClick: onClose, disabled: busy }, 'Cancel'),
       h('button', { className: 'btn-primary', onClick: submit, disabled: !ready || busy },
-        busy ? 'Saving…' : (routingEdit ? 'Save — this discloses the value' : 'Save')),
+        h(BusyLabel, { busy: busy, idle: routingEdit ? 'Save — this discloses the value' : 'Save', working: 'Saving…' })),
     ),
   },
     // One line, at the top, every time. The scope mechanics are not here: a 403
@@ -9014,7 +9024,7 @@ function SecretEditDrawer({ api, secret, onClose, onDone }) {
         onChange: e => setDescription(e.target.value), placeholder: 'Optional',
       })),
 
-    err && h('div', { className: 'frame border-red-900/60 bg-red-950/20 text-red-300 text-[12px] px-3 py-2 mt-4 leading-relaxed' }, err),
+    h(InlineError, { msg: err, busy, className: 'frame border-red-900/60 bg-red-950/20 text-red-300 text-[12px] px-3 py-2 mt-4 leading-relaxed' }),
   );
 }
 
@@ -9058,7 +9068,7 @@ function SecretRotateDrawer({ api, secret, onClose, onDone }) {
     footer: h(React.Fragment, null,
       h('button', { className: 'btn-secondary', onClick: onClose, disabled: busy }, 'Cancel'),
       h('button', { className: 'btn-primary', onClick: submit, disabled: !!secretValueProblem(value) || busy },
-        busy ? 'Rotating…' : 'Store new value'),
+        h(BusyLabel, { busy: busy, idle: 'Store new value', working: 'Rotating…' })),
     ),
   },
     // The subtitle already carries gen N → gen N+1; this answers the only
@@ -9078,7 +9088,7 @@ function SecretRotateDrawer({ api, secret, onClose, onDone }) {
       valueProblem && h('div', { className: 'text-[12px] text-red-400 mt-1.5' }, valueProblem),
     ),
 
-    err && h('div', { className: 'frame border-red-900/60 bg-red-950/20 text-red-300 text-[12px] px-3 py-2 mt-4 leading-relaxed' }, err),
+    h(InlineError, { msg: err, busy, className: 'frame border-red-900/60 bg-red-950/20 text-red-300 text-[12px] px-3 py-2 mt-4 leading-relaxed' }),
   );
 }
 
@@ -9244,7 +9254,7 @@ function SecretBindingsDrawer({ api, secret, canManage, onClose }) {
     canManage && h('div', { className: 'mt-6 pt-5 border-t border-zinc-900' },
       h('div', { className: 'label mb-3' }, 'bind to a sandbox'),
 
-      bindErr && h('div', { className: 'frame border-red-900/60 bg-red-950/20 text-red-300 text-[12px] px-3 py-2 mb-3 leading-relaxed' }, bindErr),
+      h(InlineError, { msg: bindErr, busy, className: 'frame border-red-900/60 bg-red-950/20 text-red-300 text-[12px] px-3 py-2 mb-3 leading-relaxed' }),
 
       h(Field, {
         label: 'Sandbox',
@@ -9273,7 +9283,7 @@ function SecretBindingsDrawer({ api, secret, canManage, onClose }) {
         aliasProblem && h('div', { className: 'text-[12px] text-red-400 mt-1.5' }, aliasProblem),
       ),
 
-      h('button', { onClick: bind, disabled: !canBind, className: 'btn-primary' }, busy ? 'binding…' : 'Bind'),
+      h('button', { onClick: bind, disabled: !canBind, className: 'btn-primary' }, h(BusyLabel, { busy: busy, idle: 'Bind', working: 'binding…' })),
     ),
   );
 }
@@ -9468,11 +9478,11 @@ function DangerZone({ api, me, onLogout }) {
         placeholder: `Type your email (${userEmail}) to confirm`,
         className: 'w-full frame bg-black px-3 py-2 text-[13px] mb-2',
       }),
-      err && h('div', { className: 'text-[12px] text-red-400 mb-2' }, err),
+      h(InlineError, { msg: err, busy, className: 'text-[12px] text-red-400 mb-2' }),
       h('button', {
         onClick: submit, disabled: busy || !canSubmit,
         className: 'frame px-4 py-1.5 text-[13px] border-red-700 text-red-300 hover:bg-red-900/30 disabled:opacity-40',
-      }, busy ? 'deleting…' : 'Delete account permanently'),
+      }, h(BusyLabel, { busy: busy, idle: 'Delete account permanently', working: 'deleting…' })),
     ),
   );
 }

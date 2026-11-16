@@ -13,6 +13,8 @@
 
 import { useCallback, useEffect, useMemo, useState, type FormEvent } from 'react';
 import { ChevronRight, Copy, Download, Plus, RefreshCw } from 'lucide-react';
+import { InlineError } from '@/components/inline-error';
+import { BusyLabel } from '@/components/busy-label';
 import {
   SCAN_ACTION_LABEL, cardLinkUrl, isPrinted, missingPrinted, printedImport, qrCode, qrSvgFile,
   type CardLinkRow, type CardScanRow,
@@ -163,9 +165,9 @@ function CreateForm({ token, apiFetch, onCreated }: { token: string; apiFetch: A
       </div>
       <label className="block"><span className="label">notes (admin only)</span>
         <input className="input w-full" value={notes} onChange={(e) => setNotes(e.target.value)} maxLength={2000} placeholder="met at the meetup, wants GPU" /></label>
-      {err && <div role="alert" className="text-[11px] text-red-400">{err}</div>}
+      <InlineError msg={err} busy={busy} className="text-[11px] text-red-400" />
       <button type="submit" className="btn-primary" disabled={busy}>
-        <Plus className="mr-1 inline-block h-3 w-3" strokeWidth={1.5} />{busy ? 'creating…' : 'create card link'}
+        <Plus className="mr-1 inline-block h-3 w-3" strokeWidth={1.5} /><BusyLabel busy={busy} idle="create card link" working="creating…" />
       </button>
     </form>
   );

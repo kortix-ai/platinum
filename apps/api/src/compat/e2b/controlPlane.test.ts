@@ -61,6 +61,8 @@ mock.module('../core/auth', () => ({
 }));
 
 mock.module('../../orgTombstone', () => ({ isOrgTombstoned: async () => false }));
+let suspended: { reason: string; expiresAt: Date } | null = null;
+mock.module('../../orgSuspension', () => ({ getOrgSuspension: async () => suspended }));
 
 const { e2bControlPlane } = await import('./controlPlane');
 
@@ -196,5 +198,19 @@ describe('resume', () => {
     const res = await post('/sandboxes/abc123/resume', {});
     expect(res.status).toBe(200);
     expect(resumeCalls).toEqual([{ id: 'abc123', opts: { waitForRunning: true } }]);
+  });
+});
+
+// The vendor host (e2bControlPlane.fetch straight from Bun's fetch handler)
+// never passed server.ts's compatTombstoneGate, so a suspended org still
+// created and drove sandboxes through it (review 2026-11-16).
+describe('a suspended org on the vendor host', () => {
+  it('is refused a write; a read still answers', async () => {
+    suspended = { reason: 'abuse review', expiresAt: new Date(Date.now() + 3600_000) };
+    try {
+      const r = await e2bControlPlane.request('/sandboxes', { method: 'POST', headers: { 'content-type': 'application/json', 'x-api-key': 'pt_live_test' }, body: '{}' });
+      expect(r.status).toBe(403);
+      expect(((await r.json()) as any).message).toContain('suspended');
+    } finally { suspended = null; }
   });
 });
