@@ -100,16 +100,27 @@ func buildWorkDir(pattern string) (string, error) {
 	return os.MkdirTemp("", pattern)
 }
 
-// podmanBuildArgv is the command a Dockerfile build runs, up to its own -t, -f
-// and context arguments, and what to call once that command has exited. Off it
-// is today's rootful `podman build` with the per-build cgroupfs leaf (crun
-// removes that leaf itself). On it is the launcher, after ctxDir (the build's
-// whole work dir) has been handed to pt-builder; done removes the build's leaf,
-// or leaves it if anything still runs in it.
-func podmanBuildArgv(ctxDir string) (argv []string, done func(), err error) {
+// podmanBuildArgv is the command a Dockerfile build runs, up to its own -t and
+// context arguments, and what to call once that command has exited. Off it is
+// today's rootful `podman build` with the per-build cgroupfs leaf (crun removes
+// that leaf itself). On it is the launcher, after ctxDir (the build's whole
+// work dir) has been handed to pt-builder; done removes the build's leaf, or
+// leaves it if anything still runs in it.
+//
+// Every Dockerfile build (spec, context, git) gets its argv here, after its
+// heredocs are expanded, so this is where a Containerfile buildah would
+// mishandle is refused (guardContainerfile in containerfile_guard.go; under
+// PT_BUILD_GUARD=observe it is only logged), before anything is chowned or
+// run. The argv ends in `-f containerfile`, the file just checked: callers do
+// not pass their own -f, so podman builds nothing the guard has not read.
+func podmanBuildArgv(templateID, ctxDir, containerfile string) (argv []string, done func(), err error) {
 	done = func() {}
+	if err := guardContainerfile(templateID, containerfile); err != nil {
+		return nil, done, err
+	}
+	file := []string{"-f", containerfile}
 	if !buildRootless() {
-		return append([]string{"podman", "build", "--network=host"}, podmanCgroupParentArgs()...), done, nil
+		return append(append([]string{"podman", "build", "--network=host"}, podmanCgroupParentArgs()...), file...), done, nil
 	}
 	launcher, err := rootlessLauncher()
 	if err != nil {
@@ -125,7 +136,7 @@ func podmanBuildArgv(ctxDir string) (argv []string, done func(), err error) {
 		argv = append(argv, "--cgroup", leaf)
 		done = func() { _ = os.Remove(leaf) }
 	}
-	return append(argv, "build", "--network=host"), done, nil
+	return append(append(argv, "build", "--network=host"), file...), done, nil
 }
 
 // builderRootlessArgs is what a template-from-docker.sh argv gains after a

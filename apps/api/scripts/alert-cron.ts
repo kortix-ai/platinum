@@ -1111,7 +1111,13 @@ export async function gather(sql: postgres.Sql, cfg: Config, budgetMs = CHECK_BU
           -- "did not resolve to an alias" is deliberately NOT here: that means
           -- OUR host is missing unqualified-search-registries (#499) and must
           -- keep paging. The line is who can fix it.
-          AND COALESCE(build_logs, '') !~ 'requested access to the resource is denied|Requesting bearer token: invalid status code from registry 403|unauthorized: authentication required|manifest unknown|name unknown|invalid reference format|repository not found'`],
+          AND COALESCE(build_logs, '') !~ 'requested access to the resource is denied|Requesting bearer token: invalid status code from registry 403|unauthorized: authentication required|manifest unknown|name unknown|invalid reference format|repository not found'
+          -- …and so is a Containerfile the host refused before podman ran
+          -- (host-agent containerfile_guard.go; buildRetry.ts
+          -- containerfile_refused). Matched on the "[build failed] <error>"
+          -- line the control plane appends last (buildLogsForCompletion), so a
+          -- tenant's step printing the phrase cannot silence a real failure.
+          AND COALESCE(build_logs, '') !~ '\\[build failed\\] Containerfile refused( at line [0-9]+)?: [^\\n]*$'`],
     // A create that named a dedicated pool AND declined a fallback
     // (pool_fallback "none") is the caller's own choice, not a refusal of a
     // customer: Kortix CI (VULCAN) probes its one-host `fast` pool that way and
