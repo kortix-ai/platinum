@@ -44,6 +44,7 @@ import { FOREIGN_CONTEXT_KEY, buildContextKeyField, isForeignBuildContextKey, mi
 import { regionalCreate, regionalTemplateMutation } from '../regionalCreate';
 import { residencyFor, requestResidency, FAILED_RETRY_MS } from '../templateResidency';
 import { finiteInt } from './queryInt';
+import { scopeAllows } from '../scopes';
 
 // Per-org limits for customer-built templates. Admins are unbounded.
 // MAX_PER_ORG counts only non-deleted, non-deprecated templates owned by the org.
@@ -1705,8 +1706,17 @@ export const templatesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // and it was returned whole to every tenant who could see a global one.
     // Standardized public region only — never the raw datacenter (see list view).
     const shaped = publicTemplate(auth, { ...tpl, region: publicRegionForDatacenter(tpl.region) });
-    return c.json(ownsTemplate(auth, shaped) ? shaped
-      : { ...shaped, buildLogs: null, buildSpec: null, captureEnv: null, captureCondition: null });
+    const body: any = ownsTemplate(auth, shaped) ? shaped
+      : { ...shaped, buildLogs: null, buildSpec: null, captureEnv: null, captureCondition: null };
+    // A credential that cannot write templates (a read-only key, an OAuth
+    // templates:read token) sees which capture env names a template bakes, not
+    // their values, as sandbox reads return env_var_keys only. A session (no
+    // scopes) and a templates:write key still get the values they can set.
+    if (Array.isArray(auth.scopes) && !scopeAllows(auth.scopes, 'templates', 'write')
+        && body.captureEnv && typeof body.captureEnv === 'object') {
+      body.captureEnv = Object.fromEntries(Object.keys(body.captureEnv).map((k) => [k, null]));
+    }
+    return c.json(body);
   })
 
   // PATCH /v1/templates/:id  — edit defaults, version, ready_cmd, entrypoint.

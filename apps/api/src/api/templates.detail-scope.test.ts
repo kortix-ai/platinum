@@ -65,3 +65,19 @@ test('another org\'s template is still a 404', async () => {
   row = tpl('org_b');
   expect((await app.request('/tpl_1')).status).toBe(404);
 });
+
+test('in the owning org, a credential that cannot write templates sees the capture env names, not the values', async () => {
+  // Before: a read-only key (or an OAuth templates:read token) read a stateful template's baked secrets.
+  row = tpl('org_a');
+  const prev = currentAuth;
+  try {
+    currentAuth = { role: 'org', orgId: 'org_a', apiKeyId: 'key_ro', scopes: ['templates:read', 'sandboxes:read'] };
+    const ro = await (await app.request('/tpl_1')).json() as any;
+    expect(ro.captureEnv).toEqual({ GITHUB_TOKEN: null });
+    expect(JSON.stringify(ro.captureEnv)).not.toContain('ghp_secret');
+    currentAuth = { role: 'org', orgId: 'org_a', apiKeyId: 'key_rw', scopes: ['templates:write'] };
+    expect(((await (await app.request('/tpl_1')).json()) as any).captureEnv).toEqual({ GITHUB_TOKEN: 'ghp_secret' });
+    currentAuth = { role: 'org', orgId: 'org_a', apiKeyId: 'key_all', scopes: ['*'] };
+    expect(((await (await app.request('/tpl_1')).json()) as any).captureEnv).toEqual({ GITHUB_TOKEN: 'ghp_secret' });
+  } finally { currentAuth = prev; }
+});
