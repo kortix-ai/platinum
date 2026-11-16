@@ -1636,15 +1636,26 @@ func (d *Daemon) clearNoFreeze(m *Mount) {
 // within the readahead's bound: a sequential reader reaching it finds it in
 // memory.
 func (d *Daemon) loadSegmentBehind(img *ImageMap, blk int64) {
+	d.loadSegBehind(d.ctx, d.raSem, img, blk)
+}
+
+// segBehindSlots bounds the host's background loads of the segments writes
+// dirty (dirtySegsBehind); a write finding them all taken loads nothing.
+var segBehindSlots = make(chan struct{}, 8)
+
+// loadSegBehind loads block blk's map segment of img on its own goroutine
+// if a slot of slots is free, until ctx ends or segFetchTimeout. It never
+// waits.
+func (d *Daemon) loadSegBehind(ctx context.Context, slots chan struct{}, img *ImageMap, blk int64) {
 	select {
-	case d.raSem <- struct{}{}:
+	case slots <- struct{}{}:
 	default:
 		return
 	}
 	go func() {
-		defer func() { <-d.raSem }()
+		defer func() { <-slots }()
 		// Bounded: a segment fetch tries again while anyone waits.
-		ctx, cancel := context.WithTimeout(d.ctx, segFetchTimeout)
+		ctx, cancel := context.WithTimeout(ctx, segFetchTimeout)
 		defer cancel()
 		_ = safely(func() error {
 			_, err := img.Get(ctx, blk)

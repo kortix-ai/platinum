@@ -5199,6 +5199,7 @@ func (m *Mount) Close(ctx context.Context, o CloseOpts) error {
 		m.stopLoop()
 	}
 	if m.closed.Swap(true) {
+		m.cancelBg()
 		if o.Discard && m.st.LocalWrites {
 			// A view kept for a resume that will not come.
 			m.stopLoop()
@@ -5206,6 +5207,7 @@ func (m *Mount) Close(ctx context.Context, o CloseOpts) error {
 		}
 		return nil
 	}
+	m.cancelBg()
 	m.closeTrace()
 	var err error
 	if m.dev != nil {

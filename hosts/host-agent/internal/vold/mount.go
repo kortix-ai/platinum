@@ -220,6 +220,11 @@ type Mount struct {
 	// commitMap is the map a commit is composing, until it lands: the map
 	// cache (mapgc.go) keeps every segment it names.
 	commitMap atomic.Pointer[ImageMap]
+	// bgCtx ends when the mount closes: the background loads of its map
+	// segments (dirtySegsBehind) stop with it.
+	bgMu     sync.Mutex
+	bgCtx    context.Context
+	bgCancel context.CancelFunc
 
 	// gone: retire took the mount out of the registry (under d.mu). It
 	// commits nothing more.
@@ -1125,6 +1130,7 @@ func (m *Mount) writeAtWith(ctx context.Context, p []byte, off int64, pre *edgeR
 	a.bm.setWritten(u0, u1)
 	a.bm.bump(off/BlockSize, (end-1)/BlockSize)
 	m.markFlushDirty(off/BlockSize, (end-1)/BlockSize)
+	m.dirtySegsBehind(ls.base, off/BlockSize, (end-1)/BlockSize)
 	return false, nil
 }
 
@@ -1237,6 +1243,7 @@ func (m *Mount) punch(u0, u1 int64) error {
 		a.bm.setZero(u, v)
 		a.bm.bump(u/unitsPerBlock, (v-1)/unitsPerBlock)
 		m.markFlushDirty(u/unitsPerBlock, (v-1)/unitsPerBlock)
+		m.dirtySegsBehind(ls.base, u/unitsPerBlock, (v-1)/unitsPerBlock)
 		u = v
 	}
 	return nil
@@ -2209,4 +2216,44 @@ func (o CommitOpts) cadenceCommit() bool {
 
 func (m *Mount) held(now time.Time) bool {
 	return !m.closed.Load() && now.UnixNano() < m.holdUntil.Load()
+}
+
+// bg is a context that ends when the mount closes (or the daemon stops).
+func (m *Mount) bg() context.Context {
+	m.bgMu.Lock()
+	defer m.bgMu.Unlock()
+	if m.bgCtx == nil {
+		m.bgCtx, m.bgCancel = context.WithCancel(m.d.ctx)
+		if m.closed.Load() {
+			m.bgCancel()
+		}
+	}
+	return m.bgCtx
+}
+
+// cancelBg ends the mount's background work started through bg.
+func (m *Mount) cancelBg() {
+	m.bgMu.Lock()
+	defer m.bgMu.Unlock()
+	if m.bgCancel != nil {
+		m.bgCancel()
+	}
+}
+
+// dirtySegsBehind loads, in the background, the base map segments of blocks
+// [b0, b1] a write just dirtied that are not in memory, so the commit that
+// stores them finds them there (its Hold and Own load nothing). It never
+// waits: on the write path, a load that finds no free slot is left to the
+// commit.
+func (m *Mount) dirtySegsBehind(base *ImageMap, b0, b1 int64) {
+	if base == nil || m.closed.Load() {
+		return
+	}
+	b0, b1 = max(b0, 0), min(b1, base.NBlocks()-1)
+	for i := b0 / SegmentBlocks; b0 <= b1 && i <= b1/SegmentBlocks; i++ {
+		if _, ok := base.resident(int(i)); ok {
+			continue
+		}
+		m.d.loadSegBehind(m.bg(), segBehindSlots, base, i*SegmentBlocks)
+	}
 }
