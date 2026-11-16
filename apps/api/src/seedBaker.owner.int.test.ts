@@ -7,7 +7,10 @@
 //
 //   - credit: an owner the credit gate refuses new compute gets no builder; the
 //     bake waits, and runs once the org has credit again;
-//   - one builder at a time per owner org, except internal orgs.
+//   - one builder at a time per owner org, except internal orgs;
+//   - plan: a builder bigger than the owner's plan (cpu or memory) is not baked.
+//     PATCH and the build routes take 16 vCPU / 32 GiB defaults whatever the
+//     plan, and a builder runs at the template's size off the owner's bill.
 //
 // Driven through captureStatefulTemplate, the entry point a rebuild's
 // re-capture and an admin capture use, against real Postgres. The maintain
@@ -167,4 +170,17 @@ dbTest('the maintain loop checks the owner before any builder', async () => {
   expect(at('bakeHeld(cfg, owner)')).toBeLessThan(at('bakeHostIdsFor(cfg, poolOfHost)'));
   expect(at('takeOrgBuilder(cfg.ownerOrgId')).toBeLessThan(at('await acquireBuilderSlot()'));
   expect(at('if (!releaseOrg) return;')).toBeLessThan(at('await acquireBuilderSlot()'));
+});
+
+dbTest('a builder bigger than the owner\'s plan is not baked; an internal org\'s is', async () => {
+  __resetBakeOwnersForTests();
+  const big = await seed(PAYING);
+  await pg!`UPDATE templates SET default_cpu = 16, default_ram_mb = 32768 WHERE id = ${big}`;
+  expect(await capture(big)).toEqual({ booted: false, ok: false });
+  // Back within the plan (the default caps: 2 vCPU, 2 GiB) it bakes.
+  await pg!`UPDATE templates SET default_cpu = 1, default_ram_mb = 1024 WHERE id = ${big}`;
+  expect((await capture(big)).booted).toBe(true);
+  const internalBig = await seed(INTERNAL);
+  await pg!`UPDATE templates SET default_cpu = 16, default_ram_mb = 32768 WHERE id = ${internalBig}`;
+  expect((await capture(internalBig)).booted).toBe(true);
 });

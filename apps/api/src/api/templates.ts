@@ -284,27 +284,6 @@ export function derivedSpecOverPlan(
   return null;
 }
 
-/**
- * The derive check, wherever else a template's default sizes are set: PATCH
- * and the build routes. A stateful template's defaults are the size of the
- * builder VM the seed baker boots on every eligible host (seedBaker.ts), off
- * the owner's bill. Only /derive checked them, so a derive at the plan's size
- * followed by PATCH {default_cpu:16, default_ram_mb:32768} baked 16 vCPU,
- * 32 GiB builders for an org on a 2 vCPU plan, and from-image/from-build took
- * 16/32 at build time. A create at that cpu or memory is refused anyway
- * (spec_over_tier_cap). Same error as /derive; admins are not held.
- */
-function specOverPlanRefusal(
-  c: Context, auth: AuthCtx, body: { default_cpu?: number; default_ram_mb?: number; default_disk_gb?: number },
-): Response | null {
-  if (auth.role === 'admin') return null;
-  const over = derivedSpecOverPlan(auth.orgId, body);
-  return over ? c.json({
-    error: `${over.field}=${over.value} exceeds your plan's per-sandbox limit (${over.cap})`,
-    code: 'spec_over_tier_cap', field: over.field, requested: over.value, cap: over.cap,
-  }, 400) : null;
-}
-
 async function buildCreditGate(c: Context, auth: AuthCtx): Promise<Response | null> {
   if (auth.role === 'admin') return null;
   const reason = await creditGateBlockReason(auth.orgId);
@@ -1087,8 +1066,6 @@ export const templatesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       captureCondition: captureCondition.optional(),
       capture_env:    captureEnv.optional(),
     }).parse(await c.req.json());
-    const overPlan = specOverPlanRefusal(c, auth, body);
-    if (overPlan) return overPlan;
     // Resolve the registry now so the stored image == the one we pull (podman
     // on the hosts won't auto-qualify a bare `oven/bun` or `python`).
     body.image = qualifyImageRef(body.image);
@@ -1212,8 +1189,6 @@ export const templatesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       // Region pin (same semantics as /from-image).
       region:         z.string().min(1).max(64).optional(),
     }).parse(await c.req.json());
-    const overPlan = specOverPlanRefusal(c, auth, body);
-    if (overPlan) return overPlan;
     // Qualify the FROM base so `podman build` resolves it (see from-image).
     body.base_image = qualifyImageRef(body.base_image);
 
@@ -1353,8 +1328,6 @@ export const templatesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       capture_env: captureEnv.optional(),
     }).parse(await c.req.json());
     if (isForeignBuildContextKey(auth, body.context_s3_key)) return c.json(FOREIGN_CONTEXT_KEY, 400);
-    const overPlan = specOverPlanRefusal(c, auth, body);
-    if (overPlan) return overPlan;
 
     // sizeMb 0 when omitted → the host auto-sizes; pickBuildHost's cap check is
     // a no-op for 0 (the host enforces maxSizeMb against the computed size).
@@ -1441,8 +1414,6 @@ export const templatesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       const df = b.dockerfile ? buildPathError(b.dockerfile, sub ? '' : b.subdir ?? '') : null;
       if (df) ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['dockerfile'], message: df });
     }).parse(await c.req.json());
-    const overPlan = specOverPlanRefusal(c, auth, body);
-    if (overPlan) return overPlan;
 
     const hostOrErr = await pickBuildHost(auth, { name: body.name, version: '1.0.0', image: `git:${body.name}`, sizeMb: body.size_mb ?? 0, region: body.region }, c);
     if (hostOrErr instanceof Response) return hostOrErr;
@@ -1776,10 +1747,6 @@ export const templatesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     if (body.version && FLOATING_TAGS.has(body.version.toLowerCase())) {
       return c.json({ error: 'pin a specific version like "1.0.0"' }, 400);
     }
-    // Only the sizes this PATCH sets: a template made before the check, or by
-    // an admin, can still have its version or commands edited.
-    const overPlan = specOverPlanRefusal(c, auth, body);
-    if (overPlan) return overPlan;
     const set: Record<string, unknown> = {};
     if (body.version        !== undefined) set.version       = body.version;
     if (body.default_cpu    !== undefined) set.defaultCpu    = body.default_cpu;

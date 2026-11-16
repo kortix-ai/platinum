@@ -15,7 +15,7 @@ import { sandboxes, templates, hostCommands, hosts } from "./db/schema";
 import { and, eq, isNull, sql } from "drizzle-orm";
 import { ulid } from "ulid";
 import { schedule, scheduleOnHost, cpuAllocRatio } from "./scheduler";
-import { cfgNumber, K, orgGrantedPools } from "./config";
+import { cfgNumber, K, orgGrantedPools, orgSpecLimits } from "./config";
 import { GENERAL_POOL } from "./hostPools";
 
 import { resolveRegionToDatacenters } from "./regions";
@@ -489,7 +489,7 @@ const MAX_ORG_BUILDERS = 1;
 const OWNER_TTL_MS = 30_000;
 type BakeOwner = { hold: GateBlockReason | null; internal: boolean };
 const bakeOwners = new Map<string, { at: number; owner: BakeOwner }>();
-const heldLogged = new Map<string, GateBlockReason>();
+const heldLogged = new Map<string, string>();
 
 async function bakeOwner(orgId: string): Promise<BakeOwner> {
   const hit = bakeOwners.get(orgId);
@@ -507,13 +507,29 @@ async function bakeOwner(orgId: string): Promise<BakeOwner> {
   return owner;
 }
 
-/** True when `owner` may not have a builder now; says why once per org and reason. */
+/**
+ * The builder size past the owner's plan, or null. A builder boots at the
+ * template's default cpu and memory, which PATCH and the build routes take up
+ * to 16 vCPU / 32 GiB whatever the plan (a create at that size is refused, so
+ * the template is only usable smaller): a $0.01 org could bake 16 vCPU builders
+ * off its bill. Internal orgs are not held. Disk is not compute and not checked.
+ */
+function builderOverPlan(cfg: SnapshotConfig, owner: BakeOwner): string | null {
+  if (owner.internal || !cfg.ownerOrgId) return null;
+  const lim = orgSpecLimits(cfg.ownerOrgId);
+  if (cfg.cpu > lim.maxCpu) return `builder cpu ${cfg.cpu} over the plan's ${lim.maxCpu}`;
+  if (cfg.ramMb > lim.maxRamMb) return `builder memory ${cfg.ramMb} MiB over the plan's ${lim.maxRamMb}`;
+  return null;
+}
+
+/** True when `owner` may not have a builder now; says why once per template and reason. */
 function bakeHeld(cfg: SnapshotConfig, owner: BakeOwner): boolean {
-  const orgId = cfg.ownerOrgId!;
-  if (!owner.hold) { heldLogged.delete(orgId); return false; }
-  if (heldLogged.get(orgId) !== owner.hold) {
-    heldLogged.set(orgId, owner.hold);
-    console.log(`[seed-baker] ${cfg.snapshotName}: owner ${orgId} may not start compute (${owner.hold}) — bakes deferred until it may`);
+  const key = cfg.snapshotName;
+  const why = owner.hold ? `owner may not start compute (${owner.hold})` : builderOverPlan(cfg, owner);
+  if (!why) { heldLogged.delete(key); return false; }
+  if (heldLogged.get(key) !== why) {
+    heldLogged.set(key, why);
+    console.log(`[seed-baker] ${cfg.snapshotName}: ${why} — not baked until that changes; its sandboxes boot cold`);
   }
   return true;
 }
