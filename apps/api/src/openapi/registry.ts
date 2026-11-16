@@ -1438,7 +1438,7 @@ export const RESPONSES: Record<string, Record<string, JSON>> = {
   'GET /v1/workers': { '200': { type: 'object', properties: { workers: { type: 'array', items: ref('Worker') } }, required: ['workers'] } },
   'GET /v1/workers/{name}': { '200': ref('Worker') },
   'DELETE /v1/workers/{name}': {
-    '200': { type: 'object', properties: { name: { type: 'string' }, deleted_objects: { type: 'integer' } }, required: ['name', 'deleted_objects'] },
+    '200': { type: 'object', properties: { name: { type: 'string' }, deleted_objects: { type: 'integer' }, aborted_uploads: { type: 'integer', description: 'Unfinished multipart uploads in the folder, aborted.' } }, required: ['name', 'deleted_objects', 'aborted_uploads'] },
     '409': { type: 'object', description: 'code worker_has_cells: delete its cells first.' },
   },
   'POST /v1/workers/{name}/versions': { '201': ref('WorkerVersion') },

@@ -5175,11 +5175,16 @@
                     },
                     "deleted_objects": {
                       "type": "integer"
+                    },
+                    "aborted_uploads": {
+                      "type": "integer",
+                      "description": "Unfinished multipart uploads in the folder, aborted."
                     }
                   },
                   "required": [
                     "name",
-                    "deleted_objects"
+                    "deleted_objects",
+                    "aborted_uploads"
                   ]
                 }
               }

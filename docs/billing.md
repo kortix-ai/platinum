@@ -57,7 +57,7 @@ A scratch disk bills the bytes its sparse file holds on the host (`st_blocks`), 
 
 **Worker storage is a new charge, and it is not charged yet.** Platinum measures and records it, but at $0: until the charge is announced, each Worker storage receipt and `volume.storage` event shows the GiB-hours with `unit_price_micros` 0, `amount_micros` 0 and nothing debited. Platinum announces the start date before it turns the charge on. Billing then starts at that moment; hours recorded before it stay at $0.
 
-Worker storage bills the bytes in each Worker's folder, at the volume rate. That folder holds the deployed bundles and everything the Worker's cells keep in object storage. Platinum lists the folder every 6 hours, and each measurement bills from its own time on. A folder with nothing in it stops billing. A `PUT` through `/v1/worker-storage` is also recorded as a `worker.storage` event at $0 per GiB written; the stored bytes are the charge.
+Worker storage bills the bytes in each Worker's folder, at the volume rate. That folder holds the deployed bundles and everything the Worker's cells keep in object storage, and the parts of any unfinished multipart upload in it. Platinum lists the folder every 6 hours, and each measurement bills from its own time on. An unfinished upload is aborted seven days after it starts. A folder with nothing in it stops billing. A `PUT` through `/v1/worker-storage` is also recorded as a `worker.storage` event at $0 per GiB written; the stored bytes are the charge.
 
 ### Legacy volume snapshots
 
