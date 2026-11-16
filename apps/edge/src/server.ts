@@ -81,6 +81,7 @@ function resetDb(): void {
   old.end({ timeout: 0 }).catch(() => {});
 }
 const CACHE_TTL_MS = 200;
+const ROUTE_CACHE_MAX = 10_000;
 
 type Route = {
   fullId: string;
@@ -160,7 +161,17 @@ setInterval(() => {
   }
 }, 60_000).unref?.();
 
+// A preview host's id is a sandbox id without its `sbx_`: a ULID (26 Crockford
+// base32 characters), as the API's gateway already requires (sandboxProxy.ts
+// isSandboxShortId). Prod EU and US: 0 live sandboxes with any other id
+// (2026-11-15). parseSandboxHost takes any [a-z0-9]+, so every other shape was a
+// database lookup, and a cache entry keyed by up to a whole Host header, per
+// request.
+const SANDBOX_SHORT_ID = /^[0-9a-hjkmnp-tv-z]{26}$/i;
+export const isSandboxShortId = (shortId: string) => SANDBOX_SHORT_ID.test(shortId);
+
 async function lookup(shortId: string): Promise<Route | null | 'unavailable'> {
+  if (!isSandboxShortId(shortId)) return null;
   const now = Date.now();
   const c = cache.get(shortId);
   if (c && c.until > now) return c.route;
@@ -193,6 +204,14 @@ async function lookupDB(shortId: string, now: number): Promise<Route | null> {
       autoResume: rows[0].auto_resume !== false,
       hostId: rows[0].host_id ?? null,
     };
+  }
+  // Entries live CACHE_TTL_MS but were never deleted, only overwritten: one
+  // per distinct id ever asked about. Past ROUTE_CACHE_MAX, drop the expired
+  // ones (nearly all of them at a 200 ms TTL), and start over if that is not
+  // enough.
+  if (cache.size >= ROUTE_CACHE_MAX) {
+    for (const [k, v] of cache) if (v.until <= now) cache.delete(k);
+    if (cache.size >= ROUTE_CACHE_MAX) cache.clear();
   }
   cache.set(shortId, { route, until: now + CACHE_TTL_MS });
   return route;

@@ -249,6 +249,13 @@ export function __setDnsLookupForTests(fn: DnsLookup | null): void { dnsLookup =
 // Callers pin the connection to one of these (see deliver) so the address that
 // was checked is the address that's dialed — closing the DNS-rebind TOCTOU
 // where lookup() sees a public IP but fetch() re-resolves to an internal one.
+// One message for a name that does not resolve and one that resolves to a
+// blocked address, with neither the address nor the name in it: the create and
+// PATCH routes return it to the caller, and naming the address (or telling the
+// two apart) turned them into a lookup service for the control plane's own
+// resolver — /etc/hosts, tailnet and private-DNS names and their internal IPs.
+export const UNDELIVERABLE = 'webhook url must resolve to a public address (it does not resolve, or resolves to a blocked internal one)';
+
 export async function assertDeliverableUrl(url: string): Promise<string[]> {
   let u: URL;
   try { u = new URL(url); } catch { throw new Error('invalid webhook url'); }
@@ -260,18 +267,18 @@ export async function assertDeliverableUrl(url: string): Promise<string[]> {
   } else {
     const res = await dnsLookup(host).catch(() => [] as { address: string }[]);
     addrs = res.map((r) => r.address);
-    if (!addrs.length) throw new Error(`webhook host does not resolve: ${host}`);
+    if (!addrs.length) throw new Error(UNDELIVERABLE);
   }
   if (!ALLOW_PRIVATE) {
     for (const a of addrs) {
-      if (isBlockedIp(a)) throw new Error(`webhook target resolves to a blocked internal address (${a})`);
+      if (isBlockedIp(a)) throw new Error(UNDELIVERABLE);
     }
     const port = u.port || (u.protocol === 'https:' ? '443' : '80');
     if (!(u.protocol === 'https:' && port === '443')) {
       const own = await platformHostIps();
       for (const a of addrs) {
         // Same message as the private ranges: no oracle for which addresses are ours.
-        if (own.has(canonicalIp(a) ?? a)) throw new Error(`webhook target resolves to a blocked internal address (${a})`);
+        if (own.has(canonicalIp(a) ?? a)) throw new Error(UNDELIVERABLE);
       }
     }
   }

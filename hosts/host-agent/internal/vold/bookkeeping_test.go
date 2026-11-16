@@ -483,6 +483,11 @@ func reloadMount(t *testing.T, m *Mount) *Mount {
 		t.Fatal(err)
 	}
 	t.Cleanup(got.closeFiles)
+	// Runs before closeFiles and TempDir's removal (cleanups run last-in
+	// first-out): a record save still in flight writes state.json while
+	// TempDir removes the directory
+	// (deploy-cp 43700616092: "unlinkat .../m: directory not empty").
+	t.Cleanup(got.persists.Wait)
 	return got
 }
 
@@ -513,6 +518,7 @@ func firstWriteRecord(m *Mount, id int) int64 {
 func newRpoRestartMount(t *testing.T) (*Mount, *[]string) {
 	t.Helper()
 	m, _, _ := newFastMount(t, 4232*BlockSize, true)
+	t.Cleanup(m.persists.Wait)
 	alerts := &[]string{}
 	m.d.cfg.Alert = func(err error, tags map[string]string) { *alerts = append(*alerts, tags["where"]) }
 	writeUnits(t, m, map[int64][]byte{0: journalUnits(t)["read"].base})
@@ -557,29 +563,6 @@ func TestRestartDoesNotDateARealWriteByTheThaw(t *testing.T) {
 	}
 	if age := time.Since(got.UnsavedSince()); age > 5*time.Second {
 		t.Fatalf("the write reads as unsaved for %s", age.Round(time.Second))
-	}
-	settleFirstWriteRecord(got)
-}
-
-// settleFirstWriteRecord waits for the goroutine a write may have fired
-// (noteWrite -> persistFirstWrite) to rewrite state.json in the mount's dir.
-// Returning first raced t.TempDir's RemoveAll: "unlinkat .../m: directory not
-// empty" (go-volfs-trixie, twice on #3440's head; 1 in 60 locally under -race
-// -cpu=1). Once the record matches what that goroutine would write, a pending
-// one writes nothing. If none was fired the record never matches, and nothing
-// can race, so the wait ends without failing.
-func settleFirstWriteRecord(m *Mount) {
-	a := m.ls.Load().active
-	deadline := time.Now().Add(3 * time.Second)
-	for time.Now().Before(deadline) {
-		want := a.firstWrite.Load()
-		if a.firstWriteNoise.Load() {
-			want = 0
-		}
-		if firstWriteRecord(m, a.id) == want {
-			return
-		}
-		time.Sleep(2 * time.Millisecond)
 	}
 }
 

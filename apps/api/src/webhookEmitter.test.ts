@@ -5,7 +5,7 @@
 // cloud metadata service / internal admin API". Pure + table-driven, no network.
 // Run: `bun test src/webhookEmitter.test.ts`.
 import { test, expect } from 'bun:test';
-import { isBlockedIp, assertDeliverableUrl, canonicalIp, platformHostIps, __setPlatformHostIpsLoaderForTests } from './webhookEmitter';
+import { isBlockedIp, assertDeliverableUrl, canonicalIp, platformHostIps, __setPlatformHostIpsLoaderForTests, UNDELIVERABLE } from './webhookEmitter';
 
 // Every range an attacker would pivot to must be blocked.
 const BLOCKED: [string, string][] = [
@@ -197,4 +197,14 @@ test('a host list that never answers does not hold a delivery past 1 s', async (
   const t = performance.now();
   await expect(assertDeliverableUrl('http://8.8.4.4/x')).resolves.toEqual(['8.8.4.4']);
   expect(performance.now() - t).toBeLessThan(2_000);
+});
+
+// The refusal is returned to the caller by POST/PATCH /v1/webhooks: it must not
+// name the address a host resolved to, nor tell "no such name" from "internal".
+test('a refusal names neither the resolved address nor whether the name exists', async () => {
+  const blocked = await assertDeliverableUrl('http://10.1.2.3/x').catch((e: Error) => e.message);
+  const missing = await assertDeliverableUrl('https://no-such-host.invalid/x').catch((e: Error) => e.message);
+  expect(blocked).toBe(UNDELIVERABLE);
+  expect(missing).toBe(UNDELIVERABLE);
+  expect(blocked).not.toContain('10.1.2.3');
 });

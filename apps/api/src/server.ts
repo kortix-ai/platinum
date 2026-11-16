@@ -158,6 +158,7 @@ import { startTcpIngress, stopTcpIngress } from './tcpIngress';
 import { fleetModulesBundle } from './guestKernelVersion';
 import { hostDeployKeyStage } from './hostDeployKey';
 import { scopeServe } from './db/backgroundStatements';
+import { InternalReqStats, quietInternalRequest } from './internalReqStats';
 
 type Variables = { auth: AuthCtx };
 
@@ -189,6 +190,11 @@ const app = new Hono<{ Variables: Variables }>();
 // without a trace. c.get('auth') is read AFTER next(), so the later auth
 // middleware has already populated it.
 const REQLOG_SKIP = /^\/(health|metrics|telemetry\/user-agent)$|^\/internal\/hosts\/[^/]+\/(heartbeat|commands\/poll)$/;
+// Fast, successful host and cache-node calls are summed per route, one line a
+// minute (internalReqStats.ts); a failure or a slow one keeps its own line.
+const internalReq = new InternalReqStats();
+const INTERNAL_REQ_FLUSH_S = 60;
+setInterval(() => { for (const l of internalReq.flush(INTERNAL_REQ_FLUSH_S)) console.log(l); }, INTERNAL_REQ_FLUSH_S * 1000).unref?.();
 app.use('*', async (c: any, next: any) => {
   const started = performance.now();
   // Request arrival, for the inference hot-path phase timings (api/inference.ts).
@@ -230,7 +236,8 @@ app.use('*', async (c: any, next: any) => {
       const clean = scrub(raw);
       const path = clean.length > 120 ? clean.slice(0, 120) + '…' : clean;
       const method = scrub(String(c.req.method)).slice(0, 12);
-      console.log(`[req] ${method} ${path} ${c.res?.status ?? 0} ${ms}ms ${who}`);
+      if (quietInternalRequest(clean, c.res?.status ?? 0, ms)) internalReq.note(method, clean, ms);
+      else console.log(`[req] ${method} ${path} ${c.res?.status ?? 0} ${ms}ms ${who}`);
     }
   }
 });
@@ -1702,6 +1709,23 @@ const BA_ORG_WRITE_ALLOW = new Set(['create', 'set-active', 'leave']);
 app.use('/api/auth/*', authBodyLimit);
 app.use('/api/auth/organization/*', async (c: any, next: any) => {
   const m = c.req.method;
+  // An invitation's id is its accept code, so the list of an org's invitations
+  // is for its owners and admins only (as GET /v1/auth/orgs/invites): to any
+  // member it handed out the code of a pending admin invite.
+  if ((m === 'GET' || m === 'HEAD') && new URL(c.req.url).pathname.endsWith('/organization/list-invitations')) {
+    try {
+      const a = await authenticateRequest(c.req.header('authorization'), c.req.header('cookie'), c.req.raw);
+      const orgId = c.req.query('organizationId') || a?.orgId;
+      if (a?.userId && orgId) {
+        const rows = (await sql`SELECT role FROM bauth_member WHERE organization_id = ${orgId} AND user_id = ${a.userId} LIMIT 1`) as any[];
+        const roles = String(rows[0]?.role ?? '').split(',').map((r) => r.trim());
+        if (rows[0] && !roles.includes('owner') && !roles.includes('admin')) {
+          return c.json({ error: 'owner/admin only', code: 'forbidden' }, 403);
+        }
+      }
+    } catch { /* better-auth answers for itself */ }
+    return next();
+  }
   if (m === 'GET' || m === 'HEAD') return next();
   const seg = new URL(c.req.url).pathname.split('/').filter(Boolean).pop() ?? '';
   if (BA_ORG_WRITE_ALLOW.has(seg)) return next();
@@ -2910,6 +2934,12 @@ app.get('/metrics', async (c) => {
     `# HELP platinum_cp_proxy_responses_busiest_sandbox Active proxied responses of the busiest sandbox (no sandbox label, by design).`,
     `# TYPE platinum_cp_proxy_responses_busiest_sandbox gauge`,
     `platinum_cp_proxy_responses_busiest_sandbox ${proxyResponses.busiestSandbox}`,
+    `# HELP platinum_cp_proxy_responses_refused_ip_cap_total Proxied responses refused because their client address was at its per-address cap (PT_PROXY_MAX_PER_IP).`,
+    `# TYPE platinum_cp_proxy_responses_refused_ip_cap_total counter`,
+    `platinum_cp_proxy_responses_refused_ip_cap_total ${proxyResponses.refusedIpCap}`,
+    `# HELP platinum_cp_proxy_responses_busiest_client Active proxied responses of the busiest client address (no address label, by design).`,
+    `# TYPE platinum_cp_proxy_responses_busiest_client gauge`,
+    `platinum_cp_proxy_responses_busiest_client ${proxyResponses.busiestClient}`,
     `# HELP platinum_cp_sandbox_holds Long-held guest calls open now (process waits, process streams, file watches, terminals); see sandboxHolds.ts.`,
     `# TYPE platinum_cp_sandbox_holds gauge`,
     ...SANDBOX_HOLD_KINDS.map((k) => `platinum_cp_sandbox_holds{kind="${k}"} ${holds.active[k]}`),

@@ -36,9 +36,8 @@ func tcpPair(t *testing.T) (net.Conn, net.Conn) {
 
 func withPTYRelayDrain(t *testing.T, d time.Duration) {
 	t.Helper()
-	old := ptyRelayDrain
-	ptyRelayDrain = d
-	t.Cleanup(func() { ptyRelayDrain = old })
+	old := ptyRelayDrainNs.Swap(int64(d))
+	t.Cleanup(func() { ptyRelayDrainNs.Store(old) })
 }
 
 // runRelay starts relayPTY as the handler does (the guest side wrapped like
