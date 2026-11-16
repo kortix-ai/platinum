@@ -64,8 +64,8 @@ func TestContainerfileGuardRefusesCacheMountsThatLeaveTheCacheDir(t *testing.T) 
 			if !strings.Contains(r.reason, c.want) {
 				t.Errorf("reason %q does not name %q", r.reason, c.want)
 			}
-			if msg := r.Error(); !strings.HasPrefix(msg, containerfileRefusedPrefix+" at line ") || strings.ContainsAny(msg, "\r\n") {
-				t.Errorf("error %q: want one line starting %q", msg, containerfileRefusedPrefix+" at line ")
+			if msg := r.Error(); !strings.HasPrefix(msg, containerfileRefusedPrefix+": line ") || strings.ContainsAny(msg, "\r\n") {
+				t.Errorf("error %q: want one line starting %q", msg, containerfileRefusedPrefix+": line ")
 			}
 		})
 	}
@@ -501,5 +501,103 @@ func TestBuildGuardObserveBuildsAndLogsOneLine(t *testing.T) {
 		t.Fatalf("observe on a clean file: err %v, journal %q", err, buf.String())
 	} else {
 		done()
+	}
+}
+
+// Built images stay in the shared store tagged aec-build/<name>:<id>, and
+// libimage looks a reference up locally before it pulls: FROM, COPY/ADD
+// --from and a mount's from= must not name one, an image ID, or a transport
+// that reads local storage.
+func TestContainerfileGuardRefusesAnotherBuildsLocalImage(t *testing.T) {
+	const id = "3f57d9401f8d42f986df300f0c69192fc41da28ccc8d797829467780db3dd741"
+	for name, c := range map[string]struct{ df, want string }{
+		"FROM":                      {"FROM aec-build/acme-app:123456\nRUN true\n", "FROM aec-build/acme-app:123456 names another build's local image; use a registry image"},
+		"FROM via a global ARG":     {"ARG BASE=aec-build/other-app:42\nFROM ${BASE}\n", `FROM aec-build/other-app:42 names another build's local image; use a registry image (with BASE="aec-build/other-app:42")`},
+		"FROM built from two ARGs":  {"ARG REPO=aec-build/x\nARG TAG=1\nFROM $REPO:$TAG AS base\n", "names another build's local image"},
+		"FROM localhost/":           {"FROM localhost/aec-build/x:1\n", "FROM localhost/aec-build/x:1 names another build's local image"},
+		"FROM mixed case":           {"FROM AEC-Build/X:1\n", "names another build's local image"},
+		"localhost/ mixed case":     {"FROM LocalHost/Aec-Build/x\n", "names another build's local image"},
+		"COPY --from":               {"FROM alpine\nCOPY --from=aec-build/x:1 /app /app\n", "COPY --from=aec-build/x:1 names another build's local image; use a registry image"},
+		"COPY --from via ARG":       {"FROM alpine\nARG IMG=aec-build/x\nCOPY --chown=1:1 --from=$IMG /app /app\n", "COPY --from=aec-build/x names another build's local image"},
+		"ADD --from":                {"FROM alpine\nADD --from=localhost/aec-build/x /a /b\n", "ADD --from=localhost/aec-build/x names another build's local image"},
+		"bind mount from=":          {"FROM alpine\nRUN --mount=type=bind,from=aec-build/x:1,target=/x true\n", "RUN --mount from=aec-build/x:1 names another build's local image"},
+		"cache mount from=":         {"FROM alpine\nRUN --mount=type=cache,from=localhost/aec-build/x,target=/c true\n", "names another build's local image"},
+		"mount from= via ARG":       {"FROM alpine\nARG SRC=aec-build/x\nRUN --mount=from=$SRC,target=/x true\n", `RUN --mount from=aec-build/x names another build's local image; use a registry image (with SRC="aec-build/x")`},
+		"ONBUILD COPY --from":       {"FROM alpine\nONBUILD COPY --from=aec-build/x /a /b\n", "names another build's local image"},
+		"a full image ID":           {"FROM " + id + "\n", "FROM " + id + " names a local image by its ID; use a registry image"},
+		"sha256: and an ID":         {"FROM sha256:" + id + "\n", "names a local image by its ID"},
+		"a short ID":                {"FROM 3f57d9401f8d\n", "names a local image by its ID"},
+		"COPY --from an ID":         {"FROM alpine\nCOPY --from=sha256:" + id + " /a /b\n", "names a local image by its ID"},
+		"mount from= an ID":         {"FROM alpine\nRUN --mount=type=bind,from=" + id + ",target=/x true\n", "names a local image by its ID"},
+		"an index past the stages":  {"FROM alpine\nCOPY --from=7 /a /b\n", "COPY --from=7 names a local image by its ID"},
+		"the current stage's index": {"FROM alpine AS a\nFROM alpine\nCOPY --from=1 /a /b\n", "COPY --from=1 names a local image by its ID"},
+		"containers-storage:":       {"FROM containers-storage:aec-build/x:1\n", "through the containers-storage: transport"},
+		"oci-archive:":              {"FROM oci-archive:/var/lib/pt-builder/x.tar\n", "through the oci-archive: transport"},
+		"COPY --from dir:":          {"FROM alpine\nCOPY --from=dir:/var/lib/pt-builder /a /b\n", "through the dir: transport"},
+		"FROM an unset variable":    {"FROM ${BASE}\n", "variable BASE in FROM is not set in this Dockerfile; set it with ARG or ENV"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			r := refusalOf(t, checkContainerfileText(c.df))
+			if !strings.Contains(r.reason, c.want) {
+				t.Errorf("reason %q does not name %q", r.reason, c.want)
+			}
+		})
+	}
+	// The coordinator's wording, start to end of the reason.
+	err := checkContainerfileText("FROM aec-build/acme-app:123456\n")
+	if want := "Containerfile refused: line 1: FROM aec-build/acme-app:123456 names another build's local image; use a registry image"; err == nil || !strings.HasPrefix(err.Error(), want) {
+		t.Fatalf("got %v, want it to start %q", err, want)
+	}
+}
+
+func TestContainerfileGuardAllowsStagesAndRegistryImages(t *testing.T) {
+	for name, df := range map[string]string{
+		"named stage":            "FROM python:3.12 AS build\nRUN true\nFROM build AS test\nRUN --mount=type=bind,from=build,source=/a,target=/b true\nFROM alpine\nCOPY --from=build /a /b\nCOPY --from=Test /a /b\n",
+		"stage index":            "FROM python:3.12 AS a\nFROM alpine\nCOPY --from=0 /x /y\nRUN --mount=type=bind,from=0,target=/x true\n",
+		"a hex stage name":       "FROM alpine AS cafe\nFROM cafe\nCOPY --from=cafe /a /b\n",
+		"docker.io library":      "FROM docker.io/library/python:3.12\n",
+		"aec-build- in a name":   "FROM ghcr.io/x/aec-build-tools:1\n",
+		"aec-build later":        "FROM ghcr.io/acme/aec-build/tools:1\nCOPY --from=registry.example.com/aec-build/x:1 /a /b\n",
+		"a Docker Hub aec-build": "FROM docker.io/aec-build/x:1\nFROM aec-build-tools\n",
+		"a digest":               "FROM python@sha256:3f57d9401f8d42f986df300f0c69192fc41da28ccc8d797829467780db3dd741\n",
+		"an ARG base":            "ARG BASE=python:3.12-slim\nFROM ${BASE} AS base\nARG GO=1.23\nFROM --platform=$BUILDPLATFORM golang:${GO}-alpine\n",
+		"an ARG without default": "ARG BASE\nFROM ${BASE:-python:3.12}\n",
+		"scratch":                "FROM scratch\nCOPY app /app\n",
+		"COPY --from a registry": "FROM alpine\nCOPY --from=python:3.12 /usr/local/bin/python3 /x\nCOPY --from=docker.io/library/busybox:1 /bin/busybox /b\n",
+		"mount from a registry":  "FROM alpine\nRUN --mount=type=bind,from=ghcr.io/acme/tools:1,source=/bin,target=/t true\n",
+		// moby: buildah's ProcessWord cannot read ${VAR#pattern} and fails that
+		// ARG, so the value never reaches the FROM.
+		"an ARG buildah cannot read": "FROM alpine AS delve-supported\nARG TARGETPLATFORM\nARG DELVE_SUPPORTED=${TARGETPLATFORM#linux/amd64}\nFROM delve-${DELVE_SUPPORTED} AS delve\n",
+	} {
+		t.Run(name, func(t *testing.T) {
+			if err := checkContainerfileText(df); err != nil {
+				t.Fatalf("refused: %v", err)
+			}
+		})
+	}
+}
+
+// PT_BUILD_GUARD=observe covers this rule like the others.
+func TestBuildGuardObservesALocalImage(t *testing.T) {
+	work := t.TempDir()
+	df := filepath.Join(work, "Dockerfile")
+	if err := os.WriteFile(df, []byte("FROM aec-build/acme-app:1\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	recordChowns(t)
+	withBuildCacheDirs(t)
+	t.Setenv(buildGuardEnv, "observe")
+	buf := captureGuardLog(t)
+	if _, done, err := podmanBuildArgv("tpl_obs_img", testCacheScope, work, df); err != nil {
+		t.Fatalf("observe: %v", err)
+	} else {
+		done()
+	}
+	if want := "[build-guard] would refuse tpl_obs_img: line 1: FROM aec-build/acme-app:1 names another build's local image; use a registry image"; !strings.HasPrefix(buf.String(), want) {
+		t.Fatalf("journal %q, want it to start %q", buf.String(), want)
+	}
+	t.Setenv(buildGuardEnv, "")
+	if _, _, err := podmanBuildArgv("tpl_obs_img", testCacheScope, work, df); err == nil {
+		t.Fatal("enforce let FROM aec-build/... through")
 	}
 }

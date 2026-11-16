@@ -132,7 +132,7 @@ export const TERMINAL_BUILD_PATTERNS: ReadonlyArray<{ name: string; re: RegExp; 
   // a spec value that would add Containerfile lines (host-agent
   // containerfile_guard.go, specLineField). The same file is refused the same
   // way on every attempt and every host.
-  { name: 'containerfile_refused', re: /containerfile refused( at line \d+)?: /, sample: 'Containerfile refused at line 4: RUN --mount=type=cache: id "../x" has a ".." path component' },
+  { name: 'containerfile_refused', re: /containerfile refused( at line \d+)?: /, sample: 'Containerfile refused: line 4: RUN --mount=type=cache: id "../x" has a ".." path component' },
 ];
 
 /**

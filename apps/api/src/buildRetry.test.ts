@@ -721,7 +721,8 @@ describe('a corrupt build context is the tenant\'s input, and terminal', () => {
 // attempt and host: not retried, filed as the tenant's, never paged.
 describe('a Containerfile the host refused is the tenant\'s input, and terminal', () => {
   const REFUSED = [
-    'Containerfile refused at line 4: RUN --mount=type=cache: id "../x" has a ".." path component, which would put the cache outside the build cache directory; use a plain id (id=pip) or an absolute one (id=/root/.cache/pip) (in "RUN --mount=type=cache,id=../x,target=/c true")',
+    'Containerfile refused: line 1: FROM aec-build/acme-web:123 names another build\'s local image; use a registry image (in "FROM aec-build/acme-web:123")',
+    'Containerfile refused: line 4: RUN --mount=type=cache: id "../x" has a ".." path component, which would put the cache outside the build cache directory; use a plain id (id=pip) or an absolute one (id=/root/.cache/pip) (in "RUN --mount=type=cache,id=../x,target=/c true")',
     'Containerfile refused: a Containerfile whose name ends in .in is run through cpp by this builder, so it is not built as written; rename it (for example to Dockerfile)',
     'Containerfile refused: step 2 workdir path: a line break would add lines to the Containerfile',
   ];

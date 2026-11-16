@@ -46,6 +46,21 @@ package main
 //     (CVE-2024-9407, fixed in buildah 1.37.4: the value went straight into the
 //     mount options).
 //
+// Every image reference is refused when it would resolve to a local image
+// rather than a pull: FROM, COPY/ADD --from= and any --mount's from=, after
+// the same variable resolution (FROM also sees the ARGs before it and the
+// platform args), unless it names an earlier stage of this file. Built images
+// stay in the shared store tagged aec-build/<name>:<id> (templates.go
+// localTag), and libimage's LookupImage finds a local image before it pulls:
+//
+//   - aec-build/... or localhost/aec-build/..., in any case: another build's
+//     image.
+//   - an image ID: hex alone or sha256:<hex>, full or short. After the short
+//     names, LookupImage tries the name as an ID prefix in local storage.
+//   - a transport other than docker:// (containers-storage:, oci:,
+//     oci-archive:, docker-archive:, dir:, docker-daemon:, sif:, tarball:,
+//     ostree:), which reads local storage or files on the host.
+//
 // and the whole file is refused for a heredoc expandHeredocs left in place (a
 // builder that parses heredocs itself would take the following lines as the
 // body while this check reads them as instructions) or a name ending in .in
@@ -114,10 +129,7 @@ func (r *containerfileRefusal) detail() string {
 }
 
 func (r *containerfileRefusal) Error() string {
-	if r.line == 0 {
-		return containerfileRefusedPrefix + ": " + r.detail()
-	}
-	return containerfileRefusedPrefix + " at " + r.detail()
+	return containerfileRefusedPrefix + ": " + r.detail()
 }
 
 // guardContainerfile is the guard as a build runs it: the refusal under
@@ -156,12 +168,139 @@ func checkContainerfile(path string) error {
 func checkContainerfileText(src string) error {
 	ins, escape := containerfileInstructions(src)
 	vars := collectVars(ins, escape)
+	st := &cfStages{names: map[string]bool{}}
 	for _, in := range ins {
-		if err := checkInstruction(in, in.text, vars); err != nil {
+		if err := checkInstruction(in, in.text, vars, st); err != nil {
 			return err
 		}
 	}
 	return nil
+}
+
+// cfStages is the build stages declared so far: each FROM ... AS <name>, and
+// how many FROMs there have been.
+type cfStages struct {
+	names map[string]bool
+	count int
+}
+
+// isStage reports whether ref names an earlier stage: by name, or (where
+// allowed) by the index of a stage before the current one. Any other number
+// is not a stage: buildah would look it up as an image (an ID prefix).
+func (st *cfStages) isStage(ref string, allowIndex bool) bool {
+	if st.names[strings.ToLower(ref)] {
+		return true
+	}
+	if !allowIndex || ref == "" || strings.Trim(ref, "0123456789") != "" {
+		return false
+	}
+	n, err := strconv.Atoi(ref)
+	return err == nil && n < st.count-1
+}
+
+// localTransports are the image transports (containers/image alltransports)
+// that read local storage or host files instead of a registry.
+var localTransports = map[string]bool{
+	"containers-storage": true, "oci": true, "oci-archive": true, "docker-archive": true, "dir": true,
+	"docker-daemon": true, "sif": true, "tarball": true, "ostree": true,
+}
+
+// localImageRef says how ref would resolve to a local image or file instead of
+// a registry pull, or "" when it would be pulled.
+func localImageRef(ref string) string {
+	r := strings.ToLower(strings.TrimSpace(ref))
+	if r == "" {
+		return ""
+	}
+	if i := strings.IndexByte(r, ':'); i > 0 && localTransports[r[:i]] {
+		return fmt.Sprintf("reads a local image or file through the %s: transport", r[:i])
+	}
+	if strings.HasPrefix(r, "aec-build/") || strings.HasPrefix(r, "localhost/aec-build/") {
+		return "names another build's local image"
+	}
+	if id := strings.TrimPrefix(r, "sha256:"); id != "" && strings.Trim(id, "0123456789abcdef") == "" {
+		return "names a local image by its ID"
+	}
+	return ""
+}
+
+// withValues is " (with X="v", ...)" for the variables an assignment used.
+func withValues(names []string, a map[string]string) string {
+	if len(names) == 0 {
+		return ""
+	}
+	parts := make([]string, len(names))
+	for i, n := range names {
+		parts[i] = fmt.Sprintf("%s=%q", n, a[n])
+	}
+	return " (with " + strings.Join(parts, ", ") + ")"
+}
+
+// checkImageRef refuses an image reference (label + ref reads like the
+// instruction: "FROM ", "COPY --from=") that resolves to a local image, for
+// any value its variables can take before the given line.
+func checkImageRef(in cfInstruction, label string, segs []swSeg, before int, vars *cfVars, st *cfStages, allowIndex bool) error {
+	refuse := func(format string, args ...any) error {
+		return &containerfileRefusal{line: in.line, instr: in.text, reason: fmt.Sprintf(format, args...)}
+	}
+	what := strings.TrimRight(label, " =")
+	opts, names, badName, unknown := vars.options(segs, before)
+	if unknown != "" {
+		if vars.candidates(badName, before) == nil {
+			return refuse("variable %s in %s is not set in this Dockerfile; set it with ARG or ENV", badName, what)
+		}
+		return refuse("variable %s in %s cannot be checked: %s; set it with ARG or ENV", badName, what, unknown)
+	}
+	var bad error
+	if !forEachAssignment(names, opts, maxCombinations, func(a map[string]string) bool {
+		out, ok := evalShellWord(segs, func(n string) string { return a[n] })
+		if !ok {
+			return true
+		}
+		ref := string(runesOf(out))
+		if st.isStage(ref, allowIndex) {
+			return true
+		}
+		if why := localImageRef(ref); why != "" {
+			bad = refuse("%s%s %s; use a registry image%s", label, ref, why, withValues(names, a))
+			return false
+		}
+		return true
+	}) {
+		return refuse("the variables in %s can take more than %d combinations of values; write it out", what, maxCombinations)
+	}
+	return bad
+}
+
+// splitFlag parses a flag the way ProcessWord reads it and splits it at the
+// first "=" written in the Dockerfile. ok is false when a variable comes
+// before that "=", so it could decide which flag this is.
+func splitFlag(flag string) (name string, value []swSeg, hasValue, ok bool, err error) {
+	segs, err := parseShellWord(latin1Runes(flag))
+	if err != nil {
+		return "", nil, false, false, err
+	}
+	var n []rune
+	for _, s := range segs {
+		switch {
+		case hasValue:
+			value = append(value, s)
+		case s.isVar:
+			return "", nil, false, false, nil
+		default:
+			for j, r := range s.lit {
+				if r == '=' {
+					hasValue = true
+					if rest := s.lit[j+1:]; len(rest) > 0 {
+						value = append(value, swSeg{lit: rest})
+					}
+					break
+				}
+				n = append(n, r)
+			}
+		}
+	}
+	return string(n), value, hasValue, true, nil
 }
 
 // cfInstruction is one logical instruction: its first physical line and the
@@ -837,11 +976,14 @@ func (v *cfVars) candidates(name string, before int) *cfCands {
 	return c
 }
 
-// expand is every result of ProcessWord on an ARG or ENV value at line.
+// expand is every result of ProcessWord on an ARG or ENV value at line. A
+// value ProcessWord cannot read (BuildKit's ${VAR#pattern}, an open quote)
+// fails that instruction in buildah, so it is never the variable's value and
+// adds none.
 func (v *cfVars) expand(raw string, line int) ([]string, string) {
 	segs, err := parseShellWord([]rune(raw))
 	if err != nil {
-		return nil, fmt.Sprintf("the value %q cannot be read the way this builder reads it (%v)", raw, err)
+		return nil, ""
 	}
 	opts, names, _, unknown := v.options(segs, line)
 	if unknown != "" {
@@ -902,12 +1044,15 @@ func (v *cfVars) options(segs []swSeg, before int) (opts map[string][]string, na
 
 // checkInstruction checks one instruction; text is in.text, or what follows
 // ONBUILD in it.
-func checkInstruction(in cfInstruction, text string, vars *cfVars) error {
+func checkInstruction(in cfInstruction, text string, vars *cfVars, st *cfStages) error {
 	parts := instructionWSRe.Split(strings.TrimSpace(text), 2)
 	if len(parts) < 2 {
 		return nil
 	}
 	cmd := strings.ToLower(parts[0])
+	if cmd == "from" {
+		return checkFrom(in, parts[1], vars, st)
+	}
 	if cmd != "run" && cmd != "copy" && cmd != "add" && cmd != "onbuild" {
 		return nil
 	}
@@ -923,10 +1068,26 @@ func checkInstruction(in cfInstruction, text string, vars *cfVars) error {
 	case "onbuild":
 		// parseSubCommand: what follows ONBUILD's own flags is parsed as an
 		// instruction of its own, and runs in every build FROM this image.
-		return checkInstruction(in, strings.TrimSpace(rest), vars)
+		return checkInstruction(in, strings.TrimSpace(rest), vars, st)
+	case "copy", "add":
+		// --from=<image|stage>; imagebuilder runs the flag through ProcessWord.
+		label := strings.ToUpper(cmd) + " --from="
+		for _, f := range flags {
+			name, value, hasValue, ok, err := splitFlag(f)
+			switch {
+			case err != nil:
+				return &containerfileRefusal{line: in.line, instr: in.text, reason: fmt.Sprintf("%s flag %q cannot be read the way this builder reads it (%v)", strings.ToUpper(cmd), f, err)}
+			case !ok:
+				return &containerfileRefusal{line: in.line, instr: in.text, reason: fmt.Sprintf("the name of %s flag %q is built from a variable; write it out", strings.ToUpper(cmd), f)}
+			case hasValue && strings.EqualFold(name, "--from"):
+				if err := checkImageRef(in, label, value, anyLine, vars, st, true); err != nil {
+					return err
+				}
+			}
+		}
 	case "run":
 		for _, f := range flags {
-			if err := checkRunFlag(in, f, vars); err != nil {
+			if err := checkRunFlag(in, f, vars, st); err != nil {
 				return err
 			}
 		}
@@ -934,47 +1095,45 @@ func checkInstruction(in cfInstruction, text string, vars *cfVars) error {
 	return nil
 }
 
+// checkFrom checks FROM [--platform=...] <image> [AS <name>] and records the
+// stage. The image goes through ProcessWord with the ARGs declared before it
+// and the platform args (imagebuilder's from).
+func checkFrom(in cfInstruction, args string, vars *cfVars, st *cfStages) error {
+	rest, _ := splitBuilderFlags(args)
+	words := instructionWSRe.Split(strings.TrimSpace(rest), -1)
+	defer func() {
+		if len(words) == 3 && strings.EqualFold(words[1], "as") {
+			st.names[strings.ToLower(words[2])] = true
+		}
+		st.count++
+	}()
+	if len(words) == 0 || words[0] == "" {
+		return nil
+	}
+	segs, err := parseShellWord([]rune(words[0]))
+	if err != nil {
+		return &containerfileRefusal{line: in.line, instr: in.text, reason: fmt.Sprintf("FROM %q cannot be read the way this builder reads it (%v)", words[0], err)}
+	}
+	return checkImageRef(in, "FROM ", segs, in.line, vars, st, false)
+}
+
 var bindPropagations = map[string]bool{"shared": true, "rshared": true, "private": true, "rprivate": true, "slave": true, "rslave": true}
 
 // checkRunFlag checks one RUN flag as the parser left it.
-func checkRunFlag(in cfInstruction, flag string, vars *cfVars) error {
+func checkRunFlag(in cfInstruction, flag string, vars *cfVars, st *cfStages) error {
 	refuse := func(format string, args ...any) error {
 		return &containerfileRefusal{line: in.line, instr: in.text, reason: fmt.Sprintf(format, args...)}
 	}
-	segs, err := parseShellWord(latin1Runes(flag))
+	name, value, hasValue, ok, err := splitFlag(flag)
 	if err != nil {
 		return refuse("RUN flag %q cannot be read the way this builder reads it (%v)", flag, err)
 	}
-	// The name is everything before the first "=" written in the Dockerfile.
-	var name []rune
-	var value []swSeg
-	found := false
-	for _, s := range segs {
-		if s.isVar {
-			if !found {
-				return refuse("the name of RUN flag %q is built from a variable; write it out", flag)
-			}
-			value = append(value, s)
-			continue
-		}
-		if found {
-			value = append(value, s)
-			continue
-		}
-		for j, r := range s.lit {
-			if r == '=' {
-				found = true
-				if rest := s.lit[j+1:]; len(rest) > 0 {
-					value = append(value, swSeg{lit: rest})
-				}
-				break
-			}
-			name = append(name, r)
-		}
+	if !ok {
+		return refuse("the name of RUN flag %q is built from a variable; write it out", flag)
 	}
 	// buildah matches "--mount=" case-sensitively and fails any other case; a
 	// lookalike is checked as a mount anyway. Without "=" it is not a mount.
-	if !found || !strings.EqualFold(string(name), "--mount") {
+	if !hasValue || !strings.EqualFold(name, "--mount") {
 		return nil
 	}
 	opts, names, badName, unknown := vars.options(value, anyLine)
@@ -990,7 +1149,7 @@ func checkRunFlag(in cfInstruction, flag string, vars *cfVars) error {
 		if !ok {
 			return true // buildah fails this RUN: no mount
 		}
-		bad = checkMount(out, a, refuse)
+		bad = checkMount(out, a, st, refuse)
 		return bad == nil
 	}) {
 		return refuse("the variables in this --mount option can take more than %d combinations of values; write the option out", maxCombinations)
@@ -1009,7 +1168,7 @@ func sortedKeys(m map[string]bool) []string {
 
 // checkMount checks one --mount value as buildah will split it: on commas,
 // each option on its first "=".
-func checkMount(chars []swChar, a map[string]string, refuse func(string, ...any) error) error {
+func checkMount(chars []swChar, a map[string]string, st *cfStages, refuse func(string, ...any) error) error {
 	with := func(n string) string {
 		if n == "" {
 			return ""
@@ -1090,6 +1249,12 @@ func checkMount(chars []swChar, a map[string]string, refuse func(string, ...any)
 			paths = append(paths, o)
 		case "from":
 			from = true
+			// Any mount type: an image, unlike a stage, is looked up locally first.
+			if !st.isStage(o.value, true) {
+				if why := localImageRef(o.value); why != "" {
+					return refuse("RUN --mount from=%s %s; use a registry image%s", o.value, why, with(o.from))
+				}
+			}
 		case "bind-propagation":
 			if !bindPropagations[o.value] {
 				return refuse("RUN --mount: bind-propagation=%q is not one of shared, rshared, private, rprivate, slave, rslave%s", o.value, with(o.from))
