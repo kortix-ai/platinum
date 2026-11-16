@@ -1521,3 +1521,18 @@ test('the count runs under a per-org advisory lock, in the same transaction as t
   const insert = writes.find((w) => w.op === 'insert' && w.table === 'org_secrets');
   expect(insert?.via).toBe(lock!.via);
 });
+
+test('a sandbox-scoped key binds and unbinds on its own sandbox only', async () => {
+  // Before: POST /bindings checked only that sandbox_id was in the org, so a key minted for sbx_A1 armed a
+  // credential on sbx_A2 (the id rides in the body, which the scope gate never sees).
+  reset();
+  as(OWNER_A);
+  const id = (await jsonOf(await post('/', { ...CREATE, name: 'scoped-bind' }))).id;
+  const other = await post('/bindings', { sandbox_id: 'sbx_A2', secret_id: id, env_name: 'OTHER_BOX' });
+  expect(other.status).toBe(201);
+  const otherBinding = (await jsonOf(other)).id;
+  as({ ...USE_KEY_A, scopes: ['sandbox:sbx_A1', 'secrets:read', 'secrets:write', 'secrets:use'] });
+  expect((await post('/bindings', { sandbox_id: 'sbx_A2', secret_id: id, env_name: 'K_OUT' })).status).toBe(404);
+  expect((await del(`/bindings/${otherBinding}`)).status).toBe(404);
+  expect((await post('/bindings', { sandbox_id: 'sbx_A1', secret_id: id, env_name: 'K_IN' })).status).toBe(201);
+});

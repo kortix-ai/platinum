@@ -125,6 +125,7 @@ import { scopeAllows } from '../scopes';
 import { OAUTH_EXCLUDED_SCOPE_RESOURCES } from '../oauth';
 import type { AuthCtx } from '../auth';
 import { secretBindPaceWait, secretBindPacedResponse, spendSecretBindPace } from '../secretBindPace';
+import { scopedSandboxIds, inScope } from '../sandboxScope';
 
 // ---------------------------------------------------------------------------
 // Limits + charsets. All of them are STORE-time (design v2 §3, §5).
@@ -1023,6 +1024,14 @@ export const secretsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const sandboxId = typeof body.sandbox_id === 'string' ? body.sandbox_id
       : (typeof body.sandboxId === 'string' ? body.sandboxId : '');
     if (!sandboxId) throw new SecretInputError('sandbox_id is required');
+    // A `sandbox:<id>` key acts on its own sandbox (and its direct children)
+    // only, as on every /v1/sandboxes/:id route; the sandbox id here rides in
+    // the body, which the scope gate never sees, so a key minted for sandbox A
+    // could arm a credential on sandbox B. Out of scope reads as not found.
+    const bindRoots = scopedSandboxIds(auth.scopes);
+    if (bindRoots.length && !(await inScope(sandboxId, bindRoots))) {
+      return c.json({ error: 'sandbox not found', code: 'not_found' }, 404);
+    }
     // `alias` is accepted here too, so one vocabulary works on both surfaces.
     // The default is deliberately NOT applied on this route: POST /v1/secrets/
     // bindings has always required the key explicitly and SDKs ship that
@@ -1231,6 +1240,17 @@ export const secretsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     if (deny) return deny;
     const id = c.req.param('id');
     if (!isBindingId(id)) return c.json({ error: 'binding not found', code: 'not_found' }, 404);
+    // A `sandbox:<id>` key unbinds on its own sandbox (and direct children)
+    // only. Checked before the transaction (a binding's sandbox never changes),
+    // so the scope read never holds a second pool connection inside it.
+    const unbindRoots = scopedSandboxIds(auth.scopes);
+    if (unbindRoots.length) {
+      const [pre] = await db.select({ sandboxId: sandboxSecretBindings.sandboxId }).from(sandboxSecretBindings)
+        .where(and(eq(sandboxSecretBindings.id, id), eq(sandboxSecretBindings.orgId, auth.orgId))).limit(1);
+      if (!pre || !(await inScope(pre.sandboxId, unbindRoots))) {
+        return c.json({ error: 'binding not found', code: 'not_found' }, 404);
+      }
+    }
 
     const out = await db.transaction(async (tx) => {
       const [b] = await tx.select().from(sandboxSecretBindings)
