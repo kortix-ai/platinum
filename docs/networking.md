@@ -71,35 +71,35 @@ The response carries the preview `url`. For private exposures, it also carries t
 
 ## Serve a preview from the default template
 
-`pt-base` has Python, so `http.server` is enough to try a preview. Start it detached, because a background job started with a plain `&` ends with the `exec` call.
+`pt-base` has Python, so `http.server` is enough to try a preview. Start it as a [managed process](processes.md), because `exec` ends the processes it started when the call returns.
 
 ```ts
-await sbx.exec(["sh", "-c", "setsid nohup python3 -m http.server 8000 >/dev/null 2>&1 &"]);
+await sbx.process.start({ cmd: ["python3", "-m", "http.server", "8000"] });
 const { url } = await sbx.expose(8000);
 console.log(url);
 ```
 
 ```python
-sbx.exec(["sh", "-c", "setsid nohup python3 -m http.server 8000 >/dev/null 2>&1 &"])
+sbx.process.start(["python3", "-m", "http.server", "8000"])
 res = sbx.expose(8000)
 print(res["url"])
 ```
 
 ```bash
-pt sandbox exec $ID 'setsid nohup python3 -m http.server 8000 >/dev/null 2>&1 &'
+pt api POST /v1/sandboxes/$ID/processes -d '{"cmd":["python3","-m","http.server","8000"]}'
 pt sandbox expose $ID 8000
 ```
 
 ```curl
-curl -X POST "$PT_API_URL/v1/sandboxes/$ID/exec" -H "Authorization: Bearer $PT_TOKEN" -H "Content-Type: application/json" \
-  -d '{"cmd":["sh","-c","setsid nohup python3 -m http.server 8000 >/dev/null 2>&1 &"]}'
+curl -X POST "$PT_API_URL/v1/sandboxes/$ID/processes" -H "Authorization: Bearer $PT_TOKEN" -H "Content-Type: application/json" \
+  -d '{"cmd":["python3","-m","http.server","8000"]}'
 curl -X POST "$PT_API_URL/v1/sandboxes/$ID/expose" -H "Authorization: Bearer $PT_TOKEN" -H "Content-Type: application/json" \
   -d '{"port": 8000}'
 ```
 
 A private exposure's `url` already includes its token, so open it directly.
 
-Any server behind a preview URL needs the same treatment: `setsid nohup cmd > /tmp/cmd.log 2>&1 < /dev/null &`. Without `setsid` and the redirects it dies when the `exec` call ends.
+Run any server behind a preview URL the same way: a managed process outlives the call, keeps its output to read later, and stops by handle.
 
 ## Use preview URLs
 
@@ -128,14 +128,14 @@ print(f'{res["host"]}:{res["public_port"]}')
 
 ```bash
 pt sandbox expose $ID 25565 --tcp
-# 25565-01k0abc….sbx.platinum.dev:20001
+# 25565-01k0abc….eu-west.sbx.platinum.dev:20001
 ```
 
 ```curl
 curl -X POST "$PT_API_URL/v1/sandboxes/$ID/expose" \
   -H "Authorization: Bearer $PT_TOKEN" \
   -d '{"port": 25565, "protocol": "tcp"}'
-# {"port":25565,"protocol":"tcp","public":true,"host":"25565-01k0abc….sbx.platinum.dev","public_port":20001,"url":"tcp://25565-01k0abc….sbx.platinum.dev:20001",…}
+# {"port":25565,"protocol":"tcp","public":true,"host":"25565-01k0abc….eu-west.sbx.platinum.dev","public_port":20001,"url":"tcp://25565-01k0abc….eu-west.sbx.platinum.dev:20001",…}
 ```
 
 `expose: [{ port: 25565, protocol: "tcp" }]` works at create too.
@@ -150,7 +150,7 @@ The region address goes through the control plane: player → control plane → 
 
 ```bash
 pt sandbox expose $ID 25565 --tcp --direct
-# 25565-01k0abc….sbx.platinum.dev:20001
+# 25565-01k0abc….eu-west.sbx.platinum.dev:20001
 # 203.0.113.10:20001  (direct, follows the host)
 ```
 
@@ -462,7 +462,7 @@ curl -X POST "$PT_API_URL/v1/sandboxes/$ID/egress-policy" \
   -d '{"mode": "allow", "cidrs": ["10.0.0.0/8", "169.254.169.254/32"]}'
 ```
 
-The mode names the list's role, not the default verdict.
+The mode names the default verdict, not the list's role.
 
 | `mode` | Listed CIDRs | Everything else |
 |---|---|---|
