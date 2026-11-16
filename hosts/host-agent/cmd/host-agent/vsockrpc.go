@@ -32,6 +32,7 @@ import (
 	"net/http"
 	"os"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"time"
 )
@@ -444,8 +445,13 @@ func startVsockRPCProxy(addr string) {
 // tab) arrives in milliseconds. A guest that ignores the EOF and never closes,
 // or a client that never closes after the guest did, used to hold the handler,
 // two descriptors and two goroutines until the VM stopped, one set per terminal
-// opened.
-var ptyRelayDrain = 10 * time.Second
+// opened. Atomic (nanoseconds) only so a test can change it while an earlier
+// relay goroutine is still winding down; production never writes it.
+var ptyRelayDrainNs atomic.Int64
+
+func init() { ptyRelayDrainNs.Store(int64(10 * time.Second)) }
+
+func ptyRelayDrain() time.Duration { return time.Duration(ptyRelayDrainNs.Load()) }
 
 // relayPTY pumps raw bytes between the hijacked client and the guest's PTY with
 // HALF-close semantics: when one side stops sending, that direction is
@@ -481,7 +487,7 @@ func relayPTY(clientConn net.Conn, fromClient io.Reader, vsockConn net.Conn) {
 	// kicks the survivor mid-stream. The survivor's reads and writes, on both
 	// conns, are bounded from the moment the first one ends.
 	<-done
-	drain := time.Now().Add(ptyRelayDrain)
+	drain := time.Now().Add(ptyRelayDrain())
 	_ = vsockConn.SetDeadline(drain)
 	_ = clientConn.SetDeadline(drain)
 	<-done

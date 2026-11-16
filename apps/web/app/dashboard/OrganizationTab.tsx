@@ -1073,6 +1073,7 @@ export function OrganizationTab({ api, me, toast, confirm, authedAt, onAuthedAtB
                           <PlatinumSelect
                             value={m.role}
                             onChange={(e) => changeRole(m.userId, e.target.value)}
+                            aria-label={`Role of ${m.user?.name || m.user?.email || 'member'}`}
                             className="input !h-auto py-0 px-1 text-[11px]"
                           >
                             <option value="member">member</option>

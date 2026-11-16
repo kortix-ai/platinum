@@ -785,16 +785,16 @@ const Login = ({ hint }) => {
       <div class="w-full max-w-sm border border-zinc-800 bg-[#0a0a0a]">
         <div class="px-4 py-3 border-b border-zinc-800 flex items-center gap-2 text-zinc-100">
           <${PtLogo} />
-          <span class="text-[10px] text-zinc-600 uppercase tracking-wider ml-auto">admin</span>
+          <span class="text-[10px] text-zinc-400 uppercase tracking-wider ml-auto">admin</span>
         </div>
         <div class="p-5">
-          <p class="text-[11px] text-zinc-500 mb-4">Operator panel — staff only.</p>
+          <p class="text-[11px] text-zinc-400 mb-4">Operator panel — staff only.</p>
           <${Btn} variant="primary" size="lg" onClick=${oauthGoogle} className="w-full" disabled=${busy}>
             ${busy ? html`<${Spinner} /><span class="ml-2">redirecting…</span>` : 'continue with Google'}
           <//>
           ${err && html`<p class="text-red-400 text-[11px] mt-3 text-center">${err}</p>`}
         </div>
-        <div class="px-4 py-2 border-t border-zinc-800 text-[10px] text-zinc-600 tracking-wider">${BUILD}</div>
+        <div class="px-4 py-2 border-t border-zinc-800 text-[10px] text-zinc-400 tracking-wider">${BUILD}</div>
       </div>
     </div>`;
 };
@@ -7806,10 +7806,14 @@ const App = () => {
   const resolvedTheme = theme === 'light' ? 'light' : theme === 'dark' ? 'dark' : (systemDark ? 'dark' : 'light');
   // Keep the pre-paint boot class (set by the layout script) in sync with the
   // live theme so the body never flashes dark on refresh; removed on unmount.
+  // Only while probing or signed in: the sign-in card is dark-only (bg-[#0a0a0a]),
+  // and html.pt-boot-light flips the zinc ramp under it. On prod a light-scheme
+  // visitor got a white page and the wordmark at #1f1f23 on #0a0a0a (1.2:1).
+  // The dashboard gates the same class the same way (sessionAuthed !== false).
   useEffect(() => {
-    try { document.documentElement.classList.toggle('pt-boot-light', resolvedTheme === 'light'); } catch {}
+    try { document.documentElement.classList.toggle('pt-boot-light', resolvedTheme === 'light' && (validating || authed)); } catch {}
     return () => { try { document.documentElement.classList.remove('pt-boot-light'); } catch {} };
-  }, [resolvedTheme]);
+  }, [resolvedTheme, validating, authed]);
   useEffect(() => {
     (async () => {
       // The auth probe only needs the admin gate's verdict (401 / 403 / 200), so

@@ -116,20 +116,35 @@ func TestSyncWarmLeavesAHotImageAlone(t *testing.T) {
 	defer f.Close()
 	// Populate the three real data extents, not the 232 MiB of holes. Reading
 	// the whole sparse file can evict the first data extent under memory pressure.
-	var populated int64
-	for _, off := range []int64{0, 64 * mib, 200 * mib} {
-		n, err := io.Copy(io.Discard, io.NewSectionReader(f, off, 8*mib))
-		if err != nil {
-			t.Fatal(err)
+	populate := func() {
+		var populated int64
+		for _, off := range []int64{0, 64 * mib, 200 * mib} {
+			n, err := io.Copy(io.Discard, io.NewSectionReader(f, off, 8*mib))
+			if err != nil {
+				t.Fatal(err)
+			}
+			populated += n
 		}
-		populated += n
+		if populated != data {
+			t.Fatalf("populated %d data bytes, want %d", populated, data)
+		}
 	}
-	if populated != data {
-		t.Fatalf("populated %d data bytes, want %d", populated, data)
-	}
-	read, before, skipped := warmStopSnapMemorySync("sbx_test", dir, 5*time.Second)
-	if skipped != "hot" || read != 0 || before < syncWarmHotFrac {
-		t.Fatalf("hot image: read=%d skipped=%q (resident %.2f), want 0 and \"hot\"", read, skipped, before)
+	// A busy machine's page cache can drop part of the image between the
+	// reads and the warm (CI 2026-11-15: resident 21% right after reading all
+	// of it). Then the image was never hot and the test has not started:
+	// populate again, at most three times. A warm that reads an image it
+	// measured hot fails at once.
+	for try := 1; ; try++ {
+		populate()
+		read, before, skipped := warmStopSnapMemorySync("sbx_test", dir, 5*time.Second)
+		if before < syncWarmHotFrac && try < 3 {
+			t.Logf("try %d: %.0f%% resident right after reading the image; populating again", try, 100*before)
+			continue
+		}
+		if skipped != "hot" || read != 0 || before < syncWarmHotFrac {
+			t.Fatalf("hot image: read=%d skipped=%q (resident %.2f), want 0 and \"hot\"", read, skipped, before)
+		}
+		return
 	}
 }
 
@@ -189,13 +204,25 @@ func TestResidencyIsSampledOnALargeImage(t *testing.T) {
 		t.Fatalf("a cold image sampled %.0f%% resident", 100*r)
 	}
 	buf := make([]byte, data)
-	for _, e := range exts {
-		if _, err := f.ReadAt(buf[:e.length], e.off); err != nil {
-			t.Fatal(err)
+	// As above, the page cache can drop pages just read. The exact walk tells
+	// that (read again, at most three times) from a sample that misses pages
+	// the walk finds (a failure).
+	for try := 1; ; try++ {
+		for _, e := range exts {
+			if _, err := f.ReadAt(buf[:e.length], e.off); err != nil {
+				t.Fatal(err)
+			}
 		}
-	}
-	if r := residentDataSample(f, exts, data); r < 0.9 {
-		t.Fatalf("a fully read image sampled only %.0f%% resident", 100*r)
+		r := residentDataSample(f, exts, data)
+		if r >= 0.9 {
+			return
+		}
+		exact := residentDataFraction(f, exts, data)
+		if exact < 0.9 && try < 3 {
+			t.Logf("try %d: %.0f%% resident right after reading the image (sample %.0f%%); reading again", try, 100*exact, 100*r)
+			continue
+		}
+		t.Fatalf("a fully read image sampled only %.0f%% resident (exact walk %.0f%%)", 100*r, 100*exact)
 	}
 }
 
@@ -231,20 +258,30 @@ func TestResidencyByCachestatMatchesMincore(t *testing.T) {
 	pin()
 	fi, _ := f.Stat()
 	exts, data := dataExtents(int(f.Fd()), fi.Size())
-	pin()
-	byCachestat, ok := residentByCachestat(f, exts)
-	if !ok {
-		t.Skip("kernel has no cachestat(2) (Linux < 6.5)")
-	}
-	got := float64(byCachestat) / float64(data)
-	pin()
-	byMincore := residentByMincore(f, exts, data)
 	// What the warm relies on: both see the pinned half (never less), neither
 	// invents a hot image out of a half-resident one, and they agree to within
 	// the cache churn two syscalls apart can show (readahead, other jobs' reclaim).
+	// A measure under the pinned half means the cache dropped pinned pages in
+	// between (CI 2026-11-16: cachestat 0.467, mincore 0.520): pin and measure
+	// again, at most three times. Reading hot fails at once.
 	const floor, tol = 0.49, 0.1
-	if got < floor || byMincore < floor {
-		t.Fatalf("resident: cachestat %.3f, mincore %.3f; want both >= %.2f (the pinned half)", got, byMincore, floor)
+	var got, byMincore float64
+	for try := 1; ; try++ {
+		pin()
+		byCachestat, ok := residentByCachestat(f, exts)
+		if !ok {
+			t.Skip("kernel has no cachestat(2) (Linux < 6.5)")
+		}
+		got = float64(byCachestat) / float64(data)
+		pin()
+		byMincore = residentByMincore(f, exts, data)
+		if got >= floor && byMincore >= floor {
+			break
+		}
+		if try == 3 {
+			t.Fatalf("resident: cachestat %.3f, mincore %.3f; want both >= %.2f (the pinned half)", got, byMincore, floor)
+		}
+		t.Logf("try %d: cachestat %.3f, mincore %.3f under the pinned half; pinning again", try, got, byMincore)
 	}
 	if got >= syncWarmHotFrac || byMincore >= syncWarmHotFrac {
 		t.Fatalf("resident: cachestat %.3f, mincore %.3f; a half-resident image must not read hot (>= %.2f)", got, byMincore, syncWarmHotFrac)

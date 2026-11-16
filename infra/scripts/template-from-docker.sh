@@ -259,6 +259,12 @@ rfs_w() {
   p=$(_rfs_resolve "$1" 1) || return 1
   mkdir -p -- "${p%/*}" || return 1
   if [ -L "$p" ]; then echo "ERROR: rootfs path $1 does not resolve to a file" >&2; return 1; fi
+  # A device node, FIFO or socket the image left at this path: host root's `>`
+  # would write INTO the device (a rootful pull keeps an image's block/char
+  # nodes, so /etc/resolv.conf could be the host's own disk) or block forever
+  # opening the FIFO (rootless pulls keep those). Replace it with the regular
+  # file the caller is about to write, as `install` already does.
+  if [ -b "$p" ] || [ -c "$p" ] || [ -p "$p" ] || [ -S "$p" ]; then rm -f -- "$p" || return 1; fi
   printf '%s\n' "$p"
 }
 # rfs_d <path>: the host path of directory <path> in the rootfs (symlinks inside
