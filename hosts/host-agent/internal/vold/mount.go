@@ -399,6 +399,9 @@ type Mount struct {
 	// writes are slowed until a commit lands.
 	bp    atomic.Bool
 	rpoOn atomic.Bool // the policy has an RPO (rpoCheck keeps it)
+	// persists: persistFirstWrite goroutines in flight (goPersistFirstWrite),
+	// so a caller that is done with the mount's directory can wait them out.
+	persists sync.WaitGroup
 	// loadedAt (unix ns): when this process recovered the mount (0: created
 	// here), the floor of an epoch of unknown age (rpoCheck).
 	loadedAt atomic.Int64

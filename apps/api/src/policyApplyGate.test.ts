@@ -63,16 +63,15 @@ describe('policy-apply concurrency cap', () => {
   });
 });
 
-describe('one slot per org', () => {
-  // The two slots were one counter for all orgs: one org's applies against a
-  // host that stopped draining held both for their 15 s waits, and every other
-  // org was shed meanwhile. Fails without the per-org count.
-  test("an org holding a slot cannot take the second; another org still can", async () => {
-    expect(policyApplyCounters().maxPerOrg).toBe(1);
+describe('an org may use both slots', () => {
+  // A per-org share of one (2026-11-15) shed the second of two concurrent applies in one org: on the lane three
+  // concurrent secret binds in one org got 503 policy_apply_failed. Fails with MAX_PER_ORG = 1.
+  test('two concurrent applies of one org both run; a third is shed by the shared cap', async () => {
+    expect(policyApplyCounters().maxPerOrg).toBe(2);
     void withPolicyApplySlot(ORG_A, never);
-    await expect(withPolicyApplySlot(ORG_A, async () => 'second of A')).rejects.toBeInstanceOf(PolicyApplyBusyError);
-    await expect(withPolicyApplySlot(ORG_B, async () => 'B')).resolves.toBe('B');
-    expect(policyApplyCounters().inFlight).toBe(1);
+    void withPolicyApplySlot(ORG_A, never);
+    expect(policyApplyCounters()).toMatchObject({ inFlight: 2, orgs: 1 });
+    await expect(withPolicyApplySlot(ORG_A, async () => 'third of A')).rejects.toBeInstanceOf(PolicyApplyBusyError);
   });
 
   test('the global cap still holds across orgs', async () => {
@@ -87,17 +86,8 @@ describe('one slot per org', () => {
     await expect(withPolicyApplySlot(ORG_A, async () => 'again')).resolves.toBe('again');
     expect(policyApplyCounters()).toMatchObject({ inFlight: 0, orgs: 0 });
   });
-
-  test('both callers pass the org the apply is for', async () => {
-    const sbx = await Bun.file('src/api/sandboxes.ts').text();
-    const a = sbx.slice(sbx.indexOf('async function applyNetworkPolicy'), sbx.indexOf('async function applyNetworkPolicy') + 1400);
-    expect(a).toContain("withPolicyApplySlot(String(auth?.orgId ?? ''), async () => {");
-    const sec = await Bun.file('src/api/secrets.ts').text();
-    const p = sec.slice(sec.indexOf('export async function pushEffectivePolicy'), sec.indexOf('export async function pushEffectivePolicy') + 2000);
-    expect(p).toContain('withPolicyApplySlot(owner.orgId, async () => {');
-    expect(p.indexOf('select({ orgId: sandboxes.orgId })')).toBeLessThan(p.indexOf('withPolicyApplySlot('));
-  });
 });
+
 
 describe('both deadlock-prone entry points are gated', () => {
   // The gate must wrap the WHOLE entry: the second checkout happens INSIDE the

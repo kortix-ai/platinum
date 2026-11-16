@@ -49,11 +49,16 @@
 // draining host_commands sit out the 15 s wait, it sends the next two as they
 // return, and every other org's /network, /egress-policy and secret pushes are
 // shed with 409 the whole time.
-// Now no org holds more than one of the two: another org always finds the other
-// one. Callers pass the org the apply is for (the sandbox's org; the caller's
-// for a tenant request, which orgScope makes the same thing).
+// A cap of ONE per org (2026-11-15) shed the second of two concurrent applies
+// in the same org, which the shared cap had admitted: on the lane, three
+// concurrent secret binds in one org got a 503 policy_apply_failed (the bind
+// rolled back) where before only a third concurrent apply could be shed. Shed,
+// not queued (see above), so a per-org share of one is a regression for any org
+// that binds or re-polices two sandboxes at once. Back to the shared cap until
+// a fair queue exists; callers still pass the org, so a per-org share is one
+// constant away.
 const MAX_CONCURRENT = 2;
-const MAX_PER_ORG = 1;
+const MAX_PER_ORG = MAX_CONCURRENT;
 
 let inFlight = 0;
 let shed = 0;
