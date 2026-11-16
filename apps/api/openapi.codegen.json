@@ -3793,7 +3793,7 @@
             "application/json": {
               "schema": {
                 "type": "object",
-                "description": "Fields that are absent are left unchanged. A body naming neither field clears the name.",
+                "description": "Fields that are absent are left unchanged, including a body that names neither field. Only an explicit name of null or blank clears the name.",
                 "properties": {
                   "name": {
                     "type": [

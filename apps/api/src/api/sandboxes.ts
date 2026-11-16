@@ -6750,8 +6750,10 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
   //                again). 409 if another active sandbox in the org uses it.
   //   auto_resume  whether an inbound preview request may wake the sandbox
   //                while it is stopped or archived.
-  // A field that is absent is left alone. The one exception is a body that
-  // names neither field: that has always cleared the name, and still does.
+  // A field that is absent is left alone, whatever else the body carries: only
+  // an explicit `"name": null` (or "") clears the name. A body naming neither
+  // field used to clear it too, so `{"metadata": …}` (a field PATCH does not
+  // take) silently wiped the label (docs verification on prod, 2026-11-16).
   .patch('/:id', async (c) => {
     const { sbx, auth, id } = await loadSbx(c);
     if (!sbx || sbx.deletedAt) return err(c, 404, 'sandbox_not_found', 'sandbox not found');
@@ -6770,7 +6772,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       }
       autoResume = body.auto_resume;
     }
-    const renames = 'name' in body || autoResume === undefined;
+    const renames = 'name' in body;
     let newName: string | null = sbx.name ?? null;
     if (renames) {
       try {

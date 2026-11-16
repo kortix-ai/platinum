@@ -276,7 +276,7 @@ Each event is `{ id, time, type, severity, message, detail }`. `type` is a stabl
 
 ## Rename
 
-Pass `null` (Python: `None`) to clear the name.
+Pass `null` (Python: `None`) to clear the name. A `PATCH /v1/sandboxes/:id` body without `name` leaves the name unchanged.
 
 ```ts
 await sbx.rename("ci-runner-2");

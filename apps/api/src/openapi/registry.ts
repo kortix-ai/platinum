@@ -1263,7 +1263,7 @@ export const REQUEST_BODIES: Record<string, JSON> = {
   },
   'PATCH /v1/sandboxes/{id}': {
     type: 'object',
-    description: 'Fields that are absent are left unchanged. A body naming neither field clears the name.',
+    description: 'Fields that are absent are left unchanged, including a body that names neither field. Only an explicit name of null or blank clears the name.',
     properties: {
       name: { type: ['string', 'null'], description: 'Display label; null/blank clears it.' },
       auto_resume: { type: 'boolean', description: 'Whether an inbound request to an exposed port wakes the sandbox while it is stopped or archived.' },
