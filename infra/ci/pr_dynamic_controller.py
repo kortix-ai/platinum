@@ -70,35 +70,21 @@ def mode(pr):
     return None if FEATURE_TITLE.match(pr.get("title") or "") else "regress"
 
 
-# A regress head is submitted only when its commit is under 48 h old (an idle PR is submitted once it is pushed
-# or its branch updated), and at most REGRESS_INFLIGHT are in flight; a feature is always submitted. The head
-# commit's date, not the PR's updated_at: a label, a comment or our own report refresh moves updated_at on a PR
-# nobody pushed. 2026-11-09 the cap was there for the release gate (27 admitted PRs submitted at once would hold a
-# gate ~4.5 h, first come first served); the bench worker has since taken that job: gates and PR runs take turns
-# and features go before regress heads (pr-dynamic-worker.py one_pass), so a queued regress head delays neither.
+# A regress head is submitted when its commit is under 48 h old (an idle PR is submitted once it is pushed or its
+# branch updated); a feature is always submitted. The head commit's date, not the PR's updated_at: a label, a
+# comment or our own report refresh moves updated_at on a PR nobody pushed.
+#
+# No cap on regress heads in flight (2026-11-16). It held at most 5, then 15, for the release gate, a job the bench
+# worker has since taken (gates and PR runs take turns, features before regress heads). What it still did was hide
+# PRs from the queue. The worker's place in line is its first sight of a PR, so a held PR lost its arrival time,
+# and was released in updated_at order (a label or comment moved it). People queued held fixes by hand: #3334,
+# #3299, #3326, #3328, #3331, #3336 (11-13), #3194 (11-09). On 11-16 #3486, #3488, #3489 and #3493 sat held while
+# 39 heads were queued. The 48 h head-commit window and the unlabeled feat/perf rule still bound a burst.
 REGRESS_RECENT_H = 48
-# 15, not 5: on 2026-11-13 twelve regress heads sat queued (the lane runs ~27 min each), so room stayed 0 for
-# hours and every new fix PR was "held": #3334, the fix for the web-check race that failed a release gate,
-# waited until someone queued it by hand, and so did #3299, #3326, #3328, #3331 and #3336. The 48 h head-commit
-# window and the unlabeled feat/perf rule still bound a burst.
-REGRESS_INFLIGHT = 15
-
-
-def regress_room(prs, states, bench_state=None):
-    """How many more regress heads may be submitted now: REGRESS_INFLIGHT less those pending on the lane.
-    bench_state(sha), when given, narrows "pending" to heads the bench is actually queuing or running: a head whose
-    run ended in an error waits for its re-submit and holds no lane slot. 2026-11-12 17:17-19:10: heads looping on a
-    stale merge (each run an error, each re-submit the same merge) kept room at 0, and every new regress head,
-    #3293 #3296 #3297 among them, sat "held" behind them. An unreadable bench state counts as in flight, as before."""
-    def holds(p):
-        if mode(p) != "regress" or states.get(p["head"]["sha"]) != "pending":
-            return False
-        return bench_state is None or bench_state(p["head"]["sha"]) in ("queued", "running", None)
-    return REGRESS_INFLIGHT - sum(1 for p in prs if holds(p))
 
 
 class MemoBench:
-    """The bench with status() read once per pass: the room count and handle() ask about the same heads."""
+    """The bench with status() read once per pass, however often the pass asks about a head."""
 
     def __init__(self, bench):
         self._bench, self._status = bench, {}
@@ -123,12 +109,12 @@ def prio(pr):
     return PRIORITY_LABEL in {l["name"] for l in pr.get("labels", [])}
 
 
-def may_submit(pr, now, room, committed_at=None):
-    """committed_at: the head commit's committer date (ISO), read only for a regress head with room."""
+def may_submit(pr, now, committed_at=None):
+    """committed_at: the head commit's committer date (ISO), read only for a new regress head."""
     if mode(pr) != "regress" or prio(pr):
         return True
     at = parse_at(committed_at)
-    return room > 0 and at is not None and (now - at).total_seconds() <= REGRESS_RECENT_H * 3600
+    return at is not None and (now - at).total_seconds() <= REGRESS_RECENT_H * 3600
 
 
 def decide(current, bench, now):
@@ -723,7 +709,8 @@ def post_report(pr_number, result, log=print, script="evidence/pr_report.py"):
 # ------------------------------------------------------------------ one pass
 def handle(pr, gh, bench, now, log=print, report=post_report, current=False, allowed=True):
     """One PR head. current: its status as already read (False: read it here). allowed: False holds a new
-    submission (regress room or age); a head already in flight is always followed. Returns the action."""
+    submission (a regress head over REGRESS_RECENT_H old); a head already in flight is always followed. Returns
+    the action."""
     sha, n = pr["head"]["sha"], pr["number"]
     if len(sha) != 40 or any(c not in "0123456789abcdef" for c in sha):
         log(f"#{n}: skipped, head is not a 40-hex sha")
@@ -743,7 +730,7 @@ def handle(pr, gh, bench, now, log=print, report=post_report, current=False, all
         log(f"#{n} {sha[:12]}: not submitted (a feat or perf title without the feature label)")
         return "unlabeled"
     if action == "submit" and current is None and not allowed:
-        log(f"#{n} {sha[:12]}: held (regress: {REGRESS_INFLIGHT} in flight, or idle over {REGRESS_RECENT_H} h)")
+        log(f"#{n} {sha[:12]}: held (regress: head commit over {REGRESS_RECENT_H} h old)")
         return "held"
     if action in ("submit", "resubmit"):
         m = mode(pr)
@@ -821,24 +808,16 @@ def main():
                 bad += 1
                 print(f"#{pr['number']}: status unreadable: {type(e).__name__}: {e}")
         bench = MemoBench(bench)
-        def bench_state(sha):
-            try:
-                return (bench.status(sha) or {}).get("state")
-            except Exception:
-                return None  # unreadable: counted as in flight
-        room = regress_room(prs, states, bench_state)
-        # First come, first served: the PR that has waited longest gets a freed slot first. Newest-first starved
-        # a PR that stopped moving (#3162, 2026-11-09, behind three newer PRs for 20 min).
-        for pr in sorted(prs, key=lambda p: p.get("updated_at") or ""):
+        # Oldest PR first: within one pass the bench stamps each new head as it arrives, and the worker's place in
+        # line for a PR it has not seen is that stamp, so heads found in the same pass keep the PRs' own order.
+        for pr in sorted(prs, key=lambda p: p.get("number") or 0):
             sha = pr["head"]["sha"]
             if sha not in states:
                 continue
             try:
-                fresh = states[sha] is None and mode(pr) == "regress" and room > 0
-                allowed = may_submit(pr, now, room, gh.committed_at(sha) if fresh else None)
-                action = handle(pr, gh, bench, now, current=states[sha], allowed=allowed)
-                if action == "submit" and states[sha] is None and mode(pr) == "regress":
-                    room -= 1
+                fresh = states[sha] is None and mode(pr) == "regress" and not prio(pr)
+                allowed = may_submit(pr, now, gh.committed_at(sha) if fresh else None)
+                handle(pr, gh, bench, now, current=states[sha], allowed=allowed)
             except Exception as e:  # one PR's failure must not stop the others
                 bad += 1
                 print(f"#{pr['number']}: {type(e).__name__}: {e}")
