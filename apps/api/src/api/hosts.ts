@@ -3170,7 +3170,7 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
   .get('/:id/vol/mounts/:mountId/head', async (c) => {
     const id = c.req.param('id');
     const guard = hostSelfGuard(c, id); if (guard) return guard;
-    const r = await hostMountHead(id, c.req.param('mountId'), { afterJob: c.req.query('afterJob'), waitMs: c.req.query('waitMs'), settled: c.req.query('settled'), from: c.req.query('from') });
+    const r = await hostMountHead(id, c.req.param('mountId'), { afterJob: c.req.query('afterJob'), waitMs: c.req.query('waitMs'), settled: c.req.query('settled'), from: c.req.query('from'), fromLanded: c.req.query('fromLanded') });
     return c.json(r.body, r.status as any);
   })
   // The same long-poll as a POST, for an agent helper that only posts.
