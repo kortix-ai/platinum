@@ -26,6 +26,7 @@ import { encrypt, encryptJson } from '../secrets';
 import { patAccount, connectionRepos, githubAppConfigured, githubAppSlug, exchangeOAuthCode, installationAccount, userHasInstallation } from '../apps/github';
 import { audit as writeAudit } from '../audit';
 import { orgScope } from './_helpers';
+import { scopeAllows } from '../scopes';
 import { deploy } from '../apps/rollout';
 import { creditGateBlockReason } from '../billingGate';
 import { isOverLimit } from '../spendLimits';
@@ -543,7 +544,13 @@ export const appsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       .orderBy(desc(appDeployments.seq)).limit(50);
     // git apps get a push-to-deploy webhook (url path + derived secret) so the
     // dashboard can show "add this to your GitHub repo → auto-deploy on push".
-    return c.json({ ...appView(app, deployments), git_webhook: gitWebhookInfo(app) });
+    // The secret signs a redeploy, so a credential that cannot write apps (an
+    // apps:read key or OAuth token) gets the path without it. A session (no
+    // scopes) and an apps:write key still see it.
+    const hook = gitWebhookInfo(app);
+    const auth = c.get('auth') as AuthCtx;
+    const canWrite = !Array.isArray(auth.scopes) || scopeAllows(auth.scopes, 'apps', 'write');
+    return c.json({ ...appView(app, deployments), git_webhook: hook && !canWrite ? { ...hook, secret: null } : hook });
   })
 
   // PATCH — edit name/env/shape. An env change triggers a redeploy (v1: always

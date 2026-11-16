@@ -4058,7 +4058,12 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     // has one, else the default image through the inline-image path below.
     // Runtimes that cannot boot an inline image keep the plain name lookup.
     let defaultedImage = false;
+    // The template came from the default request or an image spec the caller
+    // sent, not from naming an org template. A `sandbox:<id>` key may boot
+    // those (see the template confinement below the parent check).
+    let platformTemplate = false;
     if (!raw.image && isDefaultTemplateRequest(raw.template)) {
+      platformTemplate = true;
       const named = raw.template?.trim() || defaultTemplateName();
       const registered = await lookupTemplate(defaultTemplateName(), auth)
         ?? (named !== defaultTemplateName() ? await lookupTemplate(named, auth) : null);
@@ -4109,6 +4114,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
         const { templateId } = await resolveImageSpecToTemplate({ ...raw.image, region: raw.region }, auth,
           { waitTimeoutMs: INLINE_BUILD_WAIT_MS });
         raw.template = templateId;
+        platformTemplate = true;
       } catch (e) {
         return c.json({ error: defaultedImage ? 'default template build failed' : 'inline-image build failed', detail: (e as Error).message }, 502);
       } finally {
@@ -4209,7 +4215,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       }
     }
     if (raw.parent_id) {
-      const [parent] = await db.select({ id: sandboxes.id })
+      const [parent] = await db.select({ id: sandboxes.id, templateId: sandboxes.templateId })
         .from(sandboxes)
         .where(and(
           eq(sandboxes.id, raw.parent_id),
@@ -4218,6 +4224,16 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
         ))
         .limit(1);
       if (!parent) return err(c, 404, 'parent_not_found', `parent sandbox ${raw.parent_id} not found`);
+      // A `sandbox:<id>` key is handed to code inside one sandbox. Booting any
+      // other private org template would open that template's baked files and
+      // capture env to it. It may boot a global template, the default or an
+      // image it specified, and its parent's own template; nothing else.
+      if (keyRoots.length && auth.role !== 'admin' && tpl.orgId && !platformTemplate && tpl.id !== parent.templateId) {
+        return c.json({
+          error: `this API key is scoped to sandbox ${keyRoots.join(', ')} — a child may use a public template, an image, or its parent's template, not ${raw.template}`,
+          code: 'template_out_of_scope',
+        }, 403);
+      }
     }
     // Mark this gen as in-use so the seed-baker keeps its warm snapshot baked
     // (use-driven resolution; see seedBaker DYNAMIC_*). Fire-and-forget — never
