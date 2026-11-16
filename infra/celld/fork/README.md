@@ -1,4 +1,4 @@
-# Platinum's celld: upstream plus seven patches
+# Platinum's celld: upstream plus eight patches
 
 `pt-celld` runs celld **v0.6.3 plus the patches in this directory**. It is built
 by `build.sh` and published as a release of
@@ -218,6 +218,50 @@ A separate limit remains: a multi-GB write burst into one node with a slow
 bucket can fence the node before the disk fills. Its lease renewal waits
 behind the uploads; on Dev this happened at 5.6 GiB on a 10 GB disk. The node
 restarts, and the data is in the bucket. This patch does not change that.
+
+## The patch (`0008-cell-directories.patch`, pt.8): per-object directories cannot fill the inode table
+
+Each Durable Object's database lives in its own directory,
+`<watch>/<cell>/ltx/e<epoch>/`. Before pt.8, nothing removed those directories:
+
+- A pruned eviction snapshot left its three directories behind (`<cell>`, `ltx`, `e<epoch>`).
+- Every reactivation works in a new `e<epoch>`, and the previous one stayed, empty.
+
+So a node kept three inodes for every Durable Object it had ever held, plus
+one for every wake. A 10 GiB cell has 655,360 inodes (read from the Dev cells'
+ext4 superblocks), which is about 215,000 distinct objects. A Worker reaches
+that with one object per user, room or session name. Anyone who can make the
+Worker call `idFromName(<their input>)` can also do it on purpose. The byte
+reserve (pt.7) does not see this: the disk still has free bytes.
+
+What a full inode table does, measured with a fleet-mode node (local MinIO
+bucket), its watch directory on an ext4 with 6,016 inodes, idle eviction 5 s
+and a 1 MiB snapshot cache, creating 300 new one-key objects a round:
+
+| | pt.7 | pt.8 |
+| --- | --- | --- |
+| inodes after each round's prune | +900 a round (3 per object), +1 per wake of a hot object | flat at 380 for 3,300 new objects |
+| at 3,300 objects | 6,002 of 6,016 used, 5,900 of them empty directories | 380 used |
+| new objects | 98% fail: `RestoreFailed` (ENOSPC), then `DurabilityUnproven` | all succeed |
+| existing objects | WAL capture fails with ENOSPC; some writes fail | all succeed |
+| restart | no help: the directories are still there | not needed |
+
+The pt.8 node started on pt.7's exhausted filesystem (directories backdated
+two hours). Its first prune removed 5,628 directories: inodes went from 6,008
+to 380, and new, old and hot objects all wrote again.
+
+The patch:
+
+- **Eviction, the prune and reactivation** remove the epoch directory and its parents once they are empty. They use `rmdir` only, so a directory that still holds anything stays.
+- **An activation** removes its cell's empty older epoch directories.
+- **The prune's walk** removes empty epoch directories older than an hour. This heals a node an earlier release filled. The hour spares a directory an activation has just created and has not restored into yet.
+- **The snapshot cache is bounded by count as well as bytes.** It keeps at most 16,384 snapshots. A one-key object leaves a 48 KiB snapshot, so the 2 GiB byte limit alone allowed about 44,000 of them, four inodes each.
+- **`FileSystem::remove_empty_dir`** is the new call. Its default refuses, so other filesystem backends keep their directories, as before.
+
+An activation that creates its directory while the cleanup runs is safe:
+`create_dir_all` recreates a parent that disappeared under it, and the
+cleanup stops at the first directory that still holds anything. Unit tests:
+`replication::directory_tests` (5).
 
 ## Rebasing onto a new upstream tag
 

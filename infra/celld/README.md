@@ -366,10 +366,11 @@ Every one of these was a real failure during the spike.
 
 ## The celld version is pinned, and that is load-bearing
 
-`pt-celld.spec.json` installs **celld v0.6.3 plus Platinum's seven patches**
+`pt-celld.spec.json` installs **celld v0.6.3 plus Platinum's eight patches**
 (the operator token, the memory limits that keep one request from
-OOM-killing the node, and the disk reserve that keeps a full disk from taking
-it down). That is release `v0.6.3-pt.7` of
+OOM-killing the node, the disk reserve that keeps a full disk from taking
+it down, and the cleanup that keeps per-object directories from filling the
+inode table). That is release `v0.6.3-pt.8` of
 [`kortix-ai/celld`](https://github.com/kortix-ai/celld), built by
 [`fork/build.sh`](fork/README.md) from upstream v0.6.3,
 [`fork/0001-operator-token.patch`](fork/0001-operator-token.patch),
@@ -377,10 +378,11 @@ it down). That is release `v0.6.3-pt.7` of
 [`fork/0003-memory-floor.patch`](fork/0003-memory-floor.patch),
 [`fork/0004-guard-headroom.patch`](fork/0004-guard-headroom.patch),
 [`fork/0005-memory-returns.patch`](fork/0005-memory-returns.patch),
-[`fork/0006-memory-stall.patch`](fork/0006-memory-stall.patch) and
-[`fork/0007-disk-reserve.patch`](fork/0007-disk-reserve.patch). The build
-verifies it by sha256 of the extracted binary (`3d56f73f…`; the `.gz` matches
-the release asset digest `sha256:a9c348e2…`) and asserts it again from the
+[`fork/0006-memory-stall.patch`](fork/0006-memory-stall.patch),
+[`fork/0007-disk-reserve.patch`](fork/0007-disk-reserve.patch) and
+[`fork/0008-cell-directories.patch`](fork/0008-cell-directories.patch). The build
+verifies it by sha256 of the extracted binary (`366b451a…`; the `.gz` matches
+the release asset digest `sha256:f5c65332…`) and asserts it again from the
 binary's own `--version`. Why a fork at all: [fork/README.md](fork/README.md). All three fail
 the BUILD rather than surfacing later. `test/boot_test.sh` fails if the pin,
 the checksum or the assertion is removed.
