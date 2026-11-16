@@ -162,22 +162,38 @@ func TestSyncWarmLeavesAHotImageAlone(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer f.Close()
-	// Populate the three real data extents, not the 232 MiB of holes. Reading
-	// the whole sparse file can evict the first data extent under memory pressure.
-	var populated int64
-	for _, off := range []int64{0, 64 * mib, 200 * mib} {
-		n, err := io.Copy(io.Discard, io.NewSectionReader(f, off, 8*mib))
-		if err != nil {
-			t.Fatal(err)
+	// The claim is about what the warm SAW: an image it finds hot is left
+	// alone. A shared CI runner can reclaim pages between the populate and the
+	// warm's look (on #3440 it found 0.54 resident right after a full populate
+	// and, correctly, read it); then populate again, and skip only if the host
+	// keeps evicting.
+	for attempt := 0; ; attempt++ {
+		// Populate the three real data extents, not the 232 MiB of holes. Reading
+		// the whole sparse file can evict the first data extent under memory pressure.
+		var populated int64
+		for _, off := range []int64{0, 64 * mib, 200 * mib} {
+			n, err := io.Copy(io.Discard, io.NewSectionReader(f, off, 8*mib))
+			if err != nil {
+				t.Fatal(err)
+			}
+			populated += n
 		}
-		populated += n
-	}
-	if populated != data {
-		t.Fatalf("populated %d data bytes, want %d", populated, data)
-	}
-	read, before, skipped := warmStopSnapMemorySync("sbx_test", dir, 5*time.Second)
-	if skipped != "hot" || read != 0 || before < syncWarmHotFrac {
-		t.Fatalf("hot image: read=%d skipped=%q (resident %.2f), want 0 and \"hot\"", read, skipped, before)
+		if populated != data {
+			t.Fatalf("populated %d data bytes, want %d", populated, data)
+		}
+		read, before, skipped := warmStopSnapMemorySync("sbx_test", dir, 5*time.Second)
+		if before >= syncWarmHotFrac {
+			if skipped != "hot" || read != 0 {
+				t.Fatalf("hot image: read=%d skipped=%q (resident %.2f), want 0 and \"hot\"", read, skipped, before)
+			}
+			return
+		}
+		if skipped == "hot" {
+			t.Fatalf("skipped as hot at resident %.2f, below the %.2f line", before, syncWarmHotFrac)
+		}
+		if attempt == 2 {
+			t.Skipf("this host is evicting page cache now: right after a full populate the warm saw %.2f resident (hot is %.2f)", before, syncWarmHotFrac)
+		}
 	}
 }
 
