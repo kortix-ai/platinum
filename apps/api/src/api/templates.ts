@@ -742,13 +742,22 @@ export const INLINE_BUILD_LOG_TAIL_CHARS = 4000;
  * its log says why. A wait that ran out is not this; it stays a plain Error.
  * buildLogs is the log's tail, or null when the caller does not own the
  * template (build logs go only to the owning org, see ownsTemplate).
+ * hostLost: the reconciler failed it because its build host or build command
+ * was lost (RECONCILE_LOST_BUILD), so the image itself may be fine.
  */
 export class InlineBuildFailedError extends Error {
-  constructor(readonly templateId: string, readonly buildLogs: string | null) {
+  constructor(readonly templateId: string, readonly buildLogs: string | null, readonly hostLost = false) {
     super(`Template ${templateId} build failed`);
     this.name = 'InlineBuildFailedError';
   }
 }
+
+/** The reconciler's terminal lines for a build that lost its host or its
+ *  command (reconciler.ts appends them at the end of build_logs): our failure,
+ *  not the image's. A build that went silent while its host stayed up
+ *  ("[reconcile] build produced no output ...") is not one of these: a RUN that
+ *  hangs does that. */
+export const RECONCILE_LOST_BUILD = /\n\[reconcile\] build (host|wedged) /;
 
 /** Local-DB poll until template reaches `ready` (true) or `failed` (throws
  *  InlineBuildFailedError). false = the row is gone or the wait ran out. 500ms
@@ -765,7 +774,9 @@ async function waitForTemplateReady(tplId: string, timeoutMs: number, auth: Auth
         orgId: templates.orgId,
         tail: sqlExpr<string | null>`right(${templates.buildLogs}, ${INLINE_BUILD_LOG_TAIL_CHARS})`,
       }).from(templates).where(eq(templates.id, tplId)).limit(1);
-      throw new InlineBuildFailedError(tplId, failed && ownsTemplate(auth, failed) ? failed.tail ?? '' : null);
+      const tail = failed?.tail ?? '';
+      throw new InlineBuildFailedError(tplId, failed && ownsTemplate(auth, failed) ? tail : null,
+        RECONCILE_LOST_BUILD.test(tail));
     }
     await Bun.sleep(500);
   }

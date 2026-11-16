@@ -4121,7 +4121,13 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
         // body reaches the caller (Cloudflare replaces a 502's body with its
         // own page). Anything else (no build host, the wait ran out) is ours.
         if (e instanceof InlineBuildFailedError) {
-          return c.json({ error, code: 'image_build_failed', template_id: e.templateId, build_logs: e.buildLogs }, 422);
+          const body = { error, template_id: e.templateId, build_logs: e.buildLogs };
+          // 422 only for an image the caller sent: they can fix it. A build that
+          // lost its host is ours and worth retrying (the SDKs retry a 503 that
+          // says retryable). The platform's default image failing is ours too,
+          // and would fail the same way again, so it says not to retry.
+          if (!defaultedImage && !e.hostLost) return c.json({ ...body, code: 'image_build_failed' }, 422);
+          return c.json({ ...body, code: 'image_build_unavailable', retryable: e.hostLost }, 503);
         }
         return c.json({ error, detail: (e as Error).message }, 502);
       } finally {

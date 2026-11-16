@@ -7,7 +7,8 @@
 // Cloudflare in front of the API replaces a 502's body with its own page, so
 // the caller saw neither the detail nor the log (Harbor integration build,
 // 2026-11-16). A failed build now answers 422 image_build_failed with the tail
-// of its log; a wait that runs out stays the 502 it was. Real router, real
+// of its log (503 when the fault is ours: a lost build host, or the platform's
+// default image); a wait that runs out stays the 502 it was. Real router, real
 // Postgres, a ready build host that never runs the command: the test plays the
 // host by flipping the row to `failed`.
 import { expect, beforeAll, afterAll } from 'bun:test';
@@ -149,7 +150,7 @@ dbTest('POST /v1/sandboxes with an image that does not build: 422 image_build_fa
   });
 }, 30_000);
 
-dbTest('a default create whose default image does not build: 422 under the default wording', async () => {
+dbTest('a default create whose default image does not build: 503, not retryable, under the default wording', async () => {
   // No template and no registered default: the create builds the default image
   // inline (defaultTemplate.ts), and says so in `error`.
   ORG = await freshOrg();
@@ -159,13 +160,53 @@ dbTest('a default create whose default image does not build: 422 under the defau
   await failBuild(row!.id, 'ERROR: pull python:3.12-slim: manifest unknown\n');
   const r = await res;
   const body = await r.json() as any;
-  expect(r.status, JSON.stringify(body).slice(0, 300)).toBe(422);
+  // The caller sent no image, so they cannot fix it, and it fails the same way
+  // again: ours (503), and the SDKs must not retry it.
+  expect(r.status, JSON.stringify(body).slice(0, 300)).toBe(503);
   expect(body).toEqual({
     error: 'default template build failed',
-    code: 'image_build_failed',
+    code: 'image_build_unavailable',
+    retryable: false,
     template_id: row!.id,
     build_logs: 'ERROR: pull python:3.12-slim: manifest unknown\n',
   });
+}, 30_000);
+
+// The reconciler's own words when it fails a build whose host died (reconciler.ts).
+const HOST_LOST = 'Step 3/7 : RUN pip install numpy\n'
+  + '\n[reconcile] build host host_dead lost and no healthy replacement host became available within the capacity-wait deadline'
+  + ' — terminalized to failed so callers stop polling forever (see host_commands for the underlying command).';
+
+dbTest('a build the reconciler failed because its host was lost: 503 retryable, with the log', async () => {
+  ORG = await freshOrg();
+  const res = create({ image: { base_image: 'alpine:3.20', steps: [{ op: 'run', cmd: 'true' }] } });
+  const row = await ownBuilding(ORG);
+  expect(row, 'the create never started its build').toBeTruthy();
+  await failBuild(row!.id, HOST_LOST);
+  const r = await res;
+  const body = await r.json() as any;
+  expect(r.status, JSON.stringify(body).slice(0, 300)).toBe(503);
+  expect(body).toEqual({
+    error: 'inline-image build failed',
+    code: 'image_build_unavailable',
+    retryable: true,
+    template_id: row!.id,
+    build_logs: HOST_LOST,
+  });
+}, 30_000);
+
+dbTest('a build the reconciler failed for going silent on a live host stays the caller\'s 422', async () => {
+  // A RUN that hangs looks the same to the reconciler, so retrying is no fix.
+  ORG = await freshOrg();
+  const res = create({ image: { base_image: 'alpine:3.20', steps: [{ op: 'run', cmd: 'read x' }] } });
+  const row = await ownBuilding(ORG);
+  expect(row, 'the create never started its build').toBeTruthy();
+  const silent = '\n[reconcile] build produced no output for > 20 min while the host stayed live — terminalized as a stalled/wedged build';
+  await failBuild(row!.id, silent);
+  const r = await res;
+  const body = await r.json() as any;
+  expect(r.status, JSON.stringify(body).slice(0, 300)).toBe(422);
+  expect(body.code).toBe('image_build_failed');
 }, 30_000);
 
 dbTest('a create whose build wait ends without a failed build still answers 502 with the timeout detail', async () => {
