@@ -19,7 +19,7 @@ import type { AuthCtx } from '../auth';
 import { err } from '../apiError';
 import { cellRuntimeEnabled, orgLimits, orgSpecLimits, orgTemplateSizeCapMb, cfgBool, K } from '../config';
 import { rateCheck, rateRefund } from '../rateLimit';
-import { cellTemplateAllowlist } from '../cellStorage';
+import { cellTemplateAllowlist, cellTemplateRefusal } from '../cellStorage';
 import { workerAccessAllowed, workerScopeRefusal } from '../scopes';
 import { GUEST_CONTRACT, contractedSpecHash, previousSpecHashes } from '../guestContract';
 import { enqueueHostCommand } from '../hostCommandPolicy';
