@@ -1828,6 +1828,11 @@ function indexOfCRLF(buf: Uint8Array): number {
 export async function sandboxHostServable(hostHeader: string): Promise<boolean> {
   const m = matchSandboxHost(hostHeader);
   if (!m) return false;
+  // One spelling of the port per name: `08080-<id>` and `008080-<id>` route to
+  // 8080 too, and each spelling is another certificate, ~36 per exposed port
+  // within a 63-character label, times every wildcard site (review 2026-11-16).
+  // Every URL the platform hands out spells the port plainly (previewHostname).
+  if (hostHeader.toLowerCase().split(':')[0]!.split('.')[0] !== `${m.port}-${m.shortId}`) return false;
   // Fresh, not from the route cache: issuance is rare and a stale row let a
   // sandbox deleted seconds earlier keep earning certificates (measured on dev).
   const row = await lookupRoute(m.shortId, { fresh: true });
