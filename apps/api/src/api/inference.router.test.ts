@@ -186,8 +186,36 @@ test('/models lists the named models with limits and USD-per-1M prices', async (
     modalities: { input: ['text', 'image'], output: ['text'] }, capabilities: { tools: true, reasoning: true },
     reasoning_efforts: ['none', 'low', 'high', 'max'], zdr: true, data_collection: 'deny' });
   // The public named models end the public list; an admin also sees the private ones (inference.private.test.ts).
-  expect(j.data.filter((m: any) => !m.private).map((m: any) => m.id).slice(-2)).toEqual(['deepseek-v4.1-flash', 'glm-5.3-flash']);
+  expect(j.data.filter((m: any) => !m.private).map((m: any) => m.id).slice(-3)).toEqual(['deepseek-v4.1-flash', 'glm-5.3-flash', 'kimi-k3.1-pro']);
   expect(j.data.map((m: any) => m.id)).toContain('glm-5.3-flash');
+});
+
+// kimi-k3.1-pro at µ$/1M 2_500_000 in, 290_000 cached, 14_000_000 out.
+const KIMI_COST = (600 * 2.5 + 400 * 0.29 + 200 * 14) / 1e6;
+
+test('Kimi K3.1 Pro: Morph serves it as morph-kimik31; on a Morph 5xx Zen serves Kimi K3; the caller pays Morph\'s price', async () => {
+  const res = await chat({ model: 'kimi-k3.1-pro' });
+  expect(res.status).toBe(200);
+  expect(hits.map((h) => h.upstream)).toEqual(['morph']);
+  expect(hits[0]!.body.model).toBe('morph-kimik31');
+  const j = await res.json() as any;
+  expect(j.model).toBe('kimi-k3.1-pro');
+  expect(j.usage.cost).toBeCloseTo(KIMI_COST, 12);
+
+  hits = []; plan.morph = 503;
+  const failed = await chat({ model: 'kimi-k3.1-pro' });
+  expect(failed.status).toBe(200);
+  expect(hits.map((h) => [h.upstream, h.body.model])).toEqual([['morph', 'morph-kimik31'], ['zen', 'kimi-k3']]);
+  const f = await failed.json() as any;
+  expect(f.model).toBe('kimi-k3.1-pro');
+  expect(f.usage.cost).toBeCloseTo(KIMI_COST, 12);
+});
+
+test('/models lists Kimi K3.1 Pro: 1M context, images, thinking always on, Morph\'s price', async () => {
+  const j = await (await app.request('/v1/inference/models')).json() as any;
+  expect(j.data.find((m: any) => m.id === 'kimi-k3.1-pro')).toMatchObject({ name: 'Kimi K3.1 Pro', owned_by: 'platinum',
+    context_length: 1_048_576, max_output_tokens: 131_072, pricing: { input: 2.5, cached_input: 0.29, output: 14 },
+    modalities: { input: ['text', 'image'], output: ['text'] }, reasoning_efforts: ['low', 'high', 'max'], zdr: true, data_collection: 'deny' });
 });
 
 test('with no upstream key a named model answers 503 model_unavailable', async () => {

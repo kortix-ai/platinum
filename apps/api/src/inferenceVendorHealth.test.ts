@@ -18,7 +18,7 @@ describe('what is probed', () => {
   test('every vendor a chain or an audio model routes to, with its models in routing order; never Groq', () => {
     const v = vendorsInUse();
     expect([...v.keys()].sort()).toEqual(['google', 'inworld', 'morph', 'openrouter', 'zen']);
-    expect(v.get('zen')).toEqual(['deepseek-v4.1-flash', 'glm-5.3-flash', 'qwen3.8-27b', 'gpt-oss-20b', 'gemini-3.5-flash-lite']);
+    expect(v.get('zen')).toEqual(['deepseek-v4.1-flash', 'glm-5.3-flash', 'kimi-k3.1-pro', 'qwen3.8-27b', 'gpt-oss-20b', 'gemini-3.5-flash-lite']);
     expect(v.get('inworld')).toEqual(AUDIO_MODELS.map((m) => m.id));
     expect(v.get('google')).toEqual(['gemini-3.5-flash-lite', ...AUDIO_MODELS.map((m) => m.id)]);
   });
