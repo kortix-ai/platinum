@@ -1,8 +1,8 @@
 // Text contrast in the docs that the docs theme owns. axe-core 4.10 on live platinum.dev/docs (2026-11-15):
 // every code block failed WCAG 1.4.3 (4.5:1). Fumadocs' default Shiki pair put dark comments at #6a737d on the
 // #0e0e11 card (4.0:1) and light keywords at #d73a49 on the #fcfcfd card (4.46:1), up to 84 failing spans on a
-// page. And fumadocs-openapi's method labels are Tailwind -600 on light: GET green-600 is 3.2:1. This reads the
-// real theme files and the real docs.css, so a theme or token change that drops under 4.5:1 fails here.
+// page. This reads the real theme files and the real docs.css, so a theme or token change that drops under 4.5:1
+// fails here. (fumadocs-openapi's light method labels are themed and tested in #3464, test/docs-api-a11y.test.ts.)
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
@@ -67,11 +67,4 @@ test('every text colour of the docs Shiki themes reads 4.5:1 on its code card', 
     }
   }
   assert.deepEqual(bad, []);
-});
-
-test("fumadocs-openapi's method labels read 4.5:1 on the light page", () => {
-  const found = new Map([...CSS.matchAll(/\.font-mono\.text-(green|blue|yellow|orange|red)-600\s*\{\s*color:\s*(#[0-9a-f]{6})/g)]
-    .map(([, c, hex]) => [c, hex]));
-  assert.deepEqual([...found.keys()].sort(), ['blue', 'green', 'orange', 'red', 'yellow'], 'every MethodLabel colour is themed');
-  for (const [c, hex] of found) assert.ok(contrast(hex, LIGHT_CARD) >= 4.5, `${c}: ${hex} is ${contrast(hex, LIGHT_CARD).toFixed(2)}:1`);
 });
