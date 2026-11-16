@@ -1,7 +1,8 @@
 // Template build minutes, through the real completion route: a build that ends
 // ready bills the wall-clock of its final attempt once, a build failed by the
-// tenant's own step bills too, a platform fault is forgiven, and the time a
-// build waited for a host build slot is not billed.
+// tenant's own step bills too (a step the host killed at its active-time
+// ceiling included, on the first attempt), a platform fault is forgiven, and
+// the time a build waited for a host build slot is not billed.
 //
 // Run:
 //   DATABASE_URL=... bun test src/buildMetering.int.test.ts
@@ -65,12 +66,12 @@ afterAll(async () => {
   await pg.end();
 }, 60_000);
 
-/** A building org template and its final-attempt build command, picked up 90 s ago. */
-async function build(): Promise<{ tpl: string; cmd: string }> {
+/** A building org template and its build command (the final attempt unless told), picked up 90 s ago. */
+async function build(attempts = BUILD_MAX_ATTEMPTS - 1): Promise<{ tpl: string; cmd: string }> {
   const tpl = await makeTemplate(pg!, { state: 'building' });
   await pg!`UPDATE templates SET org_id = ${ORG}, created_by = 'usr_build_int' WHERE id = ${tpl}`;
   const cmd = await makeHostCommand(pg!, { hostId: HOST, templateId: tpl },
-    { op: 'template.build_from_image', status: 'in_progress', attempts: BUILD_MAX_ATTEMPTS - 1, maxAttempts: 1 });
+    { op: 'template.build_from_image', status: 'in_progress', attempts, maxAttempts: 1 });
   await pg!`UPDATE host_commands SET picked_at = now() - interval '90 seconds' WHERE id = ${cmd}`;
   return { tpl, cmd };
 }
@@ -135,4 +136,40 @@ dbTest('the wait for a build slot is not billed', async () => {
     result: { templateId: tpl, manifestS3Key: `local/templates/${tpl}/manifest.json`, buildActiveMs: 30_000 } });
   await settled(cmd);
   expect(await billedSecs(tpl)).toEqual([30]);
+});
+
+// The host kills a build after 45 minutes of unpaused work (buildio.go
+// buildActiveCeiling). That kill was retried twice and never billed, so a
+// Dockerfile whose RUN step never ends bought 3 x 45 minutes of build compute
+// per build start for free. Its first kill now ends the build, billed for the
+// time the host reports it ran. The 90-minute wall backstop, which prints the
+// same words when the host froze the build for guest boots, stays free and
+// retried.
+const ceilingKill = (active: string, wall: string) =>
+  `podman build: build killed: exceeded active-time ceiling 45m0s (active≈${active}, wall=${wall}, paused excluded) — treated as hung; signal: killed`;
+const rowsFor = (tpl: string) => pg!`SELECT id, status, attempts FROM host_commands WHERE payload->>'templateId' = ${tpl}`;
+
+dbTest('a step killed at the active-time ceiling fails on its first attempt and bills it', async () => {
+  const { tpl, cmd } = await build(0);
+  const res = await complete({ commandId: cmd, status: 'failed', errorMessage: ceilingKill('45m3s', '46m10s'),
+    result: { templateId: tpl, buildLogs: 'STEP 2/3: RUN ./run-forever.sh\n', buildActiveMs: 60_000 } });
+  expect(res.status).toBe(200);
+  const [t] = await pg!`SELECT state FROM templates WHERE id = ${tpl}`;
+  expect(t.state).toBe('failed');                        // not left building for a retry
+  expect((await rowsFor(tpl)).map((r: any) => [r.id, r.status])).toEqual([[cmd, 'failed']]);
+  await settled(cmd);
+  expect(await billedSecs(tpl)).toEqual([60]);           // the run time the host reported
+});
+
+dbTest('the wall backstop (the host froze the build) is retried and not billed', async () => {
+  const { tpl, cmd } = await build(0);
+  await complete({ commandId: cmd, status: 'failed', errorMessage: ceilingKill('20m4s', '1h30m5s'),
+    result: { templateId: tpl, buildLogs: 'STEP 2/3: RUN apt-get update\n', buildActiveMs: 60_000 } });
+  const [t] = await pg!`SELECT state FROM templates WHERE id = ${tpl}`;
+  expect(t.state).toBe('building');
+  const rows = await rowsFor(tpl);
+  expect(rows.map((r: any) => [r.status, r.attempts])).toEqual([['pending', 1]]);
+  expect(rows[0].id).not.toBe(cmd);                      // re-queued under a fresh id
+  await Bun.sleep(200);
+  expect(await billedSecs(tpl)).toEqual([]);
 });
