@@ -407,36 +407,7 @@ func startVsockRPCProxy(addr string) {
 		// brw.Reader come from the CLIENT, not the vsock. So nothing extra
 		// to drain here. Move on to bidi copy.
 
-		// Bidi pipe. One direction in a goroutine, the other inline. When
-		// Bidi pump with HALF-close semantics: when one side stops sending,
-		// half-close that direction so the other end can flush trailing
-		// output (e.g. shell prompt + last few PTY bytes after the user
-		// closes their terminal tab). Full close on either side dropped
-		// in-flight output. Both sides are *net.UnixConn / *net.TCPConn
-		// (or hijacked TLS conn) and CloseWrite is supported by both.
-		halfCloseWrite := func(c net.Conn) {
-			if cw, ok := c.(interface{ CloseWrite() error }); ok {
-				_ = cw.CloseWrite()
-			} else {
-				_ = c.Close()
-			}
-		}
-		done := make(chan struct{}, 2)
-		go func() {
-			_, _ = io.Copy(vsockConn, brw.Reader)
-			halfCloseWrite(vsockConn)
-			done <- struct{}{}
-		}()
-		go func() {
-			_, _ = io.Copy(clientConn, vsockConn)
-			halfCloseWrite(clientConn)
-			done <- struct{}{}
-		}()
-		// Wait for BOTH directions to terminate before returning. Otherwise
-		// the deferred vsockConn.Close()/clientConn.Close() at the
-		// HandlerFunc tail kicks the survivor mid-stream.
-		<-done
-		<-done
+		relayPTY(clientConn, brw.Reader, vsockConn)
 	})
 
 	// Volume gateway (vol_gateway.go): file access to volumes with no
@@ -465,6 +436,55 @@ func startVsockRPCProxy(addr string) {
 	if err := srv.ListenAndServeTLS(certFile, keyFile); err != nil && err != http.ErrServerClosed {
 		log.Fatalf("[vsock-rpc] ListenAndServeTLS: %v", err)
 	}
+}
+
+// ptyRelayDrain is how long the direction still open may run once the other
+// has finished. The invm-agent ends its side of a PTY the moment either
+// direction does, so trailing output (the last prompt after the user closes the
+// tab) arrives in milliseconds. A guest that ignores the EOF and never closes,
+// or a client that never closes after the guest did, used to hold the handler,
+// two descriptors and two goroutines until the VM stopped, one set per terminal
+// opened.
+var ptyRelayDrain = 10 * time.Second
+
+// relayPTY pumps raw bytes between the hijacked client and the guest's PTY with
+// HALF-close semantics: when one side stops sending, that direction is
+// half-closed so the other end can flush trailing output (e.g. shell prompt +
+// last few PTY bytes after the user closes their terminal tab). Full close on
+// either side dropped in-flight output. Both sides are *net.UnixConn /
+// *net.TCPConn (or hijacked TLS conn) and CloseWrite is supported by both.
+//
+// It returns once both directions have ended, and the survivor gets
+// ptyRelayDrain to do so: then both conns are past their deadline, its copy
+// fails, and the caller closes both.
+func relayPTY(clientConn net.Conn, fromClient io.Reader, vsockConn net.Conn) {
+	halfCloseWrite := func(c net.Conn) {
+		if cw, ok := c.(interface{ CloseWrite() error }); ok {
+			_ = cw.CloseWrite()
+		} else {
+			_ = c.Close()
+		}
+	}
+	done := make(chan struct{}, 2)
+	go func() {
+		_, _ = io.Copy(vsockConn, fromClient)
+		halfCloseWrite(vsockConn)
+		done <- struct{}{}
+	}()
+	go func() {
+		_, _ = io.Copy(clientConn, vsockConn)
+		halfCloseWrite(clientConn)
+		done <- struct{}{}
+	}()
+	// Wait for BOTH directions to terminate before returning. Otherwise the
+	// deferred vsockConn.Close()/clientConn.Close() at the HandlerFunc tail
+	// kicks the survivor mid-stream. The survivor's reads and writes, on both
+	// conns, are bounded from the moment the first one ends.
+	<-done
+	drain := time.Now().Add(ptyRelayDrain)
+	_ = vsockConn.SetDeadline(drain)
+	_ = clientConn.SetDeadline(drain)
+	<-done
 }
 
 type writeFileUploadHeader struct {

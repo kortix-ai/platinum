@@ -108,6 +108,118 @@ type guestFSTool struct {
 	// Timeout kills the tool (the whole jail: its PID namespace dies with its
 	// init) once it has run this long; 0 never does.
 	Timeout time.Duration
+	// Lines, when set, sees every line of the output as it streams past,
+	// including the middle that the returned output leaves out
+	// (guestFSOutput). line is only valid during the call; cut means it ran
+	// past guestFSLineMax and line holds its first guestFSLineMax bytes.
+	Lines func(line []byte, cut bool)
+}
+
+// guestFSOutputKeep is how much of a tool's combined output is returned from
+// each end; the middle of a longer output is replaced by a count of what was
+// left out. The output is the guest's to make as long as it likes: e2fsck -fy
+// prints a line or more per thing it corrects in an image the guest wrote, and
+// all of it used to be held in the agent's memory.
+const guestFSOutputKeep = 64 << 10
+
+// guestFSLineMax bounds one line handed to a tool's Lines hook.
+const guestFSLineMax = 1 << 20
+
+// guestFSOutput is the bounded capture of a tool's stdout and stderr (one
+// writer for both, as CombinedOutput does).
+type guestFSOutput struct {
+	head, tail []byte
+	total      int64
+	lines      func(line []byte, cut bool)
+	line       []byte
+	cut        bool
+}
+
+func newGuestFSOutput(lines func([]byte, bool)) *guestFSOutput {
+	return &guestFSOutput{lines: lines}
+}
+
+func (o *guestFSOutput) Write(p []byte) (int, error) {
+	n := len(p)
+	o.total += int64(n)
+	if o.lines != nil {
+		o.feed(p)
+	}
+	if room := guestFSOutputKeep - len(o.head); room > 0 {
+		if room > len(p) {
+			room = len(p)
+		}
+		o.head = append(o.head, p[:room]...)
+		p = p[room:]
+	}
+	switch {
+	case len(p) >= guestFSOutputKeep:
+		o.tail = append(o.tail[:0], p[len(p)-guestFSOutputKeep:]...)
+	case len(p) > 0:
+		o.tail = append(o.tail, p...)
+		if len(o.tail) > 2*guestFSOutputKeep {
+			o.tail = append(o.tail[:0], o.tail[len(o.tail)-guestFSOutputKeep:]...)
+		}
+	}
+	return n, nil
+}
+
+// feed splits p into lines for the Lines hook, exactly where
+// strings.Split(output, "\n") would.
+func (o *guestFSOutput) feed(p []byte) {
+	for len(p) > 0 {
+		i := bytes.IndexByte(p, '\n')
+		chunk := p
+		if i >= 0 {
+			chunk = p[:i]
+		}
+		if room := guestFSLineMax - len(o.line); room < len(chunk) {
+			o.line = append(o.line, chunk[:room]...)
+			o.cut = true
+		} else {
+			o.line = append(o.line, chunk...)
+		}
+		if i < 0 {
+			return
+		}
+		o.lines(o.line, o.cut)
+		o.line, o.cut = o.line[:0], false
+		p = p[i+1:]
+	}
+}
+
+// done hands the Lines hook the last line (one with no newline after it) and
+// returns the output: all of it, or its first and last guestFSOutputKeep bytes
+// around a count of the bytes between them.
+func (o *guestFSOutput) done() []byte {
+	if o.lines != nil && (len(o.line) > 0 || o.cut) {
+		o.lines(o.line, o.cut)
+		o.line, o.cut = nil, false
+	}
+	if o.total == 0 {
+		return nil
+	}
+	tail := o.tail
+	if len(tail) > guestFSOutputKeep {
+		tail = tail[len(tail)-guestFSOutputKeep:]
+	}
+	head := o.head
+	if o.total-int64(len(head))-int64(len(tail)) > 0 {
+		// Cut both ends at a line boundary: a caller that parses the output
+		// (debugfs stat's extent list) must never read half a line as a whole
+		// one, e.g. "(0-16383):108" from "(0-16383):1081344-1097727".
+		if i := bytes.LastIndexByte(head, '\n'); i >= 0 {
+			head = head[:i+1]
+		}
+		if i := bytes.IndexByte(tail, '\n'); i >= 0 {
+			tail = tail[i+1:]
+		}
+	}
+	out := append([]byte(nil), head...)
+	if omitted := o.total - int64(len(head)) - int64(len(tail)); omitted > 0 {
+		out = fmt.Appendf(out, "[... %d bytes of output omitted ...]\n", omitted)
+	}
+	return append(out, tail...)
 }
 
 // guestFS is the common case: a tool that may write the image it names.
@@ -147,14 +259,17 @@ var (
 )
 
 // combinedOutput runs t and returns what exec.Cmd.CombinedOutput would: the
-// output, and nil, an *exec.ExitError carrying the tool's own status, or a
-// failure to start it.
+// output (bounded, guestFSOutput), and nil, an *exec.ExitError carrying the
+// tool's own status, or a failure to start it.
 func (t guestFSTool) combinedOutput() ([]byte, error) {
 	if len(t.Argv) == 0 {
 		return nil, errors.New("guestfs: empty command")
 	}
 	if guestFSRunHook != nil {
-		return guestFSRunHook(t)
+		out, err := guestFSRunHook(t)
+		o := newGuestFSOutput(t.Lines)
+		_, _ = o.Write(out)
+		return o.done(), err
 	}
 	if os.Getenv("PT_GUESTFS_JAIL") == "off" || !guestFSAsRoot() {
 		return t.direct()
@@ -218,7 +333,10 @@ func (t guestFSTool) direct() ([]byte, error) {
 	if t.Stdin != nil {
 		cmd.Stdin = bytes.NewReader(t.Stdin)
 	}
-	return cmd.CombinedOutput()
+	out := newGuestFSOutput(t.Lines)
+	cmd.Stdout, cmd.Stderr = out, out
+	err := cmd.Run()
+	return out.done(), err
 }
 
 // guestFSJailSpec is what the jail child is told.
@@ -312,8 +430,8 @@ func (t guestFSTool) jailed(bin string) ([]byte, error) {
 	if t.Stdin != nil {
 		cmd.Stdin = bytes.NewReader(t.Stdin)
 	}
-	var out bytes.Buffer
-	cmd.Stdout, cmd.Stderr = &out, &out // one pipe: the tool's own interleaving, as CombinedOutput
+	out := newGuestFSOutput(t.Lines)
+	cmd.Stdout, cmd.Stderr = out, out // one pipe: the tool's own interleaving, as CombinedOutput
 	cmd.ExtraFiles = []*os.File{statusW}
 	// As volLocalExec: the mount namespace through Unshareflags (the Go
 	// runtime then makes "/" private in it), the rest at clone. No Pdeathsig:
@@ -338,7 +456,7 @@ func (t guestFSTool) jailed(bin string) ([]byte, error) {
 	if len(status) > 0 {
 		return nil, &guestFSJailError{errors.New(string(status))}
 	}
-	return out.Bytes(), werr
+	return out.done(), werr
 }
 
 var guestFSJailLastPage atomic.Int64

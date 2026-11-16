@@ -56,7 +56,7 @@ import { egressPayload } from './network';
 import { armWork, waitsDisabled, wakeHost } from '../commandWake';
 import { attachArchiveRefs } from '../archiveTarballReap';
 import { attachEnvByRef } from '../hostCommandEnv';
-import { pollTimingLine, type PollPhases } from '../hostPollTiming';
+import { pollTimingLine, pollTimingWorthLogging, type PollPhases } from '../hostPollTiming';
 import { deleteSupersededTarball } from '../storageReclaim';
 import { claimHostCommands } from '../hostCommandClaim';
 import { MAX_REQUEST_BODY_BYTES } from '../limits';
@@ -2952,7 +2952,8 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const answer = (out: any[], waited: boolean): string => {
       const t = performance.now();
       const body = JSON.stringify(out);
-      if (out.length) console.log(pollTimingLine(id, out, phases, performance.now() - t, Buffer.byteLength(body), waited));
+      const jsonMs = performance.now() - t;
+      if (out.length && pollTimingWorthLogging(out, phases, jsonMs)) console.log(pollTimingLine(id, out, phases, jsonMs, Buffer.byteLength(body), waited));
       return body;
     };
 

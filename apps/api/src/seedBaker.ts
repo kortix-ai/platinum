@@ -12,7 +12,7 @@ import { residencyFor } from "./templateResidency";
 import { publicRegionForDatacenter } from "./regions";
 import { PT_REGION } from "./cpRegion";
 import { sandboxes, templates, hostCommands, hosts } from "./db/schema";
-import { and, eq, sql } from "drizzle-orm";
+import { and, eq, isNull, sql } from "drizzle-orm";
 import { ulid } from "ulid";
 import { schedule, scheduleOnHost, cpuAllocRatio } from "./scheduler";
 import { cfgNumber, K, orgGrantedPools } from "./config";
@@ -40,15 +40,29 @@ export function bakePoolsFor(orgId: string | null | undefined): string[] {
   return [GENERAL_POOL, ...orgGrantedPools(orgId).filter((p) => p !== GENERAL_POOL)];
 }
 
-/** The hosts (of `candidates`) the bake loop may build `templateName`'s snapshot
- *  on: those in bakePoolsFor(its owner). Resolves the template by name exactly
- *  as buildSnapshotTemplate does. */
+/** Which template row a bake boots. A stateful config names its template by
+ *  id. Before, the bake picked "the newest ready template with this NAME" across
+ *  every org: names are unique only per org, so another org that derived a
+ *  template under a victim's stateful template name had ITS image booted with
+ *  the victim's capture_env (readable by that image) and saved as the victim's
+ *  stateful-<id> snapshot, which the victim's spawns then restore. The static
+ *  and dynamic pools are platform configs: they bake only an org-less (global)
+ *  template of that name, which no tenant can create. */
+export function bakeSourceWhere(cfg: { template: string; templateId?: string }) {
+  return cfg.templateId
+    ? and(eq(templates.id, cfg.templateId), eq(templates.state, "ready"))
+    : and(eq(templates.name, cfg.template), eq(templates.state, "ready"), isNull(templates.orgId));
+}
+
+/** The hosts (of `candidates`) the bake loop may build `cfg`'s snapshot on:
+ *  those in bakePoolsFor(its owner). Resolves the template exactly as
+ *  buildSnapshotTemplate does (bakeSourceWhere). */
 export async function bakeHostIdsFor(
-  templateName: string,
+  cfg: { template: string; templateId?: string },
   candidates: Array<{ id: string; pool: string | null }>,
 ): Promise<string[]> {
   const [owner] = await db.select({ orgId: templates.orgId }).from(templates)
-    .where(and(eq(templates.name, templateName), eq(templates.state, "ready")))
+    .where(bakeSourceWhere(cfg))
     .orderBy(sql`created_at DESC`)
     .limit(1);
   const pools = bakePoolsFor(owner?.orgId);
@@ -353,11 +367,15 @@ export async function captureStatefulTemplate(tplId: string, targetHostId?: stri
 // spawn off another org's same-named snapshot: templates.name is per-org unique
 // (templates_org_name_live_idx), ids are global and unforgeable. A caller that has
 // no id (older call site, a by-name probe) gets static/dynamic only, never a
-// by-name stateful guess.
-export function snapshotConfigForTemplate(name: string, id?: string): SnapshotConfig | undefined {
-  return SNAPSHOT_CONFIGS.find(c => c.template === name)
-      ?? [...dynamicResolved.values()].find(c => c.template === name)
-      ?? (id !== undefined ? statefulResolved.get(id) : undefined);
+// by-name stateful guess. A static/dynamic pool snapshot is baked from a GLOBAL
+// template only (bakeSourceWhere), so a spawn whose template an org owns
+// (orgId given and not null) never restores one: an org's own template that
+// happens to share a pool's name boots its own image.
+export function snapshotConfigForTemplate(name: string, id?: string, orgId?: string | null): SnapshotConfig | undefined {
+  const pooled = orgId == null
+    ? SNAPSHOT_CONFIGS.find(c => c.template === name) ?? [...dynamicResolved.values()].find(c => c.template === name)
+    : undefined;
+  return pooled ?? (id !== undefined ? statefulResolved.get(id) : undefined);
 }
 
 // desiredSnapshotNames — the authoritative set of snapshot-template dir names
@@ -528,7 +546,7 @@ async function buildSnapshotTemplate(cfg: SnapshotConfig, targetHostId?: string)
   // filter the unindexed scan can return a `deprecated` row first → silent
   // skip of the whole snapshot build → warm pool stays empty forever.
   const [tpl] = await db.select().from(templates)
-    .where(and(eq(templates.name, cfg.template), eq(templates.state, "ready")))
+    .where(bakeSourceWhere(cfg))
     .orderBy(sql`created_at DESC`)
     .limit(1);
   if (!tpl) return false;
@@ -880,7 +898,7 @@ async function maintainOnce(): Promise<void> {
   const maintainCfg = async (cfg: SnapshotConfig): Promise<void> => {
     try {
       // Only the hosts in a pool this template's owner can be placed in.
-      const cfgHostIds = await bakeHostIdsFor(cfg.template, poolOfHost);
+      const cfgHostIds = await bakeHostIdsFor(cfg, poolOfHost);
       // Build the snapshot template on EVERY ready host the first time we
       // see it. Without this, only the first host that ran a builder has
       // the snapshot, and provisionPoolVM scheduling onto a different host

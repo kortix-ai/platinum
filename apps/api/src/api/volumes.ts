@@ -32,7 +32,7 @@ import { takeVolumeFileToken } from '../vol/fileRate';
 import { VolConflict, commitById, refOf, type CommitRecord, type VolumeRecord } from '../vol/commits';
 import { GatewayError } from '../vol/gateway';
 import {
-  createVolume, parseSyncMode, deleteTag, deleteVolume, forkVolume, history, listLegacyVolumes, listTags, listVolumes, liveMountCounts, putTag,
+  assertCountQuota, createVolume, parseSyncMode, deleteTag, deleteVolume, forkVolume, history, listLegacyVolumes, listTags, listVolumes, liveMountCounts, putTag,
   updateVolume, resolveRef, resolveVolume, restorableCommit, restoreVolume, serializeCommit, serializeTag, serializeVolume, splitOverwritten, tagsFor, volumeFormat,
   type Author,
 } from '../vol/service';
@@ -54,6 +54,7 @@ import {
 import { withHoldCode } from '../vol/mountHolds';
 import { headKey, mountKey, waitUntil } from '../vol/events';
 import { HANDOFF_MAX_WAIT_MS, containingSeq, waitApplied } from '../vol/handoff';
+import { envInt, rateCheck } from '../rateLimit';
 import { assertNotLostFound, boolField, isLostFound, jsonObjectBody, parseModeParam, pinCursor, pinDiffCursor, unpinCursor, unpinDiffCursor, usableRange } from '../vol/validate';
 import { throwIfElsewhere } from '../vol/directory';
 import { volumeHealth } from '../vol/health';
@@ -209,15 +210,53 @@ function toCommitResult(r: Partial<CommitResultApi> & Record<string, unknown>): 
 const withoutExtra = ({ extra: _extra, ...rest }: CommitResultApi & { extra?: unknown }) => rest;
 
 /**
+ * CLAIMS OF EXPIRED COMMITS. A claim (vol/gc.ts claimCommitObjects) is a HEAD
+ * on every object the commit reaches, 32 at a time, plus a copy of each one
+ * older than a day or already in trash, and nothing bounded it: concurrent
+ * restores, tags or forks of one expired commit each ran the whole claim, and
+ * a loop over restore re-ran it on every call.
+ *   - At most CLAIMS_IN_FLIGHT_PER_ORG run at once per org on this server
+ *     (in-memory, like handoffWaitsInFlight); past it, 429 with Retry-After.
+ *   - A restore or tag onto an expired commit takes a token from a per-volume
+ *     bucket (EXPIRED_CLAIM_PACE, non-admin). A commit still in retention
+ *     needs no claim and takes nothing.
+ */
+const CLAIMS_IN_FLIGHT_PER_ORG = 1;
+const CLAIM_BUSY_RETRY_S = 2;
+export const EXPIRED_CLAIM_PACE = Object.freeze({ ratePerS: 1 / 6, burst: 10 });
+const claimsInFlight = new Map<string, number>();
+
+/**
  * A commit a restore, fork or tag may build on: a sub_path side commit means
  * its merge commit (restorableCommit), and an expired, not yet purged commit
  * has every object it reaches claimed back from the sweep first
  * (claimCommitObjects), or the new head would point at blocks the trash pass
  * is about to delete.
  */
-async function pinnable(vol: VolumeRecord, found: CommitRecord): Promise<CommitRecord> {
+async function pinnable(vol: VolumeRecord, found: CommitRecord, opts: { auth: AuthCtx; paced: boolean }): Promise<CommitRecord> {
   const c = await restorableCommit(vol, found);
-  if (c.expiredAt) await claimCommitObjects(vol, c);
+  if (!c.expiredAt) return c;
+  const org = vol.orgId;
+  const busy = claimsInFlight.get(org) ?? 0;
+  if (busy >= CLAIMS_IN_FLIGHT_PER_ORG) {
+    throw new VolConflict(429, 'rate_limited',
+      `this organization already has a claim of an expired commit in flight on this server; retry when it finishes`,
+      { retry_after: CLAIM_BUSY_RETRY_S });
+  }
+  if (opts.paced && opts.auth.role !== 'admin') {
+    const d = rateCheck(`vol-claim:${vol.id}`, EXPIRED_CLAIM_PACE.ratePerS, EXPIRED_CLAIM_PACE.burst);
+    if (!d.ok) {
+      throw new VolConflict(429, 'rate_limited',
+        `too many restores or tags onto expired commits of volume ${vol.name}; retry shortly`, { retry_after: d.retryAfterS });
+    }
+  }
+  claimsInFlight.set(org, busy + 1);
+  try {
+    await claimCommitObjects(vol, c);
+  } finally {
+    const n = (claimsInFlight.get(org) ?? 1) - 1;
+    if (n > 0) claimsInFlight.set(org, n); else claimsInFlight.delete(org);
+  }
   return c;
 }
 
@@ -651,7 +690,7 @@ export const volumesRoute = new Hono<Env>()
     const body = await jsonObjectBody(c.req);
     if (!validTagName(c.req.param('tag'))) return err(c, 400, 'bad_request', TAG_NAME_RULE, { tag: c.req.param('tag') });
     const found = await resolveOr404(vol, refField(body.commit, 'commit', 'head'));
-    const commit = await pinnable(vol, found);
+    const commit = await pinnable(vol, found, { auth: c.get('auth'), paced: true });
     const tag = await putTag(vol, c.req.param('tag'), commit);
     await audit(c, 'volume.tag', { resourceType: 'volume', resourceId: vol.id, metadata: { tag: tag.name, commit_id: commit.id } });
     return c.json(serializeTag(tag));
@@ -670,7 +709,7 @@ export const volumesRoute = new Hono<Env>()
     const vol = await loadVolume(c);
     const body = await jsonObjectBody(c.req);
     if (typeof body.to !== 'string' || !body.to) return err(c, 400, 'bad_request', 'to is required (a commit id, a tag or head)');
-    const to = await pinnable(vol, await resolveOr404(vol, body.to));
+    const to = await pinnable(vol, await resolveOr404(vol, body.to), { auth, paced: true });
     const row = await restoreVolume(vol, to, authorOf(auth));
     await audit(c, 'volume.restore', { resourceType: 'volume', resourceId: vol.id, metadata: { to: to.id, commit_id: row.id } });
     return c.json(serializeCommit(row));
@@ -683,6 +722,9 @@ export const volumesRoute = new Hono<Env>()
     if (blocked) return blocked;
     const body = await jsonObjectBody(c.req);
     const atRef = refField(body.at, 'at', 'head');
+    // Over the count limit is refused before the head wait and the claim of
+    // an expired commit, not after it (forkVolume checks again under its lock).
+    await assertCountQuota(db, vol.orgId, { lock: false });
     // A fork at head of a root disk (or work volume) whose box just stopped
     // waits for that box's last save, then reads the head again; refused
     // while it is still draining (rootVolume.ts awaitSingleWriterSettled).
@@ -691,7 +733,7 @@ export const volumesRoute = new Hono<Env>()
       await (await import('../vol/rootVolume')).awaitSingleWriterSettled(vol.id);
       vol = await loadVolume(c);
     }
-    const at = await pinnable(vol, await resolveOr404(vol, atRef));
+    const at = await pinnable(vol, await resolveOr404(vol, atRef), { auth, paced: false });
     const fork = await forkVolume(vol, at, body.name, authorOf(auth));
     await audit(c, 'volume.fork', { resourceType: 'volume', resourceId: fork.id, metadata: { from: vol.id, at: at.id } });
     return c.json(serializeVolume(fork), 201);
@@ -974,15 +1016,42 @@ async function holdingRequest<T>(c: any, wait: () => Promise<T>): Promise<T> {
   }
 }
 
-async function handoffWait(c: any, volumeId: string, mountId: string | null) {
+/**
+ * HANDOFF WAITS IN FLIGHT, PER ORG, ON THIS CONTROL PLANE PROCESS. One wait
+ * holds its request for up to 50 s and reads the main pool every 250 ms while
+ * it does (vol/handoff.ts), and nothing bounded how many one org ran at once:
+ * a script looping waitFor over many commits held as many pool readers as it
+ * had requests open. Same in-memory counter as the audit log's reads
+ * (api/audit.ts). A slot is released when the wait ends, however it ends; a
+ * client that hangs up ends its wait at the next read, within one backstop.
+ * PT_VOL_WAIT_PER_ORG_MAX, read per call (rateLimit.ts envInt), at least 1.
+ */
+const HANDOFF_WAITS_PER_ORG_DEFAULT = 8;
+const handoffWaitsInFlight = new Map<string, number>();
+export const handoffWaitsPerOrg = (): number => Math.max(1, envInt('PT_VOL_WAIT_PER_ORG_MAX', HANDOFF_WAITS_PER_ORG_DEFAULT));
+
+export async function handoffWait(c: any, volumeId: string, mountId: string | null) {
   const commit = c.req.query('commit');
   if (!commit || !COMMIT_ID_RE.test(commit)) return err(c, 400, 'bad_request', 'commit must be a commit id of this volume');
   const raw = c.req.query('timeout');
   const secs = raw == null || raw === '' ? 30 : Number(raw);
   if (!Number.isFinite(secs) || secs < 0) return err(c, 400, 'bad_request', 'timeout is a number of seconds');
-  const r = await waitApplied(volumeId, commit, mountId, Math.min(secs * 1000, HANDOFF_MAX_WAIT_MS));
-  if (!r.applied) return c.json({ error: 'the commit was not applied before the timeout', code: 'wait_timeout', retryable: true, ...r }, 408);
-  return c.json(r);
+  const org = String(c.get('auth')?.orgId ?? '');
+  const busy = handoffWaitsInFlight.get(org) ?? 0;
+  const max = handoffWaitsPerOrg();
+  if (busy >= max) {
+    c.header('Retry-After', '1');
+    return err(c, 429, 'rate_limited', `this organization already has ${max} volume waits in flight on this server; retry when one finishes`, { retry_after: 1 });
+  }
+  handoffWaitsInFlight.set(org, busy + 1);
+  try {
+    const r = await waitApplied(volumeId, commit, mountId, Math.min(secs * 1000, HANDOFF_MAX_WAIT_MS), c.req.raw?.signal);
+    if (!r.applied) return c.json({ error: 'the commit was not applied before the timeout', code: 'wait_timeout', retryable: true, ...r }, 408);
+    return c.json(r);
+  } finally {
+    const n = (handoffWaitsInFlight.get(org) ?? 1) - 1;
+    if (n > 0) handoffWaitsInFlight.set(org, n); else handoffWaitsInFlight.delete(org);
+  }
 }
 
 /**

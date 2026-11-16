@@ -89,3 +89,52 @@ export async function countUserSnapshots(tx: Executor, sandboxId: string, orgId:
   const r = (Array.isArray(rows) ? rows[0] : rows?.rows?.[0]) ?? {};
   return { sandbox: Number(r.sandbox_used ?? 0), org: Number(r.org_used ?? 0) };
 }
+
+// ── Every snapshot, whatever its kind: the fork cap ──
+//
+// POST /:id/fork takes a snapshot too (kind NULL: never billed, never counted
+// above), and the fork route had neither the rate bucket nor a cap, so nothing
+// bounded how many snapshots a fork loop left on the host. The fork path checks
+// this cap, on snapshots of ALL kinds, inside its capture transaction after it
+// locks the sandbox row, exactly as the user cap is checked. Prod, 2026-11-15:
+// at most 32 snapshots of any kind per sandbox (20 of them fork snapshots) and
+// 736 per org, so 64 and 2048 sit well above real use.
+
+export const ALL_SNAPSHOTS_PER_SANDBOX_DEFAULT = 64;
+export const ALL_SNAPSHOTS_PER_ORG_DEFAULT = 2048;
+
+/** PT_ALL_SNAPSHOTS_PER_SANDBOX_MAX; unset, empty, non-numeric or < 1 → 64. Read per call. */
+export function allSnapshotsPerSandboxMax(env: NodeJS.ProcessEnv = process.env): number {
+  return positiveInt(env.PT_ALL_SNAPSHOTS_PER_SANDBOX_MAX, ALL_SNAPSHOTS_PER_SANDBOX_DEFAULT);
+}
+
+/** PT_ALL_SNAPSHOTS_PER_ORG_MAX; unset, empty, non-numeric or < 1 → 2048. Read per call. */
+export function allSnapshotsPerOrgMax(env: NodeJS.ProcessEnv = process.env): number {
+  return positiveInt(env.PT_ALL_SNAPSHOTS_PER_ORG_MAX, ALL_SNAPSHOTS_PER_ORG_DEFAULT);
+}
+
+/** The 409 body when a fork's snapshot would pass the all-kinds cap, or null. */
+export function allSnapshotLimitRefusal(
+  used: { sandbox: number; org: number },
+  limits: { sandbox: number; org: number } = { sandbox: allSnapshotsPerSandboxMax(), org: allSnapshotsPerOrgMax() },
+): SnapshotLimitBody | null {
+  return snapshotLimitRefusal(used, limits);
+}
+
+/**
+ * One round trip, as countUserSnapshots but for every kind: the sandbox's
+ * snapshots plus its queued or running captures, and the org's snapshots on
+ * live sandboxes. Run on the capture transaction, after the sandbox row is locked.
+ */
+export async function countAllSnapshots(tx: Executor, sandboxId: string, orgId: string): Promise<{ sandbox: number; org: number }> {
+  const rows = await tx.execute(sql`
+    SELECT
+      (SELECT count(*) FROM snapshots WHERE sandbox_id = ${sandboxId})
+      + (SELECT count(*) FROM host_commands
+          WHERE sandbox_id = ${sandboxId} AND op = 'sandbox.snapshot'
+            AND status IN ('pending', 'in_progress')) AS sandbox_used,
+      (SELECT count(*) FROM snapshots s JOIN sandboxes sb ON sb.id = s.sandbox_id
+          WHERE sb.org_id = ${orgId} AND sb.deleted_at IS NULL) AS org_used`) as any;
+  const r = (Array.isArray(rows) ? rows[0] : rows?.rows?.[0]) ?? {};
+  return { sandbox: Number(r.sandbox_used ?? 0), org: Number(r.org_used ?? 0) };
+}

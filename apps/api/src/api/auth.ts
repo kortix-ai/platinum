@@ -31,11 +31,15 @@ import { refuseOAuth } from './_helpers';
 import { normalizeScopes, SCOPE_RESOURCES, SCOPE_PRESETS } from '../scopes';
 import { emailEnabled } from '../email/client';
 import { renderInviteEmail } from '../email/templates/invite';
-import { createInvite, receivedInvitesPredicate, INVITE_TTL_MS } from '../invites';
+import { createInvite, receivedInvitesPredicate, INVITE_TTL_MS, INVITE_EMAIL_UNVERIFIED, inviterEmailVerified } from '../invites';
 import { getOrgSuspension } from '../orgSuspension';
 import { orgLimits, orgSpecLimits, orgPoolLimits, orgMaxSandboxes, rootDiskCapGb, cellRuntimeEnabled, cfgBool, cfgJson, cfgNumber, K, appsEnabled, browsersEnabled, orgVolumesEnabled, inferenceEnabled, namedInferenceAllowed, ptxpEnabled, signupsPaused } from '../config';
 import { residentialProxyConfigured } from '../residentialProxy';
-import { rateAllow, clientIp } from '../rateLimit';
+import { rateAllow, clientIp, rateIpKey } from '../rateLimit';
+// Count an org's owners behind a row lock on every owner row, inside the
+// caller's transaction. Shared with better-auth's own organization routes
+// (auth/ownerGuard.ts), so both surfaces hold the last owner the same way.
+import { lockOwnersAndCount } from '../auth/ownerGuard';
 
 
 /**
@@ -50,28 +54,6 @@ export function onlyOwnKeys(auth: { role?: string; orgRole?: string; userId?: st
 export const TEMPLATE_QUOTA_CAPABILITIES = Object.freeze({
   atomicAdmission: true as const,
 });
-
-/**
- * Count an org's owners while holding a row lock on every owner row, inside the
- * caller's transaction.
- *
- * The plain `SELECT count(*)` this replaces is only correct single-threaded:
- * two owners leaving (or being removed, or demoting each other) at the same
- * moment each read a count of 2, each conclude they are not the last, and each
- * commit — leaving an org with zero owners, which nothing in the product can
- * undo. `FOR UPDATE` serializes those transactions on the owner rows, so the
- * second one re-reads after the first commits and sees the truth.
- *
- * Must be called inside a transaction: outside one, the lock is released the
- * moment the statement returns and the race is exactly as wide as before.
- */
-async function lockOwnersAndCount(tx: any, orgId: string): Promise<number> {
-  const rows = await tx.execute(sql`
-    SELECT id FROM bauth_member
-     WHERE organization_id = ${orgId} AND role = 'owner'
-     FOR UPDATE`);
-  return (rows as any[]).length;
-}
 
 /**
  * How many LIVE organizations this user OWNS, and the ceiling that applies.
@@ -150,6 +132,9 @@ export function apiKeysPerOrgMax(): number {
  * ever turned away by it.
  */
 export const INVITE_ID_SHAPE = /^inv_[A-Za-z0-9]{1,124}$/;
+
+/** A better-auth role string ('admin', or a comma list) names `role`. */
+const hasRole = (roles: unknown, role: string) => String(roles ?? '').split(',').map((r) => r.trim()).includes(role);
 
 export const authRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
 
@@ -655,6 +640,12 @@ export const authRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       // evict owners (privilege escalation: admin clears owners to seize the org).
       if (auth.orgRole !== 'owner') return c.json({ error: 'only an owner can remove an owner' }, 403);
     }
+    // Who is an admin is an owner's call, as a role change is (PATCH
+    // /orgs/members/:userId, owner only): an admin removing another admin is
+    // the demotion that route refuses them. Leaving is POST /orgs/leave.
+    if (hasRole(m.role, 'admin') && auth.orgRole !== 'owner' && target !== auth.userId) {
+      return c.json({ error: 'only an owner can remove an admin', code: 'owner_required' }, 403);
+    }
     // Revoke every active user-attributed key for this org in the same
     // transaction that removes membership. authenticate() independently
     // fail-closes on missing membership, covering legacy/orphaned rows and
@@ -860,8 +851,15 @@ export const authRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
 
   // All invites for the active org (pending AND accepted) so the dashboard can
   // render the "pending / past" list. Revoked ones are deleted, so they drop off.
+  //
+  // Owner/admin only, like revoke and edit below: an invitation's id IS its
+  // accept code, so listing them to any member let a member read a pending
+  // admin invite's code, sign up as the invited address (sign-up does not
+  // wait for verification) and accept it: an attacker-held admin account.
+  // The dashboard only asks for this list as an owner or admin.
   .get('/orgs/invites', async (c) => {
     const auth = c.get('auth');
+    if (auth.orgRole !== 'owner' && auth.orgRole !== 'admin') return c.json({ error: 'owner/admin only' }, 403);
     const rows = await db.select().from(bauthInvitation)
       .where(eq(bauthInvitation.organizationId, auth.orgId))
       .orderBy(desc(bauthInvitation.expiresAt));
@@ -934,6 +932,13 @@ export const authRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       email: z.string().email().transform(s => s.toLowerCase().trim()),
       role:  z.enum(['admin', 'member']).default('member'),
     }).parse(await c.req.json());
+    // Inviting someone as an admin is making an admin: an owner's call, as a
+    // role change is. An admin can still invite members.
+    if (body.role === 'admin' && auth.orgRole !== 'owner') {
+      return c.json({ error: 'only an owner can invite an admin', code: 'owner_required' }, 403);
+    }
+    // After the body check, so a malformed request is still a 400 for anyone.
+    if (!await inviterEmailVerified(auth.userId)) return c.json({ ...INVITE_EMAIL_UNVERIFIED }, 403);
 
     const res = await createInvite(c, {
       orgId: auth.orgId, email: body.email, role: body.role, inviterUserId: auth.userId,
@@ -997,6 +1002,11 @@ export const authRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       eq(bauthInvitation.organizationId, auth.orgId),
     )).limit(1);
     if (!inv) return c.json({ error: 'invite not found' }, 404);
+    // Granting admin through an invite, or editing an admin invite, is an
+    // owner's call, as on POST /orgs/members/invite.
+    if ((body.role === 'admin' || hasRole(inv.role, 'admin')) && auth.orgRole !== 'owner') {
+      return c.json({ error: 'only an owner can change an admin invite', code: 'owner_required' }, 403);
+    }
     // Only pending invites are editable. Re-roling an already-ACCEPTED invite
     // would change nothing about the membership it produced, so silently
     // accepting the edit would be a lie; role changes for a member who has
@@ -1070,7 +1080,7 @@ export const authRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
   // same 404 as one that does not exist, so a private code stays unfindable.
   // Never the campaign's name, cap or count. Throttled per IP.
   .get('/promotions/:code/preview', async (c) => {
-    const ip = clientIp(c.req.raw.headers) || 'noip';
+    const ip = rateIpKey(clientIp(c.req.raw.headers)) || 'noip';
     if (!rateAllow(`promo-preview:ip:${ip}`, 1, 20)) return c.json({ error: 'too many requests', code: 'rate_limited' }, 429);
     if (!cfgBool(K.PROMOTIONS)) return c.json({ error: 'not found', code: 'not_found' }, 404);
     const { publicPromotionPreview } = await import('../promotions');
@@ -1085,7 +1095,7 @@ export const authRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
   // an invitation id's shape is answered as not found WITHOUT a query, with the
   // exact body a well-formed unknown id gets, so nothing tells the two apart.
   .get('/orgs/invites/:id/preview', async (c) => {
-    const ip = clientIp(c.req.raw.headers) || 'noip';
+    const ip = rateIpKey(clientIp(c.req.raw.headers)) || 'noip';
     if (!rateAllow(`invite-preview:ip:${ip}`, 1, 20)) return c.json({ error: 'too many requests', code: 'rate_limited' }, 429);
     const id = c.req.param('id');
     if (!INVITE_ID_SHAPE.test(id)) return c.json({ valid: false, status: 'not_found', expired: false });
@@ -1154,6 +1164,18 @@ export const authRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         code: 'invite_email_mismatch',
         invitedEmail: inv.email,
         currentEmail: u?.email ?? null,
+      }, 403);
+    }
+    // The match above binds the invite to an ADDRESS, which only means
+    // something once the account has proven it owns that address: sign-up
+    // hands out a session before verification, so anyone holding an invite
+    // code could register the invited address and accept it. Only when this
+    // deployment sends mail; otherwise nobody could ever verify.
+    if (!u.emailVerified && emailEnabled()) {
+      return c.json({
+        error: `Verify ${inv.email} first: open the link we emailed to that address, then accept this invite.`,
+        code: 'email_unverified',
+        invitedEmail: inv.email,
       }, 403);
     }
     // One transaction, two guards. The invite moves pending -> accepted only if

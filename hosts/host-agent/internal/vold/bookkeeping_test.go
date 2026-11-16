@@ -483,6 +483,11 @@ func reloadMount(t *testing.T, m *Mount) *Mount {
 		t.Fatal(err)
 	}
 	t.Cleanup(got.closeFiles)
+	// Runs before closeFiles and TempDir's removal (cleanups run last-in
+	// first-out): a record save still in flight writes state.json while
+	// TempDir removes the directory
+	// (deploy-cp 43700616092: "unlinkat .../m: directory not empty").
+	t.Cleanup(got.persists.Wait)
 	return got
 }
 
@@ -513,6 +518,7 @@ func firstWriteRecord(m *Mount, id int) int64 {
 func newRpoRestartMount(t *testing.T) (*Mount, *[]string) {
 	t.Helper()
 	m, _, _ := newFastMount(t, 4232*BlockSize, true)
+	t.Cleanup(m.persists.Wait)
 	alerts := &[]string{}
 	m.d.cfg.Alert = func(err error, tags map[string]string) { *alerts = append(*alerts, tags["where"]) }
 	writeUnits(t, m, map[int64][]byte{0: journalUnits(t)["read"].base})

@@ -66,17 +66,28 @@ type guestDiskStats struct {
 // with "unknown op" and would be misreported as agent_ready=false even though
 // they exec fine. disk_stats stays best-effort: a nil disk just means "no
 // fresh disk sample", not "agent dead".
+//
+// The whole probe (dial, both requests, both replies) runs inside one
+// guestProbeBudget, and each reply frame may be at most guestProbeReplyMax.
+// Each step used to get a fresh 2 s read deadline (and each write 15 s) and a
+// 16 MiB frame, and the heartbeat waits for every probe, eight at a time. The
+// dial keeps its 2 s and the ping its 2 s after that, so a guest that passed
+// before still passes; only the best-effort disk sample shares what is left.
 func guestProbe(sandboxID string) (alive bool, disk *guestDiskStats, runtimeReady *bool, runtimeReason string) {
-	conn, err := dialGuestForSandbox(sandboxID, guestPort, 2*time.Second)
+	deadline := time.Now().Add(guestProbeBudget)
+	conn, err := dialGuestForSandbox(sandboxID, guestPort, shorter(guestProbeDialMax, guestProbeBudget))
 	if err != nil {
 		return false, nil, nil, ""
 	}
 	defer conn.Close()
+	// The caller's deadline, writes included: writeJSON's per-frame bound
+	// stands aside for it (guest_conn.go).
+	_ = conn.SetDeadline(deadline)
 	if writeJSON(conn, guestReq{Op: "ping"}) != nil {
 		return false, nil, nil, ""
 	}
 	var pr guestResp
-	if readJSON(conn, &pr, 2*time.Second) != nil || !pr.OK {
+	if readJSONMax(conn, &pr, time.Until(deadline), guestProbeReplyMax) != nil || !pr.OK {
 		return false, nil, nil, ""
 	}
 	alive = true
@@ -88,12 +99,22 @@ func guestProbe(sandboxID string) (alive bool, disk *guestDiskStats, runtimeRead
 	// Best-effort disk sample on the same conn — failure/absence is non-fatal.
 	if writeJSON(conn, guestReq{Op: "disk_stats"}) == nil {
 		var dr guestResp
-		if readJSON(conn, &dr, 2*time.Second) == nil && dr.OK {
+		if readJSONMax(conn, &dr, time.Until(deadline), guestProbeReplyMax) == nil && dr.OK {
 			disk = dr.Disk
 		}
 	}
 	return alive, disk, runtimeReady, runtimeReason
 }
+
+// guestProbeBudget bounds one guestProbe end to end; guestProbeDialMax is the
+// part of it the dial may take. guestProbeReplyMax bounds each reply frame: a
+// ping or disk_stats answer is a few hundred bytes.
+var guestProbeBudget = 4 * time.Second
+
+const (
+	guestProbeDialMax  = 2 * time.Second
+	guestProbeReplyMax = 64 << 10
+)
 
 // guestFreeTempSpace asks the in-VM agent to run its safe-cleanup sweep.
 // Invoked by the reconciler-side self-heal trigger when in-VM disk usage

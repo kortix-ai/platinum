@@ -32,13 +32,15 @@ import { isOverLimit } from '../spendLimits';
 import { isUserOverLimit } from '../userSpendLimits';
 import type { AuthCtx } from '../auth';
 import { resolveAppsRootSecret } from '../bootSecrets';
+import { FOREIGN_CONTEXT_KEY, buildContextKeyField, isForeignBuildContextKey } from '../buildContextKey';
 
 // ── source union. image requires a PINNED ref (no :latest etc.); the template
 // build rejects floating tags too, but we surface it as a clean app error. ──
 const FLOATING = new Set(['latest', 'lts', 'stable', 'main', 'master', 'edge', 'rolling']);
 const SourceZ = z.discriminatedUnion('kind', [
   z.object({ kind: z.literal('image'), image: z.string().min(1).max(256) }),
-  z.object({ kind: z.literal('source'), context_s3_key: z.string().min(1).max(256).regex(/^build-contexts\//), dockerfile: z.string().min(1).max(256).optional() }),
+  // A key from /v1/templates/from-build/presign, minted for this org (buildContextKey.ts).
+  z.object({ kind: z.literal('source'), context_s3_key: buildContextKeyField(), dockerfile: z.string().min(1).max(256).optional() }),
   // git: clone a PUBLIC repo (private auth is a later phase) + build it. subdir
   // scopes a monorepo package; dockerfile forces a path, else auto (Dockerfile
   // if present, otherwise nixpacks framework detection).
@@ -226,6 +228,74 @@ async function gitPushSpendRefusal(app: typeof apps.$inferSelect): Promise<{ sta
   return null;
 }
 
+// ── bounded read of a push delivery ─────────────────────────────────────────
+// The handler used c.req.text(): an unauthenticated body up to Bun's 128 MiB
+// request cap, buffered whole before the signature was checked. A flat 1 MiB
+// cap (the Stripe webhook's) would refuse real deliveries: a push payload lists
+// up to 2048 commits with every added/removed/modified path, and GitHub sends
+// up to 25 MB. So the read is streamed: the HMAC covers every byte, at most
+// GIT_PUSH_BUFFER_BYTES are kept, and past GIT_PUSH_MAX_BYTES (more than GitHub
+// ever sends) it stops with a 413.
+
+/** Most of a delivery the handler keeps in memory (its `ref` is the first key). */
+export const GIT_PUSH_BUFFER_BYTES = 1024 * 1024;
+/** GitHub caps a webhook delivery at 25 MB; nothing longer is one of its deliveries. */
+export const GIT_PUSH_MAX_BYTES = 25 * 1024 * 1024;
+
+export type GitPushRead =
+  | { ok: true; hmacHex: string; head: string; complete: boolean }
+  | { ok: false; tooLarge: true };
+
+/**
+ * HMAC-SHA256 of the whole body under `secret`, plus its first `bufferBytes`
+ * as text (`complete` when that is all of it). Refuses past `maxBytes`, by
+ * Content-Length before reading or by count while reading.
+ */
+export async function readGitPushBody(
+  req: Request, secret: string,
+  limits: { bufferBytes: number; maxBytes: number } = { bufferBytes: GIT_PUSH_BUFFER_BYTES, maxBytes: GIT_PUSH_MAX_BYTES },
+): Promise<GitPushRead> {
+  const declared = Number(req.headers.get('content-length') ?? '');
+  if (Number.isFinite(declared) && declared > limits.maxBytes) return { ok: false, tooLarge: true };
+  const mac = createHmac('sha256', secret);
+  const kept: Uint8Array[] = [];
+  let keptBytes = 0, total = 0;
+  const reader = req.body?.getReader();
+  if (reader) {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      total += value.byteLength;
+      if (total > limits.maxBytes) {
+        reader.cancel().catch(() => {});
+        return { ok: false, tooLarge: true };
+      }
+      mac.update(value);
+      if (keptBytes < limits.bufferBytes) {
+        const take = value.subarray(0, limits.bufferBytes - keptBytes);
+        kept.push(take);
+        keptBytes += take.byteLength;
+      }
+    }
+  }
+  return {
+    ok: true,
+    hmacHex: mac.digest('hex'),
+    head: new TextDecoder().decode(Buffer.concat(kept)),
+    complete: total <= limits.bufferBytes,
+  };
+}
+
+/** The `ref` a GitHub push payload opens with (`{"ref":"refs/heads/…",…`), from its first bytes. */
+export function leadingPushRef(head: string): string | null {
+  const m = /^\s*\{\s*"ref"\s*:\s*"((?:[^"\\]|\\.)*)"/.exec(head);
+  if (!m) return null;
+  try { return JSON.parse(`"${m[1]}"`); } catch { return null; }
+}
+
+const gitPushTooLarge = (c: any) =>
+  c.json({ error: 'request body too large', code: 'payload_too_large', max_bytes: GIT_PUSH_MAX_BYTES }, 413);
+
 // PUBLIC handler (no auth middleware — registered before it in server.ts).
 // GitHub authenticates via the X-Hub-Signature-256 HMAC over the raw body. On a
 // push to the app's tracked branch we kick a blue-green redeploy (URL never drops).
@@ -234,15 +304,26 @@ export async function handleGitPush(c: any): Promise<Response> {
   const id = c.req.param('id');
   const [app] = await db.select().from(apps).where(and(eq(apps.id, id), sqlExpr`${apps.deletedAt} IS NULL`)).limit(1);
   if (!app || (app.source as AppSource)?.kind !== 'git') return c.json({ error: 'no such app', code: 'not_found' }, 404);
-  const raw = await c.req.text();
+  const read = await readGitPushBody(c.req.raw, gitWebhookSecret(app.id));
+  if (!read.ok) return gitPushTooLarge(c);
   const sig = c.req.header('x-hub-signature-256') || '';
-  const expected = 'sha256=' + createHmac('sha256', gitWebhookSecret(app.id)).update(raw).digest('hex');
+  const expected = 'sha256=' + read.hmacHex;
   const a = Buffer.from(sig), b = Buffer.from(expected);
   if (a.length !== b.length || !timingSafeEqual(a, b)) return c.json({ error: 'bad signature' }, 401);
   const event = c.req.header('x-github-event') || 'push';
   if (event === 'ping') return c.json({ ok: true, pong: true });
   if (event !== 'push') return c.json({ ok: true, ignored: event });
-  let payload: any = {}; try { payload = JSON.parse(raw); } catch { /* tolerate */ }
+  let payload: any = {};
+  if (read.complete) {
+    try { payload = JSON.parse(read.head); } catch { /* tolerate */ }
+  } else {
+    // Signed by GitHub but longer than we keep: its ref is the first key. With
+    // no readable ref the branch filter cannot run, so it is refused, never
+    // deployed blind.
+    const ref = leadingPushRef(read.head);
+    if (ref === null) return gitPushTooLarge(c);
+    payload = { ref };
+  }
   const branch = String(payload.ref || '').replace('refs/heads/', '');
   const wantRef = (app.source as any).ref || '';
   if (wantRef && branch && branch !== wantRef) return c.json({ ok: true, ignored: `branch ${branch}` });
@@ -310,6 +391,7 @@ export const appsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     if (body.source?.kind === 'image' && !isPinned(body.source.image)) {
       return c.json({ error: 'image must be pinned (:x.y.z or @sha256:...) — floating tags rejected', code: 'floating_tag_rejected', rejected: body.source.image }, 400);
     }
+    if (body.source?.kind === 'source' && isForeignBuildContextKey(auth, body.source.context_s3_key)) return c.json(FOREIGN_CONTEXT_KEY, 400);
 
     // Per-org live-app quota.
     if (auth.role !== 'admin') {
@@ -532,6 +614,7 @@ export const appsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     if (body.source?.kind === 'image' && !isPinned(body.source.image)) {
       return c.json({ error: 'image must be pinned', code: 'floating_tag_rejected', rejected: body.source.image }, 400);
     }
+    if (body.source?.kind === 'source' && isForeignBuildContextKey(auth, body.source.context_s3_key)) return c.json(FOREIGN_CONTEXT_KEY, 400);
     const sealed = sealSource(body.source);
     if (sealed) await db.update(apps).set({ source: sealed as AppSource, updatedAt: new Date() }).where(eq(apps.id, app.id));
     await audit(auth, 'app.deploy', app.id, c);

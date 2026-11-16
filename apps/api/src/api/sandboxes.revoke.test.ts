@@ -11,12 +11,18 @@
 //   - a payload naming this sandbox with a bad or foreign signature -> 400
 //     {code: invalid_token}, nothing stored
 //   - an expired but genuine token -> 200 {ok:true}, nothing stored
+//   - at most 1000 live revocations per org, counted under a per-org advisory
+//     lock: past it 409 revocation_limit, nothing stored; another org, and a
+//     token already stored, are unaffected; the org's rows more than an hour
+//     past their expiry are pruned (they never counted, and every verifier
+//     refuses an expired token anyway)
 //
 // Run: cd apps/api && bun test src/api/sandboxes.revoke.test.ts
 
 import { test, expect, mock, beforeEach } from 'bun:test';
 import { Hono } from 'hono';
 import { getTableName } from 'drizzle-orm';
+import { PgDialect } from 'drizzle-orm/pg-core';
 import { mintHmacToken, previewTokenSecret } from '../hmac';
 import { apiOnError } from '../apiOnError';
 import { ensureErrorCode } from '../apiError';
@@ -24,18 +30,32 @@ import { ensureErrorCode } from '../apiError';
 const jsonOf = async (r: { json(): Promise<unknown> }): Promise<any> => r.json();
 
 const tableName = (t: any) => { try { return getTableName(t); } catch { return 'other'; } };
+const dialect = new PgDialect();
+const rendered = (q: any): { sql: string; params: unknown[] } => { try { return dialect.sqlToQuery(q); } catch { return { sql: '', params: [] }; } };
 
 let row: any = null;
 let inserts: Array<{ table: string; values: any }> = [];
 let notifies: number = 0;
 let audits: Array<{ action: string; meta?: any }> = [];
+// token_revocations as the route reads it, which of the sandboxes those rows
+// name belong to the caller's org, and what the route deleted / locked.
+let storedTokens: string[] = [];
+let orgSandboxIds = new Set<string>();
+let deletes: string[] = [];
+let lockKeys: string[] = [];
 
 const dbFake: any = {
-  select: () => {
+  select: (cols?: Record<string, unknown>) => {
+    let table = 'other';
+    const rows = () => {
+      if (table === 'token_revocations') return storedTokens.map((token) => ({ token }));
+      if (table === 'sandboxes' && cols && Object.keys(cols).join() === 'id') return [...orgSandboxIds].map((id) => ({ id }));
+      return row ? [row] : [];
+    };
     const chain: any = {
-      from: () => chain, where: () => chain, orderBy: () => chain,
-      limit: () => Promise.resolve(row ? [row] : []),
-      then: (res: any, rej: any) => Promise.resolve(row ? [row] : []).then(res, rej),
+      from: (t: any) => { table = tableName(t); return chain; }, where: () => chain, orderBy: () => chain,
+      limit: () => Promise.resolve(rows()),
+      then: (res: any, rej: any) => Promise.resolve(rows()).then(res, rej),
     };
     return chain;
   },
@@ -49,8 +69,15 @@ const dbFake: any = {
     },
   }),
   update: () => ({ set: () => ({ where: async () => undefined }) }),
-  delete: () => ({ where: async () => undefined }),
-  execute: async () => { notifies++; return []; },
+  delete: (t: any) => ({ where: async (w: any) => {
+    if (tableName(t) === 'token_revocations') deletes.push(...(rendered(w).params as string[]));
+  } }),
+  execute: async (q: any) => {
+    const { sql, params } = rendered(q);
+    if (sql.includes('pg_advisory_xact_lock')) { lockKeys.push(String(params[0])); return []; }
+    if (sql.includes('pg_notify')) notifies++;
+    return [];
+  },
 };
 dbFake.transaction = async (cb: any) => cb(dbFake);
 mock.module('../db/client', () => ({ db: dbFake, sql: {}, url: '' }));
@@ -61,7 +88,7 @@ mock.module('../audit', () => ({
   audit: async (_c: any, action: string, opts?: any) => { audits.push({ action, meta: opts?.metadata }); },
 }));
 
-const { sandboxesRoute, revokeTokenVerdict, REVOKE_TOKEN_MAX_CHARS } = await import('./sandboxes');
+const { sandboxesRoute, revokeTokenVerdict, REVOKE_TOKEN_MAX_CHARS, orgRevocationLedger, revokedTokenClaims, revocationsPerOrgMax, REVOCATION_PRUNE_GRACE_S } = await import('./sandboxes');
 
 const ORG = 'org_revoke';
 const ID = 'sbx_01REVOKE0000000000000000AA';
@@ -88,6 +115,7 @@ async function foreignSigned(sandboxId: string, x: number): Promise<string> {
 
 beforeEach(() => {
   inserts = []; notifies = 0; audits = [];
+  storedTokens = []; orgSandboxIds = new Set([ID]); deletes = []; lockKeys = [];
   row = { id: ID, orgId: ORG, state: 'running', hostId: 'host_1', deletedAt: null, metadata: {}, exposedPorts: [8080] };
 });
 
@@ -201,4 +229,70 @@ test('revokeTokenVerdict: revoke / expired / invalid, and invalid with no secret
   const key = await crypto.subtle.importKey('raw', new TextEncoder().encode(secret), { name: 'HMAC', hash: 'SHA-256' }, false, ['sign']);
   const noExpiry = `${b64u(payload)}.${b64u(new Uint8Array(await crypto.subtle.sign('HMAC', key, payload)))}`;
   expect(await revokeTokenVerdict(noExpiry, secret, ID, now)).toBe('invalid');
+});
+
+// ── the per-org cap on live revocations ────────────────────────────────────
+
+/** A stored revocation naming `sandboxId` with signed expiry `x` (signature not judged by the ledger). */
+const storedFor = (sandboxId: string, x: number, n = 0) => `${b64u(JSON.stringify({ s: sandboxId, p: 8080, g: n, x }))}.c2ln`;
+const now = () => Math.floor(Date.now() / 1000);
+
+test('cap: 1000 per org, env-overridable; junk and other orgs never count', () => {
+  expect(revocationsPerOrgMax({})).toBe(1000);
+  expect(revocationsPerOrgMax({ PT_TOKEN_REVOCATIONS_PER_ORG_MAX: '5' })).toBe(5);
+  for (const bad of ['', 'abc', '0', '-1']) expect(revocationsPerOrgMax({ PT_TOKEN_REVOCATIONS_PER_ORG_MAX: bad })).toBe(1000);
+  const t = now();
+  const tokens = [
+    storedFor(ID, t + 60), storedFor(ID, t - 60),                       // live; expired but within grace: both count
+    storedFor(ID, t - REVOCATION_PRUNE_GRACE_S - 1),                    // past grace: pruned, not counted
+    storedFor('sbx_someone_else', t + 60),                              // another org's
+    'legacy-unsigned-junk-row', `${b64u('{"s":"' + ID + '"}')}.x`,      // unreadable / no expiry: left alone
+  ];
+  const l = orgRevocationLedger(tokens, new Set([ID]), t);
+  expect(l).toEqual({ live: 2, stale: [tokens[2]] });
+  expect(revokedTokenClaims('legacy-unsigned-junk-row')).toBeNull();
+});
+
+test('at 1000 live revocations in the org: 409 revocation_limit, nothing stored or pushed', async () => {
+  const t = now();
+  storedTokens = Array.from({ length: 1000 }, (_, i) => storedFor(ID, t + 3600, i));
+  const token = await mintHmacToken(ID, 8080, 3600);
+  const r = await revoke({ token });
+  expect(r.status).toBe(409);
+  expect(await jsonOf(r)).toMatchObject({ code: 'revocation_limit', limit: 1000, used: 1000 });
+  expect(stored()).toEqual([]);
+  expect(notifies).toBe(0);
+  expect(lockKeys).toEqual([`token-revoke:${ORG}`]);
+});
+
+test('at 999 the revoke is stored; rows of other orgs never count against this one', async () => {
+  const t = now();
+  storedTokens = [
+    ...Array.from({ length: 999 }, (_, i) => storedFor(ID, t + 3600, i)),
+    ...Array.from({ length: 50 }, (_, i) => storedFor('sbx_other_org_box', t + 3600, i)),
+  ];
+  const token = await mintHmacToken(ID, 8080, 3600);
+  const r = await revoke({ token });
+  expect(r.status).toBe(200);
+  expect(stored()).toEqual([{ table: 'token_revocations', values: { token, reason: null } }]);
+  expect(notifies).toBe(1);
+});
+
+test('a token already stored is answered ok at the cap (re-revoking changes nothing)', async () => {
+  const token = await mintHmacToken(ID, 8080, 3600);
+  storedTokens = [token, ...Array.from({ length: 999 }, (_, i) => storedFor(ID, now() + 3600, i))];
+  const r = await revoke({ token });
+  expect(r.status).toBe(200);
+  expect(await jsonOf(r)).toEqual({ ok: true });
+});
+
+test("the org's rows an hour past expiry are pruned and free their place", async () => {
+  const t = now();
+  const old = Array.from({ length: 10 }, (_, i) => storedFor(ID, t - REVOCATION_PRUNE_GRACE_S - 5, i));
+  storedTokens = [...old, ...Array.from({ length: 995 }, (_, i) => storedFor(ID, t + 3600, 100 + i)), storedFor('sbx_other_org_box', t - 99_999)];
+  const token = await mintHmacToken(ID, 8080, 3600);
+  const r = await revoke({ token });
+  expect(r.status).toBe(200);
+  expect(deletes.sort()).toEqual([...old].sort());       // only this org's, only past grace
+  expect(stored()).toHaveLength(1);
 });
