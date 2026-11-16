@@ -4063,7 +4063,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     // of it — that was previously done and then thrown away by the template
     // allowlist, with an error about templates rather than about the image the
     // caller asked for.
-    const capRefusal = createCapabilityRefusal(runtime, { gpus: raw.gpus, image: raw.image });
+    const capRefusal = createCapabilityRefusal(runtime, { gpus: raw.gpus, image: raw.image, sshKeys: raw.ssh_keys });
     if (capRefusal) return c.json(capRefusal.body, capRefusal.status);
 
     // A cell's runner is managed: no template means the cell runner template,
@@ -7034,6 +7034,13 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
   .get('/:id/logs', async (c) => {
     const { sbx, auth, id } = await loadSbxCached(c);
     if (!sbx || sbx.deletedAt) return err(c, 404, 'sandbox_not_found', 'sandbox not found');
+    // A cell's log is its Worker's console output: whatever the Worker's code
+    // printed, requests and secrets included. Reading it is Worker access, as
+    // /v1/workers is (scopes.ts workerAccessAllowed); a sandboxes:read key (the
+    // Read-only preset) read every Worker's this way.
+    if (storageIsHostManaged(sbx.runtime ?? '') && !workerAccessAllowed(auth)) {
+      return c.json(workerScopeRefusal(auth, "a cell's log"), 403);
+    }
     const resolved = resolveLogSource(sbx.runtime, c.req.query('source'));
     if (!resolved.ok) {
       if (resolved.reason === 'unsupported_runtime') {

@@ -125,3 +125,33 @@ dbTest('a scoped key cannot edit a runner template; an ordinary template stays e
   const ok = await call('PATCH', `/v1/templates/${PLAIN}`, SCOPED, { default_cpu: 2 });
   expect(ok.status, JSON.stringify(await ok.clone().json())).toBeLessThan(300);
 });
+
+// A cell's log is its Worker's console output. The Read-only preset carries
+// sandboxes:read, and read every Worker's log through /v1/sandboxes/:id/logs.
+dbTest('a scoped key cannot read a cell\'s log; a microVM\'s log is not this gate\'s business', async () => {
+  for (const scopes of [['sandboxes:read'], SCOPED]) {
+    await expectScopeRefusal(await call('GET', `/v1/sandboxes/${CELL}/logs`, scopes));
+  }
+  const full = await call('GET', `/v1/sandboxes/${CELL}/logs`, ['*']);
+  expect((await full.json().catch(() => ({})) as any).code).not.toBe('insufficient_scope');
+  const vm = await makeSandbox(pg!, { orgId: ORG, templateId: PLAIN, hostId: HOST }, { state: 'stopped', runtime: 'microvm' });
+  const vmLog = await call('GET', `/v1/sandboxes/${vm}/logs`, ['sandboxes:read']);
+  expect((await vmLog.json().catch(() => ({})) as any).code).not.toBe('insufficient_scope');
+});
+
+// A background process is a command, and /ssh-keys a guest file write: a cell
+// supports neither, whoever asks (runtimeGate.ts). Before, both reached the
+// runner through invm-agent, so a sandboxes:* key ran commands as root inside
+// a Worker's node and read celld's operator token out of its environment.
+dbTest('nobody runs a process in a cell or installs SSH keys in it, not even a full-access key', async () => {
+  for (const scopes of [SCOPED, ['*'], undefined]) {
+    const p = await call('POST', `/v1/sandboxes/${CELL}/processes`, scopes, { cmd: ['cat', '/proc/1/environ'] });
+    const pb = await p.json() as any;
+    expect(p.status, JSON.stringify(pb)).toBe(501);
+    expect(pb.capability).toBe('exec');
+    const k = await call('POST', `/v1/sandboxes/${CELL}/ssh-keys`, scopes, { keys: ['ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl x'] });
+    const kb = await k.json() as any;
+    expect(k.status, JSON.stringify(kb)).toBe(501);
+    expect(kb.capability).toBe('files');
+  }
+});

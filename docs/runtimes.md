@@ -77,7 +77,9 @@ An unknown runtime in the filter is a `400` that names the known runtimes. It is
 
 A `cell` is a V8 isolate with a private SQLite database. The database replicates to object storage as it runs. A stopped cell holds no memory. A request rebuilds it from object storage.
 
-A cell does not run commands, open a terminal, or expose a filesystem. That covers `/exec`, `/run-code`, `/processes`, `/terminal`, `/files` and `/ssh-keys`: each answers `501 runtime_capability_unsupported` for a cell. Read `capabilities` on `GET /v1/runtimes` for the current list.
+A cell does not run commands, open a terminal, or expose a filesystem. That covers `/exec`, `/run-code`, `/processes`, `/terminal`, `/files` and `/ssh-keys`: each answers `501 runtime_capability_unsupported` for a cell. A create that passes `ssh_keys` for a cell is a `400`.
+
+A cell's log (`GET /v1/sandboxes/:id/logs`) is its Worker's console output. Reading it needs a full-access key, as `/v1/workers` does: a scoped key gets `403 insufficient_scope`. Read `capabilities` on `GET /v1/runtimes` for the current list.
 
 A cell runs Platinum's own `pt-celld` runner. An organization's template of the same name is not used where the platform has one, and naming it by id is a `400 cell_runner_managed`.
 

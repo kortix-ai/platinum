@@ -297,3 +297,13 @@ test('FENCE: every /:id route is gated or a named control-plane route', async ()
     expect(requiredCapability(r.replace(/^\/:id/, '/sbx_A').replace(/:[A-Za-z]+/g, 'x')), `${r} is listed and gated`).toBeNull();
   }
 });
+
+test('a cell takes no SSH keys at create; a microVM does', () => {
+  const keys = ['ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl x'];
+  const r = createCapabilityRefusal('cell', { sshKeys: keys });
+  expect(r?.status).toBe(400);
+  expect(r?.body.capability).toBe('files');
+  expect(createCapabilityRefusal('cell', { sshKeys: [] })).toBeNull();
+  expect(createCapabilityRefusal('microvm', { sshKeys: keys })).toBeNull();
+  expect(createCapabilityRefusal(undefined, { sshKeys: keys })).toBeNull();
+});

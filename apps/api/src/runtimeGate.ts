@@ -168,7 +168,7 @@ function asksForVolumes(volumes: unknown): boolean {
 
 export function createCapabilityRefusal(
   runtimeKey: string | null | undefined,
-  req: { gpus?: number | null; image?: unknown; volumes?: unknown; rootVolume?: unknown },
+  req: { gpus?: number | null; image?: unknown; volumes?: unknown; rootVolume?: unknown; sshKeys?: unknown },
 ): CreateRefusal | null {
   const runtime = runtimeKey || DEFAULT_RUNTIME;
   const def = RUNTIMES[runtime];
@@ -200,6 +200,19 @@ export function createCapabilityRefusal(
         code: 'runtime_capability_unsupported',
         runtime,
         capability: 'volumes',
+      },
+    };
+  }
+  // A create's `ssh_keys` are written to /root/.ssh/authorized_keys after boot:
+  // the same guest file write POST /:id/ssh-keys is gated for (files).
+  if (Array.isArray(req.sshKeys) && req.sshKeys.length > 0 && !def.capabilities.files) {
+    return {
+      status: 400,
+      body: {
+        error: `runtime '${runtime}' (${def.label}) does not take SSH keys: it has no shell or filesystem to log in to`,
+        code: 'runtime_capability_unsupported',
+        runtime,
+        capability: 'files',
       },
     };
   }
