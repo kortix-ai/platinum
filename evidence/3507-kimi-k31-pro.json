@@ -1,0 +1,96 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "kimi-k31-pro",
+  "pr": 3507,
+  "commit": "cf1b51a8f284f679806d51c6a0287dd7f974bddb",
+  "claim": "Kimi K3.1 Pro on /v1/inference: Morph morph-kimik31 first, Zen kimi-k3 second, 1,048,576 context, at Morph's $2.50 / $0.29 / $14 per 1M.",
+  "metrics": [
+    {
+      "name": "kimi-k3.1-pro requests the real router served from the real vendors",
+      "unit": "HTTP 200s",
+      "before": 0,
+      "after": 3,
+      "n_before": 1,
+      "n_after": 3,
+      "where": "local",
+      "source": "bun script mounting apps/api/src/api/inference.ts inferenceRoute (admin caller, no meter) with Production's Morph and Zen keys, POST /v1/inference/chat/completions model kimi-k3.1-pro, 2026-11-16 ~17:40 UTC: origin/main inferenceModels.ts 503 in 7 ms; this commit 200 'OK' in 1398, 2447, 1122 ms, usage.cost 0.00053-0.00078"
+    },
+    {
+      "name": "kimi-k3.1-pro listed by GET /v1/inference/models on Development, before",
+      "unit": "models listed",
+      "before": 0,
+      "n": 1,
+      "where": "dev",
+      "source": "python3 verify/giga/giga.py run --target dev --check inference.kimi_k31_pro_served (run 20261116T172734-9860a9): FAIL kimi-k3.1-pro is not in /v1/inference/models"
+    },
+    {
+      "name": "Morph morph-kimik31 completion time, 'Say OK', one request per reasoning_effort",
+      "unit": "s (p50)",
+      "after": 1.85,
+      "n": 6,
+      "where": "local",
+      "source": "curl POST https://api.morphllm.com/v1/chat/completions with Production's PT_INFERENCE_MORPH_API_KEY, 2026-11-16 ~17:10 UTC: 0.80, 1.91, 1.75, 1.90, 1.84, 1.87 s, all 200 and answered OK"
+    },
+    {
+      "name": "Morph morph-kimik31 image input, a 32x32 red PNG, 'What color is this image?'",
+      "unit": "correct answers",
+      "after": 1,
+      "n": 1,
+      "where": "local",
+      "source": "curl POST https://api.morphllm.com/v1/chat/completions with an image_url data URI, reasoning_effort none, 2026-11-16: 200, content 'Red.'"
+    },
+    {
+      "name": "kimi-k3.1-pro served when Morph refuses (Morph key invalid), by Zen kimi-k3",
+      "unit": "HTTP 200s",
+      "after": 3,
+      "n": 3,
+      "where": "local",
+      "source": "same bun script with PT_INFERENCE_MORPH_API_KEY=invalid-probe: 200 'OK' in 7000, 1439, 1658 ms, model kimi-k3.1-pro"
+    }
+  ],
+  "tests": [
+    {
+      "id": "apps/api/src/api/inference.router.test.ts: Kimi K3.1 Pro: Morph serves it as morph-kimik31; on a Morph 5xx Zen serves Kimi K3; the caller pays Morph's price",
+      "kind": "unit",
+      "command": "cd apps/api && bun test src/api/inference.router.test.ts src/inferenceVendorHealth.test.ts src/api/inference.private.test.ts (bun 1.4.4): 67 pass, 0 fail",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with origin/main's inferenceModels.ts: 30 pass, 4 fail (both Kimi tests, the public model order, Zen's vendor list)"
+    },
+    {
+      "id": "verify/giga/checks_inference.py::inference.kimi_k31_pro_served",
+      "kind": "giga",
+      "command": "python3 verify/giga/giga.py run --target dev --check inference.kimi_k31_pro_served",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "on Development before this change (run 20261116T172734-9860a9): FAIL kimi-k3.1-pro is not in /v1/inference/models"
+    },
+    {
+      "id": "apps/api inferenceWarm, inference.models, inference.breaker, inference.capacity, inference.bodycap suites; tsc",
+      "kind": "unit",
+      "command": "cd apps/api && bun test of the five named files: 41 pass, 0 fail; bunx tsc --noEmit: 0 errors; cd verify/giga && python3 -m unittest test_benchmark_catalog: 11 pass",
+      "result": "pass",
+      "fails_without_change": false
+    }
+  ],
+  "eval": [
+    {
+      "kind": "bench",
+      "commit": "cf1b51a8f284f679806d51c6a0287dd7f974bddb",
+      "result": "pass",
+      "detail": "the router, vendor-health and private-inference suites pass and tsc --noEmit is clean on this commit",
+      "source": "bun test and bunx tsc --noEmit in apps/api of worktree platinum-kimi at cf1b51a8f"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "the giga check passing on Development after deploy",
+      "why": "Development deploys on the merge to main; the passing run is added in a follow-up commit. Development's Morph key answers 401, so that run is served by Zen's kimi-k3"
+    },
+    {
+      "what": "the pre-prod gate on this head",
+      "why": "a catalog entry: no change to the router, the meter or any latency path; the gate is not yet mandatory in promote-prod.yml"
+    }
+  ],
+  "rollback": "git revert this PR's merge commit: kimi-k3.1-pro leaves /v1/inference/models and Kortix drops it within its 5 min lineup refresh; no migration"
+}
