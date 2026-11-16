@@ -158,7 +158,7 @@ curl -N "$PT_API_URL/v1/sandboxes/$ID/files/watch?path=/workspace&interval_ms=10
 |---|---|
 | Upload (`PUT /files`) | 128 MiB less 4 KiB per request (134,213,632 bytes). A larger body gets `413 payload_too_large` with the limit in `max_bytes`, and nothing is written. |
 | Download (`GET /files`) | 256 MiB per request |
-| RPC replies (stat, list, find, grep) | 16 MiB per call |
+| RPC replies (stat, list, find, grep) | 16 MiB per call. A directory whose listing is larger gets `413 list_too_large`. |
 
 Every write replaces the whole file. There is no append, so one path cannot be uploaded in chunks. For files past the upload limit, fetch them from inside the sandbox with `wget`/`curl` via [exec](exec.md), or upload them to a [volume](volumes.md) and mount it.
 
@@ -176,6 +176,7 @@ The async Python client (`AsyncPlatinum`) mirrors `sbx.files` with awaited calls
 | Delete of `/` (also `//`, `/.`) | `400 root_delete_refused` |
 | A file where a directory is needed (mkdir or PUT under a file) | `409 not_a_directory` |
 | A directory where a file is needed (PUT onto a directory) | `409 not_a_file` |
+| A listing over the 16 MiB reply limit | `413 list_too_large`, not retryable. List a subdirectory, use `find` with `max`, or write `ls` output to a file with [exec](exec.md) and download it |
 | The sandbox's own disk is full (PUT or mkdir) | `507 disk_full` — free space in the guest or grow it with `POST /v1/sandboxes/:id/resize {"disk_gb": …}` (a running sandbox grows in place) |
 | Write response | `{ ok, size, mode }` |
 | Read response | Bytes; octal mode in `x-pt-mode` header |

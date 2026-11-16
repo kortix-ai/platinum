@@ -4,7 +4,7 @@
 import { convertRootAtStart, heldWaitMs, ROOT_PRECONVERT_KEY, ROOT_PRECONVERT_MISSES_KEY } from '../vol/convert';
 import { PROC_IO_AUDIT_WINDOW_MS, procIoAuditRowFor } from '../procIoAuditFold';
 import { watchPollScript } from './filesWatch';
-import { guestDeleteErrorResponse, guestFileErrorResponse, guestUnreachableResponse, isGuestRoot, unreachableLogLine, type GuestFileErrorResponse } from './guestFileErrors';
+import { guestDeleteErrorResponse, guestFileErrorResponse, guestUnreachableResponse, isGuestRoot, isRpcReplyTooLarge, listTooLargeResponse, unreachableLogLine, type GuestFileErrorResponse } from './guestFileErrors';
 import { restoreFieldsFromRecord, LAST_START_KEY, LAST_STOP_KEY, memorySavedFromRow, stopFieldsFromRecord } from '../startRestore';
 import { sedSubstExpr } from './sedExpr';
 import { parsePortParam } from '../portParam';
@@ -41,7 +41,7 @@ import { desc, inArray, isNull, ne, or, getTableColumns, is } from 'drizzle-orm'
 import { PgDatabase } from 'drizzle-orm/pg-core';
 import { mintHmacToken, previewTokenSecret } from '../hmac';
 import { previewTokenSignedFor } from '../../../edge/src/previewToken';
-import { execInvm, statFile, listDir, deletePath, mkdir, readFileStream, writeFile, writeFileStream, probeReadinessInvm, WriteTooLargeForTransport, maxWriteFilePayloadBytes, hostHeartbeating, primeReadinessProxy } from '../invmAgent';
+import { execInvm, statFile, listDir, deletePath, mkdir, readFileStream, writeFile, writeFileStream, probeReadinessInvm, WriteTooLargeForTransport, maxWriteFilePayloadBytes, hostHeartbeating, primeReadinessProxy, MAX_RPC_REPLY_BYTES } from '../invmAgent';
 import { retryWhileHostAgentRestarts, isConnectionRefused, isConnectionReset, RESTART_RETRY_BUDGET_MS, RESTART_RETRY_DELAY_MS } from '../hostAgentRestartRetry';
 import {
   procStart, procList, procLogs, procStdin, procSignal, procKill, procResize, procWait,
@@ -7701,6 +7701,8 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     catch (e: any) { return c.json({ error: e.message }, 400); }
     let r: Awaited<ReturnType<typeof listDir>>;
     try { r = await listDir(sbx.id, path); } catch (e) {
+      // The guest listed the directory and its answer is over the reply cap.
+      if (isRpcReplyTooLarge(e)) return fileErrorAnswer(c, listTooLargeResponse(path, MAX_RPC_REPLY_BYTES));
       const retry = fileOpRetryable(c, 'list', path, e);
       if (retry) return retry;
       throw e;

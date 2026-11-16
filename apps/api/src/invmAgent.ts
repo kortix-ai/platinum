@@ -36,6 +36,29 @@ const MAX_STREAM_RPC_ACK_BYTES = 64 * 1024;
 export const RPC_REPLY_FREE_BYTES = 1024 * 1024;
 /** The host agent's own frame cap, which keeps exec's 16 MiB output promise (docs/exec.md). */
 export const MAX_RPC_REPLY_BYTES = 16 * 1024 * 1024;
+
+/**
+ * A guest RPC reply over the frame cap every layer holds it to: the host
+ * agent's /v1/vsock-rpc (vsockrpc.go answers 502 "oversized framed reply N"),
+ * readRpcReply below, and a local session's readJSON. The guest DID answer, and
+ * its answer does not fit, so asking again gets the same answer: a caller must
+ * refuse it as too large for one call, never as "the host did not answer, retry"
+ * (prod 2026-11-16: GET /files/list of ~80k long names answered 503 unavailable
+ * on every try). `bytes` is the frame the guest sent, when it is known. The
+ * message is the text these sites always threw, so anything matching on it
+ * (pingInvm) reads it as before.
+ */
+export class RpcReplyTooLarge extends Error {
+  readonly code = 'reply_too_large';
+  constructor(message: string, public readonly bytes: number | null, public readonly maxBytes: number = MAX_RPC_REPLY_BYTES) {
+    super(message);
+    this.name = 'RpcReplyTooLarge';
+  }
+}
+
+/** The host agent's refusal of a guest frame over its cap, as vsockrpc.go's http.Error writes it. */
+const HOST_OVERSIZED_REPLY = /\boversized framed reply (\d+)/;
+
 // Override with PT_VM_DATA_ROOT in deployments where the host-agent jails
 // its VMs somewhere other than /var/platinum/data/vms. Single-host today.
 const vmDataRoot = () => process.env.PT_VM_DATA_ROOT ?? "/var/platinum/data/vms";
@@ -1852,7 +1875,7 @@ async function openSession(sandboxId: string, timeoutMs: number, signal?: AbortS
     const dv = new DataView(hdr.buffer, hdr.byteOffset, 4);
     const n = dv.getUint32(0, false);
     if (!Number.isSafeInteger(maxBytes) || maxBytes < 0) throw new Error(`invalid JSON cap ${maxBytes}`);
-    if (n > maxBytes) throw new Error(`oversized JSON ${n} > ${maxBytes}`);
+    if (n > maxBytes) throw new RpcReplyTooLarge(`oversized JSON ${n} > ${maxBytes}`, n, maxBytes);
     const release = admit && n > RPC_REPLY_FREE_BYTES ? await admit(n) : undefined;
     try {
       const body = await readBytes(n);
@@ -1988,7 +2011,7 @@ export async function readRpcReply<T>(r: Response, opts: { admit?: AdmitBytes; s
   }
   if (declared !== null && declared > 4 + MAX_RPC_REPLY_BYTES) {
     r.body?.cancel().catch(() => {});
-    throw new Error(`oversized proxy reply ${declared} > 4+${MAX_RPC_REPLY_BYTES}`);
+    throw new RpcReplyTooLarge(`oversized proxy reply ${declared} > 4+${MAX_RPC_REPLY_BYTES}`, declared - 4);
   }
   if (declared !== null) {
     // Admitted before a byte is read.
@@ -2015,7 +2038,7 @@ export async function readRpcReply<T>(r: Response, opts: { admit?: AdmitBytes; s
   } catch (e) { cancel(); throw e; }
   if (head.length < 4) throw new Error(`short proxy reply (${head.length}B)`);
   const n = new DataView(head.buffer, head.byteOffset, 4).getUint32(0, false);
-  if (n > MAX_RPC_REPLY_BYTES) { cancel(); throw new Error(`oversized proxy reply frame ${n} > ${MAX_RPC_REPLY_BYTES}`); }
+  if (n > MAX_RPC_REPLY_BYTES) { cancel(); throw new RpcReplyTooLarge(`oversized proxy reply frame ${n} > ${MAX_RPC_REPLY_BYTES}`, n); }
   let release: (() => void) | undefined;
   if (n > RPC_REPLY_FREE_BYTES) {
     try { release = await admit(n); } catch (e) { cancel(); throw e; }
@@ -2077,6 +2100,8 @@ async function rpcJSONViaProxy<T>(sandboxId: string, body: any, timeoutMs: numbe
       });
       if (!r.ok) {
         const text = await r.text().catch(() => '');
+        const over = r.status === 502 ? HOST_OVERSIZED_REPLY.exec(text) : null;
+        if (over) throw new RpcReplyTooLarge(`vsock-rpc proxy ${r.status}: ${text}`, Number(over[1]));
         throw new Error(`vsock-rpc proxy ${r.status}: ${text}`);
       }
       return await readRpcReply<T>(r, { signal: ctl.signal });
