@@ -103,9 +103,9 @@ func prewarmFixture(t *testing.T) (*Daemon, *countingStore, CommitRef) {
 	for i, b := range blocks {
 		h, _, _ := st.Put(context.Background(), "org", b)
 		s, _ := ParseSha(h)
-		img.Blocks[i] = s
+		img.Set(int64(i), s)
 	}
-	desc, bodies := img.Describe(nil)
+	desc, bodies := describeImage(t, img)
 	for s, body := range bodies {
 		if err := os.WriteFile(filepath.Join(dir, "maps", *desc.Segments[s]), body, 0o600); err != nil {
 			t.Fatal(err)
@@ -186,7 +186,7 @@ func TestPrewarmFillsL1OnceAndJoins(t *testing.T) {
 		}
 	}
 	m, _, _ := d.loadImage(context.Background(), "org", "vol_1", ref)
-	for i, s := range m.Blocks {
+	for i, s := range blocksOf(t, m) {
 		if !s.IsZero() && !d.l1.Has("org", s.String()) {
 			t.Fatalf("block %d not in L1 after the prewarm", i)
 		}
@@ -201,7 +201,7 @@ func TestPrewarmFillsL1OnceAndJoins(t *testing.T) {
 	if err != nil || r.Dropped != 7 {
 		t.Fatalf("drop %+v, %v", r, err)
 	}
-	if d.l1.Has("org", m.Blocks[6].String()) {
+	if d.l1.Has("org", blockAt(t, m, 6).String()) {
 		t.Fatal("block still in L1 after the drop")
 	}
 }
@@ -215,8 +215,9 @@ func TestPrewarmStopsAtTheBudget(t *testing.T) {
 	// readImage pulled block 0 in to read the superblock and the directory
 	// scan block 11 (the tree's leaf); the budget covers 3 of the others:
 	// the tables, the bitmaps and one directory block. The metadata is all
-	// local, the directories are not.
-	if r.Local != 2 || r.Fetched != 3 || r.Skipped != 2 || r.MetaMs < 0 || r.DirMs != -1 {
+	// local, the directories are not. The budget stops the walk at the
+	// first block it leaves out: the rest of the image is not read.
+	if r.Local != 2 || r.Fetched != 3 || r.Skipped != 1 || r.MetaMs < 0 || r.DirMs != -1 {
 		t.Fatalf("result %+v", r)
 	}
 }
@@ -227,9 +228,9 @@ func TestPrewarmPinnedBlockSurvivesDrop(t *testing.T) {
 		t.Fatal(err)
 	}
 	m, _, _ := d.loadImage(context.Background(), "org", "vol_1", ref)
-	d.l1.Pin("org", m.Blocks[6].String())
+	d.l1.Pin("org", blockAt(t, m, 6).String())
 	r, err := d.Prewarm(context.Background(), PrewarmReq{OrgID: "org", VolumeID: "vol_1", Commit: ref, Drop: true})
-	if err != nil || r.Dropped != 6 || !d.l1.Has("org", m.Blocks[6].String()) {
+	if err != nil || r.Dropped != 6 || !d.l1.Has("org", blockAt(t, m, 6).String()) {
 		t.Fatalf("drop %+v, %v: a pinned block must stay", r, err)
 	}
 }

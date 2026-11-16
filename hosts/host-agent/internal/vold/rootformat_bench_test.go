@@ -326,7 +326,8 @@ func TestRootFormatSaveBench(t *testing.T) {
 			rm.st.Policy.Format = arm.format
 		}
 		var written []int64
-		for blk, sha := range img.Blocks {
+		imgBlocks := blocksOf(t, img)
+		for blk, sha := range imgBlocks {
 			if !sha.IsZero() {
 				written = append(written, int64(blk))
 			}
@@ -349,7 +350,7 @@ func TestRootFormatSaveBench(t *testing.T) {
 						t.Errorf("%s n=%d rep=%d: read block %d: %v", arm.name, n, rep, written[i], err)
 						return
 					}
-					if sum(buf) != img.Blocks[written[i]] {
+					if sum(buf) != imgBlocks[written[i]] {
 						t.Errorf("block %d reads back wrong", written[i])
 						return
 					}
@@ -359,7 +360,6 @@ func TestRootFormatSaveBench(t *testing.T) {
 		rdWG.Wait()
 		out.read = time.Since(t1)
 		rd.cancel()
-		rm.baseWG.Wait()
 		os.RemoveAll(dd + "-r")
 		for o := range client.Mc().ListObjects(ctx, client.Bucket(), minio.ListObjectsOptions{Prefix: prefix + "/", Recursive: true}) {
 			if o.Err == nil {
@@ -367,7 +367,6 @@ func TestRootFormatSaveBench(t *testing.T) {
 			}
 		}
 		d.cancel()
-		m.baseWG.Wait()
 		os.RemoveAll(dd)
 		return out
 	}

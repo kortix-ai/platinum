@@ -97,8 +97,8 @@ func TestPunchSkipsUnitsThatReadZero(t *testing.T) {
 	commitOldest(t, m)
 	base := m.ls.Load().base
 	for b := int64(0); b < base.NBlocks(); b++ {
-		if (b == 40) != !base.Blocks[b].IsZero() {
-			t.Fatalf("base block %d sha %x after the commit", b, base.Blocks[b])
+		if (b == 40) != !blockAt(t, base, int64(b)).IsZero() {
+			t.Fatalf("base block %d sha %x after the commit", b, blockAt(t, base, int64(b)))
 		}
 	}
 }
@@ -275,11 +275,12 @@ func seedSparse(t *testing.T, st *memStore, objs *memObjects, id, path string) C
 			if err != nil {
 				t.Fatal(err)
 			}
-			img.Blocks[b], _ = ParseSha(h)
+			imgsha, _ := ParseSha(h)
+			setBlock(t, img, int64(b), imgsha)
 		}
 		off = (b + 1) * BlockSize
 	}
-	desc, bodies := img.Describe(nil)
+	desc, bodies := describeImage(t, img)
 	for _, body := range bodies {
 		if _, err := objs.PutMap(context.Background(), "org", body); err != nil {
 			t.Fatal(err)

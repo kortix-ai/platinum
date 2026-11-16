@@ -398,9 +398,7 @@ func TestRebootKeepsClosedMounts(t *testing.T) {
 	for _, closed := range []bool{true, false} {
 		m := newTestMount(t, 4*BlockSize)
 		m.st.BootID = "before"
-		if err := writeFileDurable(filepath.Join(m.dir, "base.bin"), m.ls.Load().base.marshal()); err != nil {
-			t.Fatal(err)
-		}
+		storeBaseImage(t, m)
 		if err := m.writeAt(context.Background(), []byte("final commit"), 3*UnitSize); err != nil {
 			t.Fatal(err)
 		}
@@ -485,9 +483,7 @@ func TestL1KeepsPinnedBlocks(t *testing.T) {
 func TestReopenClearsSynced(t *testing.T) {
 	m := newTestMount(t, 4*BlockSize)
 	m.st.BootID = "before"
-	if err := writeFileDurable(filepath.Join(m.dir, "base.bin"), m.ls.Load().base.marshal()); err != nil {
-		t.Fatal(err)
-	}
+	storeBaseImage(t, m)
 	if err := m.writeAt(context.Background(), []byte("first stop"), 3*UnitSize); err != nil {
 		t.Fatal(err)
 	}
@@ -523,9 +519,7 @@ func TestReopenClearsSynced(t *testing.T) {
 func TestCleanClosedMountWithPendingJobsIsDurable(t *testing.T) {
 	m := newTestMount(t, 4*BlockSize)
 	m.st.PendingJobs = []pendingJob{{JobID: "vj_1", CommitID: "vc_1", BaseID: "vc_0"}}
-	if err := writeFileDurable(filepath.Join(m.dir, "base.bin"), m.ls.Load().base.marshal()); err != nil {
-		t.Fatal(err)
-	}
+	storeBaseImage(t, m)
 	if err := m.Close(context.Background(), CloseOpts{}); err != nil {
 		t.Fatal(err)
 	}
@@ -718,9 +712,7 @@ func TestReadOnlyViewKeepsItsOverlayOnlyForAResume(t *testing.T) {
 		m := newTestMount(t, 4*BlockSize)
 		m.st.ReadOnly, m.st.LocalWrites = true, true
 		m.startLoop()
-		if err := writeFileDurable(filepath.Join(m.dir, "base.bin"), m.ls.Load().base.marshal()); err != nil {
-			t.Fatal(err)
-		}
+		storeBaseImage(t, m)
 		if err := m.writeAt(context.Background(), []byte("from head"), 2*UnitSize); err != nil {
 			t.Fatalf("a view refused a write: %v", err)
 		}
@@ -769,9 +761,7 @@ func TestReadOnlyViewKeepsItsOverlayOnlyForAResume(t *testing.T) {
 func TestReadOnlyViewRemembersAnUnfinishedCatchUp(t *testing.T) {
 	m := newTestMount(t, 4*BlockSize)
 	m.st.ReadOnly, m.st.LocalWrites = true, true
-	if err := writeFileDurable(filepath.Join(m.dir, "base.bin"), m.ls.Load().base.marshal()); err != nil {
-		t.Fatal(err)
-	}
+	storeBaseImage(t, m)
 	b, c := CommitRef{CommitID: "vc_b"}, CommitRef{CommitID: "vc_c"}
 	for _, ref := range []CommitRef{b, b} {
 		if err := m.AddToward(ref); err != nil {

@@ -12,7 +12,6 @@ import (
 	"fmt"
 	"maps"
 	"os"
-	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
@@ -474,10 +473,8 @@ func TestThawBookkeepingReportsNoDirtyBytes(t *testing.T) {
 // reloadMount is a daemon restart: the mount comes back from its directory.
 func reloadMount(t *testing.T, m *Mount) *Mount {
 	t.Helper()
+	storeBaseImage(t, m)
 	m.closeFiles()
-	if err := writeFileDurable(filepath.Join(m.dir, "base.bin"), m.ls.Load().base.marshal()); err != nil {
-		t.Fatal(err)
-	}
 	got, err := m.d.load(m.dir)
 	if err != nil {
 		t.Fatal(err)

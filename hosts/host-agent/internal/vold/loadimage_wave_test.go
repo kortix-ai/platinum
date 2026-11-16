@@ -45,7 +45,8 @@ func (s *waveMaps) GetMap(ctx context.Context, _, sha string) ([]byte, error) {
 	return s.maps[sha], nil
 }
 
-// A 100 GiB image has 25 map segments; a cold open fetches all of them in one
+// A 100 GiB image has 25 map segments. A cold open fetches none of them (the
+// map is read lazily); a read of the whole map fetches all of them in one
 // wave, not two.
 func TestLoadImageFetchesAHundredGiBImageInOneWave(t *testing.T) {
 	dir := t.TempDir()
@@ -55,10 +56,10 @@ func TestLoadImageFetchesAHundredGiBImageInOneWave(t *testing.T) {
 		}
 	}
 	img := EmptyImage(100 << 30)
-	for s := int64(0); s*SegmentBlocks < int64(len(img.Blocks)); s++ {
-		img.Blocks[s*SegmentBlocks] = sum([]byte{byte(s), 1})
+	for s := int64(0); s*SegmentBlocks < img.NBlocks(); s++ {
+		img.Set(int64(s*SegmentBlocks), sum([]byte{byte(s), 1}))
 	}
-	desc, bodies := img.Describe(nil)
+	desc, bodies := describeImage(t, img)
 	if len(bodies) != 25 {
 		t.Fatalf("%d segments, want 25", len(bodies))
 	}
@@ -74,9 +75,18 @@ func TestLoadImageFetchesAHundredGiBImageInOneWave(t *testing.T) {
 	d := &Daemon{cfg: Config{Objects: store, DataDir: dir}, mounts: map[string]*Mount{}}
 	d.ctx, d.cancel = context.WithCancel(context.Background())
 	t.Cleanup(d.cancel)
-	if _, _, err := d.loadImage(context.Background(), "org", "vol_1", ref); err != nil {
+	m, _, err := d.loadImage(context.Background(), "org", "vol_1", ref)
+	if err != nil {
 		t.Fatal(err)
 	}
+	if got := store.maxSeen.Load(); got != 0 {
+		t.Fatalf("the open fetched %d map segments, want none", got)
+	}
+	pins, err := m.PinRange(context.Background(), 0, m.NBlocks()-1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pins.release()
 	if got := store.maxSeen.Load(); got < 25 {
 		t.Fatalf("%d map GETs in flight at most; one wave has all 25 at once", got)
 	}

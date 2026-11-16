@@ -207,7 +207,7 @@ func newReplicaEnv(t *testing.T) *replicaEnv {
 func seedImage(t *testing.T, st *memStore, objs *memObjects, id string, raw []byte) CommitRef {
 	t.Helper()
 	img := EmptyImage(int64(len(raw)))
-	for b := 0; b < len(img.Blocks); b++ {
+	for b := 0; b < int(img.NBlocks()); b++ {
 		blk := raw[b*BlockSize : (b+1)*BlockSize]
 		if isZero(blk) {
 			continue
@@ -216,9 +216,10 @@ func seedImage(t *testing.T, st *memStore, objs *memObjects, id string, raw []by
 		if err != nil {
 			t.Fatal(err)
 		}
-		img.Blocks[b], _ = ParseSha(h)
+		imgsha, _ := ParseSha(h)
+		setBlock(t, img, int64(b), imgsha)
 	}
-	desc, bodies := img.Describe(nil)
+	desc, bodies := describeImage(t, img)
 	for _, body := range bodies {
 		if _, err := objs.PutMap(context.Background(), "org", body); err != nil {
 			t.Fatal(err)
@@ -242,9 +243,6 @@ func (e *replicaEnv) daemon() *Daemon {
 		// Cancellation is not a join: a commit may still be writing mount state.
 		for _, m := range d.All() {
 			m.stopLoop()
-			// The base.bin write queued behind the last commit runs off the
-			// loop; the temp dir is removed right after this.
-			m.baseWG.Wait()
 		}
 	})
 	if _, err := d.Recover(context.Background()); err != nil {
@@ -367,7 +365,7 @@ func readImage(t *testing.T, d *Daemon, ref CommitRef) []byte {
 		t.Fatal(err)
 	}
 	out := make([]byte, img.SizeBytes)
-	for b, sha := range img.Blocks {
+	for b, sha := range blocksOf(t, img) {
 		if sha.IsZero() {
 			continue
 		}

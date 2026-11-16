@@ -64,7 +64,6 @@ func TestReplayAfterHostLossKeepsEveryAckedFlush(t *testing.T) {
 		t.Fatal(err)
 	}
 	head := m1.BaseRef()
-	m1.baseWG.Wait()
 
 	// Acknowledged by fsync, not committed: blocks 2 and 3 (block 0 rewritten too).
 	for _, w := range []struct {
@@ -133,7 +132,6 @@ func TestReplayAfterCleanStopChangesNothing(t *testing.T) {
 		t.Fatal(err)
 	}
 	head := m1.BaseRef()
-	m1.baseWG.Wait()
 	want := deviceImage(t, m1)
 	spec := MountSpec{VolMount: VolMount{MountID: m1.st.MountID, VolumeID: m1.st.VolumeID, OrgID: m1.st.OrgID,
 		Generation: 2, Commit: head, BaseCommitID: head.CommitID, Policy: Policy{Durability: DurabilityPeer},
@@ -214,7 +212,6 @@ func TestReplayAfterHostLossAndFailedStartsKeepsEveryAckedFlush(t *testing.T) {
 		t.Fatal(err)
 	}
 	head := m1.BaseRef()
-	m1.baseWG.Wait()
 	for _, w := range []struct {
 		blk int64
 		b   byte
@@ -275,7 +272,6 @@ func TestReplayAfterHostLossAndFailedStartsKeepsEveryAckedFlush(t *testing.T) {
 	if _, err := m4.commitEpoch(ctx, takeEpoch(t, m4)); err != nil {
 		t.Fatal(err)
 	}
-	m4.baseWG.Wait()
 	deadline := time.Now().Add(10 * time.Second)
 	for {
 		m4.stMu.Lock()
@@ -330,7 +326,6 @@ func TestReplayWalkNeverReappliesACommittedChain(t *testing.T) {
 		t.Fatal(err)
 	}
 	head1 := m1.BaseRef()
-	m1.baseWG.Wait()
 	if err := m1.writeAt(ctx, fill('B'), 2*BlockSize); err != nil {
 		t.Fatal(err)
 	}
@@ -353,7 +348,6 @@ func TestReplayWalkNeverReappliesACommittedChain(t *testing.T) {
 		t.Fatal(err)
 	}
 	head2 := m2.BaseRef()
-	m2.baseWG.Wait()
 	// The head commit set off the prune of the chain generation 2 sealed, in
 	// the background; it writes generation 2's state.json, so it must end
 	// before the test's directories are removed.

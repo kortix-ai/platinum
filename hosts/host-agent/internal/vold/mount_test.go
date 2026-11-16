@@ -72,6 +72,36 @@ func newTestMount(t testing.TB, size int64) *Mount {
 	return m
 }
 
+// storeBaseImage stores the mount's current base as an image in the
+// daemon's local caches and names it the state's base (BaseRef), saved: a
+// reopen of the mount reads its base from that image, as it would a
+// committed one.
+func storeBaseImage(t testing.TB, m *Mount) {
+	t.Helper()
+	desc, bodies := describeImage(t, m.ls.Load().base)
+	for _, sub := range []string{"maps", "images"} {
+		if err := os.MkdirAll(filepath.Join(m.d.cfg.DataDir, sub), 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for i, body := range bodies {
+		if err := os.WriteFile(filepath.Join(m.d.cfg.DataDir, "maps", *desc.Segments[i]), body, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	raw := desc.Canonical()
+	sha := sum(raw).String()
+	if err := os.WriteFile(filepath.Join(m.d.cfg.DataDir, "images", sha), raw, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	m.stMu.Lock()
+	defer m.stMu.Unlock()
+	m.st.BaseRef.ImageSha, m.st.BaseRef.IndexSha, m.st.BaseRef.SizeBytes = sha, sha, desc.SizeBytes
+	if err := m.saveStateLocked(); err != nil {
+		t.Fatal(err)
+	}
+}
+
 // commitOldest composes and stores the oldest frozen epoch, then merges it
 // into the base: the data half of commitEpoch, without the control plane.
 func commitOldest(t *testing.T, m *Mount) {
@@ -88,7 +118,7 @@ func commitOldest(t *testing.T, m *Mount) {
 		if err != nil {
 			t.Fatalf("commit block %d: %v", blk, err)
 		}
-		next.Blocks[blk] = sha
+		setBlock(t, next, int64(blk), sha)
 	}
 	m.mergeDown(e, next)
 }

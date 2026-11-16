@@ -179,12 +179,10 @@ func newFastMount(t *testing.T, size int64, inline bool) (*Mount, *fastCP, *memO
 	return m, cp, objs
 }
 
-// stopLoopForCleanup ends a test's mount: its commit loop first, when the test
-// started one, then the base.bin writes the loop queued. A closed mount's loop
-// keeps retrying its commit after the test returns. Left running, it calls
-// persistBase while this cleanup waits on baseWG (`go test -race` reports Add
-// during Wait: the f119824f7 prod deploy, 2026-11-02) or after it returned, and
-// writes base.bin into a temp dir being removed ("directory not empty").
+// stopLoopForCleanup ends a test's mount's commit loop, when the test started
+// one. A closed mount's loop keeps retrying its commit after the test
+// returns; left running, it writes mount state into a temp dir being removed
+// ("directory not empty").
 func stopLoopForCleanup(t *testing.T, m *Mount) {
 	if m.stopOnce != nil {
 		m.closeStop()
@@ -195,7 +193,6 @@ func stopLoopForCleanup(t *testing.T, m *Mount) {
 			return
 		}
 	}
-	m.baseWG.Wait()
 }
 
 func takeEpoch(t *testing.T, m *Mount) *epoch {
@@ -256,7 +253,7 @@ func TestInlineCommitMetadataRoundTrip(t *testing.T) {
 	if err != nil {
 		t.Fatalf("load the unflushed image through the control plane: %v", err)
 	}
-	if img.Blocks[3] != m.ls.Load().base.Blocks[3] || img.Blocks[3].IsZero() {
+	if blockAt(t, img, 3) != blockAt(t, m.ls.Load().base, 3) || blockAt(t, img, 3).IsZero() {
 		t.Fatal("the image rebuilt from the control plane is not the committed one")
 	}
 
@@ -358,58 +355,58 @@ func TestGuestSyncBeforeFreeze(t *testing.T) {
 	}
 }
 
-// base.bin is written behind the commit. A restart that finds it older than
-// the state (the write never ran) rebuilds the base from the image.
-func TestStaleBaseIsRebuilt(t *testing.T) {
+// A mount's base is read from the state's base image: a restart opens the
+// commit the state names whatever map file an older daemon left, base.tag
+// reads "lazy", and base.bin is removed.
+func TestBaseIsReadFromTheBaseImage(t *testing.T) {
 	const size = 4 * BlockSize
 	m, cp, _ := newFastMount(t, size, true)
 	ctx := context.Background()
-	old := m.ls.Load().base
-	if err := writeBase(m.dir, old, "", false); err != nil {
-		t.Fatal(err)
-	}
-	oldSha := sum(old.Clone().describeCanonical()).String()
-	if err := writeBase(m.dir, old, oldSha, false); err != nil {
-		t.Fatal(err)
-	}
 	if err := m.writeAt(ctx, []byte("after the base"), BlockSize+100); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := m.commitEpoch(ctx, takeEpoch(t, m)); err != nil {
 		t.Fatal(err)
 	}
-	want := m.ls.Load().base
-	m.baseMu.Lock() // the write behind the commit has run (or never will)
-	m.baseGen.Add(1)
-	m.baseMu.Unlock()
-	// As if the daemon died before it ran: the old base and its tag.
-	if err := writeBase(m.dir, old, oldSha, false); err != nil {
+	want := blocksOf(t, m.ls.Load().base)
+	// What a daemon from before the lazy map left: a map file and its tag.
+	bin, tagPath := filepath.Join(m.dir, "base.bin"), filepath.Join(m.dir, "base.tag")
+	if err := os.WriteFile(bin, []byte("a stale map"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(tagPath, []byte("an old image sha"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	st := m.snapshotState()
-	if st.BaseRef.ImageSha == oldSha || st.BaseRef.CommitID != cp.head {
+	if st.BaseRef.CommitID != cp.head {
 		t.Fatalf("state after the commit: %+v", st.BaseRef)
 	}
 	got, err := m.d.loadBase(m.dir, st)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if fmt.Sprint(got.Blocks) != fmt.Sprint(want.Blocks) {
-		t.Fatal("the rebuilt base is not the committed image")
+	if fmt.Sprint(blocksOf(t, got)) != fmt.Sprint(want) {
+		t.Fatal("the base is not the committed image")
 	}
-	if tag, _ := os.ReadFile(filepath.Join(m.dir, "base.tag")); string(tag) != st.BaseRef.ImageSha {
-		t.Fatalf("base.tag after the rebuild: %q", tag)
+	if tag, _ := os.ReadFile(tagPath); string(tag) != lazyBaseTag {
+		t.Fatalf("base.tag after the load: %q", tag)
 	}
-	// A current tag reads base.bin as is.
-	if got, err := m.d.loadBase(m.dir, st); err != nil || fmt.Sprint(got.Blocks) != fmt.Sprint(want.Blocks) {
-		t.Fatalf("reload: %v", err)
+	if _, err := os.Stat(bin); !os.IsNotExist(err) {
+		t.Fatalf("base.bin after the load: %v", err)
 	}
-}
-
-// describeCanonical is image.json of the map (test helper).
-func (m *ImageMap) describeCanonical() []byte {
-	d, _ := m.Describe(map[int]bool{})
-	return d.Canonical()
+	// writeBase alone does the same.
+	if err := os.WriteFile(bin, []byte("a stale map"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := writeBase(m.dir, true); err != nil {
+		t.Fatal(err)
+	}
+	if tag, _ := os.ReadFile(tagPath); string(tag) != lazyBaseTag {
+		t.Fatalf("base.tag after writeBase: %q", tag)
+	}
+	if _, err := os.Stat(bin); !os.IsNotExist(err) {
+		t.Fatalf("base.bin after writeBase: %v", err)
+	}
 }
 
 // Fast-acked blocks recorded in one marker are stored in S3 by a restarted
@@ -563,7 +560,7 @@ func TestWriteBehindFuzz(t *testing.T) {
 			}
 			// Rebuilt from the object store alone, as another host would.
 			base := m.ls.Load().base
-			for blk, sha := range base.Blocks {
+			for blk, sha := range blocksOf(t, base) {
 				want := model[int64(blk)*BlockSize : int64(blk+1)*BlockSize]
 				if sha.IsZero() {
 					if !isZero(want) {
@@ -614,7 +611,7 @@ func commitOldestWB(t *testing.T, m *Mount) int {
 	n := 0
 	for _, blk := range e.bm.dirtyBlocks() {
 		if sha, ok := m.wbReuse(context.Background(), e, base, blk, buf); ok {
-			next.Blocks[blk] = sha
+			setBlock(t, next, int64(blk), sha)
 			n++
 			continue
 		}
@@ -622,7 +619,7 @@ func commitOldestWB(t *testing.T, m *Mount) int {
 		if err != nil {
 			t.Fatalf("commit block %d: %v", blk, err)
 		}
-		next.Blocks[blk] = sha
+		setBlock(t, next, int64(blk), sha)
 	}
 	m.mergeDown(e, next)
 	m.wbForget(e.id)

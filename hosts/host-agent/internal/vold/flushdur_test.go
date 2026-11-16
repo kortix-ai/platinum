@@ -137,19 +137,19 @@ func rebuilt(t testing.TB, m *Mount, l2 *flakyL2, base *ImageMap, baseEpoch int,
 				}
 				if _, err := l2.get(org, s); err != nil {
 					// Only a block the base already holds may be absent.
-					if p, _ := ParseSha(s); blk >= int64(len(base.Blocks)) || base.Blocks[blk] != p {
+					if p, _ := ParseSha(s); blk >= base.NBlocks() || blockAt(t, base, int64(blk)) != p {
 						t.Fatalf("manifest %d block %d (%s) not on the L2: %v", mf.Seq, blk, s[:12], err)
 					}
 				}
 			}
 		}
 	}
-	img, err := RebuildFromFlushes(base, baseEpoch, mfs)
+	img, err := RebuildFromFlushes(context.Background(), base, baseEpoch, mfs)
 	if err != nil {
 		t.Fatal(err)
 	}
 	out := make([]byte, img.SizeBytes)
-	for blk, sha := range img.Blocks {
+	for blk, sha := range blocksOf(t, img) {
 		if sha.IsZero() {
 			continue
 		}

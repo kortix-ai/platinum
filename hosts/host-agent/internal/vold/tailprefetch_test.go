@@ -165,11 +165,11 @@ func TestImageTail(t *testing.T) {
 	// The fixture's bitmap marks only image block 0 in use: its metadata
 	// (0, 3, 4) comes, and the file in block 8 does not.
 	for _, b := range []int64{0, 3, 4} {
-		if !d.l1.Has("org", m.Blocks[b].String()) {
+		if !d.l1.Has("org", blockAt(t, m, b).String()) {
 			t.Fatalf("block %d not fetched", b)
 		}
 	}
-	if d.l1.Has("org", m.Blocks[8].String()) {
+	if d.l1.Has("org", blockAt(t, m, 8).String()) {
 		t.Fatal("a block the bitmaps call free was fetched")
 	}
 }
@@ -273,7 +273,7 @@ func TestTailProbesTheL2(t *testing.T) {
 	m.d.l2 = newL2Tier(m.d.ctx, l2)
 	base := m.ls.Load().base
 	for _, b := range []int64{1, 2, 3, 4} {
-		if err := m.d.l2.put(context.Background(), m.st.OrgID, base.Blocks[b].String(), data[b]); err != nil {
+		if err := m.d.l2.put(context.Background(), m.st.OrgID, blockAt(t, base, int64(b)).String(), data[b]); err != nil {
 			t.Fatal(err)
 		}
 	}

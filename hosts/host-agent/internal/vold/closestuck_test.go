@@ -37,10 +37,9 @@ func TestCloseDoesNotWaitOnAStuckCommitAndKeepsItsOverlay(t *testing.T) {
 	cp := &stuckCP{fastCP: fcp, release: make(chan struct{})}
 	m.d.cfg.CP = cp
 	m.startLoop()
-	// Before the temp dir goes: the loop and the writes queued behind it.
+	// Before the temp dir goes: the loop.
 	t.Cleanup(func() {
 		m.stopLoop()
-		m.baseWG.Wait()
 	})
 	ctx := context.Background()
 	if err := m.writeAt(ctx, []byte("the guest's last writes"), 2*BlockSize); err != nil {

@@ -467,7 +467,7 @@ func openTraceable(t *testing.T, m *Mount) CommitRef {
 		}
 	}
 	img := m.ls.Load().base
-	desc, bodies := img.Describe(nil)
+	desc, bodies := describeImage(t, img)
 	for s, body := range bodies {
 		if err := os.WriteFile(filepath.Join(dir, "maps", *desc.Segments[s]), body, 0o600); err != nil {
 			t.Fatal(err)

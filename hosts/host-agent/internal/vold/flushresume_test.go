@@ -137,12 +137,12 @@ func TestFlushReplaySkipsCommittedManifests(t *testing.T) {
 	if len(mfs) != 2 || mfs[0].Seq != 3 || mfs[0].PrevEpoch != baseEpoch {
 		t.Fatalf("replay over epoch %d read %d manifests (first %+v)", baseEpoch, len(mfs), mfs[0])
 	}
-	img, err := RebuildFromFlushes(base, baseEpoch, mfs)
+	img, err := RebuildFromFlushes(context.Background(), base, baseEpoch, mfs)
 	if err != nil {
 		t.Fatal(err)
 	}
 	got := make([]byte, size)
-	for blk, sha := range img.Blocks {
+	for blk, sha := range blocksOf(t, img) {
 		if sha.IsZero() {
 			continue
 		}

@@ -63,37 +63,44 @@ func (b *bundleRecorder) hintCount() int {
 	return len(b.hints)
 }
 
-// An image is named to the store once per hint generation, and only for a
-// format 2 mount.
+// A map segment is named to the store once per hint generation, and only for
+// a format 2 mount. A Clone shares its segments' hints; another image is its
+// own.
 func TestHintBaseOncePerImageAndGeneration(t *testing.T) {
 	m := newTestMount(t, 4*BlockSize)
 	rec := &bundleRecorder{chunkStore: chunkStore{volimg.NewMemStore()}}
 	m.d.cfg.Store = rec
 	base := m.ls.Load().base
-	m.d.hintBase("org", base, FormatChunked)
-	m.d.hintBase("org", base, FormatChunked)
-	if rec.hintCount() != 1 {
-		t.Fatalf("hints = %d, want 1", rec.hintCount())
+	m.d.hintBase("org", base, FormatChunked, 0)
+	m.d.hintBase("org", base, FormatChunked, 3)
+	if rec.hintCount() != 1 || rec.hints[0] != 4 {
+		t.Fatalf("hints = %v, want one of the 4-block segment", rec.hints)
 	}
 	// The store dropped its hints: the image is named again.
 	rec.mu.Lock()
 	rec.gen++
 	rec.mu.Unlock()
-	m.d.hintBase("org", base, FormatChunked)
-	m.d.hintBase("org", base, FormatChunked)
+	m.d.hintBase("org", base, FormatChunked, 0)
+	m.d.hintBase("org", base, FormatChunked, 1)
 	if rec.hintCount() != 2 {
 		t.Fatalf("hints after a new generation = %d, want 2", rec.hintCount())
 	}
+	// A Clone carries the hints of the segments it shares.
+	m.d.hintBase("org", base.Clone(), FormatChunked, 0)
+	if rec.hintCount() != 2 {
+		t.Fatalf("hints for a clone = %d, want 2", rec.hintCount())
+	}
 	// Another image is its own.
-	m.d.hintBase("org", base.Clone(), FormatChunked)
+	m.d.hintBase("org", EmptyImage(4*BlockSize), FormatChunked, 0)
 	if rec.hintCount() != 3 {
 		t.Fatalf("hints for a second image = %d, want 3", rec.hintCount())
 	}
 	// Not format 2, no map, or a store without bundles: nothing, no panic.
-	m.d.hintBase("org", base.Clone(), 1)
-	m.d.hintBase("org", nil, FormatChunked)
+	m.d.hintBase("org", EmptyImage(4*BlockSize), 1, 0)
+	m.d.hintBase("org", nil, FormatChunked, 0)
+	m.d.hintBase("org", EmptyImage(4*BlockSize), FormatChunked, 4)
 	m.d.cfg.Store = &memStore{m: map[string][]byte{}}
-	m.d.hintBase("org", base.Clone(), FormatChunked)
+	m.d.hintBase("org", EmptyImage(4*BlockSize), FormatChunked, 0)
 	if rec.hintCount() != 3 {
 		t.Fatalf("hints = %d, want 3", rec.hintCount())
 	}
@@ -117,7 +124,7 @@ func TestColdReadHintsTheBase(t *testing.T) {
 	if _, err := m.commitEpoch(ctx, e); err != nil {
 		t.Fatal(err)
 	}
-	m.d.l1.Evict("org", m.ls.Load().base.Blocks[1].String())
+	m.d.l1.Evict("org", blockAt(t, m.ls.Load().base, 1).String())
 	before := rec.hintCount()
 	buf := make([]byte, 4096)
 	if err := m.readAt(ctx, buf, BlockSize); err != nil {
@@ -161,10 +168,10 @@ func TestCommitBundlesItsChangedGroups(t *testing.T) {
 		t.Fatalf("changed blocks = %v, want [2 3]", got)
 	}
 	next := m.ls.Load().base
-	if len(rec.imgs[0]) != len(next.Blocks) {
-		t.Fatalf("image of %d blocks, want %d", len(rec.imgs[0]), len(next.Blocks))
+	if int64(len(rec.imgs[0])) != next.NBlocks() {
+		t.Fatalf("image of %d blocks, want %d", len(rec.imgs[0]), next.NBlocks())
 	}
-	for i, s := range next.Blocks {
+	for i, s := range blocksOf(t, next) {
 		if rec.imgs[0][i] != [32]byte(s) {
 			t.Fatalf("block %d of the bundled image is not the committed map's", i)
 		}

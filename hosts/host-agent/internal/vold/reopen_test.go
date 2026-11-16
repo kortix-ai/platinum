@@ -89,7 +89,6 @@ func newReopenRig(t *testing.T) *reopenRig {
 		t.Fatal(err)
 	}
 	stale := m.BaseRef()
-	m.baseWG.Wait()
 
 	// The session's last writes: frozen, not yet committed, then the VM stops.
 	r.last = bytes.Repeat([]byte("B"), 4096)
@@ -172,9 +171,7 @@ func await(t *testing.T, ch chan openOut) openOut {
 	select {
 	case o := <-ch:
 		if o.m != nil {
-			// An Open starts the commit loop: stop it before waiting on baseWG, or
-			// its persistBase Adds while this Waits (go test -race, staging deploy
-			// 41969049393, 2026-11-05).
+			// An Open starts the commit loop: stop it before the temp dir goes.
 			t.Cleanup(func() { stopLoopForCleanup(t, o.m) })
 		}
 		return o
@@ -378,7 +375,7 @@ func TestFailedReopenReinstatesTheClosedMount(t *testing.T) {
 	if err != nil || rm == nil {
 		t.Fatalf("a reboot dropped the generation: %v %v", rm, err)
 	}
-	t.Cleanup(func() { rm.stopLoop(); rm.closeFiles(); rm.baseWG.Wait() })
+	t.Cleanup(func() { rm.stopLoop(); rm.closeFiles() })
 }
 
 // freshSpec is the rig's generation 3, opened fresh (no reopen).
@@ -418,7 +415,7 @@ func TestFreshOpenOutlivingItsCallerIsPublished(t *testing.T) {
 	if err != nil || m == nil {
 		t.Fatalf("open = %v, %v", m, err)
 	}
-	t.Cleanup(func() { m.stopLoop(); m.closeFiles(); m.baseWG.Wait() })
+	t.Cleanup(func() { m.stopLoop(); m.closeFiles() })
 	if cur, _ := r.d.GetGen("vm_rt", 3); cur != m {
 		t.Fatal("the Open was not published")
 	}
@@ -451,7 +448,7 @@ func TestFailedOpenClearsItsDeviceID(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { m.stopLoop(); m.closeFiles(); m.baseWG.Wait() })
+	t.Cleanup(func() { m.stopLoop(); m.closeFiles() })
 	if len(seen) != 2 || seen[1] != -1 {
 		t.Fatalf("device starts saw ids %v, want the retry to see none", seen)
 	}
@@ -499,7 +496,7 @@ func TestReattachTakesTheConvertedFormat(t *testing.T) {
 	if err != nil || m == nil {
 		t.Fatalf("open = %v, %v", m, err)
 	}
-	t.Cleanup(func() { m.stopLoop(); m.closeFiles(); m.baseWG.Wait() })
+	t.Cleanup(func() { m.stopLoop(); m.closeFiles() })
 	if f := m.snapshotState().Policy.Format; f != 0 {
 		t.Fatalf("opened format %d", f)
 	}

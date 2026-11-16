@@ -266,7 +266,9 @@ func fsSeedBase(t *testing.T, ch fsChunker, shas []Sha, gib int64) *ImageMap {
 	t.Helper()
 	nblk := gib << 10
 	img := EmptyImage(16 << 30)
-	copy(img.Blocks[fsBaseFirstBlk:], shas[:nblk])
+	for i, s := range shas[:nblk] {
+		img.Set(fsBaseFirstBlk+int64(i), s)
+	}
 	view := fsBaseView{size: 16 << 30, last: nblk}
 	const batch = 256
 	for lo := int64(0); lo < nblk; lo += batch {
@@ -617,7 +619,6 @@ func TestForkSaveBench(t *testing.T) {
 			arm.name, rep, out.write.Round(time.Millisecond), out.stagedBlocks, out.wbUploaded, out.pendingBlocks, out.ack.Round(time.Millisecond),
 			out.durable.Round(time.Millisecond), float64(out.stored)/(1<<20), out.objects, float64(out.peakDisk)/(1<<30))
 		d.cancel()
-		m.baseWG.Wait()
 		// The test's cleanups hold the daemon to the end of the bench: let go of
 		// the regional cache's copies (the whole job) now.
 		l2.pinL2.memL2.mu.Lock()

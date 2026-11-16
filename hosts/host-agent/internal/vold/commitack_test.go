@@ -32,7 +32,6 @@ func TestCommitLevelAckedFsyncIsLostOnTakeoverAndOnlyTheReportSaysSo(t *testing.
 		t.Fatal(err)
 	}
 	head := m1.BaseRef()
-	m1.baseWG.Wait()
 
 	// Written and fsynced through the device: the flush is acknowledged at
 	// once, before any commit holds block 2.

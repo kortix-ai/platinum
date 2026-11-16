@@ -2,6 +2,7 @@ package vold
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"path/filepath"
 	"testing"
@@ -11,9 +12,11 @@ import (
 // when the old size ended inside it, and never shrinks.
 func TestImageGrowToKeepsBlocksAndReencodesThePartialSegment(t *testing.T) {
 	m := EmptyImage(3 * BlockSize)
-	m.Blocks[1] = sum([]byte("block one"))
-	d0, _ := m.Describe(nil)
-	m.adoptSegments(d0)
+	m.Set(1, sum([]byte("block one")))
+	d0, _, err := m.Describe(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
 	if d0.Segments[0] == nil {
 		t.Fatal("a non-zero segment was not encoded")
 	}
@@ -23,10 +26,13 @@ func TestImageGrowToKeepsBlocksAndReencodesThePartialSegment(t *testing.T) {
 	if m.growTo(BlockSize) || m.growTo(m.SizeBytes) {
 		t.Fatal("growTo shrank or regrew to the same size")
 	}
-	if m.NBlocks() != SegmentBlocks+5 || m.Blocks[1] != sum([]byte("block one")) {
-		t.Fatalf("grown map: %d blocks, block 1 %v", m.NBlocks(), m.Blocks[1])
+	if m.NBlocks() != SegmentBlocks+5 || m.at(1) != sum([]byte("block one")) {
+		t.Fatalf("grown map: %d blocks, block 1 %v", m.NBlocks(), m.at(1))
 	}
-	d1, bodies := m.Describe(nil)
+	d1, bodies, err := m.Describe(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
 	if d1.SizeBytes != m.SizeBytes || len(d1.Segments) != 2 {
 		t.Fatalf("grown descriptor: size %d, %d segments", d1.SizeBytes, len(d1.Segments))
 	}
@@ -38,7 +44,7 @@ func TestImageGrowToKeepsBlocksAndReencodesThePartialSegment(t *testing.T) {
 		t.Fatal("the old partial segment was reused at its old length")
 	}
 	shas, err := DecodeSegment(body)
-	if err != nil || len(shas) != SegmentBlocks || shas[1] != m.Blocks[1] {
+	if err != nil || len(shas) != SegmentBlocks || shas[1] != m.at(1) {
 		t.Fatalf("re-encoded segment: %d blocks, err %v", len(shas), err)
 	}
 	if _, err := ParseImageDesc(d1.Canonical()); err != nil {
@@ -53,8 +59,11 @@ func TestRootMountOpensAtItsDeviceSize(t *testing.T) {
 	m0, _, _ := newFastMount(t, BlockSize, false)
 	d := m0.d
 	img := EmptyImage(4 * BlockSize)
-	img.Blocks[0] = sum([]byte("superblock"))
-	desc, bodies := img.Describe(nil)
+	img.Set(0, sum([]byte("superblock")))
+	desc, bodies, err := img.Describe(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
 	for _, b := range bodies {
 		if err := os.WriteFile(filepath.Join(d.cfg.DataDir, "maps", sum(b).String()), b, 0o600); err != nil {
 			t.Fatal(err)
@@ -77,7 +86,7 @@ func TestRootMountOpensAtItsDeviceSize(t *testing.T) {
 	if ls.base.SizeBytes != 16*BlockSize || m.st.DeviceBytes != 16*BlockSize {
 		t.Fatalf("base %d, state %d: want %d", ls.base.SizeBytes, m.st.DeviceBytes, 16*BlockSize)
 	}
-	if ls.base.Blocks[0] != img.Blocks[0] {
+	if blockAt(t, ls.base, 0) != img.at(0) {
 		t.Fatal("the grown base lost the image's blocks")
 	}
 	if ls.active.bm.nBlocks != 16 {
@@ -93,7 +102,6 @@ func TestRootMountOpensAtItsDeviceSize(t *testing.T) {
 	if n := len(cp.reqs); n != 1 || cp.reqs[0].SizeBytes != 16*BlockSize {
 		t.Fatalf("commits %+v: want one of the grown size", cp.reqs)
 	}
-	m.baseWG.Wait()
 	m.closeFiles()
 	re, err := d.load(dir)
 	if err != nil {
@@ -115,7 +123,10 @@ func TestDeviceBytesOnlyGrowsARootDisk(t *testing.T) {
 	m0, _, _ := newFastMount(t, BlockSize, false)
 	d := m0.d
 	img := EmptyImage(4 * BlockSize)
-	desc, _ := img.Describe(nil)
+	desc, _, err := img.Describe(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
 	raw := desc.Canonical()
 	imageSha := sum(raw).String()
 	if err := os.WriteFile(filepath.Join(d.cfg.DataDir, "images", imageSha), raw, 0o600); err != nil {
@@ -135,4 +146,57 @@ func TestDeviceBytesOnlyGrowsARootDisk(t *testing.T) {
 		}
 		m.closeFiles()
 	}
+}
+
+// blockAt reads block blk of m, loading its segment if it is stored.
+func blockAt(t testing.TB, m *ImageMap, blk int64) Sha {
+	t.Helper()
+	s, err := m.Get(context.Background(), blk)
+	if err != nil {
+		t.Fatalf("map block %d: %v", blk, err)
+	}
+	return s
+}
+
+// blocksOf is every block of m, loading its stored segments.
+func blocksOf(t testing.TB, m *ImageMap) []Sha {
+	t.Helper()
+	out := make([]Sha, m.NBlocks())
+	for i := range out {
+		out[i] = blockAt(t, m, int64(i))
+	}
+	return out
+}
+
+// setBlock sets block blk of m, owning its segment first.
+func setBlock(t testing.TB, m *ImageMap, blk int64, sha Sha) {
+	t.Helper()
+	if err := m.Own(context.Background(), []int64{blk}); err != nil {
+		t.Fatalf("map block %d: %v", blk, err)
+	}
+	m.Set(blk, sha)
+}
+
+// describeImage is m's descriptor and the bodies of the segments it encodes.
+func describeImage(t testing.TB, m *ImageMap) (*ImageDesc, map[int][]byte) {
+	t.Helper()
+	d, bodies, err := m.Describe(context.Background())
+	if err != nil {
+		t.Fatalf("describe: %v", err)
+	}
+	return d, bodies
+}
+
+// allBlocks is blocksOf for a helper without a testing.TB: a failed load
+// panics.
+func allBlocks(m *ImageMap) []Sha {
+	out := make([]Sha, m.NBlocks())
+	for i := range out {
+		s, err := m.Get(context.Background(), int64(i))
+		if err != nil {
+			panic(fmt.Sprintf("map block %d: %v", i, err))
+		}
+		out[i] = s
+	}
+	return out
 }

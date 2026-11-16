@@ -280,9 +280,7 @@ func runRestart(t *testing.T, c restartCase) {
 	// The restart: the mount comes back from its directory, its store
 	// has claimed no pack.
 	m.closeFiles()
-	if err := writeFileDurable(filepath.Join(m.dir, "base.bin"), m.ls.Load().base.marshal()); err != nil {
-		t.Fatal(err)
-	}
+	storeBaseImage(t, m)
 	got, err := m.d.load(m.dir)
 	if err != nil {
 		t.Fatal(err)
@@ -324,7 +322,7 @@ func runRestart(t *testing.T, c restartCase) {
 		t.Fatalf("%d packs claimed, want every one of the %d the journal kept", len(second.claims), want)
 	}
 	// It reads back, from the store, as written.
-	for _, s := range got.ls.Load().base.Blocks {
+	for _, s := range blocksOf(t, got.ls.Load().base) {
 		if !s.IsZero() {
 			got.d.l1.Evict("org", s.String())
 		}
@@ -963,7 +961,7 @@ func TestJournalMemoryRefusalCannotPublish(t *testing.T) {
 	if len(cp.reqs) != 1 {
 		t.Fatal("retry did not submit exactly one complete commit")
 	}
-	for _, s := range m.ls.Load().base.Blocks {
+	for _, s := range blocksOf(t, m.ls.Load().base) {
 		if !s.IsZero() {
 			m.d.l1.Evict("org", s.String())
 		}

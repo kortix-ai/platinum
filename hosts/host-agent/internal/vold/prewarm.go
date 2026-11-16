@@ -66,16 +66,20 @@ type PrewarmReq struct {
 
 // PrewarmResult says what a prewarm did.
 type PrewarmResult struct {
-	ImageSha     string `json:"imageSha"`
-	Blocks       int    `json:"blocks"`     // distinct non-zero blocks in the image
-	MetaBlocks   int    `json:"metaBlocks"` // of those, holding ext4 metadata (bitmaps, inode tables)
-	DirBlocks    int    `json:"dirBlocks"`  // of those, holding directories (not in MetaBlocks)
-	Local        int    `json:"local"`      // already in L1
-	Fetched      int    `json:"fetched"`
-	FetchedBytes int64  `json:"fetchedBytes"`
-	Failed       int    `json:"failed"`
+	ImageSha string `json:"imageSha"`
+	// Blocks are the distinct non-zero blocks the prewarm reached: all of
+	// the image's, unless the budget stopped it (the map past that point is
+	// not read).
+	Blocks       int   `json:"blocks"`
+	MetaBlocks   int   `json:"metaBlocks"` // of those, holding ext4 metadata (bitmaps, inode tables)
+	DirBlocks    int   `json:"dirBlocks"`  // of those, holding directories (not in MetaBlocks)
+	Local        int   `json:"local"`      // already in L1
+	Fetched      int   `json:"fetched"`
+	FetchedBytes int64 `json:"fetchedBytes"`
+	Failed       int   `json:"failed"`
 	// Skipped blocks were left out by the byte budget or because the cache
-	// stopped admitting blocks.
+	// stopped admitting blocks, of those reached: once the budget stops it,
+	// the rest of the image is neither read nor counted.
 	Skipped   int   `json:"skipped"`
 	Dropped   int   `json:"dropped,omitempty"`
 	MetaMs    int64 `json:"metaMs"` // until every metadata block was local (-1: some never was)

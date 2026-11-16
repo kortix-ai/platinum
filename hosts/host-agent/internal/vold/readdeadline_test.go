@@ -46,7 +46,7 @@ func stalledBaseMount(t *testing.T) (*Mount, *gatedStore, []byte) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	m.ls.Load().base.Blocks[1] = sha
+	setBlock(t, m.ls.Load().base, 1, sha)
 	gs := &gatedStore{memStore: ms, open: make(chan struct{})}
 	m.d.cfg.Store = gs
 	return m, gs, raw
@@ -102,7 +102,7 @@ func TestGuestReadOfAStalledBlockFailsWithinItsDeadline(t *testing.T) {
 	opened = true
 	close(gs.open)
 	deadline := time.Now().Add(5 * time.Second)
-	for !m.d.l1.Has("org", m.ls.Load().base.Blocks[1].String()) {
+	for !m.d.l1.Has("org", blockAt(t, m.ls.Load().base, 1).String()) {
 		if time.Now().After(deadline) {
 			t.Fatal("the detached fetch never stored the block")
 		}
