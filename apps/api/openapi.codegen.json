@@ -4729,7 +4729,8 @@
                     "enum": [
                       "drive",
                       "git"
-                    ]
+                    ],
+                    "description": "\"drive\" (the default for new volumes): live mounts take in each new commit file by file, on their own. \"git\": a mount takes others' commits only on pull, which swaps the whole disk."
                   },
                   "durability": {
                     "type": "string",
@@ -4792,7 +4793,17 @@
             "application/json": {
               "schema": {
                 "type": "object",
-                "properties": {}
+                "description": "Open the volume named in the path, or create it. A sync_mode that differs from an existing volume's is a 409 sync_mode_mismatch; omit it to open whatever exists.",
+                "properties": {
+                  "sync_mode": {
+                    "type": "string",
+                    "enum": [
+                      "drive",
+                      "git"
+                    ],
+                    "description": "\"drive\" (the default for new volumes): live mounts take in each new commit file by file, on their own. \"git\": a mount takes others' commits only on pull, which swaps the whole disk."
+                  }
+                }
               }
             }
           }
@@ -7150,6 +7161,14 @@
                   },
                   "temporary": {
                     "type": "boolean"
+                  },
+                  "sync_mode": {
+                    "type": "string",
+                    "enum": [
+                      "drive",
+                      "git"
+                    ],
+                    "description": "\"drive\" (the default for new volumes): live mounts take in each new commit file by file, on their own. \"git\": a mount takes others' commits only on pull, which swaps the whole disk."
                   }
                 }
               }

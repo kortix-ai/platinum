@@ -3113,7 +3113,13 @@ export interface operations {
         };
         requestBody?: {
             content: {
-                "application/json": Record<string, never>;
+                "application/json": {
+                    /**
+                     * @description "drive" (the default for new volumes): live mounts take in each new commit file by file, on their own. "git": a mount takes others' commits only on pull, which swaps the whole disk.
+                     * @enum {string}
+                     */
+                    sync_mode?: "drive" | "git";
+                };
             };
         };
         responses: {
@@ -3206,7 +3212,10 @@ export interface operations {
             content: {
                 "application/json": {
                     name?: string;
-                    /** @enum {string} */
+                    /**
+                     * @description "drive" (the default for new volumes): live mounts take in each new commit file by file, on their own. "git": a mount takes others' commits only on pull, which swaps the whole disk.
+                     * @enum {string}
+                     */
                     sync_mode?: "drive" | "git";
                     /**
                      * @description "fsync": an acknowledged fsync survives losing the host, on a root disk or an exclusive mount only, from each mount's next start.
@@ -4577,6 +4586,11 @@ export interface operations {
                 "application/json": {
                     name?: string;
                     temporary?: boolean;
+                    /**
+                     * @description "drive" (the default for new volumes): live mounts take in each new commit file by file, on their own. "git": a mount takes others' commits only on pull, which swaps the whole disk.
+                     * @enum {string}
+                     */
+                    sync_mode?: "drive" | "git";
                 };
             };
         };

@@ -4,7 +4,8 @@
 //     (docs/sandboxes.md says so), and left out parent_id, network and allow_internet_access, which the docs teach;
 //   - PATCH /v1/volumes/{v} required `name` and listed nothing else, while the handler takes any of name, sync_mode
 //     and durability (docs/volumes.md switches durability with {"durability":"fsync"});
-//   - POST /v1/sandboxes/{id}/network had no body schema at all.
+//   - POST /v1/sandboxes/{id}/network had no body schema at all;
+//   - POST /v1/volumes and PUT /v1/volumes/{v} left out sync_mode, which both read.
 // The handlers' schemas are read from source so this test needs no database and no server boot.
 import { test, expect } from 'bun:test';
 import { readFileSync } from 'node:fs';
@@ -57,6 +58,14 @@ test('PATCH /v1/volumes/{v} publishes name, sync_mode and durability, none requi
   const { fields, required } = published('PATCH /v1/volumes/{v}');
   expect(fields).toEqual(['durability', 'name', 'sync_mode']);
   expect(required).toEqual([]);
+});
+
+test('POST and PUT /v1/volumes publish sync_mode, which both handlers read', () => {
+  const volumes = src('api/volumes.ts');
+  expect(volumes).toContain('parseSyncMode(body?.sync_mode)');
+  expect(volumes).toContain("body.sync_mode ?? c.req.query('sync_mode')");
+  expect(published('POST /v1/volumes').fields).toEqual(['name', 'sync_mode', 'temporary']);
+  expect(published('PUT /v1/volumes/{v}').fields).toEqual(['sync_mode']);
 });
 
 test('POST /v1/sandboxes/{id}/network and the create network field publish what NetworkInputZ takes', () => {
