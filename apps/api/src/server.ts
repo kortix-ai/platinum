@@ -7,7 +7,7 @@ import { assertSupportedBunRuntime } from './bunRuntime';
 import { bodyBudgetStats } from './bodyBudget';
 import { proxyAdmissionStats } from './proxyAdmission';
 import { releaseSocketHold, sandboxHoldStats, SANDBOX_HOLD_KINDS, upgradeUnderHold } from './sandboxHolds';
-import { bindServerRequest, responseStreamDiagnostics, suspendServerIdleTimeout } from './responseStream';
+import { bindServerRequest, responseStreamDiagnostics, setServerRequestTimeout, suspendServerIdleTimeout } from './responseStream';
 import { canonicalSandboxRequest } from './sandboxIdPath';
 import { Hono } from 'hono';
 import type { Server } from 'bun';
@@ -3603,7 +3603,7 @@ const server = Bun.serve(scopeServe({
         }
         // Pass the ORIGINAL req.signal: reconstructed Requests lose Bun internals
         // (see the notes above), and the signal is what bounds the upstream forward.
-        return proxySandboxRequest(mappedReq, req.signal, () => suspendServerIdleTimeout(srv, req));
+        return proxySandboxRequest(mappedReq, req.signal, () => suspendServerIdleTimeout(srv, req), (seconds) => setServerRequestTimeout(srv, req, seconds));
       }
     }
 
@@ -3635,7 +3635,7 @@ const server = Bun.serve(scopeServe({
         }
         // Pass the ORIGINAL req.signal: reconstructed Requests lose Bun internals
         // (see the notes above), and the signal is what bounds the upstream forward.
-        return proxySandboxRequest(reqWithPeer, req.signal, () => suspendServerIdleTimeout(srv, req));
+        return proxySandboxRequest(reqWithPeer, req.signal, () => suspendServerIdleTimeout(srv, req), (seconds) => setServerRequestTimeout(srv, req, seconds));
       }
     }
 

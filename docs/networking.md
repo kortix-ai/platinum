@@ -110,6 +110,7 @@ https://<port>-<sbxid-short>.sbx.platinum.dev/<path>?t=<hmac>
 - `<sbxid-short>` is the lowercase ULID tail of `sbx_<ULID>`. Drop the `sbx_` prefix.
 - Private exposures need the token, as `?t=` or the `x-pt-preview-token` header (the Daytona SDKs' `x-daytona-preview-token` works too). Public exposures need none.
 - The proxy passes WebSocket upgrades end-to-end.
+- Your app has 100 seconds from the last byte of a request to start its response (the status line and headers). Past that the proxy answers `504` with `response-header-timeout`. A response that has started is not cut by this limit, so stream a long answer: send headers first, then the body as it is ready.
 - A request to a `stopped` or `archived` sandbox auto-resumes it, then forwards the request. The token is checked first, so a request without a valid token never starts a sandbox. A sandbox created with `auto_resume: false` is not started; see [Auto-resume](sandboxes.md#auto-resume).
 
 ## Expose a raw TCP port
