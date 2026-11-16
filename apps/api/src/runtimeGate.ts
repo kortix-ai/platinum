@@ -45,8 +45,19 @@ export interface GatedRoute {
 // meaningful for every runtime, so gating them would refuse things that work.
 export const GATED_ROUTES: ReadonlyArray<GatedRoute> = [
   { test: /^\/[^/]+\/(exec|run-code)$/,        cap: 'exec',     what: 'running a command' },
+  // A background process is a command like /exec, started through the guest's
+  // proc_start: same shell, same root, same guest. It was missing from this
+  // table, so on a cell POST /:id/processes ran any command the caller sent,
+  // as root inside the runner: celld's environment (its operator token) is
+  // readable there, and with it the internal listener's /do/<id> serves every
+  // Durable Object of the Worker. Every /processes path is gated: the list,
+  // logs, stdin and signal routes only act on processes this route started.
+  { test: /^\/[^/]+\/processes(\/|$)/,         cap: 'exec',     what: 'running a process' },
   { test: /^\/[^/]+\/terminal(\/|$)/,          cap: 'pty',      what: 'an interactive terminal' },
   { test: /^\/[^/]+\/files(\/|$)/,             cap: 'files',    what: 'filesystem access' },
+  // Writes /root/.ssh/authorized_keys into the guest: a file write, and a
+  // standing shell for whoever holds the key.
+  { test: /^\/[^/]+\/ssh-keys$/,                cap: 'files',    what: 'installing SSH keys' },
   { test: /^\/[^/]+\/snapshots?(\/|$)/,        cap: 'snapshot', what: 'snapshots' },
   { test: /^\/[^/]+\/archive$/,                cap: 'snapshot', what: 'archiving' },
   { test: /^\/[^/]+\/restore$/,                cap: 'snapshot', what: 'restoring a snapshot' },
