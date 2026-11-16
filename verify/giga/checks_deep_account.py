@@ -206,6 +206,33 @@ def sweep_webhooks(ctx):
             ctx.note(f"swept stale webhook {w['id']}")
 
 
+# The control plane's delivery timings (apps/api/src/webhookEmitter.ts, pinned by test_webhook_ping_wait.py): a
+# receiver gets REQUEST_TIMEOUT_MS = 5 s to answer, a failed first attempt is due again BACKOFF_S[0] = 30 s later,
+# and the retry loop picks due rows every RETRY_TICK_MS = 30 s.
+PING_SUCCESS_WAIT_S = 90   # > 5 + 30 + 30: one retry fits
+
+
+def wait_ping_success(ctx, wid, dlv, timeout=PING_SUCCESS_WAIT_S, step=1.0):
+    """The deliveries page of hook `wid` once its test ping `dlv` reads 'success'. /test answers after the first
+    attempt's outcome is written, so that is normally at once; a receiver that logs the ping but answers after the
+    5 s timeout leaves the row 'failed' until the retry loop sends it again, 35-65 s after the ping. Fails with the
+    ping row as last read (status, attempt, response code, error), so a timeout says why."""
+    last: dict = {}
+
+    def ping_success():
+        c, b, _ = call(ctx, "GET", f"/v1/webhooks/{wid}/deliveries?limit=50", record=False)
+        if c != 200 or not isinstance(b, dict):
+            last["row"] = f"GET deliveries {c}"
+            return None
+        row = next((r for r in b.get("rows", []) if r.get("id") == dlv), None)
+        last["row"] = row and {k: row.get(k) for k in ("status", "attempt", "response_code", "error_message")}
+        return b if row and row.get("status") == "success" else None
+    try:
+        return g.until(ping_success, timeout, step, "the ping delivery recorded as success")
+    except Fail as e:
+        raise Fail(f"{e}; the ping row last read {last.get('row')}") from None
+
+
 # ---- a webhook receiver: on the runner (meta.webhook_receiver) or in a sandbox behind the edge ----
 
 RECEIVER = r"""
@@ -1017,11 +1044,11 @@ def webhooks_e2e(ctx):
         if len(dup) > 1:
             ctx.note(f"sandbox.created delivered {len(dup)} times")
 
-        def dl():
-            c, b, _ = call(ctx, "GET", f"/v1/webhooks/{w1}/deliveries?limit=50", record=False)
-            return b if c == 200 else None
-        rows = g.until(lambda: (lambda b: b if b and any(r.get("id") == dlv and r.get("status") == "success" for r in b.get("rows", [])) else None)(dl()),
-                       30, 1, "the ping delivery recorded as success")["rows"]
+        # Waits out one retry: at 30 s, 2 of 6 PR lane runs on 2026-11-16 failed here with every event delivered.
+        rows = wait_ping_success(ctx, w1, dlv)["rows"]
+        took = next(r for r in rows if r.get("id") == dlv)
+        if took.get("attempt"):
+            ctx.note(f"the ping was recorded as success on retry {took['attempt']}, not the first attempt")
         code, b, _ = call(ctx, "GET", f"/v1/webhooks/{w1}/deliveries?status=success&limit=50")
         expect(code, b, 200, "GET deliveries ?status=success")
         if any(r.get("status") != "success" for r in b.get("rows", [])):
