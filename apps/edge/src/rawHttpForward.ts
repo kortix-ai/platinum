@@ -11,7 +11,24 @@ import { appendGuestResponseHeader, edgeVerdict, stampGuestResponse } from './ve
 // PT_EDGE_MAX_HEADERS_BYTES if a future workload needs more.
 const EDGE_MAX_HEADER_BYTES = Number.parseInt(process.env.PT_EDGE_MAX_HEADERS_BYTES ?? String(1024 * 1024));
 const EDGE_MAX_REQUEST_BODY_BYTES = Number.parseInt(process.env.PT_EDGE_MAX_REQUEST_BODY_BYTES ?? String(128 * 1024 * 1024));
-const MAX_CHUNK_METADATA_BYTES = 64 * 1024;
+// A chunk-size line or a trailer block is re-joined and re-scanned on every
+// socket read until its CRLF arrives, so a guest trickling one byte per segment
+// costs each read up to this many bytes. 64 KiB made that ~2 GiB of copying per
+// line; no real server sends chunk extensions or trailers anywhere near 8 KiB.
+const MAX_CHUNK_METADATA_BYTES = 8 * 1024;
+// Interim responses (100 Continue, 103 Early Hints) a guest may send before its
+// final one. Real apps send one or two; the host egress proxy allows the same 8.
+// Unbounded, a guest packing thousands into each read kept the edge's event loop
+// copying the rest of the buffer once per interim response.
+export const MAX_INTERIM_RESPONSES = 8;
+// Distinct response header names (set-cookie aside) a guest may send. Bun's
+// Headers.append scans the names it already holds, so N distinct names cost
+// O(N^2) on the event loop: 20,000 took 1.1 s on Bun 1.4.2, 60,000 ~15 s, all
+// inside a 1 MiB head. Real apps send a few dozen.
+export const MAX_RESPONSE_HEADER_NAMES = 256;
+// Header lines in all, set-cookie aside: one name repeated is quadratic too (Bun
+// joins the values into one growing string), 200,000 "x: v" lines took 1.3 s.
+export const MAX_RESPONSE_HEADER_LINES = 1024;
 /**
  * Guest responses are pull-coupled to the client: once this many bytes are
  * queued for a client that is not reading, the guest socket is paused until
@@ -37,8 +54,8 @@ const HOP_BY_HOP = new Set([
   'te', 'trailer', 'transfer-encoding', 'upgrade',
 ]);
 
-function indexOfCRLFCRLF(buf: Uint8Array): number {
-  for (let i = 0; i + 3 < buf.length; i++) {
+function indexOfCRLFCRLF(buf: Uint8Array, from = 0): number {
+  for (let i = from; i + 3 < buf.length; i++) {
     if (buf[i] === 13 && buf[i + 1] === 10 && buf[i + 2] === 13 && buf[i + 3] === 10) return i;
   }
   return -1;
@@ -191,7 +208,15 @@ export function forwardViaRawSocketInner(opts: {
     let body: 'none' | 'open' | 'settled' = 'none';
     let controller: ReadableStreamDefaultController<Uint8Array> | undefined;
     let socketPaused = false;
+    // The response head accumulates in a buffer that grows by doubling, and the
+    // CRLFCRLF search resumes where the last read's search stopped. Before, each
+    // socket read copied the whole head so far and re-scanned it from byte 0: a
+    // guest trickling a 1 MiB head in small segments cost the edge's single event
+    // loop O(n^2) (hundreds of GB of copying), stalling every preview on the host.
     let headerBuf: Uint8Array = new Uint8Array(0);
+    let headerLen = 0;
+    let headerScan = 0;
+    let interim = 0;
     let chunked = false;
     let identityRemaining = -1;
     let chunkBuf: Uint8Array = new Uint8Array(0);
@@ -367,9 +392,11 @@ export function forwardViaRawSocketInner(opts: {
       // A leftover view would pin the whole socket read it came from.
       if (chunkBuf.length && chunkBuf.byteLength !== chunkBuf.buffer.byteLength) chunkBuf = chunkBuf.slice();
     };
-    const finishHeaders = (raw: Uint8Array): boolean => {
-      const end = indexOfCRLFCRLF(raw);
-      if (end < 0) return false;
+    const finishHeaders = (): boolean => {
+      const raw = headerBuf.subarray(0, headerLen);
+      const end = indexOfCRLFCRLF(raw, headerScan);
+      // A terminator can straddle two reads: resume 3 bytes back.
+      if (end < 0) { headerScan = Math.max(0, headerLen - 3); return false; }
       const rest = raw.subarray(end + 4);
       const lines = new TextDecoder('windows-1252').decode(raw.subarray(0, end)).split('\r\n');
       const status = Number.parseInt((lines[0].split(' ')[1] ?? '502').trim()) || 502;
@@ -380,18 +407,26 @@ export function forwardViaRawSocketInner(opts: {
       if (status >= 100 && status < 200) {
         // Interim response (100 Continue, 103 Early Hints): not forwarded; the
         // final response follows on the same socket.
-        headerBuf = new Uint8Array(rest);
-        return finishHeaders(headerBuf);
+        if (++interim > MAX_INTERIM_RESPONSES) return fail('upstream-too-many-interim-responses'), true;
+        headerBuf.copyWithin(0, end + 4, headerLen);
+        headerLen -= end + 4;
+        headerScan = 0;
+        return finishHeaders();
       }
       if (!Number.isSafeInteger(status) || status < 200 || status > 599) {
         return fail('upstream-invalid-status'), true;
       }
       const headers = new Headers();
       let upstreamLength = -1;
+      const names = new Set<string>();
+      let headerLines = 0;
       for (let i = 1; i < lines.length; i++) {
         const colon = lines[i].indexOf(':');
         if (colon < 0) continue;
         const key = lines[i].slice(0, colon).trim().toLowerCase();
+        if (key !== 'set-cookie' && (names.add(key).size > MAX_RESPONSE_HEADER_NAMES || ++headerLines > MAX_RESPONSE_HEADER_LINES)) {
+          return fail('upstream-too-many-headers'), true;
+        }
         const value = lines[i].slice(colon + 1).trim();
         if (key === 'transfer-encoding' && value.toLowerCase().includes('chunked')) { chunked = true; continue; }
         if (key === 'content-length') {
@@ -410,6 +445,7 @@ export function forwardViaRawSocketInner(opts: {
       headersDone = true;
       resolved = true;
       headerBuf = new Uint8Array(0);
+      headerLen = 0;
       cancelUpload(new Error('guest responded before upload completed'));
       // Only this proxy has established that the response came from the guest.
       // Strip any guest forgery above, then stamp the reserved protocol marker.
@@ -485,11 +521,17 @@ export function forwardViaRawSocketInner(opts: {
           try {
             const bytes = new Uint8Array(data);
             if (headersDone) { lastProgressAt = Date.now(); return feed(bytes); }
-            const joined = new Uint8Array(headerBuf.length + bytes.length);
-            joined.set(headerBuf); joined.set(bytes, headerBuf.length);
-            headerBuf = joined;
-            if (headerBuf.length > EDGE_MAX_HEADER_BYTES) return fail('upstream-headers-too-large');
-            finishHeaders(headerBuf);
+            const total = headerLen + bytes.length;
+            if (total > EDGE_MAX_HEADER_BYTES) return fail('upstream-headers-too-large');
+            if (total > headerBuf.length) {
+              const want = Math.max(total, headerBuf.length * 2, 4096);
+              const grown = new Uint8Array(total <= EDGE_MAX_HEADER_BYTES ? Math.min(want, EDGE_MAX_HEADER_BYTES) : want);
+              grown.set(headerBuf.subarray(0, headerLen));
+              headerBuf = grown;
+            }
+            headerBuf.set(bytes, headerLen);
+            headerLen = total;
+            finishHeaders();
           } catch (error) {
             // A response head Headers refuses, or a body the consumer already
             // tore down: either way this forward is over and must settle.

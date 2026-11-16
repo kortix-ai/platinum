@@ -652,6 +652,9 @@ func buildTemplateFromContext(ctx context.Context, templateID, name, contextS3Ke
 	if err != nil {
 		return err.Error(), err
 	}
+	if err := requireDockerfileFile(dfPath); err != nil {
+		return err.Error(), err
+	}
 
 	// buildah 1.33 (podman 4.9.3, newest on noble) cannot parse Dockerfile
 	// heredocs; expand them into real context files first. No-op when the
@@ -880,6 +883,9 @@ func buildTemplateFromGit(ctx context.Context, templateID, name, repo, ref, subd
 		}
 	}
 
+	if err := requireDockerfileFile(dfPath); err != nil {
+		return logs, err
+	}
 	// Same heredoc expansion as the context build — a cloned repo's Dockerfile
 	// is just as likely to use them. See heredoc.go.
 	if n, e := expandHeredocs(dfPath, buildCtx); e != nil {

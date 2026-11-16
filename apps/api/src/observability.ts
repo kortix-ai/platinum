@@ -135,6 +135,7 @@ export function initObservability(opts: { release: string }): void {
         if (event.request.cookies) event.request.cookies = '[redacted]' as any;
         if (event.request.data != null) event.request.data = '[redacted]' as any;
       }
+      mirrorSentEvent(event);
       return event;
     },
 
@@ -203,6 +204,29 @@ export function captureException(error: unknown, context?: CaptureContext): void
     }
     Sentry.captureException(error);
   });
+}
+
+/**
+ * One journal line per event that leaves for Better Stack. beforeSend sees only
+ * what will be sent (the ignore lists already ran), so the journal holds the
+ * same stream as the Better Stack dashboard: readable on the host without a
+ * Better Stack read token, and by the watchdog's errwatch, which reports a new
+ * signature the tick it appears (2026-11-15: the only way to see "the weird
+ * errors" was to ask for a token nobody had). Written to stdout directly, not
+ * through console.*, so the console breadcrumb wrapper never sees it and a send
+ * can never feed another.
+ */
+export function sentEventLine(event: { level?: string; message?: string; fingerprint?: string[];
+  exception?: { values?: Array<{ type?: string; value?: string }> }; tags?: Record<string, unknown> }): string {
+  const ex = event.exception?.values?.[event.exception.values.length - 1];
+  const what = ex ? `${ex.type ?? 'Error'}: ${ex.value ?? ''}` : (event.message ?? '');
+  const fp = event.fingerprint?.length ? ` fp=${event.fingerprint.join('/')}` : '';
+  const key = event.tags?.alertKey ? ` alertKey=${String(event.tags.alertKey)}` : '';
+  return `[observability] sent ${event.level ?? 'error'}${fp}${key}: ${what.replace(/\s+/g, ' ').slice(0, 300)}`;
+}
+
+function mirrorSentEvent(event: Parameters<typeof sentEventLine>[0]): void {
+  try { process.stdout.write(sentEventLine(event) + '\n'); } catch { /* never let the mirror stop a send */ }
 }
 
 /** Is error tracking actually wired up? Callers with a fallback path (the

@@ -192,7 +192,9 @@ export default function Economics() {
                   background: r.hero ? 'linear-gradient(90deg, var(--pt-100), var(--pt-400))' : 'var(--pt-700)',
                   transition: 'width .12s ease-out',
                 }} />
-                <div className="absolute inset-y-0 right-2 flex items-center text-[10px] tabular-nums" style={{ color: r.hero ? 'var(--pt-300)' : 'var(--pt-500)' }}>
+                {/* pt-400, not pt-500: the longest bar's multiple sits on its pt-700 fill, where pt-500 read 4.43:1 in the
+                    dark theme (WCAG AA wants 4.5:1 for 10px text; test/econ-bar-contrast.test.ts) */}
+                <div className="absolute inset-y-0 right-2 flex items-center text-[10px] tabular-nums" style={{ color: r.hero ? 'var(--pt-300)' : 'var(--pt-400)' }}>
                   {`${(r.cost / pt).toFixed(1)}×`}
                 </div>
               </div>

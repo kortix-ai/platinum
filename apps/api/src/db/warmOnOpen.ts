@@ -89,6 +89,37 @@ export function warmPadFor(v: string | undefined): number {
   return Math.min(n, WARM_PAD_MAX);
 }
 
+// One line per warm-up was one line per NEW POOL CONNECTION: prod 2026-11-15,
+// 1,410 an hour, every one ok. A warm-up that failed anything still prints at
+// once; the healthy ones fold into one line per pool every WARM_SUMMARY_MS.
+const WARM_SUMMARY_MS = 10 * 60_000;
+type WarmSum = { opens: number; sent: number; ok: number; failed: number; ms: number[] };
+const warmSums = new Map<string, WarmSum>();
+let warmTimer: ReturnType<typeof setInterval> | undefined;
+
+export function warmLine(pool: string, s: WarmStats): string {
+  return `[db.warm] pool=${pool} eligible=${s.eligible} sent=${s.sent} ok=${s.ok} failed=${s.failed} ms=${Math.round(s.ms)} pad=${s.pad ?? 0}`;
+}
+
+export function noteWarm(pool: string, s: WarmStats, log: (l: string) => void = console.log): void {
+  if (s.failed > 0) log(warmLine(pool, s));
+  let w = warmSums.get(pool);
+  if (!w) { w = { opens: 0, sent: 0, ok: 0, failed: 0, ms: [] }; warmSums.set(pool, w); }
+  w.opens++; w.sent += s.sent; w.ok += s.ok; w.failed += s.failed;
+  if (w.ms.length < 4096) w.ms.push(Math.round(s.ms));
+  if (!warmTimer) { warmTimer = setInterval(() => flushWarmSummary(), WARM_SUMMARY_MS); warmTimer.unref?.(); }
+}
+
+/** One line per pool that warmed since the last flush; then empty. */
+export function flushWarmSummary(log: (l: string) => void = console.log, windowMin = WARM_SUMMARY_MS / 60_000): void {
+  for (const [pool, w] of warmSums) {
+    const ms = w.ms.slice().sort((a, b) => a - b);
+    const p50 = ms[Math.floor(ms.length / 2)] ?? 0;
+    log(`[db.warm] ${windowMin}m pool=${pool} opens=${w.opens} sent=${w.sent} ok=${w.ok} failed=${w.failed} ms_p50=${p50} ms_max=${ms[ms.length - 1] ?? 0}`);
+  }
+  warmSums.clear();
+}
+
 /** postgres() options for one pool; empty when warm-on-open is off or the pool is unprepared. */
 export function warmOptsFor(
   pool: string, prepare: boolean, env: string | undefined = process.env.PT_DB_WARM_ON_OPEN,
@@ -100,8 +131,7 @@ export function warmOptsFor(
     warm_statements: cap,
     warm_pinned: warmPinned,
     warm_pad_bytes: warmPadFor(padEnv),
-    onwarm: (s: WarmStats) => console.log(
-      `[db.warm] pool=${pool} eligible=${s.eligible} sent=${s.sent} ok=${s.ok} failed=${s.failed} ms=${Math.round(s.ms)} pad=${s.pad ?? 0}`),
+    onwarm: (s: WarmStats) => noteWarm(pool, s),
   };
 }
 

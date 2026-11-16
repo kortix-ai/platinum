@@ -60,6 +60,7 @@ import { REAPERS as LEAK_REAPERS, MODE_KEY as LEAK_MODE_KEY, reapMode, type Leak
 import { proveBackupObject } from '../s3';
 import { GENERAL_POOL, POOL_NAME_MSG, POOL_NAME_RE } from '../hostPools';
 import { adminUserAgentsRoute } from './adminUserAgents';
+import { adminGrowthRoute } from './adminGrowth';
 import { sandboxEventRows } from '../sandboxTimeline';
 
 // Billing is three operator knobs (billing.mode, flags.tier_auto_upgrade,
@@ -458,6 +459,7 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
   // ── JSON endpoints — what the React panel consumes ─────────────────────────
 
   .route('/', adminUserAgentsRoute)
+  .route('/', adminGrowthRoute)
 
   .get('/hosts.json', async (c) => c.json(await db.select().from(hosts).orderBy(hosts.region, hosts.zone)))
 

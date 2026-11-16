@@ -3,12 +3,13 @@
 // at once; after the response it posts one Slack line and, for a card the API
 // knows, a scan record with the choice (lib/cm-scan.ts). Same coarse fields as the
 // open: device family, Vercel's city and country. Never the IP, never the
-// User-Agent string. The API caps records per card per minute.
+// User-Agent string. The API caps records per card per minute, and the Slack line
+// is sent only for a record it took (lib/cm-scan.ts recordAndPing).
 
 import { after } from 'next/server';
 import { API_ORIGIN, resolveCmLink } from '@/lib/cm-api';
 import { CM_ID_RE } from '@/lib/cm-links';
-import { CM_CHOICES, device, isChoice, isHuman, recordScan, scanRecord, sendScanPing } from '@/lib/cm-scan';
+import { CM_CHOICES, device, isChoice, isHuman, recordAndPing, scanRecord } from '@/lib/cm-scan';
 
 export async function POST(req: Request, { params }: { params: Promise<{ id: string }> }) {
   const { id } = await params;
@@ -24,10 +25,7 @@ export async function POST(req: Request, { params }: { params: Promise<{ id: str
       const place = [rec.city, rec.country].filter(Boolean).join(', ');
       const text = `${found.link.label} card: ${CM_CHOICES[choice]} · ${device(ua)}${place ? ` · ${place}` : ''}`;
       console.log(`[cm-choice] ${id} ${choice}`);
-      await Promise.all([
-        sendScanPing(text),
-        found.source === 'api' ? recordScan(id, rec, API_ORIGIN) : null,
-      ]);
+      await recordAndPing(id, rec, text, found.source, API_ORIGIN);
     });
   }
   return new Response(null, { status: 204, headers: { 'cache-control': 'no-store' } });

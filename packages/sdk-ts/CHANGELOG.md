@@ -1,6 +1,13 @@
 # @platinum-dev/sdk changelog
 
-## Unreleased
+## 0.10.0
+
+### Added
+- `client.browsers`: `create`, `list`, `get`, `pause`, `resume`, `cdpUrl` (`{ ttlSeconds, rotate }`)
+  and `delete`. A browser is headless Chromium with a persistent profile; connect Playwright or
+  Puppeteer to its `cdp_url`, which is a credential.
+- `sandbox.events({ limit, before })` pages the sandbox's event timeline (failed starts,
+  retries, disk pressure), newest first.
 
 ### Changed
 - The client retries a request the server refused before doing any work or asked to be

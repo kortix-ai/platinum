@@ -19,6 +19,7 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"os"
 	"path/filepath"
 	"strings"
 )
@@ -81,4 +82,28 @@ func withinDir(dir, p string) bool {
 		return false
 	}
 	return r == "." || (r != ".." && !strings.HasPrefix(r, ".."+string(filepath.Separator)))
+}
+
+// maxDockerfileBytes bounds the Dockerfile a build reads into the agent:
+// expandHeredocs holds it in memory several times over, and a context may
+// inflate to gigabytes. No real Dockerfile comes near it.
+const maxDockerfileBytes = 16 << 20
+
+// requireDockerfileFile refuses a resolved Dockerfile path that is not a
+// regular file of a sane size, before the agent (as root) or podman opens it.
+// A FIFO would block the build forever on open; a device node reads a host
+// device (the context filter refuses both at extraction — this is the second
+// line, and it covers every build site, git included).
+func requireDockerfileFile(p string) error {
+	st, err := os.Stat(p)
+	if err != nil {
+		return fmt.Errorf("dockerfile: %w", err)
+	}
+	if !st.Mode().IsRegular() {
+		return fmt.Errorf("dockerfile %q is not a regular file", filepath.Base(p))
+	}
+	if st.Size() > maxDockerfileBytes {
+		return fmt.Errorf("dockerfile %q is %d bytes; a build accepts at most %d", filepath.Base(p), st.Size(), maxDockerfileBytes)
+	}
+	return nil
 }

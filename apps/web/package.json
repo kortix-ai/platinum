@@ -58,5 +58,8 @@
   "trustedDependencies": [
     "sharp",
     "unrs-resolver"
-  ]
+  ],
+  "patchedDependencies": {
+    "@fumadocs/api-docs@0.0.4": "patches/@fumadocs%2Fapi-docs@0.0.4.patch"
+  }
 }

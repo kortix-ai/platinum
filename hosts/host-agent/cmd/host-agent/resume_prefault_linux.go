@@ -52,9 +52,27 @@ func warmDataExtents(f *os.File, size int64) (read int64, ok bool) {
 		return 0, false
 	}
 	exts, _ := dataExtents(fd, size)
-	buf := make([]byte, 4<<20)
+	// sendfile obtains the source's pages synchronously, but passes them to
+	// /dev/null inside the kernel instead of copying every data byte into a
+	// userspace buffer. Keep this descriptor local to the warm: no shared file
+	// offset or reader survives the readiness boundary. Unsupported filesystems
+	// or kernels still take the original ReadAt path below.
+	sink, _ := os.OpenFile(os.DevNull, os.O_WRONLY, 0)
+	if sink != nil {
+		defer sink.Close()
+	}
+	var buf []byte
 	for _, e := range exts {
-		for off, end := e.off, e.off+e.length; off < end; {
+		off, end := e.off, e.off+e.length
+		if sink != nil {
+			n := warmExtentSendfile(int(sink.Fd()), fd, off, e.length, unix.Sendfile)
+			read += n
+			off += n
+		}
+		if off < end && buf == nil {
+			buf = make([]byte, 4<<20)
+		}
+		for off < end {
 			n := int64(len(buf))
 			if rem := end - off; rem < n {
 				n = rem
@@ -68,6 +86,32 @@ func warmDataExtents(f *os.File, size int64) (read int64, ok bool) {
 		}
 	}
 	return read, true
+}
+
+// warmExtentSendfile returns only completed bytes from [off, off+length).
+// A short transfer continues at the first incomplete byte; an unsupported
+// operation, EOF or any other failure leaves the remainder for ReadAt. The
+// explicit offset must not disturb SEEK_DATA/SEEK_HOLE's file position.
+func warmExtentSendfile(dstFD, srcFD int, off, length int64, send func(int, int, *int64, int) (int, error)) int64 {
+	var read int64
+	for read < length {
+		n := int64(4 << 20)
+		if rem := length - read; n > rem {
+			n = rem
+		}
+		pos := off + read
+		m, err := send(dstFD, srcFD, &pos, int(n))
+		if m > 0 {
+			read += int64(m)
+		}
+		if err == unix.EINTR {
+			continue
+		}
+		if m <= 0 || err != nil {
+			break
+		}
+	}
+	return read
 }
 
 // warmStopSnapMemoryAsync bulk-reads the resume memory image into the host page

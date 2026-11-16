@@ -37,7 +37,12 @@ const guest = Bun.listen<Up>({
   socket: {
     data(s, chunk) {
       if (s.data) return;
-      const checksum = Buffer.from(chunk).toString('latin1').startsWith('GET /checksum');
+      const head = Buffer.from(chunk).toString('latin1');
+      // Only the edge's two requests. A PTXP box's port forwarder probes every
+      // new localhost listener with HEAD and GET / (User-Agent ptxp-link-probe);
+      // answered, that probe added ~31 MiB to producedBytes.
+      if (!/^GET \/(stall|checksum) /.test(head)) { s.end(); return; }
+      const checksum = head.startsWith('GET /checksum');
       const total = checksum ? 32 * MiB + 19 : 256 * MiB;
       s.data = { total, sent: 0, seed: checksum ? 13 : 0 };
       s.write(new TextEncoder().encode(`HTTP/1.1 200 OK\r\ncontent-length: ${total}\r\n\r\n`));
@@ -53,13 +58,14 @@ const edge = Bun.serve({
   hostname: '127.0.0.1', port: 0, idleTimeout: 60,
   async fetch(req) {
     const path = new URL(req.url).pathname;
+    if (path !== '/stall' && path !== '/checksum') return new Response(null, { status: 404 });
     // Exercise response startup longer than the stalled observation interval.
-    if (greedyNegativeControl && path === '/') await Bun.sleep(2_200);
+    if (greedyNegativeControl && path === '/stall') await Bun.sleep(2_200);
     const response = await forwardViaRawSocket({
       method: req.method, hostname: '127.0.0.1', port: guest.port, pathAndQs: path,
       headers: new Headers({ host: 'guest' }), body: null, signal: req.signal, sandboxKey: 'sbx-stall',
     });
-    return greedyNegativeControl && path === '/'
+    return greedyNegativeControl && path === '/stall'
       ? new Response(await response.arrayBuffer(), { status: response.status, headers: response.headers })
       : response;
   },
@@ -74,7 +80,7 @@ const receiveBufferBytes = constrainClientReceiveBuffer(client);
 let clientBytes = 0;
 client.on('data', (d) => { clientBytes += d.length; client.pause(); });
 const firstData = once(client, 'data');
-client.write('GET / HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n');
+client.write('GET /stall HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n');
 
 // Observe an actually stalled reader, not response startup. The unchanged
 // subprocess watchdog bounds readiness if the response never arrives.

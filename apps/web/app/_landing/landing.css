@@ -800,6 +800,17 @@
   .landing-root .pt-quote { font-size: 13px; }
 }
 
+/* The journey pane's bottom bar (page.tsx .pt-pane-bar): the quiet CTA left, the scene quote and the theme toggle
+   right, one row. The quote never wraps, and at the bottom of the page, where a phone sees this bar, it reads
+   "Reduced to first principles.", which needs a 414 px row. Narrower, the toggle was pushed past the screen edge:
+   x = 375-397 on a 390 px iPhone 13 and on a 360 px Galaxy S8 (prod 2026-11-15), and it is the only theme switch a
+   phone has. Below 414 px the bar is two rows: the CTA, then the quote and the toggle on the right. */
+@media (max-width: 413.98px) {
+  .landing-root .pt-pane-bar { flex-wrap: wrap; row-gap: 14px; }
+  .landing-root .pt-pane-bar > :first-child { flex-basis: 100%; }
+  .landing-root .pt-pane-bar > :last-child { margin-left: auto; }
+}
+
 /* ── LIGHT THEME ──────────────────────────────────────────────────────────
  * html[data-pt-theme='light'] (set pre-paint by the inline script in
  * page.tsx, toggled by theme-toggle.tsx, persisted in localStorage).

@@ -18,6 +18,10 @@
 // invitation made by either path is the same row and can be accepted through
 // either path.
 //
+// Both paths refuse an inviter whose own address is unverified (invites.ts
+// INVITE_EMAIL_UNVERIFIED), so the owner here verifies first, and a second,
+// unverified account is refused on each path.
+//
 // Run: `bun test src/auth.invitemember.int.test.ts`
 import { afterAll, beforeAll, describe, expect } from 'bun:test';
 import { Hono } from 'hono';
@@ -114,6 +118,8 @@ beforeAll(async () => {
   ownerId = owner.id;
   ownerOrg = owner.org;
   ownerCookie = owner.cookie;
+  // The verification link, clicked: only a verified inviter may invite.
+  await pg`UPDATE bauth_user SET email_verified = true WHERE id = ${ownerId}`;
 });
 
 afterAll(async () => {
@@ -223,5 +229,24 @@ describe('an invitation from either path is accepted through either path', () =>
     const [m] = await pg`SELECT role FROM bauth_member WHERE organization_id = ${ownerOrg} AND user_id = ${invitee.id}`;
     expect(m?.role).toBe('member');
     expect((await invitationRow(invV1)).status).toBe('accepted');
+  });
+});
+
+describe('an inviter whose address is unverified is refused on both paths', () => {
+  dbTest('403 email_unverified, and no invitation row', async () => {
+    const fresh = await signUp(`invite-unverified-${P}@example.com`, 'Unverified Owner');
+    const target = `invitee-unverified-${P}@example.com`;
+    const viaBA = await request('/organization/invite-member', {
+      method: 'POST',
+      headers: { cookie: fresh.cookie },
+      body: JSON.stringify({ email: target, role: 'member', organizationId: fresh.org }),
+    });
+    expect(viaBA.status).toBe(403);
+    expect(((await viaBA.json()) as any).code).toBe('email_unverified');
+    const viaV1 = await v1Post({ orgId: fresh.org, userId: fresh.id, orgRole: 'owner' },
+      '/orgs/members/invite', { email: target, role: 'member' });
+    expect(viaV1.status).toBe(403);
+    expect(await viaV1.json()).toEqual({ error: 'verify your email address before inviting members', code: 'email_unverified' });
+    expect((await pg`SELECT 1 FROM bauth_invitation WHERE organization_id = ${fresh.org}`).length).toBe(0);
   });
 });

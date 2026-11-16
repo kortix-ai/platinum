@@ -28,26 +28,29 @@ import { db } from '../db/client';
 // died there with 42501 (auth.betterauth.regional.int.test.ts).
 import { dbGlobal } from '../db/global';
 import { apiKeys } from '../db/schema';
-import { authCacheKey } from '../authCache';
+import { authCacheKey, evict } from '../authCache';
 import { cookieCacheGuard } from './cookieCacheGuard';
 import { invalidateMember, invalidateUserBan, revokeDepartedMember } from './departedMember';
+import {
+  actingUserId, assertActingOwner, changeRoleUnderOwnerLock, lastOwnerError, removeUnderOwnerLock, restoreLeaverIfOrphaned,
+} from './ownerGuard';
 import { recordAuthInvalidations } from '../authInvalidation';
 import { routeGlobalWrites } from '../db/globalWrites';
 import { invalidateOrgTombstone, isOrgTombstoned } from '../orgTombstone';
 import { auditRaw } from '../audit';
 import { grantTrialCredits } from '../credits';
 import { signupsPaused } from '../config';
-import { clientIp } from '../rateLimit';
+import { clientIp, rateIpKey } from '../rateLimit';
 import {
   OAUTH_CLIENT_CAPS, OAUTH_CLIENT_WRITE_PATHS, OAUTH_REGISTER_PATH,
   oauthClientMetadataRefusal, oauthRegisterAdmit, wildcardRedirectUri,
 } from '../oauthRegisterLimit';
 import { brakeShed, spreadRetryAfterSeconds } from '../sheddingBrake';
 import { maybeEvaluateOrg, grantEmailMilestone } from '../tierUpgrade';
-import { sendEmail, appBaseUrl } from '../email/client';
+import { sendEmail, appBaseUrl, emailEnabled } from '../email/client';
 import { renderVerifyEmail } from '../email/templates/verify';
 import { renderResetPasswordEmail } from '../email/templates/reset';
-import { INVITE_TTL_MS, takeInviteSend } from '../invites';
+import { INVITE_EMAIL_UNVERIFIED, INVITE_TTL_MS, inviterEmailVerified, takeInviteSend } from '../invites';
 import {
   OAUTH_SUPPORTED_SCOPES,
   oauthIssuer,
@@ -55,7 +58,9 @@ import {
 } from '../oauth';
 import * as schema from './schema';
 import { surfaceInfrastructureFailures } from './dbAdapterInfra';
-import { sandboxCallbackField, trustedOriginsFor } from './sandboxOrigins';
+import { oauthClientPrivileges } from './oauthClientPrivileges';
+import { AUTH_CALLBACK_MAX_CHARS, oversizeCallbackField, sandboxCallbackField, trustedOriginsFor } from './sandboxOrigins';
+import { authLogger } from './logger';
 
 // Thrown by the signup gate as an APIError, not a plain Error: better-auth
 // replaces a plain Error from a user.create hook with a bare "Failed to create
@@ -196,6 +201,48 @@ function assertOrgFieldCaps(org: any): void {
   }
 }
 
+// Field caps on bauth_user. better-auth's schema bounds neither field, so
+// sign-up (and /update-user) stored a name or image of any size up to the 1 MiB
+// /api/auth body cap, and both then ride in the session cookie cache, /me, every
+// roster and the invite email. Prod (2026-11-15): longest name 22, longest image
+// 100 (a provider avatar URL). The dashboard's avatar upload never comes here:
+// /v1/auth/profile stores the bytes aside and a short URL in image (api/auth.ts).
+export const USER_FIELD_CAPS = Object.freeze({ name: 80, image: 2048 });
+
+// Where the PROVIDER, not the caller, supplied name and image: an OAuth sign-in
+// (redirect callback, or the idToken flow). An over-cap value there is clipped
+// (name) or dropped (image) instead of refused, so a long provider display name
+// cannot lock a person out of their account.
+const PROVIDER_PROFILE_PATHS = new Set(['/callback/:id', '/sign-in/social', '/oauth2/callback/:providerId']);
+
+/** At most `max` UTF-16 units, never ending on half a surrogate pair. */
+function clipChars(s: string, max: number): string {
+  if (s.length <= max) return s;
+  const cut = s.slice(0, max);
+  const last = cut.charCodeAt(cut.length - 1);
+  return last >= 0xd800 && last <= 0xdbff ? cut.slice(0, -1) : cut;
+}
+
+/**
+ * The patch that brings a user row's name and image within USER_FIELD_CAPS, or
+ * a 400 when the caller typed the over-cap value (sign-up, /update-user, admin).
+ */
+export function userFieldCapsPatch(user: unknown, path: string | undefined): { name?: string; image?: null } {
+  const u = (user && typeof user === 'object' ? user : {}) as { name?: unknown; image?: unknown };
+  const C = USER_FIELD_CAPS;
+  const fromProvider = !!path && PROVIDER_PROFILE_PATHS.has(path);
+  const patch: { name?: string; image?: null } = {};
+  if (typeof u.name === 'string' && u.name.length > C.name) {
+    if (!fromProvider) throw new APIError('BAD_REQUEST', { message: `name must be at most ${C.name} characters` });
+    patch.name = clipChars(u.name, C.name);
+  }
+  if (typeof u.image === 'string' && u.image.length > C.image) {
+    if (!fromProvider) throw new APIError('BAD_REQUEST', { message: `image must be at most ${C.image} characters` });
+    patch.image = null;
+  }
+  return patch;
+}
+
 // Orgs are never hard-deleted. Every financial table (billing_customers,
 // credit_accounts, credit_ledger, billing_orders, topup_attempts,
 // billing_notifications) declares org_id ON DELETE NO ACTION — the accounting
@@ -319,11 +366,67 @@ async function oauthOrganizationForSession(
   return membership.organizationId;
 }
 
+// A password reset on an UNVERIFIED account revokes that user's API keys.
+//
+// Sign-up needs no proof of the address, so anyone can register
+// victim@co.com and mint a pt_live_ key before the address's real owner shows
+// up. When the owner then resets the password (the emailed link is the first
+// proof of the mailbox), verifies and adds a card, revokeSessionsOnPasswordReset
+// ends the squatter's sessions, but its keys kept working on the account the
+// owner now pays for. A reset of an unverified account is that takeover
+// moment, so its live keys are revoked with the sessions, in one transaction
+// with their auth_invalidations rows, as deleteUser.beforeDelete revokes them,
+// and each revocation is audited against its key's org. A verified account's
+// keys are left alone: its reset is routine.
+//
+// better-auth passes the user row it read before resetting the password
+// (password.mjs, resetPassword), so emailVerified is the value at reset time.
+export async function revokeKeysAfterUnverifiedReset(
+  user: { id: string; emailVerified?: boolean | null },
+  request?: Request,
+): Promise<number> {
+  if (user.emailVerified) return 0;
+  const revoked = await dbGlobal.transaction(async (tx) => {
+    const rows = await tx.update(apiKeys).set({ revokedAt: new Date() })
+      .where(and(eq(apiKeys.userId, user.id), isNull(apiKeys.revokedAt)))
+      .returning({ id: apiKeys.id, orgId: apiKeys.orgId, prefix: apiKeys.prefix });
+    if (rows.length) await recordAuthInvalidations(tx, rows.map((r) => authCacheKey.apiKey(r.prefix)));
+    return rows;
+  });
+  // After commit, as everywhere else: an evict inside the transaction could be
+  // refilled from the pre-commit row.
+  for (const r of revoked) evict(authCacheKey.apiKey(r.prefix));
+  const ip = request ? clientIp(request.headers) : null;
+  for (const r of revoked) {
+    await auditRaw({
+      orgId: r.orgId, action: 'apikey.revoked', resourceType: 'apikey', resourceId: r.id,
+      actorUserId: user.id, actorType: 'user', status: 'ok', source: 'web', ip,
+      metadata: { reason: 'password_reset_unverified_email' },
+    }, { sync: true });
+  }
+  return revoked.length;
+}
+
+// What a failed sign-in's audit row keeps of the address it named. The row is
+// org-less and never pruned, and the address is whatever the caller sent (up to
+// the 1 MiB body cap, through the 16 KiB audit metadata cap). No address is
+// longer than 320 characters (RFC 5321: 64 + 1 + 255), so a longer one is kept
+// as its length only, and a non-string not at all.
+export const AUDIT_SIGN_IN_EMAIL_MAX = 320;
+export function signInFailedEmailMeta(email: unknown): Record<string, unknown> {
+  if (typeof email !== 'string') return { email: null };
+  return email.length <= AUDIT_SIGN_IN_EMAIL_MAX ? { email } : { email_len: email.length };
+}
+
 export const AUTH_DISABLED_PATHS = ['/verify-password'];
 
 export const auth = betterAuth({
   baseURL: BASE_URL,
   secret: SECRET,
+  // Its messages carry caller-sent URLs (the origin check logs any untrusted
+  // callbackURL verbatim, up to the 1 MiB body cap, newlines included): warn
+  // and error only, scrubbed and clipped, extra arguments dropped (auth/logger.ts).
+  logger: authLogger,
   // POST /verify-password answers "is this the session user's password" with
   // nothing limiting it: an unthrottled password oracle for anyone holding a
   // session or bearer token. Nothing calls it (apps/web, packages, verify), so
@@ -392,6 +495,13 @@ export const auth = betterAuth({
     // password must end the thief's session too.
     resetPasswordTokenExpiresIn: RESET_PASSWORD_TTL_SECONDS,
     revokeSessionsOnPasswordReset: true,
+    // On an account whose address was never verified, the API keys go too
+    // (revokeKeysAfterUnverifiedReset below). Runs after the new password is
+    // committed; a failure answers 500 rather than leave keys live, and the
+    // next reset link repeats it.
+    onPasswordReset: async ({ user }, request) => {
+      await revokeKeysAfterUnverifiedReset(user, request);
+    },
     sendResetPassword: async ({ user, url }) => {
       try {
         const { subject, html, text } = renderResetPasswordEmail({
@@ -536,7 +646,9 @@ export const auth = betterAuth({
         // account. Runs on EVERY new account (email/password AND OAuth
         // first-sign-in). Existing users sign in unaffected: this fires only on
         // user.create, never on session create.
-        before: async (user) => {
+        before: async (user, ctx) => {
+          // Before every return below, the founder's included.
+          user = { ...user, ...userFieldCapsPatch(user, ctx?.path) };
           const email = (user.email ?? '').toLowerCase();
           const list = (v?: string) =>
             (v ?? '').toLowerCase().split(',').map((s) => s.trim()).filter(Boolean);
@@ -592,7 +704,10 @@ export const auth = betterAuth({
               .replace(/[^a-z0-9-]/g, '-').slice(0, 32) || 'user';
             const slug = `${slugBase}-${ulid().slice(-6).toLowerCase()}`;
             const orgId = `org_${ulid()}`;
-            const orgName = user.name ? `${user.name}'s Workspace` : `${slugBase}'s Workspace`;
+            // Clipped to the org name cap (ORG_FIELD_CAPS): this insert skips the
+            // org hooks that enforce it, and an 80-character name plus the suffix
+            // is over it.
+            const orgName = clipChars(user.name ? `${user.name}'s Workspace` : `${slugBase}'s Workspace`, ORG_FIELD_CAPS.name);
             // personal:true is recorded on the ROW, not inferred later. The
             // sidebar used to detect personal orgs by slug shape
             // (`<something>-<6 chars>`), but POST /orgs builds the SAME shape for
@@ -647,6 +762,15 @@ export const auth = betterAuth({
           }
         },
       },
+      // The same name/image caps on every update (/update-user, admin
+      // update-user, an OAuth sign-in that refreshes the profile). A partial
+      // update without either field passes untouched.
+      update: {
+        before: async (data, ctx) => {
+          const patch = userFieldCapsPatch(data, ctx?.path);
+          return Object.keys(patch).length ? { data: { ...data, ...patch } } : undefined;
+        },
+      },
     },
   },
 
@@ -676,7 +800,7 @@ export const auth = betterAuth({
       // NODE_ENV is unset). ctx.request is absent for in-process auth.api.*
       // calls, which are trusted and not counted.
       if (ctx.path === OAUTH_REGISTER_PATH && ctx.request) {
-        const verdict = oauthRegisterAdmit(clientIp(ctx.request.headers));
+        const verdict = oauthRegisterAdmit(rateIpKey(clientIp(ctx.request.headers)));
         if (!verdict.ok) {
           // Braked like every other in-memory refusal (sheddingBrake.ts); the
           // token is already refused, nothing is held.
@@ -727,6 +851,16 @@ export const auth = betterAuth({
           });
         }
       }
+      // A callback URL is a URL, not storage: a social sign-in keeps its
+      // callbackURL, errorCallbackURL and newUserCallbackURL in a verification
+      // row, and each was bounded only by the 1 MiB body cap.
+      const longField = oversizeCallbackField(ctx.body, ctx.query);
+      if (longField) {
+        throw new APIError('BAD_REQUEST', {
+          code: 'CALLBACK_URL_TOO_LONG',
+          message: `${longField} must be at most ${AUTH_CALLBACK_MAX_CHARS} characters`,
+        });
+      }
       // A sandbox preview is never a callback target (M4). The trustedOrigins
       // function cannot see the body these arrive in, and better-auth would
       // otherwise accept them through `https://*.platinum.dev`. Refused before
@@ -756,9 +890,23 @@ export const auth = betterAuth({
       }
     }),
     after: createAuthMiddleware(async (ctx) => {
+      // Last-owner guard for /organization/leave, which offers no hook before
+      // its delete: if two owners left at once and the org has no owner now,
+      // the leaver is put back and the leave answers 409 last_owner, the /v1
+      // text (auth/ownerGuard.ts). Before the credential follow-up, so a
+      // restored member keeps their keys. Thrown at the end of this hook, after
+      // the audit tap below.
+      let lastOwnerRefusal: APIError | null = null;
+      if (ctx.path === '/organization/leave' && !(ctx.context.returned instanceof APIError)) {
+        try {
+          if (await restoreLeaverIfOrphaned(ctx.context.returned)) lastOwnerRefusal = lastOwnerError('leave');
+        } catch (e: any) {
+          console.error(`[bauth] last-owner check after /organization/leave failed: ${e?.message ?? e}`);
+        }
+      }
       // Credential follow-ups for the two routes that offer no organization
       // hook (leave) or no hook at all (ban). See auth/departedMember.ts.
-      if (!(ctx.context.returned instanceof APIError)) {
+      if (!lastOwnerRefusal && !(ctx.context.returned instanceof APIError)) {
         try {
           if (ctx.path === '/organization/leave') {
             const m = ctx.context.returned as any;
@@ -820,7 +968,7 @@ export const auth = betterAuth({
               // land org-less and are visible in the super-admin view only.
               await emit('auth.sign_in_failed', {
                 orgId: null, status: 'denied',
-                metadata: { email: (ctx.body as any)?.email ?? null },
+                metadata: signInFailedEmailMeta((ctx.body as any)?.email),
               });
             } else {
               await emit('auth.sign_in', { metadata: { method: 'password' } });
@@ -975,6 +1123,7 @@ export const auth = betterAuth({
         // The tap must never break an auth flow.
         console.warn('[bauth] audit hook failed:', e?.message);
       }
+      if (lastOwnerRefusal) throw lastOwnerRefusal;
     }),
   },
 
@@ -1124,6 +1273,10 @@ export const auth = betterAuth({
         user?.id,
         session as unknown as Record<string, unknown> | undefined,
       ),
+      // An org-owned client (the reference above) is updated, rotated or
+      // deleted only by that org's owner or admin, not by every member whose
+      // active org matches (auth/oauthClientPrivileges.ts).
+      clientPrivileges: oauthClientPrivileges,
       postLogin: {
         page: `${BASE_URL}/oauth/consent`,
         shouldRedirect: () => false,
@@ -1179,6 +1332,12 @@ export const auth = betterAuth({
       // only opens an invite link whose code matches /^inv_[A-Za-z0-9]+$/, and
       // a better-auth default id (32 random chars, no prefix) never would.
       invitationExpiresIn: INVITE_TTL_MS / 1000,
+      // Accepting (or rejecting) an invitation needs a verified address, as
+      // POST /v1/auth/orgs/invites/accept does: sign-up gives a session before
+      // verification, so the email match alone let whoever held an invite code
+      // register the invited address and take the seat. better-auth's default
+      // for our id scheme is false. Only when this deployment sends mail.
+      requireEmailVerificationOnInvitation: emailEnabled(),
       // metadata.system / .internal / .gpuEnabled / .postpaid carry platform authority
       // (see RESERVED_ORG_METADATA_KEYS above). Refuse them on any user-driven
       // org create/update. Defence in depth: metadata coming through these
@@ -1222,7 +1381,20 @@ export const auth = betterAuth({
         // `resend` returns before it), as on /v1, and /v1 never calls into
         // better-auth (createInvite inserts the row itself), so nothing is
         // charged twice.
+        //
+        // An inviter whose own address is unverified is refused first, as on
+        // /v1 (invites.ts INVITE_EMAIL_UNVERIFIED), so they spend no budget.
         beforeCreateInvitation: async ({ invitation, inviter, organization }: any) => {
+          // Inviting an admin (or an owner) is making one: an owner's call, as
+          // a role change is (beforeUpdateMemberRole) and as /v1 invites are.
+          const invRoles = String(invitation?.role ?? '').split(',').map((r: string) => r.trim());
+          if (invRoles.includes('admin') || invRoles.includes('owner')) await assertActingOwner(String(organization?.id));
+          if (!await inviterEmailVerified(String(inviter?.id ?? ''))) {
+            throw new APIError('FORBIDDEN', {
+              message: INVITE_EMAIL_UNVERIFIED.error,
+              code: INVITE_EMAIL_UNVERIFIED.code,
+            });
+          }
           const sent = takeInviteSend(String(organization?.id), String(inviter?.id), String(invitation?.email ?? ''));
           if (!sent.ok) {
             throw new APIError('TOO_MANY_REQUESTS', {
@@ -1232,12 +1404,37 @@ export const auth = betterAuth({
           }
           return { data: { id: `inv_${ulid()}` } };
         },
+        // Removing an owner: the delete is committed here under the owner row
+        // lock, so two owners removing each other at once cannot leave the org
+        // with none (409 last_owner, the /v1 text). The library's own delete
+        // that follows finds no row (auth/ownerGuard.ts).
+        beforeRemoveMember: async ({ member }: any) => {
+          // Removing an admin is the demotion beforeUpdateMemberRole keeps for
+          // owners; removing yourself is not (that is leaving).
+          const memberRoles = String(member?.role ?? '').split(',').map((r: string) => r.trim());
+          if (memberRoles.includes('admin') && actingUserId() !== String(member.userId)) {
+            await assertActingOwner(String(member.organizationId));
+          }
+          await removeUnderOwnerLock(member);
+        },
         // Revoke the removed member's keys and sessions in this org and tell
         // every process, as DELETE /v1/auth/orgs/members/:userId does
         // (auth/departedMember.ts). /organization/leave has no hook; the after
         // middleware above covers it.
         afterRemoveMember: async ({ member }: any) => {
           await revokeDepartedMember(String(member.organizationId), String(member.userId));
+        },
+        // A role change is an OWNER's to make, as on PATCH /v1/auth/orgs/members/
+        // :userId. better-auth gates it on `member:update`, which its default
+        // `admin` role holds, so an admin could promote members to admin and
+        // demote other admins. A demotion that takes an owner away is written
+        // here under the owner row lock, so two owners demoting each other at
+        // once cannot leave the org with none (auth/ownerGuard.ts). better-auth
+        // passes the member being changed, not the acting user; the acting user
+        // comes from the request's endpoint context.
+        beforeUpdateMemberRole: async ({ member, newRole }: any) => {
+          await assertActingOwner(String(member.organizationId));
+          await changeRoleUnderOwnerLock(member, String(newRole));
         },
         // The cached member row carries the role; drop it everywhere.
         afterUpdateMemberRole: async ({ member }: any) => {

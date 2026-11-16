@@ -8,6 +8,7 @@ import { OpenAPIPage } from '@/components/api-page';
 import { PageActions } from '@/components/page-actions';
 import { Mermaid } from '@/components/mermaid';
 import { ExpandableTable } from '@/components/expandable-table';
+import { ScrollTable } from '@/components/scroll-table';
 import { DocsIndex } from '../index-page';
 import { ApiIndex } from '../api-index';
 import { getPageImage } from '@/lib/og';
@@ -51,6 +52,7 @@ export default async function Page(props: { params: Promise<{ slug?: string[] }>
             Callout,
             Mermaid,
             ExpandableTable,
+            table: ScrollTable,
             Step,
             Steps,
             a: createRelativeLink(source, page),

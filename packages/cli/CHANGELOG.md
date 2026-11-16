@@ -1,17 +1,35 @@
 # @platinum-dev/cli changelog
 
-## Unreleased
+## 0.8.0
+
+### Added
+- `pt browser create|list|get|pause|resume|cdp-url|rm` manages browsers: headless Chromium
+  driven over a CDP URL. `create` and `resume` print the CDP URL, which is a credential;
+  `cdp-url --rotate` invalidates every earlier URL.
+- `pt sandbox events <id>` shows what happened to a sandbox (failed starts, retries, disk
+  pressure), newest first. `--limit` and `--before` page through it.
+- `pt sandbox create --residential-proxy on|<country>` and `pt sandbox network
+  --residential-proxy` send the sandbox's web traffic out through a residential IP;
+  `--residential-bypass` names hosts that are dialed directly.
+- `pt vol du NAME:/folder` shows a folder's size and whether a `sub_path` mount of it fits the
+  folder-mount cap.
+
+### Changed
+- `pt sandbox create` waits on the server instead of polling, and `pt sandbox wait` no longer
+  answers up to 0.75 s late.
+- `pt sandbox get` and `pt sandbox list` show `memory_saved` once a stop reported it.
+- `pt sandbox list -o json` prints the same fields as the table view.
 
 ### Fixed
+- `pt sandbox cp` to a directory (a trailing slash, or an existing directory) writes the file
+  under its own name, as cp(1) does.
+- `pt secret get|update|rotate|rm` take a secret's name as well as its id.
 - `pt sandbox create` and `pt sandbox shell` with no `-t`, in an organization with no ready
   template yet, create from the API's default instead of refusing: the first one builds the
   default template.
 - `pt sandbox wait` on a stopped or archived sandbox fails at once (start it first) instead of
   spinning to `--timeout`, as the SDK's `waitState` does. `--state paused` waits for the `stopped`
   the API reports, and an unknown `--state` is refused with the list of states.
-- `pt box` wake: a `lost` or `failed-provision` box fails at once instead of after 180 s; a box
-  that is stopping, archiving or migrating is waited out and then started, instead of always
-  failing with "still archiving".
 
 ## 0.7.0
 

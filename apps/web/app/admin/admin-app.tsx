@@ -23,7 +23,7 @@ import {
   ChevronRight, Cpu, MemoryStick, HardDrive,
   Gauge, AlertTriangle, AlertCircle, CheckCircle2, Users,
   ShieldOff, SlidersHorizontal, Truck, Search, Sun, Moon, Monitor,
-  Mail, Send, Copy, Plus, RotateCcw, CreditCard, Square, ScrollText,
+  Mail, Send, Copy, Plus, RotateCcw, CreditCard, Square, ScrollText, UserPlus,
 } from 'lucide-react';
 import './cache-statistics.css';
 import { DateTimePicker } from '@/components/date-picker';
@@ -45,6 +45,7 @@ import { PANEL_BACKOFF_MS, tripsPanelBackoff } from './admin-backoff';
 import { ptxpStartInstructions, searchPtxpOrgs, setPtxpOrg } from './ptxp-beta-client';
 import UserAgentsView from './admin-user-agents';
 import CardLinksView from './admin-card-links';
+import GrowthView from './admin-growth';
 
 // Heavy tools are fetched only when their view or dialog is opened.
 const LazyTerminalModal = React.lazy(() => import('./admin-terminal'));
@@ -784,16 +785,16 @@ const Login = ({ hint }) => {
       <div class="w-full max-w-sm border border-zinc-800 bg-[#0a0a0a]">
         <div class="px-4 py-3 border-b border-zinc-800 flex items-center gap-2 text-zinc-100">
           <${PtLogo} />
-          <span class="text-[10px] text-zinc-600 uppercase tracking-wider ml-auto">admin</span>
+          <span class="text-[10px] text-zinc-400 uppercase tracking-wider ml-auto">admin</span>
         </div>
         <div class="p-5">
-          <p class="text-[11px] text-zinc-500 mb-4">Operator panel — staff only.</p>
+          <p class="text-[11px] text-zinc-400 mb-4">Operator panel — staff only.</p>
           <${Btn} variant="primary" size="lg" onClick=${oauthGoogle} className="w-full" disabled=${busy}>
             ${busy ? html`<${Spinner} /><span class="ml-2">redirecting…</span>` : 'continue with Google'}
           <//>
           ${err && html`<p class="text-red-400 text-[11px] mt-3 text-center">${err}</p>`}
         </div>
-        <div class="px-4 py-2 border-t border-zinc-800 text-[10px] text-zinc-600 tracking-wider">${BUILD}</div>
+        <div class="px-4 py-2 border-t border-zinc-800 text-[10px] text-zinc-400 tracking-wider">${BUILD}</div>
       </div>
     </div>`;
 };
@@ -7429,6 +7430,12 @@ const NAV = [
     { id: 'audit',     label: 'audit' },
     { id: 'user-agents', label: 'user agents' },
   ] },
+  // New users, whether they came back, how they got credit, and every campaign
+  // (promotion codes + mailed-card QR links). Tables only (admin-growth.tsx).
+  { id: 'growth',        label: 'growth',        icon: UserPlus, subs: [
+    { id: 'signups',   label: 'signups' },
+    { id: 'campaigns', label: 'campaigns' },
+  ] },
   { id: 'finance',       label: 'finance',       icon: TrendingUp },
   { id: 'settings',      label: 'settings',      icon: SlidersHorizontal, bottom: true, subs: [
     { id: 'runtime',        label: 'runtime config' },
@@ -7577,6 +7584,9 @@ const Shell = ({ token, onLogout, theme, onSetTheme }) => {
         if (activeSub === 'audit')  return html`<${Card} title="audit log"><${AuditView} token=${token} /><//>`;
         if (activeSub === 'user-agents') return html`<${Card} title="user agents · raw client headers"><${UserAgentsView} token=${token} apiJSON=${apiJSON} Pager=${Pager} /><//>`;
         return html`<${Card} title="host commands · all hosts"><${CommandsTab} token=${token} /><//>`;
+      case 'growth':
+        if (activeSub === 'campaigns') return html`<${Card} title="campaigns · promo codes + mailed cards"><${GrowthView} key="campaigns" token=${token} view="campaigns" apiJSON=${apiJSON} /><//>`;
+        return html`<${Card} title="signups · new users, came back, paid or promo"><${GrowthView} key="signups" token=${token} view="signups" apiJSON=${apiJSON} /><//>`;
       case 'metrics':   return html`<${Card} title="metrics · op latency, avg + p99"><${MetricsView} token=${token} /><//>`;
       case 'finance':   return html`<${Card} title="finance · pricing vs competitor + profitability"><${ProfitabilityView} token=${token} /><//>`;
       case 'inference': return html`<${Card} title="inference · every request, by upstream, model and org"><${InferenceAdminView} token=${token} /><//>`;
@@ -7796,10 +7806,14 @@ const App = () => {
   const resolvedTheme = theme === 'light' ? 'light' : theme === 'dark' ? 'dark' : (systemDark ? 'dark' : 'light');
   // Keep the pre-paint boot class (set by the layout script) in sync with the
   // live theme so the body never flashes dark on refresh; removed on unmount.
+  // Only while probing or signed in: the sign-in card is dark-only (bg-[#0a0a0a]),
+  // and html.pt-boot-light flips the zinc ramp under it. On prod a light-scheme
+  // visitor got a white page and the wordmark at #1f1f23 on #0a0a0a (1.2:1).
+  // The dashboard gates the same class the same way (sessionAuthed !== false).
   useEffect(() => {
-    try { document.documentElement.classList.toggle('pt-boot-light', resolvedTheme === 'light'); } catch {}
+    try { document.documentElement.classList.toggle('pt-boot-light', resolvedTheme === 'light' && (validating || authed)); } catch {}
     return () => { try { document.documentElement.classList.remove('pt-boot-light'); } catch {} };
-  }, [resolvedTheme]);
+  }, [resolvedTheme, validating, authed]);
   useEffect(() => {
     (async () => {
       // The auth probe only needs the admin gate's verdict (401 / 403 / 200), so
