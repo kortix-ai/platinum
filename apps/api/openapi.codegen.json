@@ -4717,14 +4717,29 @@
             "application/json": {
               "schema": {
                 "type": "object",
+                "description": "Any of name, sync_mode and durability, in one update (vol/service.ts updateVolume). An empty body is a 400.",
+                "minProperties": 1,
                 "properties": {
                   "name": {
-                    "type": "string"
+                    "type": "string",
+                    "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,62}$"
+                  },
+                  "sync_mode": {
+                    "type": "string",
+                    "enum": [
+                      "drive",
+                      "git"
+                    ]
+                  },
+                  "durability": {
+                    "type": "string",
+                    "enum": [
+                      "async",
+                      "fsync"
+                    ],
+                    "description": "\"fsync\": an acknowledged fsync survives losing the host, on a root disk or an exclusive mount only, from each mount's next start."
                   }
-                },
-                "required": [
-                  "name"
-                ]
+                }
               }
             }
           }
@@ -5804,12 +5819,87 @@
                   "name": {
                     "type": "string"
                   },
-                  "type": {
+                  "parent_id": {
                     "type": "string",
-                    "enum": [
-                      "persistent",
-                      "ephemeral"
-                    ]
+                    "description": "A running sandbox of this organization to create this one under (404 if missing). Set once: a sandbox never moves to another parent. GET /v1/sandboxes/{id}/children lists them."
+                  },
+                  "network": {
+                    "type": "object",
+                    "properties": {
+                      "allow_out": {
+                        "type": "array",
+                        "maxItems": 64,
+                        "items": {
+                          "type": "string",
+                          "maxLength": 300
+                        },
+                        "description": "IP addresses, CIDR blocks, hostnames and `*.` wildcards to allow. A hostname allow needs deny_out [\"0.0.0.0/0\"]."
+                      },
+                      "deny_out": {
+                        "type": "array",
+                        "maxItems": 64,
+                        "items": {
+                          "type": "string",
+                          "maxLength": 300
+                        },
+                        "description": "IP addresses and CIDR blocks to block. \"0.0.0.0/0\" blocks everything allow_out does not name."
+                      },
+                      "rules": {
+                        "type": "object",
+                        "description": "Headers injected into requests to one host, keyed by hostname: {\"api.example.com\": [{\"transform\": {\"headers\": {\"X-Tenant\": \"acme\"}}}]}. At most 8 rules per host.",
+                        "additionalProperties": {
+                          "type": "array",
+                          "maxItems": 8,
+                          "items": {
+                            "type": "object",
+                            "properties": {
+                              "transform": {
+                                "type": "object",
+                                "properties": {
+                                  "headers": {
+                                    "type": "object",
+                                    "additionalProperties": {
+                                      "type": "string"
+                                    }
+                                  }
+                                }
+                              }
+                            }
+                          }
+                        }
+                      },
+                      "residential_proxy": {
+                        "description": "Send web traffic (ports 80 and 443) out through a residential IP: true, or {country, bypass}. Needs bought credits (402 residential_proxy_requires_payment otherwise).",
+                        "oneOf": [
+                          {
+                            "type": "boolean"
+                          },
+                          {
+                            "type": "object",
+                            "additionalProperties": false,
+                            "properties": {
+                              "country": {
+                                "type": "string",
+                                "maxLength": 8
+                              },
+                              "bypass": {
+                                "type": "array",
+                                "maxItems": 32,
+                                "items": {
+                                  "type": "string",
+                                  "maxLength": 300
+                                }
+                              }
+                            }
+                          }
+                        ]
+                      }
+                    },
+                    "description": "Outbound network policy, applied before the sandbox first boots."
+                  },
+                  "allow_internet_access": {
+                    "type": "boolean",
+                    "description": "false blocks every outbound connection: the same as network {\"deny_out\": [\"0.0.0.0/0\"]}."
                   },
                   "region": {
                     "type": "string"
@@ -9050,6 +9140,118 @@
                 }
               }
             }
+          },
+          "401": {
+            "description": "Unauthorized"
+          }
+        }
+      }
+    },
+    "/v1/sandboxes/{id}/network": {
+      "post": {
+        "operationId": "postV1SandboxesIdNetwork",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "allow_out": {
+                    "type": "array",
+                    "maxItems": 64,
+                    "items": {
+                      "type": "string",
+                      "maxLength": 300
+                    },
+                    "description": "IP addresses, CIDR blocks, hostnames and `*.` wildcards to allow. A hostname allow needs deny_out [\"0.0.0.0/0\"]."
+                  },
+                  "deny_out": {
+                    "type": "array",
+                    "maxItems": 64,
+                    "items": {
+                      "type": "string",
+                      "maxLength": 300
+                    },
+                    "description": "IP addresses and CIDR blocks to block. \"0.0.0.0/0\" blocks everything allow_out does not name."
+                  },
+                  "rules": {
+                    "type": "object",
+                    "description": "Headers injected into requests to one host, keyed by hostname: {\"api.example.com\": [{\"transform\": {\"headers\": {\"X-Tenant\": \"acme\"}}}]}. At most 8 rules per host.",
+                    "additionalProperties": {
+                      "type": "array",
+                      "maxItems": 8,
+                      "items": {
+                        "type": "object",
+                        "properties": {
+                          "transform": {
+                            "type": "object",
+                            "properties": {
+                              "headers": {
+                                "type": "object",
+                                "additionalProperties": {
+                                  "type": "string"
+                                }
+                              }
+                            }
+                          }
+                        }
+                      }
+                    }
+                  },
+                  "residential_proxy": {
+                    "description": "Send web traffic (ports 80 and 443) out through a residential IP: true, or {country, bypass}. Needs bought credits (402 residential_proxy_requires_payment otherwise).",
+                    "oneOf": [
+                      {
+                        "type": "boolean"
+                      },
+                      {
+                        "type": "object",
+                        "additionalProperties": false,
+                        "properties": {
+                          "country": {
+                            "type": "string",
+                            "maxLength": 8
+                          },
+                          "bypass": {
+                            "type": "array",
+                            "maxItems": 32,
+                            "items": {
+                              "type": "string",
+                              "maxLength": 300
+                            }
+                          }
+                        }
+                      }
+                    ]
+                  },
+                  "allow_internet_access": {
+                    "type": "boolean",
+                    "description": "false blocks every outbound connection: the same as network {\"deny_out\": [\"0.0.0.0/0\"]}."
+                  }
+                },
+                "description": "Replaces the whole policy: {} clears every rule. The wrapped create form {\"network\": {...}, \"allow_internet_access\": false} is accepted too."
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK"
           },
           "401": {
             "description": "Unauthorized"
