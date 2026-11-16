@@ -133,6 +133,9 @@ export function apiKeysPerOrgMax(): number {
  */
 export const INVITE_ID_SHAPE = /^inv_[A-Za-z0-9]{1,124}$/;
 
+/** A better-auth role string ('admin', or a comma list) names `role`. */
+const hasRole = (roles: unknown, role: string) => String(roles ?? '').split(',').map((r) => r.trim()).includes(role);
+
 export const authRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
 
   // Public — drives the login form's signup gating + OAuth button rendering.
@@ -637,6 +640,12 @@ export const authRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       // evict owners (privilege escalation: admin clears owners to seize the org).
       if (auth.orgRole !== 'owner') return c.json({ error: 'only an owner can remove an owner' }, 403);
     }
+    // Who is an admin is an owner's call, as a role change is (PATCH
+    // /orgs/members/:userId, owner only): an admin removing another admin is
+    // the demotion that route refuses them. Leaving is POST /orgs/leave.
+    if (hasRole(m.role, 'admin') && auth.orgRole !== 'owner' && target !== auth.userId) {
+      return c.json({ error: 'only an owner can remove an admin', code: 'owner_required' }, 403);
+    }
     // Revoke every active user-attributed key for this org in the same
     // transaction that removes membership. authenticate() independently
     // fail-closes on missing membership, covering legacy/orphaned rows and
@@ -923,6 +932,11 @@ export const authRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       email: z.string().email().transform(s => s.toLowerCase().trim()),
       role:  z.enum(['admin', 'member']).default('member'),
     }).parse(await c.req.json());
+    // Inviting someone as an admin is making an admin: an owner's call, as a
+    // role change is. An admin can still invite members.
+    if (body.role === 'admin' && auth.orgRole !== 'owner') {
+      return c.json({ error: 'only an owner can invite an admin', code: 'owner_required' }, 403);
+    }
     // After the body check, so a malformed request is still a 400 for anyone.
     if (!await inviterEmailVerified(auth.userId)) return c.json({ ...INVITE_EMAIL_UNVERIFIED }, 403);
 
@@ -988,6 +1002,11 @@ export const authRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       eq(bauthInvitation.organizationId, auth.orgId),
     )).limit(1);
     if (!inv) return c.json({ error: 'invite not found' }, 404);
+    // Granting admin through an invite, or editing an admin invite, is an
+    // owner's call, as on POST /orgs/members/invite.
+    if ((body.role === 'admin' || hasRole(inv.role, 'admin')) && auth.orgRole !== 'owner') {
+      return c.json({ error: 'only an owner can change an admin invite', code: 'owner_required' }, 403);
+    }
     // Only pending invites are editable. Re-roling an already-ACCEPTED invite
     // would change nothing about the membership it produced, so silently
     // accepting the edit would be a lie; role changes for a member who has

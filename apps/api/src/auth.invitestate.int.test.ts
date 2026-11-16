@@ -124,6 +124,43 @@ describe('an invite code is for the invited address, proven', () => {
   });
 });
 
+describe('who is an admin stays an owner\'s call', () => {
+  // Before: role changes were owner-only, but an admin could remove another admin and invite (or re-role an
+  // invite to) admin, which made and unmade admins without an owner.
+  const req = (auth: Partial<AuthCtx>, method: string, path: string, body?: unknown) => appAs(auth).request(`/v1/auth${path}`, {
+    method, ...(body !== undefined ? { body: JSON.stringify(body), headers: { 'content-type': 'application/json' } } : {}),
+  });
+  const member = async (orgId: string, userId: string, role: string) =>
+    pg`INSERT INTO bauth_member (id, organization_id, user_id, role, created_at) VALUES (${uniq('mem')}, ${orgId}, ${userId}, ${role}, now())`;
+
+  dbTest('an admin cannot remove another admin; an owner can; an admin still removes a member', async () => {
+    const o = await org();
+    const [own, adm, adm2, mem] = [await user(), await user(), await user(), await user()];
+    await member(o, own.id, 'owner'); await member(o, adm.id, 'admin'); await member(o, adm2.id, 'admin'); await member(o, mem.id, 'member');
+    const asAdmin = { orgId: o, userId: adm.id, orgRole: 'admin' } as any;
+    const r = await req(asAdmin, 'DELETE', `/orgs/members/${adm2.id}`);
+    expect(r.status).toBe(403);
+    expect(((await r.json()) as any).code).toBe('owner_required');
+    expect(await memberRows(o, adm2.id)).toBe(1);
+    expect((await req(asAdmin, 'DELETE', `/orgs/members/${mem.id}`)).status).toBe(200);
+    expect((await req({ orgId: o, userId: own.id, orgRole: 'owner' } as any, 'DELETE', `/orgs/members/${adm2.id}`)).status).toBe(200);
+    expect(await memberRows(o, adm2.id)).toBe(0);
+  });
+
+  dbTest('an admin cannot invite an admin or turn an invite into an admin one; an owner can', async () => {
+    const o = await org();
+    const [own, adm] = [await user(), await user()];
+    await member(o, own.id, 'owner'); await member(o, adm.id, 'admin');
+    const asAdmin = { orgId: o, userId: adm.id, orgRole: 'admin' } as any;
+    const r = await req(asAdmin, 'POST', '/orgs/members/invite', { email: `${uniq('new')}@example.test`, role: 'admin' });
+    expect(r.status).toBe(403);
+    expect(((await r.json()) as any).code).toBe('owner_required');
+    const inv = await invite(o, own.id);
+    expect((await req(asAdmin, 'PATCH', `/orgs/invites/${inv}`, { role: 'admin' })).status).toBe(403);
+    expect((await req({ orgId: o, userId: own.id, orgRole: 'owner' } as any, 'PATCH', `/orgs/invites/${inv}`, { role: 'admin' })).status).toBe(200);
+  });
+});
+
 describe('accepting an invite is a guarded transition', () => {
   dbTest('ten concurrent accepts of one invite make ONE member and one success', async () => {
     const o = await org();

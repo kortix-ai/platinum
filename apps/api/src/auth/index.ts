@@ -32,7 +32,7 @@ import { authCacheKey, evict } from '../authCache';
 import { cookieCacheGuard } from './cookieCacheGuard';
 import { invalidateMember, invalidateUserBan, revokeDepartedMember } from './departedMember';
 import {
-  assertActingOwner, changeRoleUnderOwnerLock, lastOwnerError, removeUnderOwnerLock, restoreLeaverIfOrphaned,
+  actingUserId, assertActingOwner, changeRoleUnderOwnerLock, lastOwnerError, removeUnderOwnerLock, restoreLeaverIfOrphaned,
 } from './ownerGuard';
 import { recordAuthInvalidations } from '../authInvalidation';
 import { routeGlobalWrites } from '../db/globalWrites';
@@ -1385,6 +1385,10 @@ export const auth = betterAuth({
         // An inviter whose own address is unverified is refused first, as on
         // /v1 (invites.ts INVITE_EMAIL_UNVERIFIED), so they spend no budget.
         beforeCreateInvitation: async ({ invitation, inviter, organization }: any) => {
+          // Inviting an admin (or an owner) is making one: an owner's call, as
+          // a role change is (beforeUpdateMemberRole) and as /v1 invites are.
+          const invRoles = String(invitation?.role ?? '').split(',').map((r: string) => r.trim());
+          if (invRoles.includes('admin') || invRoles.includes('owner')) await assertActingOwner(String(organization?.id));
           if (!await inviterEmailVerified(String(inviter?.id ?? ''))) {
             throw new APIError('FORBIDDEN', {
               message: INVITE_EMAIL_UNVERIFIED.error,
@@ -1405,6 +1409,12 @@ export const auth = betterAuth({
         // with none (409 last_owner, the /v1 text). The library's own delete
         // that follows finds no row (auth/ownerGuard.ts).
         beforeRemoveMember: async ({ member }: any) => {
+          // Removing an admin is the demotion beforeUpdateMemberRole keeps for
+          // owners; removing yourself is not (that is leaving).
+          const memberRoles = String(member?.role ?? '').split(',').map((r: string) => r.trim());
+          if (memberRoles.includes('admin') && actingUserId() !== String(member.userId)) {
+            await assertActingOwner(String(member.organizationId));
+          }
           await removeUnderOwnerLock(member);
         },
         // Revoke the removed member's keys and sessions in this org and tell
