@@ -2860,6 +2860,24 @@ function mountsWithNamesQuery(ex: Tx, where: any) {
 
 type NamedMountRow = { m: MountRow; name: string; headCommitId: string | null } & MountDurabilityInputs;
 
+/** Live response rows at the completion's guarded UPDATE snapshot. No separate read flight. */
+export function sandboxMountsEventProjection(sandboxId: string): SQL<unknown> {
+  return sql`(SELECT coalesce(json_agg(json_build_object(
+    'm', to_jsonb(cm), 'name', cv.name, 'headCommitId', cv.head_commit_id,
+    'durability', cv.durability, 'syncMode', cv.sync_mode, 'hostVolV', ch.vol_v
+  ) ORDER BY cm.created_at), '[]'::json)
+    FROM volume_mounts cm JOIN volumes cv ON cv.id = cm.volume_id
+    LEFT JOIN hosts ch ON ch.id = cm.host_id
+    WHERE cm.sandbox_id = ${sandboxId} AND cm.unmounted_at IS NULL)`;
+}
+
+/** JSON bypasses drizzle's nested row mapper; use each column's normal decoder. */
+export function sandboxMountsFromEvent(value: unknown): ReturnType<typeof sandboxMounts> {
+  const rows = json<Array<Omit<NamedMountRow, 'm'> & { m: Record<string, unknown> }>>(value);
+  if (!Array.isArray(rows)) return Promise.reject(new Error('invalid committed mounts projection'));
+  return serializeNamedMountRows(rows.map(r => ({ ...r, m: rowFromJson<MountRow>(volumeMounts, r.m) })));
+}
+
 /** The shared live projection's rows, including the usual bounded stale lookup. */
 export async function serializeNamedMountRows(rows: NamedMountRow[]): Promise<Array<ReturnType<typeof serializeMount>>> {
   // The joined read already proves these mounts current at its snapshot (the
