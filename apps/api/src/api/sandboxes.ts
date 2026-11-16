@@ -41,7 +41,7 @@ import { desc, inArray, isNull, ne, or, getTableColumns, is } from 'drizzle-orm'
 import { PgDatabase } from 'drizzle-orm/pg-core';
 import { mintHmacToken, previewTokenSecret } from '../hmac';
 import { previewTokenSignedFor } from '../../../edge/src/previewToken';
-import { execInvm, statFile, listDir, deletePath, mkdir, readFileStream, writeFile, writeFileStream, probeReadinessInvm, WriteTooLargeForTransport, maxWriteFilePayloadBytes, hostHeartbeating, primeReadinessProxy, MAX_RPC_REPLY_BYTES } from '../invmAgent';
+import { execInvm, statFile, listDir, deletePath, mkdir, readFileStream, writeFile, writeFileStream, probeReadinessInvm, WriteTooLargeForTransport, maxWriteFilePayloadBytes, hostHeartbeating, primeReadinessProxy, MAX_RPC_REPLY_BYTES, FileTooLargeToRead } from '../invmAgent';
 import { retryWhileHostAgentRestarts, isConnectionRefused, isConnectionReset, RESTART_RETRY_BUDGET_MS, RESTART_RETRY_DELAY_MS } from '../hostAgentRestartRetry';
 import {
   procStart, procList, procLogs, procStdin, procSignal, procKill, procResize, procWait,
@@ -7693,6 +7693,16 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       releaseAll();
       if (e?.name === 'AbortError') return fileClientGone('download aborted');
       if (e instanceof BodyBudgetExhausted) return bodyBudgetRefused(c, e);
+      // The guest found the file and it is bigger than one download returns:
+      // the caller's request is too large, not the path missing (this was a
+      // 404 not_found). Ranged reads take any file, a window at a time.
+      if (e instanceof FileTooLargeToRead) {
+        return err(c, 413, 'file_too_large',
+          `${path} is ${e.size} bytes, more than the ${e.maxBytes} bytes (${e.maxBytes / (1024 * 1024)} MiB) one download returns. `
+          + `Read it in windows with offset and limit (up to ${MAX_RANGE_READ_BYTES} bytes each; the SDKs' files.readRange), `
+          + 'or copy it out from inside the sandbox with exec.',
+          { size: e.size, max_bytes: e.maxBytes });
+      }
       const retry = fileOpRetryable(c, 'read', path, e);
       if (retry) return retry;
       // A missing FILE and a missing SANDBOX both 404 — clients (the MCP) must be

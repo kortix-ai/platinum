@@ -693,6 +693,22 @@ export async function agentUpgrade(
 // Caps at MAX_BUFFERED_FILE_BYTES — for larger files, callers should add a streaming
 // path (see GAPS.md).
 const MAX_BUFFERED_FILE_BYTES = 256 * 1024 * 1024;
+
+/**
+ * A guest file over the most one read returns (MAX_BUFFERED_FILE_BYTES for a
+ * whole-file GET /files). The guest found the file and said how big it is, so
+ * this is not a missing path: GET /files answered it 404 not_found, "file too
+ * large: 268435457 > 268435456" (docs verification on prod, 2026-11-16). The
+ * route answers 413 file_too_large with both numbers. The message is the text
+ * these sites always threw.
+ */
+export class FileTooLargeToRead extends Error {
+  readonly code = 'file_too_large';
+  constructor(public readonly size: number, public readonly maxBytes: number) {
+    super(`file too large: ${size} > ${maxBytes}`);
+    this.name = 'FileTooLargeToRead';
+  }
+}
 /**
  * `admit`, when given, is asked for the bytes ABOUT to be held in memory once
  * the guest has said how big the file is and before they are read - the
@@ -709,7 +725,7 @@ export async function readFile(sandboxId: string, path: string, timeoutMs = 1200
     const ack = await sess.readJSON<{ ok: boolean; size?: number; mode: number; error?: string }>(MAX_STREAM_RPC_ACK_BYTES);
     if (!ack.ok) throw new Error(ack.error || "read_file failed");
     const size = checkedBodySize(ack.size, 'size');
-    if (size > MAX_BUFFERED_FILE_BYTES) throw new Error(`file too large: ${size} > ${MAX_BUFFERED_FILE_BYTES}`);
+    if (size > MAX_BUFFERED_FILE_BYTES) throw new FileTooLargeToRead(size, MAX_BUFFERED_FILE_BYTES);
     const release = admit ? await admit(size) : undefined;
     try {
       const data = size > 0 ? await sess.readBytes(size) : new Uint8Array(0);
@@ -774,7 +790,7 @@ export async function readProxyReply<A extends { ok: boolean; error?: string }>(
   let size: number;
   try { size = checkedBodySize(bodyBytesOf(ack), 'ack'); }
   catch (e) { reader.cancel(e).catch(() => {}); throw e; }
-  if (size > maxBytes) { reader.cancel().catch(() => {}); throw new Error(`file too large: ${size} > ${maxBytes}`); }
+  if (size > maxBytes) { reader.cancel().catch(() => {}); throw new FileTooLargeToRead(size, maxBytes); }
   let release: (() => void) | undefined;
   if (admit) {
     try { release = await admit(size); } catch (e) { reader.cancel().catch(() => {}); throw e; }
@@ -1016,7 +1032,7 @@ export async function openProxyReplyStream<A extends { ok: boolean; error?: stri
   let size: number;
   try {
     size = checkedBodySize(bodyBytesOf(ack), 'ack');
-    if (size > maxBytes) throw new Error(`file too large: ${size} > ${maxBytes}`);
+    if (size > maxBytes) throw new FileTooLargeToRead(size, maxBytes);
     if (admit) release = onceFn(await admit(Math.min(size, windowBytes)));
   } catch (e) {
     reader.cancel(e).catch(() => {});
@@ -1055,12 +1071,12 @@ type ReadFileAck = { ok: boolean; size?: number; mode?: number; returned?: numbe
 function planRead(ack: ReadFileAck, range?: { offset: number; length: number }) {
   const size = checkedBodySize(ack.size, 'size');
   if (!range) {
-    if (size > MAX_BUFFERED_FILE_BYTES) throw new Error(`file too large: ${size} > ${MAX_BUFFERED_FILE_BYTES}`);
+    if (size > MAX_BUFFERED_FILE_BYTES) throw new FileTooLargeToRead(size, MAX_BUFFERED_FILE_BYTES);
     return { size, sourceBytes: size, skip: 0, returned: size, eof: true };
   }
   const legacy = ack.returned === undefined && ack.eof !== true;
   if (legacy) {
-    if (size > MAX_BUFFERED_FILE_BYTES) throw new Error(`file too large: ${size} > ${MAX_BUFFERED_FILE_BYTES}`);
+    if (size > MAX_BUFFERED_FILE_BYTES) throw new FileTooLargeToRead(size, MAX_BUFFERED_FILE_BYTES);
     const start = Math.min(range.offset, size);
     const returned = Math.max(0, Math.min(range.length, size - start));
     return { size, sourceBytes: size, skip: start, returned, eof: start + returned >= size };
@@ -1220,7 +1236,7 @@ export async function readFileRange(
     // A current guest omits `returned` when it is 0 (`omitempty`) but then sends eof:true.
     if (ack.returned === undefined && ack.eof === true) ack.returned = 0;
     if (ack.returned === undefined) {
-      if (ack.size > MAX_BUFFERED_FILE_BYTES) throw new Error(`file too large: ${ack.size} > ${MAX_BUFFERED_FILE_BYTES}`);
+      if (ack.size > MAX_BUFFERED_FILE_BYTES) throw new FileTooLargeToRead(ack.size, MAX_BUFFERED_FILE_BYTES);
       const release = admit ? await admit(ack.size) : undefined;
       let full: Uint8Array;
       try { full = ack.size > 0 ? await sess.readBytes(ack.size) : new Uint8Array(0); } catch (e) { release?.(); throw e; }

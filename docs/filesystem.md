@@ -157,7 +157,7 @@ curl -N "$PT_API_URL/v1/sandboxes/$ID/files/watch?path=/workspace&interval_ms=10
 | Limit | Value |
 |---|---|
 | Upload (`PUT /files`) | 128 MiB less 4 KiB per request (134,213,632 bytes). A larger body gets `413 payload_too_large` with the limit in `max_bytes`, and nothing is written. |
-| Download (`GET /files`) | 256 MiB per request |
+| Download (`GET /files`) | 256 MiB per request. A larger file gets `413 file_too_large` with its `size` and the limit in `max_bytes`. Read it in ranges with `offset` and `limit` (up to 50 MiB per range). |
 | RPC replies (stat, list, find, grep) | 16 MiB per call. A directory whose listing is larger gets `413 list_too_large`; a larger `find` or `grep` result gets `413 reply_too_large`. |
 
 Every write replaces the whole file. There is no append, so one path cannot be uploaded in chunks. For files past the upload limit, fetch them from inside the sandbox with `wget`/`curl` via [exec](exec.md), or upload them to a [volume](volumes.md) and mount it.

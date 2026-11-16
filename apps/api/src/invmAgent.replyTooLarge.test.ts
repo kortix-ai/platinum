@@ -5,6 +5,8 @@
 // RpcReplyTooLarge (the guest answered, and the answer does not fit), not the
 // plain error that every caller mapped to "the host did not answer, retry"
 // (prod 2026-11-16: GET /files/list of ~80k long names, 503 on every try).
+// The last case is a download over its cap (FileTooLargeToRead), which the
+// files route made 404.
 //
 // ./db/client is mocked for the host lookup; mock.module is process-global, so
 // this lives in its own file (CI runs one file per process).
@@ -104,4 +106,24 @@ test('an exec whose output is over the cap is RpcReplyTooLarge too, so the route
   expect(ops.at(-1)).toBe('exec');
   expect(caught).toBeInstanceOf(agent.RpcReplyTooLarge);
   expect(caught.bytes).toBe(17_825_814);
+});
+
+// A download is not a framed RPC reply, but the same kind of answer: the guest
+// found the file and said how big it is (read_file's ack), and it is over what
+// one GET /files returns. The client's planRead refuses it before reading a
+// payload byte; it threw a plain "file too large", which the route made 404.
+test('a read_file ack over the 256 MiB download cap is FileTooLargeToRead, with both sizes', async () => {
+  answer = (res) => {
+    const ack = Buffer.from(JSON.stringify({ ok: true, size: 256 * MiB + 1, mode: 0o644 }));
+    const hdr = Buffer.alloc(4);
+    hdr.writeUInt32BE(ack.length, 0);
+    res.writeHead(200, { 'content-type': 'application/octet-stream', connection: 'close' });
+    res.end(Buffer.concat([hdr, ack]));
+  };
+  const caught = await agent.readFileStream('sbx_01KZXGKYQDPMXXYCYV8ESH2MCR', '/root/big.bin').then(() => null, (e) => e);
+  expect(ops.at(-1)).toBe('read_file');
+  expect(caught).toBeInstanceOf(agent.FileTooLargeToRead);
+  expect(caught.size).toBe(256 * MiB + 1);
+  expect(caught.maxBytes).toBe(256 * MiB);
+  expect(caught.message).toBe('file too large: 268435457 > 268435456');
 });
