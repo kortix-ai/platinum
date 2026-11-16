@@ -29,5 +29,18 @@ export default defineConfig({
     // become Tabs; **Lead-in:** blockquotes become Callouts. Keeps the source
     // markdown portable (still renders fine as raw .md on the control plane).
     remarkPlugins: [remarkMdxMermaid, remarkCodeTabs, remarkCallouts, remarkMdLinks, remarkExpandableTables],
+    // Code blocks keep Fumadocs' github-light / github-dark themes (its other
+    // defaults stay: the options merge shallowly). Three of their token colours
+    // fail WCAG AA on the docs card: light keywords #d73a49 4.46:1, light
+    // variables/parameters #e36209 3.40:1, dark comments #6a737d 4.00:1 — about
+    // 1,500 spans across the guides (axe on prod, 2026-11-16). Each is swapped
+    // for the colour GitHub's current Primer theme gives the same token.
+    // test/docs-code-contrast.test.ts checks every token colour of both themes.
+    rehypeCodeOptions: {
+      colorReplacements: {
+        'github-light': { '#d73a49': '#cf222e', '#e36209': '#953800' },
+        'github-dark': { '#6a737d': '#8b949e' },
+      },
+    },
   },
 });
