@@ -558,6 +558,29 @@ func TestRestartDoesNotDateARealWriteByTheThaw(t *testing.T) {
 	if age := time.Since(got.UnsavedSince()); age > 5*time.Second {
 		t.Fatalf("the write reads as unsaved for %s", age.Round(time.Second))
 	}
+	settleFirstWriteRecord(got)
+}
+
+// settleFirstWriteRecord waits for the goroutine a write may have fired
+// (noteWrite -> persistFirstWrite) to rewrite state.json in the mount's dir.
+// Returning first raced t.TempDir's RemoveAll: "unlinkat .../m: directory not
+// empty" (go-volfs-trixie, twice on #3440's head; 1 in 60 locally under -race
+// -cpu=1). Once the record matches what that goroutine would write, a pending
+// one writes nothing. If none was fired the record never matches, and nothing
+// can race, so the wait ends without failing.
+func settleFirstWriteRecord(m *Mount) {
+	a := m.ls.Load().active
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		want := a.firstWrite.Load()
+		if a.firstWriteNoise.Load() {
+			want = 0
+		}
+		if firstWriteRecord(m, a.id) == want {
+			return
+		}
+		time.Sleep(2 * time.Millisecond)
+	}
 }
 
 // With no record of the first write, the age is only an upper bound: the

@@ -121,6 +121,19 @@ func TestPTYRelayLeavesALiveSessionAlone(t *testing.T) {
 	clientSide, clientRelay := tcpPair(t)
 	guestRelay, guestSide := tcpPair(t)
 	ended := runRelay(clientRelay, guestRelay)
+	// This test leaves the relay running on purpose, so end it before
+	// withPTYRelayDrain's cleanup (registered first, run last) restores the
+	// global the relay reads as it winds down. The race detector caught that
+	// read racing the restore on #3440's head.
+	t.Cleanup(func() {
+		clientSide.Close()
+		guestSide.Close()
+		select {
+		case <-ended:
+		case <-time.After(5 * time.Second):
+			t.Error("the relay did not end after both sides closed")
+		}
+	})
 
 	time.Sleep(300 * time.Millisecond)
 	if _, err := clientSide.Write([]byte("ls\n")); err != nil {
