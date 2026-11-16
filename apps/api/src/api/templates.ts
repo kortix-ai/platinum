@@ -30,6 +30,7 @@ import { isCrossOrgActor } from './_helpers';
 import { audit } from '../audit';
 import { createHash } from 'node:crypto';
 import { buildPathError } from '../buildPaths';
+import { buildCacheScope } from '../buildCacheScope';
 import { open } from 'node:fs/promises';
 import { requestTemplateMaterialization } from '../templatePrewarm';
 import { GENERAL_POOL } from '../hostPools';
@@ -731,6 +732,8 @@ async function buildInlineTemplate(
       // /from-image). Inline-image builds on POST /v1/sandboxes route through
       // here, so without it they shared the same bypass. 0 = unlimited admins.
       maxSizeMb: auth.role === 'admin' ? 0 : orgTemplateSizeCapMb(auth.orgId),
+      // RUN --mount=type=cache sees only this org's caches (buildCacheScope.ts).
+      cacheScope: buildCacheScope(orgScope),
     },
   });
 
@@ -1233,6 +1236,8 @@ export const templatesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         // Per-org cap enforced on the host against the post-grow size (see
         // /from-image). 0 = unlimited for admins.
         maxSizeMb: auth.role === 'admin' ? 0 : orgTemplateSizeCapMb(auth.orgId),
+        // RUN --mount=type=cache sees only this org's caches (buildCacheScope.ts).
+        cacheScope: buildCacheScope(scope.orgId),
       },
     });
     await audit(c, 'template.build', { resourceType: 'template', resourceId: tplId,
@@ -1371,6 +1376,8 @@ export const templatesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         sizeMb: body.size_mb ?? 0,
         maxSizeMb: auth.role === 'admin' ? 0 : orgTemplateSizeCapMb(auth.orgId),
         rootfsPath: expectedRootfs,
+        // RUN --mount=type=cache sees only this org's caches (buildCacheScope.ts).
+        cacheScope: buildCacheScope(scope.orgId),
       },
     });
     await audit(c, 'template.build', { resourceType: 'template', resourceId: tplId,
@@ -1453,6 +1460,8 @@ export const templatesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         sizeMb: body.size_mb ?? 0,
         maxSizeMb: auth.role === 'admin' ? 0 : orgTemplateSizeCapMb(auth.orgId),
         rootfsPath: expectedRootfs,
+        // RUN --mount=type=cache sees only this org's caches (buildCacheScope.ts).
+        cacheScope: buildCacheScope(scope.orgId),
       },
     });
     await audit(c, 'template.build', { resourceType: 'template', resourceId: tplId,

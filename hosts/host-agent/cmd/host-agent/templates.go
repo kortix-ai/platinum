@@ -376,7 +376,7 @@ func kernelModuleProfileFromSteps(steps []map[string]any) (string, error) {
 	return profile, nil
 }
 
-func buildTemplateFromSpec(templateID, name, baseImage string, steps []map[string]any, entrypoint string, sizeMb, maxSizeMb int, rootfsPath string) (string, error) {
+func buildTemplateFromSpec(templateID, cacheScope, name, baseImage string, steps []map[string]any, entrypoint string, sizeMb, maxSizeMb int, rootfsPath string) (string, error) {
 	if err := ensureGuestModulesForBuild(); err != nil {
 		return err.Error(), err
 	}
@@ -402,7 +402,7 @@ func buildTemplateFromSpec(templateID, name, baseImage string, steps []map[strin
 	if err != nil {
 		return dockerfile, err
 	}
-	return finishSpecBuild(templateID, name, dockerfile, work, entrypoint, kernelModuleProfile, sizeMb, maxSizeMb, rootfsPath)
+	return finishSpecBuild(templateID, cacheScope, name, dockerfile, work, entrypoint, kernelModuleProfile, sizeMb, maxSizeMb, rootfsPath)
 }
 
 // specToDockerfile renders a build spec into a Containerfile, writing any
@@ -564,7 +564,7 @@ func specLineField(step int, field, value string) error {
 
 // finishSpecBuild runs podman against the rendered context and hands the image
 // to template-from-docker.sh.
-func finishSpecBuild(templateID, name, dockerfile, work, entrypoint, kernelModuleProfile string, sizeMb, maxSizeMb int, rootfsPath string) (string, error) {
+func finishSpecBuild(templateID, cacheScope, name, dockerfile, work, entrypoint, kernelModuleProfile string, sizeMb, maxSizeMb int, rootfsPath string) (string, error) {
 	localTag := "aec-build/" + name + ":" + ulidShort()
 	log.Printf("[host-agent] spec-build: podman build -t %s (workdir %s)", localTag, work)
 	// --network=host: a build only needs outbound internet (apt/pip/npm), never an
@@ -577,7 +577,7 @@ func finishSpecBuild(templateID, name, dockerfile, work, entrypoint, kernelModul
 	ensurePodmanShortNames() // short-name FROM must resolve; see registries.go
 	// Rootful, or pt-builder's rootless podman (build_rootless.go).
 	// The Containerfile guard runs here, on the file specToDockerfile wrote.
-	bprefix, bdone, perr := podmanBuildArgv(templateID, work, filepath.Join(work, "Dockerfile"))
+	bprefix, bdone, perr := podmanBuildArgv(templateID, cacheScope, work, filepath.Join(work, "Dockerfile"))
 	if perr != nil {
 		return dockerfile, perr
 	}
@@ -645,7 +645,7 @@ func finishSpecBuild(templateID, name, dockerfile, work, entrypoint, kernelModul
 // This is the build-from-Dockerfile path: the caller (e.g. Kortix) ships a
 // Dockerfile + files (incl. large baked binaries) we can't express as inline
 // steps. Build output is redacted + tail-trimmed like the other build fns.
-func buildTemplateFromContext(ctx context.Context, templateID, name, contextS3Key, dockerfile, entrypoint string, sizeMb, maxSizeMb int, rootfsPath string) (string, error) {
+func buildTemplateFromContext(ctx context.Context, templateID, cacheScope, name, contextS3Key, dockerfile, entrypoint string, sizeMb, maxSizeMb int, rootfsPath string) (string, error) {
 	// Prune the just-built aec-build/* image (+ any other unused images) once the
 	// build finishes — the store must not accumulate (2026-07-07 root-disk-full).
 	// This is the kortix-default base build path. Deferred BEFORE the slot
@@ -723,7 +723,7 @@ func buildTemplateFromContext(ctx context.Context, templateID, name, contextS3Ke
 	ensurePodmanShortNames() // short-name FROM must resolve; see registries.go
 	// Rootful, or pt-builder's rootless podman (build_rootless.go).
 	// The Containerfile guard runs here, on dfPath after heredoc expansion.
-	bprefix, bdone, perr := podmanBuildArgv(templateID, work, dfPath)
+	bprefix, bdone, perr := podmanBuildArgv(templateID, cacheScope, work, dfPath)
 	if perr != nil {
 		return perr.Error(), perr
 	}
@@ -806,7 +806,7 @@ func gitTokenConfigEnv(repo, token string) ([]string, bool) {
 // nixpacks (framework auto-detect → generated Dockerfile). Everything from the
 // podman build onward is identical to from-context. No S3 needed to BUILD (the
 // CAS chunk-upload afterwards still needs S3, same as every other build path).
-func buildTemplateFromGit(ctx context.Context, templateID, name, repo, ref, subdir, dockerfile, token string, sizeMb, maxSizeMb int, rootfsPath string) (string, error) {
+func buildTemplateFromGit(ctx context.Context, templateID, cacheScope, name, repo, ref, subdir, dockerfile, token string, sizeMb, maxSizeMb int, rootfsPath string) (string, error) {
 	// Prune after our own slot release (LIFO) — see buildTemplateFromContext.
 	defer prunePodmanImages()
 	acquireBuildSlot(templateID)
@@ -951,7 +951,7 @@ func buildTemplateFromGit(ctx context.Context, templateID, name, repo, ref, subd
 	ensurePodmanShortNames() // short-name FROM must resolve; see registries.go
 	// Rootful, or pt-builder's rootless podman (build_rootless.go).
 	// The Containerfile guard runs here, on dfPath after heredoc expansion.
-	bprefix, bdone, perr := podmanBuildArgv(templateID, work, dfPath)
+	bprefix, bdone, perr := podmanBuildArgv(templateID, cacheScope, work, dfPath)
 	if perr != nil {
 		return logs, perr
 	}
