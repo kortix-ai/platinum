@@ -753,11 +753,12 @@ export class InlineBuildFailedError extends Error {
 }
 
 /** The reconciler's terminal lines for a build that lost its host or its
- *  command (reconciler.ts appends them at the end of build_logs): our failure,
- *  not the image's. A build that went silent while its host stayed up
- *  ("[reconcile] build produced no output ...") is not one of these: a RUN that
- *  hangs does that. */
-export const RECONCILE_LOST_BUILD = /\n\[reconcile\] build (host|wedged) /;
+ *  command, or that its host never started (reconciler.ts appends them at the
+ *  end of build_logs): our failure, not the image's. A build that went silent
+ *  while its host stayed up ("[reconcile] build produced no output ...") is not
+ *  one of these: a RUN that hangs does that. templates.reconcile-lost-build.test.ts
+ *  holds this to the reconciler's wording. */
+export const RECONCILE_LOST_BUILD = /\n\[reconcile(\] build (host|wedged) |: build delivered but no heartbeat )/;
 
 /** Local-DB poll until template reaches `ready` (true) or `failed` (throws
  *  InlineBuildFailedError). false = the row is gone or the wait ran out. 500ms
