@@ -1,4 +1,4 @@
-# Platinum's celld: upstream plus six patches
+# Platinum's celld: upstream plus seven patches
 
 `pt-celld` runs celld **v0.6.3 plus the patches in this directory**. It is built
 by `build.sh` and published as a release of
@@ -162,6 +162,62 @@ Three things in V8 shaped the code:
   the background), and `malloc_trim` stalled a guest that was at its limit.
   The guard waits for the sweeper instead, and celld collects once more when it
   hands a memory termination back.
+
+## The patch (`0007-disk-reserve.patch`, pt.7): a full disk cannot take the node down
+
+A Worker that filled its node's disk took the node down for good. On a 2 GiB
+Dev cell with a 10 GB disk, on pt.6:
+
+1. At 9.2 GiB of Durable Object values, celld's WAL capture failed with
+   "database or disk is full".
+2. celld aborted (rc 134).
+3. Every restart then failed on the same full disk (rc 1). The supervisor's
+   backoff grew, and the platform still showed the cell running.
+
+Reads, deletes and the application's own recovery could never run again. This
+was reproduced three times; the node never answered again.
+
+The patch caps each database before it is used. Its SQLite `max_page_count` is
+set to the pages it holds plus the filesystem's free space above a reserve,
+re-read at most every 100 ms.
+
+- A write that needs a new page past the cap fails with `SQLITE_FULL`. celld
+  already handles that: a statement error the Worker can catch
+  (`storage.put: database or disk is full`), or a failed-closed actor where
+  SQLite rolled an explicit transaction back.
+- Reads, deletes and writes into pages the database already holds keep
+  working, as at a Cloudflare Durable Object's storage limit.
+- The node keeps room for its WAL, replication segments and log.
+- `CELLD_DISK_RESERVE_MB` sets the reserve (0 turns it off). The default is the
+  larger of 512 MiB and 5% of the filesystem.
+
+Measured with `celld dev` and `CELLD_DISK_RESERVE_MB` set to leave 400 MiB of
+room (the probe Worker writes 512 KiB values into one Durable Object):
+
+| step | result |
+| --- | --- |
+| fill 8 MiB per request | refused at 378.5 MiB, `storage.put: database or disk is full` |
+| at the reserve | ping 200, read ok, small write ok |
+| delete 64 MiB, then write 16 MiB | both ok (freed pages reused) |
+| write past the freed pages | refused again at the same 378.5 MiB |
+
+The log line, once when it starts refusing: `disk reserve reached: a storage
+write that needs more space fails with SQLITE_FULL until space is freed`.
+
+On a real Dev cell (2 GiB RAM, 5 GB disk, the runner built from this spec), the
+same Worker filled one Durable Object 32 MiB a request:
+
+| | pt.6 (10 GB disk, 3 runs) | pt.7 (5 GB disk) |
+| --- | --- | --- |
+| disk fills | WAL capture fails, celld aborts (rc 134), every restart fails (rc 1) | `storage.put: database or disk is full` at 3,507 MiB; log `free_mib=511 reserve_mib=512` |
+| right after | node unreachable | ping, read, small write ok |
+| 60 s later | unreachable, cell shown running | all ok, no restart |
+| delete 1 GiB, write again | unreachable | both ok |
+
+A separate limit remains: a multi-GB write burst into one node with a slow
+bucket can fence the node before the disk fills. Its lease renewal waits
+behind the uploads; on Dev this happened at 5.6 GiB on a 10 GB disk. The node
+restarts, and the data is in the bucket. This patch does not change that.
 
 ## Rebasing onto a new upstream tag
 
