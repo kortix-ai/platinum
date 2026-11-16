@@ -72,6 +72,7 @@ let memberStatus: (orgId: string, userId: string) => Promise<boolean> = async (o
   return !(r.banned && (!r.ban_expires || new Date(r.ban_expires).getTime() > Date.now()));
 };
 export function _setMemberStatusForTests(fn: (orgId: string, userId: string) => Promise<boolean>) { memberStatus = fn; memberLive.clear(); }
+export function _clearMemberCacheForTests() { memberLive.clear(); }
 async function memberIsLive(orgId: string, userId: string): Promise<boolean> {
   const k = `${orgId}:${userId}`;
   const hit = memberLive.get(k);

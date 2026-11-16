@@ -23,10 +23,10 @@ if (S3) {
   process.env.PT_S3_SECRET_KEY = process.env.PT_INT_S3_SECRET_KEY ?? '';
   process.env.PT_S3_REGION = process.env.PT_INT_S3_REGION ?? 'us-east-1';
 }
-const { handleWorkerStorage, _setKeyStatusForTests, _setMemberStatusForTests, _setSpoolHoldForTests, OBJECT_BUFFER_MAX, workerStorageServeOptions } = await import('./api/workerStorage');
+const { handleWorkerStorage, _setKeyStatusForTests, _clearMemberCacheForTests, _setSpoolHoldForTests, OBJECT_BUFFER_MAX, workerStorageServeOptions } = await import('./api/workerStorage');
 const { MAX_REQUEST_BODY_BYTES } = await import('./limits');
 const { _setFileUploadSpoolDirForTests, _setFileUploadSpoolLimitsForTests, _resetFileUploadSpoolForTests, FILE_UPLOAD_SPOOL_DIR } = await import('./fileUploadSpool');
-const { mintWorkerStorageCredential, WORKER_STORAGE_REGION, userIsOrgMember } = await import('./workerStorage');
+const { mintWorkerStorageCredential, WORKER_STORAGE_REGION } = await import('./workerStorage');
 const { s3Cfg, makeClient } = await import('./s3');
 const { patchOrgOverride } = await import('./config');
 const s3Test = S3 ? dbTest : ((name: string, _fn: any) => test.skip(`SKIP: PT_INT_S3_ENDPOINT not set — ${name}`, () => {}));
@@ -87,7 +87,7 @@ s3Test('a credential minted from a dashboard session dies with the membership, n
     const c = mintWorkerStorageCredential({ orgId, worker: 'shop', expiresAt: exp(), apiKeyId: null, userId });
     expect((await call(c, 'GET', '/shop?list-type=2')).status).toBe(200);
     await pg!`DELETE FROM bauth_member WHERE id = ${memberId}`;
-    _setMemberStatusForTests(userIsOrgMember);   // drop the 30 s cache, as waiting it out would
+    _clearMemberCacheForTests();   // drop the 30 s cache, as waiting it out would
     const r = await call(c, 'GET', '/shop?list-type=2');
     expect(r.status).toBe(403);
     expect(await r.text()).toContain('AccessDenied');
