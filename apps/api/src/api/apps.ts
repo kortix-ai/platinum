@@ -34,6 +34,7 @@ import { isUserOverLimit } from '../userSpendLimits';
 import { authenticateRequest, type AuthCtx } from '../auth';
 import { resolveAppsRootSecret } from '../bootSecrets';
 import { FOREIGN_CONTEXT_KEY, buildContextKeyField, isForeignBuildContextKey } from '../buildContextKey';
+import { imageRefZ } from '../imageRef';
 
 // ── source union. image requires a PINNED ref (no :latest etc.); the template
 // build rejects floating tags too, but we surface it as a clean app error. ──
@@ -41,7 +42,7 @@ import { FOREIGN_CONTEXT_KEY, buildContextKeyField, isForeignBuildContextKey } f
 export const SLUG_HOLD_DAYS = 30;
 const FLOATING = new Set(['latest', 'lts', 'stable', 'main', 'master', 'edge', 'rolling']);
 const SourceZ = z.discriminatedUnion('kind', [
-  z.object({ kind: z.literal('image'), image: z.string().min(1).max(256) }),
+  z.object({ kind: z.literal('image'), image: imageRefZ }),
   // A key from /v1/templates/from-build/presign, minted for this org (buildContextKey.ts).
   z.object({ kind: z.literal('source'), context_s3_key: buildContextKeyField(), dockerfile: z.string().min(1).max(256).optional() }),
   // git: clone a PUBLIC repo (private auth is a later phase) + build it. subdir

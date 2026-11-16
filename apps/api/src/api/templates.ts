@@ -46,6 +46,7 @@ import { residencyFor, requestResidency, FAILED_RETRY_MS } from '../templateResi
 import { finiteInt } from './queryInt';
 import { scopeAllows } from '../scopes';
 import { readTextCapped } from '../jsonBodyCap';
+import { imageRefZ } from '../imageRef';
 
 // Per-org limits for customer-built templates. Admins are unbounded.
 // MAX_PER_ORG counts only non-deleted, non-deprecated templates owned by the org.
@@ -1049,7 +1050,7 @@ export const templatesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const body = z.object({
       global:         z.boolean().optional(),   // admin-only global; see resolveTemplateScope
       name:           z.string().min(1).max(64).regex(/^[a-z0-9][a-z0-9._-]*$/, 'lowercase + . _ - only'),
-      image:          z.string().min(1).max(256),
+      image:          imageRefZ,
       entrypoint:     templateCmd.optional(),
       version:        z.string().max(TEMPLATE_VERSION_MAX, `at most ${TEMPLATE_VERSION_MAX} characters`).default('1.0.0'),
       default_cpu:    z.number().int().min(1).max(16).default(1),
@@ -1178,7 +1179,7 @@ export const templatesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       global:         z.boolean().optional(),   // admin-only global; see resolveTemplateScope
       name:           z.string().min(1).max(64).regex(/^[a-z0-9][a-z0-9._-]*$/),
       version:        z.string().max(TEMPLATE_VERSION_MAX, `at most ${TEMPLATE_VERSION_MAX} characters`).default('1.0.0'),
-      base_image:     z.string().min(1).max(256),
+      base_image:     imageRefZ,
       steps:          specSteps.default([]),
       entrypoint:     templateCmd.optional(),
       ready_cmd:      templateCmd.optional(),

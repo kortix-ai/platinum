@@ -188,6 +188,7 @@ import { COLD_FALLBACK_KEY } from '../restoreColdFallback';
 import { specSteps, templateCmd } from './templateSpecSteps';
 import { createPhaseClock } from '../createPhaseClock';
 import { recordCreateTiming } from '../createTimingLog';
+import { imageRefZ } from '../imageRef';
 import {
   START_JOINABLE_STATES as START_JOINABLE, START_TRANSIENT_STATES as START_TRANSIENT,
   transitionSandboxState, type SandboxState,
@@ -204,7 +205,7 @@ import {
 // my Dockerfile-as-code, give me a sandbox" instead of the prior 2-call
 // dance (POST /v1/templates/from-spec → poll → POST /v1/sandboxes).
 const ImageSpecZ = z.object({
-  base_image:      z.string().min(1).max(256),
+  base_image:      imageRefZ,
   steps:           specSteps.default([]),
   // Same 16 KiB bound as the template routes (templateSpecSteps.ts).
   entrypoint:      templateCmd.optional(),
