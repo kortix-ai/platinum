@@ -258,20 +258,30 @@ func TestResidencyByCachestatMatchesMincore(t *testing.T) {
 	pin()
 	fi, _ := f.Stat()
 	exts, data := dataExtents(int(f.Fd()), fi.Size())
-	pin()
-	byCachestat, ok := residentByCachestat(f, exts)
-	if !ok {
-		t.Skip("kernel has no cachestat(2) (Linux < 6.5)")
-	}
-	got := float64(byCachestat) / float64(data)
-	pin()
-	byMincore := residentByMincore(f, exts, data)
 	// What the warm relies on: both see the pinned half (never less), neither
 	// invents a hot image out of a half-resident one, and they agree to within
 	// the cache churn two syscalls apart can show (readahead, other jobs' reclaim).
+	// A measure under the pinned half means the cache dropped pinned pages in
+	// between (CI 2026-11-16: cachestat 0.467, mincore 0.520): pin and measure
+	// again, at most three times. Reading hot fails at once.
 	const floor, tol = 0.49, 0.1
-	if got < floor || byMincore < floor {
-		t.Fatalf("resident: cachestat %.3f, mincore %.3f; want both >= %.2f (the pinned half)", got, byMincore, floor)
+	var got, byMincore float64
+	for try := 1; ; try++ {
+		pin()
+		byCachestat, ok := residentByCachestat(f, exts)
+		if !ok {
+			t.Skip("kernel has no cachestat(2) (Linux < 6.5)")
+		}
+		got = float64(byCachestat) / float64(data)
+		pin()
+		byMincore = residentByMincore(f, exts, data)
+		if got >= floor && byMincore >= floor {
+			break
+		}
+		if try == 3 {
+			t.Fatalf("resident: cachestat %.3f, mincore %.3f; want both >= %.2f (the pinned half)", got, byMincore, floor)
+		}
+		t.Logf("try %d: cachestat %.3f, mincore %.3f under the pinned half; pinning again", try, got, byMincore)
 	}
 	if got >= syncWarmHotFrac || byMincore >= syncWarmHotFrac {
 		t.Fatalf("resident: cachestat %.3f, mincore %.3f; a half-resident image must not read hot (>= %.2f)", got, byMincore, syncWarmHotFrac)
