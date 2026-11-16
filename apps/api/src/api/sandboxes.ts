@@ -1025,6 +1025,27 @@ function clampEcho(clamped: boolean, timeoutMs: number) {
   return clamped ? { timeout_ms: timeoutMs, timeout_ms_clamped: true } : {};
 }
 
+/**
+ * /exec and /run-code when the command's reply is over the 16 MiB RPC frame cap
+ * (invmAgent.ts RpcReplyTooLarge): the command ran, and its stdout + stderr do
+ * not fit in one answer. docs/exec.md says that fails the call, and it still
+ * does, but with a typed 413 a client can act on. It used to be exec's 504
+ * exec_timeout ("timed out", which it had not) and run-code's 502 "exec
+ * failed", and the edge swaps a 502/504 body for its own page: prod 2026-11-16
+ * answered plain-text "error code: 502" and a bodiless 504, nothing an SDK
+ * could surface. Not retryable: asking again runs the command again.
+ */
+function execOutputTooLarge(): { error: string; code: 'output_too_large'; max_bytes: number } {
+  return {
+    error: `the command ran, but its output (stdout and stderr together) is larger than the ${MAX_RPC_REPLY_BYTES / (1024 * 1024)} MiB one call can return, `
+      + 'so it was not returned. Sending the call again runs the command again. Redirect the output to a file '
+      + '(`cmd > /tmp/out.log 2>&1`) and download it with GET /v1/sandboxes/:id/files, or start it as a managed '
+      + 'process (POST /v1/sandboxes/:id/processes) and page through its logs.',
+    code: 'output_too_large',
+    max_bytes: MAX_RPC_REPLY_BYTES,
+  };
+}
+
 // ── managed processes: request bodies ───────────────────────────────────────
 //
 // Same `cmd` union as ExecBody on purpose — a caller moving a command from
@@ -1439,6 +1460,8 @@ const EXEC_RETRY_TRANSPORT = /ECONNREFUSED|ECONNRESET|EPIPE|ENOENT|connection re
 
 /** Exported for tests: the classification is pure, the transport is not. */
 export function isRetryableExecFailure(err: unknown): boolean {
+  // The guest ran the command and answered; the answer was too big to carry.
+  if (isRpcReplyTooLarge(err)) return false;
   const e = err as any;
   const text = `${e?.name ?? ''} ${e?.code ?? ''} ${e?.message ?? (typeof err === 'string' ? err : '')}`;
   if (EXEC_RETRY_NEVER.test(text)) return false;
@@ -1446,9 +1469,10 @@ export function isRetryableExecFailure(err: unknown): boolean {
 }
 
 // Wrap execInvm with one retry, but ONLY for the never-delivered case above.
-// Still returns null (never throws) on failure — every caller turns null into a
-// structured 502, and throwing here would instead surface a 500 AND raise a
-// fresh alert for the very timeouts this change exists to stop duplicating.
+// Still returns null on failure — every caller turns null into a structured
+// 502, and throwing here would instead surface a 500 AND raise a fresh alert
+// for the very timeouts this change exists to stop duplicating. The one
+// exception is at the end of this comment.
 //
 // `deadlineAt` is the request's own deadline (execBudget). When it is given,
 // the retry is a SECOND stage sharing the request's one budget, not a fresh
@@ -1457,9 +1481,15 @@ export function isRetryableExecFailure(err: unknown): boolean {
 // failure plus a full second attempt puts /run-code past the edge on its own.
 // Callers whose deadline is nowhere near the budget (find, grep, touch) pass
 // nothing and keep the original behaviour.
+//
+// The one thing it does throw is a reply over the RPC frame cap
+// (RpcReplyTooLarge): the command ran and its output does not fit, which is
+// neither a lost dial nor a null "exec failed", so the caller says what it is
+// (run-code: execOutputTooLarge; find/grep/replace: apiOnError's 413).
 async function execInvmRetry(sandboxId: string, cmd: string[], timeoutMs: number, deadlineAt?: number): Promise<Awaited<ReturnType<typeof execInvm>> | null> {
   try { return await execInvm(sandboxId, cmd, timeoutMs); }
   catch (err) {
+    if (isRpcReplyTooLarge(err)) throw err;
     if (!isRetryableExecFailure(err)) return null;
     await new Promise(r => setTimeout(r, 250));
     let retryMs = timeoutMs;
@@ -1471,7 +1501,10 @@ async function execInvmRetry(sandboxId: string, cmd: string[], timeoutMs: number
       retryMs = clampExecTimeout(timeoutMs, remaining).timeoutMs;
     }
     try { return await execInvm(sandboxId, cmd, retryMs); }
-    catch { return null; }
+    catch (retryErr) {
+      if (isRpcReplyTooLarge(retryErr)) throw retryErr;
+      return null;
+    }
   }
 }
 
@@ -6880,6 +6913,10 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
         fireForget('audit', audit(auth, 'sandbox.exec', id, c));
         return c.json({ result, error: result.ok ? undefined : result.error, ...clampEcho(clamped, timeoutMs) });
       } catch (e: any) {
+        // The command ran; its output is over the reply cap. Typed 413, never
+        // the 504 below (it did not time out) and never the queue (it would
+        // run the command a second time).
+        if (isRpcReplyTooLarge(e)) return c.json({ ...execOutputTooLarge(), ...clampEcho(clamped, timeoutMs) }, 413);
         // Fall through to the queued path ONLY on a real vsock failure (CH
         // crash, agent restart) — i.e. one where the request provably never
         // reached the guest. A TIMEOUT is the opposite: the command WAS
@@ -10570,7 +10607,12 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     // deadline, so a failed first attempt cannot buy a second full allowance.
     const { timeoutMs, clamped } = clampExecTimeout(body.timeout_ms, remainingMs());
     const t0 = Date.now();
-    const result = await execInvmRetry(sbx.id, cmd, timeoutMs, deadlineAt);
+    let result: Awaited<ReturnType<typeof execInvmRetry>>;
+    try { result = await execInvmRetry(sbx.id, cmd, timeoutMs, deadlineAt); }
+    catch (e) {
+      if (!isRpcReplyTooLarge(e)) throw e;
+      return c.json({ ...execOutputTooLarge(), duration_ms: Date.now() - t0, lang, ...clampEcho(clamped, timeoutMs) }, 413);
+    }
     if (!result) {
       const duration_ms = Date.now() - t0;
       return c.json({

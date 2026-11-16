@@ -95,3 +95,13 @@ test('a reply whose own frame header is over the cap is RpcReplyTooLarge before 
   expect(caught).toBeInstanceOf(agent.RpcReplyTooLarge);
   expect(caught.bytes).toBe(n);
 });
+
+// exec's reply is the same frame: stdout + stderr over 16 MiB (docs/exec.md).
+test('an exec whose output is over the cap is RpcReplyTooLarge too, so the routes can type it', async () => {
+  answer = hostRefusesOversizedFrame(17_825_814);
+  const caught = await agent.execInvm('sbx_01KZXGKYQDPMXXYCYV8ESH2MCR', ['sh', '-c', 'head -c 17M /dev/zero | tr "\\0" a'], 30_000)
+    .then(() => null, (e) => e);
+  expect(ops.at(-1)).toBe('exec');
+  expect(caught).toBeInstanceOf(agent.RpcReplyTooLarge);
+  expect(caught.bytes).toBe(17_825_814);
+});
