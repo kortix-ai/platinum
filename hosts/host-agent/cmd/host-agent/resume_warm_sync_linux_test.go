@@ -77,20 +77,56 @@ func residentOf(t *testing.T, dir string) float64 {
 }
 
 func TestSyncWarmReadsAColdImageAndLeavesItResident(t *testing.T) {
-	dir, data := coldSparseImage(t)
-	read, before, skipped := warmStopSnapMemorySync("sbx_test", dir, 5*time.Second)
-	if skipped != "" {
-		t.Fatalf("warm skipped a cold image: %q", skipped)
+	// What the warm does (it reads exactly the data bytes of a measured-cold
+	// image, no holes) is checked on every try. Whether those pages are still
+	// resident right after also depends on the machine's page cache: a CI runner
+	// read all 24 MiB in 67 ms and measured 15% resident at once (2026-11-16).
+	// A shortfall is tried again on a fresh cold image, at most three times. Then
+	// a plain read of the same extents decides: if it keeps them resident, the
+	// warm is at fault and the test fails; if it doesn't, the machine cannot run
+	// this test and it skips saying so (the sibling hot-image test does the same).
+	var after float64
+	for try := 1; try <= 3; try++ {
+		dir, data := coldSparseImage(t)
+		read, before, skipped := warmStopSnapMemorySync("sbx_test", dir, 5*time.Second)
+		if skipped != "" {
+			t.Fatalf("warm skipped a cold image: %q", skipped)
+		}
+		if before > 0.2 {
+			t.Fatalf("resident before = %.2f, want a cold image", before)
+		}
+		if read != data {
+			t.Fatalf("read %d bytes, want exactly the %d data bytes (holes must not be read)", read, data)
+		}
+		if after = residentOf(t, dir); after >= 0.9 {
+			return
+		}
+		t.Logf("try %d: %.0f%% resident right after the warm read the image; again on a fresh image", try, 100*after)
 	}
-	if before > 0.2 {
-		t.Fatalf("resident before = %.2f, want a cold image", before)
+	dir, _ := coldSparseImage(t)
+	plain := plainReadResident(t, dir)
+	if plain < 0.9 {
+		t.Skipf("the page cache here cannot keep the image resident: %.0f%% after the warm, %.0f%% after a plain read of the same extents", 100*after, 100*plain)
 	}
-	if read != data {
-		t.Fatalf("read %d bytes, want exactly the %d data bytes (holes must not be read)", read, data)
+	t.Fatalf("resident after the warm = %.2f three times, while a plain read of the same extents leaves %.2f resident", after, plain)
+}
+
+// plainReadResident reads the image's three data extents with ordinary reads
+// and returns how much of them is resident right after: the most any warm can
+// leave on this machine.
+func plainReadResident(t *testing.T, dir string) float64 {
+	t.Helper()
+	f, err := os.Open(filepath.Join(dir, "memory-ranges"))
+	if err != nil {
+		t.Fatal(err)
 	}
-	if after := residentOf(t, dir); after < 0.9 {
-		t.Fatalf("resident after the warm = %.2f, want >= 0.9", after)
+	defer f.Close()
+	for _, off := range []int64{0, 64 * mib, 200 * mib} {
+		if _, err := io.Copy(io.Discard, io.NewSectionReader(f, off, 8*mib)); err != nil {
+			t.Fatal(err)
+		}
 	}
+	return residentOf(t, dir)
 }
 
 func TestSyncWarmLeavesColdImageUnchangedWhenMemoryIsTight(t *testing.T) {
