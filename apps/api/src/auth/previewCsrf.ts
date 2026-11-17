@@ -66,6 +66,40 @@ export function isPreviewCsrf(
   return site === 'same-site' || site === 'cross-site';
 }
 
+/** The admin plane: /internal/* (the admin panel's API) and /v1/admin/*. */
+const ADMIN_PLANE = /^\/(?:internal|v1\/admin)(?:\/|$)/;
+
+/**
+ * True when a cookie-authenticated READ of the admin plane comes from a page
+ * that is not first-party: a sandbox preview, an opaque origin, or any
+ * same-site or cross-site page. isPreviewCsrf lets every GET through, because
+ * a read's answer is the page's to see only through CORS; but on the admin
+ * plane the read itself is the harm. A preview page an admin opened during
+ * support could fire `fetch(…/internal/admin/billing/reconcile?hours=2160…,
+ * {mode:'no-cors', credentials:'include'})` sixty times: each one runs the
+ * reconcile aggregates on the shared request pool and pages through Stripe's
+ * list API, which live checkouts share (review 2026-11-16). The admin panel
+ * and the dashboard call the plane same-origin (the platinum.dev rewrite), and
+ * scripts, hosts and cache nodes send a bearer and no cookie: none is refused.
+ */
+export function isAdminCrossSiteRead(
+  method: string,
+  path: string,
+  headers: Headers,
+  env: NodeJS.ProcessEnv = process.env,
+  firstParty: () => readonly string[] = () => firstPartyOrigins(env),
+): boolean {
+  if (!SAFE_METHODS.has(method.toUpperCase())) return false;   // state changes: isPreviewCsrf
+  if (!ADMIN_PLANE.test(path)) return false;
+  if (headers.get('authorization') || !headers.get('cookie')) return false;
+  const origin = headers.get('origin');
+  if (isSandboxPreviewUrl(origin || headers.get('referer'), env)) return true;
+  if (origin?.trim().toLowerCase() === 'null') return true;
+  if (origin && firstParty().includes(origin)) return false;
+  const site = headers.get('sec-fetch-site')?.trim().toLowerCase();
+  return site === 'same-site' || site === 'cross-site';
+}
+
 /**
  * The terminal WebSocket upgrade, cookie-authenticated, from a page that is a
  * sandbox preview or has an opaque origin. A WebSocket is outside CORS and the

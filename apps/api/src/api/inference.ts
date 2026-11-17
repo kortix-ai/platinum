@@ -37,6 +37,8 @@ import { ledgerDedupReady } from '../billingGuard';
 import { recordSettlementRows, shipKeys, type SettlementRow } from '../billingSettlementShip';
 import { creditGateBlockReason, liveFlags, type GateFlags } from '../billingGate';
 import { inferencePaidFor } from '../inferencePaid';
+import { discardUnreadBody } from '../drainBody';
+import { inferenceJsonMaxBytes, readBytesCapped } from '../jsonBodyCap';
 import { namedInferenceAllowed, orgMayUseInferenceModel } from '../config';
 import { noteUpstreamUse } from '../inferenceWarm';
 import { breakerAllows, breakerRecord, breakerRelease, breakerState } from '../inferenceBreaker';
@@ -204,24 +206,16 @@ function meterInBackground(orgId: string, userId: string | null, model: string |
 // org (billing.enforced + allowlist; internal orgs exempt). While enforcement
 // is off, inference is metered (billing_events, inference_requests) and not
 // debited, like sandboxes.
+//
+// Its paid half usually ran already, before the body was read
+// (inferencePaidGate); asked again here it is a cache hit, and it still holds
+// if billing coverage changed while the body was arriving.
 async function inferenceSpendGate(c: any, auth: AuthCtx, priced: boolean): Promise<Response | null> {
   if (auth.role === 'admin') return null;
-  // No database round trip when billing cannot refuse this org (enforcement
-  // off, or the org outside the enforcement allowlist): a deleted or suspended
-  // org was already refused by the /v1 write gate in server.ts.
   const flags: GateFlags = liveFlags();
-  if (!flags.enforced || (Array.isArray(flags.allowlist) && flags.allowlist.length > 0 && !flags.allowlist.includes(auth.orgId))) return null;
-  // Free orgs (never paid cash) are compute-only: their trial and promotion
-  // credit does not buy tokens, priced or not (inferencePaid.ts).
-  let paid: boolean;
-  try { paid = await inferencePaidFor(auth.orgId); }
-  catch { return c.json({ error: 'billing is temporarily unavailable — try again shortly', code: 'billing_unavailable' }, 503); }
-  if (!paid) {
-    return c.json({
-      error: 'inference needs a paid account: trial and promotion credit cover sandboxes only. Add credits by card to use inference.',
-      code: 'payment_required',
-    }, 402);
-  }
+  if (!billingCovers(flags, auth.orgId)) return null;
+  const unpaid = await paidGate(c, auth.orgId);
+  if (unpaid) return unpaid;
   if (!priced) return null;
   const reason = await creditGateBlockReason(auth.orgId, undefined, flags);
   if (reason === 'org_deleted') return c.json({ error: 'this organization has been deleted', code: 'organization_deleted' }, 410);
@@ -230,6 +224,54 @@ async function inferenceSpendGate(c: any, auth: AuthCtx, priced: boolean): Promi
     return c.json({ error: 'insufficient credits — add credits to use inference', code: 'insufficient_credits' }, 402);
   }
   return null;
+}
+
+// No database round trip when billing cannot refuse this org (enforcement
+// off, or the org outside the enforcement allowlist): a deleted or suspended
+// org was already refused by the /v1 write gate in server.ts.
+const billingCovers = (flags: GateFlags, orgId: string) =>
+  flags.enforced && !(Array.isArray(flags.allowlist) && flags.allowlist.length > 0 && !flags.allowlist.includes(orgId));
+
+// Free orgs (never paid cash) are compute-only: their trial and promotion
+// credit does not buy tokens, priced or not (inferencePaid.ts).
+async function paidGate(c: any, orgId: string): Promise<Response | null> {
+  let paid: boolean;
+  try { paid = await inferencePaidFor(orgId); }
+  catch { return c.json({ error: 'billing is temporarily unavailable — try again shortly', code: 'billing_unavailable' }, 503); }
+  if (paid) return null;
+  return c.json({
+    error: 'inference needs a paid account: trial and promotion credit cover sandboxes only. Add credits by card to use inference.',
+    code: 'payment_required',
+  }, 402);
+}
+
+/**
+ * The half of the spend gate that needs no request body, asked BEFORE a body
+ * byte is read: may this org buy tokens at all? It is the org-level answer
+ * (inferencePaid.ts, cached per org: 60 s paid, 15 s not), so the model the
+ * body names cannot change it. Every handler below used to parse the whole
+ * body first (up to Bun's 128 MiB cap, ~3x its size on the CP's one thread)
+ * and only then answer a free org 402. A refused body is read and thrown away
+ * so the answer reaches the client (drainBody.ts), never buffered.
+ *
+ * One consequence of the order: a free org on enforced billing naming a model
+ * it may not see gets the 402 rather than the 404 a paid org gets.
+ */
+async function inferencePaidGate(c: any, auth: AuthCtx): Promise<Response | null> {
+  if (auth.role === 'admin' || !billingCovers(liveFlags(), auth.orgId)) return null;
+  const refused = await paidGate(c, auth.orgId);
+  if (refused) await discardUnreadBody(c.req.raw);
+  return refused;
+}
+
+// The audio upload a transcription may carry. No audio limit existed: the
+// multipart body was parsed whole (up to Bun's 128 MiB) before any gate.
+export const INFERENCE_AUDIO_MAX_BYTES_DEFAULT = 64 * 1024 * 1024;
+
+/** PT_V1_INFERENCE_AUDIO_MAX_BYTES; anything non-numeric or under 1 MiB is the default. */
+export function inferenceAudioMaxBytes(env: NodeJS.ProcessEnv = process.env): number {
+  const n = Number(env.PT_V1_INFERENCE_AUDIO_MAX_BYTES);
+  return Number.isFinite(n) && n >= 1024 * 1024 ? Math.floor(n) : INFERENCE_AUDIO_MAX_BYTES_DEFAULT;
 }
 
 function passHeaders(h: Headers): Headers {
@@ -242,11 +284,13 @@ function passHeaders(h: Headers): Headers {
 // stream_options.include_usage an OpenAI-compatible server sends no token
 // counts at all, so a client that never set it was served unmetered. Returns
 // the body to forward and whether the client asked for usage itself (if not,
-// the usage-only chunk is removed from its stream again).
-function requestStreamUsage(raw: ArrayBuffer | undefined): { body: ArrayBuffer | string | undefined; stripUsage: boolean } {
+// the usage-only chunk is removed from its stream again). `parsed` is the body
+// already parsed by the caller (null: it was not JSON), so it is not parsed twice.
+function requestStreamUsage(raw: Uint8Array | undefined, parsed?: { value: unknown }): { body: Uint8Array | string | undefined; stripUsage: boolean } {
   if (!raw || raw.byteLength === 0) return { body: raw, stripUsage: false };
   let j: any;
-  try { j = JSON.parse(new TextDecoder().decode(raw)); } catch { return { body: raw, stripUsage: false }; }
+  if (parsed) j = parsed.value;
+  else try { j = JSON.parse(new TextDecoder().decode(raw)); } catch { return { body: raw, stripUsage: false }; }
   if (!j || typeof j !== 'object' || Array.isArray(j) || j.stream !== true) return { body: raw, stripUsage: false };
   const opts = j.stream_options;
   if (opts && typeof opts === 'object' && opts.include_usage === true) return { body: raw, stripUsage: false };
@@ -1360,11 +1404,27 @@ async function geminiTranscribe(c: any, auth: AuthCtx, model: Extract<AudioModel
   return { ok: true, value: verbose, attempt: { upstream, outcome: 'served', ms: Date.now() - ta } };
 }
 
+/**
+ * A transcription's multipart body, read capped (inferenceAudioMaxBytes) and
+ * only after the paid gate: a declared Content-Length over the cap is refused
+ * before a byte is buffered, a chunked one once it passes it (413
+ * payload_too_large, via apiOnError). Its own function so the raw bytes are
+ * garbage once the form is parsed.
+ */
+async function transcriptionForm(c: any, auth: AuthCtx): Promise<FormData | Response> {
+  const refused = await inferencePaidGate(c, auth);
+  if (refused) return refused;
+  const bytes = await readBytesCapped(c.req.raw, inferenceAudioMaxBytes());
+  // `any`: Bun's Response.formData() is typed with undici's FormData, not the global one.
+  const parsed: any = new Response(bytes, { headers: { 'content-type': c.req.header('content-type') ?? '' } });
+  try { return (await parsed.formData()) as FormData; }
+  catch { return c.json(badAudioRequest('expected a multipart/form-data body with `file` and `model`'), 400); }
+}
+
 async function transcription(c: any): Promise<Response> {
   const auth = c.get('auth') as AuthCtx;
-  let form: FormData;
-  try { form = await c.req.raw.formData(); }
-  catch { return c.json(badAudioRequest('expected a multipart/form-data body with `file` and `model`'), 400); }
+  const form = await transcriptionForm(c, auth);
+  if (form instanceof Response) return form;
   const admitted = await admitAudio(c, auth, form.get('model'), 'transcription');
   if (admitted instanceof Response) return admitted;
   const { model, access, fallback } = admitted;
@@ -1565,8 +1625,11 @@ async function geminiSpeech(c: any, auth: AuthCtx, model: Extract<AudioModel, { 
 
 async function speech(c: any): Promise<Response> {
   const auth = c.get('auth') as AuthCtx;
+  const refused = await inferencePaidGate(c, auth);
+  if (refused) return refused;
+  const text = new TextDecoder().decode(await readBytesCapped(c.req.raw, inferenceJsonMaxBytes()));
   let body: Record<string, any>;
-  try { body = await c.req.json(); } catch { return c.json(badAudioRequest('expected a JSON body'), 400); }
+  try { body = JSON.parse(text); } catch { return c.json(badAudioRequest('expected a JSON body'), 400); }
   const admitted = await admitAudio(c, auth, body?.model, 'speech');
   if (admitted instanceof Response) return admitted;
   const { model, access, fallback } = admitted;
@@ -1676,13 +1739,29 @@ export const inferenceRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
   .get('/audio/voices', (c) => voices(c))
   .all('/*', async (c) => {
     const auth = c.get('auth');
-    if (c.req.method === 'POST' && c.req.path.endsWith('/chat/completions')) {
-      const tEntry = performance.now();
+    const method = c.req.method;
+    const tEntry = performance.now();
+    // The body, read ONCE: after the paid gate, capped (inferenceJsonMaxBytes:
+    // 413 payload_too_large past it, via apiOnError), and handed on as bytes to
+    // both the named-model parse and the passthrough. It used to be cloned,
+    // parsed whole and then read again for the passthrough, uncapped, before
+    // any gate: up to 128 MiB, three times over, from an org about to get a 402.
+    let raw: Uint8Array | undefined;
+    let parsedBody: { value: unknown } | undefined;
+    let paidMs = 0;
+    if (method !== 'GET' && method !== 'HEAD') {
+      const refused = await inferencePaidGate(c, auth);
+      if (refused) return refused;
+      paidMs = performance.now() - tEntry;
+      raw = await readBytesCapped(c.req.raw, inferenceJsonMaxBytes());
+    }
+    if (method === 'POST' && c.req.path.endsWith('/chat/completions')) {
       const phases: Phases = { middleware: round1(tEntry - ((c as any).get('reqStart') ?? tEntry)) };
       let parsed: any = null;
-      try { parsed = await c.req.raw.clone().json(); } catch { /* not JSON: the box answers it */ }
-      phases.parse = round1(performance.now() - tEntry);
-      const tGate = performance.now();
+      try { parsed = JSON.parse(new TextDecoder().decode(raw)); } catch { /* not JSON: the box answers it */ }
+      parsedBody = { value: parsed };
+      phases.parse = round1(performance.now() - tEntry - paidMs);
+      const tGate = performance.now() - paidMs;
       const model = inferenceModel(parsed?.model);
       if (model && auth.role !== 'admin' && !orgMayUseInferenceModel(auth.orgId, model)) {
         return c.json(modelNotFound(model.id), 404);
@@ -1711,14 +1790,12 @@ export const inferenceRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     for (const [k, v] of c.req.raw.headers) if (!STRIP_REQ.has(k.toLowerCase())) headers.set(k, v);
     if (upstreamToken()) headers.set('authorization', `Bearer ${upstreamToken()}`);
 
-    const method = c.req.method;
     if (method !== 'GET' && method !== 'HEAD') {
       const blocked = await inferenceSpendGate(c, auth,
         price(K.INPUT_TOKENS_PRICE) > 0 || price(K.OUTPUT_TOKENS_PRICE) > 0);
       if (blocked) return blocked;
     }
-    const { body, stripUsage } = requestStreamUsage(
-      method === 'GET' || method === 'HEAD' ? undefined : await c.req.raw.arrayBuffer());
+    const { body, stripUsage } = requestStreamUsage(raw, parsedBody);
 
     // The box must answer with headers in 30 s; a dead box used to hold the
     // caller's request open forever. The timer stops once headers arrive.

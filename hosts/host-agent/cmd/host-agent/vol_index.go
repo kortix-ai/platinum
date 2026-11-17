@@ -121,6 +121,9 @@ func (v volScratchIO) WriteAt(p []byte, off int64) (int, error) {
 // the delta did: a commit that runs out its deadline shows which stage spent
 // it.
 func volLogIndexStages(r vold.IndexReq, base *volimg.Index, diff, build time.Duration, st volimg.DeltaStats, err error) {
+	if !volIndexStagesWorthLogging(base != nil, diff, build, st, err) {
+		return
+	}
 	stage := "delta"
 	if base == nil {
 		stage = "full"
@@ -142,6 +145,13 @@ func volLogIndexStages(r vold.IndexReq, base *volimg.Index, diff, build time.Dur
 	log.Printf("[vold] index %s/%s: %s %s (candidates=%d full_rescan=%t%s rescanned_dirs=%d dirent_blocks=%d changed=%d deleted=%d) build %s err=%v",
 		r.VolumeID, r.CommitID, stage, diff.Round(time.Millisecond), st.CandidateInodes, st.FullRescan, volRescanWhy(st)+full, st.RescannedDirs, st.DirentBlocks,
 		st.ChangedPaths, st.DeletedPaths, build.Round(time.Millisecond), err)
+}
+
+// volIndexStagesWorthLogging: the stage line is for an index that spent
+// time or did something other than a plain delta. A routine delta (32 ms on
+// prod, one per commit) is already the commit line's index= field.
+func volIndexStagesWorthLogging(hasBase bool, diff, build time.Duration, st volimg.DeltaStats, err error) bool {
+	return err != nil || !hasBase || st.FullRescan || st.DataUnmapped || st.DataBlocks > 0 || diff+build >= 500*time.Millisecond
 }
 
 // volRescanWhy is the full_rescan reason for the stage line.

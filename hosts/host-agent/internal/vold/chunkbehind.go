@@ -710,7 +710,60 @@ func behindStuckWait(round int) time.Duration {
 	return min(w, behindStuckMax)
 }
 
+// A behind job is printed on its own line only when it says something the
+// commit's line does not: a store of behindLogSlow or more, a job that ended
+// behindLogLate or more after the ack, blocks stored whole, chunks waited on,
+// or a note. On prod a routine one stores in 70-300 ms, 11 a minute on a busy
+// host; those go into one line a minute (behindRoll), which keeps the bytes a
+// host uploads in its journal.
+const (
+	behindLogSlow = time.Second
+	behindLogLate = 5 * time.Second
+)
+
+func behindWorthLogging(res ChunkedResult, stored, sinceAck time.Duration, note string) bool {
+	return note != "" || res.RawBlocks > 0 || res.WaitedChunks > 0 || stored >= behindLogSlow || sinceAck >= behindLogLate
+}
+
+// behindRoll sums routine behind jobs; add hands back the line once a
+// minute has passed since the first job it holds.
+type behindRoll struct {
+	mu                         sync.Mutex
+	since                      time.Time
+	jobs, blocks, recipes, chs int
+	newBytes, uploaded         int64
+	slowest                    time.Duration
+}
+
+func (r *behindRoll) add(blocks int, res ChunkedResult, stored time.Duration, now time.Time) string {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.since.IsZero() {
+		r.since = now
+	}
+	r.jobs++
+	r.blocks += blocks
+	r.recipes += res.Recipes
+	r.chs += res.NewChunks
+	r.newBytes += res.NewBytes
+	r.uploaded += res.UploadedBytes
+	r.slowest = max(r.slowest, stored)
+	if now.Sub(r.since) < time.Minute {
+		return ""
+	}
+	line := fmt.Sprintf("[vold] behind %s: %d routine jobs, blocks=%d recipes=%d new=%d (%d B) uploaded=%d B, slowest stored in %s",
+		now.Sub(r.since).Round(time.Second), r.jobs, r.blocks, r.recipes, r.chs, r.newBytes, r.uploaded, r.slowest.Round(time.Millisecond))
+	r.since, r.jobs, r.blocks, r.recipes, r.chs, r.newBytes, r.uploaded, r.slowest = time.Time{}, 0, 0, 0, 0, 0, 0, 0
+	return line
+}
+
 func (d *Daemon) logBehind(j *behindJob, res ChunkedResult, t0 time.Time, note string) {
+	if stored := time.Since(t0); !behindWorthLogging(res, stored, time.Since(j.QueuedAt), note) {
+		if line := d.routineBehind.add(len(j.Blocks), res, stored, time.Now()); line != "" {
+			log.Print(line)
+		}
+		return
+	}
 	log.Printf("[vold] %s commit %s behind: blocks=%d recipes=%d (seeded %d) whole=%d packs=%d new=%d (%d B) dedup=%d waited=%d uploaded=%d B plan=%dms wait=%dms stored in %s, %s after the ack%s",
 		j.MountID, j.Ref.CommitID, len(j.Blocks), res.Recipes, res.Prepared, res.RawBlocks, res.Packs, res.NewChunks, res.NewBytes, res.DedupChunks, res.WaitedChunks,
 		res.UploadedBytes, res.PlanMs, res.WaitMs, time.Since(t0).Round(time.Millisecond), time.Since(j.QueuedAt).Round(time.Millisecond), note)

@@ -23,6 +23,8 @@ beforeAll(async () => {
   // A real id: a preview host's id must be a ULID (sandboxProxy isSandboxShortId),
   // and the factory's default `sbx_test_…` is not one.
   sbxId = await makeSandbox(pg, { orgId, templateId }, { state: 'stopped', id: `sbx_${ulid()}` });
+  // A certificate is only for a port the sandbox exposes (sandboxProxy tlsPortServable).
+  await pg`UPDATE sandboxes SET exposed_ports = ${pg.json([8080, 3000])} WHERE id = ${sbxId}`;
 });
 afterAll(async () => {
   if (!pg) return;
@@ -37,6 +39,12 @@ dbTest('a preview hostname of an existing sandbox is allowed, with or without th
   expect(await ask(`8080-${short}.eu-west.sbx-test.example`)).toBe(200);
   expect(await ask(`3000-${short}.sbx-test.example`)).toBe(200);
   expect(await ask(`8080-${short.toUpperCase()}.us-east.sbx-test.example`)).toBe(200);
+});
+
+dbTest('a port the sandbox does not expose is refused', async () => {
+  const short = sbxId.replace(/^sbx_/, '').toLowerCase();
+  expect(await ask(`8081-${short}.eu-west.sbx-test.example`)).toBe(403);
+  expect(await ask(`1-${short}.sbx-test.example`)).toBe(403);
 });
 
 dbTest('a hostname of a sandbox that does not exist is refused', async () => {
