@@ -99,6 +99,7 @@ const SUMMARIES: Record<string, string> = {
   'GET /v1/sandboxes/{id}/files/watch':    'Watch a directory for changes (SSE)',
   'GET /v1/audit':                         'Org audit log (owner/admin; filters + pagination)',
   'GET /v1/referrals':                     'Your referral code, links, terms, stats, referred accounts and payouts (session only)',
+  'POST /v1/referrals/payouts':            'Request a payout of your whole available referral balance (PayPal, bank or credits)',
   'POST /v1/referrals/hit':                'Count one landing on a referral link (public)',
 };
 

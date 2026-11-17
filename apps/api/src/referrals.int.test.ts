@@ -14,7 +14,10 @@
 //              the cap (and a refund freeing headroom), replay-safe, same card and
 //              same customer rejected for review, the reconcile sweep
 //   hold       pending until hold_days, then available
-//   authz      a user reads only their own; an API key cannot read a page
+//   payouts    minimum, one open request, a concurrent double request, credits
+//              instant and idempotent, the team and user emails
+//   admin      paid / rejected / decided once, platform admin only, audited
+//   authz      a user reads only their own; an API key cannot read or pay out
 //
 // Mocking note: mock.module is process-global. Run PER FILE:
 //   bun test src/referrals.int.test.ts
@@ -89,6 +92,7 @@ beforeAll(async () => {
   const { auth } = await import('./auth/index');
   const { authenticateRequest } = await import('./auth');
   const { referralsRoute, referralsPublicRoute } = await import('./api/referrals');
+  const { referralsAdminRoute } = await import('./api/referralsAdmin');
   const app = new Hono<{ Variables: { auth: any } }>();
   const authn = async (c: any, next: any) => {
     const a = await authenticateRequest(c.req.header('authorization'), c.req.header('cookie'), c.req.raw);
@@ -99,6 +103,8 @@ beforeAll(async () => {
   app.route('/v1/referrals', referralsPublicRoute);   // before the auth middleware, as in server.ts
   app.use('/v1/*', authn);
   app.route('/v1/referrals', referralsRoute);
+  app.use('/internal/*', authn);
+  app.route('/internal/admin/referral-payouts', referralsAdminRoute);
   app.onError((e, c) => c.json({ error: String(e?.message ?? e) }, 500));
   server = late.serve((req) => (new URL(req.url).pathname.startsWith('/api/auth') ? auth.handler(req) : app.fetch(req)));
 });
@@ -495,25 +501,205 @@ describe('the hold', () => {
   });
 });
 
+// ── payouts ───────────────────────────────────────────────────────────────
+
+/** A referrer whose `cents` of referred purchases are already available. */
+async function funded(tag: string, cents: number) {
+  const x = await pair(tag);
+  await purchase(x.b.orgId, cents);
+  await settle(() => earnings(x.b.orgId), (r) => r.length > 0);
+  await pg`UPDATE referral_earnings SET hold_from = now() - interval '40 days' WHERE referred_org_id = ${x.b.orgId}`;
+  return x;
+}
+
+describe('payouts', () => {
+  dbTest('under the minimum is refused with the amounts; the screen says it cannot request', async () => {
+    const { a } = await funded('min', 10_000);   // $10 available, minimum $25
+    const s = await api('GET', '/v1/referrals', a);
+    expect(s.j.stats.available_micros).toBe(10_000_000);
+    expect(s.j.can_request).toBe(false);
+    const r = await api('POST', '/v1/referrals/payouts', a, { method: 'paypal', email: 'pay@example.com' });
+    expect(r.status).toBe(400);
+    expect(r.j).toMatchObject({ code: 'below_minimum', available_micros: 10_000_000, min_micros: 25_000_000 });
+  });
+
+  dbTest('PayPal: one open request; the team and the user are emailed with the breakdown and the admin link', async () => {
+    const { a } = await funded('paypal', 30_000);   // $300 paid: $30 available
+    mails.length = 0;
+    const r = await api('POST', '/v1/referrals/payouts', a, { method: 'paypal', email: 'pay@example.com', amount_micros: 999_000_000 });
+    expect(r.status).toBe(201);
+    expect(r.j.payout).toMatchObject({ method: 'paypal', state: 'requested', amount_micros: 30_000_000, payout_email: 'pay@example.com' });
+    const again = await api('POST', '/v1/referrals/payouts', a, { method: 'bank', email: 'pay@example.com' });
+    expect(again.status).toBe(409);
+    expect(again.j.code).toBe('payout_open');
+    await settle(async () => mails.length, (n) => n >= 2);
+    const team = mails.find((m) => m.to === 'team@platinum.test');
+    expect(team.subject).toContain('$30.00');
+    expect(team.text).toContain('pay@example.com');
+    expect(team.text).toContain('PayPal');
+    expect(team.text).toContain('commission');
+    expect(team.text).toContain('/_admin#orgs/referral-payouts');
+    expect(mails.find((m) => m.to === a.email).subject).toContain('$30.00');
+    const s = await api('GET', '/v1/referrals', a);
+    expect(s.j.stats).toMatchObject({ available_micros: 0, in_payout_micros: 30_000_000 });
+    expect(s.j.open_payout_id).toBe(r.j.payout.id);
+    const [aud] = await pg`SELECT status, metadata FROM audit_events WHERE action = 'referral.payout_requested' AND resource_id = ${r.j.payout.id}`;
+    expect(aud).toMatchObject({ status: 'ok' });
+  });
+
+  dbTest('the notify address follows referrals.payout_notify_email when set', async () => {
+    await setCfg(C.K.REFERRAL_PAYOUT_NOTIFY_EMAIL, 'payouts@platinum.test');
+    try {
+      expect(R.payoutNotifyEmail()).toBe('payouts@platinum.test');
+    } finally { await resetCfg(C.K.REFERRAL_PAYOUT_NOTIFY_EMAIL); }
+    expect(R.payoutNotifyEmail()).toBe('team@platinum.test');
+  });
+
+  dbTest('two concurrent requests spend the balance once', async () => {
+    const { a } = await funded('race', 40_000);   // $400 paid: $40 available
+    const rs = await Promise.all([
+      api('POST', '/v1/referrals/payouts', a, { method: 'paypal', email: 'pay@example.com' }),
+      api('POST', '/v1/referrals/payouts', a, { method: 'bank', email: 'pay@example.com' }),
+      api('POST', '/v1/referrals/payouts', a, { method: 'credits', org_id: a.orgId }),
+    ]);
+    expect(rs.filter((r) => r.status === 201).length).toBe(1);
+    expect(rs.filter((r) => r.status === 409 || r.status === 400).length).toBe(2);
+    const ps = await pg`SELECT amount_micros FROM referral_payouts WHERE user_id = ${a.userId}`;
+    expect(ps.length).toBe(1);
+    expect(Number(ps[0].amount_micros)).toBe(40_000_000);
+    const [sum] = await pg`SELECT COALESCE(SUM(amount_micros), 0)::bigint AS s FROM referral_earnings WHERE referrer_user_id = ${a.userId} AND state IN ('in_payout', 'paid')`;
+    expect(Number(sum.s)).toBe(40_000_000);
+  });
+
+  dbTest('credits: instant, a "Referral credit" grant to the chosen org, idempotent on its key, never twice', async () => {
+    const { a } = await funded('credits', 30_000);
+    const key = uid('idem').replace(/[^A-Za-z0-9_-]/g, '');
+    const r = await api('POST', '/v1/referrals/payouts', a, { method: 'credits', org_id: a.orgId, idempotency_key: key });
+    expect(r.status).toBe(201);
+    expect(r.j.payout).toMatchObject({ method: 'credits', state: 'paid', amount_micros: 30_000_000, target_org_id: a.orgId });
+    const led = await pg`SELECT type, description, amount_micros, cash_delta_cents, idempotency_key FROM credit_ledger
+                          WHERE org_id = ${a.orgId} AND description = 'Referral credit'`;
+    expect(led.length).toBe(1);
+    expect(led[0]).toMatchObject({ type: 'grant', cash_delta_cents: null, idempotency_key: `referral-payout:${r.j.payout.id}` });
+    expect(Number(led[0].amount_micros)).toBe(30_000_000);
+    const replay = await api('POST', '/v1/referrals/payouts', a, { method: 'credits', org_id: a.orgId, idempotency_key: key });
+    expect(replay.status).toBe(200);
+    expect(replay.j).toMatchObject({ replay: true, payout: { id: r.j.payout.id } });
+    const second = await api('POST', '/v1/referrals/payouts', a, { method: 'credits', org_id: a.orgId });
+    expect(second.status).toBe(400);
+    expect(second.j.code).toBe('nothing_available');
+    expect((await pg`SELECT count(*)::int AS n FROM credit_ledger WHERE org_id = ${a.orgId} AND description = 'Referral credit'`)[0].n).toBe(1);
+    const s = await api('GET', '/v1/referrals', a);
+    expect(s.j.stats).toMatchObject({ available_micros: 0, paid_micros: 30_000_000 });
+    // a referral credit is not cash: it earns no one a commission
+    await R.accrueReferralEarnings(a.orgId);
+    expect((await pg`SELECT count(*)::int AS n FROM referral_earnings WHERE referred_org_id = ${a.orgId}`)[0].n).toBe(0);
+  });
+
+  dbTest('credits go only to an org the user belongs to; a body amount is ignored', async () => {
+    const { a } = await funded('credorg', 30_000);
+    const other = await signUp(mail('credorg-other'));
+    const r = await api('POST', '/v1/referrals/payouts', a, { method: 'credits', org_id: other.orgId });
+    expect(r.status).toBe(400);
+    expect(r.j.code).toBe('invalid_org');
+    const bad = await api('POST', '/v1/referrals/payouts', a, { method: 'paypal' });
+    expect(bad.status).toBe(400);
+  });
+});
+
+// ── admin ─────────────────────────────────────────────────────────────────
+
+describe('admin', () => {
+  let admin: Session;
+  const adminSession = async () => {
+    if (admin) return admin;
+    const s = await signUp(mail('admin'));
+    await pg`UPDATE bauth_user SET role = 'admin' WHERE id = ${s.userId}`;
+    admin = s;
+    return s;
+  };
+
+  dbTest('paid: earnings move to paid, the reference is kept, audited; a second decision is refused', async () => {
+    const { a } = await funded('adminpaid', 30_000);
+    const req = await api('POST', '/v1/referrals/payouts', a, { method: 'bank', email: 'bank@example.com' });
+    const id = req.j.payout.id;
+    const ad = await adminSession();
+    const list = await api('GET', '/internal/admin/referral-payouts?state=requested', ad);
+    expect(list.status).toBe(200);
+    expect(list.j.payouts.find((p: any) => p.id === id)).toMatchObject({ user_email: a.email, method: 'bank', earnings: 1 });
+    expect(list.j.totals.length).toBeGreaterThan(0);
+    const one = await api('GET', `/internal/admin/referral-payouts/${id}`, ad);
+    expect(one.j.earnings[0]).toMatchObject({ kind: 'commission', state: 'in_payout', amount_micros: 30_000_000 });
+    const paid = await api('POST', `/internal/admin/referral-payouts/${id}/paid`, ad, { reference: 'wire 2026-11-17 #42' });
+    expect(paid.status).toBe(200);
+    expect(paid.j.payout).toMatchObject({ state: 'paid', reference: 'wire 2026-11-17 #42' });
+    expect((await pg`SELECT state FROM referral_earnings WHERE payout_id = ${id}`).map((r: any) => r.state)).toEqual(['paid']);
+    const [aud] = await pg`SELECT actor_user_id, metadata FROM audit_events WHERE action = 'referral.payout_paid' AND resource_id = ${id}`;
+    expect(aud.actor_user_id).toBe(ad.userId);
+    expect(aud.metadata.reference).toBe('wire 2026-11-17 #42');
+    const twice = await api('POST', `/internal/admin/referral-payouts/${id}/reject`, ad, { reason: 'late' });
+    expect(twice.status).toBe(409);
+    expect((await api('GET', '/v1/referrals', a)).j.stats.paid_micros).toBe(30_000_000);
+  });
+
+  dbTest('rejected: earnings return to available with the reason, and can be requested again', async () => {
+    const { a } = await funded('adminrej', 30_000);
+    const req = await api('POST', '/v1/referrals/payouts', a, { method: 'paypal', email: 'p@example.com' });
+    const ad = await adminSession();
+    const rej = await api('POST', `/internal/admin/referral-payouts/${req.j.payout.id}/reject`, ad, { reason: 'PayPal account not found' });
+    expect(rej.status).toBe(200);
+    expect(rej.j.payout).toMatchObject({ state: 'rejected', reject_reason: 'PayPal account not found' });
+    const s = await api('GET', '/v1/referrals', a);
+    expect(s.j.stats).toMatchObject({ available_micros: 30_000_000, in_payout_micros: 0 });
+    expect(s.j.payouts[0]).toMatchObject({ state: 'rejected', reject_reason: 'PayPal account not found' });
+    expect((await pg`SELECT 1 FROM audit_events WHERE action = 'referral.payout_rejected' AND resource_id = ${req.j.payout.id}`).length).toBe(1);
+    const again = await api('POST', '/v1/referrals/payouts', a, { method: 'paypal', email: 'right@example.com' });
+    expect(again.status).toBe(201);
+  });
+
+  dbTest('a non-admin session is refused every admin route', async () => {
+    const u = await signUp(mail('notadmin'));
+    expect((await api('GET', '/internal/admin/referral-payouts', u)).status).toBe(403);
+    expect((await api('POST', '/internal/admin/referral-payouts/rp_01ARZ3NDEKTSV4RRFFQ69G5FAV/paid', u, { reference: 'x' })).status).toBe(403);
+    expect((await api('POST', '/internal/admin/referral-payouts/reconcile', u)).status).toBe(403);
+  });
+});
+
 // ── authorization ─────────────────────────────────────────────────────────
 
 describe('authorization', () => {
-  dbTest('a user sees only their own page; signed out is 401; an API key cannot read a referral page', async () => {
-    const { a, b } = await pair('authz');
+  dbTest('a user sees only their own referrals, earnings and payouts', async () => {
+    const { a, b } = await funded('authz', 30_000);
+    await api('POST', '/v1/referrals/payouts', a, { method: 'paypal', email: 'mine@example.com' });
     const theirs = await api('GET', '/v1/referrals', b);
     expect(theirs.status).toBe(200);
     expect(theirs.j.code).not.toBe((await api('GET', '/v1/referrals', a)).j.code);
-    expect(theirs.j.stats).toMatchObject({ signups: 0, earned_micros: 0 });
+    expect(theirs.j.stats).toMatchObject({ signups: 0, earned_micros: 0, available_micros: 0 });
     expect(theirs.j.referred).toEqual([]);
+    expect(theirs.j.payouts).toEqual([]);
+    expect(JSON.stringify(theirs.j)).not.toContain('mine@example.com');
+    // the referred user cannot spend the referrer's balance
+    const steal = await api('POST', '/v1/referrals/payouts', b, { method: 'credits', org_id: b.orgId });
+    expect(steal.j.code).toBe('nothing_available');
+    // the referrer never sees the referred user's address in clear
     expect(JSON.stringify((await api('GET', '/v1/referrals', a)).j)).not.toContain(b.email);
+  });
+
+  dbTest('signed out is 401; an API key or impersonated session cannot read or pay out', async () => {
     expect((await api('GET', '/v1/referrals', null)).status).toBe(401);
     const { referralsRoute } = await import('./api/referrals');
     const keyed = new Hono<{ Variables: { auth: any } }>();
     keyed.use('*', async (c, next) => { c.set('auth', { orgId: 'org_x', apiKeyId: 'key_x', userId: 'usr_x', role: 'org', scopes: ['*'] }); await next(); });
     keyed.route('/', referralsRoute);
-    const r = await keyed.request('/');
-    expect(r.status).toBe(403);
-    expect(((await r.json()) as any).code).toBe('session_required');
+    expect((await keyed.request('/')).status).toBe(403);
+    const pay = await keyed.request('/payouts', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ method: 'credits', org_id: 'org_x' }) });
+    expect(pay.status).toBe(403);
+    expect(((await pay.json()) as any).code).toBe('session_required');
+    const imp = new Hono<{ Variables: { auth: any } }>();
+    imp.use('*', async (c, next) => { c.set('auth', { orgId: 'org_x', apiKeyId: null, sessionId: 's', userId: 'usr_x', role: 'org', impersonatedBy: 'usr_admin' }); await next(); });
+    imp.route('/', referralsRoute);
+    const ip = await imp.request('/payouts', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ method: 'credits', org_id: 'org_x' }) });
+    expect(ip.status).toBe(403);
   });
 
   dbTest('a landing is counted per code per day for a real code, and the answer never says whether a code exists', async () => {

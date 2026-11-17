@@ -739,3 +739,177 @@ export function presentPayout(p: any) {
     decided_at: p.decided_at ? new Date(p.decided_at).toISOString() : null,
   };
 }
+
+// ── payouts ───────────────────────────────────────────────────────────────
+
+export interface PayoutRequest {
+  userId: string;
+  method: PayoutMethod;
+  /** paypal: the PayPal address; bank: where we follow up. */
+  email?: string | null;
+  /** credits: the org to credit (the user must belong to it). */
+  orgId?: string | null;
+  /** A client retry key: the same key answers the same payout. */
+  clientKey?: string | null;
+}
+
+export type PayoutOutcome =
+  | { ok: true; replay: boolean; payout: ReturnType<typeof presentPayout>; earnings: number }
+  | { ok: false; status: 400 | 403 | 409; code: string; message: string; available_micros?: number; min_micros?: number };
+
+/**
+ * Pay out the user's whole available balance. One transaction: an advisory lock
+ * per user serializes this user's requests, the balance is summed from the
+ * ledger rows it then moves (never from the client), and the partial unique
+ * index on open requests refuses a second open one even if the lock were
+ * bypassed. Credits are granted in the same transaction, keyed on the payout
+ * id, so the payout row, the earnings move and the ledger row commit together.
+ */
+export async function requestPayout(req: PayoutRequest): Promise<PayoutOutcome> {
+  const minMicros = usdToMicros(cfgNumber(K.REFERRAL_MIN_PAYOUT_USD));
+  await releaseHeldEarnings(req.userId);
+  if (req.method === 'credits') {
+    const target = req.orgId ?? '';
+    const [m] = await rows(dbGlobal, sql`
+      SELECT 1 AS ok FROM bauth_member mb
+       WHERE mb.user_id = ${req.userId} AND mb.organization_id = ${target}
+         AND NOT EXISTS (SELECT 1 FROM org_tombstones t WHERE t.org_id = mb.organization_id)`);
+    if (!m) return { ok: false, status: 400, code: 'invalid_org', message: 'credits go to an organization you belong to' };
+  }
+  try {
+    return await dbGlobal.transaction(async (tx): Promise<PayoutOutcome> => {
+      await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtext(${'referral-payout:' + req.userId}))`);
+      if (req.clientKey) {
+        const [prior] = await rows(tx, sql`SELECT * FROM referral_payouts WHERE user_id = ${req.userId} AND client_key = ${req.clientKey}`);
+        if (prior) return { ok: true, replay: true, payout: presentPayout(prior), earnings: 0 };
+      }
+      const [open] = await rows(tx, sql`SELECT id FROM referral_payouts WHERE user_id = ${req.userId} AND state = 'requested'`);
+      const avail = await rows(tx, sql`
+        SELECT id, amount_micros FROM referral_earnings
+         WHERE referrer_user_id = ${req.userId} AND state = 'available' FOR UPDATE`);
+      const total = avail.reduce((s, r) => s + n(r.amount_micros), 0);
+      const refusal = payoutRefusal({ availableMicros: total, minMicros, openRequest: !!open, method: req.method });
+      if (refusal) {
+        return { ok: false, status: refusal.code === 'payout_open' ? 409 : 400, code: refusal.code, message: refusal.message, available_micros: total, min_micros: minMicros };
+      }
+      const id = `rp_${ulid()}`;
+      const toCredits = req.method === 'credits';
+      const ids = sql.join(avail.map((r) => sql`${r.id}`), sql`, `);
+      await tx.execute(sql`
+        INSERT INTO referral_payouts (id, user_id, amount_micros, method, payout_email, target_org_id, state, client_key, decided_at, decided_by)
+        VALUES (${id}, ${req.userId}, ${total}, ${req.method}, ${toCredits ? null : req.email ?? null}, ${toCredits ? req.orgId : null},
+                ${toCredits ? 'paid' : 'requested'}, ${req.clientKey ?? null}, ${toCredits ? sql`now()` : null}, ${toCredits ? 'auto:credits' : null})`);
+      await tx.execute(sql`
+        UPDATE referral_earnings SET state = ${toCredits ? 'paid' : 'in_payout'}, payout_id = ${id},
+               paid_at = ${toCredits ? sql`now()` : null}
+         WHERE id IN (${ids}) AND state = 'available'`);
+      if (toCredits) {
+        const adj = await credits.applyCreditAdjustment({
+          tx, orgId: req.orgId!, amountMicros: total, type: 'grant',
+          idempotencyKey: `referral-payout:${id}`, description: 'Referral credit',
+          actorId: req.userId, actorType: 'user', metadata: { referral_payout: id, referral_credit: true },
+        });
+        await tx.execute(sql`UPDATE referral_payouts SET credit_ledger_id = ${adj.ledgerId} WHERE id = ${id}`);
+      }
+      const [p] = await rows(tx, sql`SELECT * FROM referral_payouts WHERE id = ${id}`);
+      return { ok: true, replay: false, payout: presentPayout(p), earnings: avail.length };
+    });
+  } catch (e: any) {
+    // The open-request index caught a race the lock did not see (another
+    // process inside the same instant): the other request won.
+    if (e?.code === '23505' || e?.cause?.code === '23505') {
+      return { ok: false, status: 409, code: 'payout_open', message: 'a payout request is already open; wait for it to be paid or rejected' };
+    }
+    throw e;
+  }
+}
+
+const esc = (s: unknown) => String(s ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+export const usd = (micros: number) => `$${(micros / MICROS_PER_USD).toFixed(2)}`;
+const METHOD_LABEL: Record<PayoutMethod, string> = { paypal: 'PayPal', bank: 'bank transfer', credits: 'Platinum credits' };
+
+/** The team's email for a PayPal or bank request, and the user's confirmation. Best effort; never throws. */
+export async function notifyPayoutRequested(payoutId: string): Promise<{ team: SendResult | null; user: SendResult | null }> {
+  const out = { team: null as SendResult | null, user: null as SendResult | null };
+  try {
+    const [p] = await rows(dbGlobal, sql`
+      SELECT p.*, u.email AS user_email, u.name AS user_name FROM referral_payouts p
+        LEFT JOIN bauth_user u ON u.id = p.user_id WHERE p.id = ${payoutId}`);
+    if (!p || p.method === 'credits') return out;
+    const earnings = await rows(dbGlobal, sql`
+      SELECT e.id, e.kind, e.cash_cents, e.amount_micros, e.source_at, e.referred_org_id, e.source_ledger_id
+        FROM referral_earnings e WHERE e.payout_id = ${payoutId} ORDER BY e.source_at, e.id`);
+    const amount = n(p.amount_micros);
+    const method = METHOD_LABEL[p.method as PayoutMethod] ?? p.method;
+    const admin = `${appBaseUrl()}/_admin#orgs/referral-payouts`;
+    const lines = [
+      `Payout request ${p.id}`,
+      '',
+      `User:          ${p.user_email ?? '(no email)'} (${p.user_id})`,
+      `Amount:        ${usd(amount)}`,
+      `Method:        ${method}`,
+      `Payout email:  ${p.payout_email ?? '—'}`,
+      `Requested at:  ${new Date(p.requested_at).toISOString()}`,
+      '',
+      `Earnings (${earnings.length}):`,
+      ...earnings.map((e) => `  ${new Date(e.source_at).toISOString().slice(0, 10)}  ${e.kind.padEnd(10)} ${usd(n(e.amount_micros)).padStart(10)}  on ${(n(e.cash_cents) / 100).toFixed(2)} USD cash  org ${e.referred_org_id}  ledger ${e.source_ledger_id}`),
+      '',
+      `Mark it paid or rejected: ${admin}`,
+    ];
+    out.team = await referralHooks.sendEmail({
+      to: payoutNotifyEmail(),
+      subject: `[platinum referrals] payout request ${usd(amount)} via ${method} — ${p.user_email ?? p.user_id}`,
+      text: lines.join('\n'),
+      html: `<pre style="font-family:ui-monospace,Menlo,monospace;font-size:13px">${esc(lines.join('\n'))}</pre><p><a href="${esc(admin)}">Open referral payouts in the admin panel</a></p>`,
+      category: 'referral_payout',
+    });
+    if (p.user_email) {
+      const userLines = [
+        `We received your referral payout request for ${usd(amount)} by ${method}.`,
+        p.method === 'paypal'
+          ? `We will send it to the PayPal account ${p.payout_email}.`
+          : `We will email ${p.payout_email} to arrange the bank transfer.`,
+        'Requests are usually handled within a few business days. You can follow it on the Referrals page of your dashboard.',
+        '',
+        `Request: ${p.id}`,
+      ];
+      out.user = await referralHooks.sendEmail({
+        to: p.user_email,
+        subject: `Your Platinum referral payout request (${usd(amount)})`,
+        text: userLines.join('\n'),
+        html: userLines.map((l) => (l ? `<p>${esc(l)}</p>` : '')).join(''),
+        category: 'referral_payout',
+      });
+    }
+  } catch (e: any) {
+    console.warn(`[referrals] payout notification for ${payoutId} failed: ${e?.message ?? e}`);
+  }
+  return out;
+}
+
+/**
+ * The operator's decision on an open PayPal or bank request. Paid moves its
+ * earnings to paid; rejected returns them to available. Only a 'requested'
+ * payout moves, checked in the same UPDATE, so a double click decides once.
+ */
+export async function decidePayout(a: { id: string; decision: 'paid' | 'rejected'; note: string; adminUserId: string | null }):
+  Promise<{ ok: true; payout: ReturnType<typeof presentPayout>; earnings: number } | { ok: false; status: 404 | 409; code: string; message: string }> {
+  return dbGlobal.transaction(async (tx) => {
+    const [cur] = await rows(tx, sql`SELECT * FROM referral_payouts WHERE id = ${a.id} FOR UPDATE`);
+    if (!cur) return { ok: false as const, status: 404 as const, code: 'not_found', message: 'no such payout' };
+    if (!canMovePayout(cur.state as PayoutState, a.decision)) {
+      return { ok: false as const, status: 409 as const, code: 'not_open', message: `this payout is ${cur.state}; only a requested payout can be marked ${a.decision}` };
+    }
+    const paid = a.decision === 'paid';
+    await tx.execute(sql`
+      UPDATE referral_payouts SET state = ${a.decision}, decided_at = now(), decided_by = ${a.adminUserId ?? 'admin-token'},
+             reference = ${paid ? a.note : null}, reject_reason = ${paid ? null : a.note}
+       WHERE id = ${a.id}`);
+    const moved = paid
+      ? await rows(tx, sql`UPDATE referral_earnings SET state = 'paid', paid_at = now() WHERE payout_id = ${a.id} AND state = 'in_payout' RETURNING id`)
+      : await rows(tx, sql`UPDATE referral_earnings SET state = 'available', payout_id = NULL WHERE payout_id = ${a.id} AND state = 'in_payout' RETURNING id`);
+    const [p] = await rows(tx, sql`SELECT * FROM referral_payouts WHERE id = ${a.id}`);
+    return { ok: true as const, payout: presentPayout(p), earnings: moved.length };
+  });
+}
+
