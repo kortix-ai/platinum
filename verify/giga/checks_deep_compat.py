@@ -1178,7 +1178,11 @@ def metadata_roundtrip(ctx):
                    f"non-string e2b metadata values {nonstr}")
 
 
-@check("compat.own_clients_core_flow", "compat", cost="heavy", needs=("compat",))
+# Serial (2026-11-17): our own CLI, Python and TS SDKs and MCP each run a core flow, and every write they make
+# shares the lane org's write limiter (20/s sustained) with the parallel heavy tier. It failed on 429 twice in
+# eight lane runs ("pt sandbox exec: 429 too many write requests", #3305) and once in a release gate after the
+# SDK's own retries ("py sdk exec (threw): RateLimitError", gate 0db05addb). Alone it takes ~4 s.
+@check("compat.own_clients_core_flow", "compat", cost="heavy", needs=("compat",), serial=True)
 def own_clients_core_flow(ctx):
     """Our published clients drive the core flow on ONE sandbox and agree with the compat surface:
     platinum-sdk (Python) creates + execs + writes a file; @platinum-dev/sdk (TS, the documented

@@ -6,6 +6,7 @@ import unittest
 import core
 
 BURSTS = {
+    "checks_deep_compat": "compat.own_clients_core_flow",
     "checks_delete_claim_tail": "sandbox.delete_claim_tail_burst",
     "checks_delete_plan_tail": "sandbox.delete_plan_tail_burst",
     "checks_delete_terminal_tail": "sandbox.delete_terminal_tail_burst",
