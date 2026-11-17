@@ -14,8 +14,8 @@ class RequiredPrivateCheckTests(unittest.TestCase):
         ctx.exec.side_effect = lambda sid, cmd: (("wrong" if bad_bytes else
             "company-required-42" if "company" in cmd else "user-required-42"), 0, 1)
         vols.make.return_value = ("volume-name", {"id": "vol_test", "name": "volume-name"})
-        rows = {path: {"state": "mounted", "volume_id": "vol_test", "subdir": subdir,
-                       "required": True, "share": None, "share_effective": None,
+        rows = {path: {"state": "mounted", "volume_id": "vol_test", "subdir": "/" + subdir,
+                       "required": True, "share": "private", "share_effective": "private",
                        "share_fallback_reason": None, "code": None, "retry_at": None}
                 for path, subdir in [("/drive/company", "Company"), ("/drive/me", "Users/probe")]}
         if mutate:
@@ -47,8 +47,8 @@ class RequiredPrivateCheckTests(unittest.TestCase):
         self.exercise()
 
     def test_wrong_required_share_path_or_volume_is_refused(self):
-        for field, value in [("required", False), ("subdir", "/other"), ("volume_id", "wrong"),
-                             ("share", "node"), ("share_effective", "private"),
+        for field, value in [("required", False), ("subdir", "other"), ("volume_id", "wrong"),
+                             ("share", "node"), ("share_effective", "node"),
                              ("share_fallback_reason", "flag_off"), ("code", "volume_locked"),
                              ("retry_at", "later")]:
             with self.subTest(field=field), self.assertRaises(Fail):

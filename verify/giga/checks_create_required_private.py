@@ -37,8 +37,8 @@ def named_keyed_required_private_create(ctx):
                         90, 1, f"required private {path} mounted")
                 m = mount_of(ctx, sid, path) or {}
                 if (m.get("required") is not True or m.get("volume_id") != made["id"]
-                        or m.get("subdir") != subdir or m.get("share") is not None
-                        or m.get("share_effective") is not None or m.get("share_fallback_reason") is not None
+                        or m.get("subdir") != "/" + subdir or m.get("share") != "private"
+                        or m.get("share_effective") != "private" or m.get("share_fallback_reason") is not None
                         or m.get("code") is not None or m.get("retry_at") is not None):
                     raise Fail(f"{path} lost required/private legacy defaults: {str(m)[:500]}")
                 out, _, _ = ctx.exec(sid, f"cat {path}/seed.txt")
