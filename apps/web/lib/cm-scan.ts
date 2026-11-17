@@ -5,7 +5,10 @@
 //
 // Off unless CM_SCAN_WEBHOOK_URL (a Slack incoming webhook) is set for the deployment.
 
-const BOT = /bot|crawl|spider|slurp|preview|slack|twitter|facebookexternalhit|linkedin|whatsapp|telegram|discord|skype|embedly|quora|pinterest|vkshare|curl|wget|python|httpclient|go-http|java\/|okhttp|axios|node-fetch|headless|lighthouse|pagespeed|vercel|uptime|monitor|scanner/i;
+// Our own release and GEO checks fetch /cm/<id> to prove a card page is live, with a Mozilla-looking agent
+// (`Mozilla/5.0 (pt-release-check)`): it passed the filter and logged as a card open from Amsterdam (Ploy,
+// 2026-11-17). Any `pt-…-check` agent is ours, never a recipient.
+const BOT = /pt-[a-z-]*check|bot|crawl|spider|slurp|preview|slack|twitter|facebookexternalhit|linkedin|whatsapp|telegram|discord|skype|embedly|quora|pinterest|vkshare|curl|wget|python|httpclient|go-http|java\/|okhttp|axios|node-fetch|headless|lighthouse|pagespeed|vercel|uptime|monitor|scanner/i;
 
 export function isHuman(ua: string | null | undefined): boolean {
   return !!ua && ua.length > 20 && !BOT.test(ua);
