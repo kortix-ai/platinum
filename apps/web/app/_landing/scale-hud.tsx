@@ -7,15 +7,7 @@
 
 import { useEffect, useState } from 'react';
 import { subscribeProgress } from './journey-store';
-
-// log10(metres) anchor at each scene band edge (7 points → 6 bands)
-const ANCHORS = [0, -1, -9, -10.1, -18, -34.79, -34.79];
-
-function format(metres: number): { mant: string; exp: number } {
-  const e = Math.floor(Math.log10(metres));
-  const mant = metres / Math.pow(10, e);
-  return { mant: mant.toFixed(1), exp: e };
-}
+import { scaleAt } from './journey/bands';   // the band anchors and the readout, shared with /design-system
 
 export default function ScaleHud() {
   const [p, setP] = useState(0);
@@ -24,12 +16,7 @@ export default function ScaleHud() {
   // below the readout's 0.1-mantissa display precision.
   useEffect(() => subscribeProgress((v) => setP(Math.round(v * 1500) / 1500)), []);
 
-  const seg = Math.min(p, 0.999999) * 6;
-  const i = Math.min(5, Math.floor(seg));
-  const f = seg - i;
-  const logm = ANCHORS[i] + (ANCHORS[i + 1] - ANCHORS[i]) * f;
-  const metres = Math.pow(10, logm);
-  const { mant, exp } = format(metres);
+  const { mant, exp } = scaleAt(p);
 
   return (
     <div className="pt-hud" aria-hidden>

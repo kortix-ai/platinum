@@ -778,6 +778,13 @@ export function neverHeldData(row: {
     && row.archive_s3_key == null && row.snap_refs_rootfs_key == null;
 }
 
+// Sandbox `s` mounts a volume exclusively (its one writer). A backup restore
+// would pair it with an image of the volume as it was when the backup was
+// taken, so the recoveries that restore one leave it alone (the boot refuses
+// it too: vol/rootVolume.ts exclusiveBootRefusal). Deleted and created anew,
+// the sandbox gets the volume at its last save.
+const LIVE_EXCLUSIVE_MOUNT_SQL = sql`EXISTS (SELECT 1 FROM volume_mounts xm WHERE xm.sandbox_id = s.id AND xm.exclusive AND xm.unmounted_at IS NULL)`;
+
 // The marks that mean "we released the resource on suspicion" — every automation
 // path that now stops short of destroying. restorePhantomReaped walks these back
 // (req. 4: a destructive-turned-retentive path with no walk-back is just a slower
@@ -4322,6 +4329,7 @@ export async function restorePhantomReaped(): Promise<void> {
        AND (s.metadata->>'autoRestoredAt' IS NULL
             OR (s.metadata->>'autoRestoredAt')::timestamptz < s.stopped_at)
        AND EXISTS (SELECT 1 FROM ${hosts} rh WHERE rh.id = s.host_id AND ${regionScope(sql`rh.region`)})
+       AND NOT ${LIVE_EXCLUSIVE_MOUNT_SQL}
      LIMIT 20
   `);
 
@@ -6574,6 +6582,7 @@ export async function restoreLostStopSnap(): Promise<void> {
        AND (s.error_message LIKE '%stop-meta%'
             OR s.error_message LIKE '%A backup exists but is%')
        AND ${regionScope(sql`s.region`)}
+       AND NOT ${LIVE_EXCLUSIVE_MOUNT_SQL}
      LIMIT 20
   `);
   if (!(rows as any[]).length) return;
@@ -6716,7 +6725,10 @@ export async function reconcileLostHostSandboxes(sandboxId?: string): Promise<vo
            -- created_by: billing attribution for the residual flush each branch
            -- below now performs. Without it the per-user accumulators would be
            -- blank for every host-loss settlement.
-           s.gpus, s.region, s.org_id, s.created_by, s.backup_s3_key, s.vsock_cid,
+           -- A sandbox with a volume mounted exclusively is never restored from
+           -- a backup: the image holds the volume as it was then, and the one
+           -- writer may not go back in time. It takes the no-backup branch.
+           s.gpus, s.region, s.org_id, s.created_by, CASE WHEN ${LIVE_EXCLUSIVE_MOUNT_SQL} THEN NULL ELSE s.backup_s3_key END AS backup_s3_key, s.vsock_cid,
            s.last_backup_at, s.backup_interval_min,
            -- Which backend to re-place onto. schedule() gates the host on it.
            s.runtime

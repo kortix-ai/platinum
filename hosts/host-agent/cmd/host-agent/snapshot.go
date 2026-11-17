@@ -2095,7 +2095,7 @@ func guestSendRaw(sandboxID string, payload map[string]any, timeout time.Duratio
 	}
 	if ok, _ := r["ok"].(bool); !ok {
 		errStr, _ := r["error"].(string)
-		return fmt.Errorf("guest err: %s", errStr)
+		return fmt.Errorf("guest err: %s", guestText(errStr))
 	}
 	return nil
 }

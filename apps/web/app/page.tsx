@@ -118,8 +118,8 @@ export default async function Home() {
 
         {/* bottom bar — quiet CTA left, scene quote right (same baseline) */}
         <div
-          className="px-6 pb-8 sm:px-12 sm:pb-12 flex items-end justify-between"
-          style={{ flexShrink: 0, position: 'relative', zIndex: 3, gap: '1.5rem' }}
+          className="pt-pane-bar px-6 pb-8 sm:px-12 sm:pb-12 flex items-end justify-between"
+          style={{ flexShrink: 0, position: 'relative', zIndex: 3, columnGap: '1.5rem' }}
         >
           <div>
             <a id="hero-cta-primary" href="/dashboard#login" className="pt-cta-quiet" style={{ whiteSpace: 'nowrap' }}>
@@ -200,11 +200,18 @@ export default async function Home() {
         {/* ── ABOUT (Built by the Kortix team) — sits just above Get started ── */}
         <section id="about" className="px-6 sm:px-10 lg:px-14 py-16 pt-frame-t" style={{ scrollMarginTop: 60 }}>
           <div className="pt-band"><span className="pt-label">About</span></div>
-          {/* full-width team photo (transparent cut-out PNG) — no backdrop, just a
-              smooth vertical vignette so it dissolves into the page. */}
+          {/* full-width team photo (transparent cut-out) — no backdrop, just a
+              smooth vertical vignette so it dissolves into the page. team.webp is team.png at 1600px, greyscale,
+              alpha kept (sharp: resize 1600, grayscale, webp q80): 65 KB instead of 566 KB, the heaviest file on
+              the page, which loaded eagerly although it sits six screens down. Lazy now; width/height reserve its
+              box. team.png stays in public/ for links that already point at it. */}
           {/* eslint-disable-next-line @next/next/no-img-element */}
           <img
-            src="/team.png"
+            src="/team.webp"
+            width={1600}
+            height={900}
+            loading="lazy"
+            decoding="async"
             alt="The Kortix team"
             style={{
               width: '100%',
@@ -270,7 +277,7 @@ export default async function Home() {
               <a key={c.k} href={c.href} className="group block p-6 pt-frame-r pt-frame-b" style={{ background: 'var(--pt-950)' }}>
                 <div className="pt-label mb-4" style={{ fontSize: 9.5 }}>{c.k}</div>
                 <div className="text-[15px] mb-6" style={{ color: 'var(--pt-100)' }}>{c.t}</div>
-                <div className="text-[12px] flex items-center gap-1.5" style={{ color: 'var(--pt-300)' }}>{c.cta}<span className="transition-transform group-hover:translate-x-1">→</span></div>
+                <div className="text-[12px] flex items-center gap-1.5" style={{ color: 'var(--pt-300)' }}>{c.cta}<span aria-hidden>→</span></div>
               </a>
             ))}
           </div>

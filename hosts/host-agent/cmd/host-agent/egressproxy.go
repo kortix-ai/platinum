@@ -487,6 +487,7 @@ func proxyUnregister(ip string) {
 	if sandboxID != "" {
 		zeroizeSandbox(sandboxID, "egress proxy registry entry removed")
 		finalizeResidential(sandboxID)
+		proxyNoisyLogForget(sandboxID)
 	}
 }
 
@@ -999,7 +1000,7 @@ func pumpHTTP(client net.Conn, ent *proxyEntry, sniVerdict egresspolicy.Verdict,
 			verdict = ent.policy.Decide(host, dst.Addr())
 		}
 		if verdict == egresspolicy.VerdictDeny {
-			proxyLog(ent, "deny", host, dst, req.Method+" "+req.URL.Path)
+			proxyLog(ent, "deny", host, dst, proxyLogRequest(req))
 			writeProxyError(bw, http.StatusForbidden,
 				fmt.Sprintf("egress to %q is blocked by this sandbox's network policy", host))
 			// Keep the connection open: the next request may target an allowed
@@ -1058,7 +1059,7 @@ func pumpHTTP(client net.Conn, ent *proxyEntry, sniVerdict egresspolicy.Verdict,
 		// Naming it is worth more to the tenant debugging a rule than the bit is
 		// worth to a guest that already has it.
 		if headerCarries && port != 443 {
-			proxyLog(ent, "transform-refused-plaintext", host, dst, req.Method+" "+req.URL.Path)
+			proxyLog(ent, "transform-refused-plaintext", host, dst, proxyLogRequest(req))
 			writeProxyError(bw, http.StatusUpgradeRequired,
 				fmt.Sprintf("egress to %q is blocked: this sandbox's policy puts a secret in a request header for this host, and that requires HTTPS", host))
 			// Keep the connection open, same as a policy deny: a later request on
@@ -1096,7 +1097,7 @@ func pumpHTTP(client net.Conn, ent *proxyEntry, sniVerdict egresspolicy.Verdict,
 		if headerCarries || secretsArmed(ent.sandboxID) {
 			if blocked, why := secretsBlocked(ent.sandboxID, headerCarries); blocked {
 				secretLog("refusing %s %s: %s", ent.sandboxID, host, why)
-				proxyLog(ent, "secret-unavailable", host, dst, req.Method+" "+req.URL.Path)
+				proxyLog(ent, "secret-unavailable", host, dst, proxyLogRequest(req))
 				writeProxyError(bw, http.StatusServiceUnavailable,
 					fmt.Sprintf("egress to %q is temporarily unavailable for this sandbox", host))
 				if !drainAndContinue(req) {
@@ -1167,7 +1168,7 @@ func pumpHTTP(client net.Conn, ent *proxyEntry, sniVerdict egresspolicy.Verdict,
 		if unresolved > 0 || (headerCarries && cur == nil) {
 			secretLog("refusing %s %s: %d placeholder(s) in the transform rule could not be resolved",
 				ent.sandboxID, host, unresolved)
-			proxyLog(ent, "secret-unsubstituted", host, dst, req.Method+" "+req.URL.Path)
+			proxyLog(ent, "secret-unsubstituted", host, dst, proxyLogRequest(req))
 			writeProxyError(bw, http.StatusServiceUnavailable,
 				fmt.Sprintf("egress to %q is temporarily unavailable for this sandbox", host))
 			if !drainAndContinue(req) {
@@ -1841,9 +1842,19 @@ func scrubIfArmed(a *armedSet, resp *http.Response, req *http.Request) error {
 }
 
 func proxyLog(ent *proxyEntry, event, host string, dst netip.AddrPort, detail string) {
+	suppressed := 0
 	switch event {
 	case "splice", "transform", "secret-substituted":
 		if !proxyVerbose {
+			return
+		}
+	case "deny", "deny-resolved", "dial-fail",
+		"transform-refused-plaintext", "secret-unavailable", "secret-unsubstituted":
+		// The guest chooses how often these happen: a denied or refused request
+		// keeps its connection alive for the next one, and a dial to a dead
+		// address fails as fast as it can be retried.
+		var ok bool
+		if ok, suppressed = proxyNoisyLogAdmit(ent.sandboxID); !ok {
 			return
 		}
 	}
@@ -1851,7 +1862,95 @@ func proxyLog(ent *proxyEntry, event, host string, dst netip.AddrPort, detail st
 	// from a credential. armedResponseGuard and the secret code paths are
 	// written to that rule; see egresssecrets.go.
 	if detail != "" {
-		detail = " " + detail
+		detail = " " + proxyLogClip(detail, proxyLogDetailMax)
 	}
-	log.Printf("[egress-proxy] %s %s host=%q dst=%s%s", ent.sandboxID, event, host, dst, detail)
+	if suppressed > 0 {
+		detail += fmt.Sprintf(" (%d deny/dial-fail lines suppressed before this one)", suppressed)
+	}
+	log.Printf("[egress-proxy] %s %s host=%q dst=%s%s", ent.sandboxID, event, proxyLogClip(host, proxyLogFieldMax), dst, detail)
+}
+
+// proxyLogFieldMax bounds the host and the path a log line quotes, and
+// proxyLogDetailMax the whole detail (an error can quote the host again). Both
+// are the guest's to choose, up to the 64 KiB request head.
+const (
+	proxyLogFieldMax  = 256
+	proxyLogDetailMax = 1024
+)
+
+func proxyLogClip(s string, n int) string {
+	if len(s) <= n {
+		return s
+	}
+	return fmt.Sprintf("%s...(+%d bytes)", s[:n], len(s)-n)
+}
+
+// proxyLogRequest is a request's method and path as a log line quotes them.
+func proxyLogRequest(req *http.Request) string {
+	return proxyLogClip(req.Method, proxyLogFieldMax) + " " + proxyLogClip(req.URL.Path, proxyLogFieldMax)
+}
+
+// proxyNoisyLogBurst and proxyNoisyLogEvery are each sandbox's token bucket for
+// the deny and dial-fail lines (proxyConnLogEvery's job, for the lines a guest
+// can repeat at will): a burst of proxyNoisyLogBurst, then one line per
+// proxyNoisyLogEvery. The first line after a dry spell says how many it
+// dropped.
+const (
+	proxyNoisyLogBurst = 20
+	proxyNoisyLogEvery = time.Second
+)
+
+type proxyLogBucket struct {
+	tokens     float64
+	at         time.Time
+	suppressed int
+}
+
+// proxyNoisyLog is keyed by sandbox, like proxyConns, so a policy re-apply does
+// not refill it; proxyUnregister drops the sandbox's bucket.
+var proxyNoisyLog = struct {
+	sync.Mutex
+	b map[string]*proxyLogBucket
+}{b: map[string]*proxyLogBucket{}}
+
+// proxyLogNow is time.Now; a test moves it.
+var proxyLogNow = time.Now
+
+// proxyNoisyLogAdmit takes one token from sandboxID's bucket. ok false means
+// the line is dropped (and counted); a line that is admitted after drops gets
+// their count.
+func proxyNoisyLogAdmit(sandboxID string) (ok bool, suppressed int) {
+	now := proxyLogNow()
+	proxyNoisyLog.Lock()
+	defer proxyNoisyLog.Unlock()
+	b := proxyNoisyLog.b[sandboxID]
+	if b == nil {
+		b = &proxyLogBucket{tokens: proxyNoisyLogBurst, at: now}
+		proxyNoisyLog.b[sandboxID] = b
+	}
+	if el := now.Sub(b.at); el > 0 {
+		// Not the builtin min: a test file in this package defines its own.
+		if b.tokens += float64(el) / float64(proxyNoisyLogEvery); b.tokens > proxyNoisyLogBurst {
+			b.tokens = proxyNoisyLogBurst
+		}
+	}
+	b.at = now
+	if b.tokens < 1 {
+		b.suppressed++
+		return false, 0
+	}
+	b.tokens--
+	suppressed, b.suppressed = b.suppressed, 0
+	return true, suppressed
+}
+
+// proxyNoisyLogForget drops sandboxID's bucket, saying what it still held.
+func proxyNoisyLogForget(sandboxID string) {
+	proxyNoisyLog.Lock()
+	b := proxyNoisyLog.b[sandboxID]
+	delete(proxyNoisyLog.b, sandboxID)
+	proxyNoisyLog.Unlock()
+	if b != nil && b.suppressed > 0 {
+		log.Printf("[egress-proxy] %s %d deny/dial-fail lines suppressed before the proxy entry was removed", sandboxID, b.suppressed)
+	}
 }

@@ -254,3 +254,53 @@
 .landing-root .pt-ds-foot::before { content: ''; position: absolute; top: 0; left: 24px; right: 24px; border-top: var(--pt-hair); }
 .landing-root .pt-ds-foot a { color: var(--pt-400); text-decoration: none; }
 .landing-root .pt-ds-foot a:hover { color: var(--pt-100); }
+
+/* ── 3D: voxel art, scene renders, the live viewer ─────────────────────────
+ * The voxel cells reuse the landing's .pt-fcard-art (its --vox-* tones in both themes, the absolute svg). The
+ * scene renders and the viewer stage follow the landing's left pane: dark art on --pt-950, inverted under the
+ * light theme ("engraving on paper", landing.css), the DOM readouts on top unfiltered. The launch tower is the
+ * sign-in screen, which has no light theme: never inverted. */
+.landing-root .pt-ds-vox { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 0; border-top: var(--pt-hair); border-left: var(--pt-hair); margin-top: 16px; }
+@media (min-width: 640px) { .landing-root .pt-ds-vox { grid-template-columns: repeat(3, minmax(0, 1fr)); } }
+@media (min-width: 1024px) { .landing-root .pt-ds-vox { grid-template-columns: repeat(4, minmax(0, 1fr)); } }
+.landing-root .pt-ds-vox-cell { margin: 0; min-width: 0; border-right: var(--pt-hair); border-bottom: var(--pt-hair); display: flex; flex-direction: column; }
+.landing-root .pt-ds-vox-cell.wide { grid-column: span 2; }
+.landing-root .pt-ds-vox-cell .pt-fcard-art { flex: none; aspect-ratio: 160 / 112; margin: 18px 18px 6px; }
+.landing-root .pt-ds-vox-cell.wide .pt-fcard-art { aspect-ratio: 320 / 112; }
+.landing-root .pt-ds-vox-cell .pt-nf-art { margin: 18px 18px 6px; }
+.landing-root .pt-ds-vox-cell figcaption { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: baseline; gap: 8px; padding: 10px 14px 12px; }
+.landing-root .pt-ds-vox-cell figcaption .pt-ds-acts { flex-basis: 100%; gap: 6px; }
+.landing-root .pt-ds-vox-where { font-family: var(--font-mono), 'JetBrains Mono', ui-monospace, Menlo, monospace; font-size: 10.5px; letter-spacing: 0.12em; text-transform: uppercase; color: var(--pt-500); white-space: nowrap; }
+
+.landing-root .pt-ds-renders { margin-top: 16px; }
+.landing-root .pt-ds-render { margin: 0; border: var(--pt-hair); min-width: 0; background: var(--pt-950); }
+.landing-root .pt-ds-render img { display: block; width: 100%; height: auto; }
+.landing-root .pt-ds-render figcaption { display: grid; gap: 8px; padding: 12px 14px; border-top: var(--pt-hair); }
+.landing-root .pt-ds-render-meta { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 12px; font-size: 12.5px; color: var(--pt-400); }
+.landing-root .pt-ds-render-meta .pt-hud-value { font-size: 13px; }
+.landing-root .pt-ds-render-meta q { color: var(--pt-300); }
+
+.landing-root .pt-ds-viewer { border: var(--pt-hair); margin-top: 16px; }
+.landing-root .pt-ds-stage { position: relative; aspect-ratio: 16 / 10; overflow: hidden; background: var(--pt-950); isolation: isolate; }
+.landing-root .pt-ds-stage.dark-only { background: #0a0a0c; }
+.landing-root .pt-ds-stage-canvas,
+.landing-root .pt-ds-stage-still { position: absolute; inset: 0; width: 100%; height: 100%; display: block; z-index: 1; object-fit: cover; }
+.landing-root .pt-ds-stage-hud { position: absolute; top: 14px; right: 18px; z-index: 3; display: flex; flex-direction: column; align-items: flex-end; gap: 4px; pointer-events: none; }
+.landing-root .pt-ds-stage-line { position: absolute; right: 18px; bottom: 16px; z-index: 3; font-size: 14px; color: var(--pt-300); pointer-events: none;
+  font-family: var(--font-mono), 'JetBrains Mono', ui-monospace, Menlo, monospace; text-shadow: 0 1px 6px rgba(7, 6, 13, 0.85), 0 0 2px rgba(7, 6, 13, 0.9); }
+.landing-root .pt-ds-viewer-bar { display: flex; flex-wrap: wrap; align-items: flex-end; gap: 12px 16px; padding: 14px; border-top: var(--pt-hair); }
+.landing-root .pt-ds-viewer-bar label { display: grid; gap: 6px; min-width: 0; }
+.landing-root .pt-ds-viewer-pick { flex: 1 1 200px; max-width: 280px; }
+.landing-root .pt-ds-viewer-range { flex: 1 1 200px; }
+.landing-root .pt-ds-viewer-range input { width: 100%; margin: 15px 0; }
+.landing-root .pt-ds-viewer-bar button { height: 44px; padding: 0 18px; }
+.landing-root .pt-ds-viewer-note { margin: 0; padding: 0 14px 14px; font-size: 12.5px; color: var(--pt-400); }
+
+[data-pt-theme='light'] .landing-root .pt-ds-render:not(.dark-only) img,
+[data-pt-theme='light'] .landing-root .pt-ds-stage:not(.dark-only) canvas,
+[data-pt-theme='light'] .landing-root .pt-ds-stage:not(.dark-only) .pt-field-still,
+[data-pt-theme='light'] .landing-root .pt-ds-stage:not(.dark-only) .pt-vignette,
+[data-pt-theme='light'] .landing-root .pt-ds-stage:not(.dark-only) .pt-ds-stage-still {
+  filter: invert(1) hue-rotate(180deg);
+}
+[data-pt-theme='light'] .landing-root .pt-ds-stage-line { text-shadow: none; }

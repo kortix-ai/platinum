@@ -1031,6 +1031,16 @@ def _host_log(ctx, sid, since, grep):
                       timeout=90, ctx=ctx, sid=sid)
 
 
+def stored_by_commit(log_text):
+    """{commit: (new, dedup)} from the host's stored lines in log_text (the last line per commit wins)."""
+    out = {}
+    for line in (log_text or "").splitlines():
+        m = STORED_LINE.search(line)
+        if m:
+            out[m.group(1)] = (int(m.group(2)), int(m.group(3)))
+    return out
+
+
 def _stored(ctx, sid, since, commit, timeout=240):
     """(new chunks, deduped chunks) of one mount commit, from the host's stored line."""
     seen = {}
@@ -1080,6 +1090,17 @@ def _catalog_cache_same_bytes(ctx, va, vb, tpl):
     want = ctx.exec(sid, "head -c 24M /dev/urandom > /a/blob && sha256sum /a/blob | cut -d' ' -f1", timeout_ms=120000)[0].strip()
     ca = sandbox_commit(ctx, sid, ma["id"])["commit_id"]
     new_a, dedup_a = _stored(ctx, sid, since, ca)
+    if new_a < 64:
+        # A sync of the mount between the write and this save can store most of the bytes itself, leaving this
+        # save little that is new (37c92f358 gate 2026-11-14: new=41 dedup=41 here, then 680 deduped by the
+        # second save). Every save of the fresh volume since the write counts as the first save's chunks.
+        hist = (ctx.req("GET", f"/v1/volumes/{va}/commits?limit=20")[1] or {}).get("commits") or []
+        ids = {c.get("id") for c in hist} - {ca}
+        earlier = {c: v for c, v in stored_by_commit(_host_log(ctx, sid, since, "commit vc_")).items() if c in ids}
+        if earlier:
+            ctx.note(f"earlier saves of /a since the write: {earlier}")
+            new_a += sum(n for n, _ in earlier.values())
+            dedup_a += sum(d for _, d in earlier.values())
     time.sleep(3)  # the save's reports to the catalog (which fill the host's cache) run just behind its stored line
     ctx.exec(sid, "cp /a/blob /b/blob && sync", timeout_ms=120000)
     cb = sandbox_commit(ctx, sid, mb["id"])["commit_id"]
@@ -1429,6 +1450,91 @@ def _many_writers(ctx, v, tpl, n):
         bad.append(f"conflicts lists {listed}, want each copy on the volume once: {copies}")
     ctx.metric("conflict_copies", len(copies))
     raise_bad(bad)
+
+
+@check("volume.deep.exclusive_template_one_writer", "volume", cost="heavy")
+def exclusive_template_one_writer(ctx):
+    """A sandbox that boots from its template mounts a volume exclusively (docs/volumes.md,
+    Exclusive mounts). While it exists, a second create on the volume answers 409 volume_in_use
+    naming it (holder_deleted false, no retry_after), and a memory snapshot of it answers 409
+    exclusive_volume. Once it is deleted, the next create is told to retry (volume_in_use with
+    holder_deleted true and retry_after, or volume_flushing) until the volume is released, and
+    then mounts it exclusively: never two writers at once. Skipped where the org's
+    exclusive-mount gate is off (the create answers 404 not_found)."""
+    _tid, tpl = shared_template(ctx)
+    with _VOL:
+        vols = Vols(ctx)
+        try:
+            v, _ = vols.make("excl")
+            _exclusive_template(ctx, v, tpl)
+        finally:
+            vols.cleanup()
+
+
+def _exclusive_template(ctx, v, tpl):
+    bad = []
+    spec = {"/workspace": {"volume": v, "exclusive": True, "share": "private"}}
+    ctx.reserve()
+    code, a, _ = ctx.req("POST", "/v1/sandboxes", ctx.create_body(template=tpl, volumes=spec), timeout=180, retry_503=False)
+    if code == 404 and isinstance(a, dict) and a.get("code") == "not_found":
+        raise Skip(f"exclusive mounts are not enabled for this org on {ctx.t.name}")
+    if code not in (200, 201, 202) or not isinstance(a, dict) or not a.get("id"):
+        raise Fail(f"create A with an exclusive mount -> {code}: {str(a)[:200]}")
+    aid = a["id"]
+    ctx.adopt(aid)
+    ctx.wait_state(aid, {"running"}, timeout=180)
+    ma = mount_of(ctx, aid, "/workspace")
+    if not ma or ma.get("exclusive") is not True:
+        bad.append(f"A's /workspace mount is not exclusive: {str(ma)[:160]}")
+    else:
+        wait_mounted(ctx, aid, ma["id"])
+
+    ctx.reserve()
+    made = []
+
+    def create_b():
+        code, b, _ = ctx.req("POST", "/v1/sandboxes", ctx.create_body(template=tpl, volumes=spec, wait=False),
+                             timeout=180, retry_503=False)
+        b = b if isinstance(b, dict) else {}
+        if code in (200, 201, 202) and b.get("id"):
+            made.append(b["id"])
+            ctx.adopt(b["id"])
+        return code, b
+
+    code, b = create_b()
+    if made:
+        raise Fail(f"B was created on the volume A holds exclusively: {made[0]}")
+    err_ok(bad, "create B while A holds the volume", code, b, {409}, {"volume_in_use"})
+    if code == 409 and (b.get("sandbox_id") != aid or b.get("holder_deleted") is not False or "retry_after" in b):
+        bad.append(f"B's refusal while A lives: sandbox_id {b.get('sandbox_id')}, holder_deleted {b.get('holder_deleted')}, "
+                   f"retry_after {b.get('retry_after')}")
+    code, s, _ = ctx.req("POST", f"/v1/sandboxes/{aid}/snapshot", {}, retry_503=False)
+    err_ok(bad, "memory snapshot of A", code, s, {409}, {"exclusive_volume"})
+
+    status = ctx.delete(aid)
+    if status not in (200, 202, 204, 404):
+        raise Fail(f"delete A -> {status}")
+    end = time.time() + 240
+    refusals = []
+    while time.time() < end and not made:
+        code, b = create_b()
+        if made:
+            break
+        retryable = code == 409 and bool(b.get("retry_after")) and (
+            (b.get("code") == "volume_in_use" and b.get("holder_deleted") is True) or b.get("code") == "volume_flushing")
+        if not retryable:
+            bad.append(f"create B after A's delete -> {code} {str(b)[:160]} (wanted 201, or a 409 with retry_after)")
+            break
+        refusals.append(b.get("code"))
+        time.sleep(min(float(b.get("retry_after") or 5), 10))
+    if not made:
+        bad.append(f"B was never created after A's delete ({len(refusals)} refusals: {sorted(set(refusals))})")
+    else:
+        ctx.wait_state(made[0], {"running"}, timeout=180)
+        mb = mount_of(ctx, made[0], "/workspace")
+        if not mb or mb.get("exclusive") is not True:
+            bad.append(f"B's /workspace mount is not exclusive: {str(mb)[:160]}")
+    raise_bad(bad, "exclusive mount on a template sandbox: ")
 
 
 @check("volume.deep.root_volume_goes_with_its_sandbox", "volume", kind="correctness", cost="heavy")

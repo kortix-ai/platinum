@@ -74,7 +74,16 @@ export function scanRecord(ua: string, city?: string | null, country?: string | 
   return { device: device(ua), city: decode(city) || null, country: country || null, ...(choice ? { choice } : {}) };
 }
 
-export async function recordScan(id: string, rec: ScanRecord, origin: string, f: typeof fetch = fetch): Promise<boolean> {
+// 'recorded': the API took the record. 'refused': it answered and did not (this minute's per-card cap, an
+// unknown or disabled card, a throttle). 'error': no answer.
+export type ScanOutcome = 'recorded' | 'refused' | 'error';
+// Named, not quoted in the returns below: apps/api's cardLinks.test.ts reads this file's quoted returns as
+// the device() names.
+const RECORDED: ScanOutcome = 'recorded';
+const REFUSED: ScanOutcome = 'refused';
+const NO_ANSWER: ScanOutcome = 'error';
+
+export async function sendScan(id: string, rec: ScanRecord, origin: string, f: typeof fetch = fetch): Promise<ScanOutcome> {
   try {
     const r = await f(`${origin}/v1/public/card-links/${encodeURIComponent(id)}/scan`, {
       method: 'POST',
@@ -82,8 +91,48 @@ export async function recordScan(id: string, rec: ScanRecord, origin: string, f:
       body: JSON.stringify(rec),
       signal: AbortSignal.timeout(4000),
     });
-    return r.status === 202;
+    if (r.status !== 202) return r.status >= 500 ? NO_ANSWER : REFUSED;
+    // A capped scan is a 202 too: { recorded: false, reason: 'capped' }.
+    const body = (await r.json().catch(() => null)) as { recorded?: unknown } | null;
+    return body?.recorded === true ? RECORDED : REFUSED;
   } catch {
-    return false;   // never let the record break the page
+    return NO_ANSWER;   // never let the record break the page
   }
+}
+
+export async function recordScan(id: string, rec: ScanRecord, origin: string, f: typeof fetch = fetch): Promise<boolean> {
+  return (await sendScan(id, rec, origin, f)) === RECORDED;
+}
+
+// The Slack line follows the record. Before, every page open and every click beacon posted one, so a
+// client reloading /cm/<id> or replaying the beacon could flood the channel without limit. Now a card the
+// API knows pings only when the API recorded the scan (its cap: SCANS_PER_MINUTE, 5 a minute per card);
+// a printed card the API has no row for, or an API that did not answer, takes the same 5 a minute,
+// counted here per server instance.
+export const PINGS_PER_MINUTE = 5;
+const localPings = new Map<string, { minute: number; n: number }>();
+
+export function localPingAllowed(id: string, now = Date.now()): boolean {
+  const minute = Math.floor(now / 60_000);
+  const cur = localPings.get(id);
+  if (!cur || cur.minute !== minute) {
+    if (localPings.size >= 1000) localPings.clear();
+    localPings.set(id, { minute, n: 1 });
+    return true;
+  }
+  if (cur.n >= PINGS_PER_MINUTE) return false;
+  cur.n++;
+  return true;
+}
+
+/** Record the scan (a card the API knows), then post the Slack line only when that record allows it. */
+export async function recordAndPing(
+  id: string, rec: ScanRecord, text: string, source: 'api' | 'printed', origin: string,
+  opts: { fetch?: typeof fetch; webhook?: string; now?: number } = {},
+): Promise<boolean> {
+  const f = opts.fetch ?? fetch;
+  const outcome: ScanOutcome = source === 'api' ? await sendScan(id, rec, origin, f) : NO_ANSWER;
+  const ping = outcome === RECORDED || (outcome === NO_ANSWER && localPingAllowed(id, opts.now));
+  if (!ping) return false;
+  return sendScanPing(text, 'webhook' in opts ? opts.webhook : process.env.CM_SCAN_WEBHOOK_URL, f);
 }
