@@ -20,10 +20,11 @@ import { scopeAllows } from '../scopes';
 import { publicRegionForDatacenter } from '../regions';
 import { getAdminOrgId, type AuthCtx } from '../auth';
 import {
-  STEEL_TEMPLATE, STEEL_TEMPLATE_PREFIX, STEEL_TEMPLATE_BUILD, STEEL_PORT, STEEL_SANDBOX, STEEL_ENV,
+  STEEL_TEMPLATE, STEEL_TEMPLATE_BUILD, STEEL_PORT, STEEL_SANDBOX, STEEL_ENV,
   CDP_PROBE_CMD, cdpProbeOk, CDP_PROBE_EXEC_TIMEOUT_MS, CDP_PROBE_INTERVAL_MS,
-  CDP_READY_TIMEOUT_MS, SANDBOX_RUNNING_TIMEOUT_MS, type SteelRamMb,
+  CDP_READY_TIMEOUT_MS, SANDBOX_RUNNING_TIMEOUT_MS,
 } from './steel';
+import { STEEL_TEMPLATE_PREFIX, oneCdpProbe, type SteelRamMb } from './steel';
 
 export type BrowserStatus = 'starting' | 'running' | 'unresponsive' | 'pausing' | 'paused' | 'resuming' | 'failed' | 'deleted';
 type Row = typeof browsers.$inferSelect;
@@ -85,7 +86,8 @@ const SBX_COLS = { state: sandboxes.state, deletedAt: sandboxes.deletedAt, regio
 
 /** One ask: does Chromium answer inside the guest? A guest that does not answer the exec counts as no. */
 async function cdpAnswering(sandboxId: string): Promise<boolean> {
-  try { return cdpProbeOk(await execInvm(sandboxId, CDP_PROBE_CMD, CDP_PROBE_EXEC_TIMEOUT_MS)); }
+  const { cmd, timeoutMs } = oneCdpProbe();
+  try { return cdpProbeOk(await execInvm(sandboxId, cmd, timeoutMs)); }
   catch { return false; }
 }
 

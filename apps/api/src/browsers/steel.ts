@@ -87,6 +87,12 @@ export const STEEL_TEMPLATE = `${STEEL_TEMPLATE_PREFIX}${STEEL_IMAGE.split('@sha
 /** Body for POST /v1/templates/from-image (global, admin only). */
 export const STEEL_TEMPLATE_BUILD = { global: true, name: STEEL_TEMPLATE, ...STEEL_RECIPE } as const;
 
+/** One look, no waiting: does Chromium answer right now? What a read of a running
+ *  browser asks the guest (browsers/service.ts checkedView). */
+export function oneCdpProbe(): { cmd: string[]; timeoutMs: number } {
+  return { cmd: CDP_PROBE_CMD, timeoutMs: CDP_PROBE_EXEC_TIMEOUT_MS };
+}
+
 /** Chromium's own DevTools endpoint, asked from inside the guest. Steel's /v1/health
  *  can answer ok before Chromium is up, so it is not the readiness signal. curl
  *  when the image has it, else a node fetch (the image always has node). */
