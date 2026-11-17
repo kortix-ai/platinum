@@ -1,0 +1,75 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "browsers-survive",
+  "pr": 3569,
+  "commit": "ccb5aad5d0d0dd8445cf8e03cf6e3689758bfd67",
+  "claim": "A browser whose server is killed is serving again in 2.3 s instead of never; a dead Chromium reads unresponsive, and create takes ram_mb 2048, 4096 or 8192.",
+  "metrics": [
+    {
+      "name": "Steel server processes running 60 s after kill -9 of the server",
+      "unit": "processes",
+      "before": 0,
+      "after": 1,
+      "n": 1,
+      "where": "bench",
+      "source": "podman run of the pinned Steel image on allen-metal with /sbin/pt-app written as the template build writes it: the old entrypoint, then this commit's; kill -9 of the node ./api/build/index.js process, then ps and a fetch of 127.0.0.1:3000/v1/health (before: no server, port 3000 closed after 60 s)."
+    },
+    {
+      "name": "kill -9 of the Steel server to a new server with Chromium answering on 9222",
+      "unit": "ms",
+      "after": 2276,
+      "n": 1,
+      "where": "bench",
+      "source": "Same container with this commit's entrypoint: time from kill -9 until a new server pid exists and http://127.0.0.1:9222/json/version answers."
+    },
+    {
+      "name": "pt-app.log after 20 MB were appended to it",
+      "unit": "bytes",
+      "after": 0,
+      "n": 1,
+      "where": "bench",
+      "source": "Same container: 20000000 bytes appended to /var/log/pt-app.log, ls -l 12 s later shows pt-app.log at 0 bytes and pt-app.log.1 at 20023000; the server's next lines land at offset 0 (7485 bytes, 8 blocks)."
+    }
+  ],
+  "tests": [
+    {
+      "id": "apps/api/src/api/browsers.int.test.ts::browsers",
+      "kind": "integration",
+      "command": "cd apps/api && bun test src/api/browsers.int.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "With apps/api/src/browsers, api/browsers.ts and openapi/registry.ts from the base commit: 6 pass, 3 fail (ram_mb 3000 is accepted, a GET of a browser whose probe fails says running, a create after a recipe change finds no template). With the change: 9 pass."
+    },
+    {
+      "id": "apps/api/src/browsers/steel.test.ts::supervisor reaches the guest unchanged",
+      "kind": "unit",
+      "command": "cd apps/api && bun test src/browsers/steel.test.ts",
+      "result": "pass",
+      "fails_without_change": false
+    }
+  ],
+  "eval": [
+    {
+      "kind": "bench",
+      "commit": "ccb5aad5d0d0dd8445cf8e03cf6e3689758bfd67",
+      "result": "pass",
+      "detail": "The pinned Steel image under this commit's entrypoint in podman on a dev host: kill -9 of the server is followed by a new server and CDP in 2.3 s with the orphaned Chromium killed; kill -9 of Chromium alone is relaunched by Steel in about 1 s; Chromium runs with --autoplay-policy=no-user-gesture-required and the profile directory; the log is rotated past 16 MiB.",
+      "source": "podman run on allen-metal, 2026-11-17 21:00-21:11 UTC, as described in metrics[0..2]"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "verify/giga/checks_browsers.py::browsers.survive against a live API",
+      "why": "It needs a stack running this commit with browsers on and a host; none was available to this change, so the check was not run and is not listed as a passing test."
+    },
+    {
+      "what": "the supervisor inside a micro-VM under the guest memory guard",
+      "why": "Verified in a container of the same image, not in a sandbox booted from a template built by this commit, so pt-init and pt-guard were not in the loop."
+    },
+    {
+      "what": "guest memory of a 4096 MB browser",
+      "why": "The size reaches the sandbox create unchanged (integration test); a real guest of that size was not booted."
+    }
+  ],
+  "rollback": "Revert the PR. Browsers made from the new template keep running on it; new creates go back to the template named by the old recipe if it is still there, else an operator rebuilds it with POST /v1/browsers/template. No schema change."
+}
