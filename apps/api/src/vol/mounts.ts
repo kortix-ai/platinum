@@ -624,11 +624,8 @@ const shareFields = (s: MountSpec): Pick<PreparedMount, 'share' | 'shareFallback
 export async function assertMountableBeside(
   vol: { id: string; name: string }, exclusive: boolean, ex: Tx = db, opts: { refuseRootUse?: boolean } = {},
 ): Promise<void> {
-  const live = await ex.execute(sql`
-    SELECT m.exclusive, m.sandbox_id, m.mount_path, ${exclusiveHolderDeletedSql('m')}::boolean AS sandbox_deleted
-      FROM volume_mounts m WHERE m.volume_id = ${vol.id} AND m.unmounted_at IS NULL
-  `) as LiveHolder[];
-  await assertMountableFromLive(vol, exclusive, live, ex, opts);
+  const [row] = await ex.execute(sql`SELECT ${liveHoldersSql(sql`${vol.id}`)} AS holders`) as Array<{ holders: LiveHolder[] }>;
+  await assertMountableFromLive(vol, exclusive, row?.holders ?? [], ex, opts);
 }
 
 /** `sandbox_deleted`: the mount's sandbox is gone or deleted (its row ends with the delete's close). */
@@ -664,22 +661,39 @@ function exclusiveHolderRefusal(vol: { name: string }, holder: LiveHolder): VolC
     { sandbox_id: holder.sandbox_id, holder_deleted: false });
 }
 
+/**
+ * The volume's live root and exclusive mounts: all a shared mount asks of the
+ * others (volume_mounts_live_sole_idx holds only those, at most a few). Not
+ * every live row: a volume 10,000 sandboxes mount was 10,000 rows, as JSON,
+ * in every new mount.
+ */
+const liveHoldersSql = (volumeId: SQL) => sql<LiveHolder[]>`(SELECT COALESCE(jsonb_agg(jsonb_build_object(
+      'exclusive', lm.exclusive, 'sandbox_id', lm.sandbox_id, 'mount_path', lm.mount_path,
+      'sandbox_deleted', ${exclusiveHolderDeletedSql('lm')}::boolean)), '[]'::jsonb)
+    FROM volume_mounts lm WHERE lm.volume_id = ${volumeId} AND lm.unmounted_at IS NULL AND (lm.mount_path = '/' OR lm.exclusive))`;
+
 // Shared by the ordinary read and the no-wait preparation snapshot. The
 // transaction still rechecks this under its single-writer locks.
 async function assertMountableFromLive(
-  vol: { id: string; name: string }, exclusive: boolean, live: LiveHolder[], ex: Tx,
+  vol: { id: string; name: string }, exclusive: boolean, holders: LiveHolder[], ex: Tx,
   opts: { refuseRootUse?: boolean },
 ): Promise<void> {
   // A head mount's root-use refusal comes from the same read (it was a query
   // of its own in front of this one: one more round trip per mount).
-  if (opts.refuseRootUse && live.some((r) => r.mount_path === '/')) {
+  if (opts.refuseRootUse && holders.some((r) => r.mount_path === '/')) {
     throw new VolConflict(409, 'root_volume_in_use', `volume ${vol.name} is the root disk of a sandbox; it cannot be mounted elsewhere`);
   }
-  const holder = live.find((r) => r.exclusive === true);
+  const holder = holders.find((r) => r.exclusive === true);
   if (holder) throw exclusiveHolderRefusal(vol, holder);
   if (!exclusive) return;
-  if (live.length) {
-    throw new VolConflict(409, 'volume_in_use', `volume ${vol.name} is mounted by ${live.length} other mount(s); an exclusive mount must be its only mount`, { mounts: live.length });
+  // Only an exclusive request asks whether any mount is live, and how many
+  // for its refusal: a shared mount's check never counts them.
+  const [live] = await ex.execute(sql`
+    SELECT count(*)::int AS n FROM volume_mounts WHERE volume_id = ${vol.id} AND unmounted_at IS NULL
+  `) as Array<{ n: number }>;
+  if (Number(live?.n ?? 0) > 0) {
+    const n = Number(live!.n);
+    throw new VolConflict(409, 'volume_in_use', `volume ${vol.name} is mounted by ${n} other mount(s); an exclusive mount must be its only mount`, { mounts: n });
   }
   await assertNothingMovesHead(vol, ex);
 }
@@ -1363,10 +1377,7 @@ async function departingAndVolume(orgId: string, volumeId: string, subdir: strin
     affinity$: affinityIds ? affinitySnapshot(orgId, affinityIds) : sql<VolumeAffinity | null>`NULL::jsonb`,
     head$: getTableColumns(volumeCommits),
     subimage$: getTableColumns(volumeSubimages),
-    live$: sql<LiveHolder[]>`(SELECT COALESCE(jsonb_agg(jsonb_build_object(
-      'exclusive', lm.exclusive, 'sandbox_id', lm.sandbox_id, 'mount_path', lm.mount_path,
-      'sandbox_deleted', ${exclusiveHolderDeletedSql('lm')}::boolean)), '[]'::jsonb)
-      FROM volume_mounts lm WHERE lm.volume_id = ${volumes.id} AND lm.unmounted_at IS NULL)`,
+    live$: liveHoldersSql(sql`${volumeId}`),
   }).from(volumes)
     .leftJoin(volumeCommits, eq(volumeCommits.id, volumes.headCommitId))
     .leftJoin(volumeSubimages, and(
