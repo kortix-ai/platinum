@@ -69,9 +69,10 @@ The guest sees the bigger disk within a second; `df -h /` shows it. A sandbox wh
 
 ## Run the agent as a non-root user
 
-Sandboxes give you a root shell. Claude Code refuses `--dangerously-skip-permissions` as root, so create an ordinary user and work there.
+Sandboxes give you a root shell. Claude Code refuses `--dangerously-skip-permissions` as root, so create an ordinary user and work there. The `debian-dev` template does not include `sudo`, so install it first.
 
 ```bash
+apt-get update && apt-get install -y --no-install-recommends sudo
 useradd -m -s /bin/bash dev
 usermod -aG sudo dev
 echo 'dev ALL=(ALL) NOPASSWD:ALL' > /etc/sudoers.d/dev
@@ -87,7 +88,7 @@ Root can still run the agent if you export `IS_SANDBOX=1`, which tells Claude Co
 
 ## Fix the login shell first
 
-Terminals open a **login** shell. A login shell reads `~/.bash_profile` or `~/.profile`. It does **not** read `~/.bashrc`. Anything you put only in `.bashrc` is invisible.
+Terminals open a **login** shell. A login shell reads `~/.bash_profile` or `~/.profile`. It does **not** read `~/.bashrc` unless that file sources it. Debian's default `~/.profile` does, but a `~/.bash_profile` replaces `~/.profile`, and root's terminal has neither. There, anything you put only in `.bashrc` is invisible.
 
 ```bash
 printf '[ -f ~/.bashrc ] && . ~/.bashrc\n' > ~/.bash_profile
@@ -157,7 +158,7 @@ Children run concurrently. Four created in parallel took 5 seconds of wall clock
 
 ## Deleting children safely
 
-**Warning:** `pt sandbox children <id> -o json` prints each child's `parentId`. A loop that greps sandbox ids out of that output matches the parent too, and deletes the sandbox you are working on.
+**Warning:** `pt sandbox children <id> -o json` prints each child's `parent_id`. A loop that greps sandbox ids out of that output matches the parent too, and deletes the sandbox you are working on.
 
 Take ids from the `id` field only:
 

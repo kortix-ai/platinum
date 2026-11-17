@@ -19,8 +19,7 @@ regions = client.regions.list()
 ```
 
 ```bash
-# no dedicated CLI command — use pt api
-pt api /v1/regions
+pt regions
 ```
 
 ```curl
