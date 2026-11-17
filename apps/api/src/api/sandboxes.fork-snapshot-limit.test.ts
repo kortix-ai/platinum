@@ -79,7 +79,7 @@ mock.module('../scheduler', () => ({ ...actualSched, reserveCapacity: async () =
 const actualGate = await import('../billingGate');
 mock.module('../billingGate', () => ({ ...actualGate, creditGateBlockReason: async () => null }));
 const actualRoot = await import('../vol/rootVolume');
-mock.module('../vol/rootVolume', () => ({ ...actualRoot, isRootSandbox: async () => false }));
+mock.module('../vol/rootVolume', () => ({ ...actualRoot, isRootSandbox: async () => false, liveExclusiveMount: async () => null }));
 const actualAudit = await import('../audit');
 mock.module('../audit', () => ({ ...actualAudit, audit: async () => {} }));
 
