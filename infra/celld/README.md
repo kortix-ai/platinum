@@ -366,12 +366,14 @@ Every one of these was a real failure during the spike.
 
 ## The celld version is pinned, and that is load-bearing
 
-`pt-celld.spec.json` installs **celld v0.6.3 plus Platinum's nine patches**
+`pt-celld.spec.json` installs **celld v0.6.3 plus Platinum's eleven patches**
 (the operator token, the memory limits that keep one request from
 OOM-killing the node, the disk reserve that keeps a full disk from taking
 it down, the cleanup that keeps per-object directories from filling the
-inode table, and the CPU limit that keeps a request stuck in a loop from
-wedging the node). That is release `v0.6.3-pt.9` of
+inode table, the CPU limit that keeps a request stuck in a loop from
+wedging the node, and the hop and subrequest limits that keep a request
+from looping through Workers, by fetch or WebSocket, or fanning out without
+bound). That is release `v0.6.3-pt.11` of
 [`kortix-ai/celld`](https://github.com/kortix-ai/celld), built by
 [`fork/build.sh`](fork/README.md) from upstream v0.6.3,
 [`fork/0001-operator-token.patch`](fork/0001-operator-token.patch),
@@ -381,10 +383,12 @@ wedging the node). That is release `v0.6.3-pt.9` of
 [`fork/0005-memory-returns.patch`](fork/0005-memory-returns.patch),
 [`fork/0006-memory-stall.patch`](fork/0006-memory-stall.patch),
 [`fork/0007-disk-reserve.patch`](fork/0007-disk-reserve.patch),
-[`fork/0008-cell-directories.patch`](fork/0008-cell-directories.patch) and
-[`fork/0009-cpu-limit.patch`](fork/0009-cpu-limit.patch). The build
-verifies it by sha256 of the extracted binary (`88fdc0c9…`; the `.gz` matches
-the release asset digest `sha256:2d0aa47f…`) and asserts it again from the
+[`fork/0008-cell-directories.patch`](fork/0008-cell-directories.patch),
+[`fork/0009-cpu-limit.patch`](fork/0009-cpu-limit.patch),
+[`fork/0010-loop-and-subrequest-limits.patch`](fork/0010-loop-and-subrequest-limits.patch) and
+[`fork/0011-websocket-hops.patch`](fork/0011-websocket-hops.patch).
+The build verifies it by sha256 of the extracted binary (`2d9579cb…`; the
+`.gz` matches the release asset digest `sha256:5ab87cf9…`) and asserts it again from the
 binary's own `--version`. Why a fork at all: [fork/README.md](fork/README.md). All three fail
 the BUILD rather than surfacing later. `test/boot_test.sh` fails if the pin,
 the checksum or the assertion is removed.

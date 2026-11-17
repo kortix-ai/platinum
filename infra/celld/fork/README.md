@@ -1,4 +1,4 @@
-# Platinum's celld: upstream plus nine patches
+# Platinum's celld: upstream plus eleven patches
 
 `pt-celld` runs celld **v0.6.3 plus the patches in this directory**. It is built
 by `build.sh` and published as a release of
@@ -309,6 +309,100 @@ read 3, then 4 after the stop). celld packs many Durable Objects into one V8
 isolate (`max_cells` per isolate), so while one loops, the others in its
 isolate wait too, for up to the limit. A Worker that needs a shorter bound
 sets a lower `limits.cpu_ms`. Unit tests: `js::default_cpu_limit_tests` (7).
+
+## The patch (`0010-loop-and-subrequest-limits.patch`, pt.10): a request cannot loop or fan out without bound
+
+Before pt.10, a Worker that fetched its own URL, or two Workers that fetched
+each other, made a chain nothing stopped. Every hop is a new request through
+the host's shared edge, each waits on the next, and the CPU limit (pt.9)
+never fires, because waiting costs no CPU. One invocation could also make any
+number of subrequests. Cloudflare stops both: loops by a hop count in the
+request, fan-out by a subrequest limit per invocation (10,000 by default on a
+paid plan, `limits.subrequests` up to 10,000,000).
+
+Measured on one fleet node pinned to 2 CPUs, local MinIO bucket, one probe
+Worker (`/self/chain` fetches its own URL, `/do/chain` goes Worker → Durable
+Object → `fetch(own URL)` → Worker …, both until the probe's own cap):
+
+| | pt.9 | pt.10 |
+| --- | --- | --- |
+| `fetch(own URL)` chain | 200 hops: the probe's cap, nothing else stopped it | refused at 32 hops, `request_loop` logged |
+| Worker → DO → `fetch` chain | 60 levels: the probe's cap | refused at 32 hops (16 levels: a DO call and a fetch each count) |
+| self service binding chain | refused at 8 (upstream's recursion limit) | unchanged |
+| 10,001 fetches from one request | all 10,001 ran | 10,000 ran, the last threw `Worker exceeded subrequest limit of 10000` |
+| `limits.subrequests: 5` | `celld deploy` refused the key | deploys; 5 fetches ran, the 6th threw |
+
+The patch:
+
+- **Request loops.** Each invocation records how many `celld` entries the
+  standard `CDN-Loop` header ([RFC 8586](https://www.rfc-editor.org/rfc/rfc8586))
+  of the request that started it carried. Every `fetch`, service binding call,
+  Durable Object request and Worker Loader call it makes carries one more.
+  celld writes the entries after the Worker's own headers, so a Worker cannot
+  reset the count, and other CDNs' entries are kept. A request that would
+  pass `CELLD_MAX_LOOP_HOPS` (default 32; `0` turns it off) is refused with a
+  thrown error, and the node logs `request_loop` with the script. A client
+  that sends extra entries only shortens its own request's chain. The
+  Platinum edge forwards `CDN-Loop` (only `x-pt-*` headers are stripped), so
+  the count survives a hop through a public preview URL.
+- **Subrequests.** An invocation whose Worker declares no limit gets
+  `CELLD_SUBREQUEST_LIMIT` (default 10,000; `0` turns it off).
+  `limits.subrequests` (1 to 10,000,000) replaces it per Worker. As before,
+  only a declared limit counts each followed redirect (that needs a client of
+  the invocation's own); the default keeps the shared client and its
+  connection pool, whose policy follows at most 10 redirects per `fetch`.
+
+What it does not stop: a Worker that fans out on purpose (each hop fetching
+itself twice) still makes up to 2^32 requests before the hop limit refuses
+one. That traffic is bounded per sandbox by the edge
+(`apps/edge/src/transportAdmission.ts`: 256 open requests per sandbox), which
+is the same bound as any sandbox flooding a preview URL. Unit tests:
+`js::default_cpu_limit_tests` (12, five new).
+
+On Dev, real 2 GiB cells, the probe deployed with `pt worker deploy`, every
+hop through the cell's own public preview URL (CP, host edge, cell):
+
+| | pt.9 | pt.10 / pt.11 |
+| --- | --- | --- |
+| `CDN-Loop` a client sent (2 entries) | arrives as 2: the edge forwards it | arrives as 2 |
+| `fetch(own URL)` chain | 100 hops: the probe's cap | refused at 32 hops, 0.3 s |
+| Worker → DO → `fetch` chain | 40 levels: the probe's cap | refused at 32 hops (16 levels) |
+| `limits.subrequests: 5` | celld deploy refuses the key | 5 fetches ran, the 6th threw |
+| 300 fetches of its own `/ping` | 300 ran | 300 ran |
+| WebSocket chains (pt.11) | 100 hops: the probe's cap | 100 hops: the CP drops `CDN-Loop` on an upgrade until #3509 |
+| platform state, restarts | running, 0 | running, 0 |
+
+A preview token in the URL (`t=`) does not reach the cell (the edge strips
+it), so a token-gated Worker that fetches its own URL gets the edge's 404
+`token-required` unless it carries the token itself; the probe passes it in
+`tok=`.
+
+## The patch (`0011-websocket-hops.patch`, pt.11): a Worker cannot loop through WebSockets
+
+pt.10 counted fetches, service binding calls, Durable Object requests and
+Worker Loader calls, but not the two ways a Worker dials a WebSocket:
+`fetch(url, { headers: { Upgrade: "websocket" } })` and `new WebSocket(url)`
+(which sent no headers at all). A Worker that opened a WebSocket to its own
+URL on every connection made a chain nothing stopped. The Platinum edge does
+not count WebSocket upgrades against its per-sandbox request cap
+(`transportAdmission.ts`), so nothing in front bounded it either.
+
+Both now spend one subrequest and carry the invocation's hop count plus one in
+`CDN-Loop`, refused past `CELLD_MAX_LOOP_HOPS` like a fetch. Same local node
+and probe (`/ws/chain` dials its own URL on each connection and relays the
+innermost hop's report back):
+
+| | pt.10 | pt.11 |
+| --- | --- | --- |
+| `fetch()` upgrade chain | 200 hops: the probe's cap | refused at 32 hops |
+| `new WebSocket()` chain | 200 hops: the probe's cap | refused at 32 hops |
+
+What is still not counted: a Durable Object's hibernation events
+(`webSocketMessage` and friends) start with a count of 0, so a loop built
+from one WebSocket message per hop is not caught. It takes deliberate code:
+the hop limit is for the accidental loop. A deliberate WebSocket flood is the
+same as any sandbox opening WebSockets to a preview URL, and the edge caps
+bytes per WebSocket connection (`wsProxy.ts`) but not the number of them.
 
 ## Rebasing onto a new upstream tag
 

@@ -37,11 +37,17 @@ const MAX_MANIFEST_BYTES = 256 * 1024;
 
 const RESERVED_MODULE_NAMES = new Set(['manifest.json', '.', '..']);
 // `limits` in the manifest is what `celld deploy` writes for the config's
-// `limits.cpu_ms`. Platinum's celld (fork pt.9) stops a request at that much
-// CPU, 30 s when absent; it ignores a value outside 1 ms-5 min rather than trust
-// it, so one is refused here instead of silently running at the default.
+// `limits.cpu_ms` and `limits.subrequests`. Platinum's celld (fork pt.10) stops
+// a request at that much CPU (30 s when absent) and refuses its subrequests past
+// that count (10 000 when absent); it ignores a value outside 1 ms-5 min or
+// 1-10 000 000 rather than trust it, so one is refused here instead of silently
+// running at the default.
 const MAX_CPU_MS = 300_000;
-const Limits = z.object({ cpu_ms: z.number().int().min(1).max(MAX_CPU_MS).optional() }).strict();
+const MAX_SUBREQUESTS = 10_000_000;
+const Limits = z.object({
+  cpu_ms: z.number().int().min(1).max(MAX_CPU_MS).optional(),
+  subrequests: z.number().int().min(1).max(MAX_SUBREQUESTS).optional(),
+}).strict();
 const Manifest = z.object({
   script_name: z.string().regex(NAME, 'script_name is 1-63 of [a-z0-9-]'),
   // The bundle's file name INSIDE the version folder. Two names in that folder
@@ -54,7 +60,7 @@ const Manifest = z.object({
   sqlite_classes: z.array(z.string()).default([]),
   raw_metadata: z.record(z.string(), z.unknown()).default({}).superRefine((md, ctx) => {
     if (md.limits !== undefined && !Limits.safeParse(md.limits).success) {
-      ctx.addIssue({ code: 'custom', path: ['limits'], message: `limits takes cpu_ms only, a whole number of milliseconds from 1 to ${MAX_CPU_MS}` });
+      ctx.addIssue({ code: 'custom', path: ['limits'], message: `limits takes cpu_ms (a whole number of milliseconds from 1 to ${MAX_CPU_MS}) and subrequests (a whole number from 1 to ${MAX_SUBREQUESTS}) only` });
     }
   }),
 }).strip();
