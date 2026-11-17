@@ -43,9 +43,10 @@
     {
       "id": "verify/giga/checks_deep_volumes.py::volume.deep.head_move_syncs_every_mount",
       "kind": "giga",
-      "command": "the bench load lane runs it on this PR's head; its result is the commit status Benchmaxxer / dynamic",
-      "result": "not_run",
-      "fails_without_change": false
+      "command": "bench load lane run of PR head c07fd54dfbea (lane 2d3ea01e2), commit status Benchmaxxer / dynamic 2026-11-17T14:41:18Z",
+      "result": "pass",
+      "fails_without_change": false,
+      "without_change": "Lane result on c07fd54dfbea: head_move_syncs_every_mount PASS (head_move_last_mount_s 1.6), light 179/179, heavy+destructive 109/109. Not run without the change."
     }
   ],
   "eval": [
@@ -55,6 +56,13 @@
       "result": "pass",
       "detail": "Local run of what CI runs for the touched file: the new and existing drive sync integration tests against a throwaway Postgres migrated through both lanes, and bunx tsc --noEmit with no error in driveSync.ts.",
       "source": "bun test (files listed in tests[]); bunx tsc --noEmit -p apps/api"
+    },
+    {
+      "kind": "bench",
+      "commit": "c07fd54dfbeae8f12f18a480ddfbabcf96d11c49",
+      "result": "pass",
+      "detail": "Load lane run of this PR's head: head_move_syncs_every_mount PASS (head_move_last_mount_s 1.6), light 179/179, heavy+destructive 109/109, lane 2d3ea01e2.",
+      "source": "gh api repos/kortix-ai/platinum/commits/c07fd54dfbeae8f12f18a480ddfbabcf96d11c49/statuses (context Benchmaxxer / dynamic, 2026-11-17T14:41:18Z)"
     }
   ],
   "not_measured": [
