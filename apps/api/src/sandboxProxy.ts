@@ -650,6 +650,8 @@ export type SandboxProxyWSData = {
   clientClosed?: { code?: number; reason?: string };
   /** This connection's slot in the preview WebSocket pool (proxyAdmission.ts); released once, on close. */
   release?: () => void;
+  /** Settles the request meter for a leg prepared before the 101: served on open, released if the upgrade fails. */
+  meterFinish?: (served: boolean) => void;
 };
 
 const SANDBOX_PROXY_PENDING_BUFFER_BYTES = 4 * 1024 * 1024;
@@ -926,6 +928,68 @@ export async function resolveSandboxTcpUpstream(sbxId: string, port: number, pub
   };
 }
 
+function edgeTarget(data: SandboxProxyWSData) {
+  const u = new URL(data.upstreamUrl);
+  return {
+    hostname: u.hostname.replace(/^\[|\]$/g, ''), port: Number(u.port || 80), pathAndQs: (u.pathname || '/') + u.search,
+    headers: data.upstreamHeaders, host: data.upstreamHeaders.host,
+  };
+}
+const edgeLegOpts = (data: SandboxProxyWSData) => ({
+  budget: cpWsBudget, sandboxKey: data.sbxId, relayClose: (code: number, reason: string) => relayedClose(code, reason),
+  log: (l: string) => console.log(l.replace('[edge-ws]', `[sbx-proxy-ws] ${data.sbxId}:`)),
+});
+const edgeLegLimits = () => ({ maxMessageBytes: SANDBOX_PROXY_WS_MAX_MESSAGE_BYTES, pendingBufferBytes: SANDBOX_PROXY_PENDING_BUFFER_BYTES });
+
+/**
+ * Dial the edge BEFORE the browser's 101 (server.ts), as the edge dials its
+ * guest before its own. Two things only this order gets right:
+ *  - the browser is told the subprotocol the guest chose. Upgraded first, Bun
+ *    answered the first one the browser offered, so a client offering
+ *    `graphql-transport-ws, graphql-ws` to a server that speaks only the second
+ *    believed it had the first;
+ *  - an edge that refuses (a revoked token, a sandbox gone) is that HTTP status,
+ *    not a 101 followed by 1011, which a browser reads as a crash.
+ * The meter is settled on open (served) or by abandonSandboxProxyUpstream.
+ */
+export async function prepareSandboxProxyUpstream(data: SandboxProxyWSData, signal?: AbortSignal): Promise<{ ok: true; protocol: string | null } | { ok: false; response: Response }> {
+  let reservation: RequestReservation;
+  try {
+    reservation = reserveRequest(data.sbxId, data.orgId, data.userId, !!data.internalOrg);
+  } catch {
+    const r = notFound('request-meter-overloaded', 503);
+    r.headers.set('retry-after', '1');
+    return { ok: false, response: r };
+  }
+  let finished = false;
+  const finish = (served: boolean) => {
+    if (finished) return;
+    finished = true;
+    if (served) reservation.served(); else reservation.release();
+  };
+  try {
+    const prepared = await prepareGuestWebSocket(edgeTarget(data), edgeLegLimits(), edgeLegOpts(data), signal);
+    data.prepared = prepared;
+    data.meterFinish = finish;
+    return { ok: true, protocol: prepared.protocol };
+  } catch (e: any) {
+    finish(false);
+    const status: number | undefined = e?.status;
+    console.log(`[sbx-proxy-ws] ${data.sbxId}: edge refused the upgrade before the 101: ${e?.message ?? e}`);
+    // A refusal the edge decided is relayed as itself; anything else is the edge being unreachable.
+    const relay = status === 403 || status === 404 || status === 410 || status === 429 || status === 503;
+    return { ok: false, response: notFound(relay ? 'edge-refused-upgrade' : 'upstream-websocket-unavailable', relay ? status : 502) };
+  }
+}
+
+/** The browser's upgrade failed after the edge leg was prepared: close it, count nothing. */
+export function abandonSandboxProxyUpstream(data: SandboxProxyWSData): void {
+  data.meterFinish?.(false);
+  data.meterFinish = undefined;
+  try { data.prepared?.close(1011, 'client upgrade failed'); } catch {}
+  data.prepared = undefined;
+}
+
 /**
  * Open the upstream WS to the host edge + wire bidi forwarding. Called from
  * server.ts's `websocket.open` when ws.data is a SandboxProxyWSData.
@@ -938,6 +1002,15 @@ export async function resolveSandboxTcpUpstream(sbxId: string, port: number, pub
  */
 export function openSandboxProxyUpstream(ws: import('bun').ServerWebSocket<SandboxProxyWSData>): void {
   const data = ws.data;
+  // Prepared before the 101 (server.ts): the edge already accepted.
+  if (data.prepared) {
+    // The edge accepted the upgrade: one WebSocket connection is one request,
+    // as on Cloudflare. A rejected upgrade never opens and is never counted.
+    data.meterFinish?.(true);
+    data.meterFinish = undefined;
+    data.prepared.attach(ws as any);
+    return;
+  }
   // Reserve before the edge is dialled. A refused reservation is an explicit
   // overload response, never a connection we later cannot account for.
   // `finish` is idempotent: acceptance, refusal and an early client close can
@@ -957,22 +1030,14 @@ export function openSandboxProxyUpstream(ws: import('bun').ServerWebSocket<Sandb
   };
   let target;
   try {
-    const u = new URL(data.upstreamUrl);
-    target = {
-      hostname: u.hostname.replace(/^\[|\]$/g, ''), port: Number(u.port || 80), pathAndQs: (u.pathname || '/') + u.search,
-      headers: data.upstreamHeaders, host: data.upstreamHeaders.host,
-    };
+    target = edgeTarget(data);
   } catch (e: any) {
     console.log(`[sbx-proxy-ws] upstream URL invalid: ${e?.message ?? e}`);
     finish(false);
     try { ws.close(1011, 'upstream unavailable'); } catch {}
     return;
   }
-  prepareGuestWebSocket(
-    target,
-    { maxMessageBytes: SANDBOX_PROXY_WS_MAX_MESSAGE_BYTES, pendingBufferBytes: SANDBOX_PROXY_PENDING_BUFFER_BYTES },
-    { budget: cpWsBudget, sandboxKey: data.sbxId, relayClose: (code, reason) => relayedClose(code, reason), log: (l) => console.log(l.replace('[edge-ws]', `[sbx-proxy-ws] ${data.sbxId}:`)) },
-  ).then((prepared) => {
+  prepareGuestWebSocket(target, edgeLegLimits(), edgeLegOpts(data)).then((prepared) => {
     if (data.clientClosed) {
       // The client left while the edge was accepting: never counted.
       finish(false);

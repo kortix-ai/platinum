@@ -586,7 +586,8 @@ export function prepareGuestWebSocket(
             if (end > GUEST_WS_MAX_HANDSHAKE_BYTES) { fail(new Error('guest WebSocket handshake response too large')); return; }
             const head = parseResponseHead(headBuf.slice(0, end));
             const problem = head ? handshakeProblem(head, key, offered) : 'guest answered something that is not HTTP';
-            if (problem) { fail(new Error(`guest WebSocket handshake refused: ${problem}`)); return; }
+            // The status travels with the error, so a caller can relay a refusal (403, 404, 503) as itself.
+            if (problem) { fail(Object.assign(new Error(`guest WebSocket handshake refused: ${problem}`), { status: head?.status })); return; }
             accepted = true;
             settled = true;
             signal?.removeEventListener('abort', abort);

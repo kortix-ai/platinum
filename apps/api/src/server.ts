@@ -148,6 +148,7 @@ import { hostAgentCarriesSourceVersion } from './hostInstallArtifact';
 import {
   matchSandboxHost, matchProxyHost, proxySandboxRequest, sandboxDomainConfigured, sandboxProxyMeteringDiagnostics,
   resolveSandboxWebSocketUpgrade, openSandboxProxyUpstream, forwardSandboxProxyMessage, closeSandboxProxyUpstream, drainSandboxProxy,
+  prepareSandboxProxyUpstream, abandonSandboxProxyUpstream,
   touchActivity,
 } from './sandboxProxy';
 import { edgeListenPort, edgeAuthority } from './edgePort';
@@ -3662,10 +3663,14 @@ const server = Bun.serve(scopeServe({
           // rewritten Host (and the stamped x-pt-peer-ip).
           const r = await resolveSandboxWebSocketUpgrade(mappedReq);
           if (r.kind === 'response') return r.response;
+          // The edge leg first, so the 101 names the guest's subprotocol and an
+          // edge refusal is its own status (sandboxProxy.ts prepareSandboxProxyUpstream).
+          const up = await prepareSandboxProxyUpstream(r.data, req.signal);
+          if (!up.ok) { r.data.release?.(); return up.response; }
           // Bun's type for `data` is too narrow vs runtime — same `as any` cast
           // the preview/terminal upgrades use. Runtime accepts arbitrary object.
-          const ok = srv.upgrade(req, { data: r.data as any });
-          if (!ok) r.data.release?.();
+          const ok = srv.upgrade(req, { data: r.data as any, ...(up.protocol ? { headers: { 'Sec-WebSocket-Protocol': up.protocol } } : {}) });
+          if (!ok) { abandonSandboxProxyUpstream(r.data); r.data.release?.(); }
           return ok ? (undefined as any) : new Response('upgrade failed', { status: 500 });
         }
         // Pass the ORIGINAL req.signal: reconstructed Requests lose Bun internals
@@ -3695,10 +3700,14 @@ const server = Bun.serve(scopeServe({
           // can still use reqWithPeer to see the stamped x-pt-peer-ip.
           const r = await resolveSandboxWebSocketUpgrade(reqWithPeer);
           if (r.kind === 'response') return r.response;
+          // The edge leg first, so the 101 names the guest's subprotocol and an
+          // edge refusal is its own status (sandboxProxy.ts prepareSandboxProxyUpstream).
+          const up = await prepareSandboxProxyUpstream(r.data, req.signal);
+          if (!up.ok) { r.data.release?.(); return up.response; }
           // Bun's type for `data` is too narrow vs runtime — same `as any` cast
           // the terminal upgrade below uses. Runtime accepts arbitrary object.
-          const ok = srv.upgrade(req, { data: r.data as any });
-          if (!ok) r.data.release?.();
+          const ok = srv.upgrade(req, { data: r.data as any, ...(up.protocol ? { headers: { 'Sec-WebSocket-Protocol': up.protocol } } : {}) });
+          if (!ok) { abandonSandboxProxyUpstream(r.data); r.data.release?.(); }
           return ok ? (undefined as any) : new Response('upgrade failed', { status: 500 });
         }
         // Pass the ORIGINAL req.signal: reconstructed Requests lose Bun internals

@@ -10,7 +10,12 @@ const edge = Bun.serve<{ path: string }>({
   port: 0, hostname: '127.0.0.1',
   fetch(req, srv) {
     seenHosts.push(req.headers.get('host') ?? '');
-    return srv.upgrade(req, { data: { path: new URL(req.url).pathname } }) ? undefined : new Response('no upgrade', { status: 500 });
+    const path = new URL(req.url).pathname;
+    if (path === '/revoked') return new Response('token-revoked', { status: 404, headers: { 'x-pt-edge-verdict': 'token-revoked' } });
+    if (path === '/broken') return new Response('oops', { status: 500 });
+    // The guest picks the SECOND protocol the browser offered.
+    const headers = path === '/pick-second' ? { 'Sec-WebSocket-Protocol': 'graphql-ws' } : undefined;
+    return srv.upgrade(req, { data: { path }, ...(headers ? { headers } : {}) }) ? undefined : new Response('no upgrade', { status: 500 });
   },
   websocket: {
     open(ws) { if (ws.data.path === '/many') for (let i = 0; i < 40; i++) ws.send(`m${i}`); },
@@ -19,7 +24,8 @@ const edge = Bun.serve<{ path: string }>({
 });
 afterAll(() => { edge.stop(true); });
 process.env.PT_EDGE_PORT = String(edge.port);
-const { openSandboxProxyUpstream, closeSandboxProxyUpstream, drainSandboxProxy, forwardSandboxProxyMessage, sandboxProxyWsBudgetDiagnostics, cpWsBudgetLimitsFromEnv, CP_WS_BUDGET_DEFAULT_BYTES, CP_WS_BUDGET_DEFAULT_PER_SANDBOX_BYTES } = await import('./sandboxProxy');
+const { openSandboxProxyUpstream, closeSandboxProxyUpstream, drainSandboxProxy, forwardSandboxProxyMessage, sandboxProxyWsBudgetDiagnostics, prepareSandboxProxyUpstream, abandonSandboxProxyUpstream, cpWsBudgetLimitsFromEnv, CP_WS_BUDGET_DEFAULT_BYTES, CP_WS_BUDGET_DEFAULT_PER_SANDBOX_BYTES } = await import('./sandboxProxy');
+const { pendingRequests } = await import('./requestMeter');
 const { acquireProxyWebSocket, proxyWebSocketStats, proxyWebSocketLimitsFromEnv, _resetProxyWebSocketsForTests, ProxyAdmissionRefused, PROXY_WS_DEFAULT_MAX_PER_SANDBOX, acquireProxyResponse, _resetProxyAdmissionForTests } = await import('./proxyAdmission');
 
 const settle = (ms = 200) => new Promise((r) => setTimeout(r, ms));
@@ -100,9 +106,48 @@ test('closing the browser releases its pool slot exactly once, even when close i
   expect(proxyWebSocketStats().active).toBe(0);
 });
 
-test('server.ts: both preview upgrade sites release the slot when the upgrade fails, and Bun.serve forwards drain to the tunnel', () => {
+test('the edge is dialled before the browser\'s 101: the browser is told the protocol the guest picked, and the meter counts once, on open', async () => {
+  const id = 'sbx_WSFLOW_PROTO';
+  const before = pendingRequests().get(id) ?? 0;
+  const b = browser('/pick-second', id);
+  b.data.upstreamHeaders['sec-websocket-protocol'] = 'graphql-transport-ws, graphql-ws';
+  const up = await prepareSandboxProxyUpstream(b.data);
+  expect(up).toEqual({ ok: true, protocol: 'graphql-ws' });
+  expect(pendingRequests().get(id) ?? 0).toBe(before);       // not counted until the browser's socket opens
+  openSandboxProxyUpstream(b);
+  expect(pendingRequests().get(id)).toBe(before + 1);
+  forwardSandboxProxyMessage(b, 'subscribe');
+  await until(() => b.got.length === 1);
+  expect(b.got).toEqual(['subscribe']);
+  closeSandboxProxyUpstream(b, 1000, 'done');
+});
+
+test('an edge refusal before the 101 is that status (404 stays 404), anything else is 502, and neither is counted', async () => {
+  const id = 'sbx_WSFLOW_REFUSED';
+  const before = pendingRequests().get(id) ?? 0;
+  const r1 = await prepareSandboxProxyUpstream(browser('/revoked', id).data);
+  expect(r1.ok).toBe(false);
+  expect(!r1.ok && r1.response.status).toBe(404);
+  const r2 = await prepareSandboxProxyUpstream(browser('/broken', id).data);
+  expect(!r2.ok && r2.response.status).toBe(502);
+  expect(pendingRequests().get(id) ?? 0).toBe(before);
+});
+
+test('a browser upgrade that fails after the edge accepted closes the edge leg and counts nothing', async () => {
+  const id = 'sbx_WSFLOW_ABANDON';
+  const before = pendingRequests().get(id) ?? 0;
+  const b = browser('/echo', id);
+  expect((await prepareSandboxProxyUpstream(b.data)).ok).toBe(true);
+  abandonSandboxProxyUpstream(b.data);
+  expect(b.data.prepared).toBeUndefined();
+  await settle();
+  expect(pendingRequests().get(id) ?? 0).toBe(before);
+  expect(sandboxProxyWsBudgetDiagnostics().heldBytes).toBe(0);
+});
+
+test('server.ts: both preview upgrade sites dial the edge before the 101, name its protocol, release the slot when anything fails, and Bun.serve forwards drain to the tunnel', () => {
   const src = require('node:fs').readFileSync(new URL('./server.ts', import.meta.url), 'utf8') as string;
-  const sites = [...src.matchAll(/const r = await resolveSandboxWebSocketUpgrade\([^)]*\);[\s\S]{0,400}?srv\.upgrade\(req, \{ data: r\.data as any \}\);\s*\n\s*if \(!ok\) r\.data\.release\?\.\(\);/g)];
+  const sites = [...src.matchAll(/const r = await resolveSandboxWebSocketUpgrade\([^)]*\);\s*if \(r\.kind === 'response'\) return r\.response;[\s\S]{0,300}?const up = await prepareSandboxProxyUpstream\(r\.data, req\.signal\);\s*if \(!up\.ok\) \{ r\.data\.release\?\.\(\); return up\.response; \}[\s\S]{0,300}?'Sec-WebSocket-Protocol': up\.protocol[\s\S]{0,120}?if \(!ok\) \{ abandonSandboxProxyUpstream\(r\.data\); r\.data\.release\?\.\(\); \}/g)];
   expect(sites.length).toBe(2);
   expect(src).toMatch(/drain\(ws\) \{\s*if \(\(ws\.data as any\)\?\.kind === 'sandbox-proxy'\) drainSandboxProxy\(ws as any\);/);
 });
