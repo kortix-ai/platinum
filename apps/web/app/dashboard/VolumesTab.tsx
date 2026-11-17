@@ -5,6 +5,8 @@
 // a workspace on the right with the file browser (served by the volume's
 // gateway, so it works with no sandbox running) and the commit timeline.
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { InlineError } from '@/components/inline-error';
+import { BusyLabel } from '@/components/busy-label';
 import { PaneTabs } from '@/components/pane-tabs';
 import { PlatinumSelect } from '@/components/platinum-select';
 import { useIsMobile } from '@/lib/use-is-mobile';
@@ -175,6 +177,7 @@ export function VolumesTab({ api, ui }: { api: any; ui: any }) {
     load();
   };
 
+  const headerCreateHidden = (vols === null || vols.length === 0) && !err;
   return h(React.Fragment, null,
     h('div', { className: 'flex flex-wrap items-center gap-2 mb-4' },
       h('div', { className: 'flex-1 min-w-[260px]' },
@@ -183,8 +186,10 @@ export function VolumesTab({ api, ui }: { api: any; ui: any }) {
       limits?.max_volumes != null && h('span', { className: 'text-[12px] text-zinc-500 tabular-nums px-1', title: 'volumes this organization can keep' },
         `${limits.used_volumes ?? vols?.length ?? 0} of ${limits.max_volumes} volumes`),
       h(IconBtn, { icon: 'refresh', label: refreshing ? 'refreshing…' : 'refresh', onClick: load, disabled: refreshing }),
+      // The empty state carries the one "New volume" (see the browsers tab).
       h('button', {
-        className: 'btn-primary', onClick: create, disabled: atCap,
+        className: 'btn-primary' + (headerCreateHidden ? ' invisible' : ''), onClick: create, disabled: atCap,
+        'aria-hidden': headerCreateHidden || undefined, tabIndex: headerCreateHidden ? -1 : undefined,
         title: atCap ? `This organization has reached its ${limits.max_volumes}-volume limit` : undefined,
       }, 'New volume'),
     ),
@@ -1169,7 +1174,7 @@ function CreateVolumeModal({ api, ui, onClose, onCreated }: any) {
   };
   const footer = h(React.Fragment, null,
     h('button', { className: 'btn-ghost', onClick: onClose, disabled: busy }, 'Cancel'),
-    h('button', { className: 'btn-primary', onClick: submit, disabled: busy || !!nameErr }, busy ? 'Creating…' : 'Create volume'));
+    h('button', { className: 'btn-primary', onClick: submit, disabled: busy || !!nameErr }, h(BusyLabel, { busy, idle: 'Create volume', working: 'Creating…' })));
   return h(Modal, { title: 'New volume', subtitle: 'Sandboxes mount it as a folder, and the files stay after every sandbox is gone.', onClose: () => { if (!busy) onClose(); }, footer },
     h('div', { className: 'flex flex-col gap-4' },
       h('div', null,
@@ -1183,7 +1188,7 @@ function CreateVolumeModal({ api, ui, onClose, onCreated }: any) {
       h('div', null,
         h('div', { className: labelCls }, 'Sync'),
         h(SyncModePicker, { value: mode, onChange: setMode })),
-      err ? h('div', { className: 'text-[12px] text-red-300' }, err) : null));
+      h(InlineError, { msg: err, busy, className: 'text-[12px] text-red-300' })));
 }
 
 function SyncModeRow({ api, ui, v, onChanged }: any) {

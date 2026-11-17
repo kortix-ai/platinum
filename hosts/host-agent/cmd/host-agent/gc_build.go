@@ -160,13 +160,61 @@ func buildLeafTime(name string) (time.Time, bool) {
 // still mounted there, and delete with removeAllNoCross, which cannot descend
 // into another filesystem even if a mount appears after the check.
 func reapBuildScratch() {
-	root := buildScratchDir()
+	reapStaleScratch(buildScratchDir(), func(os.DirEntry) bool { return true })
+	// A Dockerfile, context or git build's own work dir (buildWorkDir) is not
+	// under buildScratchDir: it is made in rootlessWorkRoot or TMPDIR, both /tmp
+	// on prod, and only its build's defer removes it. A build killed with the
+	// agent (a roll, a restart, an OOM kill) leaves it, context and all, on the
+	// ROOT disk: prod 2026-11-16 held 32 of them on 4 of 7 EU hosts, 5.3 GB,
+	// 172-203 MB each, the oldest from 2026-09-26. Only those names are swept
+	// there; /tmp holds other programs' files.
+	for _, root := range buildWorkRoots() {
+		reapStaleScratch(root, isBuildWorkDir)
+	}
+}
+
+// buildWorkPrefixes are the names buildWorkDir's callers give their work dirs
+// (templates.go: aec-build-*, aec-ctx-*, aec-git-*).
+var buildWorkPrefixes = []string{"aec-build-", "aec-ctx-", "aec-git-"}
+
+// isBuildWorkDir: a directory itself (readdir's type: a symlink is not one)
+// with one of those names.
+func isBuildWorkDir(e os.DirEntry) bool {
+	if !e.IsDir() {
+		return false
+	}
+	for _, p := range buildWorkPrefixes {
+		if strings.HasPrefix(e.Name(), p) {
+			return true
+		}
+	}
+	return false
+}
+
+// buildWorkRoots are the dirs buildWorkDir makes work dirs in: rootlessWorkRoot
+// (rootless) and TMPDIR (rootful), once each.
+func buildWorkRoots() []string {
+	roots := []string{filepath.Clean(rootlessWorkRoot)}
+	if t := filepath.Clean(os.TempDir()); t != roots[0] && t != filepath.Clean(buildScratchDir()) {
+		roots = append(roots, t)
+	}
+	return roots
+}
+
+// reapStaleScratch removes every entry of root that match accepts and that has
+// been idle past buildScratchGrace, detaching any mount a killed build left
+// inside first. Fresh ones may belong to a live build and are left. The removal
+// never follows a symlink (removeAllNoCross), which matters in a 1777 /tmp.
+func reapStaleScratch(root string, match func(os.DirEntry) bool) {
 	entries, err := os.ReadDir(root)
 	if err != nil {
 		return // dir may not exist yet — nothing to reap
 	}
 	freed := 0
 	for _, e := range entries {
+		if !match(e) {
+			continue
+		}
 		p := filepath.Join(root, e.Name())
 		fi, err := os.Stat(p)
 		if err != nil {

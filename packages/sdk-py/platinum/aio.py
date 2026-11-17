@@ -41,6 +41,7 @@ from . import (
     _atomic_route_missing,
     _attach_idempotency_key,
     _compact,
+    _browser_wait,
     serialize_network,
     _error_from_response,
     _DEFAULT_TIMEOUT,
@@ -147,6 +148,7 @@ class AsyncPlatinum:
         self.regions = _AsyncRegions(self)
         self.health = _AsyncHealth(self)
         self.webhooks = _AsyncWebhooks(self)
+        self.browsers = _AsyncBrowsers(self)
         self.secrets = _AsyncSecrets(self)
         self.volumes = _AsyncVolumes(self)
 
@@ -545,6 +547,49 @@ class _AsyncSecrets:
         projection with the sync client (``_to_binding``)."""
         return _to_binding(await self._c.request(
             "DELETE", f"/v1/secrets/bindings/{_secret_path(binding_id)}"))
+
+class _AsyncBrowsers:
+    """Headless Chromium with a persistent profile, driven over CDP. Off until
+    the operator enables it; every call 404s while it is off."""
+    def __init__(self, client: "AsyncPlatinum"):
+        self._c = client
+
+    async def create(self, name: Optional[str] = None, idle_timeout_minutes: Optional[int] = None,
+               region: Optional[str] = None, idempotency_key: Optional[str] = None) -> dict[str, Any]:
+        """Returns once CDP is ready, with ``cdp_url`` and ``cdp_url_expires_at``."""
+        return cast("dict[str, Any]", await self._c.request(
+            "POST", "/v1/browsers",
+            json=_compact({"name": name, "idle_timeout_minutes": idle_timeout_minutes, "region": region}),
+            headers={"idempotency-key": idempotency_key} if idempotency_key else None,
+            timeout=_browser_wait(self._c)))
+
+    async def list(self, limit: Optional[int] = None, offset: Optional[int] = None) -> dict[str, Any]:
+        return cast("dict[str, Any]", await self._c.request("GET", "/v1/browsers", query={"limit": limit, "offset": offset}))
+
+    async def get(self, browser_id: str) -> dict[str, Any]:
+        return cast("dict[str, Any]", await self._c.request("GET", f"/v1/browsers/{_resource_id_segment(browser_id, 'browser id')}"))
+
+    async def pause(self, browser_id: str) -> dict[str, Any]:
+        """Closes every CDP WebSocket."""
+        return cast("dict[str, Any]", await self._c.request(
+            "POST", f"/v1/browsers/{_resource_id_segment(browser_id, 'browser id')}/pause", json={}, timeout=_browser_wait(self._c)))
+
+    async def resume(self, browser_id: str) -> dict[str, Any]:
+        """Returns once CDP is ready again, with a fresh ``cdp_url``."""
+        return cast("dict[str, Any]", await self._c.request(
+            "POST", f"/v1/browsers/{_resource_id_segment(browser_id, 'browser id')}/resume", json={}, timeout=_browser_wait(self._c)))
+
+    async def delete(self, browser_id: str) -> dict[str, Any]:
+        """Deletes the profile permanently."""
+        return cast("dict[str, Any]", await self._c.request("DELETE", f"/v1/browsers/{_resource_id_segment(browser_id, 'browser id')}"))
+
+    async def cdp_url(self, browser_id: str, ttl_seconds: Optional[int] = None,
+                rotate: Optional[bool] = None) -> dict[str, Any]:
+        """Mint a CDP URL (a credential). Works while paused; connecting then wakes the browser."""
+        return cast("dict[str, Any]", await self._c.request(
+            "POST", f"/v1/browsers/{_resource_id_segment(browser_id, 'browser id')}/cdp-url",
+            json=_compact({"ttl_seconds": ttl_seconds, "rotate": rotate})))
+
 
 class _AsyncRegions:
     def __init__(self, client: "AsyncPlatinum"):

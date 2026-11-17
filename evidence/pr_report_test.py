@@ -395,6 +395,35 @@ class ConciseTests(unittest.TestCase):
         self.assertLessEqual(len([l for l in screen.splitlines() if l.strip() and not l.startswith(("%%", "  ", "xychart", "```"))]), 14, screen)
 
 
+class TestedYourChange(unittest.TestCase):
+    """2026-11-12: #3287's race fix passed one lane run; the comment never said whether a check had exercised it."""
+
+    def test_the_row_names_the_category_the_word_and_each_checks_rate(self):
+        rel = {"categories": ["snapshot"], "matched": {"snapshot": ["snapshot", "snapshots"]},
+               "checks": {"snapshot.list_and_delete": [3, 3], "snapshot.deep.fork_diverges": [3, 3]}, "pass": 6, "runs": 6}
+        cell = pr_report.tested_change_cell({"relevant": rel})
+        self.assertTrue(cell.startswith("✅ 6/6 runs pass across 2 check(s) in snapshot (snapshot/snapshots)"))
+        self.assertIn("`list_and_delete` 3/3", cell)
+        self.assertNotIn("informational", cell)
+
+    def test_a_failing_repeat_is_shown_first_and_marked_informational(self):
+        rel = {"categories": ["snapshot"], "matched": {"snapshot": ["snapshot"]},
+               "checks": {"snapshot.a": [3, 3], "snapshot.list_and_delete": [2, 3]}, "pass": 5, "runs": 6}
+        cell = pr_report.tested_change_cell({"relevant": rel})
+        self.assertTrue(cell.startswith("⚠️ 5/6"))
+        self.assertLess(cell.index("list_and_delete"), cell.index("`a`"))
+        self.assertIn("does not block", cell)
+
+    def test_no_category_and_an_older_runner(self):
+        self.assertIn("no check category matches", pr_report.tested_change_cell({"relevant": {"categories": []}}))
+        self.assertIsNone(pr_report.tested_change_cell({"suite": "full"}))
+        self.assertIsNone(pr_report.tested_change_cell(None))
+
+    def test_the_lane_cell_drops_the_your_change_part(self):
+        self.assertEqual(pr_report.lane_parts("✅ light suite + lifecycle (no named check) · light 167/167 · your change: snapshot 6/6 · lane abc1234"),
+                         ["light 167/167", "lane abc1234"])
+
+
 class PrDynamicTests(unittest.TestCase):
     """A feature PR's dynamic tests run on the lane on its own head before merge (pr-dynamic.py posts
     `Benchmaxxer / dynamic`); the report shows that status and its numbers, and is never ✅ without it."""
@@ -482,6 +511,27 @@ class PrDynamicTests(unittest.TestCase):
           "after": {"create": {"p50": 690, "p90": 750, "n": 10}, "start": {"p50": 420, "n": 10}, "stop": {"p50": 380, "n": 10},
                     "exec1": {"p50": 60, "n": 10}, "exec2": {"p50": 25, "n": 10}, "host_stop": {"p50": 300, "n": 10}}}
 
+    def test_a_check_the_pr_edits_is_shown_but_never_judged(self):
+        # #3300 rewrote upload_cap and its helpers; its report flagged the edited checks red against a before
+        # that timed other test code. The lane runner now lists them in `edited`.
+        checks = {"files.deep.native_crud_contract": {"status": "pass", "timings": {"native_put_small": [134.5]},
+                                                      "before": {"status": "pass", "timings": {"native_put_small": [10.0]}}},
+                  "files.deep.names_symlinks_empty_binary": {"status": "pass", "wall_ms": 1657, "before": {"status": "pass", "wall_ms": 858}},
+                  "x.other": {"status": "pass", "timings": {"t": [600.0]}, "before": {"status": "pass", "timings": {"t": [200.0]}}}}
+        edited = ["files.deep.native_crud_contract", "files.deep.names_symlinks_empty_binary"]
+        rows = pr_report.before_after_rows(checks, edited)
+        by = {r[0]: r for r in rows}
+        self.assertTrue(by["other"][4].startswith("🔴"))                       # an unedited check is judged as before
+        for c in ("native_crud_contract", "names_symlinks_empty_binary"):
+            self.assertFalse(by[c][4].startswith(("🔴", "🟢")), by[c])
+            self.assertTrue(by[c][4].endswith(pr_report.EDITED_NOTE), by[c])
+        text = "\n".join(pr_report.before_after_section(rows, "be7760c24d24"))
+        self.assertIn("🔴 1 worse", text)
+        self.assertIn("2 numbers from checks this PR edits, not judged", text)
+        self.assertNotIn("other lane timing", text.split("\n")[0])            # edited rows are not counted as "within noise"
+        # the edited list survives the compact embed a later CI post reads back
+        self.assertIn('"edited":["files.deep.native_crud_contract"', pr_report.pr_dynamic_embed({"edited": edited, "checks": {}}))
+
     def test_every_lane_run_shows_create_resume_stop_before_and_after(self):
         # 2026-11-09 (user): "why only 1 metric, where is create resume": #3141's report showed only the check
         # its evidence named. The runner measures lane-perf on every head; the report shows it.
@@ -524,7 +574,7 @@ class PrDynamicTests(unittest.TestCase):
                                             "new": ["compat.daytona_ts_sdk", "compat.own_clients_core_flow"], "known": ["x.y"]})
         md = self.render(("failure", "❌ heavy/destructive: 2 failing · light 161/161 · lane e5419d1af"), bad)
         self.assertIn("| Lane (this PR) | ❌ light 161/161 · heavy+destructive: 2 failing that pass on the reference: `daytona_ts_sdk`, "
-                      "`own_clients_core_flow` · 1 also failing on the reference (not this PR's) · lane e5419d1af |", md)
+                      "`own_clients_core_flow` · also failing on the reference, not this PR's: `x.y` · lane e5419d1af |", md)
         self.assertEqual(md.splitlines()[1], "## ❌ Blocked — lane: heavy+destructive 2 failing (daytona_ts_sdk, own_clients_core_flow)")
         md = self.render(("success", "✅ light 161/161"), dict(base, suite="light"))
         self.assertIn("| Lane (this PR) | ✅ light 161/161 · light suite only: no runtime code changed |", md)

@@ -12,6 +12,10 @@ type Options = {
   batchSize?: number;
   intervalMs?: number;
   now?: () => number;
+  novelPerHour?: number;
+  novelBytesPerHour?: number;
+  knownMax?: number;
+  knownMaxBytes?: number;
 };
 
 // Counts retained string payload (UTF-16 plus its hex fingerprint), not total
@@ -19,12 +23,29 @@ type Options = {
 // consume BOTH budgets too; an outage cannot double the configured allowance.
 const retainedBytes = (raw: string) => raw.length * 2 + 128;
 
-/** Best-effort aggregation: no database work on observe(), no raw-value logs. */
+const HOUR_MS = 3_600_000;
+
+/** Best-effort aggregation: no database work on observe(), no raw-value logs.
+ *
+ * Every request is observed, anonymous ones included, and each value this
+ * process has not written before becomes a new user_agents row. The pending
+ * caps bound memory per flush, not the rate: before the novel budget, one
+ * client cycling headers could insert 10,000 rows (up to 8 MiB) every two
+ * seconds into the shared database. Values written before (the `known` set)
+ * are always counted; only values never written by this process spend the
+ * hourly novel budget. Prod adds ~100 new values a day across every process. */
 export function createUserAgentCollector({
   write, maxUnique = 10_000, maxBytes = 8 * 1024 * 1024,
   batchSize = 250, intervalMs = 2_000, now = Date.now,
+  novelPerHour = 1_000, novelBytesPerHour = 2 * 1024 * 1024,
+  knownMax = 4_096, knownMaxBytes = 4 * 1024 * 1024,
 }: Options) {
   const pending = new Map<string, UserAgentObservation>();
+  const known = new Set<string>();
+  let knownBytes = 0;
+  let novelWindow = -1;
+  let novelCount = 0;
+  let novelBytes = 0;
   let entries = 0;
   let bytes = 0;
   let accepting = true;
@@ -50,6 +71,13 @@ export function createUserAgentCollector({
     }
     const size = retainedBytes(raw);
     if (entries >= maxUnique || bytes + size > maxBytes) { dropped++; return; }
+    if (!known.has(raw)) {
+      const window = Math.floor(at / HOUR_MS);
+      if (window !== novelWindow) { novelWindow = window; novelCount = 0; novelBytes = 0; }
+      if (novelCount >= novelPerHour || novelBytes + size > novelBytesPerHour) { dropped++; return; }
+      novelCount++;
+      novelBytes += size;
+    }
     pending.set(raw, {
       rawUserAgent: raw, firstSeen: at, lastSeen: at, observationCount: 1,
     });
@@ -64,6 +92,17 @@ export function createUserAgentCollector({
   function release(row: UserAgentObservation) {
     entries--;
     bytes -= retainedBytes(row.rawUserAgent);
+  }
+
+  // A written value is free from then on. When the set is full it starts
+  // over: the values seen again spend novel budget once more, nothing else.
+  function remember(raw: string) {
+    if (known.has(raw)) return;
+    const size = retainedBytes(raw);
+    if (size > knownMaxBytes) return;
+    if (known.size >= knownMax || knownBytes + size > knownMaxBytes) { known.clear(); knownBytes = 0; }
+    known.add(raw);
+    knownBytes += size;
   }
 
   function flush(): Promise<void> {
@@ -97,7 +136,7 @@ export function createUserAgentCollector({
           }
           return; // Retain within the same bounds; retry on the next timer tick.
         }
-        for (const row of batch) { written += BigInt(row.observationCount); release(row); }
+        for (const row of batch) { written += BigInt(row.observationCount); release(row); remember(row.rawUserAgent); }
       }
     }).finally(() => { flight = null; });
     return flight;

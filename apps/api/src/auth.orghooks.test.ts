@@ -114,6 +114,49 @@ describe('organizationHooks reject the reserved system metadata key', () => {
   });
 });
 
+// /organization/create and /organization/update stored name, slug, logo and
+// metadata of any size up to the 1 MiB /api/auth body cap. The caps: name 80
+// (POST /v1/auth/orgs and the dashboard rename field), slug 80, logo 2048 (no
+// client sets one), metadata 4 KiB as JSON. Prod: name 36, no logo, 62 B.
+describe('organizationHooks cap the org fields', () => {
+  const { ORG_FIELD_CAPS: C } = require('./auth/index');
+  const refusal = async (hook: 'beforeCreateOrganization' | 'beforeUpdateOrganization', organization: any) => {
+    try { await hooks[hook]({ organization, user, member: { organizationId: 'org_x' } }); return null; }
+    catch (e: any) { return { status: e.statusCode, message: String(e.body?.message ?? '') }; }
+  };
+
+  for (const hook of ['beforeCreateOrganization', 'beforeUpdateOrganization'] as const) {
+    test(`${hook}: each over-cap field is a 400 naming it`, async () => {
+      for (const [field, organization] of [
+        ['name', { name: 'n'.repeat(C.name + 1), slug: 'acme' }],
+        ['slug', { name: 'acme', slug: 's'.repeat(C.slug + 1) }],
+        ['logo', { logo: 'https://example.com/' + 'l'.repeat(C.logo) }],
+        ['metadata', { metadata: { blob: 'm'.repeat(C.metadataBytes) } }],
+        ['metadata', { metadata: JSON.stringify({ blob: 'm'.repeat(C.metadataBytes) }) }],
+      ] as const) {
+        const r = await refusal(hook, organization);
+        expect(r?.status, `${hook} ${field}`).toBe(400);
+        expect(r!.message).toContain(field);
+      }
+    });
+
+    test(`${hook}: at the caps, and what the dashboard sends, pass`, async () => {
+      expect(await refusal(hook, {
+        name: 'n'.repeat(C.name), slug: 's'.repeat(C.slug),
+        logo: 'https://example.com/' + 'l'.repeat(C.logo - 20),
+        metadata: { plan: 'pro', note: 'x'.repeat(3000) },
+      })).toBeNull();
+      expect(await refusal(hook, { name: 'Renamed org' })).toBeNull();
+      expect(await refusal(hook, { logo: null, metadata: null })).toBeNull();
+    });
+  }
+
+  test('a multi-byte metadata value is measured in bytes', async () => {
+    const r = await refusal('beforeUpdateOrganization', { metadata: { note: 'é'.repeat(C.metadataBytes / 2 + 10) } });
+    expect(r?.status).toBe(400);
+  });
+});
+
 describe('beforeDeleteOrganization always soft-deletes and blocks the hard row delete', () => {
   test('the hook is wired up', () => {
     expect(typeof hooks?.beforeDeleteOrganization).toBe('function');

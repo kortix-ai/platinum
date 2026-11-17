@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"log"
 	"sort"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -98,20 +99,38 @@ func (v volImageIO) Size() int64 { return v.img.Size() }
 type volScratchIO struct {
 	ctx context.Context
 	sc  *vold.Scratch
+	// failed, when set, keeps the first error the image gave the helper: a
+	// replay that met one failed on the host's side, not on the journal.
+	failed *atomic.Pointer[error]
 }
 
 func (v volScratchIO) Size() int64 { return v.sc.Size() }
 
+// imageErr is the first error the image gave the helper, or nil.
+func (v volScratchIO) imageErr() error {
+	if p := v.failed.Load(); p != nil {
+		return *p
+	}
+	return nil
+}
+
+func (v volScratchIO) note(err error) error {
+	if v.failed != nil {
+		v.failed.CompareAndSwap(nil, &err)
+	}
+	return err
+}
+
 func (v volScratchIO) ReadAt(p []byte, off int64) (int, error) {
 	if err := v.sc.ReadAt(v.ctx, p, off); err != nil {
-		return 0, err
+		return 0, v.note(err)
 	}
 	return len(p), nil
 }
 
 func (v volScratchIO) WriteAt(p []byte, off int64) (int, error) {
 	if err := v.sc.WriteAt(v.ctx, p, off); err != nil {
-		return 0, err
+		return 0, v.note(err)
 	}
 	return len(p), nil
 }
@@ -121,6 +140,9 @@ func (v volScratchIO) WriteAt(p []byte, off int64) (int, error) {
 // the delta did: a commit that runs out its deadline shows which stage spent
 // it.
 func volLogIndexStages(r vold.IndexReq, base *volimg.Index, diff, build time.Duration, st volimg.DeltaStats, err error) {
+	if !volIndexStagesWorthLogging(base != nil, diff, build, st, err) {
+		return
+	}
 	stage := "delta"
 	if base == nil {
 		stage = "full"
@@ -142,6 +164,13 @@ func volLogIndexStages(r vold.IndexReq, base *volimg.Index, diff, build time.Dur
 	log.Printf("[vold] index %s/%s: %s %s (candidates=%d full_rescan=%t%s rescanned_dirs=%d dirent_blocks=%d changed=%d deleted=%d) build %s err=%v",
 		r.VolumeID, r.CommitID, stage, diff.Round(time.Millisecond), st.CandidateInodes, st.FullRescan, volRescanWhy(st)+full, st.RescannedDirs, st.DirentBlocks,
 		st.ChangedPaths, st.DeletedPaths, build.Round(time.Millisecond), err)
+}
+
+// volIndexStagesWorthLogging: the stage line is for an index that spent
+// time or did something other than a plain delta. A routine delta (32 ms on
+// prod, one per commit) is already the commit line's index= field.
+func volIndexStagesWorthLogging(hasBase bool, diff, build time.Duration, st volimg.DeltaStats, err error) bool {
+	return err != nil || !hasBase || st.FullRescan || st.DataUnmapped || st.DataBlocks > 0 || diff+build >= 500*time.Millisecond
 }
 
 // volRescanWhy is the full_rescan reason for the stage line.
@@ -314,9 +343,10 @@ const (
 func (volJournal) Replay(ctx context.Context, sc *vold.Scratch, helper string) error {
 	ctx, cancel := context.WithTimeout(ctx, volReplayWall)
 	defer cancel()
-	fs, err := volimg.StartVolfs(ctx, volimg.VolfsOptions{Helper: helper, ReplayJournal: true, CPUSeconds: volReplayCPU}, volScratchIO{ctx: ctx, sc: sc})
+	img := volScratchIO{ctx: ctx, sc: sc, failed: new(atomic.Pointer[error])}
+	fs, err := volimg.StartVolfs(ctx, volimg.VolfsOptions{Helper: helper, ReplayJournal: true, CPUSeconds: volReplayCPU}, img)
 	if err != nil {
-		return err
+		return vold.ReplayVerdict(ctx, err, img.imageErr())
 	}
 	return fs.Close()
 }

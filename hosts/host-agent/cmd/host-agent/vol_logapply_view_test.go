@@ -113,7 +113,7 @@ func TestVolViewLogHoldsBackThenConverges(t *testing.T) {
 	delete(volLogRecs, mountID)
 	volLogMu.Unlock()
 	volViewLogOf(mi)
-	owed, settled, waiting, _ = volViewOwed(ctx, mountID, lagging, nil, now)
+	owed, _, waiting, _ = volViewOwed(ctx, mountID, lagging, nil, now)
 	if len(owed) != 0 || waiting != 1 || !volViewLogOwes(mountID) {
 		t.Fatalf("lagging head, no diff: owed=%v waiting=%d, want it waiting", owed, waiting)
 	}

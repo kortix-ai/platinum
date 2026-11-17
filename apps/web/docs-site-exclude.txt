@@ -27,3 +27,10 @@ billing-rollout-internal.md
 runtimes.md
 # Internal runbooks, plans and vendor detail: never published on the docs site.
 internal/
+# Internal engineering notes (2026-11-13): a back-merge review, the us-east rollout runbook and readiness snapshot,
+# and the per-region database design with its rollout status. They were public at platinum.dev/docs/<name> and in
+# llms-full.txt; they describe our operations, not the product.
+backmerge-billing-review.md
+multi-region-db.md
+us-east-deploy-runbook.md
+us-east-readiness.md

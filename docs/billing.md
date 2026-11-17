@@ -150,6 +150,40 @@ curl -X POST "$PT_API_URL/v1/billing/auto-topup" -H "Authorization: Bearer $PT_T
 
 Send `{"enabled": false}` to turn auto top-up off.
 
+## Sandbox limits
+
+Limits cap the size of one sandbox and the total an org runs at once. They rise automatically as the org verifies and pays. Larger shapes and pools are available by arrangement: [contact us](https://platinum.dev/contact).
+
+| Tier | Reached by | Per sandbox | Org total, running at once |
+|---|---|---|---|
+| free | a new org | 2 vCPU, 2 GiB RAM, 10 GB disk | 4 vCPU, 8 GiB, 40 GB |
+| t1 | a verified email and $5 paid | 4 vCPU, 4 GiB, 20 GB | 10 vCPU, 10 GiB, 100 GB |
+| t2 | a verified email, a saved card and $25 paid | 8 vCPU, 16 GiB, 50 GB | 128 vCPU, 256 GiB, 2,000 GB |
+| t3 | $500 paid in total | 16 vCPU, 32 GiB, 100 GB | 256 vCPU, 512 GiB, 4,000 GB |
+| t4 | $2,000 paid in the last 30 days | 16 vCPU, 32 GiB, 100 GB | 512 vCPU, 1,024 GiB, 8,000 GB |
+
+Only running sandboxes count toward the org total: a stopped or archived sandbox frees its share. A create that would pass a limit is refused with the limit it hit. A refund that drops the org below a rung takes the tier back.
+
+Read the org's tier, its caps and what it uses now:
+
+```ts
+// no SDK method: use the REST call in the cURL tab
+```
+
+```python
+# no SDK method: use the REST call in the cURL tab
+```
+
+```bash
+pt api GET /v1/auth/orgs/quota
+```
+
+```curl
+curl -H "Authorization: Bearer $PT_TOKEN" $PT_API_URL/v1/auth/orgs/quota
+```
+
+Owners and admins also see the next rung and what it still needs with `GET /v1/billing/tier`.
+
 ## Set spend limits
 
 Only owners and admins can set limits. Limits reset on the first day of each calendar month (UTC). A limit is independent of the balance: it blocks spend even when credits remain.

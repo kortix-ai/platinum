@@ -34,12 +34,49 @@ package main
 // build that works today.
 
 import (
+	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"regexp"
 	"strings"
+	"syscall"
 )
+
+// writeContextFileNoFollow creates ctxDir/name (name has no slash) as a new
+// regular file. The build context is tenant-controlled (an extracted tarball or
+// a git clone, both done as root, both keeping absolute symlinks), so a
+// pre-planted `.pt-heredoc-1 -> /etc/cron.d/x` would otherwise turn the body
+// write into a root write anywhere on the host. Whatever already sits at that
+// name is removed first (os.Remove on a symlink removes the link itself), the
+// directory must be a real directory, and the create is O_EXCL|O_NOFOLLOW, so it
+// never writes through a link, even one raced in after the remove.
+func writeContextFileNoFollow(ctxDir, name string, data []byte) error {
+	if strings.ContainsRune(name, '/') || name == "" || name == "." || name == ".." {
+		return fmt.Errorf("bad context file name %q", name)
+	}
+	st, err := os.Lstat(ctxDir)
+	if err != nil {
+		return err
+	}
+	if !st.IsDir() {
+		return fmt.Errorf("build context %s is not a directory", ctxDir)
+	}
+	p := filepath.Join(ctxDir, name)
+	if err := os.Remove(p); err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return fmt.Errorf("%s already exists in the build context and cannot be replaced: %w", name, err)
+	}
+	f, err := os.OpenFile(p, os.O_WRONLY|os.O_CREATE|os.O_EXCL|syscall.O_NOFOLLOW, 0644)
+	if err != nil {
+		return err
+	}
+	if _, err := f.Write(data); err != nil {
+		f.Close()
+		return err
+	}
+	return f.Close()
+}
 
 // `<<TAG`, `<<'TAG'`, `<<"TAG"`, and the tab-stripping `<<-TAG`. Quoting in
 // BuildKit controls variable expansion inside the body; we always materialise
@@ -154,7 +191,7 @@ func expandHeredocs(dfPath, ctxDir string) (bool, error) {
 		for d, doc := range docs {
 			seq++
 			rel := fmt.Sprintf(".pt-heredoc-%d", seq)
-			if err := os.WriteFile(filepath.Join(ctxDir, rel), []byte(bodies[d]), 0644); err != nil {
+			if err := writeContextFileNoFollow(ctxDir, rel, []byte(bodies[d])); err != nil {
 				return false, fmt.Errorf("write heredoc body: %w", err)
 			}
 			if instr == "RUN" {

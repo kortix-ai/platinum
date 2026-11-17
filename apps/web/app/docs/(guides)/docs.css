@@ -127,6 +127,18 @@
   padding: 3.5rem 1.5rem 6rem;
 }
 .pt-index-hero { margin-bottom: 3.25rem; }
+
+/* The automation note (layout.tsx) is a direct child of #nd-docs-layout too, the same trap as .pt-index above.
+   From md up fumadocs hides its header (md:hidden), and the note sits in that empty header cell, a strip above
+   the page. Below md the header holds that cell, so the note auto-placed into the zero-width sidebar column,
+   which grew to fit it: on every phone up to 393 px (iPhone SE/13, Pixel 5, Galaxy S8, prod 2026-11-15) the
+   column took 108 px and the header's search and menu buttons ended at x = 366 and 398, past the screen edge,
+   so the docs menu could not be opened. Below md it takes a row of its own under the page. */
+.pt-docs-root .pt-docs-automation { grid-area: header; }
+@media (max-width: 47.99rem) {
+  .pt-docs-root .pt-docs-automation { grid-area: auto; grid-column: main; grid-row: 4; }
+}
+
 .pt-index-eyebrow {
   font-family: var(--font-jetbrains, ui-monospace), monospace;
   font-size: 0.6875rem;
@@ -348,6 +360,15 @@
 :root:not(.dark) .pt-method-put    { color: #b45309; }
 :root:not(.dark) .pt-method-patch  { color: #be185d; }
 :root:not(.dark) .pt-method-delete { color: #b91c1c; }
+
+/* fumadocs-openapi's own method labels (MethodLabel: font-mono text-<hue>-600) on the API reference pages and in the
+   footer cards that link to them. The -600 hues are 2.7-3.5:1 on the showroom card and page, under WCAG AA (axe on
+   prod, 2026-11-15). Same hues, darker: 5.2:1 or more on the page, the card, and the accent tone a card hovers to. */
+:root:not(.dark) .pt-docs-root .font-mono.text-green-600  { color: #065f46; }
+:root:not(.dark) .pt-docs-root .font-mono.text-blue-600   { color: #1d4ed8; }
+:root:not(.dark) .pt-docs-root .font-mono.text-yellow-600 { color: #92400e; }
+:root:not(.dark) .pt-docs-root .font-mono.text-orange-600 { color: #9a3412; }
+:root:not(.dark) .pt-docs-root .font-mono.text-red-600    { color: #b91c1c; }
 
 /* thin machined scrollbars */
 .pt-docs-root ::-webkit-scrollbar { width: 8px; height: 8px; }
@@ -592,6 +613,12 @@
 .pt-mermaid svg {
   max-width: 100%;
   height: auto;
+}
+
+/* A docs table wider than its column (components/scroll-table.tsx) is a focusable region; show where focus is. */
+.pt-docs-root .pt-table-scroll:focus-visible {
+  outline: 2px solid var(--color-fd-ring);
+  outline-offset: 2px;
 }
 
 /* Expandable long tables (lib/remark-expandable-tables + ExpandableTable).
