@@ -64,6 +64,13 @@
       "command": "cd apps/api && for f in src/api/volumes.nodeShare*.int.test.ts src/api/volumes.shareFallback.int.test.ts src/vol/{optionalMounts,nodeShareMove,exclusiveMounts,startMountPins,rootVolumeForkMounts}.int.test.ts; do bun test $f; done && bunx tsc --noEmit",
       "result": "pass",
       "fails_without_change": false
+    },
+    {
+      "id": "verify/giga/checks_node_share_attach.py::volume.node_share.parallel_attach",
+      "kind": "giga",
+      "command": "the bench load lane runs it on this PR's head; its result is the commit status Benchmaxxer / dynamic",
+      "result": "not_run",
+      "fails_without_change": false
     }
   ],
   "eval": [
@@ -76,10 +83,6 @@
     }
   ],
   "not_measured": [
-    {
-      "what": "dynamic test verify/giga/checks_node_share_attach.py::volume.node_share.parallel_attach on the rig",
-      "why": "The rig does not run this branch, and node share is off for the rig org; the check skips when node share cannot serve the mount."
-    },
     {
       "what": "live-dev eval and pre-prod gate run",
       "why": "Not deployed: the owner merges and deploys."
