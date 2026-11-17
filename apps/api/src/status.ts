@@ -7,6 +7,7 @@
 // launch (we never backfill uptime we didn't measure).
 
 import { readFileSync, renameSync, writeFileSync } from 'node:fs';
+import { capabilityLost } from './capabilityLoss';
 import * as dbClient from './db/client';
 import { db } from './db/client';
 import { STATUS_DB_MAX } from './db/poolSize';
@@ -34,17 +35,41 @@ const CREATE_OPS_SQL = sql`('sandbox.create','sandbox.restore_clone','sandbox.fo
 export const COUNTED_HOST = sql`state <> 'gone'
   AND NOT (state = 'draining' AND last_heartbeat > now() - interval '60 seconds')`;
 
-export async function computeComponents(): Promise<Component[]> {
+/** What a sample saw beyond the public detail: the API probe's timings and the counted hosts
+ *  that were not ready. Logged and alerted by the sampler, never served (the public page must not
+ *  leak fleet inventory). */
+export type StatusDiag = { apiMs?: number; apiRecheckMs?: number; notReady?: { id: string; state: string; heartbeatAgeS: number | null }[] };
+
+/** The API component from its liveness probe: degraded only when the probe AND one immediate re-check
+ *  both take over API_SLOW_MS. One slow SELECT 1 followed by a fast one is a momentary stall (a pooled
+ *  connection replaced after a lost reply), not elevated latency: 2026-11-12, -13 and -14 each turned
+ *  the public day yellow on a single such minute. A sustained pool wait (2026-11-10, 42 minutes) is
+ *  slow on both and stays degraded. The sampler still alerts on the first slow probe. */
+export const API_SLOW_MS = 1000;
+export function apiLatencyStatus(firstMs: number, recheckMs: number | null): { status: Level; detail: string } {
+  if (firstMs <= API_SLOW_MS) return { status: 'operational', detail: 'operational' };
+  if (recheckMs !== null && recheckMs <= API_SLOW_MS) return { status: 'operational', detail: 'operational' };
+  return { status: 'degraded', detail: 'elevated latency' };
+}
+
+export async function computeComponents(diag?: StatusDiag): Promise<Component[]> {
   // 1) Control plane + DB. If this query runs, both are up; latency is the
   //    only thing that degrades silently. (If the CP is down the page won't
   //    load at all — which is itself the honest signal.)
   let api: Level = 'operational';
   let apiDetail: string;
   try {
-    const t0 = performance.now();
+    let t0 = performance.now();
     await db.execute(sql`SELECT 1`);
-    apiDetail = 'operational';
-    if (performance.now() - t0 > 1000) { api = 'degraded'; apiDetail = 'elevated latency'; }
+    const firstMs = performance.now() - t0;
+    let recheckMs: number | null = null;
+    if (firstMs > API_SLOW_MS) {
+      t0 = performance.now();
+      await db.execute(sql`SELECT 1`);
+      recheckMs = performance.now() - t0;
+    }
+    if (diag) { diag.apiMs = Math.round(firstMs); if (recheckMs !== null) diag.apiRecheckMs = Math.round(recheckMs); }
+    ({ status: api, detail: apiDetail } = apiLatencyStatus(firstMs, recheckMs));
   } catch { api = 'major_outage'; apiDetail = 'unavailable'; }
 
   // 2) Per-region compute. ready = state ready + fresh heartbeat; placeable =
@@ -88,6 +113,14 @@ export async function computeComponents(): Promise<Component[]> {
   const known = Number(f.known), ready = Number(f.ready), placeable = Number(f.placeable);
   const anyPlaceable = placeable > 0;
   const compute = capacityStatus(known, ready, placeable);
+  if (diag && ready < known) {
+    diag.notReady = ((await statusDb().execute(sql`
+      SELECT id, state, EXTRACT(EPOCH FROM now() - last_heartbeat)::int AS age
+        FROM hosts
+       WHERE ${COUNTED_HOST} AND NOT (state = 'ready' AND last_heartbeat > now() - interval '60 seconds')
+       ORDER BY id LIMIT 20
+    `)) as any[]).map((h) => ({ id: String(h.id), state: String(h.state), heartbeatAgeS: h.age == null ? null : Number(h.age) }));
+  }
 
   // 3) Sandbox provisioning — the real "can users spawn" SLI: recent create-op
   //    success rate (with idle→capacity fallback). See provisioningStatus.
@@ -143,6 +176,23 @@ export function provisioningStatus(attempts: number, ok: number, anyPlaceable: b
   if (rate >= 0.80)              return { status: 'degraded',       detail: 'elevated spawn failures' };
   if (rate >= 0.50)              return { status: 'partial_outage', detail: 'spawns frequently failing' };
   return { status: 'major_outage', detail: 'spawns failing' };
+}
+
+/** One line per component that is not operational, with what the public detail leaves out. */
+export function sampleFindings(components: Component[], diag: StatusDiag): { key: string; status: Level; line: string }[] {
+  const out: { key: string; status: Level; line: string }[] = [];
+  for (const c of components) {
+    if (c.status === 'operational') continue;
+    let why = c.detail;
+    if (c.key === 'api' && diag.apiMs !== undefined) {
+      why += ` (SELECT 1 ${diag.apiMs} ms${diag.apiRecheckMs !== undefined ? `, re-check ${diag.apiRecheckMs} ms` : ''})`;
+    }
+    if (c.key === 'compute' && diag.notReady?.length) {
+      why += ` (not ready: ${diag.notReady.map((h) => `${h.id} ${h.state} hb ${h.heartbeatAgeS ?? '?'}s`).join(', ')})`;
+    }
+    out.push({ key: c.key, status: c.status, line: `${c.key} ${c.status}: ${why}` });
+  }
+  return out;
 }
 
 export function overall(components: Component[]): Level {
@@ -605,8 +655,18 @@ export function startStatusSampler(): void {
   (async () => {
     while (true) {
       try {
-        const comps = await computeComponents();
+        const diag: StatusDiag = {};
+        const comps = await computeComponents(diag);
         noteSampledComponents(comps);
+        // A non-green sample turns the public day yellow or worse; it must reach Better Stack at once,
+        // with what caused it (the public detail cannot say which host or how slow). Degraded is a
+        // warning, an outage pages.
+        for (const f of sampleFindings(comps, diag)) {
+          capabilityLost(`status.${f.key}`, `public status sample ${f.line}`, { component: f.key, status: f.status }, f.status === 'degraded' ? 'warning' : 'error');
+        }
+        if (diag.apiMs !== undefined && diag.apiMs > API_SLOW_MS && diag.apiRecheckMs !== undefined && diag.apiRecheckMs <= API_SLOW_MS) {
+          console.warn(`[status] api probe stalled once: SELECT 1 ${diag.apiMs} ms, re-check ${diag.apiRecheckMs} ms (sample stays operational)`);
+        }
         const at = new Date().toISOString();
         const values = comps.map((c) => sql`(${c.key}, ${c.status}, ${at}::timestamptz)`);
         await db.execute(sql`INSERT INTO status_samples (component, status, ts) VALUES ${sql.join(values, sql`, `)} ON CONFLICT DO NOTHING`);
