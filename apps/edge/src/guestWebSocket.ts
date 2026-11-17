@@ -51,6 +51,8 @@ export type GuestWsTarget = {
   pathAndQs: string;
   /** Headers for the guest (forwardHeaders.ts buildForwardHeadersWs). Hop-by-hop and handshake headers are replaced. */
   headers: Record<string, string>;
+  /** The Host header; `<hostname>:<port>` when absent. The control plane's leg to an edge names the sandbox here. */
+  host?: string;
 };
 
 export type GuestWsLimits = {
@@ -97,7 +99,8 @@ export function handshakeRequest(target: GuestWsTarget, key: string): string {
     ? target.pathAndQs : '/';
   const lines = [
     `GET ${path} HTTP/1.1`,
-    `Host: ${target.hostname.includes(':') ? `[${target.hostname}]` : target.hostname}:${target.port}`,
+    `Host: ${target.host && !BAD_VALUE.test(target.host) && !/\s/.test(target.host) ? target.host
+      : `${target.hostname.includes(':') ? `[${target.hostname}]` : target.hostname}:${target.port}`}`,
     'Connection: Upgrade',
     'Upgrade: websocket',
     'Sec-WebSocket-Version: 13',
@@ -468,6 +471,8 @@ export function prepareGuestWebSocket(
       if (linger) clearTimeout(linger);
       reader?.discard();
       early.length = 0; earlyBytes = 0;
+      // What was queued for a guest that is gone goes with it.
+      if (guest) { guest.data.queue = []; guest.data.queued = 0; }
       releaseAll();
     };
     // `bytes` is always a frame this leg just built, never a buffer someone
@@ -597,7 +602,7 @@ export function prepareGuestWebSocket(
                   get readyState() { return finished ? WebSocket.CLOSED : WebSocket.OPEN; },
                   get bufferedAmount() { return g.data.queued; },
                   send: (m: string | Uint8Array | ArrayBuffer | Buffer) => {
-                    if (sentClose) return;
+                    if (sentClose || finished) return;
                     const text = typeof m === 'string';
                     const bytes = text ? enc.encode(m as string) : m instanceof ArrayBuffer ? new Uint8Array(m) : new Uint8Array((m as Uint8Array).buffer, (m as Uint8Array).byteOffset, (m as Uint8Array).byteLength);
                     if (!writeRaw(encodeClientFrame(text ? 1 : 2, bytes))) {

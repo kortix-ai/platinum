@@ -68,6 +68,7 @@ export function rateLimitedBudgetLog(
   log: (line: string) => void = console.warn,
   intervalMs = 10_000,
   now: () => number = Date.now,
+  tag = '[edge-ws]',
 ): (refusal: WsBudgetRefusal) => void {
   let last = -Infinity;
   let suppressed = 0;
@@ -77,7 +78,7 @@ export function rateLimitedBudgetLog(
     last = t;
     const also = suppressed ? ` (+${suppressed} since the last line)` : '';
     suppressed = 0;
-    log(`[edge-ws] memory budget refused at the ${scope} cap for ${sandboxKey || '?'}${also}: refused=${d.refused} refused_sandbox=${d.refusedSandbox} ` +
+    log(`${tag} memory budget refused at the ${scope} cap for ${sandboxKey || '?'}${also}: refused=${d.refused} refused_sandbox=${d.refusedSandbox} ` +
       `held=${d.heldBytes}/${d.maxBytes} busiest_sandbox=${d.busiestSandboxBytes}/${d.maxPerSandboxBytes}`);
   };
 }
