@@ -58,9 +58,10 @@
     {
       "id": "verify/giga/checks_deep_volumes.py::volume.deep.node_share_open_beside_a_closing_replica",
       "kind": "giga",
-      "command": "python3 verify/giga/giga.py run --target rig --check volume.deep.node_share_open_beside_a_closing_replica --parallel 1 (org with node share enabled)",
-      "result": "not_run",
-      "fails_without_change": false
+      "command": "bench load lane run of PR head f4e3551a8fb1, commit status Benchmaxxer / dynamic 2026-11-17T13:03:35Z",
+      "result": "pass",
+      "fails_without_change": false,
+      "without_change": "Lane result on f4e3551a8fb1: node_share_open_beside_a_closing_replica PASS. Not run without the change."
     }
   ],
   "eval": [
@@ -70,6 +71,13 @@
       "result": "pass",
       "detail": "Tests workflow on the PR head: go (hosts/host-agent) in 17m29s, go-quality, go-volfs-trixie and go-volimg pass; the vold package under -race in four chunks passes with 0 data races on a Linux x86_64 box.",
       "source": "gh pr checks 3305; https://github.com/kortix-ai/platinum/actions/runs/43376590701"
+    },
+    {
+      "kind": "bench",
+      "commit": "f4e3551a8fb1f464b08ba7f3bb19614e7feb6373",
+      "result": "pass",
+      "detail": "Load lane run of this PR's head: the named check node_share_open_beside_a_closing_replica PASS. The same run's heavy/destructive suite failed compat.own_clients_core_flow (the published SDK and CLI clients' core flow, no volume), so the head is re-run on the lane.",
+      "source": "gh api repos/kortix-ai/platinum/commits/f4e3551a8fb1f464b08ba7f3bb19614e7feb6373/statuses (context Benchmaxxer / dynamic, 2026-11-17T13:03:35Z)"
     }
   ],
   "not_measured": [
@@ -85,6 +93,7 @@
   "rollback": "Revert the PR. Nothing persisted changed (replica.json, fence.json and the mount state are as before), so a daemon of either version re-adopts the other's replicas.",
   "links": [
     "hosts/host-agent/internal/vold/replica.go",
-    "hosts/host-agent/internal/vold/replica_pervol_test.go"
+    "hosts/host-agent/internal/vold/replica_pervol_test.go",
+    "verify/giga/checks_deep_volumes.py"
   ]
 }
