@@ -26,6 +26,7 @@ import { billingSinks, cellRuntimeEnabled, configLoaded, K } from '../config';
 import { debitScope, meterPrice, recordCharge } from '../meterCharge';
 import { shipKeys } from '../billingSettlementShip';
 import { db } from '../db/client';
+import { sql } from 'drizzle-orm';
 import { ulid } from 'ulid';
 
 const XML_RESPONSE_MAX = 8 << 20;
@@ -60,12 +61,36 @@ const denied = () => s3Error(403, 'AccessDenied', 'access denied');
 const keyLive = new Map<string, { live: boolean; at: number }>();
 let keyStatus: (id: string) => Promise<boolean> = apiKeyIsLive;
 export function _setKeyStatusForTests(fn: (id: string) => Promise<boolean>) { keyStatus = fn; keyLive.clear(); }
+const memberLive = new Map<string, { live: boolean; at: number }>();
+let memberStatus: (orgId: string, userId: string) => Promise<boolean> = async (orgId, userId) => {
+  const rows = await db.execute(sql`
+    SELECT u.banned AS banned, u.ban_expires AS ban_expires
+      FROM bauth_member m JOIN bauth_user u ON u.id = m.user_id
+     WHERE m.organization_id = ${orgId} AND m.user_id = ${userId} LIMIT 1`) as any[];
+  const r = rows[0];
+  if (!r) return false;
+  return !(r.banned && (!r.ban_expires || new Date(r.ban_expires).getTime() > Date.now()));
+};
+export function _setMemberStatusForTests(fn: (orgId: string, userId: string) => Promise<boolean>) { memberStatus = fn; memberLive.clear(); }
+async function memberIsLive(orgId: string, userId: string): Promise<boolean> {
+  const k = `${orgId}:${userId}`;
+  const hit = memberLive.get(k);
+  if (hit && Date.now() - hit.at < 30_000) return hit.live;
+  const live = await memberStatus(orgId, userId).catch(() => false);
+  if (memberLive.size > 10_000) memberLive.clear();
+  memberLive.set(k, { live, at: Date.now() });
+  return live;
+}
 async function grantIsLive(g: WorkerStorageGrant): Promise<boolean> {
   if (await isOrgTombstoned(g.orgId)) return false;
   if (await getOrgSuspension(g.orgId)) return false;
   // The org lost Workers: a credential minted before that stops here, not at its expiry.
   if (!cellRuntimeEnabled(g.orgId)) return false;
-  if (!g.apiKeyId) return true;
+  // Minted from a session: alive while that user is still an unbanned member
+  // of the org. It is stateless, so member removal and bans (which revoke
+  // keys and sessions) never reached it, and a removed member kept deploying
+  // into the org for up to the 12 h TTL (review 2026-11-16).
+  if (!g.apiKeyId) return g.userId ? memberIsLive(g.orgId, g.userId) : true;
   const hit = keyLive.get(g.apiKeyId);
   if (hit && Date.now() - hit.at < 30_000) return hit.live;
   const live = await keyStatus(g.apiKeyId).catch(() => false);

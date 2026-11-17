@@ -16,6 +16,8 @@ flush chain bridge pt_l2_v1 xtenant
 add rule bridge pt_l2_v1 xtenant iifname . oifname @peer_pairs counter name c_peer accept
 add rule bridge pt_l2_v1 xtenant iifname "pt-*" oifname "pt-*" counter name c_xtenant drop
 flush chain bridge pt_l2_v1 antispoof
+add counter bridge pt_l2_v1 c_spoof_etype
+add rule bridge pt_l2_v1 antispoof iifname "pt-*" ether type != { ip, arp, ip6 } counter name c_spoof_etype drop comment "pt-etype 4d05720d"
 add rule bridge pt_l2_v1 antispoof iifname "pt-*" ether type ip meta iifname . ip saddr != @tap_ip counter name c_spoof_ip drop
 add rule bridge pt_l2_v1 antispoof iifname "pt-*" ether type arp meta iifname . arp saddr ip != @tap_ip counter name c_spoof_arp drop
 add rule bridge pt_l2_v1 antispoof iifname "pt-*" meta iifname . ether saddr != @tap_mac counter name c_spoof_mac drop

@@ -1052,6 +1052,16 @@ func (m *Materializer) doMaterialize(ctx context.Context, bucket, templateID, ma
 		}
 	}
 
+	if labels.Class == chunkclass.SnapMem {
+		ok, seedErr := cloneMemorySeed(ctx, out, manifestSHA, manifest.TotalSize)
+		if seedErr != nil {
+			return seedErr
+		}
+		if ok {
+			seed = manifest
+		} // exact verified bytes, including every zero range
+	}
+
 	// 4. Ensure the local chunk dir exists. infra/01-bootstrap.sh creates
 	// /var/platinum/data/cas-chunks; if the host predates that change, create
 	// it here defensively so we don't fail on first write.

@@ -34,12 +34,15 @@ import { isUserOverLimit } from '../userSpendLimits';
 import { authenticateRequest, type AuthCtx } from '../auth';
 import { resolveAppsRootSecret } from '../bootSecrets';
 import { FOREIGN_CONTEXT_KEY, buildContextKeyField, isForeignBuildContextKey } from '../buildContextKey';
+import { imageRefZ } from '../imageRef';
 
 // ── source union. image requires a PINNED ref (no :latest etc.); the template
 // build rejects floating tags too, but we surface it as a clean app error. ──
+/** Days a deleted app's slug stays with the org that deleted it (see the create route). */
+export const SLUG_HOLD_DAYS = 30;
 const FLOATING = new Set(['latest', 'lts', 'stable', 'main', 'master', 'edge', 'rolling']);
 const SourceZ = z.discriminatedUnion('kind', [
-  z.object({ kind: z.literal('image'), image: z.string().min(1).max(256) }),
+  z.object({ kind: z.literal('image'), image: imageRefZ }),
   // A key from /v1/templates/from-build/presign, minted for this org (buildContextKey.ts).
   z.object({ kind: z.literal('source'), context_s3_key: buildContextKeyField(), dockerfile: z.string().min(1).max(256).optional() }),
   // git: clone a PUBLIC repo (private auth is a later phase) + build it. subdir
@@ -450,9 +453,14 @@ export const appsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // ambiguous slug, so the race degrades to "neither routes" rather than
     // "the wrong one routes". A global unique index is the durable fix and
     // wants its own expand-only migration.
+    // A slug another org DELETED stays theirs for SLUG_HOLD_DAYS: its
+    // <slug>.apps.<domain> sits in their links, OAuth redirect URIs and
+    // webhook registrations elsewhere, and a new owner claiming it at once
+    // would receive that traffic (review 2026-11-16).
     const [taken] = await db.execute(sqlExpr`
       SELECT org_id FROM apps
-       WHERE slug = lower(${body.slug}) AND deleted_at IS NULL AND org_id <> ${auth.orgId}
+       WHERE slug = lower(${body.slug}) AND org_id <> ${auth.orgId}
+         AND (deleted_at IS NULL OR deleted_at > now() - make_interval(days => ${SLUG_HOLD_DAYS}))
        LIMIT 1`) as any[];
     if (taken) {
       return c.json({ error: `slug '${body.slug}' is already in use`, code: 'slug_taken' }, 409);

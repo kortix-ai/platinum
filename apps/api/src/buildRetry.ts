@@ -263,15 +263,61 @@ export const TENANT_RUN_STEP_FAILURE =/while running runtime: exit status/;
 const TENANT_INPUT_UNUSABLE =
   /requested access to the resource is denied|requesting bearer token: invalid status code from registry 403|unauthorized: authentication required|manifest unknown|name unknown|invalid reference format|repository name must be lowercase|repository .{0,200}?not found|could not read username|invalid username or password|permission denied \(publickey\)/i;
 
+/**
+ * The host killed the tenant's `podman build` because it ran past the
+ * active-time ceiling (buildio.go buildActiveCeiling, 45 minutes of unpaused
+ * work; time the host froze the build for a guest boot is not counted):
+ *
+ *   podman build: build killed: exceeded active-time ceiling 45m0s (active≈45m3s, wall=46m10s, paused excluded) — treated as hung; signal: killed
+ *
+ * What ran for those 45 minutes is a RUN step of the tenant's Dockerfile, so it
+ * is their step failing, like one that exits non-zero. It was never the
+ * tenant's: no attempt was billed, so a Dockerfile that never finishes bought
+ * 3 x 45 minutes of build-fleet compute per build start, free, although
+ * buildMetering.ts says "a hang is not free either". It is now a tenant fault:
+ * the attempt that ends the build is billed like any failed step. It is still
+ * RETRIED (not terminal): a step hung on someone else's server (an apt mirror
+ * for 45 minutes, prod 2026-08-05, a Kortix build) is exactly what the retry
+ * exists for. Prod had no such kill in the 30 days before this change.
+ *
+ * Two kills with the same words stay ours, retried and free:
+ *  - the wall backstop (buildWallCeiling, 90 min). With active below the
+ *    ceiling, the build spent that time frozen by the host for guest boots;
+ *  - a kill outside `podman build` (the pull, extract and mkfs of
+ *    template-from-docker.sh, a git clone, a context extract) ran our tooling.
+ *
+ * Matched only at the start of the error text, which the host writes. Tenant
+ * output can reach the error only as a " — " detail after it, and the logs are
+ * not read at all.
+ */
+const ACTIVE_CEILING_KILL = /^podman build: build killed: exceeded active-time ceiling (\S+) \(active≈(\S+), wall=/;
+
+/** A Go time.Duration as the host prints it (45m0s, 1h2m3s, 59s), in ms; null if it is not one. */
+function goDurationMs(s: string): number | null {
+  const m = /^(?:(\d+)h)?(?:(\d+)m)?(?:(\d+(?:\.\d+)?)s)?$/.exec(s);
+  if (!m || (m[1] == null && m[2] == null && m[3] == null)) return null;
+  return ((Number(m[1] ?? 0) * 60 + Number(m[2] ?? 0)) * 60 + Number(m[3] ?? 0)) * 1000;
+}
+
+export function isTenantBuildTimeout(errorMessage?: string | null): boolean {
+  const m = ACTIVE_CEILING_KILL.exec(errorMessage ?? '');
+  if (!m) return false;
+  const ceiling = goDurationMs(m[1]!), active = goDurationMs(m[2]!);
+  return ceiling != null && active != null && active >= ceiling;
+}
+
 export function isTenantBuildFault(errorMessage?: string | null, buildLogs?: string | null): boolean {
   const logs = stripEchoedDockerfile(buildLogs ?? '');
   const both = `${errorMessage ?? ''}\n${logs}`;
-  // Their RUN step exited non-zero, their image/repo reference was unusable, or
-  // the build context they uploaded is not a .tar.gz.
-  return TENANT_RUN_STEP_FAILURE.test(both) || TENANT_INPUT_UNUSABLE.test(both) || BAD_BUILD_CONTEXT.test(both);
+  // Their RUN step exited non-zero or hung past the active ceiling, their
+  // image/repo reference was unusable, or the build context they uploaded is
+  // not a .tar.gz.
+  return TENANT_RUN_STEP_FAILURE.test(both) || TENANT_INPUT_UNUSABLE.test(both) || BAD_BUILD_CONTEXT.test(both)
+    || isTenantBuildTimeout(errorMessage);
 }
 
 export function isTerminalBuildFailure(errorMessage?: string | null, buildLogs?: string | null): boolean {
+  // A step hung past the active ceiling is retried (isTenantBuildTimeout says why).
   const s = `${errorMessage ?? ''}\n${stripEchoedDockerfile(buildLogs ?? '')}`.toLowerCase();
   return TERMINAL_BUILD_PATTERNS.some((p) => p.re.test(s));
 }

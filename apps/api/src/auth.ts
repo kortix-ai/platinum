@@ -19,6 +19,7 @@ import { db } from './db/client';
 import { dbGlobal } from './db/global';
 import { apiKeys, hostBootstrapTokens, cacheNodeBootstrapTokens, auditEvents } from './db/schema';
 import { bauthMember, bauthOAuthClient, bauthSession, bauthUser } from './auth/schema';
+import { plantedSessionCookies } from './auth/plantedSessionCookie';
 import { eq, and, isNull, asc, sql, gt } from 'drizzle-orm';
 import { oauthProviderResourceClient } from '@better-auth/oauth-provider/resource-client';
 import { sha256Hex } from './crypto';
@@ -712,7 +713,15 @@ async function authBetterAuth(req: Request): Promise<AuthCtx | null> {
   return withAuthSlot('session', () => authBetterAuthInner(req));
 }
 
+/** The longest an impersonation session authenticates /v1 (better-auth's impersonationSessionDuration default). */
+export const IMPERSONATION_MAX_MS = 60 * 60 * 1000;
+
 async function authBetterAuthInner(req: Request): Promise<AuthCtx | null> {
+  // A session cookie name carried twice was planted by a sibling host (a
+  // sandbox preview page) and better-call would read the planted copy first:
+  // signed out (auth/plantedSessionCookie.ts). Ingress strips these already;
+  // this holds for any caller that hands in a request ingress never saw.
+  if (plantedSessionCookies(req.headers.get('cookie'))) return null;
   try {
     const { auth } = await import('./auth/index');
     const sess = await auth.api.getSession({ headers: req.headers });
@@ -750,6 +759,7 @@ async function authBetterAuthInner(req: Request): Promise<AuthCtx | null> {
       const [row] = await db.select({
         activeOrganizationId: bauthSession.activeOrganizationId,
         impersonatedBy: bauthSession.impersonatedBy,
+        createdAt: bauthSession.createdAt,
         userId: bauthSession.userId,
         token: bauthSession.token,
         platformRole: bauthUser.role,
@@ -782,6 +792,12 @@ async function authBetterAuthInner(req: Request): Promise<AuthCtx | null> {
     const platformRole = fresh.platformRole;
     let resolvedOrgId: string | null = fresh.activeOrganizationId;
     const impersonatedBy: string | undefined = fresh.impersonatedBy ?? undefined;
+    // An impersonation is one hour (better-auth's admin plugin), but that cap
+    // lives in the dont_remember COOKIE: the same token presented as a bearer
+    // (impersonate-user returns it in the body and set-auth-token) is slid
+    // forward by getSession to the normal 30 days. Counted from the row's
+    // creation here, however it is presented (review 2026-11-16).
+    if (impersonatedBy && Date.now() - new Date(fresh.createdAt as any).getTime() > IMPERSONATION_MAX_MS) return null;
     let orgRole: AuthCtx['orgRole'] | undefined;
     if (resolvedOrgId) {
       // Same key and same row shape as the API-key path above, so the member

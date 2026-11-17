@@ -586,6 +586,8 @@ func ChunkAndUpload(ctx context.Context, s3 S3Uploader, localPath, templateID st
 
 	if opts.Class == chunkclass.Template {
 		rememberTemplateSeed(f, fi, localPath, manifest)
+	} else if opts.Class == chunkclass.SnapMem && opts.CloneSourceCache {
+		rememberMemorySeed(ctx, f, fi, manifest)
 	}
 
 	dur := time.Since(tStart)

@@ -63,7 +63,10 @@ function preheader(text: string): string {
 // not, so both are clipped here, at render, for subject and body alike.
 export const INVITE_NAME_MAX = 80;
 export function clipName(s: string, max: number = INVITE_NAME_MAX): string {
-  const chars = [...String(s).replace(/[\r\n\t]+/g, ' ')];   // whole code points; no line break in a subject
+  // Whole code points; no line break in a subject, and no other control or
+  // invisible format character (a U+202E override reverses how the rest of a
+  // subject from our domain reads). The zero-width joiner stays: emoji use it.
+  const chars = [...String(s).replace(/[\r\n\t]+/g, ' ').replace(/\p{Cc}/gu, '').replace(/(?!\u200d)\p{Cf}/gu, '')];
   return chars.length <= max ? chars.join('') : `${chars.slice(0, max - 1).join('')}…`;
 }
 
