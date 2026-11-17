@@ -1,7 +1,9 @@
 import { reserveRequest } from './requestMeter';
 import type { RequestReservation } from './requestBuffer';
 import { createBackpressuredWriter } from './socketWrite';
-import { acquireProxyResponse, ProxyAdmissionRefused } from './proxyAdmission';
+import { acquireProxyResponse, acquireProxyWebSocket, ProxyAdmissionRefused } from './proxyAdmission';
+import { prepareGuestWebSocket, type PreparedGuestWebSocket } from '../../edge/src/guestWebSocket';
+import { createWsBudget, rateLimitedBudgetLog, WS_BUDGET_CEILING_BYTES, type WsBudget } from '../../edge/src/wsBudget';
 import { SERVER_IDLE_TIMEOUT_S } from './limits';
 import { appsEnabled, cfgBool, K } from './config';
 // Sandbox-traffic gateway. Translates a public preview-URL request into a
@@ -641,10 +643,46 @@ export type SandboxProxyWSData = {
   // caps memory so a chatty client can't OOM the CP while we wait.
   pendingFromClient: (string | Uint8Array)[];
   pendingBytes: number;
+  /** Set when the edge leg is ready: it speaks to the edge (guestWebSocket.ts) and `upstream` is its sender. */
   upstream?: WebSocket;
+  prepared?: PreparedGuestWebSocket;
+  /** The client closed before the edge leg was ready. */
+  clientClosed?: { code?: number; reason?: string };
+  /** This connection's slot in the preview WebSocket pool (proxyAdmission.ts); released once, on close. */
+  release?: () => void;
 };
 
 const SANDBOX_PROXY_PENDING_BUFFER_BYTES = 4 * 1024 * 1024;
+
+/**
+ * What this process may hold for preview WebSockets, per sandbox and in all.
+ *
+ * The edge leg is apps/edge/src/guestWebSocket.ts, the same raw RFC 6455 leg
+ * the host edge uses toward its guests: it is paused while the browser is
+ * backed up (drainSandboxProxy resumes it), so a slow browser slows the edge
+ * and, behind it, the guest, instead of filling this process. Until 2026-11-17
+ * the leg was Bun's WebSocket client, which cannot be paused: a browser that
+ * stopped reading left Bun.serve holding 16 MiB per socket and then dropping
+ * every further message, and one sandbox could open any number of sockets
+ * against a 7G MemoryMax shared by every tenant in the region.
+ *
+ * What a socket still holds (a message being assembled, browser bytes the edge
+ * has not read, one message waiting for the browser) is charged here; the
+ * socket that would cross a budget closes 1013. Defaults: 256 MiB per sandbox,
+ * 1 GiB per process (PT_CP_WS_BUDGET_PER_SANDBOX_BYTES, PT_CP_WS_BUDGET_BYTES).
+ */
+export const CP_WS_BUDGET_DEFAULT_PER_SANDBOX_BYTES = 256 * 1024 * 1024;
+export const CP_WS_BUDGET_DEFAULT_BYTES = 1024 * 1024 * 1024;
+export function cpWsBudgetLimitsFromEnv(env: Record<string, string | undefined>): { maxBytes: number; maxPerSandboxBytes: number } {
+  const parse = (raw: string | undefined, dflt: number) => {
+    const v = raw === undefined || raw.trim() === '' ? NaN : Math.floor(Number(raw));
+    return Number.isSafeInteger(v) && v >= 1 ? Math.min(v, WS_BUDGET_CEILING_BYTES) : dflt;
+  };
+  const maxBytes = parse(env.PT_CP_WS_BUDGET_BYTES, CP_WS_BUDGET_DEFAULT_BYTES);
+  return { maxBytes, maxPerSandboxBytes: Math.min(maxBytes, parse(env.PT_CP_WS_BUDGET_PER_SANDBOX_BYTES, CP_WS_BUDGET_DEFAULT_PER_SANDBOX_BYTES)) };
+}
+const cpWsBudget: WsBudget = createWsBudget(cpWsBudgetLimitsFromEnv(process.env), rateLimitedBudgetLog(console.warn, 10_000, Date.now, '[sbx-proxy-ws]'));
+export const sandboxProxyWsBudgetDiagnostics = () => cpWsBudget.diagnostics();
 /**
  * Largest single guest message relayed to the client. Bun's WebSocket client
  * takes a message of any size, and Bun.serve's send() queues the first one
@@ -815,10 +853,24 @@ export async function resolveSandboxWebSocketUpgrade(req: Request): Promise<
   // upstream URL's hostname is an IP rather than the sbx-domain pattern.
   const upstreamUrl = `ws://${route.publicIp}:${EDGE_PORT}${url.pathname}${url.search}`;
 
+  // One slot per open preview WebSocket (proxyAdmission.ts), taken before the
+  // 101 and released by closeSandboxProxyUpstream, or by the caller when the
+  // upgrade itself fails. Over a cap: 503 + retry-after, nothing dialled.
+  let release: () => void;
+  try {
+    release = acquireProxyWebSocket(route.sbxId, previewClientKey(req.headers));
+  } catch (e) {
+    if (!(e instanceof ProxyAdmissionRefused)) throw e;
+    const r = notFound('proxy-websockets-overloaded', 503);
+    r.headers.set('retry-after', String(e.retryAfterS));
+    return { kind: 'response', response: r };
+  }
+
   return {
     kind: 'upgrade',
     data: {
       kind: 'sandbox-proxy',
+      release,
       upstreamUrl,
       sbxId: route.sbxId,
       orgId: route.orgId,
@@ -884,10 +936,10 @@ export async function resolveSandboxTcpUpstream(sbxId: string, port: number, pub
  */
 export function openSandboxProxyUpstream(ws: import('bun').ServerWebSocket<SandboxProxyWSData>): void {
   const data = ws.data;
-  // Reserve before the WebSocket constructor initiates its TCP handshake. A
-  // refused reservation is an explicit overload response, never a connection
-  // we later cannot account for. `finish` is idempotent because onerror and
-  // onclose can arrive in either order.
+  // Reserve before the edge is dialled. A refused reservation is an explicit
+  // overload response, never a connection we later cannot account for.
+  // `finish` is idempotent: acceptance, refusal and an early client close can
+  // race.
   let reservation: RequestReservation;
   try {
     reservation = reserveRequest(data.sbxId, data.orgId, data.userId, !!data.internalOrg);
@@ -901,56 +953,52 @@ export function openSandboxProxyUpstream(ws: import('bun').ServerWebSocket<Sandb
     finished = true;
     if (served) reservation.served(); else reservation.release();
   };
-  // Synchronous WebSocket ctor failure (bad URL, refused TCP) would otherwise
-  // crash the CP — catch + close the client cleanly with 1011.
-  let upstream: WebSocket;
+  let target;
   try {
-    upstream = new WebSocket(data.upstreamUrl, { headers: data.upstreamHeaders } as any);
+    const u = new URL(data.upstreamUrl);
+    target = {
+      hostname: u.hostname.replace(/^\[|\]$/g, ''), port: Number(u.port || 80), pathAndQs: (u.pathname || '/') + u.search,
+      headers: data.upstreamHeaders, host: data.upstreamHeaders.host,
+    };
   } catch (e: any) {
-    console.log(`[sbx-proxy-ws] upstream ctor failed: ${e?.message ?? e}`);
+    console.log(`[sbx-proxy-ws] upstream URL invalid: ${e?.message ?? e}`);
     finish(false);
     try { ws.close(1011, 'upstream unavailable'); } catch {}
     return;
   }
-  upstream.binaryType = 'arraybuffer';
-  data.upstream = upstream;
-
-  upstream.onopen = () => {
+  prepareGuestWebSocket(
+    target,
+    { maxMessageBytes: SANDBOX_PROXY_WS_MAX_MESSAGE_BYTES, pendingBufferBytes: SANDBOX_PROXY_PENDING_BUFFER_BYTES },
+    { budget: cpWsBudget, sandboxKey: data.sbxId, relayClose: (code, reason) => relayedClose(code, reason), log: (l) => console.log(l.replace('[edge-ws]', `[sbx-proxy-ws] ${data.sbxId}:`)) },
+  ).then((prepared) => {
+    if (data.clientClosed) {
+      // The client left while the edge was accepting: never counted.
+      finish(false);
+      prepared.close(data.clientClosed.code, data.clientClosed.reason);
+      return;
+    }
     // The edge accepted the upgrade: one WebSocket connection is one request,
     // as on Cloudflare. A rejected upgrade never opens and is never counted.
     finish(true);
+    data.prepared = prepared;
+    prepared.attach(ws as any);
     for (const msg of data.pendingFromClient) {
-      try { upstream.send(msg as any); } catch {}
+      try { data.upstream?.send(msg as any); } catch {}
     }
     data.pendingFromClient = [];
     data.pendingBytes = 0;
-  };
-  upstream.onmessage = (e: MessageEvent) => {
-    const size = wsMessageBytes(e.data);
-    if (size > SANDBOX_PROXY_WS_MAX_MESSAGE_BYTES) {
-      console.warn(`[sbx-proxy-ws] ${data.sbxId}: dropped a ${size}-byte guest message (cap ${SANDBOX_PROXY_WS_MAX_MESSAGE_BYTES}); closing both legs 1009`);
-      try { ws.close(1009, 'upstream message too big'); } catch {}
-      try { upstream.close(1009, 'message too big'); } catch {}
-      return;
-    }
-    try {
-      // ArrayBuffer (binary) → forward as-is; string → forward as text.
-      ws.send(e.data as any);
-    } catch {}
-  };
-  upstream.onclose = (e: CloseEvent) => {
+  }, (e: any) => {
     finish(false);
     data.pendingFromClient = [];
     data.pendingBytes = 0;
-    const c = relayedClose(e.code, e.reason);
-    try { ws.close(c.code, c.reason); } catch {}
-  };
-  upstream.onerror = () => {
-    finish(false);
-    data.pendingFromClient = [];
-    data.pendingBytes = 0;
-    try { ws.close(1011, 'upstream error'); } catch {}
-  };
+    console.log(`[sbx-proxy-ws] ${data.sbxId}: edge refused the upgrade: ${e?.message ?? e}`);
+    if (!data.clientClosed) try { ws.close(1011, 'upstream error'); } catch {}
+  });
+}
+
+/** The browser drained its send buffer: resume reading the edge leg (Bun.serve websocket.drain). */
+export function drainSandboxProxy(ws: import('bun').ServerWebSocket<SandboxProxyWSData>): void {
+  ws.data.prepared?.drain();
 }
 
 /**
@@ -997,6 +1045,10 @@ export function forwardSandboxProxyMessage(
   const size = typeof normalized === 'string' ? normalized.length : normalized.byteLength;
   if (ws.data.pendingBytes + size > SANDBOX_PROXY_PENDING_BUFFER_BYTES) {
     console.log(`[sbx-proxy-ws] pre-open buffer cap reached — closing client`);
+    // The edge leg still being accepted is closed when it resolves.
+    ws.data.clientClosed ??= { code: 1009, reason: 'pre-open buffer overflow' };
+    ws.data.pendingFromClient = [];
+    ws.data.pendingBytes = 0;
     try { ws.close(1009, 'pre-open buffer overflow'); } catch {}
     try { upstream?.close(); } catch {}
     return;
@@ -1008,14 +1060,19 @@ export function forwardSandboxProxyMessage(
 export function closeSandboxProxyUpstream(ws: import('bun').ServerWebSocket<SandboxProxyWSData>, code?: number, reason?: string): void {
   ws.data.pendingFromClient = [];
   ws.data.pendingBytes = 0;
+  ws.data.clientClosed ??= { code, reason };
+  const release = ws.data.release;
+  ws.data.release = undefined;
+  try { release?.(); } catch {}
+  // 1005 (the client closed without a status) and 1006 (it dropped) are
+  // report-only codes no frame may carry, and Bun throws when asked to send
+  // them. That throw used to be swallowed here, which left the upstream, the
+  // guest socket and the app's session behind it open for good: an app that
+  // keeps per-connection state (a CDP session) then waits on a client that left.
+  if (ws.data.prepared) { ws.data.prepared.close(code, reason); return; }
   const upstream = ws.data.upstream;
   if (!upstream) return;
   if (upstream.readyState === WebSocket.OPEN || upstream.readyState === WebSocket.CONNECTING) {
-    // 1005 (the client closed without a status) and 1006 (it dropped) are
-    // report-only codes no frame may carry, and Bun throws when asked to send
-    // them. That throw used to be swallowed here, which left the upstream, the
-    // guest socket and the app's session behind it open for good: an app that
-    // keeps per-connection state (a CDP session) then waits on a client that left.
     const sendable = code !== undefined && code !== 1005 && code !== 1006;
     try { sendable ? upstream.close(code, reason ?? '') : upstream.close(); } catch {}
   }

@@ -147,7 +147,7 @@ import { handleMcpHttp } from './mcpHttp';
 import { hostAgentCarriesSourceVersion } from './hostInstallArtifact';
 import {
   matchSandboxHost, matchProxyHost, proxySandboxRequest, sandboxDomainConfigured, sandboxProxyMeteringDiagnostics,
-  resolveSandboxWebSocketUpgrade, openSandboxProxyUpstream, forwardSandboxProxyMessage, closeSandboxProxyUpstream,
+  resolveSandboxWebSocketUpgrade, openSandboxProxyUpstream, forwardSandboxProxyMessage, closeSandboxProxyUpstream, drainSandboxProxy,
   touchActivity,
 } from './sandboxProxy';
 import { edgeListenPort, edgeAuthority } from './edgePort';
@@ -3665,6 +3665,7 @@ const server = Bun.serve(scopeServe({
           // Bun's type for `data` is too narrow vs runtime — same `as any` cast
           // the preview/terminal upgrades use. Runtime accepts arbitrary object.
           const ok = srv.upgrade(req, { data: r.data as any });
+          if (!ok) r.data.release?.();
           return ok ? (undefined as any) : new Response('upgrade failed', { status: 500 });
         }
         // Pass the ORIGINAL req.signal: reconstructed Requests lose Bun internals
@@ -3697,6 +3698,7 @@ const server = Bun.serve(scopeServe({
           // Bun's type for `data` is too narrow vs runtime — same `as any` cast
           // the terminal upgrade below uses. Runtime accepts arbitrary object.
           const ok = srv.upgrade(req, { data: r.data as any });
+          if (!ok) r.data.release?.();
           return ok ? (undefined as any) : new Response('upgrade failed', { status: 500 });
         }
         // Pass the ORIGINAL req.signal: reconstructed Requests lose Bun internals
@@ -4005,6 +4007,12 @@ const server = Bun.serve(scopeServe({
             : 'too much input before the terminal was ready');
         } catch {}
       }
+    },
+    // The browser drained what Bun.serve was holding for it: a preview tunnel
+    // resumes reading its edge leg, which it paused when the browser fell
+    // behind (sandboxProxy.ts). Terminals keep their own flow control.
+    drain(ws) {
+      if ((ws.data as any)?.kind === 'sandbox-proxy') drainSandboxProxy(ws as any);
     },
     close(ws, code, reason) {
       liveWS.delete(ws);
