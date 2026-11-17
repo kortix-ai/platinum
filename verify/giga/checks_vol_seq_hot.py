@@ -95,9 +95,12 @@ def _reader_on_another_host(ctx, a):
 def node_share_hot_file_crosses_hosts(ctx):
     """A sandbox rewrites one 4 KiB file every 50 ms for 10 s (in place, then through a temp
     file and a rename) on a node-shared volume; a sandbox on another host reading the same path
-    sees at least half of the versions while the writes go on, never waits more than 1.5 s for
-    the next one beyond the writer's own longest pause between two writes, never reads a partial
-    version, and holds the last version once they stop."""
+    keeps following it while the writes go on (never waits more than 1.5 s for the next version
+    beyond the writer's own longest pause between two writes), never reads a partial version, and
+    holds the last version once they stop. Before, the reader stopped at the writer's first
+    linked commit for tens of seconds. How many of the versions the reader sees depends on how
+    the replicas exchange changes (one stream per write, or a batch per round), so it is recorded,
+    not asserted."""
     with _VOL:
         vols = Vols(ctx)
         try:
@@ -135,10 +138,11 @@ def node_share_hot_file_crosses_hosts(ctx):
                 wgap_s = wres.get("max_gap_s") or 0.0
                 ctx.time(f"hot_{kind}_max_gap_ms", gap_s * 1000)
                 ctx.time(f"hot_{kind}_writer_max_gap_ms", wgap_s * 1000)
+                ctx.metric(f"hot_{kind}_versions_seen", res.get("seen"))
+                ctx.metric(f"hot_{kind}_last_version", res.get("last"))
+                ctx.metric(f"hot_{kind}_read_errors", res.get("errors") or {})
                 if res.get("last") != n:
                     bad.append(f"{kind}: the reader ends at version {res.get('last')}, not the last one ({n})")
-                if res.get("seen", 0) < n // 2:
-                    bad.append(f"{kind}: the reader saw {res.get('seen')} of {n} versions while they were written")
                 if gap_s > wgap_s + 1.5:
                     bad.append(f"{kind}: {gap_s:.3f} s between two new versions on the reader, "
                                f"the writer's longest pause {wgap_s:.3f} s")
