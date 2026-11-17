@@ -48,6 +48,7 @@ import { captureCardFromCheckoutSession, captureCardFromSetupSession } from '../
 import { isTopupPaymentIntent, reconcileTopupFailed, reconcileTopupSucceeded } from '../autoTopup';
 import { upsertInvoice } from '../billingInvoices';
 import { maybeEvaluateOrg } from '../tierUpgrade';
+import { afterCashMoved } from '../referralHook';
 import { captureMessage } from '../observability';
 import {
   handleDisputeClosed, handleDisputeCreated, handleDisputeFundsReinstated,
@@ -370,6 +371,7 @@ export async function grantFromCheckoutSession(event: any): Promise<void> {
     }, `purchase:checkout:${s.id}`, { paymentIntentId: piId, sessionId: s.id }));
     await markOrderState(order.id, 'granted');
     void maybeEvaluateOrg(order.orgId);
+    afterCashMoved(order.orgId);          // the referrer's commission on this payment (referrals.ts)
     console.log(
       `[stripe] ${event.type} org=${order.orgId} order=${order.id} +${order.quotedCreditMicros}µ$ ` +
       `(charged ${order.quotedChargeCents}¢) applied=${res.applied} balance=${res.balanceMicros}µ$`,
@@ -455,6 +457,7 @@ export async function grantFromCheckoutSession(event: any): Promise<void> {
     },
   }, `purchase:checkout:${s.id}`, { paymentIntentId: piId, sessionId: s.id });
   void maybeEvaluateOrg(orgId);
+  afterCashMoved(orgId);
   console.warn(
     `[stripe] LEGACY PATH ${event.type} org=${orgId} +${creditMicros}µ$ applied=${res.applied} ` +
     `balance=${res.balanceMicros}µ$ — no billing_orders row for session ${s.id}`,

@@ -39,6 +39,7 @@ import { routeGlobalWrites } from '../db/globalWrites';
 import { invalidateOrgTombstone, isOrgTombstoned } from '../orgTombstone';
 import { auditRaw } from '../audit';
 import { grantTrialCredits } from '../credits';
+import { attributeSignup } from '../referrals';
 import { signupsPaused } from '../config';
 import { clientIp, rateIpKey } from '../rateLimit';
 import {
@@ -711,7 +712,19 @@ export const auth = betterAuth({
           }
           return { data: user };
         },
-        after: async (user) => {
+        after: async (user, ctx) => {
+          // The referral link's code, read now while the request is in hand: the
+          // pt_ref cookie the web proxy set (first touch), else the `ref` field the
+          // dashboard sends with the sign-up body. OAuth sign-ups carry the cookie
+          // on the provider callback. Attribution runs after the org exists and is
+          // not awaited: a referral never blocks or slows a signup (referrals.ts).
+          const refHeaders: Headers | undefined = (ctx as any)?.request?.headers ?? (ctx as any)?.headers;
+          const refSignal = {
+            cookie: refHeaders?.get('cookie') ?? null,
+            bodyRef: (ctx as any)?.body?.ref,
+            ip: refHeaders ? clientIp(refHeaders) : null,
+            userAgent: refHeaders?.get('user-agent') ?? null,
+          };
           try {
             const slugBase = (user.email?.split('@')[0] ?? 'user').toLowerCase()
               .replace(/[^a-z0-9-]/g, '-').slice(0, 32) || 'user';
@@ -745,6 +758,10 @@ export const auth = betterAuth({
             await dbGlobal.update(schema.bauthSession)
               .set({ activeOrganizationId: orgId })
               .where(eq(schema.bauthSession.userId, user.id));
+            // Referral attribution (referrals.ts attributeSignup): a NEW user only,
+            // since this hook fires on user creation and never on a sign-in. Never
+            // throws; any failure only logs.
+            void attributeSignup({ user: { id: user.id, email: user.email }, orgId, ...refSignal });
             // One-time trial credit, for a VERIFIED address only, once per
             // mailbox. A Google sign-up arrives verified and gets it now; an
             // email/password sign-up gets it from afterEmailVerification below.

@@ -6,7 +6,7 @@
 // `orgs`, `org_members`, `org_invites`, `user_sessions`, `password_resets`
 // was migrated to bauth_* in migrations/bauth_cutover.sql.
 
-import { pgTable, text, integer, bigint, bigserial, numeric, jsonb, timestamp, primaryKey, index, uniqueIndex, unique, boolean, check, customType, doublePrecision, type AnyPgColumn } from 'drizzle-orm/pg-core';
+import { pgTable, text, integer, bigint, bigserial, numeric, jsonb, timestamp, date, primaryKey, index, uniqueIndex, unique, boolean, check, customType, doublePrecision, type AnyPgColumn } from 'drizzle-orm/pg-core';
 import { sql } from 'drizzle-orm';
 import { bauthOrganization, bauthUser } from '../auth/schema';
 
@@ -4617,6 +4617,126 @@ export const cardLinkScans = pgTable('card_link_scans', {
 }, (t) => ({
   actionCk: check('card_link_scans_action_ck', sql`${t.action} in ('open', 'book', 'email', 'self')`),
   linkTimeIdx: index('card_link_scans_link_time_idx').on(t.linkId, t.scannedAt.desc()),
+}));
+
+// ── Referral program (referrals.ts, api/referrals.ts, docs/referrals.md) ────
+// GLOBAL tables (db/ownership.ts), beside the money they are paid from, and
+// written through dbGlobal only. User and org ids are plain text, not foreign
+// keys: an earning is an accounting record and must outlive a deleted account,
+// and the org teardown in tests clears these rows itself (test/factories.ts).
+
+// One code per user, made the first time the user opens the Referrals screen.
+// Stored lowercase; links match case-insensitively by lowercasing first.
+export const referralCodes = pgTable('referral_codes', {
+  userId:    text('user_id').primaryKey(),
+  code:      text('code').notNull(),
+  createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
+}, (t) => ({
+  codeKey: uniqueIndex('referral_codes_code_key').on(t.code),
+  codeCk:  check('referral_codes_code_ck', sql`${t.code} ~ '^[a-z0-9]{6,16}$'`),
+}));
+
+// Who brought whom. One row per NEW user at most, written once at signup and
+// never updated: attribution is immutable. The signup IP and User-Agent are
+// kept only as keyed hashes, for fraud review; the raw values are not stored.
+export const referrals = pgTable('referrals', {
+  id:             text('id').primaryKey(),               // ref_<ulid>
+  referrerUserId: text('referrer_user_id').notNull(),
+  referredUserId: text('referred_user_id').notNull(),
+  referredOrgId:  text('referred_org_id').notNull(),     // the new personal workspace
+  code:           text('code').notNull(),
+  source:         text('source').notNull(),              // cookie | body
+  signupIpHash:   text('signup_ip_hash'),
+  userAgentHash:  text('user_agent_hash'),
+  createdAt:      timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
+}, (t) => ({
+  referredUserKey: uniqueIndex('referrals_referred_user_key').on(t.referredUserId),
+  referredOrgKey:  uniqueIndex('referrals_referred_org_key').on(t.referredOrgId),
+  referrerIdx:     index('referrals_referrer_created_idx').on(t.referrerUserId, t.createdAt.desc()),
+  notSelfCk:       check('referrals_not_self_ck', sql`${t.referrerUserId} <> ${t.referredUserId}`),
+  sourceCk:        check('referrals_source_ck', sql`${t.source} in ('cookie', 'body')`),
+}));
+
+// Landings on a referral link, counted per code per UTC day. No IP, no
+// User-Agent, no cookie: the count is the whole record.
+export const referralHits = pgTable('referral_hits', {
+  code:  text('code').notNull(),
+  day:   date('day').notNull(),
+  count: integer('count').notNull().default(0),
+}, (t) => ({
+  pk: primaryKey({ name: 'referral_hits_pkey', columns: [t.code, t.day] }),
+}));
+
+// A payout request. PayPal and bank requests wait in 'requested' for an
+// operator; a credits payout is granted at once and is born 'paid'. At most one
+// request per user is open (the partial unique index), which is what stops two
+// concurrent requests from spending the same balance twice.
+export const referralPayouts = pgTable('referral_payouts', {
+  id:             text('id').primaryKey(),               // rp_<ulid>
+  userId:         text('user_id').notNull(),
+  amountMicros:   bigint('amount_micros', { mode: 'number' }).notNull(),
+  method:         text('method').notNull(),              // paypal | bank | credits
+  payoutEmail:    text('payout_email'),                  // paypal | bank: where to reach the user
+  targetOrgId:    text('target_org_id'),                 // credits: the org credited
+  state:          text('state').notNull(),               // requested | paid | rejected
+  clientKey:      text('client_key'),                    // the client's retry key, if it sent one
+  reference:      text('reference'),                     // paid: the operator's reference note
+  rejectReason:   text('reject_reason'),
+  creditLedgerId: text('credit_ledger_id'),              // credits: the credit_ledger row
+  decidedBy:      text('decided_by'),
+  requestedAt:    timestamp('requested_at', { withTimezone: true }).defaultNow().notNull(),
+  decidedAt:      timestamp('decided_at', { withTimezone: true }),
+}, (t) => ({
+  oneOpenIdx:   uniqueIndex('referral_payouts_one_open_idx').on(t.userId).where(sql`${t.state} = 'requested'`),
+  clientKeyIdx: uniqueIndex('referral_payouts_client_key_idx').on(t.userId, t.clientKey).where(sql`${t.clientKey} IS NOT NULL`),
+  userIdx:      index('referral_payouts_user_idx').on(t.userId, t.requestedAt.desc()),
+  stateIdx:     index('referral_payouts_state_idx').on(t.state, t.requestedAt.desc()),
+  amountCk:     check('referral_payouts_amount_ck', sql`${t.amountMicros} > 0`),
+  methodCk:     check('referral_payouts_method_ck', sql`${t.method} in ('paypal', 'bank', 'credits')`),
+  stateCk:      check('referral_payouts_state_ck', sql`${t.state} in ('requested', 'paid', 'rejected')`),
+  targetCk:     check('referral_payouts_target_ck', sql`(${t.method} = 'credits') = (${t.targetOrgId} IS NOT NULL) AND (${t.method} = 'credits' OR ${t.payoutEmail} IS NOT NULL)`),
+}));
+
+// What a referrer earned, one row per cash row of the referred org's ledger
+// (the unique source_ledger_id): a commission for a payment, a signed reversal
+// for a refund or chargeback that names one, a zero 'void' row for cash that
+// earned nothing (after the window, past the cap, unmatched). Integer micros.
+//
+//   pending -> available        after referrals.hold_days, counted from hold_from
+//   available -> in_payout      a PayPal / bank request took it
+//   in_payout -> paid | available   the operator paid or rejected that request
+//   available -> paid           a credits payout took it
+//   rejected_self               paid by the referrer's own card or customer: never counted
+export const referralEarnings = pgTable('referral_earnings', {
+  id:              text('id').primaryKey(),              // re_<ulid>
+  referralId:      text('referral_id').notNull().references(() => referrals.id),
+  referrerUserId:  text('referrer_user_id').notNull(),
+  referredOrgId:   text('referred_org_id').notNull(),
+  sourceLedgerId:  text('source_ledger_id').notNull(),   // the credit_ledger row this answers for
+  paymentLedgerId: text('payment_ledger_id'),            // the payment a reversal reverses (self for a commission)
+  kind:            text('kind').notNull(),               // commission | reversal
+  cashCents:       integer('cash_cents').notNull(),      // the source row's cash_delta_cents
+  rateBp:          integer('rate_bp').notNull(),         // commission rate in basis points at accrual
+  amountMicros:    bigint('amount_micros', { mode: 'number' }).notNull(),
+  state:           text('state').notNull(),
+  note:            text('note'),
+  sourceAt:        timestamp('source_at', { withTimezone: true }).notNull(),
+  holdFrom:        timestamp('hold_from', { withTimezone: true }).notNull(),
+  payoutId:        text('payout_id').references(() => referralPayouts.id),
+  createdAt:       timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
+  availableAt:     timestamp('available_at', { withTimezone: true }),
+  paidAt:          timestamp('paid_at', { withTimezone: true }),
+}, (t) => ({
+  sourceKey:          uniqueIndex('referral_earnings_source_ledger_key').on(t.sourceLedgerId),
+  referrerStateIdx:   index('referral_earnings_referrer_state_idx').on(t.referrerUserId, t.state),
+  referralIdx:        index('referral_earnings_referral_idx').on(t.referralId),
+  paymentIdx:         index('referral_earnings_payment_idx').on(t.paymentLedgerId),
+  payoutIdx:          index('referral_earnings_payout_idx').on(t.payoutId).where(sql`${t.payoutId} IS NOT NULL`),
+  pendingIdx:         index('referral_earnings_pending_idx').on(t.holdFrom).where(sql`${t.state} = 'pending'`),
+  kindCk:             check('referral_earnings_kind_ck', sql`${t.kind} in ('commission', 'reversal')`),
+  stateCk:            check('referral_earnings_state_ck', sql`${t.state} in ('pending', 'available', 'in_payout', 'paid', 'rejected_self', 'void')`),
+  voidZeroCk:         check('referral_earnings_void_zero_ck', sql`${t.state} <> 'void' OR ${t.amountMicros} = 0`),
+  payoutStateCk:      check('referral_earnings_payout_state_ck', sql`(${t.state} in ('in_payout', 'paid')) = (${t.payoutId} IS NOT NULL)`),
 }));
 
 // ── Automatic tier grants (tierUpgrade.ts) ────────────────────────────────

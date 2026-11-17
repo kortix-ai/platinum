@@ -65,6 +65,9 @@ import { templatesRoute } from './api/templates';
 import { adminRoute, startAdminWarmers } from './api/admin';
 import { promotionsAdminRoute } from './api/promotionsAdmin';
 import { cardLinksAdminRoute, cardLinksPublicRoute } from './api/cardLinksAdmin';
+import { referralsRoute, referralsPublicRoute } from './api/referrals';
+import { accrueAfterCash, startReferralSweep } from './referrals';
+import { setAfterCashMoved } from './referralHook';
 import { tierAdminRoute } from './api/tierAdmin';
 import { PTXP_ADMIN_PATH, ptxpAdminRoute } from './api/ptxpAdmin';
 import { PTXP_LINK_PATH, ptxpAgentLinkCheck, ptxpAgentLinkRoute } from './api/ptxpAgentLink';
@@ -1820,6 +1823,12 @@ app.route('/v1/contact', contactRoute);
 // has its own per-card-per-minute cap in the DB write (api/cardLinksAdmin.ts).
 app.route('/v1/public/card-links', cardLinksPublicRoute);
 
+// Referral link landings (POST /v1/referrals/hit) — PUBLIC, registered BEFORE the
+// /v1/* authMiddleware like the contact form: the visitor is signed out. Per-IP
+// token bucket in the route; the record is a count per code per day, nothing
+// about the visitor (api/referrals.ts).
+app.route('/v1/referrals', referralsPublicRoute);
+
 // PTXP agent links — the check is PUBLIC (the web gate holds only the link,
 // verified by its HMAC and the org's PTXP flag), so it sits before the /v1/*
 // authMiddleware. Minting a link is authenticated (mounted below).
@@ -1852,7 +1861,9 @@ app.use('/v1/*', auditSafetyNet);
 // capped org can stop paying without deleting its work. Admins exempt.
 // isOverLimit() is fail-OPEN (unknown org → not blocked), so a cold cache or an
 // org with no limit set is never trapped.
-const SPEND_GATE_OPEN_PREFIXES = ['/v1/billing/', '/v1/auth/'];
+// /v1/referrals/ too: a payout request spends nothing, and a credits payout is
+// how a capped org's owner can bring it back under its limit.
+const SPEND_GATE_OPEN_PREFIXES = ['/v1/billing/', '/v1/auth/', '/v1/referrals/'];
 const VOL_UPLOAD_BLOCK_RE = /^\/v1\/volumes\/[^/]+\/files\/upload\/[^/]+\/blocks\/[0-9a-f]{64}$/;
 // The only writes a soft-deleted org may still make: create a replacement org,
 // and switch out of the dead one. Without these the member is stuck inside a
@@ -2168,6 +2179,7 @@ app.use('/v1/inference/*', inferenceGate);
 app.route('/v1/inference', inferenceRoute);
 app.route('/v1/webhooks', webhooksRoute);
 app.route('/v1/billing', billingRoute);  // prepaid credits + Stripe checkout + usage roll-up
+app.route('/v1/referrals', referralsRoute); // the Referrals screen and payout requests (session only)
 app.route('/v1/admin', clusterRoute);   // super-admin only — host fleet management
 app.route('/v1/admin', cacheNodesAdminRoute); // super-admin only — cache fleet enrollment/lifecycle
 app.route('/v1/audit', auditRoute);     // org-facing audit log (owner/admin)
@@ -3381,6 +3393,12 @@ globalLeader.runAsLeader(() => {
 });
 // auth_invalidations is global and append-only; the home-region leader prunes it.
 startAuthInvalidationRetention(() => globalLeader.isLeader());
+// The referral program: every cash ledger write (purchase, top-up, refund,
+// chargeback) accrues its referrer's earning right after it commits
+// (referralHook.ts), and the home-region leader's sweep releases held earnings
+// and accrues anything a write missed. referral_* tables are global.
+setAfterCashMoved(accrueAfterCash);
+startReferralSweep(() => globalLeader.isLeader());
 // The post-cutover sentinel. Leader-only, same 60s cadence as the sampler, and
 // it issues NO queries at all until billing.compact_read_from is set.
 //

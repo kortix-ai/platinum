@@ -61,6 +61,12 @@ export const GLOBAL_TABLES: ReadonlySet<string> = new Set([
   // printed promo codes: made in the admin surface, and every scan record is
   // written through dbGlobal (api/cardLinksAdmin.ts), so one list holds them all
   'card_links', 'card_link_scans',
+  // The referral program (referrals.ts): codes, attributions, landing counts,
+  // earnings and payout requests. Global beside the users and orgs they name and
+  // the credit_ledger rows they are paid from; every write goes through dbGlobal,
+  // and a credits payout writes its payout row and its ledger row in one
+  // dbGlobal transaction.
+  'referral_codes', 'referrals', 'referral_hits', 'referral_earnings', 'referral_payouts',
   // month-to-date usage per org/user is what invoices read: one copy, written by
   // the settlement path through dbGlobal
   'billing_usage_period_org', 'billing_usage_period_user',

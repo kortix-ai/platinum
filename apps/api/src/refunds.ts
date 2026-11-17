@@ -56,6 +56,7 @@ import { sql } from 'drizzle-orm';
 import { getStripe } from './stripe';
 import { applyCreditAdjustment, suspendAutoTopup } from './credits';
 import { maybeEvaluateOrg } from './tierUpgrade';
+import { afterCashMoved } from './referralHook';
 import { billingAudit, getOrderBySession, markOrderState, markRefundRequestState, type BillingOrder } from './billingOrders';
 import { requestPoolMax } from './db/poolSize';
 import { captureMessage } from './observability';
@@ -592,6 +593,7 @@ async function handleRefundLocked(event: any, refundId: string): Promise<void> {
     `applied=${adj.applied} balance=${adj.balanceMicros}µ$ via=${res.via}/${basis.via}`,
   );
   void maybeEvaluateOrg(res.orgId);   // net cash dropped — reclaim the tier if it no longer qualifies
+  afterCashMoved(res.orgId);         // reverse the referrer's commission on it, in proportion (referrals.ts)
 }
 
 /**
@@ -849,6 +851,7 @@ async function withdrawDisputedFunds(event: any, d: any, disputeId: string): Pro
     `applied=${adj.applied} balance=${adj.balanceMicros}µ$ via=${res.via}/${basis.via}`,
   );
   void maybeEvaluateOrg(res.orgId);   // chargeback pulled cash — reclaim the tier if warranted
+  afterCashMoved(res.orgId);
 }
 
 /**
@@ -977,6 +980,7 @@ async function reinstateDisputedFunds(event: any, d: any, disputeId: string): Pr
     `applied=${adj.applied} balance=${adj.balanceMicros}µ$`,
   );
   void maybeEvaluateOrg(orgId);   // cash restored — re-qualify the tier if warranted
+  afterCashMoved(orgId);
 }
 
 /** `charge.dispute.closed` — audit only. The money already moved via the
@@ -1101,6 +1105,7 @@ async function reverseFailedRefundClawback(refundId: string, refund: any, event:
   });
   console.log(`[refunds] ${refundId} ${refund.status}: returned ${-num(claw.amount_micros)}µ$ to ${claw.org_id} applied=${adj.applied}`);
   void maybeEvaluateOrg(claw.org_id);
+  afterCashMoved(claw.org_id);
 }
 
 /**

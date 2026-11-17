@@ -107,6 +107,14 @@ export function validateCreditPacks(v: unknown): string | null {
   return null;
 }
 
+/** An email address or the empty string (referrals.payout_notify_email: empty = the default recipient). */
+export function validateOptionalEmail(v: unknown): string | null {
+  if (typeof v !== 'string') return `must be a string, got ${j(v)}`;
+  if (v === '') return null;
+  if (v.length > 320 || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(v)) return `must be an email address or empty, got ${j(v)}`;
+  return null;
+}
+
 /** billing.custom_amount — the "enter any amount" top-up bounds. */
 export function validateCustomAmount(v: unknown): string | null {
   if (v === null || typeof v !== 'object' || Array.isArray(v)) {
@@ -1157,6 +1165,17 @@ export const REGISTRY: Record<string, CfgDef> = {
   // BOUNDED (0..1000): unbounded, a fat-fingered 100000 here grants $100,000 of
   // real credit to EVERY new signup, unreviewed, within one config-refresh (20s).
   'promotions.max_claims_per_hour': { type: 'number', default: 30, min: 0, max: 100000, category: 'billing', description: 'Velocity breaker for promotion codes: at most this many redemptions per claim group (or per promotion without a group) in any rolling hour. Past it, redemptions answer 429 busy and promo.velocity_breaker alerts, so a scripted farm cannot drain a printed code in minutes. 0 = off.' },
+  // The referral program (referrals.ts, docs/referrals.md). Every number the
+  // program promises is here, so the Referrals screen, the docs and the money
+  // all read one value and an operator changes it without a release. A change
+  // applies to cash that arrives after it; an earning keeps the rate it accrued at.
+  'referrals.enabled': { type: 'boolean', default: true, category: 'billing', description: 'Referral program on/off. Off: no new attributions at signup, no new earnings, no links on the Referrals screen. Earnings already available can still be paid out. Read per call.' },
+  'referrals.commission_pct': { type: 'number', default: 10, min: 0, max: 50, category: 'billing', description: 'Referral program: percent of the CASH a referred account pays (credit purchases and automatic top-ups; never trial, grant or promo credit) that its referrer earns. Applies to payments that arrive after a change.' },
+  'referrals.window_months': { type: 'number', default: 12, min: 0, max: 120, category: 'billing', description: 'Referral program: months after the referred account signed up during which its payments earn a commission. 0 = no payment earns.' },
+  'referrals.cap_per_referral_usd': { type: 'number', default: 500, min: 0, max: 100000, category: 'billing', description: 'Referral program: the most a referrer earns from one referred account, in USD, net of refunds.' },
+  'referrals.hold_days': { type: 'number', default: 30, min: 0, max: 365, category: 'billing', description: 'Referral program: days an earning stays pending (refund and chargeback window) before it becomes available to pay out. Read when pending earnings are released, so a change applies to earnings still pending.' },
+  'referrals.min_payout_usd': { type: 'number', default: 25, min: 0, max: 100000, category: 'billing', description: 'Referral program: the smallest available balance a user can request a payout of (PayPal, bank transfer or Platinum credits).' },
+  'referrals.payout_notify_email': { type: 'string', default: '', category: 'billing', validate: validateOptionalEmail, description: 'Referral program: the team address a PayPal or bank payout request is emailed to. Empty = the contact form recipient (CONTACT_INBOX, else hello@platinum.dev).' },
   'billing.trial_credit_usd': { type: 'number', default: 0, min: 0, max: 1000, category: 'billing', description: 'One-time trial credit (USD) granted to the personal org created at SIGNUP (not to later POST /v1/auth/orgs orgs — that would allow farming trial credits by looping org creation). 0 = no trial. Affects future signups only; idempotent per org.' },
   // Prices for the egress, template build and snapshot meters. Unlike the
   // BILLING_POLICY prices these are operator settings: each settlement reads
@@ -1451,6 +1470,13 @@ export const K = {
   CREDIT_PACKS:     'billing.credit_packs',
   CUSTOM_AMOUNT:    'billing.custom_amount',
   TRIAL_CREDIT_USD: 'billing.trial_credit_usd',
+  REFERRALS_ENABLED:          'referrals.enabled',
+  REFERRAL_COMMISSION_PCT:    'referrals.commission_pct',
+  REFERRAL_WINDOW_MONTHS:     'referrals.window_months',
+  REFERRAL_CAP_USD:           'referrals.cap_per_referral_usd',
+  REFERRAL_HOLD_DAYS:         'referrals.hold_days',
+  REFERRAL_MIN_PAYOUT_USD:    'referrals.min_payout_usd',
+  REFERRAL_PAYOUT_NOTIFY_EMAIL: 'referrals.payout_notify_email',
   PROMO_MAX_CLAIMS_PER_HOUR: 'promotions.max_claims_per_hour',
   LOW_BALANCE_WARN_USD: 'billing.low_balance_warn_usd',
   GRANT_EMAIL_VERIFIED_USD: 'billing.grant_email_verified_usd',
