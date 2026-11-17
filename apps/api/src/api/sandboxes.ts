@@ -159,7 +159,7 @@ import { publicRestartFields, requestRestart, RestartRefused } from '../boxResta
 import { parseScratchCreate, insertScratchRow, ScratchError, withScratchDisks, scratchDiskFor, scratchReserveGb, scratchDisksFromRows } from '../scratchDisk';
 import { VOLUME_ID_RE, VolPathError } from '../vol/paths';
 import { writeCreateMounts, type CreateMounts } from '../vol/createMounts';
-import { terminalCreateMountPlan, writeTerminalCreateMounts } from '../vol/terminalCreateMounts';
+import { requiredPrivateMount, terminalCreateMountPlan, writeTerminalCreateMounts } from '../vol/terminalCreateMounts';
 import { platformOffShareColumns } from '../vol/nodeShare';
 import { settleBootImages, hostMeetsVol, privateMountRefusal, mayWriteVolumes, mountScopeAllowed, mountsBlockingMemoryClone, mountPlacement, mountsHomeElsewhere, resolveMountVolumes, openingVolumeAffinity, type ResolvedVolumes, parseSandboxVolumes, sandboxMountPlacement, prepareMountSet, sandboxMounts, sandboxMountsQuery, sandboxMountsFromEvent, serializeNamedMountRows, templateVolumeSupport, volumeSupportFromCaps, volumeAffinityHosts, holdFor, isOptionalSpec, serializeUnresolvedHold, type HeldMount, type MountSpec, type PreparedMount } from '../vol/mounts';
 // proveBackupObject lives in s3.ts, not here: api/admin.ts's orphan-adopt path
@@ -4940,14 +4940,14 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     // the finally); one a crash strands is reclaimed by the reconciler, which
     // recomputes every host's allocation from its live sandboxes each cycle.
     const reserveEarly = cfgBool(K.SPAWN_RESERVE_BEFORE_TX) && worker === null && !(tpl.hostId && !tpl.manifestS3Key);
-    // Platform-off optional node requests run private without consulting the
-    // placed host (including the share fallback decision). The unchanged pass
-    // still owns its child scope, timeout probes, writer locks and boot reads.
+    // Plain required mounts and platform-off optional node requests run
+    // private without consulting the placed host. Ordinary fallback retains
+    // its child scope, timeout probes, writer locks and boot reads.
     // Actual node placement, explicit refusal, ownership transfers and initial
     // holds retain concrete-host external gates. No command precedes success.
     const terminalPrivateMounts = preparedMounts.length > 0 && heldMounts.length === 0
-      && preparedMounts.every((p) => p.share === 'node' && p.optional && p.shareFallback !== 'refuse'
-        && platformOffShareColumns(auth.orgId, p.share) !== null
+      && preparedMounts.every((p) => (requiredPrivateMount(p) || (p.share === 'node' && p.optional && p.shareFallback !== 'refuse'
+        && platformOffShareColumns(auth.orgId, p.share) !== null))
         && !p.exclusive && p.mountPath !== '/' && p.vol.deleteWithSandbox === false);
     // Server-owned terminal gates: no external admission/reservation to release.
     // Only the existing capability-free first-attempt identity path, one pool.
