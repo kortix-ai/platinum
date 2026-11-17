@@ -500,6 +500,51 @@ def durability_setting(ctx):
             vols.cleanup()
 
 
+@check("volume.deep.node_share_open_beside_a_closing_replica", "volume", kind="correctness", cost="heavy")
+def node_share_open_beside_a_closing_replica(ctx):
+    """A node-shared volume's last box goes with 256 MiB uncommitted, so its host closes the
+    replica with a long final commit upload. Boxes created at that moment, each sharing another
+    volume at node level, run and read their volume without waiting for that upload: a host opens
+    and closes the replicas of different volumes side by side (vold replica.go lockVolume), and only
+    an open of the closing volume itself waits for it."""
+    _, tpl = shared_template(ctx)
+    n = 3
+    with _VOL:
+        vols = Vols(ctx)
+        try:
+            slow, _ = vols.make("closing")
+            others = []
+            for i in range(n):
+                v, _ = vols.make(f"beside{i}")
+                must_put(ctx, v, "/seed.txt", f"seed {i}".encode())
+                others.append(v)
+            x, _ = ctx.create(template=tpl, volumes={"/data": {"volume": slow, "share": "node"}})
+            ctx.wait_state(x, {"running"}, timeout=180)
+            ctx.exec(x, "dd if=/dev/urandom of=/data/big bs=1M count=256 status=none && sync", timeout_ms=180000)
+            if ctx.delete(x) not in (200, 202, 204, 404):
+                raise Fail("delete of the box holding the closing replica did not answer")
+            t0 = clock()
+
+            def one(i):
+                sid, _ = ctx.create(template=tpl, volumes={"/data": {"volume": others[i], "share": "node"}})
+                ctx.wait_state(sid, {"running"}, timeout=180)
+                out, _, _ = ctx.exec(sid, "cat /data/seed.txt")
+                if out.strip() != f"seed {i}":
+                    raise Fail(f"box {sid} reads {out.strip()!r} from its node-shared volume")
+                return clock() - t0
+
+            with cf.ThreadPoolExecutor(n) as ex:
+                took = list(ex.map(one, range(n)))
+            for s in took:
+                ctx.time("open_beside_closing_replica", s * 1000)
+            worst = max(took)
+            ctx.metric("open_beside_closing_replica_max_s", round(worst, 1))
+            if worst > 90:
+                raise Fail(f"a box sharing another volume took {worst:.1f} s to run beside the closing replica")
+        finally:
+            vols.cleanup()
+
+
 @check("volume.deep.single_write_cap_413", "volume", needs=("fleet",))
 def single_write_cap(ctx):
     """A single files-API write of 64 MiB + 1 is refused with 413 payload_too_large, as a plain
@@ -913,6 +958,54 @@ def _rw_ro(ctx, v, tpl):
     if code not in (200, 202):
         bad.append(f"detach A -> {code} {str(r)[:100]}")
     g.until(lambda: get(ctx, v, "/final.txt")[1] == b"final\n", 60, 2, "A's last write committed by the detach")
+    raise_bad(bad)
+
+
+@check("volume.deep.shared_mounts_beside_each_other", "volume", kind="correctness", cost="heavy", needs=("fleet",))
+def shared_mounts_beside_each_other(ctx):
+    """Three sandboxes mount one volume shared, at create and by attach: none is refused by the
+    others, and each reads the volume's file. Where exclusive mounts are on for the org, an
+    exclusive request beside them is 409 volume_in_use naming the 3 live mounts. A new mount asks
+    only for the volume's root and exclusive holders (mountLiveCheckScale.int.test.ts holds the
+    row count at 10,000 live mounts); this is what a caller sees."""
+    tid, tpl = shared_template(ctx)
+    with _VOL:
+        vols = Vols(ctx)
+        try:
+            v, _ = vols.make("beside")
+            _shared_beside(ctx, v, tpl)
+        finally:
+            vols.cleanup()
+
+
+def _shared_beside(ctx, v, tpl):
+    bad = []
+    seed = os.urandom(MIB)
+    must_put(ctx, v, "/seed.bin", seed)
+    boxes = []
+    for _ in range(2):
+        sid, _ = ctx.create(template=tpl, volumes={"/data": {"volume": v}})
+        m = mount_of(ctx, sid, "/data")
+        if not m:
+            raise Fail(f"{sid} has no /data mount")
+        wait_mounted(ctx, sid, m["id"])
+        boxes.append(sid)
+    c, _ = ctx.create(template=tpl)
+    attach(ctx, c, v, "/data")
+    boxes.append(c)
+    for sid in boxes:
+        if gsha(ctx, sid, "/data/seed.bin") != sha(seed):
+            bad.append(f"{sid} does not read the volume's file beside the other mounts")
+    code, r, _ = ctx.req("POST", "/v1/sandboxes", ctx.create_body(template=tpl, root_volume=True,
+                         volumes={"/work": {"volume": v, "exclusive": True}}), timeout=180, retry_503=False)
+    if code in (200, 201, 202) and isinstance(r, dict) and r.get("id"):
+        ctx.sandboxes.append(r["id"])
+        bad.append("an exclusive mount was accepted beside 3 live mounts")
+    elif code == 409:
+        if not isinstance(r, dict) or r.get("code") != "volume_in_use" or r.get("mounts") != 3:
+            bad.append(f"exclusive beside 3 mounts -> 409 {str(r)[:200]}, wanted volume_in_use with mounts 3")
+    else:
+        ctx.note(f"exclusive mounts not on here: an exclusive create -> {code} {str(r)[:120]}")
     raise_bad(bad)
 
 
@@ -1565,3 +1658,41 @@ def root_volume_goes_with_its_sandbox(ctx):
             raise Fail(f"the root volume {vid} outlived its deleted sandbox by 180 s")
         time.sleep(5)
     ctx.metric("root_volume_reaped_s", round(time.time() - t0, 1))
+
+
+@check("volume.deep.head_move_syncs_every_mount", "volume", kind="correctness", cost="heavy", needs=("fleet",))
+def head_move_syncs_every_mount(ctx):
+    """A drive volume mounted read/write in several sandboxes: a file written through the files API
+    (a head move, with no writer mount of its own) shows in every mount on its own, with no pull,
+    within 90 s. The head move's volume.sync commands go in one statement for all of them
+    (vol/driveSync.ts queueSyncs); the statement count is asserted by driveSyncBatched.int.test.ts,
+    this is what a caller sees."""
+    tid, tpl = shared_template(ctx)
+    with _VOL:
+        vols = Vols(ctx)
+        try:
+            v, _ = vols.make("headsync", sync_mode="drive")
+            boxes = []
+            for _ in range(4):
+                sid, _ = ctx.create(template=tpl, volumes={"/data": {"volume": v}})
+                m = mount_of(ctx, sid, "/data")
+                if not m:
+                    raise Fail(f"no /data mount on {sid}")
+                wait_mounted(ctx, sid, m["id"])
+                boxes.append(sid)
+            token = uuid.uuid4().hex.encode()
+            t0 = clock()
+            must_put(ctx, v, "/headsync.txt", token)
+            waiting = set(boxes)
+            while waiting:
+                for sid in list(waiting):
+                    out, rc, _ = ctx.exec(sid, "cat /data/headsync.txt 2>/dev/null", check_rc=False)
+                    if rc == 0 and out.strip().encode() == token:
+                        waiting.discard(sid)
+                if waiting and clock() - t0 > 90:
+                    raise Fail(f"{len(waiting)} of {len(boxes)} mounts never showed the head's new file in 90 s: {sorted(waiting)}")
+                if waiting:
+                    time.sleep(1)
+            ctx.metric("head_move_last_mount_s", round(clock() - t0, 1))
+        finally:
+            vols.cleanup()
