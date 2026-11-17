@@ -28,13 +28,14 @@
 
 import { Hono } from 'hono';
 import { z } from 'zod';
+import { JsonBodyTooLargeError, readTextCapped } from '../jsonBodyCap';
 import { sql } from 'drizzle-orm';
 import { ulid } from 'ulid';
 import { db } from '../db/client';
 import { dbGlobal } from '../db/global';
 import { cardLinks } from '../db/schema';
 import { auditRaw } from '../audit';
-import { rateAllow, clientIp } from '../rateLimit';
+import { rateAllow, clientIp, rateIpKey } from '../rateLimit';
 import {
   CARD_LINK_ID_RE, SCANS_PER_MINUTE, SCAN_CHOICES, SCAN_LIST_LIMIT, generateCardLinkId, isCardLinkId, scanFields,
 } from '../cardLinks';
@@ -199,7 +200,7 @@ export const cardLinksAdminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
 // Per-IP courtesy buckets (in memory, never stored). The web server is the
 // real caller, so its egress IPs share them: sized well above a person's rate.
 const throttled = (c: any, kind: string, ratePerS: number, burst: number) =>
-  !rateAllow(`card-link-${kind}:ip:${clientIp(c.req.raw.headers) || 'noip'}`, ratePerS, burst);
+  !rateAllow(`card-link-${kind}:ip:${rateIpKey(clientIp(c.req.raw.headers)) || 'noip'}`, ratePerS, burst);
 const MAX_SCAN_BODY = 2048;
 
 export const cardLinksPublicRoute = new Hono()
@@ -220,8 +221,16 @@ export const cardLinksPublicRoute = new Hono()
     if (throttled(c, 'scan', 2, 30)) return c.json({ error: 'too many requests', code: 'rate_limited' }, 429);
     const id = c.req.param('id');
     if (!isCardLinkId(id)) return notFound(c);
-    if (Number(c.req.header('content-length') ?? 0) > MAX_SCAN_BODY) return c.json({ error: 'body too large', code: 'too_large' }, 413);
-    const raw = await c.req.text();
+    // Anonymous: read through the counted reader. The Content-Length check
+    // alone let a chunked body (no header) buffer up to Bun's 128 MiB per
+    // request before the length test below ever ran.
+    let raw: string;
+    try {
+      raw = await readTextCapped(c.req.raw, MAX_SCAN_BODY);
+    } catch (e) {
+      if (e instanceof JsonBodyTooLargeError) return c.json({ error: 'body too large', code: 'too_large' }, 413);
+      throw e;
+    }
     if (raw.length > MAX_SCAN_BODY) return c.json({ error: 'body too large', code: 'too_large' }, 413);
     let input: unknown = {};
     if (raw.trim() !== '') {

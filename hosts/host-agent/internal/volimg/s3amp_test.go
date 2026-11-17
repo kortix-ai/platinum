@@ -32,6 +32,14 @@ type throttlingS3 struct {
 }
 
 func (f *throttlingS3) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	// Only signed requests are the store's. A PTXP box's port forwarder probes
+	// every new localhost listener with an unsigned HEAD and GET / (User-Agent
+	// ptxp-link-probe), and counting that GET failed the 14-request bound below
+	// with 15 on every such box.
+	if r.Header.Get("Authorization") == "" && r.URL.Query().Get("X-Amz-Signature") == "" {
+		http.NotFound(w, r)
+		return
+	}
 	slowDown := func(n *atomic.Int64) bool {
 		v := n.Load()
 		return v < 0 || (v > 0 && n.Add(-1) >= 0)

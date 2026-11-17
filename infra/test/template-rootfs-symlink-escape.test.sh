@@ -51,6 +51,9 @@ printf 'vsock\n' > "$T/src/net/vsock.ko"; printf 'dep\n' > "$T/src/modules.dep"
 # An image that already carries Platinum's own init alias (a re-imported rootfs).
 mkdir -p "$R$H/cron.hourly"; ln -s pt-init "$R$H/cron.hourly/dnah-init"
 DNAH=$(grep -m1 '^ln -sfn pt-init ' "$SCRIPT")
+# A FIFO where the build writes resolv.conf (a rootless pull keeps an image's
+# FIFOs; a rootful one keeps its device nodes too, which need root to make here).
+mkfifo "$R/etc/resolv.conf"
 
 cat > "$T/run.sh" <<EOF
 set -euo pipefail
@@ -71,6 +74,10 @@ cp -a '$T/src/modules.dep' "\$base/";                  echo "depcp=\$?"
 _pt_init=\$(rfs_w /sbin/pt-init); printf '#!/bin/sh\\n' > "\$_pt_init"; chmod +x "\$_pt_init"
 $DNAH;                                                  echo "dnah=\$?"
 ( set -e; find() { echo /proc/2147483646; }; sleep() { :; }; _kill_rfs_procs; echo "killrc=\$?" )
+( printf 'ns\n' > "\$(rfs_w /etc/resolv.conf)" ) &
+fp=\$!
+for _ in 1 2 3 4 5 6 7 8 9 10; do kill -0 "\$fp" 2>/dev/null || break; sleep 0.5; done
+if kill -0 "\$fp" 2>/dev/null; then kill "\$fp" 2>/dev/null; echo "fifo=hang"; else echo "fifo=done"; fi
 EOF
 bash "$T/run.sh" > "$T/out" 2>&1
 
@@ -106,6 +113,9 @@ P="$R$H/cron.hourly"
 if grep -qx 'dnah=0' "$T/out" && [ -f "$P/pt-init" ] && [ ! -L "$P/pt-init" ] && [ "$(readlink "$P/dnah-init")" = pt-init ]; then
   pass "an existing dnah-init -> pt-init alias leaves pt-init a real file (no self-loop)"
 else bad "dnah-init: $(ls -l "$P" 2>&1 | tr '\n' ' ')"; fi
+if grep -qx 'fifo=done' "$T/out" && [ -f "$R/etc/resolv.conf" ] && [ ! -p "$R/etc/resolv.conf" ] && [ "$(cat "$R/etc/resolv.conf")" = ns ]; then
+  pass "a FIFO (or device node) the image left at a written path is replaced by a regular file, never opened"
+else bad "special file at a written path: $(grep fifo= "$T/out") $(ls -l "$R/etc/resolv.conf" 2>&1)"; fi
 if grep -qx 'killrc=0' "$T/out"; then pass "a rootfs process that exits before the kill does not abort a set -e build"
 else bad "_kill_rfs_procs under set -e: $(grep -c killrc "$T/out") lines, out: $(tail -3 "$T/out" | tr '\n' ' ')"; fi
 

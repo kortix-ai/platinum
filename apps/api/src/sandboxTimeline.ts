@@ -78,6 +78,7 @@ const KINDS: Record<string, Public> = {
   vm_disk_freed:            { type: 'disk_space_freed', message: "Space was freed on the sandbox's disk.", details: { freedBytes: 'freed_bytes' } },
   vm_disk_grown:            { type: 'disk_resized', message: "The sandbox's disk resize was applied or scheduled.", details: { diskGb: 'disk_gb', fromGb: 'from_gb' } },
   vm_resized_live:          { type: 'resized_live', message: "The sandbox's CPU or memory was changed in place." },
+  vol_mount_host_lost:      { type: 'unsaved_writes_lost', message: "The sandbox's machine was lost. Writes to one of its disks that were not yet saved, fsynced or not, are gone; the disk is at its last save.", details: { dirtyBytes: 'lost_bytes', unsavedSinceS: 'unsaved_since_s' } },
 };
 
 /** Kinds the customer timeline may show; pass to sandboxEventRows. */

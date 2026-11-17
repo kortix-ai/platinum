@@ -88,10 +88,11 @@
   color: var(--pt-950);
   font-size: 13px; font-weight: 500;
   letter-spacing: -0.01em;
-  transition: background 0.16s ease, transform 0.16s ease;
+  transition: background 0.16s ease;
   cursor: pointer;
 }
-.landing-root .pt-btn-primary:hover { background: var(--pt-50); transform: translateY(-1px); }
+/* hover changes colour only: nothing on the site moves on hover (DESIGN_SYSTEM.md hard rules; the -1px lift is gone) */
+.landing-root .pt-btn-primary:hover { background: var(--pt-50); }
 
 .landing-root .pt-btn-secondary {
   display: inline-flex; align-items: center; justify-content: center;
@@ -166,7 +167,8 @@
   background: var(--pt-100);
   border-color: var(--pt-100);
 }
-.landing-root .pt-seg-unit { font-size: 9px; color: var(--pt-600); }
+/* units are text: --pt-500 is the dimmest tone that reads 4.5:1 in both themes (--pt-600 is 3.1 / 2.7) */
+.landing-root .pt-seg-unit { font-size: 9px; color: var(--pt-500); }
 .landing-root .pt-seg[data-on='true'] .pt-seg-unit { color: var(--pt-700); }
 
 /* ── tab bar (right column header) ───────────────────────────────────── */
@@ -187,7 +189,7 @@
 
 /* ── copy button (install snippet tab bar, right edge) ───────────────── */
 .landing-root .pt-copy-btn {
-  color: var(--pt-600);
+  color: var(--pt-500);
   cursor: pointer;
   flex-shrink: 0;
   transition: color 0.15s ease;
@@ -264,7 +266,7 @@
 }
 .landing-root .pt-band-meta {
   font-size: 10px; letter-spacing: 0.14em; text-transform: uppercase;
-  color: var(--pt-700); white-space: nowrap;
+  color: var(--pt-500); white-space: nowrap;
 }
 
 /* ── console preview — the dense product-UI moment: a static miniature of
@@ -522,6 +524,7 @@
 /* the 404 hero rides the BRIGHT (hover-tier) tones as its resting state — it
  * is a standalone piece with nothing to hover, not one cell in a grid */
 .landing-root .pt-fcard:hover .pt-fcard-art,
+.landing-root .pt-ds-vox-cell:hover .pt-fcard-art,   /* /design-system's voxel set brightens as the landing's cells do */
 .landing-root .pt-nf-art {
   --vox-edge: #8a8a95;
   --vox-l: #232329; --vox-r: #303038; --vox-t: #45454e;
@@ -797,6 +800,17 @@
   .landing-root .pt-quote { font-size: 13px; }
 }
 
+/* The journey pane's bottom bar (page.tsx .pt-pane-bar): the quiet CTA left, the scene quote and the theme toggle
+   right, one row. The quote never wraps, and at the bottom of the page, where a phone sees this bar, it reads
+   "Reduced to first principles.", which needs a 414 px row. Narrower, the toggle was pushed past the screen edge:
+   x = 375-397 on a 390 px iPhone 13 and on a 360 px Galaxy S8 (prod 2026-11-15), and it is the only theme switch a
+   phone has. Below 414 px the bar is two rows: the CTA, then the quote and the toggle on the right. */
+@media (max-width: 413.98px) {
+  .landing-root .pt-pane-bar { flex-wrap: wrap; row-gap: 14px; }
+  .landing-root .pt-pane-bar > :first-child { flex-basis: 100%; }
+  .landing-root .pt-pane-bar > :last-child { margin-left: auto; }
+}
+
 /* ── LIGHT THEME ──────────────────────────────────────────────────────────
  * html[data-pt-theme='light'] (set pre-paint by the inline script in
  * page.tsx, toggled by theme-toggle.tsx, persisted in localStorage).
@@ -854,6 +868,7 @@
 }
 [data-pt-theme='light'] .landing-root .pt-fcard:hover .pt-fcard-art,
 [data-pt-theme='light'] .landing-root .pt-ucard:hover .pt-fcard-art,
+[data-pt-theme='light'] .landing-root .pt-ds-vox-cell:hover .pt-fcard-art,
 [data-pt-theme='light'] .landing-root .pt-nf-art {
   --vox-edge: #7c7c85;
   --vox-l: #dedee3; --vox-r: #d2d2d8; --vox-t: #ececf0;
@@ -885,6 +900,7 @@
  * overlays (wordmark, HUD, CTA, quote, toggle) are NOT filtered — they just
  * inherit the light tokens like the rest of the page. */
 [data-pt-theme='light'] .landing-root .pt-left canvas,
+[data-pt-theme='light'] .landing-root .pt-left .pt-field-still,
 [data-pt-theme='light'] .landing-root .pt-left .pt-vignette {
   filter: invert(1) hue-rotate(180deg);
 }

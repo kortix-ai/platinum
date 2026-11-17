@@ -86,6 +86,8 @@ curl -X POST "$PT_API_URL/v1/sandboxes/$SBX/fork" -H "Authorization: Bearer $PT_
 
 The parent keeps running untouched. The fork cold-boots from disk. It does not carry memory or processes.
 
+A clone or fork keeps the parent's `auto_stop_minutes`, `auto_archive_days`, `auto_delete_days` and `auto_resume`.
+
 Snapshots, clones, and forks cover the sandbox's own disk, not its [volumes](volumes.md). A volume keeps its own history. `clone` and `fork` fail with `volume_busy` while the source has volumes mounted: detach them first, then attach them to the new sandbox.
 
 ## Back up and restore from backup
@@ -133,7 +135,7 @@ When a host is lost:
 
 | Operation | You get | Use when |
 |---|---|---|
-| [`stop` / `start`](sandboxes.md) | the same sandbox, memory and processes intact where possible | pause work, save compute |
+| [`stop` / `start`](sandboxes.md) | the same sandbox, its memory and running processes; `restore` says if only the disk came back | pause work, bill only the disk |
 | [`archive`](sandboxes.md#archive) | the same sandbox, restored on next `start` | stopped for days, keep it cheap |
 | `backup` → `restore-from-backup` | the same sandbox on a fresh host | host loss, disaster recovery |
 | `snapshot` → `restore` | the sandbox rolled back to a point in time | checkpoints, undo |

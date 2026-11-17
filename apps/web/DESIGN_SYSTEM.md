@@ -41,8 +41,14 @@ CSS custom properties on `.landing-root`; the light theme is `[data-pt-theme='li
   value that renders is the **last** top-level `.landing-root` block. Do not read the first block and copy a
   hex: `lib/brand-kit.ts` `parseLandingTokens()` computes the real cascade, and `/design-system` shows it.
 - Roles (`lib/brand-kit.ts` `SCALE_ROLES`): 50 hover on brightest · 100 headlines, primary fill, active ·
-  200 primary text · 300 body copy · 400 secondary text, quiet links · 500 labels, muted code · 600 faint marks ·
-  700 underlines, dimmest text · 800 hairline borders · 850 row rules · 900 raised surface · 950 page background.
+  200 primary text · 300 body copy · 400 secondary text, quiet links · 500 labels, muted code, the dimmest text ·
+  600 control borders and chevrons, never text · 700 underlines, list markers · 800 hairline borders · 850 row rules ·
+  900 raised surface · 950 page background.
+- Text contrast: every word needs 4.5:1 on `--pt-950`, units, labels and buttons included (WCAG 1.4.3 has no
+  exception for short text). `--pt-500` is the dimmest tone that passes in both themes (8.0 dark, 8.4 light);
+  `--pt-600` is 3.1 / 2.7 and `--pt-700` 1.8 / 1.7, so neither sets text. `test/brand-kit.test.ts` fails on a
+  new landing rule or legal-shell style that sets text in either.
+  `textContrast()` in `lib/brand-kit.ts` computes these from the CSS and `/design-system` prints them per value.
 - Brand colours outside the scale: ink `#0a0a0a` and paper `#fafafb` (logo fills only); the violet field
   `#6e5ac4 → #352766 → #15102a` on `#0a0a0c` (`VIOLET_FIELD`, the landing pane's GrainGradient, brand art only);
   the metal gradient `.pt-metal` (type only).
@@ -62,7 +68,7 @@ Fumadocs `--color-fd-*` (HSL) for "showroom" (light) and "night shift" (dark), p
 ## 3. Type
 
 Loaded in `app/layout.tsx`: JetBrains Mono via `next/font/google` (`--font-jetbrains`, weights 300–600) and
-Inter from `app/fonts/inter/Inter.woff2` via `next/font/local` (`--font-inter`, 400–600).
+Inter via `next/font/local` (`--font-inter`, 400–600): one face per script from `app/fonts/inter.ts` (generated from `app/fonts/inter/Inter.woff2` by `scripts/build-inter-subsets.py`); a Latin page downloads only the Latin file.
 
 | Role (site) | How | Spec |
 |---|---|---|
@@ -139,7 +145,10 @@ promotions. `bash infra/scripts/web-deploy-status.sh <main|staging|prod>` proves
   `next/image` appears once (`app/cm/[id]/page.tsx`). No `images` config, no custom CDN: Vercel serves
   `public/` from its edge.
 - Brand files in `public/brand/` are **generated**, never hand-edited: `scripts/build-brand-assets.mjs` (logo
-  SVG/PNG via sharp, the zip) and `scripts/build-brand-wallpapers.mjs` (wallpapers from the landing shader).
+  SVG/PNG via sharp, the zip), `scripts/build-brand-wallpapers.mjs` (wallpapers from the landing shader) and
+  `scripts/build-brand-3d.mjs` (the 3D renders in `public/brand/3d/`: each journey line and the launch tower,
+  rendered through the landing's own scene code by `scripts/brand-3d/render.tsx`) and `scripts/build-brand-voxels.tsx`
+  (run with bun: the voxel pieces as standalone SVGs in `public/brand/voxel/`, dark and light tones written in).
   Both rewrite `lib/brand-files.generated.ts`.
 - Optimise by hand before committing: SVG for flat art, palette PNG for flat raster, JPEG (mozjpeg, 4:4:4)
   for photos and grain. Show a small preview on the page and link the full file.
@@ -168,7 +177,8 @@ promotions. `bash infra/scripts/web-deploy-status.sh <main|staging|prod>` proves
 - **Hard rules on the site:** `border-radius: 0` everywhere (forced by `.landing-root *`); 1px hairlines
   (`--pt-hair`) are the only border; one frame per artifact (no nested boxes, floating strips or overlapping
   cards); no shadows on the page; hover changes colour in 140–160 ms ease; content does not move on its own
-  (the console showcase is the one sanctioned exception); honour `prefers-reduced-motion`.
+  (the console showcase is the one sanctioned exception); honour `prefers-reduced-motion` (the WebGL journey
+  holds still and moves only with the scroll: `app/_landing/motion.ts`, pinned by `test/landing-motion.test.ts`).
 - **Themes:** dark is the default. Light applies only when `localStorage['pt-theme'] === 'light'`, set pre-paint
   by the script in `app/layout.tsx` and toggled by `theme-toggle.tsx`. Never follow `prefers-color-scheme` on
   the site. Never hard-code a dark hex in a site component; the left journey pane is the one always-dark surface.
@@ -192,7 +202,7 @@ app/
 components/             shared React (pt-logo, brand-menu, selects, modals, tabs/)
 lib/                    pure TS (brand-kit.ts, site.ts, api-proxy.ts, …), testable without React
 public/                 static assets by feature; public/brand is generated
-scripts/                build-time generators (docs sync, brand assets, wallpapers)
+scripts/                build-time generators (docs sync, brand assets, wallpapers, 3D renders)
 test/                   bun tests (*.test.ts|mjs)
 ```
 

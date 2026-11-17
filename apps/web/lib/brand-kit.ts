@@ -4,6 +4,8 @@
 // what the site renders. test/brand-kit.test.ts checks every path below exists at the stated size and that the
 // zip carries every logo file.
 
+import { STILLS } from '../app/_landing/journey/bands';
+
 export const BRAND_DIR = '/brand';
 export const KIT_ZIP = `${BRAND_DIR}/platinum-brand-assets.zip`;
 export const DESIGN_SYSTEM_PATH = '/design-system';
@@ -60,6 +62,18 @@ export const WALLPAPERS: Wallpaper[] = [
   { id: 'paper', name: 'Paper', note: 'The ink square on paper.', files: wp('paper', 'png') },
 ];
 
+/**
+ * Renders of the site's 3D scenes (scripts/build-brand-3d.mjs), one per line of the landing's journey and the
+ * sign-in launch tower, from app/_landing/journey/bands.ts STILLS. darkOnly: the sign-in screen has no light
+ * theme, so the page never inverts that one (the landing's light theme shows its scenes inverted).
+ */
+export type Render = (typeof STILLS)[number] & { href: string; preview: string; w: number; h: number; darkOnly: boolean };
+export const RENDERS: Render[] = STILLS.map((st) => {
+  const name = `platinum-3d-${st.id}-1920x1200`;
+  return { ...st, w: 1920, h: 1200, darkOnly: st.scene === 'launch',
+    href: `${BRAND_DIR}/3d/${name}.jpg`, preview: `${BRAND_DIR}/3d/preview/${name}.jpg` };
+});
+
 /** The violet field with no square on it (1600 px), for laying the wordmark or a swatch on the field. */
 export const GROUNDS = {
   field: `${BRAND_DIR}/wallpapers/preview/platinum-ground-field.jpg`,
@@ -81,9 +95,9 @@ export const SCALE_ROLES: Record<string, string> = {
   '--pt-200': 'Primary text',
   '--pt-300': 'Body copy, descriptions',
   '--pt-400': 'Secondary text, quiet links',
-  '--pt-500': 'Labels, muted code',
-  '--pt-600': 'Faint marks: units, chevrons',
-  '--pt-700': 'Underlines, the dimmest text',
+  '--pt-500': 'Labels, muted code: the dimmest text',
+  '--pt-600': 'Control borders and chevrons. Never text',
+  '--pt-700': 'Underlines and list markers',
   '--pt-800': 'Hairline borders',
   '--pt-850': 'Row rules',
   '--pt-900': 'Raised surface',
@@ -145,6 +159,40 @@ export function parseLandingTokens(css: string): Tokens {
   return { dark, light: { ...dark, ...lightOnly } };
 }
 
+/**
+ * The custom properties every top-level rule in `css` gives one selector, merged in cascade order. A rule
+ * counts when `selector` is one of its comma-separated selectors (".a:hover .b, .landing-root .pt-nf-art"
+ * counts for the second). Like parseLandingTokens: comments dropped, nothing inside @media.
+ */
+export function parseRuleVars(css: string, selector: string): Record<string, string> {
+  const src = css.replace(/\/\*[\s\S]*?\*\//g, '');
+  const want = sel(selector);
+  const out: Record<string, string> = {};
+  let depth = 0, start = 0;
+  for (let i = 0; i < src.length; i++) {
+    const ch = src[i];
+    if (ch === '{') {
+      if (depth === 0) {
+        const selectors = src.slice(start, i).split(',').map(sel);
+        const end = matching(src, i);
+        if (selectors.includes(want)) {
+          for (const m of src.slice(i + 1, end).matchAll(/(--[a-z0-9-]+)\s*:\s*([^;}]+)/gi)) out[m[1]] = m[2].trim();
+        }
+        i = end;
+        start = end + 1;
+        continue;
+      }
+      depth++;
+    } else if (ch === '}') {
+      depth = Math.max(0, depth - 1);
+      start = i + 1;
+    } else if (ch === ';' && depth === 0) {
+      start = i + 1;
+    }
+  }
+  return out;
+}
+
 function matching(s: string, open: number): number {
   let d = 0;
   for (let i = open; i < s.length; i++) {
@@ -170,4 +218,36 @@ export function parseMetal(css: string): { dark: string; light: string } {
 /** "#c2c2c9" for a plain hex token; undefined for anything else (a var() reference, a shorthand). */
 export function hexOf(v: string | undefined): string | undefined {
   return v && /^#[0-9a-f]{3,8}$/i.test(v) ? v.toLowerCase() : undefined;
+}
+
+/** WCAG AA for body-size text: what a sentence needs against its background. */
+export const TEXT_CONTRAST = 4.5;
+
+function luminance(hex: string): number {
+  const h = hex.length === 4 ? hex.replace(/[0-9a-f]/gi, (c) => c + c) : hex.slice(0, 7);
+  const [r, g, b] = [1, 3, 5].map((i) => {
+    const c = parseInt(h.slice(i, i + 2), 16) / 255;
+    return c <= 0.03928 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4;
+  });
+  return 0.2126 * r + 0.7152 * g + 0.0722 * b;
+}
+
+/** WCAG 2 contrast ratio of two hex colours, 1 to 21. */
+export function contrast(a: string, b: string): number {
+  const [x, y] = [luminance(a), luminance(b)].sort((m, n) => n - m);
+  return (x + 0.05) / (y + 0.05);
+}
+
+/** Each scale token's contrast with the page background (--pt-950) in each theme, and the dimmest token (the last
+ *  in scale order) that a sentence can use in both themes. The page states these; they are read from the CSS. */
+export function textContrast(tokens: Tokens, keys: string[]) {
+  const ratio = (th: 'dark' | 'light', k: string) => {
+    const fg = hexOf(tokens[th][k]), bg = hexOf(tokens[th]['--pt-950']);
+    return fg && bg ? contrast(fg, bg) : undefined;
+  };
+  const steps = keys.filter((k) => /^--pt-\d+$/.test(k));
+  const passes = (k: string) => (['dark', 'light'] as const).every((th) => (ratio(th, k) ?? 0) >= TEXT_CONTRAST);
+  const dimmest = steps.filter(passes).pop();
+  const next = dimmest ? steps[steps.indexOf(dimmest) + 1] : undefined;
+  return { ratio, dimmest, next };
 }

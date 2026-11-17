@@ -414,3 +414,35 @@ s3Test('every credential that should not work does not', async () => {
   // A header that names a second key.
   expect((await call(cred('shop'), 'PUT', '/shop/x', { body: 'x', headers: { 'x-amz-copy-source': `/pt-int/orgs/${orgId}/workers/other/nodes/n2.json` } })).status).toBe(501);
 });
+
+// A credential minted from a session (no API key) is alive only while its user
+// is an unbanned member of the org: member removal and bans revoke keys and
+// sessions, and this stateless credential used to outlive both for its 12 h
+// TTL (review 2026-11-16). One user per case: the verdict is cached 30 s.
+dbTest('a session-minted credential dies with its user\'s membership or a ban', async () => {
+  const stamp = `${process.pid}_${Date.now().toString(36)}`;
+  const users: string[] = [];
+  const user = async (tag: string, member: boolean, banned = false) => {
+    const id = `user_ws_${tag}_${stamp}`;
+    users.push(id);
+    await pg!`INSERT INTO bauth_user (id, name, email, email_verified, banned, created_at, updated_at)
+              VALUES (${id}, 'ws', ${id + '@example.com'}, true, ${banned}, now(), now())`;
+    if (member) await pg!`INSERT INTO bauth_member (id, organization_id, user_id, role, created_at) VALUES (${'mem_' + id}, ${orgId}, ${id}, 'member', now())`;
+    return id;
+  };
+  const status = async (userId: string) => (await call(
+    mintWorkerStorageCredential({ orgId, worker: 'shop', expiresAt: exp(), apiKeyId: null, userId }), 'GET', '/shop/deploy/current.json')).status;
+  try {
+    const removed = await user('removed', false);
+    const banned = await user('banned', true, true);
+    const member = await user('member', true);
+    expect(await status(removed)).toBe(403);
+    expect(await status(banned)).toBe(403);
+    expect(await status(member)).not.toBe(403);
+  } finally {
+    for (const id of users) {
+      await pg!`DELETE FROM bauth_member WHERE user_id = ${id}`;
+      await pg!`DELETE FROM bauth_user WHERE id = ${id}`;
+    }
+  }
+});
