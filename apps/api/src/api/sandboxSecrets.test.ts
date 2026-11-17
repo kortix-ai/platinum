@@ -27,7 +27,7 @@ import { Hono } from 'hono';
 import { SQL, Param, getTableColumns, getTableName, type Table } from 'drizzle-orm';
 import { orgSecrets, orgSecretVersions, sandboxSecretBindings } from '../orgSecrets/schema';
 import { sandboxes, templates, hosts, volumes, sandboxIdempotencyKeys } from '../db/schema';
-import { ALL_TRAFFIC } from './network';
+import { ALL_TRAFFIC, effectivePolicy } from './network';
 
 // A live keyring, set BEFORE the routes are imported: without one every
 // mutating route here answers 503 and nothing below would be reached.
@@ -118,6 +118,8 @@ const DEFAULTS: Record<string, Row> = {
   sandboxes: { deletedAt: null, secretsEpoch: 0, secretsLeasedEpoch: 0, metadata: {}, exposedPorts: null },
 };
 
+let selectedTables: string[] = [];
+let selectsAtCreateEnqueue: string[] = [];
 let execQueue: any[][] = [];
 const enqueued: Array<{ hostId: string; sandboxId?: string | null; op: string; payload: any }> = [];
 let applyFails = false;
@@ -134,6 +136,7 @@ function makeHandle() {
     const st: any = { proj, table: null, where: null, limit: Infinity, order: null };
     const run = async () => {
       const name = getTableName(st.table);
+      selectedTables.push(name);
       let rows = (store[name] ?? []).filter((r) => evalWhere(st.where, r));
       if (st.limit !== Infinity) rows = rows.slice(0, st.limit);
       if (!st.proj) return rows.map((r) => ({ ...r }));
@@ -272,10 +275,10 @@ mock.module('../scheduler', () => ({
 const actualPolicy = await import('../hostCommandPolicy');
 mock.module('../hostCommandPolicy', () => ({
   ...actualPolicy,
-  enqueueHostCommand: async (a: any) => { enqueued.push(a); return `cmd_${enqueued.length}`; },
+  enqueueHostCommand: async (a: any) => { if (a.op === 'sandbox.create') selectsAtCreateEnqueue = [...selectedTables]; enqueued.push(a); return `cmd_${enqueued.length}`; },
   // This fake transaction snapshots the store; real INSERT+COMMIT atomicity
   // is covered against Postgres by sandboxes.delete-commit.int.test.ts.
-  enqueueSpawnAndCommit: async (a: any, _tx: any, dispatched: () => void) => { dispatched(); enqueued.push(a); return `cmd_${enqueued.length}`; },
+  enqueueSpawnAndCommit: async (a: any, _tx: any, dispatched: () => void) => { selectsAtCreateEnqueue = [...selectedTables]; dispatched(); enqueued.push(a); return `cmd_${enqueued.length}`; },
   enqueueDeleteWithTombstone: async (a: any, tx: any, tombstone: any) => {
     // This collaborator fake models the optional late-admission result too.
     // Production sends admission, tombstone and command as ordered statements;
@@ -387,6 +390,7 @@ const SEC = (over: Row = {}) => ({
 
 function reset() {
   for (const k of Object.keys(store)) store[k] = [];
+  selectedTables = []; selectsAtCreateEnqueue = [];
   enqueued.length = 0; audits.length = 0; applyFails = false;
   failNextApplies = 0; beforeFailedApplyReturn = null;
   beforeNextTx = null;
@@ -787,7 +791,7 @@ test('create attaches the set and the CREATE COMMAND already carries the placeho
 
   // ── THE ORDERING PIN ──────────────────────────────────────────────────────
   // The binding rows must be INSERTED before the command payload is built, and
-  // the payload must be built from effectivePolicy() on the same transaction. If
+  // the payload must use the locked routing and exact inserted binding rows. If
   // the insert happens after the enqueue, this assertion fails and the box would
   // have booted enforcing the tenant policy alone, with the credential arriving
   // later out of band and nothing reporting it.
@@ -796,6 +800,19 @@ test('create attaches the set and the CREATE COMMAND already carries the placeho
   expect(cmd.payload.egress.domains).toEqual([]);       // open base: transform, not allow-list
   expect(cmd.payload.egress.allowDns).toEqual([]);
   expect(cmd.payload.egress.proxy).toBe(true);
+});
+
+test('create reuses locked routing and inserted bindings without policy readback before boot', async () => {
+  as(OWNER);
+  store.org_secrets.find(s => s.name === 'stripe')!.headers = ['authorization', 'x-api-key'];
+  store.org_secrets.push(SEC({ id: 'sec_00000000000000000000000002', name: 'other', headers: ['authorization', 'x-api-key'] }));
+  const r = await create({ secrets: [{ secret: 'stripe', header: 'x-api-key' }, { secret: 'other', header: 'authorization' }] });
+  expect(r.status, await r.clone().text()).toBe(201);
+  const id = (await jsonOf(r)).id;
+  expect(selectsAtCreateEnqueue.filter(t => t === 'org_secrets')).toHaveLength(2); // precheck + locked resolve, never readback
+  expect(selectsAtCreateEnqueue).not.toContain('sandbox_secret_bindings');
+  expect(bindings().length).toBe(2);
+  expect(createCmd()!.payload.egress).toMatchObject((await effectivePolicy(makeHandle(), id, null))!);
 });
 
 test('create with secrets and NO network policy preserves the absent/default-open tenant base', async () => {

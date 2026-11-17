@@ -30,7 +30,7 @@ import { prepareResidentTerminal } from '../sandboxStartTerminal';
 import { mountPlacementForRows } from '../vol/mounts';
 import { PUBLIC_EVENT_KINDS, SANDBOX_EVENTS_MAX, publicSandboxEvent, sandboxEventRows } from '../sandboxTimeline';
 import { isLifecycleRequest, pinWarm } from '../db/warmOnOpen';
-import { dbGlobal, inGlobalHalf } from '../db/global';
+import { dbGlobal, inGlobalHalf, GLOBAL_DB_IS_SEPARATE } from '../db/global';
 import { sandboxes, templates, hosts, snapshots, sandboxIdempotencyKeys } from '../db/schema';
 import { templateNameById } from '../templateNames';
 import { isUniqueViolation, pgConstraintName } from '../db/pgErrors';
@@ -5098,6 +5098,8 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       spawnTxBegan = true;
       plainIdentityAttempt = false;
       optimisticMountAttempt = false;
+      // Scoped to this transaction attempt, including retries.
+      let attachedPolicy: NetworkPolicy | null | undefined;
       let tm: CreateMounts = { prepared: preparedMounts, held: heldMounts };
       cm = tm;
       // The placed host's row and the name-collision check are independent, so
@@ -5607,19 +5609,32 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       // leaves nothing behind. The catch around the transaction turns it into
       // the same 404/409 the pre-check would have produced.
       timing.mark('w_rows');
+      // Per-attempt only: these rows are authoritative only while the local
+      // secret FOR UPDATE locks cover this transaction's binding writes.
       if (attachSet.length) {
         const locked = await resolveAttachSet(tx, auth.orgId, attachSpecs, { forUpdate: true });
         assertAttachSetPlaceable(netPolicy, locked, attachPlaceholders);
         attachSet = locked;
+        const policyBindings = [];
         for (let i = 0; i < locked.length; i++) {
           const r = locked[i];
-          await tx.insert(sandboxSecretBindings).values({
+          const binding = {
             id: `sb_${ulid()}`, sandboxId: sbxId, orgId: auth.orgId, secretId: r.secret.id,
             envName: r.alias, headerName: r.header,
             // The placeholders minted during validation, so the set that was
             // checked is byte-identical to the set that is stored.
             placeholder: attachPlaceholders[i],
-          });
+          };
+          await tx.insert(sandboxSecretBindings).values(binding);
+          policyBindings.push(binding);
+        }
+        // Exact inserted IDs matter: deriveRules breaks header ties by ID.
+        // A separate global database cannot hold these locks over our regional
+        // writes; keep its existing live readback rather than carrying a snapshot.
+        if (!GLOBAL_DB_IS_SEPARATE) {
+          const secrets = locked.map(r => r.secret);
+          const derived = { rules: deriveRules(policyBindings, secrets), bindings: policyBindings, secrets };
+          attachedPolicy = withDerivedRules(netPolicy, derived.rules, boundSecretHosts(derived));
         }
       }
 
@@ -5803,7 +5818,8 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       // The `egress` bytes the host applies to the TAP before the VM starts.
       //
       // The EFFECTIVE policy, not the tenant's: the transform rules and domains
-      // of the bindings inserted moments ago, merged in. Read on `tx`, so it
+      // of the bindings inserted moments ago, merged in. Local locked inputs
+      // avoid rereading our own rows. The separate-global fallback reads on `tx`, so it
       // sees rows this transaction has not committed yet — which is the whole
       // reason the inserts are above and not below. Without the merge the box
       // boots enforcing the tenant policy alone and the credential's own rule
@@ -5812,7 +5828,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       // Gated on there being bindings at all: a create with no secrets must not
       // pay an extra read, and `netPolicy` alone is already byte-exact for it.
       const egressWire = attachSet.length
-        ? await effectivePolicy(tx, sbxId, netPolicy)
+        ? (attachedPolicy !== undefined ? attachedPolicy : await effectivePolicy(tx, sbxId, netPolicy))
         : netPolicy;
       // Plain rows are already on the wire in FK order; the command's reads
       // still run behind them on this connection. Its INSERT can therefore
