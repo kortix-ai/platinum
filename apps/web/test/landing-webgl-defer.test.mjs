@@ -29,8 +29,14 @@ async function mount() {
     disconnect() { this.live = false; }
     fire(isIntersecting) { if (this.live) this.cb(this.watched.map((target) => ({ target, isIntersecting }))); }
   }
-  // the probe asks a canvas for a context: hand it one, the way a browser with WebGL does
-  window.HTMLCanvasElement.prototype.getContext = () => ({ getExtension: () => null });
+  // The probe asks a canvas for a context: hand it one, the way a browser with WebGL does. happy-dom shares one
+  // HTMLCanvasElement.prototype between every Window in the process, so the stub goes back in the cleanup: left in
+  // place, every later test file's DOM had WebGL (CI 2026-11-17: scene-viewer.test.mjs, run after this file, mounted
+  // the scene instead of its still and failed).
+  const canvas = window.HTMLCanvasElement.prototype;
+  const getContext = Object.getOwnPropertyDescriptor(canvas, 'getContext');
+  canvas.getContext = () => ({ getExtension: () => null });
+  cleanups.push(() => { if (getContext) Object.defineProperty(canvas, 'getContext', getContext); else delete canvas.getContext; });
   Object.assign(globalThis, { window, document: window.document, navigator: window.navigator, IntersectionObserver: FakeIO, IS_REACT_ACT_ENVIRONMENT: true });
   let scenes = 0;
   function Scene() { scenes++; return React.createElement('canvas', { 'data-scene': '1' }); }
