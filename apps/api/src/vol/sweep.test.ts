@@ -8,7 +8,7 @@ import { mkdir, mkdtemp, readdir, rm, utimes, writeFile } from 'node:fs/promises
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { attributeUniqueBytes, sweepCandidates, type Listed } from './gc';
-import { MapCache, MAX_RUN_AGE_MS, reapDeadSpills, sweepSharded, trashAction, SweepAbort, UNREADABLE_MAX, type SweepIO, type SweepProgress, type SweepRoot, type SweepVolume } from './sweep';
+import { MapCache, MAX_RUN_AGE_MS, reapDeadSpills, sweepSharded, trashAction, SweepAbort, UNREADABLE_MAX, COPY_DEFER_MAX, type SweepIO, type SweepProgress, type SweepRoot, type SweepVolume } from './sweep';
 import { listObjects, type ObjKind, type VolS3 } from './s3';
 
 const H = 3_600_000;
@@ -657,5 +657,83 @@ describe('a candidate whose bytes the store lost', () => {
     await expect(sweepSharded(losing(got, lost, async (k) => lost.has(k)), { ...opts, shards: 1, shardsPerPass: 1 }))
       .rejects.toThrow('the object store, not one object');
     for (const k of lost) expect(got.store.has(k)).toBe(true);
+  });
+});
+
+// 2026-11-15 05:26 9SXKPT: one recipe's CopyObject to trash answered 408 RequestTimeout ("Client connection
+// timeout or client closed it") through every retry, and the org's whole pass aborted, nothing deleted.
+describe('a candidate whose copy fails only for now', () => {
+  const opts = { now: NOW, trashMs: TRASH_MS, shards: 16, shardsPerPass: 4, mapCacheShas: 0, parallel: 1 };
+  const candidatesOf = (base: World) => {
+    const w = clone(base);
+    wholeOrg(w);
+    return keys(base).filter((k) => !k.startsWith('o/trash/') && !w.store.has(k));
+  };
+  const trashOf = (key: string) => {
+    const m = /^o\/(blocks|maps|idx)\/..\/(.+)$/.exec(key)!;
+    return tkey(m[1] as ObjKind, m[2]!);
+  };
+  const timeout = 'CopyObject src -> dst: HTTP 408: <Error><Code>RequestTimeout</Code><Message>Client connection timeout or client closed it.</Message></Error>';
+  const timingOut = (w: World, slow: Set<string>, transient?: (e: unknown) => boolean) => {
+    const io = fakeIO(w, { p: null });
+    const copy = io.copy.bind(io);
+    io.copy = async (src: string, dst: string) => {
+      if (slow.has(src)) throw new Error(timeout);
+      return copy(src, dst);
+    };
+    io.unreadable = async () => false; // HEAD and a read answer: the bytes are there
+    if (transient) io.transient = transient;
+    return io;
+  };
+  const isTimeout = (e: unknown) => /RequestTimeout/.test((e as Error)?.message ?? '');
+
+  test('is left in place for the next pass, and the rest of the pass and the bill go on', async () => {
+    const base = world(9, 12, 20);
+    const [slow] = candidatesOf(base);
+    expect(slow).toBeDefined();
+    const want = clone(base);
+    const ref = wholeOrg(want);
+    const got = clone(base);
+    const out = await sweepSharded(timingOut(got, new Set([slow!]), isTimeout), opts);
+    expect(out.complete).toBe(true);
+    expect(out.copyDeferred).toBe(1);
+    expect(out.unreadable ?? 0).toBe(0);
+    expect(out.quarantined).toBe(ref.res.quarantined - 1);
+    expect(got.store.has(slow!)).toBe(true);                      // nothing deleted without its copy
+    expect(got.store.has(trashOf(slow!))).toBe(false);
+    expect(keys(got)).toEqual([...keys(want).filter((k) => k !== trashOf(slow!)), slow!].sort());
+    expect(new Map([...out.bill!].filter(([, b]) => b > 0))).toEqual(ref.bill);
+  });
+
+  test('the next pass moves it once the store answers', async () => {
+    const base = world(9, 12, 20);
+    const [slow] = candidatesOf(base);
+    const got = clone(base);
+    await sweepSharded(timingOut(got, new Set([slow!]), isTimeout), opts);
+    const out = await sweepSharded(timingOut(got, new Set(), isTimeout), { ...opts, now: NOW + 1 });
+    expect(out.complete).toBe(true);
+    expect(out.copyDeferred ?? 0).toBe(0);
+    expect(got.store.has(slow!)).toBe(false);
+    expect(got.store.has(trashOf(slow!))).toBe(true);
+  });
+
+  test('a failure the IO does not call transient still aborts, and so does an IO without the hook', async () => {
+    const base = world(9, 12, 20);
+    const [slow] = candidatesOf(base);
+    for (const transient of [() => false, undefined]) {
+      const got = clone(base);
+      await expect(sweepSharded(timingOut(got, new Set([slow!]), transient), opts)).rejects.toThrow('RequestTimeout');
+      expect(got.store.has(slow!)).toBe(true);
+    }
+  });
+
+  test(`more than COPY_DEFER_MAX (${COPY_DEFER_MAX}) in one run is the store failing, and aborts`, async () => {
+    const base = world(9, 40, 20);
+    const slow = new Set(candidatesOf(base).slice(0, COPY_DEFER_MAX + 1));
+    expect(slow.size).toBe(COPY_DEFER_MAX + 1);
+    const got = clone(base);
+    await expect(sweepSharded(timingOut(got, slow, isTimeout), { ...opts, shards: 1, shardsPerPass: 1 }))
+      .rejects.toThrow('the object store, not one object');
+    for (const k of slow) expect(got.store.has(k)).toBe(true);
   });
 });
