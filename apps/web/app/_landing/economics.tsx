@@ -3,7 +3,9 @@
 // Interactive pricing — Platinum vs the sandbox clouds. Pick a box spec
 // (vCPU / RAM / disk), fleet size, and hours; every provider's monthly cost is
 // computed from its published per-unit list rates, each verified against the
-// vendor's own pricing page in the parallel research pass on 2026-07-23.
+// vendor's own pricing page in the parallel research pass on 2026-07-23, and
+// every competitor row re-read from its page on 2026-11-16 (two had moved:
+// Fly Sprites halved CPU and RAM; Vercel Sandbox disk went 32 → 64 GB).
 //
 // BILLING MODEL (every provider treated identically — this is the whole point):
 // compute (vCPU + RAM) and disk are ALL billed per running hour, the way a
@@ -26,9 +28,11 @@
 //                       └ MUST use the Sandbox tier, ~3× the Function tier. Volumes $0.09/GiB·mo, first 1 TiB/mo free. Default region 1.0×.)
 //   AWS MicroVMs        0.0997     0.0132       0.08           —           aws.amazon.com/lambda/pricing  (Lambda MicroVMs, us-east-1 ARM: $0.0000276944/vCPU·s + $0.0000036667/GB·s ×3600;
 //                       └ disk = snapshot storage $0.08/GB·mo. Snapshot read $0.00155/GB + write $0.0038/GB EXCLUDED — per-event, usage-dependent.)
-//   Vercel Sandbox      0.128      0.0212       0.08           32 GB       vercel.com/docs/sandbox/pricing  (Active-CPU $0.128/hr shown at 100% util — comparison-consistent;
-//                       └ memory billed provisioned full-duration. 32 GB ephemeral disk included; persistence = snapshot $0.08/GB·mo. Region iad1 only.)
-//   Fly Sprites         0.07       0.04375      0.52           —           sprites.dev  ($0.07/CPU·hr + $0.04375/GB·hr; zero idle billing.
+//   Vercel Sandbox      0.128      0.0212       0.08           64 GB       vercel.com/docs/sandbox/pricing  (Active-CPU $0.128/hr shown at 100% util — comparison-consistent;
+//                       └ memory billed provisioned full-duration. 64 GB ephemeral NVMe per sandbox (SDK 3.0+ or a custom image; 32 GB only on the
+//                         deprecated runtimes), observed 2026-11-16; persistence = snapshot $0.08/GB·mo. Region iad1 only.)
+//   Fly Sprites         0.0385     0.021875     0.52           —           fly.io/sprites  ("CPU at $0.0385/CPU-hour, RAM at $0.021875/GB-hour", observed
+//                       └ 2026-11-16, half the 07-23 $0.07 + $0.04375; metered on actual use, shown at full use like Vercel/Cloudflare; zero idle billing.
 //                       └ storage = $0.02/GB·mo always-on base + $0.50/GB·mo "hot" NVMe while awake → $0.52 combined while running (upper bound: hot bills the working set only).)
 //   Cloudflare Containers 0.072    0.009        0.184          —           developers.cloudflare.com/containers/pricing  (the Cloudflare Sandbox SDK runs ON Containers, so this IS the sandbox rate;
 //                       └ $0.000020/vCPU·s + $0.0000025/GiB·s + $0.00000007/GB·s ×3600 (disk ×730). Active-CPU shown at 100% util. Needs Workers Paid $5/mo base. Free tiers ≈0.27 GB·mo disk — negligible.)
@@ -59,25 +63,25 @@ const HOURS_PER_MONTH = 730; // avg hours/month — the divisor that prorates a 
 type Rates = { cpu: number; ram: number; disk: number; diskFree?: number }; // $/vCPU·hr, $/GB·hr, disk $/GB·mo, free GB
 type Provider = { name: string; rates: Rates; hero?: boolean; url?: string };
 
-const PROVIDERS: Provider[] = [
+export const PROVIDERS: Provider[] = [
   { name: 'Platinum',       rates: { cpu: 0.0324, ram: 0.0108,  disk: 0.0526 }, hero: true },
   { name: 'E2B',            rates: { cpu: 0.0504, ram: 0.0162,  disk: 0,     diskFree: 10 },   url: 'https://e2b.dev/pricing' },
   { name: 'Daytona',        rates: { cpu: 0.0504, ram: 0.0162,  disk: 0.0788, diskFree: 5 },   url: 'https://www.daytona.io/pricing' },
   { name: 'Modal',          rates: { cpu: 0.0710, ram: 0.0240,  disk: 0.09,  diskFree: 1024 }, url: 'https://modal.com/pricing' },
   { name: 'AWS MicroVMs',   rates: { cpu: 0.0997, ram: 0.0132,  disk: 0.08 },                  url: 'https://aws.amazon.com/lambda/pricing/' },
-  { name: 'Vercel Sandbox', rates: { cpu: 0.128,  ram: 0.0212,  disk: 0.08,  diskFree: 32 },   url: 'https://vercel.com/docs/sandbox/pricing' },
-  { name: 'Fly Sprites',    rates: { cpu: 0.07,   ram: 0.04375, disk: 0.52 },                  url: 'https://sprites.dev' },
+  { name: 'Vercel Sandbox', rates: { cpu: 0.128,  ram: 0.0212,  disk: 0.08,  diskFree: 64 },   url: 'https://vercel.com/docs/sandbox/pricing' },
+  { name: 'Fly Sprites',    rates: { cpu: 0.0385, ram: 0.021875, disk: 0.52 },                 url: 'https://fly.io/sprites' },
   { name: 'Cloudflare',     rates: { cpu: 0.072,  ram: 0.009,   disk: 0.184 },                 url: 'https://developers.cloudflare.com/containers/pricing/' },
 ];
 
-const CPU_OPTS = [1, 2, 4, 8];
-const RAM_OPTS = [1, 2, 4, 8, 16];
-const DISK_OPTS = [5, 10, 20, 50];
+export const CPU_OPTS = [1, 2, 4, 8];
+export const RAM_OPTS = [1, 2, 4, 8, 16];
+export const DISK_OPTS = [5, 10, 20, 50];
 
 // Everything billed per running hour. Disk is a $/GB·mo rate prorated to the
 // hours provisioned (÷ 730) so low-utilization boxes don't eat a full month of
 // storage — the same basis Platinum's by-the-second billing uses.
-const monthly = (r: Rates, cpu: number, ram: number, disk: number, count: number, hours: number): number =>
+export const monthly = (r: Rates, cpu: number, ram: number, disk: number, count: number, hours: number): number =>
   count * hours * (
     r.cpu * cpu +
     r.ram * ram +
@@ -210,7 +214,7 @@ export default function Economics() {
             · <span className="tabular-nums" style={{ color: 'var(--pt-200)' }}>$0.04</span> / GiB egress
           </div>
           <div className="pt-2 text-[10.5px]" style={{ color: 'var(--pt-500)' }}>
-            Published list prices · verified Jul 2026 · compute &amp; disk billed per running hour (disk $/GB·mo prorated ÷ 730, after each vendor's free storage) ·
+            Published list prices · verified Nov 2026 · compute &amp; disk billed per running hour (disk $/GB·mo prorated ÷ 730, after each vendor's free storage) ·
             AWS = Lambda MicroVMs · Vercel &amp; Cloudflare active-CPU at full util · Cloudflare = Containers · Fly = Sprites · base fees &amp; credits excluded ·
             egress left out of these totals, billed by Platinum at $0.04/GiB · <a href="/docs/billing" style={{ textDecoration: 'underline', textUnderlineOffset: 2 }}>all Platinum rates</a>
           </div>

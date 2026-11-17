@@ -26,6 +26,13 @@ mock.module('./db/client', () => ({
   },
   db: { execute: () => Promise.resolve([]) },
 }));
+// App hosts route only while the apps feature is on (lookupAppRoute).
+const realConfig = await import('./config');
+mock.module('./config', () => ({
+  ...realConfig,
+  cfgBool: (key: string) => (key === realConfig.K.APPS_ENABLED ? true : realConfig.cfgBool(key)),
+  appsEnabled: () => true,
+}));
 const { proxySandboxRequest, resolveSandboxWebSocketUpgrade, PREVIEW_MISS_BURST, PREVIEW_MISS_RATE_PER_S } = await import('./sandboxProxy');
 
 const ALPHABET = '0123456789abcdefghjkmnpqrstvwxyz';
