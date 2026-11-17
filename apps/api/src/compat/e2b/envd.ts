@@ -8,6 +8,7 @@ import * as procs from '../core/processService';
 import { ProcsUnsupportedError, type NeutralProc } from '../core/processService';
 import type { AuthCtx, NeutralFileEntry } from '../core/types';
 import { CompatError, getSandbox } from '../core/sandboxService';
+import { readRpcBody, withAdmittedBody } from '../core/uploadBody';
 import { verifyEnvdAccessToken } from './accessToken';
 import { revalidateEnvdAuth } from './revalidate';
 import {
@@ -141,17 +142,20 @@ async function handleFiles(req: Request, auth: any, sandboxId: string, url: URL)
   if (req.method === 'POST') {
     const contentType = req.headers.get('content-type') ?? '';
     const written: Array<Record<string, unknown>> = [];
+    // Buffered under a body-budget lease (core/uploadBody.ts), as a native upload is.
     if (contentType.includes('multipart/form-data')) {
-      const form = await req.formData();
-      for (const value of form.getAll('file')) {
-        if (!(value instanceof File)) continue;
-        const target = path || value.name;
-        await files.writeFile(auth, sandboxId, target, new Uint8Array(await value.arrayBuffer()));
-        written.push(writeInfoJson(target));
-      }
+      await withAdmittedBody(req, 3, async (bytes) => {
+        const form = await new Response(bytes, { headers: { 'content-type': contentType } }).formData();
+        for (const value of form.getAll('file')) {
+          if (!(value instanceof File)) continue;
+          const target = path || value.name;
+          await files.writeFile(auth, sandboxId, target, new Uint8Array(await value.arrayBuffer()));
+          written.push(writeInfoJson(target));
+        }
+      });
     } else {
       if (!path) throw new CompatError(400, 'path required', 'invalid_argument');
-      await files.writeFile(auth, sandboxId, path, new Uint8Array(await req.arrayBuffer()));
+      await withAdmittedBody(req, 1, (bytes) => files.writeFile(auth, sandboxId, path, bytes));
       written.push(writeInfoJson(path));
     }
     return Response.json(written);
@@ -160,7 +164,7 @@ async function handleFiles(req: Request, auth: any, sandboxId: string, url: URL)
 }
 
 async function handleFilesystemRpc(req: Request, auth: any, sandboxId: string, method: string): Promise<Response> {
-  const bytes = new Uint8Array(await req.arrayBuffer());
+  const bytes = await readRpcBody(req);
   if (method === 'ListDir') {
     const input = decodeMessage(ListDirRequestSchema, req, bytes);
     const values = await files.listDir(auth, sandboxId, input.path || '/');
@@ -478,7 +482,7 @@ async function legacyProcessStart(req: Request, auth: AuthCtx, sandboxId: string
 }
 
 async function handleProcessStart(req: Request, auth: AuthCtx, sandboxId: string, url: URL): Promise<Response> {
-  const input = decodeMessage(StartRequestSchema, req, new Uint8Array(await req.arrayBuffer()));
+  const input = decodeMessage(StartRequestSchema, req, await readRpcBody(req));
   if (!input.process?.cmd) throw new CompatError(400, 'process command required', 'invalid_argument');
 
   // The vendor SDK submits every command as `/bin/bash -l -c <script>`; the
@@ -520,7 +524,7 @@ async function handleProcessStart(req: Request, auth: AuthCtx, sandboxId: string
 // beginning of what the ring still holds. This is what makes a dropped Start
 // stream recoverable, and it is why a cancelled Start must NOT kill its process.
 async function handleProcessConnect(req: Request, auth: AuthCtx, sandboxId: string, url: URL): Promise<Response> {
-  const input = decodeMessage(ConnectRequestSchema, req, new Uint8Array(await req.arrayBuffer()));
+  const input = decodeMessage(ConnectRequestSchema, req, await readRpcBody(req));
   const proc = await selectProcess(auth, sandboxId, input.process);
   return connectStream(
     req, ConnectResponseSchema,
@@ -618,7 +622,7 @@ async function handleProcessRpc(req: Request, auth: AuthCtx, sandboxId: string, 
     // message in the query string, and some clients send no body at all for a
     // request with no fields). Parsing '' as JSON would be a 500 for a
     // perfectly well-formed call.
-    const raw = new Uint8Array(await req.arrayBuffer());
+    const raw = await readRpcBody(req);
     if (raw.length) decodeMessage(ListRequestSchema, req, raw);
     let running: NeutralProc[];
     try {
@@ -650,14 +654,14 @@ async function handleProcessRpc(req: Request, auth: AuthCtx, sandboxId: string, 
   }
 
   if (method === 'SendInput') {
-    const input = decodeMessage(SendInputRequestSchema, req, new Uint8Array(await req.arrayBuffer()));
+    const input = decodeMessage(SendInputRequestSchema, req, await readRpcBody(req));
     const proc = await selectProcess(auth, sandboxId, input.process);
     await procs.writeProcessStdin(auth, sandboxId, proc.handle, inputBytes(input.input));
     return unary(req, SendInputResponseSchema, {});
   }
 
   if (method === 'SendSignal') {
-    const input = decodeMessage(SendSignalRequestSchema, req, new Uint8Array(await req.arrayBuffer()));
+    const input = decodeMessage(SendSignalRequestSchema, req, await readRpcBody(req));
     const proc = await selectProcess(auth, sandboxId, input.process);
     // `group` is left unset so the guest's own default (the whole process
     // group) applies: signalling only the direct child leaves a shell's real
@@ -667,7 +671,7 @@ async function handleProcessRpc(req: Request, auth: AuthCtx, sandboxId: string, 
   }
 
   if (method === 'CloseStdin') {
-    const input = decodeMessage(CloseStdinRequestSchema, req, new Uint8Array(await req.arrayBuffer()));
+    const input = decodeMessage(CloseStdinRequestSchema, req, await readRpcBody(req));
     const proc = await selectProcess(auth, sandboxId, input.process);
     // Empty write + close: the only way to make an EOF-terminated reader
     // (sort, cat, a REPL fed a script) finish.
@@ -676,7 +680,7 @@ async function handleProcessRpc(req: Request, auth: AuthCtx, sandboxId: string, 
   }
 
   if (method === 'Update') {
-    const input = decodeMessage(UpdateRequestSchema, req, new Uint8Array(await req.arrayBuffer()));
+    const input = decodeMessage(UpdateRequestSchema, req, await readRpcBody(req));
     const proc = await selectProcess(auth, sandboxId, input.process);
     const size = input.pty?.size;
     // Update is a general "change this process" RPC whose only populated field

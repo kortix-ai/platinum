@@ -1,6 +1,6 @@
 [project]
 name = "platinum-sdk"
-version = "0.7.0"
+version = "0.7.1"
 description = "Platinum Python SDK — client for hardware-isolated sandbox microVMs."
 readme = "README.md"
 license = { text = "MIT" }
@@ -25,7 +25,8 @@ classifiers = [
 test = ["pytest>=7"]
 
 [project.urls]
-Homepage = "https://github.com/kortix-ai/platinum"
+Homepage = "https://platinum.dev"
+Documentation = "https://platinum.dev/docs/sdk/python"
 Repository = "https://github.com/kortix-ai/platinum"
 
 [build-system]

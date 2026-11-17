@@ -240,8 +240,21 @@ export function userFieldCapsPatch(user: unknown, path: string | undefined): { n
     if (!fromProvider) throw new APIError('BAD_REQUEST', { message: `image must be at most ${C.image} characters` });
     patch.image = null;
   }
+  // A typed image is the platform's own avatar URL or nothing. Any other URL
+  // is fetched by every member's browser that shows the roster: a tracking
+  // pixel for one member on all the others (IP, user agent, when they look),
+  // the reason PATCH /v1/auth/profile takes only an uploaded data: URL. The
+  // better-auth routes (/sign-up/email, /update-user) took any https URL up to
+  // the length cap (review 2026-11-16). Provider sign-ins keep their avatar
+  // (Google, GitHub); prod held only null, '', Google and our own path.
+  if (!fromProvider && typeof u.image === 'string' && u.image !== '' && !OWN_AVATAR_URL.test(u.image)) {
+    throw new APIError('BAD_REQUEST', { message: 'image must be uploaded with PATCH /v1/auth/profile; a remote URL is not accepted' });
+  }
   return patch;
 }
+
+/** The avatar URL PATCH /v1/auth/profile writes (api/auth.ts). */
+const OWN_AVATAR_URL = /^\/v1\/auth\/users\/[A-Za-z0-9_-]{1,64}\/avatar(?:\?v=\d{1,16})?$/;
 
 // Orgs are never hard-deleted. Every financial table (billing_customers,
 // credit_accounts, credit_ledger, billing_orders, topup_attempts,
