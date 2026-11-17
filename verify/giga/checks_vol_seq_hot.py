@@ -12,21 +12,29 @@ BURST_S = 10
 GAP_MS = 50
 
 # The writer: the same 4 KiB file rewritten in place (or through a temp file
-# and a rename) every 50 ms; each version starts "seq=<n> ".
+# and a rename) every 50 ms; each version starts "seq=<n> ". It reports, on
+# its own clock, the longest time between two of its writes: a pause of the
+# writer itself (its guest frozen for a commit, a slow write) is not the
+# stream's to answer for.
 WRITER = r"""
-import os, sys, time
+import json, os, sys, time
 kind, p, n, gap = sys.argv[1], sys.argv[2], int(sys.argv[3]), float(sys.argv[4]) / 1000
 def body(i): return (b"seq=%010d " % i).ljust(4095, b"x") + b"\n"
 t = time.time()
+done, worst = None, 0.0
 for i in range(1, n + 1):
     if kind == "overwrite":
         with open(p, "r+b") as f: f.write(body(i))
     else:
         with open(p + ".tmp", "wb") as f: f.write(body(i))
         os.rename(p + ".tmp", p)
+    now = time.time()
+    if done is not None: worst = max(worst, now - done)
+    done = now
     t += gap
     time.sleep(max(0, t - time.time()))
 open(p + ".done", "w").close()
+json.dump({"max_gap_s": worst}, open(sys.argv[5], "w"))
 """
 
 # The reader, on the other host: polls the file every millisecond for the
@@ -88,7 +96,8 @@ def node_share_hot_file_crosses_hosts(ctx):
     """A sandbox rewrites one 4 KiB file every 50 ms for 10 s (in place, then through a temp
     file and a rename) on a node-shared volume; a sandbox on another host reading the same path
     sees at least half of the versions while the writes go on, never waits more than 1.5 s for
-    the next one, never reads a partial version, and holds the last version once they stop."""
+    the next one beyond the writer's own longest pause between two writes, never reads a partial
+    version, and holds the last version once they stop."""
     with _VOL:
         vols = Vols(ctx)
         try:
@@ -112,21 +121,27 @@ def node_share_hot_file_crosses_hosts(ctx):
                 ctx.exec(a, f"python3 -c 'open(\"{p}\",\"wb\").write((b\"seq=%010d \" % 0).ljust(4095, b\"x\") + b\"\\n\")'")
                 g.until(lambda: ctx.exec(b, f"head -c 14 {p} 2>/dev/null || true", check_rc=False)[0].startswith("seq="), 60, 0.5,
                         f"{p} on the reader")
-                out = f"/tmp/r-{kind}.json"
+                out, wout = f"/tmp/r-{kind}.json", f"/tmp/w-{kind}.json"
                 # Managed processes: an exec's children end when the exec returns, so a
                 # `nohup ... &` loop inside one never runs.
                 _start(ctx, b, ["python3", "/tmp/r.py", p, str(n), str(BURST_S + 8), out])
-                _start(ctx, a, ["python3", "/tmp/w.py", kind, p, str(n), str(GAP_MS)])
+                _start(ctx, a, ["python3", "/tmp/w.py", kind, p, str(n), str(GAP_MS), wout])
                 res = g.until(lambda: json.loads(ctx.exec(b, f"cat {out} 2>/dev/null || true", check_rc=False)[0] or "null"),
                               BURST_S + 30, 1, f"the reader's result for {kind}")
-                ctx.note(f"{kind}: {json.dumps(res)}")
-                ctx.time(f"hot_{kind}_max_gap_ms", (res.get("max_gap_s") or BURST_S) * 1000)
+                wres = g.until(lambda: json.loads(ctx.exec(a, f"cat {wout} 2>/dev/null || true", check_rc=False)[0] or "null"),
+                               30, 1, f"the writer's result for {kind}")
+                ctx.note(f"{kind}: reader {json.dumps(res)}, writer {json.dumps(wres)}")
+                gap_s = res.get("max_gap_s") or BURST_S
+                wgap_s = wres.get("max_gap_s") or 0.0
+                ctx.time(f"hot_{kind}_max_gap_ms", gap_s * 1000)
+                ctx.time(f"hot_{kind}_writer_max_gap_ms", wgap_s * 1000)
                 if res.get("last") != n:
                     bad.append(f"{kind}: the reader ends at version {res.get('last')}, not the last one ({n})")
                 if res.get("seen", 0) < n // 2:
                     bad.append(f"{kind}: the reader saw {res.get('seen')} of {n} versions while they were written")
-                if (res.get("max_gap_s") or BURST_S) > 1.5:
-                    bad.append(f"{kind}: {res.get('max_gap_s')} s between two new versions on the reader")
+                if gap_s > wgap_s + 1.5:
+                    bad.append(f"{kind}: {gap_s:.3f} s between two new versions on the reader, "
+                               f"the writer's longest pause {wgap_s:.3f} s")
                 if (res.get("errors") or {}).get("torn"):
                     bad.append(f"{kind}: {res['errors']['torn']} reads of a partial version")
             if bad:
