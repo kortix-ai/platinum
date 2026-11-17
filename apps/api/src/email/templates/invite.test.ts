@@ -48,3 +48,11 @@ describe('invite email names', () => {
     expect(clipped).toBe(`${'😀'.repeat(79)}…`);
   });
 });
+
+test('clipName drops control and invisible format characters (a bidi override in a subject), keeps emoji joins', () => {
+  const { clipName } = require('./invite');
+  expect(clipName('Acme‮ moc.evil‬ Corp')).toBe('Acme moc.evil Corp');
+  expect(clipName('A\u0000B\u001b[31mC​D')).toBe('AB[31mCD');
+  expect(clipName('team 👨‍👩‍👧')).toBe('team 👨‍👩‍👧');
+  expect(clipName('line\r\nbreak')).toBe('line break');
+});
