@@ -215,7 +215,7 @@ describe('SCOPE_PRESETS never mint a secrets scope', () => {
   });
   test('the Read-only preset still covers every presetable resource', () => {
     const read = SCOPE_PRESETS.find((p) => p.key === 'read')!;
-    expect([...read.scopes]).toEqual(['sandboxes:read', 'templates:read', 'volumes:read', 'apps:read', 'inference:read']);
+    expect([...read.scopes]).toEqual(['sandboxes:read', 'templates:read', 'volumes:read', 'apps:read', 'inference:read', 'browsers:read']);
   });
   test('every preset scope survives normalizeScopes', () => {
     for (const p of SCOPE_PRESETS) expect(() => normalizeScopes([...p.scopes])).not.toThrow();

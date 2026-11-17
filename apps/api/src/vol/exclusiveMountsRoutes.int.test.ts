@@ -1,8 +1,11 @@
 // Exclusive mounts through the real create, start and fork handlers
 // (docs/internal/ptxp-v2.md, the work volume): the create is off unless the
-// org has the flag and asks for a root volume; a start of the box re-points
-// its work volume at head (or waits for its last session's writes); a fork
-// mounts a COPY of the work volume, never the source's.
+// org has the flag; a start of a root-volume box re-points its work volume at
+// head (or waits for its last session's writes); a fork mounts a COPY of the
+// work volume, never the source's. A sandbox that boots from its template may
+// mount one too: its start resumes only at the head its stop saved, and no
+// snapshot, restore, clone, fork or migrate of it is ever paired with the
+// volume.
 //
 // The only stubs are the two S3 copies a fork makes (forkRootVolume and
 // forkVolume), which hand back volumes made here.
@@ -152,7 +155,7 @@ afterAll(async () => {
   }
 });
 
-dbTest('a create mounts a volume exclusively only with the flag and a root volume', async () => {
+dbTest('a create mounts a volume exclusively only with the flag', async () => {
   auth = keyAuth(null);
   const work = await volume(false);
   const root = await volume(true);
@@ -168,9 +171,6 @@ dbTest('a create mounts a volume exclusively only with the flag and a root volum
   } finally {
     await overrides({ exclusiveMounts: true });
   }
-  // A sandbox that does not boot from a volume.
-  const noRoot = await post('/v1/sandboxes', body());
-  expect([noRoot.status, noRoot.body?.code]).toEqual([400, 'bad_request']);
   expect(await count()).toBe(before);
 
   const r = await post('/v1/sandboxes', body({ root_volume: { volume: root.id } }));
@@ -307,4 +307,81 @@ dbTest('with the flag turned off, a fork still carries a copy of the box\'s exis
     forkResult = null;
     await overrides({ exclusiveMounts: true });
   }
+});
+
+// ── a sandbox that boots from its template ────────────────────────────────
+
+/** A sandbox with no root volume, in `state`, with a volume mounted exclusively at /workspace. */
+async function templateBox(state: string, mountState: string) {
+  const work = await volume(false);
+  await pg`UPDATE volumes SET sync_mode = 'git' WHERE id = ${work.id}`;
+  const T = await makeSandbox(pg, { orgId: ORG, templateId: TPL, hostId: HOST }, { state });
+  const workMount = await mount(T, work, '/workspace', { exclusive: true, state: mountState });
+  return { T, work, workMount };
+}
+
+dbTest('a sandbox that boots from its template mounts a volume exclusively; the next create is told who holds it, and to retry once it is deleted', async () => {
+  auth = keyAuth(null);
+  const work = await volume(false);
+  await pg`UPDATE volumes SET sync_mode = 'git' WHERE id = ${work.id}`;
+  const spec = { '/workspace': { volume: work.name, exclusive: true, share: 'private' } };
+  const a = await post('/v1/sandboxes', { template: TPL, volumes: spec });
+  expect(a.status, JSON.stringify(a.body)).toBeLessThan(300);
+  expect((await liveMounts(a.body.id)).map((m: any) => [m.mount_path, m.exclusive])).toEqual([['/workspace', true]]);
+  const [cmd] = await pg`SELECT payload FROM host_commands WHERE sandbox_id = ${a.body.id} AND op = 'sandbox.create'`;
+  expect((cmd!.payload.volMounts as any[]).find((m) => m.mountPath === '/workspace')).toMatchObject({ exclusive: true });
+
+  // While A lives (running or stopped): refused, no retry_after; deleting A releases it.
+  let b = await post('/v1/sandboxes', { template: TPL, volumes: spec });
+  expect([b.status, b.body?.code, b.body?.sandbox_id, b.body?.holder_deleted, b.body?.retry_after]).toEqual([409, 'volume_in_use', a.body.id, false, undefined]);
+  // A stopped, then deleted; its host has not closed the mount yet: retryable.
+  await pg`UPDATE volume_mounts SET state = 'parked' WHERE sandbox_id = ${a.body.id}`;
+  await pg`UPDATE sandboxes SET state = 'deleted', deleted_at = now() WHERE id = ${a.body.id}`;
+  b = await post('/v1/sandboxes', { template: TPL, volumes: spec });
+  expect([b.status, b.body?.code, b.body?.holder_deleted, b.body?.retry_after]).toEqual([409, 'volume_in_use', true, 10]);
+  // The close lands (the row ends): B gets the volume, at its head.
+  await pg`UPDATE volume_mounts SET state = 'unmounted', unmounted_at = now() WHERE sandbox_id = ${a.body.id}`;
+  b = await post('/v1/sandboxes', { template: TPL, volumes: spec });
+  expect(b.status, JSON.stringify(b.body)).toBeLessThan(300);
+  expect((await liveMounts(b.body.id)).map((m: any) => [m.mount_path, m.exclusive, m.mounted_commit_id])).toEqual([['/workspace', true, work.head]]);
+});
+
+dbTest('no copy of a template sandbox\'s session is paired with its exclusive volume: snapshot, restores, clone, fork and migrate refuse', async () => {
+  const { T } = await templateBox('running', 'mounted');
+  auth = keyAuth(null);
+  for (const path of ['snapshot', 'restore', 'restore-from-backup', 'clone', 'fork']) {
+    const r = await post(`/v1/sandboxes/${T}/${path}`, {});
+    expect([r.status, r.body?.code], `${path}: ${JSON.stringify(r.body)}`).toEqual([409, 'exclusive_volume']);
+  }
+  auth = { role: 'admin', orgId: ORG, userId: null, scopes: null };
+  try {
+    const r = await post(`/v1/sandboxes/${T}/migrate`, { target_host_id: HOST });
+    expect([r.status, r.body?.code], JSON.stringify(r.body)).toEqual([409, 'exclusive_volume']);
+  } finally {
+    auth = keyAuth(null);
+  }
+  expect((await pg`SELECT state FROM sandboxes WHERE id = ${T}`)[0]!.state).toBe('running');
+  expect((await pg`SELECT count(*)::int AS n FROM host_commands WHERE sandbox_id = ${T}`)[0]!.n).toBe(0);
+});
+
+dbTest('a start of a template sandbox refuses while its last writes are unsaved, or when its volume moved, and gives the claim back', async () => {
+  auth = keyAuth(null);
+  const unsaved = await templateBox('stopped', 'unflushed');
+  await pg`UPDATE volume_mounts SET error = 'tree_too_large: walk budget', dirty_bytes = 3000000000 WHERE id = ${unsaved.workMount}`;
+  let r = await post(`/v1/sandboxes/${unsaved.T}/start`);
+  expect([r.status, r.body?.code, r.body?.retry_after, r.body?.mount_id], JSON.stringify(r.body)).toEqual([409, 'exclusive_volume_unsaved', 60, unsaved.workMount]);
+  expect((await pg`SELECT state FROM sandboxes WHERE id = ${unsaved.T}`)[0]!.state).toBe('stopped');
+
+  const moved = await templateBox('stopped', 'parked');
+  const c = newCommitId();
+  await pg`INSERT INTO volume_commits (id, volume_id, org_id, seq, on_head, kind, author_kind, image_sha, index_sha, size_bytes, s3_written, parent_id)
+           VALUES (${c}, ${moved.work.id}, ${ORG}, 2, true, 'restore', 'system', ${sha('5')}, ${sha('6')}, 1073741824, true, ${moved.work.head})`;
+  await pg`UPDATE volumes SET head_commit_id = ${c}, commit_seq = 2 WHERE id = ${moved.work.id}`;
+  for (const path of ['start', 'resume']) {
+    r = await post(`/v1/sandboxes/${moved.T}/${path}`);
+    expect([r.status, r.body?.code, r.body?.head_commit_id], `${path}: ${JSON.stringify(r.body)}`).toEqual([409, 'exclusive_volume_moved', c]);
+    expect((await pg`SELECT state FROM sandboxes WHERE id = ${moved.T}`)[0]!.state).toBe('stopped');
+  }
+  const [m] = await pg`SELECT generation, state FROM volume_mounts WHERE id = ${moved.workMount}`;
+  expect([m!.generation, m!.state]).toEqual([1, 'parked']);
 });

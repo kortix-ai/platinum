@@ -2353,6 +2353,18 @@ static int serve(void)
 /* ------------------------------------------------------------------ */
 /* mkfs (canonical empty images; runs on trusted input only)            */
 
+/*
+ * The ext4 features of every volume, the same on every host whatever its
+ * e2fsprogs and mke2fs.conf: "none" clears the profile's list first. These
+ * are what Ubuntu 24.04's mke2fs.conf gave volumes before they were pinned.
+ * The host's readers handle each one; fast_commit, inline_data, encrypt
+ * and casefold, which they do not, are off.
+ */
+#define PT_VOLFS_FEATURES                                                  \
+	"none,has_journal,ext_attr,resize_inode,dir_index,filetype,extent," \
+	"64bit,flex_bg,sparse_super,large_file,huge_file,dir_nlink,"        \
+	"extra_isize,metadata_csum"
+
 static int mkfs(int argc, char **argv)
 {
 	const char *size = NULL, *out = NULL, *uuid = NULL;
@@ -2368,6 +2380,18 @@ static int mkfs(int argc, char **argv)
 		fprintf(stderr, "usage: pt-volfs mkfs --size BYTES --out FILE [--uuid UUID]\n");
 		return 2;
 	}
+	/*
+	 * mke2fs falls back to its built-in profile when MKE2FS_CONFIG names no
+	 * file, so neither /etc/mke2fs.conf nor the caller's environment can add
+	 * a feature, a default mount option or anything else to the image.
+	 * It must stay ahead of every mke2fs this function starts, a forked
+	 * first attempt included: one run without it reads the host's
+	 * mke2fs.conf, and the pinned features are lost without a word.
+	 */
+	if (setenv("MKE2FS_CONFIG", "/proc/self/pt-volfs-no-mke2fs.conf", 1) != 0) {
+		perror("pt-volfs mkfs: setenv");
+		return 1;
+	}
 	char *args[32];
 	int n = 0;
 	args[n++] = "mke2fs";
@@ -2379,8 +2403,12 @@ static int mkfs(int argc, char **argv)
 	args[n++] = "4096";
 	args[n++] = "-i";
 	args[n++] = "16384";
+	args[n++] = "-I";
+	args[n++] = "256";
 	args[n++] = "-m";
 	args[n++] = "0";
+	args[n++] = "-O";
+	args[n++] = (char *)PT_VOLFS_FEATURES;
 	args[n++] = "-E";
 	args[n++] = "lazy_itable_init=0,lazy_journal_init=0,nodiscard,root_owner=0:0";
 	if (uuid) {

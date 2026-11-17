@@ -198,15 +198,23 @@ const inFlight = new Map<string, number>();
 // replica-local: an upload's hold, from its plan to its commit, cancel or lease end.
 const planHolds = new Map<string, { release: () => void; until: number }>();
 
+// Keyed by volume AND upload id: the commit/cancel routes release before (or
+// whether or not) the upload is found on that volume, so an id alone let any
+// caller who knew another org's upload id drop that org's in-flight hold
+// through a volume of their own, and the owner's next writes could pass the
+// folder cap.
+const holdKey = (volumeId: string, uploadId: string) => `${volumeId}\u0000${uploadId}`;
+
 /** Keep a plan's hold until its upload ends (`releasePlan`) or its lease does. */
-export function holdPlan(uploadId: string, release: () => void, expiresAt: string | Date): void {
+export function holdPlan(volumeId: string, uploadId: string, release: () => void, expiresAt: string | Date): void {
   const now = Date.now();
   for (const [id, h] of planHolds) if (h.until <= now) { h.release(); planHolds.delete(id); }
-  planHolds.set(uploadId, { release, until: new Date(expiresAt).getTime() });
+  planHolds.set(holdKey(volumeId, uploadId), { release, until: new Date(expiresAt).getTime() });
 }
-export function releasePlan(uploadId: string): void {
-  planHolds.get(uploadId)?.release();
-  planHolds.delete(uploadId);
+export function releasePlan(volumeId: string, uploadId: string): void {
+  const k = holdKey(volumeId, uploadId);
+  planHolds.get(k)?.release();
+  planHolds.delete(k);
 }
 
 /** What a folder holds at `head`: measured, or its last derived size when it cannot be read. */

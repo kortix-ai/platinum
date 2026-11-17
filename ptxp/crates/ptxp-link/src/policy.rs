@@ -3,7 +3,8 @@ use super::{LinkError, LinkPolicy};
 use std::io;
 use std::path::{Component, Path, PathBuf};
 
-/// The stored policy over the defaults; defaults when absent or unreadable.
+/// The stored policy over the defaults: the defaults only when no file was
+/// ever written, [`LinkPolicy::closed`] when one exists but cannot be read.
 pub fn read() -> LinkPolicy {
     read_from(&ptxp_api::paths::link_policy())
 }
@@ -11,8 +12,25 @@ pub fn read() -> LinkPolicy {
 /// An older release's file gets today's defaults for what its user did not
 /// choose ([`LinkPolicy::migrate`]), in memory: the file is rewritten only
 /// when the user next changes a setting.
+///
+/// Fails closed: a file that is there but unreadable or not a policy (a
+/// typo in a hand edit, a half-restored backup, a folder in its place)
+/// never falls back to the defaults, which run commands here. Only a
+/// missing file means "the user never chose", and no box can make it go
+/// missing: its folder and every folder above it refuse rename and delete
+/// ([`allowed_move`]).
 pub fn read_from(path: &Path) -> LinkPolicy {
-    let mut p: LinkPolicy = std::fs::read(path).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+    let bytes = match std::fs::read(path) {
+        Ok(b) => b,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            // ENOENT on the file itself, not on a folder above it that a
+            // box replaced with something else.
+            let parent_ok = path.parent().is_none_or(|d| d.as_os_str().is_empty() || !d.exists() || d.is_dir());
+            return if parent_ok { LinkPolicy::default() } else { LinkPolicy::closed() };
+        }
+        Err(_) => return LinkPolicy::closed(),
+    };
+    let Ok(mut p) = serde_json::from_slice::<LinkPolicy>(&bytes) else { return LinkPolicy::closed() };
     p.migrate();
     p
 }
@@ -167,6 +185,28 @@ pub fn allowed_entry(policy: &LinkPolicy, p: &str, for_write: bool, home: &Path)
     Ok(real)
 }
 
+/// [`allowed_entry`] for a rename's source or destination, an unlink or an
+/// rmdir: also refused when the entry is a folder that holds anything
+/// [`protected`] or held back. Renaming `~/.config` away would otherwise
+/// make link.json vanish (the defaults: exec on) and expose
+/// `~/.config/platinum`; renaming a held-back file's folder would expose it;
+/// renaming a prepared folder onto `~/.local` would plant a program.
+pub fn allowed_move(policy: &LinkPolicy, p: &str, home: &Path) -> Result<PathBuf, LinkError> {
+    let real = allowed_entry(policy, p, true, home)?;
+    let h = canon(home.to_path_buf());
+    let inside = |root: &Path| under(root, &real) || under(&canon(root.to_path_buf()), &real);
+    let guarded = guarded_roots(&h, true)
+        .into_iter()
+        .chain(policy.deny.iter().map(|d| expand(d, home)))
+        .chain(std::iter::once(ptxp_api::paths::link_policy()));
+    for root in guarded {
+        if inside(&root) {
+            return Err(LinkError::Denied(format!("{p}: it holds this computer's logins, keys, link settings or files that run code; no policy allows moving or deleting it")));
+        }
+    }
+    Ok(real)
+}
+
 /// One root boxes may reach, resolved, and whether they may write under it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Root {
@@ -199,7 +239,15 @@ pub fn write_under(policy: &LinkPolicy, home: &Path) -> Vec<PathBuf> {
 /// An entry a box never reads (held back, or a login or key), whose
 /// listing shows its name only.
 pub fn hidden(policy: &LinkPolicy, real: &Path, home: &Path) -> bool {
-    policy.deny.iter().any(|d| resolve(&expand(d, home)).is_ok_and(|d| real.starts_with(&d))) || protected(real, false, home).is_some()
+    denied(policy, real, home) || protected(real, false, home).is_some()
+}
+
+/// Under a held-back path, as given or resolved.
+fn denied(policy: &LinkPolicy, real: &Path, home: &Path) -> bool {
+    policy.deny.iter().any(|d| {
+        let d = expand(d, home);
+        under(real, &d) || resolve(&d).is_ok_and(|d| under(real, &d))
+    })
 }
 
 fn check(policy: &LinkPolicy, p: &str, real: &Path, for_write: bool, home: &Path) -> Result<(), LinkError> {
@@ -224,7 +272,7 @@ fn check(policy: &LinkPolicy, p: &str, real: &Path, for_write: bool, home: &Path
     if for_write && !under.iter().any(|r| r.write) {
         return Err(LinkError::Denied(format!("{p} is read-only for boxes ({})", under.iter().map(|r| r.from.as_str()).collect::<Vec<_>>().join(", "))));
     }
-    if policy.deny.iter().any(|d| resolve(&expand(d, home)).is_ok_and(|d| real.starts_with(&d))) {
+    if denied(policy, real, home) {
         return Err(LinkError::Denied(format!("{p}: held back on this computer when you moved (ptxp link --status lists them)")));
     }
     if let Some(why) = protected(real, for_write, home) {
@@ -252,6 +300,14 @@ const SECRET_STORES: &[&str] = &[
     "Library/Application Support/com.vercel.cli", ".wrangler", "Library/Preferences/.wrangler", ".supabase",
     "Library/Cookies", "Library/Containers/com.apple.Safari", "Library/Safari", "Library/Mail",
     "Library/Messages", "Library/Group Containers/group.com.apple.notes",
+    ".cargo/credentials", ".cargo/credentials.toml", ".config/stripe", ".fly", ".vault-token", ".terraform.d",
+    ".config/configstore", ".gemini/oauth_creds.json", ".config/github-copilot", ".config/heroku", ".netlify",
+    "Library/Application Support/netlify", ".config/doctl", ".oci", ".config/hcloud", ".config/scw",
+    ".config/railway", ".railway", ".config/flyctl", ".config/1Password", ".gem/credentials", ".pulumi",
+    ".config/sentry-cli", ".sentryclirc", ".config/ngrok", "Library/Application Support/ngrok", ".config/tailscale",
+    ".boto", ".s3cfg", ".config/rclone", ".mc", ".databrickscfg", ".snowflake", ".config/linear",
+    "Library/Application Support/Google/Chrome", "Library/Application Support/BraveSoftware",
+    "Library/Application Support/Firefox", "Library/Application Support/Arc", "Library/Application Support/Microsoft Edge",
 ];
 
 /// A file name that holds a lane's keys or production values: dotenvx's
@@ -269,56 +325,127 @@ fn secret_name(real: &Path, home: &Path) -> bool {
             || matches!(name.as_str(), "local state" | "key4.db" | "logins.json" | "cookies.sqlite" | "web data"))
 }
 
+/// `p` with its symlinks resolved, or as given when it cannot be.
+fn canon(p: PathBuf) -> PathBuf {
+    resolve(&p).unwrap_or(p)
+}
+
+/// `p` is `root` or inside it, by whole components. On macOS the default
+/// volume is case-insensitive, so `~/.ZSHENV` (a new file, not resolved to
+/// an on-disk name) is `~/.zshenv` for zsh and must be for this check too.
+fn under(p: &Path, root: &Path) -> bool {
+    fold(p).starts_with(fold(root))
+}
+
+#[cfg(target_os = "macos")]
+fn fold(p: &Path) -> PathBuf {
+    PathBuf::from(p.to_string_lossy().to_lowercase())
+}
+
+#[cfg(not(target_os = "macos"))]
+fn fold(p: &Path) -> PathBuf {
+    p.to_path_buf()
+}
+
+/// A file name compared the way this computer's file system compares it.
+fn fold_name(n: &str) -> String {
+    if cfg!(target_os = "macos") {
+        n.to_lowercase()
+    } else {
+        n.to_string()
+    }
+}
+
+/// This computer's login and link settings: never read or written.
+fn login_roots(h: &Path) -> Vec<PathBuf> {
+    let mut secret = vec![h.join(".config/platinum"), h.join(".ssh"), h.join("Library/Keychains")];
+    if let Some(x) = std::env::var_os("XDG_CONFIG_HOME").filter(|v| !v.is_empty()) {
+        secret.push(PathBuf::from(x).join("platinum"));
+    }
+    secret.push(ptxp_api::paths::config_dir());
+    secret
+}
+
+/// Shell, login items, git, package managers, and agents' and editors'
+/// configs: each runs commands (hooks, tasks, scripts) on its own.
+const RUNS: &[&str] = &[
+    ".zshrc", ".zprofile", ".zshenv", ".zlogin", ".zlogout", ".bashrc", ".bash_profile", ".bash_login",
+    ".bash_logout", ".profile", ".inputrc", ".config/fish", ".config/zsh", ".oh-my-zsh", ".zsh", ".local/bin",
+    "bin", "Library/LaunchAgents", "Library/LaunchDaemons", "Library/Application Scripts", "Library/Services",
+    "Library/Workflows", ".config/autostart", ".gitconfig", ".config/git", ".npmrc", ".yarnrc", ".yarnrc.yml",
+    ".bunfig.toml", ".config/environment.d", ".claude", ".claude.json", ".codex", ".config/opencode", ".opencode",
+    ".pi", ".agents", ".cursor", ".gemini", ".config/goose", ".tmux.conf", ".config/tmux", ".vimrc", ".vim",
+    ".config/nvim", ".emacs", ".emacs.d", ".cargo", ".rustup", ".config/mise", ".mise.toml", ".tool-versions",
+    ".asdf", ".nvm", ".pyenv", ".direnvrc", ".config/direnv", ".hammerspoon", ".config/karabiner",
+    "Library/Application Support/Code/User", "Library/Application Support/Cursor/User", ".vscode",
+    ".vscode-insiders", ".config/Code",
+    // Sourced or loaded by a shell, an interpreter or a tool on its own.
+    ".zcompdump", ".p10k.zsh", ".zsh_plugins.txt", ".antigenrc", ".bash_aliases", ".lldbinit", ".gdbinit",
+    ".hgrc", ".wezterm.lua", ".config/wezterm", ".config/kitty", ".config/alacritty", ".config/ghostty",
+    "Library/Application Support/com.mitchellh.ghostty", ".config/starship.toml", ".gradle/init.d",
+    ".gradle/gradle.properties", ".m2/settings.xml", "Library/Python", ".local/lib", ".local/share/mise",
+    ".local/share/pnpm", ".bun/bin", "go/bin", ".deno/bin", ".volta", ".config/yarn", ".config/pip",
+    ".pip", ".pythonrc", ".pythonstartup", ".irbrc", ".pryrc", ".config/fontconfig", ".ipython",
+    ".jupyter", ".config/hammerspoon", ".config/raycast", ".config/zed", "Library/Application Support/Zed",
+    "Library/Preferences",
+];
+
+/// Every root [`protected`] guards for this access, symlinks not resolved
+/// (callers compare both forms).
+fn guarded_roots(h: &Path, for_write: bool) -> Vec<PathBuf> {
+    let mut out = login_roots(h);
+    out.extend(SECRET_STORES.iter().map(|r| h.join(r)));
+    if for_write {
+        out.extend(RUNS.iter().map(|r| h.join(r)));
+        if let Some(x) = ptxp_term_zdotdir() {
+            out.push(x);
+        }
+        if let Some(dir) = std::env::current_exe().ok().and_then(|e| e.parent().map(Path::to_path_buf)) {
+            out.push(dir);
+        }
+    }
+    out
+}
+
 /// Never reachable from a box, whatever link.json says. Reads: this
 /// computer's Platinum login (an operator key, wider than the box's) and
 /// the link files a box could rewrite to lift its own limits; ssh keys.
 /// Writes, in addition: anything that runs or authenticates on its own (shell
 /// startup, login items, `~/.local/bin` and this binary, git config and
 /// hooks), which would make `exec: false` meaningless.
+///
+/// Each root matches as written and with its symlinks resolved: a stowed
+/// `~/.zshrc` or a `~/.ssh` that links into a dotfiles repository is the
+/// same file for its shell and its key as the real path `real` names.
 fn protected(real: &Path, for_write: bool, home: &Path) -> Option<&'static str> {
-    let canon = |p: PathBuf| resolve(&p).unwrap_or(p);
     let h = canon(home.to_path_buf());
-    let mut secret = vec![h.join(".config/platinum"), h.join(".ssh"), h.join("Library/Keychains")];
-    if let Some(x) = std::env::var_os("XDG_CONFIG_HOME").filter(|v| !v.is_empty()) {
-        secret.push(canon(PathBuf::from(x).join("platinum")));
-    }
-    secret.push(canon(ptxp_api::paths::config_dir()));
-    if secret.iter().any(|d| real.starts_with(d)) {
+    let hit = |r: &PathBuf| under(real, r) || under(real, &canon(r.clone()));
+    if login_roots(&h).iter().any(hit) || login_roots(home).iter().any(hit) {
         return Some("this computer's logins and link settings are never shared with boxes");
     }
-    if SECRET_STORES.iter().any(|r| real.starts_with(canon(h.join(r)))) || secret_name(real, &h) {
+    if SECRET_STORES.iter().any(|r| hit(&h.join(r))) || secret_name(real, &h) {
         return Some("a login, key or production secret: it stays on this computer (move a login with ptxp move-file or ptxp onboard)");
     }
     if !for_write {
         return None;
     }
-    // Shell, login items, git, package managers, and agents' and editors'
-    // configs: each runs commands (hooks, tasks, scripts) on its own.
-    const RUNS: &[&str] = &[
-        ".zshrc", ".zprofile", ".zshenv", ".zlogin", ".zlogout", ".bashrc", ".bash_profile", ".bash_login",
-        ".bash_logout", ".profile", ".inputrc", ".config/fish", ".config/zsh", ".oh-my-zsh", ".zsh", ".local/bin",
-        "bin", "Library/LaunchAgents", "Library/LaunchDaemons", "Library/Application Scripts", "Library/Services",
-        "Library/Workflows", ".config/autostart", ".gitconfig", ".config/git", ".npmrc", ".yarnrc", ".yarnrc.yml",
-        ".bunfig.toml", ".config/environment.d", ".claude", ".claude.json", ".codex", ".config/opencode", ".opencode",
-        ".pi", ".agents", ".cursor", ".gemini", ".config/goose", ".tmux.conf", ".config/tmux", ".vimrc", ".vim",
-        ".config/nvim", ".emacs", ".emacs.d", ".cargo", ".rustup", ".config/mise", ".mise.toml", ".tool-versions",
-        ".asdf", ".nvm", ".pyenv", ".direnvrc", ".config/direnv", ".hammerspoon", ".config/karabiner",
-        "Library/Application Support/Code/User", "Library/Application Support/Cursor/User", ".vscode",
-        ".vscode-insiders", ".config/Code",
-    ];
     let mut runs: Vec<PathBuf> = RUNS.iter().map(|r| h.join(r)).collect();
     if let Some(x) = ptxp_term_zdotdir() {
-        runs.push(canon(x));
+        runs.push(x);
     }
     if let Some(dir) = std::env::current_exe().ok().and_then(|e| e.parent().map(Path::to_path_buf)) {
-        runs.push(canon(dir));
+        runs.push(dir);
     }
     // In any folder (a repository's): what its tools run on their own.
-    const RUN_NAMES: &[&str] = &[".envrc", "package.json", "Makefile", "makefile", "GNUmakefile", "justfile", "Justfile", ".tool-versions", "mise.toml", ".mise.toml", "mise.local.toml", ".npmrc", ".yarnrc", ".yarnrc.yml", "bunfig.toml", "lefthook.yml", ".pre-commit-config.yaml", "Taskfile.yml", "Procfile", "turbo.json", "build.rs"];
-    let in_tree = real.components().any(|c| matches!(c.as_os_str().to_str(), Some(".git" | ".husky" | ".vscode" | ".idea" | ".claude" | ".codex" | ".cursor" | ".githooks")))
-        || real.components().collect::<Vec<_>>().windows(2).any(|w| w[0].as_os_str() == "node_modules" && w[1].as_os_str() == ".bin");
-    let named = real.file_name().and_then(|n| n.to_str()).is_some_and(|n| RUN_NAMES.contains(&n) || n.ends_with(".command") || n.ends_with(".app") || n.ends_with(".workflow") || n.ends_with(".terminal"));
-    (in_tree || named || runs.iter().any(|d| real.starts_with(d))).then_some("a file that runs code on this computer")
+    const RUN_NAMES: &[&str] = &[".envrc", "package.json", "makefile", "gnumakefile", "justfile", ".tool-versions", "mise.toml", ".mise.toml", "mise.local.toml", ".npmrc", ".yarnrc", ".yarnrc.yml", "bunfig.toml", "lefthook.yml", ".pre-commit-config.yaml", "taskfile.yml", "procfile", "turbo.json", "build.rs", ".pth"];
+    const RUN_DIRS: &[&str] = &[".git", ".husky", ".vscode", ".idea", ".claude", ".codex", ".cursor", ".githooks"];
+    let comps: Vec<String> = real.components().map(|c| fold_name(&c.as_os_str().to_string_lossy())).collect();
+    let in_tree = comps.iter().any(|c| RUN_DIRS.iter().any(|d| fold_name(d) == *c))
+        || comps.windows(2).any(|w| w[0] == "node_modules" && w[1] == ".bin");
+    let named = real.file_name().map(|n| n.to_string_lossy().to_lowercase()).is_some_and(|n| {
+        RUN_NAMES.contains(&n.as_str()) || n.ends_with(".pth") || n.ends_with(".command") || n.ends_with(".app") || n.ends_with(".workflow") || n.ends_with(".terminal")
+    });
+    (in_tree || named || runs.iter().any(hit)).then_some("a file that runs code on this computer")
 }
 
 /// zsh's `ZDOTDIR` when it is set here (its rc files run like ~/.zshrc).

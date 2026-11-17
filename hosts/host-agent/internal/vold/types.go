@@ -643,11 +643,14 @@ type MountReport struct {
 	Code string `json:"code,omitempty"`
 	// GuestCaps are the guest agent's capabilities, sent with a refusal for
 	// lack of support so the CP can mark the template.
-	GuestCaps    []string `json:"guestCaps,omitempty"`
-	DirtyBytes   int64    `json:"dirtyBytes"`
-	LastCommitID string   `json:"lastCommitId,omitempty"`
-	LastCommitAt string   `json:"lastCommitAt,omitempty"`
-	Error        string   `json:"error,omitempty"`
+	GuestCaps  []string `json:"guestCaps,omitempty"`
+	DirtyBytes int64    `json:"dirtyBytes"`
+	// DroppedBlocks: with code mount_fenced, the 1 MiB blocks DirtyBytes
+	// (the unsaved bytes the fenced generation dropped) lie in.
+	DroppedBlocks int64  `json:"droppedBlocks,omitempty"`
+	LastCommitID  string `json:"lastCommitId,omitempty"`
+	LastCommitAt  string `json:"lastCommitAt,omitempty"`
+	Error         string `json:"error,omitempty"`
 	// What the device now serves, sent with "mounted". A memory resume
 	// reopens the generation its snapshot recorded, which is not the one the
 	// start command asked for, so the host is the authority here.
@@ -755,6 +758,13 @@ type L2 interface {
 	Get(ctx context.Context, sha string) ([]byte, error)
 	Put(ctx context.Context, sha string, encoded []byte) error
 	PutProducer(ctx context.Context, sha string, encoded []byte) error
+}
+
+// L2Ready is the optional side of an L2 that says whether it can take a write
+// now (regionalcache.Manager: a ring is selected). An L2 without it is taken
+// as always ready.
+type L2Ready interface {
+	Ready() bool
 }
 
 // ImageView is a read-only view of an image at a point in time.

@@ -67,8 +67,23 @@ func summarizeCelldState(raw []byte) (map[string]any, error) {
 
 var cellStateClient = &http.Client{Timeout: 3 * time.Second}
 
-func readCellState(guestIP string) (map[string]any, error) {
-	resp, err := cellStateClient.Get("http://" + net.JoinHostPort(guestIP, "8090") + "/state")
+// cellStatePort is celld's internal listener (celld-boot.sh CELLD_INT_BASE_PORT).
+// A variable only so a test can point the poller at a fake celld.
+var cellStatePort = "8090"
+
+func readCellState(sandboxID, guestIP string) (map[string]any, error) {
+	req, err := http.NewRequest(http.MethodGet, "http://"+net.JoinHostPort(guestIP, cellStatePort)+"/state", nil)
+	if err != nil {
+		return nil, err
+	}
+	// A patched celld answers /state only with the cell's operator token
+	// (cell_operator.go); a stock one ignores the header.
+	tok, err := cellOperatorToken(sandboxID)
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Authorization", "Bearer "+tok)
+	resp, err := cellStateClient.Do(req)
 	if err != nil {
 		return nil, err
 	}
@@ -123,7 +138,7 @@ func reportCellStates(last int) int {
 		go func(id, ip string) {
 			defer func() { <-sem; wg.Done() }()
 			c := map[string]any{"id": id, "ok": true}
-			if s, err := readCellState(ip); err != nil {
+			if s, err := readCellState(id, ip); err != nil {
 				c["ok"], c["error"] = false, err.Error()
 			} else {
 				c["state"] = s

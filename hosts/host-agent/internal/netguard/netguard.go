@@ -53,6 +53,23 @@ var AlwaysOn = [][2]string{
 	{"ip", "127.0.0.0/8"},     // loopback, must never be forwarded
 }
 
+// GuestPrefix6 is the /64 every guest's IPv6 address lives in. It is
+// l2iso.GuestPrefix6 (a test holds the two equal); copied here so this
+// package stays free of the nftables plumbing.
+const GuestPrefix6 = "fd11:17ec:184c::/64"
+
+// SMTPPort is the mail-relay port a sandbox may not open a connection to.
+//
+// Public sign-ups get a running microVM, and any host whose provider does not
+// filter outbound :25 (on 2026-11-15 the US host and the fast host connected to
+// aspmx.l.google.com:25; Scaleway's EU hosts did not) turns a free account into
+// a spam relay on the HOST's address: one listing on a blocklist and every
+// tenant on that host loses mail delivery, and the provider's abuse desk
+// null-routes the box. Same default as AWS, GCP and Azure. Submission ports 465
+// and 587 stay open: they are authenticated, so the relay a guest logs in to
+// answers for what it sends.
+const SMTPPort = "25"
+
 var (
 	v4CidrRe  = regexp.MustCompile(`^[0-9./]+$`)
 	v6CidrRe  = regexp.MustCompile(`^[0-9a-fA-F:/]+$`)
@@ -101,14 +118,23 @@ func ParseCIDRList(raw string) []string {
 // a broad entry cannot black-hole host-transited traffic.
 //
 // Order matters:
-//  1. the always-on destination rules;
+//  1. the always-on destination rules, then (smtp) the guest :25 refusals;
 //  2. ct state established,related accept, placed AFTER the always-on rules (so
 //     an already-established metadata flow is still killed) and BEFORE the
 //     operator extras (so a future DNAT'd inbound reply into an operator-blocked
 //     CIDR is not black-holed at priority -10 before the established-accept in
 //     the priority-0 forward chain can save it);
 //  3. the operator extras.
-func Rules(mode, sandboxSubnet string, extra []string) (rules [][]string, skipped []string) {
+//
+// smtp adds the two guest :25 refusals (SMTPPort). They are source-qualified
+// with the sandbox subnets, i.e. exactly the traffic the host masquerades out
+// its own address, so an inbound connection a tenant exposes to a mail server
+// in its box (DNAT'd, its source is the client) is untouched. They sit before
+// the established accept so a flow open at rollout is cut too, and they reject
+// with a TCP reset whatever the guard mode: a guest's mailer fails at once
+// instead of waiting out a connect timeout, and the metadata mode (an operator
+// opt-out for link-local) never opens mail relay by accident.
+func Rules(mode, sandboxSubnet string, extra []string, smtp bool) (rules [][]string, skipped []string) {
 	// The verdict tokens per family. A reject is spelled out exactly as nft
 	// prints it back (`reject` alone is listed as `reject with icmp
 	// port-unreachable` / `... icmpv6 ...`), so the periodic read-back compares
@@ -136,9 +162,12 @@ func Rules(mode, sandboxSubnet string, extra []string) (rules [][]string, skippe
 		return append(r, v...)
 	}
 
-	rules = make([][]string, 0, len(AlwaysOn)+1+len(extra))
+	rules = make([][]string, 0, len(AlwaysOn)+3+len(extra))
 	for _, d := range AlwaysOn {
 		rules = append(rules, emit(d[0], "daddr", d[1]))
+	}
+	if smtp {
+		rules = append(rules, SMTPRules(sandboxSubnet)...)
 	}
 	rules = append(rules, []string{"ct", "state", "established,related", "accept"})
 
@@ -159,6 +188,16 @@ func Rules(mode, sandboxSubnet string, extra []string) (rules [][]string, skippe
 		}
 	}
 	return rules, skipped
+}
+
+// SMTPRules refuses a guest's connections to SMTPPort, IPv4 and IPv6, with a
+// TCP reset. See Rules for where they sit and why.
+func SMTPRules(sandboxSubnet string) [][]string {
+	reset := []string{"counter", "reject", "with", "tcp", "reset"}
+	return [][]string{
+		append([]string{"ip", "saddr", sandboxSubnet, "tcp", "dport", SMTPPort}, reset...),
+		append([]string{"ip6", "saddr", GuestPrefix6, "tcp", "dport", SMTPPort}, reset...),
+	}
 }
 
 // ValidCIDR reports the address family ("ip"/"ip6") of an operator-supplied
@@ -236,8 +275,8 @@ func NormalizeRules(rules [][]string) []string {
 // accepts a second forward base chain at this priority in the same table.
 // The host-agent itself programs rules one at a time (see egress.go) so it can
 // do list-compare-repair instead of a flush-rebuild.
-func Document(mode, sandboxSubnet string, extra []string) string {
-	rules, _ := Rules(mode, sandboxSubnet, extra)
+func Document(mode, sandboxSubnet string, extra []string, smtp bool) string {
+	rules, _ := Rules(mode, sandboxSubnet, extra, smtp)
 	var b strings.Builder
 	b.WriteString("table inet platinum_filter {\n")
 	b.WriteString("\tchain " + ChainName + " {\n")

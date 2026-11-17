@@ -4,7 +4,7 @@
 //! pop a notification): `PT_LINK_OPEN_CMD` runs as `sh -c '<cmd> "$@"' sh URL`;
 //! `PT_LINK_CLIPBOARD_CMD` as `<cmd> copy` (text on stdin) and `<cmd> paste`
 //! (text on stdout); `PT_LINK_NOTIFY_CMD` as `<cmd> TITLE BODY`.
-use super::policy::{allowed_entry, allowed_path};
+use super::policy::{allowed_entry, allowed_move, allowed_path};
 use super::protocol::{fs_err, FsAttr, FsRoot, FsRoots};
 use super::{LinkError, LinkPolicy, Op, Request};
 use base64::Engine as _;
@@ -132,15 +132,15 @@ pub async fn answer_full(policy: &LinkPolicy, req: &Request, ports: &PortMap, ho
         }
         Op::FsUnlink | Op::FsRmdir => {
             let p = path();
-            let real = allowed_entry(policy, &p, true, home).map_err(|e| denied_fs(&p, e))?;
+            let real = allowed_move(policy, &p, home).map_err(|e| denied_fs(&p, e))?;
             let r = if req.op == Op::FsUnlink { std::fs::remove_file(&real) } else { std::fs::remove_dir(&real) };
             r.map_err(|e| errno_err(&p, e))?;
             Ok((json!({}), None))
         }
         Op::FsRename => {
             let (p, to) = (path(), arg(a, "to").unwrap_or("").to_string());
-            let from = allowed_entry(policy, &p, true, home).map_err(|e| denied_fs(&p, e))?;
-            let dst = allowed_entry(policy, &to, true, home).map_err(|e| denied_fs(&to, e))?;
+            let from = allowed_move(policy, &p, home).map_err(|e| denied_fs(&p, e))?;
+            let dst = allowed_move(policy, &to, home).map_err(|e| denied_fs(&to, e))?;
             std::fs::rename(&from, &dst).map_err(|e| errno_err(&p, e))?;
             Ok((json!({}), None))
         }
@@ -417,7 +417,8 @@ pub async fn answer(policy: &LinkPolicy, req: &Request, ports: &PortMap, home: &
             }
             let shown = real.clone();
             let size = data.len();
-            blocking(move || write_atomic(&real, &data, mode).map_err(|e| io_err(&p, e))).await?;
+            let keep = keep_mask(policy);
+            blocking(move || write_atomic(&real, &data, mode, keep).map_err(|e| io_err(&p, e))).await?;
             // `~/…` for people; the real path for scripts.
             let tilde = shown.strip_prefix(home).map(|r| format!("~/{}", r.display())).unwrap_or_else(|_| shown.display().to_string());
             Ok(json!({ "path": shown, "shown": tilde, "size": size }))
@@ -466,6 +467,7 @@ pub async fn answer(policy: &LinkPolicy, req: &Request, ports: &PortMap, home: &
             let mode = a.get("mode").and_then(Value::as_u64).map(|m| write_mode(m as u32, policy));
             let data = B64.decode(arg(a, "b64").unwrap_or("")).map_err(|_| "fs.write_at: b64 is not base64".to_string())?;
             let shown = real.clone();
+            let keep = keep_mask(policy);
             let total = off + data.len() as u64;
             let home = home.to_path_buf();
             blocking(move || {
@@ -482,7 +484,7 @@ pub async fn answer(policy: &LinkPolicy, req: &Request, ports: &PortMap, home: &
                 .map_err(|e| io_err(&p, e))?;
                 f.write_all_at(&data, off).map_err(|e| io_err(&p, e))?;
                 if done {
-                    let mode = mode.or_else(|| std::fs::metadata(&real).ok().map(|m| m.mode() & 0o777)).unwrap_or(0o644);
+                    let mode = mode.or_else(|| std::fs::metadata(&real).ok().map(|m| m.mode() & 0o777)).unwrap_or(0o644) & keep;
                     f.set_permissions(std::fs::Permissions::from_mode(mode)).map_err(|e| io_err(&p, e))?;
                     drop(f);
                     quarantine(&tmp);
@@ -643,10 +645,10 @@ fn exit_code(s: &std::process::ExitStatus) -> i32 {
 
 /// Temp file beside the target, then rename: a reader never sees half a file,
 /// and the target's mode is kept unless one was asked for.
-fn write_atomic(dst: &Path, data: &[u8], mode: Option<u32>) -> std::io::Result<()> {
+fn write_atomic(dst: &Path, data: &[u8], mode: Option<u32>, keep_mask: u32) -> std::io::Result<()> {
     let dir = dst.parent().unwrap_or(Path::new("/"));
     std::fs::create_dir_all(dir)?;
-    let mode = mode.or_else(|| std::fs::metadata(dst).ok().map(|m| m.mode() & 0o777)).unwrap_or(0o644);
+    let mode = mode.or_else(|| std::fs::metadata(dst).ok().map(|m| m.mode() & 0o777)).unwrap_or(0o644) & keep_mask;
     let name = dst.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
     let tmp: PathBuf = dir.join(format!(".{name}.ptxp-{}-{}", std::process::id(), ptxp_nonce()));
     let res = (|| {
@@ -671,6 +673,18 @@ pub fn write_mode(m: u32, policy: &LinkPolicy) -> u32 {
         m & 0o777
     } else {
         m & 0o666
+    }
+}
+
+/// The bits an overwrite may keep from the file it replaces: with `exec`
+/// off, never an executable one, so rewriting an existing script (0755)
+/// cannot leave a program a box wrote behind (what [`write_mode`] promises
+/// for a mode the box asks for).
+fn keep_mask(policy: &LinkPolicy) -> u32 {
+    if policy.exec {
+        0o777
+    } else {
+        0o666
     }
 }
 

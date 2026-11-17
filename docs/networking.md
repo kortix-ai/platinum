@@ -354,7 +354,7 @@ curl -X POST "$PT_API_URL/v1/sandboxes/$ID/network" \
   -d '{"deny_out": ["8.8.8.8"]}'
 ```
 
-The policy survives stop and start. Read it back with `GET /v1/sandboxes/$ID/network`.
+The policy survives stop and start, and a clone or fork of the sandbox starts with it. Read it back with `GET /v1/sandboxes/$ID/network`.
 
 ## Exit through a residential IP
 

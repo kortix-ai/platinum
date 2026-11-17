@@ -71,6 +71,12 @@ jobs:
         with: { bun-version: 1.4.2 }
       - name: tsc --noEmit (apps/api)
         working-directory: apps/api
+        # The API check needs ~2.0-2.1 GB of heap (2.24 GB "memory used" in
+        # --extendedDiagnostics); node's default limit here is ~2 GB, so main sat
+        # at the edge and the 2026-11-15 security batch (+3% instantiations) went
+        # over it: "Ineffective mark-compacts near heap limit".
+        env:
+          NODE_OPTIONS: --max-old-space-size=4096
         run: bun install && bunx tsc --noEmit
 
   edge-typecheck:

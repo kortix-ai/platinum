@@ -57,6 +57,10 @@ export const GLOBAL_TABLES: ReadonlySet<string> = new Set([
   'billing_payment_methods', 'billing_promotions', 'billing_promotion_redemptions',
   'billing_refund_requests', 'billing_tier_grants', 'billing_milestone_claims',
   'billing_notifications', 'stripe_webhook_events', 'topup_attempts',
+  // QR card links (platinum.dev/cm/<id>) and their scan records, beside the
+  // printed promo codes: made in the admin surface, and every scan record is
+  // written through dbGlobal (api/cardLinksAdmin.ts), so one list holds them all
+  'card_links', 'card_link_scans',
   // month-to-date usage per org/user is what invoices read: one copy, written by
   // the settlement path through dbGlobal
   'billing_usage_period_org', 'billing_usage_period_user',
@@ -86,6 +90,8 @@ export const REGIONAL_TABLES: ReadonlySet<string> = new Set([
   // in-flight create admissions: counted with this region's sandboxes rows
   'sandbox_spawn_admissions',
   'orphan_backups', 'sandbox_secret_bindings', 'app_deployments',
+  // a browser is its sandbox plus a name: written where the sandbox is
+  'browsers',
   // which templates are resident in THIS region's bucket — written by this
   // region's replicator, read by this region's placement; nothing else needs it
   'template_regions',

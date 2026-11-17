@@ -143,6 +143,16 @@ class WorkerDetectorTests(unittest.TestCase):
         self.assertTrue(self.ctx.metrics["worker_cleanup_verified"])
         self.assertNotIn("worker_lifecycle_verified", self.ctx.metrics)
 
+    def test_cleanup_requests_retry_a_refusal_for_now_and_measured_ones_never_do(self):
+        p = self.probe
+        seen = []
+        self.ctx.req = Mock(side_effect=lambda *a, **kw: seen.append((kw["retry_429"], kw["retry_503"])) or (200, {}, 1))
+        p.guard = Mock()
+        p.deadline = p.cleanup_deadline = time.time() + 60
+        p.request("GET", p.path)
+        p.request("DELETE", p.path, cleanup=True)
+        self.assertEqual(seen, [(False, False), (True, True)])
+
     def test_cleanup_refusal_or_independent_residue_is_not_verified(self):
         p = self.probe
         p.request = Mock(return_value=(409, {"code": "worker_has_cells"}, 1))

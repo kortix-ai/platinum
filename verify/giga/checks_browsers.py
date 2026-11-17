@@ -1,0 +1,201 @@
+"""Browsers: a headless Chromium in its own sandbox, driven over an authenticated CDP URL.
+
+One check walks what a user's agent does: create (retry-safe), speak CDP through the tokened
+URL, be refused without the token, pause, fail to wake it without the token, resume, rotate the
+URL, delete. Where browsers are switched off the check asserts the off contract instead: the
+routes answer 404 exactly like a route that does not exist.
+"""
+import base64
+import json
+import os
+import socket
+import ssl
+import struct
+import urllib.error
+import urllib.parse
+import urllib.request
+
+from core import Fail, Skip, check, clock
+
+
+def _http(url, timeout=30):
+    """Status of a GET on a browser's preview host (0 = no HTTP answer at all)."""
+    req = urllib.request.Request(url, headers={"User-Agent": "giga-eval/1"})
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            r.read()
+            return r.status
+    except urllib.error.HTTPError as e:
+        with e:
+            return e.code
+    except Exception:  # noqa: BLE001 — a reset or timeout is an answer too
+        return 0
+
+
+def _resolves(url):
+    try:
+        socket.getaddrinfo(urllib.parse.urlparse(url).hostname, 443)
+        return True
+    except OSError:
+        return False
+
+
+def _cdp_version(cdp_url, timeout=45):
+    """Open the CDP WebSocket, ask Browser.getVersion, return the product string.
+    A refused upgrade raises Fail naming the status line."""
+    u = urllib.parse.urlparse(cdp_url)
+    secure = u.scheme == "wss"
+    raw = socket.create_connection((u.hostname, u.port or (443 if secure else 80)), timeout=timeout)
+    sock = ssl.create_default_context().wrap_socket(raw, server_hostname=u.hostname) if secure else raw
+    try:
+        sock.settimeout(timeout)
+        path = (u.path or "/") + (f"?{u.query}" if u.query else "")
+        key = base64.b64encode(os.urandom(16)).decode()
+        sock.sendall((f"GET {path} HTTP/1.1\r\nHost: {u.netloc}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
+                      f"Sec-WebSocket-Key: {key}\r\nSec-WebSocket-Version: 13\r\n\r\n").encode())
+        buf = b""
+        while b"\r\n\r\n" not in buf:
+            chunk = sock.recv(4096)
+            if not chunk:
+                break
+            buf += chunk
+        head, _, buf = buf.partition(b"\r\n\r\n")
+        status = head.split(b"\r\n", 1)[0].decode("latin-1")
+        if " 101 " not in status + " ":
+            raise Fail(f"CDP upgrade refused: {status[:80]}")
+
+        payload = json.dumps({"id": 1, "method": "Browser.getVersion"}).encode()
+        mask = os.urandom(4)
+        frame = bytes([0x81, 0x80 | len(payload)]) + mask + bytes(b ^ mask[i % 4] for i, b in enumerate(payload))
+        sock.sendall(frame)
+
+        def take(n):
+            nonlocal buf
+            while len(buf) < n:
+                chunk = sock.recv(65536)
+                if not chunk:
+                    raise Fail("CDP socket closed before Browser.getVersion answered")
+                buf += chunk
+            out, buf = buf[:n], buf[n:]
+            return out
+
+        for _ in range(200):  # events may arrive before the answer
+            b0, b1 = take(2)
+            n = b1 & 0x7F
+            if n == 126:
+                n = struct.unpack(">H", take(2))[0]
+            elif n == 127:
+                n = struct.unpack(">Q", take(8))[0]
+            body = take(n)
+            if b0 & 0x0F != 0x1:
+                continue
+            msg = json.loads(body)
+            if msg.get("id") == 1:
+                return str((msg.get("result") or {}).get("product") or "")
+        raise Fail("no answer to Browser.getVersion in 200 frames")
+    finally:
+        sock.close()
+
+
+def _health(cdp_url, token=True):
+    base = cdp_url.replace("wss://", "https://", 1).replace("ws://", "http://", 1)
+    host, _, query = base.partition("/?")
+    return _http(f"{host}/v1/health" + (f"?{query}" if token else ""))
+
+
+def _want(code, b, status, what):
+    if code != 200 and code != 201 or not isinstance(b, dict) or b.get("status") != status:
+        raise Fail(f"{what} -> {code}: {str(b)[:200]}")
+    return b
+
+
+@check("browsers.lifecycle", "browsers", kind="correctness", cost="heavy")
+def browsers_lifecycle(ctx):
+    code, b, _ = ctx.req("GET", "/v1/browsers?limit=1")
+    if code == 404:
+        # Switched off for this org: every browsers route must look like no route at all.
+        code, b, _ = ctx.req("POST", "/v1/browsers", {"name": "giga-off"})
+        if code != 404 or not isinstance(b, dict) or b.get("code") != "not_found":
+            raise Fail(f"browsers off, but POST /v1/browsers -> {code}: {str(b)[:160]}")
+        ctx.metric("browsers_enabled", False)
+        ctx.note("browsers are switched off on this target: asserted the off contract only")
+        return
+    if code != 200 or not isinstance(b, dict) or not isinstance(b.get("rows"), list):
+        raise Fail(f"GET /v1/browsers -> {code}: {str(b)[:200]}")
+    ctx.metric("browsers_enabled", True)
+
+    ctx.reserve()
+    key = f"giga-{ctx.run_id}-{os.urandom(4).hex()}"
+    body = {"name": f"giga-{os.urandom(4).hex()}"}
+    t0 = clock()
+    code, made, _ = ctx.req("POST", "/v1/browsers", body, timeout=240, retry_503=False,
+                            headers={"Idempotency-Key": key})
+    if code == 503 and isinstance(made, dict) and made.get("code") == "browser_template_unavailable":
+        raise Skip("the browser template is not built on this target")
+    if code != 201 or not isinstance(made, dict) or not str(made.get("id", "")).startswith("brw_"):
+        raise Fail(f"create -> {code}: {str(made)[:200]}")
+    ctx.time("browser_create", (clock() - t0) * 1000)
+    bid, sid, url = made["id"], made.get("sandbox_id"), made.get("cdp_url") or ""
+    if sid:
+        ctx.adopt(sid)  # the safety net if this check dies before its own delete
+    try:
+        if made.get("status") != "running" or not url.startswith(("wss://", "ws://")):
+            raise Fail(f"create returned status={made.get('status')!r} cdp_url={url[:24]!r}")
+
+        code, again, _ = ctx.req("POST", "/v1/browsers", body, timeout=240, headers={"Idempotency-Key": key})
+        if code != 200 or not isinstance(again, dict) or again.get("id") != bid:
+            raise Fail(f"same Idempotency-Key -> {code} id={isinstance(again, dict) and again.get('id')}, wanted 200 {bid}")
+
+        edge = _resolves(url)
+        if edge:
+            t0 = clock()
+            product = _cdp_version(url)
+            ctx.time("cdp_first_answer", (clock() - t0) * 1000)
+            if "Chrome" not in product:
+                raise Fail(f"Browser.getVersion product = {product[:80]!r}")
+            for label, c in (("no token", _health(url, token=False)),
+                             ("wrong token", _http(url.replace("wss://", "https://", 1).split("?")[0] + "v1/health?t=abc.def"))):
+                if c == 200:
+                    raise Fail(f"{label}: the browser answered 200")
+        else:
+            ctx.note("preview host does not resolve from this runner: CDP and token checks not made")
+        ctx.metric("cdp_checked", edge)
+
+        code, b, _ = ctx.req("POST", f"/v1/browsers/{bid}/pause", {}, timeout=180)
+        _want(code, b, "paused", "pause")
+        if edge:
+            _health(url, token=False)
+            code, b, _ = ctx.req("GET", f"/v1/browsers/{bid}")
+            _want(code, b, "paused", "an unauthenticated request woke the browser: get")
+
+        t0 = clock()
+        code, b, _ = ctx.req("POST", f"/v1/browsers/{bid}/resume", {}, timeout=240)
+        _want(code, b, "running", "resume")
+        ctx.time("browser_resume", (clock() - t0) * 1000)
+        url = b.get("cdp_url") or ""
+        if not url:
+            raise Fail("resume returned no cdp_url")
+
+        code, b, _ = ctx.req("POST", f"/v1/browsers/{bid}/cdp-url", {"rotate": True, "ttl_seconds": 300})
+        fresh = isinstance(b, dict) and b.get("cdp_url") or ""
+        if code != 200 or not fresh or fresh == url:
+            raise Fail(f"rotate -> {code}: {str(b)[:80]}")
+        if edge:
+            if _health(url) == 200:
+                raise Fail("a URL issued before the rotate still reaches the browser")
+            if "Chrome" not in _cdp_version(fresh):
+                raise Fail("the rotated URL does not reach the browser")
+    finally:
+        code, b, _ = ctx.req("DELETE", f"/v1/browsers/{bid}", timeout=120)
+    if code != 200 or not isinstance(b, dict) or b.get("status") != "deleted":
+        raise Fail(f"delete -> {code}: {str(b)[:160]}")
+    # A deleted browser stays readable by id as `deleted` and leaves the list.
+    code, b, _ = ctx.req("GET", f"/v1/browsers/{bid}")
+    _want(code, b, "deleted", "get after delete")
+    code, b, _ = ctx.req("GET", "/v1/browsers?limit=200")
+    if code != 200 or any(r.get("id") == bid for r in (b.get("rows") or [])):
+        raise Fail(f"a deleted browser is still listed ({code})")
+    if sid:
+        code, s, _ = ctx.req("GET", f"/v1/sandboxes/{sid}")
+        if code == 200 and isinstance(s, dict) and s.get("state") not in ("deleted", "deleting", "destroyed", "destroying"):
+            raise Fail(f"the browser's sandbox outlived it: state={s.get('state')!r}")

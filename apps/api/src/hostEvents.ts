@@ -94,6 +94,7 @@ export type HostEventKind =
   | 'build_output_rejected_obsolete' // /build-logs POST rejected (409): the requesting host has no LIVE producing command for this template — a superseded/historical attempt tried to update current progress/logs
   | 'cgroup_isolation_degraded' // host reports per-VM cgroup isolation unavailable (pt-vms.slice/systemd-run missing) → cordoned by /heartbeat. Deliberately NOT self_test_fail: that kind is in the reconciler's auto-DRAIN allow-list and draining cold-migrates live VMs.
   | 'idle_hard_cap_stop'      // historical: emitted by the removed 7-day override; retained so stored events remain representable
+  | 'vol_mount_fenced'        // a volume mount generation another one took over reported what it dropped: the bytes and 1 MiB blocks its unsaved epochs held and the commit they were unsaved since (vol/fencedDrops.ts). Its volume's health names it for the event's retention
   | 'sealing_key_rotated';    // host advertised a DIFFERENT org-secret sealing pubkey than the one on file. Error severity on purpose: it is either a deliberate rotation someone must be able to point at, or the first symptom of a stolen vsock TLS key. Credentials are quarantined (lease → 423) for the trust soak, which is the window this alert has to be read in.
 
 export type HostEventSeverity = 'info' | 'warn' | 'error';

@@ -287,12 +287,11 @@ func max0(n int) int {
 
 func indexOfOrFail(t *testing.T, hay, needle string) int {
 	t.Helper()
-	i := len(hay)
-	if j := indexOf(hay, needle); j >= 0 {
-		return j
+	j := indexOf(hay, needle)
+	if j < 0 {
+		t.Fatalf("not found: %q", needle)
 	}
-	t.Fatalf("not found: %q", needle)
-	return i
+	return j
 }
 
 func indexOf(hay, needle string) int {

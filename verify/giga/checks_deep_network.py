@@ -688,8 +688,14 @@ def preview_token_paths(ctx):
         c, body = _refused(url, hdr)
         if not (400 <= c < 500):
             bad.append(f"{what} -> {c} {body[:60]!r} (wanted 4xx)")
+    # The 3 s token is minted on a port the edge already routes: a long-lived token on 8083 answers 200 first.
+    # Minted on a port the edge had never seen, it could expire before the route arrived, and the check waited
+    # 20 s on a dead token (#3264's lane roll, 2026-11-13: "ttl 3s token while fresh: edge never answered 200
+    # in 20s", last 404). The short token itself must then answer within its own life.
+    routed = _expose(ctx, sid, 8083)
+    _wait_edge(g.url_with_path(routed["url"], "hello"), what="8083 routed at the edge")
     short = _expose(ctx, sid, 8083, ttl_seconds=3)
-    _wait_edge(g.url_with_path(short["url"], "hello"), timeout=20, what="ttl 3s token while fresh")
+    _wait_edge(g.url_with_path(short["url"], "hello"), timeout=3, what="ttl 3s token while fresh")
     try:
         g.until(lambda: 400 <= _edge(g.url_with_path(short["url"], "hello"))[0] < 500, 20, 1, "ttl_seconds=3 token expiring")
     except Fail as e:

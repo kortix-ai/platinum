@@ -326,6 +326,41 @@ test('DELETE /:id/expose/:port bumps the generation with a jsonb merge too', asy
   expect(JSON.stringify(ports.params)).not.toContain('8080');
 });
 
+// ── 2b. the bare form keeps its lists when it also says allow_internet_access ─
+
+// The 400 for a domain without a default deny tells callers to "set
+// allow_internet_access:false alongside the domains in allow_out". In the bare
+// form the SDKs send, that key used to switch the body to the wrapped reading,
+// which looks for the lists under `network`: allow_out was dropped, the sandbox
+// got plain deny-all, and the response said allow_out: [] (2026-11-15, prod).
+for (const [label, body] of [
+  ['snake_case', { allow_internet_access: false, allow_out: ['api.example.com'] }],
+  ['camelCase', { allowInternetAccess: false, allowOut: ['api.example.com'] }],
+] as const) {
+  test(`bare ${label} allow_internet_access:false + allow_out keeps the hostname`, async () => {
+    seedSandbox();
+    const r = await req('POST', `/${ID}/network`, body);
+    expect(r.status, JSON.stringify(await r.clone().json())).toBe(200);
+    const res = await jsonOf(r);
+    expect(res.allow_internet_access).toBe(false);
+    expect(res.allow_out).toEqual(['api.example.com']);
+    const payload = enqueued[0].payload;
+    expect(payload.deny).toContain(ALL_TRAFFIC);
+    expect(payload.domains).toEqual(['api.example.com']);
+    const written = JSON.parse(metaUpdate()!.sql.metadata.params[0]);
+    expect(written.network.domains).toEqual(['api.example.com']);
+  });
+}
+
+test('bare allow_internet_access:false alone is still deny-all with no hostnames', async () => {
+  seedSandbox();
+  const r = await req('POST', `/${ID}/network`, { allow_internet_access: false });
+  expect(r.status).toBe(200);
+  const payload = enqueued[0].payload;
+  expect(payload.deny).toContain(ALL_TRAFFIC);
+  expect(payload.domains).toEqual([]);
+});
+
 // ── 3. a policy edit cannot disarm an attached credential ───────────────────
 
 test('POST /:id/network can switch to allow-all while preserving the bound transform', async () => {

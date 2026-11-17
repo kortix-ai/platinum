@@ -21,6 +21,8 @@
 // the core dashboard never depends on this module.
 
 import React, { useEffect, useState, useMemo, useCallback } from 'react';
+import { InlineError } from '@/components/inline-error';
+import { BusyLabel } from '@/components/busy-label';
 
 const h = React.createElement as any;
 
@@ -403,7 +405,7 @@ function NewAppModal({ api, ui, onClose, onCreated }) {
           h('button', { key: 'continue', type: 'button', onClick: (e) => { e.preventDefault(); goConfig(); }, disabled: !sourceValid, className: 'btn-primary' }, 'continue →'))
       : h(React.Fragment, null,
           h('button', { key: 'back', type: 'button', onClick: () => setStep(1), disabled: busy, className: 'btn-secondary' }, '← back'),
-          h('button', { key: 'deploy', type: 'submit', form: 'new-app-form', disabled: busy, className: 'btn-primary' }, busy ? 'deploying…' : 'deploy')),
+          h('button', { key: 'deploy', type: 'submit', form: 'new-app-form', disabled: busy, className: 'btn-primary' }, h(BusyLabel, { busy, idle: 'deploy', working: 'deploying…' }))),
   },
     // stepper
     h('div', { className: 'flex items-center gap-2 mb-5' },
@@ -458,7 +460,7 @@ function NewAppModal({ api, ui, onClose, onCreated }) {
           // inline PAT connect (when triggered + no App configured)
           patMode && !ghApp?.configured && h('div', { className: 'flex items-center gap-2' },
             h('input', { value: patInput, onChange: (e) => setPatInput(e.target.value), type: 'password', placeholder: 'github_pat_… / ghp_… (contents: read)', autoComplete: 'off', spellCheck: false, className: 'input font-mono flex-1' }),
-            h('button', { type: 'button', onClick: addPat, disabled: connBusy || !patInput.trim(), className: 'btn-primary text-[12px] whitespace-nowrap' }, connBusy ? '…' : 'connect')),
+            h('button', { type: 'button', onClick: addPat, disabled: connBusy || !patInput.trim(), className: 'btn-primary text-[12px] whitespace-nowrap' }, h(BusyLabel, { busy: connBusy, idle: 'connect', working: '…' }))),
 
           // affordances: private token · dockerfile path · connect (if none saved)
           h('div', { className: 'flex gap-4 items-center flex-wrap' },
@@ -541,7 +543,7 @@ function NewAppModal({ api, ui, onClose, onCreated }) {
             h(EnvEditor, { ui, rows: buildRows, onChange: setBuildRows, kind: 'build' }))),
       ),
 
-      err && h('div', { className: 'text-[12px] text-red-400 frame border-red-900/60 bg-red-950/20 px-3 py-2 mt-3' }, err),
+      h(InlineError, { msg: err, busy: busy || connBusy, className: 'text-[12px] text-red-400 frame border-red-900/60 bg-red-950/20 px-3 py-2 mt-3' }),
     ),
   );
 }
@@ -634,12 +636,12 @@ function AppDetailModal({ api, ui, appId, onClose, onChanged, initialView }) {
             app.url && h('a', { href: app.url, target: '_blank', rel: 'noopener noreferrer', className: 'text-brand-400 hover:underline text-[13px] font-mono' },
               app.url.replace(/^https?:\/\//, '').replace(/\/$/, '')),
             h('div', { className: 'flex-1' }),
-            h('button', { className: 'btn-secondary text-[12px]', disabled: !!busy, onClick: deploy }, busy === 'deploy' ? 'queuing…' : 'redeploy'),
+            h('button', { className: 'btn-secondary text-[12px]', disabled: !!busy, onClick: deploy }, h(BusyLabel, { busy: busy === 'deploy', idle: 'redeploy', working: 'queuing…' })),
             h('button', { className: 'btn-secondary text-[12px]', disabled: !!busy, onClick: stop }, 'stop'),
             h('button', { className: 'btn-secondary text-[12px]', disabled: !!busy, onClick: start }, 'start'),
             h('button', { className: 'btn-secondary text-[12px]', disabled: !!busy, onClick: restart }, 'restart'),
           ),
-          err && h('div', { className: 'frame border-red-900/60 bg-red-950/20 text-red-300 text-[12px] px-3 py-2 mb-3' }, err),
+          h(InlineError, { msg: err, busy: !!busy, className: 'frame border-red-900/60 bg-red-950/20 text-red-300 text-[12px] px-3 py-2 mb-3' }),
 
           // sub-nav (git apps get a "deploy hook" tab for push-to-deploy)
           h('div', { className: 'inline-flex frame overflow-hidden mb-3' },
@@ -756,9 +758,9 @@ function EditEnvSection({ api, ui, app, onSaved }) {
       h(EnvEditor, { ui, rows: runtimeRows, onChange: setRuntimeRows, kind: 'runtime' }),
       hasSealedUntouched(runtimeRows) && h('div', { className: 'text-[11px] text-zinc-600 mt-2' }, 'existing secrets are kept unless you enter a new value.')),
     h('div', { className: 'flex items-center gap-3' },
-      h('button', { type: 'button', className: 'btn-primary', disabled: busy, onClick: save }, busy ? 'saving…' : 'save + redeploy'),
+      h('button', { type: 'button', className: 'btn-primary', disabled: busy, onClick: save }, h(BusyLabel, { busy, idle: 'save + redeploy', working: 'saving…' })),
       msg && h('span', { className: 'text-[12px] text-brand-400' }, msg),
     ),
-    err && h('div', { className: 'text-[12px] text-red-400 frame border-red-900/60 bg-red-950/20 px-3 py-2' }, err),
+    h(InlineError, { msg: err, busy, className: 'text-[12px] text-red-400 frame border-red-900/60 bg-red-950/20 px-3 py-2' }),
   );
 }
