@@ -9,6 +9,7 @@ import { browsersEnabled } from '../config';
 import type { AuthCtx } from '../auth';
 import { idemKeyInvalid, IDEM_KEY_MIN, IDEM_KEY_MAX } from '../idempotency';
 import { suspendServerIdleTimeout } from '../responseStream';
+import { spreadRetryAfterSeconds } from '../sheddingBrake';
 import {
   BrowserError, DEFAULT_CDP_TTL_S, buildTemplate, cdpUrl, createBrowser, deleteBrowser,
   getBrowser, listBrowsers, pauseBrowser, resumeBrowser,
@@ -69,7 +70,10 @@ export const browsersRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       return c.json(out.body, out.status);
     } catch (e) {
       await audit(c, 'browser.create', on(null, false));
-      if (e instanceof BrowserError) return c.json({ error: e.message, code: e.code }, e.status as any);
+      if (e instanceof BrowserError) {
+        if (e.retryAfterS) c.header('Retry-After', String(spreadRetryAfterSeconds(e.retryAfterS)));
+        return c.json({ error: e.message, code: e.code }, e.status as any);
+      }
       throw e;
     }
   })

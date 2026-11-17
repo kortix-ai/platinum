@@ -331,7 +331,7 @@ func buildTemplateFromImage(templateID, templateName, image, entrypoint string, 
 		args = append(args, "--entrypoint", entrypoint)
 	}
 	args = maybeSudo(append(args, builderUsernsArgs()...))
-	log.Printf("[host-agent] template-build: %s template=%s image=%s", script, templateName, image)
+	log.Printf("[host-agent] template-build: %s template=%s image=%q", script, templateName, image)
 	cmd := lowPrioBuildCommand(args...)
 	// INVM_AGENT path is normally root-only (/var/platinum/data/builds/...); the
 	// build env (buildenv.go) forwards it so the script picks up a custom location.
@@ -634,7 +634,11 @@ func buildTemplateFromContext(ctx context.Context, templateID, name, contextS3Ke
 	sink := buildLogSink(templateID)
 	// Idle-class I/O: extracting a large build context (baked binaries) is heavy
 	// disk write that must not starve a co-resident guest boot (lowPrioBuildCommand).
-	if out, err := runLowPrioBuildTemplate(templateID, sink, lowPrioBuildCommand("tar", "-xzf", tarPath, "-C", ctxDir)); err != nil {
+	// The gunzip runs here, capped at the org's template size (decompresscap.go),
+	// and feeds tar's stdin: one pass, as `tar -xzf` was, but never past the cap.
+	if out, err := extractContextCapped(tarPath, ctxDir, contextInflateLimit(maxSizeMb), func(cmd *exec.Cmd) ([]byte, error) {
+		return runLowPrioBuildTemplate(templateID, sink, cmd)
+	}); err != nil {
 		return string(out), fmt.Errorf("extract build context: %w: %s", err, out)
 	}
 
@@ -646,6 +650,9 @@ func buildTemplateFromContext(ctx context.Context, templateID, name, contextS3Ke
 	// `..` escape, not a symlink the tarball carries to a host path (buildpath.go).
 	dfPath, err := resolveBuildPath(ctxDir, df, "dockerfile")
 	if err != nil {
+		return err.Error(), err
+	}
+	if err := requireDockerfileFile(dfPath); err != nil {
 		return err.Error(), err
 	}
 
@@ -876,6 +883,9 @@ func buildTemplateFromGit(ctx context.Context, templateID, name, repo, ref, subd
 		}
 	}
 
+	if err := requireDockerfileFile(dfPath); err != nil {
+		return logs, err
+	}
 	// Same heredoc expansion as the context build — a cloned repo's Dockerfile
 	// is just as likely to use them. See heredoc.go.
 	if n, e := expandHeredocs(dfPath, buildCtx); e != nil {

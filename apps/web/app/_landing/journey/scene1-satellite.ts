@@ -42,7 +42,6 @@ export class SatelliteScene implements JourneyScene {
   private ignition = 0;
   private builtOnce = false;
   private disposed = false;
-  private lastFrameT = -1;
   // freeze anchoring: capture the spin angle the moment the freeze begins so
   // we ease to the NEAREST framing angle (shortest path, no multi-turn unwind)
   private freezeAnchor: number | null = null;
@@ -419,11 +418,7 @@ export class SatelliteScene implements JourneyScene {
   }
 
   update(_local: number, mouse: PointerInfo, t: number) {
-    // registered for two bands → during the crossfade update() is called twice
-    // per frame on this same instance; run the per-frame logic only once.
-    if (t === this.lastFrameT) return;
-    this.lastFrameT = t;
-
+    // Registered for two bands: SceneManager updates this one instance once per frame, crossfade or not.
     // drive off GLOBAL progress so the arc spans both bands with no swap
     const g = getProgress();
     const phase = Math.min(1, Math.max(0, g / SPAN));   // 0..1 across bands 1+2

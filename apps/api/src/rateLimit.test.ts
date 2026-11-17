@@ -7,7 +7,7 @@
 import { test, expect, afterEach } from 'bun:test';
 import {
   rateAllow, rateCheck, clientIp, preAuthGate, rateLimitCounters,
-  __resetBucketsForTest, __bucketCountForTest, __hasBucketForTest,
+  __resetBucketsForTest, __bucketCountForTest, __hasBucketForTest, rateIpKey,
 } from './rateLimit';
 import { dashboardOrigins } from './dashboardOrigins';
 
@@ -302,4 +302,85 @@ test('bucket map is bounded and evicts by recency, not insertion order', () => {
   expect(__bucketCountForTest()).toBeGreaterThan(0);
   // Check residency BEFORE touching it again — rateAllow would recreate it.
   expect(__hasBucketForTest(HOT)).toBe(true);
+});
+
+// ── per-IP limiter keys: rateIpKey ─────────────────────────────────────────
+// api.platinum.dev has AAAA records and Cloudflare hands the client's /128 in
+// cf-connecting-ip. A client holds a whole /64, so keyed on the /128 every
+// per-IP limiter gave it a fresh, full bucket per rotated address.
+
+test('rateIpKey: IPv6 to its /64, IPv4-mapped to the IPv4, IPv4 and junk untouched', () => {
+  expect(rateIpKey('203.0.113.5')).toBe('203.0.113.5');
+  expect(rateIpKey('::ffff:203.0.113.5')).toBe('203.0.113.5');
+  expect(rateIpKey('::FFFF:cb00:7105')).toBe('203.0.113.5');
+  expect(rateIpKey('2001:db8:1:2::1')).toBe('2001:db8:1:2::/64');
+  expect(rateIpKey('2001:0DB8:0001:0002:ffff:ffff:ffff:ffff')).toBe('2001:db8:1:2::/64');
+  expect(rateIpKey('2001:db8:1:2:aaaa:bbbb:1.2.3.4')).toBe('2001:db8:1:2::/64');
+  expect(rateIpKey('2001:db8:1:3::1')).toBe('2001:db8:1:3::/64');
+  expect(rateIpKey('2001:db8::')).toBe('2001:db8:0:0::/64');
+  expect(rateIpKey('fe80::1%eth0')).toBe('fe80:0:0:0::/64');
+  expect(rateIpKey('unknown')).toBe('unknown');
+  expect(rateIpKey('')).toBe('');
+});
+
+test('preAuthGate: rotating addresses inside one IPv6 /64 spends one bucket', () => {
+  process.env.PT_PREAUTH_MODE = 'enforce';
+  process.env.PT_PREAUTH_LOGIN_BURST = '3';
+  process.env.PT_PREAUTH_LOGIN_RATE_PER_S = '1';
+  let allowed = 0;
+  for (let i = 1; i <= 10; i++) {
+    if (!gate(req('/api/auth/sign-in/email', { method: 'POST', ip: `2001:db8:77:1::${i.toString(16)}` }))) allowed++;
+  }
+  expect(allowed).toBe(3);
+  // The next /64 is someone else.
+  expect(gate(req('/api/auth/sign-in/email', { method: 'POST', ip: '2001:db8:77:2::1' }))).toBeNull();
+});
+
+test('every per-IP limiter keys on rateIpKey, never the raw clientIp', async () => {
+  const read = (f: string) => Bun.file(new URL(f, import.meta.url)).text();
+  const sites: Array<[string, RegExp]> = [
+    ['./api/contact.ts', /rateAllow\(`contact:\$\{rateIpKey\(ip\)\}`/],
+    ['./api/cardLinksAdmin.ts', /card-link-\$\{kind\}:ip:\$\{rateIpKey\(clientIp\(/],
+    ['./api/billing.ts', /const ip = rateIpKey\(clientIp\(c\.req\.raw\.headers\)\)[^\n]*\n[^\n]*promo:ip:\$\{ip\}/],
+    ['./api/auth.ts', /const ip = rateIpKey\(clientIp\(c\.req\.raw\.headers\)\)[^\n]*\n[^\n]*promo-preview:ip:\$\{ip\}/],
+    ['./api/auth.ts', /const ip = rateIpKey\(clientIp\(c\.req\.raw\.headers\)\)[^\n]*\n[^\n]*invite-preview:ip:\$\{ip\}/],
+    ['./auth/index.ts', /oauthRegisterAdmit\(rateIpKey\(clientIp\(/],
+    ['./api/sandboxes.ts', /const ip = rateIpKey\(clientIp\(c\.req\.raw\.headers\)\);\n\s*const r = spawnAdmit\(/],
+    ['./verifyEmailGate.ts', /:ip:\$\{rateIpKey\(clientIp\(headers\)\)\}/],
+  ];
+  for (const [file, re] of sites) expect([file, re.test(await read(file))]).toEqual([file, true]);
+});
+
+// ── eviction under a full map ──────────────────────────────────────────────
+// rateCheck mutated buckets in place, so Map order was INSERTION order and the
+// eviction sample was always the oldest entries: the long-lived limiters of
+// active callers. With 16 of them at the head, a flood of one-shot keys evicted
+// every one (handing each a fresh, full bucket) while the flood's keys lived.
+
+test('active buckets survive a flood of one-shot keys, drained state and all', () => {
+  process.env.PT_RATE_MAX_BUCKETS = '200';
+  const HOT = Array.from({ length: 40 }, (_, i) => `hot:${i}`);
+  let now = 1_000;
+  // Each active caller is drained to zero: a reset would show as a fresh burst.
+  for (const h of HOT) for (let i = 0; i < 5; i++) rateAllow(h, 0.001, 5, now);
+  for (let i = 0; i < 20_000; i++) {
+    now += 1;
+    rateAllow(`oneshot:${i}`, 0.001, 5, now);
+    if (i % 100 === 0) for (const h of HOT) rateAllow(h, 0.001, 5, now);
+  }
+  expect(__bucketCountForTest()).toBeLessThanOrEqual(200);
+  for (const h of HOT) expect([h, __hasBucketForTest(h)]).toEqual([h, true]);
+  // Still drained: none of them was evicted and recreated along the way.
+  expect(HOT.filter((h) => rateAllow(h, 0.001, 5, now)).length).toBe(0);
+});
+
+test('a bucket that has refilled to full is evicted before an older drained one', () => {
+  process.env.PT_RATE_MAX_BUCKETS = '3';
+  rateAllow('drained', 0.001, 1, 1_000);         // 0 tokens left, refills over 1000 s
+  rateAllow('refilled', 10, 1, 1_000);           // full again 0.1 s later
+  rateAllow('third', 0.001, 1, 1_000);
+  rateAllow('newcomer', 1, 1, 2_000);            // map full: one must go
+  expect(__hasBucketForTest('refilled')).toBe(false);
+  expect(__hasBucketForTest('drained')).toBe(true);
+  expect(rateAllow('drained', 0.001, 1, 2_000)).toBe(false);
 });

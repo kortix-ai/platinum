@@ -1,5 +1,5 @@
 import { describe, expect, test } from 'bun:test';
-import { pollTimingLine } from './hostPollTiming';
+import { pollTimingWorthLogging, pollTimingLine } from './hostPollTiming';
 
 describe('pollTimingLine', () => {
   test('names every phase, the answer size, the ops and the sandboxes of one poll', () => {
@@ -13,4 +13,15 @@ describe('pollTimingLine', () => {
     expect(pollTimingLine('h', [{ op: 'template.build' }], { claim: 1, archive: 0, env: 0 }, 0, 10, false))
       .toContain('ops=template.build:1 sbx=-');
   });
+});
+
+// Background volume work that went fast is not printed; a lifecycle op or a slow poll is.
+test('pollTimingWorthLogging: fast background-only polls are quiet, everything else prints', () => {
+  const fast = { claim: 5, archive: 0, env: 0 };
+  const bg = [{ op: 'volume.sync', sandbox_id: 'sbx_1' }, { op: 'volume.gateway.merge', sandbox_id: null }];
+  expect(pollTimingWorthLogging(bg, fast, 1)).toBe(false);
+  expect(pollTimingWorthLogging(bg, { claim: 40, archive: 0, env: 5 }, 5)).toBe(true);      // 50 ms: slow enough
+  for (const op of ['sandbox.create', 'sandbox.start', 'sandbox.stop', 'volume.mount', 'template.materialize']) {
+    expect(pollTimingWorthLogging([...bg, { op, sandbox_id: 'sbx_2' }], fast, 1)).toBe(true);
+  }
 });

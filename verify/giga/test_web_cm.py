@@ -212,6 +212,39 @@ class WebCmQrLink(unittest.TestCase):
         self.assertIn("== attempt 2", (cache / c.BUILD_LOG).read_text())
         self.assertEqual(list((cache / "giga-web").iterdir()), [])    # no half build left to be reused
 
+    def test_the_cache_keeps_the_last_four_builds_and_drops_the_least_recently_used(self):
+        # One build kept missed ~60% of lane rolls: runs alternate between trees whose apps/web or docs differ.
+        import os, tempfile, time as _t
+        d = pathlib.Path(tempfile.mkdtemp())
+        def repo(i):
+            r = d / f"repo{i}"
+            (r / "apps/web").mkdir(parents=True, exist_ok=True)
+            (r / "apps/web/package.json").write_text(f'{{"v": {i}}}')   # a different tree, a different key
+            return r
+        builds = []
+        def fake_run(cmd, cwd=None, **kw):
+            if cmd[-1] == "build":
+                builds.append(cwd)
+                (pathlib.Path(cwd) / ".next").mkdir(exist_ok=True); (pathlib.Path(cwd) / ".next/BUILD_ID").write_text("x")
+            return Mock(returncode=0, stdout="", stderr="")
+        with patch.dict(os.environ, {"XDG_CACHE_HOME": str(d / "cache")}), \
+                patch.object(c, "_bun", return_value="/usr/local/bin/bun"), \
+                patch.object(c.subprocess, "run", side_effect=fake_run):
+            got = {}
+            for i in range(4):
+                got[i] = c._built(repo(i)); _t.sleep(0.02)
+            self.assertEqual(len(builds), 4)
+            self.assertEqual(c._built(repo(0)), got[0])           # a hit: no build, and 0 is now the most recent
+            self.assertEqual(len(builds), 4)
+            _t.sleep(0.02)
+            c._built(repo(4))                                     # a fifth tree: the least recently used (1) goes
+            self.assertEqual(len(builds), 5)
+            kept = sorted(p.name for p in (d / "cache" / "giga-web").iterdir())
+            self.assertEqual(len(kept), c.WEB_BUILDS_KEPT)
+            self.assertFalse(got[1].exists())
+            for i in (0, 2, 3):
+                self.assertTrue((got[i] / ".next/BUILD_ID").exists(), i)
+
     def test_a_build_that_works_is_not_retried_or_noted(self):
         res, cmds, notes, cache = self.build_in_cache([None])
         self.assertEqual(cmds, ["--frozen-lockfile", "build"])

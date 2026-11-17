@@ -18,6 +18,7 @@ import ContactForm from './contact-form';
 export const metadata = {
   title: 'Contact',   // layout.tsx template: "Contact — Platinum"
   description: 'Book a 20-minute call with the Platinum team, email us, or send a note.',
+  alternates: { canonical: '/contact' },
 };
 
 export default async function ContactPage() {

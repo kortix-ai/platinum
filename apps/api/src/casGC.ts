@@ -61,6 +61,7 @@ import { myDatacenters } from './regions';
 import { classifyCacheNodeSamples } from './cacheNodeInsight';
 import { publishCacheLiveset } from './cacheLiveset';
 import { s3Cfg, makeClient, type S3Cfg } from './s3';
+import { sameLastModified } from './lastModified';
 import { templateHotHours } from './templateHot';
 import {
   SWEEP_REPORT_KEY, keyspaceSpan, medianCopyMs, newCopyThrottle, nextCopyThrottle, nextSweepReport,
@@ -1513,8 +1514,8 @@ export class ShaPrefixSet {
  * LIST and HEAD are compared against each other, so the parse has to be the
  * same on both: `lastModified` arrives as a Date from one and an RFC-1123
  * string from the other depending on the client, and `new Date(...)` folds
- * both. Second-resolution on the wire is fine — this asks "did it change?",
- * never "by how much?".
+ * both. The wire precision may differ between them (milliseconds listed,
+ * whole seconds on HEAD), so callers compare with sameLastModified, never ===.
  */
 export async function statMtimeMs(client: any, key: string): Promise<number | null> {
   const st = await client.file(key).stat().catch(() => null);
@@ -1618,7 +1619,7 @@ export async function quarantineChunk(
           console.warn(`[cas-gc-s3] ${key}: source stat failed before delete — not deleting`);
           return false;
         }
-        if (now !== classifiedMtimeMs) {
+        if (!sameLastModified(now, classifiedMtimeMs)) {
           console.warn(`[cas-gc-s3] ${key}: touched since classification (${
             new Date(classifiedMtimeMs).toISOString()} -> ${new Date(now).toISOString()}) — not deleting`);
           // Keep the trash copy even when THIS call made it. A stale run can
@@ -1683,7 +1684,7 @@ export async function quarantineChunkCopyOnly(
       meter?.copyMs.push(performance.now() - copyT0);
       if (classifiedMtimeMs != null) {
         const now = await statMtimeMs(client, key);
-        if (now === null || now !== classifiedMtimeMs) return false; // touched since classification
+        if (now === null || !sameLastModified(now, classifiedMtimeMs)) return false; // touched since classification
       }
       if (allowDelete?.()) return false;
       return true;

@@ -29,5 +29,15 @@ export default defineConfig({
     // become Tabs; **Lead-in:** blockquotes become Callouts. Keeps the source
     // markdown portable (still renders fine as raw .md on the control plane).
     remarkPlugins: [remarkMdxMermaid, remarkCodeTabs, remarkCallouts, remarkMdLinks, remarkExpandableTables],
+    // GitHub's "-default" themes, not Fumadocs' default github-light/github-dark. The old pair fails WCAG AA on
+    // the docs code blocks: dark comments #6a737d on #0e0e11 are 4.0:1, light keywords #d73a49 on #fcfcfd are
+    // 4.46:1, and there is a comment or a keyword in nearly every block. The -default pair is GitHub's AA
+    // rework of the same palette, tuned for pure white: its comment grey #6e7781 is still 4.43:1 on our
+    // #fcfcfd paper, so it becomes GitHub's current muted grey #656d76 (5.1:1). Merged over Fumadocs' defaults
+    // (transformers, defaultColor: false stay). test/docs-contrast.test.ts holds every token colour at 4.5:1.
+    rehypeCodeOptions: {
+      themes: { light: 'github-light-default', dark: 'github-dark-default' },
+      colorReplacements: { 'github-light-default': { '#6e7781': '#656d76' } },
+    },
   },
 });

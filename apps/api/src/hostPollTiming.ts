@@ -20,3 +20,15 @@ export function pollTimingLine(hostId: string, rows: any[], p: PollPhases, jsonM
     `env=${r(p.env)} json=${r(jsonMs)} bytes=${bytes} ops=${[...ops].map(([k, v]) => `${k}:${v}`).join(',')} ` +
     `sbx=${rows.map((x) => x?.sandbox_id ?? '-').join(',')}`;
 }
+
+// A poll that handed out only background volume work (volume.sync, volume.gateway.merge) and took
+// under POLL_QUIET_MS end to end is not printed: prod 2026-11-15, ~1,500 such lines an hour, every one
+// fast. A poll with any lifecycle op (create, start, stop, …), or a slow one, still prints: that is
+// what the create/start latency work reads.
+const BACKGROUND_OPS = new Set(['volume.sync', 'volume.gateway.merge']);
+export const POLL_QUIET_MS = 50;
+
+export function pollTimingWorthLogging(rows: any[], p: PollPhases, jsonMs: number): boolean {
+  if (rows.some((r) => !BACKGROUND_OPS.has(String(r?.op ?? '?').replace(/^sandbox\./, '')))) return true;
+  return p.claim + p.archive + p.env + jsonMs >= POLL_QUIET_MS;
+}

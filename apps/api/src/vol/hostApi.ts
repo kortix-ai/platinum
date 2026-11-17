@@ -26,6 +26,7 @@ import { clearSubCurrent, scheduleFolderSync, scheduleMountSync } from './driveS
 import { isReplicaId, NODE_SHARE_OPS, onNodeShareCommandComplete, releaseReplicasOf, replicaById } from './nodeReplicas';
 import { ChunkClaimBody, ChunkRefused, ChunkStoredBody, chunksStored, claimChunks, CLOSED_MOUNT_CATALOG_GRACE_MIN, hostConverting } from './chunks';
 import { withVolumeWriteSlot } from './writeSlots';
+import { recordFencedDrop } from './fencedDrops';
 import { withdrawHostLostWrites } from './hostLostWrites';
 import { volS3, commitDir, getObject, statObject } from './s3';
 
@@ -144,6 +145,8 @@ const ReportBody = z.object({
   // lost: the host restarted and dropped the mount's uncommitted data.
   // failed: the guest could not mount it (code says why, e.g. template_lacks_volume_support).
   state: z.enum(['mounted', 'unflushed', 'unmounted', 'lost', 'failed']), dirtyBytes: z.number().nonnegative().default(0),
+  // With code mount_fenced: the 1 MiB blocks dirtyBytes (what the fenced generation dropped) lie in.
+  droppedBlocks: z.number().int().nonnegative().optional(),
   lastCommitId: z.string().max(64).nullish(), lastCommitAt: z.string().max(64).nullish(), error: z.string().max(4000).nullish(),
   // What the device serves (sent with "mounted"). A memory resume reopens the
   // generation its snapshot recorded, not the one the start re-pointed.
@@ -1185,6 +1188,11 @@ export async function hostMountHead(hostId: string, mountId: string, q: { afterJ
 export async function hostReportMount(hostId: string, mountId: string, raw: unknown): Promise<HostReply> {
   try {
     const b = ReportBody.parse(raw);
+    // A fenced generation saying what it dropped (vol/fencedDrops.ts): kept
+    // for the volume's owner; the row belongs to the generation that took over.
+    if (b.code === 'mount_fenced') {
+      return (await recordFencedDrop(hostId, mountId, b)) ? ok({}) : deny('this host did not hold that mount generation');
+    }
     if (isReplicaId(mountId)) return await replicaReportMount(hostId, mountId, b);
     const found = await reportMount(hostId, mountId, b);
     if (found) return ok({});

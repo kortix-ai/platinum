@@ -89,6 +89,13 @@
 //                         template by NAME, never a tpl_ id.
 // start_mounts            resident memory resume with two parked held optional
 //                         folder drives, as on stopped Kortix boxes.
+// create_wait, create_named_wait, create_named_idem_mounts_wait
+//                         the same creates with ?wait_for_state=running, the SDK
+//                         and CLI default (sdk-py create, `pt sandbox create`).
+//                         The host is slow, as for start: the count is round trips
+//                         to the spawn commit + round trips after the host's report.
+//                         2026-11-15: all 1,583 prod creates in 6 h used a template
+//                         with a region and no GPU, so those branches stay uncounted.
 // Legacy unnamed / explicit-id creates and unmounted starts remain controls.
 // A request that fails any check fails the run (exit 1): fewer round trips from
 // a request that stopped doing its work are not an improvement.
@@ -564,6 +571,22 @@ async function slowHostCompletes(t: Trace, sandboxId: string): Promise<void> {
     if (cmd) break;
     await Bun.sleep(1);
   }
+  await reportWhenParked(t, sandboxId);
+}
+
+/** The same for a waited create, whose sandbox id exists only once the request made it:
+ *  the org's pending sandbox.create names it. */
+async function slowHostCompletesCreate(t: Trace, orgId: string): Promise<void> {
+  let sandboxId = '';
+  while (!t.ended && !sandboxId) {
+    const [cmd] = await pg`SELECT hc.sandbox_id FROM host_commands hc JOIN sandboxes s ON s.id = hc.sandbox_id
+      WHERE s.org_id = ${orgId} AND hc.op = 'sandbox.create' AND hc.status = 'pending' LIMIT 1` as any[];
+    if (cmd) sandboxId = cmd.sandbox_id; else await Bun.sleep(1);
+  }
+  if (sandboxId) await reportWhenParked(t, sandboxId);
+}
+
+async function reportWhenParked(t: Trace, sandboxId: string): Promise<void> {
   while (!t.ended && (t.inflight > 0 || performance.now() - t.lastActivity < 3 * LATENCY_MS)) await Bun.sleep(2);
   if (t.ended) return;
   const visible = t.visibility();
@@ -705,19 +728,25 @@ async function deleteOnce(label: string, t: Tenant, id: string): Promise<Result>
   return r;
 }
 
+// A waited create: the fake host reported it during the request, so the request
+// answered 201 with the box running and its one command is done.
+const WAITED = '?wait_for_state=running&wait_timeout_ms=10000';
+const waitedRunning = (r: Result, cmds: any[]) =>
+  r.status === 201 && r.body?.state === 'running' && cmds.length === 1 && cmds[0].status === 'done';
+
 // Legacy unnamed creates remain controls. Nov 7 traffic is named: VULCAN
 // unkeyed, Kortix keyed AND named (almost always mounted).
-async function createOnce(label: string, t: Tenant, idem = false, named = false): Promise<Result> {
+async function createOnce(label: string, t: Tenant, idem = false, named = false, wait = false): Promise<Result> {
   await resetHost();
   const key = idem ? `cprt-${label}-${++seq}` : undefined;
   const name = named ? `cprt-named-${RUN}-${++seq}` : undefined;
-  const r = await traced(label, () => api.request('/v1/sandboxes', {
+  const r = await traced(label, () => api.request(`/v1/sandboxes${wait ? WAITED : ''}`, {
     method: 'POST', headers: { ...headers(t), ...(key ? { 'idempotency-key': key } : {}) },
     body: JSON.stringify({ template: named ? TPL_NAME : TPL, name, cpu: 1, ram_mb: 512, disk_gb: 2 }),
-  }));
+  }), wait ? (trace) => slowHostCompletesCreate(trace, t.orgId) : undefined);
   const id = r.body?.id;
   const cmds = id ? await pg`SELECT op, status, host_id FROM host_commands WHERE sandbox_id = ${id}` as any[] : [];
-  const ran = id ? await hostCompletes(id) : false;
+  const ran = id ? (wait ? waitedRunning(r, cmds) : await hostCompletes(id)) : false;
   const [row] = id ? await pg`SELECT state FROM sandboxes WHERE id = ${id}` as any[] : [];
   await flushAudit();
   const [aud] = await pg`SELECT count(*)::int AS n FROM audit_events WHERE org_id = ${t.orgId} AND action = 'sandbox.create' AND resource_id = ${id ?? ''}` as any[];
@@ -769,24 +798,24 @@ async function createMountsOnce(label: string, t: Tenant, opt = false): Promise<
 // create_mounts_subpath: Kortix's own shape. One drive mounted twice, at
 // /drives/company (Company) and /drives/me (Users/<name>), both optional node
 // shares like create_mounts_opt, with an Idempotency-Key.
-async function createSubpathMountsOnce(label: string, t: Tenant, named = false): Promise<Result> {
+async function createSubpathMountsOnce(label: string, t: Tenant, named = false, wait = false): Promise<Result> {
   await resetHost();
   const drive = await subpathVolume(t);
   const extra = { share: 'node', required: false };
   const calls0 = gatewayCalls.length;
   const key = `cprt-${label}-${++seq}`;
   const name = named ? `cprt-named-mount-${RUN}-${++seq}` : undefined;
-  const r = await traced(label, () => api.request('/v1/sandboxes', {
+  const r = await traced(label, () => api.request(`/v1/sandboxes${wait ? WAITED : ''}`, {
     method: 'POST', headers: { ...headers(t), 'idempotency-key': key },
     body: JSON.stringify({ template: named ? TPL_NAME : TPL, name, cpu: 1, ram_mb: 512, disk_gb: 2, volumes: {
       '/drives/company': { volume: drive, subdir: `/${SUBPATHS[0]}`, ...extra },
       '/drives/me': { volume: drive, subdir: `/${SUBPATHS[1]}`, ...extra },
     } }),
-  }));
+  }), wait ? (trace) => slowHostCompletesCreate(trace, t.orgId) : undefined);
   const id = r.body?.id;
-  const cmds = id ? await pg`SELECT op, payload FROM host_commands WHERE sandbox_id = ${id}` as any[] : [];
+  const cmds = id ? await pg`SELECT op, status, payload FROM host_commands WHERE sandbox_id = ${id}` as any[] : [];
   const rows = id ? await pg`SELECT sub_path, host_id, mounted_commit_id, required, share_requested, share_effective, share_fallback_reason FROM volume_mounts WHERE sandbox_id = ${id} AND unmounted_at IS NULL ORDER BY sub_path` as any[] : [];
-  const ran = id ? await hostCompletes(id) : false;
+  const ran = id ? (wait ? waitedRunning(r, cmds) : await hostCompletes(id)) : false;
   const [row] = id ? await pg`SELECT state FROM sandboxes WHERE id = ${id}` as any[] : [];
   const problems: string[] = [];
   if (r.status !== 201) problems.push(`HTTP ${r.status} ${JSON.stringify(r.body)}`);
@@ -833,10 +862,14 @@ async function stoppedMountedSandbox(t: Tenant): Promise<string> {
 }
 
 const KINDS = ['start', 'get', 'list', 'delete', 'create', 'create_idem', 'create_mounts', 'create_mounts_opt', 'create_mounts_subpath',
-  'create_named', 'create_named_idem', 'create_named_idem_mounts', 'start_mounts'] as const;
+  'create_named', 'create_named_idem', 'create_named_idem_mounts', 'start_mounts',
+  'create_wait', 'create_named_wait', 'create_named_idem_mounts_wait'] as const;
 type Kind = typeof KINDS[number];
 const once = (kind: Kind, label: string, t: Tenant, sbx: string) =>
   kind === 'start_mounts' ? startOnce(label, t, sbx, true)
+    : kind === 'create_wait' ? createOnce(label, t, false, false, true)
+    : kind === 'create_named_wait' ? createOnce(label, t, false, true, true)
+    : kind === 'create_named_idem_mounts_wait' ? createSubpathMountsOnce(label, t, true, true)
     : kind === 'create_named' ? createOnce(label, t, false, true)
     : kind === 'create_named_idem' ? createOnce(label, t, true, true)
     : kind === 'create_named_idem_mounts' ? createSubpathMountsOnce(label, t, true)

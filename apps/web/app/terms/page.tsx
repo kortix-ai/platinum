@@ -2,7 +2,7 @@ import type { Metadata } from 'next';
 import { LegalShell } from '../_legal/legal-shell';
 
 export const metadata: Metadata = {
-  title: 'Terms of Service — Platinum',
+  title: 'Terms of Service',   // layout.tsx template: "Terms of Service — Platinum"
   description: 'The terms that govern your use of the Platinum sandbox platform.',
   alternates: { canonical: '/terms' },
 };
