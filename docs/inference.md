@@ -210,7 +210,7 @@ The dashboard **Inference** tab shows the same usage for 24 h, 7 d and 30 d, the
 
 ## Errors
 
-Errors use the OpenAI shape: `{"error": {"message", "type", "code"}}`.
+Errors from a model request use the OpenAI shape: `{"error": {"message", "type", "code"}}`. A request refused before it reaches a model gets `{"error": "<message>", "code": "<code>"}` instead: `401` (missing or invalid key), `403` for a key without the `inference` scope, and `402`.
 
 | Status | Meaning | What to do |
 |---|---|---|

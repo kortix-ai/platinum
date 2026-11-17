@@ -128,7 +128,7 @@ await client.request("POST", "/v1/billing/auto-topup", {
 ```
 
 ```python
-client.request("POST", "/v1/billing/auto-topup", {"enabled": True, "threshold_usd": 10, "target_usd": 50})
+client.request("POST", "/v1/billing/auto-topup", json={"enabled": True, "threshold_usd": 10, "target_usd": 50})
 ```
 
 ```bash
@@ -236,7 +236,7 @@ await client.request("PUT", "/v1/billing/limits", {
 ```
 
 ```python
-client.request("PUT", "/v1/billing/limits", {"usage_limit_usd": 200, "usage_alert_usd": 150})
+client.request("PUT", "/v1/billing/limits", json={"usage_limit_usd": 200, "usage_alert_usd": 150})
 ```
 
 ```bash
@@ -257,7 +257,7 @@ await client.request("PUT", `/v1/billing/user-limits/${userId}`, { limit_usd: 50
 ```
 
 ```python
-client.request("PUT", f"/v1/billing/user-limits/{user_id}", {"limit_usd": 50})
+client.request("PUT", f"/v1/billing/user-limits/{user_id}", json={"limit_usd": 50})
 ```
 
 ```bash

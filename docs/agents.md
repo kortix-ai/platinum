@@ -58,14 +58,14 @@ The client starts `pt mcp start` from this entry. The server reads your keychain
 
 ### Tools and permissions
 
-Tools register in four groups. The server never registers a tool outside the granted set, so the model never sees it. A fresh setup grants `read,exec,write` (11 tools).
+Tools register in four groups. The server never registers a tool outside the granted set, so the model never sees it. A fresh setup grants `read,exec,write` (23 tools).
 
 | Group | Default grant | Tools |
 |---|---|---|
-| **read** | yes | list sandboxes and templates; read, list, search, and stat files |
+| **read** | yes | list sandboxes, templates, volumes, and secrets; read, list, search, and stat files; read volume files and history |
 | **exec** | yes | `run_command` (shell) and `run_code` (python / node / bash / sh) |
-| **write** | yes | write files, make directories, delete paths |
-| **manage** | no | create and delete sandboxes, expose ports, set egress policy |
+| **write** | yes | write files, make directories, delete paths; write, move, and remove volume files; commit and pull a mounted volume |
+| **manage** | no | create and delete sandboxes, expose ports, set egress policy; create, delete, fork, and restore volumes; bind, unbind, and delete secrets |
 
 Tune the grant on the `pt mcp start` line:
 
@@ -75,7 +75,7 @@ Tune the grant on the `pt mcp start` line:
 
 `sandbox_id` is optional on every file and exec tool. Omit it, and the server reuses or creates a small default sandbox. A read never creates one. Every result names the sandbox it ran on.
 
-The default `pt-base` template contains only busybox: no Python, Node, or git. For `run_code`, use `template_list` and `sandbox_create` to select a template with a runtime. See [Sandboxes](sandboxes.md), [Exec](exec.md), [Filesystem](filesystem.md), and [Networking](networking.md) for what each tool does.
+The default `pt-base` template has Python 3.12, but no Node or git. For `run_code` in another language, use `template_list` and `sandbox_create` to select a template with that runtime. See [Sandboxes](sandboxes.md), [Exec](exec.md), [Filesystem](filesystem.md), and [Networking](networking.md) for what each tool does.
 
 ## Install the agent skill
 
