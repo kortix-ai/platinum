@@ -2416,27 +2416,8 @@ export const VOL_TIER_DEFAULTS: Record<string, VolDefaults> = {
   // what an org can actually consume is bounded by stored bytes and mounts.
   ultra:      { volMaxCount: 0,  volMaxGiB: 100, volCommitsPerMinute: 600, volMaxMountsPerSandbox: 8, volMaxStoredGiB: 51200 },
 };
-/**
- * The size classes an empty image exists for. volMaxGiB always resolves to one
- * of them. No tier defaults past 100: 250, 500 and 1024 are for per-org
- * overrides. An empty image stores only its ext4 metadata, so a bigger class
- * stores no more bytes when forked or held. Building the 1024 GiB one stores
- * 537 of its 1,048,576 blocks, but its scratch file briefly takes about 18 GiB
- * on the gateway host (mke2fs zero-ranges the inode tables under
- * lazy_itable_init=0), and a mount of it keeps a fully allocated dirty bitmap
- * of about 65 MiB per epoch on its host. It does hold more files: one inode per
- * 16 KiB (pt-volfs mkfs), so 16M at 250, 32M at 500 and 64M at 1024 against
- * 6.5M at 100. The ratio is the same in every class because a fork grown into
- * one (resize2fs) keeps its source's ratio anyway. A save indexes the whole
- * tree in one walk held to the host's walk budget (volimg walkcap.go, about
- * 8M paths of 136 bytes at its floor), so a tree past that stops saving
- * whatever its class.
- */
-export const VOL_SIZE_CLASSES_GIB = [10, 50, 100, 250, 500, 1024] as const;
-/** The largest per-volume size an org override may ask for. */
-export const VOL_MAX_SIZE_CLASS_GIB = VOL_SIZE_CLASSES_GIB[VOL_SIZE_CLASSES_GIB.length - 1];
-/** The largest per-volume size a tier gives by default. */
-const VOL_TIER_MAX_GIB = Math.max(...Object.values(VOL_TIER_DEFAULTS).map((d) => d.volMaxGiB));
+/** The size classes an empty image exists for. volMaxGiB always resolves to one of them. */
+export const VOL_SIZE_CLASSES_GIB = [10, 50, 100] as const;
 /** Volume limit fields an org override may carry. */
 export const VOL_LIMIT_FIELDS = ['volMaxCount', 'volMaxGiB', 'volCommitsPerMinute', 'volMaxMountsPerSandbox', 'volMaxStoredGiB', 'volSubPathMaxGiB'] as const;
 
@@ -2453,7 +2434,7 @@ function resolveVolLimits(tierName: string, explicit: Record<string, unknown>): 
   const pick = (k: keyof VolDefaults, zeroOk = false): number | undefined =>
     num(explicit[k], zeroOk) ?? num(tier[k], zeroOk) ?? def[k];
   const gib = pick('volMaxGiB')!;
-  const sizeClass = VOL_SIZE_CLASSES_GIB.find((c) => c >= gib) ?? VOL_MAX_SIZE_CLASS_GIB;
+  const sizeClass = VOL_SIZE_CLASSES_GIB.find((c) => c >= gib) ?? VOL_SIZE_CLASSES_GIB[VOL_SIZE_CLASSES_GIB.length - 1];
   const count = Math.floor(pick('volMaxCount', true)!);
   let stored = pick('volMaxStoredGiB', true);
   if (stored === undefined) {
@@ -2682,13 +2663,6 @@ export async function patchOrgOverride(
   }
   const unlimited = unlimitedPoolWriteError('set', set);
   if (unlimited) throw new Error(unlimited);
-  // volLimits caps a bigger value at the largest class without a word, so the
-  // operator would see their number stored and get less. Refused on this write
-  // path only: the stored-map validator stays lenient (a failure there drops
-  // every org's overrides, see validateOrgOverrides).
-  if (typeof set.volMaxGiB === 'number' && set.volMaxGiB > VOL_MAX_SIZE_CLASS_GIB) {
-    throw new Error(`set.volMaxGiB must be at most ${VOL_MAX_SIZE_CLASS_GIB} (size classes ${VOL_SIZE_CLASSES_GIB.join(', ')} GiB), got ${set.volMaxGiB}`);
-  }
 
   // app_config is a GLOBAL table. This was the fourth writer of it still on the
   // regional client, and the only one a test caught rather than a reader: from a
@@ -2713,15 +2687,6 @@ export async function patchOrgOverride(
     const old = { ...(next[orgId] ?? {}) };
     const entry = { ...old, ...set };
     for (const field of unset) delete entry[field];
-    // Past the tier sizes the derived stored budget (count x class x factor)
-    // grows with the class: 25 volumes at 1024 GiB derive 100 TiB. An override
-    // that raises the size names its stored budget (0 = unlimited) itself.
-    // Judged only when the patch touches either field, so an unrelated patch
-    // is never held up by an entry written before this rule.
-    if ((fields.includes('volMaxGiB') || fields.includes('volMaxStoredGiB'))
-      && Number(entry.volMaxGiB) > VOL_TIER_MAX_GIB && (entry.volMaxStoredGiB ?? '') === '') {
-      throw new Error(`volMaxGiB above ${VOL_TIER_MAX_GIB} needs an explicit volMaxStoredGiB on the same override (0 = unlimited)`);
-    }
     if (Object.keys(entry).length) next[orgId] = entry;
     else delete next[orgId];
     const why = configValidationError(REGISTRY[K.ORG_OVERRIDES], next);

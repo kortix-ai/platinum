@@ -12,7 +12,7 @@ import { newCommitId, normalizeVolPath, apiPath } from './paths';
 import { beginIntent, commitById, finishIntent, indexPending, mergeJobState, refOf, submitCommit, VolConflict, type CommitRecord, type VolumeRecord } from './commits';
 import { gatewayCall, ensureGateway, pickGatewayHost, refQuery, GatewayError } from './gateway';
 import { assertStoredBudget, reserveStoredBytes, splitOverwritten, type Author } from './service';
-import { limitRefusal, SINGLE_PUT_MAX_BYTES, volumeSizeCap } from './limits';
+import { limitRefusal, volumeSizeCap } from './limits';
 import { headKey, waitUntil } from './events';
 import type { CommitRef } from './format';
 import { assertNotLostFound, boolField, parseModeValue, parseMtimeValue } from './validate';
@@ -287,16 +287,14 @@ const stillChanging = (body: ReadableStream<Uint8Array> | Uint8Array) => body in
 
 /**
  * What a write reserves against the stored-bytes budget: its length, or for
- * a streamed body of unknown length the most one file write can add: the
- * single-PUT cap, which the gateway enforces too (volgw MaxWriteBytes), or the
- * volume's size when smaller. Reserving 0 for an unknown length let any stream
- * through a full budget; reserving the volume's size held a whole 1 TiB of an
- * org's budget for one small file.
+ * a streamed body of unknown length the most one file write can add (the
+ * volume's size cap). Reserving 0 for an unknown length let any stream
+ * through a full budget.
  */
 export function writeReservation(vol: Pick<VolumeRecord, 'maxBytes' | 'sizeGb'>, body: ReadableStream<Uint8Array> | Uint8Array, contentLength?: number): number {
   if (contentLength !== undefined && Number.isFinite(contentLength) && contentLength >= 0) return contentLength;
   if (body instanceof Uint8Array) return body.byteLength;
-  return Math.min(SINGLE_PUT_MAX_BYTES, volumeSizeCap(vol));
+  return Number(vol.maxBytes ?? Number(vol.sizeGb) * 1024 ** 3);
 }
 
 export type MutateOp =

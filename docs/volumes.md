@@ -516,8 +516,6 @@ They are not a live shared folder:
 | Private volume mounts per sandbox (each is a disk in the VM; share `node` mounts do not count) | 8 | 8 | 8 |
 | Volume mounts per sandbox, any share | 64 | 64 | 64 |
 
-An organization's volume size can be raised past its tier to 250 GiB, 500 GiB or 1 TiB (1024 GiB) on request; `max_bytes_per_volume` in `client.volumes.limits()` is the size a new volume gets.
-
 | Other limits | Value |
 |---|---|
 | A folder a `subdir` mount serves: what the file API may put into it (`sub_path_max_bytes`, read it from `client.volumes.limits()`). A folder past this still mounts: only further file-API writes into it are refused | set per organization |
