@@ -1326,6 +1326,58 @@ def live_convert_finish(ctx):
             vols.cleanup()
 
 
+@check("volume.deep.mount_waits_for_a_deleted_writer", "volume", kind="correctness", cost="heavy", needs=("fleet",))
+def mount_waits_for_a_deleted_writer(ctx):
+    """A writer leaves without committing: A writes 8 MiB to its read/write mount and is deleted at
+    once, beside a read-only reader R. A mount made right after the delete returns (B) waits for A's
+    final save, or is refused 409 volume_flushing and retried, and then reads A's bytes: a new
+    mount never opens at the head from before a departing writer's last data. The check reads the
+    volume's writers only (departingWriterCases / departingWriterScale int tests); this is what a
+    caller sees."""
+    tid, tpl = shared_template(ctx)
+    with _VOL:
+        vols = Vols(ctx)
+        try:
+            v, _ = vols.make("departing")
+            _mount_waits_for_deleted_writer(ctx, v, tpl)
+        finally:
+            vols.cleanup()
+
+
+def _mount_waits_for_deleted_writer(ctx, v, tpl):
+    must_put(ctx, v, "/seed.txt", b"seed")
+    r, _ = ctx.create(template=tpl, volumes={"/data": {"volume": v, "read_only": True}})
+    wait_mounted(ctx, r, mount_of(ctx, r, "/data")["id"])
+    a, _ = ctx.create(template=tpl, volumes={"/data": {"volume": v}})
+    wait_mounted(ctx, a, mount_of(ctx, a, "/data")["id"])
+    want = ctx.exec(a, "head -c 8M /dev/urandom > /data/last.bin && sha256sum /data/last.bin | cut -d' ' -f1")[0].strip()
+    t0 = clock()
+    if ctx.delete(a) not in (200, 202, 204):
+        raise Fail("delete of the writer did not answer")
+    end, refused, b = time.time() + 120, 0, None
+    while b is None:
+        code, body, _ = ctx.req("POST", "/v1/sandboxes", ctx.create_body(template=tpl, volumes={"/data": {"volume": v}}),
+                                timeout=180, retry_503=False)
+        if code in (200, 201, 202) and isinstance(body, dict) and body.get("id"):
+            ctx.adopt(body["id"])
+            b = body["id"]
+        elif code == 409 and isinstance(body, dict) and body.get("code") == "volume_flushing":
+            refused += 1
+            if time.time() > end:
+                raise Fail(f"a mount was refused volume_flushing for 120 s after the writer's delete: {str(body)[:160]}")
+            time.sleep(float(body.get("retry_after") or 5))
+        else:
+            raise Fail(f"a mount after the writer's delete -> {code}: {str(body)[:200]}")
+    if code == 202 or body.get("wait_timed_out"):
+        ctx.wait_state(b, {"running"}, timeout=180)
+    wait_mounted(ctx, b, mount_of(ctx, b, "/data")["id"])
+    ctx.time("mount_after_writer_delete", (clock() - t0) * 1000)
+    ctx.metric("volume_flushing_refusals", refused)
+    got = gsha(ctx, b, "/data/last.bin")
+    if got != want:
+        raise Fail(f"the mount made after the writer's delete does not hold its last write (sha {got}, wanted {want})")
+
+
 @check("volume.deep.root_disk_restart_keeps_files_with_no_hold", "volume", cost="heavy", needs=("fleet",))
 def root_disk_restart_no_hold(ctx):
     """A sandbox whose root disk is a volume is stopped and started: files written before the stop
@@ -1567,53 +1619,39 @@ def root_volume_goes_with_its_sandbox(ctx):
     ctx.metric("root_volume_reaped_s", round(time.time() - t0, 1))
 
 
-@check("volume.deep.mount_waits_for_a_deleted_writer", "volume", kind="correctness", cost="heavy", needs=("fleet",))
-def mount_waits_for_a_deleted_writer(ctx):
-    """A writer leaves without committing: A writes 8 MiB to its read/write mount and is deleted at
-    once, beside a read-only reader R. A mount made right after the delete returns (B) waits for A's
-    final save, or is refused 409 volume_flushing and retried, and then reads A's bytes: a new
-    mount never opens at the head from before a departing writer's last data. The check reads the
-    volume's writers only (departingWriterCases / departingWriterScale int tests); this is what a
-    caller sees."""
+@check("volume.deep.head_move_syncs_every_mount", "volume", kind="correctness", cost="heavy", needs=("fleet",))
+def head_move_syncs_every_mount(ctx):
+    """A drive volume mounted read/write in several sandboxes: a file written through the files API
+    (a head move, with no writer mount of its own) shows in every mount on its own, with no pull,
+    within 90 s. The head move's volume.sync commands go in one statement for all of them
+    (vol/driveSync.ts queueSyncs); the statement count is asserted by driveSyncBatched.int.test.ts,
+    this is what a caller sees."""
     tid, tpl = shared_template(ctx)
     with _VOL:
         vols = Vols(ctx)
         try:
-            v, _ = vols.make("departing")
-            _mount_waits_for_deleted_writer(ctx, v, tpl)
+            v, _ = vols.make("headsync", sync_mode="drive")
+            boxes = []
+            for _ in range(4):
+                sid, _ = ctx.create(template=tpl, volumes={"/data": {"volume": v}})
+                m = mount_of(ctx, sid, "/data")
+                if not m:
+                    raise Fail(f"no /data mount on {sid}")
+                wait_mounted(ctx, sid, m["id"])
+                boxes.append(sid)
+            token = uuid.uuid4().hex.encode()
+            t0 = clock()
+            must_put(ctx, v, "/headsync.txt", token)
+            waiting = set(boxes)
+            while waiting:
+                for sid in list(waiting):
+                    out, rc, _ = ctx.exec(sid, "cat /data/headsync.txt 2>/dev/null", check_rc=False)
+                    if rc == 0 and out.strip().encode() == token:
+                        waiting.discard(sid)
+                if waiting and clock() - t0 > 90:
+                    raise Fail(f"{len(waiting)} of {len(boxes)} mounts never showed the head's new file in 90 s: {sorted(waiting)}")
+                if waiting:
+                    time.sleep(1)
+            ctx.metric("head_move_last_mount_s", round(clock() - t0, 1))
         finally:
             vols.cleanup()
-
-
-def _mount_waits_for_deleted_writer(ctx, v, tpl):
-    must_put(ctx, v, "/seed.txt", b"seed")
-    r, _ = ctx.create(template=tpl, volumes={"/data": {"volume": v, "read_only": True}})
-    wait_mounted(ctx, r, mount_of(ctx, r, "/data")["id"])
-    a, _ = ctx.create(template=tpl, volumes={"/data": {"volume": v}})
-    wait_mounted(ctx, a, mount_of(ctx, a, "/data")["id"])
-    want = ctx.exec(a, "head -c 8M /dev/urandom > /data/last.bin && sha256sum /data/last.bin | cut -d' ' -f1")[0].strip()
-    t0 = clock()
-    if ctx.delete(a) not in (200, 202, 204):
-        raise Fail("delete of the writer did not answer")
-    end, refused, b = time.time() + 120, 0, None
-    while b is None:
-        code, body, _ = ctx.req("POST", "/v1/sandboxes", ctx.create_body(template=tpl, volumes={"/data": {"volume": v}}),
-                                timeout=180, retry_503=False)
-        if code in (200, 201, 202) and isinstance(body, dict) and body.get("id"):
-            ctx.adopt(body["id"])
-            b = body["id"]
-        elif code == 409 and isinstance(body, dict) and body.get("code") == "volume_flushing":
-            refused += 1
-            if time.time() > end:
-                raise Fail(f"a mount was refused volume_flushing for 120 s after the writer's delete: {str(body)[:160]}")
-            time.sleep(float(body.get("retry_after") or 5))
-        else:
-            raise Fail(f"a mount after the writer's delete -> {code}: {str(body)[:200]}")
-    if code == 202 or body.get("wait_timed_out"):
-        ctx.wait_state(b, {"running"}, timeout=180)
-    wait_mounted(ctx, b, mount_of(ctx, b, "/data")["id"])
-    ctx.time("mount_after_writer_delete", (clock() - t0) * 1000)
-    ctx.metric("volume_flushing_refusals", refused)
-    got = gsha(ctx, b, "/data/last.bin")
-    if got != want:
-        raise Fail(f"the mount made after the writer's delete does not hold its last write (sha {got}, wanted {want})")

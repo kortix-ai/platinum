@@ -34,7 +34,8 @@ import { sql, type SQL } from 'drizzle-orm';
 import { db } from '../db/client';
 import { volumeMounts } from '../db/schema';
 import { subPathsOverlap } from './paths';
-import { enqueueHostCommand } from '../hostCommandPolicy';
+import { monotonicFactory } from 'ulid';
+import { policyFor } from '../hostCommandPolicy';
 import { wakeHost } from '../commandWake';
 import { volNodeShareXnode } from '../config';
 import { VOL_V_REPLICA_SYNC } from './meta';
@@ -82,18 +83,33 @@ async function enqueueStale(where: ReturnType<typeof sql>, replicaWhere: SQL | n
        ${inFlight}
      LIMIT 500
   `) as any[];
-  const woken = new Set<string>();
-  for (const r of rows) {
-    await enqueueHostCommand({ hostId: r.host_id, sandboxId: r.sandbox_id, op: 'volume.sync', payload: { sandboxId: r.sandbox_id, mountId: r.id } });
-    woken.add(r.host_id);
-  }
   const replicas = replicaWhere ? await staleReplicas(replicaWhere) : [];
-  for (const r of replicas) {
-    await enqueueHostCommand({ hostId: r.host_id, sandboxId: null, op: 'volume.sync', payload: { replicaId: r.id, mountId: r.id, epoch: Number(r.epoch) } });
-    woken.add(r.host_id);
-  }
-  for (const h of woken) wakeHost(h);
+  await queueSyncs([
+    ...rows.map((r) => ({ hostId: r.host_id as string, sandboxId: r.sandbox_id as string, payload: { sandboxId: r.sandbox_id, mountId: r.id } })),
+    ...replicas.map((r) => ({ hostId: r.host_id, sandboxId: null, payload: { replicaId: r.id, mountId: r.id, epoch: Number(r.epoch) } })),
+  ]);
   return rows.length + replicas.length;
+}
+
+const syncIds = monotonicFactory();
+
+/**
+ * One volume.sync per receiver, all in one INSERT, then each host woken once.
+ * The rows are what enqueueHostCommand writes for the op (volume.sync takes
+ * no egress replay, size budget or volume probe): a cmd_<ulid> id, in the
+ * receivers' order, pending, with the op's visibility timeout and attempts.
+ * One awaited insert per receiver was one round trip each, 100 in a row for
+ * a volume on 100 hosts.
+ */
+export async function queueSyncs(cmds: Array<{ hostId: string; sandboxId: string | null; payload: Record<string, unknown> }>): Promise<void> {
+  if (!cmds.length) return;
+  const policy = policyFor('volume.sync');
+  const recs = cmds.map((c) => ({ id: `cmd_${syncIds()}`, host_id: c.hostId, sandbox_id: c.sandboxId, payload: c.payload }));
+  await db.execute(sql`
+    INSERT INTO host_commands (id, host_id, sandbox_id, op, payload, status, visibility_timeout_s, max_attempts)
+    SELECT r.id, r.host_id, r.sandbox_id, 'volume.sync', r.payload, 'pending', ${policy.visibilityTimeoutS}::int, ${policy.maxAttempts}::int
+      FROM jsonb_to_recordset(${JSON.stringify(recs)}::jsonb) AS r(id text, host_id text, sandbox_id text, payload jsonb)`);
+  for (const h of new Set(cmds.map((c) => c.hostId))) wakeHost(h);
 }
 
 /**
