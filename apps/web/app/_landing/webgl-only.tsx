@@ -22,11 +22,15 @@ export function probeWebGL(doc: Pick<Document, 'createElement'>): boolean {
   }
 }
 
-let probed: boolean | undefined;
+// Keyed by the document, which is one per page: a module-level flag outlives the document it probed wherever
+// one module instance serves several documents, as in a test process that mounts each case in a fresh window.
+const probed = new WeakMap<Document, boolean>();
 
 /** probeWebGL(document), once per page. */
 export function canUseWebGL(): boolean {
-  return (probed ??= probeWebGL(document));
+  let ok = probed.get(document);
+  if (ok === undefined) probed.set(document, (ok = probeWebGL(document)));
+  return ok;
 }
 
 class CatchScene extends Component<{ fallback: ReactNode; children: ReactNode }, { failed: boolean }> {
