@@ -3,6 +3,7 @@
 package main
 
 import (
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
@@ -78,19 +79,28 @@ func residentOf(t *testing.T, dir string) float64 {
 
 func TestSyncWarmReadsAColdImageAndLeavesItResident(t *testing.T) {
 	dir, data := coldSparseImage(t)
-	read, before, skipped := warmStopSnapMemorySync("sbx_test", dir, 5*time.Second)
-	if skipped != "" {
-		t.Fatalf("warm skipped a cold image: %q", skipped)
-	}
-	if before > 0.2 {
-		t.Fatalf("resident before = %.2f, want a cold image", before)
-	}
-	if read != data {
-		t.Fatalf("read %d bytes, want exactly the %d data bytes (holes must not be read)", read, data)
-	}
-	if after := residentOf(t, dir); after < 0.9 {
-		t.Fatalf("resident after the warm = %.2f, want >= 0.9", after)
-	}
+	tries := 0
+	// What the warm reads is checked strictly on every try; the residency after
+	// it rides out reclaim on a busy runner (requireResident says how).
+	requireResident(t, func() (int64, string) {
+		if tries++; tries > 1 {
+			dropCache(t, filepath.Join(dir, "memory-ranges")) // cold again, as a stopped image is
+		}
+		read, before, skipped := warmStopSnapMemorySync("sbx_test", dir, 5*time.Second)
+		if skipped != "" {
+			t.Fatalf("warm skipped a cold image: %q", skipped)
+		}
+		if before > 0.2 {
+			t.Fatalf("resident before = %.2f, want a cold image", before)
+		}
+		if read != data {
+			t.Fatalf("read %d bytes, want exactly the %d data bytes (holes must not be read)", read, data)
+		}
+		if after := residentOf(t, dir); after < 0.9 {
+			return int64((1 - after) * float64(data)), fmt.Sprintf("resident after the warm = %.2f, want >= 0.9", after)
+		}
+		return 0, ""
+	})
 }
 
 func TestSyncWarmLeavesColdImageUnchangedWhenMemoryIsTight(t *testing.T) {
@@ -132,20 +142,19 @@ func TestSyncWarmLeavesAHotImageAlone(t *testing.T) {
 	// A busy machine's page cache can drop part of the image between the
 	// reads and the warm (CI 2026-11-15: resident 21% right after reading all
 	// of it). Then the image was never hot and the test has not started:
-	// populate again, at most three times. A warm that reads an image it
-	// measured hot fails at once.
-	for try := 1; ; try++ {
+	// populate again (requireResident: when reclaim accounts for the loss, at
+	// most three times). A warm that reads an image it measured hot fails at once.
+	requireResident(t, func() (int64, string) {
 		populate()
 		read, before, skipped := warmStopSnapMemorySync("sbx_test", dir, 5*time.Second)
-		if before < syncWarmHotFrac && try < 3 {
-			t.Logf("try %d: %.0f%% resident right after reading the image; populating again", try, 100*before)
-			continue
+		if before < syncWarmHotFrac {
+			return int64((1 - before) * float64(data)), fmt.Sprintf("%.0f%% resident right after reading the image", 100*before)
 		}
-		if skipped != "hot" || read != 0 || before < syncWarmHotFrac {
+		if skipped != "hot" || read != 0 {
 			t.Fatalf("hot image: read=%d skipped=%q (resident %.2f), want 0 and \"hot\"", read, skipped, before)
 		}
-		return
-	}
+		return 0, ""
+	})
 }
 
 func TestSyncWarmDisabledOrNoImageIsANoOp(t *testing.T) {
