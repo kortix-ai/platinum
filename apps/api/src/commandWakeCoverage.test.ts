@@ -109,7 +109,10 @@ describe('post-commit wake coverage', () => {
     expect(src.match(/^\s*wakeHost\(args\.hostId\);\s*$/gm) ?? []).toHaveLength(1);
     const fenced = src.slice(src.indexOf('insertStartIfClaim: async'));
     const beforeWake = fenced.slice(0, fenced.indexOf('wakeHost(args.hostId);'));
-    expect(beforeWake).toContain('await db.execute(sql`');
+    // SQL construction is shared with the post-COMMIT terminal tail now;
+    // publication still autocommits and completes before this bare wake.
+    expect(beforeWake).toContain('await db.execute(await publicationSQL(');
+    expect(beforeWake).toContain('try { rows = await publish(heldSnapshot); }');
     expect(beforeWake).not.toContain('tx.execute');
   });
 });

@@ -29,6 +29,7 @@ mock.module('./rootVolume', () => ({
 }));
 
 const { sandboxesRoute } = await import('../api/sandboxes');
+const { normalizeNetwork, ALL_TRAFFIC } = await import('../api/network');
 const { K, setConfig, resetConfig } = await import('../config');
 
 const pg = intPg();
@@ -66,6 +67,8 @@ async function mount(sandbox: string, v: { id: string; head: string }, path: str
 }
 
 const BOX_META = { 'pt.experience': 'box', 'pt.box': 'main', 'pt.home': 'home' };
+// Deny everything but one hostname: the policy as the create stores it.
+const POLICY = normalizeNetwork({ network: { deny_out: [ALL_TRAFFIC], allow_out: ['api.example.com'] } })!;
 
 /**
  * A stopped Platinum-Experience box: a root volume, a shared home (asked for
@@ -80,7 +83,7 @@ async function box() {
   await pg`UPDATE sandboxes SET metadata = ${pg.json({
     ...BOX_META,
     exposures: { '8080': { public: true, generation: 3 } },
-    network: { v: 2, default: 'deny', rules: [] },
+    network: { ...POLICY, applied_at: '2026-11-01T00:00:00.000Z' },
     agent: { version: 'x' },
     pool: true,
     forkedFrom: 'sbx_older',
@@ -110,7 +113,7 @@ beforeAll(async () => {
   ORG = await makeOrg(pg);
   HOST = await makeHost(pg, { state: 'ready' });
   await pg`UPDATE hosts SET cpu_total = 64, ram_total_mb = 131072, disk_total_gb = 2048, last_heartbeat = now(),
-                            metadata = ${pg.json({ cpu_used_pct: 1 })},
+                            metadata = ${pg.json({ cpu_used_pct: 1, netPolicyV: 2 })},
                             vol_v = 1, vol_config_fingerprint = ${FP}, internal_ip = '127.0.0.1', proxy_reachable = true
            WHERE id = ${HOST}`;
   TPL = await makeTemplate(pg);
@@ -170,14 +173,121 @@ for (const via of ['fork', 'clone'] as const) {
       expect(row.name).toBe(`box-${via}-copy`);
       expect(row.metadata).toMatchObject(BOX_META);
       expect(row.metadata[via === 'clone' ? 'clonedFrom' : 'forkedFrom']).toBe(R);
-      // The source's own control-plane state is not the copy's.
-      for (const k of ['exposures', 'network', 'agent', 'pool']) expect(row.metadata[k], k).toBeUndefined();
+      // The source's own control-plane state is not the copy's. (Its network
+      // policy is, applied by the create: see the test below.)
+      for (const k of ['exposures', 'agent', 'pool']) expect(row.metadata[k], k).toBeUndefined();
       if (via === 'clone') expect(row.metadata.forkedFrom).toBeUndefined();
     } finally {
       forkResult = null;
     }
   });
 }
+
+for (const via of ['fork', 'clone'] as const) {
+  dbTest(`a ${via} keeps the source's network policy, on its row and in what the host applies`, async () => {
+    // It used to come up with no policy at all: a copy of a deny-all box had
+    // open egress. The memory fork/clone always inherited it.
+    const { R } = await box();
+    const forkVol = await volume(true);
+    forkResult = { id: forkVol.id };
+    try {
+      auth = keyAuth(null);
+      const r = await fork(R, via);
+      expect(r.status, JSON.stringify(r.body)).toBe(201);
+      const [row] = await pg`SELECT metadata FROM sandboxes WHERE id = ${r.body.id}`;
+      const { applied_at: appliedAt, ...policy } = row.metadata.network ?? {};
+      expect(policy).toEqual(POLICY);
+      expect(appliedAt).not.toBe('2026-11-01T00:00:00.000Z');
+      // The boot the host runs carries it, so it is on the TAP before the VM starts.
+      const cmds = await pg`SELECT op, payload->'egress' AS egress FROM host_commands
+                             WHERE sandbox_id = ${r.body.id} AND payload ? 'egress'`;
+      expect(cmds.length, 'a host command with the policy').toBeGreaterThan(0);
+      for (const c of cmds) {
+        expect(c.egress, c.op).toMatchObject({ mode: 'deny', deny: [ALL_TRAFFIC], domains: ['api.example.com'], proxy: true });
+      }
+      // And the copy reports it as its own.
+      const view = await app.request(`/v1/sandboxes/${r.body.id}/network`);
+      expect(view.status).toBe(200);
+      const v = await view.json() as any;
+      expect(JSON.stringify(v)).toContain('api.example.com');
+    } finally {
+      forkResult = null;
+    }
+  });
+}
+
+dbTest("a copy starts without the source's restart, heal and heartbeat records", async () => {
+  const { R } = await box();
+  await pg`UPDATE sandboxes SET metadata = (metadata - 'network') || ${pg.json({
+    restart: { id: 'rst_src', reason: 'heal', phase: 'starting', requested_at: '2026-11-14T00:00:00.000Z', attempts: 1 },
+    heals: ['2026-11-14T00:00:00.000Z', '2026-11-14T01:00:00.000Z'],
+    healExhaustedAt: '2026-11-14T02:00:00.000Z',
+    res: { cpuUsageUsec: 123456789, memCurrentBytes: 1024, at: '2026-11-14T02:00:00.000Z' },
+  })}::jsonb WHERE id = ${R}`;
+  const forkVol = await volume(true);
+  forkResult = { id: forkVol.id };
+  try {
+    auth = keyAuth(null);
+    const r = await fork(R, 'fork');
+    expect(r.status, JSON.stringify(r.body)).toBe(201);
+    const [row] = await pg`SELECT metadata FROM sandboxes WHERE id = ${r.body.id}`;
+    expect(row.metadata).toMatchObject(BOX_META);
+    // A restart under way on the copy would be driven by the reconciler, and
+    // the source's spent heal budget would keep the copy from being healed.
+    for (const k of ['restart', 'heals', 'healExhaustedAt', 'res']) expect(row.metadata[k], k).toBeUndefined();
+    // A source with no policy still gives a copy with none.
+    expect(row.metadata.network).toBeUndefined();
+  } finally {
+    forkResult = null;
+  }
+});
+
+for (const via of ['fork', 'clone'] as const) {
+  dbTest(`a ${via} keeps the source's lifecycle timers and auto_resume`, async () => {
+    // It used to get the create's defaults (never stop, archive after 7 days,
+    // never delete, auto_resume on): a copy of a box that stops after 30 idle
+    // minutes ran and billed until someone deleted it.
+    const { R } = await box();
+    await pg`UPDATE sandboxes SET auto_stop_minutes = 30, auto_archive_days = 3, auto_delete_days = 9, auto_resume = false,
+                                  metadata = metadata || ${pg.json({ team: 'a' })}::jsonb
+             WHERE id = ${R}`;
+    const forkVol = await volume(true);
+    forkResult = { id: forkVol.id };
+    try {
+      auth = keyAuth(null);
+      const r = await fork(R, via);
+      expect(r.status, JSON.stringify(r.body)).toBe(201);
+      const [row] = await pg`SELECT auto_stop_minutes, auto_archive_days, auto_delete_days, auto_resume, metadata
+                               FROM sandboxes WHERE id = ${r.body.id}`;
+      const { metadata, ...lifecycle } = row;
+      expect(lifecycle).toEqual({ auto_stop_minutes: 30, auto_archive_days: 3, auto_delete_days: 9, auto_resume: false });
+      expect(metadata.team).toBe('a');
+      expect(metadata[via === 'clone' ? 'clonedFrom' : 'forkedFrom']).toBe(R);
+      // network: the copy now inherits the source's policy (tested below), so only exposures stays behind here.
+      expect(metadata.exposures).toBeUndefined();
+    } finally {
+      forkResult = null;
+    }
+  });
+}
+
+dbTest('a timer the create would refuse (written by a compat plane) is fitted, not a failed copy', async () => {
+  // setLifecycleTimers writes the columns directly: -1 there is "off" to the
+  // reconciler (it acts on > 0), and 400 days is past the create's 365.
+  const { R } = await box();
+  await pg`UPDATE sandboxes SET auto_stop_minutes = -1, auto_delete_days = 400 WHERE id = ${R}`;
+  const forkVol = await volume(true);
+  forkResult = { id: forkVol.id };
+  try {
+    auth = keyAuth(null);
+    const r = await fork(R, 'fork');
+    expect(r.status, JSON.stringify(r.body)).toBe(201);
+    const [row] = await pg`SELECT auto_stop_minutes, auto_delete_days FROM sandboxes WHERE id = ${r.body.id}`;
+    expect(row).toEqual({ auto_stop_minutes: 0, auto_delete_days: 365 });
+  } finally {
+    forkResult = null;
+  }
+});
 
 dbTest('a key that may fork but not mount volumes is refused, naming the mounts; volumes: {} forks without them', async () => {
   const { R } = await box();

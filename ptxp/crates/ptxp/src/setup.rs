@@ -724,6 +724,7 @@ pub fn releases() -> String {
 /// a per-org feature): the request carries the user's Platinum key.
 pub async fn fetch_release(ver: &str, target: &str, auth: Option<&ptxp_api::Secret>) -> anyhow::Result<Vec<u8>> {
     let base = release_base();
+    anyhow::ensure!(ptxp_api::util::bearer_url_ok(&base), "{base} is plain http: the release base must be https (your Platinum key rides on it, and the archive's sha256 comes from the same place)");
     let url = format!("{base}/ptxp-v{ver}/ptxp-{target}.tar.gz");
     let http = reqwest::Client::builder()
         .timeout(Duration::from_secs(300))

@@ -733,6 +733,15 @@ func acquireSingletonLock() {
 	log.Printf("[host-agent] singleton lock acquired (%s)", path)
 }
 
+// quietCmdReceipt are the ops whose "[host-agent] cmd … op=" receipt line is
+// not logged. A volume.gateway.merge is background work the gateway runs ~35
+// times a minute on a busy host, and its own [perf] volgw line already says what
+// it did: its receipt line was a quarter of a prod host's journal (2026-11-15,
+// .121: 1,059 of 4,478 lines in 30 min). Every other op keeps it, because the
+// latency attribution reads it (apps/api/src/hostPollTiming.ts, alert-cron's
+// stop hint).
+var quietCmdReceipt = map[string]bool{"volume.gateway.merge": true}
+
 func main() {
 	// The volume daemon is this binary run as a child of the agent; see
 	// vol_daemon.go. It must not take the agent's singleton lock.
@@ -2805,7 +2814,9 @@ func handle(ctx context.Context, c hostCommand) {
 	if c.SandboxID != nil {
 		sbxLabel = *c.SandboxID
 	}
-	log.Printf("[host-agent] cmd %s op=%s sbx=%s", c.ID, c.Op, sbxLabel)
+	if !quietCmdReceipt[c.Op] { // quietCmdReceipt says why
+		log.Printf("[host-agent] cmd %s op=%s sbx=%s", c.ID, c.Op, sbxLabel)
+	}
 	// A row the control plane addressed to ANOTHER host never runs here, and
 	// is not completed from here either (its completion is that host's to
 	// post). The claim only ever returns this host's rows (hostCommandClaim.ts:
@@ -2983,7 +2994,7 @@ func handle(ctx context.Context, c hostCommand) {
 		// exactly the rollout window where it would matter.
 		env := p.EnvVars
 		if cellRuntimeManagesStorage(p.Runtime) {
-			managed, err := prepareCellStorageFor(p.SandboxID, p.OrgID, p.Worker)
+			managed, err := prepareCellStorage(p.SandboxID, p.OrgID, p.Worker)
 			if err != nil {
 				errMsg = fmt.Sprintf("sandbox.create: cell storage unavailable: %v", err)
 				volAbandonBootPrepare(p.SandboxID)
@@ -4087,6 +4098,13 @@ func handle(ctx context.Context, c hostCommand) {
 		// This used to ALSO captureErr 'backup-fsck-rejected' here — two error
 		// events per refusal, and on 2026-08-21 the pair fired every reconciler
 		// cycle for one unfreezable guest until Better Stack called it a spike.
+		if errors.Is(ferr, errFsckTimedOut) {
+			// The check did not finish, so it is neither a refusal nor damage
+			// to repair at the next cold boot: this backup fails, the next
+			// one tries again.
+			errMsg = fmt.Sprintf("backup rootfs integrity check: %v", ferr)
+			break
+		}
 		if ferr != nil {
 			// Name the capture's consistency in the refusal, because it decides
 			// who needs to hear about it. An UNFROZEN capture (old guest agent,
@@ -4625,8 +4643,12 @@ func handle(ctx context.Context, c hostCommand) {
 			SnapshotID string `json:"snapshotId"`
 		}
 		_ = json.Unmarshal(c.Payload, &p)
-		if p.SandboxID == "" || p.SnapshotID == "" || strings.ContainsAny(p.SandboxID+p.SnapshotID, "/\\") {
-			errMsg = "invalid sandboxId/snapshotId"
+		// validateIdentifier, not a slash check: ".." passed that one and would
+		// have removed dataRoot itself (snapshots/../..).
+		if err := validateIdentifier("sandboxId", p.SandboxID); err != nil {
+			errMsg = "invalid sandboxId/snapshotId: " + err.Error()
+		} else if err := validateIdentifier("snapshotId", p.SnapshotID); err != nil {
+			errMsg = "invalid sandboxId/snapshotId: " + err.Error()
 		} else {
 			snapPath := filepath.Join(dataRoot, "snapshots", p.SandboxID, p.SnapshotID)
 			_ = os.RemoveAll(snapPath)
@@ -4843,7 +4865,7 @@ func handle(ctx context.Context, c hostCommand) {
 		// own env away on every resume.
 		startEnv := p.EnvVars
 		if cellRuntimeManagesStorage(p.Runtime) {
-			if managed, err := prepareCellStorageFor(p.SandboxID, p.OrgID, p.Worker); err != nil {
+			if managed, err := prepareCellStorage(p.SandboxID, p.OrgID, p.Worker); err != nil {
 				errMsg = fmt.Sprintf("sandbox.start: cell storage unavailable: %v", err)
 				break
 			} else {

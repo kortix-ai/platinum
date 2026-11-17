@@ -88,7 +88,9 @@ func (d *Daemon) bundleCommit(org, key string, next *ImageMap, changed []int64) 
 			n, err := rb.PutRecipeBundles(ctx, org, len(blocks), func(i int) [32]byte { return blocks[i] }, changed)
 			if err != nil && ctx.Err() == nil {
 				log.Printf("[vold] %s: recipe bundles: %d written, %v", key, n, err)
-			} else if n > 0 {
+			} else if n > 0 && time.Since(start) >= time.Second {
+				// Only a slow one: on prod they take 41 ms at p50 (max 483),
+				// one per commit, and the commit's own line is the record.
 				log.Printf("[vold] %s: %d recipe bundles for %d changed blocks in %d ms", key, n, len(changed), time.Since(start).Milliseconds())
 			}
 			return nil

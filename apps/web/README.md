@@ -22,8 +22,14 @@ Typography uses JetBrains Mono and Inter through `next/font`. Inter is bundled
 locally: Next 16.2.6's generated Google Inter loader failed in Vercel with
 `next/font/google queries have exactly one entry`. The local variable font keeps
 the existing `--font-inter`, normal style, 400–600 weights and `swap` behavior;
-JetBrains Mono is unchanged. The complete 350,460-byte font preserves non-Latin
-coverage rather than silently replacing it with a Latin-only subset.
+JetBrains Mono is unchanged. Non-Latin coverage is kept without making every
+page pay for it: `scripts/build-inter-subsets.py` splits the complete font into
+one file per script (Latin 117 KB, preloaded; Latin-Ext, Cyrillic, Greek and the
+rest on demand through each face's `unicode-range`) and writes
+`app/fonts/inter.ts`, which `app/layout.tsx` stacks into `--font-inter`. The
+files cover exactly the complete font's codepoints, glyph outlines untouched;
+`test/inter-fonts.test.ts` checks both. Until 2026-11-16 every page preloaded
+the complete 342 KB file.
 
 Source: [Google Fonts Inter](https://github.com/google/fonts/tree/main/ofl/inter),
 `Inter[opsz,wght].ttf` Git blob `047c92f6e2212473dc436020afed689527076d44`.
@@ -35,7 +41,9 @@ uvx --from 'fonttools[woff]==4.61.1' fonttools ttLib.woff2 compress Inter.ttf -o
 ```
 
 The bundled WOFF2 SHA-256 is
-`13b4cddc57045d40b411008e61588c8f81aa0bd72fe884624831a0ff9c4d159a`.
+`13b4cddc57045d40b411008e61588c8f81aa0bd72fe884624831a0ff9c4d159a`. It is the
+source of the per-script files and is not served itself; after replacing it, run
+`uv run --with 'fonttools[woff]==4.68.0' python scripts/build-inter-subsets.py`.
 This removes Inter's build-time Google fetch/resolution; it is not a claim that
 the web page became faster.
 

@@ -280,3 +280,66 @@ func TestIdleFsckChainSurvivesTheJail(t *testing.T) {
 		t.Fatalf("a clean image reported repaired: %q", outcome.Output)
 	}
 }
+
+// The jail is root WITHOUT capabilities, so a file another uid owns is closed to
+// it for writing. Under PT_CH_UID every launched rootfs is platinum-vmm 0644:
+// prod 2026-11-15, a cell recreated under its own id died in its grow with
+// "resize2fs: open: Permission denied while opening .../rootfs.ext4".
+func TestGuestFSJailIsHandedTheImageFirst(t *testing.T) {
+	var order []string
+	owners := map[string][2]int{"/v/a/rootfs.ext4": {998, 998}, "/v/a/env": {0, 0}, "/v/a/out": {998, 0}}
+	oldOwner, oldChown := guestFSOwnerOf, guestFSChown
+	guestFSOwnerOf = func(p string) (int, int, bool, bool) {
+		o, ok := owners[p]
+		return o[0], o[1], true, ok
+	}
+	guestFSChown = func(p string, uid, gid int) error {
+		order = append(order, fmt.Sprintf("chown %s %d:%d", p, uid, gid))
+		return nil
+	}
+	t.Cleanup(func() { guestFSOwnerOf, guestFSChown = oldOwner, oldChown })
+	stubJail(t, func(tool guestFSTool, _ string) ([]byte, error) {
+		order = append(order, "jail "+tool.Argv[0])
+		return nil, nil
+	})
+	tool := guestFS("/v/a/rootfs.ext4", "true", "/v/a/rootfs.ext4")
+	tool.Reads, tool.Writes = []string{"/v/a/env", "/v/a/missing"}, []string{"/v/a/out"}
+	if _, err := tool.combinedOutput(); err != nil {
+		t.Fatal(err)
+	}
+	want := []string{"chown /v/a/rootfs.ext4 0:0", "chown /v/a/out 0:0", "jail true"}
+	if fmt.Sprint(order) != fmt.Sprint(want) {
+		t.Fatalf("order %q, want %q (a root-owned or unreadable file is left alone, the jail runs last)", order, want)
+	}
+}
+
+// The prod case end to end, in the real jail: a grown image owned by another uid
+// (0644), as a launch under PT_CH_UID leaves it, grows.
+func TestGuestFSJailGrowsAnImageAnotherUidOwns(t *testing.T) {
+	jailFidelityPrereqs(t)
+	if _, err := exec.LookPath("resize2fs"); err != nil {
+		t.Skip("missing resize2fs")
+	}
+	img := filepath.Join(t.TempDir(), "rootfs.ext4")
+	if out, err := exec.Command("mkfs.ext4", "-q", "-F", "-b", "1024", img, "16384").CombinedOutput(); err != nil {
+		t.Skipf("mkfs: %v: %s", err, out)
+	}
+	if err := os.Truncate(img, 32<<20); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chown(img, 65534, 65534); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(img, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	// TempDir is 0700 root: the jail binds the image at its own path, so only the
+	// file's own owner and mode are in question, as on a host.
+	out, err := guestFS(img, "resize2fs", img).combinedOutput()
+	if err != nil {
+		t.Fatalf("resize2fs in the jail on a 65534:65534 0644 image: %v: %s", err, out)
+	}
+	if o, e := exec.Command("dumpe2fs", "-h", img).CombinedOutput(); e == nil && !strings.Contains(string(o), "Block count:              32768") {
+		t.Fatalf("the image did not grow to 32 MiB:\n%s", o)
+	}
+}

@@ -240,6 +240,12 @@ export type PlacementExclusionRequest = {
   // of free capacity there would have placed it.
   pool?: string | null;
   poolFallback?: PoolFallback | string | null;
+  // The request's volume mounts (vol/mounts.ts mountPlacement). A host that
+  // cannot mount them is reported as `volume_host_unsupported`, ahead of its
+  // health and allocation, so every other reason is about a host that COULD
+  // have taken the mounts: that is what lets the refusal say "RAM" when the
+  // volume-capable hosts are merely full.
+  vol?: { minVolV?: number; volFingerprint?: string | null; minVolChunkV?: number };
 };
 
 export async function placementExclusions(
@@ -259,6 +265,7 @@ export async function placementExclusions(
              WHEN NOT (pool = ANY(${tierArr}))
                THEN CASE WHEN pool = ${GENERAL_POOL} THEN 'pool_not_requested:' || pool
                          ELSE 'pool_dedicated:' || pool END
+             ${req?.vol?.minVolV ? sql`WHEN NOT COALESCE(${volGate(volRequirement(req.vol))}, false) THEN 'volume_host_unsupported'` : sql``}
              WHEN COALESCE(metadata->>'cordoned', '') = 'true'
                THEN 'cordoned:' || COALESCE(NULLIF(metadata->>'cordonReason', ''), 'unspecified')
              WHEN NOT COALESCE(proxy_reachable, true) THEN 'control_plane_cannot_reach_host_rpc'
@@ -301,6 +308,72 @@ export async function placementExclusions(
     .map((r) => ({ host_id: r.host_id, reason: r.reason as string,
       ram_allocated_mb: Number(r.ram_allocated_mb), ram_limit_mb: Number(r.ram_limit_mb),
       ...(r.pool && r.pool !== GENERAL_POOL ? { pool: r.pool } : {}) }));
+}
+
+/**
+ * Which resource a create's `no capacity` 503 ran out of, from the
+ * placementExclusions of that refusal. A bare "no capacity on a host that can
+ * mount these volumes" was sent whenever the request had mounts, so a region
+ * whose volume-capable hosts were all full on RAM read as a missing volume
+ * host and sent the caller after the wrong problem for hours. The answer is
+ * the reason most of the hosts that could have taken the request share; hosts
+ * outside the request's pools never could, so they do not count. null when
+ * the diagnosis has nothing to go on (it is best-effort and post-refusal).
+ */
+export type CapacityShortfall = 'ram' | 'cpu' | 'disk' | 'gpu' | 'volume_hosts' | 'hosts_unavailable';
+const SHORTFALL_RANK: CapacityShortfall[] = ['ram', 'cpu', 'disk', 'gpu', 'hosts_unavailable'];
+
+function shortfallOf(reason: string): CapacityShortfall | null {
+  if (reason.startsWith('pool_')) return null;
+  if (reason === 'volume_host_unsupported') return 'volume_hosts';
+  if (reason === 'ram_allocation_limit' || reason === 'memory_saturated' || reason === 'vm_slice_memory_high') return 'ram';
+  if (reason === 'cpu_allocation_limit' || reason === 'cpu_saturated' || reason === 'load_saturated') return 'cpu';
+  if (reason.startsWith('disk_')) return 'disk';
+  if (reason === 'gpu_allocation_limit') return 'gpu';
+  // cordoned, unreachable, stale heartbeat: healthy capacity that is not on offer.
+  return 'hosts_unavailable';
+}
+
+export function capacityShortfall(excluded: Array<{ reason: string }>): CapacityShortfall | null {
+  const counts = new Map<CapacityShortfall, number>();
+  let volumeHosts = 0;
+  for (const e of excluded) {
+    const s = shortfallOf(e.reason);
+    if (s === 'volume_hosts') volumeHosts++;
+    else if (s) counts.set(s, (counts.get(s) ?? 0) + 1);
+  }
+  // Volumes are the answer only when no host that can mount them was in play.
+  if (!counts.size) return volumeHosts ? 'volume_hosts' : null;
+  let best: CapacityShortfall | null = null;
+  for (const s of SHORTFALL_RANK) if ((counts.get(s) ?? 0) > (best ? counts.get(best)! : 0)) best = s;
+  return best;
+}
+
+/**
+ * The human text of a create's capacity 503; every one still starts "no capacity".
+ * A pinned create (a template that lives on one host) is judged on that host
+ * alone, so "no host has" would overstate it: it names the pinned host instead.
+ */
+export function noCapacityMessage(shortfall: CapacityShortfall | null, pinned = false): string {
+  const pin = 'on the host this template is pinned to';
+  if (pinned) switch (shortfall) {
+    case 'ram': return `no capacity: not enough free memory (RAM) ${pin}`;
+    case 'cpu': return `no capacity: not enough free vCPU ${pin}`;
+    case 'disk': return `no capacity: not enough free disk ${pin}`;
+    case 'gpu': return `no capacity: no free GPU ${pin}`;
+    case 'volume_hosts': return 'no capacity: the host this template is pinned to cannot mount these volumes';
+    case 'hosts_unavailable': return 'no capacity: the host this template is pinned to is not accepting new sandboxes right now';
+    default: return 'no capacity';
+  }
+  switch (shortfall) {
+    case 'ram': return 'no capacity: no host has enough free memory (RAM) for this sandbox';
+    case 'cpu': return 'no capacity: no host has enough free vCPU for this sandbox';
+    case 'disk': return 'no capacity: no host has enough free disk for this sandbox';
+    case 'gpu': return 'no capacity: no host has a free GPU for this sandbox';
+    case 'volume_hosts': return 'no capacity on a host that can mount these volumes';
+    case 'hosts_unavailable': return 'no capacity: no host is accepting new sandboxes right now';
+    default: return 'no capacity';
+  }
 }
 
 // Can this host EXECUTE this runtime? The SQL twin of hostSupportsRuntime() in

@@ -61,6 +61,9 @@ export const WEBHOOK_EVENTS = [
 export type WebhookEvent = (typeof WEBHOOK_EVENTS)[number] | 'ping';
 
 const REQUEST_TIMEOUT_MS = 5_000;
+// One delivery's whole deadline: DNS, connect, request and the reply sample.
+let requestTimeoutMs = REQUEST_TIMEOUT_MS;
+export function __setRequestTimeoutForTests(ms: number | null): void { requestTimeoutMs = ms ?? REQUEST_TIMEOUT_MS; }
 // Total delivery attempts before dead-letter. The initial fire is attempt 0,
 // then the loop retries through BACKOFF_S, dead-lettering once an attempt's
 // index reaches MAX_ATTEMPTS. With BACKOFF_S below that's 1 initial + 5 retries
@@ -107,34 +110,59 @@ function v6Hextets(input: string): number[] | null {
     if (fill < 1) return null;   // '::' must stand in for at least one hextet
     groups = [...head, ...Array(fill).fill('0'), ...tail];
   }
-  const out = groups.map((g) => (g === '' ? NaN : parseInt(g, 16)));
-  if (out.length !== 8 || out.some((n) => !Number.isInteger(n) || n < 0 || n > 0xffff)) return null;
-  return out;
+  // 1-4 hex digits per group, nothing else: parseInt alone reads '0x10' as 16
+  // and '1zz' as 1, so a non-address would otherwise parse as some address.
+  if (groups.length !== 8 || groups.some((g) => !/^[0-9a-f]{1,4}$/.test(g))) return null;
+  return groups.map((g) => parseInt(g, 16));
 }
 
-// If a v6 address embeds an IPv4 (mapped ::ffff:/96, v4-compat ::/96, NAT64
-// 64:ff9b::/96, 6to4 2002::/16) return the dotted-quad so the v4 ranges get
-// re-checked — otherwise `64:ff9b::a9fe:a9fe` (= 169.254.169.254) slips past.
+// If a v6 address embeds an IPv4 (mapped ::ffff:0:0/96, translated
+// ::ffff:0:0:0/96, v4-compat ::/96, NAT64 64:ff9b::/96, 6to4 2002::/16) return
+// the dotted-quad so the v4 ranges get re-checked — otherwise
+// `64:ff9b::a9fe:a9fe` (= 169.254.169.254) slips past.
 function embeddedV4(hx: number[]): string | null {
   const dot = (hi: number, lo: number) => `${hi >> 8}.${hi & 255}.${lo >> 8}.${lo & 255}`;
-  const zeroHead = hx[0] === 0 && hx[1] === 0 && hx[2] === 0 && hx[3] === 0 && hx[4] === 0;
-  if (zeroHead && (hx[5] === 0xffff || hx[5] === 0)) return dot(hx[6], hx[7]); // mapped / compat
+  const zero4 = hx[0] === 0 && hx[1] === 0 && hx[2] === 0 && hx[3] === 0;
+  if (zero4 && hx[4] === 0 && (hx[5] === 0xffff || hx[5] === 0)) return dot(hx[6], hx[7]); // mapped / compat
+  if (zero4 && hx[4] === 0xffff && hx[5] === 0) return dot(hx[6], hx[7]);                  // translated (SIIT)
   if (hx[0] === 0x64 && hx[1] === 0xff9b && hx[2] === 0 && hx[3] === 0 && hx[4] === 0 && hx[5] === 0)
     return dot(hx[6], hx[7]);                                                   // NAT64
   if (hx[0] === 0x2002) return dot(hx[1], hx[2]);                               // 6to4
   return null;
 }
 
-export function isBlockedIp(ip: string): boolean {
+// IPv4 ranges a webhook may never target. A superset of the host egress proxy's
+// blockedPrefixes (hosts/host-agent/internal/egresspolicy/safeaddr.go) — which
+// deliberately lets RFC 1918 through because a sandbox reaches it anyway; a
+// webhook is dialled FROM THE CONTROL PLANE, which reaches its own VPC, so all
+// of RFC 1918 is refused here too.
+const BLOCKED_V4: Array<[number, number]> = ([
+  ['0.0.0.0', 8],        // "this network"
+  ['10.0.0.0', 8],       // RFC 1918 (covers the 10.42/16 sandbox bridge)
+  ['100.64.0.0', 10],    // CGNAT / tailnet peers
+  ['127.0.0.0', 8],      // loopback
+  ['169.254.0.0', 16],   // link-local: cloud metadata
+  ['172.16.0.0', 12],    // RFC 1918
+  ['192.0.0.0', 24],     // IETF protocol assignments (incl. 192.0.0.192 Oracle metadata)
+  ['192.168.0.0', 16],   // RFC 1918
+  ['198.18.0.0', 15],    // benchmarking
+  ['224.0.0.0', 4],      // multicast
+  ['240.0.0.0', 4],      // reserved, incl. 255.255.255.255 broadcast
+] as Array<[string, number]>).map(([a, bits]) => [v4Int(a)!, bits]);
+
+function v4Int(ip: string): number | null {
   const m = ip.match(/^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/);
-  if (m) {
-    const a = +m[1], b = +m[2], c = +m[3], d = +m[4];
-    if (a > 255 || b > 255 || c > 255 || d > 255) return true;  // malformed octet → fail closed
-    return a === 0 || a === 127 || a === 10
-      || (a === 169 && b === 254)
-      || (a === 172 && b >= 16 && b <= 31)
-      || (a === 192 && b === 168)
-      || (a === 100 && b >= 64 && b <= 127);
+  if (!m) return null;
+  const p = [+m[1], +m[2], +m[3], +m[4]];
+  if (p.some((n) => n > 255)) return null;
+  return ((p[0] << 24) >>> 0) + (p[1] << 16) + (p[2] << 8) + p[3];
+}
+
+export function isBlockedIp(ip: string): boolean {
+  if (/^\d{1,3}(\.\d{1,3}){3}$/.test(ip)) {
+    const n = v4Int(ip);
+    if (n === null) return true;                                   // malformed octet → fail closed
+    return BLOCKED_V4.some(([base, bits]) => (n >>> (32 - bits)) === (base >>> (32 - bits)));
   }
   let l = ip.toLowerCase();
   const pct = l.indexOf('%'); if (pct >= 0) l = l.slice(0, pct);   // drop zone id (fe80::1%eth0)
@@ -145,9 +173,66 @@ export function isBlockedIp(ip: string): boolean {
   if (hx.every((h) => h === 0)) return true;                       // ::            (unspecified)
   if (hx[0] === 0 && hx[1] === 0 && hx[2] === 0 && hx[3] === 0
     && hx[4] === 0 && hx[5] === 0 && hx[6] === 0 && hx[7] === 1) return true; // ::1 (loopback)
+  if (hx[0] === 0x100 && hx[1] === 0 && hx[2] === 0 && hx[3] === 0) return true; // 100::/64   discard-only
+  if (hx[0] === 0x64 && hx[1] === 0xff9b && hx[2] === 1) return true; // 64:ff9b:1::/48 local-use NAT64
   if ((hx[0] & 0xffc0) === 0xfe80) return true;                    // fe80::/10     link-local
-  if ((hx[0] & 0xfe00) === 0xfc00) return true;                    // fc00::/7      unique-local
+  if ((hx[0] & 0xffc0) === 0xfec0) return true;                    // fec0::/10     site-local (deprecated)
+  if ((hx[0] & 0xfe00) === 0xfc00) return true;                    // fc00::/7      unique-local (incl. AWS IMDSv6, tailnet)
+  if ((hx[0] & 0xff00) === 0xff00) return true;                    // ff00::/8      multicast
   return false;
+}
+
+// One spelling per address, so a resolved `::ffff:51.158.1.2` and a stored
+// `51.158.1.2` compare equal. null for anything that is not an IP literal.
+export function canonicalIp(ip: string): string | null {
+  const s = ip.trim().toLowerCase().replace(/^\[|\]$/g, '');
+  const n = v4Int(s);
+  if (n !== null) return [n >>> 24, (n >>> 16) & 255, (n >>> 8) & 255, n & 255].join('.');
+  const pct = s.indexOf('%');
+  const hx = v6Hextets(pct >= 0 ? s.slice(0, pct) : s);
+  if (!hx) return null;
+  const v4 = embeddedV4(hx);
+  if (v4 && !(hx[0] === 0x2002)) return v4;   // mapped / translated / compat / NAT64 name the v4 itself
+  return hx.map((h) => h.toString(16)).join(':');
+}
+
+// THE PLATFORM'S OWN HOSTS. A host's edge on :80 trusts the control plane as
+// its one peer (EDGE_PEER_GATE), and its vsock-rpc proxy on :18048 answers the
+// control plane's address — so a webhook, which the control plane dials, must
+// not be pointed at a host. Only https on 443 is let through: where a host
+// serves 443 at all it is the public preview front (Caddy), which any client
+// on the internet reaches the same way, and a webhook receiver running in a
+// sandbox is addressed exactly like that on single-box and staging layouts.
+// Prod hosts serve only 22 and 80, so nothing legitimate is refused there.
+//
+// Cached, refreshed at most every HOST_IPS_TTL_MS, and fail-OPEN for this part
+// only: a failed read keeps the last set it had (or none). The private ranges
+// above never depend on it.
+const HOST_IPS_TTL_MS = 60_000;
+const HOST_IPS_WAIT_MS = 1_000;
+let hostIps: { set: Set<string>; at: number } = { set: new Set(), at: 0 };
+let hostIpsInflight: Promise<void> | null = null;
+let hostIpsLoader: () => Promise<string[]> = async () => {
+  const rows = await db.execute(sql`SELECT public_ip, internal_ip FROM hosts WHERE state <> 'gone'`) as any[];
+  return rows.flatMap((r) => [r.public_ip, r.internal_ip]).filter((v): v is string => typeof v === 'string' && v !== '');
+};
+export function __setPlatformHostIpsLoaderForTests(fn: () => Promise<string[]>): void {
+  hostIpsLoader = fn; hostIps = { set: new Set(), at: 0 }; hostIpsInflight = null;
+}
+export async function platformHostIps(now: number = Date.now()): Promise<Set<string>> {
+  if (now - hostIps.at >= HOST_IPS_TTL_MS && !hostIpsInflight) {
+    hostIps = { set: hostIps.set, at: now };   // a failure waits out the same TTL, never hammers the DB
+    hostIpsInflight = hostIpsLoader()
+      .then((ips) => { hostIps = { set: new Set(ips.map(canonicalIp).filter((v): v is string => !!v)), at: now }; })
+      .catch((e) => { console.warn(`[webhooks] host address list unavailable, using the last one: ${e?.message ?? e}`); })
+      .finally(() => { hostIpsInflight = null; });
+  }
+  if (hostIpsInflight) {
+    let t: ReturnType<typeof setTimeout> | undefined;
+    await Promise.race([hostIpsInflight, new Promise<void>((r) => { t = setTimeout(r, HOST_IPS_WAIT_MS); })]);
+    clearTimeout(t);
+  }
+  return hostIps.set;
 }
 
 // Set PT_WEBHOOK_ALLOW_PRIVATE=1 (dev / self-hosting only) to skip the internal-
@@ -155,10 +240,22 @@ export function isBlockedIp(ip: string): boolean {
 // NEVER set this in multi-tenant prod — it re-opens the SSRF hole.
 const ALLOW_PRIVATE = process.env.PT_WEBHOOK_ALLOW_PRIVATE === '1';
 
+type DnsLookup = (host: string) => Promise<{ address: string }[]>;
+const systemLookup: DnsLookup = async (host) => (await import('node:dns/promises')).lookup(host, { all: true });
+let dnsLookup: DnsLookup = systemLookup;
+export function __setDnsLookupForTests(fn: DnsLookup | null): void { dnsLookup = fn ?? systemLookup; }
+
 // Validate a webhook URL and return the vetted IP addresses it resolves to.
 // Callers pin the connection to one of these (see deliver) so the address that
 // was checked is the address that's dialed — closing the DNS-rebind TOCTOU
 // where lookup() sees a public IP but fetch() re-resolves to an internal one.
+// One message for a name that does not resolve and one that resolves to a
+// blocked address, with neither the address nor the name in it: the create and
+// PATCH routes return it to the caller, and naming the address (or telling the
+// two apart) turned them into a lookup service for the control plane's own
+// resolver — /etc/hosts, tailnet and private-DNS names and their internal IPs.
+export const UNDELIVERABLE = 'webhook url must resolve to a public address (it does not resolve, or resolves to a blocked internal one)';
+
 export async function assertDeliverableUrl(url: string): Promise<string[]> {
   let u: URL;
   try { u = new URL(url); } catch { throw new Error('invalid webhook url'); }
@@ -168,17 +265,77 @@ export async function assertDeliverableUrl(url: string): Promise<string[]> {
   if (/^\d{1,3}(\.\d{1,3}){3}$/.test(host) || host.includes(':')) {
     addrs = [host];
   } else {
-    const { lookup } = await import('node:dns/promises');
-    const res = await lookup(host, { all: true }).catch(() => [] as { address: string }[]);
+    const res = await dnsLookup(host).catch(() => [] as { address: string }[]);
     addrs = res.map((r) => r.address);
-    if (!addrs.length) throw new Error(`webhook host does not resolve: ${host}`);
+    if (!addrs.length) throw new Error(UNDELIVERABLE);
   }
   if (!ALLOW_PRIVATE) {
     for (const a of addrs) {
-      if (isBlockedIp(a)) throw new Error(`webhook target resolves to a blocked internal address (${a})`);
+      if (isBlockedIp(a)) throw new Error(UNDELIVERABLE);
+    }
+    const port = u.port || (u.protocol === 'https:' ? '443' : '80');
+    if (!(u.protocol === 'https:' && port === '443')) {
+      const own = await platformHostIps();
+      for (const a of addrs) {
+        // Same message as the private ranges: no oracle for which addresses are ours.
+        if (own.has(canonicalIp(a) ?? a)) throw new Error(UNDELIVERABLE);
+      }
     }
   }
   return addrs;
+}
+
+// A receiver's reply is kept only as a 500-character sample, so read at most
+// this much of it. `res.text()` read the whole body, on the control plane's
+// one thread, inflating whatever Content-Encoding the receiver chose: a 1 MB
+// gzip of zeros became a 1 GB string per attempt, five retries each.
+const RESPONSE_READ_MAX_BYTES = 4096;
+export const COMPRESSED_BODY_NOTE = '[compressed response body]';
+
+async function readResponseSample(res: Response): Promise<string> {
+  const body = res.body;
+  if (!body) return '';
+  const reader = body.getReader();
+  // Fetched with decompress: false and accept-encoding: identity, so an encoded
+  // body is a receiver that ignored that: its bytes are not text, say so instead.
+  const enc = (res.headers.get('content-encoding') ?? '').trim().toLowerCase();
+  if (enc && enc !== 'identity') { reader.cancel().catch(() => {}); return COMPRESSED_BODY_NOTE; }
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  try {
+    while (total < RESPONSE_READ_MAX_BYTES) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (!value?.byteLength) continue;
+      const take = Math.min(value.byteLength, RESPONSE_READ_MAX_BYTES - total);
+      chunks.push(take === value.byteLength ? value : value.subarray(0, take));
+      total += take;
+    }
+  } catch { /* reset or timed out mid-body: keep what arrived */ }
+  // Stop pulling: the rest is never read, and cancelling closes the connection.
+  reader.cancel().catch(() => {});
+  const out = new Uint8Array(total);
+  let off = 0;
+  for (const ch of chunks) { out.set(ch, off); off += ch.byteLength; }
+  return new TextDecoder().decode(out);
+}
+
+// `p`, or an AbortError the moment `signal` aborts, whichever is first. The DNS
+// lookup takes no signal, so without this a receiver's tarpit nameserver held a
+// delivery (and, before the retry loop ran deliveries concurrently, every
+// delivery queued behind it) for as long as the resolver kept trying. The
+// lookup itself runs on; only the wait for it ends.
+function beforeAbort<T>(p: Promise<T>, signal: AbortSignal): Promise<T> {
+  const aborted = () => Object.assign(new Error('aborted'), { name: 'AbortError' });
+  if (signal.aborted) return Promise.reject(aborted());
+  return new Promise<T>((resolve, reject) => {
+    const onAbort = () => reject(aborted());
+    signal.addEventListener('abort', onAbort, { once: true });
+    p.then(
+      (v) => { signal.removeEventListener('abort', onAbort); resolve(v); },
+      (e) => { signal.removeEventListener('abort', onAbort); reject(e); },
+    );
+  });
 }
 
 async function deliver(
@@ -193,9 +350,11 @@ async function deliver(
   if (!secret) return { ok: false, code: null, body: '', err: 'no usable signing secret (decrypt failed?)' };
   const sig = createHmac('sha256', secret).update(body).digest('hex');
   const ctrl = new AbortController();
-  const timer = setTimeout(() => ctrl.abort(), REQUEST_TIMEOUT_MS);
+  const timeoutMs = requestTimeoutMs;
+  const timer = setTimeout(() => ctrl.abort(), timeoutMs);
   try {
-    const addrs = await assertDeliverableUrl(url);   // SSRF guard — re-checked every attempt
+    // SSRF guard — re-checked every attempt, inside the same deadline as the request.
+    const addrs = await beforeAbort(assertDeliverableUrl(url), ctrl.signal);
     // Pin the connection to the vetted IP so fetch() can't re-resolve the
     // hostname to an internal address between the check and the connect (DNS
     // rebind). Keep the original Host header + TLS SNI so vhosts / cert
@@ -223,23 +382,29 @@ async function deliver(
         // and logging, the body copy is the one a receiver may trust.
         'x-pt-delivery-id': deliveryId,
         'x-pt-signature': `sha256=${sig}`,
+        'accept-encoding': 'identity',
         ...extraHeaders,
       },
       // manual: do NOT auto-follow redirects — a target that 302s to
       // 169.254.169.254 would otherwise bypass assertDeliverableUrl (which
       // only vetted the original url). A 3xx is just a non-2xx delivery.
       body, signal: ctrl.signal, redirect: 'manual',
+      // Never inflate the reply (readResponseSample): a gzip bomb stays its
+      // compressed size.
+      decompress: false,
       ...(tls.serverName ? { tls } as any : {}),
     });
-    const text = await res.text().catch(() => '');
+    const text = await readResponseSample(res).catch(() => '');
     if (res.ok) return { ok: true, code: res.status, body: text };
     return { ok: false, code: res.status, body: text, err: `HTTP ${res.status}` };
   } catch (e: any) {
-    return { ok: false, code: null, body: '', err: e?.name === 'AbortError' ? `timeout after ${REQUEST_TIMEOUT_MS}ms` : String(e?.message ?? e) };
+    return { ok: false, code: null, body: '', err: e?.name === 'AbortError' ? `timeout after ${timeoutMs}ms` : String(e?.message ?? e) };
   } finally {
     clearTimeout(timer);
   }
 }
+
+export const __deliverForTests = deliver;
 
 // Insert delivery rows for every matching subscription, then attempt each.
 // The row exists from t=0 so even a process crash before fetch() leaves a
@@ -355,6 +520,19 @@ export const __retryDueOnceForTests = (): Promise<void> => retryDueOnce();
 // Lease window for a claimed row: long enough to cover the per-attempt request
 // timeout with margin, short enough that a crashed delivery re-arms quickly.
 const CLAIM_LEASE_S = 60;
+// One cycle claims at most RETRY_CYCLE_MAX due rows, at most
+// RETRY_PER_ORG_PER_CYCLE of them from any one org, and delivers them
+// RETRY_CONCURRENCY at a time. Before, it delivered up to 100 rows one after
+// another, each up to 5 s, oldest first: one org whose receivers tarpit every
+// request (or whose manual retries kept its rows at the front) held every other
+// org's retries for minutes per cycle, and past the 60 s lease. Now an org gets
+// at most 5 of the 16 lanes for at most one request deadline each, and the
+// claimed 100 finish within ceil(100 / 16) deadlines, inside the lease.
+export const RETRY_CYCLE_MAX = 100;
+export const RETRY_PER_ORG_PER_CYCLE = 5;
+export const RETRY_CONCURRENCY = 16;
+
+type ClaimedDelivery = { id: string; webhook_id: string; org_id: string; event: string; payload: unknown; attempt: number | null; lease: string };
 
 async function retryDueOnce(): Promise<void> {
   // (0) Re-arm orphans: a row stuck in 'pending' (process died between the
@@ -374,61 +552,89 @@ async function retryDueOnce(): Promise<void> {
   // and the lease bump means a row isn't due again until we've written its real
   // outcome. If we crash mid-delivery the lease expires and it retries. Hard cap
   // per cycle so a backlog doesn't pin the DB.
+  //
+  // Fair share: the innermost read ranks each org's due rows oldest first and
+  // keeps the first RETRY_PER_ORG_PER_CYCLE; the locking SELECT around it
+  // re-checks that each row is still due and takes the oldest RETRY_CYCLE_MAX
+  // of those. The ranking sits in its own subquery because Postgres refuses
+  // FOR UPDATE on a query level with a window function; the lock and the due
+  // re-check stay on the same level as before, so a row another claimer locked
+  // is skipped and one it already leased is no longer due.
   const due = await db.execute(sql`
     UPDATE ${webhookDeliveries}
        SET next_retry_at = now() + ${`${CLAIM_LEASE_S} seconds`}::interval
      WHERE id IN (
        SELECT id FROM ${webhookDeliveries}
-        WHERE status = 'failed' AND next_retry_at IS NOT NULL AND next_retry_at <= now()
+        WHERE id IN (
+                SELECT ranked.id FROM (
+                  SELECT id, row_number() OVER (PARTITION BY org_id ORDER BY next_retry_at ASC, id ASC) AS org_rank
+                    FROM ${webhookDeliveries}
+                   WHERE status = 'failed' AND next_retry_at IS NOT NULL AND next_retry_at <= now()
+                ) ranked
+                 WHERE ranked.org_rank <= ${sql.raw(String(RETRY_PER_ORG_PER_CYCLE))}
+              )
+          AND status = 'failed' AND next_retry_at IS NOT NULL AND next_retry_at <= now()
         ORDER BY next_retry_at ASC
-        LIMIT 100
+        LIMIT ${sql.raw(String(RETRY_CYCLE_MAX))}
         FOR UPDATE SKIP LOCKED
      )
     RETURNING id, webhook_id, org_id, event, payload, attempt, next_retry_at::text AS lease
-  `) as any[];
+  `) as ClaimedDelivery[];
   if (!due.length) return;
   // Hydrate the matching webhook rows in one go.
   const ids = Array.from(new Set(due.map(d => d.webhook_id)));
   const subs = await db.select().from(webhooks).where(inArray(webhooks.id, ids));
   const subById = new Map(subs.map(s => [s.id, s]));
-  for (const d of due) {
-    const sub = subById.get(d.webhook_id);
-    // Every outcome below is fenced on THIS claim (state, attempt, lease): if
-    // the lease ran out mid-request and another claimer took the row, its
-    // outcome stands and this one is dropped (webhookDeliveryState.ts).
-    const fence = { kind: 'retry' as const, id: d.id as string, attempt: Number(d.attempt ?? 0), lease: String(d.lease) };
-    if (!sub || !sub.enabled) {
-      // Subscription gone or disabled — mark dead_letter so we don't loop.
-      await recordDeliveryOutcome(fence, 'dead_letter', {
-        errorMessage: sub ? 'webhook disabled' : 'webhook deleted',
-        nextRetryAt: null, finishedAt: new Date(),
-      }).catch(() => {});
-      continue;
+  // (2) Deliver RETRY_CONCURRENCY at a time, in claim order. Each row's outcome
+  // is written as soon as its own attempt ends, exactly as before.
+  let next = 0;
+  const lane = async () => {
+    while (next < due.length) {
+      const d = due[next++]!;
+      await retryClaimed(d, subById.get(d.webhook_id)).catch((e: any) => {
+        console.warn(`[webhooks] retry ${d.id}: ${e?.message ?? e}`);
+      });
     }
-    const nextAttempt = (d.attempt ?? 0) + 1;
-    const body = deliveryBody(d.id, d.event, d.org_id, d.payload);
-    const r = await deliver(sub.id, d.id, sub.url, whSecret(sub), d.event, body);
-    if (r.ok) {
-      await recordDeliveryOutcome(fence, 'success', {
-        attempt: nextAttempt, responseCode: r.code,
-        responseBodySample: sample(r.body), errorMessage: null,
-        nextRetryAt: null, finishedAt: new Date(),
-      }).catch(() => {});
-      continue;
-    }
-    if (nextAttempt >= MAX_ATTEMPTS) {
-      await recordDeliveryOutcome(fence, 'dead_letter', {
-        attempt: nextAttempt, responseCode: r.code,
-        responseBodySample: sample(r.body), errorMessage: sample(r.err, 256),
-        nextRetryAt: null, finishedAt: new Date(),
-      }).catch(() => {});
-    } else {
-      const retryAt = new Date(Date.now() + (BACKOFF_S[nextAttempt] ?? BACKOFF_S[BACKOFF_S.length - 1]) * 1000);
-      await recordDeliveryOutcome(fence, 'failed', {
-        attempt: nextAttempt, responseCode: r.code,
-        responseBodySample: sample(r.body), errorMessage: sample(r.err, 256),
-        nextRetryAt: retryAt,
-      }).catch(() => {});
-    }
+  };
+  await Promise.all(Array.from({ length: Math.min(RETRY_CONCURRENCY, due.length) }, lane));
+}
+
+async function retryClaimed(d: ClaimedDelivery, sub: typeof webhooks.$inferSelect | undefined): Promise<void> {
+  // Every outcome below is fenced on THIS claim (state, attempt, lease): if
+  // the lease ran out mid-request and another claimer took the row, its
+  // outcome stands and this one is dropped (webhookDeliveryState.ts).
+  const fence = { kind: 'retry' as const, id: d.id as string, attempt: Number(d.attempt ?? 0), lease: String(d.lease) };
+  if (!sub || !sub.enabled) {
+    // Subscription gone or disabled — mark dead_letter so we don't loop.
+    await recordDeliveryOutcome(fence, 'dead_letter', {
+      errorMessage: sub ? 'webhook disabled' : 'webhook deleted',
+      nextRetryAt: null, finishedAt: new Date(),
+    }).catch(() => {});
+    return;
+  }
+  const nextAttempt = (d.attempt ?? 0) + 1;
+  const body = deliveryBody(d.id, d.event, d.org_id, d.payload);
+  const r = await deliver(sub.id, d.id, sub.url, whSecret(sub), d.event, body);
+  if (r.ok) {
+    await recordDeliveryOutcome(fence, 'success', {
+      attempt: nextAttempt, responseCode: r.code,
+      responseBodySample: sample(r.body), errorMessage: null,
+      nextRetryAt: null, finishedAt: new Date(),
+    }).catch(() => {});
+    return;
+  }
+  if (nextAttempt >= MAX_ATTEMPTS) {
+    await recordDeliveryOutcome(fence, 'dead_letter', {
+      attempt: nextAttempt, responseCode: r.code,
+      responseBodySample: sample(r.body), errorMessage: sample(r.err, 256),
+      nextRetryAt: null, finishedAt: new Date(),
+    }).catch(() => {});
+  } else {
+    const retryAt = new Date(Date.now() + (BACKOFF_S[nextAttempt] ?? BACKOFF_S[BACKOFF_S.length - 1]) * 1000);
+    await recordDeliveryOutcome(fence, 'failed', {
+      attempt: nextAttempt, responseCode: r.code,
+      responseBodySample: sample(r.body), errorMessage: sample(r.err, 256),
+      nextRetryAt: retryAt,
+    }).catch(() => {});
   }
 }

@@ -23,6 +23,7 @@ import {
   RESTART_RETRY_BUDGET_MS,
   RESTART_RETRY_DELAY_MS,
 } from "./hostAgentRestartRetry";
+import { acquireBodyBudget, BODY_BUDGET_WAIT_MS } from "./bodyBudget";
 
 const GUEST_PORT = 18047;
 // A local vsock session must not let Node's flowing-mode `data` listener turn
@@ -31,6 +32,10 @@ const GUEST_PORT = 18047;
 // the most that can remain after it pauses again.
 export const VSOCK_SESSION_BUFFER_BYTES = 256 * 1024;
 const MAX_STREAM_RPC_ACK_BYTES = 64 * 1024;
+/** A guest RPC reply this size or under takes no body budget (readRpcReply). */
+export const RPC_REPLY_FREE_BYTES = 1024 * 1024;
+/** The host agent's own frame cap, which keeps exec's 16 MiB output promise (docs/exec.md). */
+export const MAX_RPC_REPLY_BYTES = 16 * 1024 * 1024;
 // Override with PT_VM_DATA_ROOT in deployments where the host-agent jails
 // its VMs somewhere other than /var/platinum/data/vms. Single-host today.
 const vmDataRoot = () => process.env.PT_VM_DATA_ROOT ?? "/var/platinum/data/vms";
@@ -1621,7 +1626,8 @@ export async function writeFile(sandboxId: string, path: string, body: Uint8Arra
 type Session = {
   send(buf: Uint8Array): Promise<void>;
   readBytes(n: number): Promise<Uint8Array>;
-  readJSON<T>(maxBytes?: number): Promise<T>;
+  /** `admit`, when given, is asked for a frame over RPC_REPLY_FREE_BYTES before it is read, and released once it is parsed. */
+  readJSON<T>(maxBytes?: number, admit?: AdmitBytes): Promise<T>;
   /** Settles (never rejects) with the terminal error once the socket has closed. */
   closed: Promise<Error>;
   /** Drop the session deadline; a streamed payload is paced by its consumer instead. */
@@ -1841,14 +1847,17 @@ async function openSession(sandboxId: string, timeoutMs: number, signal?: AbortS
     tryFulfill();
   });
 
-  const readJSON = async <T>(maxBytes = 16 * 1024 * 1024): Promise<T> => {
+  const readJSON = async <T>(maxBytes = MAX_RPC_REPLY_BYTES, admit?: AdmitBytes): Promise<T> => {
     const hdr = await readBytes(4);
     const dv = new DataView(hdr.buffer, hdr.byteOffset, 4);
     const n = dv.getUint32(0, false);
     if (!Number.isSafeInteger(maxBytes) || maxBytes < 0) throw new Error(`invalid JSON cap ${maxBytes}`);
     if (n > maxBytes) throw new Error(`oversized JSON ${n} > ${maxBytes}`);
-    const body = await readBytes(n);
-    return JSON.parse(new TextDecoder().decode(body)) as T;
+    const release = admit && n > RPC_REPLY_FREE_BYTES ? await admit(n) : undefined;
+    try {
+      const body = await readBytes(n);
+      return JSON.parse(new TextDecoder().decode(body)) as T;
+    } finally { release?.(); }
   };
 
   // Session deadline (absolute, from connect). A streamed read clears it once
@@ -1940,6 +1949,109 @@ export function reloadVsockProxyTLS(): void {
   _vsockProxyTLS = undefined;
 }
 
+// ── Guest RPC replies and the body budget ───────────────────────────────────
+//
+// A framed RPC reply (exec, run-code, files find/grep/watch, proc logs, ...)
+// was read with `await r.arrayBuffer()`: up to the host's 16 MiB frame
+// (vsockrpc.go "oversized framed reply"), then decoded and parsed, ~3x its size
+// on the CP thread, and never counted. File reads have been budgeted since
+// 2026-09-15 (readProxyReply above), and memoryAdmission.ts sheds only
+// POST/PUT/PATCH, so ~80 parallel GET files/grep answering a 15 MB line could
+// still carry the CP past its 6 GB cgroup.
+//
+// Now a reply over RPC_REPLY_FREE_BYTES is admitted by the in-memory body
+// budget (bodyBudget.ts) for its size BEFORE it is buffered, and the lease is
+// returned once the parse is done (parsed, failed, or aborted): exactly once.
+// The size is known before the bytes: a declared Content-Length, or else the
+// frame's own 4-byte length, read first. A reply the budget cannot admit within
+// its normal wait (or the RPC's own deadline) is refused with
+// BodyBudgetExhausted, the files path's refusal, holding no more than the
+// chunk that carried the length. Replies at or under 1 MiB, nearly all of
+// them, take no budget and read exactly as before.
+const declaredLength = (h: string | null): number | null => {
+  if (h === null || h.trim() === '') return null;
+  const n = Number(h);
+  return Number.isSafeInteger(n) && n >= 0 ? n : null;
+};
+
+/**
+ * Parse one /v1/vsock-rpc reply ([u32 BE len][JSON]), admitting a large one
+ * against the body budget first. `admit` defaults to acquireBodyBudget with its
+ * normal wait, cut short by `signal` (the RPC's deadline).
+ */
+export async function readRpcReply<T>(r: Response, opts: { admit?: AdmitBytes; signal?: AbortSignal } = {}): Promise<T> {
+  const admit: AdmitBytes = opts.admit ?? ((n) => acquireBodyBudget(n, BODY_BUDGET_WAIT_MS, opts.signal));
+  const declared = declaredLength(r.headers.get('content-length'));
+  if (declared !== null && declared <= RPC_REPLY_FREE_BYTES) {
+    // The common case, unchanged: one native read, no budget.
+    return parseRpcFrame<T>(new Uint8Array(await r.arrayBuffer()));
+  }
+  if (declared !== null && declared > 4 + MAX_RPC_REPLY_BYTES) {
+    r.body?.cancel().catch(() => {});
+    throw new Error(`oversized proxy reply ${declared} > 4+${MAX_RPC_REPLY_BYTES}`);
+  }
+  if (declared !== null) {
+    // Admitted before a byte is read.
+    let release: () => void;
+    try { release = await admit(declared); } catch (e) { r.body?.cancel().catch(() => {}); throw e; }
+    try { return parseRpcFrame<T>(new Uint8Array(await r.arrayBuffer())); }
+    finally { release(); }
+  }
+  // No Content-Length (the host's large replies are chunked): the frame length first.
+  if (!r.body) throw new Error('short proxy reply (0B)');
+  const reader = r.body.getReader();
+  const cancel = () => { reader.cancel().catch(() => {}); };
+  let head = new Uint8Array(0);
+  try {
+    while (head.length < 4) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      if (!value?.length) continue;
+      if (!head.length) { head = value; continue; }
+      const next = new Uint8Array(head.length + value.length);
+      next.set(head, 0); next.set(value, head.length);
+      head = next;
+    }
+  } catch (e) { cancel(); throw e; }
+  if (head.length < 4) throw new Error(`short proxy reply (${head.length}B)`);
+  const n = new DataView(head.buffer, head.byteOffset, 4).getUint32(0, false);
+  if (n > MAX_RPC_REPLY_BYTES) { cancel(); throw new Error(`oversized proxy reply frame ${n} > ${MAX_RPC_REPLY_BYTES}`); }
+  let release: (() => void) | undefined;
+  if (n > RPC_REPLY_FREE_BYTES) {
+    try { release = await admit(n); } catch (e) { cancel(); throw e; }
+  }
+  try {
+    const json = new Uint8Array(n);
+    let have = Math.min(n, head.length - 4);
+    json.set(head.subarray(4, 4 + have), 0);
+    let seen = head.length;
+    head = new Uint8Array(0);
+    for (;;) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      if (!value?.length) continue;
+      seen += value.length;
+      if (have < n) {
+        const take = Math.min(value.length, n - have);
+        json.set(value.subarray(0, take), have);
+        have += take;
+      } else if (seen > 4 + MAX_RPC_REPLY_BYTES) {
+        cancel(); break; // bytes past the frame are never held, and never read without end
+      }
+    }
+    if (have < n) throw new Error(`truncated proxy reply ${4 + have} < 4+${n}`);
+    return JSON.parse(new TextDecoder().decode(json)) as T;
+  } catch (e) { cancel(); throw e; }
+  finally { release?.(); }
+}
+
+function parseRpcFrame<T>(raw: Uint8Array): T {
+  if (raw.length < 4) throw new Error(`short proxy reply (${raw.length}B)`);
+  const n = new DataView(raw.buffer, raw.byteOffset, 4).getUint32(0, false);
+  if (raw.length < 4 + n) throw new Error(`truncated proxy reply ${raw.length} < 4+${n}`);
+  return JSON.parse(new TextDecoder().decode(raw.subarray(4, 4 + n))) as T;
+}
+
 async function rpcJSONViaProxy<T>(sandboxId: string, body: any, timeoutMs: number): Promise<T> {
   const buf = jsonHeader(body);
   const tlsOpts = await vsockProxyTLSOpts();
@@ -1967,11 +2079,7 @@ async function rpcJSONViaProxy<T>(sandboxId: string, body: any, timeoutMs: numbe
         const text = await r.text().catch(() => '');
         throw new Error(`vsock-rpc proxy ${r.status}: ${text}`);
       }
-      const raw = new Uint8Array(await r.arrayBuffer());
-      if (raw.length < 4) throw new Error(`short proxy reply (${raw.length}B)`);
-      const n = new DataView(raw.buffer, raw.byteOffset, 4).getUint32(0, false);
-      if (raw.length < 4 + n) throw new Error(`truncated proxy reply ${raw.length} < 4+${n}`);
-      return JSON.parse(new TextDecoder().decode(raw.subarray(4, 4 + n))) as T;
+      return await readRpcReply<T>(r, { signal: ctl.signal });
     } finally {
       clearTimeout(timer);
     }
@@ -2076,7 +2184,8 @@ async function rpcJSON<T>(sandboxId: string, body: any, timeoutMs: number): Prom
   const sess = await openSession(sandboxId, timeoutMs);
   try {
     await sess.send(jsonHeader(body));
-    return await sess.readJSON<T>();
+    // Same budget as the proxy path (readRpcReply), its wait bounded by this RPC's deadline.
+    return await sess.readJSON<T>(undefined, (n) => acquireBodyBudget(n, Math.min(BODY_BUDGET_WAIT_MS, timeoutMs)));
   } finally {
     sess.close();
   }

@@ -25,6 +25,20 @@ export function extractPreviewToken(headers: Headers, url: URL): string | null {
     ?? headers.get('x-daytona-preview-token');
 }
 
+const B64U = /^[A-Za-z0-9_-]+$/;
+const B64U_ALPHABET = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_';
+
+/** One spelling per byte string: what the CP mints (hmac.ts) and nothing else. */
+export function isCanonicalB64u(v: string): boolean {
+  if (!B64U.test(v) || v.length % 4 === 1) return false;
+  // The last character's unused low bits must be zero (2 chars → 4 spare bits, 3 chars → 2).
+  const rem = v.length % 4;
+  if (rem === 0) return true;
+  const last = B64U_ALPHABET.indexOf(v[v.length - 1]!);
+  const spare = rem === 2 ? 0b1111 : 0b11;
+  return (last & spare) === 0;
+}
+
 // The one HMAC verifier for preview tokens. The edge runs it on every private
 // preview request; the CP runs it too, before it answers a private port's
 // WebSocket upgrade, so a missing or bad token is a clean 404 instead of a 101
@@ -37,6 +51,12 @@ export async function verifyPreviewToken(
 ): Promise<boolean> {
   const parts = token.split('.');
   if (parts.length !== 2) return false;
+  // Canonical base64url only: the alphabet, no padding, no whitespace, and
+  // nothing left in the unused low bits of the last character. Revocation is
+  // an exact-string match on the token (server.ts, previewRevocation.ts), and
+  // atob() also accepts `+`, `/`, `=`, spaces and non-zero trailing bits, so
+  // one token had many spellings and a revoked one came back by re-spelling it.
+  if (!parts.every(isCanonicalB64u)) return false;
   const fromB64u = (v: string) => {
     v = v.replace(/-/g, '+').replace(/_/g, '/'); while (v.length % 4) v += '=';
     const raw = atob(v); const u = new Uint8Array(raw.length);
@@ -60,6 +80,34 @@ export async function verifyPreviewToken(
     // so only a token nobody should hold lacks one.
     if (typeof payload.x !== 'number' || !Number.isFinite(payload.x) || payload.x < nowSec) return false;
     return true;
+  } catch { return false; }
+}
+
+/**
+ * Whether `token` is one the CP minted for this sandbox and has not expired:
+ * canonical encoding, a valid HMAC, `s` = sandboxId and a future `x`. Port and
+ * generation are NOT judged (the verifier above does that against the route).
+ * The CP gateway asks this before it reads token_revocations, so a request
+ * carrying a junk or foreign token never costs a database round trip: only a
+ * token the sandbox's owner was handed can be on the revocation list.
+ */
+export async function previewTokenSignedFor(
+  token: string, secret: string, sandboxId: string, nowSec: number = Math.floor(Date.now() / 1000),
+): Promise<boolean> {
+  const parts = token.split('.');
+  if (parts.length !== 2 || !parts.every(isCanonicalB64u)) return false;
+  const fromB64u = (v: string) => {
+    v = v.replace(/-/g, '+').replace(/_/g, '/'); while (v.length % 4) v += '=';
+    const raw = atob(v); const u = new Uint8Array(raw.length);
+    for (let i = 0; i < raw.length; i++) u[i] = raw.charCodeAt(i); return u;
+  };
+  try {
+    const payloadBytes = fromB64u(parts[0]);
+    const key = await crypto.subtle.importKey('raw', new TextEncoder().encode(secret),
+      { name: 'HMAC', hash: 'SHA-256' }, false, ['verify']);
+    if (!(await crypto.subtle.verify('HMAC', key, fromB64u(parts[1]), payloadBytes))) return false;
+    const payload = JSON.parse(new TextDecoder().decode(payloadBytes));
+    return payload?.s === sandboxId && typeof payload.x === 'number' && Number.isFinite(payload.x) && payload.x >= nowSec;
   } catch { return false; }
 }
 

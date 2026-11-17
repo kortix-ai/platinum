@@ -28,6 +28,9 @@ afterAll(async () => {
   }
   await pg`DELETE FROM templates WHERE id = ${tpl}`;
   await pg`DELETE FROM hosts WHERE id = ${host}`;
+  // Mount writer triggers create retained billing history even after the
+  // fixture volume is deleted. Clear our org's rows before its NO ACTION FK.
+  await pg`DELETE FROM volume_billing_intervals WHERE org_id = ${org}`;
   await cleanupOrg(pg, org); await pg.end();
 });
 async function box() {

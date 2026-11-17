@@ -50,8 +50,10 @@ short-lived interactive shell instead.
   sandbox stays running.
 - Output is buffered for reading and streaming. Consume important output while
   the process runs; it is not durable storage.
-- Stopping or deleting a sandbox ends its managed processes. Treat a fresh boot
-  as a fresh runtime.
+- Deleting a sandbox ends its managed processes. A stop keeps them when the
+  start restores memory (`restore: "memory"`). When the start cold-boots the disk
+  (`restore: "disk_only"`), they are gone. Check `restore` on the start response;
+  see [What a start restored](sandboxes.md#what-a-start-restored).
 - Processes started with `exec` are one-shot and do not remain available after
   the call; start a managed process for long-lived work.
 

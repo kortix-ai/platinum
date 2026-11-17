@@ -228,6 +228,109 @@ dbTest('a merge queued under an exclusive mount refuses its commit (retried), ne
   expect(await mergeJobs(v.id)).toBe(1);
 });
 
+// ── a save after the single writer's row ended ────────────────────────────
+
+/** End a mount row, as a delete's completion or the deleted-sandbox reaper does. */
+const endMount = (mount: string) => pg`UPDATE volume_mounts SET state = 'unmounted', unmounted_at = now() WHERE id = ${mount}`;
+const headOf = async (vid: string) => (await pg`SELECT head_commit_id FROM volumes WHERE id = ${vid}`)[0]!.head_commit_id as string;
+const jobOf = async (id: string) => (await pg`SELECT state, superseded_at, error FROM volume_merge_jobs WHERE id = ${id}`)[0] as any;
+
+dbTest('an ended exclusive mount\'s late save lands only as its own fast-forward; any other is kept as a side commit, never merged', async () => {
+  const { submitCommit } = await import('./commits');
+  const { hostMountHead, hostSubmitCommit } = await import('./hostApi');
+  const v = await volume({ syncMode: 'git' });
+  const a = await workSandbox(v.id, v.head, hostA, { generation: 2 });
+  const c1 = await submitCommit(commitArgs(v.id, v.head, { mountId: a.mount, hostId: hostA, generation: 2 }));
+  expect(c1.outcome).toBe('fast');
+  await endMount(a.mount);
+
+  // Nothing holds the volume and the head is still where A left it: A's last
+  // save lands as the fast-forward it would have been.
+  const c2 = await submitCommit(commitArgs(v.id, c1.commitId, { mountId: a.mount, hostId: hostA, generation: 2 }));
+  expect(c2.outcome).toBe('fast');
+  expect(await headOf(v.id)).toBe(c2.commitId);
+
+  // The head moved (the files API wrote it once A was gone): a late save on
+  // the old base is kept, not merged over the newer files.
+  const api = await submitCommit(commitArgs(v.id, c2.commitId, { authorKind: 'api_key' }));
+  expect(api.outcome).toBe('fast');
+  const late = await submitCommit(commitArgs(v.id, c2.commitId, { mountId: a.mount, hostId: hostA, generation: 2 }));
+  expect(late.outcome).toBe('queued');
+  expect(await headOf(v.id)).toBe(api.commitId);
+  const job = await jobOf(late.mergeJobId!);
+  expect([job.state, job.superseded_at !== null]).toEqual(['failed', true]);
+  expect(job.error).toContain('its base is not the head');
+  expect(job.error).toContain('; abandoned: ');
+  const [side] = await pg`SELECT on_head, base_id FROM volume_commits WHERE id = ${late.commitId}`;
+  expect([side!.on_head, side!.base_id]).toEqual([false, c2.commitId]);
+  // The host that follows the job is told it was given up, so it drops it
+  // (its data is that side commit now) instead of resubmitting.
+  const head = await hostMountHead(hostA, a.mount, { afterJob: late.mergeJobId!, waitMs: '0' });
+  expect([head.status, (head.body as any).jobState, (head.body as any).jobGivenUp]).toEqual([200, 'failed', true]);
+  // A retry of the same commit answers what was recorded.
+  const again = await submitCommit({ ...commitArgs(v.id, c2.commitId, { mountId: a.mount, hostId: hostA, generation: 2 }), commitId: late.commitId });
+  expect([again.outcome, again.mergeJobId]).toEqual(['queued', late.mergeJobId]);
+
+  // Another generation of the ended row, on the head: not the writer it was, kept.
+  const stale = await submitCommit(commitArgs(v.id, api.commitId, { mountId: a.mount, hostId: hostA, generation: 1 }));
+  expect(stale.outcome).toBe('queued');
+  expect((await jobOf(stale.mergeJobId!)).error).toContain('is not the one that last held the mount');
+
+  // A new exclusive writer holds the volume: the late save is kept (it used
+  // to be refused as volume_in_use for good, and retried forever), and B's
+  // head is untouched. Without an index too: it is never merged.
+  const b = await workSandbox(v.id, api.commitId, hostB, { generation: 1 });
+  const r = await hostSubmitCommit(hostA, { volumeId: v.id, mountId: a.mount, commitId: newCommitId(), baseCommitId: api.commitId, generation: 2,
+    imageSha: sha('d'), indexSha: '', indexPending: true, sizeBytes: 1073741824 });
+  expect([r.status, (r.body as any).outcome], JSON.stringify(r.body)).toEqual([200, 'queued']);
+  expect((await jobOf((r.body as any).mergeJobId)).error).toContain('another sandbox now holds the volume');
+  expect(await headOf(v.id)).toBe(api.commitId);
+  const mine = await submitCommit(commitArgs(v.id, api.commitId, { mountId: b.mount, hostId: hostB, generation: 1 }));
+  expect(mine.outcome).toBe('fast');
+
+  // None of the kept saves is queued to merge, nor holds a later exclusive mount back.
+  const [{ n }] = await pg`SELECT count(*)::int AS n FROM volume_merge_jobs WHERE volume_id = ${v.id} AND (state IN ('pending', 'running') OR superseded_at IS NULL)`;
+  expect(n).toBe(0);
+});
+
+dbTest('a root disk\'s late save after its mount ended is kept, never merged over a newer head', async () => {
+  const { submitCommit } = await import('./commits');
+  const v = await volume({ syncMode: 'git' });
+  const sbx = await makeSandbox(pg, { orgId, templateId, hostId: hostA }, { state: 'running' });
+  sandboxesMade.push(sbx);
+  const mount = newMountId();
+  await pg`INSERT INTO volume_mounts (id, volume_id, org_id, sandbox_id, host_id, mount_path, sub_path, read_only, generation, base_commit_id, mounted_commit_id, state)
+           VALUES (${mount}, ${v.id}, ${orgId}, ${sbx}, ${hostA}, '/', '', false, 3, ${v.head}, ${v.head}, 'mounted')`;
+  const c1 = await submitCommit(commitArgs(v.id, v.head, { mountId: mount, hostId: hostA, generation: 3 }));
+  expect(c1.outcome).toBe('fast');
+  await pg`UPDATE sandboxes SET deleted_at = now(), state = 'deleted' WHERE id = ${sbx}`;
+  await endMount(mount);
+  // The volume is written once the sandbox is gone (an API write).
+  const api = await submitCommit(commitArgs(v.id, c1.commitId, { authorKind: 'api_key' }));
+  expect(api.outcome).toBe('fast');
+  // Before: the late save was a side commit queued to merge onto the newer head.
+  const late = await submitCommit(commitArgs(v.id, v.head, { mountId: mount, hostId: hostA, generation: 3, sideKind: 'orphan' }));
+  expect(late.outcome).toBe('queued');
+  const job = await jobOf(late.mergeJobId!);
+  expect([job.state, job.superseded_at !== null]).toEqual(['failed', true]);
+  expect(await headOf(v.id)).toBe(api.commitId);
+  const [{ n }] = await pg`SELECT count(*)::int AS n FROM volume_merge_jobs WHERE volume_id = ${v.id} AND state IN ('pending', 'running')`;
+  expect(n).toBe(0);
+});
+
+dbTest('a plain mount\'s save after its row ended still merges, as before', async () => {
+  const { submitCommit } = await import('./commits');
+  const v = await volume({ syncMode: 'git' });
+  const p = await workSandbox(v.id, v.head, hostA, { exclusive: false });
+  await endMount(p.mount);
+  const api = await submitCommit(commitArgs(v.id, v.head, { authorKind: 'api_key' }));
+  const late = await submitCommit(commitArgs(v.id, v.head, { mountId: p.mount, hostId: hostA, generation: 1 }));
+  expect(late.outcome).toBe('queued');
+  const job = await jobOf(late.mergeJobId!);
+  expect(job.superseded_at).toBeNull();
+  expect(String(job.error ?? '')).not.toContain('abandoned');
+});
+
 dbTest('the host an exclusive mount\'s sandbox left gets no authority over it, and a stale generation is fenced at the intent', async () => {
   const { hostSubmitCommit, hostBeginIntent } = await import('./hostApi');
   const v = await volume();
@@ -323,14 +426,234 @@ dbTest('a stopped sandbox\'s exclusive mount that reads busy long after the stop
   expect(m!.state).toBe('parked');
 });
 
-dbTest('a restore waits for the exclusive mount\'s sandbox to stop', async () => {
+/** A root disk for `sbx`, so that it boots from a volume. */
+async function rootDiskOf(sbx: string, host: string) {
+  const r = await volume({ syncMode: 'git' });
+  await pg`INSERT INTO volume_mounts (id, volume_id, org_id, sandbox_id, host_id, mount_path, sub_path, read_only, generation, base_commit_id, mounted_commit_id, state)
+           VALUES (${newMountId()}, ${r.id}, ${orgId}, ${sbx}, ${host}, '/', '', false, 1, ${r.head}, ${r.head}, 'parked')`;
+  return r;
+}
+
+dbTest('a restore waits for a root-volume box\'s exclusive mount to stop, and never runs under a template sandbox\'s', async () => {
   const { assertRootRestorable } = await import('./rootVolume');
   const { db } = await import('../db/client');
+  const restorable = (vid: string) => code(db.transaction(async (tx: any) => assertRootRestorable(tx, vid)));
   const v = await volume();
-  const { mount } = await workSandbox(v.id, v.head, hostA, { state: 'mounted' });
-  expect(await code(db.transaction(async (tx: any) => assertRootRestorable(tx, v.id)))).toBe('volume_in_use');
+  const { sbx, mount } = await workSandbox(v.id, v.head, hostA, { state: 'mounted' });
+  await rootDiskOf(sbx, hostA);
+  expect(await restorable(v.id)).toBe('volume_in_use');
   await pg`UPDATE volume_mounts SET state = 'parked' WHERE id = ${mount}`;
-  expect(await code(db.transaction(async (tx: any) => assertRootRestorable(tx, v.id)))).toBe('ok');
+  expect(await restorable(v.id)).toBe('ok');
+  // A sandbox that boots from its template resumes a memory image of the
+  // head its stop saved: stopped is not enough.
+  const t = await volume();
+  const tpl = await workSandbox(t.id, t.head, hostA, { state: 'parked', sbxState: 'stopped' });
+  expect(await restorable(t.id)).toBe('volume_in_use');
+  await endMount(tpl.mount);
+  expect(await restorable(t.id)).toBe('ok');
+});
+
+// ── a template sandbox's exclusive mount: its boots ───────────────────────
+
+/** Move a volume's head to a new commit (as a fast-ack rewind would, under a live mount). */
+async function moveHead(vid: string): Promise<string> {
+  const c = newCommitId();
+  await pg`INSERT INTO volume_commits (id, volume_id, org_id, seq, on_head, kind, author_kind, image_sha, index_sha, size_bytes, s3_written, parent_id)
+           VALUES (${c}, ${vid}, ${orgId}, 2, true, 'restore', 'system', ${sha('5')}, ${sha('6')}, 1073741824, true, (SELECT head_commit_id FROM volumes WHERE id = ${vid}))`;
+  await pg`UPDATE volumes SET head_commit_id = ${c}, commit_seq = 2 WHERE id = ${vid}`;
+  return c;
+}
+
+dbTest('a template sandbox\'s exclusive mount boots only when its last session let go, and never under a foreign memory image', async () => {
+  const { volMountsForCommand } = await import('./mounts');
+  const { db } = await import('../db/client');
+  const boot = (sbx: string, host: string, op: string) => db.transaction(async (tx: any) => volMountsForCommand(tx, sbx, host, op, true));
+
+  // Held by the last session, or its writes not saved yet: refused, nothing re-pointed.
+  for (const [state, error, host, want] of [
+    ['mounted', null, hostA, 'exclusive_volume_busy'],
+    ['unmounting', null, hostA, 'exclusive_volume_busy'],
+    ['pending', null, hostB, 'exclusive_volume_busy'],
+    ['unflushed', null, hostB, 'exclusive_volume_flushing'],
+    ['unflushed', 'tree_too_large: walk budget', hostA, 'exclusive_volume_unsaved'],
+  ] as const) {
+    const v = await volume({ syncMode: 'git' });
+    const { sbx, mount } = await workSandbox(v.id, v.head, hostA, { state, error, sbxState: 'stopped', generation: 3 });
+    const err = await boot(sbx, host, 'sandbox.start').then(() => null, (e: any) => e);
+    expect(err?.code, `${state} ${error}`).toBe(want);
+    expect(err?.extra?.retry_after, `${state}`).toBe(want === 'exclusive_volume_unsaved' ? 60 : 5);
+    const [m] = await pg`SELECT generation, host_id, state FROM volume_mounts WHERE id = ${mount}`;
+    expect([m!.generation, m!.host_id, m!.state]).toEqual([3, hostA, state]);
+  }
+
+  // A memory image from another time: a snapshot or backup restore, a clone.
+  for (const op of ['sandbox.restore', 'sandbox.restore_from_backup', 'sandbox.clone']) {
+    const v = await volume({ syncMode: 'git' });
+    const { sbx } = await workSandbox(v.id, v.head, hostA, { state: 'parked', sbxState: 'stopped' });
+    expect(await code(boot(sbx, hostA, op)), op).toBe('exclusive_volume');
+  }
+
+  // A resume whose volume moved past its stop's last save: refused for good.
+  const moved = await volume({ syncMode: 'git' });
+  const m1 = await workSandbox(moved.id, moved.head, hostA, { state: 'parked', sbxState: 'stopped', generation: 3 });
+  await moveHead(moved.id);
+  expect(await code(boot(m1.sbx, hostA, 'sandbox.start'))).toBe('exclusive_volume_moved');
+  // A cold boot (resize) opens the next generation at head: no image to match.
+  const cold = await boot(m1.sbx, hostA, 'sandbox.resize_boot');
+  expect((cold.volMounts as any[]).map((x) => [x.mountId, x.generation])).toEqual([[m1.mount, 4]]);
+
+  // Unflushed on the host it resumes on: that generation reopens, overlays and all.
+  const same = await volume({ syncMode: 'git' });
+  const s1 = await workSandbox(same.id, same.head, hostA, { state: 'unflushed', sbxState: 'stopped', generation: 3 });
+  const re = await boot(s1.sbx, hostA, 'sandbox.start');
+  expect((re.volMounts as any[]).map((x) => [x.mountId, x.generation, x.exclusive])).toEqual([[s1.mount, 3, true]]);
+
+  // A fresh create's own row opens as written.
+  const fresh = await volume({ syncMode: 'git' });
+  const f1 = await workSandbox(fresh.id, fresh.head, hostA, { state: 'pending', sbxState: 'provisioning' });
+  const made = await boot(f1.sbx, hostA, 'sandbox.create');
+  expect((made.volMounts as any[]).map((x) => [x.mountId, x.generation])).toEqual([[f1.mount, 1]]);
+});
+
+dbTest('a memory resume of a template sandbox reopens its stop\'s generation, and that generation saves as the writer', async () => {
+  const { volMountsForCommand, reportMount } = await import('./mounts');
+  const { submitCommit } = await import('./commits');
+  const { db } = await import('../db/client');
+  const v = await volume({ syncMode: 'git' });
+  const a = await workSandbox(v.id, v.head, hostA, { state: 'mounted', generation: 3 });
+  // The session saves, then stops: its final save is the head, the row parks.
+  const last = await submitCommit(commitArgs(v.id, v.head, { mountId: a.mount, hostId: hostA, generation: 3 }));
+  expect(last.outcome).toBe('fast');
+  await pg`UPDATE volume_mounts SET state = 'parked' WHERE id = ${a.mount}`;
+  await pg`UPDATE sandboxes SET state = 'starting' WHERE id = ${a.sbx}`;
+  // The start re-points the row (generation 4 at head)...
+  const out = await db.transaction(async (tx: any) => volMountsForCommand(tx, a.sbx, hostA, 'sandbox.start', true));
+  expect((out.volMounts as any[])[0]).toMatchObject({ mountId: a.mount, generation: 4, commit: { commitId: last.commitId } });
+  // ...and the host resumes the memory image's generation 3, at that save, and says so.
+  await reportMount(hostA, a.mount, { state: 'mounted', generation: 3, mountedCommitId: last.commitId, baseCommitId: last.commitId });
+  const [m] = await pg`SELECT generation, state, base_commit_id FROM volume_mounts WHERE id = ${a.mount}`;
+  expect([m!.generation, m!.state, m!.base_commit_id]).toEqual([3, 'mounted', last.commitId]);
+  // Its saves land as the writer's; generation 4 (never opened) is fenced.
+  const next = await submitCommit(commitArgs(v.id, last.commitId, { mountId: a.mount, hostId: hostA, generation: 3 }));
+  expect(next.outcome).toBe('fast');
+  expect(await code(submitCommit(commitArgs(v.id, next.commitId, { mountId: a.mount, hostId: hostA, generation: 4 })))).toBe('mount_fenced');
+  expect(await sideCommits(v.id)).toBe(0);
+});
+
+dbTest('a start of a template sandbox waits for its last session, settles a lost close once, and refuses with retry_after', async () => {
+  const { awaitExclusiveResume } = await import('./rootVolume');
+  // Parked at the head: nothing to wait for.
+  const ok = await volume({ syncMode: 'git' });
+  const o1 = await workSandbox(ok.id, ok.head, hostA, { state: 'parked', sbxState: 'starting' });
+  expect(await code(awaitExclusiveResume(o1.sbx, hostA))).toBe('ok');
+  // Still held: the start waits (here 300 ms), then is refused, retry_after 5.
+  const held = await volume({ syncMode: 'git' });
+  const h1 = await workSandbox(held.id, held.head, hostA, { state: 'mounted', sbxState: 'starting' });
+  const t0 = Date.now();
+  const err = await awaitExclusiveResume(h1.sbx, hostA, { waitMs: 300, pollMs: 50 }).then(() => null, (e: any) => e);
+  expect([err?.code, err?.extra?.retry_after]).toEqual(['exclusive_volume_busy', 5]);
+  expect(Date.now() - t0).toBeGreaterThanOrEqual(250);
+  // The close of the last session was lost (its host holds nothing of it): released once, and the start goes on.
+  await pg`UPDATE volume_mounts SET updated_at = now() - interval '10 minutes' WHERE id = ${h1.mount}`;
+  expect(await code(awaitExclusiveResume(h1.sbx, hostA, { waitMs: 300, pollMs: 50, settle: { ask: async () => ({ known: false, onDisk: [] }) } }))).toBe('ok');
+  expect((await pg`SELECT state FROM volume_mounts WHERE id = ${h1.mount}`)[0]!.state).toBe('parked');
+  // A volume that moved is refused at once (no wait).
+  const mv = await volume({ syncMode: 'git' });
+  const v1 = await workSandbox(mv.id, mv.head, hostA, { state: 'parked', sbxState: 'starting' });
+  await moveHead(mv.id);
+  const t1 = Date.now();
+  expect(await code(awaitExclusiveResume(v1.sbx, hostA, { waitMs: 5_000 }))).toBe('exclusive_volume_moved');
+  expect(Date.now() - t1).toBeLessThan(2_000);
+});
+
+// ── a new sandbox on the volume while the old one holds it ────────────────
+
+dbTest('a create next to a held exclusive mount: refused while its sandbox lives, retryable once it is deleted, mounted once its row ends', async () => {
+  const { prepareMounts } = await import('./mounts');
+  const opts = { subimageWaitMs: 1000, mayCreateSubdirs: false };
+  const spec = (vid: string) => [{ mountPath: '/workspace', volume: vid, readOnly: false, subdir: '', exclusive: true }];
+  const refusal = (vid: string) => prepareMounts(orgId, spec(vid), opts).then(() => null, (e: any) => e);
+
+  // A running (or stopped) holder: no retry_after, delete it to release.
+  const v = await volume({ syncMode: 'git' });
+  const a = await workSandbox(v.id, v.head, hostA, { state: 'parked', sbxState: 'stopped' });
+  let e = await refusal(v.id);
+  expect([e?.code, e?.extra?.holder_deleted, e?.extra?.retry_after, e?.extra?.sandbox_id]).toEqual(['volume_in_use', false, undefined, a.sbx]);
+
+  // Deleted, its host not yet done with the close: retryable.
+  await pg`UPDATE sandboxes SET deleted_at = now(), state = 'deleted' WHERE id = ${a.sbx}`;
+  e = await refusal(v.id);
+  expect([e?.code, e?.extra?.holder_deleted, e?.extra?.retry_after]).toEqual(['volume_in_use', true, 10]);
+
+  // The row ends (the delete's completion, or the reaper): the create mounts it.
+  await endMount(a.mount);
+  expect(await code(prepareMounts(orgId, spec(v.id), opts))).toBe('ok');
+});
+
+dbTest('a holder deleted with its final save in flight keeps the volume until that save lands; the next sandbox opens on it', async () => {
+  const { prepareMounts, markUnflushedOnDelete, onSandboxState, reportMount } = await import('./mounts');
+  const { submitCommit } = await import('./commits');
+  const opts = { subimageWaitMs: 1000, mayCreateSubdirs: false };
+  const v = await volume({ syncMode: 'git' });
+  const a = await workSandbox(v.id, v.head, hostA, { state: 'mounted', generation: 2 });
+  // The delete's completion names the mount it left unflushed; its rows end, but not that one.
+  await pg`UPDATE sandboxes SET deleted_at = now(), state = 'deleted' WHERE id = ${a.sbx}`;
+  await markUnflushedOnDelete(hostA, a.sbx, [{ mountId: a.mount, generation: 2, dirtyBytes: 4096, error: 'final commit failed' }]);
+  await onSandboxState(a.sbx, 'deleted');
+  expect((await pg`SELECT state, unmounted_at FROM volume_mounts WHERE id = ${a.mount}`)[0]).toMatchObject({ state: 'unflushed', unmounted_at: null });
+  // A create meanwhile: not two writers. While hostA beats, the departing
+  // writer is waited for (15 s) and the create then answers volume_flushing
+  // (the departing-writer tests cover that); with hostA quiet past the saving
+  // window it is refused at once, retryable.
+  await pg`UPDATE hosts SET last_heartbeat = now() - interval '10 minutes' WHERE id = ${hostA}`;
+  let e: any;
+  try {
+    e = await prepareMounts(orgId, [{ mountPath: '/workspace', volume: v.id, readOnly: false, subdir: '', exclusive: true }], opts).then(() => null, (x: any) => x);
+  } finally {
+    await pg`UPDATE hosts SET last_heartbeat = now() WHERE id = ${hostA}`;
+  }
+  expect([e?.code, e?.extra?.holder_deleted, e?.extra?.retry_after]).toEqual(['volume_in_use', true, 10]);
+  // The save lands as the writer's (its row is still live), then the close ends the row.
+  const final = await submitCommit(commitArgs(v.id, v.head, { mountId: a.mount, hostId: hostA, generation: 2 }));
+  expect(final.outcome).toBe('fast');
+  await reportMount(hostA, a.mount, { state: 'unmounted', generation: 2, dirtyBytes: 0 });
+  expect((await pg`SELECT unmounted_at FROM volume_mounts WHERE id = ${a.mount}`)[0]!.unmounted_at).not.toBeNull();
+  const [b] = await prepareMounts(orgId, [{ mountPath: '/workspace', volume: v.id, readOnly: false, subdir: '', exclusive: true }], opts);
+  expect(b!.baseCommitId).toBe(final.commitId);
+});
+
+dbTest('a holder whose host was lost is released by the deleted-sandbox reaper, and its late save then cannot move the head', async () => {
+  const { reapDeletedSandboxMounts } = await import('./gc');
+  const { markHostMountsLost } = await import('./mounts');
+  const { submitCommit } = await import('./commits');
+  const lost = await makeHost(pg, { state: 'lost' });
+  try {
+    const v = await volume({ syncMode: 'git' });
+    const a = await workSandbox(v.id, v.head, lost, { state: 'mounted', generation: 2 });
+    await markHostMountsLost(lost);
+    expect((await pg`SELECT state FROM volume_mounts WHERE id = ${a.mount}`)[0]!.state).toBe('lost');
+    // Deleted 5 minutes ago: still held (the reaper waits 10 minutes from the delete).
+    await pg`UPDATE sandboxes SET deleted_at = now() - interval '5 minutes', state = 'deleted' WHERE id = ${a.sbx}`;
+    await reapDeletedSandboxMounts();
+    expect((await pg`SELECT unmounted_at FROM volume_mounts WHERE id = ${a.mount}`)[0]!.unmounted_at).toBeNull();
+    await pg`UPDATE sandboxes SET deleted_at = now() - interval '11 minutes' WHERE id = ${a.sbx}`;
+    await reapDeletedSandboxMounts();
+    expect((await pg`SELECT unmounted_at FROM volume_mounts WHERE id = ${a.mount}`)[0]!.unmounted_at).not.toBeNull();
+    // B takes the volume and saves.
+    const b = await workSandbox(v.id, v.head, hostB, { generation: 1 });
+    const bSave = await submitCommit(commitArgs(v.id, v.head, { mountId: b.mount, hostId: hostB, generation: 1 }));
+    expect(bSave.outcome).toBe('fast');
+    // A's host comes back and sends what it held: kept aside, never merged, B's head stands.
+    const late = await submitCommit(commitArgs(v.id, v.head, { mountId: a.mount, hostId: lost, generation: 2 }));
+    expect(late.outcome).toBe('queued');
+    expect(await headOf(v.id)).toBe(bSave.commitId);
+    expect((await jobOf(late.mergeJobId!)).superseded_at).not.toBeNull();
+  } finally {
+    await pg`DELETE FROM volume_mounts WHERE host_id = ${lost}`;
+    await pg`DELETE FROM sandbox_billing_watermark WHERE sandbox_id IN (SELECT id FROM sandboxes WHERE host_id = ${lost})`;
+    await pg`DELETE FROM sandboxes WHERE host_id = ${lost}`;
+    await pg`DELETE FROM hosts WHERE id = ${lost}`;
+  }
 });
 
 dbTest('a drive sync never targets an exclusive mount', async () => {

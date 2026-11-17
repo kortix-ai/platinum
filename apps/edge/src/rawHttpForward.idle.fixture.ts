@@ -44,8 +44,13 @@ const upstream = Bun.listen<Up>({
   socket: {
     data(s, chunk) {
       if (s.data) return;
-      const total = Number(/bytes=(\d+)/.exec(Buffer.from(chunk).toString('latin1'))![1]);
-      const name = /^GET \/([^? ]+)/.exec(Buffer.from(chunk).toString('latin1'))![1];
+      const head = Buffer.from(chunk).toString('latin1');
+      const name = /^GET \/([^? ]+)/.exec(head)?.[1];
+      const bytes = /bytes=(\d+)/.exec(head)?.[1];
+      // Not the edge's request (a PTXP box's port forwarder probes every new
+      // localhost listener with HEAD and GET /): answer nothing, count nothing.
+      if (name === undefined || bytes === undefined) { s.end(); return; }
+      const total = Number(bytes);
       s.data = { total, sent: 0, name };
       // bytes=0: a response that starts and then goes silent.
       if (total === 0) { s.write(enc('HTTP/1.1 200 OK\r\ncontent-length: 100\r\n\r\npartial')); return; }
@@ -67,11 +72,15 @@ const downloadMs: Record<string, number> = {};
 const curlPacing: Record<string, { consumerBytes: number; lastBodyMs: number; processMs: number; wallMs: number; curlMs: number; curlBytesPerS: number }> = {};
 let curlVersion: string | undefined;
 const t0 = Date.now();
+const DOWNLOADS = new Set(['plain', 'exempt', 'stalled', 'silent']);
 const proxy = Bun.serve({
   hostname: '127.0.0.1', port: 0, idleTimeout: IDLE_S,
   fetch(req, srv) {
     const url = new URL(req.url);
     const name = url.pathname.slice(1);
+    // Only the four downloads below; the port forwarder's probe of GET / was
+    // otherwise a fifth admission, released under "".
+    if (!DOWNLOADS.has(name)) return new Response(null, { status: 404 });
     req.signal.addEventListener('abort', () => { aborted[name] = Date.now() - t0; }, { once: true });
     const idle: EdgeIdleControl | undefined = url.searchParams.get('idle') === '1' ? {
       suspend: () => {
