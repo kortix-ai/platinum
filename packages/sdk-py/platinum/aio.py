@@ -555,11 +555,14 @@ class _AsyncBrowsers:
         self._c = client
 
     async def create(self, name: Optional[str] = None, idle_timeout_minutes: Optional[int] = None,
-               region: Optional[str] = None, idempotency_key: Optional[str] = None) -> dict[str, Any]:
-        """Returns once CDP is ready, with ``cdp_url`` and ``cdp_url_expires_at``."""
+               region: Optional[str] = None, idempotency_key: Optional[str] = None,
+               ram_mb: Optional[int] = None) -> dict[str, Any]:
+        """Returns once CDP is ready, with ``cdp_url`` and ``cdp_url_expires_at``.
+        ``ram_mb`` is 2048 (the server default), 4096 or 8192; every size has 2 vCPU."""
         return cast("dict[str, Any]", await self._c.request(
             "POST", "/v1/browsers",
-            json=_compact({"name": name, "idle_timeout_minutes": idle_timeout_minutes, "region": region}),
+            json=_compact({"name": name, "idle_timeout_minutes": idle_timeout_minutes, "region": region,
+                          "ram_mb": ram_mb}),
             headers={"idempotency-key": idempotency_key} if idempotency_key else None,
             timeout=_browser_wait(self._c)))
 

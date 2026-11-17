@@ -1341,14 +1341,16 @@ export interface components {
             id: string;
             name: string | null;
             /**
-             * @description Derived from the browser sandbox. `deleted` also when the sandbox was deleted through the sandbox API.
+             * @description Derived from the browser sandbox. `deleted` also when the sandbox was deleted through the sandbox API. `unresponsive`: the sandbox runs but Chromium does not answer; the browser server restarts by itself. Only a get checks Chromium; a list shows `running`.
              * @enum {string}
              */
-            status: "starting" | "running" | "pausing" | "paused" | "resuming" | "failed" | "deleted";
+            status: "starting" | "running" | "unresponsive" | "pausing" | "paused" | "resuming" | "failed" | "deleted";
             sandbox_id: string | null;
             region: string | null;
             /** @description 0 = never paused for idleness. A CDP session does not count as activity. */
             idle_timeout_minutes: number;
+            /** @description Memory of the browser sandbox in MB. Null until its sandbox exists. */
+            ram_mb: number | null;
             last_error: string | null;
             created_at: string;
             updated_at: string;
@@ -3618,6 +3620,12 @@ export interface operations {
                     idle_timeout_minutes?: number;
                     /** @description Public region, as GET /v1/regions lists them. */
                     region?: string;
+                    /**
+                     * @description Memory in MB. Every size has 2 vCPU and 10 GB of disk.
+                     * @default 2048
+                     * @enum {integer}
+                     */
+                    ram_mb?: 2048 | 4096 | 8192;
                 };
             };
         };

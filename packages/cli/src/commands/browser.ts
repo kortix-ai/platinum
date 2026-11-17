@@ -32,12 +32,14 @@ const create = defineCommand({
     name: { type: 'string', description: 'Browser name' },
     'idle-timeout': { type: 'string', description: 'Minutes idle before auto-pause (0 = never)' },
     region: { type: 'string', description: 'Region' },
+    ram: { type: 'string', description: 'Memory in MB: 2048 (default), 4096 or 8192' },
   },
   run: handler(async (ctx, args) => {
     const body: Record<string, unknown> = {};
     if (args.name) body.name = args.name;
     if (args['idle-timeout'] !== undefined) body.idle_timeout_minutes = Number(args['idle-timeout']);
     if (args.region) body.region = args.region;
+    if (args.ram) body.ram_mb = Number(args.ram);
     printCdp(ctx, await ctx.client.post('/v1/browsers', body));
   }),
 });

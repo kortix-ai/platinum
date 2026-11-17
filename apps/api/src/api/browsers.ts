@@ -14,11 +14,14 @@ import {
   BrowserError, DEFAULT_CDP_TTL_S, buildTemplate, cdpUrl, createBrowser, deleteBrowser,
   getBrowser, listBrowsers, pauseBrowser, resumeBrowser,
 } from '../browsers/service';
+import { STEEL_RAM_MB } from '../browsers/steel';
 
 const CreateBody = z.object({
   name: z.string().min(1).max(64).optional(),
   idle_timeout_minutes: z.number().int().min(0).max(43200).optional(),
   region: z.string().min(1).max(64).optional(),
+  ram_mb: z.number().int().refine((v): v is (typeof STEEL_RAM_MB)[number] => (STEEL_RAM_MB as readonly number[]).includes(v),
+    `must be one of ${STEEL_RAM_MB.join(', ')}`).optional(),
 }).strict();
 
 const CdpBody = z.object({
@@ -30,10 +33,14 @@ const bad = (c: any, e: z.ZodError) =>
   c.json({ error: e.issues.map((i) => `${i.path.join('.') || 'body'}: ${i.message}`).join('; '), code: 'bad_request' }, 400);
 
 // BrowserError is the module's answer; anything else is a real fault for apiOnError.
+function refusal(c: any, e: BrowserError) {
+  if (e.retryAfterS) c.header('Retry-After', String(spreadRetryAfterSeconds(e.retryAfterS)));
+  return c.json({ error: e.message, code: e.code }, e.status as any);
+}
 async function answer(c: any, fn: () => Promise<unknown>, okStatus = 200) {
   try { return c.json(await fn(), okStatus); }
   catch (e) {
-    if (e instanceof BrowserError) return c.json({ error: e.message, code: e.code }, e.status);
+    if (e instanceof BrowserError) return refusal(c, e);
     throw e;
   }
 }
@@ -70,10 +77,7 @@ export const browsersRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       return c.json(out.body, out.status);
     } catch (e) {
       await audit(c, 'browser.create', on(null, false));
-      if (e instanceof BrowserError) {
-        if (e.retryAfterS) c.header('Retry-After', String(spreadRetryAfterSeconds(e.retryAfterS)));
-        return c.json({ error: e.message, code: e.code }, e.status as any);
-      }
+      if (e instanceof BrowserError) return refusal(c, e);
       throw e;
     }
   })

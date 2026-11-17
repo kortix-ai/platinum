@@ -889,7 +889,7 @@ export type WatchEvent =
   | { event: 'change'; data: { ts: number; type: 'file' | 'dir' | 'link' | 'other'; path: string } };
 
 /** Lifecycle state of a {@link Browser}. */
-export type BrowserStatus = 'starting' | 'running' | 'pausing' | 'paused' | 'resuming' | 'failed' | 'deleted';
+export type BrowserStatus = 'starting' | 'running' | 'unresponsive' | 'pausing' | 'paused' | 'resuming' | 'failed' | 'deleted';
 
 /** A browser: one headless Chromium with its own persistent profile, inside
  *  its own sandbox. Wire shape (snake_case). */
@@ -901,7 +901,9 @@ export interface Browser {
   region: string | null;
   /** 0 = never auto-pause. */
   idle_timeout_minutes: number;
-  /** Set when `status` is `failed`. */
+  /** Memory in MB. Null until the browser's sandbox exists. */
+  ram_mb: number | null;
+  /** Set when `status` is `failed` or `unresponsive`. */
   last_error: string | null;
   created_at: string;
   updated_at: string;
@@ -924,6 +926,8 @@ export interface BrowserCreateOptions {
   /** Minutes idle before the browser pauses itself. 0 = never. */
   idle_timeout_minutes?: number;
   region?: string;
+  /** Memory in MB (server default 2048). Every size has 2 vCPU. */
+  ram_mb?: 2048 | 4096 | 8192;
   /** Sent as the `Idempotency-Key` header (8-255 chars). A replay returns the same browser. */
   idempotencyKey?: string;
   signal?: AbortSignal;
@@ -1374,6 +1378,7 @@ export class Platinum {
       if (opts?.name !== undefined) body.name = opts.name;
       if (opts?.idle_timeout_minutes !== undefined) body.idle_timeout_minutes = opts.idle_timeout_minutes;
       if (opts?.region !== undefined) body.region = opts.region;
+      if (opts?.ram_mb !== undefined) body.ram_mb = opts.ram_mb;
       return this.request<BrowserWithCdp>('POST', '/v1/browsers', body, {
         timeoutMs: Math.max(BROWSER_WAIT_MS, this.timeoutMs),
         signal: opts?.signal,

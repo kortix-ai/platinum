@@ -2429,7 +2429,7 @@ def test_browsers_namespace_routes_and_idempotency_header():
         return httpx.Response(200, json={"id": "brw_1"})
 
     dn = make_client(handler)
-    dn.browsers.create(name="x", idle_timeout_minutes=5, idempotency_key="key-12345")
+    dn.browsers.create(name="x", idle_timeout_minutes=5, idempotency_key="key-12345", ram_mb=4096)
     dn.browsers.list(limit=2, offset=4)
     dn.browsers.get("brw_1")
     dn.browsers.pause("brw_1")
@@ -2441,7 +2441,7 @@ def test_browsers_namespace_routes_and_idempotency_header():
         ("POST", "/v1/browsers/brw_1/pause"), ("POST", "/v1/browsers/brw_1/resume"),
         ("POST", "/v1/browsers/brw_1/cdp-url"), ("DELETE", "/v1/browsers/brw_1"),
     ]
-    assert json.loads(seen[0][3]) == {"name": "x", "idle_timeout_minutes": 5}
+    assert json.loads(seen[0][3]) == {"name": "x", "idle_timeout_minutes": 5, "ram_mb": 4096}
     assert seen[0][4] == "key-12345"
     assert seen[1][2] == "limit=2&offset=4"
     assert json.loads(seen[5][3]) == {"ttl_seconds": 120, "rotate": True}

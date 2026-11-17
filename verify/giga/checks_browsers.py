@@ -4,6 +4,9 @@ One check walks what a user's agent does: create (retry-safe), speak CDP through
 URL, be refused without the token, pause, fail to wake it without the token, resume, rotate the
 URL, delete. Where browsers are switched off the check asserts the off contract instead: the
 routes answer 404 exactly like a route that does not exist.
+
+A second creates a 4096 MB browser, checks the guest has that memory, kills the browser server
+inside it and waits for it to come back by itself with CDP answering.
 """
 import base64
 import json
@@ -11,6 +14,7 @@ import os
 import socket
 import ssl
 import struct
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -199,3 +203,71 @@ def browsers_lifecycle(ctx):
         code, s, _ = ctx.req("GET", f"/v1/sandboxes/{sid}")
         if code == 200 and isinstance(s, dict) and s.get("state") not in ("deleted", "deleting", "destroyed", "destroying"):
             raise Fail(f"the browser's sandbox outlived it: state={s.get('state')!r}")
+
+
+# The Steel server's own process, found by its command line. The bracket keeps the
+# pattern from matching the shell that carries it.
+_KILL_SERVER = ("for d in /proc/[0-9]*; do tr '\\0' ' ' <$d/cmdline 2>/dev/null | grep -q '[n]ode ./api/build/index.js' "
+                "&& { echo ${d#/proc/}; kill -9 ${d#/proc/}; }; done; true")
+_SERVER_PID = ("for d in /proc/[0-9]*; do tr '\\0' ' ' <$d/cmdline 2>/dev/null | grep -q '[n]ode ./api/build/index.js' "
+               "&& echo ${d#/proc/}; done; true")
+
+
+@check("browsers.survive", "browsers", kind="correctness", cost="heavy")
+def browsers_survive(ctx):
+    """A browser created with 4096 MB has it, and comes back by itself after its browser server is killed."""
+    code, b, _ = ctx.req("GET", "/v1/browsers?limit=1")
+    if code == 404:
+        raise Skip("browsers are switched off on this target")
+    code, b, _ = ctx.req("POST", "/v1/browsers", {"ram_mb": 3000})
+    if code != 400 or not isinstance(b, dict) or b.get("code") != "bad_request":
+        raise Fail(f"ram_mb 3000 -> {code}: {str(b)[:160]}, wanted 400 bad_request")
+
+    ctx.reserve()
+    code, made, _ = ctx.req("POST", "/v1/browsers", {"name": f"giga-{os.urandom(4).hex()}", "ram_mb": 4096},
+                            timeout=240, retry_503=False)
+    if code == 503 and isinstance(made, dict) and made.get("code") == "browser_template_unavailable":
+        raise Skip("the browser template is not built on this target")
+    if code != 201 or not isinstance(made, dict) or made.get("status") != "running":
+        raise Fail(f"create ram_mb 4096 -> {code}: {str(made)[:200]}")
+    bid, sid = made["id"], made.get("sandbox_id")
+    if sid:
+        ctx.adopt(sid)
+    try:
+        if made.get("ram_mb") != 4096:
+            raise Fail(f"create answered ram_mb={made.get('ram_mb')!r}, wanted 4096")
+        out, _, _ = ctx.exec(sid, "awk '/^MemTotal:/{print $2}' /proc/meminfo")
+        mem_mb = int(out.strip() or 0) // 1024
+        ctx.metric("guest_mem_mb", mem_mb)
+        if mem_mb < 3500:
+            raise Fail(f"the guest sees {mem_mb} MB, wanted about 4096")
+
+        before, _, _ = ctx.exec(sid, _SERVER_PID)
+        if not before.strip():
+            raise Fail("no Steel server process in the guest")
+        ctx.exec(sid, _KILL_SERVER)
+        t0 = clock()
+        seen = set()
+        while True:
+            code, b, _ = ctx.req("GET", f"/v1/browsers/{bid}")
+            status = b.get("status") if isinstance(b, dict) else code
+            seen.add(status)
+            after, _, _ = ctx.exec(sid, _SERVER_PID, check_rc=False)
+            if status == "running" and after.strip() and after.split() != before.split():
+                break
+            if clock() - t0 > 90:
+                raise Fail(f"the browser did not come back within 90 s after its server was killed (seen {sorted(map(str, seen))})")
+            time.sleep(1)
+        ctx.time("browser_server_back", (clock() - t0) * 1000)
+        ctx.metric("unresponsive_seen", "unresponsive" in seen)
+
+        code, c, _ = ctx.req("POST", f"/v1/browsers/{bid}/cdp-url", {"ttl_seconds": 300})
+        url = isinstance(c, dict) and c.get("cdp_url") or ""
+        if code != 200 or not url:
+            raise Fail(f"cdp-url after the restart -> {code}: {str(c)[:160]}")
+        if _resolves(url) and "Chrome" not in _cdp_version(url):
+            raise Fail("CDP does not answer through the URL after the restart")
+    finally:
+        code, b, _ = ctx.req("DELETE", f"/v1/browsers/{bid}", timeout=120)
+    if code != 200:
+        raise Fail(f"delete -> {code}: {str(b)[:160]}")

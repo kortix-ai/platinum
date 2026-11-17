@@ -46,7 +46,32 @@ curl -X POST "$PT_API_URL/v1/browsers" -H "Authorization: Bearer $PT_TOKEN" \
   -d '{"name": "checkout-bot"}'
 ```
 
-A browser has a fixed size: 2 vCPU, 2048 MB of memory, and 10 GB of disk.
+### Choose the memory size
+
+A browser has 2 vCPU, 10 GB of disk, and 2048 MB of memory by default. Each open tab uses memory. Ask for 4096 or 8192 MB at create for many tabs or heavy pages, such as video. The response and `get` show the size in `ram_mb`. Other values fail with `400 bad_request`.
+
+```ts
+const big = await client.browsers.create({ name: "video-bot", ram_mb: 4096 });
+```
+```python
+big = client.browsers.create(name="video-bot", ram_mb=4096)
+```
+```bash
+pt browser create --name video-bot --ram 4096
+```
+```curl
+curl -X POST "$PT_API_URL/v1/browsers" -H "Authorization: Bearer $PT_TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{"name": "video-bot", "ram_mb": 4096}'
+```
+
+A larger browser is billed for the extra memory, like any sandbox. Your organization's sandbox limits apply.
+
+### When the browser runs out of memory
+
+A browser short of memory stops its largest process to stay usable. That can be Chromium or the browser server. The browser server restarts by itself within a few seconds and starts a new Chromium. The open tabs are lost. The profile on disk stays.
+
+While Chromium is down, `get` shows the status `unresponsive` with a `last_error`. `cdp-url` fails with `503 browser_not_ready` and a `Retry-After` header. Reconnect when the status is `running` again. If a browser keeps running out of memory, create it with more memory.
 
 ## Connect with Playwright
 
@@ -97,7 +122,9 @@ curl "$PT_API_URL/v1/browsers?limit=20" -H "Authorization: Bearer $PT_TOKEN"
 curl "$PT_API_URL/v1/browsers/$BROWSER_ID" -H "Authorization: Bearer $PT_TOKEN"
 ```
 
-A browser has one of these statuses: `starting`, `running`, `pausing`, `paused`, `resuming`, `failed`, or `deleted`. A `failed` browser carries `last_error`.
+A browser has one of these statuses: `starting`, `running`, `unresponsive`, `pausing`, `paused`, `resuming`, `failed`, or `deleted`. A `failed` or `unresponsive` browser carries `last_error`.
+
+`get` asks Chromium whether it answers. `list` does not ask, so a browser that `get` shows as `unresponsive` is `running` in `list`.
 
 ## Pause and resume
 
@@ -223,6 +250,7 @@ Errors use the standard `{ error, code }` shape.
 | `not_found` | 404 | No such browser, a browser in another organization, or browsers are off. |
 | `browser_not_running` | 409 | The call needs a `running` browser (for example `rotate`). |
 | `browser_not_paused` | 409 | The call needs a `paused` browser. |
+| `browser_not_ready` | 503 | Chromium does not answer. The browser server restarts by itself; retry after `Retry-After` seconds. |
 | `browser_init_failed` | 502 | Chromium did not become ready. Platinum cleaned up the browser. |
 | `browser_template_unavailable` | 503 | The browser image is not ready yet. While it builds the response carries `Retry-After`; retry then. |
 

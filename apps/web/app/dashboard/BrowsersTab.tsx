@@ -21,7 +21,8 @@ import { BusyLabel } from '@/components/busy-label';
 
 const h = React.createElement as any;
 
-const TRANSITIONAL = new Set(['starting', 'pausing', 'resuming']);
+// unresponsive: Chromium restarts by itself within seconds, so it is polled like a transition.
+const TRANSITIONAL = new Set(['starting', 'unresponsive', 'pausing', 'resuming']);
 
 // running = run style, paused = stopped style, failed = error, in flight = muted.
 const badgeClass = (s) =>
@@ -550,13 +551,14 @@ function BrowserDrawer({ api, ui, id, onClose, onChanged, act, pending }) {
 function NewBrowserModal({ api, ui, onClose, onCreated }) {
   const { Modal, Field, toast } = ui;
   const [name, setName] = useState('');
+  const [ram, setRam] = useState(2048);
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState('');
 
   const create = async () => {
     setBusy(true); setErr('');
     try {
-      const body = name.trim() ? { name: name.trim() } : {};
+      const body = { ...(name.trim() ? { name: name.trim() } : {}), ...(ram !== 2048 ? { ram_mb: ram } : {}) };
       // Creation waits server-side (up to ~90 s) for Chromium to be reachable.
       const r = await api.post('/v1/browsers', body, { quiet: true });
       toast.success('browser ready');
@@ -576,6 +578,9 @@ function NewBrowserModal({ api, ui, onClose, onCreated }) {
       h('input', { className: 'input w-full', value: name, disabled: busy, maxLength: 64, autoFocus: true,
         placeholder: 'checkout-bot', onChange: (e) => setName(e.target.value),
         onKeyDown: (e) => { if (e.key === 'Enter' && !busy) create(); } })),
+    h(Field, { label: 'Memory' },
+      h('select', { className: 'input w-full', value: ram, disabled: busy, onChange: (e) => setRam(Number(e.target.value)) },
+        [2048, 4096, 8192].map((mb) => h('option', { key: mb, value: mb }, `${mb / 1024} GiB`)))),
     // Always shown: a hint that mounted only while busy snapped the modal open and shut.
     h('div', { className: 'text-[12px] text-zinc-500' }, 'Starting a browser can take up to a minute and a half.'),
     h(InlineError, { msg: err, busy, className: 'text-[12px] text-red-300 mt-2' }),

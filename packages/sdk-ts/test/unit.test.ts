@@ -1183,7 +1183,7 @@ test('browser create, pause and resume wait out the server, or longer when the c
 test('browsers namespace sends method, path, body and the idempotency header', async () => {
   const b = { id: 'brw_1', name: 'x', status: 'running', cdp_url: 'wss://u/?t=k', cdp_url_expires_at: 'z' };
   const { dn, calls } = client(() => json(200, b));
-  await dn.browsers.create({ name: 'x', idle_timeout_minutes: 5, idempotencyKey: 'key-12345' });
+  await dn.browsers.create({ name: 'x', idle_timeout_minutes: 5, ram_mb: 4096, idempotencyKey: 'key-12345' });
   await dn.browsers.create();
   await dn.browsers.list({ limit: 2, offset: 4 });
   await dn.browsers.get('brw_1');
@@ -1196,7 +1196,7 @@ test('browsers namespace sends method, path, body and the idempotency header', a
     'POST /v1/browsers/brw_1/pause', 'POST /v1/browsers/brw_1/resume',
     'POST /v1/browsers/brw_1/cdp-url', 'DELETE /v1/browsers/brw_1',
   ]);
-  expect(JSON.parse(calls[0].body as string)).toEqual({ name: 'x', idle_timeout_minutes: 5 });
+  expect(JSON.parse(calls[0].body as string)).toEqual({ name: 'x', idle_timeout_minutes: 5, ram_mb: 4096 });
   expect(calls[0].headers!.get('idempotency-key')).toBe('key-12345');
   expect(calls[1].headers!.get('idempotency-key')).toBeNull();
   expect(calls[2].url.search).toBe('?limit=2&offset=4');
