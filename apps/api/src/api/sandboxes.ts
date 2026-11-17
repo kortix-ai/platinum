@@ -4194,7 +4194,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
           return c.json({ error: 'insufficient credits — add credits to create sandboxes', code: 'insufficient_credits' }, 402);
         }
       }
-      const { resolveImageSpecToTemplate, InlineBuildFailedError } = await import('./templates');
+      const { resolveImageSpecToTemplate, InlineBuildFailedError, InlineSpecRejectedError } = await import('./templates');
       // A build that misses the cache (the first default create on a new
       // install, 66 s p50 / 146 s p90) sends nothing while it runs, and Bun's
       // 60 s idleTimeout closed the connection mid-build: the caller saw a
@@ -4219,6 +4219,13 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
           // and would fail the same way again, so it says not to retry.
           if (!defaultedImage && !e.hostLost) return c.json({ ...body, code: 'image_build_failed' }, 422);
           return c.json({ ...body, code: 'image_build_unavailable', retryable: e.hostLost }, 503);
+        }
+        // The spec was refused before any build (400 floating_tag_rejected,
+        // template_size_cap_exceeded): the same status and body a template
+        // build route answers. The platform's default spec refused is ours.
+        if (e instanceof InlineSpecRejectedError) {
+          if (!defaultedImage) return c.json(e.body, e.status as any);
+          return c.json({ error, code: 'image_build_unavailable', retryable: false, detail: e.body.error ?? e.message }, 503);
         }
         return c.json({ error, detail: (e as Error).message }, 502);
       } finally {

@@ -666,12 +666,18 @@ async function buildInlineTemplate(
       state?: string;
       existing?: boolean;
     } = {};
-    try { responseBody = JSON.parse(responseText); } catch { /* Preserve the original error below. */ }
+    let jsonBody = false;
+    try { responseBody = JSON.parse(responseText); jsonBody = !!responseBody && typeof responseBody === 'object'; } catch { /* Preserve the original error below. */ }
     if (responseBody.existing && responseBody.id) {
       if (responseBody.state === 'ready') {
         return { templateId: responseBody.id, built: false, hash };
       }
       if (responseBody.state === 'building') return waitFor(responseBody.id);
+    }
+    // A 4xx is pickBuildHost refusing the spec (a floating tag, a size over the
+    // org cap): the caller's to fix, so it keeps its status and body.
+    if (hostOrErr.status >= 400 && hostOrErr.status < 500 && jsonBody) {
+      throw new InlineSpecRejectedError(hostOrErr.status, responseBody as Record<string, unknown>);
     }
     throw new Error(`No build host: ${responseText}`);
   }
@@ -735,6 +741,22 @@ async function buildInlineTemplate(
   });
 
   return waitFor(tplId);
+}
+
+/**
+ * pickBuildHost refused the spec before any build started, with a 4xx and a
+ * JSON body (400 floating_tag_rejected with `rejected`, 400
+ * template_size_cap_exceeded with `max_size_mb`). The create answers with that
+ * status and body. It used to become a plain Error, and the create answered
+ * 502, which Cloudflare replaces with its own "error code: 502" page (prod
+ * 2026-11-17, `{"image":{"base_image":"alpine:latest"}}`). A 503 (no healthy
+ * host) or an admission refusal is not this.
+ */
+export class InlineSpecRejectedError extends Error {
+  constructor(readonly status: number, readonly body: Record<string, unknown>) {
+    super(`inline image spec rejected (${status}): ${typeof body.error === 'string' ? body.error : JSON.stringify(body)}`);
+    this.name = 'InlineSpecRejectedError';
+  }
 }
 
 /** A failed build's error carries at most this much of the end of its log, so
