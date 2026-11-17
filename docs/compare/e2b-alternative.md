@@ -1,6 +1,6 @@
 ---
-title: E2B alternatives for persistent agent sandboxes
-description: Compare E2B alternatives for AI agent code execution: Platinum for persistent microVMs and shared volumes, or Modal for sandboxes alongside Modal workloads.
+title: "E2B alternatives for persistent agent sandboxes"
+description: "Compare E2B alternatives for AI agent code execution: Platinum for persistent microVMs and shared volumes, or Modal for sandboxes alongside Modal workloads."
 ---
 
 Platinum and Modal are E2B alternatives for running AI agent code: choose Platinum for persistent microVM workspaces with versioned volumes, or Modal when your application already uses Modal Images and Volumes.
