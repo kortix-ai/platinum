@@ -33,9 +33,12 @@ def named_keyed_required_private_create(ctx):
             key = key_for("required-private")
             sid = first(ctx, body, key)
             for path, (subdir, seed) in paths.items():
-                g.until(lambda: (mount_of(ctx, sid, path) or {}).get("state") == "mounted",
-                        90, 1, f"required private {path} mounted")
-                m = mount_of(ctx, sid, path) or {}
+                # Validate the very row that satisfied the poll: a redundant
+                # GET can fail transiently after a successful mounted read.
+                def mounted():
+                    row = mount_of(ctx, sid, path)
+                    return row if row and row.get("state") == "mounted" else None
+                m = g.until(mounted, 90, 1, f"required private {path} mounted")
                 if (m.get("required") is not True or m.get("volume_id") != made["id"]
                         or m.get("subdir") != "/" + subdir or m.get("share") != "private"
                         or m.get("share_effective") != "private" or m.get("share_fallback_reason") is not None

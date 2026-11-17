@@ -8,7 +8,7 @@ from core import Fail
 
 
 class RequiredPrivateCheckTests(unittest.TestCase):
-    def exercise(self, mutate=None, bad_bytes=False, bad_mismatch=False):
+    def exercise(self, mutate=None, bad_bytes=False, bad_mismatch=False, one_read=False):
         ctx, vols = MagicMock(), MagicMock()
         ctx.create_body.side_effect = lambda **kw: {**kw, "metadata": {"giga_run": "offline"}}
         ctx.exec.side_effect = lambda sid, cmd: (("wrong" if bad_bytes else
@@ -21,11 +21,17 @@ class RequiredPrivateCheckTests(unittest.TestCase):
         if mutate:
             mutate(rows)
         result = (201, {"id": "sbx_other"}, 1) if bad_mismatch else (422, {"code": "idempotency_key_reused"}, 1)
+        seen = set()
+        def read_mount(c, sid, path):
+            if one_read and path in seen:
+                return None
+            seen.add(path)
+            return copy.deepcopy(rows[path])
         with patch.object(checks, "Vols", return_value=vols), \
              patch.object(checks, "shared_template", return_value=("tpl_id", "tpl-name")), \
              patch.object(checks, "must_put") as put, \
              patch.object(checks, "first", return_value="sbx_one") as first, \
-             patch.object(checks, "mount_of", side_effect=lambda c, sid, path: copy.deepcopy(rows[path])), \
+             patch.object(checks, "mount_of", side_effect=read_mount), \
              patch.object(checks, "post", return_value=result), \
              patch.object(checks, "same_box") as replay, patch.object(checks, "alive"):
             try:
@@ -45,6 +51,9 @@ class RequiredPrivateCheckTests(unittest.TestCase):
 
     def test_exact_legacy_array_defaults_and_cleanup(self):
         self.exercise()
+
+    def test_validates_the_row_that_satisfied_the_poll(self):
+        self.exercise(one_read=True)
 
     def test_wrong_required_share_path_or_volume_is_refused(self):
         for field, value in [("required", False), ("subdir", "other"), ("volume_id", "wrong"),
