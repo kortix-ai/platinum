@@ -23,7 +23,7 @@ import { bootstrapTokenRegion, denyUnlessBootstrapped, readBootstrapToken } from
 import { installRegionBlock } from './installRegion';
 import { generateOpenApi } from './openapi/generate';
 import { authenticate, authenticateRequest, type AuthCtx, classifyBootstrapToken } from './auth';
-import { pathToResource, requiredScope, scopeAllows, suspiciousScopePath, terminalScopeAllowed } from './scopes';
+import { pathToResource, regionListAllowed, REGION_PLACED_RESOURCES, requiredScope, scopeAllows, suspiciousScopePath, terminalScopeAllowed } from './scopes';
 import { scopedSandboxIds, inScope, sandboxIdFromPath } from './sandboxScope';
 import { drainWaiters, wakeLocal } from './commandWake';
 import { installPeerWake } from './peerWake';
@@ -2046,6 +2046,16 @@ app.use('/v1/*', async (c: any, next: any) => {
   // Only an OAuth '*' reaches here on an excluded resource (carved out of the
   // fast-path above); the exclusion list makes scopeAllows deny it.
   const starExcept = auth.oauth ? OAUTH_EXCLUDED_SCOPE_RESOURCES : undefined;
+  // The region list is for any key that can place something in a region
+  // (scopes.ts regionListAllowed), not for '*' alone.
+  if ((method === 'GET' || method === 'HEAD') && path === '/v1/regions') {
+    if (regionListAllowed(auth.scopes, starExcept)) return next();
+    return c.json({
+      error: `listing regions needs read on one of ${REGION_PLACED_RESOURCES.join(', ')} — this API key's scopes are [${auth.scopes.join(', ')}]`,
+      code: 'insufficient_scope',
+      required: 'sandboxes:read',
+    }, 403);
+  }
   if (resource && scopeAllows(auth.scopes, resource, action, starExcept)) {
     // Object-level confinement for `sandbox:<id>` keys. scopeAllows above only
     // answered "may this key touch the sandboxes route group"; this answers "may

@@ -10,6 +10,8 @@ A region is the location where a sandbox runs. Each region pools one or more dat
 
 The response includes regions enabled for your organization with ready capacity. EU remains enabled by default. US requires an organization grant.
 
+A scoped [API key](api-keys.md) needs read on `sandboxes`, `templates`, `apps` or `browsers` to list regions. `sandboxes:read` is enough.
+
 ```ts
 const regions = await client.regions.list();
 ```

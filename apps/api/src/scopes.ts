@@ -232,6 +232,18 @@ export function requiredScope(method: string, path: string): { resource: Resourc
   return { resource, action };
 }
 
+// GET /v1/regions lists the regions this organization may place things in. It
+// is no resource group, so pathToResource gave null and it required '*', while
+// a `sandboxes:*` key could create in every region it lists (docs run on prod,
+// 2026-11-17). Any key that can place something in a region may read the list:
+// read on a resource whose create takes `region`. A key confined to one
+// sandbox passes through `sandboxes`, and its creates take `region` too.
+export const REGION_PLACED_RESOURCES: readonly ResourceKey[] = ['sandboxes', 'templates', 'apps', 'browsers'];
+
+export function regionListAllowed(scopes: string[], starExcept: readonly string[] = []): boolean {
+  return REGION_PLACED_RESOURCES.some((r) => scopeAllows(scopes, r, 'read', starExcept));
+}
+
 // Decide whether an authenticated credential may open an interactive terminal
 // (PTY) WebSocket. Mirrors the /v1/* scope gate: unscoped credentials (cookie
 // sessions, ADMIN_TOKEN, host/system keys — auth.scopes undefined/null) and
