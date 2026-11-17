@@ -59,9 +59,10 @@
     {
       "id": "verify/giga/checks_node_share.py::volume.node_share.grants_follow_attach_detach",
       "kind": "giga",
-      "command": "GIGA_TARGETS=targets.json python3 verify/giga/giga.py run --target rig --check volume.node_share.grants_follow_attach_detach --parallel 1 (on a rig running this branch with node share on for the org)",
-      "result": "not_run",
-      "fails_without_change": false
+      "command": "bench load lane run of PR head e02980e9aafa (lane 886abeea4, lane org with node share on), commit status Benchmaxxer / dynamic 2026-11-14T05:49:24Z",
+      "result": "pass",
+      "fails_without_change": false,
+      "without_change": "Lane result on e02980e9aafa: grants_follow_attach_detach PASS (node_attach_to_mounted 403 ms), light 173/173, heavy+destructive 103/103. Not run without the change."
     }
   ],
   "eval": [
@@ -71,13 +72,16 @@
       "result": "pass",
       "detail": "On the Linux scratch box: go test -race of every TestVolShare and TestShares test (as root, so the FUSE ones run) passes; internal/nodefs passes; the whole cmd/host-agent and internal/vold suites, run while a second copy and other jobs shared the box, failed only in TestVolSQLiteSet* and TestStagedBlock*/TestStaleStage* (timing), which pass when run alone on this branch and on origin/main. The verify/giga unittest discovery CI runs passes.",
       "source": "go test -race -count=1 -run 'TestVolShare|TestShares' ./cmd/host-agent ./internal/vold; go test -race -count=1 -run 'TestVolSQLiteSet|TestStagedBlock|TestStaleStage' ./cmd/host-agent ./internal/vold; python3 unittest discover verify/giga test_*.py"
+    },
+    {
+      "kind": "bench",
+      "commit": "e02980e9aafae988748ad9cd941dd5331d1efba5",
+      "result": "pass",
+      "detail": "Load lane run of this PR's head with the lane org's node share on: grants_follow_attach_detach PASS (node_attach_to_mounted 403 ms), light 173/173, heavy+destructive 103/103, lane 886abeea4.",
+      "source": "gh api repos/kortix-ai/platinum/commits/e02980e9aafae988748ad9cd941dd5331d1efba5/statuses (context Benchmaxxer / dynamic, 2026-11-14T05:49:24Z)"
     }
   ],
   "not_measured": [
-    {
-      "what": "run of the giga check volume.node_share.grants_follow_attach_detach",
-      "why": "Node share is off in every lane and the test rig does not run this branch; the check skips where GET /v1/volumes/limits says node_share is false."
-    },
     {
       "what": "live-dev eval and pre-prod gate run",
       "why": "Not deployed: the owner merges and deploys."
@@ -90,6 +94,7 @@
   "rollback": "Revert the PR. Either side may roll first: an agent with this change sends whole pushes to a daemon without the route, and a daemon with it takes an older agent's whole pushes as before.",
   "links": [
     "hosts/host-agent/cmd/host-agent/vol_share.go",
-    "hosts/host-agent/internal/vold/shares.go"
+    "hosts/host-agent/internal/vold/shares.go",
+    "verify/giga/checks_node_share.py"
   ]
 }
