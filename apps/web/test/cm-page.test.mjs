@@ -113,7 +113,7 @@ test('an admin-made card comes from the API and its open is recorded after the r
   expect(JSON.parse(s[0].body)).toEqual({ device: 'iPhone', city: 'Berlin', country: 'DE' });
   expect(s[0].body).not.toContain('203.0.113.7');
   expect(s[0].body).not.toContain('Mozilla');
-  expect((await generateMetadata({ params: Promise.resolve({ id: MADE }) })).title).toBe('Platinum');
+  expect((await generateMetadata({ params: Promise.resolve({ id: MADE }) })).title).toEqual({ absolute: 'Platinum' });   // not "Platinum — Platinum"
 });
 
 test('a printed card the API has no row for, or cannot answer, falls back to the printed text and never 404s', async () => {

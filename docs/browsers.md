@@ -224,7 +224,7 @@ Errors use the standard `{ error, code }` shape.
 | `browser_not_running` | 409 | The call needs a `running` browser (for example `rotate`). |
 | `browser_not_paused` | 409 | The call needs a `paused` browser. |
 | `browser_init_failed` | 502 | Chromium did not become ready. Platinum cleaned up the browser. |
-| `browser_template_unavailable` | 503 | The browser image is not ready yet. Retry later. |
+| `browser_template_unavailable` | 503 | The browser image is not ready yet. While it builds the response carries `Retry-After`; retry then. |
 
 Quota and credit errors from the [sandbox](sandboxes.md) layer pass through unchanged.
 

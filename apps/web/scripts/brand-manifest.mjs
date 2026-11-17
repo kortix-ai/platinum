@@ -15,7 +15,8 @@ export function writeBrandManifest() {
       if (statSync(p).isDirectory()) { walk(p); continue; }
       const href = `/${relative(root, p)}`;
       bytes[href] = statSync(p).size;
-      if (name.endsWith('.svg')) svg[href] = readFileSync(p, 'utf8');
+      // markup only for the logo files (brand/*.svg) the page copies; the voxel SVGs are files, sizes only
+      if (name.endsWith('.svg') && dir === join(root, 'brand')) svg[href] = readFileSync(p, 'utf8');
     }
   };
   walk(join(root, 'brand'));

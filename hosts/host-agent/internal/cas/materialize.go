@@ -794,7 +794,7 @@ func (m *Materializer) materializeFrom(ctx context.Context, bucket, templateID, 
 		delete(m.inflight, flightKey)
 		m.mu.Unlock()
 		job.wg.Done()
-		if job.err == nil && chunkclass.From(ctx).Class == chunkclass.Template {
+		if job.err == nil && compactsAfterPublish(ctx) {
 			m.startTemplateCompaction(templateID, rootfsPath, lowerIO)
 		}
 	}()

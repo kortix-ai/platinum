@@ -238,6 +238,7 @@ Store the finished header value, scheme prefix and all: the proxy writes it verb
 | `pt secret list [--limit n] [--cursor c]` | List secrets. Metadata only — no command returns a value. |
 | `pt secret get <name\|id>` | One secret and its live bindings. |
 | `pt secret rotate <name\|id>` | Store a new value. Bindings are unchanged, so no sandbox is recreated. |
+| `pt secret update <name\|id> [--name n] [--description d] [--allow h1,h2] [--header a,b] [--on-echo block\|redact]` | Edit metadata or routing. Never the value: that is `rotate`. |
 | `pt secret rm <name\|id>` | Delete: revokes every binding and erases the stored value. |
 | `pt secret bind <secret> --sandbox <id> --alias <name>` | Let one sandbox spend a secret. (`--env-name` is the same flag, still accepted.) |
 | `pt secret unbind <bindingId>` | Revoke one binding. |
@@ -246,7 +247,7 @@ Store the finished header value, scheme prefix and all: the proxy writes it verb
 
 A secret name matches `^[a-z][a-z0-9_-]{0,63}$`: lowercase, starting with a letter, up to 64 characters. `create` needs `--allow` and `--header`, and `bind` needs `--sandbox` and `--alias`. The value comes from a hidden prompt or stdin, never a flag.
 
-Editing a secret's allowed hosts has no dedicated command, and needs the `secrets:use` scope as well as `secrets:write`: `pt api PATCH /v1/secrets/<id> -d '{"allow":["api.example.com"]}'`.
+Editing `--allow`, `--header`, or `--on-echo` needs the `secrets:use` scope as well as `secrets:write`. Each list you pass replaces the stored list.
 
 ## View billing and audit
 

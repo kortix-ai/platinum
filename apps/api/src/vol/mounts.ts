@@ -1591,6 +1591,16 @@ export function hostMeetsVol(host: { volV?: number | null; volConfigFingerprint?
  * volume did not resolve gets no row (volume_mounts.volume_id): the caller
  * answers it from the hold itself (serializeUnresolvedHold).
  */
+/** The fresh row shape, shared by ordinary insertion and terminal plan validation. */
+export function freshMountRow(p: PreparedMount, sandboxId: string, orgId: string, hostId: string, share: Partial<ShareColumns> = {}) {
+  return {
+    id: newMountId(), volumeId: p.vol.id, orgId, sandboxId, hostId, mountPath: p.mountPath, subPath: p.subPath,
+    readOnly: p.readOnly, generation: 1, baseCommitId: p.baseCommitId, mountedCommitId: p.commit.commitId, state: 'pending',
+    pinnedCommitId: p.pinnedCommitId ?? null, exclusive: p.exclusive === true,
+    ...(p.optional ? { required: false } : {}), ...share,
+  };
+}
+
 export async function insertMountRows(
   tx: Tx, sandboxId: string, orgId: string, hostId: string, prepared: PreparedMount[], templateId?: string | null, held: HeldMount[] = [],
   // Create only: called once after all INSERTs are queued, even for empty input.
@@ -1627,13 +1637,7 @@ export async function insertMountRows(
     } else if (p.share) {
       share = await nodeShareColumns(orgId, p.share, shareCtx, tx);
     }
-    values.push({
-      id: newMountId(), volumeId: p.vol.id, orgId, sandboxId, hostId, mountPath: p.mountPath, subPath: p.subPath,
-      readOnly: p.readOnly, generation: 1, baseCommitId: p.baseCommitId, mountedCommitId: p.commit.commitId, state: 'pending',
-      pinnedCommitId: p.pinnedCommitId ?? null, exclusive: p.exclusive === true,
-      ...(p.optional ? { required: false } : {}),
-      ...share,
-    });
+    values.push(freshMountRow(p, sandboxId, orgId, hostId, share));
   }
   // A node request this host cannot serve runs private: count it here, where
   // the share is decided. Mounts that asked to be private past the cap are

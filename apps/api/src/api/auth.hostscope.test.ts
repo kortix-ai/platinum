@@ -27,6 +27,8 @@ mock.module('../db/client', () => {
     insert: () => ({ values: (v: any) => { inserted.push(v); const p: any = Promise.resolve(undefined); p.onConflictDoUpdate = async () => undefined; return p; } }),
     delete: () => ({ where: async () => undefined }),
     execute: async () => [],
+    // The mint counts live keys and inserts in one transaction (per-org cap).
+    transaction: async (fn: (tx: any) => any) => fn(db),
   };
   return { db, sql: {}, url: '' };
 });

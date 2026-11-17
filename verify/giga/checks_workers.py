@@ -103,8 +103,12 @@ class WorkerLifecycle:
         if remaining <= 0:
             raise StateProbeIncomplete("Worker cleanup deadline" if cleanup else "Worker lifecycle deadline")
         with self.ctx.cleanup_phase(timeout=remaining) if cleanup else nullcontext():
+            # Measured requests take no retries: a 429/503 there is part of the result. Cleanup only has to
+            # finish: a DELETE the org write limiter refused (429) left the Worker up, and the absence checks
+            # after it failed the run (lane 2026-11-15: "delete HTTP 429; … HTTP 200, expected 404", on PRs
+            # that touched nothing near Workers). It retries within the cleanup deadline.
             return self.ctx.req(method, path, timeout=min(self.REQUEST_S, remaining),
-                                retry_429=False, retry_503=False, **kw)
+                                retry_429=cleanup, retry_503=cleanup, **kw)
 
     def api(self, method, path, expected, *, cleanup=False, **kw):
         code, data, ms = self.request(method, path, cleanup=cleanup, **kw)

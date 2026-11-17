@@ -969,15 +969,18 @@ async function clearDeletedRowSnapRefs(id: string, gen: string): Promise<void> {
 // 4. BUILD CONTEXTS
 // ═════════════════════════════════════════════════════════════════════════════
 //
-// POST /v1/templates/from-build/presign hands out build-contexts/<ulid>.tar.gz
-// at the bucket ROOT (no prefix), for one /from-build or /from-patch. The build
+// POST /v1/templates/from-build/presign hands out build-contexts/<ulid>-<tag>.tar.gz
+// (buildContextKey.ts; build-contexts/<ulid>.tar.gz before the org tag) at the
+// bucket ROOT (no prefix), for one /from-build or /from-patch. The build
 // reads it once, minutes later; a retry re-reads it within minutes. Nothing
 // ever deleted one. Kept when it is younger than
 // storage.build_context_max_age_days (by ULID AND LastModified), or when any
 // unfinished host command, any live app's source, or any deployment of a live
 // app names it (an app redeploy rebuilds from its source).
 
-const CONTEXT_RE = /^build-contexts\/([0-9A-HJKMNP-TV-Z]{26})\.tar\.gz$/;
+const CONTEXT_RE = /^build-contexts\/([0-9A-HJKMNP-TV-Z]{26})(?:-[0-9a-f]{16})?\.tar\.gz$/;
+/** What the reference scan pulls out of a host command's payload text: every key either form spells. */
+export const CONTEXT_REF_PATTERN = '(build-contexts/[A-Za-z0-9._-]+)';
 
 /** Pure: may this build context go? */
 export function buildContextDecision(
@@ -996,7 +999,7 @@ async function referencedBuildContexts(): Promise<Set<string>> {
   const rows = await db.execute(sql`
     SELECT DISTINCT m[1] AS key
       FROM host_commands hc,
-           LATERAL regexp_matches(hc.payload::text, '(build-contexts/[A-Za-z0-9._-]+)', 'g') AS m
+           LATERAL regexp_matches(hc.payload::text, ${CONTEXT_REF_PATTERN}, 'g') AS m
      WHERE hc.finished_at IS NULL
     UNION
     SELECT a.source->>'context_s3_key' FROM apps a

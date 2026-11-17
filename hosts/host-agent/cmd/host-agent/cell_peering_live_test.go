@@ -1481,7 +1481,7 @@ func TestAnUnreachableFleetMemberOnAnotherHost(t *testing.T) {
 	// will not.
 	stableSince := time.Time{}
 	for time.Now().Before(deadline) {
-		a, b, c = read()
+		a, b, _ = read()
 		if up(a) && up(b) {
 			if stableSince.IsZero() {
 				stableSince = time.Now()

@@ -145,7 +145,10 @@ promotions. `bash infra/scripts/web-deploy-status.sh <main|staging|prod>` proves
   `next/image` appears once (`app/cm/[id]/page.tsx`). No `images` config, no custom CDN: Vercel serves
   `public/` from its edge.
 - Brand files in `public/brand/` are **generated**, never hand-edited: `scripts/build-brand-assets.mjs` (logo
-  SVG/PNG via sharp, the zip) and `scripts/build-brand-wallpapers.mjs` (wallpapers from the landing shader).
+  SVG/PNG via sharp, the zip), `scripts/build-brand-wallpapers.mjs` (wallpapers from the landing shader) and
+  `scripts/build-brand-3d.mjs` (the 3D renders in `public/brand/3d/`: each journey line and the launch tower,
+  rendered through the landing's own scene code by `scripts/brand-3d/render.tsx`) and `scripts/build-brand-voxels.tsx`
+  (run with bun: the voxel pieces as standalone SVGs in `public/brand/voxel/`, dark and light tones written in).
   Both rewrite `lib/brand-files.generated.ts`.
 - Optimise by hand before committing: SVG for flat art, palette PNG for flat raster, JPEG (mozjpeg, 4:4:4)
   for photos and grain. Show a small preview on the page and link the full file.
@@ -174,7 +177,8 @@ promotions. `bash infra/scripts/web-deploy-status.sh <main|staging|prod>` proves
 - **Hard rules on the site:** `border-radius: 0` everywhere (forced by `.landing-root *`); 1px hairlines
   (`--pt-hair`) are the only border; one frame per artifact (no nested boxes, floating strips or overlapping
   cards); no shadows on the page; hover changes colour in 140–160 ms ease; content does not move on its own
-  (the console showcase is the one sanctioned exception); honour `prefers-reduced-motion`.
+  (the console showcase is the one sanctioned exception); honour `prefers-reduced-motion` (the WebGL journey
+  holds still and moves only with the scroll: `app/_landing/motion.ts`, pinned by `test/landing-motion.test.ts`).
 - **Themes:** dark is the default. Light applies only when `localStorage['pt-theme'] === 'light'`, set pre-paint
   by the script in `app/layout.tsx` and toggled by `theme-toggle.tsx`. Never follow `prefers-color-scheme` on
   the site. Never hard-code a dark hex in a site component; the left journey pane is the one always-dark surface.
@@ -198,7 +202,7 @@ app/
 components/             shared React (pt-logo, brand-menu, selects, modals, tabs/)
 lib/                    pure TS (brand-kit.ts, site.ts, api-proxy.ts, …), testable without React
 public/                 static assets by feature; public/brand is generated
-scripts/                build-time generators (docs sync, brand assets, wallpapers)
+scripts/                build-time generators (docs sync, brand assets, wallpapers, 3D renders)
 test/                   bun tests (*.test.ts|mjs)
 ```
 

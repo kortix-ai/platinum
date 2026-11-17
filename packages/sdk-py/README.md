@@ -1,7 +1,8 @@
 # platinum-sdk (Python)
 
-Python client for [Platinum](https://github.com/kortix-ai/platinum) — hardware-isolated
+Python client for [Platinum](https://platinum.dev) — hardware-isolated
 sandbox microVMs (one Cloud Hypervisor VM per sandbox, sub-second boots via a warm pool).
+Docs: [platinum.dev/docs/sdk/python](https://platinum.dev/docs/sdk/python).
 
 ```sh
 pip install platinum-sdk     # import name: platinum
@@ -67,7 +68,7 @@ sbx = dn.sandboxes.create(image=image, wait_for_running=True, wait_timeout_ms=60
 | Arg / env | Default | Meaning |
 |---|---|---|
 | `token` / `PT_TOKEN` | — (required) | API key `pt_live_…`, org-scoped bearer token |
-| `api_url` / `PT_API_URL` | `http://127.0.0.1:3000` | Control-plane URL |
+| `api_url` / `PT_API_URL` | `https://api.platinum.dev` | Control-plane URL (`PLATINUM_API_URL` also works) |
 | `timeout` | `60.0` | Per-request timeout in seconds (file transfer calls override per call) |
 | `transport` | — | httpx transport override (e.g. `httpx.MockTransport` in tests) |
 
@@ -108,7 +109,10 @@ surface 1:1 (enforced by `tests/test_unit.py::test_async_mirrors_sync_surface`).
 | Processes | `process.start(cmd, cwd=, env=, pty=, cols=, rows=, timeout_ms=)` · `process.list()` · `process.get(handle)` — the handle has `logs` · `stream` · `stdin`/`close_stdin` · `signal` · `kill` · `resize` · `wait` · `refresh` |
 | Files (vsock) | `files.read/write/delete/list/stat/mkdir/exists` · `find` (glob) · `grep` (content) · `replace` (bulk sed) · `watch` (generator of change events) |
 | Networking | `expose(port, public=, ttl_seconds=)` · `unexpose` · `exposed_url` · `revoke_expose_token` · `set_egress_policy` · `add_ssh_keys` |
-| Observability | `metrics()` (live cpu/mem/disk) · `usage()` (billed usage) |
+| Observability | `metrics()` (live cpu/mem/disk) · `usage()` (billed usage) · `events(limit=, before=)` (failed starts, retries, disk pressure) |
+| Browsers | `browsers.create/list/get/pause/resume/delete` · `cdp_url(id, ttl_seconds=, rotate=)` — connect Playwright or Puppeteer to the `cdp_url` (a credential) |
+| Volumes | `volumes.create/get/list/open/delete/rename` · per volume: `fork` · `tag`/`tags`/`untag` · `history` · `restore` · `diff` |
+| Secrets | `secrets.create/list/get/update/rotate/delete/bind/unbind` — the egress proxy spends them for a sandbox; the sandbox never sees the value |
 | Platform | `templates.list/get/delete` · `Template` builder · `webhooks.*` · `regions.list()` · `me()` · `health.check()` |
 | Results | `ExecResult(stdout, stderr, exit_code, duration_ms, lang)` with `.check()` |
 
