@@ -4,6 +4,7 @@ import { interStack, interVariables } from "./fonts/inter";
 import { Analytics } from "@vercel/analytics/next";
 import WebMcpTools from "./_agent/webmcp-tools";
 import { SITE_ORIGIN } from "@/lib/site";
+import ReferralCapture from "@/components/referral-capture";
 import "./globals.css";
 
 const jetbrains = JetBrains_Mono({
@@ -81,6 +82,11 @@ export default function RootLayout({
               "(function(){try{var s=localStorage.getItem('pt-theme');if(s==='light')document.documentElement.setAttribute('data-pt-theme','light');var p=location.pathname;if(p.indexOf('/dashboard')!==0&&p.indexOf('/admin')!==0&&p.indexOf('/_admin')!==0)return;var admin=p.indexOf('/admin')===0||p.indexOf('/_admin')===0;var light=s==='light'?true:s==='dark'?false:(admin&&window.matchMedia&&!window.matchMedia('(prefers-color-scheme: dark)').matches);if(light)document.documentElement.classList.add('pt-boot-light');}catch(e){}})();",
           }}
         />
+        {/* Referral landing capture (lib/referral.ts): after a ?r= link the proxy
+            leaves a ten-minute pt_ref_hit cookie; this counts the landing, keeps
+            the first code in localStorage for the sign-up body, and clears it.
+            Does nothing on every other page view. */}
+        <ReferralCapture />
         <WebMcpTools />
         {children}
         <Analytics />

@@ -56,6 +56,9 @@ const nextConfig: NextConfig = {
       // 2026-10-21 (#1837) and is linked from outside; /designsystem is how people type it.
       { source: "/brand", destination: "/design-system", permanent: true },
       { source: "/designsystem", destination: "/design-system", permanent: true },
+      // The Referrals page is a dashboard view (app/dashboard/ReferralsTab.tsx); a
+      // readable path to it for links and emails.
+      { source: "/dashboard/referrals", destination: "/dashboard#referrals", permanent: false },
     ];
   },
 

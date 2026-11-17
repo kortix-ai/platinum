@@ -30,6 +30,8 @@ import { BrowsersTab } from './BrowsersTab';   // EXPERIMENTAL browsers — gate
 import { WorkersTab, CellLogs, detailTabs, resolveDetailTab } from './WorkersTab';
 import { activePromoCredit } from '@/lib/promo-credit';
 import { fullName } from '@/lib/person-name';
+import { storedRefCode } from '@/lib/referral';
+import { ReferralsTab } from './ReferralsTab';
 import { SandboxVolumes, VolumesTab } from './VolumesTab';   // persistent volumes — gated on me.features.volumes   // the folder a cell boots from — active version and the cells to restart   // EXPERIMENTAL apps — gated on me.features.appsEnabled (removable with the feature)
 import { Avatar } from './Avatar';
 import LaunchPane from './_launch/launch-pane';
@@ -1054,6 +1056,13 @@ const Ico = {
     h('polyline', { points: '16 17 21 12 16 7' }),
     h('line',     { x1: 21, x2: 9, y1: 12, y2: 12 }),
   ]),
+  // gift (Lucide "Gift") — Referrals, in the account footer
+  gift: () => _icoSvg([
+    h('rect', { x: 3, y: 8, width: 18, height: 4, rx: 1 }),
+    h('path', { d: 'M12 8v13' }),
+    h('path', { d: 'M19 12v7a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2v-7' }),
+    h('path', { d: 'M7.5 8a2.5 2.5 0 0 1 0-5A4.8 8 0 0 1 12 8a4.8 8 0 0 1 4.5-5 2.5 2.5 0 0 1 0 5' }),
+  ]),
   // book-open (Lucide "BookOpen") — Docs link
   book: () => _icoSvg([
     h('path', { d: 'M12 7v14' }),
@@ -1732,8 +1741,13 @@ function Login({ onAuthed, launching = false, cold = false, onLaunchDone }) {
       // missing one is a 400), so a blank one falls back to the email's local part.
       // The API mails the verification link with the sign-up; callbackURL is
       // where that link returns, the same place the Billing strip's resend uses.
+      // `ref`: the referral code the link left in localStorage (lib/referral.ts),
+      // the fallback for a browser that dropped the pt_ref cookie. The API reads
+      // the cookie first and ignores a code that is not one.
+      let ref = null;
+      try { ref = storedRefCode(window.localStorage); } catch {}
       const body = mode === 'signup'
-        ? { email, password, name: fullName(firstName, lastName) || email.split('@')[0], callbackURL: verifyReturnUrl() }
+        ? { email, password, name: fullName(firstName, lastName) || email.split('@')[0], callbackURL: verifyReturnUrl(), ...(ref ? { ref } : {}) }
         : { email, password };
       const r = await fetch(API + '/api/auth/' + path, {
         method: 'POST',
@@ -2308,7 +2322,21 @@ function Sidebar({ tab, onTab, onLogout, me, onSwitchOrg, onCreateOrg, theme, on
     // Account footer — sign out + the light/dark toggle. This is logout's single
     // home now (removed from the org dropdown); Account settings live in the
     // Account nav item above.
-    h('div', { className: 'p-3 border-t border-zinc-900 flex items-center justify-between gap-2 flex-shrink-0' },
+    h('div', { className: 'p-3 border-t border-zinc-900 flex-shrink-0' },
+      // Referrals — the user's own page (ReferralsTab.tsx), deliberately here in
+      // the account footer and not in the main nav: it is about the person, not
+      // the organization the nav is scoped to.
+      h('button', {
+        onClick: () => onTab('referrals'),
+        'aria-current': tab === 'referrals' ? 'page' : undefined,
+        className: 'w-full mb-2 flex items-center gap-2 text-[13px] transition-colors ' +
+          (tab === 'referrals' ? 'text-brand-400' : 'text-zinc-400 hover:text-zinc-100'),
+      },
+        h('span', { className: 'shrink-0', 'aria-hidden': 'true' }, Ico.gift?.()),
+        'Referrals',
+        h('span', { className: 'ml-auto text-[10px] uppercase tracking-wider text-zinc-600' }, 'earn'),
+      ),
+    h('div', { className: 'flex items-center justify-between gap-2' },
       h('button', {
         onClick: onLogout,
         className: 'flex items-center gap-2 text-[13px] text-zinc-400 hover:text-red-400 transition-colors',
@@ -2317,6 +2345,7 @@ function Sidebar({ tab, onTab, onLogout, me, onSwitchOrg, onCreateOrg, theme, on
         'Sign out',
       ),
       h(ThemeToggle, { theme, onSet: onSetTheme }),
+    ),
     ),
     ),
   );
@@ -9535,6 +9564,7 @@ const TAB_META = {
   billing:      ['Billing',      'Credits, usage, and costs for this organization.'],
   limits:       ['Limits',       'Keep spending under control with caps and alerts.'],
   account:      ['Account',      'Your profile and sign-in settings.'],
+  referrals:    ['Referrals',    'Your referral link, what it earned, and payouts.'],
 };
 // Tabs whose toolbar row shows the description inline.
 
@@ -10221,6 +10251,8 @@ function App() {
   else if (tab === 'organization') body = h(OrganizationTab, { api, me, toast, confirm, authedAt, platformAdmin: me?.role === 'admin', onAuthedAtBump: () => setAuthedAt(Date.now()), onRefreshMe: refreshMe });
   else if (tab === 'members')   body = h(OrganizationTab, { api, me, toast, confirm, authedAt, platformAdmin: me?.role === 'admin', onAuthedAtBump: () => setAuthedAt(Date.now()), onRefreshMe: refreshMe, view: 'members' });
   else if (tab === 'account')   body = h(Account,   { api, me, onLogout: logout, authedAt, onAuthedAtBump: () => setAuthedAt(Date.now()), onRefreshMe: refreshMe });
+  // The user's own referral page — reached from the account footer, not the nav.
+  else if (tab === 'referrals') body = h(ReferralsTab, { key: me?.user?.id || 'referrals', api, me, toast, ui: { Card: BillingCard, Stat: BillingStat, Badge, CopyButton, EmptyState, EaArt, InlineError } });
   else body = h('div', { className: 'text-zinc-500' }, 'unknown tab');
 
   return h(React.Fragment, null, h(ChartThemeCtx.Provider, { value: resolvedTheme },

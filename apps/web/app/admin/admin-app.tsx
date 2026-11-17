@@ -48,6 +48,7 @@ import { PANEL_BACKOFF_MS, tripsPanelBackoff } from './admin-backoff';
 import { ptxpStartInstructions, searchPtxpOrgs, setPtxpOrg } from './ptxp-beta-client';
 import UserAgentsView from './admin-user-agents';
 import CardLinksView from './admin-card-links';
+import ReferralPayoutsView from './admin-referral-payouts';
 import GrowthView from './admin-growth';
 
 // Heavy tools are fetched only when their view or dialog is opened.
@@ -7423,6 +7424,7 @@ const NAV = [
     { id: 'billing',     label: 'billing' },
     { id: 'credits',     label: 'credits · enforcement' },
     { id: 'payments',    label: 'payments · refunds' },
+    { id: 'referral-payouts', label: 'referral payouts' },
     { id: 'promotions',  label: 'promotions' },
     { id: 'card-links',  label: 'card links' },
     { id: 'ptxp',        label: 'internal beta · ptxp' },
@@ -7583,6 +7585,7 @@ const Shell = ({ token, onLogout, theme, onSetTheme }) => {
         if (activeSub === 'payments') return html`<${Card} title="payments · every inbound charge, refundable in place"><${PaymentsView} token=${token} /><//>`;
         if (activeSub === 'promotions') return html`<${Card} title="promotions · campaign codes"><${PromotionsView} token=${token} /><//>`;
         if (activeSub === 'card-links') return html`<${Card} title="card links · QR cards and who opened them"><${CardLinksView} token=${token} apiFetch=${apiFetch} uiConfirm=${uiConfirm} /><//>`;
+        if (activeSub === 'referral-payouts') return html`<${Card} title="referral payouts · PayPal and bank requests, credits granted"><${ReferralPayoutsView} token=${token} apiFetch=${apiFetch} uiConfirm=${uiConfirm} /><//>`;
         if (activeSub === 'ptxp') return html`<${Card} title="internal beta · PTXP"><${PtxpBetaView} token=${token} /><//>`;
         if (activeSub === 'tier-grants') return html`<${Card} title="orgs · automatic tier upgrade grants"><${TiersView} token=${token} /><//>`;
         return html`<${Card} title="orgs · most-active first"><${TopOrgsView} token=${token} /><//>`;
