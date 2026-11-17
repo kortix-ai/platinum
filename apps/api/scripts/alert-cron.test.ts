@@ -4,7 +4,7 @@ import { join } from 'node:path';
 import {
   readConfig, evaluate, formatPayload, gather, probeDb, probeDbWithRetry, dbUnreachableAlert, run,
   alertRegion, alertFingerprint,
-  markCordonsAnnounced, decideDeliveries, BACKUP_STALE_MIN, cpRootDiskAlerts, VOL_FENCED_CRIT_MIN,
+  markCordonsAnnounced, decideDeliveries, BACKUP_STALE_MIN, cpRootDiskAlerts, VOL_FENCED_CRIT_MIN, guestDiskReason,
   type Metrics, type Config,
 } from './alert-cron';
 
@@ -469,7 +469,9 @@ const CHECK_KEYS = [
   // the positional script above keeps binding every earlier check to the same
   // metric it always did.
   'billingSampleCeilingPct',
-  'billingUnsettledSec',
+  // billingUnsettledSec is split in two (#3290); foldDerived takes their max.
+  'billingUnsettledComputeSec',
+  'billingUnsettledStorageSec',
   // The spend-limit evaluator's heartbeat: the only database-visible evidence
   // that limits are being enforced at all.
   'spendGateStaleSec',
@@ -508,6 +510,10 @@ const CHECK_KEYS = [
 // adoptLegacyAlertState: the one-time copy of the home region's app_config
 // alert state into region_state. Bookkeeping, not a check, and order-free.
 const isAdoption = (q: string) => q.startsWith('WITH marker AS');
+// run() reads the last-good map BEFORE gather() to pick the slow checks it
+// reuses (#3290). Bookkeeping, not a scripted check: answered empty, so these
+// mocks keep binding CHECK_KEYS by position and every slow check is sent.
+const isLastGoodRead = (q: string) => q.startsWith("SELECT value FROM region_state WHERE key = 'alert.last_good_metrics'");
 function makeSql(script: Outcome[], fallback: Outcome = 'ok') {
   const calls: string[] = [];
   const fn: any = (strings: TemplateStringsArray, ..._v: any[]) => {
@@ -519,6 +525,7 @@ function makeSql(script: Outcome[], fallback: Outcome = 'ok') {
     // run() adopts the home region's legacy alert state before gather(); that
     // bookkeeping statement is not a scripted check (see isAdoption).
     if (isAdoption(q)) return Promise.resolve([]);
+    if (isLastGoodRead(q)) return Promise.resolve([]);
     calls.push(q);
     const o = calls.length <= script.length ? script[calls.length - 1] : fallback;
     if (o === 'fail') return Promise.reject(new Error('ECONNREFUSED'));
@@ -558,6 +565,7 @@ function makeKeyedSql(opts: { probes?: Outcome[]; checks?: Record<string, Outcom
     if (!Array.isArray((strings as any)?.raw)) return { __fragment: strings } as any;
     const q = strings.join('?').replace(/\s+/g, ' ').trim();
     if (isAdoption(q)) return Promise.resolve([]);
+    if (isLastGoodRead(q)) return Promise.resolve([]);
     calls.push(q);
     if (q === 'select 1') return serve(probes[probeN++] ?? 'ok');
     const key = CHECK_KEYS[checkN++];
@@ -1617,5 +1625,32 @@ describe('edge route source (kortix-ai/platinum#3249)', () => {
   test('hosts on hints raise nothing', () => {
     const a = evaluate({ ...zero, edgeRoutesFromDb: 0, edgeRoutesDead: 0 } as any, cfg);
     expect(a.some((x) => x.key.startsWith('edge_routes'))).toBe(false);
+  });
+});
+
+// guest_disk_full names why autogrow left a box full. Prod 2026-11-14: three boxes
+// paged for hours with "at its cap, its host short of disk, autogrow off, or a grow
+// that does not land"; each was an own-disk box under limits.disk_autogrow_max_gb = 0.
+describe('guestDiskReason mirrors config.ts diskAutogrowMaxGb', () => {
+  const box = (o: Partial<{ root: boolean; ownMaxGb: number | null; unsupported: boolean; diskGb: number }> = {}) =>
+    ({ root: false, ownMaxGb: null, unsupported: false, diskGb: 80, ...o });
+  test('an own disk under the fleet-wide 0 with no limit of its own: autogrow off, and says which knob', () => {
+    expect(guestDiskReason(box(), 0, true)).toBe('autogrow off: limits.disk_autogrow_max_gb is 0 and the box set no limit of its own');
+  });
+  test("the box's own limit wins both ways", () => {
+    expect(guestDiskReason(box({ ownMaxGb: 0 }), 200, true)).toBe('autogrow off: the box turned it off (diskAutogrow.maxGb 0)');
+    expect(guestDiskReason(box({ ownMaxGb: 200 }), 0, true)).toBeNull();
+    expect(guestDiskReason(box({ ownMaxGb: 80 }), 0, true)).toBe('at its autogrow cap of 80 GB');
+  });
+  test('the fleet limit is a cap once the disk reaches it', () => {
+    expect(guestDiskReason(box({ diskGb: 100 }), 100, true)).toBe('at its autogrow cap of 100 GB');
+    expect(guestDiskReason(box({ diskGb: 40 }), 100, true)).toBeNull();
+  });
+  test('a root volume follows limits.root_disk_autogrow; its plan cap is unknown here, so it says nothing', () => {
+    expect(guestDiskReason(box({ root: true }), 0, false)).toBe('autogrow off: limits.root_disk_autogrow is false');
+    expect(guestDiskReason(box({ root: true }), 0, true)).toBeNull();
+  });
+  test('a guest that cannot grow online says so first', () => {
+    expect(guestDiskReason(box({ unsupported: true }), 0, true)).toBe('its guest cannot grow its filesystem online');
   });
 });

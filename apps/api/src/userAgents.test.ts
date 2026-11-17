@@ -100,6 +100,48 @@ describe('raw User-Agent collector', () => {
     expect(collector.stats().dropped).toBe(3);
   });
 
+  test('values never written spend an hourly budget; written values stay free', async () => {
+    // Before: one client cycling User-Agents inserted up to 10,000 new rows every flush.
+    let now = 5 * 3_600_000;
+    const rows: UserAgentObservation[] = [];
+    const collector = createUserAgentCollector({ intervalMs: 0, now: () => now, novelPerHour: 2, write: async (batch) => { rows.push(...batch); } });
+    collector.observe('a');
+    collector.observe('b');
+    collector.observe('c'); // third never-written value this hour
+    collector.observe('a'); // pending repeats are counted, not budgeted
+    expect(collector.stats().dropped).toBe(1);
+    await collector.flush();
+    expect(rows.map((r) => [r.rawUserAgent, r.observationCount])).toEqual([['a', 2], ['b', 1]]);
+    collector.observe('a'); // written already: free in the same hour
+    collector.observe('b');
+    collector.observe('d');
+    expect(collector.stats().dropped).toBe(2);
+    now += 3_600_000; // next hour: a fresh budget
+    collector.observe('d');
+    collector.observe('e');
+    collector.observe('f');
+    expect(collector.stats().dropped).toBe(3);
+    await collector.flush();
+    expect(rows.slice(2).map((r) => r.rawUserAgent)).toEqual(['a', 'b', 'd', 'e']);
+  });
+
+  test('the novel byte budget refuses a value whole, and a full known set starts over', async () => {
+    const rows: UserAgentObservation[] = [];
+    const collector = createUserAgentCollector({ intervalMs: 0, now: () => 0, novelBytesPerHour: 134 + 130, knownMax: 1,
+      write: async (batch) => { rows.push(...batch); } });
+    collector.observe('abc'); // 134 bytes
+    collector.observe('abcd'); // 136 more: over the byte budget, dropped, never cut
+    collector.observe('x'); // 130: fits
+    await collector.flush();
+    expect(rows.map((r) => r.rawUserAgent)).toEqual(['abc', 'x']);
+    // knownMax 1: remembering 'x' cleared 'abc', so 'abc' is novel again and the budget is spent.
+    collector.observe('abc');
+    collector.observe('x');
+    await collector.flush();
+    expect(rows.slice(2).map((r) => r.rawUserAgent)).toEqual(['x']);
+    expect(collector.stats().dropped).toBe(2);
+  });
+
   test('periodic flushing is asynchronous and final drain stops admission', async () => {
     let acknowledge!: () => void;
     const acknowledged = new Promise<void>((resolve) => { acknowledge = resolve; });

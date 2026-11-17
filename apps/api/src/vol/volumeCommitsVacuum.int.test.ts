@@ -24,3 +24,16 @@ dbTest('the migrated volume_commits wakes autovacuum at 2% dead or 1% inserted r
   expect(Number(opts.get('autovacuum_vacuum_threshold'))).toBeLessThanOrEqual(1000);
   expect(Number(opts.get('autovacuum_vacuum_insert_threshold'))).toBeLessThanOrEqual(1000);
 });
+
+// volume_commit_uploads carries the growth-since-sweep read of every stored-bytes
+// budget (migrations/2026-11-14-volume-commit-uploads-autovacuum.sql). PROD
+// 2026-11-14: untuned, it went 35 h without a vacuum, one volume's read made
+// 411,793 heap fetches, and Kortix's org read passed the 30 s timeout (limits
+// and uploads 503). The guard: a fixed insert trigger, not a share of the table.
+dbTest('the migrated volume_commit_uploads wakes autovacuum every 5,000 inserted rows', async () => {
+  const [row] = await pg!`SELECT reloptions FROM pg_class WHERE oid = 'volume_commit_uploads'::regclass` as any[];
+  const opts = new Map<string, string>((row?.reloptions ?? []).map((o: string) => o.split('=') as [string, string]));
+  expect(Number(opts.get('autovacuum_vacuum_insert_scale_factor'))).toBe(0);
+  expect(Number(opts.get('autovacuum_vacuum_insert_threshold'))).toBeLessThanOrEqual(5000);
+  expect(Number(opts.get('autovacuum_vacuum_scale_factor'))).toBeLessThanOrEqual(0.02);
+});

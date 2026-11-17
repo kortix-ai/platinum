@@ -1,5 +1,5 @@
 import { describe, expect, test } from 'bun:test';
-import { guestDeleteErrorResponse, guestFileErrorResponse, isGuestRoot } from './guestFileErrors';
+import { guestDeleteErrorResponse, guestFileErrorResponse, isGuestRoot, unreachableLogLine } from './guestFileErrors';
 
 describe('guestDeleteErrorResponse', () => {
   test('a non-empty directory without recurse is a 409, not a 500', () => {
@@ -63,5 +63,26 @@ describe('isGuestRoot', () => {
   });
   test('anything below it is not', () => {
     for (const p of ['/tmp', '//tmp', '/root/', 'tmp', './x']) expect(isGuestRoot(p)).toBe(false);
+  });
+});
+
+describe('unreachableLogLine', () => {
+  // prod 2026-11-14 03:08: 13 PUT /files answered 503 in ~35 ms and nothing logged why.
+  test('a refused connect names its code and the address it dialed, without the query', () => {
+    const e = Object.assign(new Error('Unable to connect. Is the computer able to access the url?'),
+      { code: 'ConnectionRefused', path: 'https://10.1.2.3:18048/v1/write?sandbox=sbx_X&token=t' });
+    const line = unreachableLogLine('write', 'sbx_01ABC', e);
+    expect(line).toStartWith('[file-op] write sbx=sbx_01ABC -> 503 unavailable: ConnectionRefused addr=https://10.1.2.3:18048/v1/write ');
+    expect(line).not.toContain('token=');
+    expect(line).toContain('Unable to connect');
+  });
+  test('an error with no code falls back to its name, and its message stays one short line', () => {
+    const line = unreachableLogLine('read', 'sbx_9', Object.assign(new Error('vsock proxy 502\n' + 'x'.repeat(400)), { name: 'CrossRegionDialError' }));
+    expect(line).toContain('unavailable: CrossRegionDialError vsock proxy 502 x');
+    expect(line).not.toContain('\n');
+    expect(line.length).toBeLessThan(260);
+  });
+  test('a bare string still yields a line', () => {
+    expect(unreachableLogLine('stat', 'sbx_1', 'socket closed')).toBe('[file-op] stat sbx=sbx_1 -> 503 unavailable: unknown socket closed');
   });
 });

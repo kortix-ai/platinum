@@ -68,9 +68,10 @@
     {
       "id": "verify/giga/checks_deep_volumes.py::volume.deep.mount_waits_for_a_deleted_writer",
       "kind": "giga",
-      "command": "GIGA_TARGETS=targets.json python3 verify/giga/giga.py run --target rig --check volume.deep.mount_waits_for_a_deleted_writer --parallel 1",
-      "result": "not_run",
-      "fails_without_change": false
+      "command": "bench load lane run of PR head 9df5f0ec9b48, commit status Benchmaxxer / dynamic 2026-11-13T12:42:18Z",
+      "result": "pass",
+      "fails_without_change": false,
+      "without_change": "Lane result on 9df5f0ec9b48: mount_waits_for_a_deleted_writer PASS (mount_after_writer_delete 2010 ms, volume_flushing_refusals 0), light 167/167, heavy+destructive 102. Not run without the change."
     }
   ],
   "eval": [
@@ -80,13 +81,16 @@
       "result": "pass",
       "detail": "Tests workflow on the PR head aa0279d7 (contains 8a0644e4): api-int (every *.int.test.ts against a database migrated through both lanes, including the new hand migration), api-unit and api-typecheck pass.",
       "source": "gh pr checks 3313; https://github.com/kortix-ai/platinum/actions/runs/43359594718"
+    },
+    {
+      "kind": "bench",
+      "commit": "9df5f0ec9b48baa248b02e4f2b0f9f56ffe39265",
+      "result": "pass",
+      "detail": "Load lane run of this PR's head: mount_waits_for_a_deleted_writer PASS (mount_after_writer_delete 2010 ms, volume_flushing_refusals 0), light 167/167, heavy+destructive 102.",
+      "source": "gh api repos/kortix-ai/platinum/commits/9df5f0ec9b48baa248b02e4f2b0f9f56ffe39265/statuses (context Benchmaxxer / dynamic, 2026-11-13T12:42:18Z)"
     }
   ],
   "not_measured": [
-    {
-      "what": "dynamic test run of volume.deep.mount_waits_for_a_deleted_writer on the lane or rig",
-      "why": "The test rig does not run this branch; the check is registered for the release's own giga run."
-    },
     {
       "what": "the writer-heavy plan on a production-sized sandboxes table",
       "why": "Measured only on a throwaway DB whose sandboxes table has 20,000 rows; production is not touched."
@@ -100,6 +104,7 @@
   "links": [
     "apps/api/migrations/2026-11-13-volume-mounts-live-writer-index.sql",
     "apps/api/src/vol/departingWriterCases.int.test.ts",
-    "apps/api/src/vol/departingWriterScale.int.test.ts"
+    "apps/api/src/vol/departingWriterScale.int.test.ts",
+    "verify/giga/checks_deep_volumes.py"
   ]
 }

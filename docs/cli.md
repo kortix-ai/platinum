@@ -175,6 +175,18 @@ pt vol log data                               # history, newest first
 
 Inside a sandbox, `pt-vol commit|pull|status /data` does the same for a mount without naming the sandbox. `pt vol commit /data` works too when the CLI is installed in the sandbox.
 
+## Manage browsers
+
+`pt browser` manages headless Chromium browsers. Create, resume, and `cdp-url` print the CDP URL, which is a credential. See [Browsers](browsers.md).
+
+| Command | What it does |
+|---|---|
+| `pt browser create [--name n] [--idle-timeout minutes] [--region r]` | Create a browser and print its CDP URL. |
+| `pt browser list` / `get <id>` | List browsers / show one. |
+| `pt browser pause <id>` / `resume <id>` | Pause (closes every CDP connection) / resume and print a fresh CDP URL. |
+| `pt browser cdp-url <id> [--ttl seconds] [--rotate]` | Mint a CDP URL. `--rotate` invalidates every earlier URL. |
+| `pt browser rm <id>` | Delete the browser and its profile permanently. |
+
 ## Deploy apps
 
 `pt app` is feature-gated per org. Apps deploy an image behind a public URL — on-demand, with releases and rollback.
@@ -226,6 +238,7 @@ Store the finished header value, scheme prefix and all: the proxy writes it verb
 | `pt secret list [--limit n] [--cursor c]` | List secrets. Metadata only — no command returns a value. |
 | `pt secret get <name\|id>` | One secret and its live bindings. |
 | `pt secret rotate <name\|id>` | Store a new value. Bindings are unchanged, so no sandbox is recreated. |
+| `pt secret update <name\|id> [--name n] [--description d] [--allow h1,h2] [--header a,b] [--on-echo block\|redact]` | Edit metadata or routing. Never the value: that is `rotate`. |
 | `pt secret rm <name\|id>` | Delete: revokes every binding and erases the stored value. |
 | `pt secret bind <secret> --sandbox <id> --alias <name>` | Let one sandbox spend a secret. (`--env-name` is the same flag, still accepted.) |
 | `pt secret unbind <bindingId>` | Revoke one binding. |
@@ -234,7 +247,7 @@ Store the finished header value, scheme prefix and all: the proxy writes it verb
 
 A secret name matches `^[a-z][a-z0-9_-]{0,63}$`: lowercase, starting with a letter, up to 64 characters. `create` needs `--allow` and `--header`, and `bind` needs `--sandbox` and `--alias`. The value comes from a hidden prompt or stdin, never a flag.
 
-Editing a secret's allowed hosts has no dedicated command, and needs the `secrets:use` scope as well as `secrets:write`: `pt api PATCH /v1/secrets/<id> -d '{"allow":["api.example.com"]}'`.
+Editing `--allow`, `--header`, or `--on-echo` needs the `secrets:use` scope as well as `secrets:write`. Each list you pass replaces the stored list.
 
 ## View billing and audit
 

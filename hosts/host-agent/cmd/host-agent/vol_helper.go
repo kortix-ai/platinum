@@ -58,6 +58,41 @@ type volHelperListener struct {
 	mu     sync.Mutex
 	tokens float64
 	last   time.Time
+	// conns: connections open now (volHelperMaxConns).
+	conns int
+}
+
+// The vol helper listens on a port every guest can open (vsock 18049), so
+// what one connection may cost is the guest's to choose. A request is four
+// short fields (volHelperReq), so a frame is bounded at 64 KiB, checked before
+// anything is allocated; it used to be readJSON's 16 MiB, before the rate
+// limit, on any number of connections: about 16 GiB of host memory per VM.
+// Connections are capped too. The guest helper opens one per command, so a
+// handful is normal; past volHelperMaxConns a connection is answered
+// rate_limited (the guest retries), and past twice that it is closed unread.
+const (
+	volHelperMaxFrame = 64 << 10
+	volHelperMaxConns = 32
+)
+
+// enter counts a new connection: 0 serve it, 1 answer it rate_limited, 2 drop it.
+func (h *volHelperListener) enter() int {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.conns++
+	switch {
+	case h.conns <= volHelperMaxConns:
+		return 0
+	case h.conns <= 2*volHelperMaxConns:
+		return 1
+	}
+	return 2
+}
+
+func (h *volHelperListener) leave() {
+	h.mu.Lock()
+	h.conns--
+	h.mu.Unlock()
 }
 
 var (
@@ -148,9 +183,21 @@ func (h *volHelperListener) serve(sandboxID string) {
 
 func (h *volHelperListener) handle(sandboxID string, conn net.Conn) {
 	defer conn.Close()
+	defer h.leave()
+	switch h.enter() {
+	case 1:
+		var req volHelperReq
+		if readJSONMax(conn, &req, 5*time.Second, volHelperMaxFrame) == nil {
+			conn.SetWriteDeadline(time.Now().Add(5 * time.Second))
+			_ = writeJSON(conn, volHelperResp{Error: "too many connections", Code: "rate_limited"})
+		}
+		return
+	case 2:
+		return
+	}
 	for {
 		var req volHelperReq
-		if err := readJSON(conn, &req, 60*time.Second); err != nil {
+		if err := readJSONMax(conn, &req, 60*time.Second, volHelperMaxFrame); err != nil {
 			return
 		}
 		var resp volHelperResp

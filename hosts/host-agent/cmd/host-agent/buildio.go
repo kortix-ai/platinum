@@ -1008,6 +1008,9 @@ func lowPrioBuildCommand(argv ...string) *exec.Cmd {
 		cmd.SysProcAttr = &syscall.SysProcAttr{}
 	}
 	cmd.SysProcAttr.Setpgid = true
+	// Never the agent's own environment: every build child runs tenant code or
+	// hands it a shell (buildenv.go). systemd-run --scope passes this on.
+	cmd.Env = buildChildEnv()
 	return cmd
 }
 
@@ -1725,7 +1728,9 @@ func runReflinkAdmitted(what string, background bool, onAdmit func(), argv ...st
 		onAdmit()
 	}
 	t0 := time.Now()
-	out, err = exec.Command(argv[0], argv[1:]...).CombinedOutput()
+	if !trySpawnReflink(what, background, argv) {
+		out, err = exec.Command(argv[0], argv[1:]...).CombinedOutput()
+	}
 	workMs = time.Since(t0).Milliseconds()
 	if queuedMs > reflinkSlowQueueMs {
 		// stats() includes this op, which still holds its slot until the defer.

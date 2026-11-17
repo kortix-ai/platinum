@@ -44,7 +44,9 @@ test('a create that does not commit returns the reservation, and only once', () 
   // that read-only opening cannot have consumed the reservation. Once the
   // gates and read join, an ambiguous downstream commit must retain it.
   expect(handler).toContain('if (early && !earlyKept && (!spawnTxBegan || keyOnlyTransaction)) await releaseCapacity(early.id,');
-  expect(handler).toMatch(/if \(overlapKeyGates\) \{\s+keyOnlyTransaction = true;\s+const \[key\] = inOrder\(tx, \[authoritativeKeyQuery\(tx\)\]\);/);
+  // Terminal gates own their booking transactionally and skip the external
+  // key-only overlap. The rollback fallback re-enters this guarded branch.
+  expect(handler).toMatch(/if \(overlapKeyGates && !terminalGates\) \{\s+keyOnlyTransaction = true;\s+const \[key\] = inOrder\(tx, \[authoritativeKeyQuery\(tx\)\]\);/);
   expect(handler).toContain('const [gate, read] = await Promise.allSettled([acquireGates(), key]);');
   expect(handler).toMatch(/keyOnlyTransaction = false;\s+spawnTxBegan = true;/);
 });

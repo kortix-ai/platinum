@@ -1,0 +1,103 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "vol-fork-refused-before-copy",
+  "pr": 3323,
+  "commit": "90a31768380ca53aca8ce697fac28ac18999c335",
+  "claim": "A fork over the volume-count limit or onto a taken name is refused before any object-storage call: 3 copies and 3 orphaned objects per refused fork before, 0 after.",
+  "metrics": [
+    {
+      "name": "object-storage calls of a fork refused 403 quota_exceeded",
+      "unit": "calls",
+      "before": 3,
+      "after": 0,
+      "n": 1,
+      "where": "local",
+      "source": "cd apps/api && bun test src/vol/forkRefusalOrder.int.test.ts against a throwaway DB migrated through both lanes; the in-memory object store records every copy/put/get/stat/delete; before = the same test with apps/api/src/vol/service.ts at origin/main"
+    },
+    {
+      "name": "objects left in the store by a fork refused 403 quota_exceeded",
+      "unit": "objects",
+      "before": 3,
+      "after": 0,
+      "n": 1,
+      "where": "local",
+      "source": "Same run as above: keys left in the in-memory store after the refusal (image.json, index.bin, boottrace.bin under the new volume's commit dir)"
+    },
+    {
+      "name": "objects left in the store by a fork refused inside its transaction (a concurrent create took the last slot)",
+      "unit": "objects",
+      "before": 3,
+      "after": 0,
+      "n": 1,
+      "where": "local",
+      "source": "Same file, test 'a fork refused inside its transaction ... leaves no objects': the slot is taken during the first copy; deletes recorded after the refusal"
+    }
+  ],
+  "tests": [
+    {
+      "id": "apps/api/src/vol/forkRefusalOrder.int.test.ts: a fork over the volume-count limit makes no object-storage call and is refused with the same 403; a fork onto a taken name makes no object-storage call and is refused with the same 409; a fork refused inside its transaction leaves no objects",
+      "kind": "integration",
+      "command": "cd apps/api && DATABASE_URL=postgres://.../pt_forkrefusal_NNNNN bun test src/vol/forkRefusalOrder.int.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "service.ts at origin/main: 1 pass, 3 fail. Over quota and taken name: expected no calls, received 3 copies (image.json, index.bin, boottrace.bin). Late refusal: expected the 3 copied keys deleted, received no deletes. With the change: 4 pass."
+    },
+    {
+      "id": "apps/api/src/vol/forkRefusalOrder.int.test.ts: a fork within the limit copies the source commit's files and deletes nothing",
+      "kind": "integration",
+      "command": "cd apps/api && bun test src/vol/forkRefusalOrder.int.test.ts",
+      "result": "pass",
+      "fails_without_change": false
+    },
+    {
+      "id": "apps/api: newVolumeFormat, forkSettle, rootVolumeForkMounts, service, volLimits and limitsRoutes integration tests, typecheck",
+      "kind": "integration",
+      "command": "cd apps/api && bun test src/vol/newVolumeFormat.int.test.ts src/vol/forkSettle.int.test.ts src/vol/rootVolumeForkMounts.int.test.ts src/vol/service.int.test.ts src/vol/volLimits.int.test.ts src/vol/limitsRoutes.int.test.ts && bunx tsc --noEmit -p .",
+      "result": "pass",
+      "fails_without_change": false
+    },
+    {
+      "id": "verify/giga/checks_deep_volumes.py::volume.deep.fork_refused_leaves_nothing",
+      "kind": "giga",
+      "command": "GIGA_TARGETS=targets-3323.json python3 verify/giga/giga.py run --target evid3323 --check volume.deep.fork_refused_leaves_nothing --parallel 1, target = a throwaway control plane on this PR's head git:e9d4b1fd83c5 driving the test rig's hosts (setup in eval[]); not the load lane; run 20261114T082309-8c52b3, quota_path_exercised=1",
+      "result": "pass",
+      "fails_without_change": false
+    }
+  ],
+  "eval": [
+    {
+      "kind": "ci",
+      "commit": "90a31768380ca53aca8ce697fac28ac18999c335",
+      "result": "pass",
+      "detail": "The new integration test and the fork, root-volume fork and volume-limit integration suites pass against a database migrated through both migration lanes; the api package typechecks.",
+      "source": "local: createdb pt_forkrefusal_NNNNN; bun run db:migrate; psql -f apps/api/migrations/*.sql; bun test (files above); bunx tsc --noEmit -p ."
+    },
+    {
+      "kind": "giga",
+      "commit": "e9d4b1fd83c57b6c896974e660c08232fd513656",
+      "result": "pass",
+      "detail": "Run 20261114T082309-8c52b3 PASS in 6.4 s, quota_path_exercised=1. A fork landed in 235 ms. A fork onto the taken name: 409 volume_exists in 51 ms, and all 10 parallel in 94-203 ms, used_volumes unchanged. Filled to max_volumes=4, a fork: 403 quota_exceeded in 15 ms, and all 10 parallel in 91-105 ms, no giga-fr-over-* volume left.",
+      "source": "This PR's head (apps/api, apps/edge, packages/mcp sources over the test rig's server image) in its own container on the rig's CP box, port 39323, own database pt_evid_3323 migrated by infra/scripts/migrate-all.sh (bun run db:migrate, then the hand-written lane). Its leader lease is held, so no singleton loop runs. The rig's two hosts are copied in as volume gateways on the rig's object store. Test org override volMaxCount=4 so the quota half runs."
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "giga check verify/giga/checks_deep_volumes.py::volume.deep.fork_refused_leaves_nothing on the load lane (taken name always; quota only within 3 of the limit)",
+      "why": "The lane run of this head (Benchmaxxer / dynamic) is still queued; the pass in tests[] is from a control plane running this head against the test rig's hosts, not from the lane."
+    },
+    {
+      "what": "refused-fork latency on a live deployment (362-584 ms measured on the rig before)",
+      "why": "Not deployed: the owner merges and deploys. The giga check records volume_fork_refused and volume_fork_landed timings when it runs."
+    },
+    {
+      "what": "live-dev eval and pre-prod gate run",
+      "why": "Not deployed: the owner merges and deploys."
+    }
+  ],
+  "rollback": "Revert the PR; no schema or configuration change.",
+  "links": [
+    "apps/api/src/vol/service.ts",
+    "apps/api/src/vol/forkRefusalOrder.int.test.ts",
+    "verify/giga/checks_deep_volumes.py"
+  ]
+}

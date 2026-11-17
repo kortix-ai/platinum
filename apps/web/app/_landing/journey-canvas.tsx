@@ -6,6 +6,7 @@
 // never enters the initial bundle. Lifecycle mirrors the original hex-3d.tsx:
 // dpr cap, ResizeObserver, hover-gated mouse, RAF on performance.now(),
 // IntersectionObserver pause when offscreen, and full disposal on unmount.
+// prefers-reduced-motion: a still scene that moves only with the reader's scroll (motion.ts).
 
 import { useEffect, useRef } from 'react';
 import * as THREE from 'three';
@@ -15,7 +16,8 @@ import { MolecularScene } from './journey/scene3-molecular';
 import { AtomicScene } from './journey/scene4-atomic';
 import { QuarkScene } from './journey/scene5-quark';
 import { PlanckScene } from './journey/scene6-planck';
-import { getProgress } from './journey-store';
+import { getProgress, subscribeProgress } from './journey-store';
+import { frameLoop, prefersReducedMotion } from './motion';
 
 export default function JourneyCanvas() {
   const mountRef = useRef<HTMLDivElement | null>(null);
@@ -48,8 +50,8 @@ export default function JourneyCanvas() {
     mgr.register(new QuarkScene());
     mgr.register(new PlanckScene());
 
-    const reduced = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
-    const hasHover = !window.matchMedia('(hover: none)').matches;
+    const reduced = prefersReducedMotion();
+    const hasHover = !reduced && !window.matchMedia('(hover: none)').matches;   // parallax is motion
 
     const mouse = { x: 0, y: 0 };
     const onMove = (e: MouseEvent) => {
@@ -65,52 +67,35 @@ export default function JourneyCanvas() {
       const y = -(((e.clientY - r.top) / r.height) * 2 - 1);
       mgr.pointerDown({ x, y });
     };
-    mount.addEventListener('pointerdown', onPointerDown);
+    if (!reduced) mount.addEventListener('pointerdown', onPointerDown);   // so is the click burst
+
+    const loop = frameLoop(reduced, (t, dt) => {
+      mgr.update(getProgress(), mouse, t, dt);
+      mgr.render();
+    });
+    const unsubscribe = reduced ? subscribeProgress(loop.wake) : undefined;   // a still scene follows the scroll
 
     const onResize = () => {
       w = mount.clientWidth || 1;
       h = mount.clientHeight || 1;
       renderer.setSize(w, h);
       mgr.resize(w, h);
+      loop.wake();
     };
     const ro = new ResizeObserver(onResize);
     ro.observe(mount);
 
     // pause RAF when the canvas scrolls offscreen (mobile stacked layout)
-    let visible = true;
-    const io = new IntersectionObserver(
-      (entries) => {
-        const wasVisible = visible;
-        visible = entries[0].isIntersecting;
-        if (visible && !wasVisible) raf = requestAnimationFrame(tick);
-      },
-      { threshold: 0 },
-    );
+    const io = new IntersectionObserver((entries) => loop.setVisible(entries[0].isIntersecting), { threshold: 0 });
     io.observe(mount);
 
-    let raf = 0;
-    const start = performance.now();
-    let last = start;
-    const tick = () => {
-      const now = performance.now();
-      const t = (now - start) / 1000;
-      const dt = Math.min(0.05, (now - last) / 1000);
-      last = now;
-
-      const p = reduced ? getProgress() : getProgress();
-      mgr.update(p, mouse, t, dt);
-      mgr.render();
-
-      if (visible) raf = requestAnimationFrame(tick);
-    };
-    raf = requestAnimationFrame(tick);
-
     return () => {
-      cancelAnimationFrame(raf);
+      loop.stop();
+      unsubscribe?.();
       ro.disconnect();
       io.disconnect();
       if (hasHover) window.removeEventListener('mousemove', onMove);
-      mount.removeEventListener('pointerdown', onPointerDown);
+      if (!reduced) mount.removeEventListener('pointerdown', onPointerDown);
       mgr.dispose();
       renderer.dispose();
       if (renderer.domElement.parentNode === mount) mount.removeChild(renderer.domElement);

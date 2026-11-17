@@ -75,6 +75,7 @@ import {
 import { orgScope } from './_helpers';
 import { audit } from '../audit';
 import type { AuthCtx } from '../auth';
+import { secretBindPaceWait, secretBindPacedResponse, spendSecretBindPace } from '../secretBindPace';
 
 // ---------------------------------------------------------------------------
 // The attach spec — ONE parser, shared with POST /v1/sandboxes
@@ -564,6 +565,8 @@ export const sandboxSecretsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const auth = c.get('auth');
     const deny = denyMutation(c, auth);
     if (deny) return deny;
+    const paced = secretBindPaceWait(auth);
+    if (paced !== null) return secretBindPacedResponse(paced);
 
     const body = await jsonBody(c);
     const specs = parseAttachSpecs(Array.isArray(body.secrets) ? body.secrets : body.secrets ?? [], 'secrets');
@@ -703,6 +706,7 @@ export const sandboxSecretsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       };
     });
 
+    if (out.kind === 'ok' && out.insertedBindingIds.length) spendSecretBindPace(auth);
     if (out.kind === 'no_sandbox') return noSandbox(c);
     if (out.kind === 'host_unsupported') {
       // 409, not 503: unlike create, there is no other host to try — this

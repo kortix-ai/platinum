@@ -653,6 +653,7 @@ func startVolSupervisor(ctx context.Context) {
 				continue
 			}
 			c := volClient()
+			volRecheckReplicas(c)
 			if c == nil {
 				if err := volEnsureDaemon(ctx); err != nil {
 					if !errors.Is(err, errVoldRecovering) || time.Since(recoveringLogged) > 30*time.Second {
@@ -808,6 +809,18 @@ func volSetClient(c *vold.Client) {
 	}
 	volReplicaOK.Store(c != nil && volProbeReplicas(c))
 	volCapable.Store(c != nil && volCapabilityOK())
+}
+
+// volRecheckReplicas probes a daemon that answered no replicas when its
+// client was set (one adopted while still recovering its mounts) until it
+// does. Until then the host advertises a capability without replicas, and
+// the control plane opens no node replica and takes no cut stream here.
+func volRecheckReplicas(c *vold.Client) {
+	if c == nil || volReplicaOK.Load() || !volProbeReplicas(c) {
+		return
+	}
+	volReplicaOK.Store(true)
+	log.Printf("[host-agent] volumes: the daemon serves node replicas again (vol_v %d)", volAdvertisedV())
 }
 
 // volProbeReplicas reports whether the daemon serves node replicas.

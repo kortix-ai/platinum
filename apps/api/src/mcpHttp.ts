@@ -43,6 +43,20 @@ export async function handleMcpHttp(request: Request): Promise<Response> {
   const token = authorization?.replace(/^Bearer\s+/i, '').trim();
   if (!token) return unauthorized();
 
+  // Stateless: every message is a POST. A GET used to open the transport's
+  // standalone SSE stream, which nothing here ever writes to or closes (a 15 s
+  // keepalive outlives the idle timeout), each one holding a whole server,
+  // transport and client (~733 KB): one key could open thousands. The MCP spec
+  // lets a server with no standalone stream answer 405, and SDK clients read it
+  // as "no stream". After auth, so an unauthenticated probe still gets the 401
+  // that points it at the OAuth metadata.
+  if (request.method !== 'POST') {
+    return Response.json(
+      { error: 'this MCP endpoint is stateless: send JSON-RPC messages with POST', code: 'method_not_allowed' },
+      { status: 405, headers: { allow: 'POST' } },
+    );
+  }
+
   const requestOrigin = new URL(request.url).origin;
   const apiUrl = publicApiUrl(process.env.PT_PRODUCTION === '1' ? HOSTED_API_URL : requestOrigin);
   const client = new Platinum({ apiUrl, token, fetch: mcpFetch() });

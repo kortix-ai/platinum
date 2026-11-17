@@ -12,7 +12,8 @@
 // buys real WHERE-clause semantics - without it the cross-org tests would pass
 // vacuously, which is the exact failure mode they exist to rule out.
 
-import { test, expect, mock } from 'bun:test';
+import { test, expect, mock, beforeEach } from 'bun:test';
+import { __resetBucketsForTest } from '../rateLimit';
 import { Hono } from 'hono';
 import { SQL, Param, getTableColumns, getTableName } from 'drizzle-orm';
 import { orgSecrets, orgSecretVersions, sandboxSecretBindings } from '../orgSecrets/schema';
@@ -107,7 +108,7 @@ const DEFAULTS: Record<string, Row> = {
  *  ('db' or 'tx<n>'). The one-transaction proof reads this. */
 type Write = { op: 'insert' | 'update'; table: string; via: string; rows?: Row[]; set?: Row; matched?: number; ids?: string[] };
 const writes: Write[] = [];
-const executed: Array<{ via: string; text: string; params: any[] }> = [];
+const executed: Array<{ via: string; text: string; params: any[]; raw?: any }> = [];
 
 function makeHandle(via: string) {
   const select = (proj?: any) => {
@@ -202,7 +203,7 @@ function makeHandle(via: string) {
     // exactly that and is not observable any other way.
     __via: via,
     select, insert, update,
-    execute: async (q: any) => { executed.push({ via, ...render(q) }); return []; },
+    execute: async (q: any) => { executed.push({ via, ...render(q), raw: q }); return []; },
   };
 }
 
@@ -226,6 +227,7 @@ mock.module('../db/client', () => ({ db: dbFake, sql: {}, url: '' }));
 
 const audits: Array<{ action: string; resourceId?: string | null; metadata?: Row; sync?: boolean }> = [];
 mock.module('../audit', () => ({
+  deleteAuditTail: () => ({ token: 'delete-audit-test', query: {} as any, finish: async () => {} }),
   audit: async (_c: any, action: string, opts: any = {}) => { audits.push({ action, ...opts }); },
 }));
 
@@ -263,7 +265,7 @@ const pushedRule = (host: string) =>
     ?.find((r) => r.host === host);
 const placeholders = () => store.sandbox_secret_bindings.map((b) => b.placeholder as string);
 
-const { secretsRoute, ERASED_ENVELOPE } = await import('./secrets');
+const { secretsRoute, ERASED_ENVELOPE, secretsPerOrgMax, DEFAULT_SECRETS_PER_ORG_MAX } = await import('./secrets');
 const { openSecret, SecretCryptoError } = await import('../orgSecrets/crypto');
 
 // ---------------------------------------------------------------------------
@@ -368,6 +370,9 @@ const epochBumps = () =>
 // ---------------------------------------------------------------------------
 // 1. A VALUE IS NEVER RETURNED
 // ---------------------------------------------------------------------------
+
+// The per-org binding pace (secretBindPace.ts) is in-memory; each test starts with a full bucket.
+beforeEach(() => __resetBucketsForTest());
 
 test('the value never appears in ANY response body: create, get, list, update, rotate, delete', async () => {
   reset();
@@ -1446,4 +1451,111 @@ test('when the compensating push ALSO fails, the answer says the policy state is
   expect(body.restored).toBe(false);
   // Actionable, because the operator is the only one who can converge it now.
   expect(body.error).toContain('POST /v1/sandboxes/:id/network');
+});
+
+// ---------------------------------------------------------------------------
+// ORG SECRET COUNT LIMIT
+// ---------------------------------------------------------------------------
+
+async function withSecretsMax<T>(v: string | undefined, fn: () => Promise<T>): Promise<T> {
+  const prev = process.env.PT_SECRETS_PER_ORG_MAX;
+  if (v === undefined) delete process.env.PT_SECRETS_PER_ORG_MAX; else process.env.PT_SECRETS_PER_ORG_MAX = v;
+  try { return await fn(); }
+  finally { if (prev === undefined) delete process.env.PT_SECRETS_PER_ORG_MAX; else process.env.PT_SECRETS_PER_ORG_MAX = prev; }
+}
+
+test('the per-org secret cap defaults to 1000 (prod max is 49) and PT_SECRETS_PER_ORG_MAX overrides it', async () => {
+  expect(DEFAULT_SECRETS_PER_ORG_MAX).toBe(1000);
+  await withSecretsMax(undefined, async () => expect(secretsPerOrgMax()).toBe(1000));
+  await withSecretsMax('', async () => expect(secretsPerOrgMax()).toBe(1000));
+  await withSecretsMax('banana', async () => expect(secretsPerOrgMax()).toBe(1000));
+  await withSecretsMax('0', async () => expect(secretsPerOrgMax()).toBe(1000));
+  await withSecretsMax('5', async () => expect(secretsPerOrgMax()).toBe(5));
+});
+
+test('create at the cap is 409 secret_limit {limit, used}, and nothing is written', async () => {
+  reset();
+  await withSecretsMax('3', async () => {
+    for (const n of ['s1', 's2', 's3']) await seedSecret({ name: n });
+    const before = { secrets: store.org_secrets.length, versions: store.org_secret_versions.length };
+    as(OWNER_A);
+    const r = await post('/', { ...CREATE, name: 's4' });
+    expect(r.status).toBe(409);
+    const body = await jsonOf(r);
+    expect(body.code).toBe('secret_limit');
+    expect(body.limit).toBe(3);
+    expect(body.used).toBe(3);
+    expect(typeof body.error).toBe('string');
+    expect(JSON.stringify(body)).not.toContain(VALUE);
+    expect(store.org_secrets.length).toBe(before.secrets);
+    expect(store.org_secret_versions.length).toBe(before.versions);
+    expect(audits.filter((a) => a.action === 'secret.create').length).toBe(3);
+    // Another org has its own count.
+    as(OWNER_B);
+    expect((await post('/', { ...CREATE, name: 's1' })).status).toBe(201);
+  });
+});
+
+test('a deleted secret no longer counts toward the cap', async () => {
+  reset();
+  await withSecretsMax('2', async () => {
+    const a = await seedSecret({ name: 'a1' });
+    await seedSecret({ name: 'a2' });
+    as(OWNER_A);
+    expect((await post('/', { ...CREATE, name: 'a3' })).status).toBe(409);
+    expect((await del(`/${a}`)).status).toBe(200);
+    expect((await post('/', { ...CREATE, name: 'a3' })).status).toBe(201);
+  });
+});
+
+test('the count runs under a per-org advisory lock, in the same transaction as the insert', async () => {
+  reset();
+  await seedSecret({ name: 'locked' });
+  const lock = executed.find((e) => /pg_advisory_xact_lock\(hashtext\(/.test(e.text));
+  expect(lock).toBeDefined();
+  const { PgDialect } = await import('drizzle-orm/pg-core');
+  expect(new PgDialect().sqlToQuery(lock!.raw)).toMatchObject({
+    sql: 'SELECT pg_advisory_xact_lock(hashtext($1))', params: ['secret-create:org_a'],
+  });
+  expect(lock!.via).toMatch(/^tx\d+$/);
+  const insert = writes.find((w) => w.op === 'insert' && w.table === 'org_secrets');
+  expect(insert?.via).toBe(lock!.via);
+});
+
+test('a sandbox-scoped key binds and unbinds on its own sandbox only', async () => {
+  // Before: POST /bindings checked only that sandbox_id was in the org, so a key minted for sbx_A1 armed a
+  // credential on sbx_A2 (the id rides in the body, which the scope gate never sees).
+  reset();
+  as(OWNER_A);
+  const id = (await jsonOf(await post('/', { ...CREATE, name: 'scoped-bind' }))).id;
+  const other = await post('/bindings', { sandbox_id: 'sbx_A2', secret_id: id, env_name: 'OTHER_BOX' });
+  expect(other.status).toBe(201);
+  const otherBinding = (await jsonOf(other)).id;
+  as({ ...USE_KEY_A, scopes: ['sandbox:sbx_A1', 'secrets:read', 'secrets:write', 'secrets:use'] });
+  expect((await post('/bindings', { sandbox_id: 'sbx_A2', secret_id: id, env_name: 'K_OUT' })).status).toBe(404);
+  expect((await del(`/bindings/${otherBinding}`)).status).toBe(404);
+  expect((await post('/bindings', { sandbox_id: 'sbx_A1', secret_id: id, env_name: 'K_IN' })).status).toBe(201);
+});
+
+test('a sandbox-scoped key never changes an org secret: create, PATCH, new version and delete are 403', async () => {
+  // Before: PATCH was not confined, so a key minted for sbx_A1 with secrets:write could add its own host to any
+  // org secret's allow-list, bind the secret to sbx_A1 and curl that host: the proxy injected the plaintext there.
+  reset();
+  as(OWNER_A);
+  const id = (await jsonOf(await post('/', { ...CREATE, name: 'scoped-patch' }))).id;
+  as({ ...USE_KEY_A, scopes: ['sandbox:sbx_A1', 'secrets:read', 'secrets:write', 'secrets:use'] });
+  const refused = [
+    await patch(`/${id}`, { allow: ['api.example.com', 'x.attacker.example'] }),
+    await post('/', { ...CREATE, name: 'scoped-new' }),
+    await post(`/${id}/versions`, { value: 'rotated-by-a-confined-key' }),
+    await del(`/${id}`),
+  ];
+  for (const r of refused) {
+    expect(r.status).toBe(403);
+    expect((await jsonOf(r)).code).toBe('sandbox_out_of_scope');
+  }
+  // Its own sandbox's bindings still work, and an unconfined key still edits.
+  expect((await post('/bindings', { sandbox_id: 'sbx_A1', secret_id: id, env_name: 'K_IN' })).status).toBe(201);
+  as(USE_KEY_A);
+  expect((await patch(`/${id}`, { description: 'unconfined edit' })).status).toBe(200);
 });

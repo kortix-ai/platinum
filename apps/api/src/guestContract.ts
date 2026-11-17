@@ -68,7 +68,20 @@ export const GUEST_CONTRACT = 5;
  *  (infra/test/pt-init-env-export.test.sh). A speed-up for big envs (Kortix's
  *  ~196 KB: guest ready 600 vs 386 ms), which rebuild their named templates
  *  constantly; a default template carries a small env. */
-export const GUEST_CONTRACT_SCRIPT_SHA256 = '1742f5edd8803e81ca0eb4085a19ee7184576114dc5bc3cde2dbd64e327fe432';
+/* 2026-11-11 (no GUEST_CONTRACT bump): host-side writes into the rootfs
+ *  resolve in-root and chroot runs get `env -i` (the audit's tenant-to-host
+ *  fixes). A well-formed image builds the same rootfs: in-root links are
+ *  followed as before, so guests are unchanged and default templates need
+ *  no rebuild. */
+/* 2026-11-15 (no GUEST_CONTRACT bump): the image's own module tree for the
+ *  guest kernel is kept again (only links planted where the copy writes are
+ *  dropped), dnah-init is linked beside pt-init, and a vanished rootfs process
+ *  no longer fails the build. The rootfs a well-formed image builds is main's. */
+/* 2026-11-16 (no GUEST_CONTRACT bump): rfs_w replaces a device node, FIFO or
+ *  socket the image left at a path the build writes, instead of opening it as
+ *  host root. Such an image used to hang or write into a host device; every
+ *  other image's rootfs is byte-identical. */
+export const GUEST_CONTRACT_SCRIPT_SHA256 = 'aeedbb6ed99a9fafa8143dc349a3cb0db0c335e6cef47285fec878a4b6c4b72d';
 
 /** The cache-key component a contract adds to an inline template's spec hash. */
 export function contractedSpecHash(specHash: string, contract: number): string {
