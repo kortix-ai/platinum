@@ -35,12 +35,12 @@ import { authenticateRequest, type AuthCtx } from '../auth';
 import { resolveAppsRootSecret } from '../bootSecrets';
 import { FOREIGN_CONTEXT_KEY, buildContextKeyField, isForeignBuildContextKey } from '../buildContextKey';
 import { imageRefZ } from '../imageRef';
+import { floatingImageRefusal } from '../imageTag';
 
 // ── source union. image requires a PINNED ref (no :latest etc.); the template
 // build rejects floating tags too, but we surface it as a clean app error. ──
 /** Days a deleted app's slug stays with the org that deleted it (see the create route). */
 export const SLUG_HOLD_DAYS = 30;
-const FLOATING = new Set(['latest', 'lts', 'stable', 'main', 'master', 'edge', 'rolling']);
 const SourceZ = z.discriminatedUnion('kind', [
   z.object({ kind: z.literal('image'), image: imageRefZ }),
   // A key from /v1/templates/from-build/presign, minted for this org (buildContextKey.ts).
@@ -170,12 +170,11 @@ export async function handleGithubCallback(c: any): Promise<Response> {
 // values are encrypted at rest; build_env is plain (travels the build channel).
 const EnvInZ = z.record(z.string(), z.object({ value: z.string(), secret: z.boolean().optional() }));
 
-function isPinned(image: string): boolean {
-  if (image.includes('@sha256:')) return true;
-  const tag = image.split(':')[1];
-  if (!tag) return false;                         // bare name = floating
-  return !FLOATING.has(tag.toLowerCase());
-}
+// The template build's own parser and 400 body (imageTag.ts): an untagged
+// image is :latest, a registry port is not a tag (`localhost:5000/img` is
+// untagged), and a digest pins.
+const unpinnedImage = (source: { kind: string; image?: string } | undefined) =>
+  source?.kind === 'image' && source.image !== undefined ? floatingImageRefusal(source.image) : null;
 
 // Encrypt secret values for storage; plain values stay {value}.
 function encEnv(env: Record<string, { value: string; secret?: boolean }> | undefined): Record<string, AppEnvValue> {
@@ -425,9 +424,8 @@ export const appsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const g = gate(c); if (g) return g;
     const auth = c.get('auth');
     const body = CreateBody.parse(await c.req.json());
-    if (body.source?.kind === 'image' && !isPinned(body.source.image)) {
-      return c.json({ error: 'image must be pinned (:x.y.z or @sha256:...) — floating tags rejected', code: 'floating_tag_rejected', rejected: body.source.image }, 400);
-    }
+    const unpinned = unpinnedImage(body.source);
+    if (unpinned) return c.json(unpinned, 400);
     if (body.source?.kind === 'source' && isForeignBuildContextKey(auth, body.source.context_s3_key)) return c.json(FOREIGN_CONTEXT_KEY, 400);
 
     // Per-org live-app quota.
@@ -662,9 +660,8 @@ export const appsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const { app, auth } = await loadApp(c);
     if (!app) return c.json({ error: 'app not found' }, 404);
     const body = z.object({ source: SourceZ.optional() }).parse(await c.req.json().catch(() => ({})));
-    if (body.source?.kind === 'image' && !isPinned(body.source.image)) {
-      return c.json({ error: 'image must be pinned', code: 'floating_tag_rejected', rejected: body.source.image }, 400);
-    }
+    const unpinned = unpinnedImage(body.source);
+    if (unpinned) return c.json(unpinned, 400);
     if (body.source?.kind === 'source' && isForeignBuildContextKey(auth, body.source.context_s3_key)) return c.json(FOREIGN_CONTEXT_KEY, 400);
     const sealed = sealSource(body.source);
     if (sealed) await db.update(apps).set({ source: sealed as AppSource, updatedAt: new Date() }).where(eq(apps.id, app.id));

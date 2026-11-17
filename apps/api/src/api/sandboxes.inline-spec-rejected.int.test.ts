@@ -137,3 +137,21 @@ dbTest('a default create whose configured default image is refused: 503, not ret
     if (prev === undefined) delete process.env.PT_DEFAULT_IMAGE; else process.env.PT_DEFAULT_IMAGE = prev;
   }
 }, 20_000);
+
+dbTest('POST /v1/sandboxes with an untagged image: 400 floating_tag_rejected (it is :latest), no build', async () => {
+  // The prod repro (2026-11-17): `alpine` with no tag answered 201 and built
+  // alpine:latest, because the tag was read as `image.split(':')[1]`.
+  ORG = await freshOrg();
+  const res = create({ image: { base_image: 'alpine', steps: [] } });
+  const r = await Promise.race([res, Bun.sleep(10_000).then(() => null)]);
+  expect(await templatesOf(ORG), 'the create started a build of an untagged image').toBe(0);
+  expect(r, 'the create is still waiting on a build').not.toBeNull();
+  const body = await r!.json() as any;
+  expect(r!.status, JSON.stringify(body).slice(0, 300)).toBe(400);
+  expect(body).toEqual({
+    error: 'image tag must be pinned: "alpine" has no tag, so it builds :latest, which moves. Pin a tag like alpine:3.20, or a @sha256 digest',
+    code: 'floating_tag_rejected',
+    rejected: 'alpine',
+  });
+  expect(await commandsOnHost()).toBe(0);
+}, 20_000);

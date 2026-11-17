@@ -77,7 +77,7 @@ When the template is `ready`, create sandboxes with `template: "my-agent"`. See 
 
 ## Choose a base image
 
-The build rejects floating tags: `latest`, `lts`, `stable`, `main`, `master`, `edge`, `rolling`. Pin a version (`python:3.13-slim`) or a `@sha256:` digest.
+The build rejects floating tags: `latest`, `lts`, `stable`, `main`, `master`, `edge`, `rolling`. An image with no tag means `latest`, so `alpine` is rejected too; a registry port is not a tag (`localhost:5000/app` has none). Pin a version (`python:3.13-slim`) or a `@sha256:` digest.
 
 | Factory (TS / Python) | Base image |
 |---|---|
