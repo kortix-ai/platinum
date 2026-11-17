@@ -184,6 +184,25 @@ func TestVolBootPullTargetsAreGitModeMounts(t *testing.T) {
 	}
 }
 
+// A memory resume pulls its mounts to head, but never an exclusive one: the
+// start's mount set names it (vol-meta.json does not).
+func TestVolResumePullTargetsLeaveExclusiveMountsAlone(t *testing.T) {
+	volStashStart("sbx_resume_pull", []vold.VolMount{{MountID: "vm_git"}, {MountID: "vm_work", Exclusive: true}})
+	defer volTakeStart("sbx_resume_pull")
+	got := volResumePullTargets("sbx_resume_pull", []volMeta{
+		{Mount: vold.VolMount{MountID: "vm_git"}},
+		{Mount: vold.VolMount{MountID: "vm_work"}},
+		{Mount: vold.VolMount{MountID: "vm_marked", Exclusive: true}},
+	})
+	if len(got) != 1 || got[0].Mount.MountID != "vm_git" {
+		t.Fatalf("resume pull targets %v, want only vm_git", got)
+	}
+	// No start set known (another kind of resume): only what the meta says.
+	if got := volResumePullTargets("sbx_unknown", []volMeta{{Mount: vold.VolMount{MountID: "vm_git"}}}); len(got) != 1 {
+		t.Fatalf("resume pull targets without a start set %v, want vm_git", got)
+	}
+}
+
 // The reports of a boot's mounts are independent, so they overlap: a boot with
 // three mounts whose reports each take 80 ms waits ~80 ms for them, not 240,
 // and still returns only after every report has landed.
