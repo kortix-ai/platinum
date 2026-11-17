@@ -5,6 +5,8 @@
 //
 // Run: `bun test src/referrals.test.ts`
 import { describe, expect, test } from 'bun:test';
+import { readFileSync } from 'node:fs';
+import { join } from 'node:path';
 import {
   CODE_ALPHABET, CODE_LENGTH, CODE_RE, EARNING_MOVES, PAYOUT_MOVES,
   adjustmentMicros, canMoveEarning, canMovePayout, capHeadroomMicros, cappedCommission, commissionMicros,
@@ -221,5 +223,16 @@ describe('config: every number is a key, with the decided defaults', () => {
     expect(REGISTRY[K.REFERRAL_PAYOUT_NOTIFY_EMAIL].validate!('ops@platinum.dev')).toBeNull();
     expect(REGISTRY[K.REFERRAL_PAYOUT_NOTIFY_EMAIL].validate!('')).toBeNull();
     expect(REGISTRY[K.REFERRAL_PAYOUT_NOTIFY_EMAIL].validate!('not an email')).not.toBeNull();
+  });
+
+  test('docs/referrals.md quotes the same numbers the code defaults to', () => {
+    const md = readFileSync(join(import.meta.dir, '..', '..', '..', 'docs', 'referrals.md'), 'utf8').replace(/\s+/g, ' ');
+    const d = (k: string) => String(REGISTRY[k].default);
+    expect(md).toContain(`${d(K.REFERRAL_COMMISSION_PCT)}%`);
+    expect(md).toContain(`${d(K.REFERRAL_WINDOW_MONTHS)} months`);
+    expect(md).toContain(`$${d(K.REFERRAL_CAP_USD)}`);
+    expect(md).toContain(`${d(K.REFERRAL_HOLD_DAYS)} days`);
+    expect(md).toContain(`$${d(K.REFERRAL_MIN_PAYOUT_USD)}`);
+    expect(md).toContain('90 days');   // the cookie lifetime, apps/web/lib/referral.ts REF_COOKIE_MAX_AGE_S
   });
 });
