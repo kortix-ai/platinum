@@ -292,6 +292,9 @@ type Daemon struct {
 	devStarting int
 	reapOnce    sync.Once
 
+	// routineBehind sums the behind jobs logBehind does not print one by one.
+	routineBehind behindRoll
+
 	ctx    context.Context
 	cancel context.CancelFunc
 }

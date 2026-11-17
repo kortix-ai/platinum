@@ -161,7 +161,7 @@ import { VOLUME_ID_RE, VolPathError } from '../vol/paths';
 import { writeCreateMounts, type CreateMounts } from '../vol/createMounts';
 import { terminalCreateMountPlan, writeTerminalCreateMounts } from '../vol/terminalCreateMounts';
 import { platformOffShareColumns } from '../vol/nodeShare';
-import { settleBootImages, hostMeetsVol, privateMountRefusal, mayWriteVolumes, mountScopeAllowed, mountsBlockingMemoryClone, mountPlacement, mountsHomeElsewhere, resolveMountVolumes, openingVolumeAffinity, type ResolvedVolumes, parseSandboxVolumes, sandboxMountPlacement, prepareMountSet, sandboxMounts, sandboxMountsQuery, serializeNamedMountRows, templateVolumeSupport, volumeSupportFromCaps, volumeAffinityHosts, holdFor, isOptionalSpec, serializeUnresolvedHold, type HeldMount, type MountSpec, type PreparedMount } from '../vol/mounts';
+import { settleBootImages, hostMeetsVol, privateMountRefusal, mayWriteVolumes, mountScopeAllowed, mountsBlockingMemoryClone, mountPlacement, mountsHomeElsewhere, resolveMountVolumes, openingVolumeAffinity, type ResolvedVolumes, parseSandboxVolumes, sandboxMountPlacement, prepareMountSet, sandboxMounts, sandboxMountsQuery, sandboxMountsFromEvent, serializeNamedMountRows, templateVolumeSupport, volumeSupportFromCaps, volumeAffinityHosts, holdFor, isOptionalSpec, serializeUnresolvedHold, type HeldMount, type MountSpec, type PreparedMount } from '../vol/mounts';
 // proveBackupObject lives in s3.ts, not here: api/admin.ts's orphan-adopt path
 // needs the same three-valued proof, and importing a 5k-line route module to
 // reach one S3 helper drags the whole sandbox tree into that module's tests.
@@ -188,6 +188,7 @@ import { COLD_FALLBACK_KEY } from '../restoreColdFallback';
 import { specSteps, templateCmd } from './templateSpecSteps';
 import { createPhaseClock } from '../createPhaseClock';
 import { recordCreateTiming } from '../createTimingLog';
+import { imageRefZ } from '../imageRef';
 import {
   START_JOINABLE_STATES as START_JOINABLE, START_TRANSIENT_STATES as START_TRANSIENT,
   transitionSandboxState, type SandboxState,
@@ -204,7 +205,7 @@ import {
 // my Dockerfile-as-code, give me a sandbox" instead of the prior 2-call
 // dance (POST /v1/templates/from-spec → poll → POST /v1/sandboxes).
 const ImageSpecZ = z.object({
-  base_image:      z.string().min(1).max(256),
+  base_image:      imageRefZ,
   steps:           specSteps.default([]),
   // Same 16 KiB bound as the template routes (templateSpecSteps.ts).
   entrypoint:      templateCmd.optional(),
@@ -725,6 +726,10 @@ export function stripReservedMetadata(m: Record<string, unknown>): Record<string
   return rest;
 }
 
+/** The create's ceilings on auto_stop_minutes and on auto_archive_days / auto_delete_days. */
+const AUTO_STOP_MAX_MINUTES = 43200;
+const AUTO_DAYS_MAX = 365;
+
 const CreateBody = z.object({
   template: z.string().optional(),
   // A cell's Worker: one plain path segment, its folder under the org prefix.
@@ -788,9 +793,9 @@ const CreateBody = z.object({
   // Auto-lifecycle — the sole description of a sandbox's lifecycle. 0 = disabled
   // (never make that transition). Omitted fields fall back to the defaults in the
   // transform below; explicit caller values (including 0) always win.
-  auto_stop_minutes:  z.number().int().min(0).max(43200).optional(),
-  auto_archive_days:  z.number().int().min(0).max(365).optional(),
-  auto_delete_days:   z.number().int().min(0).max(365).optional(),
+  auto_stop_minutes:  z.number().int().min(0).max(AUTO_STOP_MAX_MINUTES).optional(),
+  auto_archive_days:  z.number().int().min(0).max(AUTO_DAYS_MAX).optional(),
+  auto_delete_days:   z.number().int().min(0).max(AUTO_DAYS_MAX).optional(),
   // Whether an inbound preview request may wake this sandbox when it is
   // stopped or archived. Omitted = true (the historical behavior). false = only
   // an explicit /start or /resume by the owner brings it back.
@@ -1998,22 +2003,82 @@ function parseRootForkBody(c: any, raw: unknown): RootForkOpts | Response {
 
 /**
  * Metadata keys the control plane writes on a sandbox row and reads back as
- * state of THAT sandbox. A copy starts without them: its exposures, network
- * policy, agent report, recovery records and lineage are its own. (`pool`,
- * `maintenance` and `vmDisk` are stripped by the create too.) Every other key
- * is the caller's and is carried.
+ * state of THAT sandbox. A copy starts without them: its exposures, agent
+ * report, recovery records and lineage are its own. (`pool`, `maintenance`,
+ * `vmDisk`, `liveResize` and `liveResizeRange` are stripped by the create too.)
+ * The network policy is not carried as metadata either: the copy's create
+ * applies it (copiedNetworkPolicy). Every other key is the caller's and is
+ * carried.
+ *
+ * Restart and heal records (boxRestart.ts): `restart` is the box's restart in
+ * progress, which the reconciler drives (advanceRestarts) and GET /:id shows;
+ * `heals` and `healExhaustedAt` are its auto-heal budget and its last page.
+ * Carried, a copy of a box with a restart under way would be restarted by the
+ * reconciler, and a copy of a box that spent its heals would never be healed.
+ * `res` is the heartbeat's cgroup sample, which the next beat subtracts from.
+ * `snapshotBuilder`, `snapshotName` and `builderAliveAt` mark a seed-baker VM,
+ * which the reconciler deletes once its builder stops beating.
  */
 const UNCARRIED_METADATA = new Set([
-  'pool', 'maintenance', 'vmDisk', 'diskGrow',
+  'pool', 'maintenance', 'vmDisk', 'diskGrow', 'liveResize', 'liveResizeRange', 'res',
   'network', 'egress', 'exposures', 'revoked_generations', 'ssh_keys', 'agent', 'envUnset',
   'clonedFrom', 'forkedFrom', 'snapshotId',
   'migratingSince', 'last_start', 'last_stop', 'restore_fallback', 'resize_prev', 'nodeShareMove',
   'autoRestoredAt', 'restoreFailedHosts', 'bootFailedHosts', ROOT_PRECONVERT_KEY, ROOT_PRECONVERT_MISSES_KEY,
+  'restart', 'heals', 'healExhaustedAt',
+  'snapshotBuilder', 'snapshotName', 'builderAliveAt',
 ]);
 
 function carriedMetadata(meta: unknown): Record<string, unknown> {
   if (!meta || typeof meta !== 'object' || Array.isArray(meta)) return {};
   return Object.fromEntries(Object.entries(meta as Record<string, unknown>).filter(([k]) => !UNCARRIED_METADATA.has(k)));
+}
+
+/**
+ * A copy keeps the source's lifecycle: its idle-stop, archive and delete
+ * timers and auto_resume. A fork of a box set to stop after 30 idle minutes
+ * used to get the create defaults instead (never stop) and billed until
+ * someone deleted it. These are the row's fields, which the memory fork/clone
+ * writes directly.
+ */
+function copiedLifecycle(sbx: SandboxRow) {
+  return {
+    autoStopMinutes: sbx.autoStopMinutes, autoArchiveDays: sbx.autoArchiveDays,
+    autoDeleteDays: sbx.autoDeleteDays, autoResume: sbx.autoResume,
+  };
+}
+
+/**
+ * copiedLifecycle in the create's terms, for the root-volume copy that goes
+ * through the create. A timer written outside the create (the compat planes'
+ * setLifecycleTimers) can be negative or past the create's ceiling: negative
+ * is sent as 0, which is what the reconciler makes of it (it acts on > 0 only),
+ * and past the ceiling is sent at the ceiling, so the copy is never refused
+ * for a value its caller did not send.
+ */
+function copiedLifecycleBody(sbx: SandboxRow) {
+  const fit = (v: number | null, max: number) => Math.min(max, Math.max(0, v ?? 0));
+  return {
+    auto_stop_minutes: fit(sbx.autoStopMinutes, AUTO_STOP_MAX_MINUTES),
+    auto_archive_days: fit(sbx.autoArchiveDays, AUTO_DAYS_MAX),
+    auto_delete_days: fit(sbx.autoDeleteDays, AUTO_DAYS_MAX),
+    auto_resume: sbx.autoResume,
+  };
+}
+
+/**
+ * The source's network policy, for the create a root-volume copy goes
+ * through. The same policy a memory fork/clone writes on its row
+ * (inheritedNetworkMetadata), so both kinds of copy inherit it from one place
+ * and byte for byte; without the source's applied_at, which the create stamps
+ * again. Only the tenant's policy is stored on a row: org-secret rules are
+ * derived from the sandbox's own bindings on every push, and a copy has none.
+ */
+function copiedNetworkPolicy(sbx: { metadata?: unknown }): NetworkPolicy | undefined {
+  const inherited = inheritedNetworkMetadata(sbx);
+  if (!('network' in inherited)) return undefined;
+  const { applied_at: _appliedAt, ...policy } = inherited.network as NetworkPolicy & { applied_at?: unknown };
+  return policy as NetworkPolicy;
 }
 
 /**
@@ -2134,11 +2199,12 @@ async function forkRootVolumeSandbox(c: any, auth: AuthCtx, sbx: SandboxRow, via
     throw e;
   }
   // The copy is the same box: it mounts what the source mounts and carries its
-  // metadata. Both go through the create below, so its scope and single-writer
-  // rules grade them as if the caller had asked for them.
+  // metadata and lifecycle. All of it goes through the create below, so its
+  // scope and single-writer rules grade them as if the caller had asked for them.
   const carried = opts.volumes === undefined ? await carriedMounts(sbx.id) : null;
   const body: Record<string, unknown> = {
     template: sbx.templateId, cpu: sbx.cpu, ram_mb: sbx.ramMb, disk_gb: sbx.diskGb,
+    ...copiedLifecycleBody(sbx),
     root_volume: { volume: fork.id, delete_with_sandbox: true },
     metadata: { ...carriedMetadata(sbx.metadata), ...(opts.metadata ?? {}), [via === 'clone' ? 'clonedFrom' : 'forkedFrom']: sbx.id },
   };
@@ -2168,7 +2234,10 @@ async function forkRootVolumeSandbox(c: any, auth: AuthCtx, sbx: SandboxRow, via
   const srcPool = poolPlacementOf(sbx);
   if (srcPool.pool) { body.pool = srcPool.pool; body.pool_fallback = srcPool.poolFallback; }
   const qs = c.req.query('wait_for_state') ? `?wait_for_state=${encodeURIComponent(c.req.query('wait_for_state'))}` : '';
-  const res = await asCaller(auth, fork.id, exclusiveForks.map((f) => f.volume.id)).request(`/v1/sandboxes${qs}`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) });
+  // The source's network policy rides in the context, as the root-volume grant
+  // does: the create applies it to the TAP before the copy boots, so a copy of
+  // a deny-all box never has a route out.
+  const res = await asCaller(auth, fork.id, exclusiveForks.map((f) => f.volume.id), copiedNetworkPolicy(sbx)).request(`/v1/sandboxes${qs}`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) });
   const out = await res.json().catch(() => ({})) as Record<string, unknown>;
   if (res.status >= 300) {
     // The fork belongs to no sandbox: the root-volume reaper removes it.
@@ -2194,13 +2263,15 @@ async function forkRootVolumeSandbox(c: any, auth: AuthCtx, sbx: SandboxRow, via
 /** This router behind the given caller's auth, for a request made on its behalf.
  *  `rootVolumeGrant` names the one existing volume that request may boot as a
  *  root disk without volumes:write: the fork a fork/clone just made. It rides
- *  in the context, which no HTTP client can set. */
-function asCaller(auth: AuthCtx, rootVolumeGrant?: string, volumeGrants?: string[]) {
+ *  in the context, which no HTTP client can set. So does `inheritedNetwork`,
+ *  the copy's network policy, which a create applies when its body sets none. */
+function asCaller(auth: AuthCtx, rootVolumeGrant?: string, volumeGrants?: string[], inheritedNetwork?: NetworkPolicy) {
   const app = new Hono<{ Variables: SandboxRouteVars }>();
   app.use('*', async (c, next) => {
     c.set('auth', auth);
     if (rootVolumeGrant) c.set('rootVolumeGrant', rootVolumeGrant);
     if (volumeGrants?.length) c.set('volumeGrants', volumeGrants);
+    if (inheritedNetwork) c.set('inheritedNetwork', inheritedNetwork);
     await next();
   });
   app.route('/v1/sandboxes', sandboxesRoute);
@@ -2558,7 +2629,7 @@ function createWaitExpired(c: any, bodyWait: boolean | undefined, state: string)
  * restore fields below use it only when its state is the wait's final state, and
  * read the row otherwise (a backstop read, another control plane's completion).
  */
-type WaitSeen = { state?: string; lastStart?: unknown; lastStop?: unknown };
+type WaitSeen = { state?: string; lastStart?: unknown; lastStop?: unknown; createMounts?: unknown };
 type WaitOpts = { since?: number; seen?: WaitSeen; maxMs?: number };
 
 async function waitForSandboxTarget(sbxId: string, currentState: string, target: string, timeoutMs: number, opts: WaitOpts = {}): Promise<string> {
@@ -2578,6 +2649,7 @@ async function waitForSandboxTarget(sbxId: string, currentState: string, target:
         opts.seen.state = state;
         if ('lastStart' in ev.payload) opts.seen.lastStart = ev.payload.lastStart; else delete opts.seen.lastStart;
         if ('lastStop' in ev.payload) opts.seen.lastStop = ev.payload.lastStop; else delete opts.seen.lastStop;
+        if ('createMounts' in ev.payload) opts.seen.createMounts = ev.payload.createMounts; else delete opts.seen.createMounts;
       }
       return true;
     }
@@ -2596,7 +2668,7 @@ async function waitForSandboxTarget(sbxId: string, currentState: string, target:
     const [s] = await db.select({ state: sandboxes.state }).from(sandboxes).where(eq(sandboxes.id, sbxId)).limit(1);
     if (!s) return state;
     state = s.state;
-    if (opts.seen) { delete opts.seen.state; delete opts.seen.lastStart; delete opts.seen.lastStop; }
+    if (opts.seen) { delete opts.seen.state; delete opts.seen.lastStart; delete opts.seen.lastStop; delete opts.seen.createMounts; }
     if (state === target || TERMINAL_FAIL_STATES.has(state)) return state;
     // A completion can commit/notify after this SELECT took its snapshot but
     // before it resolves. Re-read now rather than subscribing after the wake.
@@ -3571,7 +3643,7 @@ export async function revokeTokenVerdict(
   return 'invalid';
 }
 
-type SandboxRouteVars = { auth: AuthCtx; rootVolumeGrant?: string; volumeGrants?: string[] };
+type SandboxRouteVars = { auth: AuthCtx; rootVolumeGrant?: string; volumeGrants?: string[]; inheritedNetwork?: NetworkPolicy };
 // How long POST /v1/sandboxes reuses the credit-gate answer it asked for at the
 // start of the request (prod 2026-10-30: the gate is one ~17 ms database round
 // trip, asked twice on every inline-image create).
@@ -3754,7 +3826,10 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     // applied — the exact "I asked for locked-down and got open" outcome.
     let netPolicy: NetworkPolicy | null = null;
     try {
-      netPolicy = normalizeNetwork(raw);
+      // A root-volume fork/clone sends no policy of its own and gets its
+      // source's (asCaller's inheritedNetwork). It is checked below exactly
+      // like a policy the caller sent.
+      netPolicy = normalizeNetwork(raw) ?? c.get('inheritedNetwork') ?? null;
     } catch (e: any) {
       return c.json({ error: String(e?.message ?? e), code: e instanceof ResidentialProxyUnavailable ? e.code : 'network_policy_invalid' }, 400);
     }
@@ -4058,7 +4133,12 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     // has one, else the default image through the inline-image path below.
     // Runtimes that cannot boot an inline image keep the plain name lookup.
     let defaultedImage = false;
+    // The template came from the default request or an image spec the caller
+    // sent, not from naming an org template. A `sandbox:<id>` key may boot
+    // those (see the template confinement below the parent check).
+    let platformTemplate = false;
     if (!raw.image && isDefaultTemplateRequest(raw.template)) {
+      platformTemplate = true;
       const named = raw.template?.trim() || defaultTemplateName();
       const registered = await lookupTemplate(defaultTemplateName(), auth)
         ?? (named !== defaultTemplateName() ? await lookupTemplate(named, auth) : null);
@@ -4109,6 +4189,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
         const { templateId } = await resolveImageSpecToTemplate({ ...raw.image, region: raw.region }, auth,
           { waitTimeoutMs: INLINE_BUILD_WAIT_MS });
         raw.template = templateId;
+        platformTemplate = true;
       } catch (e) {
         return c.json({ error: defaultedImage ? 'default template build failed' : 'inline-image build failed', detail: (e as Error).message }, 502);
       } finally {
@@ -4209,7 +4290,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       }
     }
     if (raw.parent_id) {
-      const [parent] = await db.select({ id: sandboxes.id })
+      const [parent] = await db.select({ id: sandboxes.id, templateId: sandboxes.templateId })
         .from(sandboxes)
         .where(and(
           eq(sandboxes.id, raw.parent_id),
@@ -4218,6 +4299,16 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
         ))
         .limit(1);
       if (!parent) return err(c, 404, 'parent_not_found', `parent sandbox ${raw.parent_id} not found`);
+      // A `sandbox:<id>` key is handed to code inside one sandbox. Booting any
+      // other private org template would open that template's baked files and
+      // capture env to it. It may boot a global template, the default or an
+      // image it specified, and its parent's own template; nothing else.
+      if (keyRoots.length && auth.role !== 'admin' && tpl.orgId && !platformTemplate && tpl.id !== parent.templateId) {
+        return c.json({
+          error: `this API key is scoped to sandbox ${keyRoots.join(', ')} — a child may use a public template, an image, or its parent's template, not ${raw.template}`,
+          code: 'template_out_of_scope',
+        }, 403);
+      }
     }
     // Mark this gen as in-use so the seed-baker keeps its warm snapshot baked
     // (use-driven resolution; see seedBaker DYNAMIC_*). Fire-and-forget — never
@@ -6151,7 +6242,16 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     const timingLine = timing.line();
     console.log(`[create-timing] ${sbxId} org=${auth.orgId} host=${placement.hostId} ${timingLine}`);
     recordCreateTiming({ sandboxId: sbxId, orgId: auth.orgId, hostId: placement.hostId, line: timingLine });
-    const finalState = await maybeWait(c, sbxId, 'provisioning', body.wait, { since: waitSince });
+    const createSeen: WaitSeen = {};
+    const finalState = await maybeWait(c, sbxId, 'provisioning', body.wait, { since: waitSince, seen: createSeen });
+    // Only the final committed event can replace the postwait read. Backstop,
+    // cross-CP and payloadless wakes deliberately keep the live lookup below.
+    let waitedMountsRead: ReturnType<typeof sandboxMounts> | undefined;
+    if (createSeen.state === finalState && 'createMounts' in createSeen) {
+      waitedMountsRead = Promise.resolve().then(() => sandboxMountsFromEvent(createSeen.createMounts));
+      // Drain the bounded advisory stale lookup before any exposure early return.
+      await waitedMountsRead.catch(() => {});
+    }
     // Env delivery splits by path:
     //  - TRUE cold-boot (useRestore=false): the pre-boot overlay file carries it
     //    (host-agent writes /etc/pt-env via debugfs before CH starts; pt-init
@@ -6212,7 +6312,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       // Host pool: what was asked for and where it landed (pool 'fast' +
       // placed_pool 'general' = spilled to the general fleet).
       pool: reqPool, pool_fallback: reqPoolFallback, placed_pool: placedPool,
-      ...(preparedMounts.length || heldMounts.length ? await createdMounts(auth.orgId, sbxId, heldMounts, createMountsRead) : {}),
+      ...(preparedMounts.length || heldMounts.length ? await createdMounts(auth.orgId, sbxId, heldMounts, waitedMountsRead ?? createMountsRead) : {}),
     };
     // Response fidelity for a later replay. Stored WITHOUT the `exposed` array:
     // preview tokens are not persisted a second time, so a replay never returns
@@ -10266,6 +10366,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
           lifecycleClaimedAt: sqlExpr`NOW()`,
           cpu: sbx.cpu, ramMb: sbx.ramMb, diskGb: sbx.diskGb,
           vsockCid: cid,
+          ...copiedLifecycle(sbx),
           ...(cloneParent ? { parentId: cloneParent } : {}),
           metadata: { clonedFrom: id, snapshotId: snapId, ...inheritedNetworkMetadata(sbx) },
         });
@@ -10471,6 +10572,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
           language: sbx.language ?? null,
           envVars: (sbx as any).envVars ?? {},
           lastActivityAt: new Date(),
+          ...copiedLifecycle(sbx),
           metadata: { forkedFrom: id, snapshotId: snapId, ...inheritedNetworkMetadata(sbx) },
         });
         await enqueueHostCommand({
@@ -11355,9 +11457,11 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     const id = c.req.param('id');
     const raw = await c.req.json().catch(() => ({}));
     // Accept both the wrapped form ({network:{...}}, matching create) and the
-    // bare form the SDKs send ({allowOut, denyOut, rules}).
-    const wrapped = raw && typeof raw === 'object'
-      && ('network' in raw || 'allow_internet_access' in raw || 'allowInternetAccess' in raw);
+    // bare form the SDKs send ({allowOut, denyOut, rules}). Only a `network` key
+    // means wrapped: a bare body may also carry allow_internet_access (our own
+    // 400 tells callers to add it beside allow_out), and normalizeNetwork reads
+    // that key inside `network` too, so wrapping keeps the lists with it.
+    const wrapped = raw && typeof raw === 'object' && 'network' in raw;
     let policy: NetworkPolicy | null;
     try {
       // An empty body is a valid instruction ("clear everything"), so it

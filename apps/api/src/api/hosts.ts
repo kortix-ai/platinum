@@ -73,7 +73,7 @@ import { selectPeerReplicaTargets, type PeerReplicaCandidate } from '../peerRepl
 import { guestKernelCompatible, normalizeGuestKernel } from '../guestKernel';
 import { hostAppendDriveLog, hostReadDriveLog } from '../vol/driveLog';
 import { hostBeginIntent, hostReleaseIntent, hostSubmitCommit, hostMountHead, hostMountWait, hostReportMount, hostCompleteMerge, hostExtendMerge, hostMetaFlushed, hostBlocksFlushed, hostGetMeta, hostClaimChunks, hostChunksStored, onVolCommandComplete, carriedMountReports, applyCarriedMountReports, failVolCommandsOfDeadAgent, afterVolCommandsDiedWithAgent, VOL_SAVE_MAX } from '../vol/hostApi';
-import { markUnflushedOnDelete, recordSandboxGuestCaps } from '../vol/mounts';
+import { markUnflushedOnDelete, recordSandboxGuestCaps, sandboxMountsEventProjection } from '../vol/mounts';
 import { coldPayloadFromRestore, isRestoreColdFallbackFailure, RESTORE_FALLBACK_MARK, RESTORE_FALLBACK_META_KEY } from '../restoreColdFallback';
 import { hostReportFromStates } from '../sandboxState';
 
@@ -3522,7 +3522,8 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // build op is maxAttempts=1. We retry them HERE, on the explicit host 'failed'
     // completion (the build process has already exited → a rerun can't race a live
     // rootfs writer), UNLESS the failure is deterministic (isTerminalBuildFailure:
-    // bad image ref / boot-test fail / EPERM / ENOSPC). This is DELIBERATELY decoupled
+    // bad image ref / boot-test fail / EPERM / ENOSPC) or the tenant's own step
+    // hung past the host's active-time ceiling. This is DELIBERATELY decoupled
     // from hostCommandPolicy.maxAttempts (kept at 1) so the reconciler's
     // visibility-timeout reaper can't re-enqueue a build that's merely PAUSED-for-boots
     // and STILL RUNNING → two builds racing one rootfs write.
@@ -3760,7 +3761,7 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     let sandboxStateUpdateCausallyOwned = false;
     // Set inside the transaction, read after it: the committed transition (for
     // the waiters' event) and the row the completion locked (for the audit).
-    let appliedStateRow: { state: string } | undefined;
+    let appliedStateRow: { state: string; createMounts?: unknown } | undefined;
     // The metadata.last_start / last_stop record the transition UPDATE wrote, handed
     // to the waiters with the state (sandboxEvents.ts) so /start and /stop need not
     // read it back. Reset with each `upd`, so a retried transaction carries its own.
@@ -4407,7 +4408,13 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         conds.push(inArray(sandboxes.state, hostReportFromStates(u.state) ?? []));
         const updWhere = conds.length === 1 ? conds[0] : and(...conds);
         const appliedState = await tx.update(sandboxes).set(upd).where(updWhere)
-          .returning({ id: sandboxes.id, orgId: sandboxes.orgId, state: sandboxes.state });
+          .returning({ id: sandboxes.id, orgId: sandboxes.orgId, state: sandboxes.state,
+            // Carried host mount reports were applied before this transaction.
+            // Reuse its snapshot and flight, never the preboot command payload.
+            ...(origCmd?.op === 'sandbox.create' && Array.isArray((origCmd.payload as any)?.volMounts)
+              && (origCmd.payload as any).volMounts.length
+              ? { createMounts: sandboxMountsEventProjection(u.sandboxId) } : {}),
+          });
         appliedStateRow = appliedState[0];
         if (!appliedState.length) supersededTarball = null;
         // The command row is still finalized above, but every effect below
@@ -5494,17 +5501,37 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const guard = hostSelfGuard(c, hostId); if (guard) return guard;
     const sbxId = c.req.param('sbxId');
     const body = (await c.req.json().catch(() => null)) as null | { snapVersion?: number };
-    if (!body || typeof body.snapVersion !== 'number') {
+    if (!body || typeof body.snapVersion !== 'number' || !Number.isSafeInteger(body.snapVersion)) {
       return c.json({ error: 'snapVersion required' }, 400);
+    }
+    // A replica row makes this host the WINNING /resume target for the
+    // sandbox (the replica picker in sandboxes.ts takes it outright), so only
+    // a host the CP actually asked to warm this sandbox at this snap_version
+    // may record one: its own sandbox.warm_chunks command (the agent posts
+    // this while that command is still in flight). Without it any host key —
+    // one compromised host — could name any sandbox in the region (ids are
+    // in the GC manifest listing) and have its next resume, RAM, disk and
+    // sealed secrets sent to itself. Admin keeps the operator's override.
+    if (auth.role !== 'admin') {
+      const [dispatched] = await db.execute(sql`
+        SELECT 1 FROM host_commands
+         WHERE sandbox_id = ${sbxId} AND host_id = ${hostId}
+           AND op = 'sandbox.warm_chunks'
+           AND payload->>'snapVersion' = ${String(body.snapVersion)}
+         LIMIT 1`) as any[];
+      if (!dispatched) {
+        return c.json({ error: 'no warm of this sandbox at this snap_version was sent to this host', code: 'not_dispatched' }, 409);
+      }
     }
     // Don't accept arrivals for versions older than the current sandbox
     // version — that peer warmed a stale snap (sandbox /stopped again
-    // before the warm finished) and isn't a fast-resume candidate.
+    // before the warm finished) and isn't a fast-resume candidate. The
+    // current version is not echoed back: the agent ignores the reply.
     const [sbx] = await db.select({ snapVersion: sandboxes.snapVersion })
       .from(sandboxes).where(eq(sandboxes.id, sbxId)).limit(1);
     if (!sbx) return c.json({ error: 'sandbox not found' }, 404);
     if (body.snapVersion < Number(sbx.snapVersion)) {
-      return c.json({ ok: true, ignored: 'stale snap_version', current: sbx.snapVersion, arrived: body.snapVersion });
+      return c.json({ ok: true, ignored: 'stale snap_version' });
     }
     await db.execute(sql`
       INSERT INTO sandbox_replicas (sandbox_id, host_id, snap_version, warmed_at)

@@ -155,6 +155,19 @@ describe('through the real better-auth handler', () => {
     expect(inserts).toBe(0);
   });
 
+  test('a backchannel_logout_uri is refused before any write: the CP would fetch it on sign-out', async () => {
+    const res = await post('/oauth2/register', { ...ordinary, backchannel_logout_uri: 'https://rebind.example.com:5432/' });
+    expect(res.status).toBe(400);
+    const j: any = await res.json();
+    expect(j.error).toBe('invalid_client_metadata');
+    expect(j.error_description).toContain('backchannel_logout_uri');
+    const up = await post('/oauth2/update-client', { client_id: 'c', update: { backchannel_logout_uri: 'https://a.example.com/bcl' } });
+    expect(up.status).toBe(400);
+    expect(inserts).toBe(0);
+    expect(oauthClientMetadataRefusal({ update: { backchannel_logout_uri: null } })).toBeNull();
+    expect(oauthClientMetadataRefusal({ ...ordinary, backchannel_logout_uri: '' })).toBeNull();
+  });
+
   test('an ordinary registration still reaches the insert', async () => {
     await post('/oauth2/register', ordinary);
     expect(inserts).toBe(1);

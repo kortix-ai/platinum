@@ -26,19 +26,23 @@ import { encrypt, encryptJson } from '../secrets';
 import { patAccount, connectionRepos, githubAppConfigured, githubAppSlug, exchangeOAuthCode, installationAccount, userHasInstallation } from '../apps/github';
 import { audit as writeAudit } from '../audit';
 import { orgScope } from './_helpers';
+import { scopeAllows } from '../scopes';
 import { deploy } from '../apps/rollout';
 import { creditGateBlockReason } from '../billingGate';
 import { isOverLimit } from '../spendLimits';
 import { isUserOverLimit } from '../userSpendLimits';
-import type { AuthCtx } from '../auth';
+import { authenticateRequest, type AuthCtx } from '../auth';
 import { resolveAppsRootSecret } from '../bootSecrets';
 import { FOREIGN_CONTEXT_KEY, buildContextKeyField, isForeignBuildContextKey } from '../buildContextKey';
+import { imageRefZ } from '../imageRef';
 
 // ── source union. image requires a PINNED ref (no :latest etc.); the template
 // build rejects floating tags too, but we surface it as a clean app error. ──
+/** Days a deleted app's slug stays with the org that deleted it (see the create route). */
+export const SLUG_HOLD_DAYS = 30;
 const FLOATING = new Set(['latest', 'lts', 'stable', 'main', 'master', 'edge', 'rolling']);
 const SourceZ = z.discriminatedUnion('kind', [
-  z.object({ kind: z.literal('image'), image: z.string().min(1).max(256) }),
+  z.object({ kind: z.literal('image'), image: imageRefZ }),
   // A key from /v1/templates/from-build/presign, minted for this org (buildContextKey.ts).
   z.object({ kind: z.literal('source'), context_s3_key: buildContextKeyField(), dockerfile: z.string().min(1).max(256).optional() }),
   // git: clone a PUBLIC repo (private auth is a later phase) + build it. subdir
@@ -78,17 +82,43 @@ function maskConnection(c: typeof gitConnections.$inferSelect) {
   return { id: c.id, provider: c.provider, kind: c.kind, name: c.name, account_login: c.accountLogin, installation_id: c.installationId, created_at: c.createdAt };
 }
 
-// Signed CSRF state binding a GitHub App install to the initiating org.
+// Signed state binding a GitHub App install to the org AND the Platinum user
+// who started it, for CONNECT_STATE_TTL_S. The callback is public, and the
+// state used to be orgId + HMAC(orgId): one value per org, forever, naming no
+// person. Anyone could fetch their own org's install link and send it to a
+// victim; the victim installing the App on their account came back carrying
+// the attacker's state, passed the installer check (the code is the victim's),
+// and bound the victim's installation — private repos — to the attacker's org.
+// The callback now also requires the browser it lands in to be signed in as
+// that same user with that org active (checkConnectCaller).
 const CONNECT_SECRET = resolveAppsRootSecret();
-function signState(orgId: string): string {
-  return `${orgId}.${createHmac('sha256', CONNECT_SECRET).update('gh-connect:' + orgId).digest('hex').slice(0, 24)}`;
+export const CONNECT_STATE_TTL_S = 15 * 60;
+function connectSig(payload: string): string {
+  return createHmac('sha256', CONNECT_SECRET).update('gh-connect:v2:' + payload).digest('hex').slice(0, 32);
 }
-function verifyState(state: string): string | null {
-  const i = state.lastIndexOf('.');
-  if (i < 0) return null;
-  const orgId = state.slice(0, i);
-  const want = Buffer.from(signState(orgId)), got = Buffer.from(state);
-  return want.length === got.length && timingSafeEqual(want, got) ? orgId : null;
+export function signState(orgId: string, userId: string, nowS: number = Math.floor(Date.now() / 1000)): string {
+  const payload = `${orgId}.${userId}.${nowS + CONNECT_STATE_TTL_S}`;
+  return `v2.${payload}.${connectSig(payload)}`;
+}
+export function verifyState(state: string, nowS: number = Math.floor(Date.now() / 1000)): { orgId: string; userId: string } | null {
+  const parts = state.split('.');
+  if (parts.length !== 5 || parts[0] !== 'v2') return null;
+  const [, orgId, userId, expRaw, sig] = parts;
+  if (!orgId || !userId || !/^\d{1,12}$/.test(expRaw)) return null;
+  const want = Buffer.from(connectSig(`${orgId}.${userId}.${expRaw}`)), got = Buffer.from(sig);
+  if (want.length !== got.length || !timingSafeEqual(want, got)) return null;
+  if (Number(expRaw) < nowS) return null;
+  return { orgId, userId };
+}
+/** Why the browser finishing an install may not bind it to the state's org, or null. */
+export function checkConnectCaller(
+  st: { orgId: string; userId: string },
+  caller: { userId?: string | null; orgId?: string | null } | null,
+): string | null {
+  if (!caller?.userId) return 'Sign in to Platinum in this browser, then connect GitHub again from the dashboard.';
+  if (caller.userId !== st.userId) return 'This GitHub connection was started by a different Platinum user. Connect again from your own dashboard.';
+  if (caller.orgId !== st.orgId) return 'Switch back to the organization you started connecting GitHub from, then connect again.';
+  return null;
 }
 
 // PUBLIC — GitHub redirects here after a user installs the App. Stores an
@@ -97,10 +127,17 @@ function verifyState(state: string): string | null {
 export async function handleGithubCallback(c: any): Promise<Response> {
   if (!cfgBool(K.APPS_ENABLED) || !githubAppConfigured()) return c.text('not found', 404);
   const installationId = Number(c.req.query('installation_id') || 0);
-  const orgId = verifyState(c.req.query('state') || '');
+  const st = verifyState(c.req.query('state') || '');
   const setup = c.req.query('setup_action') || '';
   if (setup === 'request') return c.html('<p>Install requested — an org owner must approve it. You can close this window.</p><script>window.close()</script>');
-  if (!orgId || !installationId) return c.html('<p>Invalid install callback.</p>', 400);
+  if (!st || !installationId) return c.html('<p>Invalid or expired install callback. Connect again from Platinum.</p>', 400);
+  // The browser GitHub sent back here must be the one that started the
+  // connection: signed in (session cookie, a top-level GET) as the state's
+  // user, with the state's org active.
+  const caller = await authenticateRequest(undefined, undefined, c.req.raw).catch(() => null);
+  const refusal = checkConnectCaller(st, caller);
+  if (refusal) return c.html(`<p>${refusal}</p>`, 403);
+  const orgId = st.orgId;
   // installation_id is a query parameter anyone can type: the signed state only
   // proves WHICH org receives the binding, not that the caller may bind THIS
   // installation. A member of org A could replay A's state with any other
@@ -416,9 +453,14 @@ export const appsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // ambiguous slug, so the race degrades to "neither routes" rather than
     // "the wrong one routes". A global unique index is the durable fix and
     // wants its own expand-only migration.
+    // A slug another org DELETED stays theirs for SLUG_HOLD_DAYS: its
+    // <slug>.apps.<domain> sits in their links, OAuth redirect URIs and
+    // webhook registrations elsewhere, and a new owner claiming it at once
+    // would receive that traffic (review 2026-11-16).
     const [taken] = await db.execute(sqlExpr`
       SELECT org_id FROM apps
-       WHERE slug = lower(${body.slug}) AND deleted_at IS NULL AND org_id <> ${auth.orgId}
+       WHERE slug = lower(${body.slug}) AND org_id <> ${auth.orgId}
+         AND (deleted_at IS NULL OR deleted_at > now() - make_interval(days => ${SLUG_HOLD_DAYS}))
        LIMIT 1`) as any[];
     if (taken) {
       return c.json({ error: `slug '${body.slug}' is already in use`, code: 'slug_taken' }, 409);
@@ -531,7 +573,10 @@ export const appsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const g = gate(c); if (g) return g;
     const auth = c.get('auth');
     if (!githubAppConfigured() || !githubAppSlug()) return c.json({ error: 'GitHub App not configured on this instance', code: 'github_app_unconfigured' }, 400);
-    const url = `https://github.com/apps/${githubAppSlug()}/installations/new?state=${encodeURIComponent(signState(auth.orgId))}`;
+    // Only a signed-in person can finish the install (the callback checks the
+    // browser's session against this state), so a key with no user cannot start one.
+    if (!auth.userId) return c.json({ error: 'connect GitHub from the dashboard, signed in as yourself', code: 'user_required' }, 400);
+    const url = `https://github.com/apps/${githubAppSlug()}/installations/new?state=${encodeURIComponent(signState(auth.orgId, auth.userId))}`;
     return c.json({ url });
   })
 
@@ -543,7 +588,13 @@ export const appsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       .orderBy(desc(appDeployments.seq)).limit(50);
     // git apps get a push-to-deploy webhook (url path + derived secret) so the
     // dashboard can show "add this to your GitHub repo → auto-deploy on push".
-    return c.json({ ...appView(app, deployments), git_webhook: gitWebhookInfo(app) });
+    // The secret signs a redeploy, so a credential that cannot write apps (an
+    // apps:read key or OAuth token) gets the path without it. A session (no
+    // scopes) and an apps:write key still see it.
+    const hook = gitWebhookInfo(app);
+    const auth = c.get('auth') as AuthCtx;
+    const canWrite = !Array.isArray(auth.scopes) || scopeAllows(auth.scopes, 'apps', 'write');
+    return c.json({ ...appView(app, deployments), git_webhook: hook && !canWrite ? { ...hook, secret: null } : hook });
   })
 
   // PATCH — edit name/env/shape. An env change triggers a redeploy (v1: always

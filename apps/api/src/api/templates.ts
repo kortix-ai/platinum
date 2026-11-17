@@ -45,6 +45,8 @@ import { regionalCreate, regionalTemplateMutation } from '../regionalCreate';
 import { residencyFor, requestResidency, FAILED_RETRY_MS } from '../templateResidency';
 import { finiteInt } from './queryInt';
 import { scopeAllows } from '../scopes';
+import { readTextCapped } from '../jsonBodyCap';
+import { imageRefZ } from '../imageRef';
 
 // Per-org limits for customer-built templates. Admins are unbounded.
 // MAX_PER_ORG counts only non-deleted, non-deprecated templates owned by the org.
@@ -227,6 +229,8 @@ export async function pickHealthyBuildHost(
 // middleware, so a future non-/v1 build caller inherits the same floor.
 /** Build-context upload URLs per org: 30 at once, then one every 20 s (4,320 a day). */
 export const PRESIGN_PACE = Object.freeze({ ratePerS: 1 / 20, burst: 30 });
+/** A presign body holds one optional region name. */
+export const PRESIGN_BODY_MAX_BYTES = 64 * 1024;
 
 /**
  * New template builds per org: 30 at once, then one every 20 s (180 an hour).
@@ -1046,7 +1050,7 @@ export const templatesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const body = z.object({
       global:         z.boolean().optional(),   // admin-only global; see resolveTemplateScope
       name:           z.string().min(1).max(64).regex(/^[a-z0-9][a-z0-9._-]*$/, 'lowercase + . _ - only'),
-      image:          z.string().min(1).max(256),
+      image:          imageRefZ,
       entrypoint:     templateCmd.optional(),
       version:        z.string().max(TEMPLATE_VERSION_MAX, `at most ${TEMPLATE_VERSION_MAX} characters`).default('1.0.0'),
       default_cpu:    z.number().int().min(1).max(16).default(1),
@@ -1175,7 +1179,7 @@ export const templatesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       global:         z.boolean().optional(),   // admin-only global; see resolveTemplateScope
       name:           z.string().min(1).max(64).regex(/^[a-z0-9][a-z0-9._-]*$/),
       version:        z.string().max(TEMPLATE_VERSION_MAX, `at most ${TEMPLATE_VERSION_MAX} characters`).default('1.0.0'),
-      base_image:     z.string().min(1).max(256),
+      base_image:     imageRefZ,
       steps:          specSteps.default([]),
       entrypoint:     templateCmd.optional(),
       ready_cmd:      templateCmd.optional(),
@@ -1263,7 +1267,9 @@ export const templatesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     }
     // Both phases use the same region so the build reads its own object store.
     // An empty body retains the original home-region presign contract.
-    const text = await c.req.text();
+    // At most a region name: 64 KiB, not Bun's 128 MiB (a text body never
+    // met the /v1 JSON cap, which only covers c.req.json()).
+    const text = await readTextCapped(c.req.raw, PRESIGN_BODY_MAX_BYTES);
     const body = z.object({ region: z.string().min(1).max(64).optional() }).parse(text ? JSON.parse(text) : {});
     const regional = await regionalCreate(c, body.region, true);
     if (regional) return regional;

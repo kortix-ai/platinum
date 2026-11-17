@@ -1,5 +1,13 @@
 # @platinum-dev/sdk changelog
 
+## 0.10.1
+
+### Fixed
+- The npm page linked only to the source repository, which is private, so the link returned 404 for every visitor and the
+  page had no link to the docs. `homepage` now points at platinum.dev/docs/sdk/typescript, and the README links to platinum.dev.
+- The README gave the default API URL as `http://127.0.0.1:3000`; the client defaults to
+  `https://api.platinum.dev`. Its method table now lists `browsers`, `volumes`, `secrets` and `sandbox.events`.
+
 ## 0.10.0
 
 ### Added

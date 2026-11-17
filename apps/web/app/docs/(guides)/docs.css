@@ -361,6 +361,15 @@
 :root:not(.dark) .pt-method-patch  { color: #be185d; }
 :root:not(.dark) .pt-method-delete { color: #b91c1c; }
 
+/* fumadocs-openapi's own method labels (MethodLabel: font-mono text-<hue>-600) on the API reference pages and in the
+   footer cards that link to them. The -600 hues are 2.7-3.5:1 on the showroom card and page, under WCAG AA (axe on
+   prod, 2026-11-15). Same hues, darker: 5.2:1 or more on the page, the card, and the accent tone a card hovers to. */
+:root:not(.dark) .pt-docs-root .font-mono.text-green-600  { color: #065f46; }
+:root:not(.dark) .pt-docs-root .font-mono.text-blue-600   { color: #1d4ed8; }
+:root:not(.dark) .pt-docs-root .font-mono.text-yellow-600 { color: #92400e; }
+:root:not(.dark) .pt-docs-root .font-mono.text-orange-600 { color: #9a3412; }
+:root:not(.dark) .pt-docs-root .font-mono.text-red-600    { color: #b91c1c; }
+
 /* thin machined scrollbars */
 .pt-docs-root ::-webkit-scrollbar { width: 8px; height: 8px; }
 .pt-docs-root ::-webkit-scrollbar-thumb { background: var(--color-fd-border); }
@@ -604,6 +613,12 @@
 .pt-mermaid svg {
   max-width: 100%;
   height: auto;
+}
+
+/* A docs table wider than its column (components/scroll-table.tsx) is a focusable region; show where focus is. */
+.pt-docs-root .pt-table-scroll:focus-visible {
+  outline: 2px solid var(--color-fd-ring);
+  outline-offset: 2px;
 }
 
 /* Expandable long tables (lib/remark-expandable-tables + ExpandableTable).

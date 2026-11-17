@@ -8,6 +8,7 @@
 // serving the worker with their state and actions. Nothing here asks anyone
 // to type a version.
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { InlineError } from '@/components/inline-error';
 const h = React.createElement as any;
 
 /** Newest first; the active version wins a tie so it is never buried. */
@@ -287,7 +288,7 @@ function WorkerDetail({ api, name, ui, onClose, onChanged }: any) {
   const emptyRow = (cols: number, text: any) => h('tr', null, h('td', { colSpan: cols, className: 'py-8 text-center text-zinc-500 text-[12px]' }, text));
 
   const body = h('div', null,
-    err ? h('div', { className: 'frame border-red-900/60 bg-red-950/20 text-red-300 text-[12px] px-3 py-2 mb-3' }, err) : null,
+    h(InlineError, { msg: err, busy: !!busy, className: 'frame border-red-900/60 bg-red-950/20 text-red-300 text-[12px] px-3 py-2 mb-3' }),
     detail === null
       ? h('div', { className: 'space-y-3 py-1' }, skelLine(260), skelLine(200), skelLine(180), skelLine(220))
       : h('div', null,
