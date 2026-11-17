@@ -107,23 +107,19 @@ class Handle(unittest.TestCase):
         self.assertEqual(b.submitted, [(3107, SHA, "")])
         self.assertEqual(g.posted[0][1], "pending")
 
-    def test_regress_heads_wait_for_room_and_only_a_pr_that_moved_lately_is_submitted(self):
+    def test_a_regress_head_is_submitted_when_pushed_lately_however_many_are_queued(self):
         recent, old = "2026-11-08T12:00:00Z", "2026-10-01T00:00:00Z"
         fix = lambda n, at: dict(pr(labels=("ready-for-test",), title="fix(x): y", number=n, sha=f"{n:040x}"), updated_at=at)
-        prs = [fix(1, recent), fix(2, recent), fix(3, recent), fix(4, recent), pr()]
-        states = {p["head"]["sha"]: None for p in prs}
-        self.assertEqual(pdc.regress_room(prs, states), pdc.REGRESS_INFLIGHT)
-        states[prs[0]["head"]["sha"]] = states[prs[1]["head"]["sha"]] = "pending"
-        self.assertEqual(pdc.regress_room(prs, states), pdc.REGRESS_INFLIGHT - 2)   # the feature never counts
-        self.assertTrue(pdc.may_submit(fix(5, old), NOW, 1, recent))       # pushed lately, whatever updated_at says
-        self.assertFalse(pdc.may_submit(fix(5, recent), NOW, 0, recent))   # no room
-        self.assertFalse(pdc.may_submit(fix(5, recent), NOW, 3, old))      # a head weeks old, though the PR was touched
-        self.assertFalse(pdc.may_submit(fix(5, recent), NOW, 3, None))     # commit date unreadable: hold
-        self.assertTrue(pdc.may_submit(pr(), NOW, 0))                      # a feature always goes
+        self.assertTrue(pdc.may_submit(fix(5, old), NOW, recent))          # pushed lately, whatever updated_at says
+        self.assertFalse(pdc.may_submit(fix(5, recent), NOW, old))         # a head weeks old, though the PR was touched
+        self.assertFalse(pdc.may_submit(fix(5, recent), NOW, None))        # commit date unreadable: hold
+        self.assertTrue(pdc.may_submit(pr(), NOW))                         # a feature always goes
+        # No in-flight cap (2026-11-16): a held PR lost its arrival time, since the worker's place is its first sight.
+        self.assertFalse(hasattr(pdc, "REGRESS_INFLIGHT") or hasattr(pdc, "regress_room"))
         g, b = FakeGitHub(None), FakeBench(None)
         self.assertEqual(pdc.handle(fix(5, recent), g, b, NOW, log=lambda *_: None, current=None, allowed=False), "held")
         self.assertEqual((b.submitted, g.posted), ([], []))                # held: nothing queued, nothing posted
-        # A head already in flight is followed whatever the room.
+        # A head already in flight is followed whatever its age.
         g, b = FakeGitHub("pending"), FakeBench({"state": "success", "description": "✅", "sha": SHA})
         self.assertEqual(pdc.handle(fix(5, old), g, b, NOW, log=lambda *_: None, current="pending", allowed=False,
                                     report=lambda n, r: "ok"), "post")
@@ -160,13 +156,13 @@ class Handle(unittest.TestCase):
         self.assertEqual(g.committed_at(SHA), "2026-11-09T11:00:00Z")
         self.assertIsNone(g.committed_at("f" * 40))
 
-    def test_the_pr_that_waited_longest_gets_a_freed_slot_first(self):
-        # 2026-11-09: newest-first held #3162 for 20 min while newer PRs took every freed slot.
+    def test_a_pass_submits_the_oldest_pr_first(self):
+        # The bench stamps each new head as it arrives and the worker's first sight of a PR is its place, so heads
+        # found in one pass go in PR order. (Until 2026-11-16 the order was updated_at, for freed cap slots.)
         import inspect
         src = inspect.getsource(pdc.main)
-        self.assertIn('sorted(prs, key=lambda p: p.get("updated_at") or "")', src)
+        self.assertIn('sorted(prs, key=lambda p: p.get("number") or 0)', src)
         self.assertNotIn("reverse=True", src)
-        self.assertGreaterEqual(pdc.REGRESS_INFLIGHT, 5)
 
     def test_a_submit_reads_the_pr_first_so_github_computes_its_merge(self):
         order = []
@@ -202,12 +198,12 @@ class Handle(unittest.TestCase):
         pdc.handle(pr(labels=("ready-for-test", "bench-priority"), title="docs: a"), g, b, NOW, log=lambda *_: None)
         self.assertEqual(b.submitted, [(3107, SHA, "regress", "prio")])
 
-    def test_bench_priority_skips_the_regress_cap_and_the_age_window(self):
+    def test_bench_priority_skips_the_age_window(self):
         old = "2026-10-01T00:00:00Z"
         labelled = pr(labels=("ready-for-test", "bench-priority"), title="docs: a")
-        self.assertTrue(pdc.may_submit(labelled, NOW, 0, old))
-        self.assertTrue(pdc.may_submit(labelled, NOW, 0, None))
-        self.assertFalse(pdc.may_submit(pr(labels=("ready-for-test",), title="docs: a"), NOW, 0, old))
+        self.assertTrue(pdc.may_submit(labelled, NOW, old))
+        self.assertTrue(pdc.may_submit(labelled, NOW, None))
+        self.assertFalse(pdc.may_submit(pr(labels=("ready-for-test",), title="docs: a"), NOW, old))
 
     def test_a_head_queued_before_the_label_is_marked_on_the_bench(self):
         g, b = FakeGitHub("pending"), FakeBench({"state": "queued"})
@@ -297,45 +293,14 @@ class FollowsBenchHeads(unittest.TestCase):
         self.assertEqual([p[1] for p in g.posted], ["pending", "success"])
         self.assertEqual(g.reruns, 1)
 
-    def test_a_head_the_bench_does_not_know_is_still_held_without_room(self):
+    def test_a_head_the_bench_does_not_know_is_still_held_when_not_allowed(self):
         for bench in (None, {"state": "none"}):
             g, b = FakeGitHub(None), FakeBench(bench)
             self.assertEqual(pdc.handle(self.fix(), g, b, NOW, log=lambda *_: None, current=None, allowed=False), "held")
             self.assertEqual((b.submitted, g.posted), ([], []))
 
 
-class RegressCapLeavesRoomForAQueue(unittest.TestCase):
-    """2026-11-13: twelve regress heads queued on a ~27 min lane held room at 0 for hours; #3334 (a release-gate
-    fix) and five more fix PRs were submitted only by hand. Room is left for a full day's fixes."""
-
-    def test_a_dozen_queued_regress_heads_still_leave_room(self):
-        prs = [{"number": i, "title": "fix(x): y", "labels": [{"name": "ready-for-test"}], "head": {"sha": f"{i:040x}"}}
-               for i in range(1, 13)]
-        states = {p["head"]["sha"]: "pending" for p in prs}
-        bench = {p["head"]["sha"]: "queued" for p in prs}
-        self.assertGreater(pdc.regress_room(prs, states, bench.get), 0)
-
-
-class RegressRoomBenchAware(unittest.TestCase):
-    """2026-11-12: heads looping on a stale merge (bench error, waiting for re-submit) held every regress slot."""
-
-    def prs(self, n):
-        return [{"number": i, "title": "fix(x): y", "labels": [{"name": "ready-for-test"}], "head": {"sha": f"{i:040x}"}}
-                for i in range(1, n + 1)]
-
-    def test_an_error_head_holds_no_slot(self):
-        prs = self.prs(pdc.REGRESS_INFLIGHT)
-        states = {p["head"]["sha"]: "pending" for p in prs}
-        self.assertEqual(pdc.regress_room(prs, states), 0)                          # the old count
-        bench = {p["head"]["sha"]: ("error" if i < 3 else "running") for i, p in enumerate(prs)}
-        self.assertEqual(pdc.regress_room(prs, states, bench.get), 3)
-
-    def test_queued_running_and_unreadable_still_hold(self):
-        prs = self.prs(3)
-        states = {p["head"]["sha"]: "pending" for p in prs}
-        bench = dict(zip([p["head"]["sha"] for p in prs], ["queued", "running", None]))
-        self.assertEqual(pdc.regress_room(prs, states, bench.get), pdc.REGRESS_INFLIGHT - 3)
-
+class MemoBenchReadsOnce(unittest.TestCase):
     def test_memo_bench_reads_each_status_once(self):
         calls = []
         class B:

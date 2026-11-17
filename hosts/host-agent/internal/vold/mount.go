@@ -399,6 +399,9 @@ type Mount struct {
 	// writes are slowed until a commit lands.
 	bp    atomic.Bool
 	rpoOn atomic.Bool // the policy has an RPO (rpoCheck keeps it)
+	// persists: persistFirstWrite goroutines in flight (goPersistFirstWrite),
+	// so a caller that is done with the mount's directory can wait them out.
+	persists sync.WaitGroup
 	// loadedAt (unix ns): when this process recovered the mount (0: created
 	// here), the floor of an epoch of unknown age (rpoCheck).
 	loadedAt atomic.Int64
@@ -426,6 +429,19 @@ type Mount struct {
 	// mount whose volume was deleted (markVolumeGone). The close answers it,
 	// so the host reports the mount ended instead of unflushed.
 	dropped atomic.Pointer[string]
+	// journalLost: a closed mount dropped a crash epoch whose journal no
+	// replay can make clean, with no later epoch to carry it
+	// (dropUnreplayable). It ends failed, with that code.
+	journalLost atomic.Bool
+	// unreplayAlerted, replayFaultAlerted: the alerts of a set-aside crash
+	// epoch and of a replay that fails on the host's side, once per mount.
+	unreplayAlerted, replayFaultAlerted atomic.Bool
+	// keepAlerted: a drop refused for want of room to keep its copy was
+	// alerted (dropUnreplayable). frozenWaitSince (unix ns) is when the
+	// mount began to wait for a frozen cut to carry such an epoch, and
+	// frozenWaitAlerted that the wait was alerted (waitFrozen).
+	keepAlerted, frozenWaitAlerted atomic.Bool
+	frozenWaitSince                atomic.Int64
 
 	ra   readahead
 	meta metaState

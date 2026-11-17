@@ -8,7 +8,8 @@ export const revalidate = false;
 
 export function GET() {
   const pages = source.getPages();
-  const lines = ['# Platinum Documentation', '', '> Hardware-isolated sandboxes for AI agents — Cloud Hypervisor microVMs on bare metal.', ''];
+  const lines = ['# Platinum Documentation', '', '> Hardware-isolated sandboxes for AI agents — Cloud Hypervisor microVMs on bare metal.',
+    '> Stop keeps memory and running processes, and a stopped sandbox bills only its disk; start resumes it where it was.', ''];
   lines.push(`- [Automation identification policy](${SITE_ORIGIN}/automation.md) — ${AUTOMATION_POLICY}`, '');
   for (const p of pages) {
     const desc = (p.data as any).description ? ` — ${(p.data as any).description}` : '';

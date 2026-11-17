@@ -103,8 +103,12 @@ class WorkerLifecycle:
         if remaining <= 0:
             raise StateProbeIncomplete("Worker cleanup deadline" if cleanup else "Worker lifecycle deadline")
         with self.ctx.cleanup_phase(timeout=remaining) if cleanup else nullcontext():
+            # Measured requests take no retries: a 429/503 there is part of the result. Cleanup only has to
+            # finish: a DELETE the org write limiter refused (429) left the Worker up, and the absence checks
+            # after it failed the run (lane 2026-11-15: "delete HTTP 429; … HTTP 200, expected 404", on PRs
+            # that touched nothing near Workers). It retries within the cleanup deadline.
             return self.ctx.req(method, path, timeout=min(self.REQUEST_S, remaining),
-                                retry_429=False, retry_503=False, **kw)
+                                retry_429=cleanup, retry_503=cleanup, **kw)
 
     def api(self, method, path, expected, *, cleanup=False, **kw):
         code, data, ms = self.request(method, path, cleanup=cleanup, **kw)
@@ -323,7 +327,11 @@ class WorkerLifecycle:
         self.ctx.metric("worker_lifecycle_verified", True)
 
 
-@check("workers.lifecycle_under_load", "workers", cost="heavy")
+# Serial (2026-11-16): its measured requests take no retries, so a 429 from the org write limiter is a failure,
+# and in a parallel heavy tier the other checks' writes are what trip it. An A/B ran the tier eight wide twice:
+# 11 and 14 retried 429s across the tier (four wide: 3-5) and this check failed once, "Worker POST
+# /v1/workers/<name>/versions: HTTP 429, expected 201"; it also failed twice at four wide. Alone it takes ~1 s.
+@check("workers.lifecycle_under_load", "workers", cost="heavy", serial=True)
 def lifecycle_under_load(ctx):
     """Owned A/B upload, byte-exact storage/manifest/index, activation, enumeration and proven deletion; no guest execution."""
     mutating(ctx)

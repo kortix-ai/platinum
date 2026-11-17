@@ -62,7 +62,7 @@ import { db } from '../db/client';
 import { catalogDb } from './catalogDb';
 import { pipelinedTransaction } from '../db/pipeline';
 import { volumeChunks } from '../db/schema';
-import { ChunkFilters } from './chunkFilter';
+import { ChunkFilters, type FilterSource } from './chunkFilter';
 import { fileSnapshotStore } from './chunkFilterStore';
 import { ReportQueue } from './chunkReportQueue';
 
@@ -348,19 +348,28 @@ const ctl = async () => (await import('../db/client')).sqlControl;
 // PT_CHUNK_FILTER_DIR. Neither (tests, a laptop): no snapshot, every start
 // reads the table as before.
 const snapshotDir = process.env.PT_CHUNK_FILTER_DIR || process.env.STATE_DIRECTORY?.split(':')[0] || '';
-export const chunkFilter = new ChunkFilters({
+/** The filter's reads of the table; exported so a test can read what a pass reads. */
+export const chunkFilterSource: FilterSource = {
   async pages() {
     const sqlControl = await ctl();
     const [r] = await sqlControl<{ n: number }[]>`
       SELECT (pg_relation_size('volume_chunks') / current_setting('block_size')::int)::int AS n`;
     return Number(r?.n ?? 0);
   },
-  async scan(orgIds, from, to) {
+  // One row per org a page range holds, its 10-character prefixes end to end, split here. A row per chunk sent
+  // the org id with every prefix: ~51 bytes a chunk on the wire against 10 now. Prod 2026-11-16 09:40, a rebuild
+  // (162 M chunks, every FILTER_REBUILD_MS) was 91.5% of the CP's database egress, 3.0 MB/s, and tripped
+  // db.egress.over_budget (2 MB/s over 15 min) on every pass; the database bills egress.
+  async scan(orgIds: string[], from: number, to: number) {
     const sqlControl = await ctl();
-    return sqlControl<{ o: string; p: string }[]>`
-      SELECT org_id AS o, substr(sha, 1, 10) AS p FROM volume_chunks
+    const rows = await sqlControl<{ o: string; ps: string }[]>`
+      SELECT org_id AS o, string_agg(rpad(substr(sha, 1, 10), 10, '0'), '') AS ps FROM volume_chunks
        WHERE ctid >= ${`(${from},0)`}::tid AND ctid < ${`(${to},0)`}::tid
-         AND org_id = ANY(${textArray(orgIds)}::text[])`;
+         AND org_id = ANY(${textArray(orgIds)}::text[])
+       GROUP BY org_id`;
+    const out: Array<{ o: string; p: string }> = [];
+    for (const r of rows) for (let i = 0; i + 10 <= r.ps.length; i += 10) out.push({ o: r.o, p: r.ps.slice(i, i + 10) });
+    return out;
   },
   // The planner's most common org ids and their share of the table's rows:
   // a large org is one of them.
@@ -375,7 +384,9 @@ export const chunkFilter = new ChunkFilters({
          AND v = ANY(${textArray(orgIds)}::text[])`;
     return new Map(rows.map((r) => [r.o, Math.round(Number(r.f))]));
   },
-}, { store: snapshotDir ? fileSnapshotStore(snapshotDir, process.env.DATABASE_URL ?? '') : null });
+};
+export const chunkFilter = new ChunkFilters(chunkFilterSource,
+  { store: snapshotDir ? fileSnapshotStore(snapshotDir, process.env.DATABASE_URL ?? '') : null });
 
 /** Catalog calls counted since the last catalog line. */
 const tally = {

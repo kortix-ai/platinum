@@ -2,7 +2,9 @@
 // the public port on this edge and talks to a real guest listener, with no
 // control plane in the byte path. The control plane is a fake bindings feed.
 import { test, expect, afterEach } from 'bun:test';
-import { createDirectTcp, type DirectBinding, type DirectReport } from './directTcp';
+import { createDirectTcp, DIRECT_TCP_KEEPALIVE_MS, type DirectBinding, type DirectReport } from './directTcp';
+import { readFileSync } from 'node:fs';
+import { join } from 'node:path';
 
 const cleanups: Array<() => void> = [];
 afterEach(() => { while (cleanups.length) try { cleanups.pop()!(); } catch {} });
@@ -145,4 +147,16 @@ test('a large guest burst reaches a slow client intact (backpressure, not loss)'
   for (let i = 0; i < 200 && got < size; i++) await Bun.sleep(25);
   s.end();
   expect(got).toBe(size);
+});
+
+test('every accepted direct-TCP client gets TCP keepalive before its guest leg is dialled', () => {
+  // A client that vanished without a FIN held its slot of the port's 256 (and its IP's 64) forever.
+  const src = readFileSync(join(import.meta.dir, 'directTcp.ts'), 'utf8');
+  const open = src.indexOf('open(client) {');
+  const keep = src.indexOf('client.setKeepAlive(true, DIRECT_TCP_KEEPALIVE_MS)', open);
+  const dial = src.indexOf('void connectGuest(c)', open);
+  expect(open).toBeGreaterThan(0);
+  expect(keep).toBeGreaterThan(open);
+  expect(dial).toBeGreaterThan(keep);
+  expect(DIRECT_TCP_KEEPALIVE_MS).toBeGreaterThanOrEqual(30_000);
 });

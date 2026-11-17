@@ -757,6 +757,13 @@ type L2 interface {
 	PutProducer(ctx context.Context, sha string, encoded []byte) error
 }
 
+// L2Ready is the optional side of an L2 that says whether it can take a write
+// now (regionalcache.Manager: a ring is selected). An L2 without it is taken
+// as always ready.
+type L2Ready interface {
+	Ready() bool
+}
+
 // ImageView is a read-only view of an image at a point in time.
 type ImageView interface {
 	ReadAt(ctx context.Context, p []byte, off int64) error

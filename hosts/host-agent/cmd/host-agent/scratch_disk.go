@@ -225,8 +225,10 @@ func scratchGrowFS(sandboxID, path string) {
 	fsck := guestFS(path, "e2fsck", "-p", "-f", path)
 	fsck.Timeout = 5 * time.Minute
 	if out, err := fsck.combinedOutput(); err != nil {
-		// 1: fixed. Anything else: do not resize what may be damaged.
-		if ee, ok := err.(*exec.ExitError); !ok || ee.ExitCode() > 1 {
+		// 1: fixed. Anything else: do not resize what may be damaged. A run
+		// killed by its timeout (or any signal) reports -1: it did not finish
+		// checking, so it is not a pass either.
+		if ee, ok := err.(*exec.ExitError); !ok || ee.ExitCode() > 1 || ee.ExitCode() < 0 {
 			log.Printf("[scratch] %s: e2fsck before grow: %v %s (left at its size)", sandboxID, err, strings.TrimSpace(string(out)))
 			return
 		}

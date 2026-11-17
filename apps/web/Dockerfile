@@ -13,6 +13,8 @@ ARG BUN_VERSION=1.4.2
 FROM oven/bun:${BUN_VERSION} AS build
 WORKDIR /repo/apps/web
 COPY apps/web/package.json apps/web/bun.lock ./
+# bun applies these at install (package.json patchedDependencies): without them --frozen-lockfile fails.
+COPY apps/web/patches ./patches
 RUN bun install --frozen-lockfile
 COPY docs /repo/docs
 COPY skills /repo/skills

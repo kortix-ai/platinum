@@ -4,6 +4,8 @@
 // what the site renders. test/brand-kit.test.ts checks every path below exists at the stated size and that the
 // zip carries every logo file.
 
+import { STILLS } from '../app/_landing/journey/bands';
+
 export const BRAND_DIR = '/brand';
 export const KIT_ZIP = `${BRAND_DIR}/platinum-brand-assets.zip`;
 export const DESIGN_SYSTEM_PATH = '/design-system';
@@ -59,6 +61,18 @@ export const WALLPAPERS: Wallpaper[] = [
   { id: 'ink', name: 'Ink', note: 'The paper square on ink.', files: wp('ink', 'png') },
   { id: 'paper', name: 'Paper', note: 'The ink square on paper.', files: wp('paper', 'png') },
 ];
+
+/**
+ * Renders of the site's 3D scenes (scripts/build-brand-3d.mjs), one per line of the landing's journey and the
+ * sign-in launch tower, from app/_landing/journey/bands.ts STILLS. darkOnly: the sign-in screen has no light
+ * theme, so the page never inverts that one (the landing's light theme shows its scenes inverted).
+ */
+export type Render = (typeof STILLS)[number] & { href: string; preview: string; w: number; h: number; darkOnly: boolean };
+export const RENDERS: Render[] = STILLS.map((st) => {
+  const name = `platinum-3d-${st.id}-1920x1200`;
+  return { ...st, w: 1920, h: 1200, darkOnly: st.scene === 'launch',
+    href: `${BRAND_DIR}/3d/${name}.jpg`, preview: `${BRAND_DIR}/3d/preview/${name}.jpg` };
+});
 
 /** The violet field with no square on it (1600 px), for laying the wordmark or a swatch on the field. */
 export const GROUNDS = {
@@ -143,6 +157,40 @@ export function parseLandingTokens(css: string): Tokens {
     }
   }
   return { dark, light: { ...dark, ...lightOnly } };
+}
+
+/**
+ * The custom properties every top-level rule in `css` gives one selector, merged in cascade order. A rule
+ * counts when `selector` is one of its comma-separated selectors (".a:hover .b, .landing-root .pt-nf-art"
+ * counts for the second). Like parseLandingTokens: comments dropped, nothing inside @media.
+ */
+export function parseRuleVars(css: string, selector: string): Record<string, string> {
+  const src = css.replace(/\/\*[\s\S]*?\*\//g, '');
+  const want = sel(selector);
+  const out: Record<string, string> = {};
+  let depth = 0, start = 0;
+  for (let i = 0; i < src.length; i++) {
+    const ch = src[i];
+    if (ch === '{') {
+      if (depth === 0) {
+        const selectors = src.slice(start, i).split(',').map(sel);
+        const end = matching(src, i);
+        if (selectors.includes(want)) {
+          for (const m of src.slice(i + 1, end).matchAll(/(--[a-z0-9-]+)\s*:\s*([^;}]+)/gi)) out[m[1]] = m[2].trim();
+        }
+        i = end;
+        start = end + 1;
+        continue;
+      }
+      depth++;
+    } else if (ch === '}') {
+      depth = Math.max(0, depth - 1);
+      start = i + 1;
+    } else if (ch === ';' && depth === 0) {
+      start = i + 1;
+    }
+  }
+  return out;
 }
 
 function matching(s: string, open: number): number {

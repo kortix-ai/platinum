@@ -70,6 +70,31 @@ export function takeInviteSend(
 export const INVITE_TTL_MS = 7 * 24 * 60 * 60 * 1000;
 
 /**
+ * Only an inviter whose own address is verified may send an invitation, on
+ * both member-invite routes (POST /v1/auth/orgs/members/invite and better-auth's
+ * /organization/invite-member, via its beforeCreateInvitation hook).
+ *
+ * Sign-up proves nothing about the address, and an invitation is a mail from
+ * our sending domain with the inviter's chosen name and org name in its
+ * subject. An unverified account is therefore the cheapest sender there is:
+ * it costs one sign-up, and a sender suspension takes every verification and
+ * reset mail down with it. Verifying is one click on the mail sign-up already
+ * sent. Prod (30 days to 2026-11-15): 22 invites by 6 inviters, 4 of them by 2
+ * unverified inviters. Platform admins (/internal/admin/invites) are not held.
+ */
+export const INVITE_EMAIL_UNVERIFIED = Object.freeze({
+  error: 'verify your email address before inviting members',
+  code: 'email_unverified',
+});
+
+/** True when the user exists and their email is verified. Read, never cached. */
+export async function inviterEmailVerified(userId: string): Promise<boolean> {
+  const [u] = await db.select({ emailVerified: bauthUser.emailVerified })
+    .from(bauthUser).where(eq(bauthUser.id, userId)).limit(1);
+  return u?.emailVerified === true;
+}
+
+/**
  * What makes an invite LIVE for a given recipient: addressed to their email,
  * still pending, not expired, and for an org they haven't already joined (a
  * stale pending row shouldn't nag someone who got in via a link).

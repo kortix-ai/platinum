@@ -18,7 +18,7 @@ import {
 import type { AuthCtx } from '../auth';
 import { err } from '../apiError';
 import { cellRuntimeEnabled, orgLimits, orgSpecLimits, orgTemplateSizeCapMb, cfgBool, K } from '../config';
-import { rateCheck } from '../rateLimit';
+import { rateCheck, rateRefund } from '../rateLimit';
 import { cellTemplateAllowlist } from '../cellStorage';
 import { GUEST_CONTRACT, contractedSpecHash, previousSpecHashes } from '../guestContract';
 import { enqueueHostCommand } from '../hostCommandPolicy';
@@ -36,10 +36,17 @@ import { GENERAL_POOL } from '../hostPools';
 import { lineageAvoidHosts } from '../buildScheduler';
 import { PT_REGION, PT_HOME_REGION } from '../cpRegion';
 import { inlineTemplateName } from '../inlineTemplateName';
-import { specSteps } from './templateSpecSteps';
+import { specSteps, templateCmd, TEMPLATE_CMD_MAX, TEMPLATE_VERSION_MAX, captureCondition, captureEnv } from './templateSpecSteps';
+// ready_cmd / entrypoint cap (templateSpecSteps.ts), re-exported for callers of this route module.
+export { TEMPLATE_CMD_MAX, templateCmd };
 import { s3Cfg, clientS3Cfg, presignObjectUrl } from '../s3';
+import { FOREIGN_CONTEXT_KEY, buildContextKeyField, isForeignBuildContextKey, mintBuildContextKey } from '../buildContextKey';
 import { regionalCreate, regionalTemplateMutation } from '../regionalCreate';
 import { residencyFor, requestResidency, FAILED_RETRY_MS } from '../templateResidency';
+import { finiteInt } from './queryInt';
+import { scopeAllows } from '../scopes';
+import { readTextCapped } from '../jsonBodyCap';
+import { imageRefZ } from '../imageRef';
 
 // Per-org limits for customer-built templates. Admins are unbounded.
 // MAX_PER_ORG counts only non-deleted, non-deprecated templates owned by the org.
@@ -222,6 +229,50 @@ export async function pickHealthyBuildHost(
 // middleware, so a future non-/v1 build caller inherits the same floor.
 /** Build-context upload URLs per org: 30 at once, then one every 20 s (4,320 a day). */
 export const PRESIGN_PACE = Object.freeze({ ratePerS: 1 / 20, burst: 30 });
+/** A presign body holds one optional region name. */
+export const PRESIGN_BODY_MAX_BYTES = 64 * 1024;
+
+/**
+ * New template builds per org: 30 at once, then one every 20 s (180 an hour).
+ * Every path that inserts a template row for a build or a derive spends one:
+ * from-image, from-spec, from-build, from-git, from-patch, an inline image
+ * build, and /derive. The build quota counts only ready and building rows, and
+ * a cancel flips its build to failed, so a build→cancel loop wrote a template
+ * row and a host command per round with nothing to stop it, and every such row
+ * lengthens the lineage scan each build pick runs (buildScheduler.ts
+ * lineageOutcomesQuery), for every tenant. Busiest org on prod: 21 templates
+ * in an hour (7 days to 2026-11-15).
+ *
+ * Spent only when the row is inserted: a dedup onto an existing template, a
+ * quota refusal or a bad body spends nothing. Admins are not held.
+ */
+export const BUILD_START_PACE = Object.freeze({ ratePerS: 1 / 20, burst: 30 });
+const buildStartKey = (orgId: string) => `build-start:${orgId}`;
+
+/** Spend one build start for a non-admin org. null = go; a number = seconds to wait. */
+function takeBuildStart(auth: AuthCtx): number | null {
+  if (auth.role === 'admin') return null;
+  const d = rateCheck(buildStartKey(auth.orgId), BUILD_START_PACE.ratePerS, BUILD_START_PACE.burst);
+  return d.ok ? null : d.retryAfterS;
+}
+
+function buildStartPacedResponse(retryAfterS: number): Response {
+  return Response.json(
+    { error: 'too many template builds started, try again shortly', code: 'rate_limited', retry_after_s: retryAfterS },
+    { status: 429, headers: { 'Retry-After': String(retryAfterS) } });
+}
+
+/**
+ * At the top of a build route: refuse an org with no build start left before
+ * any host pick or lineage scan runs, without spending one (the insert does).
+ */
+function buildStartRefusal(auth: AuthCtx): Response | null {
+  if (auth.role === 'admin') return null;
+  const wait = takeBuildStart(auth);
+  if (wait !== null) return buildStartPacedResponse(wait);
+  rateRefund(buildStartKey(auth.orgId), BUILD_START_PACE.burst);
+  return null;
+}
 
 /** The first default a derive asks for that its org's plan does not allow, or null. */
 export function derivedSpecOverPlan(
@@ -323,7 +374,8 @@ async function pickBuildHost(
 type BaseTemplateAdmission =
   | { kind: 'created' }
   | { kind: 'existing'; template: typeof templates.$inferSelect }
-  | { kind: 'quota_exceeded'; used: number; cap: number };
+  | { kind: 'quota_exceeded'; used: number; cap: number }
+  | { kind: 'paced'; retryAfterS: number };
 
 /**
  * Authoritative admission for every base-template build path. pickBuildHost's
@@ -368,6 +420,9 @@ async function admitBaseTemplateBuild(
       const used = Number(rows[0]?.count ?? 0);
       const cap = orgLimits(auth.orgId).templates;
       if (used >= cap) return { kind: 'quota_exceeded', used, cap };
+      // Last, so a dedup or a quota refusal spends no build start (BUILD_START_PACE).
+      const wait = takeBuildStart(auth);
+      if (wait !== null) return { kind: 'paced', retryAfterS: wait };
     }
 
     // The admitting member pays for the build minutes in their per-member
@@ -426,6 +481,7 @@ function baseTemplateAdmissionResponse(admission: BaseTemplateAdmission): Respon
       used: admission.used,
     }, { status: 429 });
   }
+  if (admission.kind === 'paced') return buildStartPacedResponse(admission.retryAfterS);
   return null;
 }
 
@@ -456,15 +512,11 @@ const CreateBody = z.object({
   // Stateful capture (experimental, opt-in). 'stateful' → the template is
   // snapshotted WARM and spawns CoW-fork it (see docs/stateful-templates.md).
   capture: z.enum(['none', 'stateful']).default('none'),
-  captureCondition: z.object({
-    http: z.object({ port: z.number().int(), path: z.string(), timeoutSec: z.number().int().optional() }).optional(),
-    cmd: z.string().optional(),
-    timeoutSec: z.number().int().optional(),
-  }).optional(),
+  captureCondition: captureCondition.optional(),
   // Capture-builder env (capture=stateful): bakes per-project state (cloned
   // repo, tokens) into the warm snapshot. INHERITED BY EVERY FORK of the
   // template — scope secrets accordingly.
-  captureEnv: z.record(z.string(), z.string()).optional(),
+  captureEnv: captureEnv.optional(),
 });
 
 // Shape callers pass when they want a template materialized from a spec.
@@ -662,7 +714,7 @@ async function buildInlineTemplate(
     if (existing.state === 'ready') return { templateId: existing.id, built: false, hash };
     return waitFor(existing.id);
   }
-  if (admission.kind === 'quota_exceeded') {
+  if (admission.kind === 'quota_exceeded' || admission.kind === 'paced') {
     const response = baseTemplateAdmissionResponse(admission)!;
     throw new Error(`No build host: ${await response.text()}`);
   }
@@ -751,8 +803,10 @@ export function templateDirName(orgId: string | null, name: string): string {
 export const templatesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
   .get('/', async (c) => {
     const auth = c.get('auth');
-    const limit  = Math.min(Math.max(parseInt(c.req.query('limit')  ?? '50'), 1), 200);
-    const offset = Math.max(parseInt(c.req.query('offset') ?? '0'), 0);
+    // finiteInt, not parseInt: `?limit=abc` was NaN, and drizzle drops a NaN
+    // LIMIT/OFFSET (the whole catalogue) instead of failing.
+    const limit  = finiteInt(c.req.query('limit'),  { min: 1, max: 200, fallback: 50 })!;
+    const offset = finiteInt(c.req.query('offset'), { min: 0, max: 2_000_000_000, fallback: 0 })!;
     const paginated = c.req.query('paginated') === 'true';
     // Org users see: their own templates + global templates (org_id IS NULL).
     // Cookie-session super-admins use the same view (so dashboard org switch
@@ -856,14 +910,10 @@ export const templatesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const body = z.object({
       global: z.boolean().optional(),   // admin-only global; see resolveTemplateScope
       name: z.string().min(1).max(128).regex(/^[a-zA-Z0-9._-]+$/),
-      capture_condition: z.object({
-        http: z.object({ port: z.number().int(), path: z.string(), timeoutSec: z.number().int().optional() }).optional(),
-        cmd: z.string().optional(),
-        timeoutSec: z.number().int().optional(),
-      }).optional(),
+      capture_condition: captureCondition.optional(),
       // INHERITED BY EVERY FORK of the derived template — scope secrets to the
       // project the seed serves.
-      capture_env: z.record(z.string(), z.string()).optional(),
+      capture_env: captureEnv.optional(),
       default_cpu:     z.number().int().min(1).max(16).optional(),
       default_ram_mb:  z.number().int().min(128).max(32768).optional(),
       default_disk_gb: z.number().int().min(1).max(100).optional(),
@@ -875,6 +925,8 @@ export const templatesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     if (auth.role !== 'admin') {
       const gate = await buildCreditGate(c, auth);
       if (gate) return gate;
+      const paced = buildStartRefusal(auth);
+      if (paced) return paced;
       const over = derivedSpecOverPlan(auth.orgId, body);
       if (over) return c.json({
         error: `${over.field}=${over.value} exceeds your plan's per-sandbox limit (${over.cap})`,
@@ -904,53 +956,75 @@ export const templatesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       return c.json({ id: collision.id, name: collision.name, state: collision.state, existing: true },
                     collision.state === 'ready' ? 200 : 409);
     }
-    // Derived seeds don't consume the build quota (no build slot used) but get
-    // their own generous cap so a runaway client can't insert unbounded rows.
-    if (auth.role !== 'admin') {
-      const r = await db.execute(sqlExpr`
-        SELECT count(*)::int AS count FROM templates
-         WHERE org_id = ${auth.orgId} AND state = 'ready'
-           AND build_spec->>'derived_from' IS NOT NULL`) as any[];
-      if (Number(r[0]?.count ?? 0) >= 200) {
-        return c.json({ error: 'derived template cap reached (200); delete stale seeds first', code: 'derived_template_quota_exceeded' }, 429);
-      }
-    }
     const scope = resolveTemplateScope(c, auth, body.global);
     if ('deny' in scope) return scope.deny;
     const id = `tpl_${ulid()}`;
-    await dbGlobal.insert(templates).values({
-      id,
-      orgId: scope.orgId,
-      name: body.name,
-      version: parent.version,
-      region: parent.region,
-      kernelPath: parent.kernelPath,
-      rootfsPath: parent.rootfsPath,
-      hostId: pinnableHostId(parent.hostId),
-      defaultCpu: body.default_cpu ?? parent.defaultCpu,
-      defaultRamMb: body.default_ram_mb ?? parent.defaultRamMb,
-      defaultDiskGb: body.default_disk_gb ?? parent.defaultDiskGb,
-      state: 'ready',
-      contentHash: parent.contentHash,
-      image: parent.image,
-      entrypoint: parent.entrypoint,
-      readyCmd: parent.readyCmd,
-      manifestS3Key: parent.manifestS3Key,
-      // Same manifest key, so the same bucket. Left out, the derived row read
-      // NULL and every regional control plane resolved it against its own
-      // bucket (templateResidency.ts) — 89 ready EU templates on 2026-10-04.
-      manifestS3Bucket: parent.manifestS3Bucket,
-      manifestSha256: parent.manifestSha256,
-      chunkSize: parent.chunkSize,
-      totalSizeBytes: parent.totalSizeBytes,
-      chunkCount: parent.chunkCount,
-      capture: 'stateful',
-      captureCondition: body.capture_condition ?? parent.captureCondition,
-      captureEnv: body.capture_env ?? null,
-      // Same rootfs, so the same single guest kernel it boots on.
-      guestKernel: parent.guestKernel,
-      buildSpec: { derived_from: parent.id },
+    // Derived seeds don't consume the build quota (no build slot used) but get
+    // their own generous cap so a runaway client can't insert unbounded rows.
+    // The name recheck, the cap count and the insert run under the org's build
+    // lock (admitBaseTemplateBuild's): counted outside any transaction, N
+    // parallel derives all read the same count under the cap and all inserted.
+    const refused = await dbGlobal.transaction(async (tx): Promise<Response | null> => {
+      if (auth.role !== 'admin') {
+        await tx.execute(sqlExpr`
+          SELECT pg_advisory_xact_lock(hashtext(${`template-build:${auth.orgId}`}))
+        `);
+        const [dup] = await tx.select({ id: templates.id, name: templates.name, state: templates.state })
+          .from(templates).where(and(
+            eq(templates.name, body.name),
+            scope.orgId == null ? isNull(templates.orgId) : eq(templates.orgId, scope.orgId),
+          )).limit(1);
+        if (dup) {
+          return c.json({ id: dup.id, name: dup.name, state: dup.state, existing: true },
+                        dup.state === 'ready' ? 200 : 409);
+        }
+        const r = await tx.execute(sqlExpr`
+          SELECT count(*)::int AS count FROM templates
+           WHERE org_id = ${auth.orgId} AND state = 'ready'
+             AND build_spec->>'derived_from' IS NOT NULL`) as any[];
+        if (Number(r[0]?.count ?? 0) >= 200) {
+          return c.json({ error: 'derived template cap reached (200); delete stale seeds first', code: 'derived_template_quota_exceeded' }, 429);
+        }
+        // After the cap, so a refused derive spends no build start (BUILD_START_PACE).
+        const wait = takeBuildStart(auth);
+        if (wait !== null) return buildStartPacedResponse(wait);
+      }
+      await tx.insert(templates).values({
+        id,
+        orgId: scope.orgId,
+        name: body.name,
+        version: parent.version,
+        region: parent.region,
+        kernelPath: parent.kernelPath,
+        rootfsPath: parent.rootfsPath,
+        hostId: pinnableHostId(parent.hostId),
+        defaultCpu: body.default_cpu ?? parent.defaultCpu,
+        defaultRamMb: body.default_ram_mb ?? parent.defaultRamMb,
+        defaultDiskGb: body.default_disk_gb ?? parent.defaultDiskGb,
+        state: 'ready',
+        contentHash: parent.contentHash,
+        image: parent.image,
+        entrypoint: parent.entrypoint,
+        readyCmd: parent.readyCmd,
+        manifestS3Key: parent.manifestS3Key,
+        // Same manifest key, so the same bucket. Left out, the derived row read
+        // NULL and every regional control plane resolved it against its own
+        // bucket (templateResidency.ts) — 89 ready EU templates on 2026-10-04.
+        manifestS3Bucket: parent.manifestS3Bucket,
+        manifestSha256: parent.manifestSha256,
+        chunkSize: parent.chunkSize,
+        totalSizeBytes: parent.totalSizeBytes,
+        chunkCount: parent.chunkCount,
+        capture: 'stateful',
+        captureCondition: body.capture_condition ?? parent.captureCondition,
+        captureEnv: body.capture_env ?? null,
+        // Same rootfs, so the same single guest kernel it boots on.
+        guestKernel: parent.guestKernel,
+        buildSpec: { derived_from: parent.id },
+      });
+      return null;
     });
+    if (refused) return refused;
     await audit(c, 'template.derive', { resourceType: 'template', resourceId: id,
       metadata: { name: body.name, parent_id: parent.id, capture: 'stateful' } });
     return c.json({ id, name: body.name, parent_id: parent.id, state: 'ready' }, 201);
@@ -971,12 +1045,14 @@ export const templatesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const auth = c.get('auth');
     const gate = await buildCreditGate(c, auth);
     if (gate) return gate;
+    const paced = buildStartRefusal(auth);
+    if (paced) return paced;
     const body = z.object({
       global:         z.boolean().optional(),   // admin-only global; see resolveTemplateScope
       name:           z.string().min(1).max(64).regex(/^[a-z0-9][a-z0-9._-]*$/, 'lowercase + . _ - only'),
-      image:          z.string().min(1).max(256),
-      entrypoint:     z.string().optional(),
-      version:        z.string().default('1.0.0'),
+      image:          imageRefZ,
+      entrypoint:     templateCmd.optional(),
+      version:        z.string().max(TEMPLATE_VERSION_MAX, `at most ${TEMPLATE_VERSION_MAX} characters`).default('1.0.0'),
       default_cpu:    z.number().int().min(1).max(16).default(1),
       default_ram_mb: z.number().int().min(128).max(32768).default(512),
       default_disk_gb:z.number().int().min(1).max(100).default(2),
@@ -988,12 +1064,8 @@ export const templatesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       // captureCondition matches; spawns CoW-fork that running state.
       // See docs/stateful-templates.md. Same shape as POST /v1/templates.
       capture:        z.enum(['none', 'stateful']).default('none'),
-      captureCondition: z.object({
-        http: z.object({ port: z.number().int(), path: z.string(), timeoutSec: z.number().int().optional() }).optional(),
-        cmd: z.string().optional(),
-        timeoutSec: z.number().int().optional(),
-      }).optional(),
-      capture_env:    z.record(z.string(), z.string()).optional(),
+      captureCondition: captureCondition.optional(),
+      capture_env:    captureEnv.optional(),
     }).parse(await c.req.json());
     // Resolve the registry now so the stored image == the one we pull (podman
     // on the hosts won't auto-qualify a bare `oven/bun` or `python`).
@@ -1101,14 +1173,16 @@ export const templatesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const auth = c.get('auth');
     const gate = await buildCreditGate(c, auth);
     if (gate) return gate;
+    const paced = buildStartRefusal(auth);
+    if (paced) return paced;
     const body = z.object({
       global:         z.boolean().optional(),   // admin-only global; see resolveTemplateScope
       name:           z.string().min(1).max(64).regex(/^[a-z0-9][a-z0-9._-]*$/),
-      version:        z.string().default('1.0.0'),
-      base_image:     z.string().min(1).max(256),
+      version:        z.string().max(TEMPLATE_VERSION_MAX, `at most ${TEMPLATE_VERSION_MAX} characters`).default('1.0.0'),
+      base_image:     imageRefZ,
       steps:          specSteps.default([]),
-      entrypoint:     z.string().optional(),
-      ready_cmd:      z.string().optional(),
+      entrypoint:     templateCmd.optional(),
+      ready_cmd:      templateCmd.optional(),
       default_cpu:    z.number().int().min(1).max(16).default(1),
       default_ram_mb: z.number().int().min(128).max(32768).default(512),
       default_disk_gb:z.number().int().min(1).max(100).default(2),
@@ -1193,7 +1267,9 @@ export const templatesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     }
     // Both phases use the same region so the build reads its own object store.
     // An empty body retains the original home-region presign contract.
-    const text = await c.req.text();
+    // At most a region name: 64 KiB, not Bun's 128 MiB (a text body never
+    // met the /v1 JSON cap, which only covers c.req.json()).
+    const text = await readTextCapped(c.req.raw, PRESIGN_BODY_MAX_BYTES);
     const body = z.object({ region: z.string().min(1).max(64).optional() }).parse(text ? JSON.parse(text) : {});
     const regional = await regionalCreate(c, body.region, true);
     if (regional) return regional;
@@ -1201,7 +1277,9 @@ export const templatesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     if (!s3) {
       return c.json({ error: 'from-build requires object storage (PT_S3_* not configured)', code: 'unavailable' }, 503);
     }
-    const contextS3Key = `build-contexts/${ulid()}.tar.gz`;
+    // Bound to this org: /from-build, /from-patch and apps refuse it from any
+    // other (buildContextKey.ts).
+    const contextS3Key = mintBuildContextKey(String(auth.orgId ?? ''));
     // 1h to upload — generous for a multi-100MB context over a slow link.
     // presignObjectUrl, not Bun's presign(): that one 403s for an access key
     // holding a reserved character (Scaleway's key@project form), see s3.ts. Signed for the
@@ -1222,10 +1300,12 @@ export const templatesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const auth = c.get('auth');
     const gate = await buildCreditGate(c, auth);
     if (gate) return gate;
+    const paced = buildStartRefusal(auth);
+    if (paced) return paced;
     const body = z.object({
       global:          z.boolean().optional(),  // admin-only global; see resolveTemplateScope
       name:            z.string().min(1).max(64).regex(/^[a-z0-9][a-z0-9._-]*$/, 'lowercase + . _ - only'),
-      context_s3_key:  z.string().min(1).max(256).regex(/^build-contexts\//, 'must be a build-contexts/ key from /from-build/presign'),
+      context_s3_key:  buildContextKeyField('must be a build-contexts/ key from /from-build/presign'),
       // Inside the uploaded context, never a ../ or absolute path (LM1, buildPaths.ts).
       dockerfile:      z.string().min(1).max(256).default('Dockerfile').superRefine((v, ctx) => {
         const e = buildPathError(v);
@@ -1239,19 +1319,16 @@ export const templatesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       default_cpu:     z.number().int().min(1).max(16).default(1),
       default_ram_mb:  z.number().int().min(128).max(32768).default(512),
       default_disk_gb: z.number().int().min(1).max(100).default(2),
-      entrypoint:      z.string().optional(),
+      entrypoint:      templateCmd.optional(),
       region:          z.string().min(1).max(64).optional(),
       // Stateful capture, same shape as register/derive — lets ANY client mark
       // its built base template warm-bakeable without admin help (parity with
       // what kortix gets via /derive; see docs/stateful-templates.md).
       capture: z.enum(['none', 'stateful']).default('none'),
-      capture_condition: z.object({
-        http: z.object({ port: z.number().int(), path: z.string(), timeoutSec: z.number().int().optional() }).optional(),
-        cmd: z.string().optional(),
-        timeoutSec: z.number().int().optional(),
-      }).optional(),
-      capture_env: z.record(z.string(), z.string()).optional(),
+      capture_condition: captureCondition.optional(),
+      capture_env: captureEnv.optional(),
     }).parse(await c.req.json());
+    if (isForeignBuildContextKey(auth, body.context_s3_key)) return c.json(FOREIGN_CONTEXT_KEY, 400);
 
     // sizeMb 0 when omitted → the host auto-sizes; pickBuildHost's cap check is
     // a no-op for 0 (the host enforces maxSizeMb against the computed size).
@@ -1312,6 +1389,8 @@ export const templatesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const auth = c.get('auth');
     const gate = await buildCreditGate(c, auth);
     if (gate) return gate;
+    const paced = buildStartRefusal(auth);
+    if (paced) return paced;
     const body = z.object({
       global:          z.boolean().optional(),  // admin-only global; see resolveTemplateScope
       name:            z.string().min(1).max(64).regex(/^[a-z0-9][a-z0-9._-]*$/, 'lowercase + . _ - only'),
@@ -1396,12 +1475,18 @@ export const templatesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
   // and get a fresh warm-capture (the memory dump still runs the OLD files).
   .post('/from-patch', async (c) => {
     const auth = c.get('auth');
+    // A patch runs on the shared build hosts like every other build path, so
+    // it is spend-gated like them (it was the one route that skipped this).
+    const gate = await buildCreditGate(c, auth);
+    if (gate) return gate;
+    const paced = buildStartRefusal(auth);
+    if (paced) return paced;
     const body = z.object({
       global:               z.boolean().optional(), // admin-only global; see resolveTemplateScope
       name:                 z.string().min(1).max(64).regex(/^[a-z0-9][a-z0-9._-]*$/, 'lowercase + . _ - only'),
       source_template_name: z.string().min(1).max(64),
       files: z.array(z.object({
-        s3_key:     z.string().min(1).max(256).regex(/^build-contexts\//, 'must be a key from /from-build/presign'),
+        s3_key:     buildContextKeyField('must be a key from /from-build/presign'),
         // Strict allowlist: an absolute path of [A-Za-z0-9._-/] only. The value is
         // interpolated into the host's debugfs patch script, so a permissive check
         // (e.g. just /^\//) would let a newline/space smuggle extra debugfs commands
@@ -1412,6 +1497,7 @@ export const templatesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         mode:       z.number().int().min(0).max(0o177777).optional(),
       })).min(1).max(32),
     }).parse(await c.req.json());
+    if (body.files.some((f) => isForeignBuildContextKey(auth, f.s3_key))) return c.json(FOREIGN_CONTEXT_KEY, 400);
 
     // Predecessor lookup, scoped to what the caller can see (own org for tenants,
     // anything for admins). Must be READY + CAS-chunked — the patch materializes
@@ -1621,9 +1707,22 @@ export const templatesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // The template is visible (own-org or global), but its build internals are
     // owner/admin-only — strip them for everyone else (e.g. a tenant viewing a
     // global vendor template) so we don't disclose the build recipe or logs.
+    // The capture env and condition too: the env is what a stateful template
+    // bakes into its warm snapshot (a cloned repo's token, project secrets),
+    // and it was returned whole to every tenant who could see a global one.
     // Standardized public region only — never the raw datacenter (see list view).
     const shaped = publicTemplate(auth, { ...tpl, region: publicRegionForDatacenter(tpl.region) });
-    return c.json(ownsTemplate(auth, shaped) ? shaped : { ...shaped, buildLogs: null, buildSpec: null });
+    const body: any = ownsTemplate(auth, shaped) ? shaped
+      : { ...shaped, buildLogs: null, buildSpec: null, captureEnv: null, captureCondition: null };
+    // A credential that cannot write templates (a read-only key, an OAuth
+    // templates:read token) sees which capture env names a template bakes, not
+    // their values, as sandbox reads return env_var_keys only. A session (no
+    // scopes) and a templates:write key still get the values they can set.
+    if (Array.isArray(auth.scopes) && !scopeAllows(auth.scopes, 'templates', 'write')
+        && body.captureEnv && typeof body.captureEnv === 'object') {
+      body.captureEnv = Object.fromEntries(Object.keys(body.captureEnv).map((k) => [k, null]));
+    }
+    return c.json(body);
   })
 
   // PATCH /v1/templates/:id  — edit defaults, version, ready_cmd, entrypoint.
@@ -1637,8 +1736,8 @@ export const templatesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       default_cpu:    z.number().int().min(1).max(16).optional(),
       default_ram_mb: z.number().int().min(128).max(32768).optional(),
       default_disk_gb:z.number().int().min(1).max(100).optional(),
-      ready_cmd:      z.string().nullable().optional(),
-      entrypoint:     z.string().nullable().optional(),
+      ready_cmd:      templateCmd.nullable().optional(),
+      entrypoint:     templateCmd.nullable().optional(),
     }).parse(await c.req.json());
     const [tpl] = await db.select().from(templates).where(eq(templates.id, id)).limit(1);
     if (!tpl) return c.json({ error: 'template not found', code: 'template_not_found' }, 404);
@@ -1829,6 +1928,15 @@ export const templatesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // (and its templateId) intact for audit while releasing the original name.
     const freedName = `${tpl.name}__deleted_${id.slice(4, 12)}`;
     await dbGlobal.update(templates).set({ state: 'deprecated', name: freedName }).where(eq(templates.id, id));
+    // A build no host ever worked on left nothing on any host: it never became
+    // ready (so no warm snapshot and no derived child), has no CAS manifest,
+    // and no host ever posted /build-logs for it (every accepted post stamps
+    // build_last_heartbeat_at, output stamps build_last_output_at, and a build
+    // writes its rootfs only after producing output; template.patch works in a
+    // temp dir). Deleting one, the tail of a build→cancel loop, sent
+    // template.evict, cas.gc and drop_snapshot to every ready host anyway.
+    const neverOnAHost = (tpl.state === 'building' || tpl.state === 'failed')
+      && !tpl.manifestS3Key && tpl.buildLastHeartbeatAt == null && tpl.buildLastOutputAt == null;
     // Stateful templates carry warm snapshots (snapshot-templates/stateful-<id>)
     // on every host — those dirs are NOT covered by the orphan-template disk
     // reaper (different directory tree), so drop them explicitly.
@@ -1845,7 +1953,7 @@ export const templatesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         }
       }
     };
-    await dropSnapshots(tpl.capture === 'stateful' ? [id] : []);
+    await dropSnapshots(tpl.capture === 'stateful' && !neverOnAHost ? [id] : []);
     // Cascade to DERIVED children (warm seeds). They share this template's
     // rootfsPath — once the parent is deprecated the disk reaper removes the
     // rootfs, and every still-ready child becomes an unbakeable zombie whose
@@ -1873,6 +1981,7 @@ export const templatesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // dir, so one evict covers them. A still-running sandbox's rootfs is a
     // SEPARATE reflinked inode in vms/<id> that survives the template-dir removal.
     const evictRootfs = async () => {
+      if (neverOnAHost) return;
       const dir = tpl.rootfsPath?.match(/\/templates\/([^/]+)\/[^/]+$/)?.[1];
       if (!dir || dir === '_kernel') return;
       // THE DIR MAY NOT BE THIS TEMPLATE'S TO EVICT. A derived child (/derive,
