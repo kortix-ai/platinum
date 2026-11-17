@@ -10112,15 +10112,22 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
           })
         : null;
       // Upsert so we don't fight the hosts.ts complete handler if it
-      // wrote first (race-safe in either order).
-      await db.insert(snapshots).values({
+      // wrote first (race-safe in either order). It almost always did: it
+      // writes the row in the commit that makes the command done, which is
+      // what woke this wait. Whichever insert gets the row back fires
+      // snapshot.created, so the snapshot fires once (snapshotWebhooks.ts).
+      const inserted = await db.insert(snapshots).values({
         id: snapId,
         sandboxId: id,
         manifestKey: r.path ?? `local://${id}/${snapId}`,
         manifestSignature: envelope ? JSON.stringify(envelope) : 'unsigned-v1',
         sizeBytes,
         ...snapshotMeterFields(r, true),
-      }).onConflictDoNothing();
+      }).onConflictDoNothing().returning({ id: snapshots.id });
+      if (inserted.length) {
+        import('../snapshotWebhooks').then(({ fireSnapshotCreated }) =>
+          fireSnapshotCreated({ snapshotId: snapId, sandboxId: id, sizeBytes, via: 'api' })).catch(() => {});
+      }
       await audit(auth, 'sandbox.snapshot', id, c);
       return c.json({ id: snapId, sandbox_id: id, size_bytes: sizeBytes, took_ms: r.tookMs ?? 0, signed: !!envelope });
     }
@@ -10176,11 +10183,15 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     const { snapshotSettleCtx, settleSnapshotTx } = await import('../snapshotMetering');
     const { shipKeys } = await import('../billingSettlementShip');
     let keys: string[];
+    // Whether THIS request's DELETE removed the row (RETURNING gave it back).
+    // Two concurrent deletes both find the row above; only one removes it.
+    let removed = false;
     try {
       const meterCtx = snap.kind === 'user' ? await snapshotSettleCtx([sbx.orgId]) : null;
       keys = await db.transaction(async (tx) => {
         const owed = meterCtx ? await settleSnapshotTx(tx, snapId, Date.now(), meterCtx) : [];
-        await tx.delete(snapshots).where(eq(snapshots.id, snapId));
+        const gone = await tx.delete(snapshots).where(eq(snapshots.id, snapId)).returning({ id: snapshots.id });
+        removed = gone.length > 0;
         return owed;
       });
     } catch (e: any) {
@@ -10196,6 +10207,13 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       });
     }
     if (keys.length) await shipKeys(keys);
+    // snapshot.removed, once, by the request whose DELETE removed the row. Not
+    // for a snapshot of a deleted sandbox: DELETE /v1/sandboxes/:id announced
+    // it already, with reason sandbox_deleted (snapshotWebhooks.ts).
+    if (removed && !sbx.deletedAt) {
+      import('../snapshotWebhooks').then(({ fireSnapshotRemoved }) =>
+        fireSnapshotRemoved(sbx.orgId, snapId, id, 'deleted')).catch(() => {});
+    }
     await audit(auth, 'snapshot.delete', snapId, c);
     return c.json({ id: snapId, deleted: true });
   })
@@ -10559,14 +10577,20 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     // hosts.ts complete handler also inserts on sandbox.snapshot done — race
     // either way is safe with onConflictDoNothing. Without this, fork hits
     // "duplicate key value violates snapshots_pkey" when the host-agent's
-    // complete RPC lands first.
-    await db.insert(snapshots).values({
+    // complete RPC lands first. Whichever insert gets the row back fires
+    // snapshot.created (via 'fork'), so it fires once (snapshotWebhooks.ts).
+    const forkSnapInserted = await db.insert(snapshots).values({
       id: snapId, sandboxId: id,
       manifestKey: snapResult.path ?? `local://${id}/${snapId}`,
       manifestSignature: fenv ? JSON.stringify(fenv) : 'unsigned-v1',
       sizeBytes: snapResult.sizeBytes ?? 0,
       uniqueBytes: snapResult.sizeBytes ?? 0,
-    }).onConflictDoNothing();
+    }).onConflictDoNothing().returning({ id: snapshots.id });
+    if (forkSnapInserted.length) {
+      const sizeBytes = snapResult.sizeBytes ?? 0;
+      import('../snapshotWebhooks').then(({ fireSnapshotCreated }) =>
+        fireSnapshotCreated({ snapshotId: snapId, sandboxId: id, sizeBytes, via: 'fork' })).catch(() => {});
+    }
 
     // THE SOURCE MUST STILL EXIST. The transaction above verified
     // `!locked.deletedAt` and then this route WAITED up to 180 s for the
@@ -11972,6 +11996,11 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       import('../webhookEmitter').then(({ fireWebhook }) => fireWebhook(sbx.orgId, 'sandbox.deleted', {
         sandbox_id: id, host_id: sbx.hostId,
       })).catch(() => {});
+      // Its snapshots end with it (the host removes them; the meter stops at
+      // deleted_at): snapshot.removed, reason sandbox_deleted, for each. Reads
+      // them only when the org listens for it (snapshotWebhooks.ts).
+      import('../snapshotWebhooks').then(({ fireSandboxSnapshotsRemoved }) =>
+        fireSandboxSnapshotsRemoved(sbx.orgId, id)).catch(() => {});
       return c.json({ id, state: hostId ? 'stopping' : 'deleted' });
     } finally {
       // Every refusal, failed/ambiguous COMMIT, audit error or successful flush
