@@ -76,20 +76,58 @@ func residentOf(t *testing.T, dir string) float64 {
 	return residentDataFraction(f, exts, data)
 }
 
+// readDataAndMeasure reads every data extent of dir's image with plain reads and
+// returns the residency right after: what this host's page cache keeps of 24 MiB
+// just read, with no warm involved.
+func readDataAndMeasure(t *testing.T, dir string) float64 {
+	t.Helper()
+	f, err := os.Open(filepath.Join(dir, "memory-ranges"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	fi, _ := f.Stat()
+	exts, data := dataExtents(int(f.Fd()), fi.Size())
+	for _, e := range exts {
+		if _, err := io.Copy(io.Discard, io.NewSectionReader(f, e.off, e.length)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return residentDataFraction(f, exts, data)
+}
+
 func TestSyncWarmReadsAColdImageAndLeavesItResident(t *testing.T) {
-	dir, data := coldSparseImage(t)
-	read, before, skipped := warmStopSnapMemorySync("sbx_test", dir, 5*time.Second)
-	if skipped != "" {
-		t.Fatalf("warm skipped a cold image: %q", skipped)
-	}
-	if before > 0.2 {
-		t.Fatalf("resident before = %.2f, want a cold image", before)
-	}
-	if read != data {
-		t.Fatalf("read %d bytes, want exactly the %d data bytes (holes must not be read)", read, data)
-	}
-	if after := residentOf(t, dir); after < 0.9 {
-		t.Fatalf("resident after the warm = %.2f, want >= 0.9", after)
+	// A busy CI host's page cache can drop what the warm has just read: Nightly
+	// 2026-11-16 and 11-17 and four PR runs 11-15..16 saw 18% resident right after
+	// a warm that read all 24 MiB. A plain read of the same extents is the control.
+	// When it keeps them resident and the warm did not, the warm is wrong. When it
+	// cannot either, the host could not hold the image and the try proves nothing:
+	// try a fresh cold image, at most three times.
+	for try := 1; ; try++ {
+		dir, data := coldSparseImage(t)
+		read, before, skipped := warmStopSnapMemorySync("sbx_test", dir, 5*time.Second)
+		if skipped != "" {
+			t.Fatalf("warm skipped a cold image: %q", skipped)
+		}
+		if before > 0.2 {
+			t.Fatalf("resident before = %.2f, want a cold image", before)
+		}
+		if read != data {
+			t.Fatalf("read %d bytes, want exactly the %d data bytes (holes must not be read)", read, data)
+		}
+		after := residentOf(t, dir)
+		if after >= 0.9 {
+			return
+		}
+		control := readDataAndMeasure(t, dir)
+		if control >= 0.9 {
+			t.Fatalf("resident after the warm = %.2f, want >= 0.9 (a plain read of the same extents keeps %.2f)", after, control)
+		}
+		if try < 3 {
+			t.Logf("try %d: %.0f%% resident after the warm, %.0f%% after a plain read: the page cache dropped it; again", try, 100*after, 100*control)
+			continue
+		}
+		t.Skipf("this host's page cache kept only %.0f%% of 24 MiB just read, three times (warm %.0f%%); residency cannot be measured here", 100*control, 100*after)
 	}
 }
 
@@ -206,7 +244,9 @@ func TestResidencyIsSampledOnALargeImage(t *testing.T) {
 	buf := make([]byte, data)
 	// As above, the page cache can drop pages just read. The exact walk tells
 	// that (read again, at most three times) from a sample that misses pages
-	// the walk finds (a failure).
+	// the walk finds (a failure). Nightly 2026-11-17 saw the walk itself at 46%,
+	// 5% and 27% on three reads: the host held no image to sample, which proves
+	// nothing about the sample either way.
 	for try := 1; ; try++ {
 		for _, e := range exts {
 			if _, err := f.ReadAt(buf[:e.length], e.off); err != nil {
@@ -218,11 +258,14 @@ func TestResidencyIsSampledOnALargeImage(t *testing.T) {
 			return
 		}
 		exact := residentDataFraction(f, exts, data)
-		if exact < 0.9 && try < 3 {
+		if exact >= 0.9 {
+			t.Fatalf("a fully read image sampled only %.0f%% resident (exact walk %.0f%%)", 100*r, 100*exact)
+		}
+		if try < 3 {
 			t.Logf("try %d: %.0f%% resident right after reading the image (sample %.0f%%); reading again", try, 100*exact, 100*r)
 			continue
 		}
-		t.Fatalf("a fully read image sampled only %.0f%% resident (exact walk %.0f%%)", 100*r, 100*exact)
+		t.Skipf("this host's page cache kept only %.0f%% of an image just read, three times (sample %.0f%%); the sample cannot be checked here", 100*exact, 100*r)
 	}
 }
 
