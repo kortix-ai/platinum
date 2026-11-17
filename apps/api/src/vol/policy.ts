@@ -1,28 +1,39 @@
 /**
- * Volume policy: the two numbers an operator sets, and everything that
- * follows from them.
+ * Volume policy: two numbers, and everything that follows from them.
  *
- *   vol.rpo_target_s    how many seconds of acknowledged writes a host loss
- *                       may cost a saved mount (durability against cost)
- *   vol.retention_days  how long history is kept (restores against storage)
+ *   RPO_TARGET_S    how many seconds of acknowledged writes a host loss may
+ *                   cost a saved mount (durability against cost)
+ *   RETENTION_DAYS  how long history is kept (restores against storage)
+ *
+ * Neither is an operator setting any more: the admin page keeps only the
+ * break-glass vol.gc.block_sweep_paused. Each is a constant equal to the old
+ * registry default, and a stored row for its retired key (vol.rpo_target_s,
+ * vol.retention_days) still wins (config.ts retiredNumber).
  *
  * Every other volume timing is the same decision as one of these, so it is
- * derived here and nowhere else. The host derives its own two points from the
- * target it is sent (policy.rpoTargetS): a crash-consistent cut at a quarter
- * of it, slowed writes from half of it. What the control plane sends hosts is
- * unchanged (policy.backgroundMs, minIntervalMs, rpoTargetS, rpoAlertS,
- * backpressureS, backpressureBytes); only where the numbers come from moved.
+ * derived here and nowhere else, from the effective value above. The host
+ * derives its own two points from the target it is sent (policy.rpoTargetS):
+ * a crash-consistent cut at a quarter of it, slowed writes from half of it.
+ * What the control plane sends hosts is unchanged (policy.backgroundMs,
+ * minIntervalMs, rpoTargetS, rpoAlertS, backpressureS, backpressureBytes);
+ * only where the numbers come from moved.
  *
  * A retired key that still has a stored row wins over its derivation
  * (config.ts retiredNumber), so a deployment that had tuned one runs the same
  * after this as before. At the shipped defaults every value is the one the
  * old registry defaulted to (policy.test.ts pins them).
  */
-import { cfgNumber, K, retiredNumber } from '../config';
+import { K, retiredNumber } from '../config';
 
 const HOUR_MS = 3_600_000;
 const DAY_MS = 24 * HOUR_MS;
 const clamp = (v: number, lo: number, hi: number) => Math.min(hi, Math.max(lo, v));
+
+/** The durability target, seconds (stored vol.rpo_target_s row wins). */
+export const RPO_TARGET_S = 60;
+
+/** Days of history kept (stored vol.retention_days row wins). */
+export const RETENTION_DAYS = 7;
 
 /** The newest head-chain commits always retained, however old. */
 export const RETENTION_COMMITS = 50;
@@ -71,7 +82,7 @@ export type VolRpoPolicy = {
  * Everything the durability number decides. Pure in `targetS`; the retired
  * keys' stored rows (if any) override their derivations.
  */
-export function rpoPolicy(targetS: number = cfgNumber(K.VOL_RPO_TARGET_S)): VolRpoPolicy {
+export function rpoPolicy(targetS: number = retiredNumber(K.VOL_RPO_TARGET_S, RPO_TARGET_S)): VolRpoPolicy {
   // Twelve background commits per target: three before the host's cut at a
   // quarter, so the cut is the exception and not the cadence.
   const twelfthMs = Math.round(targetS * 1000 / 12);
@@ -102,7 +113,7 @@ export type VolHistoryPolicy = {
 };
 
 /** Everything the history number decides. Pure in `days`, as rpoPolicy. */
-export function historyPolicy(days: number = cfgNumber(K.VOL_RETENTION_DAYS) || 7): VolHistoryPolicy {
+export function historyPolicy(days: number = retiredNumber(K.VOL_RETENTION_DAYS, RETENTION_DAYS) || RETENTION_DAYS): VolHistoryPolicy {
   return {
     retentionDays: days,
     retentionCommits: retiredNumber(K.VOL_RETENTION_COMMITS, RETENTION_COMMITS),

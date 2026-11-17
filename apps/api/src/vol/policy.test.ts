@@ -1,4 +1,4 @@
-// vol/policy.ts: the two operator numbers and everything derived from them.
+// vol/policy.ts: the two policy numbers and everything derived from them.
 // At the shipped defaults every derived value is what the retired registry
 // key defaulted to, so behaviour at defaults is unchanged; a retired key's
 // stored row still wins. No Postgres: loadConfig() reads in-memory rows.
@@ -11,7 +11,7 @@ mock.module('../db/client', () => {
 });
 
 const { loadConfig, K, REGISTRY, effectiveConfig, STORED_BYTES_FACTOR, SUBDIR_MAX_BYTES, platformSweepMode, rootSeedPolicy, volStoredBytesFactor } = await import('../config');
-const { rpoPolicy, historyPolicy, RPO_BACKPRESSURE_BYTES, DRIVE_LOG_FLUSH_GAP_MS, GC_TRASH_HOURS, RETENTION_COMMITS } = await import('./policy');
+const { rpoPolicy, historyPolicy, RPO_TARGET_S, RETENTION_DAYS, RPO_BACKPRESSURE_BYTES, DRIVE_LOG_FLUSH_GAP_MS, GC_TRASH_HOURS, RETENTION_COMMITS } = await import('./policy');
 const { SUBIMAGE_SETTLE_MS, SUBIMAGE_FALLBACK_MAX_AGE_S, SUBIMAGE_FAILED_FALLBACK, NODE_SHARE_REPLICA_CAP, replicaHostCap } = await import('./mounts');
 const { REBALANCE } = await import('./nodeShareMove');
 const { PREWARM_MAX_BYTES } = await import('./prewarm');
@@ -26,10 +26,11 @@ afterAll(async () => { cfgRows = []; await loadConfig(); });
 
 const HOUR = 3_600_000, DAY = 24 * HOUR;
 
-describe('the admin page shows three volume settings', () => {
-  test('rpo target, retention days and the sweep pause; every other vol key is retired and hidden', () => {
+describe('the admin page shows one volume setting', () => {
+  test('only the sweep pause; every other vol key is retired and hidden', () => {
     const shown = effectiveConfig().map((c) => c.key).filter((k) => k.startsWith('vol.') || k.startsWith('flags.vol_')).sort();
-    expect(shown).toEqual(['vol.gc.block_sweep_paused', 'vol.retention_days', 'vol.rpo_target_s']);
+    expect(shown).toEqual(['vol.gc.block_sweep_paused']);
+    expect([REGISTRY[K.VOL_RPO_TARGET_S]!.internal, REGISTRY[K.VOL_RETENTION_DAYS]!.internal]).toEqual([true, true]);
     expect(REGISTRY['flags.vol_chunked_format']).toBeUndefined();
   });
 });
@@ -38,7 +39,8 @@ describe('at the defaults, every derived value is the old default', () => {
   test('durability (vol.rpo_target_s = 60)', () => {
     const p = rpoPolicy();
     const old = (k: string) => REGISTRY[k]!.default as number;
-    expect(p.targetS).toBe(60);
+    expect(p.targetS).toBe(REGISTRY[K.VOL_RPO_TARGET_S]!.default as number);  // 60
+    expect(RPO_TARGET_S).toBe(60);
     expect(p.cutS).toBe(15);
     expect(p.slowS).toBe(30);
     expect(p.warnS).toBe(old(K.VOL_RPO_WARN_S));                       // 45
@@ -54,7 +56,8 @@ describe('at the defaults, every derived value is the old default', () => {
 
   test('history (vol.retention_days = 7)', () => {
     const h = historyPolicy();
-    expect(h.retentionDays).toBe(7);
+    expect(h.retentionDays).toBe(REGISTRY[K.VOL_RETENTION_DAYS]!.default as number);  // 7
+    expect(RETENTION_DAYS).toBe(7);
     expect(h.retentionCommits).toBe(REGISTRY[K.VOL_RETENTION_COMMITS]!.default as number);
     expect(h.trashMs).toBe((REGISTRY[K.VOL_GC_TRASH_HOURS]!.default as number) * HOUR);
     expect(h.platformSweepEveryMs).toBe((REGISTRY[K.VOL_PLATFORM_SWEEP_DAYS]!.default as number) * DAY);
@@ -109,6 +112,19 @@ describe('a retired key\'s stored row still wins, so a deploy changes nothing', 
       expect([p.warnS, p.backgroundMs, p.driveLogFlushGapMinMs, p.alertS]).toEqual([30, 2000, 150, 60]);
       expect(historyPolicy().trashMs).toBe(72 * HOUR);
       expect(platformSweepMode()).toBe('dry_run');
+    } finally { await seed(); }
+  });
+});
+
+describe('a stored vol.rpo_target_s or vol.retention_days row still wins, and everything derives from it', () => {
+  test('a stored 120 s target moves every durability point; a stored 30 days moves the sweep', async () => {
+    await seed([{ key: K.VOL_RPO_TARGET_S, value: 120 }, { key: K.VOL_RETENTION_DAYS, value: 30 }]);
+    try {
+      const p = rpoPolicy();
+      expect([p.targetS, p.cutS, p.slowS, p.warnS, p.alertS, p.backpressureS, p.backgroundMs, p.rootMinIntervalMs])
+        .toEqual([120, 30, 60, 90, 120, 1800, 10_000, 10_000]);
+      const h = historyPolicy();
+      expect([h.retentionDays, h.platformSweepEveryMs]).toEqual([30, 30 * DAY]);
     } finally { await seed(); }
   });
 });
