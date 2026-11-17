@@ -79,7 +79,10 @@ mock.module('../scheduler', () => ({ ...actualSched, reserveCapacity: async () =
 const actualGate = await import('../billingGate');
 mock.module('../billingGate', () => ({ ...actualGate, creditGateBlockReason: async () => null }));
 const actualRoot = await import('../vol/rootVolume');
-mock.module('../vol/rootVolume', () => ({ ...actualRoot, isRootSandbox: async () => false }));
+// #3264: POST /snapshot (and the fork routes) refuse a sandbox holding a live exclusive mount. This fake's
+// select() answers every query with the sandbox row, which liveExclusiveMount read as such a mount (409
+// before the limit was ever reached). The sandboxes here mount nothing exclusively.
+mock.module('../vol/rootVolume', () => ({ ...actualRoot, isRootSandbox: async () => false, liveExclusiveMount: async () => null }));
 const actualAudit = await import('../audit');
 mock.module('../audit', () => ({ ...actualAudit, audit: async () => {} }));
 
