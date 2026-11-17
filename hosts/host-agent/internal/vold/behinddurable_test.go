@@ -79,6 +79,12 @@ func markersOf(t *testing.T, d *Daemon, commitID string) (files int, shas map[st
 		}
 		var mk fastAckMarker
 		b, err := os.ReadFile(filepath.Join(d.cfg.DataDir, "s3pending", e.Name()))
+		if errors.Is(err, os.ErrNotExist) {
+			// Removed between the listing and the read: its PUTs landed, which is
+			// what a caller polling for "markers gone" waits for. CI 2026-11-17
+			// (run 43993253865) failed TestFastAckRetriedCommitKeepsItsOwnMarker here.
+			continue
+		}
 		if err != nil || json.Unmarshal(b, &mk) != nil {
 			t.Fatalf("marker %s: %v", e.Name(), err)
 		}
@@ -88,6 +94,24 @@ func markersOf(t *testing.T, d *Daemon, commitID string) (files int, shas map[st
 		}
 	}
 	return files, shas
+}
+
+// A marker listed and then removed before markersOf reads it is gone, not a
+// failure: a dangling link is listed by ReadDir and is ENOENT to ReadFile,
+// the same as a marker the flusher deletes between the two calls.
+func TestMarkersOfSkipsAMarkerRemovedWhileListing(t *testing.T) {
+	d := &Daemon{cfg: Config{DataDir: t.TempDir()}}
+	dir := filepath.Join(d.cfg.DataDir, "s3pending")
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	const id = "vc_01M7KGXARQZ86D1PBJWZJEVHAW"
+	if err := os.Symlink(filepath.Join(dir, "gone"), filepath.Join(dir, "c."+id+".1")); err != nil {
+		t.Fatal(err)
+	}
+	if files, shas := markersOf(t, d, id); files != 0 || len(shas) != 0 {
+		t.Fatalf("a removed marker counted: files=%d shas=%v", files, shas)
+	}
 }
 
 func shortStuck(t *testing.T) {
