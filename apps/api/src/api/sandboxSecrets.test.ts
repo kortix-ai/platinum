@@ -263,6 +263,10 @@ const dbFake: any = {
   },
 };
 mock.module('../db/client', () => ({ db: dbFake, sql: {}, url: '' }));
+// Exercise regional topology without a real global connection in this fake.
+const actualGlobal = await import('../db/global');
+const GLOBAL_DB_IS_SEPARATE = process.env.PT_TEST_SEPARATE_GLOBAL === '1';
+mock.module('../db/global', () => ({ ...actualGlobal, dbGlobal: dbFake, GLOBAL_DB_IS_SEPARATE }));
 
 // ── collaborators: none of them is what is under test ───────────────────────
 const actualSched = await import('../scheduler');
@@ -809,8 +813,9 @@ test('create reuses locked routing and inserted bindings without policy readback
   const r = await create({ secrets: [{ secret: 'stripe', header: 'x-api-key' }, { secret: 'other', header: 'authorization' }] });
   expect(r.status, await r.clone().text()).toBe(201);
   const id = (await jsonOf(r)).id;
-  expect(selectsAtCreateEnqueue.filter(t => t === 'org_secrets')).toHaveLength(2); // precheck + locked resolve, never readback
-  expect(selectsAtCreateEnqueue).not.toContain('sandbox_secret_bindings');
+  expect(selectsAtCreateEnqueue.filter(t => t === 'org_secrets')).toHaveLength(GLOBAL_DB_IS_SEPARATE ? 3 : 2);
+  if (GLOBAL_DB_IS_SEPARATE) expect(selectsAtCreateEnqueue).toContain('sandbox_secret_bindings');
+  else expect(selectsAtCreateEnqueue).not.toContain('sandbox_secret_bindings');
   expect(bindings().length).toBe(2);
   expect(createCmd()!.payload.egress).toMatchObject((await effectivePolicy(makeHandle(), id, null))!);
 });
