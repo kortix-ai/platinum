@@ -39,6 +39,15 @@ describe('manifestFromWrangler', () => {
     const m = manifestFromWrangler({ name: 'w', vars: { Z: '1', A: '2' }, durable_objects: { bindings: [{ name: 'D', class_name: 'C' }] } });
     expect((m.raw_metadata.bindings as any[]).map((b) => b.name)).toEqual(['D', 'A', 'Z']);
   });
+  test('limits.cpu_ms reaches the manifest as celld deploy writes it; anything else is refused', () => {
+    expect(manifestFromWrangler({ name: 'w', limits: { cpu_ms: 120000 } }).raw_metadata.limits).toEqual({ cpu_ms: 120000 });
+    expect(manifestFromWrangler({ name: 'w' }).raw_metadata.limits).toBeUndefined();
+    expect(() => manifestFromWrangler({ name: 'w', limits: { cpu_ms: 0 } })).toThrow(/from 1 to 300000/);
+    expect(() => manifestFromWrangler({ name: 'w', limits: { cpu_ms: 300001 } })).toThrow(/from 1 to 300000/);
+    expect(() => manifestFromWrangler({ name: 'w', limits: { cpu_ms: 1.5 } })).toThrow(/whole number/);
+    expect(() => manifestFromWrangler({ name: 'w', limits: { subrequests: 50 } as any })).toThrow(/limits.subrequests. is not supported/);
+    expect(() => manifestFromWrangler({ name: 'w', limits: 5 as any })).toThrow(/must be an object/);
+  });
   test('a config without a name is refused', () => {
     expect(() => manifestFromWrangler({ name: '' })).toThrow(/name/);
   });

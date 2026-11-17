@@ -1,4 +1,4 @@
-# Platinum's celld: upstream plus eight patches
+# Platinum's celld: upstream plus nine patches
 
 `pt-celld` runs celld **v0.6.3 plus the patches in this directory**. It is built
 by `build.sh` and published as a release of
@@ -262,6 +262,53 @@ An activation that creates its directory while the cleanup runs is safe:
 `create_dir_all` recreates a parent that disappeared under it, and the
 cleanup stops at the first directory that still holds anything. Unit tests:
 `replication::directory_tests` (5).
+
+## The patch (`0009-cpu-limit.patch`, pt.9): a request stuck in a loop cannot wedge the node
+
+celld has a CPU watchdog, but before pt.9 it ran only for a Dynamic Worker
+whose `WorkerCode.limits` declared `cpuMs`. A deployed Worker and its Durable
+Objects had no CPU limit. JavaScript runs on the host runtime's worker
+threads (`CELLD_TOKIO_THREADS`, default one per CPU), so a request stuck in a
+loop (a bug, or a regular expression a user's input sends into backtracking)
+kept its thread after its client had gone.
+
+Measured with a fleet-mode node pinned to 2 CPUs (a cell's shape), local
+MinIO bucket, one forever-loop route:
+
+| | pt.8 | pt.9 |
+| --- | --- | --- |
+| 1 looping request | stateless requests time out; Durable Objects still answer | stopped at 30.0 s with a 500, `cpu_limit_exceeded` logged |
+| 2 looping requests | every request, Durable Object and operator `/state` call times out | both stopped at 30 s; the node answers again |
+| after the clients leave | the loops keep both threads at 100% for good | |
+| SIGTERM | ignored (30 s, then SIGKILL) | |
+| node leases | keep renewing, so no peer takes the cells over | |
+| `celld-boot` / host agent | celld never exits, so nothing restarts it | |
+
+The patch:
+
+- **Every isolate gets `CELLD_CPU_LIMIT_MS`** (default 30,000, Cloudflare's default for a Worker or Durable Object request; `0` turns it off) when nothing declared a limit. It is applied where each isolate's runtime state is built, so stateless requests, Durable Object events and Dynamic Workers without `cpuMs` are all covered. CPU time is thread CPU time: `await`ing a fetch or storage does not count.
+- **`celld deploy` accepts the config's `limits.cpu_ms`** (1 to 300,000, as on Cloudflare). Other `limits` keys are refused, like any key celld does not understand. The node installs it on that deployment, so a Worker can ask for less or for up to five minutes.
+- **A stopped invocation logs** `cpu_limit_exceeded` with its script and limit, so the owner reads why requests failed in the cell's logs.
+
+On Dev, real 2 GiB cells, two looping requests and one looping Durable Object
+at once, then `/ping` and another object probed every 5 s for 100 s:
+
+| | pt.8 (1 run) | pt.9 (3 runs) |
+| --- | --- | --- |
+| `/ping` and the other object | every probe timed out, t=5 to 100 s, and after | answering again from t=20-25 s, every probe 200 to t=100 s |
+| the loops | never ended; clients got the edge's 502 | stopped at ~31 s (`Worker exceeded CPU limit of 30000 ms`, or the edge's 502 when it came first) |
+| `cpu_limit_exceeded` in the cell's log | — | 3 of 3 |
+| platform state, restarts | running, 0 restarts: wedged for good | running, 0 restarts |
+
+In the first pt.9 run the other object answered 500 for about 25 s after the
+stop before returning to 200; the next two runs (one with that object
+touched first, so it was resident) had none. Not explained yet.
+
+A Durable Object stopped mid-request keeps its stored data (the counter test
+read 3, then 4 after the stop). celld packs many Durable Objects into one V8
+isolate (`max_cells` per isolate), so while one loops, the others in its
+isolate wait too, for up to the limit. A Worker that needs a shorter bound
+sets a lower `limits.cpu_ms`. Unit tests: `js::default_cpu_limit_tests` (7).
 
 ## Rebasing onto a new upstream tag
 

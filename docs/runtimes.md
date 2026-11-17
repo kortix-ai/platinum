@@ -127,6 +127,8 @@ The bytes in a Worker's folder bill as Worker storage, at the volume rate:
 deployed bundles and everything its cells keep there. See
 [Billing](billing.md#worker-storage).
 
+**CPU per request.** A request to a Worker or a Durable Object gets 30 s of CPU, Cloudflare's default; time spent waiting on `fetch` or storage does not count. A request that uses it all ends with a `500` (`Worker exceeded CPU limit of 30000 ms`), and the cell's log records `cpu_limit_exceeded`. Set `"limits": { "cpu_ms": <1-300000> }` in `wrangler.jsonc` to change it; any other `limits` key is refused at deploy. Stock celld 0.6.3 refuses the `limits` key: deploy it through `pt worker deploy` without celld (the API upload carries it) or with Platinum's celld ([`kortix-ai/celld`](https://github.com/kortix-ai/celld) v0.6.3-pt.9 or later). While a request computes, the requests queued behind it on the node's threads wait, and so do the Durable Objects that share its isolate, so a Worker that never needs 30 s does better with a lower `cpu_ms`. A cell keeps the most recent 64 MiB of its log.
+
 A Worker's values are `vars` in its wrangler config. A cell on a celld 0.5+ template refuses `CELLD_VAR_*` in `envVars` (`400 runtime_env_removed`): celld will not start with one, and a fleet runs one deployment, so there is no per-cell value. A value that differs per cell belongs in its own Worker (a folder per session, deployed with its `vars`), or in the request. A cell on a v0.3.0 template still takes `CELLD_VAR_*` until it is moved.
 
 ### Without celld: the one-module upload

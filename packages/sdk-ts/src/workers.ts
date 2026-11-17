@@ -16,8 +16,28 @@ export type WranglerConfig = {
   durable_objects?: { bindings?: Array<{ name: string; class_name: string; script_name?: string }> };
   migrations?: Array<{ tag?: string; new_classes?: string[]; new_sqlite_classes?: string[] }>;
   services?: Array<{ binding: string; service: string; environment?: string }>;
+  limits?: { cpu_ms?: number };
   [k: string]: unknown;
 };
+
+/** The longest `limits.cpu_ms` a config may set: Cloudflare's maximum, and Platinum's celld's. */
+export const MAX_CPU_MS = 300_000;
+
+/**
+ * The config's `limits`, as `celld deploy` writes it into the manifest. Without
+ * one a request gets 30 s of CPU (Cloudflare's default); `cpu_ms` sets 1 ms to
+ * 5 min. Any other key is refused, as celld refuses it.
+ */
+function wranglerLimits(limits: unknown): { cpu_ms?: number } | undefined {
+  if (limits === undefined) return undefined;
+  if (typeof limits !== 'object' || limits === null || Array.isArray(limits)) throw new Error('`limits` must be an object, like { "cpu_ms": 30000 }');
+  const other = Object.keys(limits).find((k) => k !== 'cpu_ms');
+  if (other) throw new Error(`\`limits.${other}\` is not supported; Workers understand \`limits.cpu_ms\` only`);
+  const ms = (limits as { cpu_ms?: unknown }).cpu_ms;
+  if (ms === undefined) return {};
+  if (!Number.isInteger(ms) || (ms as number) < 1 || (ms as number) > MAX_CPU_MS) throw new Error(`\`limits.cpu_ms\` must be a whole number of milliseconds from 1 to ${MAX_CPU_MS}`);
+  return { cpu_ms: ms as number };
+}
 
 export type WorkerManifestInput = {
   script_name: string;
@@ -55,6 +75,7 @@ export function manifestFromWrangler(cfg: WranglerConfig): WorkerManifestInput {
   if (celldOnly.length) throw new Error(`${celldOnly.join(', ')}: only \`celld deploy\` can deploy ${celldOnly.length === 1 ? 'this' : 'these'} — use \`pt worker deploy\` with celld, or workers.storageCredentials()`);
   // celld refuses a non-string var ("var binding X must be a string"); so does this.
   for (const [k, v] of Object.entries(cfg.vars ?? {})) if (typeof v !== 'string') throw new Error(`var ${k} must be a string, as celld requires`);
+  const limits = wranglerLimits(cfg.limits);
   const doBindings = cfg.durable_objects?.bindings ?? [];
   const doClasses = doBindings.map((b) => b.class_name);
   const sqlite = Array.from(new Set((cfg.migrations ?? []).flatMap((m) => m.new_sqlite_classes ?? [])));
@@ -77,6 +98,7 @@ export function manifestFromWrangler(cfg: WranglerConfig): WorkerManifestInput {
     raw_metadata: {
       bindings,
       ...(cfg.compatibility_date ? { compatibility_date: cfg.compatibility_date } : {}),
+      ...(limits ? { limits } : {}),
       main_module: 'index.js',
       migrations,
     },
