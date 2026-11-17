@@ -194,13 +194,21 @@ test('the unauthenticated contact 429 is braked', () => {
   expect(s).toContain("await brakeShed('ratelimit')");
 });
 
-test('the verification-email and password-reset 429s are braked', () => {
-  // One gate serves both paths (verifyEmailGate.ts GATED); the buckets differ.
-  const s = site(VERIFY, 'const d = rateCheck(`${gate.bucket}:addr:', 0, 900);
+test('the verification-email, password-reset and sign-in 429s are braked', () => {
+  // One gate serves every path (verifyEmailGate.ts GATED); the buckets differ.
+  // Both buckets are taken in takeAttempt, which the /api/auth gate and the
+  // OAuth login door (signInAttemptGate) both call.
+  const s = site(VERIFY, 'const d = rateCheck(`${gate.bucket}:addr:', 0, 600);
   expect(s).toContain("await brakeShed('ratelimit')");
-  expect(s).toContain("denied(req, d.retryAfterS, `${gate.reason}_ip`, gate.what)");
+  expect(s).toContain("return { retryAfterS: d.retryAfterS, reason: `${gate.reason}_ip` }");
   const both = (s.match(/await brakeShed\('ratelimit'\)/g) ?? []).length;
   expect(both, 'both the address bucket and the IP bucket').toBe(2);
+  // Every refusal goes through it: no bucket is taken anywhere else.
+  expect((VERIFY.match(/rateCheck\(/g) ?? []).length).toBe(2);
+  const sendGate = site(VERIFY, 'export async function verifyEmailSendGate(', 0, 900);
+  expect(sendGate).toContain('await takeAttempt(');
+  const oauthGate = site(VERIFY, 'export async function signInAttemptGate(', 0, 500);
+  expect(oauthGate).toContain('await takeAttempt(');
 });
 
 test('a refusal that costs a query is deliberately NOT braked', () => {

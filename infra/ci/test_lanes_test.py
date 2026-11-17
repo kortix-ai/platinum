@@ -259,6 +259,41 @@ class PullRequestRules(unittest.TestCase):
             self.assertTrue(tl.pr_verdict(self.needs(), title, ["ready-for-test"], lambda: None, lambda: ("success", "✅ · light 158/158"))[0], title)
         self.assertTrue(tl.pr_verdict(self.needs(feature_evidence="success"), "perf(cas): b", ["ready-for-test", "feature"], lambda: None, lambda: ("success", "✅ x PASS · light 153/153"))[0])
 
+    def test_a_one_commit_pr_is_judged_by_the_subject_its_squash_carries(self):
+        # 2026-11-15 #3359: titled fix(billing), one commit perf(billing); the squash merged as perf(...)
+        # and the release gate failed every candidate after it with "#3359 no evidence".
+        green = lambda: ("success", "✅ · light 158/158")
+        ok, problems, _ = tl.pr_verdict(self.needs(), "fix(billing): a", ["ready-for-test"], lambda: None, green,
+                                        subject="perf(billing): the parked-segment pass reads the parked boxes first")
+        self.assertFalse(ok)
+        self.assertTrue(any("only commit is a feat or perf commit" in p and "perf(billing)" in p for p in problems), problems)
+        # Labelled a feature, or a subject that is not one: no rule.
+        self.assertTrue(tl.pr_verdict(self.needs(feature_evidence="success"), "fix(billing): a", ["ready-for-test", "feature"],
+                                      lambda: None, green, subject="perf(billing): b")[0])
+        for subject in ("", "fix(billing): b", "featured: c"):
+            self.assertTrue(tl.pr_verdict(self.needs(), "fix(billing): a", ["ready-for-test"], lambda: None, green, subject=subject)[0], subject)
+        # A feat/perf title already names the label once, not twice.
+        _, problems, _ = tl.pr_verdict(self.needs(), "perf(x): a", ["ready-for-test"], lambda: None, green, subject="perf(x): a")
+        self.assertEqual(sum("feature" in p for p in problems), 1, problems)
+
+    def test_squash_subject_reads_only_a_one_commit_pr(self):
+        import io
+        real = tl.urllib.request.urlopen
+        def serve(body):
+            def fake(req, timeout=None):
+                self.assertIn("/pulls/3359/commits?per_page=2", req.full_url)
+                return io.BytesIO(json.dumps(body).encode())
+            return fake
+        try:
+            tl.urllib.request.urlopen = serve([{"commit": {"message": "perf(billing): a\n\nbody"}}])
+            self.assertEqual(tl.squash_subject("o/r", 3359, "t"), "perf(billing): a")
+            tl.urllib.request.urlopen = serve([{"commit": {"message": "perf: a"}}, {"commit": {"message": "fix: b"}}])
+            self.assertEqual(tl.squash_subject("o/r", 3359, "t"), "")
+            tl.urllib.request.urlopen = serve({"message": "Not Found"})
+            self.assertEqual(tl.squash_subject("o/r", 3359, "t"), "")
+        finally:
+            tl.urllib.request.urlopen = real
+
     def test_a_label_event_repeats_the_suite_verdict_instead_of_greening_over_it(self):
         labels = ["ready-for-test", "feature"]
         quiet = self.needs("skipped", feature_evidence="success")   # adding `feature` after the suite ran

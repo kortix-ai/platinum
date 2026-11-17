@@ -1377,6 +1377,8 @@ dbTest('guest_disk_full counts a box only once it has stayed full for the window
     expect(later.ids).toContain(full);
     expect(later.ids).not.toContain(fine);
     expect(later.detail).toContain(full);
+    // No app_config row: limits.disk_autogrow_max_gb is its default 0, so the page says why.
+    expect(later.detail).toContain(`${full} 98% of 500 GB [autogrow off: limits.disk_autogrow_max_gb is 0`);
     expect(evaluate({ ...(await gather(pg!, cfg)).metrics, guestDiskFull: later.count }, cfg, 0, '', '', '', '', later.detail)
       .some((a) => a.key === 'guest_disk_full')).toBe(true);
     // It frees space: it leaves the map, and a new fill starts the window again.

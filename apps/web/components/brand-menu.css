@@ -1,0 +1,20 @@
+/* The header logo's right-click menu (components/brand-menu.tsx). Square, one hairline frame, mono uppercase rows,
+   on the --pt-* tokens of .landing-root (with dark fallbacks, in case a page without them ever uses it). */
+.pt-brand-link { display: inline-flex; align-items: center; color: var(--pt-100, #f4f4f7); text-decoration: none; }
+.pt-brand-link:focus-visible { outline: 1px solid var(--pt-100, #f4f4f7); outline-offset: 6px; }
+.pt-brand-menu {
+  position: fixed; z-index: 1000; width: 248px; padding: 6px 0;
+  background: var(--pt-950, #0a0a0c); border: 1px solid var(--pt-700, #3c3c42); border-radius: 0;
+  box-shadow: 0 12px 32px rgba(0, 0, 0, .35);
+  animation: pt-brand-in .12s ease both;
+}
+@keyframes pt-brand-in { from { opacity: 0; transform: translateY(-3px); } }
+.pt-brand-item {
+  display: flex; align-items: center; justify-content: space-between; gap: 12px; width: 100%;
+  padding: 9px 14px; border: 0; background: transparent; cursor: pointer; text-align: left; text-decoration: none;
+  font-family: var(--font-jetbrains), var(--font-mono), 'JetBrains Mono', ui-monospace, Menlo, monospace;
+  font-size: 10.5px; letter-spacing: .14em; text-transform: uppercase; color: var(--pt-300, #d6d6db);
+}
+.pt-brand-item:hover, .pt-brand-item:focus-visible { outline: none; background: var(--pt-900, #0e0e11); color: var(--pt-100, #f4f4f7); }
+.pt-brand-sep { height: 1px; margin: 6px 0; background: var(--pt-800, #1e1e22); }
+@media (prefers-reduced-motion: reduce) { .pt-brand-menu { animation: none; } }

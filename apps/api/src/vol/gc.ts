@@ -25,7 +25,7 @@ import * as dbClient from '../db/client';
 import { SWEEP_DB_MAX } from '../db/poolSize';
 import { appConfig, volumes, volumeCommits, volumeCommitIntents, volumeMergeJobs, volumeMounts, volumeRetentionMarks, volumeSubimages, volumeTags, hostCommands, regionState } from '../db/schema';
 import { cfgBool, cfgNumber, K, platformSweepMode, VOL_SIZE_CLASSES_GIB, volRpoLimits } from '../config';
-import { volS3, commitDir, commitTrashKey, commitTrashRoot, objKey, platformObjKey, platformTrashKey, trashKey, orgPrefix, PLATFORM_ORG, getObject, getObjectRange, putObject, listObjects, statObject, copyObject, deleteObject, withS3Retry, type ListedObject, type ObjKind, type VolS3 } from './s3';
+import { volS3, commitDir, commitTrashKey, commitTrashRoot, objKey, platformObjKey, platformTrashKey, trashKey, orgPrefix, PLATFORM_ORG, getObject, getObjectRange, putObject, listObjects, statObject, copyObject, deleteObject, objectBytesLost, isTransientS3Error, withS3Retry, type ListedObject, type ObjKind, type VolS3 } from './s3';
 import { captureMessage } from '../observability';
 import { isInfrastructureDbError } from '../dbErrors';
 import { VolConflict, mergeInputsLive, resubmitOf, type CommitRecord, type VolumeRecord } from './commits';
@@ -43,6 +43,7 @@ import { flushPendingMeta, heldMetaShas, loadMetaBody, readWithMetaFallback, MET
 import { healStalePending, pendingBlockShas, reapLostPendingBlocks, reconcileFastAck } from './fastack';
 import { directoryPass } from './directory';
 import { PRECONVERT_KEEP_DAYS } from './convert';
+import { fencedDrops } from './fencedDrops';
 
 const HOUR = 3_600_000;
 const DAY = 24 * HOUR;
@@ -1212,6 +1213,8 @@ export function orgSweepIO(s3: VolS3, org: string, trashMs: number, now: number)
     trashKey: (kind, sha) => trashKey(s3.cfg, org, kind, sha),
     stat: (key) => statObject(s3, key),
     copy: async (src, dst) => { await copyObject(s3, src, dst); },
+    unreadable: (key) => objectBytesLost(s3, key),
+    transient: isTransientS3Error,
     del: async (key) => { await deleteObject(s3, key); },
     async loadProgress() {
       const [row] = await dbRetry(`${org} progress`, () => sdb.select().from(regionState).where(eq(regionState.key, progressKey)).limit(1));
@@ -2553,6 +2556,8 @@ export async function volumeMetricsLines(): Promise<string[]> {
     ...counter('aec_vol_subimage_derive_enqueued_total', 'sub_path image derivations enqueued (this process)', subimageDerives.enqueued),
     ...counter('aec_vol_subimage_derive_coalesced_total', 'Head reads that waited on a derivation of the folder already in flight instead of enqueuing one (this process)', subimageDerives.coalesced),
     ...counter('aec_vol_sync_subimage_behind_total', 'Drive syncs of sub_path mounts that caught up to an earlier head\'s image while the head\'s was derived (this process)', syncSubimageServed.behind),
+    ...counter('aec_vol_mount_fenced_drops_total', 'Mount generations a takeover fenced that reported dropping unsaved writes (this process)', fencedDrops.reports),
+    ...counter('aec_vol_mount_fenced_dropped_bytes_total', 'Unsaved bytes those fenced generations dropped (this process)', fencedDrops.bytes),
     ...rpo,
   ];
 }

@@ -48,6 +48,14 @@ The `guard` chain in `inet platinum_filter` matches guest traffic to link-local 
 
 The host's own traffic to its metadata endpoint does not pass this chain.
 
+## Refuse outbound mail relay
+
+The same chain refuses a guest's TCP connections to port 25, over IPv4 and IPv6, with a TCP reset. A free account would otherwise relay spam from the host's own address, and one blocklist entry stops mail delivery for every tenant on that host. Not every provider filters port 25 for you.
+
+- Submission ports 465 and 587 stay open. The relay a guest logs in to answers for what it sends.
+- The rule matches guest-sourced traffic only, so a mail server you expose from a sandbox still receives connections.
+- `PT_GUEST_SMTP=allow` in the host agent's environment turns the refusal off on that host. The `PT_EGRESS_GUARD_MODE` setting does not affect it.
+
 ## Control egress per sandbox
 
 Set a policy at create time or with `POST /v1/sandboxes/:id/network`. The control plane validates it (`apps/api/src/api/network.ts`), and the host enforces it per TAP.
@@ -111,5 +119,6 @@ An exposed port is served by the edge proxy on the sandbox's host, at a hostname
 - No exec or file path exists over TCP, from the bridge or from the internet.
 - Domain filtering does not decrypt traffic. Only a destination with a transform rule is terminated.
 - Guests cannot reach metadata endpoints unless you set `PT_EGRESS_GUARD_MODE=counter`.
+- Guests cannot open outbound port 25 unless you set `PT_GUEST_SMTP=allow`.
 
 See also: [Security model](security.md) · [Components](components.md)

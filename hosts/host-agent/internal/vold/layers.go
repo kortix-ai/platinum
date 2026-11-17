@@ -24,8 +24,12 @@ type epoch struct {
 	crash    bool                    // switched without a guest freeze: publish after journal replay
 	replay   atomic.Pointer[Scratch] // the journal replay of a crash epoch, once done
 	live     atomic.Bool             // a crash epoch whose guest kept running: its replay stays off the device
-	pause    time.Duration           // how long the guest was frozen for it
-	sync     time.Duration           // the guest sync before the freeze
+	// unreplayable: the journal replay of this crash epoch failed for good
+	// (ErrJournalUnreplayable), the error it failed with. Its commit is not
+	// tried again: an epoch cut after it carries its writes (unreplayable.go).
+	unreplayable atomic.Pointer[error]
+	pause        time.Duration // how long the guest was frozen for it
+	sync         time.Duration // the guest sync before the freeze
 	// cut (unix ns): every guest change that completed before it is in
 	// this epoch's image or an earlier one (the freeze or unmount wrote it
 	// back). 0: unknown (a crash epoch, or one from an earlier process).

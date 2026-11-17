@@ -48,6 +48,9 @@ export function parseResumeMs(raw: string | undefined): number {
 // 429 = the org's pool is full (pool_exceeded, apps/api/src/orgPool.ts): the
 // box will not come up until the org frees compute, so polling only waits.
 export const REFUSED = [402, 403, 404, 429] as const;
+/** After a REFUSED /resume, requests for that sandbox fail fast this long without asking again. */
+export const REFUSED_COOLDOWN_MS = 10_000;
+const REFUSED_MEMO_MAX = 10_000;
 
 // The control plane's sandbox states, as a wake reads them (OpenAPI
 // SandboxState.state):
@@ -70,6 +73,11 @@ export function makeAutoResume(deps: AutoResumeDeps) {
   const pollMs = deps.pollMs ?? 500;
   const wakingNow = new Map<string, Promise<ResumeRoute | null>>();   // dedup concurrent wakeups
   const lastPollStatus = new Map<string, number>();                    // last non-OK CP status per wake
+  // A refused wake was answered fast but not remembered: every request for a
+  // stopped preview (anonymous, any rate) cost one POST /resume to the control
+  // plane, which reads the sandbox, the org's credit and pool each time, and
+  // two log lines here. The refusal now holds for REFUSED_COOLDOWN_MS.
+  const refusedUntil = new Map<string, number>();
 
   // Post-wake state poll. Sandbox hosts are firewalled away from Postgres (only
   // the CP can reach it), so polling MUST go through the CP API — a direct-DB
@@ -109,6 +117,11 @@ export function makeAutoResume(deps: AutoResumeDeps) {
     // from waking it either. The control plane's /resume refuses it as well.
     if (route.autoResume === false) return route;
     if (wakingNow.has(shortId)) return wakingNow.get(shortId)!;
+    const held = refusedUntil.get(shortId);
+    if (held !== undefined) {
+      if (now() < held) return null;
+      refusedUntil.delete(shortId);
+    }
     const p = (async () => {
       const t0 = now();
       let resumed = false;
@@ -125,7 +138,9 @@ export function makeAutoResume(deps: AutoResumeDeps) {
           // org's pool is full. Fail fast; a
           // repeat hit fails fast again until /resume starts succeeding.
           if ((REFUSED as readonly number[]).includes(r.status)) {
-            log(`[auto-resume] ${route.fullId} refused (${r.status}) — skipping wake poll`);
+            log(`[auto-resume] ${route.fullId} refused (${r.status}) — skipping wake poll for ${REFUSED_COOLDOWN_MS / 1000}s`);
+            if (refusedUntil.size >= REFUSED_MEMO_MAX) refusedUntil.clear();
+            refusedUntil.set(shortId, now() + REFUSED_COOLDOWN_MS);
             return false;
           }
         } catch (e: any) {

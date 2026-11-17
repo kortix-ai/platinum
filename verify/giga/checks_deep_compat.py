@@ -275,6 +275,41 @@ def _run_flow(ctx, flow, env, timeout=1500):
 
 # ---------------------------------------------------------------- the real vendor SDKs
 
+
+def page_two_verdict(p1: dict, p2: dict) -> str:
+    """'ok', 'shifted' (page 2 repeats page 1 while the org's total grew between the reads: a sandbox created
+    meanwhile moved the offset cursor, which is the cursor's contract, not a bug) or 'repeat' (it repeats page 1
+    with the set unchanged: a real paging bug). PR #3355's lane run 2026-11-14: a parallel check created a box in
+    the lane org between the two reads and this check failed 'repeats page 1'."""
+    a = ((p1 or {}).get("items") or [{}])[0].get("id")
+    b = ((p2 or {}).get("items") or [{}])[0].get("id")
+    if a is None or a != b:
+        return "ok"
+    t1, t2 = (p1 or {}).get("total"), (p2 or {}).get("total")
+    return "shifted" if isinstance(t1, int) and isinstance(t2, int) and t2 > t1 else "repeat"
+
+
+def _check_page_two(ctx, m, tries=3):
+    """List limit=1, then page 2 by its cursor: page 2 must not repeat page 1. The lane org is shared with checks
+    creating boxes in parallel, so a repeat the org's growth explains is read again (up to `tries`)."""
+    for _ in range(tries):
+        code, p1, _ = ctx.req("GET", f"{m}/sandbox?limit=1", timeout=60)
+        if code != 200 or len((p1 or {}).get("items") or []) != 1:
+            raise Fail(f"list limit=1 -> HTTP {code}: {str(p1)[:160]}")
+        cur = p1.get("nextCursor") or p1.get("cursor")
+        if not cur:
+            return
+        code, p2, _ = ctx.req("GET", f"{m}/sandbox?limit=1&cursor={_q(cur)}", timeout=60)
+        if code != 200:
+            raise Fail(f"list page 2 -> HTTP {code}: {str(p2)[:160]}")
+        v = page_two_verdict(p1, p2)
+        if v == "ok":
+            return
+        if v == "repeat":
+            raise Fail(f"list page 2 repeats page 1 with the set unchanged (total {p1.get('total')}): {str(p2)[:160]}")
+        ctx.note(f"{m} page 2 repeated page 1 while the org grew {p1.get('total')} -> {p2.get('total')}: read again")
+    raise Fail(f"list page 2 kept repeating page 1 over {tries} reads while the org kept growing")
+
 @check("compat.daytona_ts_sdk", "compat", cost="heavy", needs=("compat",))
 def daytona_ts_sdk(ctx):
     """The real @daytona/sdk (TS, pinned by verify/compat/run.sh) through verify/compat/daytona_ts.mjs:
@@ -390,14 +425,7 @@ def daytona_rest_sandbox(ctx):
         items = lst.get("items") if isinstance(lst, dict) else lst
         if code != 200 or not isinstance(items, list) or sid not in {i.get("id") for i in items}:
             raise Fail(f"list {m}/sandbox?labels=giga_run -> HTTP {code}, {sid} missing: {str(lst)[:200]}")
-        code, p1, _ = ctx.req("GET", f"{m}/sandbox?limit=1", timeout=60)
-        if code != 200 or len((p1 or {}).get("items") or []) != 1:
-            raise Fail(f"list limit=1 -> HTTP {code}: {str(p1)[:160]}")
-        cur = p1.get("nextCursor") or p1.get("cursor")
-        if cur:
-            code, p2, _ = ctx.req("GET", f"{m}/sandbox?limit=1&cursor={_q(cur)}", timeout=60)
-            if code != 200 or (p2.get("items") or [{}])[0].get("id") == p1["items"][0].get("id"):
-                raise Fail(f"list page 2 -> HTTP {code} or repeats page 1: {str(p2)[:160]}")
+        _check_page_two(ctx, m)
     if seen[D] != seen[""]:
         raise Fail(f"the two mounts disagree: {seen}")
     # lifecycle timers (Daytona minutes; archive/delete round up to whole days on Platinum)

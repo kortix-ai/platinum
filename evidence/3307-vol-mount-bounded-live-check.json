@@ -61,9 +61,10 @@
     {
       "id": "verify/giga/checks_deep_volumes.py::volume.deep.shared_mounts_beside_each_other",
       "kind": "giga",
-      "command": "GIGA_TARGETS=targets.json python3 verify/giga/giga.py run --target rig --check volume.deep.shared_mounts_beside_each_other --parallel 1",
-      "result": "not_run",
-      "fails_without_change": false
+      "command": "bench load lane run of PR head 0a7db8dfd02b (lane ee7a38769), commit status Benchmaxxer / dynamic 2026-11-13T11:52:39Z",
+      "result": "pass",
+      "fails_without_change": false,
+      "without_change": "Lane result on 0a7db8dfd02b: shared_mounts_beside_each_other PASS (attach_to_mounted 498 ms), light 167/167, heavy+destructive 102/102. Not run without the change."
     }
   ],
   "eval": [
@@ -73,13 +74,16 @@
       "result": "pass",
       "detail": "Tests workflow on the PR head 35f8740d (contains 1733f554): api-int (every *.int.test.ts, including mountLiveCheckScale.int.test.ts), api-unit and api-typecheck pass.",
       "source": "gh pr checks 3307; https://github.com/kortix-ai/platinum/actions/runs/43355997028"
+    },
+    {
+      "kind": "bench",
+      "commit": "0a7db8dfd02b9373c2c9390e40e7a4b61239cd3c",
+      "result": "pass",
+      "detail": "Load lane run of this PR's head: shared_mounts_beside_each_other PASS (attach_to_mounted 498 ms), light 167/167, heavy+destructive 102/102, lane ee7a38769.",
+      "source": "gh api repos/kortix-ai/platinum/commits/0a7db8dfd02b9373c2c9390e40e7a4b61239cd3c/statuses (context Benchmaxxer / dynamic, 2026-11-13T11:52:39Z)"
     }
   ],
   "not_measured": [
-    {
-      "what": "dynamic test run of volume.deep.shared_mounts_beside_each_other on the lane or rig",
-      "why": "The test rig does not run this branch; the check is registered for the release's own giga run."
-    },
     {
       "what": "total volume_mounts rows per new mount",
       "why": "Still linear: departingColumns (the departing-writer read in the same snapshot) walks the volume's live mounts, 20,000 rows at 10,000 live mounts; a separate limit, not changed here."
@@ -92,6 +96,7 @@
   "rollback": "Revert the PR; no schema change.",
   "links": [
     "apps/api/src/vol/mounts.ts",
-    "apps/api/src/vol/mountLiveCheckScale.int.test.ts"
+    "apps/api/src/vol/mountLiveCheckScale.int.test.ts",
+    "verify/giga/checks_deep_volumes.py"
   ]
 }

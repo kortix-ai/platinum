@@ -174,3 +174,27 @@ test('a validly signed token with no usable expiry is refused, not eternal', asy
   expect(await verify(await mintWith(SECRET, { s: SBX, p: PORT, g: 0, x: inAnHour() }), SBX, PORT)).toBe(true);
   expect(await verify(await mintWith(SECRET, { s: SBX, p: PORT, g: 0, x: Math.floor(Date.now() / 1000) - 1 }), SBX, PORT)).toBe(false);
 });
+
+// Revocation is an exact-string match, so one token must have exactly one
+// spelling: atob() alone accepted padding, whitespace, `+`/`/` and non-zero
+// spare bits, and a revoked token came back re-spelled.
+test('a re-spelled token is refused: one token, one spelling', async () => {
+  const tok = await mint(SBX, PORT);
+  expect(await verify(tok, SBX, PORT)).toBe(true);
+  const [p, s] = tok.split('.') as [string, string];
+  const flipLowBit = (v: string) => {
+    const A = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_';
+    const i = A.indexOf(v[v.length - 1]!);
+    return v.slice(0, -1) + A[i ^ 1];
+  };
+  const variants = [
+    `${p}.${s} `, `${p}.${s}=`, `${p}=.${s}`, `${p}.${s.slice(0, 4)} ${s.slice(4)}`,
+    `${p}.${s.replace(/-/g, '+').replace(/_/g, '/')}`,
+  ];
+  // The 32-byte HMAC is 43 chars: its last one has 2 spare bits.
+  if (s.length % 4 !== 0) variants.push(`${p}.${flipLowBit(s)}`);
+  for (const v of variants) {
+    if (v === tok) continue;
+    expect(await verify(v, SBX, PORT)).toBe(false);
+  }
+});

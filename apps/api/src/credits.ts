@@ -37,6 +37,7 @@ import { sql } from 'drizzle-orm';
 import { ulid } from 'ulid';
 import { createHash } from 'node:crypto';
 import { cfgNumber, K } from './config';
+import { isDisposableEmail } from './promoAbuse';
 
 // 'dispute' and 'admin_adjustment' are new. Both are debits in practice but the
 // type is what the customer's ledger and any accounting export will show, so it
@@ -403,6 +404,14 @@ export async function grantTrialCredits(orgId: string, email?: string | null): P
   try {
     const usd = cfgNumber(K.TRIAL_CREDIT_USD);
     if (!(usd > 0)) return;
+    // A disposable mailbox verifies as easily as a real one and is free to
+    // mint by the thousand, each a fresh trial. The promo path already refuses
+    // them (promotions.ts); the trial does too. The account itself is not
+    // touched: it signs in, verifies and can buy credit like any other.
+    if (email && isDisposableEmail(email)) {
+      console.log(`[credits] trial skipped org=${orgId}: disposable mailbox domain`);
+      return;
+    }
     // Through dbGlobal: credit_ledger is a GLOBAL table (db/ownership.ts), and
     // every control plane serves /api/auth/*. On us-east `db` is the regional
     // database, whose replicated credit_ledger the app cannot write, so a
