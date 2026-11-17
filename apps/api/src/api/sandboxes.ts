@@ -183,6 +183,7 @@ import {
 } from './network';
 import type { AuthCtx } from '../auth';
 import { claimAndEnqueueSandboxStop } from '../sandboxStopAdmission';
+import { forgetPreviewRoute } from '../previewRouteCache';
 import { claimAndEnqueueSandboxArchive, ROOT_VOLUME_ARCHIVED } from '../sandboxArchiveAdmission';
 import { COLD_FALLBACK_KEY } from '../restoreColdFallback';
 import { specSteps, templateCmd } from './templateSpecSteps';
@@ -2987,6 +2988,9 @@ export function invalidateSbx(id: string): void {
   const heldEnv = envCache.get(id);
   if (heldEnv) heldEnv.expires = 0;
   sbxFence.invalidate(id);
+  // The preview proxy's route (state, guest address) too: a request right after
+  // a lifecycle write must not be signed with the state from before it.
+  forgetPreviewRoute(id);
 }
 
 // The path AS THE GATE TABLE SPELLS IT: `/<id>/<rest>`, independent of where

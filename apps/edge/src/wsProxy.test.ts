@@ -37,11 +37,16 @@ test('edge server prepares the guest leg before it upgrades the client — tcp t
   const upgrades = [...source.matchAll(/srv\.upgrade\(req, \{/g)].map((m) => m.index!);
   expect(upgrades.length).toBe(2);
   const tcp = source.indexOf('await prepareTcpTunnel');
-  const ws = source.indexOf('await prepareWsProxy');
+  const ws = source.indexOf('prepareWsProxy({');
   expect(tcp).toBeGreaterThan(-1);
   expect(tcp).toBeLessThan(upgrades[0]!);
   expect(ws).toBeGreaterThan(upgrades[0]!);
   expect(ws).toBeLessThan(upgrades[1]!);
+  // Every WebSocket guest leg is awaited before that upgrade, including the
+  // one re-dialled after a stale route (staleRoute.ts).
+  const branch = source.slice(upgrades[0]!, upgrades[1]!);
+  expect(branch.match(/prepared = await prepareTo\(/g)?.length).toBe(2);
+  expect(branch).toContain('prepared = out.value;');
 });
 
 test('frames sent before the upstream is open are delivered in order once it opens, and echoes come back to the client', async () => {
