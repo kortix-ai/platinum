@@ -1452,6 +1452,91 @@ def _many_writers(ctx, v, tpl, n):
     raise_bad(bad)
 
 
+@check("volume.deep.exclusive_template_one_writer", "volume", cost="heavy")
+def exclusive_template_one_writer(ctx):
+    """A sandbox that boots from its template mounts a volume exclusively (docs/volumes.md,
+    Exclusive mounts). While it exists, a second create on the volume answers 409 volume_in_use
+    naming it (holder_deleted false, no retry_after), and a memory snapshot of it answers 409
+    exclusive_volume. Once it is deleted, the next create is told to retry (volume_in_use with
+    holder_deleted true and retry_after, or volume_flushing) until the volume is released, and
+    then mounts it exclusively: never two writers at once. Skipped where the org's
+    exclusive-mount gate is off (the create answers 404 not_found)."""
+    _tid, tpl = shared_template(ctx)
+    with _VOL:
+        vols = Vols(ctx)
+        try:
+            v, _ = vols.make("excl")
+            _exclusive_template(ctx, v, tpl)
+        finally:
+            vols.cleanup()
+
+
+def _exclusive_template(ctx, v, tpl):
+    bad = []
+    spec = {"/workspace": {"volume": v, "exclusive": True, "share": "private"}}
+    ctx.reserve()
+    code, a, _ = ctx.req("POST", "/v1/sandboxes", ctx.create_body(template=tpl, volumes=spec), timeout=180, retry_503=False)
+    if code == 404 and isinstance(a, dict) and a.get("code") == "not_found":
+        raise Skip(f"exclusive mounts are not enabled for this org on {ctx.t.name}")
+    if code not in (200, 201, 202) or not isinstance(a, dict) or not a.get("id"):
+        raise Fail(f"create A with an exclusive mount -> {code}: {str(a)[:200]}")
+    aid = a["id"]
+    ctx.adopt(aid)
+    ctx.wait_state(aid, {"running"}, timeout=180)
+    ma = mount_of(ctx, aid, "/workspace")
+    if not ma or ma.get("exclusive") is not True:
+        bad.append(f"A's /workspace mount is not exclusive: {str(ma)[:160]}")
+    else:
+        wait_mounted(ctx, aid, ma["id"])
+
+    ctx.reserve()
+    made = []
+
+    def create_b():
+        code, b, _ = ctx.req("POST", "/v1/sandboxes", ctx.create_body(template=tpl, volumes=spec, wait=False),
+                             timeout=180, retry_503=False)
+        b = b if isinstance(b, dict) else {}
+        if code in (200, 201, 202) and b.get("id"):
+            made.append(b["id"])
+            ctx.adopt(b["id"])
+        return code, b
+
+    code, b = create_b()
+    if made:
+        raise Fail(f"B was created on the volume A holds exclusively: {made[0]}")
+    err_ok(bad, "create B while A holds the volume", code, b, {409}, {"volume_in_use"})
+    if code == 409 and (b.get("sandbox_id") != aid or b.get("holder_deleted") is not False or "retry_after" in b):
+        bad.append(f"B's refusal while A lives: sandbox_id {b.get('sandbox_id')}, holder_deleted {b.get('holder_deleted')}, "
+                   f"retry_after {b.get('retry_after')}")
+    code, s, _ = ctx.req("POST", f"/v1/sandboxes/{aid}/snapshot", {}, retry_503=False)
+    err_ok(bad, "memory snapshot of A", code, s, {409}, {"exclusive_volume"})
+
+    status = ctx.delete(aid)
+    if status not in (200, 202, 204, 404):
+        raise Fail(f"delete A -> {status}")
+    end = time.time() + 240
+    refusals = []
+    while time.time() < end and not made:
+        code, b = create_b()
+        if made:
+            break
+        retryable = code == 409 and bool(b.get("retry_after")) and (
+            (b.get("code") == "volume_in_use" and b.get("holder_deleted") is True) or b.get("code") == "volume_flushing")
+        if not retryable:
+            bad.append(f"create B after A's delete -> {code} {str(b)[:160]} (wanted 201, or a 409 with retry_after)")
+            break
+        refusals.append(b.get("code"))
+        time.sleep(min(float(b.get("retry_after") or 5), 10))
+    if not made:
+        bad.append(f"B was never created after A's delete ({len(refusals)} refusals: {sorted(set(refusals))})")
+    else:
+        ctx.wait_state(made[0], {"running"}, timeout=180)
+        mb = mount_of(ctx, made[0], "/workspace")
+        if not mb or mb.get("exclusive") is not True:
+            bad.append(f"B's /workspace mount is not exclusive: {str(mb)[:160]}")
+    raise_bad(bad, "exclusive mount on a template sandbox: ")
+
+
 @check("volume.deep.root_volume_goes_with_its_sandbox", "volume", kind="correctness", cost="heavy")
 def root_volume_goes_with_its_sandbox(ctx):
     """A sandbox whose root disk is a volume is deleted: its root volume reads back while the box

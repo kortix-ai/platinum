@@ -194,6 +194,8 @@ function mountAuthorityOf(hostId: string, row: Awaited<ReturnType<typeof mountAu
   const owner = row.m.hostId === hostId;
   // A root disk or an exclusive mount has no departing writer: the host the
   // sandbox left is fenced (commits.ts assertRootWriter), never let through.
+  // Its own host keeps authority once the row has ended, so that a save it
+  // still holds reaches submitCommit, which never merges it (endedSoleWriter).
   const leftHost = !owner && row.m.mountPath !== '/' && !row.m.exclusive && !!row.sbx && row.prevHost === hostId && row.sbxHost !== hostId;
   return owner || leftHost ? { kind: 'mount', mount: row.m, sandboxDeleted: !row.sbx || !!row.deletedAt } : null;
 }

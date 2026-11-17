@@ -1982,6 +1982,22 @@ async function startRootVolumeSandbox(c: any, auth: AuthCtx, sbx: typeof sandbox
 }
 
 /**
+ * A /start or /resume of a sandbox without a root volume that mounts one
+ * exclusively: rootVolume.ts awaitExclusiveResume's refusal, or null when it
+ * may resume (or mounts none). It waits while the last session still holds a
+ * mount, as a root-volume start does.
+ */
+async function exclusiveResumeRefusal(id: string, hostId: string | null): Promise<VolConflict | null> {
+  try {
+    await (await import('../vol/rootVolume')).awaitExclusiveResume(id, hostId);
+    return null;
+  } catch (e) {
+    if (e instanceof VolConflict) return e;
+    throw e;
+  }
+}
+
+/**
  * What a fork/clone of a root-volume sandbox may set on the copy. Each one is
  * validated by the create it goes through, exactly as on POST /v1/sandboxes.
  * `volumes` replaces the carried mounts (`{}` = none), `metadata` is merged
@@ -3801,10 +3817,10 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
         // the copy is the same box (forkRootVolumeSandbox).
         const fresh = mountSpecs.some((m) => m.exclusive && !grants.includes(m.volume));
         if (fresh && !exclusiveMountsEnabled(auth.orgId)) return err(c, 404, 'not_found', 'exclusive mounts are not enabled for this organization');
-        // Only a sandbox that boots from a volume: it never takes a memory
-        // image, so every boot opens the mount fresh at the head its last
-        // session left (docs/internal/ptxp-v2.md, the work volume).
-        if (!raw.root_volume) return err(c, 400, 'bad_request', 'an exclusive mount needs root_volume: only a sandbox that boots from a volume can mount one');
+        // A sandbox that boots from its template may mount one too. Its
+        // memory resumes pair only with the head its last stop saved, and no
+        // other memory image is ever paired with it (rootVolume.ts
+        // exclusiveBootRefusal, the routes' exclusiveMountRefusal).
       }
       const graded = mountSpecs.filter((m) => !grants.includes(m.volume));
       if (!mountScopeAllowed(auth, graded)) {
@@ -8244,6 +8260,10 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     if (sbx && await (await import('../vol/rootVolume')).isRootSandbox(sbx.id)) {
       return err(c, 409, 'root_volume', 'restore-from-backup is not available for a sandbox whose root disk is a volume: start it instead; it boots the last saved state of its root disk on any host');
     }
+    if (sbx && await (await import('../vol/rootVolume')).liveExclusiveMount(sbx.id)) {
+      const e = (await import('../vol/rootVolume')).exclusiveMountRefusal('restore-from-backup', 'a backup holds the volume as it was then; delete the sandbox and create a new one on the volume');
+      return err(c, e.status, e.code, e.message, e.extra);
+    }
     // Prepaid-credit gate — restoring from backup boots new billable compute
     // (sixth spawn path; audit found it ungated). Same shape as /start/resume:
     // gate on the SANDBOX's org, no caller-role exemption.
@@ -8502,6 +8522,10 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     if (!sbx || sbx.deletedAt) return err(c, 404, 'sandbox_not_found', 'sandbox not found');
     if (sbx && await (await import('../vol/rootVolume')).isRootSandbox(sbx.id)) {
       return err(c, 409, 'root_volume', 'migrate is not available for a sandbox whose root disk is a volume: stop it and start it with ?host=<target>; a start boots its root disk on any host');
+    }
+    if (sbx && await (await import('../vol/rootVolume')).liveExclusiveMount(sbx.id)) {
+      const e = (await import('../vol/rootVolume')).exclusiveMountRefusal('migrate', 'the old host would keep a writer of the volume while the new one starts; stop the sandbox first, and its start re-places it when its host cannot take it');
+      return err(c, e.status, e.code, e.message, e.extra);
     }
     try {
       const r = await migrateSandbox(id, { targetHostId: body.target_host_id, keepStopped: body.keep_stopped });
@@ -8905,6 +8929,15 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     if (rootSandbox) {
       handOffStartClaim(c); // startRootVolumeSandbox owns the claim from here
       return startRootVolumeSandbox(c, auth, sbx, { minSecretPolicyV, volNeeds, waitSince, route: 'start' });
+    }
+    // A volume mounted exclusively: wait for the last session to let go of
+    // it, or refuse, before anything is reserved, as a root-volume start does.
+    if (volNeeds.minVolV > 0) {
+      const refused = await exclusiveResumeRefusal(id, sbx.hostId);
+      if (refused) {
+        await dropStartClaim(id, claim, claim.state === 'unarchiving' ? 'archived' : 'stopped');
+        return err(c, refused.status, refused.code, refused.message, refused.extra);
+      }
     }
 
     // If the sandbox's bytes live in S3 and no live LOCAL snapshot is trustworthy,
@@ -9632,6 +9665,9 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       await releaseCapacity(fresh!.hostId!, fresh!.cpu, fresh!.ramMb, fresh!.diskGb, fresh!.gpus ?? 0).catch(() => {});
       await dropStartClaim(id, claim).catch(() => false);
       console.warn(`[start] ${id}: failed to enqueue start on ${fresh!.hostId}: ${e?.message ?? e}`);
+      // The boot's own refusal (an exclusive mount still held, mounts.ts
+      // volMountsForCommand): said as it is, not as a failed enqueue.
+      if (e instanceof VolConflict) return err(c, e.status, e.code, e.message, { ...e.extra, state: 'stopped' });
       return c.json({ error: 'failed to queue sandbox start; retry later', code: 'start_enqueue_failed', state: 'stopped' }, 503);
     }
     return finishStart(fresh!.hostId!);
@@ -10008,6 +10044,10 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     if (sbx && await (await import('../vol/rootVolume')).isRootSandbox(sbx.id)) {
       return err(c, 409, 'root_volume', 'a memory snapshot is not available for a sandbox whose root disk is a volume: fork it (POST /fork) or fork its root volume');
     }
+    if (sbx && await (await import('../vol/rootVolume')).liveExclusiveMount(sbx.id)) {
+      const e = (await import('../vol/rootVolume')).exclusiveMountRefusal('a memory snapshot', 'its restore would bring back the volume as it was then; fork or tag the volume instead');
+      return err(c, e.status, e.code, e.message, e.extra);
+    }
     if (sbx.state !== 'running') return c.json({ error: 'sandbox not running', code: 'sandbox_not_running', state: sbx.state }, 409);
 
     const snapId = `snap_${ulid()}`;
@@ -10169,6 +10209,10 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     if (sbx && await (await import('../vol/rootVolume')).isRootSandbox(sbx.id)) {
       return err(c, 409, 'root_volume', 'restore from a memory snapshot is not available for a sandbox whose root disk is a volume: restore its root volume to an earlier commit (POST /v1/volumes/:v/restore) while it is stopped');
     }
+    if (sbx && await (await import('../vol/rootVolume')).liveExclusiveMount(sbx.id)) {
+      const e = (await import('../vol/rootVolume')).exclusiveMountRefusal('restore from a memory snapshot', 'the snapshot holds the volume as it was then; delete the sandbox and create a new one on the volume');
+      return err(c, e.status, e.code, e.message, e.extra);
+    }
     // Prepaid-credit gate — /restore boots the VM from a snapshot even when
     // stopped (seventh spawn path; audit found it ungated — a broke org could
     // restart what the reaper stopped). Same shape as /start/resume: gate on
@@ -10308,6 +10352,11 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     // A memory clone cannot carry block volumes (vol/mounts.ts explains why).
     // Checked first, as fork does: the refusal holds whatever snapshot exists.
     const blocking = await mountsBlockingMemoryClone(id);
+    if (blocking.some((m) => m.exclusive)) {
+      // One that cannot be detached either: it is the volume's one writer.
+      const e = (await import('../vol/rootVolume')).exclusiveMountRefusal('a clone', 'a copy would be a second writer of the volume; fork the volume (POST /v1/volumes/:v/fork) and mount the copy in a new sandbox', { mounts: blocking });
+      return err(c, e.status, e.code, e.message, e.extra);
+    }
     if (blocking.length) {
       return err(c, 409, 'volume_busy', 'a sandbox with mounted volumes cannot be cloned from memory; detach its volumes first', { mounts: blocking });
     }
@@ -10453,6 +10502,10 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     // A memory clone cannot carry block volumes (vol/mounts.ts explains why).
     // Checked before the snapshot so a refusal costs nothing.
     const blockingFork = await mountsBlockingMemoryClone(id);
+    if (blockingFork.some((m) => m.exclusive)) {
+      const e = (await import('../vol/rootVolume')).exclusiveMountRefusal('a fork', 'a copy would be a second writer of the volume; fork the volume (POST /v1/volumes/:v/fork) and mount the copy in a new sandbox', { mounts: blockingFork });
+      return err(c, e.status, e.code, e.message, e.extra);
+    }
     if (blockingFork.length) {
       return err(c, 409, 'volume_busy', 'a sandbox with mounted volumes cannot be forked from memory; detach its volumes first', { mounts: blockingFork });
     }
@@ -10844,6 +10897,14 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     const volNeeds = await sandboxMountPlacement(id);
     if (await (await import('../vol/rootVolume')).isRootSandbox(id)) {
       return startRootVolumeSandbox(c, auth, sbx, { minSecretPolicyV, volNeeds, waitSince, route: 'resume' });
+    }
+    // A volume mounted exclusively: as on /start.
+    if (volNeeds.minVolV > 0) {
+      const refused = await exclusiveResumeRefusal(id, sbx.hostId);
+      if (refused) {
+        await dropStartClaim(id, claim, claim.state === 'unarchiving' ? 'archived' : 'stopped');
+        return err(c, refused.status, refused.code, refused.message, refused.extra);
+      }
     }
     if (sbx.state === 'archived') {
       // Same cross-host logic as /start above — re-pick a host via the

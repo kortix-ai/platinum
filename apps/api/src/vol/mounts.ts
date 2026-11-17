@@ -625,12 +625,44 @@ export async function assertMountableBeside(
   vol: { id: string; name: string }, exclusive: boolean, ex: Tx = db, opts: { refuseRootUse?: boolean } = {},
 ): Promise<void> {
   const live = await ex.execute(sql`
-    SELECT exclusive, sandbox_id, mount_path FROM volume_mounts WHERE volume_id = ${vol.id} AND unmounted_at IS NULL
-  `) as Array<{ exclusive: boolean; sandbox_id: string; mount_path: string }>;
+    SELECT m.exclusive, m.sandbox_id, m.mount_path, ${exclusiveHolderDeletedSql('m')}::boolean AS sandbox_deleted
+      FROM volume_mounts m WHERE m.volume_id = ${vol.id} AND m.unmounted_at IS NULL
+  `) as LiveHolder[];
   await assertMountableFromLive(vol, exclusive, live, ex, opts);
 }
 
-type LiveHolder = { exclusive: boolean; sandbox_id: string; mount_path: string };
+/** `sandbox_deleted`: the mount's sandbox is gone or deleted (its row ends with the delete's close). */
+type LiveHolder = { exclusive: boolean; sandbox_id: string; mount_path: string; sandbox_deleted?: boolean };
+
+/**
+ * SQL, a boolean: the volume_mounts row aliased `m` is exclusive and its
+ * sandbox is gone or deleted. SQL text only (no bind parameter), parenthesised
+ * so a caller's `::boolean` cast covers all of it.
+ */
+const exclusiveHolderDeletedSql = (m: 'm' | 'lm') => sql.raw(
+  `(${m}.exclusive AND NOT EXISTS (SELECT 1 FROM sandboxes hs WHERE hs.id = ${m}.sandbox_id AND hs.deleted_at IS NULL))`);
+
+/** How long a create told that a deleted sandbox still holds the volume exclusively waits before it asks again. */
+export const EXCLUSIVE_RELEASE_RETRY_S = 10;
+
+/**
+ * The refusal of a mount next to an exclusive mount. A deleted sandbox's is
+ * on its way out: its row ends when its host reports the close (the final
+ * save landed or is kept for its host to drain), or, with that host silent,
+ * 10 minutes after the delete (gc.ts reapDeletedSandboxMounts; up to an hour
+ * while the delete command itself is still queued). The caller is told to
+ * retry. A live sandbox's holds until it is deleted.
+ */
+function exclusiveHolderRefusal(vol: { name: string }, holder: LiveHolder): VolConflict {
+  if (holder.sandbox_deleted) {
+    return new VolConflict(409, 'volume_in_use',
+      `volume ${vol.name} is still mounted exclusively by sandbox ${holder.sandbox_id}, which was deleted; it is released once that sandbox's host has closed it (its last save lands first), or 10 minutes after the delete if the host is gone; retry shortly`,
+      { sandbox_id: holder.sandbox_id, holder_deleted: true, retry_after: EXCLUSIVE_RELEASE_RETRY_S });
+  }
+  return new VolConflict(409, 'volume_in_use',
+    `volume ${vol.name} is mounted exclusively by sandbox ${holder.sandbox_id}; it has one writer. Delete that sandbox to release it`,
+    { sandbox_id: holder.sandbox_id, holder_deleted: false });
+}
 
 // Shared by the ordinary read and the no-wait preparation snapshot. The
 // transaction still rechecks this under its single-writer locks.
@@ -644,9 +676,7 @@ async function assertMountableFromLive(
     throw new VolConflict(409, 'root_volume_in_use', `volume ${vol.name} is the root disk of a sandbox; it cannot be mounted elsewhere`);
   }
   const holder = live.find((r) => r.exclusive === true);
-  if (holder) {
-    throw new VolConflict(409, 'volume_in_use', `volume ${vol.name} is mounted exclusively by sandbox ${holder.sandbox_id}; it has one writer`, { sandbox_id: holder.sandbox_id });
-  }
+  if (holder) throw exclusiveHolderRefusal(vol, holder);
   if (!exclusive) return;
   if (live.length) {
     throw new VolConflict(409, 'volume_in_use', `volume ${vol.name} is mounted by ${live.length} other mount(s); an exclusive mount must be its only mount`, { mounts: live.length });
@@ -1334,7 +1364,8 @@ async function departingAndVolume(orgId: string, volumeId: string, subdir: strin
     head$: getTableColumns(volumeCommits),
     subimage$: getTableColumns(volumeSubimages),
     live$: sql<LiveHolder[]>`(SELECT COALESCE(jsonb_agg(jsonb_build_object(
-      'exclusive', lm.exclusive, 'sandbox_id', lm.sandbox_id, 'mount_path', lm.mount_path)), '[]'::jsonb)
+      'exclusive', lm.exclusive, 'sandbox_id', lm.sandbox_id, 'mount_path', lm.mount_path,
+      'sandbox_deleted', ${exclusiveHolderDeletedSql('lm')}::boolean)), '[]'::jsonb)
       FROM volume_mounts lm WHERE lm.volume_id = ${volumes.id} AND lm.unmounted_at IS NULL)`,
   }).from(volumes)
     .leftJoin(volumeCommits, eq(volumeCommits.id, volumes.headCommitId))
@@ -2281,6 +2312,23 @@ export async function volMountsForCommand(ex: Tx, sandboxId: string, hostId: str
       .map((r) => ({ id: r.id, state: r.state, resetRetry: r.state !== 'pending' && r.state !== 'failed' }));
     if (writes.length) deferHeldStart({ sandboxId, hostId, at: new Date(), rows: writes });
     return { volMounts: [], hasRw };
+  }
+  // A sandbox that boots from a volume: its start is a cold boot the root
+  // disk's re-point already fenced (rootVolume.ts repointRootMount). Any
+  // other sandbox's exclusive mount is judged here, under the rows' locks,
+  // before anything below may return without it: a memory image from another
+  // time is refused whatever the host's version (rootVolume.ts
+  // exclusiveBootRefusal).
+  const rootBoot = rows.some((r) => r.mountPath === '/');
+  const { exclusiveBootRefusal } = rows.some((r) => r.exclusive) ? await import('./rootVolume') : { exclusiveBootRefusal: null as never };
+  // A cold boot's own pending row (a fresh create, or a failed first boot's
+  // retry elsewhere: re-pointed at head below, its old generation fenced) is
+  // not asked.
+  const isTemplateExclusive = (r: MountRow) => r.exclusive && !rootBoot && !(op === 'sandbox.create' && r.state === 'pending');
+  for (const r of rows) {
+    if (!isTemplateExclusive(r)) continue;
+    const refusal = exclusiveBootRefusal(r, modes.get(r.volumeId)?.headCommitId, op, hostId);
+    if (refusal) throw refusal;
   }
   // A host from before VOL_V_RESTORE_MOUNTS ignores a restore's mounts:
   // re-pointed here, the rows would wait for a boot that never opens them.
