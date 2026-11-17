@@ -17,7 +17,7 @@ import { Hono } from 'hono';
 import { dbTest, intPg, DB_READY } from './test/integration';
 import { cleanupOrg, makeCreditAccount, makeHost, makeOrg, makeSandbox, makeTemplate } from './test/factories';
 import { sandboxesRoute } from './api/sandboxes';
-import { autoGrowDisks, settleDiskGrow, GROW_LATER } from './diskGrow';
+import { autoGrowDisks, settleDiskGrow, GROW_LATER, GROW_NOT_LANDED, liveGrowRefusal } from './diskGrow';
 import { cfgJson, K, loadConfig, rootDiskCapGb, setConfig } from './config';
 import { volMountsForCommand } from './vol/mounts';
 import { db } from './db/client';
@@ -303,4 +303,76 @@ dbTest('64 GB of RAM only for a root-volume box (its stop saves no memory image)
   expect(ok.status, JSON.stringify(ok.body)).toBe(200);
   expect(ok.body).toMatchObject({ cpu: 16, ram_mb: 65536, applies_at: 'next_start' });
   await setOrgOverride(ORG, { tier: 'enterprise', rootVolume: true });
+});
+
+// Prod 2026-11-13, sbx_01M75RS2JJEA60MJQJJ2EXPK2S (a PTXP machine at 96%): three autogrow sends were
+// all answered {"deferred":"busy"} (its root volume's commit was still merging), the host never tried,
+// and the reconciler counted each as a try that "did not land": the box was marked unsupported and
+// could never grow again, by hand or by itself.
+dbTest('a grow the host deferred spends no try: the reconciler sends it again until it lands', async () => {
+  const id = await freshBox();
+  await pg`UPDATE sandboxes SET metadata = jsonb_set(metadata, '{vmDisk}', ${pg.json({ usedPct: 96, totalBytes: 78 * GIB, availBytes: 3 * GIB })}) WHERE id = ${id}`;
+  let answered = answerNextGrow(id, null, { deferred: 'busy' });
+  await autoGrowDisks();
+  await answered;
+  let s = await row(id);
+  expect(s.disk_gb).toBeGreaterThan(80);
+  const target = s.disk_gb;
+  for (let i = 0; i < 4; i++) { // more deferrals than GROW_MAX_TRIES
+    await pg`UPDATE sandboxes SET metadata = jsonb_set(metadata, '{diskGrow,at}', '"2000-01-01T00:00:00Z"') WHERE id = ${id}`;
+    answered = answerNextGrow(id, null, { deferred: 'busy' });
+    await autoGrowDisks();
+    await answered;
+  }
+  s = await row(id);
+  expect(s.disk_gb).toBe(target);                                 // not undone
+  expect(s.metadata.diskGrow.unsupported).toBeUndefined();
+  expect(s.metadata.diskGrow).toMatchObject({ tries: 0, deferred: 5 });
+  // The VM is free on the next send: the grow lands.
+  await pg`UPDATE sandboxes SET metadata = jsonb_set(metadata, '{diskGrow,at}', '"2000-01-01T00:00:00Z"') WHERE id = ${id}`;
+  answered = answerNextGrow(id, null, { diskGb: target, fsBytes: target * GIB, root: true });
+  await autoGrowDisks();
+  await answered;
+  expect((await growCmds(id)).length).toBe(6);
+  s = await row(id);
+  expect(s.disk_gb).toBe(target);
+  expect(s.metadata.diskGrow.unsupported).toBeUndefined();
+});
+
+dbTest('past GROW_MAX_DEFERRALS a deferral counts as a try again', async () => {
+  const id = await freshBox();
+  await pg`UPDATE sandboxes SET disk_gb = 120, metadata = metadata || ${pg.json({ diskGrow: { from: 80, to: 120, by: 'auto', at: '2000-01-01T00:00:00Z', tries: 2, deferred: 36 } })} WHERE id = ${id}`;
+  const [c] = await pg`INSERT INTO host_commands (id, host_id, sandbox_id, op, payload, status)
+                         VALUES (${'cmd_' + id.slice(4)}, ${HOST}, ${id}, 'sandbox.grow_disk', ${pg.json({ sandboxId: id, diskGb: 120 })}, 'done') RETURNING host_id, sandbox_id, payload` as any[];
+  await settleDiskGrow({ hostId: c.host_id, sandboxId: c.sandbox_id, payload: c.payload }, 'done', undefined, { deferred: 'busy' });
+  const s = await row(id);
+  expect(s.metadata.diskGrow).toMatchObject({ tries: 2, deferred: 36 }); // no refund
+});
+
+// The boxes already marked by deferrals heal without a hand write: the mark is no refusal for /resize,
+// and the reconciler grows a full box again a day after it.
+dbTest('a box marked "did not land" may grow again: /resize at once, autogrow a day later', async () => {
+  const mark = { from: 80, to: 120, by: 'auto', at: new Date(Date.now() - 2 * 3600_000).toISOString(), tries: 3, unsupported: `${GROW_NOT_LANDED} after 3 tries` };
+  expect(liveGrowRefusal({ diskGrow: mark })).toBeNull();
+  expect(liveGrowRefusal({ diskGrow: { ...mark, unsupported: "the guest's agent cannot grow ext4" } })).toBe("the guest's agent cannot grow ext4");
+
+  const manual = await freshBox();
+  await pg`UPDATE sandboxes SET metadata = metadata || ${pg.json({ diskGrow: mark })} WHERE id = ${manual}`;
+  const answered = answerNextGrow(manual, null, { diskGb: 100, fsBytes: 100 * GIB, root: true });
+  const r = await resize(manual, { disk_gb: 100 });
+  await answered;
+  expect(r.status, JSON.stringify(r.body)).toBe(200);
+  expect((await row(manual)).metadata.diskGrow.unsupported).toBeUndefined();
+
+  const auto = await freshBox();
+  await pg`UPDATE sandboxes SET metadata = metadata || ${pg.json({ diskGrow: mark, vmDisk: { usedPct: 96, totalBytes: 78 * GIB, availBytes: 3 * GIB } })} WHERE id = ${auto}`;
+  await autoGrowDisks();
+  expect((await growCmds(auto)).length).toBe(0);                    // two hours after the mark: not yet
+  await pg`UPDATE sandboxes SET metadata = jsonb_set(metadata, '{diskGrow,at}', ${JSON.stringify(new Date(Date.now() - 25 * 3600_000).toISOString())}::jsonb) WHERE id = ${auto}`;
+  await autoGrowDisks();
+  const cmds = await growCmds(auto);
+  expect(cmds.length).toBe(1);
+  const s = await row(auto);
+  expect(s.disk_gb).toBeGreaterThan(80);
+  expect(s.metadata.diskGrow.unsupported).toBeUndefined();
 });

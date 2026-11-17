@@ -6,15 +6,19 @@ import { ensureVsockCaFile } from './vsockCa';
 import { assertSupportedBunRuntime } from './bunRuntime';
 import { bodyBudgetStats } from './bodyBudget';
 import { proxyAdmissionStats } from './proxyAdmission';
+import { releaseSocketHold, sandboxHoldStats, SANDBOX_HOLD_KINDS, upgradeUnderHold } from './sandboxHolds';
 import { bindServerRequest, responseStreamDiagnostics, suspendServerIdleTimeout } from './responseStream';
 import { canonicalSandboxRequest } from './sandboxIdPath';
 import { Hono } from 'hono';
 import type { Server } from 'bun';
 import { authBodyLimit } from './auth/bodyLimit';
-import { isPreviewCsrf } from './auth/previewCsrf';
+import { jsonBodyCap } from './jsonBodyCap';
+import { isAdminCrossSiteRead, isPreviewCsrf, isPreviewTerminalHijack } from './auth/previewCsrf';
+import { PLANTED_SESSION_HEADER, logPlantedSessionCookies, plantedSessionCookies, plantedSessionExpiry, type PlantedSessionCookies } from './auth/plantedSessionCookie';
 import { db, dbControl, sql, preflightDB, sqlControl } from './db/client';
 import { applyWarmCap, seedWarmFromSnapshot, warmSnapshotPath, writeWarmSnapshot, WARM_SNAPSHOT_EVERY_MS } from './db/warmOnOpen';
 import { egressMetricsLines, startEgressReporter } from './db/egressMeter';
+import { conflictCopyMetricsLines } from './vol/commits';
 import { bootstrapTokenRegion, denyUnlessBootstrapped, readBootstrapToken } from './hostBootstrapAuth';
 import { installRegionBlock } from './installRegion';
 import { generateOpenApi } from './openapi/generate';
@@ -26,13 +30,13 @@ import { installPeerWake } from './peerWake';
 import { hostConfinementDenial } from './hostConfinement';
 import { cacheConfinementDenial } from './cacheConfinement';
 import { preAuthGate, rateLimitCounters } from './rateLimit';
-import { verifyEmailSendGate } from './verifyEmailGate';
+import { signInAttemptGate, verifyEmailSendGate } from './verifyEmailGate';
 import { AuthOverloadedError, authSemaphoreCounters, withAuthSlot } from './authSemaphore';
 import { spawnAdmissionCounters } from './spawnAdmission';
 import { brakeShed, shedRetryAfterSeconds, spreadRetryAfterSeconds, shedBrakeCounters } from './sheddingBrake';
 import { memoryShedEngaged, isShedableWrite, countMemoryShed, memoryAdmissionCounters } from './memoryAdmission';
 import { orgMutationCounters } from './orgMutationLimit';
-import { orgWriteDecision, orgProcIoCounters } from './writeLimit';
+import { orgWriteDecision, orgProcIoCounters, orgExposeDenied } from './writeLimit';
 import { dashboardCors } from './dashboardOrigins';
 import { auth as betterAuth, reconcileAdminEmails } from './auth/index';
 import {
@@ -60,11 +64,12 @@ import { hostsRoute } from './api/hosts';
 import { templatesRoute } from './api/templates';
 import { adminRoute, startAdminWarmers } from './api/admin';
 import { promotionsAdminRoute } from './api/promotionsAdmin';
+import { cardLinksAdminRoute, cardLinksPublicRoute } from './api/cardLinksAdmin';
 import { tierAdminRoute } from './api/tierAdmin';
 import { PTXP_ADMIN_PATH, ptxpAdminRoute } from './api/ptxpAdmin';
 import { PTXP_LINK_PATH, ptxpAgentLinkCheck, ptxpAgentLinkRoute } from './api/ptxpAgentLink';
 import { paymentsAdminRoute } from './api/paymentsAdmin';
-import { makeAdminGate, adminAllowlistEnabled } from './adminGate';
+import { makeAdminGate, adminAllowlistEnabled, adminIpAllowed, adminIpAllowedFor, adminIpGate } from './adminGate';
 import { providersRoute } from './api/providers';
 import { secretsRoute } from './api/secrets';
 import { inferenceRoute, refreshBoxModels } from './api/inference';
@@ -72,6 +77,7 @@ import { startPromotionExpiry } from './promotionExpiry';
 import { adminInferenceRoute } from './api/adminInference';
 import { assertKeyringValid, keyringAbsent } from './orgSecrets/crypto';
 import { appsRoute, handleGitPush, handleGithubCallback } from './api/apps';
+import { browsersRoute, browsersGate } from './api/browsers';
 import { startAppDeployReaper } from './apps/rollout';
 import { daytonaCompatRoute } from './compat/daytona/router';
 import { daytonaToolboxRoute } from './compat/daytona/toolbox';
@@ -146,12 +152,14 @@ import {
 } from './sandboxProxy';
 import { edgeListenPort, edgeAuthority } from './edgePort';
 import { tlsAsk } from './tlsAsk';
+import { cachedProbe } from './probeCache';
 import { workersRoute } from './api/workers';
 import { handleWorkerStorage, WORKER_STORAGE_PATH, workerStorageServeOptions } from './api/workerStorage';
 import { startTcpIngress, stopTcpIngress } from './tcpIngress';
 import { fleetModulesBundle } from './guestKernelVersion';
 import { hostDeployKeyStage } from './hostDeployKey';
 import { scopeServe } from './db/backgroundStatements';
+import { InternalReqStats, quietInternalRequest } from './internalReqStats';
 
 type Variables = { auth: AuthCtx };
 
@@ -183,6 +191,15 @@ const app = new Hono<{ Variables: Variables }>();
 // without a trace. c.get('auth') is read AFTER next(), so the later auth
 // middleware has already populated it.
 const REQLOG_SKIP = /^\/(health|metrics|telemetry\/user-agent)$|^\/internal\/hosts\/[^/]+\/(heartbeat|commands\/poll)$/;
+// Fast, successful host and cache-node calls are summed per route, one line a
+// minute (internalReqStats.ts); a failure or a slow one keeps its own line.
+const internalReq = new InternalReqStats();
+const INTERNAL_REQ_FLUSH_S = 60;
+setInterval(() => { for (const l of internalReq.flush(INTERNAL_REQ_FLUSH_S)) console.log(l); }, INTERNAL_REQ_FLUSH_S * 1000).unref?.();
+// The answer to a request ingress found a planted session cookie on
+// (auth/plantedSessionCookie.ts) expires every copy it could have come from.
+// Outermost, so a refusal from any later middleware carries it too.
+app.use('*', plantedSessionExpiry(() => process.env.PT_COOKIE_DOMAIN || undefined));
 app.use('*', async (c: any, next: any) => {
   const started = performance.now();
   // Request arrival, for the inference hot-path phase timings (api/inference.ts).
@@ -224,7 +241,8 @@ app.use('*', async (c: any, next: any) => {
       const clean = scrub(raw);
       const path = clean.length > 120 ? clean.slice(0, 120) + '…' : clean;
       const method = scrub(String(c.req.method)).slice(0, 12);
-      console.log(`[req] ${method} ${path} ${c.res?.status ?? 0} ${ms}ms ${who}`);
+      if (quietInternalRequest(clean, c.res?.status ?? 0, ms)) internalReq.note(method, clean, ms);
+      else console.log(`[req] ${method} ${path} ${c.res?.status ?? 0} ${ms}ms ${who}`);
     }
   }
 });
@@ -785,6 +803,8 @@ install -m 0644 \\
   infra/systemd/platinum-edge-proxy.service \\
   infra/systemd/platinum-edge-proxy-alert.service \\
   infra/systemd/platinum-edge-env-sync.service \\
+  infra/systemd/platinum-edge-watchdog.service \\
+  infra/systemd/platinum-edge-watchdog.timer \\
   /etc/systemd/system/
 systemctl daemon-reload
 systemctl enable platinum-edge-proxy platinum-edge-env-sync
@@ -799,6 +819,10 @@ if ! systemctl is-active --quiet platinum-edge-proxy || ! ss -ltn | grep -qE ':$
   exit 15
 fi
 echo "[install] edge-proxy active on :${edgePort} (loopback HTTP \$(curl -sS -o /dev/null -w '%{http_code}' --connect-timeout 2 http://${edgeAuthority('127.0.0.1', edgePort)}/ || echo 000))"
+# Edge watchdog (infra/scripts/edge-watchdog.sh, #3249): restarts an edge that
+# stops answering routed requests. Armed only once the edge is up.
+systemctl enable --now platinum-edge-watchdog.timer \\
+  || echo "[install] WARN platinum-edge-watchdog.timer not enabled: a hung edge on this host will not be restarted"
 
 ` : '';
   const deployKeyStage = hostDeployKeyStage(process.env.PT_HOST_DEPLOY_PUBKEY);
@@ -1322,24 +1346,26 @@ fi
 // incident), so its cost is bounded here instead: the `select 1` is memoized for
 // 500ms. Unmemoized it takes a pool connection per hit, which makes an exempt
 // endpoint a free way to drain the pool. 500ms keeps it a live liveness signal.
-let _healthProbe: { ts: number; ok: boolean; err: string } = { ts: 0, ok: false, err: '' };
+// Single-flight too (probeCache.ts): while the probe is pending, every hit waits
+// on it rather than starting its own, which a stalled database used to invite.
 const HEALTH_TTL_MS = 500;
+const healthProbe = cachedProbe(HEALTH_TTL_MS, async (): Promise<{ ok: boolean; err: string }> => {
+  try {
+    await sql`select 1`;
+    return { ok: true, err: '' };
+  } catch (e) {
+    return { ok: false, err: String(e) };
+  }
+});
 // Caddy's on-demand TLS asks here before issuing a certificate for a preview
-// hostname (infra/caddy/install-sbx-edge.sh). Loopback-only in practice; the
-// answer is a 200/403 with nothing in it. See src/tlsAsk.ts.
+// hostname (infra/caddy/install-sbx-edge.sh). Caddy asks from loopback; the
+// answer is a 200/403 with nothing in it, and a caller from anywhere else is
+// held to a per-IP rate (429). See src/tlsAsk.ts.
 app.get('/internal/tls-ask', tlsAsk);
 
 app.get('/health', async (c) => {
-  const now = Date.now();
-  if (now - _healthProbe.ts >= HEALTH_TTL_MS) {
-    try {
-      await sql`select 1`;
-      _healthProbe = { ts: Date.now(), ok: true, err: '' };
-    } catch (e) {
-      _healthProbe = { ts: Date.now(), ok: false, err: String(e) };
-    }
-  }
-  if (!_healthProbe.ok) return c.json({ status: 'error', error: _healthProbe.err }, 500);
+  const probe = await healthProbe();
+  if (!probe.ok) return c.json({ status: 'error', error: probe.err }, 500);
   return c.json({ status: 'ok', ts: new Date().toISOString() });
 });
 
@@ -1358,36 +1384,36 @@ app.get('/health', async (c) => {
 // The probe is two reads, not a scratch write — `pg_is_in_recovery()` plus the
 // session's `transaction_read_only` tell us the same thing with no side effects
 // and no table to maintain.
-let _deepProbe: { ts: number; body: any; code: 200 | 503 } | null = null;
 const HEALTH_DEEP_TTL_MS = 2000;
-app.get('/health/deep', async (c) => {
-  if (!_deepProbe || Date.now() - _deepProbe.ts >= HEALTH_DEEP_TTL_MS) {
-    try {
-      const [r] = await sql`
-        SELECT pg_is_in_recovery() AS in_recovery,
-               current_setting('transaction_read_only') AS read_only`;
-      const inRecovery = r.in_recovery === true;
-      const readOnly = String(r.read_only) === 'on';
-      const writable = !inRecovery && !readOnly;
-      _deepProbe = {
-        ts: Date.now(),
-        code: writable ? 200 : 503,
-        body: {
-          status: writable ? 'ok' : 'degraded',
-          db: { writable, in_recovery: inRecovery, transaction_read_only: readOnly },
-          ...(writable ? {} : {
-            reason: inRecovery
-              ? 'connected node is a standby in recovery — writes will be refused'
-              : 'default_transaction_read_only is on — writes will be refused',
-          }),
-          ts: new Date().toISOString(),
-        },
-      };
-    } catch (e) {
-      _deepProbe = { ts: Date.now(), code: 503, body: { status: 'error', error: String(e) } };
-    }
+// Cached and single-flight like /health (probeCache.ts).
+const deepProbe = cachedProbe(HEALTH_DEEP_TTL_MS, async (): Promise<{ body: any; code: 200 | 503 }> => {
+  try {
+    const [r] = await sql`
+      SELECT pg_is_in_recovery() AS in_recovery,
+             current_setting('transaction_read_only') AS read_only`;
+    const inRecovery = r.in_recovery === true;
+    const readOnly = String(r.read_only) === 'on';
+    const writable = !inRecovery && !readOnly;
+    return {
+      code: writable ? 200 : 503,
+      body: {
+        status: writable ? 'ok' : 'degraded',
+        db: { writable, in_recovery: inRecovery, transaction_read_only: readOnly },
+        ...(writable ? {} : {
+          reason: inRecovery
+            ? 'connected node is a standby in recovery — writes will be refused'
+            : 'default_transaction_read_only is on — writes will be refused',
+        }),
+        ts: new Date().toISOString(),
+      },
+    };
+  } catch (e) {
+    return { code: 503, body: { status: 'error', error: String(e) } };
   }
-  return c.json(_deepProbe.body, _deepProbe.code);
+});
+app.get('/health/deep', async (c) => {
+  const probe = await deepProbe();
+  return c.json(probe.body, probe.code);
 });
 
 // Public status page — no auth. /status renders HTML (server-side, survives
@@ -1463,15 +1489,26 @@ app.get('/oauth/login', (c) => {
   if (!oauthQuery.includes('sig=')) return c.html(renderOAuthLoginHtml('', 'Invalid or expired authorization request.'), 400);
   return c.html(renderOAuthLoginHtml(oauthQuery), 200, { 'cache-control': 'no-store' });
 });
+// Both POSTs hand their form to Better Auth in-process, past the /api/auth/*
+// mount: the same 1 MiB body cap, and the same session lane, apply here.
+app.use('/oauth/*', authBodyLimit);
 app.post('/oauth/login', async (c) => {
   const form = await c.req.parseBody();
   const oauthQuery = String(form.oauth_query ?? '');
   if (!oauthQuery.includes('sig=')) return c.html(renderOAuthLoginHtml('', 'Invalid or expired authorization request.'), 400);
-  const response = await betterAuth.handler(oauthForwardRequest(c.req.raw, '/api/auth/sign-in/email', {
-    email: String(form.email ?? ''),
+  const email = String(form.email ?? '');
+  // The sign-in throttle (verifyEmailGate.ts): this path never reaches it.
+  const retryAfterS = await signInAttemptGate(email, c.req.raw.headers);
+  if (retryAfterS != null) {
+    return c.html(renderOAuthLoginHtml(oauthQuery, 'Too many sign-in attempts. Try again shortly.'), 429, {
+      'cache-control': 'no-store', 'retry-after': String(retryAfterS),
+    });
+  }
+  const response = await withAuthSlot('session', () => betterAuth.handler(oauthForwardRequest(c.req.raw, '/api/auth/sign-in/email', {
+    email,
     password: String(form.password ?? ''),
     oauth_query: oauthQuery,
-  }));
+  })));
   if (response.status >= 400) {
     return c.html(renderOAuthLoginHtml(oauthQuery, 'Email or password is incorrect.'), response.status as any, {
       'cache-control': 'no-store',
@@ -1511,10 +1548,10 @@ app.post('/oauth/consent', async (c) => {
   const form = await c.req.parseBody();
   const oauthQuery = String(form.oauth_query ?? '');
   if (!oauthQuery.includes('sig=')) return c.json({ error: 'invalid oauth query', code: 'bad_request' }, 400);
-  return betterAuth.handler(oauthForwardRequest(c.req.raw, '/api/auth/oauth2/consent', {
+  return withAuthSlot('session', () => betterAuth.handler(oauthForwardRequest(c.req.raw, '/api/auth/oauth2/consent', {
     accept: String(form.accept ?? '') === 'true',
     oauth_query: oauthQuery,
-  }));
+  })));
 });
 
 // RFC 9728 protected-resource discovery for OAuth resource JWTs and the
@@ -1609,6 +1646,9 @@ const authMiddleware = async (c: any, next: any) => {
   if (isPreviewCsrf(c.req.method, c.req.raw.headers)) {
     return c.json({ error: 'a sandbox preview cannot make changes with your session', code: 'sandbox_origin_forbidden' }, 403);
   }
+  if (isAdminCrossSiteRead(c.req.method, path, c.req.raw.headers)) {
+    return c.json({ error: 'the admin plane answers your session only from the admin panel', code: 'cross_site_forbidden' }, 403);
+  }
   const authHeader = c.req.header('authorization');
   const auth = await authenticateRequest(authHeader, c.req.header('cookie'), c.req.raw);
   if (!auth) {
@@ -1648,6 +1688,9 @@ const authMiddleware = async (c: any, next: any) => {
     console.warn(`[cache-confinement] ${cacheDenial}`);
     return c.json({ error: 'forbidden', code: 'cache_credential_confined' }, 403);
   }
+  // PT_ADMIN_IP_ALLOWLIST holds every admin-role request, not only
+  // /internal/admin/* (adminGate.ts adminIpAllowed); unset, nothing changes.
+  if (auth.role === 'admin' && !adminIpAllowed(c)) return c.text('forbidden', 403);
   c.set('auth', auth);
   await next();
 };
@@ -1677,6 +1720,23 @@ const BA_ORG_WRITE_ALLOW = new Set(['create', 'set-active', 'leave']);
 app.use('/api/auth/*', authBodyLimit);
 app.use('/api/auth/organization/*', async (c: any, next: any) => {
   const m = c.req.method;
+  // An invitation's id is its accept code, so the list of an org's invitations
+  // is for its owners and admins only (as GET /v1/auth/orgs/invites): to any
+  // member it handed out the code of a pending admin invite.
+  if ((m === 'GET' || m === 'HEAD') && new URL(c.req.url).pathname.endsWith('/organization/list-invitations')) {
+    try {
+      const a = await authenticateRequest(c.req.header('authorization'), c.req.header('cookie'), c.req.raw);
+      const orgId = c.req.query('organizationId') || a?.orgId;
+      if (a?.userId && orgId) {
+        const rows = (await sql`SELECT role FROM bauth_member WHERE organization_id = ${orgId} AND user_id = ${a.userId} LIMIT 1`) as any[];
+        const roles = String(rows[0]?.role ?? '').split(',').map((r) => r.trim());
+        if (rows[0] && !roles.includes('owner') && !roles.includes('admin')) {
+          return c.json({ error: 'owner/admin only', code: 'forbidden' }, 403);
+        }
+      }
+    } catch { /* better-auth answers for itself */ }
+    return next();
+  }
   if (m === 'GET' || m === 'HEAD') return next();
   const seg = new URL(c.req.url).pathname.split('/').filter(Boolean).pop() ?? '';
   if (BA_ORG_WRITE_ALLOW.has(seg)) return next();
@@ -1719,6 +1779,9 @@ app.use('/api/auth/organization/*', async (c: any, next: any) => {
   }
   return next();
 });
+// better-auth's admin routes (set-role, set-user-password, impersonate-user,
+// ban-user …) check the admin role themselves; the address check is ours.
+app.use('/api/auth/admin/*', adminIpGate());
 app.all('/api/auth/*', async (c: any) => withAuthSlot('session', () => betterAuth.handler(c.req.raw)));
 
 // Remote MCP transport — authenticated with the same scoped bearer API keys as
@@ -1730,6 +1793,10 @@ app.all('/mcp', (c: any) => handleMcpHttp(c.req.raw));
 // Stripe webhook — PUBLIC, registered BEFORE the /v1/* authMiddleware so it
 // bypasses auth (Stripe authenticates via its signature, verified inside the
 // handler against the raw body). Must come before the app.use below.
+// The JSON a /v1 handler parses is capped (jsonBodyCap.ts), for tenants and
+// for the public routes below alike. Before every /v1 route, so none parses
+// past it; raw-body routes never call c.req.json() and are untouched.
+app.use('/v1/*', jsonBodyCap());
 app.post('/v1/billing/webhook/stripe', stripeWebhookHandler);
 
 // EXPERIMENTAL apps git push-to-deploy — PUBLIC, registered BEFORE the /v1/*
@@ -1746,6 +1813,12 @@ app.get('/v1/apps/github/callback', handleGithubCallback);
 // BEFORE the /v1/* authMiddleware like the other unauthenticated intake
 // endpoints above. Abuse-bounded by its own per-IP token bucket in the route.
 app.route('/v1/contact', contactRoute);
+
+// QR card links (platinum.dev/cm/<id>) — PUBLIC, registered BEFORE the /v1/*
+// authMiddleware like the contact form: the web server reads a card signed out
+// and records each open. Per-IP token buckets in the route; the scan record
+// has its own per-card-per-minute cap in the DB write (api/cardLinksAdmin.ts).
+app.route('/v1/public/card-links', cardLinksPublicRoute);
 
 // PTXP agent links — the check is PUBLIC (the web gate holds only the link,
 // verified by its HMAC and the org's PTXP flag), so it sits before the /v1/*
@@ -1820,15 +1893,19 @@ app.use('/v1/*', async (c: any, next: any) => {
   // OWN org budget, not this one: 99.3% of prod's refusals over a week were stdin
   // keystrokes competing with creates for the same 20 tokens. See writeLimit.ts.
   //
+  // Expose / unexpose draw from their own org bucket too (same rate as this one):
+  // a batch of sessions exposing ports in the same second was starving that org's
+  // stops. See writeLimit.ts.
+  //
   // Inference requests are exempt too: each is a priced, metered model call
   // behind the spend gate, and one agent fleet sends far more than 20/s.
   if (auth && auth.role !== 'admin' && (method === 'POST' || method === 'PUT' || method === 'PATCH' || method === 'DELETE')
     && !(method === 'PUT' && VOL_UPLOAD_BLOCK_RE.test(c.req.path))
     && !c.req.path.startsWith('/v1/inference/')) {
     const d = orgWriteDecision(auth.orgId, method, c.req.path);
-    // A handler that finds its write changed nothing may hand this token back
-    // (orgMutationRefund); only a request that was actually charged may.
-    if (d.ok && d.class === 'mutation') c.set('orgMutCharged' as any, true);
+    // An expose that finds it changed nothing may hand this token back
+    // (orgExposeRefund); only a request that was actually charged may.
+    if (d.ok && d.class === 'expose') c.set('orgExposeCharged' as any, true);
     if (!d.ok) {
       await brakeShed('ratelimit');
       c.header('Retry-After', String(spreadRetryAfterSeconds(d.retryAfterS)));
@@ -1836,6 +1913,10 @@ app.use('/v1/*', async (c: any, next: any) => {
         error: `too many process I/O requests for this org (${d.ratePerS}/s sustained) — retry shortly`,
         code: 'rate_limited',
         bucket: 'org_proc_io',
+      } : d.class === 'expose' ? {
+        error: `too many expose requests for this org (${d.ratePerS}/s sustained) — retry shortly`,
+        code: 'rate_limited',
+        bucket: 'org_expose',
       } : {
         error: `too many write requests for this org (${d.ratePerS}/s sustained) — retry shortly`,
         code: 'rate_limited',
@@ -2024,7 +2105,7 @@ app.use('/internal/*', async (c: any, next: any) => {
 // to keep host-agent calls from the sandbox hosts working.
 app.use('/internal/admin/*', makeAdminGate({ logHits: true }));
 if (adminAllowlistEnabled()) {
-  console.log('[admin-gate] IP allowlist active for /_admin/* + /internal/admin/* (PT_ADMIN_IP_ALLOWLIST set)');
+  console.log('[admin-gate] IP allowlist active for every admin-role request and /api/auth/admin/* (PT_ADMIN_IP_ALLOWLIST set)');
 } else {
   console.log('[admin-gate] IP allowlist NOT set (PT_ADMIN_IP_ALLOWLIST empty) — relying on role check only');
 }
@@ -2076,6 +2157,10 @@ app.route('/v1/secrets', secretsRoute);
 app.use('/v1/apps', (c: any, next: any) => cfgBool(K.APPS_ENABLED) ? next() : c.json({ error: 'no such route', code: 'not_found' }, 404));
 app.use('/v1/apps/*', (c: any, next: any) => cfgBool(K.APPS_ENABLED) ? next() : c.json({ error: 'no such route', code: 'not_found' }, 404));
 app.route('/v1/apps', appsRoute);
+// Platinum Browsers: 404 before any handler when off for the caller (browsersGate).
+app.use('/v1/browsers', browsersGate);
+app.use('/v1/browsers/*', browsersGate);
+app.route('/v1/browsers', browsersRoute);
 // Inference: the global flag or the org's `inference` override (config.ts inferenceEnabled).
 const inferenceGate = (c: any, next: any) => inferenceEnabled((c.get('auth') as AuthCtx).orgId) ? next() : c.json({ error: 'no such route', code: 'not_found' }, 404);
 app.use('/v1/inference', inferenceGate);
@@ -2131,6 +2216,10 @@ app.all('/api/e2b/envd/:id/*', (c: any) => {
   return handleEnvdRequest(c.req.raw, shortId, `/api/e2b/envd/${shortId}`);
 });
 app.use('/api/e2b/*', compatTombstoneGate('e2b'));
+// The /v1 JSON cap for the compat planes' JSON routes: they are mounted
+// outside /v1/*, so their c.req.json() parsed up to Bun's 128 MiB request cap.
+// (Their uploads and envd RPC messages are bounded in compat/core/uploadBody.ts.)
+for (const p of ['/api/e2b/*', '/api/daytona/*', '/sandbox/*', '/toolbox/*']) app.use(p, jsonBodyCap());
 app.route('/api/e2b', e2bControlPlane);
 
 app.use('/api/daytona/sandbox',   (c: any, next: any) => cfgBool(K.COMPAT_DAYTONA_ENABLED) ? next() : c.json({ error: 'no such route', code: 'not_found' }, 404));
@@ -2361,6 +2450,7 @@ app.get('/metrics', async (c) => {
   const responseStreams = responseStreamDiagnostics();
   const bodyTransfers = bodyBudgetStats();
   const proxyResponses = proxyAdmissionStats();
+  const holds = sandboxHoldStats();
   const orgGate = spendGateDiagnostics();
   const userGate = userSpendGateDiagnostics();
   // ledgerGuardReport() serves a CACHE. Nothing refreshes it on its own — the
@@ -2822,6 +2912,7 @@ app.get('/metrics', async (c) => {
     `# TYPE platinum_org_proc_io_burst gauge`,
     `platinum_org_proc_io_burst ${orgProcIoCounters().burst}`,
     `platinum_ratelimit_denied_total{reason="org_proc_io"} ${orgProcIoCounters().denied}`,
+    `platinum_ratelimit_denied_total{reason="org_expose"} ${orgExposeDenied()}`,
     // THIS PROCESS'S OWN MEMORY, with the peak beside the instantaneous value.
     // An instantaneous rss is a fair answer to "what is it now" and a false
     // answer to "what has this process done" — `rss=0.17 GB level=ok` was
@@ -2861,6 +2952,28 @@ app.get('/metrics', async (c) => {
     `# HELP platinum_cp_proxy_responses_busiest_sandbox Active proxied responses of the busiest sandbox (no sandbox label, by design).`,
     `# TYPE platinum_cp_proxy_responses_busiest_sandbox gauge`,
     `platinum_cp_proxy_responses_busiest_sandbox ${proxyResponses.busiestSandbox}`,
+    `# HELP platinum_cp_proxy_responses_refused_ip_cap_total Proxied responses refused because their client address was at its per-address cap (PT_PROXY_MAX_PER_IP).`,
+    `# TYPE platinum_cp_proxy_responses_refused_ip_cap_total counter`,
+    `platinum_cp_proxy_responses_refused_ip_cap_total ${proxyResponses.refusedIpCap}`,
+    `# HELP platinum_cp_proxy_responses_busiest_client Active proxied responses of the busiest client address (no address label, by design).`,
+    `# TYPE platinum_cp_proxy_responses_busiest_client gauge`,
+    `platinum_cp_proxy_responses_busiest_client ${proxyResponses.busiestClient}`,
+    `# HELP platinum_cp_sandbox_holds Long-held guest calls open now (process waits, process streams, file watches, terminals); see sandboxHolds.ts.`,
+    `# TYPE platinum_cp_sandbox_holds gauge`,
+    ...SANDBOX_HOLD_KINDS.map((k) => `platinum_cp_sandbox_holds{kind="${k}"} ${holds.active[k]}`),
+    `# HELP platinum_cp_sandbox_holds_busiest_sandbox Long-held calls open on the busiest sandbox (no sandbox label, by design).`,
+    `# TYPE platinum_cp_sandbox_holds_busiest_sandbox gauge`,
+    `platinum_cp_sandbox_holds_busiest_sandbox ${holds.busiestSandbox}`,
+    `# HELP platinum_cp_sandbox_holds_busiest_org Long-held calls open for the busiest organization (no org label, by design).`,
+    `# TYPE platinum_cp_sandbox_holds_busiest_org gauge`,
+    `platinum_cp_sandbox_holds_busiest_org ${holds.busiestOrg}`,
+    `# HELP platinum_cp_sandbox_holds_refused_total Long-held calls refused 429 at a cap since boot.`,
+    `# TYPE platinum_cp_sandbox_holds_refused_total counter`,
+    `platinum_cp_sandbox_holds_refused_total{scope="sandbox"} ${holds.refusedSandboxCap}`,
+    `platinum_cp_sandbox_holds_refused_total{scope="org"} ${holds.refusedOrgCap}`,
+    `# HELP platinum_cp_sandbox_holds_expired_total Stream slots released by their deadline instead of their own exit; nonzero means a missed release path.`,
+    `# TYPE platinum_cp_sandbox_holds_expired_total counter`,
+    `platinum_cp_sandbox_holds_expired_total ${holds.expired}`,
     `# HELP platinum_cp_memory_peak_bytes High-water mark of this process's cgroup memory since boot. Never falls.`,
     `# TYPE platinum_cp_memory_peak_bytes gauge`,
     `platinum_cp_memory_peak_bytes ${memorySnapshot().peakBytes}`,
@@ -2900,6 +3013,7 @@ app.get('/metrics', async (c) => {
     `platinum_cp_memory_peak_persist_failed ${peakPersistenceFailed() ? 1 : 0}`,
     ...regionLines,
     ...volLines,
+    ...conflictCopyMetricsLines(),
     // Database egress this process has received, per pool (db/egressMeter.ts).
     ...egressMetricsLines(),
     ...userAgentMetricsLines(),
@@ -3002,6 +3116,7 @@ app.route('/internal/admin', adminRoute);
 app.route('/internal/admin', providersRoute);
 app.route('/internal/admin', adminInferenceRoute);
 app.route('/internal/admin/promotions', promotionsAdminRoute);
+app.route('/internal/admin/card-links', cardLinksAdminRoute);
 app.route('/internal/admin/tiers', tierAdminRoute);
 app.route(PTXP_ADMIN_PATH, ptxpAdminRoute);
 app.route(PTXP_LINK_PATH, ptxpAgentLinkRoute);
@@ -3051,6 +3166,7 @@ const hiddenApiPrefixes = (): string[] => [
   // from-git is gated on the same apps flag (see the /v1/templates/from-git use()
   // above) — hide the single op from the spec + generated SDKs when apps is off.
   ...(cfgBool(K.APPS_ENABLED) ? [] : ['/v1/apps', '/v1/templates/from-git']),
+  ...(cfgBool(K.BROWSERS_ENABLED) ? [] : ['/v1/browsers']),
   // Workers: per org at runtime (cellRuntimeEnabled), so the spec hides the
   // namespace unless the runtime is on for everyone.
   ...(cfgBool(K.CELL_RUNTIME) ? [] : ['/v1/workers']),
@@ -3424,12 +3540,30 @@ const server = Bun.serve(scopeServe({
       // an absolute URL — so reject junk cleanly instead of erroring.
       return new Response('bad request', { status: 400 });
     }
+    // A session cookie name carried twice means a page on a sibling host (a
+    // sandbox preview) planted one (auth/plantedSessionCookie.ts): the request
+    // is signed out. Stripped from the ORIGINAL request, in place, so the
+    // WebSocket branches below that authenticate `req` itself (srv.upgrade
+    // needs it) see the same cookies as Hono does.
+    let planted: PlantedSessionCookies | null = null;
+    try {
+      planted = plantedSessionCookies(req.headers.get('cookie'));
+      if (planted) {
+        if (planted.stripped) req.headers.set('cookie', planted.stripped);
+        else req.headers.delete('cookie');
+        logPlantedSessionCookies(planted.names, url.pathname, req.headers.get('host') ?? '', req.headers.get('origin'), req.headers.get('referer'));
+      }
+    } catch (e: any) {
+      console.warn(`[auth] planted-cookie check error: ${e?.message ?? e}`);
+    }
     // Stamp the *real* TCP peer IP on the request and strip any client-supplied
     // value of the same header. clientIp() trusts this header inside handlers.
     const peerIP = srv.requestIP(req)?.address ?? '';
     const headers = new Headers(req.headers);
     headers.delete('x-pt-peer-ip');
     if (peerIP) headers.set('x-pt-peer-ip', peerIP);
+    headers.delete(PLANTED_SESSION_HEADER);
+    if (planted) headers.set(PLANTED_SESSION_HEADER, planted.names.join(','));
     let reqWithPeer = new Request(req, { headers });
     // Per-request server controls (srv.timeout) need the original; see responseStream.ts.
     bindServerRequest(reqWithPeer, req);
@@ -3606,6 +3740,13 @@ const server = Bun.serve(scopeServe({
         throw e;
       }
       if (!auth) return new Response('unauthorized', { status: 401 });
+      // A preview page riding the visitor's session cookie (auth/previewCsrf.ts):
+      // a WebSocket is outside CORS and this branch runs before authMiddleware.
+      // A `?token=` exempts nothing: the cookie is tried first, so a junk token
+      // would still ride the session.
+      if (isPreviewTerminalHijack(req.headers)) {
+        return new Response('forbidden: a sandbox preview cannot open a terminal with your session', { status: 403 });
+      }
       // Host confinement. This branch short-circuits BEFORE app.fetch(), so the
       // authMiddleware check never runs here — enforce it explicitly. A host
       // credential has no business opening an interactive PTY: /terminal is not
@@ -3614,6 +3755,11 @@ const server = Bun.serve(scopeServe({
       // only closed because host keys now carry a literal ['host:*']).
       if (hostConfinementDenial(auth, 'GET', url.pathname)) {
         return new Response('forbidden: host credentials cannot open a terminal', { status: 403 });
+      }
+      // PT_ADMIN_IP_ALLOWLIST: an admin opens any tenant's root shell here, and
+      // this branch never reaches authMiddleware's check (adminGate.ts).
+      if (auth.role === 'admin' && !adminIpAllowedFor(reqWithPeer.headers, url.pathname)) {
+        return new Response('forbidden', { status: 403 });
       }
       // Scope guard — this branch short-circuits BEFORE app.fetch(), so Hono's
       // /v1/* scope middleware never runs for the terminal route. Enforce it
@@ -3648,7 +3794,15 @@ const server = Bun.serve(scopeServe({
         const refused = terminalPreflight(sandboxId, row, auth, req.headers.get('upgrade'));
         if (refused) return refused;
       }
-      const ok = srv.upgrade(req, { data: { sandboxId, authRole: auth.role, authOrgId: auth.orgId } as any });
+      // The per-sandbox cap on long-held calls (sandboxHolds.ts). No Hono
+      // limiter sees this branch, and each open costs two sandbox reads, a TLS
+      // dial and a guest `bash -l`, so the cap is taken HERE, after ownership is
+      // proven and before the 101: a refusal is an HTTP 429 with a body, not a
+      // socket that opens and dies. The slot rides on ws.data and is released
+      // in websocket.close, which Bun runs for every upgraded socket.
+      const ok = await upgradeUnderHold(sandboxId, 'terminal', auth, (releaseHold) =>
+        srv.upgrade(req, { data: { sandboxId, authRole: auth.role, authOrgId: auth.orgId, releaseHold } as any }));
+      if (ok instanceof Response) return ok;
       // The Upgrade header was checked above, so a refused upgrade is a malformed
       // handshake (no Sec-WebSocket-Key, wrong version): the caller's, not ours.
       return ok ? (undefined as any) : new Response(JSON.stringify({ error: 'invalid websocket handshake', code: 'bad_request' }),
@@ -3854,6 +4008,9 @@ const server = Bun.serve(scopeServe({
     },
     close(ws, code, reason) {
       liveWS.delete(ws);
+      // The terminal's long-held slot (upgradeUnderHold). Idempotent, and a
+      // no-op on every other kind of socket.
+      releaseSocketHold(ws.data);
       // Paired with the keepalive interval started in open(). Must run for EVERY
       // kind (including the early-return sandbox-proxy path) — a surviving timer
       // pins its ws forever and leaks one interval per closed connection.

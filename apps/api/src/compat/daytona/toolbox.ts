@@ -6,6 +6,7 @@
 import { Hono, type Context } from 'hono';
 import { authenticateCompat } from '../core/auth';
 import { CompatError, resolveFullId } from '../core/sandboxService';
+import { withAdmittedBody } from '../core/uploadBody';
 import { internalRequest } from '../core/dispatch';
 import { exec, runCode } from '../core/execService';
 import * as fs from '../core/fileService';
@@ -167,22 +168,24 @@ daytonaToolboxRoute.get('/:id/files/download', async (c) => {
 async function handleUpload(c: Context<{ Variables: Vars }, '/:id/files/upload'>) {
   try {
     const path = c.req.query('path') ?? '';
-    let data: Uint8Array | string;
     const ct = c.req.header('content-type') ?? '';
-    if (ct.includes('multipart/form-data')) {
-      const form = await c.req.formData();
-      const f = form.get('file');
-      // The generated client marks `file` optional, so a zero-part multipart
-      // body is a legal call. Refusing it is deliberate: the alternative is to
-      // write a zero-byte file, which TRUNCATES whatever is already at `path`.
-      // Destroying data on a request that carried none is not a service to the
-      // caller; a 400 tells them what happened.
-      if (f == null) throw new CompatError(400, 'no file supplied', 'invalid_request');
-      data = f instanceof File ? new Uint8Array(await f.arrayBuffer()) : String(f);
-    } else {
-      data = new Uint8Array(await c.req.arrayBuffer());
-    }
-    await fs.writeFile(c.get('auth'), c.req.param('id'), path, data);
+    const multipart = ct.includes('multipart/form-data');
+    // Buffered under a body-budget lease (core/uploadBody.ts), as a native upload is.
+    await withAdmittedBody(c.req.raw, multipart ? 3 : 1, async (bytes) => {
+      let data: Uint8Array | string = bytes;
+      if (multipart) {
+        const form = await new Response(bytes, { headers: { 'content-type': ct } }).formData();
+        const f = form.get('file');
+        // The generated client marks `file` optional, so a zero-part multipart
+        // body is a legal call. Refusing it is deliberate: the alternative is to
+        // write a zero-byte file, which TRUNCATES whatever is already at `path`.
+        // Destroying data on a request that carried none is not a service to the
+        // caller; a 400 tells them what happened.
+        if (f == null) throw new CompatError(400, 'no file supplied', 'invalid_request');
+        data = f instanceof File ? new Uint8Array(await f.arrayBuffer()) : String(f);
+      }
+      await fs.writeFile(c.get('auth'), c.req.param('id'), path, data);
+    });
     // upload-v2 declares an UploadedFile { name, path, type } response (all
     // required) and sends `Accept: application/json`; an empty body would fail
     // a generated client that deserializes it. v1 declared a loose object and
@@ -197,18 +200,23 @@ daytonaToolboxRoute.post('/:id/files/upload-v2', handleUpload);
 // files[0].path + files[0].file, files[1].path + files[1].file, ...
 daytonaToolboxRoute.post('/:id/files/bulk-upload', async (c) => {
   try {
-    const form = await c.req.formData();
-    let count = 0;
-    for (let i = 0; ; i++) {
-      const path = form.get(`files[${i}].path`);
-      const file = form.get(`files[${i}].file`);
-      if (path == null && file == null) break;
-      if (typeof path !== 'string' || !(file instanceof File)) {
-        throw new CompatError(400, `invalid upload entry ${i}`, 'invalid_request');
+    // Buffered under a body-budget lease (core/uploadBody.ts), as a native upload is.
+    const ct = c.req.header('content-type') ?? '';
+    const count = await withAdmittedBody(c.req.raw, 3, async (bytes) => {
+      const form = await new Response(bytes, { headers: { 'content-type': ct } }).formData();
+      let n = 0;
+      for (let i = 0; ; i++) {
+        const path = form.get(`files[${i}].path`);
+        const file = form.get(`files[${i}].file`);
+        if (path == null && file == null) break;
+        if (typeof path !== 'string' || !(file instanceof File)) {
+          throw new CompatError(400, `invalid upload entry ${i}`, 'invalid_request');
+        }
+        await fs.writeFile(c.get('auth'), c.req.param('id'), path, new Uint8Array(await file.arrayBuffer()));
+        n++;
       }
-      await fs.writeFile(c.get('auth'), c.req.param('id'), path, new Uint8Array(await file.arrayBuffer()));
-      count++;
-    }
+      return n;
+    });
     if (!count) throw new CompatError(400, 'no files supplied', 'invalid_request');
     return c.body(null, 200);
   } catch (e) { return fail(c, e); }

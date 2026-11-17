@@ -526,6 +526,19 @@ func (m *Manager) PutTo(ctx context.Context, node, sha string, blob []byte, clas
 	return ErrDisabled
 }
 
+// Ready reports whether a ring is selected now, so a write can reach a node.
+// It is false on a host never given a ring (a region without an L2), once its
+// dynamic ring has expired, and after Close: every write then fails at once
+// with ErrDisabled.
+func (m *Manager) Ready() bool {
+	if m == nil {
+		return false
+	}
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	return !m.closed && m.selected() != nil
+}
+
 // Topology identifies the selected ring (endpoints, weights, pins); it changes
 // exactly when the ring does. Empty when there is no dynamic ring.
 func (m *Manager) Topology() string {

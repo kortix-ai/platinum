@@ -76,6 +76,6 @@ describe('the OAuth scope surface is a deliberate subset of the API-key one', ()
     expect(OAUTH_SUPPORTED_SCOPES).toContain('sandboxes:read');
     expect(platinumScopesFromOAuth([...OAUTH_RESOURCE_SCOPES].filter((s) => s !== '*').join(' ')))
       .toEqual(['sandboxes:read', 'sandboxes:write', 'templates:read', 'templates:write',
-        'volumes:read', 'volumes:write', 'apps:read', 'apps:write']);
+        'volumes:read', 'volumes:write', 'apps:read', 'apps:write', 'browsers:read', 'browsers:write']);
   });
 });

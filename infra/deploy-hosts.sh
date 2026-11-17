@@ -362,6 +362,8 @@ for H in "${HOSTS[@]}"; do
       /opt/platinum/infra/systemd/platinum-host-agent-alert.service \
       /opt/platinum/infra/systemd/platinum-edge-proxy.service \
       /opt/platinum/infra/systemd/platinum-edge-proxy-alert.service \
+      /opt/platinum/infra/systemd/platinum-edge-watchdog.service \
+      /opt/platinum/infra/systemd/platinum-edge-watchdog.timer \
       /etc/systemd/system/
     sudo systemctl daemon-reload
     # Migration rsync forced-command guard. SAME class of gap as the systemd
@@ -431,6 +433,11 @@ for H in "${HOSTS[@]}"; do
       *) echo \"    GATE FAIL: edge loopback returned HTTP \$edge_code\"; exit 16;;
     esac
     echo \"    edge gate: active, listening on :80, loopback HTTP \$edge_code\"
+    # The edge watchdog (infra/scripts/edge-watchdog.sh, #3249) restarts an edge
+    # that stops answering routed requests. Armed only after the gate above, so
+    # a roll never points it at an edge that did not come up.
+    sudo systemctl enable --now platinum-edge-watchdog.timer \
+      || echo \"    WARN: platinum-edge-watchdog.timer not enabled: a hung edge on this host will not be restarted\"
 
     # Repair incomplete running-kernel module packages before the first agent
     # restart. The restart installs audit-mode counters with the current binary.
@@ -754,12 +761,14 @@ for H in "${HOSTS[@]}"; do
       carrier_rec_line=\$(journalctl -u platinum-host-agent --since \"@\$carrier_restart_epoch\" --no-pager 2>/dev/null \
         | grep -oE 'recovered [0-9]+ in-flight VMs' | tail -1)
       carrier_chain=\$(sudo nft list chain bridge pt_l2_v1 antispoof 2>/dev/null || true)
-      carrier_rule_count=\$(printf '%s\n' \"\$carrier_chain\" | grep -cE ' counter name .* drop$' || true)
+      carrier_rule_count=\$(printf '%s\n' \"\$carrier_chain\" | grep -cE ' counter name .* drop( comment \"[^\"]*\")?$' || true)
       # Every anti-spoof rule must be enforcing: IPv4, ARP and MAC, plus the
-      # IPv6 source and neighbour-advert rules the agent always installs now.
+      # IPv6 source and neighbour-advert rules the agent always installs now,
+      # and the EtherType allowlist (VLAN-tagged frames) that runs first. That
+      # one carries a comment after its verdict, hence the optional tail.
       carrier_missing=''
-      for carrier_counter in c_spoof_ip c_spoof_arp c_spoof_mac c_spoof_ip6 c_spoof_nd; do
-        printf '%s\n' \"\$carrier_chain\" | grep -E ' drop$' | grep -qw \"\$carrier_counter\" \
+      for carrier_counter in c_spoof_etype c_spoof_ip c_spoof_arp c_spoof_mac c_spoof_ip6 c_spoof_nd; do
+        printf '%s\n' \"\$carrier_chain\" | grep -E ' drop( comment \"[^\"]*\")?$' | grep -qw \"\$carrier_counter\" \
           || carrier_missing=\"\$carrier_missing \$carrier_counter\"
       done
       if [ -z \"\$carrier_rec_line\" ]; then

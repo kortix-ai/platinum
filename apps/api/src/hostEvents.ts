@@ -42,6 +42,9 @@ export type HostEventKind =
   | 'host_verified'          // probation lifted: the host booted a real sandbox
   | 'edge_unreachable'       // host edge proxy (:80) not answering — previews/exposed ports on it are dead
   | 'edge_reachable'         // host edge proxy (:80) answering again
+  | 'edge_hints_refused'     // the host edge refused this CP's signed route hint and looked the route up in its own database: every preview on the host now waits on that database (kortix-ai/platinum#3249)
+  | 'edge_hints_accepted'    // the host edge accepts this CP's route hints again
+  | 'edge_preview_failing'   // real preview requests through this CP failed at the host edge across several sandboxes in one minute: no response head, or 503 route-lookup-unavailable (sandboxProxy.ts edgeFailureWatch, kortix-ai/platinum#3249)
   | 'dev_decayed'            // host /dev lost most of its device nodes — builds stall, cgroup isolation drops
   | 'host_region_mismatch'   // host reports a different region than the CP has stored; stored wins, family pinned to it
   | 'probation_failed'       // a host in the fleet cannot boot a guest
@@ -91,6 +94,7 @@ export type HostEventKind =
   | 'build_output_rejected_obsolete' // /build-logs POST rejected (409): the requesting host has no LIVE producing command for this template — a superseded/historical attempt tried to update current progress/logs
   | 'cgroup_isolation_degraded' // host reports per-VM cgroup isolation unavailable (pt-vms.slice/systemd-run missing) → cordoned by /heartbeat. Deliberately NOT self_test_fail: that kind is in the reconciler's auto-DRAIN allow-list and draining cold-migrates live VMs.
   | 'idle_hard_cap_stop'      // historical: emitted by the removed 7-day override; retained so stored events remain representable
+  | 'vol_mount_fenced'        // a volume mount generation another one took over reported what it dropped: the bytes and 1 MiB blocks its unsaved epochs held and the commit they were unsaved since (vol/fencedDrops.ts). Its volume's health names it for the event's retention
   | 'sealing_key_rotated';    // host advertised a DIFFERENT org-secret sealing pubkey than the one on file. Error severity on purpose: it is either a deliberate rotation someone must be able to point at, or the first symptom of a stolen vsock TLS key. Credentials are quarantined (lease → 423) for the trust soak, which is the window this alert has to be read in.
 
 export type HostEventSeverity = 'info' | 'warn' | 'error';

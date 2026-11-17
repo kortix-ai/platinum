@@ -1752,6 +1752,7 @@ func volCmdUnmount(ctx context.Context, payload json.RawMessage) (_ any, err err
 		log.Printf("[host-agent] %s: close mount %s: %v", p.SandboxID, p.MountID, err)
 	}
 	volLogSettleForget(p.MountID)
+	volSyncedForget(p.MountID)
 	if mi.ReadOnly {
 		volViewLogForget(p.MountID)
 	}
@@ -2030,9 +2031,14 @@ func volPullSyncedClean(ctx context.Context, c *vold.Client, g volGuest, sandbox
 // guest shows. Never the request's head alone: it may predate them.
 func volPullHeadAfterNoop(ctx context.Context, mountID string, mi vold.MountInfo, base, reqHead *vold.CommitRef) *vold.CommitRef {
 	if mi.SubPath == "" {
+		// Only the mount's own commits move its base off the commit its
+		// generation opened at. Without one, the base is older than the
+		// request's head (another mount committed), not newer.
+		own := base.CommitID != mi.Mounted.CommitID
 		hr, err := (volCP{}).AwaitSettledHead(ctx, mountID, base.CommitID, 10*time.Second)
-		// The same stale head again is no answer: the base is newer than it.
-		if err == nil && !hr.Unsettled && hr.Head.ImageSha != "" && hr.Head.CommitID != reqHead.CommitID {
+		// The same stale head again is no answer when the base holds the
+		// mount's own commits: the base is newer than it.
+		if err == nil && !hr.Unsettled && hr.Head.ImageSha != "" && (!own || hr.Head.CommitID != reqHead.CommitID) {
 			return &hr.Head
 		}
 		log.Printf("[host-agent] pull %s: no settled head after a noop on %s (%v, unsettled=%v); opening at the mount's base", mountID, base.CommitID, err, hr.Unsettled)
@@ -2860,6 +2866,9 @@ func volCloseAll(sandboxID string, orphan bool) []volUnflushedMount {
 		cr, err := c.CloseFull(ctx, m.MountID, m.Generation, false, orphan, true)
 		cancel()
 		volLogSettleForget(m.MountID)
+		if err == nil {
+			volSyncedForget(m.MountID)
+		}
 		flushed := cr.Flushed
 		if err != nil {
 			log.Printf("[host-agent] %s: close %s: %v", sandboxID, m.MountID, err)

@@ -27,11 +27,14 @@ mock.module('../db/client', () => {
     insert: () => ({ values: (v: any) => { inserted.push(v); const p: any = Promise.resolve(undefined); p.onConflictDoUpdate = async () => undefined; return p; } }),
     delete: () => ({ where: async () => undefined }),
     execute: async () => [],
+    // The mint counts live keys and inserts in one transaction (per-org cap).
+    transaction: async (fn: (tx: any) => any) => fn(db),
   };
   return { db, sql: {}, url: '' };
 });
 // audit is not under test — stub it so the mint path is hermetic.
-mock.module('../audit', () => ({ audit: async () => {}, auditRaw: async () => {}, ctxActor: () => ({}) }));
+mock.module('../audit', () => ({
+  deleteAuditTail: () => ({ token: 'delete-audit-test', query: {} as any, finish: async () => {} }), audit: async () => {}, auditRaw: async () => {}, ctxActor: () => ({}) }));
 
 const { authRoute } = await import('./auth');
 

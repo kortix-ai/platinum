@@ -5,7 +5,9 @@
 // a hint signed for sandbox A was accepted on a request for sandbox B's Host.
 
 import { test, expect, describe } from 'bun:test';
-import { decodeRouteHint, maxAgeMsFromEnv, verifyHintSig, HINT_MAX_AGE_MS_DEFAULT, type HintPayload } from './routeHint';
+import { decodeRouteHint, maxAgeMsFromEnv, verifyHintSig, HINT_MAX_AGE_MS_DEFAULT, resolveRouteHintSecret, ROUTE_HINT_LABEL, type HintPayload } from './routeHint';
+import { PUBLISHED_DEV_PREVIEW_SECRET } from './previewToken';
+import { createHmac } from 'node:crypto';
 
 const SECRET = 'route-hint-test-secret';
 const SHORT = '01m5cj7thefw06b513q5sejpgq';
@@ -134,5 +136,34 @@ describe('garbage never throws', () => {
     const p = base(); delete (p as any).internalIp;
     const [b, s] = await sign(p);
     expect(await decode(b, s, SHORT)).toBeNull();
+  });
+});
+
+// The hint key both ends use (resolveRouteHintSecret). Prod never set
+// EDGE_HINT_SECRET, so the CP signed nothing and every preview was a database
+// query from the host (kortix-ai/platinum#3249). The derived key turns hints on
+// with the secret the CP and every host already share.
+
+describe('resolveRouteHintSecret', () => {
+  const HMAC = 'a'.repeat(64);
+  test('EDGE_HINT_SECRET wins when set, so Dev, Staging and self-host keep their key', () => {
+    expect(resolveRouteHintSecret({ EDGE_HINT_SECRET: 'explicit', EDGE_HMAC_SECRET: HMAC })).toBe('explicit');
+  });
+  test('unset, the key is HMAC-SHA256(EDGE_HMAC_SECRET, label), the same on the CP and the host', () => {
+    const want = createHmac('sha256', HMAC).update(ROUTE_HINT_LABEL).digest('hex');
+    expect(resolveRouteHintSecret({ EDGE_HMAC_SECRET: HMAC })).toBe(want);
+    expect(resolveRouteHintSecret({ EDGE_HINT_SECRET: '  ', EDGE_HMAC_SECRET: HMAC })).toBe(want);
+    expect(want).not.toBe(HMAC);
+  });
+  test('nothing is derived from an empty secret or the published dev default', () => {
+    expect(resolveRouteHintSecret({})).toBe('');
+    expect(resolveRouteHintSecret({ EDGE_HMAC_SECRET: '' })).toBe('');
+    expect(resolveRouteHintSecret({ EDGE_HMAC_SECRET: PUBLISHED_DEV_PREVIEW_SECRET })).toBe('');
+  });
+  test('a hint the CP signs with the derived key verifies at the edge with the derived key', async () => {
+    const key = resolveRouteHintSecret({ EDGE_HMAC_SECRET: HMAC });
+    const [b64, sig] = await sign(base(), key);
+    expect(await decodeRouteHint(b64, sig, SHORT, { secret: key })).not.toBeNull();
+    expect(await decodeRouteHint(b64, sig, SHORT, { secret: HMAC })).toBeNull();
   });
 });
