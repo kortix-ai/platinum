@@ -246,6 +246,23 @@ console.log(r.commit_id, r.overwritten);
 | `get(path).pull()` | Commit, then switch to the latest version (`VolumeBusyError` with `holders` while files are open) |
 | `get(path).info()` | Mount state and uncommitted bytes |
 
+## Browsers
+
+`client.browsers` manages headless Chromium browsers with persistent profiles. `create` and `resume` wait until CDP is ready, so they allow up to 260 seconds, or the client timeout if that is longer. Return values keep the wire's snake_case fields. See [browsers](../browsers.md).
+
+```ts
+const browser = await client.browsers.create({ name: "checkout-bot", idempotencyKey: "checkout-bot-1" });
+const pw = await chromium.connectOverCDP(browser.cdp_url);
+```
+
+| `client.browsers` | |
+|---|---|
+| `create({ name?, idle_timeout_minutes?, region?, idempotencyKey? })` | Create a browser; returns it with `cdp_url` and `cdp_url_expires_at` |
+| `list({ limit?, offset? })` / `get(id)` | One page `{ rows, total, has_more }` / one browser; neither returns a CDP URL |
+| `pause(id)` / `resume(id)` | Pause (closes every CDP connection) / resume with a fresh `cdp_url` |
+| `cdpUrl(id, { ttlSeconds?, rotate? })` | Mint `{ cdp_url, expires_at }`; `rotate` invalidates every earlier URL |
+| `delete(id)` | Delete the browser and its profile permanently |
+
 ## Templates
 
 Build a template once and reuse it by name, or pass the builder inline to `create`:

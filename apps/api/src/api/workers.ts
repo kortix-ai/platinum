@@ -26,6 +26,7 @@ import { sandboxes } from '../db/schema';
 import type { AuthCtx } from '../auth';
 import { s3Cfg, makeClient } from '../s3';
 import { audit } from '../audit';
+import { JsonBodyTooLargeError, readBytesCapped } from '../jsonBodyCap';
 import { mintWorkerStorageCredential, WORKER_STORAGE_PATH, WORKER_STORAGE_REGION, CREDENTIAL_TTL_DEFAULT_S, CREDENTIAL_TTL_MAX_S } from '../workerStorage';
 
 const NAME = /^[a-z0-9][a-z0-9-]{0,62}$/;
@@ -247,9 +248,18 @@ export const workersRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     if (Number.isFinite(declared) && declared > MAX_BUNDLE_BYTES + MAX_MANIFEST_BYTES) {
       return c.json({ error: 'bundle too large', code: 'payload_too_large', max_bytes: MAX_BUNDLE_BYTES }, 413);
     }
-    const body = await c.req.parseBody();
-    const bundle = body['bundle'];
-    const manifestRaw = body['manifest'];
+    // Read no further than the caps allow: the Content-Length check above
+    // does not see a chunked body, which parseBody buffered to Bun's 128 MiB.
+    let raw: Uint8Array;
+    try {
+      raw = await readBytesCapped(c.req.raw, MAX_BUNDLE_BYTES + MAX_MANIFEST_BYTES);
+    } catch (e) {
+      if (e instanceof JsonBodyTooLargeError) return c.json({ error: 'bundle too large', code: 'payload_too_large', max_bytes: MAX_BUNDLE_BYTES }, 413);
+      throw e;
+    }
+    const form = await new Response(raw, { headers: { 'content-type': c.req.header('content-type') ?? '' } }).formData().catch(() => null);
+    const bundle = form?.get('bundle');
+    const manifestRaw = form?.get('manifest');
     if (!(bundle instanceof Blob)) return c.json({ error: 'multipart field "bundle" (the built module) is required', code: 'bad_request' }, 400);
     if (bundle.size > MAX_BUNDLE_BYTES) return c.json({ error: 'bundle too large', code: 'payload_too_large', max_bytes: MAX_BUNDLE_BYTES }, 413);
     const manifestText = manifestRaw instanceof Blob ? await manifestRaw.text() : typeof manifestRaw === 'string' ? manifestRaw : '';

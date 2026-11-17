@@ -307,12 +307,29 @@ test('a fruitless reclaim scan is not repeated on every refused admission', asyn
   expect(buffer.diagnostics()).toMatchObject({ rejected: 5, reclaimed: 0, idle: 0 });
 });
 
+test('the backlog gauge is one log line of key=value, not an object printed one key per line', async () => {
+  let now = 0;
+  const buffer = new RequestBuffer(async () => { throw new Error('settlement down'); }, () => now);
+  const warn = spyOn(console, 'warn').mockImplementation(() => {});
+  try {
+    served(buffer);
+    await buffer.flush().catch(() => {});
+    const lines = warn.mock.calls.filter(c => String(c[0]).startsWith('[request-meter] '));
+    expect(lines.length).toBeGreaterThan(0);
+    for (const c of lines) {
+      expect(c.length).toBe(1);                       // no object argument
+      expect(String(c[0])).not.toContain('\n');
+    }
+    expect(String(lines.find(c => String(c[0]).startsWith('[request-meter] backlog '))?.[0])).toMatch(/ streams=\d+ .*pending=\d+/);
+  } finally { warn.mockRestore(); }
+});
+
 test('the backlog gauge prints at most once a minute, not once per flush that attempted something', async () => {
   let now = 0;
   const buffer = new RequestBuffer(async () => { throw new Error('settlement down'); }, () => now);
   const warn = spyOn(console, 'warn').mockImplementation(() => {});
   try {
-    const backlogLines = () => warn.mock.calls.filter(c => c[0] === '[request-meter] backlog').length;
+    const backlogLines = () => warn.mock.calls.filter(c => String(c[0]).startsWith('[request-meter] backlog ')).length;
     served(buffer);
     await buffer.flush().catch(() => {});            // first attempt: fails, batch stays pending
     expect(backlogLines()).toBe(1);

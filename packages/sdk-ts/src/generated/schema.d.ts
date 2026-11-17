@@ -4,6 +4,22 @@
  */
 
 export interface paths {
+    "/v1/browsers/{id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["getV1BrowsersId"];
+        put?: never;
+        post?: never;
+        delete: operations["deleteV1BrowsersId"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v1/sandboxes/{id}": {
         parameters: {
             query?: never;
@@ -238,6 +254,22 @@ export interface paths {
         get: operations["getV1BillingVolumeusage"];
         put?: never;
         post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/browsers": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["getV1Browsers"];
+        put?: never;
+        post: operations["postV1Browsers"];
         delete?: never;
         options?: never;
         head?: never;
@@ -788,6 +820,54 @@ export interface paths {
         patch: operations["patchV1SandboxesIdEnv"];
         trace?: never;
     };
+    "/v1/browsers/{id}/cdp-url": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["postV1BrowsersIdCdpurl"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/browsers/{id}/pause": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["postV1BrowsersIdPause"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/browsers/{id}/resume": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["postV1BrowsersIdResume"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v1/inference/chat/completions": {
         parameters: {
             query?: never;
@@ -1256,6 +1336,32 @@ export interface paths {
 export type webhooks = Record<string, never>;
 export interface components {
     schemas: {
+        Browser: {
+            /** @description brw_<ulid> */
+            id: string;
+            name: string | null;
+            /**
+             * @description Derived from the browser sandbox. `deleted` also when the sandbox was deleted through the sandbox API.
+             * @enum {string}
+             */
+            status: "starting" | "running" | "pausing" | "paused" | "resuming" | "failed" | "deleted";
+            sandbox_id: string | null;
+            region: string | null;
+            /** @description 0 = never paused for idleness. A CDP session does not count as activity. */
+            idle_timeout_minutes: number;
+            last_error: string | null;
+            created_at: string;
+            updated_at: string;
+        };
+        BrowserCdpUrl: {
+            /** @description wss://… with ?t=<token>. Pass to Playwright `chromium.connectOverCDP(cdp_url)`. Connecting to a paused browser resumes it. */
+            cdp_url: string;
+            expires_at: string;
+        };
+        BrowserWithCdpUrl: components["schemas"]["Browser"] & {
+            cdp_url: string;
+            cdp_url_expires_at: string;
+        };
         /** @description A model Inference serves. One fixed price per model at all hours; zero data retention. */
         InferenceModel: {
             /** @description Pass as `model` in chat completions. */
@@ -1641,7 +1747,7 @@ export interface components {
             id: string;
             /** Format: date-time */
             time: string;
-            /** @description start_failed | start_retried | restore_refused | vm_exited | vm_lost | agent_unreachable | resume_deferred | resume_retried | memory_not_restored | memory_not_saved | stop_not_saved | archived | disk_pressure | disk_space_freed | disk_resized | resized_live. New types may be added; treat an unknown one as informational. */
+            /** @description start_failed | start_retried | restore_refused | vm_exited | vm_lost | agent_unreachable | resume_deferred | resume_retried | memory_not_restored | memory_not_saved | stop_not_saved | archived | disk_pressure | disk_space_freed | disk_resized | resized_live | unsaved_writes_lost. New types may be added; treat an unknown one as informational. */
             type: string;
             /** @enum {string} */
             severity: "info" | "warn" | "error";
@@ -1835,6 +1941,12 @@ export interface components {
             updated_at?: string;
             last_commit_at?: string | null;
             live_mounts?: number;
+            /** @description The volume's setting (PATCH): "async" (default) or "fsync". "fsync" makes an acknowledged fsync survive losing the host only on a sandbox's root disk or an exclusive mount, on a host that supports it, from the mount's next start; every other mount runs "commit". Each mount's durability says what it gets. */
+            durability?: string;
+            /** @description GET and PATCH /v1/volumes/{v} only: what the volume's live writable mounts run now. "fsync" when every one runs "peer"; "async" when any runs "commit" (see durability_fallback_reason); null when an "fsync" volume has none. A running mount keeps the level it was opened with until its next start, so after a change to durability this reads the old level until then. */
+            durability_effective?: string | null;
+            /** @description GET and PATCH /v1/volumes/{v} only: why durability_effective is not "fsync" for an "fsync" volume (read_only, sub_path, shared_mount, no_host, host_too_old, restart_pending: the first such mount's reason; not_mounted); null otherwise. */
+            durability_fallback_reason?: string | null;
         };
         /** @description A volume of a retired storage engine. Read-only and not billed; listed until an operator imports it into a v1 volume and retires it. */
         LegacyVolume: {
@@ -1974,10 +2086,12 @@ export interface components {
             /** @description The volume's head holds a commit after the one this mount shows that the mount did not write: it does not see that change until a pull. A commit from a stale private mount is merged. Always false for node-shared, pinned and ended mounts. */
             stale?: boolean;
             /**
-             * @description When a write through the mount is safe from the loss of its host. "commit" (every mount today): once a commit carrying it is stored, not when fsync returns.
+             * @description When a write through the mount is safe from the loss of its host. "commit": once a commit carrying it is stored, not when fsync returns. "peer": an acknowledged fsync is already off the host; only a root disk or exclusive mount of a volume with durability "fsync", on a host that supports it. The level the mount was opened with: a change to the volume's durability reaches a running mount at its next start.
              * @enum {string}
              */
             durability?: "commit" | "node" | "peer";
+            /** @description Why a mount of a volume with durability "fsync" runs "commit": read_only, sub_path, shared_mount (not the volume's single writer: only a root disk or exclusive mount can be), no_host, host_too_old, restart_pending (opened before the volume asked for "fsync"; its next start runs "peer"). null otherwise. */
+            durability_fallback_reason?: string | null;
             /** @description The volume's one writer (create option exclusive): no other mount of the volume exists while this one does, and its commits only move the head forward. */
             exclusive?: boolean;
             /** @description false: the mount was asked for with required: false, and never fails its create or attach. While it cannot be mounted it is held by the platform: state "pending" or "failed" with a code. */
@@ -2296,6 +2410,68 @@ export interface components {
 }
 export type $defs = Record<string, never>;
 export interface operations {
+    getV1BrowsersId: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Browser"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    deleteV1BrowsersId: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        id: string;
+                        /** @enum {string} */
+                        status: "deleted";
+                    };
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
     getV1SandboxesId: {
         parameters: {
             query?: never;
@@ -3376,6 +3552,92 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["VolumeUsage"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    getV1Browsers: {
+        parameters: {
+            query?: {
+                limit?: number;
+                offset?: number;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        rows: components["schemas"]["Browser"][];
+                        total: number;
+                        has_more: boolean;
+                    };
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    postV1Browsers: {
+        parameters: {
+            query?: never;
+            header?: {
+                /** @description Replaying the same key returns the same browser (200) with a fresh CDP URL. */
+                "Idempotency-Key"?: string;
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: {
+            content: {
+                "application/json": {
+                    name?: string;
+                    /**
+                     * @description Pause after this many idle minutes; 0 = never. Open CDP traffic is not counted as activity.
+                     * @default 0
+                     */
+                    idle_timeout_minutes?: number;
+                    /** @description Public region, as GET /v1/regions lists them. */
+                    region?: string;
+                };
+            };
+        };
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["BrowserWithCdpUrl"];
+                };
+            };
+            /** @description OK */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["BrowserWithCdpUrl"];
                 };
             };
             /** @description Unauthorized */
@@ -4818,7 +5080,7 @@ export interface operations {
                         /** @description The code of the worst reason; null when ok. */
                         reason: string | null;
                         reasons: {
-                            /** @description gateway_lock_held, upload_intent_stale, write_intent_stale, commit_intent_stale, merge_queue_stalled, merge_backing_off, merge_job_parked, mount_stuck_pending, mount_stuck_pulling, mount_stuck_unmounting, mount_unflushed, mount_lost, mount_failed, mount_held, mount_stale, fast_ack_blocks_stuck, fast_ack_lost, gateway_unhealthy, gateway_probe_failed */
+                            /** @description gateway_lock_held, upload_intent_stale, write_intent_stale, commit_intent_stale, merge_queue_stalled, merge_backing_off, merge_job_parked, mount_stuck_pending, mount_stuck_pulling, mount_stuck_unmounting, mount_unflushed, mount_lost, mount_failed, mount_held, mount_stale, fast_ack_blocks_stuck, fast_ack_lost, mount_fenced_writes_dropped, mount_host_lost_writes_dropped, gateway_unhealthy, gateway_probe_failed */
                             code: string;
                             /** @enum {string} */
                             severity: "stuck" | "degraded" | "notice";
@@ -5092,6 +5354,105 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content?: never;
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    postV1BrowsersIdCdpurl: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: {
+            content: {
+                "application/json": {
+                    /** @default 3600 */
+                    ttl_seconds?: number;
+                    /**
+                     * @description Invalidate every earlier CDP URL of this browser. Needs a running browser.
+                     * @default false
+                     */
+                    rotate?: boolean;
+                };
+            };
+        };
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["BrowserCdpUrl"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    postV1BrowsersIdPause: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Browser"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    postV1BrowsersIdResume: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["BrowserWithCdpUrl"];
+                };
             };
             /** @description Unauthorized */
             401: {

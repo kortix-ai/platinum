@@ -130,20 +130,22 @@ describe('seed baker', () => {
   const candidates = () => [{ id: GENERAL_HOST, pool: 'general' }, { id: FAST_HOST, pool: FAST }];
 
   dbTest('a template whose owner has no grant bakes on general hosts only', async () => {
-    expect(await bakeHostIdsFor(TPL_NAME, candidates())).toEqual([GENERAL_HOST]);
+    expect(await bakeHostIdsFor({ template: TPL_NAME, templateId: TPL }, candidates())).toEqual([GENERAL_HOST]);
   });
 
   dbTest('a template whose owner is granted the pool bakes there too', async () => {
     await pg!`UPDATE templates SET org_id = ${GRANTED} WHERE id = ${TPL}`;
     try {
-      expect(await bakeHostIdsFor(TPL_NAME, candidates())).toEqual([GENERAL_HOST, FAST_HOST]);
+      expect(await bakeHostIdsFor({ template: TPL_NAME, templateId: TPL }, candidates())).toEqual([GENERAL_HOST, FAST_HOST]);
+      // A pool config (no templateId) never resolves an org's template by its name.
+      expect(await bakeHostIdsFor({ template: TPL_NAME }, candidates())).toEqual([GENERAL_HOST]);
     } finally {
       await pg!`UPDATE templates SET org_id = ${OTHER} WHERE id = ${TPL}`;
     }
   });
 
   dbTest('a global template (no owner) and an unknown name bake on general only', async () => {
-    expect(await bakeHostIdsFor(`no-such-${SUFFIX}`, candidates())).toEqual([GENERAL_HOST]);
+    expect(await bakeHostIdsFor({ template: `no-such-${SUFFIX}` }, candidates())).toEqual([GENERAL_HOST]);
     expect(bakePoolsFor(null)).toEqual(['general']);
     expect(bakePoolsFor(GRANTED)).toEqual(['general', FAST]);
   });

@@ -100,6 +100,23 @@ export async function getObjectRange(s3: VolS3, key: string, start: number, end:
   }
 }
 
+/**
+ * True when `key` is listed with a size but its bytes do not come back: HEAD answers and a one-byte read
+ * breaks off (Bun: S3Error ConnectionClosed) after withS3Retry's tries. Scaleway lost bytes this way twice
+ * (2026-10-15 a CAS chunk, 2026-11-09 a Kortix index page). False when the object is absent, empty or reads.
+ * Throws when the HEAD itself fails.
+ */
+export async function objectBytesLost(s3: VolS3, key: string): Promise<boolean> {
+  const st = await statObject(s3, key);
+  if (!st || st.size === 0) return false;
+  try {
+    await getObjectRange(s3, key, 0, 1);
+    return false;
+  } catch {
+    return true;
+  }
+}
+
 /** LastModified in epoch ms and size, or null when absent. Throws on anything but a clean absence. */
 /** An S3 failure worth another try: throttling, a 5xx, or the network. */
 export class S3Transient extends Error {}
@@ -109,22 +126,36 @@ export class S3Transient extends Error {}
  * backoff. A sweep makes tens of thousands of these; one SlowDown or reset
  * connection used to abort the whole pass.
  */
+/** Throttling: the provider asks for a back-off. */
+function isS3Throttle(e: any): boolean {
+  return !isNotFound(e) && /SlowDown|rate ?limit|too many requests|\b429\b/i.test(`${e?.code ?? ''} ${e?.message ?? ''}`);
+}
+
+/**
+ * An S3 failure that says "not now" rather than "no": throttling, a 5xx, a
+ * timeout (Scaleway's 408 RequestTimeout) or the network. withS3Retry retries
+ * these; the sweep leaves a candidate whose copy still fails this way for its
+ * next pass (sweep.ts SweepIO.transient).
+ */
+export function isTransientS3Error(e: any): boolean {
+  if (isS3Throttle(e) || e instanceof S3Transient) return true;
+  // Bun's client turns an error answer without an XML body (Scaleway's
+  // 5xx: the bare phrase "an unexpected error has occurred", or nothing)
+  // into code UnknownError with that phrase and no status. A refusal with
+  // a body (AccessDenied, NoSuchKey) keeps its own code and is not retried.
+  return !isNotFound(e) && /ServiceUnavailable|InternalError|RequestTimeout|UnknownError|unexpected error|ECONNRESET|ECONNREFUSED|socket|timed? ?out|fetch failed|\b50[0234]\b/i.test(`${e?.code ?? ''} ${e?.message ?? ''}`);
+}
+
 export async function withS3Retry<T>(fn: () => Promise<T>, o: { attempts?: number; baseMs?: number } = {}): Promise<T> {
   const attempts = o.attempts ?? 4;
   for (let i = 1; ; i++) {
     try {
       return await fn();
     } catch (e: any) {
-      const text = `${e?.code ?? ''} ${e?.message ?? ''}`;
       // Throttling gets more patience than a blip: the provider asks for it
       // back off, and a sweep that gives up aborts the whole org's pass.
-      const throttled = !isNotFound(e) && /SlowDown|rate ?limit|too many requests|\b429\b/i.test(text);
-      // Bun's client turns an error answer without an XML body (Scaleway's
-      // 5xx: the bare phrase "an unexpected error has occurred", or nothing)
-      // into code UnknownError with that phrase and no status. A refusal with
-      // a body (AccessDenied, NoSuchKey) keeps its own code and is not retried.
-      const transient = throttled || e instanceof S3Transient || (!isNotFound(e) && /ServiceUnavailable|InternalError|RequestTimeout|UnknownError|unexpected error|ECONNRESET|ECONNREFUSED|socket|timed? ?out|fetch failed|\b50[0234]\b/i.test(text));
-      if (!transient || i >= (throttled ? Math.max(attempts, 8) : attempts)) throw e;
+      const throttled = isS3Throttle(e);
+      if (!isTransientS3Error(e) || i >= (throttled ? Math.max(attempts, 8) : attempts)) throw e;
       await Bun.sleep(Math.min((o.baseMs ?? 250) * 2 ** (i - 1), 8_000));
     }
   }
@@ -216,7 +247,7 @@ export async function copyObject(s3: VolS3, srcKey: string, dstKey: string, opts
     const body = await res.text();
     if (!res.ok) {
       const msg = `CopyObject ${srcKey} -> ${dstKey}: HTTP ${res.status}: ${body.slice(0, 200)}`;
-      throw res.status >= 500 || res.status === 429 ? new S3Transient(msg) : new Error(msg);
+      throw res.status >= 500 || res.status === 429 || res.status === 408 ? new S3Transient(msg) : new Error(msg);
     }
     // A copy can fail after the status line was sent: an <Error> inside a 200.
     if (!body.includes('<CopyObjectResult')) throw new S3Transient(`CopyObject ${srcKey} -> ${dstKey}: 200 without CopyObjectResult: ${body.slice(0, 200)}`);

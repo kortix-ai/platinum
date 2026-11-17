@@ -548,7 +548,8 @@ export async function sweepTierUpgrades(): Promise<{ evaluated: number; upgraded
   }
   let upgraded = 0;
   for (const id of ids) { if (await evaluateOrg(id)) upgraded++; }
-  if (ids.length) console.log(`[tier] sweep evaluated=${ids.length} changed=${upgraded}`);
+  // Only a sweep that changed a tier is news: evaluated=N changed=0 printed ~5 times a minute (prod 2026-11-15).
+  if (upgraded) console.log(`[tier] sweep evaluated=${ids.length} changed=${upgraded}`);
   return { evaluated: ids.length, upgraded };
 }
 

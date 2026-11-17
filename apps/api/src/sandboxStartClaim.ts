@@ -34,19 +34,57 @@ export type ResidentStartFacts = Awaited<ReturnType<typeof residentStartFacts>>[
 // No application work runs between claim and read. Errors in either statement
 // roll back both; the caller registers its claim guard immediately on return.
 // Pool reads and booking stay AFTER this batch's COMMIT.
-export function claimResidentStart(id: string, claim: SQL, afterCommitFacts = false): Promise<{ claimed: any[]; facts: ResidentStartFacts | undefined; ready?: ResidentReady }> {
+export async function claimResidentStart(id: string, claim: SQL, afterCommitFacts = false, publication?: (token: string) => SQL | Promise<SQL>): Promise<{ claimed: any[]; facts: ResidentStartFacts | undefined; ready?: ResidentReady; publication?: PromiseSettledResult<any[]> }> {
   let tail: Promise<PromiseSettledResult<any>[]> | undefined;
   const token = crypto.randomUUID();
+  const publicationSQL = publication ? await publication(token) : undefined;
   return pipelinedTransaction(db, async tx => {
     // The pool MUST be read after COMMIT: two concurrent claims must both be
     // visible before either evaluates usage. Never put this inside the claim
     // transaction, even though its other authoritative facts live there.
-    if (afterCommitFacts) tail = tx.setCommitTail(token, [residentReadySQL(id, token)]);
-    const [claimed, rows] = await tx.send([claim, residentStartFacts(tx as unknown as typeof db, id)], { commit: true });
+    if (afterCommitFacts || publication) tail = tx.setCommitTail(token, [
+      ...(afterCommitFacts ? [residentReadySQL(id, token)] : []),
+      ...(publicationSQL ? [publicationSQL] : []),
+    ]);
+    // Set ownership only from the rows THIS claim actually changed. A losing
+    // claim cannot borrow a prior request's session marker, even on pool reuse.
+    const ownedClaim = publication ? sql`WITH start_owned AS (${claim}) SELECT *,
+      set_config('pt.start_claim', ${token} || ':' || claim_token, false) FROM start_owned` : claim;
+    const [claimed, rows] = await tx.send([ownedClaim, residentStartFacts(tx as unknown as typeof db, id)], { commit: true });
     return { claimed, facts: rows[0] as ResidentStartFacts | undefined };
   }).then(async result => {
-    const [reply] = tail ? await tail : [];
-    return { ...result, ready: reply?.status === 'fulfilled' ? reply.value[0] as ResidentReady | undefined : undefined };
+    const replies = tail ? await tail : [];
+    const reply = afterCommitFacts ? replies[0] : undefined;
+    let published = publication ? replies[afterCommitFacts ? 1 : 0] : undefined;
+    // NOWAIT can lose to a competing claim UPDATE that ultimately changes no
+    // row. Its autocommit publication rolled back, but our claim is durable.
+    // Retry once with an exact-owner lock, THEN a fresh statement snapshot:
+    // waiting inside the publication itself would reuse pre-lock side reads.
+    // A fresh random marker cannot borrow any prior checkout's session state.
+    if (publication && result.claimed.length && published?.status === 'rejected'
+        && published.reason?.code === '55P03') {
+      const retryToken = crypto.randomUUID();
+      try {
+        const retrySQL = await publication(retryToken);
+        const rows = await pipelinedTransaction(db, async tx => {
+          const answers = await tx.send([
+            sql`SET LOCAL lock_timeout = '100ms'`,
+            sql`WITH owned AS MATERIALIZED (SELECT id, lifecycle_claimed_at FROM sandboxes
+              WHERE id = ${id} AND state = 'starting' AND deleted_at IS NULL
+                AND extract(epoch from lifecycle_claimed_at)::text = ${result.claimed[0].claim_token}
+              FOR UPDATE)
+              SELECT set_config('pt.committed_audit', ${retryToken}, true),
+                set_config('pt.start_claim', ${retryToken} || ':' || extract(epoch from lifecycle_claimed_at)::text, true)
+              FROM owned`,
+            retrySQL,
+          ], { commit: true });
+          return answers[2];
+        });
+        published = { status: 'fulfilled', value: rows };
+      } catch (reason) { published = { status: 'rejected', reason }; }
+    }
+    return { ...result, ready: reply?.status === 'fulfilled' ? reply.value[0] as ResidentReady | undefined : undefined,
+      publication: published };
   });
 }
 
@@ -54,12 +92,17 @@ export type ResidentReady = {
   metadata: unknown; envVersion: number; hostId: string; cpu: number; ramMb: number; diskGb: number;
   vsockCid: number | null; hasLiveSecrets: boolean; hasVolMounts: boolean; secretPolicyV: number | null;
   usedCpu: number; usedRam: string; usedDisk: number;
+  heldMounts: unknown; noScratch: boolean; secretsEpoch: number; gpus: number;
 };
 // A guarded, read-only tail. A failed COMMIT cannot authorize it; tail read
 // failure only loses the optimization, never the acknowledged claim.
 function residentReadySQL(id: string, token: string): SQL {
   return sql`SELECT s.metadata, s.env_version AS "envVersion", s.host_id AS "hostId",
     s.cpu, s.ram_mb AS "ramMb", s.disk_gb AS "diskGb", s.vsock_cid AS "vsockCid",
+    s.secrets_epoch AS "secretsEpoch", coalesce(s.gpus, 0) AS gpus,
+    NOT EXISTS (SELECT 1 FROM sandbox_scratch_disks d WHERE d.id = s.id AND d.state <> 'deleted') AS "noScratch",
+    (SELECT coalesce(jsonb_agg(to_jsonb(m) ORDER BY m.created_at, m.mount_path, m.id), '[]'::jsonb)
+       FROM volume_mounts m WHERE m.sandbox_id = s.id AND m.unmounted_at IS NULL) AS "heldMounts",
     h.secret_policy_v AS "secretPolicyV",
     EXISTS (SELECT 1 FROM sandbox_secret_bindings b WHERE b.sandbox_id = s.id AND b.revoked_at IS NULL) AS "hasLiveSecrets",
     EXISTS (SELECT 1 FROM volume_mounts m WHERE m.sandbox_id = s.id AND m.unmounted_at IS NULL) AS "hasVolMounts",

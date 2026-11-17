@@ -37,6 +37,20 @@ func (m *Mount) foldOnce() (done bool, err error) {
 	if old.crash || old.rp() != nil || old.carrier || next.carrier {
 		return true, nil
 	}
+	if err := foldInto(old, next); err != nil {
+		return false, err
+	}
+	m.mergeDown(old, ls.base)
+	_ = m.saveState()
+	log.Printf("[vold] %s folded epoch %d (a tree too large to save) into epoch %d", m.key(), old.id, next.id)
+	return false, nil
+}
+
+// foldInto copies into next every unit of old that next does not hold
+// itself (next's units win, old's fill the rest), so the image of next over
+// the layers below old is the image of next over old. The caller then drops
+// old from the stack. Callers hold commitMu and a pin on both.
+func foldInto(old, next *epoch) error {
 	buf := make([]byte, UnitSize)
 	for _, blk := range old.bm.dirtyBlocks() {
 		changed := false
@@ -47,10 +61,10 @@ func (m *Mount) foldOnce() (done bool, err error) {
 			switch old.bm.state(u) {
 			case unitWritten:
 				if _, err := old.ovl.ReadAt(buf, u*UnitSize); err != nil {
-					return false, fmt.Errorf("fold epoch %d: %w", old.id, err)
+					return fmt.Errorf("fold epoch %d: %w", old.id, err)
 				}
 				if _, err := next.ovl.WriteAt(buf, u*UnitSize); err != nil {
-					return false, fmt.Errorf("fold epoch %d: %w", old.id, err)
+					return fmt.Errorf("fold epoch %d: %w", old.id, err)
 				}
 				next.bm.setWritten(u, u+1)
 				changed = true
@@ -64,13 +78,12 @@ func (m *Mount) foldOnce() (done bool, err error) {
 		}
 	}
 	if err := next.ovl.Sync(); err != nil {
-		return false, fmt.Errorf("fold epoch %d: %w", old.id, err)
+		return fmt.Errorf("fold epoch %d: %w", old.id, err)
 	}
 	if err := next.bm.sync(); err != nil {
-		return false, fmt.Errorf("fold epoch %d: %w", old.id, err)
+		return fmt.Errorf("fold epoch %d: %w", old.id, err)
 	}
-	m.mergeDown(old, ls.base)
-	_ = m.saveState()
-	log.Printf("[vold] %s folded epoch %d (a tree too large to save) into epoch %d", m.key(), old.id, next.id)
-	return false, nil
+	// The image a failed try of next indexed is not its image any more.
+	next.dropIndex()
+	return nil
 }

@@ -1,0 +1,162 @@
+// Fresh terminal mount plans must match ordinary boot bytes and reject stale inputs.
+import { beforeAll, afterAll, beforeEach, expect, spyOn } from 'bun:test';
+import { objectStorageForFile } from '../test/objectStorage';
+objectStorageForFile();
+const { Hono } = await import('hono');
+const { dbTest, intPg, DB_READY } = await import('../test/integration');
+const { makeOrg, makeHost, makeTemplate, cleanupOrg } = await import('../test/factories');
+const { K, setConfig } = await import('../config');
+const scheduler = await import('../scheduler');
+const commands = await import('../hostCommandPolicy');
+const wake = await import('../commandWake');
+const { sandboxesRoute } = await import('./sandboxes');
+const { newCommitId, newVolumeId } = await import('../vol/paths');
+const { __resetBucketsForTest } = await import('../rateLimit');
+const { flushAudit } = await import('../audit');
+const pg = intPg();
+let org = '', host = '', tpl = '', vol = '', head = '', seq = 0;
+const templateName = `mount-plan-${process.pid}`;
+const fp = 'd'.repeat(64);
+const flags = [K.VOL_NODE_SHARE, K.VOL_NODE_SHARE_DRAIN, K.ORG_OVERRIDES, K.SPAWN_SKIP_LOCK_UNLIMITED_ORGS, K.SPAWN_RESERVE_BEFORE_TX, K.COLLAPSE_SPAWN_TX, K.BILLING_ENFORCED];
+let saved: any[] = [];
+const app = new Hono<{ Variables: { auth: any } }>();
+app.use('*', async (c, next) => { c.set('auth', { role: 'org', orgId: org, apiKeyId: 'terminal-mounted-key', scopes: undefined }); await next(); });
+app.route('/v1/sandboxes', sandboxesRoute);
+app.onError((e, c) => c.json({ error: String(e) }, 500));
+function create(opts: { optional?: boolean; name?: string; key?: string; two?: boolean; share?: string; fallback?: string } = {}) {
+  const name = opts.name ?? `private-${process.pid}-${++seq}`;
+  const key = opts.key ?? `key-${name}`;
+  const m = { volume: vol, required: !opts.optional, share: opts.share ?? 'node', ...(opts.fallback ? { share_fallback: opts.fallback } : {}) };
+  return app.request('/v1/sandboxes', { method: 'POST', headers: { 'content-type': 'application/json', 'idempotency-key': key },
+    body: JSON.stringify({ template: templateName, name, cpu: 1, ram_mb: 512, disk_gb: 2, wait: false,
+      volumes: { '/data': m, ...(opts.two ? { '/other': m } : {}) } }),
+  });
+}
+async function counts() {
+  const [r] = await pg`SELECT
+    (SELECT count(*)::int FROM sandboxes WHERE org_id = ${org}) AS boxes,
+    (SELECT count(*)::int FROM sandbox_billing_watermark WHERE sandbox_id IN (SELECT id FROM sandboxes WHERE org_id = ${org})) AS anchors,
+    (SELECT count(*)::int FROM host_commands WHERE sandbox_id IN (SELECT id FROM sandboxes WHERE org_id = ${org})) AS commands,
+    (SELECT count(*)::int FROM volume_mounts WHERE org_id = ${org}) AS mounts,
+    (SELECT count(*)::int FROM sandbox_idempotency_keys WHERE org_id = ${org}) AS keys,
+    (SELECT count(*)::int FROM sandbox_spawn_admissions WHERE org_id = ${org}) AS admissions`;
+  return r;
+}
+beforeEach(() => __resetBucketsForTest());
+beforeAll(async () => {
+  if (!DB_READY) return;
+  org = await makeOrg(pg); host = await makeHost(pg, { state: 'ready', region: 'fr-par' });
+  tpl = await makeTemplate(pg, { state: 'ready', hostId: null });
+  await pg`UPDATE templates SET org_id = ${org}, name = ${templateName}, manifest_s3_key = ${`templates/${tpl}/manifest.json`} WHERE id = ${tpl}`;
+  await pg`UPDATE hosts SET vol_v = 14, vol_config_fingerprint = ${fp}, cpu_total = 1000, ram_total_mb = 1048576,
+    disk_total_gb = 100000, proxy_reachable = true, last_heartbeat = now(),
+    metadata = ${pg.json({ s3Configured: true, cpu_used_pct: 1, mem_used_pct: 1, load1: 0, guestCaps: ['vol'] })} WHERE id = ${host}`;
+  vol = newVolumeId(); head = newCommitId();
+  await pg`INSERT INTO volumes (id, org_id, name, type, driver, kind, state, size_gb, max_bytes, storage_config_fingerprint, gateway_host_id, vol_format, commit_seq, sync_mode, delete_with_sandbox)
+    VALUES (${vol}, ${org}, ${vol.toLowerCase()}, 'vol', 'vold', 'volume', 'available', 1, 1073741824, ${fp}, ${host}, 1, 1, 'drive', false)`;
+  await pg`INSERT INTO volume_commits (id, volume_id, org_id, seq, on_head, kind, author_kind, image_sha, index_sha, size_bytes, s3_written)
+    VALUES (${head}, ${vol}, ${org}, 1, true, 'init', 'system', ${'1'.repeat(64)}, ${'2'.repeat(64)}, 1073741824, true)`;
+  await pg`UPDATE volumes SET head_commit_id = ${head} WHERE id = ${vol}`;
+  saved = await pg`SELECT key, value FROM app_config WHERE key = ANY(${flags})`;
+  await setConfig(K.ORG_OVERRIDES, { ...(saved.find(r => r.key === K.ORG_OVERRIDES)?.value ?? {}), [org]: { tier: 'enterprise', inflight: 1000 } }, 'terminal-mounts');
+  for (const k of [K.SPAWN_SKIP_LOCK_UNLIMITED_ORGS, K.SPAWN_RESERVE_BEFORE_TX, K.COLLAPSE_SPAWN_TX]) await setConfig(k, true, 'terminal-mounts');
+  for (const k of [K.BILLING_ENFORCED, K.VOL_NODE_SHARE, K.VOL_NODE_SHARE_DRAIN]) await setConfig(k, false, 'terminal-mounts');
+});
+afterAll(async () => {
+  if (!DB_READY) return pg.end();
+  await flushAudit();
+  await pg`DELETE FROM volume_mounts WHERE org_id = ${org}`;
+  await pg`DELETE FROM volume_commits WHERE volume_id = ${vol}`;
+  await pg`DELETE FROM volumes WHERE id = ${vol}`;
+  await pg`DELETE FROM host_commands WHERE sandbox_id IN (SELECT id FROM sandboxes WHERE org_id = ${org})`;
+  await pg`DELETE FROM sandbox_billing_watermark WHERE sandbox_id IN (SELECT id FROM sandboxes WHERE org_id = ${org})`;
+  await pg`DELETE FROM sandbox_idempotency_keys WHERE org_id = ${org}`;
+  await pg`DELETE FROM sandbox_spawn_admissions WHERE org_id = ${org}`;
+  await pg`DELETE FROM sandboxes WHERE org_id = ${org}`;
+  await pg`DELETE FROM templates WHERE id = ${tpl}`; await pg`DELETE FROM hosts WHERE id = ${host}`;
+  await pg`DELETE FROM volume_billing_intervals WHERE org_id = ${org}`;
+  await cleanupOrg(pg, org);
+  for (const k of flags) {
+    const r = saved.find(r => r.key === k);
+    if (r) await setConfig(k, r.value, 'terminal-mounts-restore'); else await pg`DELETE FROM app_config WHERE key = ${k}`;
+  }
+  await pg.end();
+});
+// The terminal plan replaces a reply barrier, not the authoritative SQL checks.
+const terminalMounts = await import('../vol/terminalCreateMounts');
+const { sql } = await import('drizzle-orm');
+const { inOrder } = await import('../db/pipeline');
+const { db } = await import('../db/client');
+const { volMountsForCommand } = await import('../vol/mounts');
+
+dbTest('optimistic optional mounts carry exactly the ordinary boot payload', async () => {
+  const r = await create({ optional: true, two: true }); expect(r.status, await r.clone().text()).toBe(201);
+  const id = (await r.json() as any).id;
+  const [c] = await pg`SELECT payload FROM host_commands WHERE sandbox_id = ${id}`;
+  const ordinary = await db.transaction(tx => volMountsForCommand(tx, id, host, 'sandbox.create', true));
+  expect(c.payload.volMounts).toEqual(ordinary.volMounts);
+});
+
+for (const changed of ['bytes', 'commit-id', 'whole-folder', 'volume-mode']) dbTest(`optimistic plan ${changed} refusal fully rolls back then uses ordinary mount preparation`, async () => {
+  const real = terminalMounts.terminalCreateMountPlan, before = await counts();
+  const [capacity] = await pg`SELECT cpu_allocated FROM hosts WHERE id = ${host}`;
+  let attempts = 0;
+  const planner = spyOn(terminalMounts, 'terminalCreateMountPlan').mockImplementation((id, org, host, prepared) => {
+    attempts++;
+    const stale = prepared.map(p => ({ ...p, vol: { ...p.vol }, commit: { ...p.commit } }));
+    if (changed === 'bytes') stale[0]!.commit.imageSha = 'a'.repeat(64);
+    if (changed === 'commit-id') stale[0]!.commit.commitId = newCommitId();
+    if (changed === 'whole-folder') stale[0]!.commit.subPath = 'not-this-whole-volume';
+    if (changed === 'volume-mode') stale[0]!.vol.syncMode = 'git';
+    return real(id, org, host, stale);
+  });
+  try {
+    const r = await create({ optional: true }); expect(r.status, await r.clone().text()).toBe(201);
+    expect(attempts).toBe(1);
+    const id = (await r.json() as any).id;
+    const [c] = await pg`SELECT payload FROM host_commands WHERE sandbox_id = ${id}`;
+    expect(c.payload.volMounts[0].commit).toEqual({ commitId: head, imageSha: '1'.repeat(64), indexSha: '2'.repeat(64), sizeBytes: 1073741824 });
+    expect(await counts()).toEqual({ boxes: before.boxes+1, anchors: before.anchors+1, commands: before.commands+1, mounts: before.mounts+1, keys: before.keys+1, admissions: 0 });
+    expect((await pg`SELECT cpu_allocated FROM hosts WHERE id = ${host}`)[0].cpu_allocated).toBe(capacity.cpu_allocated+1);
+  } finally { planner.mockRestore(); }
+});
+
+for (const v of [2, 16, 20]) dbTest(`terminal mount policy selects live host vol_v=${v}, not an opening capability`, async () => {
+  const real = terminalMounts.writeTerminalCreateMounts;
+  const write = spyOn(terminalMounts, 'writeTerminalCreateMounts').mockImplementation((tx, plan) => {
+    const [update] = inOrder(tx, [sql`UPDATE hosts SET vol_v = ${v} WHERE id = (SELECT host_id FROM sandboxes WHERE id = ${plan.sandboxId})`]);
+    update!.catch(() => {});
+    const mounted = real(tx, plan);
+    return Promise.allSettled([update, mounted]).then(results => {
+      for (const r of results) if (r.status === 'rejected') throw r.reason;
+    });
+  });
+  try {
+    const r = await create({ optional: true }); expect(r.status, await r.clone().text()).toBe(201);
+    const id = (await r.json() as any).id;
+    const [c] = await pg`SELECT payload FROM host_commands WHERE sandbox_id = ${id}`;
+    expect(c.payload.volMounts).toEqual((await db.transaction(tx => volMountsForCommand(tx, id, host, 'sandbox.create', true))).volMounts);
+  } finally { write.mockRestore(); await pg`UPDATE hosts SET vol_v = 14 WHERE id = ${host}`; }
+});
+
+dbTest('a queued late SQL error before terminal COMMIT leaves no optimistic create residue', async () => {
+  const real = terminalMounts.writeTerminalCreateMounts, before = await counts();
+  const [capacity] = await pg`SELECT cpu_allocated FROM hosts WHERE id = ${host}`;
+  let calls = 0;
+  const write = spyOn(terminalMounts, 'writeTerminalCreateMounts').mockImplementation((tx, plan) => {
+    calls++;
+    const mounted = real(tx, plan);
+    const [bad] = inOrder(tx, [sql`SELECT 1 / 0`]);
+    bad!.catch(() => {});
+    return Promise.allSettled([mounted, bad]).then(results => {
+      for (const r of results) if (r.status === 'rejected') throw r.reason;
+    });
+  });
+  const signal = spyOn(wake, 'wakeHost').mockImplementation(() => {});
+  try {
+    const r = await create({ optional: true }); expect(r.status).toBe(500);
+    expect(calls).toBe(1); expect(signal).not.toHaveBeenCalled();
+    expect(await counts()).toEqual(before);
+    expect((await pg`SELECT cpu_allocated FROM hosts WHERE id = ${host}`)[0].cpu_allocated).toBe(capacity.cpu_allocated);
+  } finally { write.mockRestore(); signal.mockRestore(); }
+});

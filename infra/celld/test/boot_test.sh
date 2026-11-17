@@ -254,7 +254,7 @@ print(next((s.get('cmd','') for s in d['steps'] if s.get('op') == 'run'), ''))
 ")
 case "$install_cmd" in
   *releases/latest*) fail "celld version pin" "the install step still fetches releases/latest" ;;
-  *"V=v0.6.2"*)      pass "the template pins the celld version it was measured against" ;;
+  *"V=v0.6.3"*)      pass "the template pins the celld version it was measured against" ;;
   *)                 fail "celld version pin" "no pinned version found in the install step" ;;
 esac
 
@@ -264,7 +264,7 @@ case "$install_cmd" in
 esac
 
 case "$install_cmd" in
-  *'--version | grep -qx "celld 0.6.2"'*) pass "the build fails if the binary is not the pinned version" ;;
+  *'--version | grep -qx "celld 0.6.3"'*) pass "the build fails if the binary is not the pinned version" ;;
   *)                                      fail "celld version assertion" "--version is not asserted" ;;
 esac
 

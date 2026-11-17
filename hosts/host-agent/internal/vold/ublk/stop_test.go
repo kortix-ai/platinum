@@ -59,8 +59,7 @@ func TestStopCancelsTheRequestsBeforeStopDev(t *testing.T) {
 func TestStopFailsTheTagsAHandlerStillHolds(t *testing.T) {
 	fastStop(t, 20*time.Millisecond, 2*time.Second, time.Second)
 	q := &queue{id: 0}
-	var d *Device
-	d = testDevice(func(op uint32, h ctrlCmd) error {
+	d := testDevice(func(op uint32, h ctrlCmd) error {
 		if op != iowrCtrl(cmdStopDev) {
 			return nil
 		}
