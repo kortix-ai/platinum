@@ -21,6 +21,7 @@ import { assertSupportedBunRuntime } from './bunRuntime';
 import { isTcpTunnelRequest, isTcpExposure, makeTcpClaimVerifier, prepareTcpTunnel, trustedProxyV1Line, TCP_CLAIM_MAX_AGE_MS } from './tcpTunnel';
 import { isGuestUpstream } from './upstreamPin';
 import { acquireEdgeUpgrade, EdgeTransportExhausted } from './transportAdmission';
+import { edgeWsBudget } from './wsBudget';
 import { createDirectTcp, type DirectBinding } from './directTcp';
 import { makePeerGate } from './peerGate';
 import { hostBindingOf, parseHostCheckMode, resolveEdgeHostId } from './hostBinding';
@@ -547,7 +548,7 @@ const server = Bun.serve<WSData>({
       if (release instanceof Response) return release;
       let prepared: Awaited<ReturnType<typeof prepareTcpTunnel>>;
       for (;;) {
-        try { prepared = await prepareTcpTunnel(target, { proxyLine }); break; }
+        try { prepared = await prepareTcpTunnel(target, { proxyLine, budget: edgeWsBudget, sandboxKey: parsed.shortId }); break; }
         catch (e: any) {
           if (Date.now() >= deadline || req.signal.aborted) {
             release();

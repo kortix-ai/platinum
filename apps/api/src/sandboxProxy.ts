@@ -683,6 +683,8 @@ export function cpWsBudgetLimitsFromEnv(env: Record<string, string | undefined>)
 }
 const cpWsBudget: WsBudget = createWsBudget(cpWsBudgetLimitsFromEnv(process.env), rateLimitedBudgetLog(console.warn, 10_000, Date.now, '[sbx-proxy-ws]'));
 export const sandboxProxyWsBudgetDiagnostics = () => cpWsBudget.diagnostics();
+/** The same budget, for the raw TCP ingress's edge legs (tcpIngress.ts). */
+export const sandboxProxyWsBudget: WsBudget = cpWsBudget;
 /**
  * Largest single guest message relayed to the client. Bun's WebSocket client
  * takes a message of any size, and Bun.serve's send() queues the first one
