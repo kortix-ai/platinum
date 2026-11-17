@@ -16,6 +16,8 @@
 
 import React, { useEffect, useState, useCallback, useRef } from 'react';
 import { createPortal } from 'react-dom';
+import { InlineError } from '@/components/inline-error';
+import { BusyLabel } from '@/components/busy-label';
 
 const h = React.createElement as any;
 
@@ -567,15 +569,16 @@ function NewBrowserModal({ api, ui, onClose, onCreated }) {
     onClose: busy ? () => {} : onClose,
     footer: h(React.Fragment, null,
       h('button', { className: 'btn-ghost', disabled: busy, onClick: onClose }, 'Cancel'),
-      h('button', { className: 'btn-primary', disabled: busy, onClick: create }, busy ? 'Starting browser…' : 'Create'),
+      h('button', { className: 'btn-primary', disabled: busy, onClick: create }, h(BusyLabel, { busy, idle: 'Create', working: 'Starting…' })),
     ),
   },
     h(Field, { label: 'Name (optional)' },
       h('input', { className: 'input w-full', value: name, disabled: busy, maxLength: 64, autoFocus: true,
         placeholder: 'checkout-bot', onChange: (e) => setName(e.target.value),
         onKeyDown: (e) => { if (e.key === 'Enter' && !busy) create(); } })),
-    busy && h('div', { className: 'text-[12px] text-zinc-500' }, 'This can take up to a minute and a half.'),
-    err && h('div', { className: 'text-[12px] text-red-300 mt-2' }, err),
+    // Always shown: a hint that mounted only while busy snapped the modal open and shut.
+    h('div', { className: 'text-[12px] text-zinc-500' }, 'Starting a browser can take up to a minute and a half.'),
+    h(InlineError, { msg: err, busy, className: 'text-[12px] text-red-300 mt-2' }),
   );
 }
 
@@ -633,7 +636,12 @@ export function BrowsersTab({ api, me, ui }) {
     h(TopToasts),
     h('div', { className: 'flex items-center gap-2 mb-4' },
       h('div', { className: 'flex-1' }),
-      h('button', { className: 'btn-primary whitespace-nowrap', onClick: () => setShowNew(true) }, 'New browser'),
+      // An empty list's own empty state carries the one "New browser"; while
+      // loading the header keeps its place hidden so nothing flashes or shifts.
+      // A failed load keeps it, so there is always a way to create.
+      h('button', { className: 'btn-primary whitespace-nowrap' + (rows.length === 0 && !err ? ' invisible' : ''),
+        'aria-hidden': rows.length === 0 && !err ? true : undefined, tabIndex: rows.length === 0 && !err ? -1 : undefined,
+        onClick: () => setShowNew(true) }, 'New browser'),
     ),
     err && h('div', { className: 'frame border-red-900/60 bg-red-950/20 text-red-300 text-[13px] px-3 py-2 mb-4' }, err),
 

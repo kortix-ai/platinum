@@ -8,10 +8,11 @@ import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { inflateRawSync } from 'node:zlib';
 import {
-  GROUNDS, KIT_ZIP, LOGOS, SCALE_ROLES, CODE_ROLES, TEXT_CONTRAST, VIOLET_FIELD, WALLPAPERS, contrast, hexOf,
+  GROUNDS, KIT_ZIP, LOGOS, RENDERS, SCALE_ROLES, CODE_ROLES, TEXT_CONTRAST, VIOLET_FIELD, WALLPAPERS, contrast, hexOf,
   parseLandingTokens, parseMetal, textContrast,
 } from '../lib/brand-kit';
 import { BRAND_BYTES, BRAND_SVG } from '../lib/brand-files.generated';
+import { STILLS } from '../app/_landing/journey/bands';
 
 const WEB = resolve(import.meta.dirname, '..');
 const pub = (href: string) => join(WEB, 'public', href);
@@ -65,6 +66,16 @@ test('every wallpaper and its preview exists; the download is the stated size', 
     }
   }
   for (const g of Object.values(GROUNDS)) assert.ok(existsSync(pub(g)), g);
+});
+
+test('every 3D render and its preview exists at the stated size, one per still in bands.ts', () => {
+  assert.deepEqual(RENDERS.map((r) => r.id), STILLS.map((s) => s.id));
+  for (const r of RENDERS) {
+    assert.deepEqual(dims(pub(r.href)), [r.w, r.h], r.href);
+    assert.deepEqual(dims(pub(r.preview)), [1200, 750], r.preview);
+    assert.ok(BRAND_BYTES[r.href] > 50_000, `${r.href} is in the manifest`);
+  }
+  assert.deepEqual(RENDERS.filter((r) => r.darkOnly).map((r) => r.id), ['launch'], 'only the sign-in scene is dark in both themes');
 });
 
 test('the logo kit zip carries README.txt and every logo file, byte for byte', () => {
@@ -301,4 +312,15 @@ test('the claim page stays dark under the light theme: it restates every token l
   assert.deepEqual(Object.keys(pinned).sort(), changed.sort(), 'the pin lists exactly the tokens the light theme changes');
   for (const k of changed) assert.equal(pinned[k], t.dark[k], k);
   assert.ok(contrast(pinned['--pt-200'], '#0b0b0d') >= TEXT_CONTRAST, 'Sign in reads on the claim page');
+});
+
+test('nothing on the site moves on hover: hover changes colour only (DESIGN_SYSTEM.md hard rules)', () => {
+  // The primary button lifted 1px and the "Start building" arrows slid right; the owner: "not in branding".
+  const css = ['app/_landing/landing.css', 'app/design-system/design-system.css', 'app/contact/contact.css', 'app/[code]/claim.css', 'app/cm/[id]/cm.css']
+    .map((f) => src(f).replace(/\/\*[\s\S]*?\*\//g, '')).join('\n');
+  const moving = [...css.matchAll(/([^{}]*:hover[^{}]*)\{([^}]*)\}/g)].filter(([, , body]) => /transform|translate|scale\(/.test(body)).map(([, sel]) => sel.trim());
+  assert.deepEqual(moving, [], 'a hover rule moves something');
+  for (const f of ['app/page.tsx', 'app/design-system/page.tsx', 'app/contact/page.tsx', 'app/not-found.tsx']) {
+    assert.doesNotMatch(src(f), /(group-)?hover:-?(translate|scale|rotate)/, f);
+  }
 });

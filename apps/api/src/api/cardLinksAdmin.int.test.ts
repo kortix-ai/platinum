@@ -2,7 +2,7 @@
 // disable, scans, each with its synchronous audit row) and the public pair the
 // web page calls (read, scan record). Each test makes its own cards; afterAll
 // deletes them (scans first, they reference the card).
-import { expect, beforeAll, afterAll } from 'bun:test';
+import { expect, beforeAll, afterAll, test } from 'bun:test';
 import type postgres from 'postgres';
 import { Hono } from 'hono';
 import { dbTest, intPg, DB_READY } from '../test/integration';
@@ -159,6 +159,38 @@ dbTest('a scan writes one coarse row and counts it; it stores no IP and no User-
   expect(scans.card_link.last_scan_at).not.toBeNull();
   expect(scans.scans.map((s: any) => s.device).sort()).toEqual(['iPhone', 'unknown device']);
   expect(Object.keys(scans.scans[0]).sort()).toEqual(['action', 'city', 'country', 'device', 'id', 'scanned_at']);
+});
+
+// Both versions answer the chunked body 413; what differs is how much the
+// anonymous route held first. The old c.req.text() buffered the whole body.
+test('the public scan reads its body through the counted reader, never c.req.text()', async () => {
+  const src = await Bun.file(new URL('./cardLinksAdmin.ts', import.meta.url)).text();
+  expect(src).not.toContain('c.req.text()');
+  expect(src).toContain('readTextCapped(c.req.raw, MAX_SCAN_BODY)');
+});
+
+dbTest('a chunked scan body with no Content-Length is cut at 2 KiB, never buffered whole', async () => {
+  const { j } = await create({ label: 'Chunked', offer: 'Try one of your workloads on Platinum.' });
+  const id = j.card_link.id;
+  // 64 KiB in 1 KiB chunks and no Content-Length: the old header check passed
+  // it and c.req.text() buffered the lot (up to Bun's 128 MiB) before refusing.
+  let sent = 0;
+  const body = new ReadableStream<Uint8Array>({
+    pull(ctl) {
+      if (sent >= 64) return ctl.close();
+      sent++;
+      ctl.enqueue(new TextEncoder().encode(' '.repeat(1024)));
+    },
+  });
+  const res = await app.request(`/v1/public/card-links/${id}/scan`, {
+    method: 'POST', headers: { 'content-type': 'application/json' }, body, duplex: 'half',
+  } as RequestInit);
+  expect(res.status).toBe(413);
+  expect(await res.json()).toEqual({ error: 'body too large', code: 'too_large' });
+  const rows = await pg!`SELECT count(*)::int AS n FROM card_link_scans WHERE link_id = ${id}` as any[];
+  expect(rows[0].n).toBe(0);
+  // An ordinary scan right after still records.
+  expect((await json('POST', `/v1/public/card-links/${id}/scan`, { device: 'iPhone' })).status).toBe(202);
 });
 
 dbTest('a choice the person clicked is its own record and does not count as an open', async () => {

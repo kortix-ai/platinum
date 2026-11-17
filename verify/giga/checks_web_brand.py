@@ -18,7 +18,9 @@ import urllib.request
 import checks_web_cm as web
 from core import Fail, Skip, check
 
-SECTIONS = ("logo", "construction", "misuse", "wallpapers", "color", "type", "surfaces", "components", "voice")
+SECTIONS = ("logo", "construction", "misuse", "wallpapers", "color", "type", "surfaces", "components", "three-d", "voice")
+RENDERS_MIN = 8   # one 3D render per line of the journey (7) and the sign-in launch tower
+VOXEL_FILES_MIN = 26   # the 13 voxel pieces, one SVG for dark grounds and one for light
 MUST = (
     "<title>Brand and design system",       # layout.tsx appends the site suffix
     "Brand and design system.",
@@ -210,6 +212,18 @@ def _assert_design_system(ctx, origin: str):
     ctx.metric("design_system_files_checked", len(refs))
     if broken:
         raise Fail(f"/design-system files do not download: {broken[:4]}")
+
+    # 3D: the renders (each downloaded above with the rest) and the live viewer, which stays off until asked.
+    renders = [r for r in refs if r.startswith("/brand/3d/") and "/preview/" not in r]
+    ctx.metric("design_system_3d_renders", len(renders))
+    if len(renders) < RENDERS_MIN:
+        raise Fail(f"/design-system offers {len(renders)} 3D renders, wanted the journey's seven lines and the launch tower ({RENDERS_MIN})")
+    voxels = [r for r in refs if r.startswith("/brand/voxel/") and r.endswith(".svg")]
+    ctx.metric("design_system_voxel_files", len(voxels))
+    if len(voxels) < VOXEL_FILES_MIN:
+        raise Fail(f"/design-system offers {len(voxels)} voxel SVGs, wanted each of the 13 pieces for dark and light grounds ({VOXEL_FILES_MIN})")
+    if "Turn on 3D" not in body:
+        raise Fail("/design-system has no live 3D viewer (no Turn on 3D button)")
 
     # Old links: /brand (and the unhyphenated spelling) land on the page.
     for old in ("/brand", "/designsystem"):

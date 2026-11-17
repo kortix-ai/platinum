@@ -194,6 +194,9 @@ type Daemon struct {
 
 	// retiring: the retireUnrecovered goroutines.
 	retiring sync.WaitGroup
+	// unreplay: the final journal replay verdicts of this host's volumes
+	// (unreplayable.go).
+	unreplay unreplayState
 
 	driveLogQs sync.Map // mountId -> *driveLogQueue (drivelog.go)
 
@@ -292,6 +295,9 @@ type Daemon struct {
 	devs        map[int]*Mount
 	devStarting int
 	reapOnce    sync.Once
+
+	// routineBehind sums the behind jobs logBehind does not print one by one.
+	routineBehind behindRoll
 
 	ctx    context.Context
 	cancel context.CancelFunc
@@ -1413,6 +1419,11 @@ func (m *Mount) closeFiles() {
 func (d *Daemon) Recover(ctx context.Context) ([]*Mount, error) {
 	// Late indexes first: they read committed images, never a mount.
 	d.RecoverIndexJobs()
+	if _, err := os.Stat(droppedRoot(d)); err == nil {
+		// Kept epochs expire and go with their volumes from the start,
+		// not from the next drop (unreplayable.go).
+		d.startDroppedSweep()
+	}
 	ids, _ := os.ReadDir(filepath.Join(d.cfg.DataDir, "mounts"))
 	var (
 		mu  sync.Mutex

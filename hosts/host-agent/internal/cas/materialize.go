@@ -794,7 +794,7 @@ func (m *Materializer) materializeFrom(ctx context.Context, bucket, templateID, 
 		delete(m.inflight, flightKey)
 		m.mu.Unlock()
 		job.wg.Done()
-		if job.err == nil && chunkclass.From(ctx).Class == chunkclass.Template {
+		if job.err == nil && compactsAfterPublish(ctx) {
 			m.startTemplateCompaction(templateID, rootfsPath, lowerIO)
 		}
 	}()
@@ -1050,6 +1050,16 @@ func (m *Materializer) doMaterialize(ctx context.Context, bucket, templateID, ma
 		if err != nil {
 			return err
 		}
+	}
+
+	if labels.Class == chunkclass.SnapMem {
+		ok, seedErr := cloneMemorySeed(ctx, out, manifestSHA, manifest.TotalSize)
+		if seedErr != nil {
+			return seedErr
+		}
+		if ok {
+			seed = manifest
+		} // exact verified bytes, including every zero range
 	}
 
 	// 4. Ensure the local chunk dir exists. infra/01-bootstrap.sh creates

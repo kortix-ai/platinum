@@ -49,7 +49,7 @@ test('the scan record is coarse and never throws', async () => {
   assert.deepEqual(scanRecord(IPHONE, 'S%C3%A3o%20Paulo', 'BR'), { device: 'iPhone', city: 'São Paulo', country: 'BR' });
   assert.deepEqual(scanRecord(IPHONE, null, null, 'book'), { device: 'iPhone', city: null, country: null, choice: 'book' });
   const sent: { url: string; body: string }[] = [];
-  const ok = (async (url: string, init: RequestInit) => { sent.push({ url, body: String(init.body) }); return new Response('{}', { status: 202 }); }) as unknown as typeof fetch;
+  const ok = (async (url: string, init: RequestInit) => { sent.push({ url, body: String(init.body) }); return new Response('{"recorded":true}', { status: 202 }); }) as unknown as typeof fetch;
   assert.equal(await recordScan('k7m2qx', scanRecord(IPHONE, 'Berlin', 'DE'), 'https://api-dev.platinum.dev', ok), true);
   assert.equal(sent[0].url, 'https://api-dev.platinum.dev/v1/public/card-links/k7m2qx/scan');
   assert.deepEqual(JSON.parse(sent[0].body), { device: 'iPhone', city: 'Berlin', country: 'DE' });

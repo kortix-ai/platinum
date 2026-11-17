@@ -81,6 +81,7 @@ afterAll(async () => {
     await pg`DELETE FROM volume_commits WHERE volume_id = ${v}`;
     await pg`DELETE FROM volumes WHERE id = ${v}`;
   }
+  await pg`DELETE FROM host_events WHERE host_id IN (${hostId}, ${deadHostId})`;
   await pg`DELETE FROM host_commands WHERE host_id IN (${hostId}, ${deadHostId})`;
   await pg`DELETE FROM hosts WHERE id IN (${hostId}, ${deadHostId})`;
   await cleanupOrg(pg, orgId);
@@ -387,6 +388,59 @@ dbTest('p50 < 50 ms and p95 < 200 ms on a volume with 10,000 commits, mounts far
   // At most 1,000 commits are counted per mount; every 10th is a merge of another mount's side commit.
   expect(behind).toEqual([0, 1000, 1000]);
 }, 120_000);
+
+dbTest('a fenced generation\'s report of what it dropped is kept once, only from its host, and named by the health of its volume', async () => {
+  await beat();
+  const { hostReportMount } = await import('./hostApi');
+  const { fencedDrops } = await import('./fencedDrops');
+  const v = await volume();
+  gw.set(v.id, { lock: { held: false } });
+  // The sandbox was started on another host (generation 3); this host held 2.
+  const tpl = await makeTemplate(pg);
+  const sbx = await makeSandbox(pg, { orgId, templateId: tpl, hostId: deadHostId });
+  await pg`UPDATE sandboxes SET prev_host_id = ${hostId} WHERE id = ${sbx}`;
+  const mountId = await addMount(v.id, { mountedCommitId: v.head, sandboxId: sbx });
+  await pg`UPDATE volume_mounts SET generation = 3, host_id = ${deadHostId} WHERE id = ${mountId}`;
+  const before = await digest(v.id);
+  const report = (gen: number, host = hostId) => hostReportMount(host, mountId, {
+    state: 'lost', code: 'mount_fenced', generation: gen, dirtyBytes: 6 * 4096, droppedBlocks: 3, lastCommitId: v.head, error: 'generation 2 was fenced',
+  });
+  const n0 = fencedDrops.reports;
+  // A generation newer than the row's was never fenced.
+  expect((await report(4)).status).toBe(403);
+  // Taken, and a resent report changes nothing.
+  expect((await report(2)).status).toBe(200);
+  expect((await report(2)).status).toBe(200);
+  expect(fencedDrops.reports - n0).toBe(1);
+  const rows = await pg`SELECT host_id, context FROM host_events WHERE kind = 'vol_mount_fenced' AND context->>'mountId' = ${mountId}` as any[];
+  expect(rows.length).toBe(1);
+  expect(rows[0].host_id).toBe(hostId);
+  expect(rows[0].context).toMatchObject({ volumeId: v.id, generation: 2, currentGeneration: 3, droppedBytes: 24_576, droppedBlocks: 3, sinceCommitId: v.head });
+  // The mount's row is the new generation's: untouched.
+  expect(await digest(v.id)).toBe(before);
+  const { status, body } = await health(v.id);
+  expect(status).toBe(200);
+  expect(body.status).toBe('ok');
+  expect(body.reasons).toEqual([expect.objectContaining({
+    code: 'mount_fenced_writes_dropped', severity: 'notice',
+    message: `the writer of mount ${mountId} (on ${sbx}) was fenced at generation 2; 24576 bytes in 3 blocks unsaved since commit ${v.head} were dropped`,
+    ref: expect.objectContaining({ mount_id: mountId, sandbox_id: sbx, host_id: hostId, generation: 2, dropped_bytes: 24_576, dropped_blocks: 3, since_commit_id: v.head }),
+  })]);
+  await pg`DELETE FROM volume_mounts WHERE id = ${mountId}`;
+  await pg`DELETE FROM sandbox_billing_watermark WHERE sandbox_id = ${sbx}`;
+  await pg`DELETE FROM sandboxes WHERE id = ${sbx}`;
+  await pg`DELETE FROM templates WHERE id = ${tpl}`;
+});
+
+dbTest('a fenced report from a host that never held the mount is refused and recorded nowhere', async () => {
+  const { hostReportMount } = await import('./hostApi');
+  const v = await volume();
+  const mountId = await addMount(v.id, { mountedCommitId: v.head });
+  await pg`UPDATE volume_mounts SET generation = 3, host_id = ${hostId} WHERE id = ${mountId}`;
+  const r = await hostReportMount(deadHostId, mountId, { state: 'lost', code: 'mount_fenced', generation: 2, dirtyBytes: 4096, droppedBlocks: 1 });
+  expect(r.status).toBe(403);
+  expect((await pg`SELECT count(*)::int AS n FROM host_events WHERE kind = 'vol_mount_fenced' AND context->>'mountId' = ${mountId}` as any[])[0].n).toBe(0);
+});
 
 dbTest("a lost host's unsaved writes are recorded when its mounts are marked lost, and named by the volume's health after the takeover", async () => {
   await beat();

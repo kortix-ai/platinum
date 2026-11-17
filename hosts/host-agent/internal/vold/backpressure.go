@@ -221,13 +221,23 @@ func (m *Mount) drain() int64 {
 func (m *Mount) noteWrite(e *epoch) {
 	if e.firstWrite.Load() != 0 {
 		if e.firstWriteNoise.Load() && e.firstWriteNoise.CompareAndSwap(true, false) && m.rpoOn.Load() {
-			go m.persistFirstWrite(e)
+			m.goPersistFirstWrite(e)
 		}
 		return
 	}
 	if e.firstWrite.CompareAndSwap(0, monoclock.Now()) && m.rpoOn.Load() {
-		go m.persistFirstWrite(e)
+		m.goPersistFirstWrite(e)
 	}
+}
+
+// goPersistFirstWrite runs persistFirstWrite off the write path, counted in
+// m.persists.
+func (m *Mount) goPersistFirstWrite(e *epoch) {
+	m.persists.Add(1)
+	go func() {
+		defer m.persists.Done()
+		m.persistFirstWrite(e)
+	}()
 }
 
 // persistFirstWrite brings the active epoch's record up to date: its first
@@ -359,7 +369,7 @@ func (m *Mount) unsavedAt(v *stView, skip *epoch) int64 {
 			// A write that landed during the look that took noise off the
 			// record, and found the flag still clear.
 			if a.firstWriteNoise.Load() && a.firstWriteNoise.CompareAndSwap(true, false) && m.rpoOn.Load() {
-				go m.persistFirstWrite(a)
+				m.goPersistFirstWrite(a)
 			}
 			consider(a)
 		} else if fw := a.firstWrite.Load(); fw != 0 {
@@ -370,7 +380,7 @@ func (m *Mount) unsavedAt(v *stView, skip *epoch) int64 {
 			// roll, vold.rpo_at_risk and a commit cut without a freeze on
 			// mounts idle since their last commit). Once per noise spell.
 			if m.rpoOn.Load() && a.firstWriteNoise.CompareAndSwap(false, true) {
-				go m.persistFirstWrite(a)
+				m.goPersistFirstWrite(a)
 			}
 		}
 	}

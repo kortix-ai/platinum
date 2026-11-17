@@ -158,17 +158,18 @@ func TestXtenantPriorityBeatsMetadataGuard(t *testing.T) {
 
 func TestAntispoofRulesVerdictByMode(t *testing.T) {
 	enforce := AntispoofRules(ModeEnforce)
-	if len(enforce) != 5 {
-		t.Fatalf("expected 5 enforce rules, got %d", len(enforce))
+	if len(enforce) != 6 {
+		t.Fatalf("expected 6 enforce rules, got %d", len(enforce))
 	}
 	for _, r := range enforce {
-		if !strings.HasSuffix(r, " drop") {
+		// The EtherType allowlist's comment follows its verdict.
+		if body, _, _ := strings.Cut(r, " comment "); !strings.HasSuffix(body, " drop") {
 			t.Fatalf("enforce rule does not drop: %q", r)
 		}
 	}
 	audit := AntispoofRules(ModeAudit)
-	if len(audit) != 5 {
-		t.Fatalf("expected 5 audit rules, got %d", len(audit))
+	if len(audit) != 6 {
+		t.Fatalf("expected 6 audit rules, got %d", len(audit))
 	}
 	for _, r := range audit {
 		if strings.Contains(r, "drop") {
@@ -182,8 +183,8 @@ func TestAntispoofRulesVerdictByMode(t *testing.T) {
 	if !strings.HasPrefix(script, "flush chain bridge pt_l2_v1 antispoof\n") {
 		t.Fatalf("anti-spoof apply must flush first, in the same transaction:\n%s", script)
 	}
-	if strings.Count(script, "add rule") != 5 {
-		t.Fatalf("expected 5 rules in the anti-spoof transaction:\n%s", script)
+	if strings.Count(script, "add rule") != 6 {
+		t.Fatalf("expected 6 rules in the anti-spoof transaction:\n%s", script)
 	}
 }
 
@@ -594,8 +595,8 @@ func TestAntispoofStillBindsEveryTap(t *testing.T) {
 	// Peering lets two named TAPs talk; it must not let either impersonate a
 	// third. Anti-spoof is unchanged and still binds each TAP to its IP and MAC.
 	rules := AntispoofRules(ModeEnforce)
-	if len(rules) != 5 {
-		t.Fatalf("expected 5 anti-spoof rules, got %d", len(rules))
+	if len(rules) != 6 {
+		t.Fatalf("expected 6 anti-spoof rules, got %d", len(rules))
 	}
 	joined := strings.Join(rules, "\n")
 	for _, want := range []string{"ip saddr != @" + SetTapIP, "arp saddr ip != @" + SetTapIP, "ether saddr != @" + SetTapMAC,

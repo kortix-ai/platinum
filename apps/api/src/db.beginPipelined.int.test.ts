@@ -104,11 +104,18 @@ run('statements issued together in the body still pipeline, and run inside the t
 });
 
 run('a transaction with options pipelines its BEGIN too, and the options hold', async () => {
-  const t0 = performance.now();
-  const [{ level }] = await sql!.begin('isolation level serializable', async (tx) =>
-    tx`select current_setting('transaction_isolation') as level`);
-  expect(level).toBe('serializable');
-  expect(performance.now() - t0).toBeLessThan(2.6 * DELAY_MS); // statement + COMMIT
+  // The median of five, as the first test: one run read 159.5 ms against the 156 ms bound on a CI runner
+  // (2026-11-16, #3479 api-int), a single slow round trip, where three round trips would be >= 180 ms.
+  const times: number[] = [];
+  for (let i = 0; i < 5; i++) {
+    const t0 = performance.now();
+    const [{ level }] = await sql!.begin('isolation level serializable', async (tx) =>
+      tx`select current_setting('transaction_isolation') as level`);
+    times.push(performance.now() - t0);
+    expect(level).toBe('serializable');
+  }
+  times.sort((a, b) => a - b);
+  expect(times[2]).toBeLessThan(2.6 * DELAY_MS); // statement + COMMIT
 });
 
 run('savepoints inside a pipelined transaction behave as before', async () => {

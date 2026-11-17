@@ -104,3 +104,23 @@ test('a database lookup that does not answer in time is a fast 503, before the h
   at('const HINT_SECRET = resolveRouteHintSecret(process.env);');
   expect(CODE).not.toContain("const HINT_SECRET = process.env.EDGE_HINT_SECRET");
 });
+
+test('a preview id that is not a ULID is answered without a database lookup or a cache entry', () => {
+  // Before: parseSandboxHost takes any [a-z0-9]+, and each one was a DB lookup plus a never-deleted cache entry.
+  const fn = SRC.slice(SRC.indexOf('async function lookup(shortId: string)'));
+  const guard = fn.indexOf('if (!isSandboxShortId(shortId)) return null;');
+  const db = fn.indexOf('routeLookup.lookup(shortId)');
+  expect(guard).toBeGreaterThan(0);
+  expect(db).toBeGreaterThan(guard);
+  const re = /const SANDBOX_SHORT_ID = (\/.*\/i);/.exec(SRC)![1];
+  const rx = new Function(`return ${re}`)() as RegExp;
+  expect(rx.test('01m7gfk207dx70gfbjf7ffkv9z')).toBe(true);   // a real id, lowercased by the host
+  for (const junk of ['abc', '01m7gfk207dx70gfbjf7ffkv9z0', 'x'.repeat(4000), '01m7gfk207dx70gfbjf7ffkv9u']) expect(rx.test(junk)).toBe(false);
+});
+
+test('the route cache drops expired entries once it holds ROUTE_CACHE_MAX, instead of keeping every id ever asked', () => {
+  const set = SRC.indexOf('cache.set(shortId, { route, until: now + CACHE_TTL_MS });');
+  const sweep = SRC.lastIndexOf('if (cache.size >= ROUTE_CACHE_MAX)', set);
+  expect(sweep).toBeGreaterThan(0);
+  expect(set - sweep).toBeLessThan(400);
+});

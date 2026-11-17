@@ -6,6 +6,7 @@ import (
 	"bufio"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"os"
 	"path/filepath"
@@ -160,5 +161,53 @@ func TestVsockBackoff(t *testing.T) {
 				t.Fatalf("vsockBackoff(%d) = %s, want %s..%s", n, d, base, base+base/2)
 			}
 		}
+	}
+}
+
+// The readiness cadence changes only the pause: transient EOF/malformed
+// CONNECT replies still retry, and a successful reply leaves the socket usable.
+func TestDialGuestVsockReadinessRetries(t *testing.T) {
+	dir := t.TempDir()
+	ln, err := net.Listen("unix", filepath.Join(dir, "vsock.sock"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { ln.Close() })
+	done := make(chan error, 1)
+	go func() {
+		for attempt := 0; attempt < 3; attempt++ {
+			c, err := ln.Accept()
+			if err != nil {
+				done <- err
+				return
+			}
+			line, err := bufio.NewReader(c).ReadString('\n')
+			if err != nil || line != fmt.Sprintf("CONNECT %d\n", guestPort) {
+				c.Close()
+				done <- fmt.Errorf("CONNECT %q: %v", line, err)
+				return
+			}
+			switch attempt {
+			case 0: // guest transport not yet answering
+			case 1:
+				fmt.Fprint(c, "not ready\n")
+			case 2:
+				fmt.Fprint(c, "OK 1\npayload")
+			}
+			c.Close()
+		}
+		done <- nil
+	}()
+	conn, err := dialGuestVsockWithPause(dir, guestPort, time.Second, 5*time.Millisecond)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	b := make([]byte, 7)
+	if _, err := io.ReadFull(conn, b); err != nil || string(b) != "payload" {
+		t.Fatalf("payload = %q, %v", b, err)
+	}
+	if err := <-done; err != nil {
+		t.Fatal(err)
 	}
 }

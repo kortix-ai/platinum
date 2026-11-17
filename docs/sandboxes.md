@@ -1,7 +1,7 @@
 ---
 icon: Box
 title: Sandboxes
-description: "Create, list, rename, stop, start, resize, archive, and delete sandboxes."
+description: "Create, list, rename, stop, start, resize, archive, and delete sandboxes. Stop keeps memory and running processes; a stopped sandbox bills only its disk."
 ---
 
 A sandbox is one isolated microVM, created from a [template](templates.md). Use sandboxes to run untrusted code, agents, or full dev workloads. Manage them in the [dashboard](https://platinum.dev/dashboard#sandboxes) or via the API ([reference](/docs/api)).
@@ -74,7 +74,7 @@ The create body also accepts `ssh_keys` ([Terminal](terminal.md)) and `gpus`. Fu
 | `restoring` | The sandbox cold-boots from a filesystem backup. This also runs automatically after a host is lost. |
 | `running` | The sandbox is live. It accepts commands, code execution, and file operations. Snapshots start from this state. |
 | `stopping` | The sandbox shuts down and writes its state to disk. It becomes `stopped`. |
-| `stopped` | The sandbox is frozen to disk. The filesystem is preserved, and `start` brings it back. |
+| `stopped` | The sandbox's memory, processes and disk are saved, and only the disk is billed. `start` resumes it. |
 | `archiving` | The stopped sandbox's disk moves to cold storage. It becomes `archived`. |
 | `archived` | The disk is in cold storage and the local disk is freed. `start` restores the sandbox. |
 | `failed-start` | The sandbox did not come up. If it ran before, `start` retries it. |
@@ -343,7 +343,7 @@ For a value the sandbox should never be able to read, use a
 
 ## Stop and start
 
-`stop` saves memory where it can, so `start` resumes with processes intact. `start` also unarchives an `archived` sandbox first.
+`stop` saves the sandbox's memory, CPU state and every running process, and `start` resumes them where they were. A stopped sandbox bills only its disk. Each stop answers `memory_saved` and each start answers `restore`, so you know what came back. `start` also unarchives an `archived` sandbox first.
 
 ```ts
 await sbx.stop({ waitForStopped: true });
@@ -397,7 +397,17 @@ Create follows the same rule. `POST /v1/sandboxes` with `?wait_for_state=running
 
 ### What a stop saved
 
-`stop` saves memory where it can. Sometimes the host can save only the disk: for example a guest that stopped responding, a guest filesystem that would not freeze, a host low on disk, or a sandbox that was itself resumed moments ago and whose memory had not finished loading. The stop still succeeds, and says so:
+`stop` saves memory. The host saves only the disk in these cases:
+
+- The guest stopped responding.
+- The guest filesystem would not freeze.
+- Guest processes are stuck on I/O. A memory image would bring the stuck state back, so the next start boots clean.
+- The host is low on disk.
+- The sandbox was itself resumed moments ago, and its memory had not finished loading.
+- The sandbox boots from a volume (`root_volume`).
+- A backup check found the root filesystem damaged. The next start repairs it with the sandbox down.
+
+The stop still succeeds, and says so:
 
 | Field | Value | Meaning |
 | --- | --- | --- |
