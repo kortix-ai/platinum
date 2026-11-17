@@ -48,8 +48,10 @@
 // the CP answered 503. OFF until PT_PROXY_MAX_PER_IP is set (256 is the
 // suggested value): a backend proxying many sandboxes' streams from one address
 // (a customer, or Kortix) could hold more, so read
-// platinum_cp_proxy_responses_busiest_client on prod before turning it on.
-// Refusals: platinum_cp_proxy_responses_refused_ip_cap_total.
+// platinum_cp_proxy_responses_busiest_client on prod before turning it on (it is
+// counted with the cap off too; until 2026-11-17 it was not, and read 0). The
+// one reading so far, prod 2026-11-17 16:00Z: 7 active responses in the region,
+// busiest sandbox 2. Refusals: platinum_cp_proxy_responses_refused_ip_cap_total.
 export const PROXY_ADMISSION_DEFAULT_MAX_ACTIVE = 1024;
 export const PROXY_ADMISSION_DEFAULT_MAX_PER_SANDBOX = 256;
 export const PROXY_ADMISSION_DEFAULT_MAX_PER_IP = 0;
@@ -137,8 +139,11 @@ export function createProxyAdmission(limits: ProxyAdmissionLimits): ProxyAdmissi
       refusedSandboxCap++;
       throw new ProxyAdmissionRefused('sandbox');
     }
-    const client = maxPerIp > 0 ? clientKey : undefined;
-    if (client !== undefined && (perClient.get(client) ?? 0) >= maxPerIp) {
+    // Counted whether or not a cap is set: busiest_client is the number a cap
+    // is chosen from, and until 2026-11-17 it read 0 for as long as the cap was
+    // off (prod 11-17: 7 active responses, busiest_client 0, unreadable).
+    const client = clientKey;
+    if (maxPerIp > 0 && client !== undefined && (perClient.get(client) ?? 0) >= maxPerIp) {
       refused++;
       refusedIpCap++;
       throw new ProxyAdmissionRefused('ip');
