@@ -306,9 +306,19 @@ def _check_page_two(ctx, m, tries=3):
         if v == "ok":
             return
         if v == "repeat":
-            raise Fail(f"list page 2 repeats page 1 with the set unchanged (total {p1.get('total')}): {str(p2)[:160]}")
+            # An unchanged total is not an unchanged set: in the shared lane org one parallel check's create and
+            # another's delete between the two reads keep the total and still move the offset cursor, so page 2
+            # shows page 1's box (PR #3406's lane run 2026-11-17, six-wide heavy tier, total 40). Read page 1
+            # again: a different newest box means the set moved, which the cursor's contract allows.
+            first = ((p1.get("items") or [{}])[0]).get("id")
+            code, p1b, _ = ctx.req("GET", f"{m}/sandbox?limit=1", timeout=60)
+            now = (((p1b or {}).get("items") or [{}])[0]).get("id") if code == 200 else first
+            if now == first:
+                raise Fail(f"list page 2 repeats page 1 with the set unchanged (total {p1.get('total')}): {str(p2)[:160]}")
+            ctx.note(f"{m} page 2 repeated page 1 while the org's newest box changed {first} -> {now}: read again")
+            continue
         ctx.note(f"{m} page 2 repeated page 1 while the org grew {p1.get('total')} -> {p2.get('total')}: read again")
-    raise Fail(f"list page 2 kept repeating page 1 over {tries} reads while the org kept growing")
+    raise Fail(f"list page 2 kept repeating page 1 over {tries} reads while the org kept changing")
 
 @check("compat.daytona_ts_sdk", "compat", cost="heavy", needs=("compat",))
 def daytona_ts_sdk(ctx):
