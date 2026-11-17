@@ -46,6 +46,7 @@ export function Avatar({
     <span
       className={'inline-block shrink-0 overflow-hidden bg-zinc-800 align-middle ' + className}
       style={{ width: size, height: size, lineHeight: 0 }}
+      role="img"
       aria-label={label}
       title={label}
     >

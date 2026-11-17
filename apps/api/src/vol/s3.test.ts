@@ -1,5 +1,5 @@
 import { expect, test } from 'bun:test';
-import { S3Transient, listObjects, withS3Retry, volStorageFingerprint, type VolS3 } from './s3';
+import { S3Transient, isTransientS3Error, listObjects, objectBytesLost, withS3Retry, volStorageFingerprint, type VolS3 } from './s3';
 
 test('storage identity agrees with host-agent and distinguishes every placement dimension', () => {
   const cfg = { endpoint: 's3.fr-par.scw.cloud', region: 'fr-par', bucket: 'daytonah', prefix: 'prod', access: 'test', secret: 'test' };
@@ -56,4 +56,32 @@ test('a listing truncated without a continuation token throws rather than ending
   const s3 = { cfg: {} as any, client: { list: async () => ({ contents: [{ key: 'a', size: 1 }], isTruncated: true }) } } as VolS3;
   const got: string[] = [];
   await expect((async () => { for await (const o of listObjects(s3, 'o/recipes/ab')) got.push(o.key); })()).rejects.toThrow('no continuation token');
+});
+
+
+test('objectBytesLost: listed with a size but no bytes come back; absent, empty or readable is not lost', async () => {
+  // Bun's client on Kortix's idx/d62a460b… (2026-11-13): stat {size: 25412}, every read S3Error ConnectionClosed.
+  const s3 = (o: { stat: () => Promise<any>; read: () => Promise<ArrayBuffer> }) => ({
+    cfg: {} as any,
+    client: { file: () => ({ stat: o.stat, slice: () => ({ arrayBuffer: o.read }) }) },
+  }) as unknown as VolS3;
+  const stat = async () => ({ size: 25412, lastModified: '2026-11-09T00:00:52Z' });
+  const broken = async (): Promise<ArrayBuffer> => { throw Object.assign(new Error('an unexpected error has occurred'), { code: 'ConnectionClosed' }); };
+  expect(await objectBytesLost(s3({ stat, read: broken }), 'k')).toBe(true);
+  expect(await objectBytesLost(s3({ stat, read: async () => new ArrayBuffer(1) }), 'k')).toBe(false);
+  expect(await objectBytesLost(s3({ stat: async () => ({ size: 0, lastModified: 0 }), read: broken }), 'k')).toBe(false);
+  const absent = async () => { throw Object.assign(new Error('not found'), { code: 'NoSuchKey' }); };
+  expect(await objectBytesLost(s3({ stat: absent, read: broken }), 'k')).toBe(false);
+}, 30_000);
+
+test('isTransientS3Error: a timeout, a 5xx, throttling and the network are "not now"; a refusal is "no"', () => {
+  // 9SXKPT 2026-11-15: Scaleway's 408 on a recipe CopyObject.
+  expect(isTransientS3Error(new Error('CopyObject a -> b: HTTP 408: <Error><Code>RequestTimeout</Code></Error>'))).toBe(true);
+  expect(isTransientS3Error(new S3Transient('CopyObject a -> b: HTTP 408: '))).toBe(true);
+  expect(isTransientS3Error(new Error('CopyObject a -> b: HTTP 503: <Error><Code>ServiceUnavailable</Code></Error>'))).toBe(true);
+  expect(isTransientS3Error(Object.assign(new Error('an unexpected error has occurred'), { code: 'UnknownError' }))).toBe(true);
+  expect(isTransientS3Error(new Error('SlowDown: please reduce your request rate'))).toBe(true);
+  expect(isTransientS3Error(Object.assign(new Error('read ECONNRESET'), { code: 'ECONNRESET' }))).toBe(true);
+  expect(isTransientS3Error(new Error('CopyObject a -> b: HTTP 403: <Error><Code>AccessDenied</Code></Error>'))).toBe(false);
+  expect(isTransientS3Error(Object.assign(new Error('The specified key does not exist.'), { code: 'NoSuchKey' }))).toBe(false);
 });

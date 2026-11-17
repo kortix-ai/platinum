@@ -30,6 +30,10 @@ beforeAll(() => {
     port: 0,
     async fetch(req) {
       const url = new URL(req.url);
+      // The CLI only calls /v1/. A PTXP box's port forwarder probes every new
+      // localhost listener with HEAD and GET / (User-Agent ptxp-link-probe);
+      // logged, those landed in whichever test was running.
+      if (!url.pathname.startsWith('/v1/')) return new Response(null, { status: 404 });
       const body = req.method === 'PUT' ? await req.json().catch(() => null) : null;
       seen.push({
         method: req.method, path: url.pathname,

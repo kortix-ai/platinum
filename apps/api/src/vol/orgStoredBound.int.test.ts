@@ -9,7 +9,7 @@
 //
 // Run:
 //   DATABASE_URL=... bun test src/vol/orgStoredBound.int.test.ts
-import { expect, beforeAll, afterAll } from 'bun:test';
+import { expect, beforeAll, afterAll, spyOn } from 'bun:test';
 import type postgres from 'postgres';
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -126,6 +126,27 @@ dbTest('the fast pass answers what the exact read answers, for uploads before an
   await settleOrgGrowthForTests();
   expect(await orgStoredBytes(ORG, undefined, { bounded: true })).toBe(223 * MIB);
 }, 60_000);
+
+// prod 2026-11-13: Kortix's snapshot read (frozen sweep) hit the statement timeout 14 times in 5 h, and every
+// volume call after a failure started it again, 30 s of DB I/O each time on top of the exact read it fell back to.
+dbTest('a failed snapshot read is not asked again on every call while it backs off', async () => {
+  const { orgStoredBytes, resetOrgGrowthForTests, settleOrgGrowthForTests } = await import('./service');
+  const rdb = await import('../retentionDb');
+  resetOrgGrowthForTests();
+  await volume('backoff', 10 * MIB);
+  const exact = await orgStoredBytes(ORG);
+  let reads = 0;
+  const spy = spyOn(rdb, 'retentionDb').mockImplementation((() => ({
+    execute: async () => { reads++; throw Object.assign(new Error('canceling statement due to statement timeout'), { code: '57014' }); },
+  })) as any);
+  try {
+    for (let i = 0; i < 3; i++) {
+      expect(await orgStoredBytes(ORG, undefined, { bounded: true })).toBe(exact);   // the exact read still answers
+      await settleOrgGrowthForTests();
+    }
+    expect(reads).toBe(1);
+  } finally { spy.mockRestore(); resetOrgGrowthForTests(); }
+});
 
 dbTest('a sweep or a delete since the snapshot sends the next ask to the exact read', async () => {
   const { orgStoredBytes, recordSweep, resetOrgGrowthForTests, settleOrgGrowthForTests } = await import('./service');

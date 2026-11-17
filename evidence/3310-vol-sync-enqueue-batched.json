@@ -39,6 +39,13 @@
       "command": "cd apps/api && bun test src/vol/driveSync.int.test.ts src/vol/staleMountMergeGaps.int.test.ts src/vol/staleReplicaMergeGap.int.test.ts src/vol/mergeRetention.int.test.ts src/vol/driveSubimageFallback.int.test.ts src/api/volumes.nodeShareXnode.int.test.ts src/vol/exclusiveMounts.int.test.ts src/commandWakeCoverage.test.ts src/commandWake.test.ts",
       "result": "pass",
       "fails_without_change": false
+    },
+    {
+      "id": "verify/giga/checks_deep_volumes.py::volume.deep.head_move_syncs_every_mount",
+      "kind": "giga",
+      "command": "the bench load lane runs it on this PR's head; its result is the commit status Benchmaxxer / dynamic",
+      "result": "not_run",
+      "fails_without_change": false
     }
   ],
   "eval": [
@@ -52,16 +59,13 @@
   ],
   "not_measured": [
     {
-      "what": "giga run of volume.deep.head_move_syncs_every_mount",
-      "why": "The rig is not running this branch and its giga runner cannot reach the hosts; the check is registered and parses, its pass is not claimed."
-    },
-    {
       "what": "live-dev eval and pre-prod gate run",
       "why": "Not deployed: the owner merges and deploys."
     }
   ],
   "rollback": "Revert the PR; no schema change.",
   "links": [
-    "apps/api/src/vol/driveSyncBatched.int.test.ts"
+    "apps/api/src/vol/driveSyncBatched.int.test.ts",
+    "verify/giga/checks_deep_volumes.py"
   ]
 }

@@ -86,6 +86,13 @@ func guardMode() string {
 	return mode
 }
 
+// guestSMTPBlocked reports whether the guard refuses guest connections to
+// :25 (netguard.SMTPPort). On by default; PT_GUEST_SMTP=allow on a host is the
+// operator's opt-out, for a host whose tenants are vetted to run a mail relay.
+func guestSMTPBlocked() bool {
+	return !strings.EqualFold(strings.TrimSpace(os.Getenv("PT_GUEST_SMTP")), "allow")
+}
+
 // guardListRules returns the guard chain's current rules, normalised so they
 // compare equal to what netguard.Rules builds.
 func guardListRules() ([]string, error) {
@@ -180,7 +187,7 @@ func ensureEgressGuard() error {
 	}
 
 	mode := guardMode()
-	want, skipped := netguard.Rules(mode, bridgeSubnet, netguard.ParseCIDRList(os.Getenv("PT_EGRESS_BLOCK_CIDRS")))
+	want, skipped := netguard.Rules(mode, bridgeSubnet, netguard.ParseCIDRList(os.Getenv("PT_EGRESS_BLOCK_CIDRS")), guestSMTPBlocked())
 	for _, s := range skipped {
 		// Skip, never abort: one bad operator entry must not take the whole
 		// guard down.

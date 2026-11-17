@@ -169,6 +169,20 @@ describe('judgeHealth', () => {
     expect(codes(facts({ blocks: { pending: 0, commits: 0, oldest: null, hosts: [], lost: 4, lastLost: ago(8 * 86_400) } }))).toEqual([]);
   });
 
+  test('a fenced writer that dropped unsaved writes is a notice naming what it dropped, for a week', () => {
+    const drop = { at: ago(600), hostId: 'h_old', sandboxId: 'sbx_1', mountId: 'vm_1', generation: 3, bytes: 24_576, blocks: 3, sinceCommitId: 'vc_9' };
+    const f = facts({ fenced: [drop] });
+    expect(judgeHealth(f, NOW)).toMatchObject({ status: 'ok', reason: null });
+    const [r] = judgeHealth(f, NOW).reasons;
+    expect(r).toMatchObject({
+      code: 'mount_fenced_writes_dropped', severity: 'notice', age_seconds: 600,
+      ref: { mount_id: 'vm_1', sandbox_id: 'sbx_1', host_id: 'h_old', generation: 3, dropped_bytes: 24_576, dropped_blocks: 3, since_commit_id: 'vc_9' },
+    });
+    expect(r!.message).toBe('the writer of mount vm_1 (on sbx_1) was fenced at generation 3; 24576 bytes in 3 blocks unsaved since commit vc_9 were dropped');
+    expect(codes(facts({ fenced: [{ ...drop, at: ago(HEALTH_LIMITS.lostRecentS) }] }))).toEqual([]);
+    expect(codes(facts({ fenced: [] }))).toEqual([]);
+  });
+
   test('an unhealthy gateway host is degraded: the next file call moves the volume', () => {
     const f = facts({ gateway: { hostId: 'h_dead', healthy: false, probe: 'skipped' } });
     expect(judgeHealth(f, NOW)).toMatchObject({ status: 'degraded', reason: 'gateway_unhealthy' });

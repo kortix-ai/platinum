@@ -106,6 +106,11 @@ impl Client {
             Ok(u) if matches!(u.scheme(), "https" | "http") && u.host_str().is_some() => {}
             _ => return Err(ApiError::Invalid(format!("not an API URL: {api_url}"))),
         }
+        if !crate::util::bearer_url_ok(&api_url) {
+            return Err(ApiError::Invalid(format!(
+                "{api_url} is plain http: your Platinum key would travel in clear text (use https, or PTXP_ALLOW_HTTP=1 for a self-hosted Platinum without TLS)"
+            )));
+        }
         Ok(Client {
             inner: Arc::new(ClientInner { lane: None, configured: api_url.clone(), api_url, token, recorder: None }),
         })

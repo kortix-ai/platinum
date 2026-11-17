@@ -116,12 +116,12 @@ test('the removed list matches the pinned celld exactly', async () => {
   // and in the spec's version bump together.
   expect(Object.keys(CELLD_REMOVED_ENV_KEYS).length).toBe(20);
   const spec = await Bun.file(new URL('../../../infra/celld/pt-celld.spec.json', import.meta.url)).json();
-  expect(JSON.stringify(spec)).toContain('celld 0.6.2');
+  expect(JSON.stringify(spec)).toContain('celld 0.6.3');
 });
 
 test('the refusal follows the celld the template pins: 0.3.0 still reads CELLD_VAR_*, 0.5+ stops on it', async () => {
   const spec = await Bun.file(new URL('../../../infra/celld/pt-celld.spec.json', import.meta.url)).json();
-  expect(templateCelldVersion(spec)).toEqual([0, 6, 2]);
+  expect(templateCelldVersion(spec)).toEqual([0, 6, 3]);
   expect(templateRefusesRemovedCelldEnv(spec)).toBe(true);
   // The v0.3.0 spec as dev's kortix-pi-cell cells were built from it.
   const old = { steps: [{ op: 'run', cmd: 'set -eu; V=v0.3.0; SHA=25385ab5; curl …; celld --version | grep -qx "celld 0.3.0"' }] };
@@ -142,7 +142,7 @@ test('no envVars at all is not an error', () => {
 
 // ── the template a cell must run ────────────────────────────────────────────
 
-import { cellTemplateRefusal, cellTemplateAllowlist, defaultCellTemplate } from './cellStorage';
+import { cellTemplateRefusal, cellTemplateAllowlist, defaultCellTemplate, celldInternalPortRefusal } from './cellStorage';
 
 test('a microVM takes any template — this constrains only host-managed runtimes', () => {
   expect(cellTemplateRefusal('microvm', 'ubuntu-22')).toBeNull();
@@ -321,4 +321,23 @@ test('the cell default never overrides a choice, and never touches a microVM', (
   expect(defaultCellTemplate('cell', undefined, { base: 'ubuntu' })).toBeNull();
   expect(defaultCellTemplate('microvm', undefined, undefined)).toBeNull();
   expect(defaultCellTemplate(undefined, undefined, undefined)).toBeNull();
+});
+
+// celld's internal listener (operator API: /do/<id>, /shutdown, /evict — no
+// authentication) must never be published by an expose.
+describe('celldInternalPortRefusal', () => {
+  test('refuses both internal listener ports on a cell, naming the port', () => {
+    for (const p of [8090, 8091]) {
+      const why = celldInternalPortRefusal('cell', [p]);
+      expect(why).toContain(String(p));
+      expect(why).toContain('internal listener');
+    }
+    expect(celldInternalPortRefusal('cell', [8080, 8090])).toContain('8090');
+  });
+  test('leaves the Worker port and every non-cell runtime alone', () => {
+    expect(celldInternalPortRefusal('cell', [8080])).toBeNull();
+    expect(celldInternalPortRefusal('cell', [])).toBeNull();
+    expect(celldInternalPortRefusal('microvm', [8090])).toBeNull();
+    expect(celldInternalPortRefusal(null, [8090])).toBeNull();
+  });
 });
