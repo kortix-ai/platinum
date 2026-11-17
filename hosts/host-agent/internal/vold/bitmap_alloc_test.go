@@ -19,7 +19,7 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-func allocated(t testing.TB, path string) int64 {
+func allocatedBytes(t testing.TB, path string) int64 {
 	t.Helper()
 	var st unix.Stat_t
 	if err := unix.Stat(path, &st); err != nil {
@@ -43,7 +43,7 @@ func TestOpenBitmapLeavesNoHoles(t *testing.T) {
 	if !b.dense {
 		t.Fatal("a new dense bitmap opened in the leaf layout")
 	}
-	if a := allocated(t, fresh); a < total {
+	if a := allocatedBytes(t, fresh); a < total {
 		t.Fatalf("fresh: %d of %d bytes allocated: the mapping can still fault on allocation", a, total)
 	}
 	b.close()
@@ -65,7 +65,7 @@ func TestOpenBitmapLeavesNoHoles(t *testing.T) {
 	defer b.close()
 	// st_blocks, not SEEK_HOLE: preallocated (unwritten) extents read as
 	// zeros and SEEK_HOLE reports them as holes, but they are allocated.
-	if a := allocated(t, path); a < total {
+	if a := allocatedBytes(t, path); a < total {
 		t.Fatalf("%d of %d bytes allocated: the mapping can still fault on allocation", a, total)
 	}
 }
@@ -81,7 +81,7 @@ func TestLeafBitmapCostsWhatIsWritten(t *testing.T) {
 		t.Fatal(err)
 	}
 	_, leafOff, _ := leafLayout(nBlocks)
-	if a := allocated(t, path); a < leafOff || a > leafOff+64<<10 {
+	if a := allocatedBytes(t, path); a < leafOff || a > leafOff+64<<10 {
 		t.Fatalf("fresh: %d bytes allocated, want the %d of header and directory", a, leafOff)
 	}
 	us := []int64{0, 1, leafUnits - 1, leafUnits, 5 * leafUnits, b.nUnits - 1}
@@ -94,7 +94,7 @@ func TestLeafBitmapCostsWhatIsWritten(t *testing.T) {
 		t.Fatal(err)
 	}
 	// Leaves 0, 1, 5, 9 and the last.
-	if a := allocated(t, path); a < leafOff+5*leafBytes || a > leafOff+5*leafBytes+64<<10 {
+	if a := allocatedBytes(t, path); a < leafOff+5*leafBytes || a > leafOff+5*leafBytes+64<<10 {
 		t.Fatalf("after writes in 5 leaves: %d bytes allocated", a)
 	}
 	b.close()

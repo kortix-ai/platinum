@@ -67,12 +67,12 @@ func foldInto(old, next *epoch) error {
 					return fmt.Errorf("fold epoch %d: %w", old.id, err)
 				}
 				if err := next.bm.setWritten(u, u+1); err != nil {
-					return false, fmt.Errorf("fold epoch %d: %w", old.id, err)
+					return fmt.Errorf("fold epoch %d: %w", old.id, err)
 				}
 				changed = true
 			case unitZero:
 				if err := next.bm.setZero(u, u+1); err != nil {
-					return false, fmt.Errorf("fold epoch %d: %w", old.id, err)
+					return fmt.Errorf("fold epoch %d: %w", old.id, err)
 				}
 				changed = true
 			}
