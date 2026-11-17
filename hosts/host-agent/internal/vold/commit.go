@@ -4733,7 +4733,7 @@ func (m *Mount) loop() {
 		unwatch()
 		err = commitCause(ctx, err)
 		cancel()
-		if !waitFrom.IsZero() && m.st.Drive {
+		if !waitFrom.IsZero() && m.st.Drive && cadenceWorthLogging(heldFor, behindFor, time.Since(now), res.Outcome, err) {
 			log.Printf("[perf] vold %s cadence %s: dirty=%s held=%s behind=%s commit=%s %s", m.key(), reason,
 				now.Sub(waitFrom).Round(time.Millisecond), heldFor.Round(time.Millisecond), behindFor.Round(time.Millisecond),
 				time.Since(now).Round(time.Millisecond), res.Outcome)
@@ -4888,6 +4888,14 @@ func treeTooLarge(err error) bool {
 // index).
 func walkBusy(err error) bool {
 	return err != nil && strings.Contains(err.Error(), "no memory to spare")
+}
+
+// cadenceWorthLogging says whether a drive commit's cadence line adds to its
+// commit line: something held or kept it behind, it took a second or more,
+// or it was not a plain fast commit. On prod a routine one is held=0s
+// behind=0s commit=130-240ms, about 10 a minute on a busy host.
+func cadenceWorthLogging(held, behind, commit time.Duration, outcome string, err error) bool {
+	return err != nil || held > 0 || behind > 0 || commit >= time.Second || outcome != "fast"
 }
 
 // commitBackoff is the wait before retrying a failed commit: up to 30 s,

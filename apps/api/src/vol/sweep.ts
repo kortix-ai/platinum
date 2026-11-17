@@ -134,6 +134,12 @@ export interface SweepIO {
    * org's sweep aborted on it every night after.
    */
   unreadable?(key: string): Promise<boolean>;
+  /**
+   * True when a copy failed only for now (throttled, a 5xx, a timeout, the network) after its own retries.
+   * The candidate is left where it is for the next pass. 9SXKPT 2026-11-15 05:26: one recipe's CopyObject
+   * answered 408 RequestTimeout four times and the org's whole pass aborted, nothing deleted.
+   */
+  transient?(e: unknown): boolean;
   del(key: string): Promise<void>;
   loadProgress(): Promise<SweepProgress | null>;
   saveProgress(p: SweepProgress): Promise<void>;
@@ -173,7 +179,7 @@ export type SweepProgress = {
   /** A sample of the objects the measured heads reach, for the census's at-head split (HeadObjs). */
   headObjs?: { level: number; keys: string[] };
 };
-export type SweepCounters = { live: number; listed: number; quarantined: number; skippedRelive: number; trashDeleted: number; trashRestored: number; deletedMissing: number; unreadable?: number };
+export type SweepCounters = { live: number; listed: number; quarantined: number; skippedRelive: number; trashDeleted: number; trashRestored: number; deletedMissing: number; unreadable?: number; copyDeferred?: number };
 
 export type SweepOpts = {
   now: number;
@@ -1273,6 +1279,8 @@ async function resolvePacks(
 const zero = (): SweepCounters => ({ live: 0, listed: 0, quarantined: 0, skippedRelive: 0, trashDeleted: 0, trashRestored: 0, deletedMissing: 0 });
 /** Lost-bytes candidates one run leaves in place before it treats them as a store failure and aborts. */
 export const UNREADABLE_MAX = 25;
+/** Candidate copies that failed only for now, left for the next pass, before one run treats it as a store failure. */
+export const COPY_DEFER_MAX = 25;
 
 /** One org's sweep, shard by shard. Throws on abort; what finished before it is kept in progress. */
 export async function sweepSharded(io: SweepIO, opts: SweepOpts): Promise<SweepOutcome> {
@@ -1774,7 +1782,16 @@ export async function sweepSharded(io: SweepIO, opts: SweepOpts): Promise<SweepO
             // whose bytes the store lost is left where it is and counted: one such object used to abort the
             // org's whole pass, every night, its bill unrefreshed and nothing reclaimed. Any other copy
             // failure still aborts, and so do more than UNREADABLE_MAX of these (that is the store, not one object).
-            if (!io.unreadable || !(await io.unreadable(c.key).catch(() => false))) throw e;
+            if (!io.unreadable || !(await io.unreadable(c.key).catch(() => false))) {
+              // A copy that failed only for now leaves the candidate in place for the next pass, the same
+              // way: it is unreferenced, and nothing is deleted without its copy. More than COPY_DEFER_MAX
+              // in one run is the store, not one object, and aborts.
+              if (!io.transient?.(e)) throw e;
+              counters.copyDeferred = (counters.copyDeferred ?? 0) + 1;
+              console.warn(`[vol-gc] sweep ${label}: ${c.key} not moved to trash this pass (copy failed for now: ${(e as Error)?.message ?? e}); left for the next`);
+              if (counters.copyDeferred > COPY_DEFER_MAX) throw new Error(`${counters.copyDeferred} candidate copies failed for now in one run: the object store, not one object`);
+              return;
+            }
             counters.unreadable = (counters.unreadable ?? 0) + 1;
             console.warn(`[vol-gc] sweep ${label}: ${c.key} is listed but its bytes do not come back (copy: ${(e as Error)?.message ?? e}); left in place`);
             if (counters.unreadable > UNREADABLE_MAX) throw new Error(`${counters.unreadable} candidates listed but unreadable in one run: the object store, not one object`);
