@@ -5139,6 +5139,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       // Results belong to this attempt, never a cached host capability claim.
       let earlyPlacement: Promise<PromiseSettledResult<any>[]> | null = null;
       let terminalPending: Promise<unknown> | undefined;
+      let pendingSecretBindings: Promise<unknown> | undefined;
       try {
       if (terminalGates) {
         const pool = terminalPool!;
@@ -5640,10 +5641,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
           };
           policyBindings.push(binding);
         }
-        // The set is already validated under the same secret locks. Persist it
-        // in one statement, still awaited before deriving/enqueueing boot policy:
-        // any row's constraint failure aborts the whole create transaction.
-        await tx.insert(sandboxSecretBindings).values(policyBindings);
+        const bindingWrite = tx.insert(sandboxSecretBindings).values(policyBindings);
         // Exact inserted IDs matter: deriveRules breaks header ties by ID.
         // A separate global database cannot hold these locks over our regional
         // writes; keep its existing live readback rather than carrying a snapshot.
@@ -5651,6 +5649,17 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
           const secrets = locked.map(r => r.secret);
           const derived = { rules: deriveRules(policyBindings, secrets), bindings: policyBindings, secrets };
           attachedPolicy = withDerivedRules(netPolicy, derived.rules, boundSecretHosts(derived));
+        }
+        if (!GLOBAL_DB_IS_SEPARATE && cfgBool(K.COLLAPSE_SPAWN_TX)) {
+          // The locked inputs above build the exact boot policy without reading
+          // this INSERT's reply. Send it NOW, before any command work/COMMIT on
+          // this checkout; wire order and the transaction preserve atomicity.
+          // Drain on every exit, retaining a binding error over aborted siblings.
+          [pendingSecretBindings] = inOrder(tx, [bindingWrite]);
+          pendingSecretBindings!.catch(() => {});
+        } else {
+          // Regional/global topology still derives its policy from live rows.
+          await bindingWrite;
         }
       }
 
@@ -5946,6 +5955,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       // whole transaction back exactly as the sequential form did.
       enqueueWrite.catch(() => {}); // observed below, even on a row failure
       try {
+        if (pendingSecretBindings) await pendingSecretBindings;
         if (pendingSpawnWrites) { await pendingSpawnWrites; timing.mark('w_pending'); }
         if (pendingMountRows && terminalMountPlan) await pendingMountRows;
         if (pendingTerminalMounts) await pendingTerminalMounts;
@@ -5961,12 +5971,13 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       const inserted = plainInserted ? (await plainInserted)[0] : null;
       outcome = { kind: 'cold', sbxId, placement: terminalGates ? { ...placement, hostId: inserted!.hostId! } : placement, useRestore, placedPool: inserted?.placedPool ?? hostRow?.pool ?? placement.pool ?? null };
       } finally {
+        // Also drain a binding INSERT if snapshot/mount/policy construction
+        // failed before enqueue; the original binding SQL error wins.
+        const drained = await Promise.allSettled([pendingSecretBindings, earlyPlacement, terminalPending]);
         // A replay, refusal or SQL error still drains speculative siblings
-        // before the callback exits. Their failure cannot replace an earlier
-        // admission outcome; placement judges it only when reached above.
-        await earlyPlacement;
-        // Prefer the original gate error to downstream 25P02 failures.
-        if (terminalPending) await terminalPending;
+        // before the callback exits. Prefer the binding error, then the original
+        // gate error, to downstream 25P02 failures.
+        for (const result of drained) if (result.status === 'rejected') throw result.reason;
       }
     }));
     }, { alsoRetry: (e) => {

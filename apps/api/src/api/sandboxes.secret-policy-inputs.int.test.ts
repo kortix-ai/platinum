@@ -146,6 +146,7 @@ dbTest('second binding constraint failure rolls back first binding and parent wr
   await pg.unsafe(`CREATE TRIGGER ${fn} BEFORE INSERT ON sandbox_secret_bindings FOR EACH ROW EXECUTE FUNCTION ${fn}()`);
   try {
     const r = await create([secret, secondSecret]); expect(r.status).toBe(500);
+    expect((await r.json() as any).error).toContain('injected second binding failure');
     expect(await counts()).toEqual(before);
   } finally {
     await pg.unsafe(`DROP TRIGGER ${fn} ON sandbox_secret_bindings`);
@@ -171,4 +172,41 @@ dbTest('parent INSERT failure drains concurrent secret resolution and rolls back
   // the next CREATE; its credential policy still matches the stored rows.
   const retry = await create([secret, secondSecret]);
   expect(retry.status, await retry.clone().text()).toBe(201);
+});
+
+dbTest('local locked binding reply does not gate terminal enqueue, but CREATE drains it', async () => {
+  const pipeline = await import('../db/pipeline');
+  const originalOrder = pipeline.inOrder, originalEnqueue = command.enqueueSpawnAndCommit;
+  let release!: () => void, reached!: () => void;
+  const gate = new Promise<void>(resolve => { release = resolve; });
+  const atEnqueue = new Promise<void>(resolve => { reached = resolve; });
+  let bindingDispatched = false, replied = false, completed = false;
+  const order = spyOn(pipeline, 'inOrder').mockImplementation((tx, queries) => {
+    const replies = originalOrder(tx, queries);
+    return replies.map((reply, i) => {
+      const q = queries[i] as any;
+      if (!q.toSQL || !/insert into "sandbox_secret_bindings"/i.test(q.toSQL().sql)) return reply;
+      bindingDispatched = true;
+      return Promise.resolve(reply).then(async rows => { await gate; replied = true; return rows; });
+    });
+  });
+  const enqueue = spyOn(command, 'enqueueSpawnAndCommit').mockImplementation(async (...args) => {
+    reached(); return originalEnqueue(...args);
+  });
+  const creating = Promise.resolve(create([secret, secondSecret])).then(r => { completed = true; return r; });
+  try {
+    await Promise.race([atEnqueue, creating.then(() => { throw new Error('CREATE ended before enqueue'); })]);
+    await new Promise<void>(resolve => setImmediate(resolve));
+    expect(bindingDispatched).toBe(true);
+    expect(replied).toBe(false);
+    expect(completed).toBe(false);
+  } finally {
+    release(); await creating; order.mockRestore(); enqueue.mockRestore();
+  }
+  const r = await creating;
+  expect(r.status, await r.clone().text()).toBe(201);
+  expect(replied).toBe(true);
+  const id = (await r.json() as any).id;
+  const [{ n }] = await pg`SELECT count(*)::int AS n FROM sandbox_secret_bindings WHERE sandbox_id = ${id}`;
+  expect(n).toBe(2);
 });
