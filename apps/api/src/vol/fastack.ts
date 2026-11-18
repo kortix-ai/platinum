@@ -29,9 +29,9 @@ import { notifyVol, headKey, mountKey } from './events';
 import { VOL_V_INLINE_META } from './meta';
 
 /** A writer silent this long has its pending blocks copied from L2 by another host. */
-export const FAST_ACK_SILENT_MS = 30_000;
+const FAST_ACK_SILENT_MS = 30_000;
 /** A merge waits at most this long for a side commit's blocks to reach S3. */
-export const MERGE_PENDING_WAIT_MS = 5_000;
+const MERGE_PENDING_WAIT_MS = 5_000;
 /** Most pending blocks one commit may name. */
 export const PENDING_BLOCKS_MAX = 65_536;
 /** Most blocks one volume.flush_l2 command carries. */
@@ -39,10 +39,6 @@ const FLUSH_L2_BATCH = 4096;
 
 type Tx = any;
 
-/** Record a commit's not-yet-in-S3 blocks, inside the commit's transaction. */
-export async function insertPendingBlocks(tx: Tx, c: { commitId: string; volumeId: string; orgId: string; hostId: string; l2Node: string | null }, shas: string[], nodes?: string[]): Promise<void> {
-  for (const q of pendingBlockQueries(tx, c, shas, nodes)) await q;
-}
 
 /** The statements insertPendingBlocks runs (one per 5000 shas), unsent, for a batch. */
 export function pendingBlockQueries(tx: Tx, c: { commitId: string; volumeId: string; orgId: string; hostId: string; l2Node: string | null }, shas: string[], nodes?: string[]) {
@@ -163,7 +159,7 @@ const PENDING_MIN_SEQ_SQL = (volumeId: string) => sql`(SELECT min(p.seq) FROM (
  * merged yet is not on the head and holds nothing back. The pending minimum is
  * read once: a CTE named twice is materialized.
  */
-export const durableSeqUpdateSql = (volumeId: string) => sql`WITH p AS (SELECT ${PENDING_MIN_SEQ_SQL(volumeId)} AS seq)
+const durableSeqUpdateSql = (volumeId: string) => sql`WITH p AS (SELECT ${PENDING_MIN_SEQ_SQL(volumeId)} AS seq)
   UPDATE volumes SET durable_seq = LEAST(commit_seq, COALESCE((SELECT seq FROM p) - 1, commit_seq))
    WHERE id = ${volumeId} AND durable_seq IS DISTINCT FROM LEAST(commit_seq, COALESCE((SELECT seq FROM p) - 1, commit_seq))`;
 
@@ -205,7 +201,7 @@ export function rerunPerKey() {
 
 const durableRecompute = rerunPerKey();
 /** recomputeDurableSeq in its own transaction, coalesced per volume (rerunPerKey). */
-export const recomputeDurableSeqSoon = (volumeId: string) => durableRecompute(volumeId, () => recomputeDurableSeq(volumeId));
+const recomputeDurableSeqSoon = (volumeId: string) => durableRecompute(volumeId, () => recomputeDurableSeq(volumeId));
 
 /**
  * The durable_seq to store with a head that just moved to `seq`, in the same
@@ -637,7 +633,7 @@ async function claimAndRewind(tx: Tx, volumeId: string, fromHostId: string, aske
 }
 
 /** A pending row this old is checked against S3 directly (see healStalePending). */
-export const FAST_ACK_HEAL_AFTER_MS = 120_000;
+const FAST_ACK_HEAL_AFTER_MS = 120_000;
 
 /**
  * Pending rows whose block is in S3 already: the writer's flushed report was

@@ -29,6 +29,7 @@
     "---Clients---",
     "sdk",
     "migrate-from-e2b",
+    "migrate-from-modal",
     "cli",
     "agents",
     "dev-sandbox",

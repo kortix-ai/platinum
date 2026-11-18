@@ -173,7 +173,7 @@ function specOfHeld(m: MountRow): MountSpec {
  * path. True when a host command now owns it; otherwise it is held again
  * with its next retry time (or ended, when its sandbox or volume is gone).
  */
-export async function retryHeld(mountId: string): Promise<boolean> {
+async function retryHeld(mountId: string): Promise<boolean> {
   const [m] = await db.select().from(volumeMounts).where(and(eq(volumeMounts.id, mountId), isNull(volumeMounts.unmountedAt))).limit(1) as MountRow[];
   if (!m || !isHeld(m)) return false;
   const [sbx] = await db.select({ state: sandboxes.state, hostId: sandboxes.hostId, deletedAt: sandboxes.deletedAt, templateId: sandboxes.templateId })

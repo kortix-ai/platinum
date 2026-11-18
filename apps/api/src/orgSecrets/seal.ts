@@ -58,13 +58,13 @@ import { createCipheriv, createDecipheriv, createHash, createPublicKey, diffieHe
 import { isSmallOrderX25519, rawFromX25519PublicKey, x25519PrivateKeyFromRaw, x25519PublicKeyFromRaw, X25519_KEY_BYTES } from './sealing';
 import type { LeaseWindow, PlannedItem } from './lease';
 
-export const SEAL_AAD_DOMAIN = 'pt.secret.seal.v1';
+const SEAL_AAD_DOMAIN = 'pt.secret.seal.v1';
 export const SEAL_ALG = 'X25519-HKDF-SHA256-AES-256-GCM';
 export const SEAL_VERSION = 1;
-export const SEAL_NONCE_BYTES = 12;
-export const SEAL_TAG_BYTES = 16;
-export const SEAL_KEY_BYTES = 32;
-export const SEAL_COMMIT_BYTES = 32;
+const SEAL_NONCE_BYTES = 12;
+const SEAL_TAG_BYTES = 16;
+const SEAL_KEY_BYTES = 32;
+const SEAL_COMMIT_BYTES = 32;
 
 export class SealError extends Error {
   constructor(message: string) { super(message); this.name = 'SealError'; }
@@ -403,7 +403,7 @@ export function openUnchangedAuth(
  * exact window and epoch on the item. `denied` does not and does not need one:
  * it fails safe. `ok`'s equivalent is the bundle itself.
  */
-export type LeaseResponseItem =
+type LeaseResponseItem =
   | Extract<PlannedItem, { status: 'denied' }>
   | (Extract<PlannedItem, { status: 'unchanged' }> & LeaseWindow & { auth: SealedBundle })
   | { sandboxId: string; status: 'ok'; epoch: number; bundle: SealedBundle };

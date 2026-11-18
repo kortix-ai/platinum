@@ -65,11 +65,11 @@ const K = KEYS;
 
 // ── modes, results ───────────────────────────────────────────────────────────
 
-export type ReapMode = 'off' | 'dry_run' | 'apply';
-export type RunMode = Exclude<ReapMode, 'off'>;
+type ReapMode = 'off' | 'dry_run' | 'apply';
+type RunMode = Exclude<ReapMode, 'off'>;
 export type LeakReaper = 'unrestorable_tombstones' | 'backups_behind_tarball' | 'snapshot_generations'
   | 'build_contexts' | 'orphan_template_dirs';
-export type ReapGate = { ok: true } | { ok: false; reason: string };
+type ReapGate = { ok: true } | { ok: false; reason: string };
 
 /** A mode knob's value. Anything unreadable or unknown is OFF: fail closed. */
 export function reapMode(key: string): ReapMode {
@@ -86,7 +86,7 @@ export const MODE_KEY: Record<LeakReaper, string> = {
   orphan_template_dirs: K.ORPHAN_TEMPLATE_DIR_REAP,
 };
 
-export type LeakReapResult = {
+type LeakReapResult = {
   reaper: LeakReaper;
   mode: RunMode;
   gate: ReapGate;
@@ -117,7 +117,7 @@ export function newResult(reaper: LeakReaper, mode: RunMode): LeakReapResult {
 const keep = (r: LeakReapResult, why: string, n = 1) => { r.kept[why] = (r.kept[why] ?? 0) + n; };
 const sample = (r: LeakReapResult, key: string) => { if (r.samples.length < SAMPLE_KEYS) r.samples.push(key); };
 
-export function formatResult(r: LeakReapResult): string {
+function formatResult(r: LeakReapResult): string {
   const tag = r.mode === 'dry_run' ? 'DRY-RUN (deleted nothing)' : 'APPLY';
   if (!r.gate.ok) return `[leak-reap] ${r.reaper} ${tag}: refused — ${r.gate.reason}`;
   const kept = Object.entries(r.kept).map(([k, v]) => `${k}=${v}`).join(' ') || '-';
@@ -131,7 +131,7 @@ export function formatResult(r: LeakReapResult): string {
 
 // ── S3, with a seam ──────────────────────────────────────────────────────────
 
-export type BatchDelete = (keys: string[]) => Promise<{ errors: string[] }>;
+type BatchDelete = (keys: string[]) => Promise<{ errors: string[] }>;
 export type S3Env = { cfg: S3Cfg; client: any; batchDelete: BatchDelete };
 let s3Override: S3Env | null = null;
 /** Test seam: a fake bucket. */
@@ -180,7 +180,7 @@ export function normEtag(raw: unknown): string | null {
   return s || null;
 }
 
-export type Head = { state: 'present'; size: number; etag: string | null; lastModifiedMs: number } | { state: 'missing' } | { state: 'error'; error: string };
+type Head = { state: 'present'; size: number; etag: string | null; lastModifiedMs: number } | { state: 'missing' } | { state: 'error'; error: string };
 
 /** Three answers: present, missing (S3 said 404), or error (we do not know). */
 async function headObject(client: any, key: string): Promise<Head> {
@@ -208,7 +208,7 @@ export function ulidTimeMs(id: string): number {
 }
 
 /** A Postgres text[] literal, bound as ONE parameter (drizzle binds a JS array as a scalar). */
-export function pgTextArray(xs: string[]): string {
+function pgTextArray(xs: string[]): string {
   return `{${xs.map((x) => `"${x.replace(/["\\]/g, '\\$&')}"`).join(',')}}`;
 }
 
@@ -233,9 +233,9 @@ export function keyOwnedBy(key: string | null | undefined, id: string, ns: 'back
 // of a near-empty index, never of the table.
 export const FOREIGN_OBJECT_KEY = "(backup_s3_key IS NOT NULL AND right(backup_s3_key, length(id) + 9) <> '/' || id || '.tar.zst') OR (archive_s3_key IS NOT NULL AND right(archive_s3_key, length(id) + 9) <> '/' || id || '.tar.zst')";
 /** More than this many foreign rows means something is writing keys we do not understand: refuse. */
-export const FOREIGN_KEYS_MAX = 10_000;
+const FOREIGN_KEYS_MAX = 10_000;
 
-export async function readForeignObjectKeys(): Promise<Set<string> | null> {
+async function readForeignObjectKeys(): Promise<Set<string> | null> {
   const rows = await db.execute(sql`
     SELECT backup_s3_key, archive_s3_key FROM sandboxes
      WHERE ${sql.raw(FOREIGN_OBJECT_KEY)}
@@ -249,7 +249,7 @@ export async function readForeignObjectKeys(): Promise<Set<string> | null> {
   return out;
 }
 
-export type ReapOpts = { mode: RunMode; maxObjects: number; budgetMs: number; now?: () => number };
+type ReapOpts = { mode: RunMode; maxObjects: number; budgetMs: number; now?: () => number };
 
 // ═════════════════════════════════════════════════════════════════════════════
 // 1. BACKUPS AND ARCHIVES OF UNRECOVERABLE TOMBSTONES
@@ -274,7 +274,7 @@ export type TombstoneRow = {
   backupKey: string | null; backupBucket: string | null; backupEtag: string | null; backupSize: number;
   archiveKey: string | null; archiveBucket: string | null; archiveEtag: string | null; archiveSize: number;
 };
-export type TombstoneObject = { kind: 'backup' | 'archive'; key: string; etag: string | null; size: number };
+type TombstoneObject = { kind: 'backup' | 'archive'; key: string; etag: string | null; size: number };
 
 /**
  * Pure: which of a tombstone's objects may go, and why the others stay. The SQL
@@ -460,7 +460,7 @@ async function clearTombstoneObject(id: string, obj: TombstoneObject): Promise<v
 // unrecoverable even though its tarball restores it, so both now also spare a
 // row with archive_s3_key (sweepFailed.ts, reconciler.ts reconcileStuckArchive).
 
-export type BehindTarballRow = {
+type BehindTarballRow = {
   id: string; backupKey: string; backupBucket: string | null; backupSize: number;
   archiveKey: string; archiveBucket: string | null; archiveEtag: string | null; lastBackupAtMs: number;
 };
@@ -599,11 +599,11 @@ async function clearArchivedBackup(b: BehindTarballRow): Promise<void> {
 // generation, a template dir) and a group is never split across two decisions:
 // the trailing group of a page waits for the next page.
 
-export type Listed = { key: string; size: number; lastModifiedMs: number };
+type Listed = { key: string; size: number; lastModifiedMs: number };
 type SweepState = { startAfter: string | null; lastCompletedAt: number | null };
 /** Where a walk keeps its place: the bucket (apply), this process (dry_run, so a
  *  dry run writes nothing at all), or nowhere (an operator's one-off plan). */
-export type CursorStore = 'bucket' | 'memory' | 'none';
+type CursorStore = 'bucket' | 'memory' | 'none';
 
 function gcStateKey(cfg: S3Cfg, name: string): string {
   return cfg.prefix ? `${cfg.prefix}/gc-state/${name}.json` : `gc-state/${name}.json`;
@@ -667,7 +667,7 @@ function groupConsecutive(objs: Listed[], groupOf: (k: string) => string): Array
   return out;
 }
 
-export type SweepOpts = ReapOpts & { cursor?: CursorStore };
+type SweepOpts = ReapOpts & { cursor?: CursorStore };
 const defaultCursor = (mode: RunMode): CursorStore => (mode === 'apply' ? 'bucket' : 'memory');
 
 export async function runListingSweep(env: S3Env, spec: SweepSpec, o: SweepOpts, r: LeakReapResult): Promise<void> {
@@ -806,7 +806,7 @@ export const GENERATION_FILES = new Set(['rootfs.manifest', 'memory.manifest', '
 const GEN_RE = /^(\d{10,16})-[0-9a-f]{32}$/;
 const SBX_RE = /^sbx_[A-Za-z0-9_]{1,80}$/;
 
-export type ParsedVmsKey = { sbx: string; gen: string; genMs: number; file: string };
+type ParsedVmsKey = { sbx: string; gen: string; genMs: number; file: string };
 
 /** `<prefix>/vms/<sbx>/generations/<gen>/<file>` → its parts, or null for anything else. */
 export function parseVmsKey(key: string, listPrefix: string): ParsedVmsKey | null {
@@ -833,8 +833,8 @@ export type GenRow = {
   id: string; deletedAtMs: number | null; hasError: boolean;
   snapGeneration: string | null; snapBucket: string | null; refKeys: string[];
 };
-export type GenLedger = { exists: boolean; hadError: boolean };
-export type GenDecision = { reap: true; why: 'superseded' | 'deleted' | 'hard-deleted' } | { reap: false; why: string };
+type GenLedger = { exists: boolean; hadError: boolean };
+type GenDecision = { reap: true; why: 'superseded' | 'deleted' | 'hard-deleted' } | { reap: false; why: string };
 
 /** Pure: may this generation of this sandbox go? */
 export function generationReapDecision(
@@ -879,7 +879,7 @@ async function inflightGenerations(): Promise<Set<string>> {
   return new Set(rows.map((x) => `${x.sbx}/${x.gen}`));
 }
 
-export const GENERATION_SWEEP_REST_MS = 24 * 3_600_000;
+const GENERATION_SWEEP_REST_MS = 24 * 3_600_000;
 
 export async function reapSnapshotGenerations(o: SweepOpts): Promise<LeakReapResult> {
   const r = newResult('snapshot_generations', o.mode);
@@ -1010,7 +1010,7 @@ async function referencedBuildContexts(): Promise<Set<string>> {
   return new Set(rows.map((x) => String(x.key ?? '')).filter(Boolean));
 }
 
-export const SMALL_SWEEP_REST_MS = 6 * 3_600_000;
+const SMALL_SWEEP_REST_MS = 6 * 3_600_000;
 
 export async function reapBuildContexts(o: SweepOpts): Promise<LeakReapResult> {
   const r = newResult('build_contexts', o.mode);
@@ -1132,7 +1132,7 @@ export async function reapOrphanTemplateDirs(o: SweepOpts): Promise<LeakReapResu
 // THE PASS
 // ═════════════════════════════════════════════════════════════════════════════
 
-export const LEAK_PASS_BUDGET_MS = 20 * 60_000;
+const LEAK_PASS_BUDGET_MS = 20 * 60_000;
 
 type Reaper = (o: ReapOpts) => Promise<LeakReapResult>;
 export const REAPERS: Record<LeakReaper, Reaper> = {

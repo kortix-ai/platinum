@@ -12,7 +12,7 @@
 
 import { test, expect, afterEach } from 'bun:test';
 import {
-  normalizeEtag, msUntilNextRun, dailyJitterMs, quarantineChunk, __setCopyImpl, type CopyFn,
+  normalizeEtag, msUntilNextRun, dailyJitterMs, quarantineChunk, quarantineChunkCopyOnly, __setCopyImpl, type CopyFn,
   newSweepLeaseGuard, SWEEP_LEASE_ABORT,
 } from './casGC';
 
@@ -319,6 +319,34 @@ test('a Date and an RFC-1123 string for the same instant compare equal', async (
   __setCopyImpl(okCopy('"e1"'));
   expect(await quarantineChunk(c as any, 'p/chunks/ab/x', 1048576, 'p/chunks-trash/', CFG, MT_MS)).toBe(true);
   expect(c.calls.deleted).toEqual(['p/chunks/ab/x']);
+});
+
+test('a listing in milliseconds against a HEAD in whole seconds is the same write', async () => {
+  // Some stores list LastModified to the millisecond and answer HEAD with an
+  // HTTP date (whole seconds). Compared exactly, every chunk not written on a
+  // whole second looked touched, and the sweep never reclaimed anything.
+  const listed = MT_MS + 437;
+  const head = new Date(listed).toUTCString();
+  const c = fakeClient({ trashStat: null, landed: { size: 1048576, etag: '"e1"' }, sourceMtime: head });
+  __setCopyImpl(okCopy('"e1"'));
+  expect(await quarantineChunk(c as any, 'p/chunks/ab/x', 1048576, 'p/chunks-trash/', CFG, listed)).toBe(true);
+  expect(c.calls.deleted).toEqual(['p/chunks/ab/x']);
+  const b = fakeClient({ sourceMtime: head });
+  expect(await quarantineChunkCopyOnly(b as any, 'p/chunks/ab/x', 'p/chunks-trash/', CFG, listed)).toBe(true);
+});
+
+test('a refresh is still seen at whole-second precision, on both quarantine paths', async () => {
+  // A dedup refresh only touches a chunk older than a day, and only a chunk
+  // older than the 48 h window is classified, so a refresh moves LastModified
+  // by far more than the second the comparison forgives.
+  const listed = MT_MS + 437;
+  const refreshed = new Date(listed + 48 * 3_600_000).toUTCString();
+  const c = fakeClient({ trashStat: null, landed: { size: 1048576, etag: '"e1"' }, sourceMtime: refreshed });
+  __setCopyImpl(okCopy('"e1"'));
+  expect(await quarantineChunk(c as any, 'p/chunks/ab/x', 1048576, 'p/chunks-trash/', CFG, listed)).toBe(false);
+  expect(c.calls.deleted).toEqual([]);
+  const b = fakeClient({ sourceMtime: refreshed });
+  expect(await quarantineChunkCopyOnly(b as any, 'p/chunks/ab/x', 'p/chunks-trash/', CFG, listed)).toBe(false);
 });
 
 test('a source stat that FAILS refuses the delete', async () => {

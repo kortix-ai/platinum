@@ -366,6 +366,49 @@ class CoordinatorQueueOwnershipTests(unittest.TestCase):
                          eng.scenarios.configuration_signature(owned))
 
 
+class SchedulerSkipsFinishedRuns(unittest.TestCase):
+    """2026-11-16 (bench): every 2 s pass built a full record for each of the 300 newest runs, ~260 of them finished:
+    0.8 of a core idle. A finished run is read once; queued and active runs every pass, with the same decisions."""
+
+    def setUp(self):
+        self.stack = contextlib.ExitStack()
+        self.addCleanup(self.stack.close)
+        self.root = Path(self.stack.enter_context(tempfile.TemporaryDirectory()))
+        self.stack.enter_context(patch.object(loadlab, "ROOT", str(self.root)))
+        self.stack.enter_context(patch.object(loadlab, "READ_ONLY", False))
+        self.stack.enter_context(patch.object(loadlab, "_unit_active", return_value=True))
+
+    def run_dir(self, rid, state, target):
+        d = self.root / rid
+        d.mkdir()
+        (d / "spec.json").write_text(json.dumps({"target": target, "duration_s": 30}))
+        (d / "status.json").write_text(json.dumps({"id": rid, "state": state}))
+
+    def test_a_finished_run_is_read_once_and_queued_runs_still_wait_for_a_busy_target(self):
+        for i in range(40):
+            self.run_dir(f"ll-2026-a{i:03d}", ("done", "failed", "stopped")[i % 3], "lane")
+        self.run_dir("ll-2026-b-active", "running", "lane")
+        self.run_dir("ll-2026-c-queued-lane", "queued", "lane")
+        self.run_dir("ll-2026-d-queued-twin", "queued", "twin")
+        reads, launched = [], []
+        real_read = loadlab._read
+        def counting_read(path, default=None):
+            reads.append(os.path.basename(os.path.dirname(path)))
+            return real_read(path, default)
+        with patch.object(loadlab, "_read", side_effect=counting_read), \
+                patch.object(loadlab, "launch", side_effect=lambda rid, spec: launched.append(rid)):
+            loadlab.schedule_once()
+            first = list(reads)
+            reads.clear()
+            loadlab.schedule_once()
+        # The twin's queued run starts; the lane's waits behind its active run, on both passes.
+        self.assertEqual(launched, ["ll-2026-d-queued-twin", "ll-2026-d-queued-twin"])
+        self.assertTrue(any(r.startswith("ll-2026-a") for r in first))              # finished: read the first time
+        self.assertFalse(any(r.startswith("ll-2026-a") for r in reads), reads)     # ... and never again
+        self.assertIn("ll-2026-b-active", reads)                                    # active and queued: every pass
+        self.assertIn("ll-2026-c-queued-lane", reads)
+
+
 class StopHTTPTests(HTTPFixture):
     def setUp(self):
         self.child = None
@@ -419,10 +462,10 @@ class StopHTTPTests(HTTPFixture):
     def test_stop_racing_a_selected_queue_entry_interrupts_the_launched_process(self):
         selected, release, stop_reached = threading.Event(), threading.Event(), threading.Event()
         lock = threading.Lock()
-        original_list, original_send = loadlab.list_runs, loadlab.Handler._send
+        original_list, original_send = loadlab.sched_runs, loadlab.Handler._send
         errors = []
 
-        def snapshot(limit=50):
+        def snapshot(limit=300):
             runs = original_list(limit)
             selected.set()
             if not release.wait(5):
@@ -454,7 +497,7 @@ class StopHTTPTests(HTTPFixture):
 
         with self.serve(read_only=False), \
                 patch.object(loadlab, "SCHED_LOCK", ObservedLock()), \
-                patch.object(loadlab, "list_runs", side_effect=snapshot), \
+                patch.object(loadlab, "sched_runs", side_effect=snapshot), \
                 patch.object(loadlab.Handler, "_send", send), \
                 ThreadPoolExecutor(max_workers=1) as requests:
             scheduler.start()

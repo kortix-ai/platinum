@@ -111,9 +111,9 @@ export const connectTimeoutRetryStats = { retries: 0, recovered: 0, exhausted: 0
 // exactly those (dbErrors.isUnsentStatementError); the statement the session
 // died under stays unretried. A transaction, as with a connect timeout, only
 // when its BEGIN never ran.
-export const UNSENT_ATTEMPTS = 3;
+const UNSENT_ATTEMPTS = 3;
 const UNSENT_BACKOFF_MS = [25, 100];
-export const unsentRetryStats = { retries: 0, recovered: 0, exhausted: 0 };
+const unsentRetryStats = { retries: 0, recovered: 0, exhausted: 0 };
 const connectBackoff = () =>
   CONNECT_BACKOFF_MS[0] + Math.random() * (CONNECT_BACKOFF_MS[1] - CONNECT_BACKOFF_MS[0]);
 
@@ -135,10 +135,10 @@ const connectBackoff = () =>
 // can never double a slow database: at most HEDGE_MAX_IN_FLIGHT at once and
 // HEDGE_PER_MINUTE a minute; past either the read just waits, as before. The
 // loser's late answer or error is swallowed and counted.
-export const HEDGE_MS = 5_000;
-export const HEDGE_MAX_IN_FLIGHT = 4;
-export const HEDGE_PER_MINUTE = 30;
-export const SILENT_CHECK_MS = 2_000;   // see recycleSilent
+const HEDGE_MS = 5_000;
+const HEDGE_MAX_IN_FLIGHT = 4;
+const HEDGE_PER_MINUTE = 30;
+const SILENT_CHECK_MS = 2_000;   // see recycleSilent
 export const hedgeStats = { fired: 0, won: 0, skipped: 0 };
 export const silentStats = { checked: 0, recycled: 0, busy: 0, answered: 0, inconclusive: 0 };
 const HEDGE_DEFAULTS = { ms: HEDGE_MS, maxInFlight: HEDGE_MAX_IN_FLIGHT, perMinute: HEDGE_PER_MINUTE, checkMs: SILENT_CHECK_MS };

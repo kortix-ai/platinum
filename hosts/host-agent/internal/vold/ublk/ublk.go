@@ -264,19 +264,6 @@ func Available() bool {
 	return err == nil
 }
 
-// Features returns the kernel's supported UBLK_F_* bits.
-func Features() (uint64, error) {
-	c, err := openCtrl()
-	if err != nil {
-		return 0, err
-	}
-	defer c.close()
-	var f uint64
-	err = c.cmd(iorCtrl(cmdGetFeatures), ctrlCmd{DevID: ^uint32(0), QueueID: 0xffff, Len: 8, Addr: uint64(uintptr(unsafe.Pointer(&f)))})
-	runtime.KeepAlive(&f)
-	return f, err
-}
-
 // GetInfo reads a device's info. A missing device returns ErrNoDevice.
 func GetInfo(id int) (DevInfo, error) {
 	c, err := openCtrl()

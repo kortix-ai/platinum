@@ -30,11 +30,11 @@
 import { sql } from 'drizzle-orm';
 import { ARCHIVED_SETTLE_SECS } from './billingMeter';
 
-export type Executor = { execute: (q: any) => Promise<any> };
+type Executor = { execute: (q: any) => Promise<any> };
 
 /** Whatever the health query returned, untyped on purpose: the caller formats
  *  each column into a gauge and defaults a missing one to 0. */
-export type BillingHealthRow = Record<string, unknown>;
+type BillingHealthRow = Record<string, unknown>;
 
 let cache: { at: number; row: BillingHealthRow } | null = null;
 

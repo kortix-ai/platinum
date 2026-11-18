@@ -21,7 +21,7 @@ bad() { echo "  FAIL $*"; fail=1; }
 
 NEW=$(sed -n '/^_pt_export_env_file() {/,/^}/p' scripts/template-from-docker.sh)
 [ -n "$NEW" ] || { echo "  FAIL template-from-docker.sh has no _pt_export_env_file"; exit 1; }
-[ "$(grep -c '^_pt_export_env_file /etc/' scripts/template-from-docker.sh)" = 2 ] \
+[ "$(grep -cE '^(\[ -z "\$_pt_env_seeded" \] \|\| )?_pt_export_env_file /etc/' scripts/template-from-docker.sh)" = 2 ] \
   && pass "pt-init exports /etc/pt-image-env and /etc/environment with it" \
   || bad "pt-init no longer calls _pt_export_env_file on both env files"
 

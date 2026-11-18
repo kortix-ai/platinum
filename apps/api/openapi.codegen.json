@@ -2756,7 +2756,7 @@
           "exclusive": {
             "type": "boolean",
             "default": false,
-            "description": "Preview, off unless enabled for the organization, and only with root_volume. Mount the volume as its one writer: the create is refused while the volume has any other mount (409 volume_in_use) and every later mount of it is refused while this one lives; its commits only move the head forward, never merge; a start waits for the last session's writes; a fork of the sandbox mounts a copy of it. Read/write, the whole volume (no subdir, no ref), share \"private\" only. Map form only."
+            "description": "Preview, off unless enabled for the organization; with or without root_volume. Mount the volume as its one writer: the create is refused while the volume has any other mount (409 volume_in_use) and every later mount of it is refused while this one lives; its commits only move the head forward, never merge; a start waits for the last session's writes; a fork of a root_volume sandbox mounts a copy of it, and a sandbox without one is never snapshotted, cloned, forked, migrated or restored from a memory image (409 exclusive_volume). Read/write, the whole volume (no subdir, no ref), share \"private\" only. Map form only."
           },
           "delete_with_sandbox": {
             "type": "boolean",
@@ -4717,14 +4717,30 @@
             "application/json": {
               "schema": {
                 "type": "object",
+                "description": "Any of name, sync_mode and durability, in one update (vol/service.ts updateVolume). An empty body is a 400.",
+                "minProperties": 1,
                 "properties": {
                   "name": {
-                    "type": "string"
+                    "type": "string",
+                    "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,62}$"
+                  },
+                  "sync_mode": {
+                    "type": "string",
+                    "enum": [
+                      "drive",
+                      "git"
+                    ],
+                    "description": "\"drive\" (the default for new volumes): live mounts take in each new commit file by file, on their own. \"git\": a mount takes others' commits only on pull, which swaps the whole disk."
+                  },
+                  "durability": {
+                    "type": "string",
+                    "enum": [
+                      "async",
+                      "fsync"
+                    ],
+                    "description": "\"fsync\": an acknowledged fsync survives losing the host, on a root disk or an exclusive mount only, from each mount's next start."
                   }
-                },
-                "required": [
-                  "name"
-                ]
+                }
               }
             }
           }
@@ -4777,7 +4793,17 @@
             "application/json": {
               "schema": {
                 "type": "object",
-                "properties": {}
+                "description": "Open the volume named in the path, or create it. A sync_mode that differs from an existing volume's is a 409 sync_mode_mismatch; omit it to open whatever exists.",
+                "properties": {
+                  "sync_mode": {
+                    "type": "string",
+                    "enum": [
+                      "drive",
+                      "git"
+                    ],
+                    "description": "\"drive\" (the default for new volumes): live mounts take in each new commit file by file, on their own. \"git\": a mount takes others' commits only on pull, which swaps the whole disk."
+                  }
+                }
               }
             }
           }
@@ -5175,11 +5201,16 @@
                     },
                     "deleted_objects": {
                       "type": "integer"
+                    },
+                    "aborted_uploads": {
+                      "type": "integer",
+                      "description": "Unfinished multipart uploads in the folder, aborted."
                     }
                   },
                   "required": [
                     "name",
-                    "deleted_objects"
+                    "deleted_objects",
+                    "aborted_uploads"
                   ]
                 }
               }
@@ -5804,12 +5835,87 @@
                   "name": {
                     "type": "string"
                   },
-                  "type": {
+                  "parent_id": {
                     "type": "string",
-                    "enum": [
-                      "persistent",
-                      "ephemeral"
-                    ]
+                    "description": "A running sandbox of this organization to create this one under (404 if missing). Set once: a sandbox never moves to another parent. GET /v1/sandboxes/{id}/children lists them."
+                  },
+                  "network": {
+                    "type": "object",
+                    "properties": {
+                      "allow_out": {
+                        "type": "array",
+                        "maxItems": 64,
+                        "items": {
+                          "type": "string",
+                          "maxLength": 300
+                        },
+                        "description": "IP addresses, CIDR blocks, hostnames and `*.` wildcards to allow. A hostname allow needs deny_out [\"0.0.0.0/0\"]."
+                      },
+                      "deny_out": {
+                        "type": "array",
+                        "maxItems": 64,
+                        "items": {
+                          "type": "string",
+                          "maxLength": 300
+                        },
+                        "description": "IP addresses and CIDR blocks to block. \"0.0.0.0/0\" blocks everything allow_out does not name."
+                      },
+                      "rules": {
+                        "type": "object",
+                        "description": "Headers injected into requests to one host, keyed by hostname: {\"api.example.com\": [{\"transform\": {\"headers\": {\"X-Tenant\": \"acme\"}}}]}. At most 8 rules per host.",
+                        "additionalProperties": {
+                          "type": "array",
+                          "maxItems": 8,
+                          "items": {
+                            "type": "object",
+                            "properties": {
+                              "transform": {
+                                "type": "object",
+                                "properties": {
+                                  "headers": {
+                                    "type": "object",
+                                    "additionalProperties": {
+                                      "type": "string"
+                                    }
+                                  }
+                                }
+                              }
+                            }
+                          }
+                        }
+                      },
+                      "residential_proxy": {
+                        "description": "Send web traffic (ports 80 and 443) out through a residential IP: true, or {country, bypass}. Needs bought credits (402 residential_proxy_requires_payment otherwise).",
+                        "oneOf": [
+                          {
+                            "type": "boolean"
+                          },
+                          {
+                            "type": "object",
+                            "additionalProperties": false,
+                            "properties": {
+                              "country": {
+                                "type": "string",
+                                "maxLength": 8
+                              },
+                              "bypass": {
+                                "type": "array",
+                                "maxItems": 32,
+                                "items": {
+                                  "type": "string",
+                                  "maxLength": 300
+                                }
+                              }
+                            }
+                          }
+                        ]
+                      }
+                    },
+                    "description": "Outbound network policy, applied before the sandbox first boots."
+                  },
+                  "allow_internet_access": {
+                    "type": "boolean",
+                    "description": "false blocks every outbound connection: the same as network {\"deny_out\": [\"0.0.0.0/0\"]}."
                   },
                   "region": {
                     "type": "string"
@@ -7060,6 +7166,14 @@
                   },
                   "temporary": {
                     "type": "boolean"
+                  },
+                  "sync_mode": {
+                    "type": "string",
+                    "enum": [
+                      "drive",
+                      "git"
+                    ],
+                    "description": "\"drive\" (the default for new volumes): live mounts take in each new commit file by file, on their own. \"git\": a mount takes others' commits only on pull, which swaps the whole disk."
                   }
                 }
               }
@@ -8057,7 +8171,7 @@
                         "properties": {
                           "code": {
                             "type": "string",
-                            "description": "gateway_lock_held, upload_intent_stale, write_intent_stale, commit_intent_stale, merge_queue_stalled, merge_backing_off, merge_job_parked, mount_stuck_pending, mount_stuck_pulling, mount_stuck_unmounting, mount_unflushed, mount_lost, mount_failed, mount_held, mount_stale, fast_ack_blocks_stuck, fast_ack_lost, mount_host_lost_writes_dropped, gateway_unhealthy, gateway_probe_failed"
+                            "description": "gateway_lock_held, upload_intent_stale, write_intent_stale, commit_intent_stale, merge_queue_stalled, merge_backing_off, merge_job_parked, mount_stuck_pending, mount_stuck_pulling, mount_stuck_unmounting, mount_unflushed, mount_lost, mount_failed, mount_held, mount_stale, fast_ack_blocks_stuck, fast_ack_lost, mount_fenced_writes_dropped, mount_host_lost_writes_dropped, ext4_fast_commit_on, ext4_files_api_refused, gateway_unhealthy, gateway_probe_failed"
                           },
                           "severity": {
                             "type": "string",
@@ -9050,6 +9164,118 @@
                 }
               }
             }
+          },
+          "401": {
+            "description": "Unauthorized"
+          }
+        }
+      }
+    },
+    "/v1/sandboxes/{id}/network": {
+      "post": {
+        "operationId": "postV1SandboxesIdNetwork",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "allow_out": {
+                    "type": "array",
+                    "maxItems": 64,
+                    "items": {
+                      "type": "string",
+                      "maxLength": 300
+                    },
+                    "description": "IP addresses, CIDR blocks, hostnames and `*.` wildcards to allow. A hostname allow needs deny_out [\"0.0.0.0/0\"]."
+                  },
+                  "deny_out": {
+                    "type": "array",
+                    "maxItems": 64,
+                    "items": {
+                      "type": "string",
+                      "maxLength": 300
+                    },
+                    "description": "IP addresses and CIDR blocks to block. \"0.0.0.0/0\" blocks everything allow_out does not name."
+                  },
+                  "rules": {
+                    "type": "object",
+                    "description": "Headers injected into requests to one host, keyed by hostname: {\"api.example.com\": [{\"transform\": {\"headers\": {\"X-Tenant\": \"acme\"}}}]}. At most 8 rules per host.",
+                    "additionalProperties": {
+                      "type": "array",
+                      "maxItems": 8,
+                      "items": {
+                        "type": "object",
+                        "properties": {
+                          "transform": {
+                            "type": "object",
+                            "properties": {
+                              "headers": {
+                                "type": "object",
+                                "additionalProperties": {
+                                  "type": "string"
+                                }
+                              }
+                            }
+                          }
+                        }
+                      }
+                    }
+                  },
+                  "residential_proxy": {
+                    "description": "Send web traffic (ports 80 and 443) out through a residential IP: true, or {country, bypass}. Needs bought credits (402 residential_proxy_requires_payment otherwise).",
+                    "oneOf": [
+                      {
+                        "type": "boolean"
+                      },
+                      {
+                        "type": "object",
+                        "additionalProperties": false,
+                        "properties": {
+                          "country": {
+                            "type": "string",
+                            "maxLength": 8
+                          },
+                          "bypass": {
+                            "type": "array",
+                            "maxItems": 32,
+                            "items": {
+                              "type": "string",
+                              "maxLength": 300
+                            }
+                          }
+                        }
+                      }
+                    ]
+                  },
+                  "allow_internet_access": {
+                    "type": "boolean",
+                    "description": "false blocks every outbound connection: the same as network {\"deny_out\": [\"0.0.0.0/0\"]}."
+                  }
+                },
+                "description": "Replaces the whole policy: {} clears every rule. The wrapped create form {\"network\": {...}, \"allow_internet_access\": false} is accepted too."
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK"
           },
           "401": {
             "description": "Unauthorized"

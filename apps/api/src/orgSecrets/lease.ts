@@ -85,7 +85,7 @@ export type HostGateRow = {
 
 /** The columns any capability decision needs, and nothing else. Every gate —
  *  placement, bind, lease — takes exactly this. */
-export type HostCapabilityRow = { secretPolicyV: number | null };
+type HostCapabilityRow = { secretPolicyV: number | null };
 
 // ---------------------------------------------------------------------------
 // Host capability — can this host DELIVER a credential at all?
@@ -183,7 +183,7 @@ export type SecretRow = {
 };
 
 /** What actually gets sealed, per sandbox. The credential values live ONLY here. */
-export type LeasePayload = {
+type LeasePayload = {
   sandboxId: string;
   epoch: number;
   bindings: Array<{
@@ -240,7 +240,7 @@ export type PlannedItem =
 // Host-level gate
 // ---------------------------------------------------------------------------
 
-export type HostGateDenial = {
+type HostGateDenial = {
   status: 403 | 423 | 503;
   error: string;
   /** Machine-readable reason, where one exists. Only the capability refusal has
