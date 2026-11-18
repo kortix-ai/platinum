@@ -1305,3 +1305,16 @@ test('explicit wait query does not use the immediate postcommit secret projectio
   expect(secretTailReads).toBe(0);
   expect((await jsonOf(r)).secrets.secrets).toHaveLength(1);
 });
+
+test('speculative CREATE precheck uses secret authorization and never locks', async () => {
+  const { readCreateSecretOpening } = await import('../sandboxCreateSecretOpening');
+  for (const auth of [MEMBER, IN_BOX, { ...OWNER, scopes: ['sandboxes:write'] }]) {
+    expect(await readCreateSecretOpening({ secrets: ['stripe'] }, auth as any)).toBeUndefined();
+  }
+  expect(await readCreateSecretOpening({ secrets: ['stripe'], envVars: { SSL_CERT_FILE: '/other' } }, OWNER as any)).toBeUndefined();
+  expect(await readCreateSecretOpening({ secrets: [17] }, OWNER as any)).toBeUndefined();
+  expect(selectedTables).toEqual([]);
+  const got = await readCreateSecretOpening({ secrets: ['stripe'] }, OWNER as any);
+  expect(got!.rows[0]!.secret.name).toBe('stripe');
+  expect(selectedTables).toEqual(['org_secrets']);
+});

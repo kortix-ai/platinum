@@ -370,3 +370,37 @@ for (const failure of ['deleted-secret', 'parent-constraint'] as const) dbTest(`
   }
   expect((await create([secret, secondSecret])).status).toBe(201);
 }));
+
+dbTest('authenticated opening precheck keeps authoritative lock and replay priority', async () => {
+  const { prefetchSandboxCreateOpening } = await import('../sandboxCreateOpening');
+  const { __resetBucketsForTest } = await import('../rateLimit');
+  const request = new Request('http://local/v1/sandboxes', {
+    method: 'POST', headers: { 'content-type': 'application/json', 'idempotency-key': `opening-${process.pid}-${++seq}` },
+    body: JSON.stringify({ template: tpl, name: `opening-${process.pid}-${seq}`, cpu: 1, ram_mb: 512, disk_gb: 2, wait: false, secrets: [secret] }),
+  });
+  const principal: any = { role: 'org', orgId: org, orgRole: 'owner', apiKeyId: 'secret-create-test', scopes: ['*'] };
+  const run = async () => {
+    __resetBucketsForTest();
+    const req = request.clone();
+    prefetchSandboxCreateOpening(req, org, ['*'], principal.apiKeyId, principal);
+    return app.request(req);
+  };
+  const original = secrets.resolveAttachSet;
+  const locks: boolean[] = [];
+  const spy = spyOn(secrets, 'resolveAttachSet').mockImplementation(async (...args) => {
+    locks.push(!!args[3]?.forUpdate); return original(...args);
+  });
+  try {
+    const created = await run(); expect(created.status, await created.clone().text()).toBe(201);
+    const id = (await created.json() as any).id;
+    expect(locks).toEqual([false, true]);
+    await pg`UPDATE org_secrets SET deleted_at = now() WHERE id = ${secret}`;
+    const replay = await run(); expect(replay.status, await replay.clone().text()).toBe(200);
+    expect((await replay.json() as any).id).toBe(id);
+    // The unused failed cheap read was drained, not judged ahead of replay.
+    expect(locks).toEqual([false, true, false]);
+  } finally {
+    spy.mockRestore();
+    await pg`UPDATE org_secrets SET deleted_at = NULL WHERE id = ${secret}`;
+  }
+});

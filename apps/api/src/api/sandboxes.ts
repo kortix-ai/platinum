@@ -4045,7 +4045,9 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
         // concurrent DELETE /v1/secrets/:id or routing PATCH can land — and a
         // billed, running sandbox bound to an erased or now-unplaceable
         // credential is precisely what attach-at-create exists to prevent.
-        attachSet = await resolveAttachSet(db, auth.orgId, attachSpecs);
+        const opening = await createOpening?.secrets?.((raw as Record<string, unknown>).secrets);
+        attachSet = opening && JSON.stringify(opening.specs) === JSON.stringify(attachSpecs)
+          ? opening.rows : await resolveAttachSet(db, auth.orgId, attachSpecs);
         // Placeholders are minted NOW, before the transaction, so the set that
         // is VALIDATED is byte-identical to the set that is INSERTED. Deriving
         // the check from one set of tokens and the rows from another is how a
@@ -6467,7 +6469,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     } finally {
       // A replay/refusal may never judge either read. Drain every sibling,
       // without letting an unused read's failure replace the original answer.
-      await Promise.allSettled([tplEarly, earlyMountCaps, openingAffinity?.read, ...resolvedVolumes.values()]);
+      await Promise.allSettled([createOpening?.drainSecrets?.(), tplEarly, earlyMountCaps, openingAffinity?.read, ...resolvedVolumes.values()]);
     }
   })
 
