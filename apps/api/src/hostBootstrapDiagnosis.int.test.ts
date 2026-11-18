@@ -13,7 +13,7 @@
 // in the /register HANDLER, which a token that cannot authenticate never
 // reaches.
 import { expect, afterAll } from 'bun:test';
-import { dbTest, intPg, DB_READY } from './test/integration';
+import { dbTest, intPg } from './test/integration';
 import { classifyBootstrapToken } from './auth';
 import { sha256Hex } from './crypto';
 

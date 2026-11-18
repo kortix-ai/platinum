@@ -65,7 +65,7 @@ export const autogrowMaxGb = diskAutogrowMaxGb;
 
 const GIB = 2 ** 30;
 /** Auto-grow fires at this share of the guest's own disk used. */
-export const AUTOGROW_AT_PCT = 90;
+const AUTOGROW_AT_PCT = 90;
 /** Minutes between grows of one box: the heartbeat needs a turn to report the new size. */
 const GROW_COOLDOWN_MIN = 5;
 /** Sends of one grow, answered by a host that acted on them, before it is undone. */
@@ -143,11 +143,11 @@ export function growNotLanded(diskGb: number, fsTotalBytes: number | null | unde
   return fsTotalBytes != null && fsTotalBytes > 0 && fsTotalBytes < diskGb * GIB * 0.9;
 }
 
-export type GrowSbx = {
+type GrowSbx = {
   id: string; orgId: string; hostId: string;
   cpu: number; ramMb: number; diskGb: number; createdBy: string | null;
 };
-export type GrowResult = { ok: true; commandId?: string } | { ok: false; code: 'capacity' | 'operation_in_progress'; message: string };
+type GrowResult = { ok: true; commandId?: string } | { ok: false; code: 'capacity' | 'operation_in_progress'; message: string };
 
 /**
  * Raise a RUNNING sandbox's disk to newDiskGb and have its host grow it live.

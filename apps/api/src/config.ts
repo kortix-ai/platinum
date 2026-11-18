@@ -139,13 +139,13 @@ export function validateTierMode(v: unknown): string | null {
 }
 
 /** storage.*_reap — the mode of one storage-leak reaper (storageLeakReap.ts). */
-export function validateReapMode(v: unknown): string | null {
+function validateReapMode(v: unknown): string | null {
   if (v !== 'off' && v !== 'dry_run' && v !== 'apply') return `must be exactly "off", "dry_run" or "apply", got ${j(v)}`;
   return null;
 }
 
 /** billing.tier_eligibility_started_at — "" (no cutoff) or an ISO-8601 timestamp. */
-export function validateEligibilityStartedAt(v: unknown): string | null {
+function validateEligibilityStartedAt(v: unknown): string | null {
   if (typeof v !== 'string') return `must be a string ("" for no cutoff, else an ISO-8601 timestamp), got ${j(v)}`;
   if (v.trim() === '') return null;
   if (!Number.isFinite(Date.parse(v))) return `must be "" or a valid ISO-8601 timestamp, got ${j(v)}`;
@@ -255,7 +255,7 @@ function checkLimitField(at: string, field: string, raw: unknown): string | null
  * than the operator typed, with no feedback at write time. That is the worst
  * kind of config bug: it looks applied.
  */
-export function validateTiers(v: unknown): string | null {
+function validateTiers(v: unknown): string | null {
   if (v === null || typeof v !== 'object' || Array.isArray(v)) {
     return `must be an OBJECT of {"<tier>":{...}}, got ${j(v)}`;
   }
@@ -280,7 +280,7 @@ export function validateTiers(v: unknown): string | null {
  * /v1/auth/orgs/quota response, so writing {"tier":12345} served a raw number
  * where the documented shape is string|null.
  */
-export function validateVolFileOrgRate(v: unknown): string | null {
+function validateVolFileOrgRate(v: unknown): string | null {
   if (v === null || typeof v !== 'object' || Array.isArray(v)) return `must be an OBJECT keyed by org id or "*", got ${j(v)}`;
   for (const [orgId, rate] of Object.entries(v as Record<string, unknown>)) {
     if (orgId !== '*' && !/^[A-Za-z0-9_-]+$/.test(orgId)) return `vol_file_org_rate[${JSON.stringify(orgId)}]: key must be an org id or "*"`;
@@ -292,7 +292,7 @@ export function validateVolFileOrgRate(v: unknown): string | null {
 }
 
 /** limits.vol_transfer_org_inflight_bytes: {"<orgId>"|"*": bytes in [0, 1 TiB]}. */
-export function validateVolTransferOrgInflight(v: unknown): string | null {
+function validateVolTransferOrgInflight(v: unknown): string | null {
   if (v === null || typeof v !== 'object' || Array.isArray(v)) return `must be an OBJECT keyed by org id or "*", got ${j(v)}`;
   for (const [orgId, n] of Object.entries(v as Record<string, unknown>)) {
     if (orgId !== '*' && !/^[A-Za-z0-9_-]+$/.test(orgId)) return `vol_transfer_org_inflight_bytes[${JSON.stringify(orgId)}]: key must be an org id or "*"`;
@@ -457,10 +457,10 @@ function validateGuestKernelSetting(v: unknown): string | null {
   return `must be empty or a kernel version like 6.8.0-88-generic, got ${JSON.stringify(v)}`;
 }
 
-import { resolveMeteringSource, validateMeteringSource, type MeteringSource } from './openmeter/meteringSource';
+import { resolveMeteringSource, type MeteringSource } from './openmeter/meteringSource';
 
-export const BILLING_MODES = ['off', 'shadow', 'live'] as const;
-export type BillingMode = typeof BILLING_MODES[number];
+const BILLING_MODES = ['off', 'shadow', 'live'] as const;
+type BillingMode = typeof BILLING_MODES[number];
 function validateBillingMode(v: unknown): string | null {
   return (BILLING_MODES as readonly string[]).includes(String(v))
     ? null
@@ -468,16 +468,16 @@ function validateBillingMode(v: unknown): string | null {
 }
 
 /** vol.gc.platform_sweep: what the _platform block sweep (vol/platformSweep.ts) does. */
-export const PLATFORM_SWEEP_MODES = ['off', 'dry_run', 'on'] as const;
-export type PlatformSweepMode = typeof PLATFORM_SWEEP_MODES[number];
+const PLATFORM_SWEEP_MODES = ['off', 'dry_run', 'on'] as const;
+type PlatformSweepMode = typeof PLATFORM_SWEEP_MODES[number];
 function validatePlatformSweepMode(v: unknown): string | null {
   return (PLATFORM_SWEEP_MODES as readonly string[]).includes(String(v))
     ? null
     : `must be one of ${PLATFORM_SWEEP_MODES.join(' | ')}, got ${JSON.stringify(v)}`;
 }
 /** vol.root_seed_policy: when root-volume seeds are built and retired (vol/rootVolume.ts). */
-export const ROOT_SEED_POLICIES = ['eager', 'lazy'] as const;
-export type RootSeedPolicy = typeof ROOT_SEED_POLICIES[number];
+const ROOT_SEED_POLICIES = ['eager', 'lazy'] as const;
+type RootSeedPolicy = typeof ROOT_SEED_POLICIES[number];
 function validateRootSeedPolicy(v: unknown): string | null {
   return (ROOT_SEED_POLICIES as readonly string[]).includes(String(v))
     ? null
@@ -1528,9 +1528,6 @@ async function loadAutoTiers(): Promise<void> {
   }
 }
 
-// Force an immediate auto-tier cache refresh (called right after the engine
-// upserts org_auto_tier, so a just-upgraded org sees its new limits at once).
-export async function refreshAutoTierCache(): Promise<void> { await loadAutoTiers(); }
 
 // Refresh ONE org's auto-tier cache entry (single-row read), so an upgrade doesn't
 // reload the whole fleet's table — avoids O(N^2) reads when many orgs upgrade in a
@@ -1572,9 +1569,6 @@ export function configValidationError(def: CfgDef, v: unknown): string | null {
   catch (e: any) { return `validator threw: ${e?.message ?? e}`; }
 }
 
-function isValid(def: CfgDef, v: unknown): boolean {
-  return configValidationError(def, v) === null;
-}
 
 // Load all overrides from the DB into the cache. Never throws — on DB error it
 // keeps the last-known cache (or, if never loaded, leaves it empty == defaults).
@@ -1596,10 +1590,6 @@ export function rejectedConfigKeys(): string[] {
 }
 export function __resetRejectedConfigForTest(): void { rejectedKeys.clear(); }
 
-/** When `billing.compact_read_from` was last written, or null if it is unset. */
-export function boundarySetAtMs(): number | null {
-  return String(cfgString(K.COMPACT_READ_FROM) ?? '').trim() === '' ? null : boundaryWrittenAtMs;
-}
 
 /**
  * Reload the cache from app_config. Reloads run one at a time, and the promise
@@ -1785,7 +1775,7 @@ const MANUAL_NUMERIC_KEYS = ['inflight','templates','maxCpu','maxRamMb','maxDisk
 
 // Does a manual override entry express a TIER or an explicit LIMIT (vs only an
 // orthogonal dark-launch flag)? If so the org is admin-managed. Never throws.
-export function manualExpressesTier(entry: any): boolean {
+function manualExpressesTier(entry: any): boolean {
   if (!entry || typeof entry !== 'object') return false;
   if (entry.tier != null && entry.tier !== '') return true;
   for (const k of MANUAL_NUMERIC_KEYS) {
@@ -1803,7 +1793,7 @@ export function manualExpressesTier(entry: any): boolean {
  * not leave that tier without a bundle, which would resolve its orgs to free.
  * Never throws; an unknown or empty name is {}.
  */
-export function tierBundle(name: unknown): Record<string, any> {
+function tierBundle(name: unknown): Record<string, any> {
   if (typeof name !== 'string' || !name) return {};
   let stored: unknown;
   try { stored = (cfgJson<Record<string, unknown>>(K.TIERS) || {})[name]; } catch { stored = undefined; }
@@ -1921,7 +1911,7 @@ export function orgSpecLimits(orgId: string): { maxCpu: number; maxRamMb: number
 }
 
 /** How many times its plan's per-sandbox disk cap a root-volume sandbox's disk may be. */
-export const ROOT_DISK_CAP_FACTOR = 5;
+const ROOT_DISK_CAP_FACTOR = 5;
 
 /**
  * The largest disk (GB) one sandbox of this org may have when its root disk
@@ -1984,8 +1974,8 @@ export function orgTemplateSizeCapMb(orgId: string): number {
 // Writes refuse a 0 (unlimitedPoolWriteError); migration 0169 rewrote the 0s
 // stored before this rule. Prod 2026-11-02: three orgs resolved to 0 =
 // "unlimited", and one of them took 1.3 TB of the shared fleet.
-export const POOL_FIELDS = ['maxTotalCpu', 'maxTotalRamMb', 'maxTotalDiskGb'] as const;
-export type PoolField = typeof POOL_FIELDS[number];
+const POOL_FIELDS = ['maxTotalCpu', 'maxTotalRamMb', 'maxTotalDiskGb'] as const;
+type PoolField = typeof POOL_FIELDS[number];
 export type PoolLimits = { maxTotalCpu: number; maxTotalRamMb: number; maxTotalDiskGb: number };
 
 const POOL_DEFAULT_KEY: Record<PoolField, string> = {
@@ -2367,19 +2357,6 @@ export function templatePublishPrewarmScope(): { all: boolean; on: string[]; off
   return { all: cfgBool(K.TEMPLATE_PUBLISH_PREWARM), on, off };
 }
 
-/**
- * Volume format 2 for an org's new volumes (vol/chunks.ts): volumes for
- * the org AND (the org's volChunked override, else flags.vol_chunked_format).
- */
-export function volChunkedEnabled(orgId: string): boolean {
-  if (!orgVolumesEnabled(orgId)) return false;
-  let override: unknown;
-  try { override = (cfgJson<Record<string, { volChunked?: unknown }>>(K.ORG_OVERRIDES) || {})?.[orgId]?.volChunked; }
-  catch { override = undefined; }
-  if (override === true) return true;
-  if (override === false) return false;
-  return cfgBool(K.VOL_CHUNKED);
-}
 
 /** flags.vol_node_share_drain: every attachment runs private. */
 export function volNodeShareDraining(): boolean {
@@ -2391,7 +2368,7 @@ export function volNodeShareDraining(): boolean {
  * unlimited. volMaxStoredGiB is the org's stored-bytes budget across all its
  * volumes, history, tags and pending uploads included.
  */
-export type VolLimits = {
+type VolLimits = {
   volMaxCount: number | null; volMaxGiB: number; volCommitsPerMinute: number;
   volMaxMountsPerSandbox: number; volMaxStoredGiB: number | null;
   /** The folder-mount cap in bytes (sub_path), at most volMaxGiB: volSubPathMaxGiB, else vol.subdir_max_bytes. */
@@ -2404,7 +2381,7 @@ type VolDefaults = { volMaxCount: number; volMaxGiB: number; volCommitsPerMinute
  * unlimited for volMaxCount and volMaxStoredGiB. A tier without
  * volMaxStoredGiB stores at most volMaxCount x volMaxGiB x vol.stored_bytes_factor.
  */
-export const VOL_TIER_DEFAULTS: Record<string, VolDefaults> = {
+const VOL_TIER_DEFAULTS: Record<string, VolDefaults> = {
   free:       { volMaxCount: 3,  volMaxGiB: 10,  volCommitsPerMinute: 30,  volMaxMountsPerSandbox: 8 },
   t1:         { volMaxCount: 10, volMaxGiB: 50,  volCommitsPerMinute: 120, volMaxMountsPerSandbox: 8 },
   t2:         { volMaxCount: 25, volMaxGiB: 100, volCommitsPerMinute: 600, volMaxMountsPerSandbox: 8 },
@@ -2544,7 +2521,7 @@ export function grantedInferenceModelsFrom(map: unknown, orgId: string | null | 
   return Array.isArray(r) ? r.filter((x: unknown): x is string => typeof x === 'string' && !!x) : [];
 }
 
-export function orgGrantedInferenceModels(orgId: string | null | undefined): string[] {
+function orgGrantedInferenceModels(orgId: string | null | undefined): string[] {
   try { return grantedInferenceModelsFrom(cfgJson<unknown>(K.ORG_OVERRIDES), orgId); }
   catch { return []; }
 }
@@ -2622,7 +2599,7 @@ export function isOperatorKey(key: string): boolean {
   return !!def && !def.internal;
 }
 
-export type OrgOverridePatch = {
+type OrgOverridePatch = {
   set?: Record<string, unknown>;
   unset?: string[];
 };
@@ -2770,7 +2747,7 @@ async function reanchorIfMeteringResumes(
 export const BILLING_CONFIG_LOCK = 'billing-config';
 
 /** The boundary as the refusals must judge it: from the row, under the lock. */
-export type BoundaryNow = { text: string; setAtMs: number | null;
+type BoundaryNow = { text: string; setAtMs: number | null;
   /** billing.write_mode as the row holds it, read under the same lock. */
   mode: string;
   /** Latest disabled -> enabled epoch, as an ISO string or empty when absent. */
@@ -3143,51 +3120,6 @@ function refuseCrossRegionPairedEdit(key: string): void {
   );
 }
 
-/**
- * Atomically edit one JSON configuration document.  Admin views for a single
- * product must never read the full tier/organization map in the browser and
- * then replace it: those maps also carry unrelated billing and future
- * product fields.  The row lock makes two independent
- * product panels serialize their read/merge/write cycles.
- *
- * The merger is deliberately supplied by server code only.  It receives a
- * shallow-cloned JSON value, returns the next value, and the normal registry
- * validator still owns all bounds and shape validation before the row changes.
- */
-export async function mergeJsonConfig(
-  key: string,
-  updatedBy: string,
-  merger: (current: Record<string, unknown>) => Record<string, unknown>,
-): Promise<{ old: Record<string, unknown>; value: Record<string, unknown> }> {
-  const def = REGISTRY[key];
-  if (!def || def.type !== 'json') throw new Error(`unknown JSON config key: ${key}`);
-  let old: Record<string, unknown> = {};
-  let value: Record<string, unknown> = {};
-  await dbGlobal.transaction(async (tx) => {
-    // `FOR UPDATE` cannot lock an absent override row. Serialize by the
-    // immutable config key first so two first-tier/org edits merge against the
-    // same post-default JSON instead of racing two last-writer-wins upserts.
-    // hashtext collisions only serialize unrelated config writes; they cannot
-    // lose a field and keep this lock transaction-scoped/no external state.
-    await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtext(${key}))`);
-    const rows: any = await tx.execute(sql`SELECT value FROM ${appConfig} WHERE key = ${key} FOR UPDATE`);
-    const persisted = rows?.[0]?.value;
-    const fallback = def.default;
-    const source = persisted && typeof persisted === 'object' && !Array.isArray(persisted)
-      ? persisted
-      : (fallback && typeof fallback === 'object' && !Array.isArray(fallback) ? fallback : {});
-    // JSON configuration must not carry mutable references across a merge.
-    old = JSON.parse(JSON.stringify(source));
-    value = merger(JSON.parse(JSON.stringify(source)));
-    const why = configValidationError(def, value);
-    if (why) throw new Error(`invalid value for ${key}: ${why}`);
-    await tx.insert(appConfig).values({ key, value: value as any, updatedBy, updatedAt: new Date() })
-      .onConflictDoUpdate({ target: appConfig.key, set: { value: value as any, updatedBy, updatedAt: new Date() } });
-  });
-  await loadConfig();
-  cache.set(key, value as any);   // see setConfig: the replica is one lag behind
-  return { old, value };
-}
 
 // Revert a key to its default (deletes the override row).
 //
@@ -3327,7 +3259,7 @@ async function resumeWriteMode(tx: Ex, now: BoundaryNow): Promise<BillingWriteMo
 
 export const GO_LIVE_TOPUP_REASON = 'billing went live: re-enable auto top-up to confirm';
 
-export type BillingModeChange = {
+type BillingModeChange = {
   old: BillingMode; value: BillingMode; writeMode: BillingWriteMode;
   projected: string[]; topupsSuspended: number;
 };
@@ -3525,8 +3457,8 @@ async function stampTierEligibilityOnce(tx: Ex, updatedBy: string): Promise<void
 // it twice inside one settlement lets a legal transition be observed as two
 // different generations — old accumulator answer, new rows answer — and that
 // interval advances the watermark while landing in neither sink.
-export type BillingWriteMode = 'disabled' | 'events' | 'dual' | 'accumulators';
-export type BillingSinks = {
+type BillingWriteMode = 'disabled' | 'events' | 'dual' | 'accumulators';
+type BillingSinks = {
   /** False in `disabled`: no metering happens at all. Check this FIRST. */
   metering: boolean;
   rows: boolean;

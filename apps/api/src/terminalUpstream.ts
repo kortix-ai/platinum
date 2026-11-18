@@ -24,13 +24,13 @@
 // the shell exists, or that the guest cannot keep up with by BACKLOG_LIMIT, is
 // told so with a close code rather than having the input dropped mid-stream.
 
-export const PRE_READY_LIMIT = 64 * 1024;
-export const BACKLOG_LIMIT = 8 * 1024 * 1024;
+const PRE_READY_LIMIT = 64 * 1024;
+const BACKLOG_LIMIT = 8 * 1024 * 1024;
 /** RFC 6455 1013 "Try Again Later": the input was refused, nothing was half-sent. */
 export const OVERFLOW_CLOSE_CODE = 1013;
 
 /** Writes what it can and returns the byte count, as a Bun socket does; -1 = closed. */
-export type SocketWrite = (bytes: Uint8Array) => number;
+type SocketWrite = (bytes: Uint8Array) => number;
 
 export class TerminalUpstream {
   private control: Uint8Array[] = [];

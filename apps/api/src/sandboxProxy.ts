@@ -2,7 +2,6 @@ import { reserveRequest } from './requestMeter';
 import type { RequestReservation } from './requestBuffer';
 import { createBackpressuredWriter } from './socketWrite';
 import { acquireProxyResponse, ProxyAdmissionRefused } from './proxyAdmission';
-import { SERVER_IDLE_TIMEOUT_S } from './limits';
 import { appsEnabled, cfgBool, K } from './config';
 // Sandbox-traffic gateway. Translates a public preview-URL request into a
 // forwarded HTTP call to whichever sandbox host currently owns the sandbox.
@@ -95,7 +94,7 @@ const EDGE_PORT = edgeListenPort();
 // Set by the host edge on every response it generates itself (apps/edge/src/verdict.ts).
 export const EDGE_VERDICT_HEADER = 'x-pt-edge-verdict';
 /** Positive edge protocol proof required before HTTP request metering. */
-export const EDGE_SERVED_HEADER = 'x-pt-edge-served';
+const EDGE_SERVED_HEADER = 'x-pt-edge-served';
 let ambiguousLegacyEdgeResponses = 0;
 let activeTcpForwards = 0;
 // Forwards whose upstream socket is paused because their client stopped reading.
@@ -529,7 +528,7 @@ export function isPlumbing(req: Request): boolean {
 // sandbox per 30 s; the lag is negligible vs the 15-min auto-stop window. The
 // map is bounded by recently-active sandboxes and clears on CP restart.
 const lastActivityWrite = new Map<string, number>();
-export const ACTIVITY_CACHE_MAX_ENTRIES = 50_000;
+const ACTIVITY_CACHE_MAX_ENTRIES = 50_000;
 export function touchActivity(sbxId: string): void {
   const now = Date.now();
   if (now - (lastActivityWrite.get(sbxId) ?? 0) < 30_000) return;
@@ -595,11 +594,11 @@ async function buildRouteHint(row: RouteRow): Promise<{ payload: string; sig: st
   return { payload, sig: toB64u(sig) };
 }
 
-function notFound(reason: string, status = 404): Response {
+function notFound(reason: string, status = 404, message = 'This sandbox URL is not active.'): Response {
   return new Response(`<!doctype html><meta charset=utf-8><title>${status}</title>
 <body style="font-family:ui-monospace,monospace;background:#0a0a0a;color:#999;padding:40px">
   <h1 style="color:#fff">${status}</h1>
-  <p>This sandbox URL is not active.</p>
+  <p>${message}</p>
   <p style="color:#666;font-size:12px">${reason}</p>
 </body>`, {
     status,
@@ -615,6 +614,18 @@ const HOP_BY_HOP = new Set([
   'connection', 'keep-alive', 'proxy-authenticate', 'proxy-authorization',
   'te', 'trailer', 'transfer-encoding', 'upgrade',
 ]);
+
+// Not passed on by the WebSocket path: Host is set explicitly, and Bun's
+// WebSocket client writes the key and version itself. Extensions are the
+// client's offer to THIS hop: the CP terminates that socket and opens its own,
+// so a guest that accepted the client's permessage-deflate would compress
+// frames the upstream socket never negotiated.
+const WS_HANDSHAKE = new Set([
+  'host', 'content-length', 'sec-websocket-key', 'sec-websocket-version', 'sec-websocket-extensions', 'sec-websocket-accept',
+]);
+// The x-pt-* headers the host edge reads on an upgrade: header-borne preview
+// credentials. (x-daytona-preview-token has no prefix and passes as any header.)
+const WS_PREVIEW_CREDENTIALS = new Set(['x-pt-token', 'x-pt-preview-token']);
 
 /**
  * Shape stashed on the Bun WebSocket's `data` field for sandbox-proxy WS
@@ -758,26 +769,36 @@ export async function resolveSandboxWebSocketUpgrade(req: Request): Promise<
   // restarts alone). What flows over it is judged on the box (ptxp agent).
   if (!isPlumbing(req)) touchActivity(route.sbxId);
 
-  // Forward only the headers that influence WS routing / negotiation. Stripping
-  // by allowlist (vs HOP_BY_HOP denylist used on the HTTP path) keeps the
-  // upstream-WS handshake small and predictable — the host edge only needs
-  // Host/origin/cookie/protocol/x-forwarded-* to route + the x-pt-route hint
-  // pair to skip its own DB lookup. `sec-websocket-key`/`-version` are added
-  // by Bun's WebSocket client itself.
+  // Forward what the client sent, as the HTTP path does, minus what this hop
+  // makes itself. This was an allowlist (cookie, sec-websocket-protocol, origin,
+  // user-agent and the preview tokens) and the host edge had a matching one, so
+  // no other header the client sent on an upgrade ever reached the app:
+  // Authorization, an API key header, Accept-Language, a request id. An app that
+  // authenticates its socket by header (HTTP Basic in front of ttyd, a Jupyter
+  // kernel's `Authorization: token`, a server-side client's API key) refused
+  // every upgrade through a preview URL while its HTTP routes worked. Measured
+  // on Dev 2026-11-16 with an echo server behind a preview URL: all four arrived
+  // on a GET and none on the upgrade.
+  //
+  // Not forwarded: hop-by-hop headers, Host (set below), the handshake Bun's
+  // WebSocket client writes itself (WS_HANDSHAKE), and the platform's own x-pt-*
+  // headers except the preview credentials the edge's token gate reads
+  // (apps/edge/src/previewToken.ts). A header-borne token has to reach the edge,
+  // or a client that cannot put it in the URL gets `token-required`. The route
+  // hint is only ever the one this CP signs below.
   const fwd: Record<string, string> = {};
-  // x-pt-token / x-pt-preview-token (and the Daytona SDKs' x-daytona-preview-token)
-  // are preview credentials the edge's HMAC gate
-  // accepts (apps/edge/src/previewToken.ts) for callers that cannot put the
-  // token in the URL. They were missing from this allowlist, so a header-borne
-  // token authenticated over HTTP but was silently dropped on the WS path and
-  // the upgrade 404'd at the edge as `token-required`. Fail-closed, so it was a
-  // correctness gap rather than a hole — but it made `?t=` the only carrier that
-  // worked for WebSockets, which is precisely the case a browser cannot satisfy.
-  for (const h of ['cookie', 'sec-websocket-protocol', 'origin', 'user-agent', 'x-pt-token', 'x-pt-preview-token', 'x-daytona-preview-token']) {
-    // The platform's own session cookies never leave this hop (platformCookies.ts,
-    // C1 2026-10-22): the browser sends them to every *.platinum.dev preview.
-    const v = h === 'cookie' ? stripPlatformCookies(req.headers.get(h)) : req.headers.get(h);
-    if (v) fwd[h] = v;
+  for (const [k, v] of req.headers) {
+    const lk = k.toLowerCase();
+    if (HOP_BY_HOP.has(lk) || WS_HANDSHAKE.has(lk)) continue;
+    if (lk.startsWith('x-pt-') && !WS_PREVIEW_CREDENTIALS.has(lk)) continue;
+    if (lk === 'cookie') {
+      // The platform's own session cookies never leave this hop (platformCookies.ts,
+      // C1 2026-10-22): the browser sends them to every *.platinum.dev preview.
+      const kept = stripPlatformCookies(v);
+      if (kept !== null) fwd[lk] = kept;
+      continue;
+    }
+    fwd[lk] = v;
   }
   // App routes need an edge-parseable Host (see edgeHostForApp / the HTTP path);
   // the .apps. host would 404 'host-format' at the edge before the hint is read.
@@ -1036,7 +1057,27 @@ export function proxySlowLine(sbxId: string, host: string, marks: { start: numbe
     `total=${Math.round(end - marks.start)}ms ${outcome}`;
 }
 
-export async function proxySandboxRequest(req: Request, signal?: AbortSignal, suspendIdleTimeout?: () => (failed: boolean) => void): Promise<Response> {
+/**
+ * How long this hop waits for the host edge's response head. The edge gives a
+ * guest EDGE_RESPONSE_HEAD_TIMEOUT_MS (100 s, apps/edge/src/rawHttpForward.ts)
+ * from its last request byte and answers 504 itself past it, after up to
+ * AUTO_RESUME_MS (30 s) of waking a paused sandbox. This must outlast both, so
+ * the caller reads the edge's 504 rather than this hop giving up first.
+ *
+ * Before, the bound was Bun's idle timer (SERVER_IDLE_TIMEOUT_S + 1 = 61 s),
+ * which a request waiting on a first byte does not reset. Caddy's sandbox block
+ * (infra/caddy/install-sbx-edge.sh, response_header_timeout) sits above this.
+ */
+export const PROXY_RESPONSE_HEAD_TIMEOUT_S = 150;
+/**
+ * How long a started response body may send nothing before this hop closes it.
+ * It was SERVER_IDLE_TIMEOUT_S (60 s). The host edge now allows 100 s
+ * (EDGE_RESPONSE_IDLE_MS, apps/edge/src/rawHttpForward.ts); this outlasts it so
+ * the edge, which sees the guest, is the one that decides.
+ */
+export const PROXY_UPSTREAM_IDLE_MS = 110_000;
+
+export async function proxySandboxRequest(req: Request, signal?: AbortSignal, suspendIdleTimeout?: () => (failed: boolean) => void, holdServerTimeout?: (seconds: number) => void): Promise<Response> {
   const marks: { start: number; route?: number; denial?: number; hint?: number; dial?: number; connected?: number; headers?: number } = { start: performance.now() };
   const url = new URL(req.url);
   const incomingHost = req.headers.get('host') ?? '';
@@ -1200,6 +1241,10 @@ export async function proxySandboxRequest(req: Request, signal?: AbortSignal, su
   const timing: { connectedAt?: number } = {};
   const sbxId = route.sbxId;
   marks.dial = performance.now();
+  // Bun's idle timer on the client's connection would end the wait for the
+  // response head at 61 s (PROXY_RESPONSE_HEAD_TIMEOUT_S). An open response body
+  // re-arms it through `idle`.
+  holdServerTimeout?.(PROXY_RESPONSE_HEAD_TIMEOUT_S);
   try {
     const res = await forwardOverTcp({
       hostname: route.publicIp!,
@@ -1215,7 +1260,7 @@ export async function proxySandboxRequest(req: Request, signal?: AbortSignal, su
       requestBodyLength,
       onTransferSettled: releaseTransfer,
       signal,
-      idle: suspendIdleTimeout && { suspend: suspendIdleTimeout, upstreamIdleMs: SERVER_IDLE_TIMEOUT_S * 1000 },
+      idle: suspendIdleTimeout && { suspend: suspendIdleTimeout, upstreamIdleMs: PROXY_UPSTREAM_IDLE_MS },
       timing,
     });
     marks.headers = performance.now();
@@ -1242,9 +1287,9 @@ export async function proxySandboxRequest(req: Request, signal?: AbortSignal, su
  * this queue, one socket read beyond it, and the kernel buffers; never the
  * rest of the upstream response.
  */
-export const PROXY_RESPONSE_HIGH_WATER_BYTES = 256 * 1024;
+const PROXY_RESPONSE_HIGH_WATER_BYTES = 256 * 1024;
 /** Each enqueued chunk is a fresh allocation of at most this size. */
-export const PROXY_RESPONSE_MAX_CHUNK_BYTES = 64 * 1024;
+const PROXY_RESPONSE_MAX_CHUNK_BYTES = 64 * 1024;
 const MAX_CHUNK_METADATA_BYTES = 64 * 1024;
 
 /**
@@ -1264,8 +1309,8 @@ const MAX_CHUNK_METADATA_BYTES = 64 * 1024;
  * Normal completion re-arms the drain timeout for buffered bytes. Failure
  * instead arms a short timeout to close a downstream Bun is no longer pulling.
  */
-export const PROXY_CLIENT_STALL_MS = 300_000;
-export type ProxyIdleControl = {
+const PROXY_CLIENT_STALL_MS = 300_000;
+type ProxyIdleControl = {
   /** Returns the restore, called once with true on failure and false on completion. */
   suspend: () => (failed: boolean) => void;
   upstreamIdleMs: number;
@@ -1760,7 +1805,9 @@ export function forwardOverTcp(opts: {
             else closeBody();
           } else if (!resolved) {
             resolved = true;
-            resolve(notFound('upstream-closed-before-headers', 502));
+            // The sandbox is running (its route resolved); its app, or a hop
+            // in front of it, closed the connection without answering.
+            resolve(notFound('upstream-closed-before-headers', 502, 'The sandbox closed the connection before its app answered.'));
           }
           dead = true;
           finishForward(true);

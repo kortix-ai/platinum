@@ -66,10 +66,14 @@ func foldInto(old, next *epoch) error {
 				if _, err := next.ovl.WriteAt(buf, u*UnitSize); err != nil {
 					return fmt.Errorf("fold epoch %d: %w", old.id, err)
 				}
-				next.bm.setWritten(u, u+1)
+				if err := next.bm.setWritten(u, u+1); err != nil {
+					return fmt.Errorf("fold epoch %d: %w", old.id, err)
+				}
 				changed = true
 			case unitZero:
-				next.bm.setZero(u, u+1)
+				if err := next.bm.setZero(u, u+1); err != nil {
+					return fmt.Errorf("fold epoch %d: %w", old.id, err)
+				}
 				changed = true
 			}
 		}

@@ -15,7 +15,7 @@ import { db } from '../db/client';
 import { volumeMounts } from '../db/schema';
 import { volRpoEnabled, volRpoLimits } from '../config';
 
-export const VOL_RPO_OP = 'volume.rpo';
+const VOL_RPO_OP = 'volume.rpo';
 export const RPO_OVERRIDE_MIN_S = 5;
 export const RPO_OVERRIDE_MAX_S = 86_400;
 
@@ -29,12 +29,12 @@ export function validRpoOverride(v: unknown): v is number | null {
  * else what mountPolicy gives a mount of the org (the configured target, or
  * -1 where the org's RPO is off).
  */
-export function effectiveRpoTarget(orgId: string, override: number | null): number {
+function effectiveRpoTarget(orgId: string, override: number | null): number {
   if (override !== null) return override;
   return volRpoEnabled(orgId) ? volRpoLimits().targetS : -1;
 }
 
-export type RpoOverrideResult =
+type RpoOverrideResult =
   | { ok: true; mountId: string; override: number | null; target: number; hostId: string | null; commandId: string | null }
   | { ok: false; code: 'not_found' | 'read_only'; error: string };
 

@@ -63,6 +63,7 @@ const EXEMPT: Record<string, string> = {
   'hosts.ts:POST:/:id/vol/commits': 'machine channel — every volume commit, up to every few seconds per mount; recorded in volume_commits',
   'hosts.ts:POST:/:id/vol/mounts/:mountId/head': 'machine channel — a read-only long-poll; POST only for helpers that only post',
   'hosts.ts:POST:/:id/vol/mounts/:mountId/report': 'machine channel — mount state reports',
+  'hosts.ts:POST:/:id/vol/mounts/:mountId/ext4-features': 'machine channel — a writer reporting ext4 features its image carries that the host does not read; recorded as a host_event when the set changes',
   'hosts.ts:POST:/:id/vol/mounts/:mountId/log': 'machine channel: drive change log appends',
   'hosts.ts:POST:/:id/vol/merges/complete': 'machine channel — merge hand-off; recorded as a merge commit in volume_commits',
   'hosts.ts:POST:/:id/vol/merges/:commandId/extend': 'machine channel — a running merge renewing its deadline every few minutes; recorded as host_commands.visibility_timeout_s',

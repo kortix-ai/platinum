@@ -8,7 +8,8 @@ import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import type { Server, TCPSocketListener } from 'bun';
 import { createTcpIngress, TCP_EXPOSURE_JSONPATH, type TcpBinding } from './tcpIngress';
-import { exposeReqSchema, pickTcpPublicPort, tcpPublicPortRange } from './tcpExpose';
+import { PgDialect } from 'drizzle-orm/pg-core';
+import { exposeReqSchema, pickTcpPublicPort, tcpPublicPortRange, tcpAllocationState } from './tcpExpose';
 import { makeWsProxyHandlers } from '../../edge/src/wsProxy';
 import { makeTcpClaimVerifier, prepareTcpTunnel, isTcpExposure, isTcpTunnelRequest, proxyV1Line, trustedProxyV1Line, type TcpClaim } from '../../edge/src/tcpTunnel';
 
@@ -456,4 +457,21 @@ test('listBindingsFromDb states the partial index predicate verbatim, as a liter
   const migration = readFileSync(join(import.meta.dir, '../migrations/2026-10-28-sandboxes-sweep-indexes.sql'), 'utf8');
   expect(migration).toContain(`(metadata -> 'exposures') @? ${TCP_EXPOSURE_JSONPATH};`);
   expect(migration).toContain('CREATE INDEX CONCURRENTLY IF NOT EXISTS sandboxes_tcp_exposure_idx');
+});
+
+// Prod 2026-11-16: a tcp expose took 17-48 s (an http expose 0.13 s) because the
+// public_port allocator, under the lock every tcp expose in the region shares,
+// read every live sandbox and de-TOASTed its metadata to find a few dozen tcp
+// entries. The same partial index serves it, but only while the query states the
+// index predicate verbatim AS A LITERAL, beside `deleted_at IS NULL`.
+// tcpExpose.alloc.int.test.ts proves on a real Postgres that the plan uses it.
+test('tcpAllocationState states the partial index predicate verbatim, as a literal', async () => {
+  let captured: any;
+  await tcpAllocationState({ execute: async (q: any) => { captured = q; return []; } });
+  const { sql: text, params } = new PgDialect().sqlToQuery(captured);
+  expect(text).toContain('WHERE s.deleted_at IS NULL');
+  expect(text).toContain(`AND (s.metadata -> 'exposures') @? ${TCP_EXPOSURE_JSONPATH}`);
+  expect(params).toEqual([]);
+  const migration = readFileSync(join(import.meta.dir, '../migrations/2026-10-28-sandboxes-sweep-indexes.sql'), 'utf8');
+  expect(migration).toContain(` WHERE deleted_at IS NULL\n   AND (metadata -> 'exposures') @? ${TCP_EXPOSURE_JSONPATH};`);
 });

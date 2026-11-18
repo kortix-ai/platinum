@@ -11,6 +11,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/kortix-ai/platinum/hosts/host-agent/internal/monoclock"
 )
 
 // idxCP is the fast control plane that also takes late indexes, and can
@@ -345,8 +347,8 @@ func TestUnsavedSinceFollowsTheOldestWrite(t *testing.T) {
 			rec = r.FirstWrite
 		}
 	}
-	if rec != first.UnixNano() {
-		t.Fatalf("epoch record firstWrite %d, want %d", rec, first.UnixNano())
+	if want := monoclock.WallOf(first); time.Duration(rec-want.UnixNano()).Abs() > time.Millisecond {
+		t.Fatalf("epoch record firstWrite %d, want its wall time %d", rec, want.UnixNano())
 	}
 	if _, err := m.commitEpoch(ctx, e); err != nil {
 		t.Fatal(err)
@@ -411,7 +413,7 @@ func TestRPOBackpressureAndAlert(t *testing.T) {
 		t.Fatal(err)
 	}
 	m.rpoCheck(time.Now())
-	m.bpZeroAt.Store(time.Now().Add(-bpLiftAfter).UnixNano()) // past the flag's grace
+	m.bpZeroAt.Store(monoclock.Now() - int64(bpLiftAfter)) // past the flag's grace
 	m.rpoCheck(time.Now())
 	if m.bp.Load() {
 		t.Fatal("backpressure stayed after the commit")

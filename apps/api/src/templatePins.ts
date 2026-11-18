@@ -41,7 +41,7 @@ import { TEMPLATE_RECOVERABLE_RUNTIMES } from './cellStorage';
 
 // Sandbox states that never need the template rootfs again. Exported as data so
 // a test can assert the list rather than re-parse the SQL.
-export const NON_PINNING_SANDBOX_STATES = ['archived'] as const;
+const NON_PINNING_SANDBOX_STATES = ['archived'] as const;
 
 const NON_PINNING_SQL = sql.join(
   NON_PINNING_SANDBOX_STATES.map((s) => sql`${s}`),
