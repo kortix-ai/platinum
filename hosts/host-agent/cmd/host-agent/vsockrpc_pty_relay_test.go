@@ -43,7 +43,14 @@ func withPTYRelayDrain(t *testing.T, d time.Duration) {
 // runRelay starts relayPTY as the handler does (the guest side wrapped like
 // every dialGuestVsock conn) and returns a channel closed when it returns,
 // after which both conns are closed exactly as the handler's defers do.
-func runRelay(clientRelay, guestRelay net.Conn) <-chan struct{} {
+//
+// A relay still running at the end of its test is ended and waited for by a
+// cleanup registered here, after withPTYRelayDrain's, so it runs before the
+// drain is restored: otherwise the relay, woken by the conns closing, read
+// ptyRelayDrain while the restore wrote it (a -race failure on CI,
+// 2026-11-15, TestPTYRelayLeavesALiveSessionAlone).
+func runRelay(t *testing.T, clientRelay, guestRelay net.Conn) <-chan struct{} {
+	t.Helper()
 	ended := make(chan struct{})
 	gc := &guestConn{Conn: guestRelay}
 	go func() {
@@ -52,6 +59,11 @@ func runRelay(clientRelay, guestRelay net.Conn) <-chan struct{} {
 		clientRelay.Close()
 		close(ended)
 	}()
+	t.Cleanup(func() {
+		clientRelay.Close()
+		guestRelay.Close()
+		<-ended
+	})
 	return ended
 }
 
@@ -62,7 +74,7 @@ func TestPTYRelayEndsWhenTheGuestIgnoresEOF(t *testing.T) {
 	withPTYRelayDrain(t, 300*time.Millisecond)
 	clientSide, clientRelay := tcpPair(t)
 	guestRelay, guestSide := tcpPair(t)
-	ended := runRelay(clientRelay, guestRelay)
+	ended := runRelay(t, clientRelay, guestRelay)
 
 	go func() {
 		_, _ = io.ReadAll(guestSide)          // the client's input, to its EOF
@@ -95,7 +107,7 @@ func TestPTYRelayEndsWhenTheClientNeverCloses(t *testing.T) {
 	withPTYRelayDrain(t, 300*time.Millisecond)
 	clientSide, clientRelay := tcpPair(t)
 	guestRelay, guestSide := tcpPair(t)
-	ended := runRelay(clientRelay, guestRelay)
+	ended := runRelay(t, clientRelay, guestRelay)
 
 	if _, err := guestSide.Write([]byte("logout")); err != nil {
 		t.Fatal(err)
@@ -119,20 +131,7 @@ func TestPTYRelayLeavesALiveSessionAlone(t *testing.T) {
 	withPTYRelayDrain(t, 100*time.Millisecond)
 	clientSide, clientRelay := tcpPair(t)
 	guestRelay, guestSide := tcpPair(t)
-	ended := runRelay(clientRelay, guestRelay)
-	// This test leaves the relay running on purpose, so end it before
-	// withPTYRelayDrain's cleanup (registered first, run last) restores the
-	// global the relay reads as it winds down. The race detector caught that
-	// read racing the restore on #3440's head.
-	t.Cleanup(func() {
-		clientSide.Close()
-		guestSide.Close()
-		select {
-		case <-ended:
-		case <-time.After(5 * time.Second):
-			t.Error("the relay did not end after both sides closed")
-		}
-	})
+	ended := runRelay(t, clientRelay, guestRelay)
 
 	time.Sleep(300 * time.Millisecond)
 	if _, err := clientSide.Write([]byte("ls\n")); err != nil {
