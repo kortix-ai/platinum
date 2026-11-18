@@ -16,6 +16,12 @@
 // volume meter settles it at billing.volume_gib_hour_micros, like a volume:
 // receipts, the settlement outbox, spend limits and GET /v1/billing/events.
 //
+// Unfinished multipart uploads are not objects, so the LIST misses their
+// parts (workerUploads.ts): each pass also lists the uploads under orgs/,
+// counts the parts of every upload in a Worker folder into that folder, and
+// aborts any older than WORKER_UPLOAD_ABORT_MS. An upload listing that fails
+// leaves the pass to objects alone, as every pass was before.
+//
 // Fail closed both ways. An org whose listing fails keeps its last
 // measurement (no folder is marked gone on a partial view), and a folder of an
 // org this database does not know is not billed (the interval's org foreign
@@ -29,6 +35,7 @@ import { sql } from 'drizzle-orm';
 import { db } from './db/client';
 import { s3Cfg, makeClient } from './s3';
 import { isHomeRegion } from './cpRegion';
+import { workerUploadsClient, sweepUploads, WORKER_UPLOAD_ABORT_MS, type UploadsClient } from './workerUploads';
 
 const ORG = /^[A-Za-z0-9_-]{1,128}$/;
 const WORKER = /^[a-z0-9][a-z0-9-]{0,62}$/;
@@ -45,7 +52,17 @@ export type ListClient = {
   }>;
 };
 
-type WorkerStorageMeasure = { orgs: number; folders: number; bytes: number; failedOrgs: string[]; gone: number; skipped?: string };
+type WorkerStorageMeasure = {
+  orgs: number; folders: number; bytes: number; failedOrgs: string[]; gone: number; skipped?: string;
+  /** Unfinished uploads in Worker folders: seen, aborted for age, failed (left for the next pass), and their part bytes (in `bytes`). */
+  uploads: { seen: number; aborted: number; failed: number; bytes: number; listFailed?: boolean };
+};
+/** orgs/<org>/workers/<worker>/... -> "<org>/<worker>", else null. */
+const UPLOAD_FOLDER = /^orgs\/([A-Za-z0-9_-]{1,128})\/workers\/([a-z0-9][a-z0-9-]{0,62})\//;
+export function uploadFolder(key: string): string | null {
+  const m = UPLOAD_FOLDER.exec(key);
+  return m ? `${m[1]}/${m[2]}` : null;
+}
 
 /** True when this control plane owns the measurement of its bucket. */
 export function measuresOwnBucket(env: Record<string, string | undefined> = process.env, home = isHomeRegion()): boolean {
@@ -66,16 +83,37 @@ async function* pages(client: ListClient, prefix: string, delimiter?: string) {
 }
 
 /** Measure every Worker folder in the bucket and record it. Never throws for one org. */
-export async function measureWorkerStorage(opts: { client?: ListClient; now?: Date } = {}): Promise<WorkerStorageMeasure> {
-  const out: WorkerStorageMeasure = { orgs: 0, folders: 0, bytes: 0, failedOrgs: [], gone: 0 };
+/**
+ * opts.uploads: the multipart client; a test that passes `client` alone
+ * measures objects only (null skips uploads), and without `client` it is
+ * built from the same bucket.
+ */
+export async function measureWorkerStorage(opts: { client?: ListClient; uploads?: UploadsClient | null; now?: Date } = {}): Promise<WorkerStorageMeasure> {
+  const out: WorkerStorageMeasure = { orgs: 0, folders: 0, bytes: 0, failedOrgs: [], gone: 0, uploads: { seen: 0, aborted: 0, failed: 0, bytes: 0 } };
   let client = opts.client;
+  let uploads = opts.uploads ?? null;
   if (!client) {
     if (!measuresOwnBucket()) return { ...out, skipped: 'this region shares the home region bucket' };
     const cfg = s3Cfg();
     if (!cfg) return { ...out, skipped: 'object storage not configured' };
     client = makeClient(cfg) as ListClient;
+    if (opts.uploads === undefined) uploads = workerUploadsClient(cfg);
   }
-  const now = (opts.now ?? new Date()).toISOString();
+  const nowDate = opts.now ?? new Date();
+  const now = nowDate.toISOString();
+  // Unfinished uploads first: their folders are measured with the objects,
+  // and an org that holds nothing but uploads is still visited.
+  const uploadBytes = new Map<string, number>();
+  if (uploads) {
+    try {
+      const sw = await sweepUploads(uploads, 'orgs/', nowDate.getTime() - WORKER_UPLOAD_ABORT_MS, uploadFolder);
+      out.uploads = { seen: sw.uploads, aborted: sw.aborted, failed: sw.failed, bytes: [...sw.bytes.values()].reduce((a, b) => a + b, 0) };
+      for (const [id, b] of sw.bytes) uploadBytes.set(id, b);
+    } catch (e: any) {
+      out.uploads.listFailed = true;
+      console.warn(`[worker-storage-meter] listing unfinished uploads failed, this pass measures objects only: ${e?.message ?? e}`);
+    }
+  }
   // Every org with anything at the bucket root. A failure here measures
   // nothing and marks nothing gone.
   const orgs: string[] = [];
@@ -84,6 +122,10 @@ export async function measureWorkerStorage(opts: { client?: ListClient; now?: Da
       const org = p.prefix.slice('orgs/'.length).replace(/\/$/, '');
       if (ORG.test(org)) orgs.push(org);
     }
+  }
+  for (const id of uploadBytes.keys()) {
+    const org = id.slice(0, id.indexOf('/'));
+    if (!orgs.includes(org)) orgs.push(org);
   }
   const measured = new Set<string>();
   for (const org of orgs) {
@@ -104,6 +146,13 @@ export async function measureWorkerStorage(opts: { client?: ListClient; now?: Da
       console.warn(`[worker-storage-meter] listing ${root} failed, its last measurement stands: ${e?.message ?? e}`);
       out.failedOrgs.push(org);
       continue;
+    }
+    for (const [id, b] of uploadBytes) {
+      if (!id.startsWith(`${org}/`)) continue;
+      const worker = id.slice(org.length + 1);
+      const f = folders.get(worker) ?? { bytes: 0, objects: 0 };
+      f.bytes += b;
+      folders.set(worker, f);
     }
     measured.add(org);
     out.orgs++;

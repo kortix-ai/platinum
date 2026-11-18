@@ -50,7 +50,8 @@ func secretMemUnpinnableChild(t *testing.T) {
 				locked = strings.TrimSpace(strings.TrimPrefix(l, "VmLck:"))
 			}
 		}
-		secretMemFree(b)
+		_ = unix.Munlock(b)
+		_ = unix.Munmap(b)
 		t.Fatalf("secretMemAlloc(%d) under a %d-byte memlock limit returned memory and no error (VmLck %s)", 16*limit, limit, locked)
 	}
 	t.Logf("refused: %v", err)

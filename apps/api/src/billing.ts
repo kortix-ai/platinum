@@ -185,7 +185,7 @@ export function startBillingSampler(): void {
           lastWorkerStorageAt = Date.now();
           workerStorageRunning = true;
           void measureWorkerStorage()
-            .then((r) => console.log(`[billing] worker storage measured: orgs=${r.orgs} folders=${r.folders} bytes=${r.bytes} gone=${r.gone} failed=${r.failedOrgs.length}${r.skipped ? ` skipped=${r.skipped}` : ''}`))
+            .then((r) => console.log(`[billing] worker storage measured: orgs=${r.orgs} folders=${r.folders} bytes=${r.bytes} gone=${r.gone} failed=${r.failedOrgs.length} uploads=${r.uploads.seen} upload_bytes=${r.uploads.bytes} uploads_aborted=${r.uploads.aborted}${r.uploads.failed ? ` uploads_failed=${r.uploads.failed}` : ''}${r.uploads.listFailed ? ' uploads_unlisted' : ''}${r.skipped ? ` skipped=${r.skipped}` : ''}`))
             .catch((e: any) => console.warn(`[billing] worker-storage-metering err: ${e?.message ?? e}`))
             .finally(() => { workerStorageRunning = false; });
         }

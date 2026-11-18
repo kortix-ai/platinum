@@ -356,12 +356,6 @@ func (c *channel) wake() {
 	c.qmu.Unlock()
 }
 
-func (c *channel) isClosed() bool {
-	c.cmu.Lock()
-	defer c.cmu.Unlock()
-	return c.closed
-}
-
 // reader reads frames from conn until it fails. A frame no correct relay
 // sends ends the session.
 func (c *channel) reader(conn net.Conn, gen uint64, done chan struct{}) {

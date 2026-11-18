@@ -58,7 +58,7 @@ const key = await client.request("POST", "/v1/auth/api-keys", {
 ```
 
 ```python
-key = client.request("POST", "/v1/auth/api-keys", {
+key = client.request("POST", "/v1/auth/api-keys", json={
     "name": "ci-bot",
     "scopes": ["sandboxes:*"],
     "expires_at": "2026-10-15T00:00:00Z",
@@ -154,7 +154,7 @@ await client.sandboxes.create({ template: "pt-base", parent_id: sbx.id, env: { P
 ```python
 # The SDK has no key-management surface. Mint the key with the CLI or REST below,
 # then inject the token when you create the child sandbox.
-client.sandboxes.create(template="pt-base", parent_id=sbx["id"], env={"PT_TOKEN": scoped_token})
+client.sandboxes.create(template="pt-base", parent_id=sbx.id, env={"PT_TOKEN": scoped_token})
 ```
 
 ```bash
@@ -173,6 +173,7 @@ The key grants these, and nothing more:
 | Any call on the scoped sandbox | Allowed |
 | Any call on a direct child of it | Allowed |
 | Create a sandbox | Allowed, as a child of the scoped sandbox |
+| Create a cell (`runtime: "cell"`) | 403 `insufficient_scope`. A cell joins a Worker, which needs a full-access key |
 | Fork or clone the scoped sandbox or a child | Allowed. The copy is a child of the scoped sandbox |
 | Any call on another sandbox | 403 `sandbox_out_of_scope` |
 | Templates, volumes, apps, secrets | 403 — add those scopes separately |

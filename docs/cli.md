@@ -52,7 +52,7 @@ Every command accepts these flags, before or after the subcommand.
 | `PLATINUM_API_URL` | API base URL (`PT_API_URL` also honored). |
 | `PLATINUM_OUTPUT` | Default output format. |
 | `PLATINUM_REGION` | Default region. |
-| `PLATINUM_WEB_URL` | Dashboard origin for `pt login` and `pt open`. |
+| `PLATINUM_WEB_URL` | Dashboard origin for `pt login` and `pt open`. Default: the API URL without its `api` label (`api.platinum.dev` → `platinum.dev`, `api-staging.platinum.dev` → `staging.platinum.dev`). |
 
 Precedence everywhere: **flag > env > profile > default**. Tables honor `NO_COLOR`.
 

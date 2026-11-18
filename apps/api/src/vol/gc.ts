@@ -1014,8 +1014,26 @@ async function recordBills(org: string, bills: PendingBill[]): Promise<PendingBi
   for (const [at, run] of runs) {
     for (let i = 0; i < run.length; i += RECORD_PAGE) {
       const part = run.slice(i, i + RECORD_PAGE);
-      const busy = new Set(await dbRetry(`${org} pending bill`, () => recordSweep(part, new Date(at))));
-      left.push(...part.filter((b) => busy.has(b.id)));
+      const write = async (bs: PendingBill[]) => new Set(await dbRetry(`${org} pending bill`, () => recordSweep(bs, new Date(at))));
+      try {
+        const busy = await write(part);
+        left.push(...part.filter((b) => busy.has(b.id)));
+      } catch (e) {
+        // A page the database will not finish: one bill a statement, and a
+        // bill that still will not finish stays pending instead of failing
+        // the retry for every other bill (see the sweep's own bill loop).
+        if (!(isInfrastructureDbError(e) || connectionReset(e))) throw e;
+        for (const b of part) {
+          try {
+            if (part.length === 1) throw e;
+            if ((await write([b])).has(b.id)) left.push(b);
+          } catch (e1) {
+            if (!(isInfrastructureDbError(e1) || connectionReset(e1))) throw e1;
+            console.warn(`[vol-gc] sweep ${org}: pending bill of ${b.id} did not finish (${(e1 as Error)?.message ?? e1}); still pending`);
+            left.push(b);
+          }
+        }
+      }
     }
   }
   return left;
@@ -1341,8 +1359,24 @@ export async function sweepOrg(org: string, opts: { dryRun?: boolean; now?: numb
             for (const id of await dbRetry(`${org} bill`, () => recordSweep(part, sweptAt))) busy.add(id);
           } catch (e) {
             // A page the database will not finish: one volume a statement.
-            if (part.length === 1 || !(isInfrastructureDbError(e) || connectionReset(e))) throw e;
-            for (const one of part) for (const id of await dbRetry(`${org} bill of ${one.id}`, () => recordSweep([one], sweptAt))) busy.add(id);
+            if (!(isInfrastructureDbError(e) || connectionReset(e))) throw e;
+            for (const one of part) {
+              try {
+                if (part.length === 1) throw e;   // its own statement already failed
+                for (const id of await dbRetry(`${org} bill of ${one.id}`, () => recordSweep([one], sweptAt))) busy.add(id);
+              } catch (e1) {
+                // A volume whose own statement the database will not finish
+                // either is left pending like a held one, never fatal to the
+                // org: the walk and reclaim are done, and throwing here threw
+                // them away. Prod 2026-11-15: Kortix's bill of one volume hit
+                // statement_timeout on every try, the org aborted with nothing
+                // deleted, and each of the run's 4 retries re-walked Kortix
+                // (38-55 min) to fail the same way; its progress never cleared.
+                if (!(isInfrastructureDbError(e1) || connectionReset(e1))) throw e1;
+                console.warn(`[vol-gc] sweep ${org}: bill of ${one.id} did not finish (${(e1 as Error)?.message ?? e1}); left pending`);
+                busy.add(one.id);
+              }
+            }
           }
           held.push(...part.filter((p) => busy.has(p.id)).map((p) => ({ ...p, sweptAt: sweptAt.toISOString() })));
           opts.alive?.();

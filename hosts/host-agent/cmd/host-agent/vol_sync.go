@@ -65,6 +65,7 @@ type volSyncRun struct {
 	again     bool // another sync arrived while this one ran
 	ended     bool // the sandbox's delete cancelled it
 	cut       bool // a stop cancelled it to snapshot the mount (volCutSync)
+	detached  bool // a detach of the mount cancelled it (volCutSyncForDetach)
 }
 
 // volSyncMaxPasses bounds one run under a steady stream of head moves; a
@@ -166,11 +167,16 @@ func volCmdSync(ctx context.Context, payload json.RawMessage) (any, error) {
 		volSyncMu.Lock()
 		again := run.again && !run.ended && !run.cut && pass < volSyncMaxPasses
 		run.again = false
-		ended, cut := run.ended, run.cut
+		ended, cut, detached := run.ended, run.cut, run.detached
 		volSyncMu.Unlock()
 		if ended {
 			// The delete commits and closes the mount itself.
 			return map[string]any{"skipped": "sandbox_deleting"}, nil
+		}
+		if detached {
+			// The mount is going away; a view stopped part way is retraced
+			// by the next catch-up if the detach is refused.
+			return map[string]any{"skipped": "mount_detaching"}, nil
 		}
 		if cut {
 			// A stop is snapshotting the mount; what this sync applied is
@@ -356,6 +362,52 @@ func volCutSync(mountID string) {
 		r.cut = true
 		r.cancel()
 	}
+}
+
+// volCutSyncForDetach cancels the sync running on mountID for a detach of
+// that mount: whatever it would still apply goes nowhere once the mount is
+// gone. Reports whether one was running.
+func volCutSyncForDetach(mountID string) bool {
+	volSyncMu.Lock()
+	defer volSyncMu.Unlock()
+	if r := volSyncRuns[mountID]; r != nil {
+		r.detached = true
+		r.cancel()
+		return true
+	}
+	return false
+}
+
+// volDetachSyncGrace is how long a detach waits on the sandbox's device lock
+// before it cuts a sync of its own mount (volLockForDetach).
+var volDetachSyncGrace = 2 * time.Second
+
+// volLockForDetach takes sandboxID's device lock (volPullLocks) for a detach
+// of mountID. A read-only view's catch-up (volSyncView) holds that lock for
+// its whole apply and has no chunk boundary where a waiting detach could go
+// first, so a detach still waiting after grace cuts the sync of its own
+// mount. 2026-11-17 (prod node-6): a /drives/me detach waited out a 56 s
+// catch-up of 3,431 files, the control plane answered 202 after 20 s, and
+// the caller's remount got 409 while the detach was still queued behind it.
+// A pull holding the lock is waited for, as before.
+func volLockForDetach(ctx context.Context, sandboxID, mountID string, grace time.Duration) (unlock func(), err error) {
+	v, _ := volPullLocks.LoadOrStore(sandboxID, &sync.Mutex{})
+	mu := v.(*sync.Mutex)
+	start, cut := time.Now(), false
+	for !mu.TryLock() {
+		if !cut && time.Since(start) >= grace {
+			cut = true
+			if volCutSyncForDetach(mountID) {
+				log.Printf("[host-agent] %s: detach of %s cut the drive sync holding the device lock after %s", sandboxID, mountID, time.Since(start).Round(time.Millisecond))
+			}
+		}
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-time.After(20 * time.Millisecond):
+		}
+	}
+	return mu.Unlock, nil
 }
 
 // volMountEnded reports whether the mount no longer serves this sandbox's

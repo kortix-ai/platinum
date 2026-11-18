@@ -1633,10 +1633,13 @@ func volCmdUnmount(ctx context.Context, payload json.RawMessage) (_ any, err err
 	}()
 	// One device swap at a time per sandbox: a pull that raced this detach
 	// swapped the disk out from under it and failed on the device the detach
-	// had just removed.
-	lk, _ := volPullLocks.LoadOrStore(p.SandboxID, &sync.Mutex{})
-	lk.(*sync.Mutex).Lock()
-	defer lk.(*sync.Mutex).Unlock()
+	// had just removed. A drive sync of this mount holding the lock is cut
+	// (volLockForDetach).
+	unlock, err := volLockForDetach(ctx, p.SandboxID, p.MountID, volDetachSyncGrace)
+	if err != nil {
+		return nil, &vold.CodedError{Code: errDetachDaemonUnavailable.Code, Msg: "waiting for the sandbox's device lock: " + err.Error() + "; the detach changed nothing", Retryable: true}
+	}
+	defer unlock()
 	c := volClientWait(ctx, p.SandboxID, volWaitMount)
 	if c == nil {
 		return nil, errDetachDaemonUnavailable
