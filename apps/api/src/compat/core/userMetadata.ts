@@ -14,7 +14,7 @@
 /** Keys the platform writes into a sandbox's metadata for itself. A caller key
  *  of the same name is hidden from vendor responses too; native create already
  *  strips the most dangerous of them (pool, maintenance, vmDisk). */
-export const PLATFORM_METADATA_KEYS: ReadonlySet<string> = new Set([
+const PLATFORM_METADATA_KEYS: ReadonlySet<string> = new Set([
   'agent',               // in-VM agent heartbeat (api/sandboxes.ts)
   'res',                 // host cgroup cpu/mem sample
   'vmDisk',              // in-VM disk usage sample

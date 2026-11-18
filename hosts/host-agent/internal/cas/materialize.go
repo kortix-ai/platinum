@@ -1809,12 +1809,6 @@ func restoreFromQuarantine(mc *minio.Client, bucket, trashKey, liveKey, sha stri
 	}()
 }
 
-// acceptVerifiedCache completes the manifest-specific checks after the cache
-// client has already decoded and SHA-verified the immutable object.
-func (m *Materializer) acceptVerifiedCache(data []byte, expectedLen int, localPath string) ([]byte, error) {
-	return m.acceptVerifiedCacheTraced(data, expectedLen, localPath, nil)
-}
-
 func (m *Materializer) acceptVerifiedCacheTraced(data []byte, expectedLen int, localPath string, tr *fetchTrace) ([]byte, error) {
 	if len(data) != expectedLen {
 		return nil, fmt.Errorf("chunk size mismatch (post-decode): got %d, want %d", len(data), expectedLen)

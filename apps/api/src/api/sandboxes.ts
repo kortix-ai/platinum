@@ -37,7 +37,7 @@ import { isUniqueViolation, pgConstraintName } from '../db/pgErrors';
 import { canonicalJson, sha256hex, idemKeyInvalid, IDEM_KEY_MIN, IDEM_KEY_MAX } from '../idempotency';
 import { deleteTailOptions, deleteTerminalTail } from '../billingDeleteTail';
 import { createAuditTail, deleteAuditTail, audit as writeAudit, auditRaw, ctxActor, type AuditRow } from '../audit';
-import { desc, inArray, isNull, ne, or, getTableColumns, is } from 'drizzle-orm';
+import { desc, inArray, isNull, ne, or, is } from 'drizzle-orm';
 import { PgDatabase } from 'drizzle-orm/pg-core';
 import { mintHmacToken, previewTokenSecret } from '../hmac';
 import { previewTokenSignedFor } from '../../../edge/src/previewToken';
@@ -166,7 +166,7 @@ import { settleBootImages, hostMeetsVol, privateMountRefusal, mayWriteVolumes, m
 // needs the same three-valued proof, and importing a 5k-line route module to
 // reach one S3 helper drags the whole sandbox tree into that module's tests.
 import { proveBackupObject } from '../s3';
-import { eq, and, sql as sqlExpr, type SQL } from 'drizzle-orm';
+import { eq, and, sql as sqlExpr } from 'drizzle-orm';
 import { orgScope, isCrossOrgActor, waitForCommand, UNARCHIVE_INLINE_WAIT_MS } from './_helpers';
 import {
   sandboxSecretsRoute, parseAttachSpecs, resolveAttachSet, sandboxSecretsState,
@@ -449,11 +449,11 @@ export function childRegion(sbx: { hostId: string | null; region: string | null 
  * an object, '{}' for anything else. For a row whose column is NULL (the
  * backfill skipped archived rows); only the names come back, not the values.
  */
-export const ENV_VAR_KEYS_DERIVED = sqlExpr<string[]>`CASE WHEN jsonb_typeof(${sandboxes.envVars}) = 'object'
+const ENV_VAR_KEYS_DERIVED = sqlExpr<string[]>`CASE WHEN jsonb_typeof(${sandboxes.envVars}) = 'object'
   THEN COALESCE((SELECT array_agg(k ORDER BY k) FROM jsonb_object_keys(${sandboxes.envVars}) AS k), '{}'::text[])
   ELSE '{}'::text[] END`.mapWith(sandboxes.envVarKeys);
 /** env_vars when it is neither an object nor JSON null (no writer stores one), else NULL. */
-export const ENV_VARS_IF_NOT_OBJECT = sqlExpr<unknown>`CASE WHEN jsonb_typeof(${sandboxes.envVars}) IN ('object', 'null') THEN NULL ELSE ${sandboxes.envVars} END`
+const ENV_VARS_IF_NOT_OBJECT = sqlExpr<unknown>`CASE WHEN jsonb_typeof(${sandboxes.envVars}) IN ('object', 'null') THEN NULL ELSE ${sandboxes.envVars} END`
   .mapWith(sandboxes.envVars);
 
 // EVERY single-sandbox response goes through here (GET /:id, its tombstone and
@@ -1806,7 +1806,7 @@ export async function startWhenRestored(
  * command; reconcileStuckTransitions reverts it once no fetch_snap is open, and
  * the caller's retry relocates again over a warm chunk cache.
  */
-export async function startWhenRelocated(
+async function startWhenRelocated(
   id: string,
   o: {
     fetchCmdId: string; origHostId: string; targetHostId: string; claim: StartClaim;
@@ -1979,6 +1979,22 @@ async function startRootVolumeSandbox(c: any, auth: AuthCtx, sbx: typeof sandbox
   await audit(auth, o.route === 'start' ? 'sandbox.start' : 'sandbox.resume', id, c);
   const finalState = await maybeWait(c, id, 'provisioning', undefined, { since: o.waitSince, ...(held ? { maxMs: heldWaitMs(o.waitSince) } : {}) });
   return waitedLifecycleResponse(c, { id, state: finalState, host_id: placement.hostId }, ['provisioning', ...START_JOINABLE_STATES]);
+}
+
+/**
+ * A /start or /resume of a sandbox without a root volume that mounts one
+ * exclusively: rootVolume.ts awaitExclusiveResume's refusal, or null when it
+ * may resume (or mounts none). It waits while the last session still holds a
+ * mount, as a root-volume start does.
+ */
+async function exclusiveResumeRefusal(id: string, hostId: string | null): Promise<VolConflict | null> {
+  try {
+    await (await import('../vol/rootVolume')).awaitExclusiveResume(id, hostId);
+    return null;
+  } catch (e) {
+    if (e instanceof VolConflict) return e;
+    throw e;
+  }
 }
 
 /**
@@ -2564,7 +2580,7 @@ const RESUME_SNAPSHOT_RETRY_AFTER_S = 10;
 // `paused` is not a stored state: /pause is an alias for /stop and settles as
 // `stopped`. Waiting for `paused` therefore means waiting for `stopped` —
 // otherwise a `wait_for_state=paused` caller holds until the timeout.
-export function normalizeWaitTarget(target: string | undefined): string | undefined {
+function normalizeWaitTarget(target: string | undefined): string | undefined {
   return target === 'paused' ? 'stopped' : target;
 }
 
@@ -2849,7 +2865,7 @@ async function loadSbxLite(c: any) {
  * unrecoverable. Where both exist they agree — for all 179, the error_message
  * frozen at delete time equals the column's value today, 0 disagreeing.
  */
-export function isRecoverableTombstone(sbx: any): boolean {
+function isRecoverableTombstone(sbx: any): boolean {
   return !!sbx?.deletedAt
     && !!sbx.backupS3Key
     && String(sbx.errorMessage ?? '').trim() !== '';
@@ -2882,7 +2898,7 @@ const CACHE_TTL_MS = 1000;
 // below would otherwise come back for a full TTL.
 const sbxFence = newLoadFence<string>();
 /** GET /v1/sandboxes at or past this logs [list-slow] with its parameters. */
-export const LIST_SLOW_MS = 5_000;
+const LIST_SLOW_MS = 5_000;
 
 // A sandbox's env, cached per id and VERSION. env_version is bumped by the
 // sandboxes_env_derived trigger on every env change, and the version a caller
@@ -2902,9 +2918,9 @@ export const LIST_SLOW_MS = 5_000;
 const envCache = new Map<string, { version: number; env: Record<string, string>; hash: string | null; expires: number }>();
 const ENV_CACHE_TTL_MS = 5 * 60_000;
 /** sha256 of env_vars as Postgres renders it (jsonb's text form is canonical), computed in the database. */
-export const ENV_VARS_HASH = sqlExpr<string | null>`encode(sha256(convert_to(${sandboxes.envVars}::text, 'UTF8')), 'hex')`;
+const ENV_VARS_HASH = sqlExpr<string | null>`encode(sha256(convert_to(${sandboxes.envVars}::text, 'UTF8')), 'hex')`;
 /** The env read: version, hash, and env_vars unless its hash is `known` (then NULL). */
-export function sandboxEnvReadQuery(id: string, known: { hash: string | null } | undefined) {
+function sandboxEnvReadQuery(id: string, known: { hash: string | null } | undefined) {
   return db.select({
     envVersion: sandboxes.envVersion,
     hash: ENV_VARS_HASH,
@@ -2992,7 +3008,7 @@ export function invalidateSbx(id: string): void {
 //
 // c.req.path is the string Hono itself matched against, so the gate and the
 // router can no longer disagree about which route this is.
-export function gatePathOf(c: any): string {
+function gatePathOf(c: any): string {
   const id = c.req.param('id');
   const full: string = c.req.path;
   const i = id ? full.indexOf('/' + id) : -1;
@@ -3241,8 +3257,8 @@ const spawnBurst    = () => envInt('PT_SPAWN_BURST', 20);
 // a week (2026-10-17), inside the burst. Per-sandbox (not per-org) so fan-out
 // isn't penalised; admin-exempt. Since process I/O left the org mutation budget
 // (writeLimit.ts) this is the limiter that actually answers a per-sandbox flood.
-export const sbxRpcRatePerS = () => envFloat('PT_SBX_RPC_RATE', 50);
-export const sbxRpcBurst = () => envInt('PT_SBX_RPC_BURST', 100);
+const sbxRpcRatePerS = () => envFloat('PT_SBX_RPC_RATE', 50);
+const sbxRpcBurst = () => envInt('PT_SBX_RPC_BURST', 100);
 export function execFlood(id: string, auth: AuthCtx): boolean {
   if (auth.role === 'admin') return false;
   const rate = sbxRpcRatePerS();
@@ -3399,7 +3415,6 @@ function assertAttachSetPlaceable(
 
 // Freshness of the S3 refs for the current stop. Defined next to the other
 // resume-ref predicates in migration.ts; re-exported for existing importers.
-export { snapRefsFreshForCurrentStop };
 
 // PUT /:id/files and PUT /:id/files/atomic — one upload path, two routes.
 //
@@ -3801,10 +3816,10 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
         // the copy is the same box (forkRootVolumeSandbox).
         const fresh = mountSpecs.some((m) => m.exclusive && !grants.includes(m.volume));
         if (fresh && !exclusiveMountsEnabled(auth.orgId)) return err(c, 404, 'not_found', 'exclusive mounts are not enabled for this organization');
-        // Only a sandbox that boots from a volume: it never takes a memory
-        // image, so every boot opens the mount fresh at the head its last
-        // session left (docs/internal/ptxp-v2.md, the work volume).
-        if (!raw.root_volume) return err(c, 400, 'bad_request', 'an exclusive mount needs root_volume: only a sandbox that boots from a volume can mount one');
+        // A sandbox that boots from its template may mount one too. Its
+        // memory resumes pair only with the head its last stop saved, and no
+        // other memory image is ever paired with it (rootVolume.ts
+        // exclusiveBootRefusal, the routes' exclusiveMountRefusal).
       }
       const graded = mountSpecs.filter((m) => !grants.includes(m.volume));
       if (!mountScopeAllowed(auth, graded)) {
@@ -4178,7 +4193,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
           return c.json({ error: 'insufficient credits — add credits to create sandboxes', code: 'insufficient_credits' }, 402);
         }
       }
-      const { resolveImageSpecToTemplate } = await import('./templates');
+      const { resolveImageSpecToTemplate, InlineBuildFailedError } = await import('./templates');
       // A build that misses the cache (the first default create on a new
       // install, 66 s p50 / 146 s p90) sends nothing while it runs, and Bun's
       // 60 s idleTimeout closed the connection mid-build: the caller saw a
@@ -4191,7 +4206,20 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
         raw.template = templateId;
         platformTemplate = true;
       } catch (e) {
-        return c.json({ error: defaultedImage ? 'default template build failed' : 'inline-image build failed', detail: (e as Error).message }, 502);
+        const error = defaultedImage ? 'default template build failed' : 'inline-image build failed';
+        // The build ran and failed: answer with its log, under a status whose
+        // body reaches the caller (Cloudflare replaces a 502's body with its
+        // own page). Anything else (no build host, the wait ran out) is ours.
+        if (e instanceof InlineBuildFailedError) {
+          const body = { error, template_id: e.templateId, build_logs: e.buildLogs };
+          // 422 only for an image the caller sent: they can fix it. A build that
+          // lost its host is ours and worth retrying (the SDKs retry a 503 that
+          // says retryable). The platform's default image failing is ours too,
+          // and would fail the same way again, so it says not to retry.
+          if (!defaultedImage && !e.hostLost) return c.json({ ...body, code: 'image_build_failed' }, 422);
+          return c.json({ ...body, code: 'image_build_unavailable', retryable: e.hostLost }, 503);
+        }
+        return c.json({ error, detail: (e as Error).message }, 502);
       } finally {
         // Re-arms the held timeout from now, for the create that follows.
         restoreIdle(false);
@@ -8244,6 +8272,10 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     if (sbx && await (await import('../vol/rootVolume')).isRootSandbox(sbx.id)) {
       return err(c, 409, 'root_volume', 'restore-from-backup is not available for a sandbox whose root disk is a volume: start it instead; it boots the last saved state of its root disk on any host');
     }
+    if (sbx && await (await import('../vol/rootVolume')).liveExclusiveMount(sbx.id)) {
+      const e = (await import('../vol/rootVolume')).exclusiveMountRefusal('restore-from-backup', 'a backup holds the volume as it was then; delete the sandbox and create a new one on the volume');
+      return err(c, e.status, e.code, e.message, e.extra);
+    }
     // Prepaid-credit gate — restoring from backup boots new billable compute
     // (sixth spawn path; audit found it ungated). Same shape as /start/resume:
     // gate on the SANDBOX's org, no caller-role exemption.
@@ -8502,6 +8534,10 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     if (!sbx || sbx.deletedAt) return err(c, 404, 'sandbox_not_found', 'sandbox not found');
     if (sbx && await (await import('../vol/rootVolume')).isRootSandbox(sbx.id)) {
       return err(c, 409, 'root_volume', 'migrate is not available for a sandbox whose root disk is a volume: stop it and start it with ?host=<target>; a start boots its root disk on any host');
+    }
+    if (sbx && await (await import('../vol/rootVolume')).liveExclusiveMount(sbx.id)) {
+      const e = (await import('../vol/rootVolume')).exclusiveMountRefusal('migrate', 'the old host would keep a writer of the volume while the new one starts; stop the sandbox first, and its start re-places it when its host cannot take it');
+      return err(c, e.status, e.code, e.message, e.extra);
     }
     try {
       const r = await migrateSandbox(id, { targetHostId: body.target_host_id, keepStopped: body.keep_stopped });
@@ -8905,6 +8941,15 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     if (rootSandbox) {
       handOffStartClaim(c); // startRootVolumeSandbox owns the claim from here
       return startRootVolumeSandbox(c, auth, sbx, { minSecretPolicyV, volNeeds, waitSince, route: 'start' });
+    }
+    // A volume mounted exclusively: wait for the last session to let go of
+    // it, or refuse, before anything is reserved, as a root-volume start does.
+    if (volNeeds.minVolV > 0) {
+      const refused = await exclusiveResumeRefusal(id, sbx.hostId);
+      if (refused) {
+        await dropStartClaim(id, claim, claim.state === 'unarchiving' ? 'archived' : 'stopped');
+        return err(c, refused.status, refused.code, refused.message, refused.extra);
+      }
     }
 
     // If the sandbox's bytes live in S3 and no live LOCAL snapshot is trustworthy,
@@ -9632,6 +9677,9 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       await releaseCapacity(fresh!.hostId!, fresh!.cpu, fresh!.ramMb, fresh!.diskGb, fresh!.gpus ?? 0).catch(() => {});
       await dropStartClaim(id, claim).catch(() => false);
       console.warn(`[start] ${id}: failed to enqueue start on ${fresh!.hostId}: ${e?.message ?? e}`);
+      // The boot's own refusal (an exclusive mount still held, mounts.ts
+      // volMountsForCommand): said as it is, not as a failed enqueue.
+      if (e instanceof VolConflict) return err(c, e.status, e.code, e.message, { ...e.extra, state: 'stopped' });
       return c.json({ error: 'failed to queue sandbox start; retry later', code: 'start_enqueue_failed', state: 'stopped' }, 503);
     }
     return finishStart(fresh!.hostId!);
@@ -10008,6 +10056,10 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     if (sbx && await (await import('../vol/rootVolume')).isRootSandbox(sbx.id)) {
       return err(c, 409, 'root_volume', 'a memory snapshot is not available for a sandbox whose root disk is a volume: fork it (POST /fork) or fork its root volume');
     }
+    if (sbx && await (await import('../vol/rootVolume')).liveExclusiveMount(sbx.id)) {
+      const e = (await import('../vol/rootVolume')).exclusiveMountRefusal('a memory snapshot', 'its restore would bring back the volume as it was then; fork or tag the volume instead');
+      return err(c, e.status, e.code, e.message, e.extra);
+    }
     if (sbx.state !== 'running') return c.json({ error: 'sandbox not running', code: 'sandbox_not_running', state: sbx.state }, 409);
 
     const snapId = `snap_${ulid()}`;
@@ -10169,6 +10221,10 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     if (sbx && await (await import('../vol/rootVolume')).isRootSandbox(sbx.id)) {
       return err(c, 409, 'root_volume', 'restore from a memory snapshot is not available for a sandbox whose root disk is a volume: restore its root volume to an earlier commit (POST /v1/volumes/:v/restore) while it is stopped');
     }
+    if (sbx && await (await import('../vol/rootVolume')).liveExclusiveMount(sbx.id)) {
+      const e = (await import('../vol/rootVolume')).exclusiveMountRefusal('restore from a memory snapshot', 'the snapshot holds the volume as it was then; delete the sandbox and create a new one on the volume');
+      return err(c, e.status, e.code, e.message, e.extra);
+    }
     // Prepaid-credit gate — /restore boots the VM from a snapshot even when
     // stopped (seventh spawn path; audit found it ungated — a broke org could
     // restart what the reaper stopped). Same shape as /start/resume: gate on
@@ -10308,6 +10364,11 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     // A memory clone cannot carry block volumes (vol/mounts.ts explains why).
     // Checked first, as fork does: the refusal holds whatever snapshot exists.
     const blocking = await mountsBlockingMemoryClone(id);
+    if (blocking.some((m) => m.exclusive)) {
+      // One that cannot be detached either: it is the volume's one writer.
+      const e = (await import('../vol/rootVolume')).exclusiveMountRefusal('a clone', 'a copy would be a second writer of the volume; fork the volume (POST /v1/volumes/:v/fork) and mount the copy in a new sandbox', { mounts: blocking });
+      return err(c, e.status, e.code, e.message, e.extra);
+    }
     if (blocking.length) {
       return err(c, 409, 'volume_busy', 'a sandbox with mounted volumes cannot be cloned from memory; detach its volumes first', { mounts: blocking });
     }
@@ -10453,6 +10514,10 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     // A memory clone cannot carry block volumes (vol/mounts.ts explains why).
     // Checked before the snapshot so a refusal costs nothing.
     const blockingFork = await mountsBlockingMemoryClone(id);
+    if (blockingFork.some((m) => m.exclusive)) {
+      const e = (await import('../vol/rootVolume')).exclusiveMountRefusal('a fork', 'a copy would be a second writer of the volume; fork the volume (POST /v1/volumes/:v/fork) and mount the copy in a new sandbox', { mounts: blockingFork });
+      return err(c, e.status, e.code, e.message, e.extra);
+    }
     if (blockingFork.length) {
       return err(c, 409, 'volume_busy', 'a sandbox with mounted volumes cannot be forked from memory; detach its volumes first', { mounts: blockingFork });
     }
@@ -10844,6 +10909,14 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     const volNeeds = await sandboxMountPlacement(id);
     if (await (await import('../vol/rootVolume')).isRootSandbox(id)) {
       return startRootVolumeSandbox(c, auth, sbx, { minSecretPolicyV, volNeeds, waitSince, route: 'resume' });
+    }
+    // A volume mounted exclusively: as on /start.
+    if (volNeeds.minVolV > 0) {
+      const refused = await exclusiveResumeRefusal(id, sbx.hostId);
+      if (refused) {
+        await dropStartClaim(id, claim, claim.state === 'unarchiving' ? 'archived' : 'stopped');
+        return err(c, refused.status, refused.code, refused.message, refused.extra);
+      }
     }
     if (sbx.state === 'archived') {
       // Same cross-host logic as /start above — re-pick a host via the

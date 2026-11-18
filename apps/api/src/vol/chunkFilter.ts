@@ -74,7 +74,7 @@ const MAX_HASHES = 7;
  */
 export const FILTER_MAX_BYTES = 96 << 20;
 /** A pass sizes an org's filter for this many times the entries its last read found: growth until the next rebuild keeps its precision. */
-export const FILTER_HEADROOM = 1.25;
+const FILTER_HEADROOM = 1.25;
 /** The smallest layer, in entries (1280 bytes at 10 bits): an org first read starts here and grows. */
 export const FILTER_MIN_CAP = 1024;
 /**
@@ -82,7 +82,7 @@ export const FILTER_MIN_CAP = 1024;
  * byte bound is what holds memory; this one only bounds the org list a pass
  * sends.
  */
-export const FILTER_MAX_ORGS = 1024;
+const FILTER_MAX_ORGS = 1024;
 /** Orgs remembered past the filtered ones (a few bytes each), so an org a bound dropped is not new again. */
 const MARKERS_PER_ORG = 4;
 /** Heap pages read per statement (8 MB). */
@@ -98,7 +98,7 @@ export const FILTER_SCAN_PAGES = 1024;
  */
 export const FILTER_SCAN_PAUSE_MS = 400;
 /** Least time between the starts of two passes: an org first claimed meanwhile waits for the next. */
-export const FILTER_PASS_MIN_MS = 10 * 60_000;
+const FILTER_PASS_MIN_MS = 10 * 60_000;
 /** Passes new orgs may start per FILTER_REBUILD_MS, besides the rebuild: past it they wait for the rebuild. */
 export const FILTER_EARLY_PASSES = 4;
 /**
@@ -124,18 +124,18 @@ export const FILTER_REBUILD_MS = 6 * 60 * 60_000;
  */
 export const FILTER_STALE_SNAPSHOT_REBUILDS = 2;
 /** How often the filters read the pages the table grew by. */
-export const FILTER_CATCHUP_MS = 10 * 60_000;
+const FILTER_CATCHUP_MS = 10 * 60_000;
 /** Least time between two snapshot saves after catch-ups (a pass always saves). */
-export const FILTER_SAVE_EVERY_MS = 60 * 60_000;
+const FILTER_SAVE_EVERY_MS = 60 * 60_000;
 /** Pages before the end of the last read that a catch-up reads again (their free space took rows since). */
-export const FILTER_CATCHUP_OVERLAP = 8;
+const FILTER_CATCHUP_OVERLAP = 8;
 /**
  * Shas this process records while a pass reads the table's size and the
  * orgs' statistics, before it has a filter to take them: kept for the pass,
  * at most this many (two round trips' worth; past it, a sha is a lookup that
  * finds nothing until the next catch-up).
  */
-export const FILTER_SIZING_HOLD_MAX = 65_536;
+const FILTER_SIZING_HOLD_MAX = 65_536;
 
 const fmix32 = (x: number) => {
   x ^= x >>> 16; x = Math.imul(x, 0x85ebca6b);
@@ -162,7 +162,7 @@ function newLayer(cap: number, bitsPerEntry: number): BloomLayer {
 }
 
 /** Bytes a layer of `cap` entries at `bitsPerEntry` takes. */
-export const layerBytes = (cap: number, bitsPerEntry: number) => Math.max(2, Math.ceil((cap * bitsPerEntry) / 32)) * 4;
+const layerBytes = (cap: number, bitsPerEntry: number) => Math.max(2, Math.ceil((cap * bitsPerEntry) / 32)) * 4;
 
 /**
  * Which shas an org's catalog probably holds: a Bloom filter over the first
@@ -284,7 +284,7 @@ export interface SnapshotStore {
   save(s: FilterSnapshot): Promise<void>;
 }
 
-export type FilterState = 'loading' | 'ready' | 'off';
+type FilterState = 'loading' | 'ready' | 'off';
 
 type Entry = {
   state: FilterState;

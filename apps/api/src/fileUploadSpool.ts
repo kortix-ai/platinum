@@ -42,7 +42,7 @@ import {
 const MiB = 1024 * 1024;
 const GiB = 1024 * MiB;
 
-export type FileUploadSpoolLimits = {
+type FileUploadSpoolLimits = {
   dir: string;
   capacityBytes: number;
   maxActive: number;
@@ -104,14 +104,14 @@ let L: FileUploadSpoolLimits = { ...ENV_LIMITS };
 
 export const FILE_UPLOAD_SPOOL_DIR = ENV_LIMITS.dir;
 export const FILE_UPLOAD_SPOOL_BYTES = ENV_LIMITS.capacityBytes;
-export const FILE_UPLOAD_SPOOL_MAX_ACTIVE = ENV_LIMITS.maxActive;
-export const FILE_UPLOAD_SPOOL_MAX_PER_ORG = ENV_LIMITS.maxPerOrg;
-export const FILE_UPLOAD_SPOOL_MAX_WAITERS = ENV_LIMITS.maxWaiters;
-export const FILE_UPLOAD_SPOOL_WAIT_MS = ENV_LIMITS.waitMs;
-export const FILE_UPLOAD_SPOOL_IDLE_MS = ENV_LIMITS.idleReceiveMs;
-export const FILE_UPLOAD_SPOOL_ABSOLUTE_MS = ENV_LIMITS.absoluteReceiveMs;
-export const FILE_UPLOAD_SPOOL_MIN_FREE_BYTES = ENV_LIMITS.minFreeBytes;
-export const FILE_UPLOAD_INPUT_ENVELOPE_BYTES = ENV_LIMITS.inputEnvelopeBytes;
+const FILE_UPLOAD_SPOOL_MAX_ACTIVE = ENV_LIMITS.maxActive;
+const FILE_UPLOAD_SPOOL_MAX_PER_ORG = ENV_LIMITS.maxPerOrg;
+const FILE_UPLOAD_SPOOL_MAX_WAITERS = ENV_LIMITS.maxWaiters;
+const FILE_UPLOAD_SPOOL_WAIT_MS = ENV_LIMITS.waitMs;
+const FILE_UPLOAD_SPOOL_IDLE_MS = ENV_LIMITS.idleReceiveMs;
+const FILE_UPLOAD_SPOOL_ABSOLUTE_MS = ENV_LIMITS.absoluteReceiveMs;
+const FILE_UPLOAD_SPOOL_MIN_FREE_BYTES = ENV_LIMITS.minFreeBytes;
+const FILE_UPLOAD_INPUT_ENVELOPE_BYTES = ENV_LIMITS.inputEnvelopeBytes;
 // The unit the spool writes and replays in. Every replayed chunk is a fresh
 // allocation, an awaited read and two JS stream hops (the spool's pull, then
 // prefixedStream's) before Bun's native sink: a 64 MiB upload at 64 KiB was
@@ -122,7 +122,7 @@ export const FILE_UPLOAD_INPUT_ENVELOPE_BYTES = ENV_LIMITS.inputEnvelopeBytes;
 // stays inside the 2 MiB input envelope each upload is already accounted for.
 export const FILE_UPLOAD_SPOOL_CHUNK_BYTES = 1024 * 1024;
 
-export type FileUploadSpoolRefusal =
+type FileUploadSpoolRefusal =
   | 'busy'                 // no slot / capacity within the wait
   | 'org-cap'              // this org already holds or awaits its share
   | 'disk-short'           // the filesystem lacks reserve + minimum free
@@ -146,7 +146,7 @@ export class FileUploadLengthMismatch extends Error {
   constructor() { super('upload body length does not match Content-Length'); }
 }
 /** Bun.serve's maxRequestBodySize tripped on a body with no (or a false) Content-Length. */
-export function isBodyOverTransportCap(error: unknown): boolean {
+function isBodyOverTransportCap(error: unknown): boolean {
   return /maxRequestBodySize/.test((error as Error | undefined)?.message ?? '');
 }
 
@@ -350,7 +350,7 @@ function syncHeartbeat() {
 // ── slots and disk quota ────────────────────────────────────────────────────
 
 /** A spool slot plus its disk reservation. Calling it releases both (idempotent). */
-export interface SpoolGrant {
+interface SpoolGrant {
   (): void;
   /** Shrink the disk reservation to the bytes actually spooled. Never grows. */
   settle(actualBytes: number): void;

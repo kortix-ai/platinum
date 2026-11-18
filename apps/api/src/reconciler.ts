@@ -727,7 +727,7 @@ export const START_OPS = new Set(['sandbox.start', 'sandbox.resume', 'sandbox.re
 // The longest pre-command branch fetches stop-snap refs inline (45s). Keep
 // enough margin for that legitimate hand-off; anything beyond this is an
 // abandoned claim that the reconciler must recover.
-export const START_CLAIM_GRACE_MS = 90_000;
+const START_CLAIM_GRACE_MS = 90_000;
 
 export function shouldRevertStartWithoutCommand(row: {
   state: unknown;
@@ -778,6 +778,13 @@ export function neverHeldData(row: {
     && row.archive_s3_key == null && row.snap_refs_rootfs_key == null;
 }
 
+// Sandbox `s` mounts a volume exclusively (its one writer). A backup restore
+// would pair it with an image of the volume as it was when the backup was
+// taken, so the recoveries that restore one leave it alone (the boot refuses
+// it too: vol/rootVolume.ts exclusiveBootRefusal). Deleted and created anew,
+// the sandbox gets the volume at its last save.
+const LIVE_EXCLUSIVE_MOUNT_SQL = sql`EXISTS (SELECT 1 FROM volume_mounts xm WHERE xm.sandbox_id = s.id AND xm.exclusive AND xm.unmounted_at IS NULL)`;
+
 // The marks that mean "we released the resource on suspicion" — every automation
 // path that now stops short of destroying. restorePhantomReaped walks these back
 // (req. 4: a destructive-turned-retentive path with no walk-back is just a slower
@@ -821,7 +828,7 @@ let lastCasTierPurgeAt = 0;
 // configured (dev) this is a no-op. Errors are logged, never thrown — the
 // reconciler must not crash because S3 had a hiccup; an operator can re-run
 // infra/scripts/cleanup-orphan-s3.sh against any objects we miss.
-export type S3Ref = { key: string; bucket: string | null };
+type S3Ref = { key: string; bucket: string | null };
 
 /**
  * Group objects by the bucket their row named and delete each group with a
@@ -940,15 +947,15 @@ const SYSTEM_DESTROYED = sql`EXISTS (
 
 /** Rows whose objects the exemption is holding past the ordinary 30 days, so
  *  the retained set is countable in one query from anywhere. */
-export const HELD_FROM_PURGE = sql`(
+const HELD_FROM_PURGE = sql`(
   deleted_at IS NOT NULL
   AND deleted_at < NOW() - INTERVAL '30 days'
   AND ${RECOVERABLE} AND ${SYSTEM_DESTROYED})`;
 
 /** The ordinary retention, and the bounded extension. Hardcoded, not knobs: a
  *  tunable here is a tunable that gets set to 0 during an incident. */
-export const PURGE_DAYS = 30;
-export const PURGE_DAYS_SYSTEM_DESTROYED = 90;
+const PURGE_DAYS = 30;
+const PURGE_DAYS_SYSTEM_DESTROYED = 90;
 
 // ── The purge must also FINISH ───────────────────────────────────────────────
 //
@@ -971,9 +978,9 @@ export const PURGE_DAYS_SYSTEM_DESTROYED = 90;
 /** Rows per DELETE. Each one also runs the hard-delete ledger trigger and the
  *  FK actions (volumes.attached_to has no index, so SET NULL scans volumes
  *  once per row), so a batch stays small enough to finish in about a second. */
-export const PURGE_BATCH = 200;
+const PURGE_BATCH = 200;
 /** Wall-clock one pass may spend deleting. A backlog continues next pass. */
-export const PURGE_BUDGET_MS = 10_000;
+const PURGE_BUDGET_MS = 10_000;
 
 /** Tombstoned more than 30 days ago: a constant cutoff, so the index bounds it. */
 const PAST_PURGE_DAYS = sql`(
@@ -3252,7 +3259,7 @@ const RESIDUAL_CLOSE_PER_CYCLE = 100;
 // for an interval that ended last month — dated last month, against a balance
 // they have since topped up — is worse than forfeiting it. Bounds the blast
 // radius of this step to one day of deletes.
-export const RESIDUAL_BILL_MAX_AGE_HOURS = 24;
+const RESIDUAL_BILL_MAX_AGE_HOURS = 24;
 
 /**
  * Finalize the metering watermark of every soft-deleted sandbox: bill the
@@ -4322,6 +4329,7 @@ export async function restorePhantomReaped(): Promise<void> {
        AND (s.metadata->>'autoRestoredAt' IS NULL
             OR (s.metadata->>'autoRestoredAt')::timestamptz < s.stopped_at)
        AND EXISTS (SELECT 1 FROM ${hosts} rh WHERE rh.id = s.host_id AND ${regionScope(sql`rh.region`)})
+       AND NOT ${LIVE_EXCLUSIVE_MOUNT_SQL}
      LIMIT 20
   `);
 
@@ -4606,7 +4614,7 @@ export async function recreateHostManagedReaped(): Promise<void> {
  * still retrying. Sibling of the 2026-09-25 completed-unarchive guard below.
  * Uses host_commands_sbx_idx (sandbox_id).
  */
-export function startAttemptedWithin(window: SQL): SQL {
+function startAttemptedWithin(window: SQL): SQL {
   return sql`EXISTS (
     SELECT 1 FROM ${hostCommands} a
      WHERE a.sandbox_id = s.id
@@ -5951,7 +5959,7 @@ export const BUILD_HOST_LOSS_EXTRA_ATTEMPTS = safeIntEnv('PT_BUILD_HOST_LOSS_MAX
 // (so a permanently-capacity-starved region still surfaces the failure instead
 // of polling forever). Separate from the retry budget on purpose — one bounds
 // "how many host deaths we survive", this bounds "how long we wait for capacity".
-export const BUILD_CAPACITY_WAIT_MS = safeIntEnv('PT_BUILD_CAPACITY_WAIT_MS', 20 * 60_000, { min: 60_000, max: 6 * 3600_000 });
+const BUILD_CAPACITY_WAIT_MS = safeIntEnv('PT_BUILD_CAPACITY_WAIT_MS', 20 * 60_000, { min: 60_000, max: 6 * 3600_000 });
 
 // Exported for the integration test harness (reconciler.buildhostloss.int.test.ts),
 // same rationale as reconcileStuckTransitions above.
@@ -6295,7 +6303,7 @@ export const PT_BUILD_STALL_TIMEOUT_MS = safeIntEnv('PT_BUILD_STALL_TIMEOUT_MS',
 // Case (C) below: a delivered build that never sent a heartbeat. Longer than the
 // host's 15 min build-context download, which runs before the first heartbeat.
 export const PT_BUILD_START_GRACE_MS = safeIntEnv('PT_BUILD_START_GRACE_MS', 1_800_000, { min: 300_000, max: 6 * 3600_000 });
-export const PT_BUILD_ABANDON_TIMEOUT_MS = safeIntEnv('PT_BUILD_ABANDON_TIMEOUT_MS', 1_200_000, { min: 120_000, max: 12 * 3600_000 });
+const PT_BUILD_ABANDON_TIMEOUT_MS = safeIntEnv('PT_BUILD_ABANDON_TIMEOUT_MS', 1_200_000, { min: 120_000, max: 12 * 3600_000 });
 
 // ENFORCEMENT GATE for the stall-detector (Phase-5 rollout control, 2026-07-23).
 // The redesigned detector distinguishes PROGRESS (build_last_output_at — stamped
@@ -6574,6 +6582,7 @@ export async function restoreLostStopSnap(): Promise<void> {
        AND (s.error_message LIKE '%stop-meta%'
             OR s.error_message LIKE '%A backup exists but is%')
        AND ${regionScope(sql`s.region`)}
+       AND NOT ${LIVE_EXCLUSIVE_MOUNT_SQL}
      LIMIT 20
   `);
   if (!(rows as any[]).length) return;
@@ -6716,7 +6725,10 @@ export async function reconcileLostHostSandboxes(sandboxId?: string): Promise<vo
            -- created_by: billing attribution for the residual flush each branch
            -- below now performs. Without it the per-user accumulators would be
            -- blank for every host-loss settlement.
-           s.gpus, s.region, s.org_id, s.created_by, s.backup_s3_key, s.vsock_cid,
+           -- A sandbox with a volume mounted exclusively is never restored from
+           -- a backup: the image holds the volume as it was then, and the one
+           -- writer may not go back in time. It takes the no-backup branch.
+           s.gpus, s.region, s.org_id, s.created_by, CASE WHEN ${LIVE_EXCLUSIVE_MOUNT_SQL} THEN NULL ELSE s.backup_s3_key END AS backup_s3_key, s.vsock_cid,
            s.last_backup_at, s.backup_interval_min,
            -- Which backend to re-place onto. schedule() gates the host on it.
            s.runtime

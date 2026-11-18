@@ -143,7 +143,8 @@ function fakeIO(w: World, progress: { p: SweepProgress | null }, opts: { pageSiz
     trashKey: tkey,
     async stat(k: string) {
       const o = w.store.get(k);
-      return o ? { mtimeMs: w.claimed.has(k) ? o.mtimeMs + 1 : o.mtimeMs } : null;
+      // A claim (a dedup refresh) stamps the time it is made: the run's clock, not the listed time plus a tick.
+      return o ? { mtimeMs: w.claimed.has(k) ? NOW : o.mtimeMs } : null;
     },
     async copy(src: string, dst: string) {
       const o = w.store.get(src);

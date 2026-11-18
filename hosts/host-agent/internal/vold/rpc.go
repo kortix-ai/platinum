@@ -18,6 +18,8 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"github.com/kortix-ai/platinum/hosts/host-agent/internal/monoclock"
 )
 
 // The daemon runs in its own process so a host-agent restart never stalls a
@@ -73,7 +75,7 @@ func (m *Mount) InfoNow() MountInfo {
 		mi.StaleMs = now.Sub(v.At).Milliseconds()
 	}
 	if t := m.logSeen.Load(); logStale && t > 0 {
-		if age := (now.UnixNano() - t) / int64(time.Millisecond); age > mi.StaleMs {
+		if age := (monoclock.FromTime(now) - t) / int64(time.Millisecond); age > mi.StaleMs {
 			mi.StaleMs = age
 		}
 	}
@@ -862,11 +864,6 @@ func (c *Client) SetFormat(ctx context.Context, id string, gen int, format int) 
 	}
 	err := c.do(ctx, http.MethodPost, "mounts/"+id+"/format", genReq{Gen: gen, Format: format}, &out)
 	return out.Format, err
-}
-
-// Hold keeps the mount's commits from starting for d (0 releases).
-func (c *Client) Hold(ctx context.Context, id string, gen int, d time.Duration) error {
-	return c.HoldAs(ctx, id, gen, "", d)
 }
 
 // HoldAs is Hold on behalf of holder: releasing it ends that holder's hold

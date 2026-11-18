@@ -217,14 +217,11 @@ func capFreeCH() (string, error) {
 	return chPrivDropBinary, nil
 }
 
-// chExecArgv is the program part of a CH launch: chBinary, or, when the drop is
-// enabled, setpriv in front of the capability-free copy. A copy that cannot be
-// made (the readiness check refuses that host first) launches undropped rather
-// than failing every VM on the host.
-func chExecArgv(chArgs []string) []string { return chExecArgvAs(chArgs, nil) }
-
-// chExecArgvAs is chExecArgv for a launch that may hold its own uid (id). Such a
-// launch never falls back to an undropped CH: root would then hold the jail
+// chExecArgvAs is the program part of a CH launch: chBinary, or, when the drop
+// is enabled, setpriv in front of the capability-free copy. Without its own uid
+// (id nil), a copy that cannot be made (the readiness check refuses that host
+// first) launches undropped rather than failing every VM on the host. A launch
+// that holds its own uid never falls back to an undropped CH: root would then hold the jail
 // that was just handed to the uid. Without the copy it keeps setpriv in front of
 // the installed binary, which the kernel refuses to exec (file capabilities
 // under an empty bounding set), so the launch fails instead.

@@ -4,10 +4,12 @@ package vold
 
 import (
 	"context"
+	"errors"
 	"net"
 	"net/http"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -179,5 +181,68 @@ func TestSharesObserveStream(t *testing.T) {
 		}
 	case <-time.After(5 * time.Second):
 		t.Fatal("the replaced stream did not end")
+	}
+}
+
+// The order of grant pushes: a socket's grants are never replaced by older
+// ones, whichever of a whole push and a per-socket push arrives first; a
+// per-socket push from an agent the daemon holds no whole push of is
+// refused; an agent that sends no order replaces everything.
+func TestSharesGrantOrder(t *testing.T) {
+	sh := NewShares(nodefs.Config{})
+	defer sh.Close()
+	a, b := "/j/sbx_A/vsock.sock_18050", "/j/sbx_B/vsock.sock_18050"
+	ga, gb := []ShareGrant{{ID: "vm_a", Root: "/r"}}, []ShareGrant{{ID: "vm_b", Root: "/r"}}
+	ids := func(peer string) string {
+		var out []string
+		for _, g := range sh.GrantsOf(peer) {
+			out = append(out, g.ID)
+		}
+		return strings.Join(out, ",")
+	}
+	at := func(e string, seq uint64) ShareOrder { return ShareOrder{Epoch: e, Seq: seq} }
+
+	if err := sh.SetPeerGrants(at("e1", 1), a, ga); !errors.Is(err, ErrSharesOutOfOrder) {
+		t.Fatalf("a per-socket push before any whole push: %v", err)
+	}
+	if err := sh.SetGrantsAt(at("e1", 5), map[string][]ShareGrant{a: ga}); err != nil {
+		t.Fatal(err)
+	}
+	// Older than the whole push: dropped.
+	if err := sh.SetPeerGrants(at("e1", 5), a, nil); err != nil || ids(a) != "vm_a" {
+		t.Fatalf("a push the whole push covers replaced it: %v %q", err, ids(a))
+	}
+	// Newer: taken. A's grant goes, B's comes.
+	_ = sh.SetPeerGrants(at("e1", 7), a, nil)
+	_ = sh.SetPeerGrants(at("e1", 8), b, gb)
+	// Late arrivals read before them: a per-socket push and a whole push.
+	_ = sh.SetPeerGrants(at("e1", 6), a, ga)
+	if err := sh.SetGrantsAt(at("e1", 6), map[string][]ShareGrant{a: ga}); err != nil {
+		t.Fatal(err)
+	}
+	if ids(a) != "" || ids(b) != "vm_b" {
+		t.Fatalf("after late pushes: A %q B %q", ids(a), ids(b))
+	}
+	// A whole push older than the last one: dropped.
+	_ = sh.SetGrantsAt(at("e1", 3), map[string][]ShareGrant{a: ga})
+	if ids(a) != "" || ids(b) != "vm_b" {
+		t.Fatalf("after an older whole push: A %q B %q", ids(a), ids(b))
+	}
+	// A whole push newer than every per-socket push replaces them.
+	_ = sh.SetGrantsAt(at("e1", 9), map[string][]ShareGrant{a: ga})
+	if ids(a) != "vm_a" || ids(b) != "" {
+		t.Fatalf("after a newer whole push: A %q B %q", ids(a), ids(b))
+	}
+	// Another agent (an older build with no order, or a new process).
+	_ = sh.SetGrants(map[string][]ShareGrant{b: gb})
+	if ids(a) != "" || ids(b) != "vm_b" {
+		t.Fatalf("after an unordered whole push: A %q B %q", ids(a), ids(b))
+	}
+	if err := sh.SetPeerGrants(at("e1", 10), a, ga); !errors.Is(err, ErrSharesOutOfOrder) || ids(a) != "" {
+		t.Fatalf("a per-socket push after another agent's whole push: %v %q", err, ids(a))
+	}
+	_ = sh.SetGrantsAt(at("e2", 1), map[string][]ShareGrant{a: ga})
+	if ids(a) != "vm_a" || ids(b) != "" {
+		t.Fatalf("a new epoch's whole push: A %q B %q", ids(a), ids(b))
 	}
 }

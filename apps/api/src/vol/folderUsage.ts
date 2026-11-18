@@ -32,12 +32,12 @@ import { listFiles, statFile } from './files';
 import { limitRefusal, subPathMaxBytes } from './limits';
 
 /** Entries one measurement reads at most (pages of 10,000). Past it the size is a lower bound. */
-export const MEASURE_MAX_ENTRIES = 200_000;
+const MEASURE_MAX_ENTRIES = 200_000;
 const PAGE = 10_000;
 /** A folder whose derived image was used within this long counts as mounted. */
-export const MOUNTED_FOLDER_WINDOW_DAYS = 7;
+const MOUNTED_FOLDER_WINDOW_DAYS = 7;
 
-export type FolderUsage = {
+type FolderUsage = {
   bytes: number; files: number; dirs: number;
   /** false: the walk stopped early (`stopped` says why), and bytes is a lower bound. */
   complete: boolean; stopped: 'cap' | 'entries' | null;
@@ -109,7 +109,7 @@ const MOUNTED_TTL_MS = 5_000;
 const mountedCache = new Map<string, { at: number; folders: string[] }>();
 
 /** Folders of a volume that sandboxes mount by sub_path: live mounts, and derived images used lately. */
-export async function mountedFolders(volumeId: string, maxAgeMs = 0): Promise<string[]> {
+async function mountedFolders(volumeId: string, maxAgeMs = 0): Promise<string[]> {
   const hit = mountedCache.get(volumeId);
   if (maxAgeMs > 0 && hit && Date.now() - hit.at < maxAgeMs) return hit.folders;
   const folders = await readMountedFolders(volumeId);
@@ -269,5 +269,3 @@ async function checkFolders(vol: VolumeRecord, folders: string[], requested: num
   }
 }
 
-/** For tests. */
-export function resetFolderUsageCache(): void { cache.clear(); mountedCache.clear(); inFlight.clear(); planHolds.clear(); }

@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/kortix-ai/platinum/hosts/host-agent/internal/vold"
+	"github.com/kortix-ai/platinum/hosts/host-agent/internal/volgw"
 	"github.com/kortix-ai/platinum/hosts/host-agent/internal/volimg"
 )
 
@@ -1066,6 +1067,9 @@ func volSync(ctx context.Context, sandboxID, mountID string) (_ map[string]any, 
 			if err != nil {
 				return nil, fmt.Errorf("sync: head image: %w", err)
 			}
+			if volSyncSkips(gw.ContentRefusal(ctx, mi.OrgID, x, e), sandboxID, ch.Path) {
+				continue
+			}
 			a, err := g.writeFile(ctx, ch.Path, e, func(w io.Writer) error {
 				volFromHead(ctx, c, mi, x, e)
 				return gw.Read(ctx, mi.OrgID, x, e, 0, int64(e.Size), w)
@@ -1186,6 +1190,9 @@ func volSync(ctx context.Context, sandboxID, mountID string) (_ map[string]any, 
 			kept += stale
 		}
 		i = j
+		chunk = slices.DeleteFunc(chunk, func(it volStageItem) bool {
+			return volSyncSkips(gw.ContentRefusal(ctx, mi.OrgID, x, it.e), sandboxID, it.path)
+		})
 		if len(chunk) == 0 {
 			continue
 		}
@@ -1208,6 +1215,9 @@ func volSync(ctx context.Context, sandboxID, mountID string) (_ map[string]any, 
 	}
 	yield()
 	famRest = volFamsUntouched(famRest, touched)
+	if famRest, err = volSyncFamsReadable(ctx, gw, mi.OrgID, img, famRest, sandboxID); err != nil {
+		return nil, err
+	}
 	if a, k, ad, err := g.applySQLite(ctx, famRest, locals, done, sqlSrc); err != nil {
 		return nil, err
 	} else {
@@ -1598,6 +1608,9 @@ func volSyncView(ctx context.Context, sandboxID string, mi vold.MountInfo, steps
 			volFileGateYield(mountID)
 		}
 		m, err := headImg()
+		if err == nil && volSyncSkips(gw.ContentRefusal(ctx, mi.OrgID, m, e), sandboxID, e.Path) {
+			continue
+		}
 		if err == nil {
 			var tmp string
 			tmp, err = stage(e.Path, e, int64(e.Size), func(w io.Writer) error { return gw.Read(ctx, mi.OrgID, m, e, 0, int64(e.Size), w) })
@@ -1609,6 +1622,10 @@ func volSyncView(ctx context.Context, sandboxID string, mi vold.MountInfo, steps
 			dropStaged()
 			return nil, fmt.Errorf("sync: %w", err)
 		}
+	}
+	if famRest, err = volSyncFamsReadable(ctx, gw, mi.OrgID, headImg, famRest, sandboxID); err != nil {
+		dropStaged()
+		return nil, fmt.Errorf("sync: %w", err)
 	}
 	for _, f := range famRest {
 		op, err := volViewSQLite(f, sqlSrc, stage)
@@ -2550,6 +2567,40 @@ func volGoneDirs(writes []volimg.Change, locals map[string]volLocal) map[string]
 // that removed first showed the guest such a tree until its writes landed,
 // and a pass cut short kept it until the next one: a folder's index naming
 // files already gone, a repo with refs and no objects ("missing blob").
+// volSyncSkips reports whether a refusal of the gateway's content guard
+// (volimg.Refused: a file head keeps inside its inode, or encrypted) leaves
+// one file out of a sync: the guest's copy, if any, stays as it is (never
+// zeros, never removed) and the rest of the pass goes on. Any other error
+// (or none) is not a skip.
+func volSyncSkips(err error, sandboxID, p string) bool {
+	if !volimg.Refused(err) {
+		return false
+	}
+	log.Printf("[host-agent] %s: sync: %s left as the guest has it: %v", sandboxID, p, err)
+	return true
+}
+
+// volSyncFamsReadable drops the SQLite databases (each with its -wal and
+// -journal, applied as one set) of which head has a member the content guard
+// refuses: the guest keeps its own copy of the whole set.
+func volSyncFamsReadable(ctx context.Context, gw *volgw.Gateway, org string, img func() (*volimg.ImageMap, error), fams []*volSQLiteFam, sandboxID string) ([]*volSQLiteFam, error) {
+	if len(fams) == 0 {
+		return fams, nil
+	}
+	m, err := img()
+	if err != nil {
+		return nil, fmt.Errorf("sync: head image: %w", err)
+	}
+	return slices.DeleteFunc(fams, func(f *volSQLiteFam) bool {
+		for _, e := range f.h {
+			if e != nil && volSyncSkips(gw.ContentRefusal(ctx, org, m, e), sandboxID, f.key) {
+				return true
+			}
+		}
+		return false
+	}), nil
+}
+
 func volSyncLateDels(dels, writes []volimg.Change) (first, later []volimg.Change) {
 	notDir := map[string]bool{}
 	for _, ch := range writes {

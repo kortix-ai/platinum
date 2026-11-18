@@ -32,7 +32,7 @@ export function parsePositiveInt(raw: string | undefined, dflt: number): number 
   return Number.isSafeInteger(v) && v >= 1 ? v : dflt;
 }
 
-export type BodyBudgetLimits = {
+type BodyBudgetLimits = {
   budgetBytes: number;
   waitMs: number;
   maxWaiters: number;
@@ -202,7 +202,7 @@ function grant(bytes: number): BodyBudgetLease {
 // the ones behind it through, until it has waited BODY_BUDGET_HEAD_PATIENCE_MS:
 // from then on it has earned the next free bytes and nobody passes it, so a
 // big read is delayed by small ones for a bounded time rather than starved.
-export const BODY_BUDGET_HEAD_PATIENCE_MS = 5_000;
+const BODY_BUDGET_HEAD_PATIENCE_MS = 5_000;
 let headPatienceMs = BODY_BUDGET_HEAD_PATIENCE_MS;
 export function _setHeadPatienceForTests(ms: number): void { headPatienceMs = ms; }
 
@@ -410,7 +410,7 @@ export function acquireBodyTransfer(orgId: string | null | undefined, waitMs = B
   });
 }
 
-export type BodyTransferOrgStats = { orgId: string | null; active: number; waiting: number };
+type BodyTransferOrgStats = { orgId: string | null; active: number; waiting: number };
 
 export function bodyBudgetStats() {
   const transferEnvelopeBytes = activeTransfers * BODY_BUDGET_TRANSFER_ENVELOPE_BYTES;

@@ -46,9 +46,9 @@ const num = (v: unknown) => Number(v ?? 0) || 0;
 export const HOUR_MS = 3_600_000;
 export const DAY_MS = 86_400_000;
 /** How far back the panel offers (its longest window), filled in the background. */
-export const RETAIN_DAYS = 30;
+const RETAIN_DAYS = 30;
 /** Rows older than this are pruned. */
-export const KEEP_DAYS = 90;
+const KEEP_DAYS = 90;
 export const STATE_KEY = 'admin.rollups';
 /**
  * Bumped when the inference rows change meaning, so the leader rebuilds the
@@ -112,12 +112,12 @@ export type InfRaw = {
   ttft_ms: number | null; total_ms: number | null;
   phases: Record<string, unknown> | null; trail: unknown;
 };
-export type InfGroup = {
+type InfGroup = {
   bucket: string; org_id: string; upstream: string; model: string; status: string; error_class: string; http_status: number;
   requests: number; failed_over: number; input_tokens: number; cached_input_tokens: number; output_tokens: number;
   charge_micros: number; upstream_cost_micros: number; busy_ms: number; ttft_hist: number[]; total_hist: number[];
 };
-export type InfUpstream = {
+type InfUpstream = {
   bucket: string; upstream: string; peak_minute_busy_ms: number; phases_n: number; phases_hist: number[];
   failovers: Record<string, number>;
 };

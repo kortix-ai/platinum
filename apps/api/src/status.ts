@@ -18,7 +18,7 @@ export type Level = 'operational' | 'degraded' | 'partial_outage' | 'major_outag
 const RANK: Record<Level, number> = { operational: 0, degraded: 1, partial_outage: 2, major_outage: 3 };
 const worst = (a: Level, b: Level): Level => (RANK[a] >= RANK[b] ? a : b);
 
-export type Component = { key: string; name: string; status: Level; detail: string };
+type Component = { key: string; name: string; status: Level; detail: string };
 
 const CREATE_OPS_SQL = sql`('sandbox.create','sandbox.restore_clone','sandbox.fork','sandbox.restore_from_backup')`;
 
@@ -227,10 +227,10 @@ const VOLUME_METRICS = [
   { key: 'fork',   name: 'Fork' },
 ] as const;
 
-export type PerfPoint = { t: string; median_s: number };
-export type PerfMetric = { key: string; name: string; median_s: number | null; series: PerfPoint[] };
-export type Performance = { from: string; bucket_hours: number; metrics: PerfMetric[] };
-export type Volumes = Performance & { dedup_ratio: number | null };
+type PerfPoint = { t: string; median_s: number };
+type PerfMetric = { key: string; name: string; median_s: number | null; series: PerfPoint[] };
+type Performance = { from: string; bucket_hours: number; metrics: PerfMetric[] };
+type Volumes = Performance & { dedup_ratio: number | null };
 
 const r2 = (n: number) => Math.round(n * 100) / 100;
 

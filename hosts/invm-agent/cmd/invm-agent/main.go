@@ -729,6 +729,19 @@ func ptyShellCmd() *exec.Cmd {
 // where the alternative is blocking until that process exits. See finish().
 const outputDrainGrace = 1 * time.Second
 
+// detachGrace bounds how long finish() lets processes still in a finished
+// command's group leave it (setsid) before the group is killed.
+const detachGrace = 300 * time.Millisecond
+
+// waitGroupDrain returns once no live process but the leader is left in pgid,
+// or after max, polling every 5 ms.
+func waitGroupDrain(pgid int, max time.Duration) {
+	deadline := time.Now().Add(max)
+	for processGroupHasLiveMembers(pgid) && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
+}
+
 // execOut is one exec stream's capture. finish() seals it once the reply is
 // built. Bytes that arrive later come from a detached process still holding the
 // inherited pipe. They are read and discarded, never refused: closing the read
@@ -813,6 +826,17 @@ func doExec(args []string, timeoutMs int) resp {
 	go func() { st, _ := cmd.Process.Wait(); done <- st }()
 
 	finish := func(st *os.ProcessState, timedOut bool) resp {
+		// A command that ended normally may have just forked the documented
+		// detach, `setsid nohup cmd … &`: its child is still in our group until
+		// it has exec'd setsid and called setsid(2), a millisecond or two after
+		// the shell exits. Killing the group at once killed it first most of the
+		// time (prod 2026-11-16: 4-6 of 20 such servers survived; the docs
+		// recommend this form for a server behind a preview URL). Give whatever
+		// is left in the group up to detachGrace to leave it; a plain `cmd &`
+		// stays and is killed as before, a command that left nothing pays nothing.
+		if !timedOut {
+			waitGroupDrain(pgid, detachGrace)
+		}
 		killGroup() // reap backgrounded grandchildren so they can't linger/leak the pipe
 		// kill(-pgid) canNOT reach a child that called setsid(2) — it left the
 		// process group, which is the entire point of setsid. Such a process

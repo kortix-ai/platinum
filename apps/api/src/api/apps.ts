@@ -21,7 +21,7 @@ import { createHmac, timingSafeEqual } from 'crypto';
 import { apps, appDeployments, gitConnections } from '../apps/schema';
 import { sandboxes, templates } from '../db/schema';
 import type { AppSource, AppEnvValue } from '../apps/schema';
-import { appsEnabled, orgMaxApps, cfgBool, cfgString, K } from '../config';
+import { appsEnabled, orgMaxApps, cfgBool, K } from '../config';
 import { encrypt, encryptJson } from '../secrets';
 import { patAccount, connectionRepos, githubAppConfigured, githubAppSlug, exchangeOAuthCode, installationAccount, userHasInstallation } from '../apps/github';
 import { audit as writeAudit } from '../audit';

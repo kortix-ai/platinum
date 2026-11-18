@@ -14,7 +14,7 @@
 import postgres, { type Sql } from 'postgres';
 import { egressOption } from './db/egressMeter';
 
-export const BLOCKERS_MIN_INTERVAL_MS = 30_000;
+const BLOCKERS_MIN_INTERVAL_MS = 30_000;
 const OVERALL_DEADLINE_MS = 5_000;
 
 /** True for SQLSTATE 57014 / 55P03, on the error or any `.cause` link. */
