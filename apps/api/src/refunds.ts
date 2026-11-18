@@ -83,7 +83,7 @@ const GRANT_PENDING_MAX_MS = 96 * 3600_000;
  * that had already gone back to the card. The audit row said status=error and
  * nothing acted on it.
  */
-export class GrantNotYetAppliedError extends Error {
+class GrantNotYetAppliedError extends Error {
   readonly refundId: string;
   constructor(refundId: string, paymentIntentId: string | null, orderState: string) {
     super(`refund ${refundId} arrived before its grant (pi=${paymentIntentId ?? '-'}, order state=${orderState}) `
@@ -95,7 +95,7 @@ export class GrantNotYetAppliedError extends Error {
 
 /** A reinstatement arrived before the withdrawal it reverses. Retryable: Stripe
  *  redelivers, and by then the withdrawal has landed and can be replayed. */
-export class WithdrawalNotYetAppliedError extends Error {
+class WithdrawalNotYetAppliedError extends Error {
   constructor(disputeId: string) {
     super(`dispute ${disputeId} reinstated before its withdrawal was applied — returning 5xx so Stripe redelivers`);
     this.name = 'GrantNotYetAppliedError';   // same retry class as a refund that overtook its grant
@@ -113,7 +113,7 @@ export class UnresolvedChargeError extends Error {
   }
 }
 
-export interface Resolution {
+interface Resolution {
   orgId: string;
   orderId: string | null;
   /** The frozen quote, when one was found. Carries the charge↔credit exchange rate. */

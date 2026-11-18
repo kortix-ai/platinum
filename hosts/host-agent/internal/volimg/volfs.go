@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"os"
 	"os/exec"
 	"strconv"
@@ -222,6 +223,23 @@ func StartVolfs(ctx context.Context, opts VolfsOptions, img ImageIO) (*Volfs, er
 	helper := opts.Helper
 	if helper == "" {
 		helper = DefaultHelper
+	}
+	// A read-write open (the files gateway's: a file write, an upload, a
+	// merge) is refused before the helper writes anything to an image the
+	// host cannot write (FilesRefusal). A superblock that cannot be read is
+	// an error, not an image without features.
+	if opts.RW {
+		sb := make([]byte, 1024)
+		if n, err := img.ReadAt(sb, 1024); n < len(sb) {
+			if err == nil {
+				err = io.ErrUnexpectedEOF
+			}
+			return nil, fmt.Errorf("volfs: read the superblock (%d of %d bytes): %w", n, len(sb), err)
+		}
+		if err := FilesRefusal(Ext4Unsupported(sb)); err != nil {
+			log.Printf("[volfs] refused a read-write open: %v", err)
+			return nil, fmt.Errorf("volfs: %w", err)
+		}
 	}
 	fds, err := unix.Socketpair(unix.AF_UNIX, unix.SOCK_STREAM|unix.SOCK_CLOEXEC, 0)
 	if err != nil {

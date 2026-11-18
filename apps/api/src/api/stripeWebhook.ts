@@ -115,7 +115,7 @@ type BodyRead =
  * non-ASCII payload. So we accumulate Uint8Array chunks and hand Stripe a Buffer
  * over them, never a decoded-then-re-encoded string.
  */
-export async function readBoundedBody(c: Context): Promise<BodyRead> {
+async function readBoundedBody(c: Context): Promise<BodyRead> {
   // Fast path: an honest oversize Content-Length lets us refuse without reading a
   // byte. NOT a substitute for the streaming cap — a chunked or lying request has
   // no usable header, which is exactly why the cap below is unconditional.

@@ -32,7 +32,7 @@ export const SAMPLE_MAX_BATCHES = 200;
 /** Candidates one cycle can read at most. Beyond this the rest wait a cycle. */
 export const SAMPLE_CEILING = SAMPLE_BATCH * SAMPLE_MAX_BATCHES;
 
-export type BillingSamplerCounters = {
+type BillingSamplerCounters = {
   /**
    * Cycles that stopped at SAMPLE_MAX_BATCHES with candidates still unread.
    *

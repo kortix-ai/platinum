@@ -337,3 +337,60 @@ def lifecycle_under_load(ctx):
     mutating(ctx)
     require_workers(ctx)
     WorkerLifecycle(ctx).run()
+
+
+@check("workers.unfinished_upload_deleted", "workers")
+def unfinished_upload_deleted(ctx):
+    """An unfinished multipart upload in a Worker's folder goes with the Worker. Its parts are stored
+    and billed to Platinum but are not objects, so before 2026-11-16 DELETE /v1/workers/:name deleted
+    the folder's objects and left the upload in the bucket for good (and the meter, which lists
+    objects, never measured it). Through the API-issued storage credential: start an upload and store
+    one part (ListParts shows it), DELETE the Worker -> 200 with aborted_uploads >= 1 though the folder
+    holds no object, then ListParts of that upload is 404."""
+    mutating(ctx)
+    require_workers(ctx)
+    name = owned_name(ctx.run_id)
+    path = f"/v1/workers/{name}"
+    code, cred, _ = ctx.req("POST", path + "/storage-credentials", {"ttl_seconds": 600}, retry_503=False)
+    if code != 201 or not isinstance(cred, dict) or not isinstance(cred.get("endpoint"), str):
+        raise Fail(f"Worker storage credential: HTTP {code}")
+    obj = f"{cred['endpoint'].rstrip('/')}/{name}/giga/unfinished.bin"
+
+    def s3(method, query, data=None):
+        url = obj + "?" + urllib.parse.urlencode(query)
+        u = urllib.parse.urlsplit(url)
+        return ctx.req(method, u.path + "?" + u.query, base_url=f"{u.scheme}://{u.netloc}", raw=True,
+                       headers=signed_headers(method, url, cred), data=data, retry_503=False)
+
+    def text(b):
+        return b.decode("utf-8", "replace") if isinstance(b, (bytes, bytearray)) else str(b)
+
+    deleted, upload = False, None
+    try:
+        code, b, _ = s3("POST", {"uploads": ""})
+        found = re.search(r"<UploadId>([^<]+)</UploadId>", text(b))
+        if code != 200 or not found:
+            raise Fail(f"CreateMultipartUpload through the Worker storage gateway: HTTP {code}: {text(b)[:200]}")
+        upload = found.group(1)
+        code, b, _ = s3("PUT", {"partNumber": "1", "uploadId": upload}, data=b"g" * 4096)
+        if code != 200:
+            raise Fail(f"UploadPart: HTTP {code}: {text(b)[:200]}")
+        code, b, _ = s3("GET", {"uploadId": upload})
+        if code != 200 or "<Size>4096</Size>" not in text(b):
+            raise Fail(f"ListParts before the delete: HTTP {code}, wanted the 4096-byte part: {text(b)[:200]}")
+        code, d, _ = ctx.req("DELETE", path, retry_503=False)
+        deleted = code == 200
+        if code != 200 or not isinstance(d, dict):
+            raise Fail(f"DELETE {path} of a folder holding only an unfinished upload: HTTP {code}, expected 200: {d}")
+        if not isinstance(d.get("aborted_uploads"), int) or d["aborted_uploads"] < 1:
+            raise Fail(f"DELETE {path}: aborted_uploads {d.get('aborted_uploads')!r}, expected >= 1; the upload's parts stay in the bucket")
+        # The upload is gone at the store. The credential names the Worker, not the folder's contents,
+        # so it still signs; a 403 here would prove nothing about the upload.
+        code, b, _ = s3("GET", {"uploadId": upload})
+        if code != 404:
+            raise Fail(f"ListParts after the delete: HTTP {code}, expected 404 NoSuchUpload: {text(b)[:200]}")
+    finally:
+        if not deleted:
+            if upload:
+                s3("DELETE", {"uploadId": upload})  # leave no part behind on a server without the fix
+            ctx.req("DELETE", path, retry_429=True, retry_503=True)

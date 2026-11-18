@@ -187,7 +187,7 @@ export async function markSubCurrent(tx: any, volumeId: string, oldHead: string,
  * first (the row no longer matches) or lands after (and clears the column).
  * Returns the mounts marked.
  */
-export async function markTreeCurrent(volumeId: string, oldHead: string, newHead: string): Promise<number> {
+async function markTreeCurrent(volumeId: string, oldHead: string, newHead: string): Promise<number> {
   return db.transaction(async (tx: any) => {
     const rows = await tx.execute(sql`
       SELECT id FROM volume_mounts

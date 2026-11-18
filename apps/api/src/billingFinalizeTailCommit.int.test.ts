@@ -9,7 +9,7 @@ import { K, setConfig, loadConfig } from './config';
 import { settlementBatch, recordSettlementRows } from './billingSettlementShip';
 import { closeOpenSegmentsQuery } from './billingSegmentWriter';
 import { pipelinedTransaction } from './db/pipeline';
-import { sql, SQL } from 'drizzle-orm';
+import { sql } from 'drizzle-orm';
 
 let pg: ReturnType<typeof postgres>;
 let ORG = '', TPL = '';

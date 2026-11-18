@@ -961,6 +961,54 @@ def _rw_ro(ctx, v, tpl):
     raise_bad(bad)
 
 
+@check("volume.deep.shared_mounts_beside_each_other", "volume", kind="correctness", cost="heavy", needs=("fleet",))
+def shared_mounts_beside_each_other(ctx):
+    """Three sandboxes mount one volume shared, at create and by attach: none is refused by the
+    others, and each reads the volume's file. Where exclusive mounts are on for the org, an
+    exclusive request beside them is 409 volume_in_use naming the 3 live mounts. A new mount asks
+    only for the volume's root and exclusive holders (mountLiveCheckScale.int.test.ts holds the
+    row count at 10,000 live mounts); this is what a caller sees."""
+    tid, tpl = shared_template(ctx)
+    with _VOL:
+        vols = Vols(ctx)
+        try:
+            v, _ = vols.make("beside")
+            _shared_beside(ctx, v, tpl)
+        finally:
+            vols.cleanup()
+
+
+def _shared_beside(ctx, v, tpl):
+    bad = []
+    seed = os.urandom(MIB)
+    must_put(ctx, v, "/seed.bin", seed)
+    boxes = []
+    for _ in range(2):
+        sid, _ = ctx.create(template=tpl, volumes={"/data": {"volume": v}})
+        m = mount_of(ctx, sid, "/data")
+        if not m:
+            raise Fail(f"{sid} has no /data mount")
+        wait_mounted(ctx, sid, m["id"])
+        boxes.append(sid)
+    c, _ = ctx.create(template=tpl)
+    attach(ctx, c, v, "/data")
+    boxes.append(c)
+    for sid in boxes:
+        if gsha(ctx, sid, "/data/seed.bin") != sha(seed):
+            bad.append(f"{sid} does not read the volume's file beside the other mounts")
+    code, r, _ = ctx.req("POST", "/v1/sandboxes", ctx.create_body(template=tpl, root_volume=True,
+                         volumes={"/work": {"volume": v, "exclusive": True}}), timeout=180, retry_503=False)
+    if code in (200, 201, 202) and isinstance(r, dict) and r.get("id"):
+        ctx.sandboxes.append(r["id"])
+        bad.append("an exclusive mount was accepted beside 3 live mounts")
+    elif code == 409:
+        if not isinstance(r, dict) or r.get("code") != "volume_in_use" or r.get("mounts") != 3:
+            bad.append(f"exclusive beside 3 mounts -> 409 {str(r)[:200]}, wanted volume_in_use with mounts 3")
+    else:
+        ctx.note(f"exclusive mounts not on here: an exclusive create -> {code} {str(r)[:120]}")
+    raise_bad(bad)
+
+
 @check("volume.deep.persists_stop_start_delete_subdir", "volume", cost="heavy", needs=("fleet",))
 def persists(ctx):
     """A writes 32 MiB + a unicode file to its mount; stop commits it (the files API sees it while
@@ -1371,6 +1419,58 @@ def live_convert_finish(ctx):
             vols.cleanup()
 
 
+@check("volume.deep.mount_waits_for_a_deleted_writer", "volume", kind="correctness", cost="heavy", needs=("fleet",))
+def mount_waits_for_a_deleted_writer(ctx):
+    """A writer leaves without committing: A writes 8 MiB to its read/write mount and is deleted at
+    once, beside a read-only reader R. A mount made right after the delete returns (B) waits for A's
+    final save, or is refused 409 volume_flushing and retried, and then reads A's bytes: a new
+    mount never opens at the head from before a departing writer's last data. The check reads the
+    volume's writers only (departingWriterCases / departingWriterScale int tests); this is what a
+    caller sees."""
+    tid, tpl = shared_template(ctx)
+    with _VOL:
+        vols = Vols(ctx)
+        try:
+            v, _ = vols.make("departing")
+            _mount_waits_for_deleted_writer(ctx, v, tpl)
+        finally:
+            vols.cleanup()
+
+
+def _mount_waits_for_deleted_writer(ctx, v, tpl):
+    must_put(ctx, v, "/seed.txt", b"seed")
+    r, _ = ctx.create(template=tpl, volumes={"/data": {"volume": v, "read_only": True}})
+    wait_mounted(ctx, r, mount_of(ctx, r, "/data")["id"])
+    a, _ = ctx.create(template=tpl, volumes={"/data": {"volume": v}})
+    wait_mounted(ctx, a, mount_of(ctx, a, "/data")["id"])
+    want = ctx.exec(a, "head -c 8M /dev/urandom > /data/last.bin && sha256sum /data/last.bin | cut -d' ' -f1")[0].strip()
+    t0 = clock()
+    if ctx.delete(a) not in (200, 202, 204):
+        raise Fail("delete of the writer did not answer")
+    end, refused, b = time.time() + 120, 0, None
+    while b is None:
+        code, body, _ = ctx.req("POST", "/v1/sandboxes", ctx.create_body(template=tpl, volumes={"/data": {"volume": v}}),
+                                timeout=180, retry_503=False)
+        if code in (200, 201, 202) and isinstance(body, dict) and body.get("id"):
+            ctx.adopt(body["id"])
+            b = body["id"]
+        elif code == 409 and isinstance(body, dict) and body.get("code") == "volume_flushing":
+            refused += 1
+            if time.time() > end:
+                raise Fail(f"a mount was refused volume_flushing for 120 s after the writer's delete: {str(body)[:160]}")
+            time.sleep(float(body.get("retry_after") or 5))
+        else:
+            raise Fail(f"a mount after the writer's delete -> {code}: {str(body)[:200]}")
+    if code == 202 or body.get("wait_timed_out"):
+        ctx.wait_state(b, {"running"}, timeout=180)
+    wait_mounted(ctx, b, mount_of(ctx, b, "/data")["id"])
+    ctx.time("mount_after_writer_delete", (clock() - t0) * 1000)
+    ctx.metric("volume_flushing_refusals", refused)
+    got = gsha(ctx, b, "/data/last.bin")
+    if got != want:
+        raise Fail(f"the mount made after the writer's delete does not hold its last write (sha {got}, wanted {want})")
+
+
 @check("volume.deep.root_disk_restart_keeps_files_with_no_hold", "volume", cost="heavy", needs=("fleet",))
 def root_disk_restart_no_hold(ctx):
     """A sandbox whose root disk is a volume is stopped and started: files written before the stop
@@ -1610,6 +1710,77 @@ def root_volume_goes_with_its_sandbox(ctx):
             raise Fail(f"the root volume {vid} outlived its deleted sandbox by 180 s")
         time.sleep(5)
     ctx.metric("root_volume_reaped_s", round(time.time() - t0, 1))
+
+
+@check("volume.deep.node_share_publish_commits_each_replica_once", "volume", kind="correctness", cost="heavy", needs=("fleet",))
+def node_share_publish_commits_each_replica_once(ctx):
+    """POST /v1/volumes/:v/commit on a node-shared volume commits each host's replica once: three
+    sandboxes sharing it answer 200 with one entry per replica (replica_id, host_id; no entry per
+    sandbox, none repeats a host), and a file written before the commit reads back at its id.
+    Before, the publish sent one commit per sandbox, each failed mount_gone, and it answered 404.
+    The sandboxes run the default template: node sharing needs a guest whose template reports the
+    nodefs capability, and the run's fresh from-image template has none until a mount reports them (guest_lacks_nodefs)."""
+    with _VOL:
+        vols = Vols(ctx)
+        try:
+            v, _ = vols.make("nodecommit", sync_mode="drive")
+            _node_share_publish(ctx, v)
+        finally:
+            vols.cleanup()
+
+
+# A node-share create that lands where the volume's replica cannot serve it runs private
+# (share_fallback_reason replica_elsewhere, replica_host_full or draining): create has no host
+# pin, so such a sandbox is deleted and made again, NODE_PLACE_TRIES times at most.
+NODE_PLACE_TRIES = 4
+_NODE_PLACEMENT = ("replica_elsewhere", "replica_host_full", "draining")
+
+
+def _node_shared_sandbox(ctx, v):
+    """A sandbox whose /shared mount of v is node-shared. It never skips: a reason that is not
+    placement (flag_off: node sharing is off for the org) fails at once naming it, and placement
+    that never works fails with where each try landed."""
+    landed = []
+    for _ in range(NODE_PLACE_TRIES):
+        sid, _ = ctx.create(volumes={"/shared": {"volume": v, "share": "node", "share_fallback": "private"}})
+        m = mount_of(ctx, sid, "/shared")
+        if not m:
+            raise Fail(f"{sid} has no /shared mount")
+        if m.get("share_effective") == "node":
+            wait_mounted(ctx, sid, m["id"])
+            return sid
+        why = m.get("share_fallback_reason")
+        if why not in _NODE_PLACEMENT:
+            raise Fail(f"precondition missing on {ctx.t.name}: a node share of {v} runs {m.get('share_effective')!r} "
+                       f"(share_fallback_reason {why!r}); the lane's org needs node sharing on")
+        landed.append(f"{m.get('host_id') or '?'}:{why}")
+        ctx.delete(sid)
+    raise Fail(f"precondition missing on {ctx.t.name}: {NODE_PLACE_TRIES} node-share creates of {v} all ran private ({landed})")
+
+
+def _node_share_publish(ctx, v):
+    sids = [_node_shared_sandbox(ctx, v) for _ in range(3)]
+    stamp = uuid.uuid4().hex.encode()
+    ctx.exec(sids[0], f"printf %s {stamp.decode()} > /shared/publish.txt")
+    t0 = clock()
+    code, b, _ = ctx.req("POST", f"/v1/volumes/{v}/commit", {}, timeout=90)
+    ctx.time("node_share_publish", (clock() - t0) * 1000)
+    if code != 200 or not isinstance(b, dict) or not b.get("commit_id"):
+        raise Fail(f"publish of a node-shared volume -> {code}: {str(b)[:240]}")
+    commits = b.get("commits") or []
+    bad = []
+    if not commits:
+        bad.append(f"no commit for {len(sids)} sandboxes: {str(b)[:240]}")
+    if any(not c.get("replica_id") or not c.get("host_id") or c.get("mount_id") for c in commits):
+        bad.append(f"an entry is not a replica's: {str(commits)[:240]}")
+    hosts = [c.get("host_id") for c in commits]
+    if len(set(hosts)) != len(hosts):
+        bad.append(f"a host's replica was committed twice: {hosts}")
+    ctx.metric("node_share_publish_commits", len(commits))
+    got = get(ctx, v, "/publish.txt", at=b["commit_id"])
+    if got[0] != 200 or got[1] != stamp:
+        bad.append(f"the file written before the publish reads {got[0]} {got[1][:60]!r} at {b['commit_id']}")
+    raise_bad(bad)
 
 
 @check("volume.deep.head_move_syncs_every_mount", "volume", kind="correctness", cost="heavy", needs=("fleet",))

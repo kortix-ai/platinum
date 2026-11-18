@@ -95,7 +95,7 @@ export const ErrorCodes = {
   INVALID_API_KEY: 'invalid_api_key',
 } as const;
 
-export type ErrorCode = (typeof ErrorCodes)[keyof typeof ErrorCodes] | string;
+type ErrorCode = (typeof ErrorCodes)[keyof typeof ErrorCodes] | string;
 
 // err(c, status, code, message, extra?) — the explicit-code helper. Returns the
 // canonical envelope. Prefer this at call sites over a bare c.json({error}).

@@ -51,14 +51,14 @@
 import { sql } from 'drizzle-orm';
 
 /** The trigger the whole gate rests on. Migration 0082, armed by 0083, NULL-safe since 0085. */
-export const FENCE_TRIGGER = 'trg_billing_refuse_unstamped_settlement';
+const FENCE_TRIGGER = 'trg_billing_refuse_unstamped_settlement';
 
-export type Ex = { execute: (q: any) => Promise<any> };
+type Ex = { execute: (q: any) => Promise<any> };
 
-export type ReadinessCode =
+type ReadinessCode =
   | 'boundary_reached' | 'fence_armed' | 'fence_live' | 'writer_fenced' | 'stamping';
 
-export interface ReadinessCheck {
+interface ReadinessCheck {
   code: ReadinessCode;
   ok: boolean;
   /** Actionable on failure: what is wrong AND what to do about it. */

@@ -44,10 +44,8 @@ async function fixture(state = 'starting') {
 }
 const args = (id: string, payload: Record<string, unknown> = {}) => ({ hostId: host, sandboxId: id,
   op: 'sandbox.start' as const, payload: { sandboxId: id, envVars: { A: 'B' }, ...payload } });
-const prepare = (id: string, payload?: Record<string, unknown>) => policy.prepareHostCommand(args(id, payload), { mountedStart: true });
 const fence = (token: string) => sql`state = 'starting' AND deleted_at IS NULL AND extract(epoch from lifecycle_claimed_at)::text = ${token}`;
 const command = async (id: string) => (await pg`SELECT payload, visibility_timeout_s FROM host_commands WHERE sandbox_id = ${id}`)[0];
-const mountRow = async (id: string) => (await pg`SELECT state, generation, unmounted_at FROM volume_mounts WHERE id = ${id}`)[0]!;
 beforeAll(async () => {
   if (!DB_READY) return;
   org = await makeOrg(pg); host = await makeHost(pg, { state: 'ready' }); tpl = await makeTemplate(pg);
@@ -84,19 +82,6 @@ async function heldFixture(state = 'parked', moveHost = false) {
 }
 const heldRow = async (id: string) => (await pg`SELECT state, host_id, retry_at, updated_at, generation FROM volume_mounts WHERE id = ${id}`)[0]!;
 
-// Wait on the completed real boot preparation, not elapsed wall time. Races
-// below must happen after its snapshot/descriptors, before the final statement.
-async function readPrepared(id: string) {
-  const real = mounts.volMountsForCommand;
-  let done!: () => void, fail!: (e: unknown) => void;
-  const seen = new Promise<void>((resolve, reject) => { done = resolve; fail = reject; });
-  const spy = spyOn(mounts, 'volMountsForCommand').mockImplementation(async (...a) => {
-    try { const result = await real(...a); done(); return result; }
-    catch (e) { fail(e); throw e; }
-  });
-  try { const p = prepare(id); await seen; return p; }
-  finally { spy.mockRestore(); }
-}
 
 
 async function atomicHeld(f: Awaited<ReturnType<typeof heldFixture>>) {

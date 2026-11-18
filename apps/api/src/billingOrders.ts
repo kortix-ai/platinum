@@ -31,7 +31,7 @@ import { cfgNumber, K } from './config';
 export const ORDER_STATES = [
   'quoted', 'paid', 'granted', 'refunded', 'disputed', 'canceled', 'expired', 'held',
 ] as const;
-export type OrderState = (typeof ORDER_STATES)[number];
+type OrderState = (typeof ORDER_STATES)[number];
 
 export interface BillingOrder {
   id: string;
