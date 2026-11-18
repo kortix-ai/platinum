@@ -394,3 +394,62 @@ def unfinished_upload_deleted(ctx):
             if upload:
                 s3("DELETE", {"uploadId": upload})  # leave no part behind on a server without the fix
             ctx.req("DELETE", path, retry_429=True, retry_503=True)
+
+
+@check("workers.storage_subresource_refused", "workers")
+def storage_subresource_refused(ctx):
+    """The Worker storage gateway forwards an object get/put/list/delete and a multipart upload, and no
+    other S3 sub-resource. Before 2026-11-18 it checked the method only, so a Worker storage credential
+    could `PUT <key>?acl` (make an object of Platinum's shared bucket public), `?retention` (lock it past
+    the Worker's and the org's deletion), `?tagging`, or read the bucket's `?policy` / `?acl`. Through the
+    API-issued credential: PUT an object (200), then each sub-resource request -> 403 AccessDenied, and a
+    PUT with an object-lock header -> refused before it is stored; a plain GET still answers the bytes."""
+    mutating(ctx)
+    require_workers(ctx)
+    name = owned_name(ctx.run_id)
+    path = f"/v1/workers/{name}"
+    code, cred, _ = ctx.req("POST", path + "/storage-credentials", {"ttl_seconds": 600}, retry_503=False)
+    if code != 201 or not isinstance(cred, dict) or not isinstance(cred.get("endpoint"), str):
+        raise Fail(f"Worker storage credential: HTTP {code}")
+    base = f"{cred['endpoint'].rstrip('/')}/{name}"
+
+    def s3(method, key, query=None, data=None, extra=None):
+        url = f"{base}/{key}" if key else base
+        if query:
+            url += "?" + urllib.parse.urlencode(query)
+        u = urllib.parse.urlsplit(url)
+        headers = signed_headers(method, url, cred)
+        if extra:
+            headers.update(extra)
+        return ctx.req(method, u.path + (("?" + u.query) if u.query else ""), base_url=f"{u.scheme}://{u.netloc}",
+                       raw=True, headers=headers, data=data, retry_503=False)
+
+    def text(b):
+        return b.decode("utf-8", "replace") if isinstance(b, (bytes, bytearray)) else str(b)
+
+    try:
+        code, b, _ = s3("PUT", "giga/subres.txt", data=b"giga-subres")
+        if code != 200:
+            raise Fail(f"PUT through the Worker storage gateway: HTTP {code}: {text(b)[:200]}")
+        tagging = b"<Tagging><TagSet><Tag><Key>a</Key><Value>b</Value></Tag></TagSet></Tagging>"
+        for method, key, query, data in (
+            ("PUT", "giga/subres.txt", {"tagging": ""}, tagging),
+            ("PUT", "giga/subres.txt", {"acl": ""}, b"<AccessControlPolicy/>"),
+            ("PUT", "giga/subres.txt", {"retention": ""}, b"<Retention><Mode>COMPLIANCE</Mode></Retention>"),
+            ("GET", "giga/subres.txt", {"tagging": ""}, None),
+            ("GET", "", {"policy": ""}, None),
+            ("GET", "", {"acl": ""}, None),
+        ):
+            code, b, _ = s3(method, key, query, data)
+            what = f"{method} {key or '<bucket>'}?{next(iter(query))}"
+            if code != 403 or "AccessDenied" not in text(b):
+                raise Fail(f"{what} through the Worker storage gateway: HTTP {code}, expected 403 AccessDenied: {text(b)[:200]}")
+        code, b, _ = s3("PUT", "giga/locked.txt", data=b"x",
+                        extra={"x-amz-object-lock-mode": "COMPLIANCE", "x-amz-object-lock-retain-until-date": "2099-01-01T00:00:00Z"})
+        if code < 400:
+            raise Fail(f"PUT with an object-lock header: HTTP {code}, expected a refusal")
+        code, b, _ = s3("GET", "giga/subres.txt")
+        if code != 200 or text(b) != "giga-subres":
+            raise Fail(f"a plain GET after the refusals: HTTP {code}: {text(b)[:200]}")
+    finally:
+        ctx.req("DELETE", path, retry_429=True, retry_503=True)

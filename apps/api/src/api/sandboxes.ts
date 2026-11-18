@@ -6792,6 +6792,13 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
   .patch('/:id/env', async (c) => {
     const { sbx, auth, id } = await loadSbxLite(c);
     if (!sbx || sbx.deletedAt) return err(c, 404, 'sandbox_not_found', 'sandbox not found');
+    // A cell boots from its env on every start, so its env IS celld's
+    // configuration for the Worker: what creating the cell needs Worker access
+    // for (scopes.ts workerAccessAllowed). 2026-11-18 review: a sandboxes:write
+    // key could PATCH it and /stop + /start, a recreate with new config.
+    if (storageIsHostManaged(sbx.runtime ?? '') && !workerAccessAllowed(auth)) {
+      return c.json(workerScopeRefusal(auth, "a cell's env"), 403);
+    }
 
     let body: { env: Record<string, string | null> };
     try {
@@ -8774,6 +8781,13 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       // already starting falls through to the gate below via the null return.
       const joined = await joinOrRefuseStart(c, id, waitSince);
       if (joined) return joined;
+    }
+    // An org switched off Workers keeps what is running and boots nothing new
+    // (create, recreate): a stopped cell stays stopped. 2026-11-18 review: only
+    // create and recreate asked, so /start brought a cell back with a fresh host
+    // storage identity in an org whose Workers were off.
+    if (storageIsHostManaged(sbx.runtime ?? '') && !cellRuntimeEnabled(sbx.orgId)) {
+      return c.json({ error: `runtime '${sbx.runtime}' is not enabled in this environment`, code: 'runtime_not_enabled' }, 501);
     }
     // Prepaid-credit gate — /start begins new compute exactly like create does;
     // an org at $0 could otherwise restart existing boxes forever. Gate on the
@@ -10897,6 +10911,13 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
         ? 'sandbox is still pausing; retry shortly'
         : 'sandbox not paused/stopped/archived';
       return c.json({ error, code: sbx.state === 'stopping' ? 'in_progress' : 'sandbox_not_paused', state: sbx.state }, 409);
+    }
+    // As /start: a stopped cell of an org switched off Workers stays stopped. The
+    // edge's auto-resume gets 403, one of its REFUSED statuses, so it answers the
+    // preview request at once instead of polling for a start that never comes.
+    if (storageIsHostManaged(sbx.runtime ?? '') && !cellRuntimeEnabled(sbx.orgId)) {
+      return c.json({ error: `runtime '${sbx.runtime}' is not enabled in this environment`, code: 'runtime_not_enabled', state: sbx.state },
+        auth?.role === 'host' ? 403 : 501);
     }
     // Prepaid-credit gate — /resume starts compute exactly like /start. Gated
     // on the SANDBOX's org with no caller-role exemption: the edge proxy's

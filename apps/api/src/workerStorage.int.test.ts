@@ -109,6 +109,37 @@ s3Test('a PUT lands under orgs/<org>/workers/<worker>/ and reads back through th
   expect(h.headers.get('etag')).toBeTruthy();                       // celld treats a write without one as ambiguous
 });
 
+s3Test('an S3 sub-resource (?tagging, ?acl, ?retention, ?policy) never reaches the shared bucket', async () => {
+  // 2026-11-18 review: the method was checked, the query was not, so `PUT k?acl`
+  // could make an object of the platform's bucket public and `?retention` lock
+  // it past deletion. MinIO answers PutObjectTagging with 200, which is what a
+  // forwarded request looks like here.
+  const c = cred('shop');
+  expect((await call(c, 'PUT', '/shop/subres/k', { body: 'v' })).status).toBe(200);
+  const tagging = '<Tagging><TagSet><Tag><Key>a</Key><Value>b</Value></Tag></TagSet></Tagging>';
+  for (const [method, path, body] of [
+    ['PUT', '/shop/subres/k?tagging', tagging],
+    ['PUT', '/shop/subres/k?acl', '<AccessControlPolicy/>'],
+    ['PUT', '/shop/subres/k?retention', '<Retention><Mode>COMPLIANCE</Mode></Retention>'],
+    ['GET', '/shop/subres/k?tagging', undefined],
+    ['GET', '/shop?policy', undefined],
+    ['GET', '/shop?acl', undefined],
+  ] as const) {
+    const r = await call(c, method, path, body === undefined ? {} : { body });
+    expect(r.status, `${method} ${path}`).toBe(403);
+    expect(await r.text(), `${method} ${path}`).toContain('AccessDenied');
+  }
+  // The object-lock headers, on an otherwise ordinary PUT.
+  const locked = await call(c, 'PUT', '/shop/subres/k2', { body: 'v', headers: { 'x-amz-object-lock-mode': 'COMPLIANCE', 'x-amz-object-lock-retain-until-date': '2099-01-01T00:00:00Z' } });
+  expect(locked.status).toBe(501);
+  expect(await makeClient(s3Cfg()!).file(raw('subres/k2')).exists()).toBe(false);
+  // What celld sends still goes through.
+  const g = await call(c, 'GET', '/shop/subres/k?x-id=GetObject&response-content-type=text%2Fplain');
+  expect(g.status).toBe(200);
+  expect(await g.text()).toBe('v');
+  expect((await call(c, 'GET', '/shop?list-type=2&prefix=subres%2F&max-keys=10')).status).toBe(200);
+});
+
 s3Test('a GET ON THE WIRE carries Content-Length — celld refuses an object without one', async () => {
   // Every redeploy of a script failed on dev: celld reads the previous
   // version's manifest back, its S3 client requires Content-Length, and Bun
