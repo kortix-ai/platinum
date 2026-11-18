@@ -69,7 +69,7 @@ export default async function BlogPostPage(props: { params: Promise<{ slug: stri
             <Body components={components} />
           </div>
           <footer className="pt-blog-end">
-            <p>Platinum is the sandbox cloud for AI agents: microVM sandboxes that boot in 400 ms and stop and resume on demand.</p>
+            <p>Platinum is the sandbox cloud for AI agents: microVM sandboxes that boot in under a second and stop and resume on demand.</p>
             <div className="pt-blog-end-ctas">
               <a className="pt-btn-primary" href="/dashboard?ref=blog">Start building</a>
               <a className="pt-btn-secondary" href="/docs">Read the docs</a>
