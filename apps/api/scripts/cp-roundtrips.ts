@@ -156,6 +156,9 @@ process.env.PT_S3_BUCKET ??= 'cprt';
 process.env.PT_S3_ENDPOINT ??= 'http://127.0.0.1:1';
 process.env.PT_S3_ACCESS_KEY ??= 'cprt';
 process.env.PT_S3_SECRET_KEY ??= 'cprt';
+// Throwaway keyring for the secret-bearing fixture only, never a deployed key.
+process.env.PT_SECRETS_ACTIVE_KID ??= 'CPRT';
+process.env.PT_SECRETS_KEY_CPRT ??= '41'.repeat(32);
 const HOST_DC = process.env.CPRT_HOST_DC ?? 'fr-par';
 
 // A stand-in volume gateway for sub_path mounts. A create stats each mount's
@@ -337,6 +340,7 @@ const { hostsRoute } = await import('../src/api/hosts');
 const { sha256Hex } = await import('../src/crypto');
 const { makeOrg, makeCreditAccount, makeSandbox } = await import('../src/test/factories');
 const { newCommitId, newVolumeId } = await import('../src/vol/paths');
+const { sealSecret } = await import('../src/orgSecrets/crypto');
 
 // server.ts, in order: request start, authMiddleware, auditSafetyNet, the write
 // gate (suspension and tombstone together, then the spend caps),
@@ -734,18 +738,36 @@ const WAITED = '?wait_for_state=running&wait_timeout_ms=10000';
 const waitedRunning = (r: Result, cmds: any[]) =>
   r.status === 201 && r.body?.state === 'running' && cmds.length === 1 && cmds[0].status === 'done';
 
+// create_named_secrets exercises the same named/keyed first-create contract
+// with two bound credentials. No observed production share is claimed.
+// Both rules must already carry persisted placeholders when boot is enqueued.
 // Legacy unnamed creates remain controls. Nov 7 traffic is named: VULCAN
 // unkeyed, Kortix keyed AND named (almost always mounted).
-async function createOnce(label: string, t: Tenant, idem = false, named = false, wait = false): Promise<Result> {
+async function createOnce(label: string, t: Tenant, idem = false, named = false, wait = false, secrets = false): Promise<Result> {
   await resetHost();
+  const secretIds: string[] = [];
+  if (secrets) {
+    await pg`UPDATE hosts SET secret_policy_v = 2, metadata = metadata || ${pg.json({ netPolicyV: 2 })}::jsonb WHERE id = ${HOST}`;
+    for (const [i, host] of ['api.cprt.invalid', 'other.cprt.invalid'].entries()) {
+      const id = `sec_${String(++seq).padStart(26, '0')}`;
+      const name = `cprt-secret-${RUN}-${seq}`;
+      const ctx = { purpose: 'org_secret.value' as const, orgId: t.orgId, secretId: id, gen: 1,
+        allow: [host], headers: ['authorization'], onEcho: 'block' as const };
+      const enc = sealSecret(`cprt-throwaway-value-${i}`, ctx);
+      await pg`INSERT INTO org_secrets (id, org_id, name, allow, headers, current_gen, on_echo)
+        VALUES (${id}, ${t.orgId}, ${name}, ${pg.json(ctx.allow)}, ${pg.json(ctx.headers)}, 1, 'block')`;
+      await pg`INSERT INTO org_secret_versions (secret_id, gen, value_enc) VALUES (${id}, 1, ${pg.json(enc)})`;
+      secretIds.push(id);
+    }
+  }
   const key = idem ? `cprt-${label}-${++seq}` : undefined;
   const name = named ? `cprt-named-${RUN}-${++seq}` : undefined;
   const r = await traced(label, () => api.request(`/v1/sandboxes${wait ? WAITED : ''}`, {
     method: 'POST', headers: { ...headers(t), ...(key ? { 'idempotency-key': key } : {}) },
-    body: JSON.stringify({ template: named ? TPL_NAME : TPL, name, cpu: 1, ram_mb: 512, disk_gb: 2 }),
+    body: JSON.stringify({ template: named ? TPL_NAME : TPL, name, cpu: 1, ram_mb: 512, disk_gb: 2, ...(secrets ? { secrets: secretIds } : {}) }),
   }), wait ? (trace) => slowHostCompletesCreate(trace, t.orgId) : undefined);
   const id = r.body?.id;
-  const cmds = id ? await pg`SELECT op, status, host_id FROM host_commands WHERE sandbox_id = ${id}` as any[] : [];
+  const cmds = id ? await pg`SELECT op, status, host_id, payload FROM host_commands WHERE sandbox_id = ${id}` as any[] : [];
   const ran = id ? (wait ? waitedRunning(r, cmds) : await hostCompletes(id)) : false;
   const [row] = id ? await pg`SELECT state FROM sandboxes WHERE id = ${id}` as any[] : [];
   await flushAudit();
@@ -755,6 +777,18 @@ async function createOnce(label: string, t: Tenant, idem = false, named = false,
   if (cmds.length !== 1 || cmds[0].op !== 'sandbox.create' || cmds[0].host_id !== HOST) problems.push(`commands ${JSON.stringify(cmds)}`);
   if (!ran || row?.state !== 'running') problems.push(`after the host's report: ${row?.state}`);
   if (aud.n !== 1) problems.push(`sandbox.create audit rows: ${aud.n}`);
+  if (secrets && id) {
+    const bindings = await pg`SELECT id, secret_id, placeholder, revoked_at FROM sandbox_secret_bindings WHERE sandbox_id = ${id} ORDER BY id`;
+    const rules = cmds[0]?.payload?.egress?.rules;
+    if (bindings.length !== 2 || bindings.some(b => b.revoked_at || !secretIds.includes(b.secret_id))) problems.push('missing live credential bindings');
+    for (const [i, host] of ['api.cprt.invalid', 'other.cprt.invalid'].entries()) {
+      const binding = bindings.find(b => b.secret_id === secretIds[i]);
+      const rule = Array.isArray(rules) ? rules.find((rule: any) => rule.host === host) : null;
+      if (!binding || !/^pt_secret_/.test(binding.placeholder) || rule?.headers?.authorization !== binding.placeholder) problems.push(`boot credential rule missing for ${host}`);
+    }
+    if (cmds[0]?.payload?.egress?.domains?.length !== 0 || cmds[0]?.payload?.egress?.proxy !== true) problems.push('default-open credential egress changed');
+    if (JSON.stringify(r.body).includes('pt_secret_') || JSON.stringify(cmds[0]?.payload).includes('cprt-throwaway-value-')) problems.push('credential or placeholder leaked');
+  }
   if (named && id) await checkNamedCreate(t, id, name!, key, r.body, problems);
   fail(label, problems);
   return r;
@@ -863,10 +897,11 @@ async function stoppedMountedSandbox(t: Tenant): Promise<string> {
 
 const KINDS = ['start', 'get', 'list', 'delete', 'create', 'create_idem', 'create_mounts', 'create_mounts_opt', 'create_mounts_subpath',
   'create_named', 'create_named_idem', 'create_named_idem_mounts', 'start_mounts',
-  'create_wait', 'create_named_wait', 'create_named_idem_mounts_wait'] as const;
+  'create_wait', 'create_named_wait', 'create_named_idem_mounts_wait', 'create_named_secrets'] as const;
 type Kind = typeof KINDS[number];
 const once = (kind: Kind, label: string, t: Tenant, sbx: string) =>
-  kind === 'start_mounts' ? startOnce(label, t, sbx, true)
+  kind === 'create_named_secrets' ? createOnce(label, t, true, true, false, true)
+    : kind === 'start_mounts' ? startOnce(label, t, sbx, true)
     : kind === 'create_wait' ? createOnce(label, t, false, false, true)
     : kind === 'create_named_wait' ? createOnce(label, t, false, true, true)
     : kind === 'create_named_idem_mounts_wait' ? createSubpathMountsOnce(label, t, true, true)
