@@ -103,7 +103,7 @@ const DEFAULT_MAX_DELAYED = 512;
  * The label is for /metrics only; the brake treats both identically, because
  * what makes a refusal an amplifier is its cost, not its cause.
  */
-export type RefusalLane = 'shed' | 'ratelimit';
+type RefusalLane = 'shed' | 'ratelimit';
 const LANES: RefusalLane[] = ['shed', 'ratelimit'];
 
 let delayed = 0;
@@ -123,8 +123,8 @@ function envInt(name: string, dflt: number): number {
 }
 
 /** Base delay in ms; `PT_SHED_DELAY_MS=0` disables the brake entirely. */
-export const shedDelayMs = (): number => envInt('PT_SHED_DELAY_MS', DEFAULT_DELAY_MS);
-export const shedMaxDelayed = (): number => envInt('PT_SHED_MAX_DELAYED', DEFAULT_MAX_DELAYED);
+const shedDelayMs = (): number => envInt('PT_SHED_DELAY_MS', DEFAULT_DELAY_MS);
+const shedMaxDelayed = (): number => envInt('PT_SHED_MAX_DELAYED', DEFAULT_MAX_DELAYED);
 
 /** Window, in whole seconds, over which a Retry-After is spread. */
 const RETRY_AFTER_SPREAD_S = 3;

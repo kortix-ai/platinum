@@ -403,17 +403,42 @@ def launch(rid, spec):
     _write(os.path.join(d, "status.json"), st)
 
 
+# Runs the scheduler has seen finished. A run never leaves done/failed/stopped, so a pass reads only the runs still
+# queued or active. 2026-11-16 (the bench): every 2 s pass built a full record (status, spec, summary of the results)
+# for each of the 300 newest runs, ~260 of them finished, and the PR-benchmark service burned 0.8 of a core idle (no
+# run queued since 11-01) on the 4-vCPU box that drives every lane run.
+_SCHED_FINAL = set()
+
+
+def sched_runs(limit=300):
+    """The newest `limit` runs not known finished, oldest first: {id, state, target, spec}. Finished ones are
+    remembered and never read again."""
+    ds = sorted((d for d in glob.glob(os.path.join(ROOT, "ll-*")) if os.path.isdir(d)), reverse=True)[:limit]
+    out = []
+    for d in reversed(ds):
+        if d in _SCHED_FINAL:         # by path: a run id is unique only within its ROOT
+            continue
+        rid = os.path.basename(d)
+        state = (status_of(rid) or {}).get("state")
+        if state in FINAL:
+            _SCHED_FINAL.add(d)
+            continue
+        spec = _read(os.path.join(ROOT, rid, "spec.json"), {}) or {}
+        out.append({"id": rid, "state": state, "target": spec.get("target"), "spec": spec})
+    return out
+
+
 def schedule_once():
     if READ_ONLY:
         return
     with SCHED_LOCK:
-        runs = list(reversed(list_runs(300)))  # oldest first
+        runs = sched_runs(300)  # oldest first, finished runs left out
         active = {r["target"] for r in runs if r["state"] in ACTIVE}
         coordinators = {}
         for r in runs:
             if r["state"] != "queued":
                 continue
-            spec = _read(os.path.join(ROOT, r["id"], "spec.json"))
+            spec = r["spec"]
             if not spec:
                 continue
             coordinator = spec.get("coordinator_unit")

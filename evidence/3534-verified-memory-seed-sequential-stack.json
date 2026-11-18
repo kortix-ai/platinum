@@ -1,0 +1,107 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "verified-memory-seed-sequential-stack",
+  "pr": 3534,
+  "commit": "68b0bf18dec9910ef74dff083658d43ed7496d23",
+  "claim": "Verified memory seed plus sequential warming reached438.1ms remote restore; interleaved comparison establishes16.1% reduction against advice-only, zero failures. No production result claimed.",
+  "metrics": [
+    {
+      "name": "restore_ms",
+      "unit": "ms",
+      "before": 519.6,
+      "after": 440.1,
+      "n_before": 3,
+      "n_after": 3,
+      "where": "bench",
+      "source": "Official x2 result2026-11-16T21:00:44Z; interleaved base523.8/524.7/523.6 versus425.6/440.1/451.5. Final confirmation438.1ms. Full-population ship gate decides."
+    },
+    {
+      "name": "resume_ms",
+      "unit": "ms",
+      "before": 158,
+      "after": 161.5,
+      "n_before": 6,
+      "n_after": 6,
+      "where": "bench",
+      "source": "x2 interleaved base151/162/161/176/152/167 versus169/162/159/165/159/161. Extension hold passed within noise; not a gain."
+    },
+    {
+      "name": "create_ms",
+      "unit": "ms",
+      "before": 432,
+      "after": 433,
+      "n_before": 12,
+      "n_after": 12,
+      "where": "bench",
+      "source": "Official holds20261116T213308-720e73071497-13216 and20261116T212515-68b0bf18dec9-19224; failures0. Not a gain."
+    },
+    {
+      "name": "resume_cold_load_ms",
+      "unit": "ms",
+      "before": 189,
+      "after": 190,
+      "n_before": 6,
+      "n_after": 6,
+      "where": "bench",
+      "source": "Same official holds213308 and212515; failures0. One pair is a correctness hold, not an established gain."
+    }
+  ],
+  "tests": [
+    {
+      "id": "hosts/host-agent/internal/cas/memory_seed_test.go::TestMemorySeedExactMaterializeAndIdentityMiss",
+      "kind": "unit",
+      "command": ". /workspace/bin/env.sh && cd hosts/host-agent && go test ./internal/cas -run ^TestMemorySeedExactMaterializeAndIdentityMiss$ -count=1",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "On shipping merge3cf03a62, disabling only clone dispatch retaining tests fails seed missed GETs=3. Restoring exact implementation passes."
+    },
+    {
+      "id": "hosts/host-agent full guard and focused seed/warm race",
+      "kind": "unit",
+      "command": ". /workspace/bin/env.sh && cd hosts/host-agent && go vet ./... && go test ./... && go test -race ./internal/cas -run TestMemorySeed -count=1 && go test -race ./cmd/host-agent -run \"TestFullWarm|TestWarmExtent|TestWarmOneSnapshot\" -count=1",
+      "result": "pass",
+      "fails_without_change": false
+    },
+    {
+      "id": "verify/giga/checks_memory_cache_source.py::integrity.memory_cache_source_generations",
+      "kind": "giga",
+      "command": "bench giga-status integrity.memory_cache_source_generations aad5b82dbe21",
+      "result": "pass",
+      "fails_without_change": false
+    }
+  ],
+  "eval": [
+    {
+      "kind": "bench",
+      "commit": "68b0bf18dec9910ef74dff083658d43ed7496d23",
+      "result": "pass",
+      "detail": "x2 KEPT16.1% beyond7.7% paired uncertainty; final restore438.1ms, resume162ms, failures0. Diff205336 to204525 memory materialize148 to20ms, full warm253 to265ms: removal is not shifted warming.",
+      "source": "Climb result21:00:44Z and confirmation21:23:48Z; official runs205336/204525 and separate holds212515/213308."
+    },
+    {
+      "kind": "giga",
+      "commit": "aad5b82dbe21",
+      "result": "pass",
+      "detail": "PASS integrity.memory_cache_source_generations23.3s source_generation_resume_verified1043ms. Dev runs main: proves test only, not combined candidate effect. New shipping-tree request3cf03a62 pending.",
+      "source": "giga run20261116T175903-73bd06; independently verified bench giga-status2026-11-16T21:50Z."
+    },
+    {
+      "kind": "ci",
+      "commit": "3cf03a62e0bd6c69f93c96f048d82aa392bafbab",
+      "result": "pass",
+      "detail": "Full shipping host vet/tests and focused seed/warm race pass. Clone-dispatch-disable regression fails and exact restoration passes. Exact measured commit merged as ancestor; all current-main security changes retained.",
+      "source": "Local guard2026-11-16T21:45-21:51Z; ancestry verified."
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "Production latency and cross-host seed hits",
+      "why": "No production access. Process-local5minute16GiB seed is opportunistic; misses, mismatch and unsupported clone retain existing assembly. Remote restore is a small fraction of starts."
+    }
+  ],
+  "rollback": "Revert the memory-seed and sequential-advice changes. No remote/on-disk identity, formats, flags or migration; original chunk assembly and warming remain fallback.",
+  "links": [
+    "https://github.com/kortix-ai/platinum/pull/3481",
+    "https://github.com/kortix-ai/platinum/pull/3512"
+  ]
+}

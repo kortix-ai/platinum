@@ -5,7 +5,9 @@ package vold
 import (
 	"encoding/binary"
 	"fmt"
+	"math/bits"
 	"os"
+	"sync"
 	"sync/atomic"
 	"syscall"
 	"unsafe"
@@ -20,65 +22,102 @@ const (
 	unitZero    = 2 // the unit reads as zeros (discarded or write-zeroes)
 )
 
-var bitmapMagic = [4]byte{'P', 'T', 'V', 'B'}
+// bitmapMagic marks the dense layout; bitmapMagicLeaves the leaf layout.
+// Both are opened, whichever a file has. These are host-local epoch files,
+// not part of the volume format.
+var (
+	bitmapMagic       = [4]byte{'P', 'T', 'V', 'B'}
+	bitmapMagicLeaves = [4]byte{'P', 'T', 'V', 'L'}
+)
 
 const bitmapHeader = 4096
+
+// A leaf holds the written and zero bits of leafBlocks blocks in one 4 KiB
+// page of the file. Only the leaves of blocks the epoch touched are
+// allocated, so an epoch costs what it wrote, not what the image could hold.
+const (
+	leafBlocks = 64
+	leafUnits  = leafBlocks * unitsPerBlock
+	leafWords  = leafUnits / 64 // per bitset
+	leafBytes  = 2 * leafWords * 8
+	dirFanout  = 512 // leaves per second-level directory page in memory
+)
 
 // epochBitmap is an epoch's dirty set at 4 KiB granularity, kept in a
 // MAP_SHARED mapping of a file so it survives the death of the process (the
 // page cache keeps it) and is persisted with msync at the epoch switch.
 //
-// Every byte of the file is allocated up front (fallocate), never left as a
-// hole. A store into a mapped hole makes the filesystem allocate a block in
-// the page fault, and on a full disk that fault is a SIGBUS: it killed vold,
-// every mount on the host with it, and the dirty bitmap pages that could not
-// be written back took their written bits along, so writes the guest had
-// already fsynced read back as zeros after the restart.
+// No store ever lands in a hole of the mapping. A store into a mapped hole
+// makes the filesystem allocate a block in the page fault, and on a full
+// disk that fault is a SIGBUS: it killed vold, every mount on the host with
+// it, and the dirty bitmap pages that could not be written back took their
+// written bits along, so writes the guest had already fsynced read back as
+// zeros after the restart.
 //
-// Layout: 4 KiB header, one summary byte per 1 MiB block (non-zero once any
-// unit of the block is set), then the written bitset and the zero bitset as
-// little-endian uint64 words, each 4 KiB aligned.
+// Leaf layout (new epochs once createLeaves is on): 4 KiB header, a directory with one bit per leaf
+// (allocated up front, a few KiB), then one 4 KiB page per leaf of 64 blocks
+// at a fixed offset, written bitset then zero bitset. A leaf's page is
+// allocated (fallocate) the first time a unit in it is set, before the bit
+// is stored and so before the write is acknowledged; a full disk fails that
+// write with ENOSPC instead of faulting. Its directory bit is set after the
+// allocation and before any of its unit bits, so a reopen finds every leaf
+// that can hold a set bit by reading the directory alone.
+//
+// Dense layout (what every vold before the leaf layout wrote, and still
+// what new epochs get while createLeaves is off): 4 KiB header, one summary byte per 1 MiB block, then the written and
+// zero bitsets, the whole file allocated at open. Its leaves point into the
+// dense bitsets.
 type epochBitmap struct {
-	f        *os.File
-	mem      []byte
-	nBlocks  int64
-	nUnits   int64
-	summary  []byte
-	written  []uint64
-	zeros    []uint64
-	setUnits atomic.Int64 // units with any state, for dirty-byte reporting
-	// wseq counts writes per 1 MiB block, bumped after each write's bytes
-	// are in the overlay (write-behind only; nil when it is off). In memory:
-	// a restart forgets every write-behind record with it.
-	wseq []uint64
+	f       *os.File
+	mem     []byte
+	nBlocks int64
+	nUnits  int64
+	dense   bool
+	summary []byte   // dense layout only: kept for an older vold reopening it
+	dir     []uint64 // leaf layout: one bit per allocated leaf
+	leafOff int64
+	// zw is how many words past a leaf's first written word its first zero
+	// word is (the leaf's own page, or the dense zero bitset).
+	zw  int64
+	top []atomic.Pointer[leafDir]
+	mu  sync.Mutex // creates directory pages and allocates leaf pages
+	// setUnits counts units with any state, for dirty-byte reporting.
+	setUnits atomic.Int64
+	// wb: the write-behind is on, so blocks keep write sequences (bump).
+	wb bool
 	// addr and size are where mem was mapped, kept after close: a memory
 	// fault is matched against them (Mount.notePanic).
 	addr, size uintptr
 }
 
+// leafDir is the in-memory directory of dirFanout leaves. touched and seq
+// are memory only: touched is rebuilt from the bits at open (a journal
+// replay's touch is redone by the commit that replays it), and a restart
+// forgets every write-behind record with the sequences.
+type leafDir struct {
+	// bits: each leaf's first written word in the mapping, nil until its
+	// page is allocated.
+	bits    [dirFanout]atomic.Pointer[uint64]
+	touched [dirFanout]atomic.Uint64 // one bit per block with any unit set
+	seq     [dirFanout]atomic.Pointer[[leafBlocks]atomic.Uint64]
+}
+
+// createLeaves: new epoch bitmaps get the leaf layout. Off while some host
+// may still run a vold that opens only the dense layout: every daemon must
+// read both before any writes the leaf layout, so a rollback never meets a
+// file it can not open.
+const createLeaves = false
+
+// leafPageOK: the leaf layout allocates its leaves 4 KiB at a time, so it
+// is only used where a page is 4 KiB; elsewhere every epoch stays dense.
+var leafPageOK = os.Getpagesize() == leafBytes
+
 // wbAlloc allocates the write sequences (the write-behind is on).
 var wbAlloc = writeBehindOn()
 
-// bump marks blocks [b0, b1] written, after the bytes landed.
-func (b *epochBitmap) bump(b0, b1 int64) {
-	if b.wseq == nil {
-		return
-	}
-	for blk := b0; blk <= b1 && blk < int64(len(b.wseq)); blk++ {
-		atomic.AddUint64(&b.wseq[blk], 1)
-	}
-}
-
-// wseqOf is block blk's write sequence.
-func (b *epochBitmap) wseqOf(blk int64) uint64 {
-	if b.wseq == nil || blk >= int64(len(b.wseq)) {
-		return 0
-	}
-	return atomic.LoadUint64(&b.wseq[blk])
-}
-
 func align4k(n int64) int64 { return (n + 4095) &^ 4095 }
 
+// bitmapLayout is the dense layout an older vold wrote.
 func bitmapLayout(nBlocks int64) (summaryOff, writtenOff, zeroOff, total int64) {
 	nUnits := nBlocks * unitsPerBlock
 	words := (nUnits + 63) / 64
@@ -89,87 +128,281 @@ func bitmapLayout(nBlocks int64) (summaryOff, writtenOff, zeroOff, total int64) 
 	return
 }
 
-// openBitmap opens or creates the bitmap file for an image of nBlocks.
+// leafLayout is the leaf layout. Only [0, leafOff) is allocated at open.
+func leafLayout(nBlocks int64) (nLeaves, leafOff, total int64) {
+	nLeaves = (nBlocks + leafBlocks - 1) / leafBlocks
+	leafOff = align4k(bitmapHeader + (nLeaves+63)/64*8)
+	total = leafOff + nLeaves*leafBytes
+	return
+}
+
+// openBitmap opens or creates the bitmap file for an image of nBlocks. An
+// existing file keeps the layout it has; a new one gets the leaf layout when
+// createLeaves is on and the host's pages are 4 KiB, else the dense one.
 func openBitmap(path string, nBlocks int64) (*epochBitmap, error) {
+	return openBitmapAs(path, nBlocks, createLeaves && leafPageOK)
+}
+
+// openBitmapAs is openBitmap creating a new file in the leaf layout when
+// leaves is set, else in the dense one.
+func openBitmapAs(path string, nBlocks int64, leaves bool) (*epochBitmap, error) {
 	f, err := os.OpenFile(path, os.O_RDWR|os.O_CREATE, 0o600)
 	if err != nil {
 		return nil, err
 	}
-	sOff, wOff, zOff, total := bitmapLayout(nBlocks)
-	st, err := f.Stat()
+	b, err := openBitmapFile(path, f, nBlocks, leaves)
 	if err != nil {
 		f.Close()
 		return nil, err
-	}
-	fresh := st.Size() == 0
-	if !fresh && st.Size() != total {
-		f.Close()
-		return nil, fmt.Errorf("bitmap %s: size %d, want %d", path, st.Size(), total)
-	}
-	if fresh {
-		if err := f.Truncate(total); err != nil {
-			f.Close()
-			return nil, err
-		}
-	}
-	// Also for a file an older vold left sparse: once every block is
-	// allocated this is a no-op, and when the disk cannot hold it the open
-	// fails here, cleanly, instead of in a page fault later.
-	if err := unix.Fallocate(int(f.Fd()), 0, 0, total); err != nil {
-		f.Close()
-		return nil, fmt.Errorf("bitmap %s: allocate %d bytes: %w", path, total, err)
-	}
-	mem, err := syscall.Mmap(int(f.Fd()), 0, int(total), syscall.PROT_READ|syscall.PROT_WRITE, syscall.MAP_SHARED)
-	if err != nil {
-		f.Close()
-		return nil, err
-	}
-	b := &epochBitmap{f: f, mem: mem, nBlocks: nBlocks, nUnits: nBlocks * unitsPerBlock,
-		addr: uintptr(unsafe.Pointer(&mem[0])), size: uintptr(len(mem))}
-	if wbAlloc {
-		b.wseq = make([]uint64, nBlocks)
-	}
-	if fresh {
-		copy(mem[0:4], bitmapMagic[:])
-		binary.LittleEndian.PutUint64(mem[8:], uint64(nBlocks))
-	} else {
-		if string(mem[0:4]) != string(bitmapMagic[:]) || int64(binary.LittleEndian.Uint64(mem[8:])) != nBlocks {
-			b.close()
-			return nil, fmt.Errorf("bitmap %s: bad header", path)
-		}
-	}
-	words := int((b.nUnits + 63) / 64)
-	b.summary = mem[sOff : sOff+nBlocks]
-	b.written = unsafe.Slice((*uint64)(unsafe.Pointer(&mem[wOff])), words)
-	b.zeros = unsafe.Slice((*uint64)(unsafe.Pointer(&mem[zOff])), words)
-	if !fresh {
-		b.recount()
 	}
 	return b, nil
 }
 
-func (b *epochBitmap) recount() {
-	var n int64
-	for blk := int64(0); blk < b.nBlocks; blk++ {
-		if b.summary[blk] == 0 {
-			continue
+func openBitmapFile(path string, f *os.File, nBlocks int64, leaves bool) (*epochBitmap, error) {
+	st, err := f.Stat()
+	if err != nil {
+		return nil, err
+	}
+	fresh := st.Size() == 0
+	dense := fresh && !(leaves && leafPageOK)
+	if !fresh {
+		var hdr [16]byte
+		if _, err := f.ReadAt(hdr[:], 0); err != nil {
+			return nil, fmt.Errorf("bitmap %s: read header: %w", path, err)
 		}
-		w0 := blk * unitsPerBlock / 64
-		for w := w0; w < w0+unitsPerBlock/64; w++ {
-			n += int64(popcount(atomic.LoadUint64(&b.written[w]) | atomic.LoadUint64(&b.zeros[w])))
+		switch [4]byte(hdr[0:4]) {
+		case bitmapMagic:
+			dense = true
+		case bitmapMagicLeaves:
+			if !leafPageOK {
+				return nil, fmt.Errorf("bitmap %s: leaf layout needs 4 KiB pages, this host has %d", path, os.Getpagesize())
+			}
+		default:
+			return nil, fmt.Errorf("bitmap %s: bad header", path)
+		}
+		if int64(binary.LittleEndian.Uint64(hdr[8:])) != nBlocks {
+			return nil, fmt.Errorf("bitmap %s: bad header", path)
+		}
+	}
+	b := &epochBitmap{f: f, nBlocks: nBlocks, nUnits: nBlocks * unitsPerBlock, dense: dense, wb: wbAlloc}
+	nLeaves := (nBlocks + leafBlocks - 1) / leafBlocks
+	b.top = make([]atomic.Pointer[leafDir], (nLeaves+dirFanout-1)/dirFanout)
+	var total, prealloc int64
+	if dense {
+		_, wOff, zOff, t := bitmapLayout(nBlocks)
+		total, prealloc, b.zw = t, t, (zOff-wOff)/8
+	} else {
+		_, b.leafOff, total = leafLayout(nBlocks)
+		prealloc, b.zw = b.leafOff, leafWords
+	}
+	if !fresh && st.Size() != total {
+		return nil, fmt.Errorf("bitmap %s: size %d, want %d", path, st.Size(), total)
+	}
+	if fresh {
+		if err := f.Truncate(total); err != nil {
+			return nil, err
+		}
+	}
+	// The header and the directory (or, for the dense layout, all of it:
+	// also for a file an older vold left sparse) are allocated now; when the
+	// disk cannot hold them the open fails here, cleanly.
+	if err := unix.Fallocate(int(f.Fd()), 0, 0, prealloc); err != nil {
+		return nil, fmt.Errorf("bitmap %s: allocate %d bytes: %w", path, prealloc, err)
+	}
+	mem, err := syscall.Mmap(int(f.Fd()), 0, int(total), syscall.PROT_READ|syscall.PROT_WRITE, syscall.MAP_SHARED)
+	if err != nil {
+		return nil, err
+	}
+	b.mem, b.addr, b.size = mem, uintptr(unsafe.Pointer(&mem[0])), uintptr(len(mem))
+	if fresh {
+		magic := bitmapMagicLeaves
+		if dense {
+			magic = bitmapMagic
+		}
+		copy(mem[0:4], magic[:])
+		binary.LittleEndian.PutUint64(mem[8:], uint64(nBlocks))
+	}
+	if dense {
+		b.openDense()
+	} else {
+		b.dir = unsafe.Slice((*uint64)(unsafe.Pointer(&mem[bitmapHeader])), (nLeaves+63)/64)
+		if !fresh {
+			b.openLeaves()
+		}
+	}
+	return b, nil
+}
+
+// openLeaves loads the leaves the directory names.
+func (b *epochBitmap) openLeaves() {
+	var n int64
+	for wi, w := range b.dir {
+		for w != 0 {
+			li := int64(wi)*64 + int64(bits.TrailingZeros64(w))
+			w &= w - 1
+			d := b.dirOf(li)
+			d.bits[li%dirFanout].Store(b.leafWord(li))
+			n += b.rebuild(li)
 		}
 	}
 	b.setUnits.Store(n)
 }
 
-func popcount(x uint64) int {
-	n := 0
-	for x != 0 {
-		x &= x - 1
-		n++
+// openDense loads the leaves of a dense file whose summary marks a block.
+func (b *epochBitmap) openDense() {
+	sOff, _, _, _ := bitmapLayout(b.nBlocks)
+	b.summary = b.mem[sOff : sOff+b.nBlocks]
+	var n int64
+	for blk := int64(0); blk < b.nBlocks; blk++ {
+		if b.summary[blk] == 0 {
+			continue
+		}
+		li := blk / leafBlocks
+		d := b.dirOf(li)
+		d.bits[li%dirFanout].Store(b.leafWord(li))
+		d.touched[li%dirFanout].Or(1 << (blk % leafBlocks))
+		for u := blk * unitsPerBlock; u < (blk+1)*unitsPerBlock; u += 64 {
+			wp, zp := b.words(u)
+			n += int64(bits.OnesCount64(atomic.LoadUint64(wp) | atomic.LoadUint64(zp)))
+		}
 	}
+	b.setUnits.Store(n)
+}
+
+// rebuild recomputes leaf li's touched blocks from its bits and returns how
+// many units are set.
+func (b *epochBitmap) rebuild(li int64) int64 {
+	var n int64
+	var touched uint64
+	for blk := int64(0); blk < leafBlocks; blk++ {
+		var any uint64
+		u0 := (li*leafBlocks + blk) * unitsPerBlock
+		for u := u0; u < u0+unitsPerBlock; u += 64 {
+			wp, zp := b.words(u)
+			x := atomic.LoadUint64(wp) | atomic.LoadUint64(zp)
+			n += int64(bits.OnesCount64(x))
+			any |= x
+		}
+		if any != 0 {
+			touched |= 1 << blk
+		}
+	}
+	b.dirOf(li).touched[li%dirFanout].Or(touched)
 	return n
 }
+
+// leafWord is leaf li's first written word in the mapping.
+func (b *epochBitmap) leafWord(li int64) *uint64 {
+	if b.dense {
+		_, wOff, _, _ := bitmapLayout(b.nBlocks)
+		return (*uint64)(unsafe.Pointer(&b.mem[wOff+li*leafWords*8]))
+	}
+	return (*uint64)(unsafe.Pointer(&b.mem[b.leafOff+li*leafBytes]))
+}
+
+// dirOf returns leaf li's directory page, creating it.
+func (b *epochBitmap) dirOf(li int64) *leafDir {
+	t := &b.top[li/dirFanout]
+	if d := t.Load(); d != nil {
+		return d
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	d := t.Load()
+	if d == nil {
+		d = new(leafDir)
+		t.Store(d)
+	}
+	return d
+}
+
+// words returns the written and zero words holding unit u, nil when no unit
+// of its leaf was ever set.
+func (b *epochBitmap) words(u int64) (w, z *uint64) {
+	d := b.top[u/(leafUnits*dirFanout)].Load()
+	if d == nil {
+		return nil, nil
+	}
+	p := d.bits[(u/leafUnits)%dirFanout].Load()
+	if p == nil {
+		return nil, nil
+	}
+	i := (u % leafUnits) / 64
+	return (*uint64)(unsafe.Add(unsafe.Pointer(p), i*8)), (*uint64)(unsafe.Add(unsafe.Pointer(p), (b.zw+i)*8))
+}
+
+// reserve makes sure every leaf of units [u0, u1) has its page allocated, so
+// setting their bits can not fault. It fails (ENOSPC on a full disk) before
+// anything is stored.
+func (b *epochBitmap) reserve(u0, u1 int64) error {
+	if u1 <= u0 {
+		return nil
+	}
+	for li := u0 / leafUnits; li <= (u1-1)/leafUnits; li++ {
+		d := b.dirOf(li)
+		if d.bits[li%dirFanout].Load() != nil {
+			continue
+		}
+		if err := b.allocLeaf(li, d); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (b *epochBitmap) allocLeaf(li int64, d *leafDir) error {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if d.bits[li%dirFanout].Load() != nil {
+		return nil
+	}
+	if !b.dense {
+		// A leaf is exactly one page (leafPageOK), so no store into
+		// another leaf's page can land in this allocation's hole.
+		if err := unix.Fallocate(int(b.f.Fd()), 0, b.leafOff+li*leafBytes, leafBytes); err != nil {
+			return fmt.Errorf("epoch bitmap: allocate leaf %d: %w", li, err)
+		}
+		orWord(&b.dir[li/64], 1<<(li%64))
+	}
+	d.bits[li%dirFanout].Store(b.leafWord(li))
+	return nil
+}
+
+// bump marks blocks [b0, b1] written, after the bytes landed.
+func (b *epochBitmap) bump(b0, b1 int64) {
+	if !b.wb {
+		return
+	}
+	for blk := max(b0, 0); blk <= b1 && blk < b.nBlocks; blk++ {
+		li := blk / leafBlocks
+		sp := &b.dirOf(li).seq[li%dirFanout]
+		s := sp.Load()
+		if s == nil {
+			sp.CompareAndSwap(nil, new([leafBlocks]atomic.Uint64))
+			s = sp.Load()
+		}
+		s[blk%leafBlocks].Add(1)
+	}
+}
+
+// wseqOf is block blk's write sequence.
+func (b *epochBitmap) wseqOf(blk int64) uint64 {
+	if !b.wb || blk < 0 || blk >= b.nBlocks {
+		return 0
+	}
+	li := blk / leafBlocks
+	d := b.top[li/dirFanout].Load()
+	if d == nil {
+		return 0
+	}
+	s := d.seq[li%dirFanout].Load()
+	if s == nil {
+		return 0
+	}
+	return s[blk%leafBlocks].Load()
+}
+
+func popcount(x uint64) int { return bits.OnesCount64(x) }
 
 func orWord(p *uint64, mask uint64) (old uint64) {
 	for {
@@ -191,11 +424,15 @@ func andNotWord(p *uint64, mask uint64) {
 
 // state returns the unit's state.
 func (b *epochBitmap) state(u int64) int {
-	w, m := u/64, uint64(1)<<(u%64)
-	if atomic.LoadUint64(&b.written[w])&m != 0 {
+	wp, zp := b.words(u)
+	if wp == nil {
+		return unitNone
+	}
+	m := uint64(1) << (u % 64)
+	if atomic.LoadUint64(wp)&m != 0 {
 		return unitWritten
 	}
-	if atomic.LoadUint64(&b.zeros[w])&m != 0 {
+	if atomic.LoadUint64(zp)&m != 0 {
 		return unitZero
 	}
 	return unitNone
@@ -203,52 +440,64 @@ func (b *epochBitmap) state(u int64) int {
 
 // blockTouched reports whether any unit of block blk is set.
 func (b *epochBitmap) blockTouched(blk int64) bool {
-	return atomic.LoadUint32((*uint32)(unsafe.Pointer(&b.summary[blk&^3])))>>(8*(blk&3))&0xff != 0
+	li := blk / leafBlocks
+	d := b.top[li/dirFanout].Load()
+	return d != nil && d.touched[li%dirFanout].Load()&(1<<(blk%leafBlocks)) != 0
 }
 
+// touch marks block blk as touched (a journal replay's units). Memory only
+// in the leaf layout; the dense layout keeps its summary byte too.
 func (b *epochBitmap) touch(blk int64) {
-	p := (*uint32)(unsafe.Pointer(&b.summary[blk&^3]))
-	mask := uint32(1) << (8 * (blk & 3))
-	for {
-		old := atomic.LoadUint32(p)
-		if old&mask != 0 || atomic.CompareAndSwapUint32(p, old, old|mask) {
-			return
+	li := blk / leafBlocks
+	t := &b.dirOf(li).touched[li%dirFanout]
+	if bit := uint64(1) << (blk % leafBlocks); t.Load()&bit == 0 {
+		t.Or(bit)
+	}
+	if b.summary != nil {
+		p := (*uint32)(unsafe.Pointer(&b.summary[blk&^3]))
+		mask := uint32(1) << (8 * (blk & 3))
+		for {
+			old := atomic.LoadUint32(p)
+			if old&mask != 0 || atomic.CompareAndSwapUint32(p, old, old|mask) {
+				return
+			}
 		}
 	}
 }
 
 // setWritten marks units [u0, u1) as written. The data must already be in the
 // overlay file: a reissued request after a crash only ever sees a bit that
-// points at bytes that exist.
-func (b *epochBitmap) setWritten(u0, u1 int64) {
-	for u := u0; u < u1; {
-		w := u / 64
-		lo := u % 64
-		hi := min(int64(64), lo+(u1-u))
-		mask := wordMask(lo, hi)
-		b.touch(u / unitsPerBlock)
-		prevZ := atomic.LoadUint64(&b.zeros[w]) & mask
-		old := orWord(&b.written[w], mask)
-		andNotWord(&b.zeros[w], mask)
-		b.setUnits.Add(int64(popcount(mask &^ old &^ prevZ)))
-		u += hi - lo
-	}
+// points at bytes that exist. It fails, setting nothing, only when a leaf's
+// page can not be allocated.
+func (b *epochBitmap) setWritten(u0, u1 int64) error {
+	return b.set(u0, u1, false)
 }
 
 // setZero marks units [u0, u1) as reading zero.
-func (b *epochBitmap) setZero(u0, u1 int64) {
+func (b *epochBitmap) setZero(u0, u1 int64) error {
+	return b.set(u0, u1, true)
+}
+
+func (b *epochBitmap) set(u0, u1 int64, zero bool) error {
+	if err := b.reserve(u0, u1); err != nil {
+		return err
+	}
 	for u := u0; u < u1; {
-		w := u / 64
 		lo := u % 64
 		hi := min(int64(64), lo+(u1-u))
 		mask := wordMask(lo, hi)
 		b.touch(u / unitsPerBlock)
-		prevW := atomic.LoadUint64(&b.written[w]) & mask
-		old := orWord(&b.zeros[w], mask)
-		andNotWord(&b.written[w], mask)
-		b.setUnits.Add(int64(popcount(mask &^ old &^ prevW)))
+		on, off := b.words(u)
+		if zero {
+			on, off = off, on
+		}
+		prev := atomic.LoadUint64(off) & mask
+		old := orWord(on, mask)
+		andNotWord(off, mask)
+		b.setUnits.Add(int64(popcount(mask &^ old &^ prev)))
 		u += hi - lo
 	}
+	return nil
 }
 
 func wordMask(lo, hi int64) uint64 {
@@ -261,9 +510,18 @@ func wordMask(lo, hi int64) uint64 {
 // dirtyBlocks lists the blocks with at least one set unit.
 func (b *epochBitmap) dirtyBlocks() []int64 {
 	var out []int64
-	for blk := int64(0); blk < b.nBlocks; blk++ {
-		if b.summary[blk] != 0 {
-			out = append(out, blk)
+	for ti := range b.top {
+		d := b.top[ti].Load()
+		if d == nil {
+			continue
+		}
+		for i := range d.touched {
+			li := int64(ti)*dirFanout + int64(i)
+			for t := d.touched[i].Load(); t != 0; t &= t - 1 {
+				if blk := li*leafBlocks + int64(bits.TrailingZeros64(t)); blk < b.nBlocks {
+					out = append(out, blk)
+				}
+			}
 		}
 	}
 	return out

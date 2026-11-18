@@ -58,12 +58,12 @@ export const peerElemCost = (n: number) => 2 * n * (n - 1);
 // releaseTapBindings when the sandbox goes away, and re-reconciles every 60s.
 export const PEER_GROUP_CACHE_MS = 10_000;
 
-export interface PeerGroupWire {
+interface PeerGroupWire {
   id: string;          // the fleet: org id, + /workers/<name> for a Worker's cells — opaque to the agent, used only in its logs
   sandboxes: string[];
 }
 
-export interface PeerMemberRow { id: string; orgId: string | null; worker?: string | null }
+interface PeerMemberRow { id: string; orgId: string | null; worker?: string | null }
 
 /**
  * The fleet a cell's celld joins — its bucket root, which is what the host

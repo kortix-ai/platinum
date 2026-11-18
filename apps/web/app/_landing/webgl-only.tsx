@@ -8,7 +8,7 @@
 // not even download three.js, and it catches whatever the children still throw (a lost context, a context
 // limit), showing `fallback` in both cases.
 
-import { Component, useEffect, useState, type ReactNode } from 'react';
+import { Component, useEffect, useRef, useState, type ReactNode } from 'react';
 
 /** Whether `doc` hands out a WebGL context; the probe context is released at once. */
 export function probeWebGL(doc: Pick<Document, 'createElement'>): boolean {
@@ -22,11 +22,15 @@ export function probeWebGL(doc: Pick<Document, 'createElement'>): boolean {
   }
 }
 
-let probed: boolean | undefined;
+// Keyed by the document, which is one per page: a module-level flag outlives the document it probed wherever
+// one module instance serves several documents, as in a test process that mounts each case in a fresh window.
+const probed = new WeakMap<Document, boolean>();
 
 /** probeWebGL(document), once per page. */
 export function canUseWebGL(): boolean {
-  return (probed ??= probeWebGL(document));
+  let ok = probed.get(document);
+  if (ok === undefined) probed.set(document, (ok = probeWebGL(document)));
+  return ok;
 }
 
 class CatchScene extends Component<{ fallback: ReactNode; children: ReactNode }, { failed: boolean }> {
@@ -45,11 +49,34 @@ class CatchScene extends Component<{ fallback: ReactNode; children: ReactNode },
   }
 }
 
+/**
+ * How close the box must come before the scene mounts: one and a half viewports. On a phone the journey pane is
+ * the last thing on the page (6,646 px down at 390x844), and before this the 146 KB three.js chunk, the largest
+ * script on the page, downloaded and built its first scene on load for a reader who might never get there.
+ * On a desktop the pane is on screen from the start, so it mounts on the first observer callback as before.
+ */
+export const NEAR_MARGIN = '150% 0px';
+
 export default function WebGLOnly({ children, fallback = null }: { children: ReactNode; fallback?: ReactNode }) {
-  // null until the first effect: the children are client-only (dynamic, ssr: false) and rendered nothing
-  // on the server and on the first client paint before this existed, so waiting one effect changes nothing.
+  // null until the box is near the viewport: the children are client-only (dynamic, ssr: false) and render
+  // nothing on the server either, and a dynamic import only fetches its chunk once it renders. The wrapper is an
+  // absolute inset-0 box like both scenes it holds, so it only gives the observer something to watch.
+  const box = useRef<HTMLDivElement | null>(null);
   const [ok, setOk] = useState<boolean | null>(null);
-  useEffect(() => setOk(canUseWebGL()), []);
-  if (ok === null) return null;
-  return ok ? <CatchScene fallback={fallback}>{children}</CatchScene> : <>{fallback}</>;
+  useEffect(() => {
+    const el = box.current;
+    if (!el || typeof IntersectionObserver === 'undefined') return setOk(canUseWebGL());
+    const io = new IntersectionObserver((entries) => {
+      if (!entries.some((e) => e.isIntersecting)) return;
+      io.disconnect();
+      setOk(canUseWebGL());
+    }, { rootMargin: NEAR_MARGIN });
+    io.observe(el);
+    return () => io.disconnect();
+  }, []);
+  return (
+    <div ref={box} style={{ position: 'absolute', inset: 0 }}>
+      {ok === null ? null : ok ? <CatchScene fallback={fallback}>{children}</CatchScene> : fallback}
+    </div>
+  );
 }

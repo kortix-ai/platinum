@@ -16,7 +16,7 @@
 // scope-gated; account-level routes (auth, billing, org, admin, audit) require
 // full access ('*'). Enforcement lives in server.ts via scopeAllows()/requiredScope().
 
-export type ScopeAction = 'read' | 'write' | 'use';
+type ScopeAction = 'read' | 'write' | 'use';
 
 // Which scope-action TOKENS satisfy a required action. This is the whole
 // implication lattice and the only place it exists.
@@ -61,7 +61,7 @@ export const SCOPE_RESOURCES = [
   { key: 'secrets',   label: 'Secrets',   blurb: 'Org credentials the proxy injects.', actions: ['read', 'write', 'use'], presetable: false },
 ] as const;
 
-export type ResourceKey = (typeof SCOPE_RESOURCES)[number]['key'];
+type ResourceKey = (typeof SCOPE_RESOURCES)[number]['key'];
 const RESOURCE_KEYS = new Set<string>(SCOPE_RESOURCES.map((r) => r.key));
 const RESOURCE_ACTIONS = new Map<string, readonly string[]>(
   SCOPE_RESOURCES.map((r) => [r.key, r.actions as readonly string[]]),
@@ -188,7 +188,7 @@ export function pathToResource(path: string): ResourceKey | null {
 // `%` (validateGuestMountPath), so a second decoding layer is refused.
 const MOUNT_BY_PATH = /^\/v1\/sandboxes\/[A-Za-z0-9_-]+\/volumes\/(%2[Ff][A-Za-z0-9._~!*'()%-]*)(?:\/(?:commit|pull))?$/;
 
-export function encodedMountPathOk(path: string): boolean {
+function encodedMountPathOk(path: string): boolean {
   const m = MOUNT_BY_PATH.exec(path);
   if (!m) return false;
   let decoded: string;

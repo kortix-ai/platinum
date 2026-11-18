@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, expect, test } from 'bun:test';
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs';
-import { rm } from 'node:fs/promises';
+import { rm, statfs } from 'node:fs/promises';
 import { join } from 'node:path';
 import { MAX_REQUEST_BODY_BYTES, SERVER_IDLE_TIMEOUT_S } from './limits';
 import { _resetBodyBudgetForTests, bodyBudgetStats } from './bodyBudget';
@@ -85,11 +85,20 @@ const clockedDripStream = (clock: VirtualClock, everyMs: number, count: number) 
     },
   }, { highWaterMark: 0 });
 };
-/** Advances `clock` by `stepMs` per event-loop turn until `work` settles; no wall-clock time decides anything. */
+/**
+ * Advances `clock` by `stepMs` per event-loop turn until `work` settles. Only a turn that moves time counts toward
+ * `maxSteps`: while no timer is armed, `work` is in real file I/O (statfs, mkdir, open, write, close, rm) and the
+ * loop waits for it on a real macrotask. It used to count every turn, and 10,000 setImmediate turns are ~20 ms:
+ * a staging deploy (2026-11-15, d0b8e5dae) hit an I/O stall longer than that before the receive timers were
+ * armed, the loop gave up, the clock never moved again, and the test hung to bun's 5 s timeout with its upload
+ * file still open. Out of steps now throws instead of handing back a promise that can never settle.
+ */
 async function advanceUntilSettled<T>(clock: VirtualClock, stepMs: number, work: Promise<T>, maxSteps = 10_000) {
   let settled = false;
   const result = work.then((v) => ({ v }), (e) => ({ e })).finally(() => { settled = true; });
-  for (let i = 0; !settled && i < maxSteps; i++) {
+  for (let steps = 0; !settled;) {
+    if (clock.pending === 0) { await new Promise<void>((r) => setTimeout(r, 1)); continue; }
+    if (++steps > maxSteps) throw new Error(`still unsettled after ${maxSteps} steps of ${stepMs} ms virtual time`);
     await new Promise<void>((r) => setImmediate(r));
     if (clock.pending > 0) clock.advance(stepMs);
   }
@@ -247,7 +256,7 @@ test('the idle receive timeout resets on every chunk, so a slow but steady uploa
   expectNothingHeld();
 });
 
-test('an idle upload times out as idle and is not mistaken for EOF', async () => {
+async function expectIdleTimeout() {
   const clock = virtualClock();
   _setFileUploadSpoolReceiveTimersForTests(clock.timers);
   _setFileUploadSpoolReceiveTimeoutForTests(20, 5_000);
@@ -259,6 +268,14 @@ test('an idle upload times out as idle and is not mistaken for EOF', async () =>
   expect(error?.message).toContain('file upload receive timed out');
   expect(uploadFiles()).toEqual([]);
   expectNothingHeld();
+}
+
+test('an idle upload times out as idle and is not mistaken for EOF', expectIdleTimeout);
+
+test('the idle timeout test holds on a slow disk: real I/O before the timers are armed spends no virtual time', async () => {
+  // A loaded runner's statfs, 60 ms of real time: three times what 10,000 event-loop turns took (advanceUntilSettled).
+  _setFileUploadSpoolFsForTests({ statfs: async (path) => { await new Promise((r) => setTimeout(r, 60)); return statfs(path); } });
+  await expectIdleTimeout();
 });
 
 test('the absolute receive timeout ends a trickle that never goes idle', async () => {

@@ -29,8 +29,16 @@ async function mount() {
   const keys = ['window', 'document', 'navigator', 'IntersectionObserver', 'ResizeObserver', 'IS_REACT_ACT_ENVIRONMENT'];
   const prev = Object.fromEntries(keys.map((k) => [k, globalThis[k]]));
   class Quiet { observe() {} disconnect() {} unobserve() {} }
+  // A browser's IntersectionObserver reports each target's current state once after observe(). The stage is on
+  // screen, so it reports it intersecting; WebGLOnly mounts nothing, not even the render, until it hears that.
+  class OnScreen {
+    constructor(cb) { this.cb = cb; this.live = true; }
+    observe(target) { queueMicrotask(() => { if (this.live) this.cb([{ target, isIntersecting: true }], this); }); }
+    disconnect() { this.live = false; }
+    unobserve() {}
+  }
   window.matchMedia = () => ({ matches: false, addEventListener() {}, removeEventListener() {} });
-  Object.assign(globalThis, { window, document: window.document, navigator: window.navigator, IntersectionObserver: Quiet, ResizeObserver: Quiet, IS_REACT_ACT_ENVIRONMENT: true });
+  Object.assign(globalThis, { window, document: window.document, navigator: window.navigator, IntersectionObserver: OnScreen, ResizeObserver: Quiet, IS_REACT_ACT_ENVIRONMENT: true });
   const errors = [];
   const onError = (e) => errors.push(String(e?.error ?? e));
   window.addEventListener('error', onError);

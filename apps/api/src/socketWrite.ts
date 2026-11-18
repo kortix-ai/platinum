@@ -21,7 +21,7 @@
 // `apps/edge`) — the two forwarders are deliberate twins (see the "Mirror the
 // CP fix" note in `apps/edge/src/server.ts`). Keep their behavior aligned;
 // each gateway's transport suite exercises backpressure and buffer release.
-export interface BackpressuredWriter {
+interface BackpressuredWriter {
   /**
    * Flush as much of the remaining buffer as the socket will take. Returns
    * `true` once the whole buffer is written (further calls are no-ops), `false`

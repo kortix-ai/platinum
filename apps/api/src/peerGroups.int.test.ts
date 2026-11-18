@@ -10,7 +10,7 @@
 // agent then withdraws peer elements it should have kept: guest-to-guest traffic
 // goes back to being dropped, ensembles stop forming, and the only symptom is a
 // durability property quietly ceasing to hold.
-import { test, expect, beforeAll, afterAll } from 'bun:test';
+import { expect, beforeAll, afterAll } from 'bun:test';
 import type postgres from 'postgres';
 import { dbTest, intPg, DB_READY } from './test/integration';
 import { makeTemplate, makeHost, makeOrg, makeSandbox, cleanupOrg } from './test/factories';

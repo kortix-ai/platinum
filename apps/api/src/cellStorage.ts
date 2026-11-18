@@ -94,7 +94,7 @@ export const CELL_MANAGED_ENV_KEYS: ReadonlyArray<string> = [
 // Worker got a value (`CELLD_VAR_X` became `env.X`), and upstream removed it
 // with the reason that silently ignoring it "reads inside a Worker as a missing
 // secret with nothing in the log".
-export const CELLD_REMOVED_ENV_PREFIX = 'CELLD_VAR_';
+const CELLD_REMOVED_ENV_PREFIX = 'CELLD_VAR_';
 export const CELLD_REMOVED_ENV_KEYS: Readonly<Record<string, string>> = {
   CELLD_VARS_FILE: 'set `vars` in the Worker\'s wrangler config',
   CELLD_OUTPUT_GATE: 'remove it; celld always waits for durability proof',

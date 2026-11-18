@@ -33,6 +33,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/kortix-ai/platinum/hosts/host-agent/internal/monoclock"
 	"github.com/kortix-ai/platinum/hosts/host-agent/internal/regionalcache"
 	"github.com/kortix-ai/platinum/hosts/host-agent/internal/s3"
 	"github.com/kortix-ai/platinum/hosts/host-agent/internal/vold"
@@ -65,7 +66,7 @@ var (
 	// policy asks for it the age of their oldest unsaved write (ptxp-v2 P1,
 	// the work RPO).
 	volSaveWire atomic.Pointer[[]volSaveMount]
-	// volSaveAt is when volSaveWire was last refreshed (unix nanoseconds).
+	// volSaveAt is when volSaveWire was last refreshed (a monoclock stamp).
 	volSaveAt atomic.Int64
 )
 
@@ -75,6 +76,13 @@ var (
 // a list left over from before the daemon stopped answering stats could miss
 // a mount opened since.
 const volSaveFresh = time.Minute
+
+// volSaveListFresh reports whether volSaveWire was refreshed within
+// volSaveFresh.
+func volSaveListFresh() bool { return monoclock.Since(volSaveAt.Load()) < volSaveFresh }
+
+// noteVolSaveFresh marks volSaveWire refreshed now.
+func noteVolSaveFresh() { volSaveAt.Store(monoclock.Now()) }
 
 // volSaveMount is one entry of the heartbeat's volSave.
 type volSaveMount struct {
@@ -653,6 +661,7 @@ func startVolSupervisor(ctx context.Context) {
 				continue
 			}
 			c := volClient()
+			volRecheckReplicas(c)
 			if c == nil {
 				if err := volEnsureDaemon(ctx); err != nil {
 					if !errors.Is(err, errVoldRecovering) || time.Since(recoveringLogged) > 30*time.Second {
@@ -760,7 +769,7 @@ func startVolSupervisor(ctx context.Context) {
 			}
 			volUnflushedWire.Store(&unflushed)
 			volSaveWire.Store(&save)
-			volSaveAt.Store(time.Now().UnixNano())
+			noteVolSaveFresh()
 			if tick++; tick%30 == 0 {
 				_ = volPushConfig(ctx) // the host credential can be re-minted
 				// A grant push that failed (the daemon was busy) is repaired
@@ -808,6 +817,18 @@ func volSetClient(c *vold.Client) {
 	}
 	volReplicaOK.Store(c != nil && volProbeReplicas(c))
 	volCapable.Store(c != nil && volCapabilityOK())
+}
+
+// volRecheckReplicas probes a daemon that answered no replicas when its
+// client was set (one adopted while still recovering its mounts) until it
+// does. Until then the host advertises a capability without replicas, and
+// the control plane opens no node replica and takes no cut stream here.
+func volRecheckReplicas(c *vold.Client) {
+	if c == nil || volReplicaOK.Load() || !volProbeReplicas(c) {
+		return
+	}
+	volReplicaOK.Store(true)
+	log.Printf("[host-agent] volumes: the daemon serves node replicas again (vol_v %d)", volAdvertisedV())
 }
 
 // volProbeReplicas reports whether the daemon serves node replicas.
@@ -1319,7 +1340,7 @@ func volBeatFields(body map[string]any) {
 		// not find in it has nothing unsaved here. Only while it is fresh:
 		// one left over from before the daemon stopped answering is a
 		// figure, not the list of what the daemon holds.
-		body["volSaveAll"] = time.Since(time.Unix(0, volSaveAt.Load())) < volSaveFresh
+		body["volSaveAll"] = volSaveListFresh()
 	}
 }
 

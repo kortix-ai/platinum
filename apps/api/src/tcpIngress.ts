@@ -25,7 +25,7 @@ import { signProxyClaim, signTcpClaim } from '../../edge/src/tcpTunnel';
 export type TcpBinding = { sbxId: string; port: number; publicPort: number };
 type Upstream = Awaited<ReturnType<typeof resolveSandboxTcpUpstream>>;
 
-export type TcpIngressDeps = {
+type TcpIngressDeps = {
   listBindings(): Promise<TcpBinding[]>;
   resolve(sbxId: string, port: number, publicPort: number, clientIp: string): Promise<Upstream>;
   /** One connection is one metered request, like one WebSocket. */
@@ -321,4 +321,3 @@ export function refreshTcpIngress(): void {
 }
 
 export function stopTcpIngress(): void { instance?.stop(); }
-export const tcpIngressStats = () => instance?.stats() ?? { listeners: 0, connections: 0 };

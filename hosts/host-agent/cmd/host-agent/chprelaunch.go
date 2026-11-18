@@ -79,8 +79,37 @@ func prelaunchCH(sandboxID string, cpu, ramMb int, args []string, chLog *os.File
 	exe := chExecArgvAs(args, p.id)
 	p.bin = exe[len(exe)-1]
 	gate := chGateArgv(exe)
-	go p.start(func() *exec.Cmd { return scopedCmd(sandboxID, cpu, ramMb, gate) }, chLog)
+	go func() {
+		// nil arguments identifies CREATE; resume has a populated --restore argv
+		// and retains its measured, already-overlapped classic prelaunch.
+		if args == nil {
+			if p.startNativeCreate(gate, cpu, ramMb, chLog) {
+				return
+			}
+		}
+		p.start(func() *exec.Cmd { return scopedCmd(sandboxID, cpu, ramMb, gate) }, chLog)
+	}()
 	return p
+}
+
+// startNativeCreate settles only on success. A failed attempt has no surviving
+// child or pipe; the unchanged scoped launcher owns retries and final errors.
+func (p *chPrelaunch) startNativeCreate(gate []string, cpu, ramMb int, chLog *os.File) bool {
+	r, w, err := os.Pipe()
+	if err != nil {
+		return false
+	}
+	cmd, err := startNativeCreateGate(gate, r, chLog, p.sandboxID, cpu, ramMb, nativeCreateScope)
+	r.Close()
+	if err != nil {
+		w.Close()
+		log.Printf("[host-agent] %s native CREATE scope unavailable, using systemd-run: %v", p.sandboxID, err)
+		return false
+	}
+	p.cmd, p.w = cmd, w
+	log.Printf("[host-agent] %s native CREATE scope admitted pid %d", p.sandboxID, cmd.Process.Pid)
+	close(p.ready)
+	return true
 }
 
 // start launches the gate through build (startScoped's scope relaunches

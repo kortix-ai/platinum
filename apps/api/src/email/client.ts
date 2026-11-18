@@ -75,7 +75,7 @@ export function emailEnabled(): boolean {
 // each configured provider for delivery to actually succeed. EMAIL_FROM_* is
 // the provider-neutral name; MAILTRAP_FROM_* is still read so existing deploys
 // keep their sender with no env change.
-export function emailFrom(): { email: string; name: string } {
+function emailFrom(): { email: string; name: string } {
   return {
     email: process.env.EMAIL_FROM_EMAIL || process.env.MAILTRAP_FROM_EMAIL || 'noreply@platinum.dev',
     name: process.env.EMAIL_FROM_NAME || process.env.MAILTRAP_FROM_NAME || 'Platinum',
@@ -89,7 +89,7 @@ export function appBaseUrl(): string {
   return (configuredPublicAppOrigin() || process.env.APP_BASE_URL || HOSTED_APP_ORIGIN).replace(/\/+$/, '');
 }
 
-export type SendArgs = {
+type SendArgs = {
   to: string;
   subject: string;
   html: string;
@@ -97,7 +97,7 @@ export type SendArgs = {
   category?: string;
 };
 
-export type SendResult = { sent: boolean; skipped?: boolean; status?: number; error?: string; provider?: string };
+type SendResult = { sent: boolean; skipped?: boolean; status?: number; error?: string; provider?: string };
 
 // Send one email. Never throws — returns { sent:false, ... } on any failure so
 // callers can degrade gracefully instead of failing the surrounding request.
