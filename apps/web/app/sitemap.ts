@@ -9,7 +9,7 @@ import { blogSitemapEntries } from '@/lib/blog';
 // Sitemap: landing + marketing pages at full weight, every docs page from the
 // fumadocs source loader beneath. Docs URLs come from the same tree the
 // sidebar renders, so a new doc is in the sitemap the moment it ships. The blog
-// index and its posts follow, once a post is published (none until then).
+// index and its posts follow, dated by each post.
 export default function sitemap(): MetadataRoute.Sitemap {
   const base = SITE_ORIGIN;
   // lastModified: the page's source file's last commit (content/lastmod.json, written from git at build by
