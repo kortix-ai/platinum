@@ -1954,6 +1954,42 @@ func TestOneOrgCannotTakeTheWholeGatewayFromEveryoneElse(t *testing.T) {
 		admitted, cellS3MaxInFlightPerHost, len(greedy), why)
 }
 
+// The per-org cap stops ONE org taking the gateway. Two busy orgs together
+// reached the host ceiling anyway (160 + 96 = 256), and a third org was refused
+// its first request: its replication stalls because two neighbours are busy.
+func TestTwoOrgsCannotTakeTheWholeGatewayFromAThird(t *testing.T) {
+	resetCellS3(t)
+	var releases []func()
+	t.Cleanup(func() {
+		for _, r := range releases {
+			r()
+		}
+	})
+	fill := func(org string, cells ...string) int {
+		n := 0
+		for i := 0; i < cellS3MaxInFlightPerHost*2; i++ {
+			rel, _ := admitCellS3(cells[i%len(cells)], org)
+			if rel == nil {
+				break
+			}
+			releases = append(releases, rel)
+			n++
+		}
+		return n
+	}
+	a := fill("org_busy_a", "sbx_a1", "sbx_a2")
+	b := fill("org_busy_b", "sbx_b1", "sbx_b2")
+	if a < cellS3MaxInFlightPerOrg-1 {
+		t.Fatalf("one busy org alone should still reach its cap: got %d of %d", a, cellS3MaxInFlightPerOrg)
+	}
+	rel, why := admitCellS3("sbx_c", "org_newcomer")
+	if rel == nil {
+		t.Fatalf("two orgs held %d + %d of %d slots and a third org was refused its first request (limit=%q)",
+			a, b, cellS3MaxInFlightPerHost, why)
+	}
+	releases = append(releases, rel)
+}
+
 // celld-boot.sh derives its node id from the GUEST ADDRESS, and says doing so
 // makes fleet-wide uniqueness "automatic". It does not.
 //

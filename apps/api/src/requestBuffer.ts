@@ -16,7 +16,7 @@ type Stream = { policy: RequestPolicy; id: string; acknowledged: number; active:
 /** A stream's cumulative served count, as the crash journal records it. */
 export type RequestJournalEntry = Readonly<RequestPolicy & { id: string; quantity: number }>;
 export type RequestReservation = { served(): void; release(): void };
-export type Settlement = { sandboxId: string; quantity: number };
+type Settlement = { sandboxId: string; quantity: number };
 
 /** Aggregated process memory only. Reservations bound admission BEFORE upstream work.
  * One immutable pending batch per hourly stream; active counts never change it. */

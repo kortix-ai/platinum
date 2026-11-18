@@ -20,13 +20,12 @@ import { volS3, commitDir, putObject } from './s3';
 import { appliedKey, headKey, notifyVol, mountKey } from './events';
 import { markSubCurrent, scheduleDriveSync, scheduleDriveSyncSameTree, scheduleSideCommitsSync } from './driveSync';
 import { ensureGateway, GatewayError } from './gateway';
-import { classifyMergeFailure, planMergeFailure, selectMergeBatch, MERGE_BATCH_MAX, MERGE_MAX_ATTEMPTS } from './mergeQueue';
+import { classifyMergeFailure, planMergeFailure, selectMergeBatch, MERGE_BATCH_MAX } from './mergeQueue';
 import { captureMessage } from '../observability';
 import { commitMetaQueries, VOL_V_INLINE_META, type MetaEntry } from './meta';
 import { durableSeqOnAdvance, hostVolV, mergeWaitUntil, pendingBlockQueries, pendingBlockWaits } from './fastack';
 
-export { MERGE_BATCH_MAX, MERGE_MAX_ATTEMPTS };
-export const OVERWRITTEN_CAP = 1000;
+const OVERWRITTEN_CAP = 1000;
 
 type Tx = any;
 export type CommitRecord = typeof volumeCommits.$inferSelect;
@@ -56,7 +55,7 @@ export async function commitById(id: string, ex: Tx = db): Promise<CommitRecord 
 
 // ── intents ───────────────────────────────────────────────────────────────
 
-export function intentLeaseMs(): number {
+function intentLeaseMs(): number {
   return Math.max(300, cfgNumber(K.VOL_INTENT_LEASE_S) || 7200) * 1000;
 }
 
@@ -133,14 +132,14 @@ export async function finishIntent(intentId: string, state: 'done' | 'released',
 }
 
 /** The statement finishIntent runs, unsent, for a batch. */
-export function finishIntentQuery(ex: Tx, intentId: string, state: 'done' | 'released') {
+function finishIntentQuery(ex: Tx, intentId: string, state: 'done' | 'released') {
   return ex.update(volumeCommitIntents).set({ state, finishedAt: new Date() })
     .where(and(eq(volumeCommitIntents.id, intentId), eq(volumeCommitIntents.state, 'active')));
 }
 
 // ── the head compare-and-set ──────────────────────────────────────────────
 
-export type SubmitArgs = {
+type SubmitArgs = {
   volumeId: string;
   commitId: string;
   baseCommitId: string | null;
@@ -240,23 +239,9 @@ export type SubmitArgs = {
 };
 
 /** SubmitArgs.finish. */
-export type CommitFinish = { ids: string[]; result: Record<string, unknown> };
+type CommitFinish = { ids: string[]; result: Record<string, unknown> };
 type HostCommandRow = typeof hostCommands.$inferSelect;
 
-/**
- * A root volume (some sandbox boots from it: a mount at "/" that has not
- * ended) has exactly one writer: that mount, on the host it is placed on, in
- * its current generation. Anything else is refused, never merged: a host cut
- * off from the control plane while the sandbox was started elsewhere (the
- * start moved the mount to the next generation) would otherwise land its
- * late commits on a head another host booted, file by file. And the writer
- * itself only ever moves the head forward: a root filesystem is not merged.
- * Runs under the volume row lock, which the start's re-point takes too, so a
- * commit is either before the re-point (and the new boot sees it) or fenced.
- */
-export async function assertRootWriter(tx: Tx, vol: { id: string; headCommitId: string | null }, args: Pick<SubmitArgs, 'mountId' | 'hostId' | 'generation' | 'baseCommitId' | 'subPath'>): Promise<void> {
-  checkRootWriter(await rootMountOf(tx, vol.id), vol, args);
-}
 
 /**
  * The one mount allowed to write this volume, if any: the mount a sandbox
@@ -265,12 +250,8 @@ export async function assertRootWriter(tx: Tx, vol: { id: string; headCommitId: 
  * (assertRootWriter). The create and the attach make sure a volume never has
  * both, nor two of either (rootVolume.ts assertSingleWriter).
  */
-export type SoleWriter = { id: string; hostId: string; generation: number; mountPath: string; exclusive: boolean };
+type SoleWriter = { id: string; hostId: string; generation: number; mountPath: string; exclusive: boolean };
 
-async function rootMountOf(tx: Tx, volumeId: string): Promise<SoleWriter | null> {
-  const [root] = await rootMountQuery(tx, volumeId);
-  return root ?? null;
-}
 
 function rootMountQuery(tx: Tx, volumeId: string) {
   return tx.select({ id: volumeMounts.id, hostId: volumeMounts.hostId, generation: volumeMounts.generation, mountPath: volumeMounts.mountPath, exclusive: volumeMounts.exclusive })
@@ -295,6 +276,35 @@ function checkRootWriter(root: SoleWriter | null, vol: { headCommitId: string | 
   if ((args.subPath ?? '') !== '' || args.baseCommitId !== vol.headCommitId) throw fenced('its base is not the head');
 }
 
+/**
+ * A mount that was its volume's single writer (a root disk or an exclusive
+ * mount) and whose row has ended: its sandbox was deleted, or the reaper ended
+ * the row of a deleted sandbox whose host went silent. Its host may still
+ * hold writes (vold keeps a closed mount's overlay until it saves them) and
+ * send them later. rootMountOf no longer sees the row, so such a save used to
+ * be judged like a shared mount's: merged file by file over whatever the head
+ * held by then. It never is now. With no live single writer on the volume, a
+ * save of the row's last generation, from its host, based on the head with
+ * nothing queued, is that writer's own fast-forward and lands. Any other is
+ * kept as a side commit whose merge job is given up as it is recorded
+ * (keptLateSave): never merged, retrievable by its commit id.
+ */
+function endedSoleWriter(row: GivenRow | null): boolean {
+  return !!row && row.unmountedAt != null && (row.mountPath === '/' || row.exclusive === true);
+}
+
+/** Why an ended single writer's save is kept rather than landed (endedSoleWriter); null when it lands. */
+function keptLateSave(row: GivenRow, root: SoleWriter | null, vol: { headCommitId: string | null }, busy: unknown,
+  args: Pick<SubmitArgs, 'hostId' | 'generation' | 'baseCommitId'>, subPath: string): string | null {
+  if (root) return 'another sandbox now holds the volume';
+  if (!args.hostId || args.hostId !== row.hostId || args.generation == null || Number(args.generation) !== Number(row.generation)) {
+    return `generation ${args.generation ?? 'unknown'} on host ${args.hostId ?? 'unknown'} is not the one that last held the mount`;
+  }
+  if (subPath !== '' || args.baseCommitId !== vol.headCommitId) return 'its base is not the head';
+  if (busy) return 'a merge is queued on the volume';
+  return null;
+}
+
 /** Most removed copies one commit's stats may name (the host sends at most 2000). */
 const REMOVED_COPIES_MAX = 4096;
 
@@ -304,7 +314,7 @@ const REMOVED_COPIES_MAX = 4096;
  * the merge, which removes the path from head only while head holds exactly
  * that version. Malformed entries are dropped.
  */
-export function removedCopiesOf(stats: unknown): Array<{ path: string; vid: string }> {
+function removedCopiesOf(stats: unknown): Array<{ path: string; vid: string }> {
   const list = (stats as Record<string, unknown> | null | undefined)?.removed_copies;
   if (!Array.isArray(list)) return [];
   const out: Array<{ path: string; vid: string }> = [];
@@ -317,7 +327,7 @@ export function removedCopiesOf(stats: unknown): Array<{ path: string; vid: stri
   return out;
 }
 
-export type SubmitResult = {
+type SubmitResult = {
   outcome: 'fast' | 'queued' | 'noop'; headCommitId: string; seq?: number; mergeJobId?: string; commitId: string;
   /** The commands of SubmitArgs.finish that are finished with this commit as their answer. */
   commandsFinished?: string[];
@@ -374,6 +384,8 @@ const GIVEN_CHAIN_MAX = 64;
 /** The volume_mounts columns that say what a mount was given. */
 type GivenRow = {
   mountPath: string; generation: number; state: string; mounted: string | null; base: string | null; last: string | null;
+  /** The row as a single writer: endedSoleWriter reads these. */
+  exclusive?: boolean; hostId?: string | null; unmountedAt?: Date | string | null;
   subCurrent: string | null; prevGeneration: number | null; prevMounted: string | null; prevBase: string | null;
   syncedHeadSeq: number | null; driveLogReadSeq: number | null;
   prevSyncedHeadSeq: number | null; prevDriveLogReadSeq: number | null;
@@ -387,6 +399,7 @@ async function givenRowOf(tx: Tx, volumeId: string, mountId: string): Promise<Gi
 function givenRowQuery(tx: Tx, volumeId: string, mountId: string) {
   return tx.select({
     mountPath: volumeMounts.mountPath, generation: volumeMounts.generation, state: volumeMounts.state,
+    exclusive: volumeMounts.exclusive, hostId: volumeMounts.hostId, unmountedAt: volumeMounts.unmountedAt,
     mounted: volumeMounts.mountedCommitId, base: volumeMounts.baseCommitId, last: volumeMounts.lastCommitId,
     subCurrent: volumeMounts.subCurrentCommitId, prevGeneration: volumeMounts.prevGeneration,
     prevMounted: volumeMounts.prevMountedCommitId, prevBase: volumeMounts.prevBaseCommitId,
@@ -423,7 +436,7 @@ function stashDescribes(row: GivenRow, gen: number | null): boolean {
  * that names no generation (a host before generations) is trusted only once
  * a host confirmed the row (not pending).
  */
-export function givenNames(row: GivenRow, generation: number | null | undefined): string[] {
+function givenNames(row: GivenRow, generation: number | null | undefined): string[] {
   const gen = generation == null ? null : Number(generation);
   const trusted = rowDescribes(row, gen);
   // last_commit_id names no generation: it is the mount's newest commit (or,
@@ -442,7 +455,7 @@ export function givenNames(row: GivenRow, generation: number | null | undefined)
  * named base and removed copies are judged against (givenBase,
  * givenRemovedCopies).
  */
-export type Given = {
+type Given = {
   /** Commits it is known to hold: head commits, or its own side commits. */
   names: string[];
   /** Whether its own earlier commit made by `generation` is one it holds. */
@@ -581,7 +594,7 @@ async function newestGiven(tx: Tx, volumeId: string, mountId: string, names: str
  * Not judged: a commit without a mount (the gateway, the files API) and the
  * root disk (assertRootWriter).
  */
-export async function givenBase(tx: Tx, volumeId: string, mountId: string | null | undefined, base: CommitRecord | null,
+async function givenBase(tx: Tx, volumeId: string, mountId: string | null | undefined, base: CommitRecord | null,
   generation: number | null | undefined, given: Given | null): Promise<{ base: CommitRecord | null; clampedFrom?: string }> {
   if (!mountId || !base || !given) return { base };
   // The mount's own commit (an earlier side commit, a fast commit of its
@@ -683,7 +696,7 @@ export async function givenRemovedCopies(tx: Tx, volumeId: string, mountId: stri
  */
 type SoleWriterHint = { orgId: string; sandboxId: string };
 /** Hints remembered at most; past it the oldest go (their next submit takes the long way once). */
-export const SOLE_WRITERS_MAX = 20_000;
+const SOLE_WRITERS_MAX = 20_000;
 const soleWriters = new Map<string, SoleWriterHint>();
 function rememberSoleWriter(mountId: string, h: SoleWriterHint): void {
   soleWriters.delete(mountId);
@@ -741,7 +754,7 @@ function soleWriterGuard(a: SubmitArgs, h: SoleWriterHint): SQL {
     (SELECT index_sha FROM volume_commits WHERE id = ${a.baseCommitId}) AS base_index_sha`;
 }
 
-export type SaveAfter = { dirtyBytes: number; unsavedSince: string | null; seq: number };
+type SaveAfter = { dirtyBytes: number; unsavedSince: string | null; seq: number };
 
 /**
  * A mount row's dirty_seq for a host sample: the generation above the host's
@@ -787,6 +800,8 @@ export async function submitCommit(argsIn: SubmitArgs): Promise<SubmitResult> {
   let finishedIds: string[] = [];
   // Set when the long way found the mount to be its volume's only writer.
   let learned: SoleWriterHint | null = null;
+  // Set when an ended single writer's save was kept, not landed (endedSoleWriter).
+  let kept: KeptLateSave | null = null;
   // The short way: a sole writer's fast-forward is guarded and written in the
   // batch that would only have read for it, and committed with it. One round
   // trip instead of two. A guard that fails wrote nothing (the batch aborts
@@ -843,7 +858,7 @@ export async function submitCommit(argsIn: SubmitArgs): Promise<SubmitResult> {
     }
   }
   const result: SubmitResult = shortWay ?? await pipelinedTransaction(db, async (tx: Tx) => {
-    clamped = null; droppedCopies = 0; queuedUnsettled = false; sameTreeFrom = null; learned = null; // a retried transaction decides again
+    clamped = null; droppedCopies = 0; queuedUnsettled = false; sameTreeFrom = null; learned = null; kept = null; // a retried transaction decides again
     finishedRows = []; finishedIds = [];
     // NO KEY UPDATE, not UPDATE: it still serializes every head mover, but
     // not the FK KEY SHARE each insert of a volume's child row takes. Under
@@ -885,12 +900,16 @@ export async function submitCommit(argsIn: SubmitArgs): Promise<SubmitResult> {
     const root = one(rootP) as SoleWriter | null, base = one(baseP) as CommitRecord | null, busy = one(busyP);
     if (authorize) args = { ...argsIn, ...authorize.decide(auth as any[]), authorize: undefined };
     subPath = args.subPath ?? '';
+    // The committing mount's own row, when it was a single writer that has
+    // ended: its save is never merged (endedSoleWriter).
+    const ended = endedSoleWriter(wantGiven ? one(givenP) as GivenRow | null : null);
+    const own = ended ? one(givenP) as GivenRow : null;
     // A root disk is never merged: its commit only moves the head forward, so
     // foreign-only means nothing for it. A drive-mode root disk reported one
     // (its own folders' times), and the side commit it made fenced every
     // later commit. An exclusive mount's is refused below instead.
     const rootDisk = !!root && root.mountPath === '/' && !!args.mountId && root.id === args.mountId;
-    foreignOnly = args.foreignOnly === true && !rootDisk && !(subPath === '' && removedCopiesOf(args.stats).length > 0);
+    foreignOnly = args.foreignOnly === true && !rootDisk && !ended && !(subPath === '' && removedCopiesOf(args.stats).length > 0);
     foldersOnly = foreignOnly && args.foldersOnly === true;
     // A commit that carries removed copies has a change its image cannot show.
     unchanged = args.unchanged === true && removedCopiesOf(args.stats).length === 0;
@@ -913,13 +932,13 @@ export async function submitCommit(argsIn: SubmitArgs): Promise<SubmitResult> {
       return { outcome: 'queued', headCommitId: vol.headCommitId!, mergeJobId: job?.id, commitId: prior.id };
     }
     if (vol.deletedAt) throw new VolConflict(404, 'volume_not_found', 'volume was deleted');
-    checkRootWriter(root, vol, args);
+    if (!ended) checkRootWriter(root, vol, args);
     // A sole writer's commit only ever moves the head forward: it is never a
     // side commit and never merged. A merge still queued from before the
     // writer was mounted (the create refuses that, so this is a race) would
     // make one, as would a foreign-only commit; the commit is refused and
     // retried (5xx: vold keeps the writes and tries again), never queued.
-    if (root?.exclusive && (busy || (args.foreignOnly === true && !rootDisk))) {
+    if (!ended && root?.exclusive && (busy || (args.foreignOnly === true && !rootDisk))) {
       throw new VolConflict(503, 'merge_pending', 'this volume has one writer and a merge is still queued on it; the commit is retried', { retryable: true, retry_after: 5 });
     }
     if (args.requireActiveIntent && args.intentId) {
@@ -937,7 +956,9 @@ export async function submitCommit(argsIn: SubmitArgs): Promise<SubmitResult> {
     // a replica's commit of another epoch or host is fenced here.
     // A sole writer (root disk, exclusive mount) was fenced above to commit
     // onto the head it holds: like a root disk it has no given set to judge.
-    const given = args.mountId && !root ? await givenOf(tx, vol.id, args.mountId, args.generation, args.hostId, givenRead) : null;
+    // An ended one is judged by endedSoleWriter instead: it is never merged,
+    // so it has no given set either.
+    const given = args.mountId && !root && !ended ? await givenOf(tx, vol.id, args.mountId, args.generation, args.hostId, givenRead) : null;
     // Copies the mount removed before any of its commits indexed them, kept
     // only where the mount could have held that version (givenRemovedCopies).
     let removed = subPath === '' ? removedCopiesOf(args.stats) : [];
@@ -968,7 +989,8 @@ export async function submitCommit(argsIn: SubmitArgs): Promise<SubmitResult> {
     // held it to base == head): a side commit is merged, and a merge reads
     // the side's index. After the noop check: an image identical to its base
     // is a noop with or without one.
-    if (args.indexSha == null && !(root && args.mountId && root.id === args.mountId && subPath === '' && !busy)) {
+    // An ended single writer's save is never merged either (endedSoleWriter).
+    if (args.indexSha == null && !ended && !(root && args.mountId && root.id === args.mountId && subPath === '' && !busy)) {
       throw new VolConflict(409, 'index_required', 'this commit must carry its file index: only a single-writer mount\'s fast-forward may come without one');
     }
     // The base the merge diffs against: never a head commit this mount was
@@ -976,6 +998,7 @@ export async function submitCommit(argsIn: SubmitArgs): Promise<SubmitResult> {
     const judged = await givenBase(tx, vol.id, args.mountId, base, args.generation, given);
     const baseId = judged.clampedFrom ? judged.base!.id : args.baseCommitId;
     if (judged.clampedFrom) clamped = { declared: judged.clampedFrom, used: baseId! };
+    const keptWhy = own ? keptLateSave(own, root, vol, busy, args, subPath) : null;
 
     const now = new Date();
     const meta = args.meta ?? [];
@@ -995,7 +1018,7 @@ export async function submitCommit(argsIn: SubmitArgs): Promise<SubmitResult> {
     const writes: Array<SQL | PromiseLike<unknown>> = [];
     const landed: Array<(rows: any[]) => void> = []; // by write, for each that answers rows
     let out: SubmitResult;
-    if (vol.headCommitId === baseId && !busy && subPath === '' && (!foreignOnly || foldersOnly)) {
+    if (!keptWhy && vol.headCommitId === baseId && !busy && subPath === '' && (!foreignOnly || foldersOnly)) {
       const seq = Number(vol.commitSeq) + 1;
       writes.push(tx.insert(volumeCommits).values({
         ...common, seq, onHead: true, kind: args.headKind ?? 'fast', parentId: vol.headCommitId,
@@ -1029,7 +1052,7 @@ export async function submitCommit(argsIn: SubmitArgs): Promise<SubmitResult> {
       // (what a tag, fork or restore of this commit resolves to,
       // service.ts restorableCommit) would then lack those writes for good.
       // Behind such a job it queues like any side commit, in order.
-      let settled = foreignOnly || unchanged;
+      let settled = !keptWhy && (foreignOnly || unchanged);
       if (settled && args.mountId) {
         const [behind] = await tx.execute(sql`
           SELECT 1 FROM volume_merge_jobs j JOIN volume_commits c ON c.id = j.side_commit_id
@@ -1038,14 +1061,24 @@ export async function submitCommit(argsIn: SubmitArgs): Promise<SubmitResult> {
            LIMIT 1`) as any[];
         if (behind) settled = false;
       }
-      queuedUnsettled = !settled;
+      queuedUnsettled = !settled && !keptWhy;
       writes.push(tx.insert(volumeCommits).values({
         ...common, seq: null, onHead: false, kind: args.sideKind ?? 'side', parentId: null,
       }).returning());
       landed[0] = (r: CommitRecord[]) => { written = r[0] ?? null; };
+      // A kept late save (endedSoleWriter): its job is given up as it is
+      // recorded, as an operator's abandon leaves one. It is never dispatched
+      // or retried, it holds back no later single writer, and the host that
+      // follows it drops it (hostApi.ts supersededJobAnswer, jobGivenUp): the
+      // data is in this side commit, pinned while the job row lives.
+      if (keptWhy) kept = { why: keptWhy, generation: args.generation ?? null, head: vol.headCommitId };
       writes.push(tx.insert(volumeMergeJobs).values({
         id: jobId, volumeId: vol.id, sideCommitId: args.commitId, subPath,
-        ...(settled ? { state: 'done', resultCommitId: vol.headCommitId, finishedAt: now } : {}),
+        ...(keptWhy ? {
+          state: 'failed', supersededAt: now, finishedAt: now,
+          error: `not merged: a save of single-writer mount ${args.mountId} came after the mount ended, and ${keptWhy}; abandoned: `
+            + `kept as side commit ${args.commitId} (restore, fork or tag it to recover it); a single-writer volume is never merged`,
+        } : settled ? { state: 'done', resultCommitId: vol.headCommitId, finishedAt: now } : {}),
       }));
       out = { outcome: 'queued', headCommitId: vol.headCommitId!, mergeJobId: jobId, commitId: args.commitId };
     }
@@ -1097,6 +1130,8 @@ export async function submitCommit(argsIn: SubmitArgs): Promise<SubmitResult> {
   const clampedBase = clamped as { declared: string; used: string } | null;
   if (clampedBase) alertClampedBase(args, clampedBase);
   if (droppedCopies) alertDroppedCopies(args, droppedCopies);
+  const keptLate = kept as KeptLateSave | null;
+  if (keptLate) alertKeptLateSave(args, keptLate);
   notifyVol(headKey(args.volumeId));
   // Only a commit on the head moves it; a queued one is synced to when its
   // merge lands (completeMerge schedules the syncs then).
@@ -1418,10 +1453,10 @@ export function mergeInputsLive(j: SQL): SQL {
 }
 
 /** Most commits one merge job names as its side's own (ownCommitsOf). */
-export const MAX_OWN_COMMITS = 5000;
+const MAX_OWN_COMMITS = 5000;
 
 /** What ownCommitsOf found for one resubmitted side commit. */
-export type OwnCommits = {
+type OwnCommits = {
   /** The side's own commits: its resubmit_of origin first, when not merged. */
   ids: string[];
   /** The origin, when it is in ids: the gateway fails the job without it. */
@@ -1562,6 +1597,24 @@ function alertDroppedCopies(args: Pick<SubmitArgs, 'volumeId' | 'mountId' | 'com
   });
 }
 
+/** Why and where an ended single writer's save was kept (endedSoleWriter). */
+type KeptLateSave = { why: string; generation: number | null; head: string | null };
+
+/**
+ * A save of an ended single writer was kept as a side commit instead of
+ * landing (endedSoleWriter). Nothing is lost and nothing merged, but the
+ * data sits off the head: alert with the commit id, which is how it is
+ * recovered (restore, fork or tag it).
+ */
+function alertKeptLateSave(args: Pick<SubmitArgs, 'volumeId' | 'mountId' | 'commitId' | 'hostId'>, k: KeptLateSave): void {
+  console.error(`[vol] ALERT volume ${args.volumeId}: a save of single-writer mount ${args.mountId} (generation ${k.generation ?? 'unknown'}, `
+    + `host ${args.hostId ?? 'unknown'}) came after the mount ended, and ${k.why}: kept as side commit ${args.commitId}, not merged; the head stays ${k.head}`);
+  captureMessage('volume late save of an ended single writer kept, not merged', 'warning', {
+    alertKey: 'vol_late_save_kept', volumeId: args.volumeId, mountId: args.mountId, commitId: args.commitId,
+    hostId: args.hostId ?? null, generation: k.generation, headCommitId: k.head, why: k.why,
+  });
+}
+
 /**
  * A mount named a base it was never given (givenBase). Its data is safe (the
  * merge diffs against what it was given), but the claim says some part of
@@ -1602,7 +1655,7 @@ function scheduleRedispatch(volumeId: string, at: number): void {
   redispatchTimers.set(volumeId, { at, t });
 }
 
-export type MergeCompleteBody = {
+type MergeCompleteBody = {
   commandId: string; headCommitId: string; commitId: string;
   imageSha: string; indexSha: string; sizeBytes: number; logicalBytes: number; fileCount: number;
   jobs: Array<{ jobId: string; overwritten?: Array<{ path: string; reason: string }>; skipped?: Array<{ path: string; reason: string }>;
@@ -1763,7 +1816,7 @@ export function conflictCopyMetricsLines(): string[] {
 }
 
 /** Put the jobs of a merge command its hand-off did not name back in the FIFO. */
-export function requeueLeftOut(tx: Tx, commandId: string, named: string[]): PromiseLike<unknown> {
+function requeueLeftOut(tx: Tx, commandId: string, named: string[]): PromiseLike<unknown> {
   return tx.update(volumeMergeJobs).set({ state: 'pending', commandId: null, notBefore: null })
     .where(and(eq(volumeMergeJobs.commandId, commandId), eq(volumeMergeJobs.state, 'running'), notInArray(volumeMergeJobs.id, named)));
 }

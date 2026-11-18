@@ -2,7 +2,7 @@ import { and, desc, sql } from 'drizzle-orm';
 import { db } from './db/client';
 import { userAgents } from './db/schema';
 
-export type AdminUserAgentRow = {
+type AdminUserAgentRow = {
   fingerprint: string;
   rawUserAgent: string;
   firstSeen: string;
@@ -19,7 +19,7 @@ export type AdminUserAgentsPage = {
   total_exact: false;
 };
 
-export type AdminUserAgentsParams = {
+type AdminUserAgentsParams = {
   limit: number;
   offset: number;
   q: string;

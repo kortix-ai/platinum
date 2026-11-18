@@ -57,13 +57,13 @@ To detach a job inside one `exec`, give it its own session and drop its output:
 pt sandbox exec $ID 'setsid nohup python3 -m http.server 8000 >/dev/null 2>&1 &'
 ```
 
-Redirect all three streams, or the call waits on the open pipes. To keep the output, send it to a file: `setsid nohup cmd > /tmp/cmd.log 2>&1 < /dev/null &`. Use this form for a server you expose behind a [preview URL](networking.md#use-preview-urls).
+Redirect all three streams. The call does not wait on a detached job's open pipes, and drops anything the job writes to them after it returns. To keep the output, send it to a file: `setsid nohup cmd > /tmp/cmd.log 2>&1 < /dev/null &`. Use this form for a server you expose behind a [preview URL](networking.md#use-preview-urls). A [managed process](processes.md) does the same with less to get right: it outlives the call, keeps its output to read later, and stops by handle.
 
 ## Run code
 
 `POST /v1/sandboxes/:id/run-code` runs a code snippet in one call. `lang` is `python` (default), `node`, `bash`, or `sh`.
 
-The matching interpreter must be installed in the sandbox. A missing interpreter exits `127` with empty output and no error, so check `exit_code`. Combined `stdout` + `stderr` over 16 MiB fails the call, for `exec` and `run-code` alike, with `413 output_too_large` and the limit in `max_bytes`. The command has already run, so sending the call again runs it again. Redirect large output to a file and [download it](filesystem.md).
+The matching interpreter must be installed in the sandbox. A missing interpreter exits `127` with empty `stdout` and the reason in `stderr` and `error`, but the call itself succeeds, so check `exit_code`. Combined `stdout` + `stderr` over 16 MiB fails the call, for `exec` and `run-code` alike, with `413 output_too_large` and the limit in `max_bytes`. The command has already run, so sending the call again runs it again. Redirect large output to a file and [download it](filesystem.md).
 
 ```ts
 const r = await sbx.runCode("print(2+2)", { lang: "python" });

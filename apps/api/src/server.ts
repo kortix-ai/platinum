@@ -7,13 +7,14 @@ import { assertSupportedBunRuntime } from './bunRuntime';
 import { bodyBudgetStats } from './bodyBudget';
 import { proxyAdmissionStats } from './proxyAdmission';
 import { releaseSocketHold, sandboxHoldStats, SANDBOX_HOLD_KINDS, upgradeUnderHold } from './sandboxHolds';
-import { bindServerRequest, responseStreamDiagnostics, suspendServerIdleTimeout } from './responseStream';
+import { bindServerRequest, responseStreamDiagnostics, setServerRequestTimeout, suspendServerIdleTimeout } from './responseStream';
 import { canonicalSandboxRequest } from './sandboxIdPath';
 import { Hono } from 'hono';
 import type { Server } from 'bun';
 import { authBodyLimit } from './auth/bodyLimit';
 import { jsonBodyCap } from './jsonBodyCap';
-import { isPreviewCsrf, isPreviewTerminalHijack } from './auth/previewCsrf';
+import { isAdminCrossSiteRead, isPreviewCsrf, isPreviewTerminalHijack } from './auth/previewCsrf';
+import { PLANTED_SESSION_HEADER, logPlantedSessionCookies, plantedSessionCookies, plantedSessionExpiry, type PlantedSessionCookies } from './auth/plantedSessionCookie';
 import { db, dbControl, sql, preflightDB, sqlControl } from './db/client';
 import { applyWarmCap, seedWarmFromSnapshot, warmSnapshotPath, writeWarmSnapshot, WARM_SNAPSHOT_EVERY_MS } from './db/warmOnOpen';
 import { egressMetricsLines, startEgressReporter } from './db/egressMeter';
@@ -68,7 +69,7 @@ import { tierAdminRoute } from './api/tierAdmin';
 import { PTXP_ADMIN_PATH, ptxpAdminRoute } from './api/ptxpAdmin';
 import { PTXP_LINK_PATH, ptxpAgentLinkCheck, ptxpAgentLinkRoute } from './api/ptxpAgentLink';
 import { paymentsAdminRoute } from './api/paymentsAdmin';
-import { makeAdminGate, adminAllowlistEnabled } from './adminGate';
+import { makeAdminGate, adminAllowlistEnabled, adminIpAllowed, adminIpAllowedFor, adminIpGate } from './adminGate';
 import { providersRoute } from './api/providers';
 import { secretsRoute } from './api/secrets';
 import { inferenceRoute, refreshBoxModels } from './api/inference';
@@ -107,7 +108,7 @@ import { startBillingSampler, startSpendLimitRefresher } from './billing';
 import { usageWindow, compactReadFrom, usageMicros } from './usageSource';
 import { isOverLimit, spendGateDiagnostics, spendSweepStats, SPEND_SWEEP_BUDGET_MS } from './spendLimits';
 import { spendReducingWrite } from './spendGatePolicy';
-import { isOrgTombstoned, invalidateOrgTombstone } from './orgTombstone';
+import { isOrgTombstoned } from './orgTombstone';
 import { getOrgSuspension } from './orgSuspension';
 import { tombstoneAllows, suspensionAllows } from './writeGatePolicy';
 import { isUserOverLimit, userSpendGateDiagnostics } from './userSpendLimits';
@@ -145,7 +146,7 @@ import { apiOnError } from './apiOnError';
 import { handleMcpHttp } from './mcpHttp';
 import { hostAgentCarriesSourceVersion } from './hostInstallArtifact';
 import {
-  matchSandboxHost, matchProxyHost, proxySandboxRequest, sandboxDomainConfigured, sandboxProxyMeteringDiagnostics,
+  matchProxyHost, proxySandboxRequest, sandboxDomainConfigured, sandboxProxyMeteringDiagnostics,
   resolveSandboxWebSocketUpgrade, openSandboxProxyUpstream, forwardSandboxProxyMessage, closeSandboxProxyUpstream,
   touchActivity,
 } from './sandboxProxy';
@@ -195,6 +196,10 @@ const REQLOG_SKIP = /^\/(health|metrics|telemetry\/user-agent)$|^\/internal\/hos
 const internalReq = new InternalReqStats();
 const INTERNAL_REQ_FLUSH_S = 60;
 setInterval(() => { for (const l of internalReq.flush(INTERNAL_REQ_FLUSH_S)) console.log(l); }, INTERNAL_REQ_FLUSH_S * 1000).unref?.();
+// The answer to a request ingress found a planted session cookie on
+// (auth/plantedSessionCookie.ts) expires every copy it could have come from.
+// Outermost, so a refusal from any later middleware carries it too.
+app.use('*', plantedSessionExpiry(() => process.env.PT_COOKIE_DOMAIN || undefined));
 app.use('*', async (c: any, next: any) => {
   const started = performance.now();
   // Request arrival, for the inference hot-path phase timings (api/inference.ts).
@@ -1641,6 +1646,9 @@ const authMiddleware = async (c: any, next: any) => {
   if (isPreviewCsrf(c.req.method, c.req.raw.headers)) {
     return c.json({ error: 'a sandbox preview cannot make changes with your session', code: 'sandbox_origin_forbidden' }, 403);
   }
+  if (isAdminCrossSiteRead(c.req.method, path, c.req.raw.headers)) {
+    return c.json({ error: 'the admin plane answers your session only from the admin panel', code: 'cross_site_forbidden' }, 403);
+  }
   const authHeader = c.req.header('authorization');
   const auth = await authenticateRequest(authHeader, c.req.header('cookie'), c.req.raw);
   if (!auth) {
@@ -1680,6 +1688,9 @@ const authMiddleware = async (c: any, next: any) => {
     console.warn(`[cache-confinement] ${cacheDenial}`);
     return c.json({ error: 'forbidden', code: 'cache_credential_confined' }, 403);
   }
+  // PT_ADMIN_IP_ALLOWLIST holds every admin-role request, not only
+  // /internal/admin/* (adminGate.ts adminIpAllowed); unset, nothing changes.
+  if (auth.role === 'admin' && !adminIpAllowed(c)) return c.text('forbidden', 403);
   c.set('auth', auth);
   await next();
 };
@@ -1768,6 +1779,9 @@ app.use('/api/auth/organization/*', async (c: any, next: any) => {
   }
   return next();
 });
+// better-auth's admin routes (set-role, set-user-password, impersonate-user,
+// ban-user …) check the admin role themselves; the address check is ours.
+app.use('/api/auth/admin/*', adminIpGate());
 app.all('/api/auth/*', async (c: any) => withAuthSlot('session', () => betterAuth.handler(c.req.raw)));
 
 // Remote MCP transport — authenticated with the same scoped bearer API keys as
@@ -2091,7 +2105,7 @@ app.use('/internal/*', async (c: any, next: any) => {
 // to keep host-agent calls from the sandbox hosts working.
 app.use('/internal/admin/*', makeAdminGate({ logHits: true }));
 if (adminAllowlistEnabled()) {
-  console.log('[admin-gate] IP allowlist active for /_admin/* + /internal/admin/* (PT_ADMIN_IP_ALLOWLIST set)');
+  console.log('[admin-gate] IP allowlist active for every admin-role request and /api/auth/admin/* (PT_ADMIN_IP_ALLOWLIST set)');
 } else {
   console.log('[admin-gate] IP allowlist NOT set (PT_ADMIN_IP_ALLOWLIST empty) — relying on role check only');
 }
@@ -2202,6 +2216,10 @@ app.all('/api/e2b/envd/:id/*', (c: any) => {
   return handleEnvdRequest(c.req.raw, shortId, `/api/e2b/envd/${shortId}`);
 });
 app.use('/api/e2b/*', compatTombstoneGate('e2b'));
+// The /v1 JSON cap for the compat planes' JSON routes: they are mounted
+// outside /v1/*, so their c.req.json() parsed up to Bun's 128 MiB request cap.
+// (Their uploads and envd RPC messages are bounded in compat/core/uploadBody.ts.)
+for (const p of ['/api/e2b/*', '/api/daytona/*', '/sandbox/*', '/toolbox/*']) app.use(p, jsonBodyCap());
 app.route('/api/e2b', e2bControlPlane);
 
 app.use('/api/daytona/sandbox',   (c: any, next: any) => cfgBool(K.COMPAT_DAYTONA_ENABLED) ? next() : c.json({ error: 'no such route', code: 'not_found' }, 404));
@@ -3112,10 +3130,13 @@ app.route('/internal/admin', paymentsAdminRoute);
 // on platinum.dev — Vercel, served from apps/web (Next.js). The control plane
 // serves the API + raw artifacts (openapi.json, /docs/*.md, og image) only.
 
-// Root → API manifest. (UI is on platinum.dev / Vercel, not the API host.)
+// Root → API manifest. (UI is on platinum.dev / Vercel, not the API host.) Developers and agents that curl the
+// API host read this first: until 2026-11-16 it claimed a "14 ms warm-start" no page publishes (the 14 ms figures
+// in this codebase are the database round trip; the site says 400 ms) and sent `docs` to the private GitHub repo,
+// a 404 for everyone outside the org. src/apiRootManifest.test.ts.
 app.get('/', (c) => c.json({
   name: 'Platinum',
-  description: 'Hardware-isolated sandboxes for AI agents — microVM per sandbox, 14 ms warm-start.',
+  description: 'Hardware-isolated sandboxes for AI agents — one microVM per sandbox.',
   version: '0.1',
   // This is the per-process manifest used by the CP deployment and host-roll
   // gates. It is deliberately non-secret and avoids treating a branch name or
@@ -3126,7 +3147,7 @@ app.get('/', (c) => c.json({
     automation: '/automation.md',
     metrics: '/metrics', sandboxes: '/v1/sandboxes', dashboard: 'https://platinum.dev/dashboard',
   },
-  docs: 'https://github.com/kortix-ai/platinum',
+  docs: 'https://platinum.dev/docs',
 }));
 
 // OpenAPI 3.1 spec — AUTO-GENERATED (100%, no hand-authoring) from the live Hono
@@ -3494,12 +3515,11 @@ const server = Bun.serve(scopeServe({
   // Default is 10 s — that was killing the panel's audit / billing requests while
   // they waited on a Postgres connection during reconciler churn. 60 s gives the
   // pool room to recover under a hot panel.
-  // Second consumer, added later: this value is also the sandbox preview
-  // proxy's effective upstream deadline. Bun aborts req.signal at
-  // idleTimeout + 1s and sandboxProxy.ts tears the upstream socket down on
-  // that abort. Once a proxied body is open the timer is suspended and
-  // sandboxProxy.ts bounds the body itself (ProxyIdleControl), using this
-  // value for a silent upstream. Retuning this number moves that bound too.
+  // The sandbox preview proxy does not use this value: it holds the timer at
+  // PROXY_RESPONSE_HEAD_TIMEOUT_S while it waits for a response head, then
+  // bounds an open body itself (ProxyIdleControl, PROXY_UPSTREAM_IDLE_MS).
+  // Before 2026-11-16 this was its effective deadline, and a preview whose app
+  // took longer than the host edge's 35 s to answer came back as a 502.
   // Third: fileUploadSpool.ts keeps its receive idle limit below this so a
   // stalled upload gets its 408 before Bun closes the socket, and file
   // downloads suspend it per request (responseStream.ts).
@@ -3522,12 +3542,30 @@ const server = Bun.serve(scopeServe({
       // an absolute URL — so reject junk cleanly instead of erroring.
       return new Response('bad request', { status: 400 });
     }
+    // A session cookie name carried twice means a page on a sibling host (a
+    // sandbox preview) planted one (auth/plantedSessionCookie.ts): the request
+    // is signed out. Stripped from the ORIGINAL request, in place, so the
+    // WebSocket branches below that authenticate `req` itself (srv.upgrade
+    // needs it) see the same cookies as Hono does.
+    let planted: PlantedSessionCookies | null = null;
+    try {
+      planted = plantedSessionCookies(req.headers.get('cookie'));
+      if (planted) {
+        if (planted.stripped) req.headers.set('cookie', planted.stripped);
+        else req.headers.delete('cookie');
+        logPlantedSessionCookies(planted.names, url.pathname, req.headers.get('host') ?? '', req.headers.get('origin'), req.headers.get('referer'));
+      }
+    } catch (e: any) {
+      console.warn(`[auth] planted-cookie check error: ${e?.message ?? e}`);
+    }
     // Stamp the *real* TCP peer IP on the request and strip any client-supplied
     // value of the same header. clientIp() trusts this header inside handlers.
     const peerIP = srv.requestIP(req)?.address ?? '';
     const headers = new Headers(req.headers);
     headers.delete('x-pt-peer-ip');
     if (peerIP) headers.set('x-pt-peer-ip', peerIP);
+    headers.delete(PLANTED_SESSION_HEADER);
+    if (planted) headers.set(PLANTED_SESSION_HEADER, planted.names.join(','));
     let reqWithPeer = new Request(req, { headers });
     // Per-request server controls (srv.timeout) need the original; see responseStream.ts.
     bindServerRequest(reqWithPeer, req);
@@ -3633,7 +3671,7 @@ const server = Bun.serve(scopeServe({
         }
         // Pass the ORIGINAL req.signal: reconstructed Requests lose Bun internals
         // (see the notes above), and the signal is what bounds the upstream forward.
-        return proxySandboxRequest(mappedReq, req.signal, () => suspendServerIdleTimeout(srv, req));
+        return proxySandboxRequest(mappedReq, req.signal, () => suspendServerIdleTimeout(srv, req), (seconds) => setServerRequestTimeout(srv, req, seconds));
       }
     }
 
@@ -3665,7 +3703,7 @@ const server = Bun.serve(scopeServe({
         }
         // Pass the ORIGINAL req.signal: reconstructed Requests lose Bun internals
         // (see the notes above), and the signal is what bounds the upstream forward.
-        return proxySandboxRequest(reqWithPeer, req.signal, () => suspendServerIdleTimeout(srv, req));
+        return proxySandboxRequest(reqWithPeer, req.signal, () => suspendServerIdleTimeout(srv, req), (seconds) => setServerRequestTimeout(srv, req, seconds));
       }
     }
 
@@ -3719,6 +3757,11 @@ const server = Bun.serve(scopeServe({
       // only closed because host keys now carry a literal ['host:*']).
       if (hostConfinementDenial(auth, 'GET', url.pathname)) {
         return new Response('forbidden: host credentials cannot open a terminal', { status: 403 });
+      }
+      // PT_ADMIN_IP_ALLOWLIST: an admin opens any tenant's root shell here, and
+      // this branch never reaches authMiddleware's check (adminGate.ts).
+      if (auth.role === 'admin' && !adminIpAllowedFor(reqWithPeer.headers, url.pathname)) {
+        return new Response('forbidden', { status: 403 });
       }
       // Scope guard — this branch short-circuits BEFORE app.fetch(), so Hono's
       // /v1/* scope middleware never runs for the terminal route. Enforce it

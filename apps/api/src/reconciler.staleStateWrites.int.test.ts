@@ -106,6 +106,26 @@ describe('a reconciler write re-checks the state it read', () => {
     expect(await alloc(lost)).toBe(0);
   });
 
+  dbTest('host loss with a backup: a sandbox that mounts a volume exclusively goes failed-start, never back to the backup', async () => {
+    const lost = await host('lost', '1 hour');
+    const id = await box(lost, 'running');
+    await pg!`UPDATE sandboxes SET backup_s3_key = 'backups/x.tar', last_backup_at = now(), backup_interval_min = 0 WHERE id = ${id}`;
+    const vol = `vol_excl_${id.slice(-12)}`;
+    await pg!`INSERT INTO volumes (id, org_id, name, type, driver, kind, state, size_gb, max_bytes, vol_format, commit_seq)
+              VALUES (${vol}, ${ORG}, ${vol}, 'vol', 'vold', 'volume', 'available', 1, 1073741824, 1, 0)`;
+    await pg!`INSERT INTO volume_mounts (id, volume_id, org_id, sandbox_id, host_id, mount_path, generation, state, exclusive)
+              VALUES (${`vm_${id.slice(-20)}`}, ${vol}, ${ORG}, ${id}, ${lost}, '/workspace', 1, 'mounted', true)`;
+    try {
+      await reconcileLostHostSandboxes(id);
+      expect(await row(id)).toMatchObject({ state: 'failed-start', deleted_at: null });
+      const [{ n }] = await pg!`SELECT count(*)::int AS n FROM host_commands WHERE sandbox_id = ${id} AND op = 'sandbox.restore_from_backup'`;
+      expect(n).toBe(0);
+    } finally {
+      await pg!`DELETE FROM volume_mounts WHERE volume_id = ${vol}`;
+      await pg!`DELETE FROM volumes WHERE id = ${vol}`;
+    }
+  });
+
   dbTest('restore exhausted: a DELETE after the read keeps its tombstone', async () => {
     const h = await host();
     const id = await box(h, 'restoring');

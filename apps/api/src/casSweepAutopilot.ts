@@ -366,7 +366,7 @@ export function newCopyThrottle(ceiling: number): CopyThrottle {
   return { concurrency: Math.max(1, Math.min(COPY_THROTTLE_START, ceiling)), baselineMs: null, epoch: 0 };
 }
 
-export type CopyBatch = {
+type CopyBatch = {
   epoch: number;
   copies: number;
   throttled: number;

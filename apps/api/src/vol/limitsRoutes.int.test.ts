@@ -273,3 +273,40 @@ dbTest('past the in-flight byte cap a write is 429 transfer_limit_exceeded with 
   // Released: the next write is admitted (and reaches the stand-in gateway).
   expect((await put(a, '/docs/small.txt', 10)).status).toBe(503);
 });
+
+// A body with no Content-Length (chunked) is read no further than the bytes its
+// write was admitted at: 1 MiB for an upload block, the single-PUT cap for a
+// PUT. Both used to buffer the WHOLE body (up to Bun's 128 MiB request cap)
+// before refusing, so a block counted as 1 MiB in flight could hold 128 MiB of
+// CP memory. The stand-in client here breaks its stream one chunk past the cap:
+// only a read that stops at the cap can answer 413 (buffering to the end meets
+// the break and fails instead).
+dbTest('a chunked body past the block or single-PUT cap is 413 at the cap, not after the whole body, and its transfer is released', async () => {
+  const a = await app();
+  const chunked = (cap: number, breakPastCap: boolean) => {
+    let sent = 0;
+    return new ReadableStream<Uint8Array>({
+      pull(ctl) {
+        if (breakPastCap && sent > cap) { ctl.error(new Error('client stream broke past the cap')); return; }
+        if (!breakPastCap && sent >= cap) { ctl.close(); return; }
+        const n = Math.min(256 * 1024, breakPastCap ? 256 * 1024 : cap - sent);
+        sent += n;
+        ctl.enqueue(new Uint8Array(n));
+      },
+    });
+  };
+  const send = (url: string, cap: number, breakPastCap = true) => a.request(url, { method: 'PUT', body: chunked(cap, breakPastCap), duplex: 'half' } as any);
+  writes = 0;
+  const b = await send(`/v1/volumes/${volId}/files/upload/vu_x/blocks/${sha('f')}`, MiB);
+  expect(b.status).toBe(413);
+  expect(await json(b)).toMatchObject({ code: 'payload_too_large', limit: 'file_bytes', max: MiB, max_bytes: MiB });
+  const p = await send(`/v1/volumes/${volId}/files/content?path=${encodeURIComponent('/docs/chunked.bin')}`, 64 * MiB);
+  expect(p.status).toBe(413);
+  expect(await json(p)).toMatchObject({ code: 'payload_too_large', limit: 'file_bytes', max: 64 * MiB, max_bytes: 64 * MiB });
+  expect(writes).toBe(0);
+  const v = await json(await a.request(`/v1/volumes/${volId}`));
+  expect(v.transfer).toMatchObject({ inflight_bytes: 0, inflight_requests: 0 });
+  // Within the cap a chunked PUT still reaches the (stand-in) gateway.
+  expect((await send(`/v1/volumes/${volId}/files/content?path=${encodeURIComponent('/docs/chunked.bin')}`, 1000, false)).status).toBe(503);
+  expect(writes).toBe(1);
+});

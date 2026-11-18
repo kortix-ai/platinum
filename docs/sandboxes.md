@@ -179,8 +179,8 @@ const kids = await client.sandboxes.children(parent.id);
 ```
 
 ```python
-child = client.sandboxes.create(template="pt-base", parent_id=parent["id"])
-kids = client.sandboxes.children(parent["id"])
+child = client.sandboxes.create(template="pt-base", parent_id=parent.id)
+kids = client.sandboxes.children(parent.id)
 ```
 
 ```bash
@@ -206,7 +206,7 @@ const roots = await client.sandboxes.list({ rootsOnly: true });
 ```
 
 ```python
-children = client.sandboxes.list(parent_id=parent["id"])["rows"]
+children = client.sandboxes.list(parent_id=parent.id)["rows"]
 roots = client.sandboxes.list(roots_only=True)["rows"]
 ```
 
@@ -478,7 +478,7 @@ When a sandbox cannot be resized live, `/resize` answers `409 sandbox_not_resiza
  "hint":{"action":"stop_then_resize","applies_at":"restart","steps":["POST /v1/sandboxes/sbx_01K…/stop","POST /v1/sandboxes/sbx_01K…/resize"]}}
 ```
 
-This happens when the sandbox's host does not support live resize yet, when the sandbox booted before it did, when the size is beyond what the sandbox booted with room for, or when its image has an in-VM agent older than live resize. A cold-booted resize gives the sandbox new room to grow live. For a sandbox whose root disk is a volume, `applies_at` is `next_start`: the stopped resize only records the size, and the next start boots at it.
+This happens when the sandbox booted before its host supported live resize, when the size is beyond what the sandbox booted with room for, or when its image has an in-VM agent older than live resize. A host without live resize answers the same code with only `error` and `state`: `a running sandbox can only grow disk_gb; stop it to change cpu or ram_mb`. A cold-booted resize gives the sandbox new room to grow live. For a sandbox whose root disk is a volume, `applies_at` is `next_start`: the stopped resize only records the size, and the next start boots at it.
 
 A `202` with `applies_at: "pending"` means the host has not finished yet. Read the sandbox for its size.
 

@@ -5083,6 +5083,17 @@ export const billingSettlementClaims = pgTable('billing_settlement_claims', {
 // billing sampler's rotation cursor). app_config is a global table and a
 // read-only copy outside the home region, so per-region state cannot live
 // there.
+// The ext4 features a volume writer's image carries that the host does not
+// handle (vol/ext4Features.ts): one row per writer (a mount or a node replica)
+// whose image carries any, kept current by its host's reports; none, no row.
+export const volumeExt4Features = pgTable('volume_ext4_features', {
+  volumeId:  text('volume_id').notNull(),
+  mountId:   text('mount_id').notNull(),
+  hostId:    text('host_id').notNull(),
+  features:  text('features').array().notNull(),
+  updatedAt: timestamp('updated_at', { withTimezone: true }).defaultNow().notNull(),
+}, (t) => ({ pk: primaryKey({ columns: [t.volumeId, t.mountId] }) }));
+
 export const regionState = pgTable('region_state', {
   key:       text('key').primaryKey(),
   value:     jsonb('value').notNull(),

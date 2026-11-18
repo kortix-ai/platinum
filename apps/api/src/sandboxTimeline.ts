@@ -14,7 +14,7 @@ import { db } from './db/client';
 
 export const SANDBOX_EVENTS_MAX = 200;
 
-export interface SandboxEventRow {
+interface SandboxEventRow {
   id: string;
   ts: Date | string;
   host_id: string;
@@ -90,7 +90,7 @@ const WARN_MESSAGES: Record<string, string> = {
   resized_live: 'A live CPU or memory change failed; the sandbox kept its previous size.',
 };
 
-export interface PublicSandboxEvent {
+interface PublicSandboxEvent {
   id: string;
   time: string;
   type: string;

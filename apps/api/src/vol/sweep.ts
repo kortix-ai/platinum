@@ -49,6 +49,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { CHUNK_REC } from './format';
 import type { ObjKind } from './s3';
+import { sameLastModified } from '../lastModified';
 import { captureMessage } from '../observability';
 
 export class SweepAbort extends Error {}
@@ -134,6 +135,12 @@ export interface SweepIO {
    * org's sweep aborted on it every night after.
    */
   unreadable?(key: string): Promise<boolean>;
+  /**
+   * True when a copy failed only for now (throttled, a 5xx, a timeout, the network) after its own retries.
+   * The candidate is left where it is for the next pass. 9SXKPT 2026-11-15 05:26: one recipe's CopyObject
+   * answered 408 RequestTimeout four times and the org's whole pass aborted, nothing deleted.
+   */
+  transient?(e: unknown): boolean;
   del(key: string): Promise<void>;
   loadProgress(): Promise<SweepProgress | null>;
   saveProgress(p: SweepProgress): Promise<void>;
@@ -173,9 +180,9 @@ export type SweepProgress = {
   /** A sample of the objects the measured heads reach, for the census's at-head split (HeadObjs). */
   headObjs?: { level: number; keys: string[] };
 };
-export type SweepCounters = { live: number; listed: number; quarantined: number; skippedRelive: number; trashDeleted: number; trashRestored: number; deletedMissing: number; unreadable?: number };
+type SweepCounters = { live: number; listed: number; quarantined: number; skippedRelive: number; trashDeleted: number; trashRestored: number; deletedMissing: number; unreadable?: number; copyDeferred?: number };
 
-export type SweepOpts = {
+type SweepOpts = {
   now: number;
   trashMs: number;
   dryRun?: boolean;
@@ -258,7 +265,7 @@ export type HeadDedup = {
  * (packs, recipes, blocks only; the rest is history, maps and index pages are
  * not split), estimated from a sha sample (HeadObjs); a count of objects is exact.
  */
-export type KindCensus = { objects: number; billed: number; held: number; unreferenced: number; atHead?: number };
+type KindCensus = { objects: number; billed: number; held: number; unreferenced: number; atHead?: number };
 export type Census = {
   kinds: Partial<Record<ObjKind, KindCensus>>;
   /** Sum of the volumes' bill: equals the sum of `billed` over kinds. */
@@ -315,8 +322,8 @@ export type SweepOutcome = SweepCounters & {
 };
 export type DryRunCandidates = { objects: number; bytes: number; kinds: Partial<Record<ObjKind, { objects: number; bytes: number }>> };
 
-export const DEFAULT_SHARDS = 256;
-export const DEFAULT_SHARDS_PER_PASS = 16;
+const DEFAULT_SHARDS = 256;
+const DEFAULT_SHARDS_PER_PASS = 16;
 /**
  * A run's saved progress is resumed until its clock is this old, and a run
  * older than this starts over: its finished shards' bill and its clock are
@@ -352,7 +359,7 @@ export async function eachLimit<T>(items: T[], limit: number, fn: (x: T) => Prom
   if (failed !== null) throw failed;
 }
 
-export function shardPrefixes(n: number): string[] {
+function shardPrefixes(n: number): string[] {
   const width = n === 1 ? 0 : n === 16 ? 1 : n === 256 ? 2 : -1;
   if (width < 0) throw new Error(`sweep shards must be 1, 16 or 256, not ${n}`);
   if (!width) return [''];
@@ -761,7 +768,7 @@ const CHUNK = REC * 32_768;
  * live one's owner, and nothing live is ever reclaimed for it. 20-byte records
  * in place of 36: the pass spill and the live set's keys are 44% smaller.
  */
-export const LIVE_KEY = 16;
+const LIVE_KEY = 16;
 const LIVE_HEX = LIVE_KEY * 2;
 
 const SPILL_PREFIX = 'pt-vol-sweep-';
@@ -777,7 +784,7 @@ let spillSeq = 0;
  * (Spill.open). Prod 2026-11-06: an org's sweep stopped at the floor on /tmp,
  * 2.5 GiB free, for 35 h; it took no other disk into account.
  */
-export function spillCandidates(env: NodeJS.ProcessEnv = process.env): string[] {
+function spillCandidates(env: NodeJS.ProcessEnv = process.env): string[] {
   const state = (env.STATE_DIRECTORY ?? '').split(':').map((d) => d.trim()).filter(Boolean);
   return [...new Set([...(state.length ? state : ['/var/lib/platinum']), tmpdir()])];
 }
@@ -837,10 +844,10 @@ export async function reapDeadSpills(base: string, self: number = process.pid, b
 // a floor above the upload spool's own (1 GiB), the way any aborted sweep stops:
 // nothing deleted in this pass, and the spill removed by the sweep's finally.
 const envSpillFloor = Number(process.env.PT_VOL_SWEEP_SPILL_MIN_FREE_BYTES);
-export const SPILL_MIN_FREE_BYTES = Number.isSafeInteger(envSpillFloor) && envSpillFloor > 0 ? envSpillFloor : 4 * 2 ** 30;
+const SPILL_MIN_FREE_BYTES = Number.isSafeInteger(envSpillFloor) && envSpillFloor > 0 ? envSpillFloor : 4 * 2 ** 30;
 const SPILL_FLOOR_CHECK_BYTES = 64 * 2 ** 20;
 
-export type SpillDiskOpts = {
+type SpillDiskOpts = {
   minFreeBytes?: number;
   /** Bytes spilled between two reads of the free space. */
   checkBytes?: number;
@@ -1273,6 +1280,8 @@ async function resolvePacks(
 const zero = (): SweepCounters => ({ live: 0, listed: 0, quarantined: 0, skippedRelive: 0, trashDeleted: 0, trashRestored: 0, deletedMissing: 0 });
 /** Lost-bytes candidates one run leaves in place before it treats them as a store failure and aborts. */
 export const UNREADABLE_MAX = 25;
+/** Candidate copies that failed only for now, left for the next pass, before one run treats it as a store failure. */
+export const COPY_DEFER_MAX = 25;
 
 /** One org's sweep, shard by shard. Throws on abort; what finished before it is kept in progress. */
 export async function sweepSharded(io: SweepIO, opts: SweepOpts): Promise<SweepOutcome> {
@@ -1774,14 +1783,24 @@ export async function sweepSharded(io: SweepIO, opts: SweepOpts): Promise<SweepO
             // whose bytes the store lost is left where it is and counted: one such object used to abort the
             // org's whole pass, every night, its bill unrefreshed and nothing reclaimed. Any other copy
             // failure still aborts, and so do more than UNREADABLE_MAX of these (that is the store, not one object).
-            if (!io.unreadable || !(await io.unreadable(c.key).catch(() => false))) throw e;
+            if (!io.unreadable || !(await io.unreadable(c.key).catch(() => false))) {
+              // A copy that failed only for now leaves the candidate in place for the next pass, the same
+              // way: it is unreferenced, and nothing is deleted without its copy. More than COPY_DEFER_MAX
+              // in one run is the store, not one object, and aborts.
+              if (!io.transient?.(e)) throw e;
+              counters.copyDeferred = (counters.copyDeferred ?? 0) + 1;
+              console.warn(`[vol-gc] sweep ${label}: ${c.key} not moved to trash this pass (copy failed for now: ${(e as Error)?.message ?? e}); left for the next`);
+              if (counters.copyDeferred > COPY_DEFER_MAX) throw new Error(`${counters.copyDeferred} candidate copies failed for now in one run: the object store, not one object`);
+              return;
+            }
             counters.unreadable = (counters.unreadable ?? 0) + 1;
             console.warn(`[vol-gc] sweep ${label}: ${c.key} is listed but its bytes do not come back (copy: ${(e as Error)?.message ?? e}); left in place`);
             if (counters.unreadable > UNREADABLE_MAX) throw new Error(`${counters.unreadable} candidates listed but unreadable in one run: the object store, not one object`);
             return;
           }
           const st = await io.stat(c.key);
-          if (st && st.mtimeMs !== c.mtimeMs) {
+          // Compared at whole seconds: a store may list milliseconds and answer HEAD in seconds.
+          if (st && !sameLastModified(st.mtimeMs, c.mtimeMs)) {
             // Claimed by a deduping writer since it was listed: withdraw the copy.
             await io.del(tk);
             counters.skippedRelive++;

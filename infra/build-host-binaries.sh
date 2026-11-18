@@ -27,6 +27,23 @@ trap 'rm -rf "$BUILD_OUT"' EXIT
 # existing default unless they explicitly select a network.
 network=()
 if [ -n "${PT_BUILD_DOCKER_NETWORK:-}" ]; then network=(--network "$PT_BUILD_DOCKER_NETWORK"); fi
+# Pull each image before running it, three tries. A cold runner pulls both, and
+# one transient registry error failed a whole staging deploy (deploy-cp
+# 43703880553, 2026-11-15: "docker: failed to copy: local error: tls: bad record
+# MAC" pulling golang). `docker run` does not retry its own pull.
+pull() {
+  local i
+  for i in 1 2 3; do
+    docker pull -q "$@" >/dev/null && return 0
+    echo "docker pull $* failed (try $i of 3)" >&2
+    [ "$i" = 3 ] || sleep $((i * 10))
+  done
+  return 1
+}
+GO_IMAGE=mirror.gcr.io/library/golang:1.26.10 # go.mod toolchains match it (infra/test/go-toolchain-pin.test.sh)
+VOLFS_IMAGE=mirror.gcr.io/library/debian:trixie-slim
+pull "$GO_IMAGE"
+pull --platform linux/amd64 "$VOLFS_IMAGE"
 docker run --rm \
   "${network[@]}" \
   -v "$REPO_ROOT":/src -w /src \
@@ -34,7 +51,7 @@ docker run --rm \
   -e GOCACHE=/tmp/gocache -e GOPATH=/tmp/go \
   -e VERSION="$VERSION" \
   -e CGO_ENABLED=0 -e GOOS=linux -e GOARCH=amd64 \
-  mirror.gcr.io/library/golang:1.26.10 bash -euo pipefail -c '
+  "$GO_IMAGE" bash -euo pipefail -c '
     git config --global --add safe.directory /src || true
     cd hosts/host-agent && go build -buildvcs=false -ldflags="-s -w -X main.agentVersion=${VERSION}" -o /out/host-agent ./cmd/host-agent
     cd /src/hosts/host-agent && go build -buildvcs=false -ldflags="-s -w -X main.agentVersion=${VERSION}" -o /out/cache-agent ./cmd/cache-agent
@@ -49,7 +66,7 @@ docker run --rm --platform linux/amd64 \
   "${network[@]}" \
   -v "$REPO_ROOT/hosts/host-agent/cmd/pt-volfs":/src:ro \
   -v "$BUILD_OUT":/out \
-  mirror.gcr.io/library/debian:trixie-slim sh -ec '
+  "$VOLFS_IMAGE" sh -ec '
     apt-get update -qq >/dev/null
     apt-get install -y -qq --no-install-recommends gcc make libc6-dev libext2fs-dev >/dev/null
     cp /src/main.c /src/Makefile /tmp/ && cd /tmp && make -s OUT=/out/pt-volfs

@@ -65,6 +65,13 @@ mock.module('./db/client', () => ({
   db: { execute: () => Promise.resolve([]) },
 }));
 
+// App hosts route only while the apps feature is on (lookupAppRoute).
+const realConfig = await import('./config');
+mock.module('./config', () => ({
+  ...realConfig,
+  cfgBool: (key: string) => (key === realConfig.K.APPS_ENABLED ? true : realConfig.cfgBool(key)),
+  appsEnabled: () => true,
+}));
 const { proxySandboxRequest, resolveSandboxWebSocketUpgrade } = await import('./sandboxProxy');
 
 const SANDBOX_HOST = `8080-${SHORT}.eu-west.sbx-dev.platinum.dev`;
