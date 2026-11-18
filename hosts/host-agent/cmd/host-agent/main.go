@@ -88,8 +88,7 @@ var (
 	// The control plane recorded alongside the persisted key, and whether it
 	// disagrees with CONTROL_PLANE_URL. Set once at boot; see
 	// hostKeyControlPlaneFile.
-	hostKeyMintedBy            string
-	hostKeyControlPlaneChanged bool
+	hostKeyMintedBy string
 	// host→CP credential OVERRIDE. When PT_HOST_KEY is set it pins the outbound
 	// bearer (operator escape hatch). When EMPTY (the default) the bearer tracks
 	// adminToken via bearerToken() — and adminToken becomes the per-host pt_live_…
@@ -909,13 +908,13 @@ func main() {
 				EncodedChunkCache: regionalCacheClient,
 			})
 			// Throttle the warmer when the host is genuinely busy serving
-			// real spawns. The heartbeat already polls readCPUUsedPct(); use
+			// real spawns. The heartbeat already polls readCPUUsedAndStealPct(); use
 			// the most recent sample. Above 70% real-CPU we pause warming
 			// — the warmer's 5 s outer tick will re-check.
 			// Throttle callback reads the atomic snapshot the heartbeat
-			// publishes — NOT readCPUUsedPct() — because the warmer fires
+			// publishes — NOT readCPUUsedAndStealPct() — because the warmer fires
 			// many times per second during a fetch loop, and every call to
-			// readCPUUsedPct mutates the prev-counters shared with the
+			// readCPUUsedAndStealPct mutates the prev-counters shared with the
 			// heartbeat. Pre-fix that caused cpu_used_pct to oscillate
 			// 99→5→99 in the dashboard. Now the heartbeat owns the sample
 			// and broadcasts; the warmer just reads. 70% threshold unchanged.
@@ -998,7 +997,6 @@ func main() {
 		persistedHostKeyAtBoot = true
 		hostKeyMintedBy = loadHostKeyControlPlane()
 		if hostKeyBelongsToAnotherControlPlane(hostKeyMintedBy, cpURL) {
-			hostKeyControlPlaneChanged = true
 			// LOUD, once, at boot — before the first 403 that would otherwise be
 			// the only symptom. A silent brick is the defect; a re-home that is
 			// simply not authorized must still say what it tried and what to do.
@@ -7613,11 +7611,6 @@ func envOr(k, def string) string {
 	return def
 }
 
-func openLog(dir, name string) *os.File {
-	f, _ := os.OpenFile(filepath.Join(dir, name), os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0644)
-	return f
-}
-
 // Open one log file and return a single *os.File the caller can use for BOTH
 // stdout and stderr. The caller owns the parent descriptor: after cmd.Start
 // has duplicated it into the child, the parent copy should be closed
@@ -8162,7 +8155,7 @@ func publishSandboxFailed(sandboxID, errMsg string) {
 	_ = postJSON(fmt.Sprintf("/internal/hosts/%s/commands/complete", hostID), body, nil)
 }
 
-// readCPUUsedPct returns the host's (user+system+irq+softirq+steal, guests
+// readCPUUsedAndStealPct returns the host's (user+system+irq+softirq+steal, guests
 // counted once, niced background work and iowait counted as free; see
 // parseCPUStatLine) CPU% over the interval since the previous call, plus load1. Used by the
 // heartbeat so the CP can alert on actual saturation rather than just
@@ -8193,7 +8186,7 @@ func primeCPUStat() {
 // Why one owner: the function computes a per-call delta on /proc/stat
 // cumulative counters. Multiple callers racing on the same prev state
 // produced random sub-second windows ("CPU 99% on host A, then 5% next
-// reading"), because each readCPUUsedPct call clobbers prev so the next
+// reading"), because each readCPUUsedAndStealPct call clobbers prev so the next
 // caller's delta covers an unpredictable interval. Symptom: dashboard
 // shows cpu_real bouncing between high and low values on the same host
 // even when load is steady. Industry-standard fix: one canonical sampler
@@ -8225,14 +8218,6 @@ func readCPUUsedAndStealPct() (used float64, steal float64, loadAvg float64, ok 
 		fmt.Sscanf(string(b), "%f", &loadAvg)
 	}
 	return used, steal, loadAvg, true
-}
-
-// readCPUUsedPct preserves the old single-return shape for legacy callers.
-// Same single-owner constraint applies — DON'T call from goroutines other
-// than heartbeatLoop. For throttle-style polling use latestCPUUsedPct().
-func readCPUUsedPct() (pct float64, loadAvg float64, ok bool) {
-	pct, _, loadAvg, ok = readCPUUsedAndStealPct()
-	return
 }
 
 // readIOPressure returns /proc/pressure/io's "some avg10" — the share of the

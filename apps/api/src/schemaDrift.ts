@@ -66,5 +66,3 @@ export async function unappliedMigrations(): Promise<{ count: number; worst: str
   return { count, worst };
 }
 
-/** Tests only. */
-export function __resetSchemaDriftCacheForTests(): void { cache = null; }

@@ -37,7 +37,7 @@ import { isUniqueViolation, pgConstraintName } from '../db/pgErrors';
 import { canonicalJson, sha256hex, idemKeyInvalid, IDEM_KEY_MIN, IDEM_KEY_MAX } from '../idempotency';
 import { deleteTailOptions, deleteTerminalTail } from '../billingDeleteTail';
 import { createAuditTail, deleteAuditTail, audit as writeAudit, auditRaw, ctxActor, type AuditRow } from '../audit';
-import { desc, inArray, isNull, ne, or, getTableColumns, is } from 'drizzle-orm';
+import { desc, inArray, isNull, ne, or, is } from 'drizzle-orm';
 import { PgDatabase } from 'drizzle-orm/pg-core';
 import { mintHmacToken, previewTokenSecret } from '../hmac';
 import { previewTokenSignedFor } from '../../../edge/src/previewToken';
@@ -166,7 +166,7 @@ import { settleBootImages, hostMeetsVol, privateMountRefusal, mayWriteVolumes, m
 // needs the same three-valued proof, and importing a 5k-line route module to
 // reach one S3 helper drags the whole sandbox tree into that module's tests.
 import { proveBackupObject } from '../s3';
-import { eq, and, sql as sqlExpr, type SQL } from 'drizzle-orm';
+import { eq, and, sql as sqlExpr } from 'drizzle-orm';
 import { orgScope, isCrossOrgActor, waitForCommand, UNARCHIVE_INLINE_WAIT_MS } from './_helpers';
 import {
   sandboxSecretsRoute, parseAttachSpecs, resolveAttachSet, sandboxSecretsState,
@@ -449,11 +449,11 @@ export function childRegion(sbx: { hostId: string | null; region: string | null 
  * an object, '{}' for anything else. For a row whose column is NULL (the
  * backfill skipped archived rows); only the names come back, not the values.
  */
-export const ENV_VAR_KEYS_DERIVED = sqlExpr<string[]>`CASE WHEN jsonb_typeof(${sandboxes.envVars}) = 'object'
+const ENV_VAR_KEYS_DERIVED = sqlExpr<string[]>`CASE WHEN jsonb_typeof(${sandboxes.envVars}) = 'object'
   THEN COALESCE((SELECT array_agg(k ORDER BY k) FROM jsonb_object_keys(${sandboxes.envVars}) AS k), '{}'::text[])
   ELSE '{}'::text[] END`.mapWith(sandboxes.envVarKeys);
 /** env_vars when it is neither an object nor JSON null (no writer stores one), else NULL. */
-export const ENV_VARS_IF_NOT_OBJECT = sqlExpr<unknown>`CASE WHEN jsonb_typeof(${sandboxes.envVars}) IN ('object', 'null') THEN NULL ELSE ${sandboxes.envVars} END`
+const ENV_VARS_IF_NOT_OBJECT = sqlExpr<unknown>`CASE WHEN jsonb_typeof(${sandboxes.envVars}) IN ('object', 'null') THEN NULL ELSE ${sandboxes.envVars} END`
   .mapWith(sandboxes.envVars);
 
 // EVERY single-sandbox response goes through here (GET /:id, its tombstone and
@@ -1806,7 +1806,7 @@ export async function startWhenRestored(
  * command; reconcileStuckTransitions reverts it once no fetch_snap is open, and
  * the caller's retry relocates again over a warm chunk cache.
  */
-export async function startWhenRelocated(
+async function startWhenRelocated(
   id: string,
   o: {
     fetchCmdId: string; origHostId: string; targetHostId: string; claim: StartClaim;
@@ -2580,7 +2580,7 @@ const RESUME_SNAPSHOT_RETRY_AFTER_S = 10;
 // `paused` is not a stored state: /pause is an alias for /stop and settles as
 // `stopped`. Waiting for `paused` therefore means waiting for `stopped` —
 // otherwise a `wait_for_state=paused` caller holds until the timeout.
-export function normalizeWaitTarget(target: string | undefined): string | undefined {
+function normalizeWaitTarget(target: string | undefined): string | undefined {
   return target === 'paused' ? 'stopped' : target;
 }
 
@@ -2865,7 +2865,7 @@ async function loadSbxLite(c: any) {
  * unrecoverable. Where both exist they agree — for all 179, the error_message
  * frozen at delete time equals the column's value today, 0 disagreeing.
  */
-export function isRecoverableTombstone(sbx: any): boolean {
+function isRecoverableTombstone(sbx: any): boolean {
   return !!sbx?.deletedAt
     && !!sbx.backupS3Key
     && String(sbx.errorMessage ?? '').trim() !== '';
@@ -2898,7 +2898,7 @@ const CACHE_TTL_MS = 1000;
 // below would otherwise come back for a full TTL.
 const sbxFence = newLoadFence<string>();
 /** GET /v1/sandboxes at or past this logs [list-slow] with its parameters. */
-export const LIST_SLOW_MS = 5_000;
+const LIST_SLOW_MS = 5_000;
 
 // A sandbox's env, cached per id and VERSION. env_version is bumped by the
 // sandboxes_env_derived trigger on every env change, and the version a caller
@@ -2918,9 +2918,9 @@ export const LIST_SLOW_MS = 5_000;
 const envCache = new Map<string, { version: number; env: Record<string, string>; hash: string | null; expires: number }>();
 const ENV_CACHE_TTL_MS = 5 * 60_000;
 /** sha256 of env_vars as Postgres renders it (jsonb's text form is canonical), computed in the database. */
-export const ENV_VARS_HASH = sqlExpr<string | null>`encode(sha256(convert_to(${sandboxes.envVars}::text, 'UTF8')), 'hex')`;
+const ENV_VARS_HASH = sqlExpr<string | null>`encode(sha256(convert_to(${sandboxes.envVars}::text, 'UTF8')), 'hex')`;
 /** The env read: version, hash, and env_vars unless its hash is `known` (then NULL). */
-export function sandboxEnvReadQuery(id: string, known: { hash: string | null } | undefined) {
+function sandboxEnvReadQuery(id: string, known: { hash: string | null } | undefined) {
   return db.select({
     envVersion: sandboxes.envVersion,
     hash: ENV_VARS_HASH,
@@ -3008,7 +3008,7 @@ export function invalidateSbx(id: string): void {
 //
 // c.req.path is the string Hono itself matched against, so the gate and the
 // router can no longer disagree about which route this is.
-export function gatePathOf(c: any): string {
+function gatePathOf(c: any): string {
   const id = c.req.param('id');
   const full: string = c.req.path;
   const i = id ? full.indexOf('/' + id) : -1;
@@ -3257,8 +3257,8 @@ const spawnBurst    = () => envInt('PT_SPAWN_BURST', 20);
 // a week (2026-10-17), inside the burst. Per-sandbox (not per-org) so fan-out
 // isn't penalised; admin-exempt. Since process I/O left the org mutation budget
 // (writeLimit.ts) this is the limiter that actually answers a per-sandbox flood.
-export const sbxRpcRatePerS = () => envFloat('PT_SBX_RPC_RATE', 50);
-export const sbxRpcBurst = () => envInt('PT_SBX_RPC_BURST', 100);
+const sbxRpcRatePerS = () => envFloat('PT_SBX_RPC_RATE', 50);
+const sbxRpcBurst = () => envInt('PT_SBX_RPC_BURST', 100);
 export function execFlood(id: string, auth: AuthCtx): boolean {
   if (auth.role === 'admin') return false;
   const rate = sbxRpcRatePerS();
@@ -3415,7 +3415,6 @@ function assertAttachSetPlaceable(
 
 // Freshness of the S3 refs for the current stop. Defined next to the other
 // resume-ref predicates in migration.ts; re-exported for existing importers.
-export { snapRefsFreshForCurrentStop };
 
 // PUT /:id/files and PUT /:id/files/atomic — one upload path, two routes.
 //

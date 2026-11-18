@@ -68,7 +68,6 @@ import { maybeEvaluateOrg } from './tierUpgrade';
 import { deliverTopupPaused, type TopupPauseCause } from './billingNotify';
 
 import { moveAttempt, attemptStateList, type AttemptState } from './topupAttemptState';
-export type { AttemptState } from './topupAttemptState';
 
 /** Stripe's floor for a USD charge. Below this the API rejects with amount_too_small. */
 const STRIPE_MIN_CENTS = 50;
@@ -122,8 +121,8 @@ const TRANSIENT_DECLINES = new Set([
  * Transient wins over everything else: card_declined is the envelope Stripe uses
  * for both kinds, and only decline_code tells them apart.
  */
-export type DeclineClass = 'authentication' | 'transient' | 'missing' | 'hard' | 'invalid' | 'other';
-export function classifyDecline(code: string, declineCode: string, type = ''): DeclineClass {
+type DeclineClass = 'authentication' | 'transient' | 'missing' | 'hard' | 'invalid' | 'other';
+function classifyDecline(code: string, declineCode: string, type = ''): DeclineClass {
   if (code === 'authentication_required' || declineCode === 'authentication_required') return 'authentication';
   if (TRANSIENT_DECLINES.has(code) || TRANSIENT_DECLINES.has(declineCode)) return 'transient';
   if (code === 'resource_missing' || declineCode === 'resource_missing') return 'missing';
@@ -1196,7 +1195,7 @@ export async function reconcileTopupFailed(pi: any, eventId: string): Promise<vo
  * Never lifts a HOLD (admin:/dispute:), even one that lands while this runs:
  * clearAutoTopupSuspension() refuses it in SQL.
  */
-export type RecoverResult =
+type RecoverResult =
   | { cleared: true; canceled: number }
   | { cleared: false; canceled: number; reason: 'hold' | 'stripe_unresolved' };
 

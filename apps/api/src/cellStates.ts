@@ -43,7 +43,7 @@ export async function ingestCellStates(hostId: string, cells: z.infer<typeof Cel
 }
 
 /** Older than this, a running cell's report is stale: the host reads every 30 s. */
-export const CELL_STATE_STALE_S = 120;
+const CELL_STATE_STALE_S = 120;
 
 type Cell = {
   id: string; orgId: string; orgName: string | null; worker: string | null; state: string; hostId: string | null;
@@ -111,7 +111,7 @@ export async function workerDetail(orgId: string, worker: string) {
   return { worker: summarizeWorker(cells), cells, versions, events };
 }
 
-export function summarizeWorker(cells: Cell[]) {
+function summarizeWorker(cells: Cell[]) {
   const running = cells.filter((c) => c.state === 'running');
   const read = running.filter((c) => c.ok && c.celld);
   const n = (c: Cell, k: string) => Number(c.celld?.[k] ?? 0);

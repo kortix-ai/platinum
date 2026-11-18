@@ -160,7 +160,7 @@ export function initObservability(opts: { release: string }): void {
 }
 
 /** Non-PII context attached to a captured error. */
-export interface CaptureContext {
+interface CaptureContext {
   orgId?: string;
   apiKeyId?: string | null;
   method?: string;

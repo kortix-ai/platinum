@@ -84,7 +84,7 @@ const FLOATING_TAGS = new Set(['latest', 'lts', 'stable', 'main', 'master', 'edg
 // one org deleting a template every minute or two (prod 2026-10-14) put the
 // whole fleet's live-set request on the database at once, every time, until
 // those requests hit the statement timeout together.
-export const TEMPLATE_DELETE_GC_COOLDOWN_MIN = 30;
+const TEMPLATE_DELETE_GC_COOLDOWN_MIN = 30;
 
 // Fully-qualify a Docker image ref to its registry, Docker-CLI style. podman on
 // our hosts has no unqualified-search-registries fallback, so a bare `oven/bun`
@@ -522,7 +522,7 @@ const CreateBody = z.object({
 // Shape callers pass when they want a template materialized from a spec.
 // Mirror of /from-spec body, plus an internal `name` override (auto-derived
 // from the spec hash for inline-image flows so identical specs dedupe).
-export interface ImageSpec {
+interface ImageSpec {
   base_image: string;
   steps?: unknown[];
   entrypoint?: string | null;

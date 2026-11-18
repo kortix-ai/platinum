@@ -47,8 +47,8 @@ import { enforceShareFallback, shareColumns, type ShareColumns, type ShareFallba
 type Tx = any;
 export type ReplicaRow = typeof volumeNodeReplicas.$inferSelect;
 
-export const REPLICA_OPEN_OP = 'volume.replica.open';
-export const REPLICA_CLOSE_OP = 'volume.replica.close';
+const REPLICA_OPEN_OP = 'volume.replica.open';
+const REPLICA_CLOSE_OP = 'volume.replica.close';
 export const SHARE_ATTACH_OP = 'volume.share.attach';
 export const SHARE_DETACH_OP = 'volume.share.detach';
 export const NODE_SHARE_OPS = new Set([REPLICA_OPEN_OP, REPLICA_CLOSE_OP, SHARE_ATTACH_OP, SHARE_DETACH_OP]);
@@ -69,12 +69,6 @@ async function wake(hostId: string | null | undefined): Promise<void> {
   wakeHost(hostId);
 }
 
-/** The live replica of a volume (any host), if any. */
-export async function liveReplica(volumeId: string, ex: Tx = db): Promise<ReplicaRow | null> {
-  const [r] = await ex.select().from(volumeNodeReplicas)
-    .where(and(eq(volumeNodeReplicas.volumeId, volumeId), isNull(volumeNodeReplicas.closedAt))).limit(1);
-  return r ?? null;
-}
 
 export async function replicaById(id: string, ex: Tx = db): Promise<ReplicaRow | null> {
   const [r] = await ex.select().from(volumeNodeReplicas).where(eq(volumeNodeReplicas.id, id)).limit(1);
@@ -82,7 +76,7 @@ export async function replicaById(id: string, ex: Tx = db): Promise<ReplicaRow |
 }
 
 /** volume.replica.open's payload: the replica at the volume's head, with the commit policy of a whole-volume writer. */
-export async function replicaOpenPayload(r: ReplicaRow, ex: Tx = db): Promise<Record<string, unknown> | null> {
+async function replicaOpenPayload(r: ReplicaRow, ex: Tx = db): Promise<Record<string, unknown> | null> {
   const [vol] = await ex.select().from(volumes).where(eq(volumes.id, r.volumeId)).limit(1);
   if (!vol?.headCommitId) return null;
   const head = await commitById(vol.headCommitId, ex);
@@ -102,7 +96,7 @@ export async function replicaOpenPayload(r: ReplicaRow, ex: Tx = db): Promise<Re
   };
 }
 
-export type Placement = { replica: ReplicaRow } | { reason: 'replica_elsewhere' | 'replica_closing' | 'replica_host_full' };
+type Placement = { replica: ReplicaRow } | { reason: 'replica_elsewhere' | 'replica_closing' | 'replica_host_full' };
 
 /** Live node attachments a replica serves. */
 async function replicaAttachments(tx: Tx, r: ReplicaRow): Promise<number> {
@@ -219,7 +213,7 @@ export type VolShareMount = {
   optional?: boolean;
 };
 
-export function volShareMount(row: typeof volumeMounts.$inferSelect): VolShareMount {
+function volShareMount(row: typeof volumeMounts.$inferSelect): VolShareMount {
   return {
     share: 'node', mountId: row.id, attachmentId: row.id, replicaId: row.replicaId!, volumeId: row.volumeId, orgId: row.orgId,
     mountPath: row.mountPath, subPath: row.subPath, readOnly: row.readOnly, generation: row.generation,

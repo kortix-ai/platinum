@@ -432,16 +432,16 @@ export async function hostReleaseIntent(hostId: string, intentId: string): Promi
  * is logged and the file taken as present (the commit is not worse off than
  * before the check).
  */
-export const COMMIT_CHECK_AFTER_DAYS = 6;
+const COMMIT_CHECK_AFTER_DAYS = 6;
 /** Whether missingCommitFiles looks in storage for this submit at all. */
-export function commitFilesCheckDue(b: z.infer<typeof CommitBody>, inline: boolean): boolean {
+function commitFilesCheckDue(b: z.infer<typeof CommitBody>, inline: boolean): boolean {
   if (!volS3() || inline || b.unchanged) return false;
   let mintedMs = NaN;
   try { mintedMs = decodeTime(b.commitId.slice(3)); } catch { /* not a ULID: checked */ }
   return !(Date.now() - mintedMs < COMMIT_CHECK_AFTER_DAYS * 86_400_000);
 }
 
-export async function missingCommitFiles(b: z.infer<typeof CommitBody>, noIndex: boolean, inline: boolean, subPath: string): Promise<string[]> {
+async function missingCommitFiles(b: z.infer<typeof CommitBody>, noIndex: boolean, inline: boolean, subPath: string): Promise<string[]> {
   if (!commitFilesCheckDue(b, inline)) return [];
   const s3 = volS3()!;
   const [[vol], landed, base, sub] = await Promise.all([
@@ -714,7 +714,7 @@ export const VOL_SAVE_MAX = 10_000;
  * run about ten minutes), and short against a volume whose every new writer
  * the row refuses.
  */
-export const GHOST_UNFLUSHED_GRACE_MS = 10 * 60_000;
+const GHOST_UNFLUSHED_GRACE_MS = 10 * 60_000;
 
 /**
  * When this process first saw each unflushed row missing from its host's
@@ -903,7 +903,7 @@ export async function hostBlocksFlushed(hostId: string, raw: unknown): Promise<H
   } catch (e) { return fail(e); }
 }
 
-export type MetaReply = { status: number; body: Record<string, unknown> } | { status: 200; bytes: Uint8Array };
+type MetaReply = { status: number; body: Record<string, unknown> } | { status: 200; bytes: Uint8Array };
 
 /**
  * GET /vol/meta/:kind/:sha?volumeId=: a metadata body still held in Postgres,
@@ -1206,7 +1206,7 @@ export async function hostReportMount(hostId: string, mountId: string, raw: unkn
   } catch (e) { return fail(e); }
 }
 
-export type CarriedMountReport = z.infer<typeof ReportBody> & { mountId: string };
+type CarriedMountReport = z.infer<typeof ReportBody> & { mountId: string };
 
 /**
  * The mounted reports a boot's completion carries (result.volMounted): a host
@@ -1337,9 +1337,9 @@ const DIES_WITH_AGENT = ['volume.gateway.merge', 'volume.sync', 'volume.logapply
  * whose agent dies on every detach from looping. Past it the mount goes back
  * to mounted with the detach's error (gc.ts settleStuckMountCommands).
  */
-export const DETACH_RESUMES_MAX = 3;
+const DETACH_RESUMES_MAX = 3;
 /** The host's code for a detach that could not reach its volume daemon and changed nothing (vol_attach.go). */
-export const DETACH_DAEMON_UNAVAILABLE = 'volume_unavailable';
+const DETACH_DAEMON_UNAVAILABLE = 'volume_unavailable';
 
 /**
  * The rows a detach's done completion ends (with the fence that the row still
@@ -1351,7 +1351,7 @@ export const DETACH_DAEMON_UNAVAILABLE = 'volume_unavailable';
 const DETACH_ENDS_FROM: readonly MountState[] = ['unmounting', 'parked', 'unflushed', 'lost'];
 /** How long a detach the daemon could not take waits before it is sent again. Overridable for tests only. */
 const detachResendDelayMs = () => Number(process.env.PT_DETACH_RESEND_DELAY_MS) || 5_000;
-export const AGENT_RESTARTED = 'host agent restarted while this was running';
+const AGENT_RESTARTED = 'host agent restarted while this was running';
 
 /**
  * A volume command this host still has in_progress that its agent no longer

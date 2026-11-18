@@ -95,7 +95,7 @@ const FILESYSTEM_LABEL_RE = /^[A-Za-z0-9_-]{1,64}$/;
 // What the box labels a cache filesystem when a plan does not name one. Must
 // stay equal to ENROLL_DEFAULT_FS_LABEL in install-cache-node.sh: it is how
 // both sides recognise a filesystem an earlier apply of ours left behind.
-export const DEFAULT_CACHE_FILESYSTEM_LABEL = 'ptcache';
+const DEFAULT_CACHE_FILESYSTEM_LABEL = 'ptcache';
 
 // Directory-mode plans (the "use existing storage" path — see the onboarding
 // contract's addendum) address a subdirectory of an already-mounted
@@ -147,9 +147,9 @@ export function cacheAgentBinaryPath(): string {
 }
 
 /** Discovery-mode enrollment states, derived — never stored directly. */
-export type PendingEnrollmentState = 'awaiting_inventory' | 'awaiting_plan' | 'installing' | 'failed';
+type PendingEnrollmentState = 'awaiting_inventory' | 'awaiting_plan' | 'installing' | 'failed';
 
-export function pendingEnrollmentState(row: {
+function pendingEnrollmentState(row: {
   inventory: unknown;
   plan: unknown;
   installFailed: boolean;
@@ -641,7 +641,7 @@ const PlanBody = z.discriminatedUnion('target_kind', [PlanDeviceBody, PlanDirect
  * because a check on an earlier read loses to a disable that commits in
  * between: the PATCH below used to write state='ready' over it.
  */
-export const CACHE_NODE_EDITABLE_STATES = ['registering', 'ready', 'draining'] as const;
+const CACHE_NODE_EDITABLE_STATES = ['registering', 'ready', 'draining'] as const;
 const DISABLED_NODE_ERROR = 'a disabled node has revoked credentials; mint a new enrollment token instead';
 
 const PatchBody = z.object({
@@ -694,7 +694,7 @@ export function cacheNodeCapacityCeiling(availableBytes: number, usedBytes: numb
  * subdirectory on a filesystem the OS also uses — keeps the 70% rule, which is
  * exactly what that rule is for.
  */
-export const WHOLE_FILESYSTEM_STORAGE_MODES = new Set(['device']);
+const WHOLE_FILESYSTEM_STORAGE_MODES = new Set(['device']);
 
 /**
  * The ceiling a raise is validated against, from the node's own last

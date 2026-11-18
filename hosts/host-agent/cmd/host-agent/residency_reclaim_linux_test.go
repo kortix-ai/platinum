@@ -19,6 +19,10 @@ import (
 // 100 hot pages cached after a warm that read exactly those 100. Two of that
 // day's 20 Dev rolls failed so (59ed6503b, 55b6d0968), each costing a re-roll.
 //
+// The two sync-warm tests settle that with a plain-read control (#3474); the
+// hot-page warm has no plain-read equivalent (its reads are 100 scattered pages,
+// readahead off), so it uses this instead.
+//
 // requireResident tells that apart from a warm that does not leave its reads
 // cached. Each try runs the warm with its strict checks of what it read, and
 // returns how many bytes it expected cached but found missing. Missing bytes

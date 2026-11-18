@@ -11,7 +11,7 @@
 // In memory and per process: a deploy's colour swap starts it empty, and the
 // two colours of a blue-green swap each hold their own.
 
-export type CreateTiming = { at: string; sandboxId: string; orgId: string; hostId: string; line: string };
+type CreateTiming = { at: string; sandboxId: string; orgId: string; hostId: string; line: string };
 
 export const CREATE_TIMING_KEEP = 5000;
 

@@ -57,7 +57,7 @@ import type postgres from 'postgres';
 
 type Pg = postgres.Sql<any> | postgres.TransactionSql<any>;
 
-export type MergeChunkResult = {
+type MergeChunkResult = {
   /** Exclusive lower bound of the sandbox_id range this chunk covered. */
   after: string;
   /** Inclusive upper bound; the next chunk's `after`. Null when nothing was left. */
@@ -69,7 +69,7 @@ export type MergeChunkResult = {
   ms: number;
 };
 
-export class MergeVerificationError extends Error {
+class MergeVerificationError extends Error {
   constructor(detail: string) {
     super(`billing: segment merge changed what it must not (${detail}); this chunk was rolled back`);
     this.name = 'MergeVerificationError';
