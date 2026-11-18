@@ -313,6 +313,7 @@ func volLogInline(ctx context.Context, img vold.ImageView, ops []volimg.EntryOp,
 		}
 	}
 	budget := uint64(vold.LogInlineCommitMax)
+	guard := volImageGuard(ctx, img)
 	for i := range changes {
 		c := &changes[i]
 		e := ents[c.Path]
@@ -323,7 +324,7 @@ func volLogInline(ctx context.Context, img vold.ImageView, ops []volimg.EntryOp,
 		case c.Op == "mkdir" && e.Type == volimg.TypeDir:
 			c.Inline, c.Mode, c.UID, c.GID, c.MtimeNs = true, e.Mode, e.UID, e.GID, e.MtimeNs
 		case c.Op == "put" && e.Type == volimg.TypeFile && e.Nlink <= 1 && e.Size <= vold.LogInlineMax && e.Size <= budget && uint64(c.Size) == e.Size:
-			data, holes, err := volReadSmall(ctx, img, e)
+			data, holes, err := volReadSmall(ctx, img, guard, e)
 			if err != nil || bytes.HasPrefix(data, []byte(volSQLiteMagic)) {
 				continue
 			}
@@ -335,10 +336,21 @@ func volLogInline(ctx context.Context, img vold.ImageView, ops []volimg.EntryOp,
 
 const volSQLiteMagic = "SQLite format 3\x00"
 
+// volImageGuard is the ext4 guard (volimg.Ext4Guard) of a frozen image.
+func volImageGuard(ctx context.Context, img vold.ImageView) *volimg.Ext4Guard {
+	return volimg.NewExt4Guard(func(off int64, p []byte) error { return img.ReadAt(ctx, p, off) }, img.Size())
+}
+
 // volReadSmall reads a small file's bytes from a frozen image by its
 // extents (a hole reads as zeros, as the gateway reads it). holes: some of
 // the file is unallocated.
-func volReadSmall(ctx context.Context, img vold.ImageView, e *volimg.Entry) (data []byte, holes bool, err error) {
+func volReadSmall(ctx context.Context, img vold.ImageView, guard *volimg.Ext4Guard, e *volimg.Entry) (data []byte, holes bool, err error) {
+	// A file kept inside its inode (inline_data) or as ciphertext (encrypt)
+	// is never published: its extents would give zeros or garbage. It goes
+	// through the commit, whose merge and readers refuse it by name.
+	if err := guard.Content(e); err != nil {
+		return nil, false, err
+	}
 	buf := make([]byte, e.Size)
 	var alloc uint64
 	for _, x := range e.Extents {

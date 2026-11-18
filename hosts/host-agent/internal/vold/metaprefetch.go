@@ -38,6 +38,8 @@ import (
 	"sort"
 	"sync/atomic"
 	"time"
+
+	"github.com/kortix-ai/platinum/hosts/host-agent/internal/monoclock"
 )
 
 var (
@@ -83,7 +85,7 @@ type metaState struct {
 	cur     atomic.Pointer[mountMeta]
 	loading atomic.Bool
 	// dirCheck: when the mount last checked whether its inode tables are
-	// local (unix nanos), so a run of misses checks once a second.
+	// local (a monoclock stamp), so a run of misses checks once a second.
 	dirCheck atomic.Int64
 }
 
@@ -263,7 +265,7 @@ func (m *Mount) loadMeta(base *ImageMap, prev *mountMeta) {
 // scanDirs adds the directory blocks to the mount's metadata map once the
 // inode tables are all local (the scan then reads only the cache).
 func (m *Mount) scanDirs(base *ImageMap, mm *mountMeta) {
-	now := time.Now().UnixNano()
+	now := monoclock.Now()
 	if last := m.meta.dirCheck.Load(); now-last < int64(time.Second) || !m.meta.dirCheck.CompareAndSwap(last, now) {
 		return
 	}

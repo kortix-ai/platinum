@@ -22,9 +22,9 @@ import { sql } from 'drizzle-orm';
 import { dbControl as db } from './db/client';
 
 /** The full 7-day scan runs at most this often (and on a process's first pass). */
-export const GHOST_FULL_SWEEP_MS = 24 * 3600_000;
+const GHOST_FULL_SWEEP_MS = 24 * 3600_000;
 /** Ledger rows one incremental pass reads; the rest wait for the next pass. */
-export const GHOST_LEDGER_BATCH = 5_000;
+const GHOST_LEDGER_BATCH = 5_000;
 /**
  * Ledger rows younger than this are left for the next pass: a sequence id is
  * taken at insert and committed later, so a younger row with a lower id may

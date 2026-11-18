@@ -506,9 +506,9 @@ const UNRESOLVED_JOB = sql.raw(`(u.state IN ('pending','running') OR (u.state = 
  * UNLANDED_HOLD_DAYS (reapEndedRows), so a pass that fails for good cannot
  * stop intent reaping.
  */
-export const COMMIT_FILES_QUIET_DAYS = 7;
-export const COMMIT_TRASH_DAYS = 7;
-export const UNLANDED_HOLD_DAYS = 2 * ROW_EOL_DAYS;
+const COMMIT_FILES_QUIET_DAYS = 7;
+const COMMIT_TRASH_DAYS = 7;
+const UNLANDED_HOLD_DAYS = 2 * ROW_EOL_DAYS;
 const UNLANDED_COMMIT_FILES = ['image.json', 'index.bin', BOOT_TRACE_FILE];
 const dayStamp = (ms: number) => new Date(ms).toISOString().slice(0, 10);
 
@@ -600,7 +600,7 @@ export async function dropUnlandedCommitFiles(cutoff: ReturnType<typeof sql>, no
  * its files are copied back (unless a newer copy is there) and the trash
  * entry goes. The trash holds only what the pass above moved.
  */
-export async function purgeCommitTrash(now = Date.now()): Promise<number> {
+async function purgeCommitTrash(now = Date.now()): Promise<number> {
   const s3 = volS3();
   if (!s3) return 0;
   const root = commitTrashRoot(s3.cfg);
@@ -919,9 +919,9 @@ function sweepDb(): typeof db {
   return sweepClient;
 }
 
-export type OrgSweepResult = { org: string; ran: boolean; reason?: string; live: number; listed: number; quarantined: number; skippedRelive: number; trashDeleted: number; trashRestored: number; deletedMissing?: number; resumed?: boolean; paused?: boolean; infra?: boolean; billPending?: number; walk?: SweepWalkStats };
+type OrgSweepResult = { org: string; ran: boolean; reason?: string; live: number; listed: number; quarantined: number; skippedRelive: number; trashDeleted: number; trashRestored: number; deletedMissing?: number; resumed?: boolean; paused?: boolean; infra?: boolean; billPending?: number; walk?: SweepWalkStats };
 /** What one call's walk and recipe resolve read. */
-export type SweepWalkStats = { rootReads: number; mapReads: number; reachHits: number; recipeReads: number; recipeListed: number; wholeBlocks: number; cblkRecords: number; resolveMs: number; peakReachBytes: number };
+type SweepWalkStats = { rootReads: number; mapReads: number; reachHits: number; recipeReads: number; recipeListed: number; wholeBlocks: number; cblkRecords: number; resolveMs: number; peakReachBytes: number };
 
 export { trashAction };
 
@@ -981,13 +981,13 @@ let billRetryWaitMs = [10_000, 20_000, 30_000];
 export function setSweepBillRetryWaits(ms: number[]): void { billRetryWaitMs = ms; }
 
 /** Bills a completed sweep run could not write yet: each volume's measurement as of its run's clock. */
-export const sweepBillPendingKey = (org: string) => `vol.gc.block_sweep.bill.${org}`;
+const sweepBillPendingKey = (org: string) => `vol.gc.block_sweep.bill.${org}`;
 /**
  * The org's dedup figure as its last completed sweep measured it (sweep.ts
  * HeadDedup), for the public status page. Not billing: unique_bytes is.
  */
 export const sweepDedupKey = (org: string) => `vol.gc.dedup.org.${org}`;
-export type SweepDedupRecord = Partial<HeadDedup> & { census?: Census };
+type SweepDedupRecord = Partial<HeadDedup> & { census?: Census };
 type PendingBill = { id: string; bytes: number; sweptAt: string };
 
 /** Add `bills` to the org's pending list; a volume keeps its newest run's figure. */
@@ -1078,7 +1078,7 @@ async function dbRetry<T>(what: string, fn: () => Promise<T>): Promise<T> {
  * bucket for objects. Exported for the _platform sweep (platformSweep.ts),
  * which walks every org's volumes through it.
  */
-export function orgSweepIO(s3: VolS3, org: string, trashMs: number, now: number): SweepIO {
+function orgSweepIO(s3: VolS3, org: string, trashMs: number, now: number): SweepIO {
   const sdb = sweepDb();
   const readObj = async (kind: ObjKind, sha: string): Promise<Uint8Array | null> =>
     await getObject(s3, objKey(s3.cfg, org, kind, sha))
@@ -1551,7 +1551,7 @@ function leaseKeeper(holder: string, onStall?: () => void, honorHalt = true) {
  * resumes in the next round, so it never holds up every org behind it.
  * Records its run in region_state.
  */
-export type BlockSweepOpts = {
+type BlockSweepOpts = {
   dryRun?: boolean;
   infraRetryWaitMs?: number[];
   /**
@@ -1708,9 +1708,9 @@ async function waitHoldingLease(ms: number, alive?: () => void): Promise<boolean
 // daily tick, so unique_bytes (the bill) stayed 0 and nothing was reclaimed.
 
 export const SWEEP_STATE = 'vol.gc.block_sweep';
-export const RETENTION_STATE = 'vol.gc.retention';
+const RETENTION_STATE = 'vol.gc.retention';
 const PARKED_STALE_STATE = 'vol.gc.merge_parked_stale';
-export type LoopState = { lastRunAt?: number; lastSuccessAt?: number; interruptedAt?: number; progressAt?: number; abortedCount?: number; abortedOrgs?: string[]; abortedWhy?: Record<string, string>; orgs?: number; failedCount?: number; failedVolumes?: string[];
+type LoopState = { lastRunAt?: number; lastSuccessAt?: number; interruptedAt?: number; progressAt?: number; abortedCount?: number; abortedOrgs?: string[]; abortedWhy?: Record<string, string>; orgs?: number; failedCount?: number; failedVolumes?: string[];
   /** The _platform sweep: the mode and cap its last success ran under, what it found, and the mode:cap its last attempt ran under. */
   mode?: string; cap?: number; result?: PlatformSweepSummary; tried?: string };
 
@@ -2141,8 +2141,8 @@ async function acquireOrgSweep(org: string, opts: { dryRun?: boolean; now?: numb
 // than a client waits. The admin endpoint starts the run and returns its id;
 // the run's record is in region_state, so any control plane answers the poll.
 
-export const adminGcRunKey = (id: string) => `vol.gc.admin_run.${id}`;
-export type AdminGcRun = {
+const adminGcRunKey = (id: string) => `vol.gc.admin_run.${id}`;
+type AdminGcRun = {
   id: string; state: 'running' | 'done' | 'failed'; org: string | null; dry_run: boolean; retention: boolean;
   started_at: string; finished_at?: string; retained?: unknown; sweeps?: OrgSweepResult[]; error?: string;
 };
@@ -2216,11 +2216,11 @@ export async function runBlockSweepIfDue(opts: Pick<BlockSweepOpts, 'onStall'> =
 // vol.gc.platform_sweep_max_quarantine objects a run).
 
 export const PLATFORM_SWEEP_STATE = 'vol.gc.platform_sweep';
-export const PLATFORM_SWEEP_PROGRESS = 'vol.gc.platform_sweep.progress';
+const PLATFORM_SWEEP_PROGRESS = 'vol.gc.platform_sweep.progress';
 
-export type PlatformSweepResult = OrgSweepResult & { dryRun: boolean; roots?: number; orgs?: number; capped?: number; wouldQuarantine?: DryRunCandidates; census?: Census };
+type PlatformSweepResult = OrgSweepResult & { dryRun: boolean; roots?: number; orgs?: number; capped?: number; wouldQuarantine?: DryRunCandidates; census?: Census };
 /** What the loop state keeps of a run, for whoever reads region_state. */
-export type PlatformSweepSummary = Pick<PlatformSweepResult, 'dryRun' | 'live' | 'listed' | 'quarantined' | 'skippedRelive' | 'trashDeleted' | 'trashRestored' | 'roots' | 'orgs' | 'capped' | 'wouldQuarantine'> & { at: number; unreferencedBytes?: number };
+type PlatformSweepSummary = Pick<PlatformSweepResult, 'dryRun' | 'live' | 'listed' | 'quarantined' | 'skippedRelive' | 'trashDeleted' | 'trashRestored' | 'roots' | 'orgs' | 'capped' | 'wouldQuarantine'> & { at: number; unreferencedBytes?: number };
 
 /**
  * One run of the _platform sweep (platformSweep.ts): every retained commit of
@@ -2292,7 +2292,7 @@ export async function sweepPlatform(opts: { dryRun?: boolean; now?: number; aliv
 }
 
 /** The loop state's record of a run. */
-export function platformSweepSummary(r: PlatformSweepResult, at = Date.now()): PlatformSweepSummary {
+function platformSweepSummary(r: PlatformSweepResult, at = Date.now()): PlatformSweepSummary {
   const unreferencedBytes = r.census ? Object.values(r.census.kinds).reduce((n, k) => n + (k?.unreferenced ?? 0), 0) : undefined;
   return {
     at, dryRun: r.dryRun, live: r.live, listed: r.listed, quarantined: r.quarantined, skippedRelive: r.skippedRelive, trashDeleted: r.trashDeleted, trashRestored: r.trashRestored,
@@ -2571,7 +2571,7 @@ const RPO_METRIC_MOUNTS = 50;
  * in volSave. Fleet gauges, plus one series per mount for the
  * RPO_METRIC_MOUNTS oldest that hold unsaved writes (bounded cardinality).
  */
-export async function rpoMetricsLines(): Promise<string[]> {
+async function rpoMetricsLines(): Promise<string[]> {
   const targetS = volRpoLimits().targetS;
   const [f] = await db.execute(sql`
     SELECT

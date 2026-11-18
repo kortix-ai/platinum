@@ -488,7 +488,9 @@ curl "$PT_API_URL/v1/volumes/data/health" -H "Authorization: Bearer $PT_TOKEN"
 | `merge_queue_stalled` | stuck | Commits wait to merge and nothing is merging them. |
 | `mount_stuck_pending` / `mount_stuck_pulling` / `mount_stuck_unmounting` | stuck | A mount, pull, or detach has not finished. |
 | `mount_unflushed` / `merge_job_parked` | degraded | Committed changes are not on the head yet. |
+| `ext4_files_api_refused` | degraded | A sandbox turned on an ext4 feature the host cannot handle (`inline_data`, `encrypt` or `casefold`, with `tune2fs` or `mke2fs`). Its blocks are still saved, but drive merges and files-API writes answer `ext4_feature_unsupported`; with `inline_data`, small files from that sandbox are not shared and other sandboxes may keep an older copy; with `encrypt` or `casefold`, names and case-only renames inside such folders are not handled and files there can be wrong or missing on other sandboxes. Copy the data to a new volume (or turn `casefold` off with `tune2fs -O ^casefold` once no folder uses it). |
 | `mount_stale` | notice | A writable mount is behind the head. Pull it. |
+| `ext4_fast_commit_on` | notice | A sandbox turned on ext4 `fast_commit`. Turn it off: unmount the filesystem in the sandbox and run `tune2fs -O ^fast_commit` on it. |
 
 The key needs `volumes:read`.
 
@@ -553,6 +555,7 @@ Volume errors carry one of these `code` values. The SDKs raise a matching class 
 | `not_a_file` | 409 | You read a directory or a symlink as a file. | Read a regular file. |
 | `not_a_directory` | 409 | A parent in the path, or a `subdir`, is a file. | Fix the path. |
 | `directory_not_empty` | 409 | You removed a non-empty directory without `recursive`. | Pass `recursive: true`. |
+| `ext4_feature_unsupported` | 409 | The volume's filesystem has an ext4 feature a sandbox turned on that the host cannot handle: a read of a file kept inside its inode (`inline_data`) or encrypted (`encrypt`), a files-API write or upload, or a drive merge, on a volume with `inline_data`, `encrypt` or `casefold`. The message names the feature and the path. Commits of the volume are still saved. | Read and write those files inside a sandbox, or copy the data to a new volume. |
 | `sub_path_too_large` | 422 | A file-API write would take a folder that sandboxes mount past `sub_path_max_bytes` (`path`, `max`, `used`, `requested`). The mount itself is never refused for its folder's size. | Write elsewhere, or remove files from that folder first. |
 | `commit_failed` | 503 | The commit or pull did not finish. Your changes are kept, and a retry is always safe. | Retry. The SDKs already retry a few times. |
 | `template_lacks_volume_support` | 409 | The sandbox's template was built before volumes existed. | Build a new template from any image (see [Mount volumes](#mount-volumes-when-you-create-a-sandbox)) and create the sandbox from it. |

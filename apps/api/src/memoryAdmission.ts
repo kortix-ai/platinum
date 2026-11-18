@@ -55,7 +55,7 @@ function envEnabled(name: string): boolean {
 }
 
 /** Master switch. `PT_MEM_SHED_ENABLED=0` disarms the valve entirely. */
-export const memShedEnabled = (): boolean => envEnabled('PT_MEM_SHED_ENABLED');
+const memShedEnabled = (): boolean => envEnabled('PT_MEM_SHED_ENABLED');
 
 /**
  * Fraction of the cgroup limit at which the valve ENGAGES.
@@ -75,7 +75,7 @@ export const engageFraction = (): number => envFloat('PT_MEM_SHED_ENGAGE_FRACTIO
  */
 export const releaseFraction = (): number => envFloat('PT_MEM_SHED_RELEASE_FRACTION', 0.57, 0.3, 0.9);
 
-export interface MemSample { usedBytes: number; limitBytes: number; excursion?: boolean }
+interface MemSample { usedBytes: number; limitBytes: number; excursion?: boolean }
 
 /**
  * Pure hysteresis decision — exported so the engage/release arithmetic is

@@ -24,7 +24,7 @@ let timer: ReturnType<typeof setInterval> | null = null;
 let running = false;
 let pendingNudge = false;
 
-export type ShipResult = { shipped: number; failed: number };
+type ShipResult = { shipped: number; failed: number };
 
 /** One pass. Never throws. */
 export async function shipAuditOutbox(limit = BATCH): Promise<ShipResult> {

@@ -19,6 +19,7 @@ import (
 
 	"golang.org/x/sys/unix"
 
+	"github.com/kortix-ai/platinum/hosts/host-agent/internal/monoclock"
 	"github.com/kortix-ai/platinum/hosts/host-agent/internal/vold/ublk"
 )
 
@@ -204,7 +205,7 @@ type Mount struct {
 	// (held across a state.json write that a loaded disk can stall).
 	view atomic.Pointer[stView]
 	// logView: LogApplied's last answer, for the same reason (adoptMu);
-	// logSeen: when adoptMu was last seen free (unix ns), which dates it.
+	// logSeen: when adoptMu was last seen free (a monoclock stamp), which dates it.
 	logView atomic.Pointer[[]AdoptEntry]
 	logSeen atomic.Int64
 
@@ -281,7 +282,7 @@ type Mount struct {
 	// carrierAt is when the loop may next look for removed copies to carry
 	// (see carrierWanted).
 	carrierAt time.Time
-	// holdUntil (unix nanos): a drive-mode sync is writing into the guest,
+	// holdUntil (a monoclock stamp): a drive-mode sync is writing into the guest,
 	// and no commit starts before it ends or this passes, so none captures
 	// a file mid-write. A closing mount's final commit never waits.
 	holdUntil atomic.Int64
@@ -329,6 +330,10 @@ type Mount struct {
 	closeMu sync.Mutex
 	// reportMu serializes report.
 	reportMu sync.Mutex
+	// ext4: what the mount last told the control plane about the ext4
+	// features its image carries that the host does not handle
+	// (noteExt4Features).
+	ext4 ext4State
 	// fenced: the control plane refused this generation's commits for good
 	// (a root disk started elsewhere). It commits nothing more.
 	fenced atomic.Bool
@@ -372,12 +377,12 @@ type Mount struct {
 	// freeze itself sends is the commit's own write-back, already in the
 	// epoch it takes; it must not schedule the next commit.
 	freezing atomic.Bool
-	lastThaw atomic.Int64 // unix nanos
+	lastThaw atomic.Int64 // monoclock stamp
 	// superRef is the committed superblock onlyThawNoise compares with.
 	superRef atomic.Pointer[superRef]
 	caps     atomic.Pointer[[]string]
 	lastErr  atomic.Pointer[string]
-	// lastAlert throttles this mount's unflushed alert (unix nanos).
+	// lastAlert throttles this mount's unflushed alert (monoclock stamp).
 	lastAlert atomic.Int64
 	// tooLarge: the last commit failed because the folder tree is too large
 	// to index (treeTooLarge). Commits back off to every 15 minutes; a close
@@ -402,17 +407,17 @@ type Mount struct {
 	// persists: persistFirstWrite goroutines in flight (goPersistFirstWrite),
 	// so a caller that is done with the mount's directory can wait them out.
 	persists sync.WaitGroup
-	// loadedAt (unix ns): when this process recovered the mount (0: created
+	// loadedAt (a monoclock stamp): when this process recovered the mount (0: created
 	// here), the floor of an epoch of unknown age (rpoCheck).
 	loadedAt atomic.Int64
 	bpMu     sync.Mutex // guards bpNext
 	// bpRate is the write rate backpressure allows, bytes/s (0: none);
-	// bpNext is when the next throttled byte may go (unix nanos, the token
-	// bucket's clock).
+	// bpNext is when the next throttled byte may go (a monoclock stamp,
+	// the token bucket's clock).
 	bpRate atomic.Int64
 	bpNext int64
-	// bpZeroAt: when the rate first went to 0 while bp was still set (unix
-	// nanos; 0: not lifting). setRate keeps bp until bpLiftAfter later.
+	// bpZeroAt: when the rate first went to 0 while bp was still set (a
+	// monoclock stamp; 0: not lifting). setRate keeps bp until bpLiftAfter later.
 	bpZeroAt atomic.Int64
 	// drainBps is an EWMA of how fast this mount's commits drain their
 	// dirty bytes (noteDrain), bytes/s; 0 until the first commit.
@@ -437,7 +442,7 @@ type Mount struct {
 	// epoch and of a replay that fails on the host's side, once per mount.
 	unreplayAlerted, replayFaultAlerted atomic.Bool
 	// keepAlerted: a drop refused for want of room to keep its copy was
-	// alerted (dropUnreplayable). frozenWaitSince (unix ns) is when the
+	// alerted (dropUnreplayable). frozenWaitSince (a monoclock stamp) is when the
 	// mount began to wait for a frozen cut to carry such an epoch, and
 	// frozenWaitAlerted that the wait was alerted (waitFrozen).
 	keepAlerted, frozenWaitAlerted atomic.Bool
@@ -595,7 +600,7 @@ func (m *Mount) publishView() {
 	m.stMu.Lock()
 	m.viewLocked()
 	m.stMu.Unlock()
-	m.logSeen.CompareAndSwap(0, time.Now().UnixNano())
+	m.logSeen.CompareAndSwap(0, monoclock.Now())
 }
 
 // viewNow is the reported state without waiting on stMu: current when the
@@ -660,7 +665,7 @@ func (m *Mount) stats(wait bool) (MountStats, *stView, bool) {
 		}
 	}
 	s := MountStats{
-		UnsavedSince: unsaved, ReportSave: v.Policy.ReportSave, Backpressure: m.bp.Load(),
+		UnsavedSince: monoclock.WallOf(unsaved), ReportSave: v.Policy.ReportSave, Backpressure: m.bp.Load(),
 		ThrottleBps: m.bpRate.Load(), RpoTargetS: v.Policy.rpoTarget(), DrainBps: m.drain(), RpoCuts: m.rpoCuts.Load(),
 		MountID: v.MountID, Generation: v.Generation, SandboxID: v.SandboxID, ReadOnly: v.ReadOnly,
 		DirtyBytes: dirty, SaveSeq: seq, Epochs: v.Epochs, PendingEpochs: len(ls.frozen),
@@ -1097,6 +1102,11 @@ func (m *Mount) writeAtWith(ctx context.Context, p []byte, off int64, pre *edgeR
 			}
 		}
 	}
+	// The bitmap's pages for these units first: a full disk fails the write
+	// here, before anything is written, never in a page fault later.
+	if err := a.bm.reserve(u0, u1); err != nil {
+		return false, err
+	}
 	m.noteWrite(a)
 	// rmw completes a unit this write covers only in part, the first time
 	// the unit is written in this epoch, from the layers below.
@@ -1135,7 +1145,9 @@ func (m *Mount) writeAtWith(ctx context.Context, p []byte, off int64, pre *edgeR
 			return false, err
 		}
 	}
-	a.bm.setWritten(u0, u1)
+	if err := a.bm.setWritten(u0, u1); err != nil {
+		return false, err
+	}
 	a.bm.bump(off/BlockSize, (end-1)/BlockSize)
 	m.markFlushDirty(off/BlockSize, (end-1)/BlockSize)
 	return false, nil
@@ -1200,11 +1212,16 @@ func (m *Mount) punch(u0, u1 int64) error {
 		for v < u1 && zeroRun(v) == 0 {
 			v = ls.dataEnd(v, u1)
 		}
+		if err := a.bm.reserve(u, v); err != nil {
+			return err
+		}
 		m.noteWrite(a)
 		if err := unix.Fallocate(int(a.ovl.Fd()), unix.FALLOC_FL_PUNCH_HOLE|unix.FALLOC_FL_KEEP_SIZE, u*UnitSize, (v-u)*UnitSize); err != nil {
 			return err
 		}
-		a.bm.setZero(u, v)
+		if err := a.bm.setZero(u, v); err != nil {
+			return err
+		}
 		a.bm.bump(u/unitsPerBlock, (v-1)/unitsPerBlock)
 		m.markFlushDirty(u/unitsPerBlock, (v-1)/unitsPerBlock)
 		u = v
@@ -1258,7 +1275,7 @@ func (m *Mount) switchEpochAs(crash, live bool) (*epoch, error) {
 			m.st.Epochs[i].CommitID = frozen.commitID
 			m.st.Epochs[i].Crash = crash && !frozen.live.Load()
 			m.st.Epochs[i].LiveCrash = frozen.live.Load()
-			m.st.Epochs[i].FirstWrite = frozen.firstWrite.Load()
+			m.st.Epochs[i].FirstWrite = wallStamp(frozen.firstWrite.Load())
 		}
 	}
 	m.st.Epochs = append(m.st.Epochs, epochRec{E: next, State: epActive})
@@ -1310,6 +1327,9 @@ func (m *Mount) mergeDown(e *epoch, newBase *ImageMap) {
 	}
 	m.st.Epochs = recs
 	m.stMu.Unlock()
+	if newBase != cur.base {
+		m.noteExt4Features(e) // landed (a fold or a noop keeps the base it had)
+	}
 	if !held {
 		return
 	}
@@ -1648,7 +1668,7 @@ func (m *Mount) LogApplied() []AdoptEntry {
 }
 
 func (m *Mount) logAppliedLocked() []AdoptEntry {
-	m.logSeen.Store(time.Now().UnixNano())
+	m.logSeen.Store(monoclock.Now())
 	if len(m.logRecs) == 0 {
 		m.logView.Store(nil)
 		return nil
@@ -1676,7 +1696,7 @@ func (m *Mount) logAppliedNow() ([]AdoptEntry, bool) {
 		return nil, true
 	}
 	defer m.adoptMu.Unlock()
-	m.logSeen.Store(time.Now().UnixNano())
+	m.logSeen.Store(monoclock.Now())
 	if len(m.logRecs) == 0 {
 		return nil, false
 	}
@@ -2031,7 +2051,7 @@ func (m *Mount) HoldFor(holder string, d time.Duration) {
 		return
 	}
 	d = min(d, MaxHold)
-	renew := m.holds[holder] > time.Now().UnixNano()
+	renew := m.holds[holder] > monoclock.Now()
 	m.setHoldLocked(holder, d) // no cadence commit starts meanwhile
 	m.holdMu.Unlock()
 	if renew {
@@ -2136,13 +2156,13 @@ func (m *Mount) setHoldLocked(holder string, d time.Duration) {
 	if m.holds == nil {
 		m.holds = map[string]int64{}
 	}
-	m.holds[holder] = time.Now().Add(d).UnixNano()
+	m.holds[holder] = monoclock.Now() + int64(d)
 	m.storeHoldUntilLocked()
 }
 
 // storeHoldUntilLocked drops lapsed holds and publishes the latest end.
 func (m *Mount) storeHoldUntilLocked() {
-	now := time.Now().UnixNano()
+	now := monoclock.Now()
 	var until int64
 	for h, u := range m.holds {
 		if u <= now {
@@ -2165,5 +2185,5 @@ func (o CommitOpts) cadenceCommit() bool {
 }
 
 func (m *Mount) held(now time.Time) bool {
-	return !m.closed.Load() && now.UnixNano() < m.holdUntil.Load()
+	return !m.closed.Load() && monoclock.FromTime(now) < m.holdUntil.Load()
 }

@@ -10,7 +10,7 @@
 // It fails the same silent way as the rest: the field goes missing, the agent
 // reads absence as "authorise nothing", and every peer element is withdrawn.
 // Nothing errors. Guest-to-guest traffic simply stops being allowed again.
-import { test, expect, beforeAll, afterAll } from 'bun:test';
+import { expect, beforeAll, afterAll } from 'bun:test';
 import type postgres from 'postgres';
 import { Hono } from 'hono';
 import { dbTest, intPg, DB_READY } from './test/integration';

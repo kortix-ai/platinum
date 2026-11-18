@@ -24,6 +24,8 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"github.com/kortix-ai/platinum/hosts/host-agent/internal/monoclock"
 )
 
 // CommitOpts controls one explicit commit.
@@ -206,7 +208,7 @@ func (m *Mount) FreezeForPause(ctx context.Context, g Guest) (thaw func(thawGues
 				m.thawTimedOut(terr)
 				log.Printf("[vold] %s thaw after pause: %v (the guest watchdog thaws it)", m.key(), terr)
 			}
-			m.lastThaw.Store(time.Now().UnixNano())
+			m.lastThaw.Store(monoclock.Now())
 		}
 	}
 	if err != nil {
@@ -736,7 +738,7 @@ func (m *Mount) freezeSwitch(ctx context.Context, o CommitOpts) (*epoch, time.Du
 	tctx, cancel := context.WithTimeout(context.Background(), thawTimeout)
 	terr := g.Thaw(tctx, m.st.SandboxID, m.device.Serial)
 	cancel()
-	m.lastThaw.Store(time.Now().UnixNano())
+	m.lastThaw.Store(monoclock.Now())
 	pause := time.Since(t0)
 	m.lastPause.Store(int64(pause))
 	if pause > 30*time.Millisecond {
@@ -982,7 +984,9 @@ func (m *Mount) copyUpShield(e *epoch, keep []int64, pb []byte) (int, error) {
 		if _, err := to.ovl.WriteAt(pb[i*UnitSize:(i+1)*UnitSize], u*UnitSize); err != nil {
 			return n, fmt.Errorf("keep the replay of epoch %d off the device: %w", e.id, err)
 		}
-		to.bm.setWritten(u, u+1)
+		if err := to.bm.setWritten(u, u+1); err != nil {
+			return n, fmt.Errorf("keep the replay of epoch %d off the device: %w", e.id, err)
+		}
 		to.bm.bump(u/unitsPerBlock, u/unitsPerBlock) // what the write-behind stored of it is stale
 		m.markFlushDirty(u/unitsPerBlock, u/unitsPerBlock)
 		n++
@@ -1969,8 +1973,8 @@ func (d *Daemon) commitCtx(parent context.Context) (context.Context, func()) {
 	ctx, cancel := context.WithCancelCause(parent)
 	ctx, cancelCap := context.WithTimeoutCause(ctx, limit, fmt.Errorf("%w: still running after %s", errCommitCap, limit))
 	var last atomic.Int64
-	last.Store(time.Now().UnixNano())
-	note := func() { last.Store(time.Now().UnixNano()) }
+	last.Store(monoclock.Now())
+	note := func() { last.Store(monoclock.Now()) }
 	ctx = context.WithValue(ctx, progressKey{}, note)
 	var stage atomic.Pointer[string]
 	ctx = context.WithValue(ctx, stageKey{}, &stage)
@@ -1989,7 +1993,7 @@ func (d *Daemon) commitCtx(parent context.Context) (context.Context, func()) {
 				return
 			case <-t.C:
 			}
-			idle := time.Since(time.Unix(0, last.Load()))
+			idle := monoclock.Since(last.Load())
 			if idle >= stall {
 				where := "commit"
 				if s := stage.Load(); s != nil {
@@ -4167,7 +4171,7 @@ func (m *Mount) noteUnflushed(since time.Duration, err error, first, tooLarge bo
 	if since > unflushedAlertAfter && !tooLarge && !m.volGone.Load() {
 		// One alert an hour per mount, under a message that does not change
 		// with the duration, so it groups instead of paging per retry.
-		now := time.Now().UnixNano()
+		now := monoclock.Now()
 		if last := m.lastAlert.Load(); now-last > int64(time.Hour) && m.lastAlert.CompareAndSwap(last, now) {
 			m.d.alert("vold.mount_unflushed", fmt.Errorf("volume mount unflushed for over 15 minutes: %w", err),
 				map[string]string{"mountId": m.st.MountID, "volumeId": m.st.VolumeID, "generation": fmt.Sprint(m.st.Generation),
@@ -5054,30 +5058,28 @@ func (m *Mount) unsavedFootprint() (bytes, blocks int64) {
 	if ls.active != nil {
 		eps = append(eps, ls.active)
 	}
-	var words int
-	var nBlocks int64
+	touched := map[int64]struct{}{}
 	for _, e := range eps {
-		words = max(words, len(e.bm.written))
-		nBlocks = max(nBlocks, e.bm.nBlocks)
+		for _, blk := range e.bm.dirtyBlocks() {
+			touched[blk] = struct{}{}
+		}
 	}
 	var units int64
-	for w := 0; w < words; w++ {
-		var v uint64
-		for _, e := range eps {
-			if w < len(e.bm.written) {
-				v |= atomic.LoadUint64(&e.bm.written[w]) | atomic.LoadUint64(&e.bm.zeros[w])
+	for blk := range touched {
+		for u := blk * unitsPerBlock; u < (blk+1)*unitsPerBlock; u += 64 {
+			var v uint64
+			for _, e := range eps {
+				if blk >= e.bm.nBlocks {
+					continue
+				}
+				if wp, zp := e.bm.words(u); wp != nil {
+					v |= atomic.LoadUint64(wp) | atomic.LoadUint64(zp)
+				}
 			}
-		}
-		units += int64(popcount(v))
-	}
-	for blk := int64(0); blk < nBlocks; blk++ {
-		for _, e := range eps {
-			if blk < e.bm.nBlocks && e.bm.blockTouched(blk) {
-				blocks++
-				break
-			}
+			units += int64(popcount(v))
 		}
 	}
+	blocks = int64(len(touched))
 	return units * UnitSize, blocks
 }
 
@@ -5512,7 +5514,7 @@ func (m *Mount) viewLoop() {
 // with the guest already thawed.
 func (m *Mount) flushPaceUntil(max time.Duration) time.Time {
 	p := min(time.Duration(m.lastPause.Load()), max)
-	return time.Unix(0, m.lastThaw.Load()).Add(p)
+	return monoclock.Time(m.lastThaw.Load()).Add(p)
 }
 
 // signalGuestFlush wakes the commit loop for a guest FLUSH.

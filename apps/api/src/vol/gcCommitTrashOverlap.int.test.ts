@@ -15,7 +15,6 @@ import { objectStorageForFile } from '../test/objectStorage';
 // Volumes follow object storage; a placeholder bucket turns them on.
 objectStorageForFile();
 
-const H = 3_600_000;
 let deleteHook: ((key: string) => Promise<void>) | null = null;
 let headStatus = 0; // when set, every HEAD answers it
 const store = new Map<string, { body: Uint8Array; mtime: number }>();
@@ -65,8 +64,6 @@ const pg = intPg();
 const orgs: string[] = [];
 const hosts: string[] = [];
 const DAY = 86_400_000;
-const sha = (s: string) => createHash('sha256').update(s).digest('hex');
-const FILES = ['image.json', 'index.bin', 'boottrace.bin'];
 
 beforeAll(async () => {
   if (!DB_READY) return;
@@ -93,7 +90,6 @@ afterAll(async () => {
 }, 60_000);
 
 const today = new Date().toISOString().slice(0, 10);
-const daysAgoDay = (n: number) => new Date(Date.now() - n * DAY).toISOString().slice(0, 10);
 
 /** A commit id minted 10 days ago: old enough for the submit check to run. */
 const oldId = () => `vc_${ulid(Date.now() - 10 * DAY)}`;

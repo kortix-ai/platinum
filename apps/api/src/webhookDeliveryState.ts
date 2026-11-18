@@ -19,11 +19,11 @@ import { and, eq, sql } from 'drizzle-orm';
 import { dbGlobal } from './db/global';
 import { webhookDeliveries } from './db/schema';
 
-export const DELIVERY_STATES = ['pending', 'success', 'failed', 'dead_letter'] as const;
-export type DeliveryState = (typeof DELIVERY_STATES)[number];
+const DELIVERY_STATES = ['pending', 'success', 'failed', 'dead_letter'] as const;
+type DeliveryState = (typeof DELIVERY_STATES)[number];
 
 /** to-state -> the states it may be entered from by an attempt's outcome. */
-export const DELIVERY_TRANSITIONS: Readonly<Record<Exclude<DeliveryState, 'pending'>, readonly DeliveryState[]>> = {
+const DELIVERY_TRANSITIONS: Readonly<Record<Exclude<DeliveryState, 'pending'>, readonly DeliveryState[]>> = {
   success: ['pending', 'failed'],
   failed: ['pending', 'failed'],
   dead_letter: ['failed'],
@@ -35,7 +35,7 @@ export const DELIVERY_TRANSITIONS: Readonly<Record<Exclude<DeliveryState, 'pendi
  *   retry  — a retry-loop claim: the row is 'failed' at `attempt`, with the
  *            claim's lease as its next_retry_at (text, so microseconds survive).
  */
-export type DeliveryFence =
+type DeliveryFence =
   | { kind: 'first'; id: string }
   | { kind: 'retry'; id: string; attempt: number; lease: string };
 
