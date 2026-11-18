@@ -23,7 +23,7 @@ const readReplication = createReplicationHealthReader({
   regional: (query) => db.execute(query), global: (query) => dbGlobal.execute(query),
 });
 
-export type RegionHealth = Omit<ReplicationHealth, 'replicationLagBytes' | 'replicationHeardAgeS' | 'replicationWorkerUp'> & {
+type RegionHealth = Omit<ReplicationHealth, 'replicationLagBytes' | 'replicationHeardAgeS' | 'replicationWorkerUp'> & {
   region: string;
   homeRegion: string;
   home: boolean;

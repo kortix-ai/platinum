@@ -84,7 +84,7 @@ const FLOATING_TAGS = new Set(['latest', 'lts', 'stable', 'main', 'master', 'edg
 // one org deleting a template every minute or two (prod 2026-10-14) put the
 // whole fleet's live-set request on the database at once, every time, until
 // those requests hit the statement timeout together.
-export const TEMPLATE_DELETE_GC_COOLDOWN_MIN = 30;
+const TEMPLATE_DELETE_GC_COOLDOWN_MIN = 30;
 
 // Fully-qualify a Docker image ref to its registry, Docker-CLI style. podman on
 // our hosts has no unqualified-search-registries fallback, so a bare `oven/bun`
@@ -522,7 +522,7 @@ const CreateBody = z.object({
 // Shape callers pass when they want a template materialized from a spec.
 // Mirror of /from-spec body, plus an internal `name` override (auto-derived
 // from the spec hash for inline-image flows so identical specs dedupe).
-export interface ImageSpec {
+interface ImageSpec {
   base_image: string;
   steps?: unknown[];
   entrypoint?: string | null;
@@ -863,13 +863,21 @@ export const templatesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       : sqlExpr`NOT (org_id IS NULL AND name IN (${sqlExpr.join(cellTemplateAllowlist().map((n) => sqlExpr`${n}`), sqlExpr`, `)}))`;
     const visible = sqlExpr`${scope} AND ${runners} AND state <> 'deprecated'`;
     const where = nameFilter ? sqlExpr`${visible} AND name = ${nameFilter}` : visible;
+    // A plain list (no limit, offset or paginated) is every template the org can see: it is what
+    // `client.templates.list()` in both SDKs, MCP template_list, `pt template ls`, `pt sandbox create`'s default
+    // and the dashboard's New-sandbox picker read. It was the 50 newest, so an org with more templates never saw
+    // the older ones: prod 2026-11-17, four orgs held 81-952, and pt-base sat at row 72 of 96 behind inline image
+    // builds. An org's count is bounded by its template quota (limits.org_max_templates); a row is ~460 bytes.
+    // An explicit page still pages, and a cross-org admin read keeps the default page.
+    const unpaged = !paginated && !adminCrossOrg
+      && c.req.query('limit') === undefined && c.req.query('offset') === undefined;
     // EXCLUDE the multi-KB build_logs blob from the list view. Each row was
     // shipping ~31 KiB of buildLogs that the dashboard's <Templates/> grid
     // never reads — only the (per-template) GET /:id detail page does.
     // 10 templates = 310 KiB removed from the list payload; the templates
     // tab loads ~50× faster on slow connections + no longer spends 50ms
     // serializing strings.
-    const rows = await db.select({
+    const listed = db.select({
       id: templates.id, orgId: templates.orgId, name: templates.name,
       version: templates.version, region: templates.region,
       kernelPath: templates.kernelPath, rootfsPath: templates.rootfsPath,
@@ -882,7 +890,8 @@ export const templatesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       // the dashboard grid never reads it, and for global templates it would
       // expose the vendor's recipe to every tenant. buildLogs is likewise out.
       createdAt: templates.createdAt,
-    }).from(templates).where(where).orderBy(desc(templates.createdAt)).limit(limit).offset(offset);
+    }).from(templates).where(where).orderBy(desc(templates.createdAt), desc(templates.id)).$dynamic();
+    const rows = await (unpaged ? listed : listed.limit(limit).offset(offset));
     // Tenant surface shows the STANDARDIZED public region only — never the raw
     // datacenter (nl-ams / fr-par / …), which is a host-local placement detail.
     // Operators see the raw DC in the admin cluster view, not here. Mirrors the

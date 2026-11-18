@@ -3,7 +3,7 @@
 // VolMount payload hosts receive, and the mount rows' life cycle as commands
 // complete and sandboxes stop, start and die (contract sections 2.3, 4.4, 5).
 
-import { and, desc, eq, getTableColumns, inArray, isNotNull, isNull, ne, notInArray, sql, type SQL, type SQLWrapper } from 'drizzle-orm';
+import { and, desc, eq, getTableColumns, inArray, isNotNull, isNull, notInArray, sql, type SQL, type SQLWrapper } from 'drizzle-orm';
 import { db } from '../db/client';
 import { startQuery } from '../db/startQuery';
 import { bootImageMountColumns, bootImageMountWhere, type BootImageMount } from './bootImageOpening';
@@ -252,7 +252,7 @@ export const OPTIONAL_DEPARTING_WAIT_MS = 2_000;
  */
 export const optionalSubimageWaitMs = (): number => Math.max(0, Math.min(2_000, cfgNumber(K.VOL_SUBIMAGE_SETTLE_MS)));
 
-export async function subimageOf(volumeId: string, commitId: string, subPath: string, ex: Tx = db): Promise<CommitRef | null> {
+async function subimageOf(volumeId: string, commitId: string, subPath: string, ex: Tx = db): Promise<CommitRef | null> {
   const [row] = await ex.select().from(volumeSubimages).where(and(
     eq(volumeSubimages.volumeId, volumeId), eq(volumeSubimages.commitId, commitId), eq(volumeSubimages.subPath, subPath),
   )).limit(1);
@@ -499,7 +499,7 @@ const SUBIMAGE_REUSE_MAX_IDLE = sql`interval '1 day'`;
  * roots the blocks the copy names until the new row is recorded, and
  * dropIdleSubimages only takes rows idle for the whole retention window.
  */
-export async function subimageReuseSource(tx: Tx, volumeId: string, commit: CommitRecord, subPath: string): Promise<{
+async function subimageReuseSource(tx: Tx, volumeId: string, commit: CommitRecord, subPath: string): Promise<{
   commit: CommitRef; sub: { imageSha: string; indexSha: string; sizeBytes: number; contentBytes: number };
 } | null> {
   if (commit.seq == null || commit.indexSha == null) return null;
@@ -740,7 +740,7 @@ export async function assertNothingMovesHead(vol: { id: string; name: string }, 
 }
 
 /** What prepareMountSet resolved: the mounts it can open, and the optional ones it holds. */
-export type PreparedSet = { prepared: PreparedMount[]; held: HeldMount[] };
+type PreparedSet = { prepared: PreparedMount[]; held: HeldMount[] };
 
 type PrepareOpts = {
     subimageWaitMs: number; mayCreateSubdirs: boolean;
@@ -1185,7 +1185,7 @@ export async function retryFolderDerivation(volumeId: string, subPath: string): 
  * (vol_sync.go), so it stays short; a delta derivation takes well under a
  * second, a host's poll another second or two.
  */
-export const SYNC_SUBIMAGE_WAIT_MS = 3_000;
+const SYNC_SUBIMAGE_WAIT_MS = 3_000;
 
 /** Syncs that caught a mount up to an earlier head's image while the head's was derived (the /metrics scrape). */
 export const syncSubimageServed = { behind: 0 };
@@ -1484,12 +1484,10 @@ async function volumeFlushing(vol: { id: string; name: string }, left: Departing
 }
 
 /** What a host needs to mount a set of volumes (scheduler.ts volGate). */
-export type VolNeeds = { minVolV: number; volFingerprint: string | null; minVolChunkV?: number };
+type VolNeeds = { minVolV: number; volFingerprint: string | null; minVolChunkV?: number };
 
 /** A host that reads format 2 (chunked) blocks advertises volChunkV >= this. */
 export const VOL_CHUNK_READ_V = 1;
-/** A host that writes them (chunks a format 2 volume's commits) advertises volChunkV >= this. */
-export const VOL_CHUNK_WRITE_V = 2;
 
 /** The volChunkV a host needs to mount volumes of these formats; 0 for none. */
 function minChunkVFor(formats: number[]): number {
@@ -1536,7 +1534,7 @@ export function mountPlacement(prepared: Array<{ vol: VolumeRecord; behindHead?:
  * (share_fallback_reason replica_host_full, nodeReplicas.ts placeReplica)
  * until multi-host replicas (P2) let that host open a replica of its own.
  */
-export type VolumeAffinity = { preferHostIds: string[]; fullReplicaHostIds: string[] };
+type VolumeAffinity = { preferHostIds: string[]; fullReplicaHostIds: string[] };
 
 export function replicaHostCap(): number {
   const n = Math.floor(cfgNumber(K.VOL_NODE_SHARE_REPLICA_CAP));
@@ -1832,7 +1830,7 @@ export function s3PrefixFor(orgId: string): string {
   return `${p ? `${p}/` : ''}vol/${orgId}/`;
 }
 
-export type VolPolicy = {
+type VolPolicy = {
   backgroundMs: number; minIntervalMs: number; l2: boolean; fastAck: boolean;
   /** Only to hosts with vol_v >= VOL_V_INLINE_META; older hosts keep today's commit path. */
   inlineMeta?: boolean; writeBehind?: boolean; flushDebounceMs?: number;
@@ -1922,7 +1920,7 @@ export const ROOT_POLICY = { backgroundMs: 10_000, minIntervalMs: 5_000, flushDe
 const INLINE_META_ON = process.env.PT_VOL_INLINE_META !== '0';
 
 /** How long vold lets a guest sync settle before it commits (was 200 ms; minIntervalMs still bounds the rate). */
-export const VOL_FLUSH_DEBOUNCE_MS = 25;
+const VOL_FLUSH_DEBOUNCE_MS = 25;
 
 /**
  * The operator's L2 and fast-ack flags as a mount's commits should follow them.
@@ -2294,7 +2292,7 @@ export function heldStartRepointSQL(plan: HeldStartRepoints, gate: SQL = sql`TRU
 }
 
 /** Host capability (heartbeat volV) from which sandbox.restore commits, closes and remounts the sandbox's volumes. */
-export const VOL_V_RESTORE_MOUNTS = 4;
+const VOL_V_RESTORE_MOUNTS = 4;
 
 /**
  * Called by enqueueHostCommand for boot and flush ops. Reads the sandbox's live
@@ -2526,7 +2524,7 @@ export async function volMountsForCommand(ex: Tx, sandboxId: string, hostId: str
 const GIB = 1024 ** 3;
 
 /** An exclusive mount whose last session's writes are on another host's overlay. */
-export function exclusiveUnsavedElsewhere(row: { id: string; hostId: string | null; dirtyBytes: number | null }): VolConflict {
+function exclusiveUnsavedElsewhere(row: { id: string; hostId: string | null; dirtyBytes: number | null }): VolConflict {
   return new VolConflict(409, 'exclusive_volume_flushing',
     `the last session's writes to exclusive mount ${row.id} are still being saved on host ${row.hostId ?? 'unknown'}; retry shortly`,
     { retry_after: 5, mount_id: row.id, host_id: row.hostId, dirty_bytes: Number(row.dirtyBytes ?? 0) });
@@ -2539,7 +2537,7 @@ export function exclusiveUnsavedElsewhere(row: { id: string; hostId: string | nu
  * change size while it runs on the hosts' kernel. The extra space is holes,
  * so it costs no storage, and the device never shrinks below the image.
  */
-export function rootDeviceBytes(orgId: string, diskGb: number): number {
+function rootDeviceBytes(orgId: string, diskGb: number): number {
   return Math.max(rootDiskCapGb(orgId), Number.isFinite(diskGb) ? diskGb : 0) * GIB;
 }
 
@@ -2692,7 +2690,7 @@ const iso = (d: Date | string | null | undefined) => (d ? new Date(d).toISOStrin
  * writer (a root disk or an exclusive mount) and its host keeps flush chains.
  * Reads name the level so a caller never assumes more than it has.
  */
-export type MountDurability = 'commit' | 'node' | 'peer';
+type MountDurability = 'commit' | 'node' | 'peer';
 /**
  * Why a mount of an `fsync` volume runs `commit`. read_only: it writes
  * nothing. sub_path: a folder mount is never the volume's single writer.
@@ -2704,8 +2702,8 @@ export type MountDurability = 'commit' | 'node' | 'peer';
  * `peer` now, but it was opened before the volume asked for `fsync`; its next
  * start gives it `peer`.
  */
-export type DurabilityFallback = 'read_only' | 'sub_path' | 'shared_mount' | 'no_host' | 'host_too_old' | 'restart_pending';
-export type MountDurabilityInputs = { durability?: string | null; syncMode?: string | null; hostVolV?: number | null };
+type DurabilityFallback = 'read_only' | 'sub_path' | 'shared_mount' | 'no_host' | 'host_too_old' | 'restart_pending';
+type MountDurabilityInputs = { durability?: string | null; syncMode?: string | null; hostVolV?: number | null };
 
 /**
  * The level a mount runs at: what the control plane sent its current
@@ -2715,7 +2713,7 @@ export type MountDurabilityInputs = { durability?: string | null; syncMode?: str
  * `commit`: the rule volMountPayload applies at a start (fsyncMount), or
  * restart_pending when that rule would give it `peer` now.
  */
-export function mountDurability(m: Pick<MountRow, 'mountPath' | 'readOnly' | 'subPath' | 'exclusive' | 'shareEffective' | 'hostId' | 'openedDurability'>, v: MountDurabilityInputs): { durability: MountDurability; reason: DurabilityFallback | null } {
+function mountDurability(m: Pick<MountRow, 'mountPath' | 'readOnly' | 'subPath' | 'exclusive' | 'shareEffective' | 'hostId' | 'openedDurability'>, v: MountDurabilityInputs): { durability: MountDurability; reason: DurabilityFallback | null } {
   if (m.openedDurability === 'peer') return { durability: 'peer', reason: null };
   if (v.durability !== 'fsync') return { durability: 'commit', reason: null };
   const node = m.shareEffective === 'node';
@@ -2732,7 +2730,7 @@ export function mountDurability(m: Pick<MountRow, 'mountPath' | 'readOnly' | 'su
  * changes is written: a mount of an `async` volume, which never ran `peer`,
  * costs no statement.
  */
-export async function recordOpenedDurability(ex: Tx, sent: Array<VolMount | VolShareMount>, rows: ReadonlyArray<Pick<MountRow, 'id' | 'openedDurability'>>): Promise<void> {
+async function recordOpenedDurability(ex: Tx, sent: Array<VolMount | VolShareMount>, rows: ReadonlyArray<Pick<MountRow, 'id' | 'openedDurability'>>): Promise<void> {
   const had = new Map(rows.map((r) => [r.id, r.openedDurability ?? null]));
   const changed: Array<{ id: string; generation: number; level: string | null }> = [];
   for (const vm of sent) {
@@ -3074,7 +3072,7 @@ export async function hostCanMount(hostId: string, fingerprint: string | null): 
 }
 
 /** What hostCanMount reads of a host, read once by a caller that also needs its volV. */
-export type HostVolFacts = { volV: number; fp: string | null } | null;
+type HostVolFacts = { volV: number; fp: string | null } | null;
 export async function hostVolFacts(hostId: string): Promise<HostVolFacts> {
   const [h] = await db.select({ volV: hosts.volV, fp: hosts.volConfigFingerprint }).from(hosts).where(eq(hosts.id, hostId)).limit(1);
   return h ? { volV: Number(h.volV ?? 0), fp: h.fp ?? null } : null;

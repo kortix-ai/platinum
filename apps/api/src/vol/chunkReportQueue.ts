@@ -21,7 +21,7 @@
 // with it before its row exists: the pack's PUT has already returned, so the
 // location is as good as a row's.
 
-export type ReportWrite<R> = (org: string, batch: Array<{ upload: string; ref: R }>) => Promise<boolean>;
+type ReportWrite<R> = (org: string, batch: Array<{ upload: string; ref: R }>) => Promise<boolean>;
 type Entry<R> = { upload: string; ref: R; tries: number; taken: boolean };
 
 export class ReportQueue<R extends { sha: string }> {

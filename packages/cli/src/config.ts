@@ -30,12 +30,28 @@ export function saveConfig(cfg: CliConfig): void {
 
 export interface Resolved { profile: string; apiUrl: string; webUrl: string; region?: string; output: string }
 
-// The dashboard/web origin that pairs with an API origin. Regular deploys pair
-// api.<dom> with <dom>; irregular ones (e.g. a dev api-dev.<dom> served by a
-// preview.<dom> dashboard) don't follow the rule — set `web_url` explicitly with
-// `pt config web …` for those.
+// The dashboard/web origin that pairs with an API origin. The host's `api`
+// label goes, with any region label in front of it, and an `api-<lane>` label
+// becomes `<lane>`:
+//   api.<dom>          -> <dom>         (api.platinum.dev -> platinum.dev)
+//   api-<lane>.<dom>   -> <lane>.<dom>  (api-staging.platinum.dev -> staging.platinum.dev)
+//   <region>.api.<dom> -> <dom>         (us-east.api.platinum.dev -> platinum.dev)
+// Only the bare `api.` form was handled, so a staging profile showed (and
+// `pt login` / `pt open` used) api-staging.platinum.dev as the dashboard.
+// A host with no such label has no rule and stays the API origin — set
+// `web_url` explicitly with `pt config web …` for those.
+const API_LABEL = /^api(?:-([a-z0-9-]+))?$/i;
 export function defaultWebUrl(apiUrl: string): string {
-  return apiUrl.replace(/^(https?:\/\/)api\./, '$1').replace(/\/+$/, '');
+  const trimmed = apiUrl.replace(/\/+$/, '');
+  let u: URL;
+  try { u = new URL(trimmed); } catch { return trimmed; }
+  const labels = u.hostname.split('.');
+  const i = labels.findIndex((l) => API_LABEL.test(l));
+  // No api label, or it is the last label (nothing to pair it with).
+  if (i < 0 || i === labels.length - 1) return trimmed;
+  const lane = API_LABEL.exec(labels[i]!)![1];
+  u.hostname = [...(lane ? [lane] : []), ...labels.slice(i + 1)].join('.');
+  return u.toString().replace(/\/+$/, '');
 }
 
 // Merge flags/env/profile/defaults into the effective settings for a run.

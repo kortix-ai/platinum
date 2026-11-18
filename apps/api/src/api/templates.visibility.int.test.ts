@@ -145,3 +145,36 @@ dbTest('list and get say whether a template is global', async () => {
     expect((await (await request(`/${fixtures[key]}`)).json() as any).global).toBe(global);
   }
 });
+
+// A plain list (no limit, no paginated) is every template the org can see. It was the 50 newest: on prod
+// 2026-11-17 four orgs held 81-952 templates, so `client.templates.list()` (both SDKs, docs/templates.md
+// `const all = …`), MCP template_list, `pt template ls` and the dashboard's New-sandbox picker never showed
+// the older ones — pt-base sat at row 72 of 96 behind inline image builds, and `pt sandbox create` without -t
+// fell back to the newest inline template instead of pt-base. limit/offset/paginated still page.
+dbTest('a plain list returns every visible template, the global one behind 55 newer builds included', async () => {
+  const batch: string[] = [];
+  for (let i = 0; i < 55; i++) {
+    const id = await makeTemplate(pg);
+    ids.push(id);
+    batch.push(id);
+  }
+  await pg`UPDATE templates SET org_id = ${org}, created_at = now() + interval '1 hour' WHERE id IN ${pg(batch.slice(0, 30))}`;
+  // The other 25 share one created_at, as a burst of inline builds can: pages must still not overlap.
+  await pg`UPDATE templates SET org_id = ${org}, created_at = now() + interval '2 hours' WHERE id IN ${pg(batch.slice(30))}`;
+  await pg`UPDATE templates SET created_at = now() - interval '30 days' WHERE id = ${fixtures.globalReady}`;
+  const { total } = await (await request('?paginated=true')).json() as any;
+  expect(total).toBeGreaterThan(55);
+
+  const all = await (await request('')).json() as any[];
+  expect(all.length).toBe(total);
+  expect(all.map((t) => t.id)).toContain(fixtures.globalReady);
+  expect(all.map((t) => t.id)).toEqual(expect.arrayContaining(batch));
+
+  // An explicit page is still a page.
+  expect((await (await request('?limit=10')).json() as any[]).length).toBe(10);
+  expect((await (await request('?limit=10&offset=10')).json() as any[]).map((t) => t.id))
+    .toEqual(all.slice(10, 20).map((t) => t.id));
+  const page = await (await request('?paginated=true')).json() as any;
+  expect(page.rows.length).toBe(50);
+  expect(page.has_more).toBe(true);
+});

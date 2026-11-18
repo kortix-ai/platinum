@@ -20,7 +20,7 @@
 // else. runtimeGate.test.ts pins /:id/logs as ungated for every runtime.
 import { DEFAULT_RUNTIME } from './runtimes';
 
-export interface LogSource {
+interface LogSource {
   path: string;
   description: string;
 }
@@ -66,7 +66,7 @@ export function logSourcesFor(runtime: string | null | undefined): string[] {
   return Object.keys(LOG_SOURCES[runtime || DEFAULT_RUNTIME] ?? {});
 }
 
-export type ResolvedLogSource =
+type ResolvedLogSource =
   | { ok: true; runtime: string; source: string; path: string; sources: string[] }
   | { ok: false; runtime: string; reason: 'unsupported_runtime' | 'unknown_source'; sources: string[] };
 

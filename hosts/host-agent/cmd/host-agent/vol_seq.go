@@ -473,8 +473,6 @@ type volSeqFS struct {
 	id string
 }
 
-func (f volSeqFS) abs(rel string) string { return filepath.Join(f.Root, rel) }
-
 // sweepTemps removes stream temp files an earlier agent left in the replica
 // (it died between a write and its rename), once per replica per agent: a
 // file named .pt-repl.seq*.tmp older than a minute. Commits, merges and

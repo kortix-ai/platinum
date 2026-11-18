@@ -88,15 +88,6 @@ func secretMemAdvise(b []byte) []string {
 	return failed
 }
 
-// secretMemFree unpins and unmaps. The caller zeroes first — munmap returns the
-// pages to the kernel, which zeroes them before any other process sees them,
-// but the explicit wipe is what covers the window before that and any future
-// change to this function.
-func secretMemFree(b []byte) {
-	_ = unix.Munlock(b)
-	_ = unix.Munmap(b)
-}
-
 // setNotDumpable clears PR_SET_DUMPABLE.
 //
 // A dumpable process can be core-dumped (into whatever /proc/sys/kernel/

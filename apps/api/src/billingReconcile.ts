@@ -36,11 +36,11 @@ import { sql } from 'drizzle-orm';
 import { usageMicros } from './usageSource';
 import { PT_REGION, PT_HOME_REGION } from './cpRegion';
 
-export type Executor = { execute: (q: any) => Promise<any> };
+type Executor = { execute: (q: any) => Promise<any> };
 
 // ── 1. wallet vs ledger ────────────────────────────────────────────────────
 
-export type WalletFinding = {
+type WalletFinding = {
   orgId: string;
   balanceMicros: number;
   ledgerSumMicros: number;
@@ -121,7 +121,7 @@ async function countAccounts(ex: Executor): Promise<number> {
 
 // ── 2. accrual vs debits ───────────────────────────────────────────────────
 
-export type AccrualFinding = {
+type AccrualFinding = {
   orgId: string;
   periodStart: string;
   accruedMicros: number;
@@ -372,7 +372,7 @@ export type ProviderTxn = {
 export type LedgerCashRow = { ref: string | null; cents: number; type: string; orgId: string; id: string };
 
 /** The provider object kinds this comparison is able to judge. */
-export type ComparedKind = 'charge' | 'refund';
+type ComparedKind = 'charge' | 'refund';
 
 /**
  * What the two samples handed to reconcilePayments actually cover.
@@ -432,7 +432,7 @@ const WHY_PROVIDER_INCOMPLETE =
 const WHY_LEDGER_INCOMPLETE =
   'the ledger read hit its row limit, so the matching ledger row may be outside the sample';
 
-export type PaymentFinding = {
+type PaymentFinding = {
   ref: string;
   providerCents: number | null;
   ledgerCents: number | null;
@@ -456,7 +456,7 @@ export type PaymentFinding = {
   why?: string;
 };
 
-export type PaymentReconciliation = {
+type PaymentReconciliation = {
   findings: PaymentFinding[];
   matched: number;
   /** Ledger rows with no external_ref: nothing to match on, so not compared. */
@@ -582,7 +582,7 @@ export async function cashLedgerRows(
 }
 
 /** Bounded-cardinality totals for /metrics. Never per-org series. */
-export type SegmentFinding = {
+type SegmentFinding = {
   orgId: string;
   periodStart: string;
   /**
@@ -951,7 +951,7 @@ export type StripeCashLister = {
   refunds: { list(p: any): Promise<{ data: any[]; has_more?: boolean }> };
 };
 
-export type ProviderCashTxns = {
+type ProviderCashTxns = {
   txns: ProviderTxn[];
   skippedUnkeyed: number;
   /** Shorthand for "at least one listing stopped short of the end". */

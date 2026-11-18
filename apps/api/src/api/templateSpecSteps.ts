@@ -58,7 +58,7 @@ export const captureEnv = z.record(z.string(), z.string()).superRefine((env, ctx
 // refused here: the host would skip it and the build would report `ready` with
 // the step silently missing.
 const packages = z.array(z.string().min(1)).min(1);
-export const specStep = z.discriminatedUnion('op', [
+const specStep = z.discriminatedUnion('op', [
   z.object({ op: z.literal('env'), key: z.string().min(1), value: z.string() }),
   z.object({ op: z.literal('workdir'), path: z.string().min(1) }),
   z.object({ op: z.literal('user'), user: z.string().min(1) }),
@@ -69,9 +69,9 @@ export const specStep = z.discriminatedUnion('op', [
   z.object({ op: z.literal('kernel_modules'), profile: z.literal('container') }),
   z.object({ op: z.literal('copy'), content_b64: z.string().min(1).base64(), dst: z.string().min(1), mode: z.string().optional() }),
 ]);
-export type SpecStep = z.infer<typeof specStep>;
+type SpecStep = z.infer<typeof specStep>;
 
-export const SPEC_STEP_OPS = specStep.options.map((o) => o.shape.op.value);
+const SPEC_STEP_OPS = specStep.options.map((o) => o.shape.op.value);
 
 // A step written as {"apt": {"packages": [...]}} names its op as the only key.
 // Say how to write it instead of only that `op` is missing.

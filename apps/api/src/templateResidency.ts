@@ -160,7 +160,7 @@ export function templateDirOf(manifestKey: string): string {
 }
 
 /** A second bucket this control plane may read from or write to, for copies. */
-export function peerS3Cfg(): S3Cfg | null {
+function peerS3Cfg(): S3Cfg | null {
   const bucket = process.env.PT_S3_PEER_BUCKET;
   const endpoint = process.env.PT_S3_PEER_ENDPOINT;
   const access = process.env.PT_S3_PEER_ACCESS_KEY;
@@ -196,7 +196,7 @@ export interface ObjectStore {
 }
 
 /** Pick which configured bucket is the source and which the target. */
-export function pickStores(homeBucket: string, targetBucket: string): { source: ObjectStore; target: ObjectStore } {
+function pickStores(homeBucket: string, targetBucket: string): { source: ObjectStore; target: ObjectStore } {
   const cfgs = [s3Cfg(), peerS3Cfg()].filter((c): c is S3Cfg => !!c);
   const src = cfgs.find((c) => c.bucket === homeBucket);
   const dst = cfgs.find((c) => c.bucket === targetBucket);
@@ -300,7 +300,7 @@ const PROGRESS_EVERY = 64;
  * occurred". A re-run resumes, but a 15 GB image should not need an operator
  * (or a 2-minute cooldown) per blip.
  */
-export const OBJECT_TRIES = 4;
+const OBJECT_TRIES = 4;
 const RETRY_BASE_MS = 500;
 
 async function withRetries<T>(what: string, fn: () => Promise<T>, sleep: (ms: number) => Promise<void>): Promise<T> {
@@ -584,7 +584,7 @@ export async function releaseResidencyCopies(): Promise<number> {
 // because chunks already in the target are skipped.
 
 /** How often a live copy re-stamps its row's updated_at, whatever its chunk cadence. */
-export const HEARTBEAT_MS = 20_000;
+const HEARTBEAT_MS = 20_000;
 /** A `replicating` row not re-stamped for this long belongs to a dead process
  *  and is reclaimed: six missed heartbeats. Was 10 minutes while liveness rode
  *  on the chunk cadence alone. */
@@ -595,7 +595,7 @@ export const STALLED_COPY_MS = 10 * 60_000;
 /** A failed copy is retried by the next create after this long, not sooner. */
 export const FAILED_RETRY_MS = 2 * 60_000;
 
-export type AutoResidency =
+type AutoResidency =
   | 'queued'        // this control plane copies it (queued, or copying right now)
   | 'copying'       // another process is copying it, and making progress
   | 'cooling_down'  // it failed a moment ago; the next create after FAILED_RETRY_MS retries
@@ -610,7 +610,7 @@ type Replicate = (tpl: TemplateLike, region: string) => Promise<ReplicateResult>
  * this module neither imports the prewarm path nor triggers it in a process or
  * test that never prewarms.
  */
-export type ResidencyArrival = (templateId: string, region: string) => Promise<unknown>;
+type ResidencyArrival = (templateId: string, region: string) => Promise<unknown>;
 let onArrival: ResidencyArrival | null = null;
 export function onResidencyArrival(fn: ResidencyArrival | null): void { onArrival = fn; }
 
@@ -638,7 +638,7 @@ let draining: Promise<void> | null = null;
  * `target`: every bucket it holds credentials for (its own and the peer),
  * other than the target, and none when it cannot write the target.
  */
-export function copyableHomes(target: string): string[] {
+function copyableHomes(target: string): string[] {
   const buckets = [s3Cfg(), peerS3Cfg()].filter((c): c is S3Cfg => !!c).map((c) => c.bucket);
   if (!buckets.includes(target)) return [];
   return [...new Set(buckets.filter((b) => b !== target))];
@@ -713,9 +713,9 @@ function drain(replicate: Replicate): void {
 // last day, the moment it is ready, before any create asks.
 
 /** An org counts as booting here if it created a sandbox here within this window. */
-export const FOLLOW_ORG_WINDOW = '7 days';
+const FOLLOW_ORG_WINDOW = '7 days';
 /** Templates younger than this are followed; older ones wait for a create, as before. */
-export const FOLLOW_TEMPLATE_WINDOW = '24 hours';
+const FOLLOW_TEMPLATE_WINDOW = '24 hours';
 
 /**
  * Queue the copy into this control plane's region of each recent, ready

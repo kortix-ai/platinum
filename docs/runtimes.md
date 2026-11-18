@@ -120,8 +120,11 @@ storage prefix. Provider keys outside the authenticated Worker's folder are
 rejected rather than returned.
 
 The bytes in a Worker's folder bill as Worker storage, at the volume rate:
-deployed bundles and everything its cells keep there. See
-[Billing](billing.md#worker-storage).
+deployed bundles and everything its cells keep there, and the parts of every
+unfinished multipart upload in it. See [Billing](billing.md#worker-storage).
+An unfinished upload is aborted seven days after it starts (R2's default
+rule), and `DELETE /v1/workers/<name>` aborts every unfinished upload in the
+folder with its objects (`aborted_uploads` in the reply).
 
 A Worker's values are `vars` in its wrangler config. A cell on a celld 0.5+ template refuses `CELLD_VAR_*` in `envVars` (`400 runtime_env_removed`): celld will not start with one, and a fleet runs one deployment, so there is no per-cell value. A value that differs per cell belongs in its own Worker (a folder per session, deployed with its `vars`), or in the request. A cell on a v0.3.0 template still takes `CELLD_VAR_*` until it is moved.
 

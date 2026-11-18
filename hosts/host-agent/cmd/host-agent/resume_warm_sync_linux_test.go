@@ -77,20 +77,56 @@ func residentOf(t *testing.T, dir string) float64 {
 }
 
 func TestSyncWarmReadsAColdImageAndLeavesItResident(t *testing.T) {
-	dir, data := coldSparseImage(t)
-	read, before, skipped := warmStopSnapMemorySync("sbx_test", dir, 5*time.Second)
-	if skipped != "" {
-		t.Fatalf("warm skipped a cold image: %q", skipped)
+	// What the warm does (it reads exactly the data bytes of a measured-cold
+	// image, no holes) is checked on every try. Whether those pages are still
+	// resident right after also depends on the machine's page cache: a CI runner
+	// read all 24 MiB in 67 ms and measured 15% resident at once (2026-11-16).
+	// A shortfall is tried again on a fresh cold image, at most three times. Then
+	// a plain read of the same extents decides: if it keeps them resident, the
+	// warm is at fault and the test fails; if it doesn't, the machine cannot run
+	// this test and it skips saying so (the sibling hot-image test does the same).
+	var after float64
+	for try := 1; try <= 3; try++ {
+		dir, data := coldSparseImage(t)
+		read, before, skipped := warmStopSnapMemorySync("sbx_test", dir, 5*time.Second)
+		if skipped != "" {
+			t.Fatalf("warm skipped a cold image: %q", skipped)
+		}
+		if before > 0.2 {
+			t.Fatalf("resident before = %.2f, want a cold image", before)
+		}
+		if read != data {
+			t.Fatalf("read %d bytes, want exactly the %d data bytes (holes must not be read)", read, data)
+		}
+		if after = residentOf(t, dir); after >= 0.9 {
+			return
+		}
+		t.Logf("try %d: %.0f%% resident right after the warm read the image; again on a fresh image", try, 100*after)
 	}
-	if before > 0.2 {
-		t.Fatalf("resident before = %.2f, want a cold image", before)
+	dir, _ := coldSparseImage(t)
+	plain := plainReadResident(t, dir)
+	if plain < 0.9 {
+		t.Skipf("the page cache here cannot keep the image resident: %.0f%% after the warm, %.0f%% after a plain read of the same extents", 100*after, 100*plain)
 	}
-	if read != data {
-		t.Fatalf("read %d bytes, want exactly the %d data bytes (holes must not be read)", read, data)
+	t.Fatalf("resident after the warm = %.2f three times, while a plain read of the same extents leaves %.2f resident", after, plain)
+}
+
+// plainReadResident reads the image's three data extents with ordinary reads
+// and returns how much of them is resident right after: the most any warm can
+// leave on this machine.
+func plainReadResident(t *testing.T, dir string) float64 {
+	t.Helper()
+	f, err := os.Open(filepath.Join(dir, "memory-ranges"))
+	if err != nil {
+		t.Fatal(err)
 	}
-	if after := residentOf(t, dir); after < 0.9 {
-		t.Fatalf("resident after the warm = %.2f, want >= 0.9", after)
+	defer f.Close()
+	for _, off := range []int64{0, 64 * mib, 200 * mib} {
+		if _, err := io.Copy(io.Discard, io.NewSectionReader(f, off, 8*mib)); err != nil {
+			t.Fatal(err)
+		}
 	}
+	return residentOf(t, dir)
 }
 
 func TestSyncWarmLeavesColdImageUnchangedWhenMemoryIsTight(t *testing.T) {
@@ -133,15 +169,20 @@ func TestSyncWarmLeavesAHotImageAlone(t *testing.T) {
 	// reads and the warm (CI 2026-11-15: resident 21% right after reading all
 	// of it). Then the image was never hot and the test has not started:
 	// populate again, at most three times. A warm that reads an image it
-	// measured hot fails at once.
+	// measured hot fails at once. A machine that cannot keep the 24 MiB
+	// cached three times running cannot run this test, and skips saying so
+	// (CI runners 2026-11-16: 31%, 48%, 24% right after reading it).
 	for try := 1; ; try++ {
 		populate()
 		read, before, skipped := warmStopSnapMemorySync("sbx_test", dir, 5*time.Second)
-		if before < syncWarmHotFrac && try < 3 {
-			t.Logf("try %d: %.0f%% resident right after reading the image; populating again", try, 100*before)
-			continue
+		if before < syncWarmHotFrac {
+			if try < 3 {
+				t.Logf("try %d: %.0f%% resident right after reading the image; populating again", try, 100*before)
+				continue
+			}
+			t.Skipf("the page cache here cannot keep the image hot: %.0f%% resident right after reading it, three times", 100*before)
 		}
-		if skipped != "hot" || read != 0 || before < syncWarmHotFrac {
+		if skipped != "hot" || read != 0 {
 			t.Fatalf("hot image: read=%d skipped=%q (resident %.2f), want 0 and \"hot\"", read, skipped, before)
 		}
 		return
@@ -204,25 +245,23 @@ func TestResidencyIsSampledOnALargeImage(t *testing.T) {
 		t.Fatalf("a cold image sampled %.0f%% resident", 100*r)
 	}
 	buf := make([]byte, data)
-	// As above, the page cache can drop pages just read. The exact walk tells
-	// that (read again, at most three times) from a sample that misses pages
-	// the walk finds (a failure).
-	for try := 1; ; try++ {
-		for _, e := range exts {
-			if _, err := f.ReadAt(buf[:e.length], e.off); err != nil {
-				t.Fatal(err)
-			}
+	for _, e := range exts {
+		if _, err := f.ReadAt(buf[:e.length], e.off); err != nil {
+			t.Fatal(err)
 		}
-		r := residentDataSample(f, exts, data)
-		if r >= 0.9 {
-			return
-		}
-		exact := residentDataFraction(f, exts, data)
-		if exact < 0.9 && try < 3 {
-			t.Logf("try %d: %.0f%% resident right after reading the image (sample %.0f%%); reading again", try, 100*exact, 100*r)
-			continue
-		}
-		t.Fatalf("a fully read image sampled only %.0f%% resident (exact walk %.0f%%)", 100*r, 100*exact)
+	}
+	// What the sample is for: it agrees with the exact walk, taken right
+	// after it. Where the page cache keeps what was read, both read it all and
+	// must; where it drops pages at once (CI runners 2026-11-16: 31/32%,
+	// 48/45%, 24/28% exact/sample right after a full read) they still agree,
+	// and that is the property, not how much the kernel kept.
+	r := residentDataSample(f, exts, data)
+	exact := residentDataFraction(f, exts, data)
+	if d := r - exact; d > 0.15 || d < -0.15 {
+		t.Fatalf("the sample read %.0f%% resident, the exact walk %.0f%%: they must agree", 100*r, 100*exact)
+	}
+	if exact >= 0.9 && r < 0.9 {
+		t.Fatalf("a fully read, fully resident image sampled only %.0f%% (exact walk %.0f%%)", 100*r, 100*exact)
 	}
 }
 

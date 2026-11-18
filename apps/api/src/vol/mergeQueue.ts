@@ -10,7 +10,7 @@ export const MERGE_BATCH_MAX = 64;
 /** A job the gateway blamed this many times is parked as failed (kept pinned, alerted on, retryable). */
 export const MERGE_MAX_ATTEMPTS = 5;
 /** Retry delays in ms, by the number of failures so far (the last one repeats). */
-export const MERGE_BACKOFF_MS = [1_000, 5_000, 30_000, 120_000, 300_000] as const;
+const MERGE_BACKOFF_MS = [1_000, 5_000, 30_000, 120_000, 300_000] as const;
 
 export function mergeBackoffMs(failures: number): number {
   if (failures <= 0) return 0;
@@ -87,7 +87,7 @@ const DEADLINE = /past visibility_timeout|past the control plane's \d+s deadline
  * this failure now. guessed: `transient` rests only on the error text (no
  * structured classification), so it is bounded by MERGE_MAX_UNATTRIBUTED.
  */
-export type MergeFailure = { failedJobId: string | null; transient: boolean; guessed?: boolean; deadline?: boolean;
+type MergeFailure = { failedJobId: string | null; transient: boolean; guessed?: boolean; deadline?: boolean;
   /** The failed try already ran at MERGE_VISIBILITY_MAX_S (doubled or extended there). */
   atCap?: boolean };
 
@@ -130,7 +130,7 @@ export function halvingFailures(n: number): number {
   return f;
 }
 
-export type JobUpdate =
+type JobUpdate =
   | { id: string; state: 'pending'; attempts: number; failures: number; notBefore: number | null; error: string | null }
   | { id: string; state: 'failed'; attempts: number; failures: number; error: string };
 

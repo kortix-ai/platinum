@@ -169,7 +169,7 @@ const sbx = await client.sandboxes.create({
   volumes: { "/drives/company": drive.subdir("/Company").optional(), "/work": work },
 }, { waitForRunning: true });
 const company = (await sbx.volumes.list()).find((m) => m.mount_path === "/drives/company");
-// { state: "pending", required: false, code: "sub_path_deriving", retry_at: "...", ... }
+// { state: "mounted", required: false, code: null, ... }, or state "pending" with a code while held
 ```
 ```python
 sbx = client.sandboxes.create(
@@ -246,7 +246,7 @@ Detach commits first. Pass `commit: false` to discard uncommitted changes. It fa
 
 ## Commit and pull
 
-Each mount is a private working copy. Your writes stay inside that sandbox until they are **committed**, and other sandboxes' commits reach you when you **pull**.
+Each mount is a private working copy. Your writes stay inside that sandbox until they are **committed**. Other sandboxes' commits reach a mount of a `drive` volume (the default) on their own, and a mount of a `git` volume when you **pull**.
 
 Commits happen on their own:
 
@@ -286,7 +286,7 @@ sync                    # starts a commit within moments, without waiting for it
 
 ### Pull the latest commits
 
-A pull commits your pending changes, then switches the mount to the volume's latest version. A mount never changes under a running program on its own.
+A pull commits your pending changes, then switches the mount to the volume's latest version. A mount of a `git` volume never changes under a running program on its own. A mount of a `drive` volume gets each new commit written into it file by file, within seconds.
 
 ```ts
 const p = await sbx.volumes.get("/data").pull();
@@ -343,7 +343,7 @@ The change applies from each mount's next start. Until then a running mount keep
 Commits from different mounts merge file by file. The last commit to land wins each file it changed, as a whole file. Nothing is mixed inside a file.
 
 - Files you did not touch are kept, whoever changed them.
-- If you change a file another commit also changed, your version wins. The commit result lists that path in `overwritten` with the reason `newer_remote_replaced`.
+- If you change a file another commit also changed, your version wins. The commit result lists that path in `overwritten` with the reason `newer_remote_replaced`. A `drive` volume keeps the version yours replaced beside it as a conflict copy (`f (conflict 2026-11-16 1834).txt`) and lists that copy with the reason `conflict_copy` instead.
 - If you change a file another commit deleted, your file comes back (`resurrected`).
 - If you delete a file another commit changed, their version stays. The result lists it in `skipped`.
 - Deleting a directory keeps any files another commit added inside it (`skipped` with `dir_kept_unseen_children`).
@@ -352,12 +352,12 @@ Every replaced version stays in history, so an overwritten file can be read back
 
 ## Work with files without a sandbox
 
-`vol.files` reads and writes a volume directly. Each write, copy, move, or remove is one commit, and running mounts see it after their next pull.
+`vol.files` reads and writes a volume directly. Each write, copy, move, or remove is one commit. Running mounts of a `drive` volume see it within seconds, and mounts of a `git` volume after their next pull.
 
 ```ts
 await vol.files.write("/config.json", JSON.stringify({ debug: true }));
 const text = await vol.files.readText("/config.json");
-const head = await vol.files.readBytes("/logs/app.log", { range: { offset: 0, length: 4096 } });
+const head = await vol.files.readBytes("/config.json", { range: { offset: 0, length: 4096 } });
 const entries = await vol.files.list("/", { recursive: true });
 const st = await vol.files.stat("/config.json");
 
@@ -368,7 +368,7 @@ await vol.files.remove("/archive", { recursive: true });
 ```python
 vol.files.write("/config.json", '{"debug": true}')
 text = vol.files.read_text("/config.json")
-head = vol.files.read("/logs/app.log", offset=0, length=4096)
+head = vol.files.read("/config.json", offset=0, length=4096)
 entries = vol.files.list("/", recursive=True)
 st = vol.files.stat("/config.json")
 
@@ -453,7 +453,7 @@ curl -X POST "$PT_API_URL/v1/volumes/data/fork" -H "Authorization: Bearer $PT_TO
   -H "Content-Type: application/json" -d '{"name": "data-experiment", "at": "before-migration"}'
 ```
 
-- **`restore`** adds a new commit whose contents match the one you name. The replaced version stays in history. Running mounts see it after their next pull.
+- **`restore`** adds a new commit whose contents match the one you name. The replaced version stays in history. Running mounts of a `drive` volume see it within seconds, and mounts of a `git` volume after their next pull.
 - **`fork`** creates a new, independent volume from any commit. It is instant, whatever the volume's size. A fork of a volume made under a smaller per-volume limit gets your organization's current limit; its filesystem takes the extra space the next time it is mounted writable.
 - A **`fork` at `head`** of a sandbox's root disk (or work volume) right after the sandbox stopped waits up to 15 seconds for the stop's last save to land, so the copy has every write. While those writes are still being saved it answers `409 root_volume_flushing` (or `root_volume_busy` while the stop is still closing the disk) with `retry_after`; a fork at a named commit or tag never waits.
 - **`tag`** points a name at a commit (head by default) and moves an existing tag. `untag` removes one. A tagged commit is kept until you remove the tag.
@@ -516,7 +516,7 @@ Volumes fit data that should outlive a sandbox and be shared by several:
 
 They are not a live shared folder:
 
-- Two running sandboxes do not see each other's writes until one commits and the other pulls.
+- Two running sandboxes do not see each other's writes until one commits and, for a `git` volume, the other pulls.
 - There are no locks across sandboxes. Coordinate writers yourself, or give each writer its own files or `subdir`.
 
 ## Limits

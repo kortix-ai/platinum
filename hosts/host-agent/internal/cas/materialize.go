@@ -1030,7 +1030,14 @@ func (m *Materializer) doMaterialize(ctx context.Context, bucket, templateID, ma
 	// materialize is bounded by the follower timeout (10 min default), so
 	// anything older than twice that belongs to a process that is gone.
 	sweepStaleTmp(rootfsPath, 2*followerWaitTimeout())
-	out, err := os.Create(tmpPath)
+	var out *os.File
+	memoryTransferred := false
+	if labels.Class == chunkclass.SnapMem {
+		out, memoryTransferred = takeMemorySeed(ctx, tmpPath, manifestSHA, manifest.TotalSize)
+	}
+	if out == nil {
+		out, err = os.Create(tmpPath)
+	}
 	if err != nil {
 		return fmt.Errorf("cas.materialize create tmp: %w", err)
 	}
@@ -1052,7 +1059,10 @@ func (m *Materializer) doMaterialize(ctx context.Context, bucket, templateID, ma
 		}
 	}
 
-	if labels.Class == chunkclass.SnapMem {
+	if memoryTransferred {
+		seed = manifest
+	}
+	if labels.Class == chunkclass.SnapMem && !memoryTransferred {
 		ok, seedErr := cloneMemorySeed(ctx, out, manifestSHA, manifest.TotalSize)
 		if seedErr != nil {
 			return seedErr
@@ -1807,12 +1817,6 @@ func restoreFromQuarantine(mc *minio.Client, bucket, trashKey, liveKey, sha stri
 		}
 		log.Printf("[cas] chunk %s restored from quarantine to %s — the live copy is back", sha, liveKey)
 	}()
-}
-
-// acceptVerifiedCache completes the manifest-specific checks after the cache
-// client has already decoded and SHA-verified the immutable object.
-func (m *Materializer) acceptVerifiedCache(data []byte, expectedLen int, localPath string) ([]byte, error) {
-	return m.acceptVerifiedCacheTraced(data, expectedLen, localPath, nil)
 }
 
 func (m *Materializer) acceptVerifiedCacheTraced(data []byte, expectedLen int, localPath string, tr *fetchTrace) ([]byte, error) {
