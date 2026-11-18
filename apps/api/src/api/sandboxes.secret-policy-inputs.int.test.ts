@@ -381,7 +381,7 @@ dbTest('authenticated opening precheck keeps authoritative lock and replay prior
   const principal: any = { role: 'org', orgId: org, orgRole: 'owner', apiKeyId: 'secret-create-test', scopes: ['*'] };
   const run = async () => {
     __resetBucketsForTest();
-    const req = request.clone();
+    const req = request.clone() as unknown as globalThis.Request;
     prefetchSandboxCreateOpening(req, org, ['*'], principal.apiKeyId, principal);
     return app.request(req);
   };
