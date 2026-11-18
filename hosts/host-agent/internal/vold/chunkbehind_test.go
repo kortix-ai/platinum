@@ -100,8 +100,8 @@ func newBehindRig(t *testing.T, size int64) *behindRig {
 	m.d.cfg.Store, m.d.cfg.Chunks, m.d.cfg.Index = chunkStore{ms}, ch, idx
 	m.st.Policy.Format = FormatChunked
 	m.st.Policy.L2, m.st.Policy.FastAck = true, true
-	go m.d.flushedLoop()
-	go m.d.fastAckLoop()
+	goLoop(t, m.d, m.d.flushedLoop)
+	goLoop(t, m.d, m.d.fastAckLoop)
 	return &behindRig{m: m, cp: cp, ms: ms, l2: l2, ch: ch, idx: idx}
 }
 

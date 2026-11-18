@@ -240,7 +240,7 @@ func TestFastAckQueuedBlocksKeepTheirL2Pins(t *testing.T) {
 		t.Fatalf("the lost block was not written to the node again: %v", err)
 	}
 	st.down.Store(false)
-	go d.fastAckLoop()
+	goLoop(t, d, d.fastAckLoop)
 	eventually(t, "the blocks stored and the markers gone", func() bool {
 		for _, k := range []string{keyA, keyB} {
 			if _, err := os.Stat(d.markerPath(k)); !os.IsNotExist(err) {
@@ -334,8 +334,8 @@ func TestFastAckPutExtendsTheL2PinWhileItRetries(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	go d.fastAckLoop()
-	go d.flushedLoop()
+	goLoop(t, d, d.fastAckLoop)
+	goLoop(t, d, d.flushedLoop)
 	d.trackFastAck(key, "vc_fa_pin", "org", []string{sha}, nil)
 	eventually(t, "the L2 pin extended while the PUT fails", func() bool {
 		u, ok := l2.pinned("org", sha)
@@ -453,7 +453,7 @@ func TestFastAckRetriedCommitKeepsItsOwnMarker(t *testing.T) {
 	m.d.s3Queue = make(chan fastAckPut, 64)
 	cp := &raceCP{shedCP: &shedCP{fastCP: fcp}}
 	m.d.cfg.CP = cp
-	go m.d.flushedLoop()
+	goLoop(t, m.d, m.d.flushedLoop)
 	ctx := context.Background()
 	if err := m.writeAt(ctx, behindTextBytes(rand.New(rand.NewSource(83)), 2*BlockSize), BlockSize); err != nil {
 		t.Fatal(err)
@@ -475,7 +475,7 @@ func TestFastAckRetriedCommitKeepsItsOwnMarker(t *testing.T) {
 	}
 	cp.mu.Lock()
 	cp.before = func() {
-		go m.d.fastAckLoop()
+		goLoop(t, m.d, m.d.fastAckLoop)
 		eventually(t, "the first try's PUTs", firstDone)
 		st.down.Store(true)
 	}
