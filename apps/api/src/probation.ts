@@ -54,7 +54,7 @@ import { guestKernelMatchSql } from './guestKernel';
 // Same internal org the seed baker uses, so a probe is excluded from billing,
 // from /status' user-facing counts, and from org quota — everything already
 // filters on this id.
-export const PROBATION_ORG_ID = 'org_pool_warm_internal';
+const PROBATION_ORG_ID = 'org_pool_warm_internal';
 
 // A probe is sized to be the CHEAPEST thing that still proves the real path:
 // it must pull the rootfs out of S3/CAS onto local disk and boot a guest.

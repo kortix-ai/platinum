@@ -38,7 +38,7 @@ import { diskAutogrowMaxGb as autogrowMaxGb, rootDiskCapGb, volRpoEnabled, volRp
 import { VOL_V_ASYNC_INDEX } from './meta';
 
 /** The mount row fields root_disk is derived from. */
-export type RootMountLike = {
+type RootMountLike = {
   id: string;
   volumeId: string;
   state: string;
@@ -51,9 +51,9 @@ export type RootMountLike = {
   hostVolV?: number | null;
 };
 
-export type RootDiskWarning = { code: string; message: string; detail: string | null };
+type RootDiskWarning = { code: string; message: string; detail: string | null };
 
-export type RootDisk = {
+type RootDisk = {
   volume_id: string;
   mount_id: string;
   state: string;
@@ -71,13 +71,13 @@ export type RootDisk = {
 };
 
 /** The RPO half's inputs (flags.vol_rpo_enabled for the org); null when off. */
-export type RpoView = { warnS: number; targetS?: number; now?: number } | null;
+type RpoView = { warnS: number; targetS?: number; now?: number } | null;
 
 /** The sandbox fields the size half of root_disk is derived from. */
-export type RootSandboxLike = { orgId: string; diskGb: number; metadata: unknown };
+type RootSandboxLike = { orgId: string; diskGb: number; metadata: unknown };
 
 /** The size half of root_disk: how big the disk is, may become, and grows by itself to. */
-export function rootDiskSize(s: RootSandboxLike): Pick<RootDisk, 'size_gb' | 'max_gb' | 'autogrow_max_gb' | 'used_pct' | 'free_bytes'> {
+function rootDiskSize(s: RootSandboxLike): Pick<RootDisk, 'size_gb' | 'max_gb' | 'autogrow_max_gb' | 'used_pct' | 'free_bytes'> {
   const vm = (s.metadata as any)?.vmDisk;
   const num = (v: unknown) => (v == null || !Number.isFinite(Number(v)) ? null : Number(v));
   return {
@@ -288,7 +288,7 @@ const ROOT_COLUMNS = {
  * unique per sandbox: volume_mounts_live_sandbox_path_uq). Sandboxes without a
  * root volume are absent from the map; callers answer null for them.
  */
-export async function rootDisksFor(sandboxIds: readonly string[]): Promise<Map<string, RootDisk>> {
+async function rootDisksFor(sandboxIds: readonly string[]): Promise<Map<string, RootDisk>> {
   const ids = [...new Set(sandboxIds.filter(Boolean))];
   if (!ids.length) return new Map<string, RootDisk>();
   const rows = await db.select({ ...ROOT_COLUMNS, orgId: sandboxes.orgId, diskGb: sandboxes.diskGb, metadata: sandboxes.metadata })
@@ -340,10 +340,10 @@ export async function withRootDisks<T extends { id: string }>(rows: T[]): Promis
 //   work_disk: null | { volume_id, mount_id, path, state, saved_at,
 //                       unsaved_bytes, warning, unsaved_age_s?, backpressure? }
 
-export type WorkDisk = Omit<RootDisk, 'size_gb' | 'max_gb' | 'autogrow_max_gb' | 'used_pct' | 'free_bytes'> & { path: string };
+type WorkDisk = Omit<RootDisk, 'size_gb' | 'max_gb' | 'autogrow_max_gb' | 'used_pct' | 'free_bytes'> & { path: string };
 
 /** `work_disk` for a page of sandboxes, in one query: each one's exclusive non-root mount (at most one per path; /work first). */
-export async function workDisksFor(sandboxIds: readonly string[]): Promise<Map<string, WorkDisk>> {
+async function workDisksFor(sandboxIds: readonly string[]): Promise<Map<string, WorkDisk>> {
   const out = new Map<string, WorkDisk>();
   const ids = [...new Set(sandboxIds.filter(Boolean))];
   if (!ids.length) return out;
@@ -380,7 +380,7 @@ export async function workDiskFor(sandboxId: string): Promise<WorkDisk | null> {
 // behind on saving is as loud as a work volume.
 
 /** `home_disk` for a page of sandboxes, in one query: each one's writable whole-volume, non-exclusive mount under /home (/home/dev first). */
-export async function homeDisksFor(sandboxIds: readonly string[]): Promise<Map<string, WorkDisk>> {
+async function homeDisksFor(sandboxIds: readonly string[]): Promise<Map<string, WorkDisk>> {
   const out = new Map<string, WorkDisk>();
   const ids = [...new Set(sandboxIds.filter(Boolean))];
   if (!ids.length) return out;

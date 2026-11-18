@@ -32,7 +32,7 @@ export const SINGLE_PUT_MAX_BYTES = 64 * 1024 * 1024;
 export const BLOCK_MAX_BYTES = 1024 * 1024;
 
 /** Names of the limits a refusal can carry in `limit`. Stable: clients match on them. */
-export type LimitName =
+type LimitName =
   | 'volumes' | 'bytes' | 'stored_bytes' | 'mounts' | 'total_mounts' | 'tags'
   | 'sub_path_bytes' | 'file_bytes' | 'transfer_bytes';
 

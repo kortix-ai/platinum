@@ -49,8 +49,8 @@
 
 import { decrypt, decryptWithAad, encrypt, encryptWithAad, sealedUnder, type EncryptedSecret, type EncryptedSecretV2 } from './secrets';
 
-export type StoredWebhookSecret = EncryptedSecret | EncryptedSecretV2;
-export type WebhookSecretCtx = { orgId: string; webhookId: string };
+type StoredWebhookSecret = EncryptedSecret | EncryptedSecretV2;
+type WebhookSecretCtx = { orgId: string; webhookId: string };
 
 export const WEBHOOK_SECRET_AAD_DOMAIN = 'pt.webhook_secret.v2';
 

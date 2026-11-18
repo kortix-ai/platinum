@@ -957,7 +957,7 @@ type BoundedJsonBody =
  * the same global stream ceiling itself.  Content-Length is only an early
  * refusal; every streamed body is counted and cancelled at the cap.
  */
-export async function readBoundedJsonBody(c: any): Promise<BoundedJsonBody> {
+async function readBoundedJsonBody(c: any): Promise<BoundedJsonBody> {
   const declared = c.req.header('content-length');
   if (declared !== undefined) {
     const length = Number(declared);
@@ -1394,7 +1394,7 @@ export function _resetPhantomTrackingForTests(): void { ownedLastListedAt.clear(
 // refused new mounts with volume_flushing (rig 2026-11-01: 26 s, and 107 s
 // with a close timed out at 30 s).
 // Kept in step with the agent's own guard (vmLifecycleOps, vmTeardownOps, host-agent).
-export const STALE_DEFER_OPS = [
+const STALE_DEFER_OPS = [
   'sandbox.create', 'sandbox.start', 'sandbox.resume', 'sandbox.restore',
   'sandbox.restore_from_backup', 'sandbox.restore_clone', 'sandbox.resize_boot', 'sandbox.clone',
   'sandbox.delete', 'sandbox.stop', 'sandbox.archive',
@@ -6280,7 +6280,7 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
  * rootfs (host-agent recoverMissingStopMeta turns a jail with no stop-meta into
  * a disk-only stop).
  */
-export async function returnHostLossRows(hostId: string, dirs: string[]): Promise<string[]> {
+async function returnHostLossRows(hostId: string, dirs: string[]): Promise<string[]> {
   const marked = await db.execute(sql`
     SELECT id FROM ${sandboxes}
      WHERE host_id = ${hostId} AND state = 'failed-start' AND deleted_at IS NULL

@@ -905,8 +905,6 @@ func (r commitReader) readBase(ctx context.Context, sha Sha, blk int64, p []byte
 	return r.m.readBaseOf(ctx, sha, blk, p, off, false)
 }
 
-func (m *Mount) stripe(blk int64) *sync.Mutex { return &m.stripes[blk%int64(len(m.stripes))] }
-
 // lockBlocks locks the stripes of blocks [b0, b1] in ascending stripe order.
 func (m *Mount) lockBlocks(b0, b1 int64) func() {
 	idx := make([]int, 0, 2)

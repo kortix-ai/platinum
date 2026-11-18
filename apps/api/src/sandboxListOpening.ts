@@ -20,7 +20,7 @@ function shape(req: Request, orgId: string, scopes: string[]) {
   if (!/^[1-9][0-9]{0,2}$/.test(raw) || Number(raw) > 200) return;
   return { limit: Number(raw), key: u.pathname + u.search, scopes: JSON.stringify(scopes) };
 }
-export async function readSandboxListOpening(orgId: string, limit: number): Promise<any[]> {
+async function readSandboxListOpening(orgId: string, limit: number): Promise<any[]> {
   // Builder inventory is never eligible, so the route's builder exclusion is
   // implied by org_id here. The same page projection retains timestamp precision.
   return await sandboxPage(db, and(eq(sandboxes.orgId, orgId), isNull(sandboxes.deletedAt))!, limit, 0, true, true);

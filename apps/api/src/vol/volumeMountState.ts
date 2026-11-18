@@ -29,8 +29,6 @@ export const ATTACHED_MOUNT_STATES = ['pending', 'mounted', 'pulling'] as const 
 export const DEVICE_HELD_STATES = ['mounted', 'pending', 'pulling', 'unmounting'] as const satisfies readonly MountState[];
 /** What markHostMountsLost takes to lost: every live row but an unflushed one (its overlays come back with a rebooting host), and parked ones. */
 export const HOST_LOSABLE_STATES = [...LIVE_MOUNT_STATES.filter((s) => s !== 'unflushed'), 'parked'] as const satisfies readonly MountState[];
-/** Ended: unmounted_at is set with these (a held 'failed' optional mount is the one 'failed' row still live). */
-export const ENDED_MOUNT_STATES = ['unmounted', 'failed'] as const satisfies readonly MountState[];
 
 /**
  * The moves a writer may make. A self-move is a re-point or a refresh of the
@@ -58,7 +56,7 @@ export function canMoveMount(from: MountState, to: MountState): boolean {
 }
 
 /** What a guarded write re-checks besides the from-states: the row as the caller read it. */
-export type MountFence = {
+type MountFence = {
   /** The host the row must still be placed on. */
   hostId?: string | null;
   /** The generation the row must still be at. */

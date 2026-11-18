@@ -22,7 +22,7 @@ import { getAccount, setAutoTopup, setAutoTopupPaymentMethod } from './credits';
 import { billingAudit } from './billingOrders';
 import { maybeEvaluateOrg, grantCardMilestone } from './tierUpgrade';
 
-export interface SavedCard {
+interface SavedCard {
   id: string;                       // OUR row id — what the DELETE endpoint takes
   orgId: string;
   stripePaymentMethodId: string;
@@ -623,7 +623,7 @@ export async function syncPaymentMethodsFromStripe(orgId: string, customerId: st
   return { cards: live, duplicatesRemoved, prunedRows };
 }
 
-export interface DetachResult {
+interface DetachResult {
   card: SavedCard;
   /** True when removing this card also switched auto top-up off. */
   autoTopupDisabled: boolean;

@@ -49,7 +49,7 @@ export function residentialPayAllows(s: ResidentialPaySignals): boolean {
 }
 
 /** The org's residentialProxy override; anything but a boolean reads as absent. */
-export function residentialProxyOverride(orgId: string): boolean | undefined {
+function residentialProxyOverride(orgId: string): boolean | undefined {
   try {
     const v = (cfgJson<Record<string, { residentialProxy?: unknown }>>(K.ORG_OVERRIDES) || {})?.[orgId]?.residentialProxy;
     return typeof v === 'boolean' ? v : undefined;
