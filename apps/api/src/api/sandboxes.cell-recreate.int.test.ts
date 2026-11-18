@@ -7,8 +7,9 @@
 // onto it was a new sandbox: new id, new preview URLs, new tokens.
 //
 // POST /:id/recreate boots the cell fresh from the template POST /v1/sandboxes
-// would give a new cell of its org: the org's own pt-celld ahead of the global
-// one, even when the global one is newer. Same id, same Worker, same env. It goes where
+// would give a new cell of its org: the platform's global pt-celld ahead of the
+// org's own, even when the org's is newer; the org's only where there is no
+// global one. Same id, same Worker, same env. It goes where
 // its Worker's live cells run, refuses anything that is not a stopped cell, and
 // applies the template's minimum shape as create does.
 import { expect, beforeAll, afterAll } from 'bun:test';
@@ -67,18 +68,18 @@ beforeAll(async () => {
   await readyHost(FLEET, 16384);
   await readyHost(SPARE, 65536);
 
-  // OLD: the global runner every cell here was created from (stock celld). It
-  // is the NEWER row: the org's own still wins, as it does for a create
-  // (templateLookup.ts). One live global row per name is all the schema allows
-  // (templates_global_name_live_idx), which is why a fixed runner reaches an
-  // org through its own template first.
+  // OLD: the org's own runner every cell here was created from (stock celld),
+  // as on Dev, where runners are built per org. NEW: the platform's global
+  // runner (the patched celld). The global one wins even against a NEWER org
+  // row (see the test below): an org row is an image any member who can build
+  // templates chose. One live global row per name is all the schema allows
+  // (templates_global_name_live_idx).
   OLD = await makeTemplate(pg, { state: 'ready', hostId: null });
-  await pg`UPDATE templates SET name = 'pt-celld', org_id = NULL, rootfs_path = '/t/pt-celld/rootfs.ext4',
-           default_ram_mb = 2048, created_at = now() WHERE id = ${OLD}`;
-  // NEW: this org's own runner (the patched celld), older than the global.
-  NEW = await makeTemplate(pg, { state: 'ready', hostId: null });
   await pg`UPDATE templates SET name = 'pt-celld', org_id = ${ORG}, rootfs_path = ${`/t/${ORG.toLowerCase()}__pt-celld/rootfs.ext4`},
-           default_ram_mb = 2048, created_at = now() - interval '2 days',
+           default_ram_mb = 2048, created_at = now() - interval '2 days' WHERE id = ${OLD}`;
+  NEW = await makeTemplate(pg, { state: 'ready', hostId: null });
+  await pg`UPDATE templates SET name = 'pt-celld', org_id = NULL, rootfs_path = '/t/pt-celld/rootfs.ext4',
+           default_ram_mb = 2048, created_at = now(),
            manifest_s3_key = ${MANIFEST.key}, manifest_s3_bucket = ${MANIFEST.bucket}, total_size_bytes = ${MANIFEST.size} WHERE id = ${NEW}`;
 
   CELL = await cell(HOME, 'demo', 'stopped');
@@ -113,7 +114,7 @@ dbTest('a stopped cell boots its org\'s current runner template under the same i
   const body = await res.json() as any;
   expect(res.status, JSON.stringify(body)).toBeLessThan(300);
   expect(body.id).toBe(CELL);
-  expect(body.template_id, 'the org\'s own pt-celld, ahead of the newer global one').toBe(NEW);
+  expect(body.template_id, 'the global runner, ahead of the org\'s own').toBe(NEW);
   expect(body.previous_template_id).toBe(OLD);
 
   const [row] = await pg!`SELECT state, host_id, prev_host_id, template_id, worker FROM sandboxes WHERE id = ${CELL}`;
@@ -127,7 +128,7 @@ dbTest('a stopped cell boots its org\'s current runner template under the same i
   expect(cmd?.host_id).toBe(HOME);
   expect(cmd?.payload?.sandboxId).toBe(CELL);
   expect(cmd?.payload?.templateId).toBe(NEW);
-  expect(cmd?.payload?.rootfsPath).toBe(`/t/${ORG.toLowerCase()}__pt-celld/rootfs.ext4`);
+  expect(cmd?.payload?.rootfsPath).toBe('/t/pt-celld/rootfs.ext4');
   // The storage fence comes from these three; the host refuses a cell without a worker.
   expect(cmd?.payload?.runtime).toBe('cell');
   expect(cmd?.payload?.orgId).toBe(ORG);
@@ -271,4 +272,26 @@ dbTest('another org\'s cell is not found', async () => {
   expect(row.state).toBe('stopped');
   await pg!`DELETE FROM sandbox_billing_watermark WHERE sandbox_id = ${theirs}`.catch(() => {});
   await pg!`DELETE FROM sandboxes WHERE id = ${theirs}`.catch(() => {});
+});
+
+// An org row named pt-celld is an image any member who can build templates
+// chose. Where the platform has its own runner, no org row is booted as celld,
+// however new; where it has none (Dev), the org's own is the runner.
+dbTest('the global runner outranks a newer org row; with no global runner the org\'s own is used', async () => {
+  const { currentCellRunnerTemplate } = await import('../cellRecreate');
+  // One live row per org and name (templates_org_name_live_idx): make the
+  // org's own runner the newest row instead of adding another.
+  await pg!`UPDATE templates SET created_at = now() + interval '1 minute' WHERE id = ${OLD}`;
+  try {
+    expect((await currentCellRunnerTemplate(ORG))?.id, 'a newer org row must not win').toBe(NEW);
+    await pg!`UPDATE templates SET state = 'deprecated' WHERE id = ${NEW}`;
+    try {
+      expect((await currentCellRunnerTemplate(ORG))?.id, 'no global runner: the org\'s own').toBe(OLD);
+      expect((await currentCellRunnerTemplate(OWN))?.id ?? null, 'and never another org\'s').toBeNull();
+    } finally {
+      await pg!`UPDATE templates SET state = 'ready' WHERE id = ${NEW}`;
+    }
+  } finally {
+    await pg!`UPDATE templates SET created_at = now() - interval '2 days' WHERE id = ${OLD}`;
+  }
 });

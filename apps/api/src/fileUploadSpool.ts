@@ -122,6 +122,36 @@ const FILE_UPLOAD_INPUT_ENVELOPE_BYTES = ENV_LIMITS.inputEnvelopeBytes;
 // stays inside the 2 MiB input envelope each upload is already accounted for.
 export const FILE_UPLOAD_SPOOL_CHUNK_BYTES = 1024 * 1024;
 
+/**
+ * `body` re-cut into chunks of at most `maxChunk` bytes, as views of the
+ * chunks it already holds (nothing is copied). For a body the control plane
+ * fetched itself, such as an S3 object it spools for a Worker: those bytes are
+ * already in memory when a chunk arrives, so the spool's per-chunk cap, which
+ * bounds what a CLIENT can make the CP hold, has nothing to protect there.
+ * Without this, one large upstream chunk failed the whole read as
+ * "chunk-oversize" (a 503 claiming the CP was at capacity); a local MinIO
+ * hands out 5 MiB at once.
+ */
+export function splitBodyChunks(body: ReadableStream<Uint8Array>, maxChunk = FILE_UPLOAD_SPOOL_CHUNK_BYTES): ReadableStream<Uint8Array> {
+  const reader = body.getReader();
+  let held: Uint8Array | undefined;
+  let offset = 0;
+  return new ReadableStream<Uint8Array>({
+    async pull(controller) {
+      while (!held || offset >= held.byteLength) {
+        const next = await reader.read();
+        if (next.done) { controller.close(); return; }
+        held = next.value;
+        offset = 0;
+      }
+      const end = Math.min(held.byteLength, offset + maxChunk);
+      controller.enqueue(held.subarray(offset, end));
+      offset = end;
+    },
+    cancel(reason) { return reader.cancel(reason); },
+  }, { highWaterMark: 0 });
+}
+
 type FileUploadSpoolRefusal =
   | 'busy'                 // no slot / capacity within the wait
   | 'org-cap'              // this org already holds or awaits its share

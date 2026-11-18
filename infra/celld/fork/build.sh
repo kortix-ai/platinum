@@ -15,7 +15,7 @@ TAG=v0.6.3
 # Upstream's .github/workflows/release.yml RUST_VERSION at $TAG. A different
 # compiler builds a different binary; keep the two in step on every rebase.
 RUST=1.98.1
-VERSION_SUFFIX=pt.1
+VERSION_SUFFIX=pt.11
 
 HERE=$(cd "$(dirname "$0")" && pwd)
 OUT=$(mkdir -p "${1:-$PWD/celld-fork-out}" && cd "${1:-$PWD/celld-fork-out}" && pwd)

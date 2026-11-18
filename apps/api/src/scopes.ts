@@ -249,6 +249,36 @@ export function terminalScopeAllowed(auth: { role?: string | null; scopes?: stri
   return scopeAllows(auth.scopes, 'sandboxes', 'write');     // handles '*' and write⊇read
 }
 
+// REACHING A WORKER NEEDS WHAT /v1/workers NEEDS: FULL ACCESS ('*').
+//
+// /v1/workers is account-level, so a scoped key cannot mint a Worker's storage
+// credential. But a CELL of Worker W holds the gateway identity for W's whole
+// folder (its code, every Durable Object's state, fleet/peer-auth.json), and a
+// cell came from POST /v1/sandboxes — graded `sandboxes:write`. So did the
+// runner every cell of the org boots (`pt-celld`, an org row first where no
+// global runner exists): a `templates:write` key could plant one that the
+// org's next cell create, recreate or host-loss recreate boots with W's
+// identity (2026-11-15 abuse audit). Creating a cell, recreating one, and creating or editing a runner
+// template are Worker access, whichever route they come through, and ask the
+// same thing /v1/workers asks. Unscoped credentials (cookie sessions,
+// ADMIN_TOKEN) and admins pass, as at the /v1/* gate; host keys never do.
+// Every cell on prod and Dev to 2026-11-15 was created with a '*' key.
+export function workerAccessAllowed(auth: { role?: string | null; scopes?: string[] | null }): boolean {
+  if (auth.role === 'host' || auth.role === 'cache') return false;
+  if (auth.role === 'admin') return true;
+  if (!Array.isArray(auth.scopes)) return true;            // unscoped = full access
+  return scopeAllows(auth.scopes, null, 'write');          // account-level: '*' only
+}
+
+/** The 403 the /v1/* gate gives an account-level route, for Worker access through another route. */
+export function workerScopeRefusal(auth: { scopes?: string[] | null }, what: string) {
+  return {
+    error: `${what} reaches a Worker's storage, which needs a full-access key ('*') — this key's scopes are [${(auth.scopes ?? []).join(', ')}]`,
+    code: 'insufficient_scope',
+    required: '*',
+  };
+}
+
 // Does this scope set permit <resource>:<action>? '*' allows all; the rest of
 // the lattice is ACTION_SATISFIED_BY. `resource === null` (account-level route)
 // requires '*'.
