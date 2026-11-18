@@ -511,6 +511,37 @@ export function statusWarm(): boolean {
   return warm;
 }
 
+/** A component's day bars as of `today` (YYYY-MM-DD, UTC). The 90 days come from
+ *  a cache of up to 10 min (seeded from a snapshot across restarts), and a day's
+ *  bar is built from the samples stored by then. So past midnight the bars can
+ *  end on yesterday, and until the new day's first sample is in the table and the
+ *  cache reloads, today reads `no_data`: prod 2026-11-18 00:01 served every
+ *  component's today bar grey ("no data") through a night with every sample
+ *  operational. Days the cache does not have yet roll in at the end (the oldest
+ *  roll off); today with no stored sample takes the sampler's live reading of the
+ *  component, the sample that is about to be stored, weighted as getUptime
+ *  weights one. Past days are never touched. */
+export function barsAsOf(days: any[], today: string, live: Level): any[] {
+  if (!days.length) return days;
+  let out = days;
+  const last: string = out[out.length - 1].date;
+  if (last < today) {
+    const add: any[] = [];
+    for (let t = Date.parse(`${last}T00:00:00Z`) + 86_400_000; ; t += 86_400_000) {
+      const date = new Date(t).toISOString().slice(0, 10);
+      if (date > today) break;
+      add.push({ date, status: 'no_data', downtime_min: 0, uptime_pct: null });
+    }
+    out = [...out, ...add].slice(-days.length);
+  }
+  const i = out.length - 1;
+  if (out[i].date === today && out[i].status === 'no_data') {
+    const bad = live === 'major_outage' ? 1 : live === 'partial_outage' ? 0.3 : 0;
+    out = [...out.slice(0, i), { date: today, status: live, downtime_min: 0, uptime_pct: +(100 * (1 - bad)).toFixed(2) }];
+  }
+  return out;
+}
+
 // Full payload (live components + per-component 90-day uptime), cached 15s so a
 // traffic spike during an incident can't hammer the DB.
 let cache: { at: number; data: any } | null = null;
@@ -520,7 +551,11 @@ export async function getStatus(): Promise<any> {
   const components = sampled && Date.now() - sampled.at <= SAMPLED_MAX_AGE_MS
     ? sampled.components : await computeComponents();
   const [uptimes, performance, volumes] = await Promise.all([getUptimes(), getPerformance(), getVolumes()]);
-  const withUptime = components.map((c) => ({ ...c, ...(uptimes?.[c.key] ?? { uptime_pct: null, days: [] }) }));
+  const today = new Date().toISOString().slice(0, 10);
+  const withUptime = components.map((c) => {
+    const u = uptimes?.[c.key] ?? { uptime_pct: null, days: [] };
+    return { ...c, ...u, days: barsAsOf(u.days, today, c.status) };
+  });
   const data = {
     updated_at: new Date().toISOString(), overall: overall(components), components: withUptime,
     performance, volumes,

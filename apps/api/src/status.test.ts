@@ -2,7 +2,7 @@
 // trustworthy: it must go yellow/red when actually broken, at the right
 // thresholds. Pure functions, no DB. Run: `bun test src/status.test.ts`.
 import { test, expect } from 'bun:test';
-import { capacityStatus, provisioningStatus, apiLatencyStatus, sampleFindings, API_SLOW_MS, overall, buildPerformance, bucketLabel, fmtSecs, fmtRatio, renderStatusHtml, type Level } from './status';
+import { capacityStatus, provisioningStatus, apiLatencyStatus, sampleFindings, API_SLOW_MS, overall, buildPerformance, bucketLabel, fmtSecs, fmtRatio, renderStatusHtml, barsAsOf, type Level } from './status';
 
 test('capacityStatus: 0 reachable → major outage', () => {
   expect(capacityStatus(2, 0, 0).status).toBe('major_outage');
@@ -133,6 +133,32 @@ test('renderStatusHtml: volumes section shows create, fork and the dedup ratio; 
   expect(html).toMatch(/<span class=n title="[^"]*forks[^"]*">Dedupe<\/span><span class=u title="[^"]*"><b>6\.4×<\/b><small> files ÷ unique<\/small>/i);
   expect(html.match(/<small> files ÷ /g)).toHaveLength(1);
   expect(renderStatusHtml({ updated_at: 'now', overall: 'operational', components: [], performance: null, volumes: null })).not.toContain('Volumes');
+});
+
+// Prod 2026-11-18 00:01: every component's today bar served grey ("no data") through
+// a night with every sample operational: the 10-minute uptime cache reloaded after
+// midnight, before the new day's first sample was stored.
+const day = (date: string, status = 'operational') => ({ date, status, downtime_min: 0, uptime_pct: status === 'no_data' ? null : 100 });
+test('barsAsOf: today with no stored sample yet takes the live reading, not no_data', () => {
+  const bars = barsAsOf([day('2026-11-16'), day('2026-11-17'), day('2026-11-18', 'no_data')], '2026-11-18', 'operational');
+  expect(bars.map((d) => d.status)).toEqual(['operational', 'operational', 'operational']);
+  expect(bars[2]).toEqual({ date: '2026-11-18', status: 'operational', downtime_min: 0, uptime_pct: 100 });
+  // honest both ways: a live outage today is shown, weighted as a stored sample is
+  expect(barsAsOf([day('2026-11-18', 'no_data')], '2026-11-18', 'major_outage')[0]).toMatchObject({ status: 'major_outage', uptime_pct: 0 });
+  expect(barsAsOf([day('2026-11-18', 'no_data')], '2026-11-18', 'partial_outage')[0]).toMatchObject({ status: 'partial_outage', uptime_pct: 70 });
+});
+test('barsAsOf: a cache built before midnight rolls today in and the oldest day off', () => {
+  const bars = barsAsOf([day('2026-11-15'), day('2026-11-16'), day('2026-11-17')], '2026-11-18', 'operational');
+  expect(bars.map((d) => d.date)).toEqual(['2026-11-16', '2026-11-17', '2026-11-18']);
+  expect(bars[2].status).toBe('operational');
+  // a snapshot days old: the missing past days stay no_data (nothing invented), today is live
+  const old = barsAsOf([day('2026-11-14'), day('2026-11-15'), day('2026-11-16')], '2026-11-18', 'degraded');
+  expect(old.map((d) => `${d.date} ${d.status}`)).toEqual(['2026-11-16 operational', '2026-11-17 no_data', '2026-11-18 degraded']);
+});
+test('barsAsOf: stored days, past no_data days and an empty row are left alone', () => {
+  const stored = [day('2026-11-16', 'no_data'), day('2026-11-17', 'degraded'), day('2026-11-18', 'partial_outage')];
+  expect(barsAsOf(stored, '2026-11-18', 'operational')).toEqual(stored);
+  expect(barsAsOf([], '2026-11-18', 'operational')).toEqual([]);
 });
 
 // The public API component is degraded only on sustained latency: 2026-11-12/13/14 each went yellow

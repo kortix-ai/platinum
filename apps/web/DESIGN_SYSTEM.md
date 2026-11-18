@@ -12,7 +12,7 @@ Read `AGENTS.md` (this folder) for routes and the landing's history; this file i
 
 | Surface | Routes | Root | Tokens | Primitives |
 |---|---|---|---|---|
-| **Site** (the brand) | `/`, `/design-system`, `/contact`, `/privacy`, `/terms`, `/cm/<id>`, 404 | `<div className="landing-root">` | `--pt-*` in `app/_landing/landing.css` | `.pt-*` classes in `landing.css` (+ `app/cm/[id]/cm.css`, `app/contact/contact.css`) |
+| **Site** (the brand) | `/`, `/design-system`, `/contact`, `/privacy`, `/terms`, `/cm/<id>`, `/blog`, 404 | `<div className="landing-root">` | `--pt-*` in `app/_landing/landing.css` | `.pt-*` classes in `landing.css` (+ `app/cm/[id]/cm.css`, `app/contact/contact.css`) |
 | **Product** | `/dashboard`, `/_admin`, `/tabs`, `/cli-auth` | none (global) | Tailwind `zinc-*`/`brand-*` remapped in `app/globals.css`; light = `.pt-light` | `.btn-*`, `.input`, `.frame`, `.badge`, `.seg-on` in `globals.css`; `components/*` |
 | **Docs** | `/docs/**` | Fumadocs layout | `--color-fd-*` + `--pt-accent` in `app/docs/(guides)/docs.css` | Fumadocs UI |
 
@@ -201,6 +201,7 @@ app/
   page.tsx              landing (server) + app/_landing/* (its CSS, components, 3D journey)
   design-system/        brand + design system page, islands.tsx, design-system.css
   contact/  cm/[id]/    site pages on landing.css
+  blog/                 the blog (posts are blog/<slug>.md at the app root), blog.css, shell.tsx
   dashboard/  admin/    product SPAs (@ts-nocheck ports)
   docs/(guides)/        Fumadocs, docs.css
 components/             shared React (pt-logo, brand-menu, selects, modals, tabs/)
