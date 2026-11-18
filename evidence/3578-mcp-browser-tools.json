@@ -1,0 +1,70 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "mcp-browser-tools",
+  "pr": 3578,
+  "commit": "ecf57c2f1bb6404b51912c2bdaac082555765836",
+  "claim": "An agent on the Platinum MCP server gets 18 browser tools to create a browser and drive it, and no tool result carries the CDP URL (0 leaks in 102 calls).",
+  "metrics": [
+    {
+      "name": "browser tools an MCP client sees in tools/list with every group granted",
+      "unit": "tools",
+      "before": 0,
+      "after": 18,
+      "n": 1,
+      "where": "local",
+      "source": "tools/list over stdio from node packages/mcp/dist/index.js (node v22.22.3, PT_MCP_PERMISSIONS=read,exec,write,manage) at origin/main 01169bcb2 vs this commit; total tools 36 -> 54 (test/deltas.test.ts)"
+    },
+    {
+      "name": "tool results that contained a CDP URL or a minted token",
+      "unit": "results",
+      "after": 0,
+      "n": 102,
+      "where": "local",
+      "source": "every tools/call result made through the call() helper in packages/mcp/test/browsers.e2e.test.ts is searched for ws:// and each token the fake API minted; 25 tests, 102 such calls (counted with a temporary counter), bun test against Google Chrome headless on loopback"
+    }
+  ],
+  "tests": [
+    {
+      "id": "packages/mcp/test/browsers.e2e.test.ts",
+      "kind": "e2e",
+      "command": "cd packages/mcp && bun test test/browsers.e2e.test.ts (bun 1.3.14, Google Chrome headless via a token-checking proxy and a fake /v1/browsers API): 25 pass, 3 runs in a row",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with origin/main's src/server.ts (no browser registration) browsers.test.ts plus browsers.e2e.test.ts: 31 of 33 fail, browser_create answers Tool browser_create not found; restored: 33 pass"
+    },
+    {
+      "id": "packages/mcp/test/browsers.test.ts",
+      "kind": "unit",
+      "command": "cd packages/mcp && bun test test/browsers.test.ts: 8 pass",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with origin/main's src/server.ts the lifecycle tests fail (tool not found); only the redact unit test and the confinement test pass"
+    },
+    {
+      "id": "packages/mcp full suite",
+      "kind": "unit",
+      "command": "cd packages/mcp && bun install && bun test: 253 pass, 0 fail (the tests.yml mcp job command)",
+      "result": "pass",
+      "fails_without_change": false
+    }
+  ],
+  "eval": [
+    {
+      "kind": "ci",
+      "commit": "ecf57c2f1bb6404b51912c2bdaac082555765836",
+      "result": "pass",
+      "detail": "local run of the mcp job: bun test 253 pass; the built dist/index.js under node v22.22.3 created, navigated, read, screenshotted, clicked and deleted a browser over stdio against a real Chromium; verify/giga unittest discovery 868 ok",
+      "source": "worktree feat/mcp-browser-tools on a macOS dev machine, bun 1.3.14, Google Chrome headless on 127.0.0.1"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "dynamic test of verify/giga/checks_mcp_browsers.py::mcp.browser_tools against a live API",
+      "why": "this work was limited to local runs, so no lane, Dev or prod API was used; the check needs a target with browsers on and runs from the lane or Dev, so the real edge proxy, token URLs and wake of a paused browser are untested until then"
+    }
+  ],
+  "rollback": "git revert of this PR; the browser tools disappear from the MCP server, nothing else reads them and there is no migration or config",
+  "links": [
+    "https://github.com/kortix-ai/platinum/pull/3578"
+  ]
+}
