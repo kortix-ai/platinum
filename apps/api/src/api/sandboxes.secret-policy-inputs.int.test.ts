@@ -61,7 +61,7 @@ afterAll(async () => {
   await pg`DELETE FROM sandbox_billing_watermark WHERE sandbox_id IN (SELECT id FROM sandboxes WHERE org_id = ${org})`;
   await pg`DELETE FROM sandbox_spawn_admissions WHERE org_id = ${org}`;
   await pg`DELETE FROM sandboxes WHERE org_id = ${org}`;
-  await pg`DELETE FROM templates WHERE id = ${tpl}`;
+  await pg`DELETE FROM templates WHERE org_id = ${org}`;
   await pg`DELETE FROM hosts WHERE id = ${host}`;
   await cleanupOrg(pg, org);
   for (const key of flags) {
@@ -289,3 +289,84 @@ dbTest('wait query keeps the live secret read after waiting rather than the imme
     expect((await r.json() as any).secrets.secrets).toHaveLength(1);
   } finally { enqueue.mockRestore(); }
 });
+
+// A chunked template uses the external short reservation rather than pinning
+// placement inside the spawn transaction. Keep legacy pinned coverage above.
+async function earlySecretCreate<T>(fn: () => Promise<T>): Promise<T> {
+  // A distinct template identity avoids lookupTemplate's five-second cache of
+  // the pinned template exercised above; never sleep to manufacture freshness.
+  const pinned = tpl;
+  tpl = await makeTemplate(pg, { state: 'ready', hostId: null });
+  await pg`UPDATE templates SET org_id = ${org}, manifest_s3_key = 'test/early-secret/manifest.json' WHERE id = ${tpl}`;
+  try { return await fn(); }
+  finally { tpl = pinned; } // org cleanup removes the extra fixture templates
+}
+
+dbTest('early locked secret wave precedes parents and parent replies do not gate terminal enqueue', async () => earlySecretCreate(async () => {
+  const pipeline = await import('../db/pipeline');
+  const originalOrder = pipeline.inOrder, originalResolve = secrets.resolveAttachSet, originalEnqueue = command.enqueueSpawnAndCommit;
+  let locked = false, parentSent = false, completed = false, replied = false;
+  let release!: () => void, reached!: () => void;
+  const gate = new Promise<void>(r => { release = r; }), atEnqueue = new Promise<void>(r => { reached = r; });
+  const resolving = spyOn(secrets, 'resolveAttachSet').mockImplementation(async (...args) => {
+    if (args[3]?.forUpdate) expect(parentSent).toBe(false);
+    const rows = await originalResolve(...args);
+    if (args[3]?.forUpdate) locked = true;
+    return rows;
+  });
+  const ordered = spyOn(pipeline, 'inOrder').mockImplementation((tx, queries) => {
+    const replies = originalOrder(tx, queries);
+    return replies.map((reply, i) => {
+      const q = queries[i] as any;
+      if (!q.toSQL || !/insert into "sandboxes"/i.test(q.toSQL().sql)) return reply;
+      parentSent = true;
+      return Promise.resolve(reply).then(async rows => { await gate; replied = true; return rows; });
+    });
+  });
+  const enqueue = spyOn(command, 'enqueueSpawnAndCommit').mockImplementation(async (...args) => {
+    expect(locked).toBe(true); reached(); return originalEnqueue(...args);
+  });
+  const creating = Promise.resolve(create([secret, secondSecret])).then(r => { completed = true; return r; });
+  try {
+    await Promise.race([atEnqueue, creating.then(() => { throw new Error('CREATE ended before enqueue'); }), Bun.sleep(2500).then(() => { throw new Error('enqueue barrier timed out'); })]);
+    expect(parentSent).toBe(true); expect(replied).toBe(false); expect(completed).toBe(false);
+  } finally { release(); await creating; enqueue.mockRestore(); ordered.mockRestore(); resolving.mockRestore(); }
+  const r = await creating;
+  expect(r.status, await r.clone().text()).toBe(201); expect(replied).toBe(true);
+  const id = (await r.json() as any).id;
+  const [c] = await pg`SELECT payload FROM host_commands WHERE sandbox_id = ${id}`;
+  expect(c.payload.egress).toMatchObject((await db.transaction(tx => effectivePolicy(tx, id, null)))!);
+}));
+
+for (const failure of ['deleted-secret', 'parent-constraint'] as const) dbTest(`early locked secret ${failure} drains and rolls back all writes`, async () => earlySecretCreate(async () => {
+  const before = await counts(), fn = `early_secret_parent_refuse_${process.pid}`;
+  let resolving: ReturnType<typeof spyOn> | undefined;
+  if (failure === 'deleted-secret') {
+    const original = secrets.resolveAttachSet;
+    resolving = spyOn(secrets, 'resolveAttachSet').mockImplementation(async (...args) => {
+      const rows = await original(...args);
+      if (!args[3]?.forUpdate) await pg`UPDATE org_secrets SET deleted_at = now() WHERE id = ${secret}`;
+      return rows;
+    });
+  } else {
+    await pg.unsafe(`CREATE FUNCTION ${fn}() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN
+      IF NEW.org_id = '${org}' THEN RAISE EXCEPTION 'early parent failure' USING ERRCODE = '23514'; END IF;
+      RETURN NEW; END $$`);
+    await pg.unsafe(`CREATE TRIGGER ${fn} BEFORE INSERT ON sandboxes FOR EACH ROW EXECUTE FUNCTION ${fn}()`);
+  }
+  try {
+    const r = await create([secret, secondSecret]);
+    expect(r.status).toBe(failure === 'deleted-secret' ? 404 : 500);
+    if (failure === 'parent-constraint') expect(await r.text()).toContain('early parent failure');
+    // External autocommit reservations are deliberately reconciled after any
+    // thrown spawn transaction, including definitive rollbacks (existing rule).
+    expect(await counts()).toEqual({ ...before, cpu_allocated: before.cpu_allocated + 1 });
+  } finally {
+    resolving?.mockRestore();
+    await pg`UPDATE org_secrets SET deleted_at = NULL WHERE id = ${secret}`;
+    if (failure === 'parent-constraint') {
+      await pg.unsafe(`DROP TRIGGER ${fn} ON sandboxes`); await pg.unsafe(`DROP FUNCTION ${fn}()`);
+    }
+  }
+  expect((await create([secret, secondSecret])).status).toBe(201);
+}));

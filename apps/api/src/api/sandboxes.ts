@@ -5141,6 +5141,15 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       // still arbitrates concurrent names, just as on the late-read path.
       // Results belong to this attempt, never a cached host capability claim.
       let earlyPlacement: Promise<PromiseSettledResult<any>[]> | null = null;
+      let earlyLockedSecrets: Promise<PromiseSettledResult<ResolvedAttach[]>> | undefined;
+      let pendingSecretParents: Promise<unknown> | undefined;
+      const startLockedSecrets = () => {
+        if (!earlyLockedSecrets && attachSet.length && !GLOBAL_DB_IS_SEPARATE && cfgBool(K.COLLAPSE_SPAWN_TX)) {
+          earlyLockedSecrets = Promise.allSettled([
+            resolveAttachSet(tx, auth.orgId, attachSpecs, { forUpdate: true }),
+          ]).then(([result]) => result!);
+        }
+      };
       let terminalPending: Promise<unknown> | undefined;
       let pendingSecretBindings: Promise<unknown> | undefined;
       try {
@@ -5221,6 +5230,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
           if (!openingKey && early && skipSpawnLock) {
             [keyRead] = inOrder(tx, [keyQuery]);
             earlyPlacement = Promise.allSettled([placeReserved(early, tx), placedReads(early.id)]);
+            startLockedSecrets();
             // Says in [create-timing] that this create took this path: a keyed
             // create can pass any test and never get here. No time, no phase moved.
             timing.charge('keyed_wave', 0);
@@ -5341,7 +5351,9 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       } else if (early) {
         // Reserved before this transaction, so the host is already known: its
         // vsock-cid probe rides the same pipelined round trip as the two reads.
-        const reads = await (earlyPlacement ?? Promise.allSettled([placeReserved(early, tx), placedReads(early.id)]));
+        const placementReads = earlyPlacement ?? Promise.allSettled([placeReserved(early, tx), placedReads(early.id)]);
+        startLockedSecrets();
+        const reads = await placementReads;
         // Join every sibling before judging errors, in the original order.
         for (const read of reads) if (read.status === 'rejected') throw read.reason;
         placement = (reads[0] as PromiseFulfilledResult<Awaited<ReturnType<typeof placeReserved>>>).value;
@@ -5492,8 +5504,9 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       // before that boundary: the anchor's triggers must see its sandbox, and
       // the ORM's async execute hop must not send it after a failing child INSERT.
       const orderedMountedWrites = !attachSet.length && (preparedMounts.length > 0 || heldMounts.some((h) => h.vol));
-      const mountedSandboxWrite = orderedMountedWrites ? inOrder(tx, [sandboxInsert])[0]! : null;
-      const watermarkWrite = orderedMountedWrites
+      const orderedSecretWrites = !!earlyLockedSecrets;
+      const mountedSandboxWrite = orderedMountedWrites || orderedSecretWrites ? inOrder(tx, [sandboxInsert])[0]! : null;
+      const watermarkWrite = orderedMountedWrites || orderedSecretWrites
         ? inOrder(tx, [ensureWatermarkStatement(sbxId)])[0]!
         : ensureWatermark(sbxId, new Date(), tx);
       mountedSandboxWrite?.catch(() => {});
@@ -5531,7 +5544,24 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       // They ride ahead of the mount INSERTs on one connection, so [create-wm] rows (the
       // INSERTs' reply) includes their time: this says which one the wait belongs to.
       let spawnAt: { t0: number; at: Record<string, number> } | null = null;
-      if (collapseSpawnWrites) {
+      if (orderedSecretWrites) {
+        // Resolution rode beside placement. Dispatch parents in FK order now;
+        // their replies need not precede bindings or terminal COMMIT, but an
+        // original parent error must still win over an aborted child query.
+        const rows = [mountedSandboxWrite!, watermarkWrite, ...inOrder(tx, [
+          ...(admissionConsume ? [admissionConsume] : []), ...(idemWrite ? [idemWrite] : []),
+        ])];
+        const first = Promise.all(rows);
+        first.catch(() => {});
+        pendingSecretParents = Promise.allSettled(rows).then(() => first);
+        pendingSecretParents.catch(() => {});
+        const resolved = await earlyLockedSecrets!;
+        if (resolved.status === 'rejected') {
+          await pendingSecretParents;
+          throw resolved.reason;
+        }
+        lockedCreateSecrets = resolved.value;
+      } else if (collapseSpawnWrites) {
         // The terminal enqueue can carry COMMIT before these replies arrive.
         // Dispatch every lazy builder NOW, in FK order, so none can be sent
         // after that commit. Drain all siblings and retain the original row
@@ -5973,6 +6003,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       // whole transaction back exactly as the sequential form did.
       enqueueWrite.catch(() => {}); // observed below, even on a row failure
       try {
+        if (pendingSecretParents) await pendingSecretParents;
         if (pendingSecretBindings) await pendingSecretBindings;
         if (pendingSpawnWrites) { await pendingSpawnWrites; timing.mark('w_pending'); }
         if (pendingMountRows && terminalMountPlan) await pendingMountRows;
@@ -5991,7 +6022,10 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       } finally {
         // Also drain a binding INSERT if snapshot/mount/policy construction
         // failed before enqueue; the original binding SQL error wins.
-        const drained = await Promise.allSettled([pendingSecretBindings, earlyPlacement, terminalPending]);
+        const drained = await Promise.allSettled([pendingSecretParents, pendingSecretBindings, earlyPlacement, terminalPending]);
+        // An early resolution may belong to a replay/refusal: drain it without
+        // overriding that verdict, as for the ordinary late resolution path.
+        await earlyLockedSecrets;
         // A replay, refusal or SQL error still drains speculative siblings
         // before the callback exits. Prefer the binding error, then the original
         // gate error, to downstream 25P02 failures.
