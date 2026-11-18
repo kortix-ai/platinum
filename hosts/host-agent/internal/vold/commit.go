@@ -24,6 +24,8 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"github.com/kortix-ai/platinum/hosts/host-agent/internal/monoclock"
 )
 
 // CommitOpts controls one explicit commit.
@@ -206,7 +208,7 @@ func (m *Mount) FreezeForPause(ctx context.Context, g Guest) (thaw func(thawGues
 				m.thawTimedOut(terr)
 				log.Printf("[vold] %s thaw after pause: %v (the guest watchdog thaws it)", m.key(), terr)
 			}
-			m.lastThaw.Store(time.Now().UnixNano())
+			m.lastThaw.Store(monoclock.Now())
 		}
 	}
 	if err != nil {
@@ -736,7 +738,7 @@ func (m *Mount) freezeSwitch(ctx context.Context, o CommitOpts) (*epoch, time.Du
 	tctx, cancel := context.WithTimeout(context.Background(), thawTimeout)
 	terr := g.Thaw(tctx, m.st.SandboxID, m.device.Serial)
 	cancel()
-	m.lastThaw.Store(time.Now().UnixNano())
+	m.lastThaw.Store(monoclock.Now())
 	pause := time.Since(t0)
 	m.lastPause.Store(int64(pause))
 	if pause > 30*time.Millisecond {
@@ -753,26 +755,7 @@ func (m *Mount) freezeSwitch(ctx context.Context, o CommitOpts) (*epoch, time.Du
 	return e, pause, err
 }
 
-// noFreeze answers a commit of a running guest that did not freeze (err).
-// It fails the commit until a run of such failures, with no freeze of the
-// guest in between (guestBack) and none more than CrashFallbackAfter apart,
-// has lasted CrashFallbackAfter and crashFallbackTries tries. From then on
-// it takes a crash-consistent epoch of the guest as it runs: what reached
-// the device is saved, what is still in the guest's page cache is not (a
-// power loss loses the same). Only with a journal replayer: the epoch's
-// image is only a clean filesystem after its replay.
-//
-// While hostStallMounts or more mounts of this host are failing their
-// freezes together, the host itself is stalled (prod node-5, 2026-11-02:
-// 58 guests unreachable for 6 minutes, all of which came back): it waits
-// for that to clear, up to crashFallbackCeiling. An active epoch that holds
-// nothing but the copies the last shield made (onlyShield) is not committed
-// again. Callers hold commitMu and freezeMu.
-func (m *Mount) noFreeze(err error) (*epoch, time.Duration, error) {
-	return m.noFreezeAs(err, false, false)
-}
-
-// noFreezeFor is noFreeze for commit o: a cadence commit under a bounded RPO
+// noFreezeFor is noFreezeAs for commit o: a cadence commit under a bounded RPO
 // is taken crash-consistently once its oldest write passes the cut deadline.
 // Any other commit (an explicit one, a drive sync, which must hold the
 // guest's page cache) keeps the older run of failures.
@@ -812,7 +795,23 @@ func (m *Mount) rpoBudget(o CommitOpts) (cut, age time.Duration, ok bool) {
 	return rpoCutAfter(t), age, true
 }
 
-// noFreezeAs is noFreeze; with force set (rpoCrashCut) the crash-consistent
+// noFreezeAs answers a commit of a running guest that did not freeze (err).
+// It fails the commit until a run of such failures, with no freeze of the
+// guest in between (guestBack) and none more than CrashFallbackAfter apart,
+// has lasted CrashFallbackAfter and crashFallbackTries tries. From then on
+// it takes a crash-consistent epoch of the guest as it runs: what reached
+// the device is saved, what is still in the guest's page cache is not (a
+// power loss loses the same). Only with a journal replayer: the epoch's
+// image is only a clean filesystem after its replay.
+//
+// While hostStallMounts or more mounts of this host are failing their
+// freezes together, the host itself is stalled (prod node-5, 2026-11-02:
+// 58 guests unreachable for 6 minutes, all of which came back): it waits
+// for that to clear, up to crashFallbackCeiling. An active epoch that holds
+// nothing but the copies the last shield made (onlyShield) is not committed
+// again. Callers hold commitMu and freezeMu.
+//
+// With force set (rpoCrashCut) the crash-consistent
 // epoch is taken at once. With bounded set (a cadence commit under a bounded
 // RPO, rpoBudget) a mount whose oldest unsaved write is past the cut deadline
 // is taken at once too, and the wait for a host-wide stall to clear ends at
@@ -1971,8 +1970,8 @@ func (d *Daemon) commitCtx(parent context.Context) (context.Context, func()) {
 	ctx, cancel := context.WithCancelCause(parent)
 	ctx, cancelCap := context.WithTimeoutCause(ctx, limit, fmt.Errorf("%w: still running after %s", errCommitCap, limit))
 	var last atomic.Int64
-	last.Store(time.Now().UnixNano())
-	note := func() { last.Store(time.Now().UnixNano()) }
+	last.Store(monoclock.Now())
+	note := func() { last.Store(monoclock.Now()) }
 	ctx = context.WithValue(ctx, progressKey{}, note)
 	var stage atomic.Pointer[string]
 	ctx = context.WithValue(ctx, stageKey{}, &stage)
@@ -1991,7 +1990,7 @@ func (d *Daemon) commitCtx(parent context.Context) (context.Context, func()) {
 				return
 			case <-t.C:
 			}
-			idle := time.Since(time.Unix(0, last.Load()))
+			idle := monoclock.Since(last.Load())
 			if idle >= stall {
 				where := "commit"
 				if s := stage.Load(); s != nil {
@@ -4169,7 +4168,7 @@ func (m *Mount) noteUnflushed(since time.Duration, err error, first, tooLarge bo
 	if since > unflushedAlertAfter && !tooLarge && !m.volGone.Load() {
 		// One alert an hour per mount, under a message that does not change
 		// with the duration, so it groups instead of paging per retry.
-		now := time.Now().UnixNano()
+		now := monoclock.Now()
 		if last := m.lastAlert.Load(); now-last > int64(time.Hour) && m.lastAlert.CompareAndSwap(last, now) {
 			m.d.alert("vold.mount_unflushed", fmt.Errorf("volume mount unflushed for over 15 minutes: %w", err),
 				map[string]string{"mountId": m.st.MountID, "volumeId": m.st.VolumeID, "generation": fmt.Sprint(m.st.Generation),
@@ -5512,7 +5511,7 @@ func (m *Mount) viewLoop() {
 // with the guest already thawed.
 func (m *Mount) flushPaceUntil(max time.Duration) time.Time {
 	p := min(time.Duration(m.lastPause.Load()), max)
-	return time.Unix(0, m.lastThaw.Load()).Add(p)
+	return monoclock.Time(m.lastThaw.Load()).Add(p)
 }
 
 // signalGuestFlush wakes the commit loop for a guest FLUSH.

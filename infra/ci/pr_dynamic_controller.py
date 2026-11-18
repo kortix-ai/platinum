@@ -223,6 +223,11 @@ class GitHub:
         st, ref = self.call("GET", f"/repos/{self.repo}/git/ref/heads/{branch}")
         return ref["object"]["sha"] if st == 200 and ref else None
 
+    def recent_commits(self, branch, n):
+        """The newest `n` commit shas reachable from `branch`, newest first ([] when unreadable)."""
+        st, cs = self.call("GET", f"/repos/{self.repo}/commits?sha={urllib.parse.quote(branch)}&per_page={int(n)}")
+        return [c.get("sha") for c in cs if isinstance(c, dict) and c.get("sha")] if st == 200 and isinstance(cs, list) else []
+
     def post(self, sha, state, description, target=None, context=CONTEXT):
         body = {"state": state, "context": context, "description": description[:139]}
         if target:
@@ -366,6 +371,26 @@ def decide_gate(current, result, sha, now):
     return (action, state, desc, target)
 
 
+# How many of staging's newest commits a pass reads back for a gate verdict that never reached GitHub.
+GATE_RELAY_BACK = 10
+
+
+def relay_superseded_gates(gh, bench, head, now, log=print):
+    """Post the bench's final verdict for an earlier staging head whose preprod-gate is still pending. The pass
+    gates and relays only staging's current head, so a gate that finished after staging moved on stayed pending
+    on GitHub for ever: 2026-11-17 59ed6503b passed at 17:18 while staging had moved to a87bafd9f at 17:06 (and
+    51802d638 the same way at 07:56), so require-release-proof refused a commit the bench had proved, and the
+    lane ran another 18-minute gate. A verdict names its commit (decide_gate posts only a result for this exact
+    sha), so posting it there is the truth. Never submits: only the current head is gated."""
+    for sha in gh.recent_commits(GATE_BRANCH, GATE_RELAY_BACK):
+        if sha == head or not is_sha40(sha) or gh.dynamic_state(sha, GATE_CONTEXT) != "pending":
+            continue
+        action, state, desc, target = decide_gate("pending", bench.gate_status(sha), sha, now)
+        if action == "post":
+            gh.post(sha, state, desc, target=target, context=GATE_CONTEXT)
+            log(f"release gate {sha[:12]} (superseded head): {state} posted ({desc})")
+
+
 def release_gate_pass(gh, bench, now, log=print):
     sha = gh.branch_head(GATE_BRANCH)
     if not sha or len(sha) != 40 or any(c not in "0123456789abcdef" for c in sha):
@@ -387,6 +412,10 @@ def release_gate_pass(gh, bench, now, log=print):
         log(f"release gate {sha[:12]}: {state} posted ({desc})")
     else:
         log(f"release gate {sha[:12]}: {action} (status {current}, bench {(result or {}).get('state')})")
+    try:
+        relay_superseded_gates(gh, bench, sha, now, log=log)
+    except Exception as e:  # the head's gate above is what matters; a failed look back waits for the next pass
+        log(f"release gate: superseded heads not read ({e})")
 
 
 # ------------------------------------------------------------------ the release train (main -> staging -> prod)

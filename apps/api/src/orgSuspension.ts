@@ -16,7 +16,7 @@ import { sql } from 'drizzle-orm';
 import { db } from './db/client';
 import { newLoadFence } from './loadFence';
 
-export type OrgSuspension = {
+type OrgSuspension = {
   reason: string;
   expiresAt: Date;
   cleanupGraceHours: number | null;

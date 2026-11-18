@@ -7,7 +7,7 @@
 
 import { publicAppOrigin } from '../publicUrl';
 import { Hono } from 'hono';
-import { evict, evictPrefix, authCacheKey } from '../authCache';
+import { evict, authCacheKey } from '../authCache';
 import { recordAuthInvalidations } from '../authInvalidation';
 import { isOrgTombstoned } from '../orgTombstone';
 import { z } from 'zod';

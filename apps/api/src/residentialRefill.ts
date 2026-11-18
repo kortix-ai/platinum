@@ -56,7 +56,7 @@ async function boughtThisMonth(now: Date): Promise<number> {
 
 const gb3 = (n: number) => Math.floor(n * 1000) / 1000;
 
-export type RefillResult =
+type RefillResult =
   | { outcome: 'off' | 'full' }
   | { outcome: 'moved'; gb: number }
   | { outcome: 'capped'; boughtGb: number }
