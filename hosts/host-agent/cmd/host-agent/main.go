@@ -5852,6 +5852,12 @@ func startVMAt(sandboxID string, cpu, ramMb, gpus, diskGb int, kernelPath, rootf
 		// buys no throughput at all here.
 		// A copy of this template already grown to this disk size, if the host
 		// has one (template_pregrow.go); the grow below then has nothing to do.
+		// A jail a stopped sandbox left keeps its old overlay, owned by the
+		// per-VM CH user: clone into a new file, or the capability-less grow
+		// below cannot open it (overlay_replace.go).
+		if err := clearStaleOverlay(overlayPath); err != nil {
+			return "", fmt.Errorf("clone rootfs: %w", err)
+		}
 		cloneSrc, releaseSrc := pregrownSource(rootfsPath, diskGb)
 		if cloneSrc != rootfsPath {
 			reflinkMode = "pregrown"

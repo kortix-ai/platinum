@@ -19,7 +19,8 @@ test('INERT for microVMs — it cannot change any behaviour that exists today', 
 test('a cell is refused exactly what it does not declare', () => {
   const refused = ['/sbx_A/exec', '/sbx_A/run-code', '/sbx_A/terminal', '/sbx_A/files',
                    '/sbx_A/files/list', '/sbx_A/snapshot', '/sbx_A/snapshots',
-                   '/sbx_A/archive', '/sbx_A/resize', '/sbx_A/volumes'];
+                   '/sbx_A/archive', '/sbx_A/resize', '/sbx_A/volumes',
+                   '/sbx_A/processes', '/sbx_A/processes/p_0123456789abcdef/stdin', '/sbx_A/ssh-keys'];
   for (const p of refused) {
     const r = runtimeRefusal(p, 'cell');
     expect(r, `${p} must be refused`).toBeTruthy();
@@ -116,6 +117,27 @@ test('a cell refuses an inline image BEFORE the build, not after', () => {
   expect(r?.body.error).toContain('template');
 });
 
+test('a cell refuses volumes and a root volume at create; a microVM keeps them', () => {
+  // volumes:false was declared and enforced nowhere: the create path parsed and
+  // mounted `volumes` whatever the runtime.
+  expect(RUNTIMES.cell.capabilities.volumes).toBe(false);
+  for (const req of [
+    { volumes: { '/data': { volume: 'v' } } },
+    { volumes: [{ volume: 'v', mount_path: '/data' }] },
+    { rootVolume: true },
+    { rootVolume: { volume: 'v' } },
+  ]) {
+    const r = createCapabilityRefusal('cell', req);
+    expect(r?.status, JSON.stringify(req)).toBe(400);
+    expect(r?.body.capability).toBe('volumes');
+    expect(r?.body.code).toBe('runtime_capability_unsupported');
+  }
+  for (const req of [{ volumes: {} }, { volumes: [] }, { volumes: null }, { rootVolume: false }, {}]) {
+    expect(createCapabilityRefusal('cell', req), JSON.stringify(req)).toBeNull();
+  }
+  expect(createCapabilityRefusal('microvm', { volumes: { '/data': { volume: 'v' } }, rootVolume: true })).toBeNull();
+});
+
 test('an unknown runtime is left to the create path to reject', () => {
   // Refusing here too would answer with the wrong error for a runtime the
   // registry has never heard of.
@@ -200,4 +222,88 @@ test('FENCE: every sandbox.start enqueue carries runtime and orgId', async () =>
   expect(missing,
     `these sandbox.start enqueues omit runtime/orgId, so a cell started there loses storage silently`)
     .toEqual([]);
+});
+
+// A background process is a command, and an authorized_keys write is a file
+// write and a standing shell. Neither was in GATED_ROUTES, so on a cell POST
+// /:id/processes ran any command as root inside the runner, where celld's
+// operator token is in its environment, and /ssh-keys wrote into its /root.
+test('a cell is refused background processes and SSH keys, a microVM is not', () => {
+  for (const p of ['/sbx_A/processes', '/sbx_A/processes/p_0123456789abcdef',
+                   '/sbx_A/processes/p_0123456789abcdef/logs', '/sbx_A/processes/p_0123456789abcdef/stream',
+                   '/sbx_A/processes/p_0123456789abcdef/signal', '/sbx_A/processes/p_0123456789abcdef/resize']) {
+    expect(runtimeRefusal(p, 'cell')?.body.capability, p).toBe('exec');
+    expect(runtimeRefusal(p, 'microvm'), p).toBeNull();
+  }
+  expect(runtimeRefusal('/sbx_A/ssh-keys', 'cell')?.body.capability).toBe('files');
+  expect(runtimeRefusal('/sbx_A/ssh-keys', 'microvm')).toBeNull();
+});
+
+// FENCE: every /:id route of the router this gate guards is either gated or
+// named here as a control-plane route, with the reason it means the same for
+// every runtime. A new route that acts on the guest fails this test until
+// someone decides which it is. /processes and /ssh-keys slipped past because
+// the table was a list of routes someone remembered.
+const CONTROL_PLANE_ROUTES: Record<string, string> = {
+  '/:id': 'the row: read, rename, delete',
+  '/:id/agent': 'the guest agent version the host reported',
+  '/:id/agent/upgrade': 'installs the platform\'s own agent binary, never caller content',
+  '/:id/backup': 'an S3 tarball nobody can download; restore is in place',
+  '/:id/children': 'rows',
+  '/:id/egress-policy': 'host-side network policy',
+  '/:id/env': 'the env the host injects; managed storage keys still win',
+  '/:id/events': 'rows',
+  '/:id/expose': 'edge exposure; celld\'s internal ports are refused by celldInternalPortRefusal',
+  '/:id/expose/:port': 'edge exposure',
+  '/:id/expose/revoke': 'edge exposure',
+  '/:id/logs': 'a platform-chosen file, read through the agent (sandboxLogs.ts)',
+  '/:id/metrics': 'host counters',
+  '/:id/migrate': 'placement',
+  '/:id/move': 'placement',
+  '/:id/network': 'host-side network policy',
+  '/:id/pause': 'lifecycle',
+  '/:id/recreate': 'lifecycle: boots the managed runner again',
+  '/:id/restart': 'lifecycle',
+  '/:id/restore-from-backup': 'in place, same id (see the test above)',
+  '/:id/resume': 'lifecycle',
+  '/:id/secrets': 'egress-proxy bindings, injected outside the guest',
+  '/:id/secrets/:alias': 'egress-proxy bindings',
+  '/:id/start': 'lifecycle',
+  '/:id/stop': 'lifecycle',
+  '/:id/usage': 'billing rows',
+};
+
+test('FENCE: every /:id route is gated or a named control-plane route', async () => {
+  const { readFileSync } = await import('node:fs');
+  const { join } = await import('node:path');
+  // The files composed into sandboxesRoute, whose .use('/:id/*') runs this gate.
+  const files = ['sandboxes.ts', 'sandboxAgent.ts', 'sandboxSecrets.ts'];
+  const routes = new Set<string>();
+  for (const f of files) {
+    const src = readFileSync(join(import.meta.dir, 'api', f), 'utf8');
+    for (const m of src.matchAll(/\.(?:get|post|put|patch|delete|all)\('(\/:id[^']*)'/g)) routes.add(m[1]);
+  }
+  expect(routes.size, 'the route scan found nothing; the pattern no longer matches the router').toBeGreaterThan(30);
+  const unclassified: string[] = [];
+  for (const r of routes) {
+    const concrete = r.replace(/^\/:id/, '/sbx_A').replace(/:handle/g, 'p_0123456789abcdef').replace(/:[A-Za-z]+/g, 'x');
+    if (requiredCapability(concrete)) continue;
+    if (!(r in CONTROL_PLANE_ROUTES)) unclassified.push(r);
+  }
+  expect(unclassified, 'gate these in GATED_ROUTES, or add them to CONTROL_PLANE_ROUTES with the reason').toEqual([]);
+  // And the list holds no route that has since become gated or gone.
+  for (const r of Object.keys(CONTROL_PLANE_ROUTES)) {
+    expect(routes.has(r), `${r} is listed but no longer routed`).toBe(true);
+    expect(requiredCapability(r.replace(/^\/:id/, '/sbx_A').replace(/:[A-Za-z]+/g, 'x')), `${r} is listed and gated`).toBeNull();
+  }
+});
+
+test('a cell takes no SSH keys at create; a microVM does', () => {
+  const keys = ['ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl x'];
+  const r = createCapabilityRefusal('cell', { sshKeys: keys });
+  expect(r?.status).toBe(400);
+  expect(r?.body.capability).toBe('files');
+  expect(createCapabilityRefusal('cell', { sshKeys: [] })).toBeNull();
+  expect(createCapabilityRefusal('microvm', { sshKeys: keys })).toBeNull();
+  expect(createCapabilityRefusal(undefined, { sshKeys: keys })).toBeNull();
 });

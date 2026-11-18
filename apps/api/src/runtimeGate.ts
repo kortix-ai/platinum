@@ -45,8 +45,19 @@ interface GatedRoute {
 // meaningful for every runtime, so gating them would refuse things that work.
 export const GATED_ROUTES: ReadonlyArray<GatedRoute> = [
   { test: /^\/[^/]+\/(exec|run-code)$/,        cap: 'exec',     what: 'running a command' },
+  // A background process is a command like /exec, started through the guest's
+  // proc_start: same shell, same root, same guest. It was missing from this
+  // table, so on a cell POST /:id/processes ran any command the caller sent,
+  // as root inside the runner: celld's environment (its operator token) is
+  // readable there, and with it the internal listener's /do/<id> serves every
+  // Durable Object of the Worker. Every /processes path is gated: the list,
+  // logs, stdin and signal routes only act on processes this route started.
+  { test: /^\/[^/]+\/processes(\/|$)/,         cap: 'exec',     what: 'running a process' },
   { test: /^\/[^/]+\/terminal(\/|$)/,          cap: 'pty',      what: 'an interactive terminal' },
   { test: /^\/[^/]+\/files(\/|$)/,             cap: 'files',    what: 'filesystem access' },
+  // Writes /root/.ssh/authorized_keys into the guest: a file write, and a
+  // standing shell for whoever holds the key.
+  { test: /^\/[^/]+\/ssh-keys$/,                cap: 'files',    what: 'installing SSH keys' },
   { test: /^\/[^/]+\/snapshots?(\/|$)/,        cap: 'snapshot', what: 'snapshots' },
   { test: /^\/[^/]+\/archive$/,                cap: 'snapshot', what: 'archiving' },
   { test: /^\/[^/]+\/restore$/,                cap: 'snapshot', what: 'restoring a snapshot' },
@@ -149,9 +160,15 @@ interface CreateRefusal {
   body: { error: string; code: string; runtime: string; capability: keyof RuntimeCapabilities };
 }
 
+/** True for a non-empty `volumes` value in either accepted shape (array or map). */
+function asksForVolumes(volumes: unknown): boolean {
+  if (Array.isArray(volumes)) return volumes.length > 0;
+  return volumes != null && typeof volumes === 'object' && Object.keys(volumes).length > 0;
+}
+
 export function createCapabilityRefusal(
   runtimeKey: string | null | undefined,
-  req: { gpus?: number | null; image?: unknown },
+  req: { gpus?: number | null; image?: unknown; volumes?: unknown; rootVolume?: unknown; sshKeys?: unknown },
 ): CreateRefusal | null {
   const runtime = runtimeKey || DEFAULT_RUNTIME;
   const def = RUNTIMES[runtime];
@@ -167,6 +184,35 @@ export function createCapabilityRefusal(
         code: 'runtime_capability_unsupported',
         runtime,
         capability: 'gpu',
+      },
+    };
+  }
+  // A cell declares volumes:false, and nothing used to enforce it: the create
+  // path parsed and mounted `volumes` whatever the runtime, and the host mounts
+  // a disk into any guest. Nothing in a cell can use one (Worker code has a
+  // virtual filesystem, celld gives containers no mounts), so a mount there is
+  // a disk nobody reads and a volume slot held for nothing.
+  if ((asksForVolumes(req.volumes) || (req.rootVolume != null && req.rootVolume !== false)) && !def.capabilities.volumes) {
+    return {
+      status: 400,
+      body: {
+        error: `runtime '${runtime}' (${def.label}) does not support volume attachment`,
+        code: 'runtime_capability_unsupported',
+        runtime,
+        capability: 'volumes',
+      },
+    };
+  }
+  // A create's `ssh_keys` are written to /root/.ssh/authorized_keys after boot:
+  // the same guest file write POST /:id/ssh-keys is gated for (files).
+  if (Array.isArray(req.sshKeys) && req.sshKeys.length > 0 && !def.capabilities.files) {
+    return {
+      status: 400,
+      body: {
+        error: `runtime '${runtime}' (${def.label}) does not take SSH keys: it has no shell or filesystem to log in to`,
+        code: 'runtime_capability_unsupported',
+        runtime,
+        capability: 'files',
       },
     };
   }

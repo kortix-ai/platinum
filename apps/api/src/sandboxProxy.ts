@@ -2,7 +2,6 @@ import { reserveRequest } from './requestMeter';
 import type { RequestReservation } from './requestBuffer';
 import { createBackpressuredWriter } from './socketWrite';
 import { acquireProxyResponse, ProxyAdmissionRefused } from './proxyAdmission';
-import { SERVER_IDLE_TIMEOUT_S } from './limits';
 import { appsEnabled, cfgBool, K } from './config';
 // Sandbox-traffic gateway. Translates a public preview-URL request into a
 // forwarded HTTP call to whichever sandbox host currently owns the sandbox.
@@ -600,11 +599,11 @@ async function buildRouteHint(row: RouteRow): Promise<{ payload: string; sig: st
   return { payload, sig: toB64u(sig) };
 }
 
-function notFound(reason: string, status = 404): Response {
+function notFound(reason: string, status = 404, message = 'This sandbox URL is not active.'): Response {
   return new Response(`<!doctype html><meta charset=utf-8><title>${status}</title>
 <body style="font-family:ui-monospace,monospace;background:#0a0a0a;color:#999;padding:40px">
   <h1 style="color:#fff">${status}</h1>
-  <p>This sandbox URL is not active.</p>
+  <p>${message}</p>
   <p style="color:#666;font-size:12px">${reason}</p>
 </body>`, {
     status,
@@ -1063,7 +1062,27 @@ export function proxySlowLine(sbxId: string, host: string, marks: { start: numbe
     `total=${Math.round(end - marks.start)}ms ${outcome}`;
 }
 
-export async function proxySandboxRequest(req: Request, signal?: AbortSignal, suspendIdleTimeout?: () => (failed: boolean) => void): Promise<Response> {
+/**
+ * How long this hop waits for the host edge's response head. The edge gives a
+ * guest EDGE_RESPONSE_HEAD_TIMEOUT_MS (100 s, apps/edge/src/rawHttpForward.ts)
+ * from its last request byte and answers 504 itself past it, after up to
+ * AUTO_RESUME_MS (30 s) of waking a paused sandbox. This must outlast both, so
+ * the caller reads the edge's 504 rather than this hop giving up first.
+ *
+ * Before, the bound was Bun's idle timer (SERVER_IDLE_TIMEOUT_S + 1 = 61 s),
+ * which a request waiting on a first byte does not reset. Caddy's sandbox block
+ * (infra/caddy/install-sbx-edge.sh, response_header_timeout) sits above this.
+ */
+export const PROXY_RESPONSE_HEAD_TIMEOUT_S = 150;
+/**
+ * How long a started response body may send nothing before this hop closes it.
+ * It was SERVER_IDLE_TIMEOUT_S (60 s). The host edge now allows 100 s
+ * (EDGE_RESPONSE_IDLE_MS, apps/edge/src/rawHttpForward.ts); this outlasts it so
+ * the edge, which sees the guest, is the one that decides.
+ */
+export const PROXY_UPSTREAM_IDLE_MS = 110_000;
+
+export async function proxySandboxRequest(req: Request, signal?: AbortSignal, suspendIdleTimeout?: () => (failed: boolean) => void, holdServerTimeout?: (seconds: number) => void): Promise<Response> {
   const marks: { start: number; route?: number; denial?: number; hint?: number; dial?: number; connected?: number; headers?: number } = { start: performance.now() };
   const url = new URL(req.url);
   const incomingHost = req.headers.get('host') ?? '';
@@ -1227,6 +1246,10 @@ export async function proxySandboxRequest(req: Request, signal?: AbortSignal, su
   const timing: { connectedAt?: number } = {};
   const sbxId = route.sbxId;
   marks.dial = performance.now();
+  // Bun's idle timer on the client's connection would end the wait for the
+  // response head at 61 s (PROXY_RESPONSE_HEAD_TIMEOUT_S). An open response body
+  // re-arms it through `idle`.
+  holdServerTimeout?.(PROXY_RESPONSE_HEAD_TIMEOUT_S);
   try {
     const res = await forwardOverTcp({
       hostname: route.publicIp!,
@@ -1242,7 +1265,7 @@ export async function proxySandboxRequest(req: Request, signal?: AbortSignal, su
       requestBodyLength,
       onTransferSettled: releaseTransfer,
       signal,
-      idle: suspendIdleTimeout && { suspend: suspendIdleTimeout, upstreamIdleMs: SERVER_IDLE_TIMEOUT_S * 1000 },
+      idle: suspendIdleTimeout && { suspend: suspendIdleTimeout, upstreamIdleMs: PROXY_UPSTREAM_IDLE_MS },
       timing,
     });
     marks.headers = performance.now();
@@ -1787,7 +1810,9 @@ export function forwardOverTcp(opts: {
             else closeBody();
           } else if (!resolved) {
             resolved = true;
-            resolve(notFound('upstream-closed-before-headers', 502));
+            // The sandbox is running (its route resolved); its app, or a hop
+            // in front of it, closed the connection without answering.
+            resolve(notFound('upstream-closed-before-headers', 502, 'The sandbox closed the connection before its app answered.'));
           }
           dead = true;
           finishForward(true);
