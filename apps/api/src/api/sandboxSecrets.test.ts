@@ -137,13 +137,24 @@ let beforeFailedApplyReturn: (() => void) | null = null;
 
 function makeHandle() {
   const select = (proj?: any) => {
-    const st: any = { proj, table: null, where: null, limit: Infinity, order: null };
+    const st: any = { proj, table: null, where: null, limit: Infinity, order: null, join: null };
     const run = async () => {
       const name = getTableName(st.table);
       selectedTables.push(name);
       if (name === 'sandboxes' && sandboxReadGate) await sandboxReadGate;
       let rows = (store[name] ?? []).filter((r) => evalWhere(st.where, r));
       if (st.limit !== Infinity) rows = rows.slice(0, st.limit);
+      if (st.join) {
+        // The local response projection's LEFT JOIN: missing/deleted credentials
+        // must keep their binding, with a null secret rather than an inner join.
+        if (name !== 'sandbox_secret_bindings' || getTableName(st.join) !== 'org_secrets') throw new Error('unsupported fake join');
+        selectedTables.push('org_secrets');
+        return rows.map(binding => {
+          const secret = store.org_secrets.find(s => s.id === binding.secretId && s.deletedAt == null);
+          const fields = (proj: any, row: Row, table: Table) => Object.fromEntries(Object.entries(proj).map(([k, col]) => [k, project(col, row, table)]));
+          return { binding: fields(st.proj.binding, binding, st.table), secret: secret ? fields(st.proj.secret, secret, st.join) : null };
+        });
+      }
       if (!st.proj) return rows.map((r) => ({ ...r }));
       const agg = Object.entries(st.proj).filter(([, col]) =>
         !isColumn(col) && /^count\s*\(\s*\*\s*\)/i.test(render(col).text.trim()));
@@ -156,6 +167,7 @@ function makeHandle() {
     };
     const b: any = {
       from(t: any) { st.table = t; return b; },
+      leftJoin(t: any, _on: any) { st.join = t; return b; },
       where(w: any) { st.where = w; return b; },
       limit(n: number) { st.limit = n; return b; },
       orderBy(...a: any[]) { st.order = a[0]; return b; },
@@ -1198,6 +1210,10 @@ test('create response reads persisted credentials while fresh sandbox state is i
     expect(selectedTables).toContain('sandboxes');
     expect(selectedTables).toContain('sandbox_secret_bindings');
     expect(selectedTables).toContain('org_secrets');
+    if (!(await import('../db/global')).GLOBAL_DB_IS_SEPARATE) {
+      expect(selectedTables.filter(t => t === 'sandbox_secret_bindings')).toHaveLength(1);
+      expect(selectedTables.filter(t => t === 'org_secrets')).toHaveLength(1);
+    }
     // The in-flight read still supplies fresh state, not cached create inputs.
     sbxA().state = 'running'; sbxA().secretsLeasedEpoch = sbxA().secretsEpoch;
   } finally { release(); sandboxReadGate = null; }
@@ -1205,6 +1221,21 @@ test('create response reads persisted credentials while fresh sandbox state is i
   expect(view.state).toBe('armed');
   expect(view.secrets).toHaveLength(1);
   expect(JSON.stringify(view)).not.toContain('pt_secret_');
+});
+
+test('committed response keeps deleted-secret bindings unavailable and excludes revoked bindings', async () => {
+  as(OWNER);
+  await req('PUT', '/sbx_A/secrets', { secrets: ['stripe'] });
+  store.org_secrets[0].deletedAt = new Date();
+  const missing: any = await sandboxSecretsState('sbx_A');
+  expect(missing.secrets).toHaveLength(1);
+  expect(missing.secrets[0]).toMatchObject({ secret_name: null, state: 'unavailable', hosts: [], gen: null });
+  expect(missing.implied_egress.rules).toEqual({});
+  expect(JSON.stringify(missing)).not.toContain('pt_secret_');
+  bindings()[0].revokedAt = new Date();
+  const revoked: any = await sandboxSecretsState('sbx_A');
+  expect(revoked.secrets).toEqual([]);
+  expect(revoked.state).toBe('armed');
 });
 
 test('CREATE locks existing secrets while parent INSERT reply is pending', async () => {

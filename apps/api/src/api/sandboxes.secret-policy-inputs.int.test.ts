@@ -174,6 +174,41 @@ dbTest('parent INSERT failure drains concurrent secret resolution and rolls back
   expect(retry.status, await retry.clone().text()).toBe(201);
 });
 
+dbTest('committed secret response matches GET and keeps missing-secret bindings visible', async () => {
+  const r = await create([secret, secondSecret]);
+  expect(r.status, await r.clone().text()).toBe(201);
+  const body: any = await r.json(), id = body.id;
+  const read = await app.request(`/v1/sandboxes/${id}/secrets`);
+  expect(read.status).toBe(200);
+  // SQL row order is not an API guarantee (the joined plan can differ from
+  // GET's two reads); compare unordered descriptors/domains by identity.
+  const canonical = (view: any) => ({ ...view,
+    secrets: [...view.secrets].sort((a, b) => a.binding_id.localeCompare(b.binding_id)),
+    implied_egress: { ...view.implied_egress, credential_hosts: [...view.implied_egress.credential_hosts].sort() },
+  });
+  expect(canonical(body.secrets)).toEqual(canonical(await read.json()));
+  try {
+    await pg`UPDATE org_secrets SET deleted_at = now() WHERE id = ${secret}`;
+    const missing: any = await secrets.sandboxSecretsState(id);
+    expect(missing.secrets).toHaveLength(2);
+    expect(missing.secrets.find((b: any) => b.secret_id === secret)).toMatchObject({ secret_name: null, state: 'unavailable', hosts: [], gen: null });
+    expect(missing.implied_egress.rules['api.example.com']).toBeUndefined();
+    expect(JSON.stringify(missing)).not.toContain('pt_secret_');
+    await pg`UPDATE sandbox_secret_bindings SET revoked_at = now() WHERE sandbox_id = ${id} AND secret_id = ${secret}`;
+    const revoked: any = await secrets.sandboxSecretsState(id);
+    expect(revoked.secrets).toHaveLength(1);
+    expect(revoked.secrets[0].secret_id).toBe(secondSecret);
+    await pg`UPDATE org_secrets SET allow = ${pg.json(['edited.example.com'])}, current_gen = current_gen + 1 WHERE id = ${secondSecret}`;
+    const edited: any = await secrets.sandboxSecretsState(id);
+    expect(edited.secrets[0].hosts).toEqual(['edited.example.com']);
+    expect(edited.secrets[0].gen).toBe(2);
+    expect(edited.implied_egress.rules['edited.example.com']).toEqual(['x-api-key']);
+  } finally {
+    await pg`UPDATE org_secrets SET deleted_at = NULL WHERE id = ${secret}`;
+    await pg`UPDATE org_secrets SET allow = ${pg.json(['second.example.com'])}, current_gen = 1 WHERE id = ${secondSecret}`;
+  }
+});
+
 dbTest('local locked binding reply does not gate terminal enqueue, but CREATE drains it', async () => {
   const pipeline = await import('../db/pipeline');
   const originalOrder = pipeline.inOrder, originalEnqueue = command.enqueueSpawnAndCommit;

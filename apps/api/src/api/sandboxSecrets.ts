@@ -61,7 +61,7 @@ import {
   hostSupportsSecrets,
 } from '../orgSecrets/lease';
 import {
-  ALL_TRAFFIC, boundSecretHosts, derivedForSandbox, lockSandboxPolicy,
+  ALL_TRAFFIC, boundSecretHosts, deriveRules, derivedForSandbox, lockSandboxPolicy,
   secretTrustEnvConflicts, storedPolicy, unplacedBindings, withDerivedRules,
   PolicyCapError, policyCapCode,
   type DerivedForSandbox, type NetworkPolicy,
@@ -899,6 +899,32 @@ export const sandboxSecretsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     return c.json({ ...(await readState(out.id, out.row)), ...(warning ? { warning } : {}) });
   }));
 
+/** One committed snapshot of bindings and descriptors on the local database.
+ * LEFT JOIN is deliberate: an erased/deleted secret must leave its live binding
+ * visible as unavailable, not silently remove it from the response. Keep the
+ * deletion predicate in ON, and derive header claims from these exact same rows.
+ * No secret value or version ciphertext is selected.
+ */
+async function committedSecretSet(sandboxId: string) {
+  const rows = await db.select({
+    binding: {
+      id: sandboxSecretBindings.id, secretId: sandboxSecretBindings.secretId,
+      envName: sandboxSecretBindings.envName, headerName: sandboxSecretBindings.headerName,
+      placeholder: sandboxSecretBindings.placeholder,
+    },
+    secret: {
+      id: orgSecrets.id, name: orgSecrets.name, allow: orgSecrets.allow,
+      headers: orgSecrets.headers, currentGen: orgSecrets.currentGen, onEcho: orgSecrets.onEcho,
+    },
+  }).from(sandboxSecretBindings).leftJoin(orgSecrets, and(
+    eq(orgSecrets.id, sandboxSecretBindings.secretId), isNull(orgSecrets.deletedAt),
+  )).where(and(eq(sandboxSecretBindings.sandboxId, sandboxId), isNull(sandboxSecretBindings.revokedAt)));
+  const bindings = rows.map(r => r.binding);
+  const secrets = new Map(rows.flatMap(r => r.secret ? [[r.secret.id, r.secret] as const] : []));
+  const secretRows = [...secrets.values()];
+  return { bindings, secrets, derived: { bindings, secrets: secretRows, rules: deriveRules(bindings, secretRows) } };
+}
+
 /**
  * The GET body, recomputed from committed rows.
  *
@@ -917,13 +943,15 @@ export async function sandboxSecretsState(
   // All branches read committed rows; none depends on the sandbox SELECT's
   // answer. Start them together so CREATE's response does not serialize a
   // state/epoch round trip ahead of the live credential readback.
-  const [[fresh], { bindings, secrets }, derived] = await Promise.all([
+  const [[fresh], { bindings, secrets, derived }] = await Promise.all([
     db.select({
       state: sandboxes.state, secretsEpoch: sandboxes.secretsEpoch,
       secretsLeasedEpoch: sandboxes.secretsLeasedEpoch, metadata: sandboxes.metadata,
     }).from(sandboxes).where(eq(sandboxes.id, sandboxId)).limit(1),
-    liveSet(db, sandboxId),
-    derivedForSandbox(db, sandboxId),
+    GLOBAL_DB_IS_SEPARATE
+      ? Promise.all([liveSet(db, sandboxId), derivedForSandbox(db, sandboxId)])
+        .then(([live, derived]) => ({ ...live, derived }))
+      : committedSecretSet(sandboxId),
   ]);
   return describeSandboxSecrets({
     sandboxId,
