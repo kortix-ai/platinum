@@ -1,0 +1,99 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "vold-replica-open-close-per-volume",
+  "pr": 3305,
+  "commit": "18f447236d50e51d4d1c96f5ab4ee2ed3c09b46c",
+  "claim": "A host opens and closes node replicas per volume: an open beside another volume's 2 s stuck final commit takes 32 ms, not 2.07 s; 8 opens of different volumes take 29 ms, not 7.2 s.",
+  "metrics": [
+    {
+      "name": "replica open of volume B while volume A's close is stuck in its final commit upload for 2 s",
+      "unit": "ms",
+      "before": 2071,
+      "after": 32,
+      "n": 2,
+      "where": "local",
+      "source": "go test -count=1 -run TestReplicaSlowCloseDoesNotDelayAnotherVolumesOpen -v ./internal/vold/ on a Linux x86_64 scratch box, logged open time; before = the same test over origin/main's replica.go (runs 2104 ms and 2071 ms)"
+    },
+    {
+      "name": "8 concurrent replica opens of different volumes, each host mount held until all 8 are in flight or 1 s",
+      "unit": "ms",
+      "before": 7185,
+      "after": 29,
+      "n": 2,
+      "where": "local",
+      "source": "go test -count=1 -run TestReplicaOpensOfDifferentVolumesRunInParallel -v ./internal/vold/ on the same box, logged wall time; before = origin/main's replica.go (runs 7392 ms and 7185 ms, 7 of 8 opens mounted alone)"
+    }
+  ],
+  "tests": [
+    {
+      "id": "hosts/host-agent/internal/vold/replica_pervol_test.go::TestReplicaSlowCloseDoesNotDelayAnotherVolumesOpen",
+      "kind": "unit",
+      "command": "cd hosts/host-agent && go test -count=1 -run TestReplicaSlowCloseDoesNotDelayAnotherVolumesOpen ./internal/vold/",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "Over origin/main's replica.go: open of vol_b while vol_a's final commit is stuck for 2s: 2.071s; vol_a's close ended before its upload was released: the open waited for it. FAIL."
+    },
+    {
+      "id": "hosts/host-agent/internal/vold/replica_pervol_test.go::TestReplicaOpensOfDifferentVolumesRunInParallel",
+      "kind": "unit",
+      "command": "cd hosts/host-agent && go test -count=1 -run TestReplicaOpensOfDifferentVolumesRunInParallel ./internal/vold/",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "Over origin/main's replica.go: 8 opens of different volumes: 7.185s; 7 of the 8 opens mounted while the others were not in flight. FAIL."
+    },
+    {
+      "id": "hosts/host-agent/internal/vold/replica_pervol_test.go::TestReplicaOpenWaitsForItsOwnVolumesClose",
+      "kind": "unit",
+      "command": "cd hosts/host-agent && go test -count=1 -run TestReplicaOpenWaitsForItsOwnVolumesClose ./internal/vold/",
+      "result": "pass",
+      "fails_without_change": false
+    },
+    {
+      "id": "hosts/host-agent/internal/vold: the whole package suite under the race detector",
+      "kind": "unit",
+      "command": "cd hosts/host-agent && systemd-run -p CPUQuota=200% -p MemoryMax=6G go test -race -count=1 -parallel 2 -run '^Test[A-F]' (then G-M, N-R, S-Z) ./internal/vold/ (unprivileged: ublk, loop and real host-mount tests skip; one run of the whole package exceeds 6G under -race)",
+      "result": "pass",
+      "fails_without_change": false
+    },
+    {
+      "id": "verify/giga/checks_deep_volumes.py::volume.deep.node_share_open_beside_a_closing_replica",
+      "kind": "giga",
+      "command": "bench load lane run of PR head f4e3551a8fb1, commit status Benchmaxxer / dynamic 2026-11-17T13:03:35Z",
+      "result": "pass",
+      "fails_without_change": false,
+      "without_change": "Lane result on f4e3551a8fb1: node_share_open_beside_a_closing_replica PASS. Not run without the change."
+    }
+  ],
+  "eval": [
+    {
+      "kind": "ci",
+      "commit": "18f447236d50e51d4d1c96f5ab4ee2ed3c09b46c",
+      "result": "pass",
+      "detail": "Tests workflow on the PR head: go (hosts/host-agent) in 17m29s, go-quality, go-volfs-trixie and go-volimg pass; the vold package under -race in four chunks passes with 0 data races on a Linux x86_64 box.",
+      "source": "gh pr checks 3305; https://github.com/kortix-ai/platinum/actions/runs/43376590701"
+    },
+    {
+      "kind": "bench",
+      "commit": "f4e3551a8fb1f464b08ba7f3bb19614e7feb6373",
+      "result": "pass",
+      "detail": "Load lane run of this PR's head: the named check node_share_open_beside_a_closing_replica PASS. The same run's heavy/destructive suite failed compat.own_clients_core_flow (the published SDK and CLI clients' core flow, no volume), so the head is re-run on the lane.",
+      "source": "gh api repos/kortix-ai/platinum/commits/f4e3551a8fb1f464b08ba7f3bb19614e7feb6373/statuses (context Benchmaxxer / dynamic, 2026-11-17T13:03:35Z)"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "replica open and close against real ublk devices and ext4 host mounts",
+      "why": "The scratch box allows no block-device experiments; the tests drive the daemon's fake devices and fake host filesystem, and TestReplicaRealHostMount skips there."
+    },
+    {
+      "what": "live-dev eval and pre-prod gate run",
+      "why": "Not deployed: the owner merges and deploys, and the rig is not running this branch."
+    }
+  ],
+  "rollback": "Revert the PR. Nothing persisted changed (replica.json, fence.json and the mount state are as before), so a daemon of either version re-adopts the other's replicas.",
+  "links": [
+    "hosts/host-agent/internal/vold/replica.go",
+    "hosts/host-agent/internal/vold/replica_pervol_test.go",
+    "verify/giga/checks_deep_volumes.py"
+  ]
+}

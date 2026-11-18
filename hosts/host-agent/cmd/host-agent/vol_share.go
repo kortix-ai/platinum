@@ -14,10 +14,18 @@ package main
 // The hub, the sockets and the grants live in the daemon, which outlives
 // this agent's restarts: a guest's relay, its session and a process writing
 // through it never notice an agent restart. This agent drives them: it
-// pushes every socket's grants whenever the registry changes, asks a socket
-// to listen or stop, and ends sessions. A daemon that starts afresh (a build
-// handoff, a crash) is given all of it again (volShareResync), and the guests,
-// whose sessions went with the old daemon, are remounted.
+// pushes a sandbox's grants whenever its attachments change (and every
+// socket's to repair), asks a socket to listen or stop, and ends sessions.
+// A daemon that starts afresh (a build handoff, a crash) is given all of it
+// again (volShareResync), and the guests, whose sessions went with the old
+// daemon, are remounted.
+//
+// A guest's identity is the socket it arrives on, which is its sandbox's
+// jail path (volShareSocket): never a vsock CID, which a later VM can reuse.
+// Each push carries the registry's place in this process's order
+// (vold.ShareOrder), and the daemon never replaces a socket's grants with
+// older ones, so a push that arrives late cannot give a detached sandbox its
+// grant back.
 //
 // What this host serves is the share registry: every node attachment of
 // every sandbox here, written to <dataRoot>/vol-shares.json on each change
@@ -33,6 +41,8 @@ package main
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -86,9 +96,28 @@ var (
 	// the daemon to serve (a daemon that starts afresh is asked again).
 	volShareListening = map[string]bool{}
 
-	// volSharePushMu orders grant pushes: each sends the registry as it is
-	// when it takes the lock, so the last one sent is the newest.
+	// volShareSeq counts the registry's changes (under volSharesMu): a grant
+	// push carries the seq of the registry it was read from, and the daemon
+	// never replaces a socket's grants with older ones (vold.ShareOrder).
+	volShareSeq uint64
+	// volShareEpoch names this process's order: a daemon holding another's
+	// takes no single socket's grants until it has a whole push of this one.
+	volShareEpoch = func() string {
+		b := make([]byte, 8)
+		_, _ = rand.Read(b)
+		return hex.EncodeToString(b)
+	}()
+
+	// volSharePushMu orders whole grant pushes.
 	volSharePushMu sync.Mutex
+	// volShareSyncMu guards volShareSynced and volShareWhole.
+	volShareSyncMu sync.Mutex
+	// volShareSynced is the daemon a whole push last reached: until another
+	// one reaches the daemon in use, a sandbox's change pushes them all.
+	// volShareWhole: that daemon takes only whole pushes (it predates
+	// vold.Shares.SetPeerGrants).
+	volShareSynced *vold.Client
+	volShareWhole  bool
 	// volShareLoaded: this process read the registry an earlier agent wrote.
 	// Until then nothing is pushed: an empty registry would take away every
 	// grant the daemon kept serving through the restart, and stop its sockets.
@@ -107,26 +136,39 @@ func volShareRoot(volumeID string) string { return filepath.Join(volReplicaMntRo
 // volShareGrants is what the daemon may serve, from the registry: each
 // sandbox's socket gets exactly that sandbox's attachments.
 func volShareGrants() map[string][]vold.ShareGrant {
+	_, out := volShareGrantsAt()
+	return out
+}
+
+// volShareGrantsAt is volShareGrants and the seq of the registry it read.
+func volShareGrantsAt() (uint64, map[string][]vold.ShareGrant) {
 	volSharesMu.Lock()
 	defer volSharesMu.Unlock()
 	out := make(map[string][]vold.ShareGrant, len(volShares))
-	for sid, atts := range volShares {
-		gs := make([]vold.ShareGrant, 0, len(atts))
-		for _, a := range atts {
-			gs = append(gs, vold.ShareGrant{ID: a.AttachmentID, Root: volShareRoot(a.VolumeID), Subdir: a.SubPath, ReadOnly: a.ReadOnly})
-		}
-		sort.Slice(gs, func(i, j int) bool { return gs[i].ID < gs[j].ID })
-		out[volShareSocket(sid)] = gs
+	for sid := range volShares {
+		out[volShareSocket(sid)] = volShareGrantsOfLocked(sid)
 	}
-	return out
+	return volShareSeq, out
+}
+
+func volShareGrantsOfLocked(sandboxID string) []vold.ShareGrant {
+	atts := volShares[sandboxID]
+	gs := make([]vold.ShareGrant, 0, len(atts))
+	for _, a := range atts {
+		gs = append(gs, vold.ShareGrant{ID: a.AttachmentID, Root: volShareRoot(a.VolumeID), Subdir: a.SubPath, ReadOnly: a.ReadOnly})
+	}
+	sort.Slice(gs, func(i, j int) bool { return gs[i].ID < gs[j].ID })
+	return gs
 }
 
 // volShareDaemonWait bounds one share call to the daemon.
 const volShareDaemonWait = 10 * time.Second
 
-// volSharePush sends the daemon every socket's grants. A guest's HELLO (a
-// new mount or a resume) is checked against them, so an attachment is pushed
-// before its guest mounts it and a detached one stops resuming once pushed.
+// volSharePush sends the daemon every socket's grants: the repair (at
+// startup, for a new daemon, after a failed push, and every minute from the
+// supervisor). A guest's HELLO (a new mount or a resume) is checked against
+// the grants, so an attachment is pushed before its guest mounts it and a
+// detached one stops resuming once pushed.
 func volSharePush(ctx context.Context) error {
 	volSharePushMu.Lock()
 	defer volSharePushMu.Unlock()
@@ -136,15 +178,81 @@ func volSharePush(ctx context.Context) error {
 	}
 	ctx, cancel := context.WithTimeout(ctx, volShareDaemonWait)
 	defer cancel()
-	return c.ShareGrants(ctx, volShareGrants())
+	seq, grants := volShareGrantsAt()
+	err := c.ShareGrantsAt(ctx, vold.ShareOrder{Epoch: volShareEpoch, Seq: seq}, grants)
+	volShareSyncMu.Lock()
+	defer volShareSyncMu.Unlock()
+	if volShareSynced != c {
+		volShareWhole = false
+	}
+	if err == nil {
+		volShareSynced = c
+	} else {
+		volShareSynced = nil
+	}
+	return err
 }
 
-// volSharePushNoted pushes after a registry change, logging a failure: the
-// next push (every guest mount pushes first, and the supervisor every
-// minute) carries it.
+// volSharePushSandbox sends the daemon the sandbox's grants alone, as the
+// registry holds them now: the cost of an attach or a detach does not grow
+// with the host's other attachments. Until a whole push reached this daemon
+// (a new one, a failed push), or when the daemon predates the per-socket
+// push, or when it holds no whole push of this process, it sends every
+// socket's grants instead.
+func volSharePushSandbox(ctx context.Context, sandboxID string) error {
+	c := volClient()
+	if c == nil || !volShareLoaded.Load() {
+		return errVolUnavailable
+	}
+	volShareSyncMu.Lock()
+	whole := volShareSynced != c || volShareWhole
+	volShareSyncMu.Unlock()
+	if whole {
+		return volSharePush(ctx)
+	}
+	volSharesMu.Lock()
+	o := vold.ShareOrder{Epoch: volShareEpoch, Seq: volShareSeq}
+	gs := volShareGrantsOfLocked(sandboxID)
+	volSharesMu.Unlock()
+	ctx, cancel := context.WithTimeout(ctx, volShareDaemonWait)
+	defer cancel()
+	err := c.SharePeerGrants(ctx, o, volShareSocket(sandboxID), gs)
+	var ce *vold.CodedError
+	switch {
+	case err == nil:
+		return nil
+	case errors.Is(err, vold.ErrNotFound):
+		volShareSyncMu.Lock()
+		if volShareSynced == c {
+			volShareWhole = true
+		}
+		volShareSyncMu.Unlock()
+	case errors.As(err, &ce) && ce.Code == vold.ErrSharesOutOfOrder.Code:
+	default:
+		// It may or may not have landed: the next push is a whole one.
+		volShareSyncMu.Lock()
+		if volShareSynced == c {
+			volShareSynced = nil
+		}
+		volShareSyncMu.Unlock()
+		return err
+	}
+	return volSharePush(ctx)
+}
+
+// volSharePushNoted pushes every socket's grants, logging a failure.
 func volSharePushNoted() {
 	if err := volSharePush(context.Background()); err != nil && !errors.Is(err, errVolUnavailable) {
 		log.Printf("[host-agent] node shares: push grants to the volume daemon: %v", err)
+	}
+}
+
+// volSharePushSandboxNoted pushes after a change to the sandbox's
+// attachments, logging a failure: the next push (every guest mount pushes
+// first, and the supervisor every minute) carries it.
+func volSharePushSandboxNoted(sandboxID string) {
+	if err := volSharePushSandbox(context.Background(), sandboxID); err != nil && !errors.Is(err, errVolUnavailable) {
+		log.Printf("[host-agent] %s: node shares: push grants to the volume daemon: %v", sandboxID, err)
 	}
 }
 
@@ -177,14 +285,50 @@ func volSharesOf(sandboxID string) []volShareAtt {
 	return out
 }
 
-func volShareSaveLocked() {
-	b, err := json.Marshal(volShares)
+var (
+	// volShareSaveMu: one registry write at a time. volShareSaved is the seq
+	// of the registry the file holds (under volShareSaveMu).
+	volShareSaveMu sync.Mutex
+	volShareSaved  uint64
+)
+
+// volShareSave writes the registry once it holds seq, unless a write that
+// read it at seq or later already did: changes that wait here together
+// share one write. It returns once the file holds the change, as before
+// any push of it.
+func volShareSave(seq uint64) {
+	volShareSaveMu.Lock()
+	defer volShareSaveMu.Unlock()
+	if volShareSaved >= seq {
+		return
+	}
+	// A copy, so the encoding holds no one else up.
+	volSharesMu.Lock()
+	at := volShareSeq
+	snap := make(map[string]map[string]volShareAtt, len(volShares))
+	for sid, atts := range volShares {
+		m := make(map[string]volShareAtt, len(atts))
+		for id, a := range atts {
+			m[id] = a
+		}
+		snap[sid] = m
+	}
+	volSharesMu.Unlock()
+	b, err := json.Marshal(snap)
 	if err != nil {
 		return
 	}
 	if err := writeFileAtomic(volShareStatePath(), b, 0o600); err != nil {
 		log.Printf("[host-agent] node shares: save %s: %v", volShareStatePath(), err)
+		return
 	}
+	volShareSaved = at
+}
+
+// volShareChangedLocked counts a change to the registry and returns its seq.
+func volShareChangedLocked() uint64 {
+	volShareSeq++
+	return volShareSeq
 }
 
 // volShareLoad reads the registry an earlier agent wrote.
@@ -221,9 +365,10 @@ func volShareRegister(sandboxID string, a volShareAtt) {
 		volShares[sandboxID] = map[string]volShareAtt{}
 	}
 	volShares[sandboxID][a.AttachmentID] = a
-	volShareSaveLocked()
+	seq := volShareChangedLocked()
 	volSharesMu.Unlock()
-	volSharePushNoted()
+	volShareSave(seq)
+	volSharePushSandboxNoted(sandboxID)
 }
 
 func volShareDeregister(sandboxID, attachmentID string) {
@@ -234,9 +379,10 @@ func volShareDeregister(sandboxID, attachmentID string) {
 			delete(volShares, sandboxID)
 		}
 	}
-	volShareSaveLocked()
+	seq := volShareChangedLocked()
 	volSharesMu.Unlock()
-	volSharePushNoted()
+	volShareSave(seq)
+	volSharePushSandboxNoted(sandboxID)
 }
 
 // volShareSet replaces a sandbox's attachments with a boot's.
@@ -255,9 +401,10 @@ func volShareSet(sandboxID string, atts []volShareAtt) {
 		}
 		volShares[sandboxID] = m
 	}
-	volShareSaveLocked()
+	seq := volShareChangedLocked()
 	volSharesMu.Unlock()
-	volSharePushNoted()
+	volShareSave(seq)
+	volSharePushSandboxNoted(sandboxID)
 }
 
 // volParseShares picks a boot's node attachments out of its volMounts
@@ -314,7 +461,7 @@ func volShareEnsureListener(sandboxID string) {
 	volSharesMu.Lock()
 	volShareListening[sandboxID] = true
 	volSharesMu.Unlock()
-	if err := volSharePush(context.Background()); err != nil {
+	if err := volSharePushSandbox(context.Background(), sandboxID); err != nil {
 		log.Printf("[host-agent] %s: node share grants: %v", sandboxID, err)
 		return
 	}

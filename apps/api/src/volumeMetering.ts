@@ -29,7 +29,7 @@ import { ledgerDedupReady } from './billingGuard';
 import { recordSettlementRows, shipKeys, type SettlementRow } from './billingSettlementShip';
 import { PT_REGION, PT_HOME_REGION } from './cpRegion';
 
-export type VolumeBillingKind = 'volume' | 'volume_snapshot' | 'scratch' | 'worker_storage';
+type VolumeBillingKind = 'volume' | 'volume_snapshot' | 'scratch' | 'worker_storage';
 type Settings = Record<string, unknown>;
 type Epoch = { id: string; effective_at: Date | string; settings: Settings };
 type Interval = {
@@ -100,7 +100,7 @@ function rateFallback(kind: VolumeBillingKind): number {
   return Number.isFinite(d) && d >= 0 ? d : 0;
 }
 
-export type VolumeBillingSlice = { from: number; to: number; bytes: string; rate: number; day: string; epoch: number };
+type VolumeBillingSlice = { from: number; to: number; bytes: string; rate: number; day: string; epoch: number };
 
 /** Pure planner. Splits one interval into per-epoch, per-UTC-day slices so a
  *  price change mid-day and a month boundary are both exact. Disabled epochs
@@ -166,7 +166,7 @@ async function enrollExisting(limit: number): Promise<void> {
 }
 
 /** debitedMicros: taken from wallets by this call, not merely charged on the receipts. */
-export type VolumeBillingSample = { intervals: number; usageMicros: number; debitedMicros: number; deferred: number };
+type VolumeBillingSample = { intervals: number; usageMicros: number; debitedMicros: number; deferred: number };
 
 /** Intervals settled per transaction. Each is held FOR UPDATE until its batch
  *  commits: at prod's ~6 intervals a second, under two seconds, where one

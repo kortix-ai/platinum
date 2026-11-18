@@ -21,12 +21,12 @@ import { cfgBool, K } from '../config';
 import { refOf, type CommitRecord } from './commits';
 import { VOL_V_ASYNC_INDEX } from './meta';
 
-export const VOL_INDEX_OP = 'volume.index';
+const VOL_INDEX_OP = 'volume.index';
 /** A commit the writing host has not indexed after this long is the reconciler's. */
-export const ADOPT_AFTER_MS = 10 * 60_000;
+const ADOPT_AFTER_MS = 10 * 60_000;
 /** One kick per commit per this long (an on-demand read waits less). */
-export const KICK_EVERY_MS = 30 * 60_000;
-export const ON_DEMAND_EVERY_MS = 2 * 60_000;
+const KICK_EVERY_MS = 30 * 60_000;
+const ON_DEMAND_EVERY_MS = 2 * 60_000;
 const PER_PASS = 50;
 
 /** A host that can build the index: ready, vol_v >= 12, on the volume's object store. Its gateway first. */

@@ -223,21 +223,23 @@ async function quietly(fn: () => Promise<void>) {
   try { await fn(); } finally { console.error = err; }
 }
 
-test('a today-rebuild that times out is not retried on the next tick, but after 30 minutes', async () => {
-  const db = opDayDb(settled(NOW, { op_today_at: iso(NOW - 60 * MIN) }));
+// Prod 2026-11-16: today's scan was cancelled at the 30 s timeout at 17:23 and again at 17:53. The day only
+// grows, so a today that failed waits as long as a today that succeeded.
+test('a today-rebuild that times out is not retried on the next tick, nor after 30 minutes, but after 3 hours', async () => {
+  const db = opDayDb(settled(NOW, { op_today_at: iso(NOW - 180 * MIN) }));
   db.failing.add('2026-11-12');
   await quietly(async () => {
     await tick(db, NOW);
     expect(db.tried).toEqual(['2026-11-12']);
     expect(db.state().op_failed).toEqual({ '2026-11-12': iso(NOW) });
-    expect(db.state().op_today_at).toBe(iso(NOW - 60 * MIN));      // not advanced by a failure
-    for (let m = 5; m < 30; m += 5) await tick(db, NOW + m * MIN);
-    expect(db.tried).toEqual(['2026-11-12']);                       // +5 .. +25 min: skipped
+    expect(db.state().op_today_at).toBe(iso(NOW - 180 * MIN));     // not advanced by a failure
+    for (let m = 5; m < 180; m += 5) await tick(db, NOW + m * MIN);
+    expect(db.tried).toEqual(['2026-11-12']);                       // +5 min .. +2 h 55: skipped
     db.failing.clear();
-    await tick(db, NOW + 30 * MIN);
+    await tick(db, NOW + 180 * MIN);
     expect(db.tried).toEqual(['2026-11-12', '2026-11-12']);
     expect(db.state().op_failed).toBeUndefined();                    // a success clears it
-    expect(db.state().op_today_at).toBe(iso(NOW + 30 * MIN));
+    expect(db.state().op_today_at).toBe(iso(NOW + 180 * MIN));
   });
 });
 
@@ -265,18 +267,32 @@ test('an older op day that fails is skipped for 30 minutes, then retried, and st
   });
 });
 
-test('a successful today-rebuild is not repeated within 60 minutes', async () => {
-  const db = opDayDb(settled(NOW, { op_today_at: iso(NOW - 60 * MIN) }));
-  for (let m = 0; m < 60; m += 5) await tick(db, NOW + m * MIN);
+test('a successful today-rebuild is not repeated within 3 hours', async () => {
+  const db = opDayDb(settled(NOW, { op_today_at: iso(NOW - 180 * MIN) }));
+  for (let m = 0; m < 180; m += 5) await tick(db, NOW + m * MIN);
   expect(db.tried).toEqual(['2026-11-12']);
-  await tick(db, NOW + 60 * MIN);
+  await tick(db, NOW + 180 * MIN);
   expect(db.tried).toEqual(['2026-11-12', '2026-11-12']);
+});
+
+test('yesterday is rebuilt once, at 02:00 UTC, not on every tick from midnight', async () => {
+  // It was rebuilt on every 5-minute tick from 00:00 to 02:00: 24 full-day scans of host_commands.
+  const midnight = Date.parse('2026-11-13T00:00:00Z');
+  const base = settled(midnight - 5 * MIN, { op_today_at: iso(midnight - 60 * MIN) });  // 11-12 is still "today"
+  const db = opDayDb(base);
+  for (let m = 0; m < 120; m += 5) await tick(db, midnight + m * MIN);
+  expect(db.tried).toEqual(['2026-11-13']);                         // the new today only
+  await tick(db, midnight + 120 * MIN);
+  expect(db.tried).toEqual(['2026-11-13', '2026-11-12']);
+  expect(db.state().op_days?.[0]).toBe('2026-11-12');
+  for (let m = 125; m < 180; m += 5) await tick(db, midnight + m * MIN);
+  expect(db.tried).toHaveLength(2);                                 // stored: never scanned again
 });
 
 test('the slow-tick line says how long each step took', async () => {
   // Only the op-day scan takes time on this clock: 12 s for today's.
   const clock = { now: NOW, perDayMs: 12_000 };
-  const db = opDayDb(settled(NOW, { op_today_at: iso(NOW - 60 * MIN) }), clock);
+  const db = opDayDb(settled(NOW, { op_today_at: iso(NOW - 180 * MIN) }), clock);
   const realNow = Date.now;
   const log = console.log;
   const lines: string[] = [];
@@ -307,7 +323,7 @@ test('a frozen op day that keeps failing is retried after 30 min, then 1 h, then
   const base = settled(NOW);
   const db = opDayDb({ ...base, op_days: base.op_days!.filter((d) => d !== '2026-11-05') });
   db.failing.add('2026-11-05');
-  const tries = () => db.tried.filter((d) => d === '2026-11-05').length; // today's hourly rebuild runs too
+  const tries = () => db.tried.filter((d) => d === '2026-11-05').length; // today's rebuild runs too
   await quietly(async () => {
     await tick(db, NOW);
     expect(db.state().op_fail_n).toEqual({ '2026-11-05': 1 });
@@ -330,15 +346,75 @@ test('a frozen op day that keeps failing is retried after 30 min, then 1 h, then
   });
 });
 
-test('only a frozen op day gets the 90 s budget: today and yesterday before 02:00 keep the role timeout', async () => {
+test('only a frozen op day gets the 90 s budget: today keeps the role timeout, and yesterday waits for 02:00', async () => {
   const at0100 = Date.parse('2026-11-12T01:00:00Z');
-  const early = settled(at0100, { op_today_at: iso(at0100 - 60 * MIN) });
+  const early = settled(at0100, { op_today_at: iso(at0100 - 180 * MIN) });       // 11-11 22:00: today is new
   const db = opDayDb({ ...early, op_days: early.op_days!.filter((d) => d !== '2026-11-11' && d !== '2026-11-08') });
   await tick(db, at0100);
-  expect(db.budget).toEqual({ '2026-11-12': '', '2026-11-11': '', '2026-11-08': '90000' });
-  const late = settled(NOW, { op_today_at: iso(NOW - 60 * MIN) });
+  expect(db.budget).toEqual({ '2026-11-12': '', '2026-11-08': '90000' });          // yesterday not before 02:00
+  const late = settled(NOW, { op_today_at: iso(NOW - 180 * MIN) });
   const db2 = opDayDb({ ...late, op_days: late.op_days!.filter((d) => d !== '2026-11-11') });
   await tick(db2, NOW);                                              // 12:00: yesterday is frozen
   expect(db2.budget).toEqual({ '2026-11-12': '', '2026-11-11': '90000' });
   expect(db2.state().op_days).toContain('2026-11-11');
+});
+
+// ── The forward rebuild redoes the closed hours every 30 minutes, not every tick ───────────────
+// Prod 2026-11-16 12:00-18:10: the usage step took 10-17 s a tick, rebuilding the 2 closed hours plus the
+// current one every 5 minutes, and user requests that overlapped it were slower than those around it.
+
+/** Records each forward rebuild of the usage hours as [from, to) in minutes after `t0`. */
+function rangeDb(state: RollupState, t0: number) {
+  const dialect = new PgDialect();
+  let current: RollupState = JSON.parse(JSON.stringify(state));
+  const usage: Array<[number, number]> = [];
+  const ex = {
+    execute: async (q: any) => {
+      const { sql: text, params } = dialect.sqlToQuery(q);
+      if (text.includes('SELECT value FROM region_state')) return [{ value: JSON.parse(JSON.stringify(current)) }];
+      if (text.includes('INSERT INTO region_state')) { current = JSON.parse(String(params[1])); return []; }
+      if (text.startsWith('DELETE FROM admin_usage_hourly WHERE bucket >=')) {
+        const [f, t] = params.slice(0, 2).map((p) => (Date.parse(String(p)) - t0) / MIN);
+        usage.push([f!, t!]);
+      }
+      return [];
+    },
+  };
+  return { ex, usage, state: () => current };
+}
+
+test('a quick tick rebuilds the current hour only; every 30 minutes the rebuild reaches 2 hours back', async () => {
+  const t0 = Date.parse('2026-11-16T17:00:00Z');
+  const db = rangeDb(settled(t0, { redo_at: { usage: iso(t0 - 5 * MIN), inference: iso(t0 - 5 * MIN) } }), t0);
+  for (let m = 0; m < 60; m += 5) await adminRollupTick(db.ex as any, t0 + m * MIN, { generalPool: 'general' });
+  const redo = db.usage.filter(([f]) => f < 0);
+  expect(redo).toEqual([[-120, 25], [-120, 55]]);                  // 17:25 and 17:55: 2 h back
+  for (const [f, t] of db.usage.filter(([f]) => f >= 0)) {         // the other ten: 17:00 .. now
+    expect(f).toBe(0);
+    expect(t).toBeLessThan(60);
+  }
+  expect(db.usage).toHaveLength(12);
+  // Hours read per hour of ticks: 2 x ~2.5 h + 10 x ~0.5 h, against 12 x ~2.5 h before.
+  const hours = db.usage.reduce((a, [f, t]) => a + (t - f) / 60, 0);
+  expect(hours).toBeLessThan(10);
+});
+
+test('the hour that closed since the last tick gets its full pass, and redo passes for 2 hours after', async () => {
+  const t0 = Date.parse('2026-11-16T17:00:00Z');
+  const db = rangeDb(settled(t0 - 5 * MIN, { usage: { from: iso(t0 - 30 * DAY_MS), to: iso(t0 - 5 * MIN) },
+    redo_at: { usage: iso(t0 - 10 * MIN), inference: iso(t0 - 10 * MIN) } }), t0);
+  await adminRollupTick(db.ex as any, t0 + 2 * MIN, { generalPool: 'general' });
+  expect(db.usage).toEqual([[-60, 2]]);                            // 16:00-17:00 is rebuilt whole, with 17:00-17:02
+  // 16:00-17:00 is inside every redo window until 19:00 (the window starts 2 h before the current hour).
+  for (let m = 5; m < 180; m += 5) await adminRollupTick(db.ex as any, t0 + 2 * MIN + m * MIN, { generalPool: 'general' });
+  const covering = db.usage.filter(([f, t]) => f <= -60 && t >= 0);
+  expect(covering.length).toBeGreaterThanOrEqual(4);                // the first pass + a redo every 30 min to ~19:00
+  expect(Math.max(...covering.map(([, t]) => t))).toBeGreaterThan(110);
+});
+
+test('a leader with no coverage yet rebuilds from 2 hours back on its first tick', async () => {
+  const t0 = Date.parse('2026-11-16T17:10:00Z');
+  const db = rangeDb({ inference_v: INFERENCE_V, op_days: [], op_today_at: iso(t0) }, t0);
+  await quietly(() => adminRollupTick(db.ex as any, t0, { generalPool: 'general' }).then(() => {}));
+  expect(db.usage[0]).toEqual([-130, 0]);                          // 15:00 .. 17:10
 });

@@ -115,7 +115,7 @@ export function makeClient(cfg: S3Cfg): any {
  * prefix here would 404 every real backup and turn this guard into a blanket
  * refusal to recover anything.
  */
-export type BackupProof = 'present' | 'missing' | 'unverifiable';
+type BackupProof = 'present' | 'missing' | 'unverifiable';
 export async function proveBackupObject(bucket: string | null, key: string): Promise<BackupProof> {
   const cfg = s3Cfg();
   if (!cfg) return 'unverifiable';

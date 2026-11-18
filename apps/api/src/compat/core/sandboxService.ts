@@ -327,4 +327,3 @@ export async function exposePort(
   return unwrap<any>(await internalRequest(auth, 'POST', `/${full}/expose`, body));
 }
 
-export { shortId, candidateId };

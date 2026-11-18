@@ -139,7 +139,7 @@ async function awaitExactHostRollWorkflowRun(token: string, target: string, gith
 // asked for a Development roll of production hosts. The lane now comes from
 // PT_SENTRY_ENV, which env.sh check pins per profile (dev|staging|production);
 // PT_HOST_ROLL_LANE overrides it. Unknown ⇒ refuse, never guess.
-export type HostRollLane = { ref: 'main' | 'staging' | 'prod'; environment: 'Development' | 'Staging' | 'Production' };
+type HostRollLane = { ref: 'main' | 'staging' | 'prod'; environment: 'Development' | 'Staging' | 'Production' };
 const HOST_ROLL_LANES: Record<string, HostRollLane> = {
   main: { ref: 'main', environment: 'Development' },
   dev: { ref: 'main', environment: 'Development' },
@@ -251,12 +251,12 @@ async function hostRollRunStatus(run: { via?: string; id?: string }): Promise<Ho
 //   - hosts already on a current build are skipped unless includeCurrent;
 //   - the least-loaded host goes first, so a bad build is caught by the health
 //     gate on the machine running the fewest sandboxes.
-export const HOST_ROLL_FRESH_HB_S = 90;
-export type RegionRollCandidate = {
+const HOST_ROLL_FRESH_HB_S = 90;
+type RegionRollCandidate = {
   id: string; region: string | null; publicRegion: string | null; state: string; hbAgeS: number | null;
   agentVersion: string | null; target: string | null; running: number;
 };
-export function selectRegionRollHosts(
+function selectRegionRollHosts(
   rows: RegionRollCandidate[], region: string, currentSet: string[], includeCurrent: boolean,
 ) {
   const isCurrent = (v: string | null) => !!v && currentSet.length > 0

@@ -30,6 +30,7 @@ import { CasTierTotalsBody, ingestHostCasTierTotals } from '../hostCasTierStats'
 import { getAdminOrgId } from '../auth';
 import { audit } from '../audit';
 import { recordHostEvent } from '../hostEvents';
+import { recordExt4Features } from '../vol/ext4Features';
 import { HOST_REPORTED_TRANSITIONS, effectiveHostState, stateOnHeartbeat, transitionHost } from '../hostState';
 import {
   LAST_START_KEY, LAST_STOP_KEY, lastStartRecord, lastStopRecord, startRestoreFromResult, stopMemorySavedFromResult,
@@ -956,7 +957,7 @@ type BoundedJsonBody =
  * the same global stream ceiling itself.  Content-Length is only an early
  * refusal; every streamed body is counted and cancelled at the cap.
  */
-export async function readBoundedJsonBody(c: any): Promise<BoundedJsonBody> {
+async function readBoundedJsonBody(c: any): Promise<BoundedJsonBody> {
   const declared = c.req.header('content-length');
   if (declared !== undefined) {
     const length = Number(declared);
@@ -1393,7 +1394,7 @@ export function _resetPhantomTrackingForTests(): void { ownedLastListedAt.clear(
 // refused new mounts with volume_flushing (rig 2026-11-01: 26 s, and 107 s
 // with a close timed out at 30 s).
 // Kept in step with the agent's own guard (vmLifecycleOps, vmTeardownOps, host-agent).
-export const STALE_DEFER_OPS = [
+const STALE_DEFER_OPS = [
   'sandbox.create', 'sandbox.start', 'sandbox.resume', 'sandbox.restore',
   'sandbox.restore_from_backup', 'sandbox.restore_clone', 'sandbox.resize_boot', 'sandbox.clone',
   'sandbox.delete', 'sandbox.stop', 'sandbox.archive',
@@ -3204,6 +3205,18 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const guard = hostSelfGuard(c, id); if (guard) return guard;
     const r = await hostReportMount(id, c.req.param('mountId'), await c.req.json().catch(() => null));
     return c.json(r.body, r.status as any);
+  })
+  // A writer's image carries ext4 features the host does not read (vol/ext4Features.ts).
+  .post('/:id/vol/mounts/:mountId/ext4-features', async (c) => {
+    const id = c.req.param('id');
+    const guard = hostSelfGuard(c, id); if (guard) return guard;
+    const r = await recordExt4Features(id, c.req.param('mountId'), await c.req.json().catch(() => null));
+    if (r === 'bad') return c.json({ error: 'features must list ext4 feature names', code: 'bad_request' }, 400);
+    if (r === 'denied') return c.json({ error: 'this host does not serve that mount', code: 'forbidden' }, 403);
+    // Before the migration: answered as a route not here yet, so the host asks
+    // again after its backoff rather than taking it as kept.
+    if (r === 'not_stored') return c.json({ error: 'ext4 feature reports are not stored yet', code: 'not_found' }, 404);
+    return c.json({}, 200);
   })
   .post('/:id/vol/merges/complete', async (c) => {
     const id = c.req.param('id');
@@ -6291,7 +6304,7 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
  * rootfs (host-agent recoverMissingStopMeta turns a jail with no stop-meta into
  * a disk-only stop).
  */
-export async function returnHostLossRows(hostId: string, dirs: string[]): Promise<string[]> {
+async function returnHostLossRows(hostId: string, dirs: string[]): Promise<string[]> {
   const marked = await db.execute(sql`
     SELECT id FROM ${sandboxes}
      WHERE host_id = ${hostId} AND state = 'failed-start' AND deleted_at IS NULL

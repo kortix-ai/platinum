@@ -561,7 +561,7 @@ async function liveBindingSandboxIds(tx: any, secretId: string): Promise<string[
  *                   that hostname 503s.
  * So it is a 409 at bind time, naming the host and the headers with no room.
  */
-export function headerCollision(
+function headerCollision(
   derived: readonly { host: string; headers: Record<string, string> }[],
   allow: readonly string[], headers: readonly string[],
   /** The binding's explicit `header_name`, when it has one: then the question is
@@ -927,7 +927,7 @@ export async function jsonBody(c: any): Promise<Record<string, unknown>> {
   return raw as Record<string, unknown>;
 }
 
-export const forbidden = (c: any, message: string, code = 'forbidden') => c.json({ error: message, code }, 403);
+const forbidden = (c: any, message: string, code = 'forbidden') => c.json({ error: message, code }, 403);
 const notFound = (c: any) => c.json({ error: 'secret not found', code: 'not_found' }, 404);
 
 export const isSecretId = (id: string): boolean => /^sec_[0-9A-HJKMNP-TV-Z]{26}$/.test(id);

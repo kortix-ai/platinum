@@ -189,8 +189,8 @@ API-key management, audit-log queries, billing.
 - **Background processes are reaped when their `exec` call returns.** Use
   `sbx.process.start(...)` for anything that has to keep running — it is owned by the
   guest agent, not by the request, and its output and exit code stay readable. The old
-  workaround (`setsid sh -c '<server loop>' >/dev/null 2>&1 < /dev/null &`, see
-  `examples/02_expose_service.py`) still works but loses both.
+  workaround (`setsid sh -c '<server loop>' >/dev/null 2>&1 < /dev/null &`) still works
+  but loses both.
 
 ## Testing
 
@@ -204,12 +204,9 @@ behavior. The live e2e is opt-in:
 
 ## Examples
 
-Runnable scripts in [`examples/`](./examples):
-
-```sh
-pip install platinum-sdk
-PT_API_URL=… PT_TOKEN=… python packages/sdk-py/examples/01_create_exec_delete.py
-```
+Every operation has runnable code in the guides: [Quickstart](https://platinum.dev/docs/quickstart)
+(create → exec → delete), [Expose a port](https://platinum.dev/docs/networking#expose-a-port-after-create),
+[Managed processes](https://platinum.dev/docs/processes).
 
 ## License
 

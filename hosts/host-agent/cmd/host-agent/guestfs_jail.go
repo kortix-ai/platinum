@@ -87,6 +87,8 @@ import (
 	"time"
 
 	"golang.org/x/sys/unix"
+
+	"github.com/kortix-ai/platinum/hosts/host-agent/internal/monoclock"
 )
 
 // guestFSJailSubcommand runs one e2fsprogs command in its jail (main.go).
@@ -465,7 +467,7 @@ var guestFSJailLastPage atomic.Int64
 // 10 minutes: one broken host is one alert, not one per backup.
 func noteGuestFSJailFailure(tool string, err error) {
 	log.Printf("[guestfs-jail] %s: %v; refusing unjailed execution", tool, err)
-	now := time.Now().UnixNano()
+	now := monoclock.Now()
 	last := guestFSJailLastPage.Load()
 	if now-last < int64(10*time.Minute) || !guestFSJailLastPage.CompareAndSwap(last, now) {
 		return

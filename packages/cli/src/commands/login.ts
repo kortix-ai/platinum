@@ -9,7 +9,7 @@ import { spawn } from 'node:child_process';
 import { createServer } from 'node:http';
 import { randomBytes } from 'node:crypto';
 import { hostname } from 'node:os';
-import { GLOBAL_ARGS, handler, ask, note } from '../util';
+import { GLOBAL_ARGS, handler, ask, note, noFlag } from '../util';
 import { setToken, deleteToken } from '../auth';
 import { setProfileSettings, resolveSettings } from '../config';
 import { makeClient } from '../client';
@@ -71,7 +71,7 @@ export async function performLogin(ctx: Ctx, args: any) {
   const wantedOrg = ((args.org as string | undefined) ?? '').trim();
   let token = (args.token as string | undefined)?.trim();
   if (!token) {
-    const canBrowser = !ctx.noInput && !args['no-browser'] && !process.env.SSH_CONNECTION;
+    const canBrowser = !ctx.noInput && !noFlag(args, 'browser') && !process.env.SSH_CONNECTION;
     if (canBrowser) {
       token = await loopbackLogin(ctx, dash, wantedOrg || undefined);
     } else {

@@ -190,9 +190,42 @@ const readAhead = 16
 // immutable zeros, including allocated file extents in all-hole image blocks.
 var readZeros [volimg.BlockSize]byte
 
+// contentRefusal is why e's bytes must not be answered from img by its
+// extents, or nil: an inode that keeps its bytes inside itself (inline_data)
+// or holds ciphertext (encrypt) would read as zeros or as ciphertext
+// (volimg.Ext4Guard). Every content read of the gateway (Read, and through it
+// the host's sync and log apply) checks here, and so do putFromSide's copies
+// (merges, sub_path images).
+func (g *Gateway) contentRefusal(ctx context.Context, org string, img *volimg.ImageMap, e *volimg.Entry) error {
+	guard, err := volimg.ImageGuard(ctx, g.cfg.Store, org, img)
+	if err != nil {
+		return err
+	}
+	return guardRefusal(guard.Content(e), e)
+}
+
+// ContentRefusal is contentRefusal for the host's own readers (the sync):
+// asked before a file is written, so a refused one is skipped, not failed
+// half way.
+func (g *Gateway) ContentRefusal(ctx context.Context, org string, img *volimg.ImageMap, e *volimg.Entry) error {
+	return g.contentRefusal(ctx, org, img, e)
+}
+
+// guardRefusal is a guard's answer as the gateway's: a refusal (volimg.Refused)
+// is a final 409 naming the path; an I/O error stays itself, retryable.
+func guardRefusal(err error, e *volimg.Entry) error {
+	if err == nil || !volimg.Refused(err) {
+		return err
+	}
+	return ext4Refused(err, map[string]any{"path": e.Path})
+}
+
 // Read streams file bytes [off, off+n) of e straight from image blocks,
 // fetching up to readAhead blocks ahead in parallel.
 func (g *Gateway) Read(ctx context.Context, org string, img *volimg.ImageMap, e *volimg.Entry, off, n int64, w io.Writer) error {
+	if err := g.contentRefusal(ctx, org, img, e); err != nil {
+		return err
+	}
 	end := min(off+n, int64(e.Size))
 	if off >= end {
 		return nil

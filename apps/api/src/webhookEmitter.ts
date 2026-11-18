@@ -14,7 +14,7 @@
 import { db } from './db/client';
 import { dbGlobal } from './db/global';
 import { webhooks, webhookDeliveries } from './db/schema';
-import { eq, sql, inArray } from 'drizzle-orm';
+import { sql, inArray } from 'drizzle-orm';
 import { createHmac } from 'node:crypto';
 import { ulid } from 'ulid';
 import { openWebhookSecret } from './webhookSecret';
@@ -58,7 +58,7 @@ export const WEBHOOK_EVENTS = [
   // daily limit). Sent once per pause, deduped in billing_notifications.
   'billing.auto_topup_paused',
 ] as const;
-export type WebhookEvent = (typeof WEBHOOK_EVENTS)[number] | 'ping';
+type WebhookEvent = (typeof WEBHOOK_EVENTS)[number] | 'ping';
 
 const REQUEST_TIMEOUT_MS = 5_000;
 // One delivery's whole deadline: DNS, connect, request and the reply sample.

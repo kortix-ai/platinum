@@ -22,6 +22,14 @@ const STABLE_RESOURCE_ID = /^[A-Za-z0-9_-]+$/;
 const PORCELAIN_RESOURCE_ARGS = ['id', 'snapshot', 'delivery', 'sandbox'] as const;
 
 /** Validate an opaque API resource id before it is interpolated into a route. */
+/** Whether a `--no-<name>` flag was given. citty reads `--no-x` as `x: false`
+ *  and never sets `'no-x'`, so a flag read only as `args['no-x']` was silently
+ *  ignored: `pt sandbox network <id> --no-internet` sent an empty policy and
+ *  left the sandbox open (prod, 2026-11-16). */
+export function noFlag(args: Record<string, unknown>, name: string): boolean {
+  return args[`no-${name}`] === true || args[name] === false;
+}
+
 export function resourceIdSegment(value: unknown, label = 'resource id'): string {
   const id = String(value ?? '');
   if (id.length < 1 || id.length > 128 || !STABLE_RESOURCE_ID.test(id)) {

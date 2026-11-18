@@ -26,9 +26,9 @@ import { eachLimited } from './driveLog';
 import { sequenceStream, streamReplicas, type HandTo, type KnownReplica, type SequenceResult, type StreamReplica } from './seqStream';
 import { VSOCK_PROXY_PORT_EXPORT, VSOCK_PROXY_TOKEN_EXPORT, vsockProxyTLSOpts } from '../invmAgent';
 
-export type SeqAck = { replicaId: string; epoch: number; boot: string; upTo: number; fenced?: boolean };
+type SeqAck = { replicaId: string; epoch: number; boot: string; upTo: number; fenced?: boolean };
 export type PullReq = { waitMs: number; acks: SeqAck[]; replicas: Array<{ replicaId: string; volumeId: string; epoch: number }> };
-export type PullBatch = { replicaId: string; epoch: number; boot: string; ops: Array<{ clientSeq: number } & Record<string, unknown>> };
+type PullBatch = { replicaId: string; epoch: number; boot: string; ops: Array<{ clientSeq: number } & Record<string, unknown>> };
 export type PullResp = { batches: PullBatch[]; cursors?: Record<string, number> };
 export type PushReq = { replicaId: string; epoch: number; prev: number; last: number; entries: unknown[] };
 export type PushResp = { cursor: number; applied: number; there: number; kept: number; gap?: boolean; lagMs?: number };
@@ -39,7 +39,7 @@ export type Transport = {
 };
 
 /** The long poll a host may hold before it answers with nothing. */
-export const PULL_WAIT_MS = 20_000;
+const PULL_WAIT_MS = 20_000;
 const PULL_TIMEOUT_MS = PULL_WAIT_MS + 10_000;
 const PUSH_TIMEOUT_MS = 15_000;
 /** One host's hand-overs sequenced at once, at most: each holds a pool connection. */
@@ -60,12 +60,12 @@ async function post<T>(ip: string, path: string, body: unknown, signal: AbortSig
 }
 
 /** The :18048 channel, as every control plane dial of a host. */
-export const httpTransport: Transport = {
+const httpTransport: Transport = {
   pull: (ip, body, signal) => post<PullResp>(ip, 'pull', body, AbortSignal.any([signal, AbortSignal.timeout(PULL_TIMEOUT_MS)])),
   push: (ip, body) => post<PushResp>(ip, 'push', body, AbortSignal.timeout(PUSH_TIMEOUT_MS)),
 };
 
-export type PumpStats = {
+type PumpStats = {
   hosts: number; replicas: number; pulls: number; pullErrors: number; batches: number; ops: number;
   pushes: number; pushErrors: number; gaps: number; fenced: number; refused: number; lastPushMs: number;
   /** Hand-overs sequenced in one round trip (seqStream.ts sequenceFresh). */
@@ -73,8 +73,8 @@ export type PumpStats = {
 };
 
 /** Where a hand-over's time went, from the poll that brought it to the push that delivered it. */
-export type HandOverTiming = { at: string; replicaId: string; to: string; lockMs: number; seqMs: number; queueMs: number; pushMs: number; totalMs: number };
-export type PumpTimings = {
+type HandOverTiming = { at: string; replicaId: string; to: string; lockMs: number; seqMs: number; queueMs: number; pushMs: number; totalMs: number };
+type PumpTimings = {
   seqMs: Pct; pushMs: Pct; totalMs: Pct;
   /** The latest hand-overs that took SLOW_MS or more end to end. */
   slow: HandOverTiming[];
@@ -96,7 +96,7 @@ function window() {
   };
 }
 
-export type PumpOpts = {
+type PumpOpts = {
   isLeader: () => boolean;
   transport?: Transport;
   list?: () => Promise<StreamReplica[]>;
