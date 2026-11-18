@@ -33,8 +33,8 @@ export default async function ContactPage() {
       <header className="pt-cm-top pt-ct-top">
         <BrandMenu style={{ color: 'var(--pt-100)' }} />
         <nav className="pt-ct-navs" aria-label="Site">
-          <a href="/docs" className="pt-ct-nav">Docs</a>
-          {hasPosts ? <a href="/blog" className="pt-ct-nav">Blog</a> : null}
+          <a href="/docs" className="pt-ct-nav hit-area-y-3 hit-area-x-2">Docs</a>
+          {hasPosts ? <a href="/blog" className="pt-ct-nav hit-area-y-3 hit-area-x-2">Blog</a> : null}
         </nav>
       </header>
       <main className="pt-cm-col">
@@ -79,8 +79,8 @@ export default async function ContactPage() {
         </div>
       </main>
       <footer className="pt-cm-foot">
-        <a href="/privacy">Privacy</a>
-        <span>by Kortix</span>
+        <a href="/privacy" className="hit-area-y-3 hit-area-x-2">Privacy</a>
+        <span>by <a href="https://kortix.com" target="_blank" rel="noopener noreferrer" className="hit-area-y-3 hit-area-x-2">Kortix</a></span>
       </footer>
     </div>
   );
