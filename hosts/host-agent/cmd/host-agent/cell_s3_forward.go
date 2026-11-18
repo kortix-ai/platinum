@@ -189,6 +189,9 @@ const (
 	// guaranteeing that a neighbour always has somewhere to land. Orgs still
 	// contend for the remainder first-come; what they cannot do is take it all.
 	cellS3MaxInFlightPerOrg = 160
+	// The host's last slots, kept for orgs holding fewer than this many: a
+	// newcomer always lands, however many busy orgs share the host (admitCellS3).
+	cellS3ReservedForSmallOrgs = 32
 	// HOST-WIDE. Each in-flight request holds one upstream connection, so this
 	// also bounds what the host opens to the provider.
 	cellS3MaxInFlightPerHost = 256
@@ -219,6 +222,16 @@ func admitCellS3(sandboxID, orgID string) (release func(), why string) {
 	// direction — it caps the anonymous pool rather than exempting it.
 	if cellS3OrgFlight[orgID] >= cellS3MaxInFlightPerOrg {
 		return nil, "org"
+	}
+	// The host's last slots are for an org that holds few. The per-org cap stops
+	// ONE org taking the host, but 160 + 96 is 256: two busy orgs together
+	// left a third org refused on its first request, and for a cell that is
+	// stalled replication (2026-11-15 abuse audit). An org already holding
+	// cellS3ReservedForSmallOrgs or more does not take the last that many; one
+	// busy org alone still reaches its full cap.
+	if cellS3TotalFlight >= cellS3MaxInFlightPerHost-cellS3ReservedForSmallOrgs &&
+		cellS3OrgFlight[orgID] >= cellS3ReservedForSmallOrgs {
+		return nil, "org share"
 	}
 	cellS3InFlight[sandboxID]++
 	cellS3OrgFlight[orgID]++

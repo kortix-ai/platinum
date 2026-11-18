@@ -27,9 +27,10 @@
 // exact. Daily op latency is computed with percentile_cont over the closed day: exact.
 //
 // HOW IT STAYS CURRENT. The region leader runs adminRollupTick every 5 minutes (server.ts):
-//   forward   rebuild from 2 hours before the last covered hour up to now (late settlements and
-//             in-flight requests land in hours already written), at most 24 hours a tick, so a
-//             leader that was down catches up without one huge statement;
+//   forward   rebuild from the last covered hour up to now, at most 24 hours a tick, so a leader
+//             that was down catches up without one huge statement; every 30 minutes the rebuild
+//             starts 2 hours further back instead (late settlements and in-flight requests land
+//             in hours already written);
 //   backward  extend the covered range back toward RETAIN_DAYS a chunk at a time (the first
 //             deploy fills 30 days in the background; nothing reads raw rows meanwhile);
 //   prune     drop rows older than KEEP_DAYS.
@@ -329,20 +330,35 @@ export type RollupState = {
   op_days?: string[];
   /** When today's op latency row was last rebuilt. */
   op_today_at?: string;
-  /** When an op day's rebuild last failed (YYYY-MM-DD → ISO); the day waits OP_FAIL_WAIT_MS, a success clears it. */
+  /** When an op day's rebuild last failed (YYYY-MM-DD → ISO); the day waits (OP_FAIL_WAIT_MS, today
+   *  OP_TODAY_EVERY_MS), a success clears it. */
   op_failed?: Record<string, string>;
   /** Failures in a row per op day in op_failed: its wait doubles with each (opFailWait). */
   op_fail_n?: Record<string, number>;
+  /** When a kind's forward rebuild last reached FORWARD_REDO_MS back (ISO). */
+  redo_at?: { usage?: string; inference?: string };
   ticked_at?: string;
 };
 
 const FORWARD_REDO_MS = 2 * HOUR_MS;   // late settlements and in-flight requests
+// How often the forward rebuild reaches FORWARD_REDO_MS back; the ticks between rebuild the current
+// hour only. Every tick used to redo the 2 closed hours too: prod 2026-11-16 12:00-18:10, the usage
+// step took 10-17 s per tick (every logged tick from 17:23 on), its INSERT … SELECT was the top
+// statement a backend was caught waiting on IO in (32 of 70 [db.silent] lines), and user requests
+// that ran while it did were slower than those in the 2 minutes around it: GET /v1/sandboxes/:id
+// p50 39 vs 31 ms, p90 93 vs 61 (n=1,166 vs 17,715), create p50 271 vs 164 ms (n=24 vs 460).
+// Each closed hour still gets its passes for 2 hours after it closes, 30 minutes apart.
+const FORWARD_REDO_EVERY_MS = 30 * 60_000;
 const FORWARD_MAX_MS = DAY_MS;         // one tick's catch-up, at most
 const BACK_CHUNK_MS = { usage: 6 * HOUR_MS, inference: 6 * HOUR_MS } as const;
 /** Background time per kind and tick; the backward fill stops when it is spent. */
 const BUDGET_MS = { inference: 20_000, usage: 30_000, ops: 30_000 } as const;
-/** Today's op latency row is rebuilt at most this often (was 15 min until 2026-11-12). */
-const OP_TODAY_EVERY_MS = 60 * 60_000;
+/** Today's op latency row is rebuilt at most this often (15 min until 2026-11-12, then 60 min).
+ *  A today-rebuild that fails waits at least this long too: the day only grows, so a scan that hit the
+ *  statement timeout hits it again 30 minutes later. Prod 2026-11-16: today's scan took 18 s at
+ *  16:19, then was cancelled at 30 s at 17:23 and 17:53, and the sandbox list requests that ran
+ *  during those scans had p50 531 ms against 152 ms in the 2 minutes around them (n=69 vs 746). */
+const OP_TODAY_EVERY_MS = 3 * HOUR_MS;
 /** An op day whose rebuild failed is not tried again for this long (six ticks), doubling with each failure in a
  *  row up to a day: prod 2026-11-16, 2026-11-15's rebuild timed out at 00:38 and 01:47 and, never `done`, would
  *  have scanned a day of host_commands for ~30 s every 30 minutes until it left RETAIN_DAYS. */
@@ -351,7 +367,7 @@ export const opFailWait = (n: number) => Math.min(DAY_MS, OP_FAIL_WAIT_MS * 2 **
 /** A frozen op day (yesterday after 02:00 UTC, or older) is rebuilt once and then kept, so its one scan may take
  *  up to this long. 2026-11-15 (~87k commands) did not fit the role's 30 s on two tries while 11-14 (~76k) had:
  *  the scan waits on cold pages (DataFileRead), so a day's size alone does not tell whether it fits. Today's
- *  hourly rebuild and yesterday's before 02:00 keep the 30 s. */
+ *  rebuild keeps the 30 s. */
 const OP_FROZEN_TIMEOUT_MS = 90_000;
 const floorHour = (ms: number) => Math.floor(ms / HOUR_MS) * HOUR_MS;
 export const utcDay = (ms: number) => new Date(ms).toISOString().slice(0, 10);
@@ -364,12 +380,17 @@ async function advance(kind: 'usage' | 'inference', st: RollupState, ex: Exec, n
   const cov = st[kind];
   let from = cov ? new Date(cov.from).getTime() : cur - FORWARD_REDO_MS;
   let to = cov ? new Date(cov.to).getTime() : cur - FORWARD_REDO_MS;
-  const fwdFrom = Math.max(floorHour(Math.min(to, now)) - FORWARD_REDO_MS, now - RETAIN_DAYS * DAY_MS - HOUR_MS, from);
+  // The hour holding `to` is always rebuilt (the current one, or the one that closed since the
+  // last tick, which gets its first full pass). The 2 hours before it only on a redo tick.
+  const redoAt = st.redo_at?.[kind] ? Date.parse(st.redo_at[kind]!) : -Infinity;
+  const redo = !cov || now - redoAt >= FORWARD_REDO_EVERY_MS;
+  const fwdFrom = Math.max(floorHour(Math.min(to, now)) - (redo ? FORWARD_REDO_MS : 0), now - RETAIN_DAYS * DAY_MS - HOUR_MS, from);
   const fwdFromH = floorHour(fwdFrom);
   const fwdTo = Math.min(fwdFromH + FORWARD_MAX_MS, now);
   await rebuild(ex, fwdFromH, fwdTo);
   to = fwdTo; from = Math.min(from, fwdFromH);
   st[kind] = { from: ts(from), to: ts(to) };
+  if (redo) st.redo_at = { ...st.redo_at, [kind]: ts(now) };
   // A backward chunk that fails is not tried again as it was. Prod 2026-11-09 04:06-13:00: the usage chunk
   // 10-28 12:00..18:00 hit the statement timeout on every tick, 109 times, so the backfill never moved and
   // each tick spent its ~30 s of reads on a chunk that could not finish. A failed chunk halves for the next
@@ -453,12 +474,15 @@ export async function adminRollupTick(ex?: Exec, now = Date.now(), opts: { gener
   await step('op days', async () => {
     const deadline = Date.now() + BUDGET_MS.ops;
     const pool = opts.generalPool ?? (await import('./hostPools')).GENERAL_POOL;
-    // Today every hour: one day of host_commands is ~5 s of reads on prod
-    // (2026-11-09), up to the 30 s timeout on a slow day. Yesterday every tick
-    // until 02:00 UTC (commands created before midnight finish after it), then it
-    // is frozen. Every older day once.
+    // Today every 3 hours (OP_TODAY_EVERY_MS): one day of host_commands is ~5 s
+    // of reads on prod (2026-11-09), 18 s by 16:00 and over the 30 s timeout by
+    // 17:00 on 2026-11-16. Yesterday once, at or after 02:00 UTC (commands created
+    // before midnight finish after it); until then it shows its last today-rebuild.
+    // It was rebuilt on every tick from midnight to 02:00, a full-day scan every 5
+    // minutes. Every older day once.
     //
-    // A day that fails waits 30 minutes. Prod 2026-11-12, CP journal over ~6 h:
+    // A day that fails waits 30 minutes, doubling with each failure in a row up to a
+    // day (opFailWait); today waits at least OP_TODAY_EVERY_MS. Prod 2026-11-12, CP journal over ~6 h:
     // 41 ticks over 10 s (p50 19.8 s, max 53.9 s), and 11 op-day rebuilds
     // cancelled by the role's 30 s statement timeout, their day_cmds scan of
     // host_commands waiting 5 s at a time on IO/DataFileRead while the database
@@ -478,16 +502,18 @@ export async function adminRollupTick(ex?: Exec, now = Date.now(), opts: { gener
       failN[day] = st.op_fail_n?.[day] ?? 1;
     }
     let failedNow = false;
-    /** Rebuild one day unless it failed within its wait or a day already failed this tick; true when rebuilt. */
-    const tryDay = async (day: string, timeoutMs?: number): Promise<boolean> => {
-      if (failedNow || (failed[day] && now - Date.parse(failed[day]) < opFailWait(failN[day] ?? 1))) return false;
+    /** Rebuild one day unless it failed within its wait (opFailWait, and at least `minWait`) or a day already
+     *  failed this tick; true when rebuilt. */
+    const waitOf = (day: string, minWait: number) => Math.max(minWait, opFailWait(failN[day] ?? 1));
+    const tryDay = async (day: string, timeoutMs?: number, minWait = 0): Promise<boolean> => {
+      if (failedNow || (failed[day] && now - Date.parse(failed[day]) < waitOf(day, minWait))) return false;
       try {
         await rebuildOpDay(run, day, pool, timeoutMs);
       } catch (e: any) {
         failedNow = true;
         failed[day] = new Date(now).toISOString();
         failN[day] = (failN[day] ?? 0) + 1;
-        console.error(`[admin-rollups] op day ${day} failed (${String(e?.message ?? e).slice(0, 120)}); not tried again for ${opFailWait(failN[day]) / 60_000} min`);
+        console.error(`[admin-rollups] op day ${day} failed (${String(e?.message ?? e).slice(0, 120)}); not tried again for ${waitOf(day, minWait) / 60_000} min`);
         return false;
       }
       delete failed[day];
@@ -495,11 +521,10 @@ export async function adminRollupTick(ex?: Exec, now = Date.now(), opts: { gener
       return true;
     };
     if (!st.op_today_at || now - Date.parse(st.op_today_at) >= OP_TODAY_EVERY_MS || utcDay(Date.parse(st.op_today_at)) !== utcDay(now)) {
-      if (await tryDay(utcDay(now))) st.op_today_at = new Date(now).toISOString();
+      if (await tryDay(utcDay(now), undefined, OP_TODAY_EVERY_MS)) st.op_today_at = new Date(now).toISOString();
     }
     const yesterday = utcDay(now - DAY_MS);
-    const frozen = now % DAY_MS > 2 * HOUR_MS;
-    if (!done.has(yesterday) && (await tryDay(yesterday, frozen ? OP_FROZEN_TIMEOUT_MS : undefined)) && frozen) done.add(yesterday);
+    if (!done.has(yesterday) && now % DAY_MS >= 2 * HOUR_MS && (await tryDay(yesterday, OP_FROZEN_TIMEOUT_MS))) done.add(yesterday);
     for (let d = 2; d <= RETAIN_DAYS && !failedNow && Date.now() < deadline; d++) {
       const day = utcDay(now - d * DAY_MS);
       if (!done.has(day) && (await tryDay(day, OP_FROZEN_TIMEOUT_MS))) done.add(day);

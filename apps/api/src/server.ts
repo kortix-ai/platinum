@@ -7,7 +7,7 @@ import { assertSupportedBunRuntime } from './bunRuntime';
 import { bodyBudgetStats } from './bodyBudget';
 import { proxyAdmissionStats } from './proxyAdmission';
 import { releaseSocketHold, sandboxHoldStats, SANDBOX_HOLD_KINDS, upgradeUnderHold } from './sandboxHolds';
-import { bindServerRequest, responseStreamDiagnostics, suspendServerIdleTimeout } from './responseStream';
+import { bindServerRequest, responseStreamDiagnostics, setServerRequestTimeout, suspendServerIdleTimeout } from './responseStream';
 import { canonicalSandboxRequest } from './sandboxIdPath';
 import { Hono } from 'hono';
 import type { Server } from 'bun';
@@ -3515,12 +3515,11 @@ const server = Bun.serve(scopeServe({
   // Default is 10 s — that was killing the panel's audit / billing requests while
   // they waited on a Postgres connection during reconciler churn. 60 s gives the
   // pool room to recover under a hot panel.
-  // Second consumer, added later: this value is also the sandbox preview
-  // proxy's effective upstream deadline. Bun aborts req.signal at
-  // idleTimeout + 1s and sandboxProxy.ts tears the upstream socket down on
-  // that abort. Once a proxied body is open the timer is suspended and
-  // sandboxProxy.ts bounds the body itself (ProxyIdleControl), using this
-  // value for a silent upstream. Retuning this number moves that bound too.
+  // The sandbox preview proxy does not use this value: it holds the timer at
+  // PROXY_RESPONSE_HEAD_TIMEOUT_S while it waits for a response head, then
+  // bounds an open body itself (ProxyIdleControl, PROXY_UPSTREAM_IDLE_MS).
+  // Before 2026-11-16 this was its effective deadline, and a preview whose app
+  // took longer than the host edge's 35 s to answer came back as a 502.
   // Third: fileUploadSpool.ts keeps its receive idle limit below this so a
   // stalled upload gets its 408 before Bun closes the socket, and file
   // downloads suspend it per request (responseStream.ts).
@@ -3672,7 +3671,7 @@ const server = Bun.serve(scopeServe({
         }
         // Pass the ORIGINAL req.signal: reconstructed Requests lose Bun internals
         // (see the notes above), and the signal is what bounds the upstream forward.
-        return proxySandboxRequest(mappedReq, req.signal, () => suspendServerIdleTimeout(srv, req));
+        return proxySandboxRequest(mappedReq, req.signal, () => suspendServerIdleTimeout(srv, req), (seconds) => setServerRequestTimeout(srv, req, seconds));
       }
     }
 
@@ -3704,7 +3703,7 @@ const server = Bun.serve(scopeServe({
         }
         // Pass the ORIGINAL req.signal: reconstructed Requests lose Bun internals
         // (see the notes above), and the signal is what bounds the upstream forward.
-        return proxySandboxRequest(reqWithPeer, req.signal, () => suspendServerIdleTimeout(srv, req));
+        return proxySandboxRequest(reqWithPeer, req.signal, () => suspendServerIdleTimeout(srv, req), (seconds) => setServerRequestTimeout(srv, req, seconds));
       }
     }
 

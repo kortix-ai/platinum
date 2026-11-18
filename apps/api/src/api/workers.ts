@@ -37,6 +37,18 @@ const MAX_BUNDLE_BYTES = 32 * 1024 * 1024;
 const MAX_MANIFEST_BYTES = 256 * 1024;
 
 const RESERVED_MODULE_NAMES = new Set(['manifest.json', '.', '..']);
+// `limits` in the manifest is what `celld deploy` writes for the config's
+// `limits.cpu_ms` and `limits.subrequests`. Platinum's celld (fork pt.10) stops
+// a request at that much CPU (30 s when absent) and refuses its subrequests past
+// that count (10 000 when absent); it ignores a value outside 1 ms-5 min or
+// 1-10 000 000 rather than trust it, so one is refused here instead of silently
+// running at the default.
+const MAX_CPU_MS = 300_000;
+const MAX_SUBREQUESTS = 10_000_000;
+const Limits = z.object({
+  cpu_ms: z.number().int().min(1).max(MAX_CPU_MS).optional(),
+  subrequests: z.number().int().min(1).max(MAX_SUBREQUESTS).optional(),
+}).strict();
 const Manifest = z.object({
   script_name: z.string().regex(NAME, 'script_name is 1-63 of [a-z0-9-]'),
   // The bundle's file name INSIDE the version folder. Two names in that folder
@@ -47,7 +59,11 @@ const Manifest = z.object({
     .refine((v) => !RESERVED_MODULE_NAMES.has(v), { message: 'main_module cannot be manifest.json, "." or ".." — those are not the bundle' }),
   do_classes: z.array(z.string()).default([]),
   sqlite_classes: z.array(z.string()).default([]),
-  raw_metadata: z.record(z.string(), z.unknown()).default({}),
+  raw_metadata: z.record(z.string(), z.unknown()).default({}).superRefine((md, ctx) => {
+    if (md.limits !== undefined && !Limits.safeParse(md.limits).success) {
+      ctx.addIssue({ code: 'custom', path: ['limits'], message: `limits takes cpu_ms (a whole number of milliseconds from 1 to ${MAX_CPU_MS}) and subrequests (a whole number from 1 to ${MAX_SUBREQUESTS}) only` });
+    }
+  }),
 }).strip();
 
 const root = (orgId: string, name: string) => `orgs/${orgId}/workers/${name}/`;
@@ -391,6 +407,18 @@ export const workersRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const auth = c.get('auth');
     const name = c.req.param('name');
     if (!NAME.test(name)) return c.json({ error: 'a worker name is 1-63 of [a-z0-9-], not starting with -', code: 'bad_request' }, 400);
+    // Not through an OAuth grant. Such a credential carried apiKeyId
+    // `oauth:<client>`, which the worker-storage gateway looks up as an API key,
+    // never finds, and refuses: it was dead on arrival (2026-11-15 abuse audit).
+    // Making it live would open a worse hole: revoking the app could not reach
+    // a credential that only names the client, and it lives up to 12 h. Refused
+    // here, by name, so the app is told instead of handed something that fails.
+    if (auth.oauth || (auth.apiKeyId ?? '').startsWith('oauth:')) {
+      return c.json({
+        error: 'Worker storage credentials cannot be minted through an OAuth grant: revoking the app could not reach them. Use an API key or the dashboard.',
+        code: 'oauth_storage_credential',
+      }, 403);
+    }
     if (!s3Cfg()) return c.json({ error: 'object storage is not configured', code: 'storage_unconfigured' }, 503);
     const body = z.object({ ttl_seconds: z.number().int().min(60).max(CREDENTIAL_TTL_MAX_S).optional() })
       .safeParse(await c.req.json().catch(() => ({})));
