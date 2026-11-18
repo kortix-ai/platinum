@@ -1,4 +1,4 @@
-import { afterAll, beforeAll, expect, spyOn } from 'bun:test';
+import { afterAll, beforeAll, expect } from 'bun:test';
 import { Hono } from 'hono';
 import { type Logger, NoopLogger } from 'drizzle-orm/logger';
 import { sandboxesRoute } from './api/sandboxes';

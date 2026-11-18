@@ -17,7 +17,7 @@ export const PTXP_LINK_PATH = '/v1/ptxp/agent-link';
 export const PTXP_CHECK_MAX_BYTES = 4096;
 const notFound = (c: any) => c.json({ error: 'not found' }, 404, { 'cache-control': 'no-store' });
 
-export type LinkDeps = { enabled: (orgId: string) => boolean; secret: () => string | null; audit: typeof audit };
+type LinkDeps = { enabled: (orgId: string) => boolean; secret: () => string | null; audit: typeof audit };
 const LIVE: LinkDeps = { enabled: ptxpEnabled, secret: () => linkSecret(), audit };
 
 export function agentLinkRoutes(d: LinkDeps = LIVE) {

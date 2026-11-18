@@ -209,7 +209,7 @@ export function computeSampleSecs(args: MeterBaseArgs & { sampledAtMs: number })
   return boundedSecs(base, args.sampledAtMs);
 }
 
-export type MeterBaseArgs = {
+type MeterBaseArgs = {
   anchorMs: number | null;
   createdAtMs: number;
   startedAtMs: number | null;

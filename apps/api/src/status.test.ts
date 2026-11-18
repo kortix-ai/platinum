@@ -2,7 +2,7 @@
 // trustworthy: it must go yellow/red when actually broken, at the right
 // thresholds. Pure functions, no DB. Run: `bun test src/status.test.ts`.
 import { test, expect } from 'bun:test';
-import { capacityStatus, provisioningStatus, overall, buildPerformance, bucketLabel, fmtSecs, fmtRatio, renderStatusHtml, type Level } from './status';
+import { capacityStatus, provisioningStatus, apiLatencyStatus, sampleFindings, API_SLOW_MS, overall, buildPerformance, bucketLabel, fmtSecs, fmtRatio, renderStatusHtml, type Level } from './status';
 
 test('capacityStatus: 0 reachable → major outage', () => {
   expect(capacityStatus(2, 0, 0).status).toBe('major_outage');
@@ -133,4 +133,38 @@ test('renderStatusHtml: volumes section shows create, fork and the dedup ratio; 
   expect(html).toMatch(/<span class=n title="[^"]*forks[^"]*">Dedupe<\/span><span class=u title="[^"]*"><b>6\.4×<\/b><small> files ÷ unique<\/small>/i);
   expect(html.match(/<small> files ÷ /g)).toHaveLength(1);
   expect(renderStatusHtml({ updated_at: 'now', overall: 'operational', components: [], performance: null, volumes: null })).not.toContain('Volumes');
+});
+
+// The public API component is degraded only on sustained latency: 2026-11-12/13/14 each went yellow
+// on one slow SELECT 1 that the next query did not repeat; 2026-11-10's 42-minute pool wait stays degraded.
+test('apiLatencyStatus: fast probe → operational, no re-check needed', () => {
+  expect(apiLatencyStatus(12, null).status).toBe('operational');
+  expect(apiLatencyStatus(API_SLOW_MS, null).status).toBe('operational');
+});
+test('apiLatencyStatus: one slow probe that the re-check clears → operational', () => {
+  expect(apiLatencyStatus(1800, 15).status).toBe('operational');
+});
+test('apiLatencyStatus: slow probe and slow re-check → degraded', () => {
+  const r = apiLatencyStatus(1800, 1400);
+  expect(r.status).toBe('degraded');
+  expect(r.detail).toBe('elevated latency');
+});
+test('apiLatencyStatus: slow probe with no re-check → degraded', () => {
+  expect(apiLatencyStatus(1800, null).status).toBe('degraded');
+});
+
+test('sampleFindings: nothing to report when every component is operational', () => {
+  const comps = [{ key: 'api', name: 'API', status: 'operational' as Level, detail: 'operational' }];
+  expect(sampleFindings(comps, { apiMs: 9 })).toEqual([]);
+});
+test('sampleFindings: names the missing hosts and the probe timings the public detail leaves out', () => {
+  const comps = [
+    { key: 'api', name: 'API', status: 'degraded' as Level, detail: 'elevated latency' },
+    { key: 'compute', name: 'Compute', status: 'degraded' as Level, detail: 'some hosts affected' },
+    { key: 'provisioning', name: 'Provisioning', status: 'operational' as Level, detail: 'operational' },
+  ];
+  const f = sampleFindings(comps, { apiMs: 1800, apiRecheckMs: 1400, notReady: [{ id: 'host_A', state: 'ready', heartbeatAgeS: 95 }] });
+  expect(f.map((x) => x.key)).toEqual(['api', 'compute']);
+  expect(f[0].line).toBe('api degraded: elevated latency (SELECT 1 1800 ms, re-check 1400 ms)');
+  expect(f[1].line).toBe('compute degraded: some hosts affected (not ready: host_A ready hb 95s)');
 });

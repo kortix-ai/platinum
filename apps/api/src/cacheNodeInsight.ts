@@ -24,7 +24,7 @@ const Count = z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER);
 const Buckets = z.array(Count).max(16);
 const SHA = z.string().regex(/^[0-9a-f]{64}$/);
 
-export const INSIGHT_SAMPLE_MAX = 512;
+const INSIGHT_SAMPLE_MAX = 512;
 
 const SampleEntry = z.object({
   sha: SHA,
@@ -87,14 +87,13 @@ const Profile = z.object({
   sample: z.array(SampleEntry).max(INSIGHT_SAMPLE_MAX),
 });
 
-export const CacheNodeInsightBody = z.object({
+const CacheNodeInsightBody = z.object({
   profile: Profile,
   bytes_stored: Count,
   bytes_served: Count,
   puts: Count,
   gets: Count,
 });
-export type CacheNodeInsight = z.infer<typeof CacheNodeInsightBody>;
 
 /** Store one profile. A malformed block is dropped; it never fails the beat. */
 export async function ingestCacheNodeInsight(nodeId: string, raw: unknown): Promise<void> {
@@ -130,7 +129,7 @@ export async function ingestCacheNodeInsight(nodeId: string, raw: unknown): Prom
  *  live set may belong to an upload whose manifest is not published yet. */
 export const DEAD_FRESH_GRACE_MS = 60 * 60 * 1000;
 
-export type DeadSummary = {
+type DeadSummary = {
   checked: number; checked_bytes: number;
   dead: number; dead_bytes: number;
   vol: number; vol_bytes: number;
@@ -196,10 +195,10 @@ export const L2ProbeResultBody = z.object({
   checked: z.number().int().nonnegative().max(INSIGHT_SAMPLE_MAX),
   present: z.array(z.number().int().nonnegative().max(INSIGHT_SAMPLE_MAX - 1)).max(INSIGHT_SAMPLE_MAX),
 });
-export type L2ProbeResult = z.infer<typeof L2ProbeResultBody>;
+type L2ProbeResult = z.infer<typeof L2ProbeResultBody>;
 
 /** A host that was sent a probe and has not answered gets it again after this. */
-export const L1_PROBE_RESEND_MS = 2 * 60 * 1000;
+const L1_PROBE_RESEND_MS = 2 * 60 * 1000;
 
 /**
  * The next sample this host has not answered for, among the ready nodes of
@@ -240,7 +239,7 @@ export async function ingestL1ProbeResult(hostId: string, result: L2ProbeResult)
 
 // ── admin view ─────────────────────────────────────────────────────────────
 
-export type L1Summary = {
+type L1Summary = {
   /** Hosts that answered, of the `expected` hosts the probe goes to. */
   hosts: number;
   expected: number;

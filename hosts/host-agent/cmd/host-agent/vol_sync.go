@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/kortix-ai/platinum/hosts/host-agent/internal/vold"
+	"github.com/kortix-ai/platinum/hosts/host-agent/internal/volgw"
 	"github.com/kortix-ai/platinum/hosts/host-agent/internal/volimg"
 )
 
@@ -64,6 +65,7 @@ type volSyncRun struct {
 	again     bool // another sync arrived while this one ran
 	ended     bool // the sandbox's delete cancelled it
 	cut       bool // a stop cancelled it to snapshot the mount (volCutSync)
+	detached  bool // a detach of the mount cancelled it (volCutSyncForDetach)
 }
 
 // volSyncMaxPasses bounds one run under a steady stream of head moves; a
@@ -165,11 +167,16 @@ func volCmdSync(ctx context.Context, payload json.RawMessage) (any, error) {
 		volSyncMu.Lock()
 		again := run.again && !run.ended && !run.cut && pass < volSyncMaxPasses
 		run.again = false
-		ended, cut := run.ended, run.cut
+		ended, cut, detached := run.ended, run.cut, run.detached
 		volSyncMu.Unlock()
 		if ended {
 			// The delete commits and closes the mount itself.
 			return map[string]any{"skipped": "sandbox_deleting"}, nil
+		}
+		if detached {
+			// The mount is going away; a view stopped part way is retraced
+			// by the next catch-up if the detach is refused.
+			return map[string]any{"skipped": "mount_detaching"}, nil
 		}
 		if cut {
 			// A stop is snapshotting the mount; what this sync applied is
@@ -355,6 +362,52 @@ func volCutSync(mountID string) {
 		r.cut = true
 		r.cancel()
 	}
+}
+
+// volCutSyncForDetach cancels the sync running on mountID for a detach of
+// that mount: whatever it would still apply goes nowhere once the mount is
+// gone. Reports whether one was running.
+func volCutSyncForDetach(mountID string) bool {
+	volSyncMu.Lock()
+	defer volSyncMu.Unlock()
+	if r := volSyncRuns[mountID]; r != nil {
+		r.detached = true
+		r.cancel()
+		return true
+	}
+	return false
+}
+
+// volDetachSyncGrace is how long a detach waits on the sandbox's device lock
+// before it cuts a sync of its own mount (volLockForDetach).
+var volDetachSyncGrace = 2 * time.Second
+
+// volLockForDetach takes sandboxID's device lock (volPullLocks) for a detach
+// of mountID. A read-only view's catch-up (volSyncView) holds that lock for
+// its whole apply and has no chunk boundary where a waiting detach could go
+// first, so a detach still waiting after grace cuts the sync of its own
+// mount. 2026-11-17 (prod node-6): a /drives/me detach waited out a 56 s
+// catch-up of 3,431 files, the control plane answered 202 after 20 s, and
+// the caller's remount got 409 while the detach was still queued behind it.
+// A pull holding the lock is waited for, as before.
+func volLockForDetach(ctx context.Context, sandboxID, mountID string, grace time.Duration) (unlock func(), err error) {
+	v, _ := volPullLocks.LoadOrStore(sandboxID, &sync.Mutex{})
+	mu := v.(*sync.Mutex)
+	start, cut := time.Now(), false
+	for !mu.TryLock() {
+		if !cut && time.Since(start) >= grace {
+			cut = true
+			if volCutSyncForDetach(mountID) {
+				log.Printf("[host-agent] %s: detach of %s cut the drive sync holding the device lock after %s", sandboxID, mountID, time.Since(start).Round(time.Millisecond))
+			}
+		}
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-time.After(20 * time.Millisecond):
+		}
+	}
+	return mu.Unlock, nil
 }
 
 // volMountEnded reports whether the mount no longer serves this sandbox's
@@ -1066,6 +1119,9 @@ func volSync(ctx context.Context, sandboxID, mountID string) (_ map[string]any, 
 			if err != nil {
 				return nil, fmt.Errorf("sync: head image: %w", err)
 			}
+			if volSyncSkips(gw.ContentRefusal(ctx, mi.OrgID, x, e), sandboxID, ch.Path) {
+				continue
+			}
 			a, err := g.writeFile(ctx, ch.Path, e, func(w io.Writer) error {
 				volFromHead(ctx, c, mi, x, e)
 				return gw.Read(ctx, mi.OrgID, x, e, 0, int64(e.Size), w)
@@ -1186,6 +1242,9 @@ func volSync(ctx context.Context, sandboxID, mountID string) (_ map[string]any, 
 			kept += stale
 		}
 		i = j
+		chunk = slices.DeleteFunc(chunk, func(it volStageItem) bool {
+			return volSyncSkips(gw.ContentRefusal(ctx, mi.OrgID, x, it.e), sandboxID, it.path)
+		})
 		if len(chunk) == 0 {
 			continue
 		}
@@ -1208,6 +1267,9 @@ func volSync(ctx context.Context, sandboxID, mountID string) (_ map[string]any, 
 	}
 	yield()
 	famRest = volFamsUntouched(famRest, touched)
+	if famRest, err = volSyncFamsReadable(ctx, gw, mi.OrgID, img, famRest, sandboxID); err != nil {
+		return nil, err
+	}
 	if a, k, ad, err := g.applySQLite(ctx, famRest, locals, done, sqlSrc); err != nil {
 		return nil, err
 	} else {
@@ -1598,6 +1660,9 @@ func volSyncView(ctx context.Context, sandboxID string, mi vold.MountInfo, steps
 			volFileGateYield(mountID)
 		}
 		m, err := headImg()
+		if err == nil && volSyncSkips(gw.ContentRefusal(ctx, mi.OrgID, m, e), sandboxID, e.Path) {
+			continue
+		}
 		if err == nil {
 			var tmp string
 			tmp, err = stage(e.Path, e, int64(e.Size), func(w io.Writer) error { return gw.Read(ctx, mi.OrgID, m, e, 0, int64(e.Size), w) })
@@ -1609,6 +1674,10 @@ func volSyncView(ctx context.Context, sandboxID string, mi vold.MountInfo, steps
 			dropStaged()
 			return nil, fmt.Errorf("sync: %w", err)
 		}
+	}
+	if famRest, err = volSyncFamsReadable(ctx, gw, mi.OrgID, headImg, famRest, sandboxID); err != nil {
+		dropStaged()
+		return nil, fmt.Errorf("sync: %w", err)
 	}
 	for _, f := range famRest {
 		op, err := volViewSQLite(f, sqlSrc, stage)
@@ -2550,6 +2619,40 @@ func volGoneDirs(writes []volimg.Change, locals map[string]volLocal) map[string]
 // that removed first showed the guest such a tree until its writes landed,
 // and a pass cut short kept it until the next one: a folder's index naming
 // files already gone, a repo with refs and no objects ("missing blob").
+// volSyncSkips reports whether a refusal of the gateway's content guard
+// (volimg.Refused: a file head keeps inside its inode, or encrypted) leaves
+// one file out of a sync: the guest's copy, if any, stays as it is (never
+// zeros, never removed) and the rest of the pass goes on. Any other error
+// (or none) is not a skip.
+func volSyncSkips(err error, sandboxID, p string) bool {
+	if !volimg.Refused(err) {
+		return false
+	}
+	log.Printf("[host-agent] %s: sync: %s left as the guest has it: %v", sandboxID, p, err)
+	return true
+}
+
+// volSyncFamsReadable drops the SQLite databases (each with its -wal and
+// -journal, applied as one set) of which head has a member the content guard
+// refuses: the guest keeps its own copy of the whole set.
+func volSyncFamsReadable(ctx context.Context, gw *volgw.Gateway, org string, img func() (*volimg.ImageMap, error), fams []*volSQLiteFam, sandboxID string) ([]*volSQLiteFam, error) {
+	if len(fams) == 0 {
+		return fams, nil
+	}
+	m, err := img()
+	if err != nil {
+		return nil, fmt.Errorf("sync: head image: %w", err)
+	}
+	return slices.DeleteFunc(fams, func(f *volSQLiteFam) bool {
+		for _, e := range f.h {
+			if e != nil && volSyncSkips(gw.ContentRefusal(ctx, org, m, e), sandboxID, f.key) {
+				return true
+			}
+		}
+		return false
+	}), nil
+}
+
 func volSyncLateDels(dels, writes []volimg.Change) (first, later []volimg.Change) {
 	notDir := map[string]bool{}
 	for _, ch := range writes {

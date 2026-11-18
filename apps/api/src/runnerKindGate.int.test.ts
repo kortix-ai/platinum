@@ -9,7 +9,7 @@
 // jsonb_exists(jsonb, text) in particular is the kind of call that renders fine
 // and then fails on argument types, and drizzle's binder decides how `${kind}`
 // is passed.
-import { test, expect, beforeAll, afterAll } from 'bun:test';
+import { expect, beforeAll, afterAll } from 'bun:test';
 import type postgres from 'postgres';
 import { sql } from 'drizzle-orm';
 import { dbTest, intPg, DB_READY } from './test/integration';

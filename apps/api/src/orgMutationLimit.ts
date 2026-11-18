@@ -53,7 +53,7 @@ export const orgMutBurst = (): number => envInt('PT_ORG_MUT_BURST', DEFAULT_BURS
 
 let denied = 0;
 
-export type OrgMutationDecision =
+type OrgMutationDecision =
   | { ok: true }
   | { ok: false; ratePerS: number; burst: number; retryAfterS: number };
 

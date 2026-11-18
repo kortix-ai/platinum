@@ -56,7 +56,7 @@ export const PROXY_ADMISSION_DEFAULT_MAX_PER_IP = 0;
 export const PROXY_ADMISSION_SUGGESTED_MAX_PER_IP = 256;
 /** Upper bound on every knob; a typo must not remove the cap. */
 export const PROXY_ADMISSION_CEILING = 65_536;
-export const PROXY_ADMISSION_RETRY_AFTER_S = 1;
+const PROXY_ADMISSION_RETRY_AFTER_S = 1;
 
 /** maxPerIp 0: no per-address cap. */
 export type ProxyAdmissionLimits = { maxActive: number; maxPerSandbox: number; maxPerIp: number };
@@ -90,7 +90,7 @@ export class ProxyAdmissionRefused extends Error {
   }
 }
 
-export type ProxyAdmissionStats = {
+type ProxyAdmissionStats = {
   active: number;
   sandboxes: number;
   busiestSandbox: number;
@@ -180,4 +180,3 @@ const processAdmission = createProxyAdmission(proxyAdmissionLimitsFromEnv(proces
 
 export const acquireProxyResponse = (sandboxKey: string, clientKey?: string) => processAdmission.acquire(sandboxKey, clientKey);
 export const proxyAdmissionStats = () => processAdmission.stats();
-export const _resetProxyAdmissionForTests = () => processAdmission.resetForTests();

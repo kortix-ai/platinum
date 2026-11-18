@@ -51,11 +51,11 @@ type MountRow = typeof volumeMounts.$inferSelect;
 type SandboxRow = typeof sandboxes.$inferSelect;
 
 /** How long the barrier commit of one source replica may take. */
-export const REHOME_BARRIER_MS = 20_000;
+const REHOME_BARRIER_MS = 20_000;
 /** How long a live target replica is given to apply the source's last rows. */
-export const REHOME_CATCHUP_MS = 5_000;
+const REHOME_CATCHUP_MS = 5_000;
 /** How long a move waits for a source replica to close where the target may not open a second one. */
-export const REHOME_CLOSE_WAIT_MS = 30_000;
+const REHOME_CLOSE_WAIT_MS = 30_000;
 
 export class MoveRefused extends Error {
   constructor(public status: 400 | 403 | 404 | 409 | 503, public code: string, message: string) { super(message); }
@@ -123,7 +123,7 @@ export async function privateMountsPinningSource(sandboxId: string, sourceHostId
 type PinRow = { id: string; state: string; dirty: number | string | null; unsaved: boolean; updatedMs: number };
 
 /** The pin rule (privateMountsPinningSource): how many of `rows` pin the box to its source host. */
-export function countPinning(rows: readonly PinRow[], beatMs: number, list: unknown): number {
+function countPinning(rows: readonly PinRow[], beatMs: number, list: unknown): number {
   const known = Array.isArray(list) && list.length < VOL_UNFLUSHED_LIST_CAP;
   const unflushed = new Set<string>(known ? (list as any[]).map((e: any) => String(e?.mountId ?? '')) : []);
   return rows.filter((r) => !known
@@ -170,7 +170,7 @@ export async function startMountPins(sandboxId: string, sourceHostId: string | n
   };
 }
 
-export type ReplicaHost = { replicaId: string; volumeId: string; hostId: string; state: string; attached: number };
+type ReplicaHost = { replicaId: string; volumeId: string; hostId: string; state: string; attached: number };
 
 /** Every live replica of these volumes, with the live attachments each serves. */
 export async function replicaHostsOf(volumeIds: string[], ex: Tx = db): Promise<ReplicaHost[]> {
@@ -219,7 +219,7 @@ export function chooseReplicaHost(o: {
  * is the volume's only other one and has no other attachment). null: it
  * cannot, and the attachment would run private there.
  */
-export async function nodeServability(tx: Tx, vol: { id: string; orgId: string }, hostId: string, leaving: Map<string, number>):
+async function nodeServability(tx: Tx, vol: { id: string; orgId: string }, hostId: string, leaving: Map<string, number>):
   Promise<'has' | 'open' | 'after_close' | null> {
   const live = await liveReplicas(vol.id, tx);
   const here = live.find((r) => r.hostId === hostId);
@@ -238,7 +238,7 @@ export async function nodeServability(tx: Tx, vol: { id: string; orgId: string }
 
 // ── rehome ────────────────────────────────────────────────────────────────
 
-export type RehomeReport = {
+type RehomeReport = {
   replicas: Array<{ from: string; to: string | null; barrier: string; released: boolean; waited: string | null }>;
   ms: number;
 };
@@ -251,14 +251,14 @@ async function enqueue(hostId: string, sandboxId: string | null, op: string, pay
   return id;
 }
 
-export type Barrier = { status: string; commitId?: string; headCommitId?: string; outcome?: string; doneAt?: number; srcMax?: number };
+type Barrier = { status: string; commitId?: string; headCommitId?: string; outcome?: string; doneAt?: number; srcMax?: number };
 
 /**
  * Commit a source replica now and wait for the merge: everything its guests
  * wrote is in head when it returns 'done'. Anything else is reported, never
  * thrown: the replica keeps its writes and commits them on its own cadence.
  */
-export async function replicaBarrier(r: ReplicaRow, timeoutMs = REHOME_BARRIER_MS): Promise<Barrier> {
+async function replicaBarrier(r: ReplicaRow, timeoutMs = REHOME_BARRIER_MS): Promise<Barrier> {
   if (r.closedAt || (r.state !== 'open' && r.state !== 'opening')) return { status: `skipped:${r.state}` };
   try {
     const id = await enqueue(r.hostId, null, 'volume.commit', { mountId: r.id, reason: 'move' });
@@ -332,7 +332,7 @@ async function targetCaughtUp(volumeId: string, srcId: string, targetId: string,
 }
 
 /** How long the source's change-log rows must stay still before a target counts as caught up. */
-export const REHOME_QUIET_MS = 1_500;
+const REHOME_QUIET_MS = 1_500;
 
 async function until(fn: () => Promise<boolean>, ms: number, step = 200): Promise<boolean> {
   const end = Date.now() + ms;
@@ -399,7 +399,7 @@ export async function rehomeNodeAttachments(sandboxId: string, targetHostId: str
 // ── the move ──────────────────────────────────────────────────────────────
 
 export type MoveTargetSpec = 'replica' | { hostId: string };
-export type MoveResult = {
+type MoveResult = {
   id: string; from_host_id: string; to_host_id: string; state: string;
   ms: number; phases: Record<string, number>; rehome: RehomeReport | null;
 };
@@ -543,11 +543,11 @@ export async function moveSandbox(sandboxId: string, to: MoveTargetSpec, opts: {
 
 // ── rebalance ─────────────────────────────────────────────────────────────
 
-export type RebalanceAttachment = { sandboxId: string; movable: boolean; cpu: number; ramMb: number; diskGb: number };
-export type RebalanceReplica = { replicaId: string; hostId: string; attachments: RebalanceAttachment[] };
+type RebalanceAttachment = { sandboxId: string; movable: boolean; cpu: number; ramMb: number; diskGb: number };
+type RebalanceReplica = { replicaId: string; hostId: string; attachments: RebalanceAttachment[] };
 export type RebalanceVolume = { volumeId: string; replicas: RebalanceReplica[] };
 export type HostRoom = { cpu: number; ramMb: number; diskGb: number; accepts: boolean };
-export type RebalanceMove = { sandboxId: string; volumeId: string; from: string; to: string };
+type RebalanceMove = { sandboxId: string; volumeId: string; from: string; to: string };
 
 /**
  * Which sandboxes to move to consolidate node attachments (pure). Per volume
@@ -600,7 +600,7 @@ export function planNodeShareRebalance(vols: RebalanceVolume[], room: Map<string
   return moves;
 }
 
-export const rebalanceEnabled = (): boolean => cfgBool(K.VOL_NODE_SHARE_REBALANCE);
+const rebalanceEnabled = (): boolean => cfgBool(K.VOL_NODE_SHARE_REBALANCE);
 
 /** Seams for tests: the guest's process list and the move itself. */
 export const rebalanceSeams = {
@@ -610,7 +610,7 @@ export const rebalanceSeams = {
 const num = (k: string, d: number) => { const n = Math.floor(cfgNumber(k)); return Number.isFinite(n) && n > 0 ? n : d; };
 
 /** Why a sandbox is busy (not movable by the rebalancer), or null. */
-export async function busyReason(s: { id: string; state: string; lastActivityAt: Date | null; metadata: unknown }, now = Date.now()): Promise<string | null> {
+async function busyReason(s: { id: string; state: string; lastActivityAt: Date | null; metadata: unknown }, now = Date.now()): Promise<string | null> {
   if (s.state !== 'running') return `state ${s.state}`;
   const idleS = num(K.VOL_NODE_SHARE_REBALANCE_IDLE_S, 600);
   if (s.lastActivityAt && now - new Date(s.lastActivityAt).getTime() < idleS * 1000) return 'recent activity';
@@ -633,7 +633,7 @@ export async function busyReason(s: { id: string; state: string; lastActivityAt:
   return null;
 }
 
-export type RebalanceReport = { enabled: boolean; volumes: number; planned: RebalanceMove[]; moved: string[]; failed: Array<{ sandboxId: string; error: string }>; skipped: Record<string, string> };
+type RebalanceReport = { enabled: boolean; volumes: number; planned: RebalanceMove[]; moved: string[]; failed: Array<{ sandboxId: string; error: string }>; skipped: Record<string, string> };
 
 /**
  * One rebalance pass (the region leader, every minute, while

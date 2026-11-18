@@ -40,7 +40,7 @@ import { dbGlobal, onGlobalDbRecovered } from './db/global';
 import { useCredits } from './credits';
 import { cfgNumber, K } from './config';
 
-export type SettlementTarget = 'org' | 'user' | 'debit';
+type SettlementTarget = 'org' | 'user' | 'debit';
 export type SettlementKind = 'flush' | 'sampler' | 'requests' | 'volume' | 'inference' | 'egress' | 'residential_proxy' | 'build' | 'snapshot' | 'worker_storage';
 
 export type SettlementRow = {
@@ -82,7 +82,7 @@ export async function recordSettlementRows(tx: { execute: (q: any) => Promise<an
   return batch.keys;
 }
 
-export type ShipOutcome =
+type ShipOutcome =
   | { status: 'shipped'; applied: boolean; debitedMicros: number }
   | { status: 'already' }
   | { status: 'missing' }
@@ -107,7 +107,7 @@ type OutboxRow = {
 // After QUARANTINE_AFTER failures (about five hours of them) the row is
 // quarantined: logged loudly once and retried only every six hours. It is
 // never deleted — it is money owed. The recovery pass still takes it, last.
-export const QUARANTINE_AFTER = 10;
+const QUARANTINE_AFTER = 10;
 const retryAt = (attempts: SQL) => sql`now() + CASE WHEN ${attempts} >= ${QUARANTINE_AFTER} THEN interval '6 hours'
   ELSE LEAST(interval '1 hour', interval '5 seconds' * power(4, ${attempts} - 1)) END`;
 

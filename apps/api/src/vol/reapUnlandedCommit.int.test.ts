@@ -15,7 +15,6 @@ import { objectStorageForFile } from '../test/objectStorage';
 // Volumes follow object storage; a placeholder bucket turns them on.
 objectStorageForFile();
 
-const H = 3_600_000;
 let headStatus = 0; // when set, every HEAD answers it
 const store = new Map<string, { body: Uint8Array; mtime: number }>();
 const sec = (ms: number) => Math.floor(ms / 1000) * 1000;
