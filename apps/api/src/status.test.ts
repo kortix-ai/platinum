@@ -2,7 +2,7 @@
 // trustworthy: it must go yellow/red when actually broken, at the right
 // thresholds. Pure functions, no DB. Run: `bun test src/status.test.ts`.
 import { test, expect } from 'bun:test';
-import { capacityStatus, provisioningStatus, apiLatencyStatus, sampleFindings, API_SLOW_MS, overall, buildPerformance, bucketLabel, fmtSecs, fmtRatio, renderStatusHtml, type Level } from './status';
+import { capacityStatus, provisioningStatus, apiLatencyStatus, sampleFindings, API_SLOW_MS, overall, buildPerformance, bucketLabel, fmtSecs, fmtRatio, renderStatusHtml, settledFleet, COMPUTE_RECHECK_MS, type Level } from './status';
 
 test('capacityStatus: 0 reachable → major outage', () => {
   expect(capacityStatus(2, 0, 0).status).toBe('major_outage');
@@ -167,4 +167,32 @@ test('sampleFindings: names the missing hosts and the probe timings the public d
   expect(f.map((x) => x.key)).toEqual(['api', 'compute']);
   expect(f[0].line).toBe('api degraded: elevated latency (SELECT 1 1800 ms, re-check 1400 ms)');
   expect(f[1].line).toBe('compute degraded: some hosts affected (not ready: host_A ready hb 95s)');
+});
+
+// Prod 2026-11-18 18:14:58: the first sample of a fresh control plane read one host a heartbeat late
+// ("ready hb 66s") during a colour swap and turned the public day yellow; the host was back within the minute.
+const fleet = (known: number, ready: number, placeable = ready) => ({ known, ready, placeable });
+test('settledFleet: a fully ready fleet is counted once, no wait', async () => {
+  let n = 0, slept = 0;
+  const r = await settledFleet(async () => { n++; return fleet(8, 8); }, COMPUTE_RECHECK_MS, async (ms) => { slept += ms; });
+  expect([n, slept]).toEqual([1, 0]);
+  expect(r).toEqual({ fleet: fleet(8, 8) });
+});
+test('settledFleet: a host a heartbeat late is counted again after the wait, and the re-count is the sample', async () => {
+  const reads = [fleet(8, 7), fleet(8, 8)];
+  let slept = 0;
+  const r = await settledFleet(async () => reads.shift()!, COMPUTE_RECHECK_MS, async (ms) => { slept += ms; });
+  expect(slept).toBe(COMPUTE_RECHECK_MS);
+  expect(r.fleet).toEqual(fleet(8, 8));
+  expect(r.first).toEqual(fleet(8, 7));
+});
+test('settledFleet: a host still not ready on the re-count stays not ready (a real outage is reported)', async () => {
+  const reads = [fleet(8, 7), fleet(8, 7)];
+  const r = await settledFleet(async () => reads.shift()!, COMPUTE_RECHECK_MS, async () => {});
+  expect(r.fleet).toEqual(fleet(8, 7));
+});
+test('settledFleet: no re-check unless asked (the page path never waits)', async () => {
+  let n = 0;
+  const r = await settledFleet(async () => { n++; return fleet(8, 0); }, 0, async () => { throw new Error('slept'); });
+  expect([n, r.fleet.ready]).toEqual([1, 0]);
 });
