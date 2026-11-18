@@ -17,7 +17,9 @@ import type { Socket, TCPSocketListener } from 'bun';
 import { sql } from './db/client';
 import { PT_REGION } from './cpRegion';
 import { publicRegionForDatacenter } from './regions';
-import { resolveSandboxTcpUpstream } from './sandboxProxy';
+import { resolveSandboxTcpUpstream, sandboxProxyWsBudget } from './sandboxProxy';
+import { prepareGuestWebSocket, type PreparedGuestWebSocket } from '../../edge/src/guestWebSocket';
+import type { WsBudget } from '../../edge/src/wsBudget';
 import { reserveRequest } from './requestMeter';
 import { previewTokenSecret } from './hmac';
 import { signProxyClaim, signTcpClaim } from '../../edge/src/tcpTunnel';
@@ -40,17 +42,23 @@ type TcpIngressDeps = {
   /** Key for the signed claims (`x-pt-tcp-claim`, `x-pt-proxy-sig`); default
    *  the CP's EDGE_HMAC_SECRET, which the edge verifies with (tcpTunnel.ts). */
   proxyClaimSecret?: string;
+  /** What the edge legs hold is charged here; default the preview WebSockets' budget (sandboxProxy.ts). */
+  budget?: WsBudget;
   log?: (line: string) => void;
 };
 
-// Bytes queued toward one side before the other side is paused (socket) or the
-// connection is dropped (a WebSocket cannot be paused). 16 MiB covers a game
-// world's initial chunk burst to a slow client; beyond it a reader that does
-// not read is costing CP memory.
+// Bytes queued toward one side before that side's source is paused. The edge
+// leg is apps/edge/src/guestWebSocket.ts, which CAN be paused: past HIGH_WATER
+// for a player who is not reading, the edge leg stops reading (TCP pushes back
+// to the edge and on to the guest) instead of the CP queueing up to MAX_QUEUED
+// per connection. Until 2026-11-17 the leg was Bun's WebSocket client, so 256
+// connections on one port could hold 4 GiB of a 7G control plane. MAX_QUEUED
+// stays as the hard stop for one oversized burst.
 const HIGH_WATER = 1024 * 1024;
 const MAX_QUEUED = 16 * 1024 * 1024;
+const EDGE_MAX_MESSAGE_BYTES = 16 * 1024 * 1024;
 
-type Conn = { binding: TcpBinding; socket: Socket<ConnState>; ws?: WebSocket };
+type Conn = { binding: TcpBinding; socket: Socket<ConnState>; ws?: WebSocket; leg?: PreparedGuestWebSocket };
 type ConnState = { conn?: Conn; queue: Uint8Array[]; queued: number; closed: boolean; paused?: boolean; ending?: boolean };
 
 /** `::ffff:1.2.3.4` → `1.2.3.4`: the address the guest's PROXY line names. */
@@ -74,7 +82,7 @@ export function createTcpIngress(deps: TcpIngressDeps) {
     if (c.socket.data.closed) return;
     c.socket.data.closed = true;
     conns.delete(c);
-    try { c.ws?.close(1000, why.slice(0, 120)); } catch {}
+    try { c.leg ? c.leg.close(1000, why.slice(0, 120)) : c.ws?.close(1000, why.slice(0, 120)); } catch {}
     try { c.socket.end(); } catch {}
   };
   // The guest finished: deliver what is still queued for the client, then end.
@@ -105,7 +113,9 @@ export function createTcpIngress(deps: TcpIngressDeps) {
       if (n < head.byteLength) { st.queue[0] = head.subarray(Math.max(n, 0)); st.queued -= Math.max(n, 0); return; }
       st.queue.shift(); st.queued -= head.byteLength;
     }
-    if (st.ending) close(c, 'guest closed');
+    if (st.ending) return close(c, 'guest closed');
+    // The player caught up: let the edge leg read again.
+    c.leg?.drain();
   };
 
   // Client → guest: pause the client socket while the WebSocket is backed up.
@@ -152,21 +162,40 @@ export function createTcpIngress(deps: TcpIngressDeps) {
     if (c.socket.data.closed) return;
     let meter: { served(): void; release(): void } | undefined;
     try { meter = deps.reserve?.(u); } catch { return close(c, 'request meter overloaded'); }
-    let ws: WebSocket;
-    const headers = {
+    const headers: Record<string, string> = {
       ...u.headers, 'x-pt-client': client, 'x-pt-dst': dst,
       ...(claim ? { 'x-pt-proxy-sig': claim } : {}),
       ...(tunnelClaim ? { 'x-pt-tcp-claim': tunnelClaim } : {}),
     };
-    try { ws = new WebSocket(u.url, { headers } as any); }
-    catch (e: any) { meter?.release(); return close(c, `edge unavailable: ${e?.message ?? e}`); }
-    ws.binaryType = 'arraybuffer';
-    c.ws = ws;
-    let opened = false;
-    ws.onopen = () => { opened = true; meter?.served(); if (!c.socket.data.closed) c.socket.resume(); };
-    ws.onmessage = (ev) => { if (typeof ev.data !== 'string') writeToClient(c, new Uint8Array(ev.data as ArrayBuffer)); };
-    ws.onclose = (ev) => { if (!opened) meter?.release(); endAfterFlush(c, `edge closed ${ev.code} ${ev.reason}`); };
-    ws.onerror = () => { if (!opened) meter?.release(); close(c, 'edge error'); };
+    let leg: PreparedGuestWebSocket;
+    try {
+      const url = new URL(u.url);
+      leg = await prepareGuestWebSocket(
+        { hostname: url.hostname.replace(/^\[|\]$/g, ''), port: Number(url.port || 80), pathAndQs: (url.pathname || '/') + url.search, headers, host: headers.host },
+        { maxMessageBytes: EDGE_MAX_MESSAGE_BYTES, pendingBufferBytes: MAX_QUEUED },
+        { budget: deps.budget ?? sandboxProxyWsBudget, sandboxKey: c.binding.sbxId, log: (l) => log(l.replace('[edge-ws]', `[tcp-ingress] :${c.binding.publicPort}`)) },
+      );
+    } catch (e: any) {
+      meter?.release();
+      return close(c, `edge unavailable: ${e?.message ?? e}`);
+    }
+    if (c.socket.data.closed) { meter?.release(); try { leg.close(1000, 'client closed'); } catch {} return; }
+    meter?.served();
+    // The edge leg delivers into the player's socket. -1 tells it the player is
+    // backed up: it stops reading the edge until flushToClient drains it.
+    const sink: any = {
+      data: {},
+      send(d: string | Uint8Array) {
+        if (typeof d === 'string') return 1;   // a tunnel carries binary frames only
+        writeToClient(c, d);
+        return c.socket.data.queued > HIGH_WATER ? -1 : d.byteLength;
+      },
+      close(code: number, reason: string) { endAfterFlush(c, `edge closed ${code} ${reason}`); },
+    };
+    leg.attach(sink);
+    c.leg = leg;
+    c.ws = sink.data.upstream;
+    if (!c.socket.data.closed) c.socket.resume();
   }
 
   function listen(binding: TcpBinding) {

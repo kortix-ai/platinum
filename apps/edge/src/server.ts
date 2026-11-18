@@ -20,6 +20,8 @@ import { forwardViaRawSocket, suspendServerIdleTimeout, EDGE_RESPONSE_HEAD_TIMEO
 import { assertSupportedBunRuntime } from './bunRuntime';
 import { isTcpTunnelRequest, isTcpExposure, makeTcpClaimVerifier, prepareTcpTunnel, trustedProxyV1Line, TCP_CLAIM_MAX_AGE_MS } from './tcpTunnel';
 import { isGuestUpstream } from './upstreamPin';
+import { acquireEdgeUpgrade, EdgeTransportExhausted } from './transportAdmission';
+import { edgeWsBudget } from './wsBudget';
 import { createDirectTcp, type DirectBinding } from './directTcp';
 import { makePeerGate } from './peerGate';
 import { hostBindingOf, parseHostCheckMode, resolveEdgeHostId } from './hostBinding';
@@ -326,6 +328,17 @@ async function notFound(reason: string): Promise<Response> {
 </body>`, 404, reason, { 'content-type': 'text/html; charset=utf-8' });
 }
 
+// One upgraded connection's slot in the WebSocket/TCP pool (transportAdmission.ts),
+// or the 503 that refuses it. Taken before the guest is dialled; released by the
+// websocket close handler (wsProxy.ts), or here on any path that never upgrades.
+function admitUpgrade(sandboxKey: string): (() => void) | Response {
+  try { return acquireEdgeUpgrade(sandboxKey); }
+  catch (e) {
+    if (!(e instanceof EdgeTransportExhausted)) throw e;
+    return edgeVerdict('Too many WebSocket connections', 503, `upgrade-${e.scope}-cap`, { 'retry-after': String(e.retryAfterS) });
+  }
+}
+
 // Upgrade-data shape attached when the proxy accepts a WebSocket from the client.
 type WSData = {
   upstreamUrl: string;       // ws://<internalIp>:<port><pathAndQuery>
@@ -334,6 +347,8 @@ type WSData = {
   pendingFromClient: (string | Uint8Array)[]; // buffered before upstream opens
   pendingBytes: number;      // running byte total so we can cap the buffer
   prepared?: PreparedWsProxy;
+  clientClosed?: { code?: number; reason?: string };
+  release?: () => void;
 };
 
 // Bound the pre-open buffer. If the upstream is genuinely down, the client
@@ -536,11 +551,14 @@ const server = Bun.serve<WSData>({
       // A sandbox this connection just woke may not be listening yet: retry a
       // refused dial for up to 15 s, as wakeRetry.ts does for a GET.
       const deadline = Date.now() + (justWoke ? 15_000 : 0);
+      const release = admitUpgrade(parsed.shortId);
+      if (release instanceof Response) return release;
       let prepared: Awaited<ReturnType<typeof prepareTcpTunnel>>;
       for (;;) {
-        try { prepared = await prepareTcpTunnel(target, { proxyLine }); break; }
+        try { prepared = await prepareTcpTunnel(target, { proxyLine, budget: edgeWsBudget, sandboxKey: parsed.shortId }); break; }
         catch (e: any) {
           if (Date.now() >= deadline || req.signal.aborted) {
+            release();
             console.log(`[edge-tcp] ${host} → ${target.hostname}:${target.port} ${e?.message ?? e}`);
             return edgeVerdict('TCP upstream unavailable', 502, 'upstream-tcp-unavailable');
           }
@@ -548,9 +566,9 @@ const server = Bun.serve<WSData>({
         }
       }
       const ok = srv.upgrade(req, {
-        data: { upstreamUrl: `tcp://${target.hostname}:${target.port}`, upstreamHeaders: {}, pendingFromClient: [], pendingBytes: 0, prepared },
+        data: { upstreamUrl: `tcp://${target.hostname}:${target.port}`, upstreamHeaders: {}, pendingFromClient: [], pendingBytes: 0, prepared, release },
       });
-      if (!ok) { prepared.close(); return new Response('upgrade failed', { status: 500 }); }
+      if (!ok) { prepared.close(); release(); return new Response('upgrade failed', { status: 500 }); }
       console.log(`[edge-tcp] ${host} → ${target.hostname}:${target.port} open ${(performance.now() - start).toFixed(1)}ms claim=${tcpClaim?.ok ? 'ok' : tcpClaim?.reason}`);
       return undefined as any;
     }
@@ -562,17 +580,21 @@ const server = Bun.serve<WSData>({
       // from the HTTP path below — they disagreed before.
       const fwHeaders = buildForwardHeadersWs(req.headers, host, srv.requestIP(req)?.address ?? '');
 
-      let prepared: PreparedWsProxy;
+      const release = admitUpgrade(parsed.shortId);
+      if (release instanceof Response) return release;
+      let prepared: Awaited<ReturnType<typeof prepareWsProxy>>;
       try {
         prepared = await prepareWsProxy({
           upstreamUrl, upstreamHeaders: fwHeaders, pendingFromClient: [], pendingBytes: 0,
-        }, { pendingBufferBytes: PENDING_BUFFER_BYTES }, req.signal);
+        }, { pendingBufferBytes: PENDING_BUFFER_BYTES, sandboxKey: parsed.shortId }, req.signal);
       } catch (e: any) {
+        release();
         console.log(`[edge-ws] guest rejected before client acceptance: ${e?.message ?? e}`);
         return edgeVerdict('WebSocket upstream unavailable', 502, 'upstream-websocket-unavailable');
       }
       if (req.signal.aborted) {
         prepared.close();
+        release();
         return edgeVerdict('client aborted', 499, 'client-aborted');
       }
       const ok = srv.upgrade(req, {
@@ -582,10 +604,15 @@ const server = Bun.serve<WSData>({
           pendingFromClient: [],
           pendingBytes: 0,
           prepared,
+          release,
         },
+        // The client is told the subprotocol the guest chose. Without it Bun
+        // answers the first one the client offered, whatever the guest picked.
+        ...(prepared.protocol ? { headers: { 'Sec-WebSocket-Protocol': prepared.protocol } } : {}),
       });
       if (!ok) {
         prepared.close(1011, 'client upgrade failed');
+        release();
         return new Response('upgrade failed', { status: 500 });
       }
       return undefined as any;
