@@ -104,6 +104,8 @@ When the **apps** feature is enabled for your org, `POST /v1/templates/from-git`
 
 ## List and get
 
+`list` returns every template your org can see, newest first, global templates included. To read one page, pass `limit` (at most 200) and `offset`, or `paginated=true` for `{ rows, total, has_more }`.
+
 `get` returns the template's current `state` and, after a build finishes, its `buildLogs`. `pt template get` prints the last lines of the logs, and `pt template build --wait` prints them when a build fails.
 
 ```ts

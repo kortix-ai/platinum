@@ -98,10 +98,11 @@ import type { SSEStreamingApi } from 'hono/streaming';
 import { cellRuntimeEnabled, cfgBool, cfgNumber, orgLimits, orgSpecLimits, rootDiskCapGb, orgPoolLimits, shouldSkipSpawnLock, sandboxSpecMin, K, billingSinks, orgMayUseRegion, orgMayUsePool, volLimits, volumesAvailable, orgVolumesEnabled, VOLUMES_UNAVAILABLE_MESSAGE, rootVolumeEnabled, exclusiveMountsEnabled, scratchDiskEnabled } from '../config';
 import { RUNTIMES, DEFAULT_RUNTIME, knownRuntime, runtimeAvailable } from '../runtimes';
 import { normalizePool, poolFallbackSchema, poolNameSchema, poolPlacementOf, poolTiers } from '../hostPools';
-import { rejectedCellEnvKeys, celldRefusedEnvKeys, cellTemplateRefusal, defaultCellTemplate, storageIsHostManaged, templateRefusesRemovedCelldEnv, celldInternalPortRefusal, CELLD_INTERNAL_PORTS } from '../cellStorage';
+import { rejectedCellEnvKeys, celldEnvValueRefusal, celldRefusedEnvKeys, cellTemplateRefusal, cellRunnerName, defaultCellTemplate, storageIsHostManaged, templateRefusesRemovedCelldEnv, celldInternalPortRefusal, CELLD_INTERNAL_PORTS } from '../cellStorage';
+import { workerAccessAllowed, workerScopeRefusal } from '../scopes';
 import { defaultImageSpec, defaultTemplateName, isDefaultTemplateRequest } from '../defaultTemplate';
 import { lookupTemplate } from '../templateLookup';
-import { lookupFreshTemplate, hasFreshTemplateObservation } from '../templateLookup';
+import { lookupFreshTemplate, hasFreshTemplateObservation, lookupGlobalReadyTemplate } from '../templateLookup';
 import { consumeSandboxCreateOpening } from '../sandboxCreateOpening';
 import { snapshotRefusal } from '../snapshotRefusal';
 import { JsonBodyTooLargeError, readTextCapped } from '../jsonBodyCap';
@@ -2026,6 +2027,12 @@ function parseRootForkBody(c: any, raw: unknown): RootForkOpts | Response {
  * applies it (copiedNetworkPolicy). Every other key is the caller's and is
  * carried.
  *
+ * Markers other services find their own sandboxes by: `browser_id` is the
+ * browser a sandbox was made for, and deleting the browser deletes every live
+ * sandbox carrying it (browsers/service.ts deleteSandboxes), so a copy that
+ * carried it would be deleted with someone else's browser. `probationProbe`
+ * marks a host-probation probe, which probation.ts evaluates and removes.
+ *
  * Restart and heal records (boxRestart.ts): `restart` is the box's restart in
  * progress, which the reconciler drives (advanceRestarts) and GET /:id shows;
  * `heals` and `healExhaustedAt` are its auto-heal budget and its last page.
@@ -2043,9 +2050,10 @@ const UNCARRIED_METADATA = new Set([
   'autoRestoredAt', 'restoreFailedHosts', 'bootFailedHosts', ROOT_PRECONVERT_KEY, ROOT_PRECONVERT_MISSES_KEY,
   'restart', 'heals', 'healExhaustedAt',
   'snapshotBuilder', 'snapshotName', 'builderAliveAt',
+  'browser_id', 'probationProbe',
 ]);
 
-function carriedMetadata(meta: unknown): Record<string, unknown> {
+export function carriedMetadata(meta: unknown): Record<string, unknown> {
   if (!meta || typeof meta !== 'object' || Array.isArray(meta)) return {};
   return Object.fromEntries(Object.entries(meta as Record<string, unknown>).filter(([k]) => !UNCARRIED_METADATA.has(k)));
 }
@@ -3797,6 +3805,14 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     const wantsVolumes = raw.volume_ids.length > 0
       || (Array.isArray(raw.volumes) ? raw.volumes.length > 0 : raw.volumes != null && Object.keys(raw.volumes).length > 0);
     let mountSpecs: MountSpec[] = [];
+    // Before any volume work: a runtime without volumes (a cell) is refused
+    // here, not told volumes are unavailable or have its mounts validated.
+    if (wantsVolumes || (raw.root_volume != null && raw.root_volume !== false)) {
+      const volRefusal = createCapabilityRefusal(raw.runtime ?? DEFAULT_RUNTIME, {
+        volumes: raw.volume_ids.length > 0 ? raw.volume_ids : raw.volumes, rootVolume: raw.root_volume,
+      });
+      if (volRefusal) return c.json(volRefusal.body, volRefusal.status);
+    }
     if (wantsVolumes) {
       if (!volumesAvailable()) return err(c, 503, 'unavailable', VOLUMES_UNAVAILABLE_MESSAGE);
       if (!orgVolumesEnabled(auth.orgId)) return err(c, 404, 'not_found', 'volumes are not enabled for this organization');
@@ -4097,6 +4113,12 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
         code: 'runtime_not_enabled',
       }, 501);
     }
+    // A cell joins its Worker's fleet and holds the gateway identity for the
+    // Worker's folder: what /v1/workers guards with full access (scopes.ts
+    // workerAccessAllowed). A key scoped to sandboxes cannot reach it here.
+    if (storageIsHostManaged(runtime) && !workerAccessAllowed(auth)) {
+      return c.json(workerScopeRefusal(auth, 'a cell'), 403);
+    }
     // A Worker is a folder under the org's storage prefix; only a runtime whose
     // storage the host manages has one. Refused by name for anything else.
     const worker: string | null = typeof raw.worker === 'string' ? raw.worker : null;
@@ -4125,6 +4147,9 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
         keys: rejectedEnv,
       }, 400);
     }
+    // celld's timing knobs, within the bounds cellStorage.ts explains.
+    const ttlRefusal = celldEnvValueRefusal(runtime, raw.envVars);
+    if (ttlRefusal) return c.json({ error: ttlRefusal, code: 'celld_env_value' }, 400);
     // Refused here, in milliseconds, rather than by the guest after ~4 minutes
     // of boots that cannot succeed on any host.
     const oversizedEnv = oversizedGuestEnv(raw.envVars);
@@ -4135,7 +4160,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     // of it — that was previously done and then thrown away by the template
     // allowlist, with an error about templates rather than about the image the
     // caller asked for.
-    const capRefusal = createCapabilityRefusal(runtime, { gpus: raw.gpus, image: raw.image });
+    const capRefusal = createCapabilityRefusal(runtime, { gpus: raw.gpus, image: raw.image, sshKeys: raw.ssh_keys });
     if (capRefusal) return c.json(capRefusal.body, capRefusal.status);
 
     // A cell's runner is managed: no template means the cell runner template,
@@ -4233,7 +4258,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     // Resolve template by name OR id (E2B SDK passes templateID, which may be either).
     // Org-scoped: by-name resolves to the CALLER's own-org row or a global one —
     // never a different org's same-named template (per-org names, #88).
-    const tpl = await (tplEarly && raw.template === tplEarlyKey ? tplEarly
+    let tpl = await (tplEarly && raw.template === tplEarlyKey ? tplEarly
       : createOpening && raw.template === createOpening.key ? createOpening.template() : lookupTemplate(raw.template, auth));
     if (!tpl) {
       // AUDIT IT. This 404 used to be silent: no audit row, no host event, no
@@ -4273,6 +4298,29 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     const tplRefusal = cellTemplateRefusal(runtime, tpl.name ?? raw.template);
     if (tplRefusal) {
       return c.json({ error: tplRefusal, code: 'runtime_template_mismatch', runtime }, 400);
+    }
+    // THE RUNNER IS PLATINUM'S. A by-name lookup ranks the org's own row first,
+    // so an org template named pt-celld made every new cell of the org, in any
+    // Worker, boot that image instead of celld: native code of the org's
+    // choosing where the runtime promises Platinum's runner (runtimes.ts
+    // tenantBoundary 'runner'), holding the Worker's storage grant and peered
+    // with its other nodes. Building one needs Worker access (#3417); this
+    // keeps the runner Platinum's even for a key that has it. Where the
+    // platform has its own (global) runner, a cell gets that one. An
+    // environment with no global runner (Dev builds its runners per org) keeps
+    // the org's row.
+    if (storageIsHostManaged(runtime) && tpl.orgId) {
+      const managed = await lookupGlobalReadyTemplate(cellRunnerName(tpl.name ?? ''));
+      if (managed) {
+        const asked = String(raw.template ?? '').trim();
+        if (asked && asked.toLowerCase() !== String(tpl.name ?? '').toLowerCase()) {
+          return c.json({
+            error: `a ${runtime} boots Platinum's managed runner (${managed.id}); this organization's template ${tpl.id} is not used for one`,
+            code: 'cell_runner_managed', runtime, template: managed.id,
+          }, 400);
+        }
+        tpl = managed;
+      }
     }
     // Names this template's celld refuses to START with. Without this the cell
     // boots, celld exits on every restart, and nothing answers on :8080 — see
@@ -6797,6 +6845,8 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
           keys: rejectedEnv,
         }, 409);
       }
+      const ttlRefusal = celldEnvValueRefusal(current.runtime ?? DEFAULT_RUNTIME, body.env);
+      if (ttlRefusal) return c.json({ error: ttlRefusal, code: 'celld_env_value' }, 400);
       const added = Object.fromEntries(Object.entries(body.env).filter((entry): entry is [string, string] => entry[1] !== null));
       let refusesRemovedEnv = false;
       if (storageIsHostManaged(current.runtime ?? DEFAULT_RUNTIME) && current.templateId) {
@@ -7103,6 +7153,13 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
   .get('/:id/logs', async (c) => {
     const { sbx, auth, id } = await loadSbxCached(c);
     if (!sbx || sbx.deletedAt) return err(c, 404, 'sandbox_not_found', 'sandbox not found');
+    // A cell's log is its Worker's console output: whatever the Worker's code
+    // printed, requests and secrets included. Reading it is Worker access, as
+    // /v1/workers is (scopes.ts workerAccessAllowed); a sandboxes:read key (the
+    // Read-only preset) read every Worker's this way.
+    if (storageIsHostManaged(sbx.runtime ?? '') && !workerAccessAllowed(auth)) {
+      return c.json(workerScopeRefusal(auth, "a cell's log"), 403);
+    }
     const resolved = resolveLogSource(sbx.runtime, c.req.query('source'));
     if (!resolved.ok) {
       if (resolved.reason === 'unsupported_runtime') {
@@ -8480,6 +8537,11 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     const waitSince = Date.now(); // maybeWait: our own write starts here
     const { sbx } = await loadSbxWithEnv(c);
     if (!sbx || sbx.deletedAt) return err(c, 404, 'sandbox_not_found', 'sandbox not found');
+    // It boots the org's current runner with the Worker's identity: Worker
+    // access, as a create of a cell is (scopes.ts workerAccessAllowed).
+    if (storageIsHostManaged(sbx.runtime ?? '') && !workerAccessAllowed(auth)) {
+      return c.json(workerScopeRefusal(auth, 'recreating a cell'), 403);
+    }
     // It boots a cell, so it answers to the switch that lets an org run cells at
     // all, exactly as create does: an org switched off keeps what is running and
     // boots nothing new.

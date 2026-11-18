@@ -79,6 +79,12 @@ func markersOf(t *testing.T, d *Daemon, commitID string) (files int, shas map[st
 		}
 		var mk fastAckMarker
 		b, err := os.ReadFile(filepath.Join(d.cfg.DataDir, "s3pending", e.Name()))
+		if errors.Is(err, os.ErrNotExist) {
+			// Removed between the listing and the read: its PUTs landed, which is what a caller
+			// polling with eventually() waits for. 2026-11-17 (Dev host roll 44056906740) this
+			// failed TestFastAckRetriedCommitKeepsItsOwnMarker with "no such file" on a loaded runner.
+			continue
+		}
 		if err != nil || json.Unmarshal(b, &mk) != nil {
 			t.Fatalf("marker %s: %v", e.Name(), err)
 		}

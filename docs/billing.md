@@ -154,15 +154,17 @@ Send `{"enabled": false}` to turn auto top-up off.
 
 Limits cap the size of one sandbox and the total an org runs at once. They rise automatically as the org verifies and pays. Larger shapes and pools are available by arrangement: [contact us](https://platinum.dev/contact).
 
-| Tier | Reached by | Per sandbox | Org total, running at once |
-|---|---|---|---|
-| free | a new org | 2 vCPU, 2 GiB RAM, 10 GB disk | 4 vCPU, 8 GiB, 40 GB |
-| t1 | a verified email and $5 paid | 4 vCPU, 4 GiB, 20 GB | 10 vCPU, 10 GiB, 100 GB |
-| t2 | a verified email, a saved card and $25 paid | 8 vCPU, 16 GiB, 50 GB | 128 vCPU, 256 GiB, 2,000 GB |
-| t3 | $500 paid in total | 16 vCPU, 32 GiB, 100 GB | 256 vCPU, 512 GiB, 4,000 GB |
-| t4 | $2,000 paid in the last 30 days | 16 vCPU, 32 GiB, 100 GB | 512 vCPU, 1,024 GiB, 8,000 GB |
+| Tier | Reached by | Per sandbox | Org total, running at once | Templates |
+|---|---|---|---|---|
+| free | a new org | 2 vCPU, 2 GiB RAM, 10 GB disk | 4 vCPU, 8 GiB, 40 GB | 10 |
+| t1 | a verified email and $5 paid | 4 vCPU, 4 GiB, 20 GB | 10 vCPU, 10 GiB, 100 GB | 20 |
+| t2 | a verified email, a saved card and $25 paid | 8 vCPU, 16 GiB, 50 GB | 128 vCPU, 256 GiB, 2,000 GB | 50 |
+| t3 | $500 paid in total | 16 vCPU, 32 GiB, 100 GB | 256 vCPU, 512 GiB, 4,000 GB | 200 |
+| t4 | $2,000 paid in the last 30 days | 16 vCPU, 32 GiB, 100 GB | 512 vCPU, 1,024 GiB, 8,000 GB | 500 |
 
 Only running sandboxes count toward the org total: a stopped or archived sandbox frees its share. A create that would pass a limit is refused with the limit it hit. A refund that drops the org below a rung takes the tier back.
+
+Templates counts the org's ready and building templates, image builds included. A build past it answers `429 org_template_quota_exceeded`. Delete a template you no longer use to free a place.
 
 Read the org's tier, its caps and what it uses now:
 
