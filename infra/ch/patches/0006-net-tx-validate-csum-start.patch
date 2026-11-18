@@ -9,7 +9,7 @@ IHL on that copy, and write the copy so the guest cannot change it after
 the check.
 
 Platinum-Temporary: remove once every host kernel carries upstream 6785011f8b16 ("ipv4: validate checksum_start before completing checksum"), from Ubuntu's fixed kernel or Livepatch
-Platinum-Review-By: 2026-11-17
+Platinum-Review-By: 2026-11-25
 ---
 diff --git a/net_util/src/lib.rs b/net_util/src/lib.rs
 index 7152c16..1860583 100644
