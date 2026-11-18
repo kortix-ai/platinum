@@ -6,9 +6,11 @@ URL, delete. Where browsers are switched off the check asserts the off contract 
 routes answer 404 exactly like a route that does not exist.
 
 A second creates a 4096 MB browser, checks the guest has that memory, kills the browser server
-inside it and waits for it to come back by itself with CDP answering.
+inside it and waits for it to come back by itself with CDP answering. Browsers are off by default:
+where the target gives an operator credential, browsers_on() switches them on for the check.
 """
 import base64
+import contextlib
 import json
 import os
 import socket
@@ -205,6 +207,76 @@ def browsers_lifecycle(ctx):
             raise Fail(f"the browser's sandbox outlived it: state={s.get('state')!r}")
 
 
+FLAG = "flags.browsers_enabled"
+FLAG_OPEN_S = 90         # the config refresh is ~20 s on every control-plane instance
+TEMPLATE_READY_S = 600   # the first build of a recipe on a fresh target takes a couple of minutes
+
+
+def _operator_key(ctx):
+    """The target's operator credential (meta.admin_key_file), read, never printed; None without one."""
+    p = ctx.t.meta.get("admin_key_file")
+    if not p or not os.path.exists(os.path.expanduser(p)):
+        return None
+    return open(os.path.expanduser(p)).read().strip() or None
+
+
+def _set_flag(ctx, key, value):
+    code, b, _ = ctx.req("PUT", f"/internal/admin/config/{FLAG}", {"value": value}, retry_503=False,
+                         headers={"Authorization": f"Bearer {key}"})
+    if code != 200 or not isinstance(b, dict):
+        raise Fail(f"PUT /internal/admin/config/{FLAG} {value} -> {code}: {str(b)[:160]}")
+    return b.get("old")
+
+
+def _wait_template(ctx, deadline):
+    """Until a browser template is ready: a create answers 503 browser_template_unavailable before."""
+    seen = None
+    while True:
+        _, rows, _ = ctx.req("GET", "/v1/templates")
+        rows = rows.get("rows", []) if isinstance(rows, dict) else rows if isinstance(rows, list) else []
+        mine = [t for t in rows if isinstance(t, dict) and str(t.get("name", "")).startswith("steel-browser-")]
+        if any(t.get("state") == "ready" for t in mine):
+            return
+        seen = sorted({str(t.get("state")) for t in mine})
+        if time.monotonic() > deadline:
+            raise Fail(f"no browser template became ready within {TEMPLATE_READY_S} s (browser templates: {seen or 'none'})")
+        time.sleep(10)
+
+
+@contextlib.contextmanager
+def browsers_on(ctx):
+    """Browsers switched on for the length of a check, and back to how they were after.
+
+    Already on: nothing is changed. Off: the target's operator credential turns the flag on
+    (which also starts the browser template build), the namespace is waited for, and the flag is
+    put back in a finally. No credential: Skip. Either way it returns once a browser template is
+    ready. A template it caused to be built stays. The flag is global, so a check using this is
+    serial: an off-contract check must never run while it is on."""
+    code, _, _ = ctx.req("GET", "/v1/browsers?limit=1", retry_503=False)
+    restore = None
+    key = None
+    if code == 404:
+        key = _operator_key(ctx)
+        if not key:
+            raise Skip("browsers are switched off on this target and it gives no operator credential "
+                       "(meta.admin_key_file) to switch them on for the check")
+        old = _set_flag(ctx, key, True)
+        restore = bool(old) if isinstance(old, bool) else False
+        ctx.note(f"{FLAG} switched on for this check (was {old!r})")
+    try:
+        if restore is not None:
+            end = time.monotonic() + FLAG_OPEN_S
+            while ctx.req("GET", "/v1/browsers?limit=1", retry_503=False)[0] == 404:
+                if time.monotonic() > end:
+                    raise Fail(f"{FLAG} is on but /v1/browsers still answers 404 after {FLAG_OPEN_S} s")
+                time.sleep(2)
+        _wait_template(ctx, time.monotonic() + TEMPLATE_READY_S)
+        yield
+    finally:
+        if restore is False:
+            _set_flag(ctx, key, False)
+
+
 # The Steel server's own process, found by its command line. The bracket keeps the
 # pattern from matching the shell that carries it.
 _KILL_SERVER = ("for d in /proc/[0-9]*; do tr '\\0' ' ' <$d/cmdline 2>/dev/null | grep -q '[n]ode ./api/build/index.js' "
@@ -213,12 +285,14 @@ _SERVER_PID = ("for d in /proc/[0-9]*; do tr '\\0' ' ' <$d/cmdline 2>/dev/null |
                "&& echo ${d#/proc/}; done; true")
 
 
-@check("browsers.survive", "browsers", kind="correctness", cost="heavy")
+@check("browsers.survive", "browsers", kind="correctness", cost="heavy", serial=True)
 def browsers_survive(ctx):
     """A browser created with 4096 MB has it, and comes back by itself after its browser server is killed."""
-    code, b, _ = ctx.req("GET", "/v1/browsers?limit=1")
-    if code == 404:
-        raise Skip("browsers are switched off on this target")
+    with browsers_on(ctx):
+        _survive(ctx)
+
+
+def _survive(ctx):
     code, b, _ = ctx.req("POST", "/v1/browsers", {"ram_mb": 3000})
     if code != 400 or not isinstance(b, dict) or b.get("code") != "bad_request":
         raise Fail(f"ram_mb 3000 -> {code}: {str(b)[:160]}, wanted 400 bad_request")
@@ -226,8 +300,6 @@ def browsers_survive(ctx):
     ctx.reserve()
     code, made, _ = ctx.req("POST", "/v1/browsers", {"name": f"giga-{os.urandom(4).hex()}", "ram_mb": 4096},
                             timeout=240, retry_503=False)
-    if code == 503 and isinstance(made, dict) and made.get("code") == "browser_template_unavailable":
-        raise Skip("the browser template is not built on this target")
     if code != 201 or not isinstance(made, dict) or made.get("status") != "running":
         raise Fail(f"create ram_mb 4096 -> {code}: {str(made)[:200]}")
     bid, sid = made["id"], made.get("sandbox_id")

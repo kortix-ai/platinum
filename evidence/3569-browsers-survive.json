@@ -88,7 +88,7 @@
     },
     {
       "what": "the dynamic test on the load lane",
-      "why": "The lane has browsers off and no browser template, so the check would skip there; it ran against a scratch control plane with a real host instead."
+      "why": "The lane keeps browsers off; the check now switches them on for its own length with the lane's operator credential (browsers_on) and puts them back, and has not yet run there with that."
     }
   ],
   "rollback": "Revert the PR. Browsers made from the new template keep running on it; new creates go back to the template named by the old recipe if it is still there, else an operator rebuilds it with POST /v1/browsers/template. No schema change."
