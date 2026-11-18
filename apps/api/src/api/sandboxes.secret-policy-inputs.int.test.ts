@@ -152,3 +152,23 @@ dbTest('second binding constraint failure rolls back first binding and parent wr
     await pg.unsafe(`DROP FUNCTION ${fn}()`);
   }
 });
+
+dbTest('parent INSERT failure drains concurrent secret resolution and rolls back capacity', async () => {
+  const before = await counts();
+  const fn = `secret_parent_refuse_${process.pid}`;
+  await pg.unsafe(`CREATE FUNCTION ${fn}() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN
+    IF NEW.org_id = '${org}' THEN RAISE EXCEPTION 'injected parent failure' USING ERRCODE = '23514';
+    END IF; RETURN NEW; END $$`);
+  await pg.unsafe(`CREATE TRIGGER ${fn} BEFORE INSERT ON sandboxes FOR EACH ROW EXECUTE FUNCTION ${fn}()`);
+  try {
+    const r = await create([secret, secondSecret]); expect(r.status).toBe(500);
+    expect(await counts()).toEqual(before);
+  } finally {
+    await pg.unsafe(`DROP TRIGGER ${fn} ON sandboxes`);
+    await pg.unsafe(`DROP FUNCTION ${fn}()`);
+  }
+  // A released connection must not carry aborted or still-running work into
+  // the next CREATE; its credential policy still matches the stored rows.
+  const retry = await create([secret, secondSecret]);
+  expect(retry.status, await retry.clone().text()).toBe(201);
+});

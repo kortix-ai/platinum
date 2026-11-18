@@ -122,6 +122,8 @@ let selectedTables: string[] = [];
 let selectsAtCreateEnqueue: string[] = [];
 let bindingInsertSizes: number[] = [];
 let sandboxReadGate: Promise<void> | null = null;
+let parentInsertGate: Promise<void> | null = null;
+let onParentInsert: (() => void) | null = null;
 let execQueue: any[][] = [];
 const enqueued: Array<{ hostId: string; sandboxId?: string | null; op: string; payload: any }> = [];
 let applyFails = false;
@@ -174,7 +176,13 @@ function makeHandle() {
         (store[name] ??= []).push(...rows); return rows.map((r) => ({ ...r }));
       };
       return {
-        then(res: any, rej: any) { try { res(apply()); } catch (e) { rej(e); } },
+        then(res: any, rej: any) {
+          if (name === 'sandboxes' && parentInsertGate) {
+            onParentInsert?.();
+            return parentInsertGate.then(apply).then(res, rej);
+          }
+          try { res(apply()); } catch (e) { rej(e); }
+        },
         returning() { return { then(res: any, rej: any) { try { res(apply()); } catch (e) { rej(e); } } }; },
         onConflictDoNothing() { return { then(res: any) { res(apply()); } }; },
       };
@@ -401,7 +409,7 @@ const SEC = (over: Row = {}) => ({
 
 function reset() {
   for (const k of Object.keys(store)) store[k] = [];
-  selectedTables = []; selectsAtCreateEnqueue = []; bindingInsertSizes = []; sandboxReadGate = null;
+  selectedTables = []; selectsAtCreateEnqueue = []; bindingInsertSizes = []; sandboxReadGate = null; parentInsertGate = null; onParentInsert = null;
   enqueued.length = 0; audits.length = 0; applyFails = false;
   failNextApplies = 0; beforeFailedApplyReturn = null;
   beforeNextTx = null;
@@ -1197,4 +1205,24 @@ test('create response reads persisted credentials while fresh sandbox state is i
   expect(view.state).toBe('armed');
   expect(view.secrets).toHaveLength(1);
   expect(JSON.stringify(view)).not.toContain('pt_secret_');
+});
+
+test('CREATE locks existing secrets while parent INSERT reply is pending', async () => {
+  (await import('../rateLimit')).__resetBucketsForTest();
+  as(OWNER);
+  let release!: () => void, started!: () => void;
+  parentInsertGate = new Promise<void>(resolve => { release = resolve; });
+  const parentStarted = new Promise<void>(resolve => { started = resolve; });
+  onParentInsert = started;
+  const creating = Promise.resolve(create({ secrets: ['stripe'] }));
+  try {
+    await Promise.race([parentStarted, creating.then(async r => { throw new Error(`create ended before parent gate: ${r.status} ${await r.clone().text()}`); })]);
+    await new Promise<void>(resolve => setImmediate(resolve));
+    expect(selectedTables.filter(t => t === 'org_secrets')).toHaveLength(2);
+    expect(bindingInsertSizes).toEqual([]);
+    expect(createCmd()).toBeUndefined();
+  } finally { release(); parentInsertGate = null; onParentInsert = null; }
+  const response = await creating;
+  expect(response.status, await response.clone().text()).toBe(201);
+  expect(bindingInsertSizes).toEqual([1]);
 });

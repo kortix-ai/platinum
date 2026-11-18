@@ -5520,6 +5520,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
         orgId: auth.orgId, actorKey, key: idemKey, sandboxId: sbxId, requestHash,
       }) : null;
       const spawnWrites = [sandboxInsert, watermarkWrite, admissionConsume, idemWrite];
+      let lockedCreateSecrets: ResolvedAttach[] | undefined;
       let pendingSpawnWrites: Promise<unknown> | null = null;
       let pendingMountRows: Promise<unknown> | null = null;
       // When each pipelined spawn write answered, ms from their dispatch (mounted creates only).
@@ -5565,7 +5566,19 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
         pendingMountRows = Promise.allSettled(rows).then(() => first);
         pendingMountRows.catch(() => {});
       } else {
-        await Promise.all(spawnWrites);
+        const parents = Promise.all(spawnWrites);
+        if (attachSet.length) {
+          // Resolution reads existing secret rows, not the sandbox being inserted.
+          // Overlap the lock read with parent writes, but drain both before any
+          // bindings or boot command; a parent failure keeps its original priority.
+          const resolving = resolveAttachSet(tx, auth.orgId, attachSpecs, { forUpdate: true });
+          const [parentResult, secretResult] = await Promise.allSettled([parents, resolving]);
+          if (parentResult.status === 'rejected') throw parentResult.reason;
+          if (secretResult.status === 'rejected') throw secretResult.reason;
+          lockedCreateSecrets = secretResult.value;
+        } else {
+          await parents;
+        }
       }
 
       let cfg: ReturnType<typeof snapshotConfigForTemplate>;
@@ -5612,7 +5625,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       // Per-attempt only: these rows are authoritative only while the local
       // secret FOR UPDATE locks cover this transaction's binding writes.
       if (attachSet.length) {
-        const locked = await resolveAttachSet(tx, auth.orgId, attachSpecs, { forUpdate: true });
+        const locked = lockedCreateSecrets ?? await resolveAttachSet(tx, auth.orgId, attachSpecs, { forUpdate: true });
         assertAttachSetPlaceable(netPolicy, locked, attachPlaceholders);
         attachSet = locked;
         const policyBindings = [];
