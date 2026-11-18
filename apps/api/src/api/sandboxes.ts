@@ -170,6 +170,7 @@ import { eq, and, sql as sqlExpr, type SQL } from 'drizzle-orm';
 import { orgScope, isCrossOrgActor, waitForCommand, UNARCHIVE_INLINE_WAIT_MS } from './_helpers';
 import {
   sandboxSecretsRoute, parseAttachSpecs, resolveAttachSet, sandboxSecretsState,
+  committedCreateSecretsQueries, committedCreateSecretsState,
   denySecretsMutation, type AttachSpec, type ResolvedAttach,
 } from './sandboxSecrets';
 import { sandboxAgentRoute } from './sandboxAgent';
@@ -4828,6 +4829,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     let outcome!: SpawnOutcome;
     let committedAudit: (() => Promise<void>) | undefined;
     let committedMountsRead: ReturnType<typeof sandboxMounts> | undefined;
+    let committedSecretsRead: ReturnType<typeof sandboxSecretsState> | undefined;
 
     // Slot for the inline capacity recompute the scheduler wanted but must not
     // run from inside this transaction. schedule()/scheduleOnHost() hold the
@@ -5068,6 +5070,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       spawnCommitDispatched = false;
       committedAudit = undefined;
       committedMountsRead = undefined;
+      committedSecretsRead = undefined;
       const r = await fn(...a);
       spawnBodyDone = true;
       return r;
@@ -5866,8 +5869,23 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
         // Waiting creates still read after their wait and host mount reports.
         const projectMounts = !body.wait && !c.req.query('wait_for_state')
           && (preparedMounts.length > 0 || heldMounts.length > 0);
+        const projectSecrets = attachSet.length > 0 && !GLOBAL_DB_IS_SEPARATE
+          && !body.wait && !c.req.query('wait_for_state');
+        const secretOffset = projectMounts ? 2 : 1;
         const replies = tx.setCommitTail(tail.token, [tail.query,
-          ...(projectMounts ? [sandboxMountsQuery(tx, sbxId)] : [])]);
+          ...(projectMounts ? [sandboxMountsQuery(tx, sbxId)] : []),
+          ...(projectSecrets ? committedCreateSecretsQueries(tx, sbxId) : [])]);
+        if (projectSecrets) {
+          const read = replies.then((results: PromiseSettledResult<any>[]) => {
+            const state = results[secretOffset], set = results[secretOffset + 1];
+            if (state?.status !== 'fulfilled' || set?.status !== 'fulfilled') {
+              throw new Error('committed secret projection failed');
+            }
+            return committedCreateSecretsState(sbxId, state.value, set.value);
+          });
+          committedSecretsRead = read;
+          read.catch(() => {}); // unused on failed create/retry; fallback after success
+        }
         committedAudit = () => tail.finish(replies);
         if (projectMounts) {
           const read = replies.then((results: PromiseSettledResult<any>[]) => {
@@ -6300,6 +6318,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     // no read is left racing an early return (for example an exposure error).
     // Lookup errors are still logged/serialized by createdMounts below.
     await createMountsRead?.catch(() => {});
+    await committedSecretsRead?.catch(() => {});
     fireForget('emitCreate', emitCreate(auth.orgId, sbxId, auth.userId ?? null, body.cpu, body.ram_mb, body.disk_gb));
     // The metering watermark is seeded INSIDE the create transaction above, not
     // here. The reconciler's repair sweep (cycle step 3.54) remains the safety
@@ -6404,7 +6423,9 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     // has to learn two shapes for the same fact. Deliberately NOT stored on the
     // idempotency record: a replay re-reads it, which is the only way it can be
     // current.
-    const attached = attachSet.length ? await sandboxSecretsState(sbxId) : undefined;
+    const attached = attachSet.length
+      ? await (committedSecretsRead?.catch(() => sandboxSecretsState(sbxId)) ?? sandboxSecretsState(sbxId))
+      : undefined;
     const createBody = { ...created, ...(exposed ? { exposed } : {}), ...(attached ? { secrets: attached } : {}) };
     return createWaitExpired(c, body.wait, finalState)
       ? c.json({ ...createBody, wait_timed_out: true }, 202, { 'Retry-After': '5' })

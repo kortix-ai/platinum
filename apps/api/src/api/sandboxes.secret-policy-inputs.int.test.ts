@@ -1,5 +1,6 @@
 // Local secret locks cover CREATE's binding writes and initial boot policy.
 import { beforeAll, afterAll, expect, spyOn } from 'bun:test';
+import { sql } from 'drizzle-orm';
 import { objectStorageForFile } from '../test/objectStorage';
 objectStorageForFile();
 process.env.PT_SECRETS_ACTIVE_KID = 'TESTCREATE';
@@ -22,7 +23,7 @@ const app = new Hono<{ Variables: { auth: any } }>();
 app.use('*', async (c, next) => { c.set('auth', { role: 'org', orgId: org, orgRole: 'owner', userId: null, apiKeyId: 'secret-create-test', scopes: ['*'] }); await next(); });
 app.route('/v1/sandboxes', sandboxesRoute);
 app.onError((e, c) => c.json({ error: String(e) }, 500));
-const create = (attached: string[] = [secret]) => app.request('/v1/sandboxes', { method: 'POST', headers: { 'content-type': 'application/json', 'idempotency-key': `secret-create-${process.pid}-${++seq}` },
+const create = (attached: string[] = [secret], query = '') => app.request(`/v1/sandboxes${query}`, { method: 'POST', headers: { 'content-type': 'application/json', 'idempotency-key': `secret-create-${process.pid}-${++seq}` },
   body: JSON.stringify({ template: tpl, name: `secret-create-${process.pid}-${seq}`, cpu: 1, ram_mb: 512, disk_gb: 2, wait: false, secrets: attached }) });
 async function counts() {
   const [r] = await pg`SELECT cpu_allocated,
@@ -244,4 +245,47 @@ dbTest('local locked binding reply does not gate terminal enqueue, but CREATE dr
   const id = (await r.json() as any).id;
   const [{ n }] = await pg`SELECT count(*)::int AS n FROM sandbox_secret_bindings WHERE sandbox_id = ${id}`;
   expect(n).toBe(2);
+});
+
+
+dbTest('secret projections run after COMMIT and failed replies fall back without duplicate creation', async () => {
+  const original = command.enqueueSpawnAndCommit;
+  let registered = 0;
+  const enqueue = spyOn(command, 'enqueueSpawnAndCommit').mockImplementation(async (args, tx, dispatch) => {
+    const register = tx.setCommitTail.bind(tx);
+    tx.setCommitTail = (token, queries) => {
+      registered = queries.length;
+      // Prove these are outside the write transaction: a query failure there
+      // would roll back the command and bindings, not permit fallback readback.
+      return register(token, [queries[0]!, sql`SELECT 1/0`, ...queries.slice(2)]);
+    };
+    return original(args, tx, dispatch);
+  });
+  try {
+    const r = await create([secret, secondSecret]);
+    expect(r.status, await r.clone().text()).toBe(201);
+    const body: any = await r.json();
+    expect(registered).toBe(3); // audit, fresh state, committed binding/secret join
+    expect(body.secrets.secrets).toHaveLength(2);
+    expect(JSON.stringify(body.secrets)).not.toContain('pt_secret_');
+    expect(await pg`SELECT id FROM host_commands WHERE sandbox_id = ${body.id}`).toHaveLength(1);
+    expect(await pg`SELECT id FROM sandbox_secret_bindings WHERE sandbox_id = ${body.id}`).toHaveLength(2);
+    expect(await pg`SELECT id FROM audit_events WHERE resource_id = ${body.id} AND action = 'sandbox.create'`).toHaveLength(1);
+  } finally { enqueue.mockRestore(); }
+});
+
+dbTest('wait query keeps the live secret read after waiting rather than the immediate commit tail', async () => {
+  const original = command.enqueueSpawnAndCommit;
+  let registered = 0;
+  const enqueue = spyOn(command, 'enqueueSpawnAndCommit').mockImplementation(async (args, tx, dispatch) => {
+    const register = tx.setCommitTail.bind(tx);
+    tx.setCommitTail = (token, queries) => { registered = queries.length; return register(token, queries); };
+    return original(args, tx, dispatch);
+  });
+  try {
+    const r = await create([secret], '?wait_for_state=provisioning');
+    expect(r.status, await r.clone().text()).toBe(201);
+    expect(registered).toBe(1);
+    expect((await r.json() as any).secrets.secrets).toHaveLength(1);
+  } finally { enqueue.mockRestore(); }
 });

@@ -124,6 +124,9 @@ let bindingInsertSizes: number[] = [];
 let sandboxReadGate: Promise<void> | null = null;
 let parentInsertGate: Promise<void> | null = null;
 let onParentInsert: (() => void) | null = null;
+let beforeCommitTail: (() => void) | null = null;
+let failSecretTail = false;
+let secretTailReads = 0;
 let execQueue: any[][] = [];
 const enqueued: Array<{ hostId: string; sandboxId?: string | null; op: string; payload: any }> = [];
 let applyFails = false;
@@ -308,7 +311,17 @@ mock.module('../hostCommandPolicy', () => ({
   enqueueHostCommand: async (a: any) => { if (a.op === 'sandbox.create') selectsAtCreateEnqueue = [...selectedTables]; enqueued.push(a); return `cmd_${enqueued.length}`; },
   // This fake transaction snapshots the store; real INSERT+COMMIT atomicity
   // is covered against Postgres by sandboxes.delete-commit.int.test.ts.
-  enqueueSpawnAndCommit: async (a: any, _tx: any, dispatched: () => void) => { selectsAtCreateEnqueue = [...selectedTables]; dispatched(); enqueued.push(a); return `cmd_${enqueued.length}`; },
+  enqueueSpawnAndCommit: async (a: any, tx: any, dispatched: () => void) => {
+    selectsAtCreateEnqueue = [...selectedTables];
+    // Model post-COMMIT reply mapping, not execution of the transaction inputs.
+    tx.setCommitTail = (_token: string, queries: any[]) => {
+      beforeCommitTail?.();
+      secretTailReads = Math.max(0, queries.length - 1);
+      return Promise.allSettled(queries.map((q, i) => i > 0 && failSecretTail
+        ? Promise.reject(new Error('postcommit projection lost')) : Promise.resolve(q)));
+    };
+    dispatched(); enqueued.push(a); return `cmd_${enqueued.length}`;
+  },
   enqueueDeleteWithTombstone: async (a: any, tx: any, tombstone: any) => {
     // This collaborator fake models the optional late-admission result too.
     // Production sends admission, tombstone and command as ordered statements;
@@ -423,6 +436,7 @@ function reset() {
   for (const k of Object.keys(store)) store[k] = [];
   selectedTables = []; selectsAtCreateEnqueue = []; bindingInsertSizes = []; sandboxReadGate = null; parentInsertGate = null; onParentInsert = null;
   enqueued.length = 0; audits.length = 0; applyFails = false;
+  beforeCommitTail = null; failSecretTail = false; secretTailReads = 0;
   failNextApplies = 0; beforeFailedApplyReturn = null;
   beforeNextTx = null;
   // The raw execute()s the create path runs, in order. Advisory locks are
@@ -1256,4 +1270,38 @@ test('CREATE locks existing secrets while parent INSERT reply is pending', async
   const response = await creating;
   expect(response.status, await response.clone().text()).toBe(201);
   expect(bindingInsertSizes).toEqual([1]);
+});
+
+
+test('nonwaiting CREATE projects committed state beside audit, not transaction inputs', async () => {
+  as(OWNER);
+  beforeCommitTail = () => {
+    const created = store.sandboxes.find(s => s.id !== 'sbx_A')!;
+    created.state = 'running'; created.secretsLeasedEpoch = created.secretsEpoch;
+    store.org_secrets[0].allow = ['after-commit.example.com'];
+  };
+  const r = await create({ secrets: ['stripe'] });
+  expect(r.status).toBe(201);
+  const view: any = (await jsonOf(r)).secrets;
+  expect(view.state).toBe('armed');
+  expect(view.secrets[0].hosts).toEqual(['after-commit.example.com']);
+  expect(secretTailReads).toBe(GLOBAL_DB_IS_SEPARATE ? 0 : 2);
+  expect(JSON.stringify(view)).not.toContain('pt_secret_');
+});
+
+test('failed secret tail projection rereads committed state without failing CREATE', async () => {
+  as(OWNER); failSecretTail = true;
+  const r = await create({ secrets: ['stripe'] });
+  expect(r.status).toBe(201);
+  expect((await jsonOf(r)).secrets.secrets).toHaveLength(1);
+  expect(createCmd()).toBeDefined();
+});
+
+
+test('explicit wait query does not use the immediate postcommit secret projection', async () => {
+  as(OWNER);
+  const r = await req('POST', '/?wait_for_state=provisioning', { template: 'pt-base', secrets: ['stripe'] });
+  expect(r.status).toBe(201);
+  expect(secretTailReads).toBe(0);
+  expect((await jsonOf(r)).secrets.secrets).toHaveLength(1);
 });
