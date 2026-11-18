@@ -2,8 +2,8 @@
   "schema": "platinum.feature-evidence/v1",
   "feature": "browsers-survive",
   "pr": 3569,
-  "commit": "ccb5aad5d0d0dd8445cf8e03cf6e3689758bfd67",
-  "claim": "A browser whose server is killed is serving again in 2.3 s instead of never; a dead Chromium reads unresponsive, and create takes ram_mb 2048, 4096 or 8192.",
+  "commit": "5e5400ec54a05c4d8c2505e4197e6c30a46a4a35",
+  "claim": "A browser whose server is killed is serving again in 2.7 s instead of never; a dead Chromium reads unresponsive, and create takes ram_mb 2048, 4096 or 8192.",
   "metrics": [
     {
       "name": "Steel server processes running 60 s after kill -9 of the server",
@@ -15,12 +15,28 @@
       "source": "podman run of the pinned Steel image on allen-metal with /sbin/pt-app written as the template build writes it: the old entrypoint, then this commit's; kill -9 of the node ./api/build/index.js process, then ps and a fetch of 127.0.0.1:3000/v1/health (before: no server, port 3000 closed after 60 s)."
     },
     {
-      "name": "kill -9 of the Steel server to a new server with Chromium answering on 9222",
+      "name": "kill -9 of the Steel server in a micro-VM guest to GET running and cdp-url 200 again",
       "unit": "ms",
-      "after": 2276,
+      "after": 2660,
       "n": 1,
       "where": "bench",
-      "source": "Same container with this commit's entrypoint: time from kill -9 until a new server pid exists and http://127.0.0.1:9222/json/version answers."
+      "source": "Scratch control plane on this branch driving allen-metal: browser from the template built by this recipe, kill -9 of node ./api/build/index.js over /v1/sandboxes/:id/exec, then GET /v1/browsers/:id and POST cdp-url every 0.25 s (unresponsive and 503 browser_not_ready with Retry-After seen at 1.57 s)."
+    },
+    {
+      "name": "kill -9 of the Steel server to the giga check seeing the browser back",
+      "unit": "ms",
+      "after": 3140,
+      "n": 1,
+      "where": "bench",
+      "source": "python3 verify/giga/giga.py run --target scratch --check browsers.survive, run 20261117T220813-5a8868 against the same scratch control plane (timing browser_server_back)."
+    },
+    {
+      "name": "MemTotal in the guest of a browser created with ram_mb 4096 and 8192",
+      "unit": "kB",
+      "after": 4010048,
+      "n": 1,
+      "where": "bench",
+      "source": "grep MemTotal /proc/meminfo over exec in the 4096 MB browser (8192 MB browser: 8132668 kB); sandbox rows cpu=2, ram_mb 4096/8192, billing size_class 2vcpu_4096mb_10gb / 2vcpu_8192mb_10gb."
     },
     {
       "name": "pt-app.log after 20 MB were appended to it",
@@ -46,29 +62,33 @@
       "command": "cd apps/api && bun test src/browsers/steel.test.ts",
       "result": "pass",
       "fails_without_change": false
+    },
+    {
+      "id": "verify/giga/checks_browsers.py::browsers.survive",
+      "kind": "giga",
+      "command": "python3 verify/giga/giga.py run --target scratch --check browsers.survive",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "On the base commit POST /v1/browsers accepts no ram_mb and the guest server does not come back after kill -9 (container run with the old entrypoint: no server after 60 s), so the check fails at its first assertions. With the change: 1 pass, guest_mem_mb 3916, unresponsive seen."
     }
   ],
   "eval": [
     {
       "kind": "bench",
-      "commit": "ccb5aad5d0d0dd8445cf8e03cf6e3689758bfd67",
+      "commit": "5e5400ec54a05c4d8c2505e4197e6c30a46a4a35",
       "result": "pass",
-      "detail": "The pinned Steel image under this commit's entrypoint in podman on a dev host: kill -9 of the server is followed by a new server and CDP in 2.3 s with the orphaned Chromium killed; kill -9 of Chromium alone is relaunched by Steel in about 1 s; Chromium runs with --autoplay-policy=no-user-gesture-required and the profile directory; the log is rotated past 16 MiB.",
-      "source": "podman run on allen-metal, 2026-11-17 21:00-21:11 UTC, as described in metrics[0..2]"
+      "detail": "Scratch control plane on this branch with allen-metal polling it: the new-recipe template builds and its /sbin/pt-app carries the supervisor intact; a browser answers Browser.getVersion over its CDP URL; after kill -9 of the server it is back in 2.7 s; a create with an older recipe's template ready used it while the current one built, then the next create used the new one; 4096 and 8192 MB guests see 3.9 and 7.9 GiB; pt-app.log past 16 MiB is rotated in the guest; giga browsers.survive passes.",
+      "source": "allen-metal, 2026-11-17 21:52-22:10 UTC, scratch database pt_brw_rig_1794952197 (dropped)"
     }
   ],
   "not_measured": [
     {
-      "what": "verify/giga/checks_browsers.py::browsers.survive against a live API",
-      "why": "It needs a stack running this commit with browsers on and a host; none was available to this change, so the check was not run and is not listed as a passing test."
+      "what": "recovery of a 2048 MB browser under real memory pressure",
+      "why": "Two runs of 13-14 heavy tabs: the guest memory guard kept pausing and stopping one Chromium child that had become a zombie, never what held memory; the browser stayed unresponsive over five minutes until Chromium was killed by hand. The guard is not changed here."
     },
     {
-      "what": "the supervisor inside a micro-VM under the guest memory guard",
-      "why": "Verified in a container of the same image, not in a sandbox booted from a template built by this commit, so pt-init and pt-guard were not in the loop."
-    },
-    {
-      "what": "guest memory of a 4096 MB browser",
-      "why": "The size reaches the sandbox create unchanged (integration test); a real guest of that size was not booted."
+      "what": "the dynamic test on the load lane",
+      "why": "The lane has browsers off and no browser template, so the check would skip there; it ran against a scratch control plane with a real host instead."
     }
   ],
   "rollback": "Revert the PR. Browsers made from the new template keep running on it; new creates go back to the template named by the old recipe if it is still there, else an operator rebuilds it with POST /v1/browsers/template. No schema change."
