@@ -72,7 +72,8 @@ test('POST /v1/sandboxes/{id}/network and the create network field publish what 
   const network = src('api/network.ts');
   const policy = zodKeys(network, '  network: z.object({', '    ').filter(snake);
   expect(policy).toContain('allow_out');
-  const top = zodKeys(network, 'export const NetworkInputZ = z.object({').filter(snake);
+  // No `export` in the marker: #3395 un-exported NetworkInputZ, and the keys are what matter, not the visibility.
+  const top = zodKeys(network, 'const NetworkInputZ = z.object({').filter(snake);
   expect(top).toEqual(['allow_internet_access', 'network']);
 
   const update = published('POST /v1/sandboxes/{id}/network').fields;
