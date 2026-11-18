@@ -121,6 +121,7 @@ const DEFAULTS: Record<string, Row> = {
 let selectedTables: string[] = [];
 let selectsAtCreateEnqueue: string[] = [];
 let bindingInsertSizes: number[] = [];
+let sandboxReadGate: Promise<void> | null = null;
 let execQueue: any[][] = [];
 const enqueued: Array<{ hostId: string; sandboxId?: string | null; op: string; payload: any }> = [];
 let applyFails = false;
@@ -138,6 +139,7 @@ function makeHandle() {
     const run = async () => {
       const name = getTableName(st.table);
       selectedTables.push(name);
+      if (name === 'sandboxes' && sandboxReadGate) await sandboxReadGate;
       let rows = (store[name] ?? []).filter((r) => evalWhere(st.where, r));
       if (st.limit !== Infinity) rows = rows.slice(0, st.limit);
       if (!st.proj) return rows.map((r) => ({ ...r }));
@@ -354,6 +356,7 @@ mock.module('../audit', () => ({
 }));
 
 const { sandboxesRoute } = await import('./sandboxes');
+const { sandboxSecretsState } = await import('./sandboxSecrets');
 
 // ---------------------------------------------------------------------------
 // App + fixtures
@@ -398,7 +401,7 @@ const SEC = (over: Row = {}) => ({
 
 function reset() {
   for (const k of Object.keys(store)) store[k] = [];
-  selectedTables = []; selectsAtCreateEnqueue = []; bindingInsertSizes = [];
+  selectedTables = []; selectsAtCreateEnqueue = []; bindingInsertSizes = []; sandboxReadGate = null;
   enqueued.length = 0; audits.length = 0; applyFails = false;
   failNextApplies = 0; beforeFailedApplyReturn = null;
   beforeNextTx = null;
@@ -1171,4 +1174,27 @@ test('an unbound sandbox on an incapable host is untouched (PUT [] still works)'
   // No specs → nothing to strand → the gate must not fire.
   const r = await req('PUT', '/sbx_A/secrets', { secrets: [] });
   expect(r.status).toBe(200);
+});
+
+test('create response reads persisted credentials while fresh sandbox state is in flight', async () => {
+  as(OWNER);
+  await req('PUT', '/sbx_A/secrets', { secrets: ['stripe'] });
+  selectedTables = [];
+  let release!: () => void;
+  sandboxReadGate = new Promise<void>(resolve => { release = resolve; });
+  const reading = sandboxSecretsState('sbx_A');
+  try {
+    // Wait one event-loop turn, not a timer race: the sandbox SELECT cannot
+    // resolve until release(), but independent readback must have started.
+    await new Promise<void>(resolve => setImmediate(resolve));
+    expect(selectedTables).toContain('sandboxes');
+    expect(selectedTables).toContain('sandbox_secret_bindings');
+    expect(selectedTables).toContain('org_secrets');
+    // The in-flight read still supplies fresh state, not cached create inputs.
+    sbxA().state = 'running'; sbxA().secretsLeasedEpoch = sbxA().secretsEpoch;
+  } finally { release(); sandboxReadGate = null; }
+  const view: any = await reading;
+  expect(view.state).toBe('armed');
+  expect(view.secrets).toHaveLength(1);
+  expect(JSON.stringify(view)).not.toContain('pt_secret_');
 });

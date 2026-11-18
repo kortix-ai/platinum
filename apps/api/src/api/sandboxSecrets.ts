@@ -914,11 +914,14 @@ export const sandboxSecretsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
 export async function sandboxSecretsState(
   sandboxId: string, row?: any,
 ): Promise<Record<string, unknown>> {
-  const [fresh] = await db.select({
-    state: sandboxes.state, secretsEpoch: sandboxes.secretsEpoch,
-    secretsLeasedEpoch: sandboxes.secretsLeasedEpoch, metadata: sandboxes.metadata,
-  }).from(sandboxes).where(eq(sandboxes.id, sandboxId)).limit(1);
-  const [{ bindings, secrets }, derived] = await Promise.all([
+  // All branches read committed rows; none depends on the sandbox SELECT's
+  // answer. Start them together so CREATE's response does not serialize a
+  // state/epoch round trip ahead of the live credential readback.
+  const [[fresh], { bindings, secrets }, derived] = await Promise.all([
+    db.select({
+      state: sandboxes.state, secretsEpoch: sandboxes.secretsEpoch,
+      secretsLeasedEpoch: sandboxes.secretsLeasedEpoch, metadata: sandboxes.metadata,
+    }).from(sandboxes).where(eq(sandboxes.id, sandboxId)).limit(1),
     liveSet(db, sandboxId),
     derivedForSandbox(db, sandboxId),
   ]);
