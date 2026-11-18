@@ -49,7 +49,7 @@ export const GATE_MAX_AGE_MS = 10 * 60_000;
  * module keeps the property that made it exist: it imports nothing, and a route
  * suite that mock.module's ./spendLimits cannot break by loading it.
  */
-export type StaleGatePolicy = 'open' | 'last_known';
+type StaleGatePolicy = 'open' | 'last_known';
 
 let stalePolicy: StaleGatePolicy = 'open';
 

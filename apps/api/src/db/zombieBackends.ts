@@ -62,14 +62,14 @@ import { sql } from 'drizzle-orm';
 import { cfgBool, K } from '../config';
 
 /** Mid-statement, waiting for the client: legitimately milliseconds. */
-export const ZOMBIE_CLIENT_READ_S = 60;
+const ZOMBIE_CLIENT_READ_S = 60;
 /** Idle inside an open transaction: a request's statements are capped at 30 s. */
-export const ZOMBIE_IDLE_IN_TX_S = 120;
+const ZOMBIE_IDLE_IN_TX_S = 120;
 /** Idle outside a transaction: 10x the pools' idle_timeout (30 s), past which the client has lost it. */
-export const ZOMBIE_IDLE_S = 300;
-export const ZOMBIE_REAP_EVERY_MS = 30_000;
+const ZOMBIE_IDLE_S = 300;
+const ZOMBIE_REAP_EVERY_MS = 30_000;
 
-export type ZombieBackend = { pid: number; app: string; state: string; wait_event: string | null; age_s: number; connection_s: number | null; wrote: boolean; query: string; terminated: boolean };
+type ZombieBackend = { pid: number; app: string; state: string; wait_event: string | null; age_s: number; connection_s: number | null; wrote: boolean; query: string; terminated: boolean };
 
 type Executor = { execute: (q: ReturnType<typeof sql>) => Promise<unknown> };
 

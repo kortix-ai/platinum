@@ -38,7 +38,7 @@ import {
 } from './config';
 import { applyCreditAdjustment, type CreditExecutor } from './credits';
 
-export type TierWindow = 'cumulative' | 'rolling30d';
+type TierWindow = 'cumulative' | 'rolling30d';
 export interface Rung {
   tier: string;
   rank: number;
@@ -274,8 +274,8 @@ async function recordGrant(orgId: string, fromTier: string | null, toTier: strin
 
 // ── the evaluator (every decision made UNDER a per-org lock) ────────────────
 
-export type EvalStatus = 'changed' | 'unchanged' | 'skipped' | 'failed';
-export interface EvalResult { status: EvalStatus; reason?: string; tier?: string }
+type EvalStatus = 'changed' | 'unchanged' | 'skipped' | 'failed';
+interface EvalResult { status: EvalStatus; reason?: string; tier?: string }
 
 // Reconcile ONE org's TIER to what it currently qualifies for. Milestones are NOT
 // granted here (they're event-driven; see grantEmail/CardMilestone). The whole
@@ -427,7 +427,7 @@ export async function previewOrgTier(orgId: string): Promise<TierPreview> {
   }
 }
 
-export interface ReclaimResult {
+interface ReclaimResult {
   status: 'reclaimed' | 'nothing_to_reclaim' | 'skipped' | 'failed';
   fromTier?: string;
   toTier?: string;
@@ -555,7 +555,7 @@ export async function sweepTierUpgrades(): Promise<{ evaluated: number; upgraded
 
 // ── status for the dashboard / admin (works whether the flag is on or off) ──
 
-export interface TierStatus {
+interface TierStatus {
   enabled: boolean;
   managed: boolean;                 // false ⇒ manual/internal (no auto progression)
   currentTier: string;

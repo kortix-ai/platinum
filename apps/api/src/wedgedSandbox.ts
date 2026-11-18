@@ -19,7 +19,7 @@ export function hostReportsWedged(host: { metadata?: unknown } | null | undefine
   return Array.isArray(list) && list.includes(sandboxId);
 }
 
-export type WedgedStartFacts = {
+type WedgedStartFacts = {
   /** The source host lists this sandbox in metadata.wedgedSandboxes. */
   wedged: boolean;
   /** An S3 stop-snap exists for the box at all (snapRefsRootfsKey + snapRefsMemKey). */
@@ -33,7 +33,7 @@ export type WedgedStartFacts = {
   gpus: number;
 };
 
-export type WedgedStartDecision =
+type WedgedStartDecision =
   | { action: 'none' }
   /** Must leave the source: join the relocation block (same path as an IP conflict). */
   | { action: 'relocate' }

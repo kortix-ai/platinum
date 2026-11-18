@@ -63,6 +63,13 @@ func newTestMount(t testing.TB, size int64) *Mount {
 		t.Fatal(err)
 	}
 	m := d.newMount(mdir)
+	// A write to an RPO mount persists its epoch's first write from a goroutine
+	// (goPersistFirstWrite, counted in m.persists) that saves state into mdir.
+	// Registered after t.TempDir, so it runs before the dir is removed: one still
+	// saving failed TestUnsavedSinceIgnoresThawNoise with "TempDir RemoveAll
+	// cleanup: ... m: directory not empty" on two Dev deploy attempts in a row
+	// (2026-11-18, run 44228809174).
+	t.Cleanup(m.persists.Wait)
 	m.st = mountState{MountID: "vm_test", OrgID: "org", Generation: 1, NextEpoch: 2, DevID: -1, Epochs: []epochRec{{E: 1, State: epActive}}}
 	e, err := openEpoch(mdir, 1, size)
 	if err != nil {

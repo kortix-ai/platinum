@@ -148,6 +148,7 @@ curl -X POST "$PT_API_URL/v1/sandboxes?wait_for_state=running" \
 - **`subdir`** mounts one directory of the volume as the mount's root. It is created if missing.
 - **`read_only`** mounts the volume read-only. Writes inside the sandbox fail, and a pull still brings in new commits.
 - **`required`** (default `true`): `false` makes the mount optional. An optional mount never fails the create. See [Optional mounts](#optional-mounts).
+- **`exclusive`** (default `false`): `true` makes the sandbox the volume's only writer. See [Exclusive mounts](#exclusive-mounts).
 - A mount path is absolute, is not `/`, and does not sit under a system directory (`/bin`, `/boot`, `/dev`, `/etc`, `/lib`, `/lib64`, `/proc`, `/root`, `/run`, `/sbin`, `/sys`, `/usr`, `/var`). Mount paths on one sandbox must not overlap.
 - The same volume can be mounted by many sandboxes at once, and more than once in one sandbox.
 
@@ -168,7 +169,7 @@ const sbx = await client.sandboxes.create({
   volumes: { "/drives/company": drive.subdir("/Company").optional(), "/work": work },
 }, { waitForRunning: true });
 const company = (await sbx.volumes.list()).find((m) => m.mount_path === "/drives/company");
-// { state: "pending", required: false, code: "sub_path_deriving", retry_at: "...", ... }
+// { state: "mounted", required: false, code: null, ... }, or state "pending" with a code while held
 ```
 ```python
 sbx = client.sandboxes.create(
@@ -208,6 +209,16 @@ The create answers `201`. Each optional mount is in `volume_mounts` with its sta
 
 A request that is wrong on its face still fails with `400` or `403` whatever `required` says: a bad path, overlapping mounts, too many mounts. An exclusive mount is always required. `attach` takes `required: false` too: a mount it cannot prepare answers `202` with the mount held, and a detach of a held mount ends it.
 
+### Exclusive mounts
+
+`exclusive: true` gives a volume one writer: this sandbox. It is available when exclusive mounts are enabled for your organization, on a sandbox that boots from its template and on one with a `root_volume`. The mount is read/write and takes the whole volume (no `subdir`, `ref` or `share: "node"`), in the map form: `{"/workspace": {"volume": "work", "exclusive": true}}`.
+
+- **One writer.** While the sandbox exists, running or stopped, no other mount of the volume is allowed. A create or an attach answers `409 volume_in_use` with the holder's `sandbox_id`. Deleting the sandbox releases the volume: once its host has closed the mount and saved its last writes (seconds), or 10 minutes after the delete when that host is gone. Until then the refusal carries `holder_deleted: true` and `retry_after`. While the old host is still saving, a create waits up to 15 s, then answers `409 volume_flushing` with `retry_after`.
+- **Saves never merge.** Every save moves the volume's head forward from the head it was based on. A save from a session that is no longer the writer never changes the head. One from a deleted sandbox that its host sends late is kept as a separate commit for 30 days: restore, fork or tag it by its id to get it back. One from an old session of a sandbox that started again elsewhere is refused.
+- **A start waits for the last session.** A start or resume waits up to 15 s while the last session is still saving, then answers `409` with `retry_after`: `exclusive_volume_busy` or `exclusive_volume_flushing` (5 s), or `exclusive_volume_unsaved` (60 s) when the last writes are too large to save yet.
+- **A memory resume matches the volume.** A sandbox that boots from its template resumes its memory, which holds the volume as its stop saved it. So the volume cannot be restored while the sandbox exists (`409 volume_in_use`), and a start whose volume moved anyway answers `409 exclusive_volume_moved`: delete the sandbox and create a new one on the volume.
+- **No copies of the session.** A memory snapshot, a restore from a snapshot or a backup, a clone, a fork, a migrate and a move answer `409 exclusive_volume`. A sandbox with a `root_volume` forks instead with a copy of the volume.
+
 ## Attach and detach on a running sandbox
 
 `attach` mounts a volume into a running sandbox. It waits up to 30 seconds and returns the mount; a slower mount comes back with `state: "pending"`.
@@ -235,7 +246,7 @@ Detach commits first. Pass `commit: false` to discard uncommitted changes. It fa
 
 ## Commit and pull
 
-Each mount is a private working copy. Your writes stay inside that sandbox until they are **committed**, and other sandboxes' commits reach you when you **pull**.
+Each mount is a private working copy. Your writes stay inside that sandbox until they are **committed**. Other sandboxes' commits reach a mount of a `drive` volume (the default) on their own, and a mount of a `git` volume when you **pull**.
 
 Commits happen on their own:
 
@@ -275,7 +286,7 @@ sync                    # starts a commit within moments, without waiting for it
 
 ### Pull the latest commits
 
-A pull commits your pending changes, then switches the mount to the volume's latest version. A mount never changes under a running program on its own.
+A pull commits your pending changes, then switches the mount to the volume's latest version. A mount of a `git` volume never changes under a running program on its own. A mount of a `drive` volume gets each new commit written into it file by file, within seconds.
 
 ```ts
 const p = await sbx.volumes.get("/data").pull();
@@ -332,7 +343,7 @@ The change applies from each mount's next start. Until then a running mount keep
 Commits from different mounts merge file by file. The last commit to land wins each file it changed, as a whole file. Nothing is mixed inside a file.
 
 - Files you did not touch are kept, whoever changed them.
-- If you change a file another commit also changed, your version wins. The commit result lists that path in `overwritten` with the reason `newer_remote_replaced`.
+- If you change a file another commit also changed, your version wins. The commit result lists that path in `overwritten` with the reason `newer_remote_replaced`. A `drive` volume keeps the version yours replaced beside it as a conflict copy (`f (conflict 2026-11-16 1834).txt`) and lists that copy with the reason `conflict_copy` instead.
 - If you change a file another commit deleted, your file comes back (`resurrected`).
 - If you delete a file another commit changed, their version stays. The result lists it in `skipped`.
 - Deleting a directory keeps any files another commit added inside it (`skipped` with `dir_kept_unseen_children`).
@@ -341,12 +352,12 @@ Every replaced version stays in history, so an overwritten file can be read back
 
 ## Work with files without a sandbox
 
-`vol.files` reads and writes a volume directly. Each write, copy, move, or remove is one commit, and running mounts see it after their next pull.
+`vol.files` reads and writes a volume directly. Each write, copy, move, or remove is one commit. Running mounts of a `drive` volume see it within seconds, and mounts of a `git` volume after their next pull.
 
 ```ts
 await vol.files.write("/config.json", JSON.stringify({ debug: true }));
 const text = await vol.files.readText("/config.json");
-const head = await vol.files.readBytes("/logs/app.log", { range: { offset: 0, length: 4096 } });
+const head = await vol.files.readBytes("/config.json", { range: { offset: 0, length: 4096 } });
 const entries = await vol.files.list("/", { recursive: true });
 const st = await vol.files.stat("/config.json");
 
@@ -357,7 +368,7 @@ await vol.files.remove("/archive", { recursive: true });
 ```python
 vol.files.write("/config.json", '{"debug": true}')
 text = vol.files.read_text("/config.json")
-head = vol.files.read("/logs/app.log", offset=0, length=4096)
+head = vol.files.read("/config.json", offset=0, length=4096)
 entries = vol.files.list("/", recursive=True)
 st = vol.files.stat("/config.json")
 
@@ -442,7 +453,7 @@ curl -X POST "$PT_API_URL/v1/volumes/data/fork" -H "Authorization: Bearer $PT_TO
   -H "Content-Type: application/json" -d '{"name": "data-experiment", "at": "before-migration"}'
 ```
 
-- **`restore`** adds a new commit whose contents match the one you name. The replaced version stays in history. Running mounts see it after their next pull.
+- **`restore`** adds a new commit whose contents match the one you name. The replaced version stays in history. Running mounts of a `drive` volume see it within seconds, and mounts of a `git` volume after their next pull.
 - **`fork`** creates a new, independent volume from any commit. It is instant, whatever the volume's size. A fork of a volume made under a smaller per-volume limit gets your organization's current limit; its filesystem takes the extra space the next time it is mounted writable.
 - A **`fork` at `head`** of a sandbox's root disk (or work volume) right after the sandbox stopped waits up to 15 seconds for the stop's last save to land, so the copy has every write. While those writes are still being saved it answers `409 root_volume_flushing` (or `root_volume_busy` while the stop is still closing the disk) with `retry_after`; a fork at a named commit or tag never waits.
 - **`tag`** points a name at a commit (head by default) and moves an existing tag. `untag` removes one. A tagged commit is kept until you remove the tag.
@@ -477,7 +488,9 @@ curl "$PT_API_URL/v1/volumes/data/health" -H "Authorization: Bearer $PT_TOKEN"
 | `merge_queue_stalled` | stuck | Commits wait to merge and nothing is merging them. |
 | `mount_stuck_pending` / `mount_stuck_pulling` / `mount_stuck_unmounting` | stuck | A mount, pull, or detach has not finished. |
 | `mount_unflushed` / `merge_job_parked` | degraded | Committed changes are not on the head yet. |
+| `ext4_files_api_refused` | degraded | A sandbox turned on an ext4 feature the host cannot handle (`inline_data`, `encrypt` or `casefold`, with `tune2fs` or `mke2fs`). Its blocks are still saved, but drive merges and files-API writes answer `ext4_feature_unsupported`; with `inline_data`, small files from that sandbox are not shared and other sandboxes may keep an older copy; with `encrypt` or `casefold`, names and case-only renames inside such folders are not handled and files there can be wrong or missing on other sandboxes. Copy the data to a new volume (or turn `casefold` off with `tune2fs -O ^casefold` once no folder uses it). |
 | `mount_stale` | notice | A writable mount is behind the head. Pull it. |
+| `ext4_fast_commit_on` | notice | A sandbox turned on ext4 `fast_commit`. Turn it off: unmount the filesystem in the sandbox and run `tune2fs -O ^fast_commit` on it. |
 
 The key needs `volumes:read`.
 
@@ -503,7 +516,7 @@ Volumes fit data that should outlive a sandbox and be shared by several:
 
 They are not a live shared folder:
 
-- Two running sandboxes do not see each other's writes until one commits and the other pulls.
+- Two running sandboxes do not see each other's writes until one commits and, for a `git` volume, the other pulls.
 - There are no locks across sandboxes. Coordinate writers yourself, or give each writer its own files or `subdir`.
 
 ## Limits
@@ -542,6 +555,7 @@ Volume errors carry one of these `code` values. The SDKs raise a matching class 
 | `not_a_file` | 409 | You read a directory or a symlink as a file. | Read a regular file. |
 | `not_a_directory` | 409 | A parent in the path, or a `subdir`, is a file. | Fix the path. |
 | `directory_not_empty` | 409 | You removed a non-empty directory without `recursive`. | Pass `recursive: true`. |
+| `ext4_feature_unsupported` | 409 | The volume's filesystem has an ext4 feature a sandbox turned on that the host cannot handle: a read of a file kept inside its inode (`inline_data`) or encrypted (`encrypt`), a files-API write or upload, or a drive merge, on a volume with `inline_data`, `encrypt` or `casefold`. The message names the feature and the path. Commits of the volume are still saved. | Read and write those files inside a sandbox, or copy the data to a new volume. |
 | `sub_path_too_large` | 422 | A file-API write would take a folder that sandboxes mount past `sub_path_max_bytes` (`path`, `max`, `used`, `requested`). The mount itself is never refused for its folder's size. | Write elsewhere, or remove files from that folder first. |
 | `commit_failed` | 503 | The commit or pull did not finish. Your changes are kept, and a retry is always safe. | Retry. The SDKs already retry a few times. |
 | `template_lacks_volume_support` | 409 | The sandbox's template was built before volumes existed. | Build a new template from any image (see [Mount volumes](#mount-volumes-when-you-create-a-sandbox)) and create the sandbox from it. |

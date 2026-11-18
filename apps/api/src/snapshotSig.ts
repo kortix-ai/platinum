@@ -23,7 +23,7 @@
 
 import { createHash, sign as nodeSign, verify as nodeVerify, generateKeyPairSync, KeyObject, createPrivateKey, createPublicKey } from 'node:crypto';
 
-export type SignatureEnvelope = {
+type SignatureEnvelope = {
   alg: 'ed25519';
   kid: string;
   sig: string;        // base64url
@@ -36,7 +36,7 @@ export type SignatureEnvelope = {
   manifest_hash: string;
 };
 
-export type ManifestPayload = {
+type ManifestPayload = {
   v: 1;
   sandbox_id: string;
   snapshot_id: string;

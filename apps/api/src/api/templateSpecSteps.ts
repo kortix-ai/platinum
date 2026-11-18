@@ -73,7 +73,7 @@ const runCmd = z.string().min(1).refine(
   'a single-line cmd starting with "--" would be read as RUN flags (--mount, --network); start it with the command',
 );
 const packages = z.array(oneLine(z.string().min(1))).min(1);
-export const specStep = z.discriminatedUnion('op', [
+const specStep = z.discriminatedUnion('op', [
   z.object({ op: z.literal('env'), key: oneLine(z.string().min(1)), value: z.string() }),
   z.object({ op: z.literal('workdir'), path: oneLine(z.string().min(1)) }),
   z.object({ op: z.literal('user'), user: oneLine(z.string().min(1)) }),
@@ -84,9 +84,9 @@ export const specStep = z.discriminatedUnion('op', [
   z.object({ op: z.literal('kernel_modules'), profile: z.literal('container') }),
   z.object({ op: z.literal('copy'), content_b64: z.string().min(1).base64(), dst: oneLine(z.string().min(1)), mode: oneLine(z.string()).optional() }),
 ]);
-export type SpecStep = z.infer<typeof specStep>;
+type SpecStep = z.infer<typeof specStep>;
 
-export const SPEC_STEP_OPS = specStep.options.map((o) => o.shape.op.value);
+const SPEC_STEP_OPS = specStep.options.map((o) => o.shape.op.value);
 
 // A step written as {"apt": {"packages": [...]}} names its op as the only key.
 // Say how to write it instead of only that `op` is missing.

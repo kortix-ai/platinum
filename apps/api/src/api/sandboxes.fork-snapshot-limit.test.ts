@@ -79,7 +79,8 @@ mock.module('../scheduler', () => ({ ...actualSched, reserveCapacity: async () =
 const actualGate = await import('../billingGate');
 mock.module('../billingGate', () => ({ ...actualGate, creditGateBlockReason: async () => null }));
 const actualRoot = await import('../vol/rootVolume');
-mock.module('../vol/rootVolume', () => ({ ...actualRoot, isRootSandbox: async () => false }));
+// No exclusive mount either: the fake DB answers every select with the sandbox row.
+mock.module('../vol/rootVolume', () => ({ ...actualRoot, isRootSandbox: async () => false, liveExclusiveMount: async () => null }));
 const actualAudit = await import('../audit');
 mock.module('../audit', () => ({ ...actualAudit, audit: async () => {} }));
 

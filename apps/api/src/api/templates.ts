@@ -19,7 +19,8 @@ import type { AuthCtx } from '../auth';
 import { err } from '../apiError';
 import { cellRuntimeEnabled, orgLimits, orgSpecLimits, orgTemplateSizeCapMb, cfgBool, K } from '../config';
 import { rateCheck, rateRefund } from '../rateLimit';
-import { cellTemplateAllowlist } from '../cellStorage';
+import { cellTemplateAllowlist, cellTemplateRefusal } from '../cellStorage';
+import { workerAccessAllowed, workerScopeRefusal } from '../scopes';
 import { GUEST_CONTRACT, contractedSpecHash, previousSpecHashes } from '../guestContract';
 import { enqueueHostCommand } from '../hostCommandPolicy';
 import { BUILD_PRODUCING_OPS_SQL, BUILD_GATED_OPS_SQL, HOST_BUILD_SLOTS_SQL } from '../buildOps';
@@ -85,7 +86,7 @@ const FLOATING_TAGS = new Set(['latest', 'lts', 'stable', 'main', 'master', 'edg
 // one org deleting a template every minute or two (prod 2026-10-14) put the
 // whole fleet's live-set request on the database at once, every time, until
 // those requests hit the statement timeout together.
-export const TEMPLATE_DELETE_GC_COOLDOWN_MIN = 30;
+const TEMPLATE_DELETE_GC_COOLDOWN_MIN = 30;
 
 // Fully-qualify a Docker image ref to its registry, Docker-CLI style. podman on
 // our hosts has no unqualified-search-registries fallback, so a bare `oven/bun`
@@ -523,7 +524,7 @@ const CreateBody = z.object({
 // Shape callers pass when they want a template materialized from a spec.
 // Mirror of /from-spec body, plus an internal `name` override (auto-derived
 // from the spec hash for inline-image flows so identical specs dedupe).
-export interface ImageSpec {
+interface ImageSpec {
   base_image: string;
   steps?: unknown[];
   entrypoint?: string | null;
@@ -618,7 +619,7 @@ export async function resolveImageSpecToTemplate(
 
   if (existing) {
     if (existing.state === 'building') {
-      const ok = await waitForTemplateReady(existing.id, waitMs);
+      const ok = await waitForTemplateReady(existing.id, waitMs, auth);
       if (ok) return { templateId: existing.id, built: true, hash };
       throw new Error(`Template ${existing.id} did not reach ready within ${waitMs}ms`);
     }
@@ -651,7 +652,7 @@ async function buildInlineTemplate(
   const orgScope = auth.orgId;
   const waitFor = async (id: string) => {
     if (waitMs === 0) return { templateId: id, built: true, hash };
-    const ok = await waitForTemplateReady(id, waitMs);
+    const ok = await waitForTemplateReady(id, waitMs, auth);
     if (ok) return { templateId: id, built: true, hash };
     throw new Error(`Template ${id} did not reach ready within ${waitMs}ms`);
   };
@@ -740,15 +741,52 @@ async function buildInlineTemplate(
   return waitFor(tplId);
 }
 
-/** Local-DB poll until template reaches `ready` or `failed`. 500ms tick is
- *  fine here — builds take 30s+ so polling cost is negligible. */
-async function waitForTemplateReady(tplId: string, timeoutMs: number): Promise<boolean> {
+/** A failed build's error carries at most this much of the end of its log, so
+ *  the create's answer stays small however much the build printed. */
+export const INLINE_BUILD_LOG_TAIL_CHARS = 4000;
+
+/**
+ * The build a create waited for ended `failed`: the image did not build, and
+ * its log says why. A wait that ran out is not this; it stays a plain Error.
+ * buildLogs is the log's tail, or null when the caller does not own the
+ * template (build logs go only to the owning org, see ownsTemplate).
+ * hostLost: the reconciler failed it because its build host or build command
+ * was lost (RECONCILE_LOST_BUILD), so the image itself may be fine.
+ */
+export class InlineBuildFailedError extends Error {
+  constructor(readonly templateId: string, readonly buildLogs: string | null, readonly hostLost = false) {
+    super(`Template ${templateId} build failed`);
+    this.name = 'InlineBuildFailedError';
+  }
+}
+
+/** The reconciler's terminal lines for a build that lost its host or its
+ *  command, or that its host never started (reconciler.ts appends them at the
+ *  end of build_logs): our failure, not the image's. A build that went silent
+ *  while its host stayed up ("[reconcile] build produced no output ...") is not
+ *  one of these: a RUN that hangs does that. templates.reconcile-lost-build.test.ts
+ *  holds this to the reconciler's wording. */
+export const RECONCILE_LOST_BUILD = /\n\[reconcile(\] build (host|wedged) |: build delivered but no heartbeat )/;
+
+/** Local-DB poll until template reaches `ready` (true) or `failed` (throws
+ *  InlineBuildFailedError). false = the row is gone or the wait ran out. 500ms
+ *  tick is fine here — builds take 30s+ so polling cost is negligible. */
+async function waitForTemplateReady(tplId: string, timeoutMs: number, auth: AuthCtx): Promise<boolean> {
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
     const [row] = await db.select({ state: templates.state }).from(templates).where(eq(templates.id, tplId)).limit(1);
     if (!row) return false;
     if (row.state === 'ready') return true;
-    if (row.state === 'failed') return false;
+    if (row.state === 'failed') {
+      // Only the tail crosses the wire: a build log runs to tens of KiB.
+      const [failed] = await db.select({
+        orgId: templates.orgId,
+        tail: sqlExpr<string | null>`right(${templates.buildLogs}, ${INLINE_BUILD_LOG_TAIL_CHARS})`,
+      }).from(templates).where(eq(templates.id, tplId)).limit(1);
+      const tail = failed?.tail ?? '';
+      throw new InlineBuildFailedError(tplId, failed && ownsTemplate(auth, failed) ? tail : null,
+        RECONCILE_LOST_BUILD.test(tail));
+    }
     await Bun.sleep(500);
   }
   return false;
@@ -787,8 +825,19 @@ const ownsTemplate = (auth: AuthCtx, tpl: { orgId: string | null }) =>
 // originate outside an explicit admin action, and an admin's ordinary template
 // is never global by accident. EVERY insert into `templates` MUST take its
 // org_id from here — enforced structurally by templates.global-scope-guard.test.ts.
-export function resolveTemplateScope(c: any, auth: AuthCtx, wantGlobal?: boolean):
+/** Is `name` a cell runner's (pt-celld, or <org>__pt-celld): the template every cell of the org boots? */
+export function isCellRunnerName(name: string | null | undefined): boolean {
+  return !!(name ?? '').trim() && cellTemplateRefusal('cell', name) === null;
+}
+
+export function resolveTemplateScope(c: any, auth: AuthCtx, wantGlobal?: boolean, name?: string | null):
   { orgId: string | null } | { deny: Response } {
+  // A runner template is what every cell of the org boots, with its Worker's
+  // gateway identity: creating one is Worker access (scopes.ts
+  // workerAccessAllowed), on every route that creates a template.
+  if (isCellRunnerName(name) && !workerAccessAllowed(auth)) {
+    return { deny: c.json(workerScopeRefusal(auth, `a cell runner template ('${name}')`), 403) as unknown as Response };
+  }
   if (!wantGlobal) return { orgId: auth.orgId };
   if (auth.role !== 'admin')
     return { deny: err(c, 403, 'global_template_forbidden', 'only platform admins can create global templates') as unknown as Response };
@@ -829,13 +878,21 @@ export const templatesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       : sqlExpr`NOT (org_id IS NULL AND name IN (${sqlExpr.join(cellTemplateAllowlist().map((n) => sqlExpr`${n}`), sqlExpr`, `)}))`;
     const visible = sqlExpr`${scope} AND ${runners} AND state <> 'deprecated'`;
     const where = nameFilter ? sqlExpr`${visible} AND name = ${nameFilter}` : visible;
+    // A plain list (no limit, offset or paginated) is every template the org can see: it is what
+    // `client.templates.list()` in both SDKs, MCP template_list, `pt template ls`, `pt sandbox create`'s default
+    // and the dashboard's New-sandbox picker read. It was the 50 newest, so an org with more templates never saw
+    // the older ones: prod 2026-11-17, four orgs held 81-952, and pt-base sat at row 72 of 96 behind inline image
+    // builds. An org's count is bounded by its template quota (limits.org_max_templates); a row is ~460 bytes.
+    // An explicit page still pages, and a cross-org admin read keeps the default page.
+    const unpaged = !paginated && !adminCrossOrg
+      && c.req.query('limit') === undefined && c.req.query('offset') === undefined;
     // EXCLUDE the multi-KB build_logs blob from the list view. Each row was
     // shipping ~31 KiB of buildLogs that the dashboard's <Templates/> grid
     // never reads — only the (per-template) GET /:id detail page does.
     // 10 templates = 310 KiB removed from the list payload; the templates
     // tab loads ~50× faster on slow connections + no longer spends 50ms
     // serializing strings.
-    const rows = await db.select({
+    const listed = db.select({
       id: templates.id, orgId: templates.orgId, name: templates.name,
       version: templates.version, region: templates.region,
       kernelPath: templates.kernelPath, rootfsPath: templates.rootfsPath,
@@ -848,7 +905,8 @@ export const templatesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       // the dashboard grid never reads it, and for global templates it would
       // expose the vendor's recipe to every tenant. buildLogs is likewise out.
       createdAt: templates.createdAt,
-    }).from(templates).where(where).orderBy(desc(templates.createdAt)).limit(limit).offset(offset);
+    }).from(templates).where(where).orderBy(desc(templates.createdAt), desc(templates.id)).$dynamic();
+    const rows = await (unpaged ? listed : listed.limit(limit).offset(offset));
     // Tenant surface shows the STANDARDIZED public region only — never the raw
     // datacenter (nl-ams / fr-par / …), which is a host-local placement detail.
     // Operators see the raw DC in the admin cluster view, not here. Mirrors the
@@ -863,7 +921,7 @@ export const templatesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const auth = c.get('auth');
     if (auth.role !== 'admin') return c.json({ error: 'admin only' }, 403);
     const body = CreateBody.parse(await c.req.json());
-    const scope = resolveTemplateScope(c, auth, body.global);
+    const scope = resolveTemplateScope(c, auth, body.global, body.name);
     if ('deny' in scope) return scope.deny;
     // Floating-tag rejection — see FLOATING_TAGS comment up top. Use the
     // module-level set so a new floating tag is one edit, not four.
@@ -949,7 +1007,7 @@ export const templatesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // 0013_template_name_per_org.sql): a lookup across every org leaked another
     // org's template id and state for a guessed name, and let a pre-claimed
     // name hand the victim the claimer's row.
-    const targetScope = resolveTemplateScope(c, auth, body.global);
+    const targetScope = resolveTemplateScope(c, auth, body.global, body.name);
     if ('deny' in targetScope) return targetScope.deny;
     const [collision] = await db.select().from(templates).where(and(
       eq(templates.name, body.name),
@@ -959,7 +1017,7 @@ export const templatesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       return c.json({ id: collision.id, name: collision.name, state: collision.state, existing: true },
                     collision.state === 'ready' ? 200 : 409);
     }
-    const scope = resolveTemplateScope(c, auth, body.global);
+    const scope = resolveTemplateScope(c, auth, body.global, body.name);
     if ('deny' in scope) return scope.deny;
     const id = `tpl_${ulid()}`;
     // Derived seeds don't consume the build quota (no build slot used) but get
@@ -1086,7 +1144,7 @@ export const templatesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // /var/platinum/data/templates/<name>/ layout for backwards compat.
     // Lowercased because podman uses this as the image tag and rejects upper
     // (orgId ULIDs are uppercase). ULIDs are case-insensitive, stays unique.
-    const scope = resolveTemplateScope(c, auth, body.global);
+    const scope = resolveTemplateScope(c, auth, body.global, body.name);
     if ('deny' in scope) return scope.deny;
     const tplDirName = templateDirName(scope.orgId, body.name);
     const expectedRootfs = `/var/platinum/data/templates/${tplDirName}/rootfs.ext4`;
@@ -1204,7 +1262,7 @@ export const templatesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
 
     const tplId = `tpl_${ulid()}`;
     // Lowercased — see /from-image comment. podman image tags reject uppercase.
-    const scope = resolveTemplateScope(c, auth, body.global);
+    const scope = resolveTemplateScope(c, auth, body.global, body.name);
     if ('deny' in scope) return scope.deny;
     const tplDirName = templateDirName(scope.orgId, body.name);
     const rootfsPath = `/var/platinum/data/templates/${tplDirName}/rootfs.ext4`;
@@ -1342,7 +1400,7 @@ export const templatesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const host = hostOrErr;
 
     const tplId = `tpl_${ulid()}`;
-    const scope = resolveTemplateScope(c, auth, body.global);
+    const scope = resolveTemplateScope(c, auth, body.global, body.name);
     if ('deny' in scope) return scope.deny;
     const tplDirName = templateDirName(scope.orgId, body.name);
     const expectedRootfs = `/var/platinum/data/templates/${tplDirName}/rootfs.ext4`;
@@ -1428,7 +1486,7 @@ export const templatesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const host = hostOrErr;
 
     const tplId = `tpl_${ulid()}`;
-    const scope = resolveTemplateScope(c, auth, body.global);
+    const scope = resolveTemplateScope(c, auth, body.global, body.name);
     if ('deny' in scope) return scope.deny;
     const tplDirName = templateDirName(scope.orgId, body.name);
     const expectedRootfs = `/var/platinum/data/templates/${tplDirName}/rootfs.ext4`;
@@ -1524,7 +1582,7 @@ export const templatesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const host = hostOrErr;
 
     const tplId = `tpl_${ulid()}`;
-    const scope = resolveTemplateScope(c, auth, body.global);
+    const scope = resolveTemplateScope(c, auth, body.global, body.name);
     if ('deny' in scope) return scope.deny;
     const tplDirName = templateDirName(scope.orgId, body.name);
     const expectedRootfs = `/var/platinum/data/templates/${tplDirName}/rootfs.ext4`;
@@ -1752,6 +1810,11 @@ export const templatesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     if (!tpl) return c.json({ error: 'template not found', code: 'template_not_found' }, 404);
     if (auth.role !== 'admin' && tpl.orgId !== auth.orgId) {
       return c.json({ error: 'not yours' }, 403);
+    }
+    // Editing a runner edits what every cell of the org boots (its entrypoint,
+    // its ready command): Worker access, as creating one is.
+    if (isCellRunnerName(tpl.name) && !workerAccessAllowed(auth)) {
+      return c.json(workerScopeRefusal(auth, `editing a cell runner template ('${tpl.name}')`), 403);
     }
     if (tpl.state === 'building') return c.json({ error: 'cannot edit while building' }, 409);
     if (body.version && FLOATING_TAGS.has(body.version.toLowerCase())) {
@@ -2038,7 +2101,7 @@ export const templatesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const auth = c.get('auth');
     if (auth.role !== 'admin') return c.json({ error: 'admin only' }, 403);
     const body = (await c.req.json()) as { snapshot_id: string; name: string; version?: string; global?: boolean };
-    const scope = resolveTemplateScope(c, auth, body.global);
+    const scope = resolveTemplateScope(c, auth, body.global, body.name);
     if ('deny' in scope) return scope.deny;
     const [snap] = await db.select().from(snapshots).where(eq(snapshots.id, body.snapshot_id)).limit(1);
     if (!snap) return c.json({ error: 'snapshot not found' }, 404);

@@ -17,8 +17,12 @@
 //   mounts           volume_mounts: a transition that never finished, and
 //                    mounts behind the head on commits they did not write
 //   fast-ack blocks  volume_pending_blocks not yet in S3
+//   fenced writers   mount generations another one took over, and what they
+//                    dropped (host_events vol_mount_fenced, fencedDrops.ts)
 //   lost hosts       unsaved writes a lost host took with it (host_events
 //                    vol_mount_host_lost, hostLostWrites.ts)
+//   ext4 features    ext4 features a writer's guest turned on that the host
+//                    does not handle (volume_ext4_features, ext4Features.ts)
 //
 // gatherHealth reads (one round of parallel indexed queries and one gateway
 // probe of at most PROBE_TIMEOUT_MS); judgeHealth is a pure function of what
@@ -32,7 +36,9 @@ import { probeGatewayHealth, type GatewayHealth } from './gateway';
 import { UPLOAD_MAX_LIFETIME_MS } from './files';
 import { VOL_BOOT_OPS } from '../hostCommandPolicy';
 import { newsToMount, shownJoins, shownSeq } from './staleSql';
+import { readFencedDrops, type FencedDrop } from './fencedDrops';
 import { hostLostWritesMessage, readHostLostWrites, type HostLostWrites } from './hostLostWrites';
+import { EXT4_UNREAD, ext4Notices, readExt4Features, type Ext4Report } from './ext4Features';
 
 /** Thresholds, in seconds. Each is the point past which the normal path would have ended the state. */
 export const HEALTH_LIMITS = {
@@ -53,17 +59,17 @@ export const HEALTH_LIMITS = {
   mountUnmountingS: 300,
   /** Fast-acked blocks still not in S3: a silent writer's are copied from L2 after 30 s, checked against S3 after 120 s. */
   pendingBlocksS: 300,
-  /** Lost fast-acked blocks and a lost host's unsaved writes are reported for this long (their rows are kept 7 days). */
+  /** Lost fast-acked blocks, fenced writers' drops, a lost host's unsaved writes and ext4 feature reports are reported for this long (their rows are kept 7 days). */
   lostRecentS: 7 * 86_400,
 } as const;
 
-export const PROBE_TIMEOUT_MS = 1_500;
+const PROBE_TIMEOUT_MS = 1_500;
 const MAX_INTENTS = 50;
 const MAX_MOUNTS = 200;
 const MAX_BEHIND = 1000;
 
-export type Severity = 'stuck' | 'degraded' | 'notice';
-export type HealthStatus = 'ok' | 'degraded' | 'stuck';
+type Severity = 'stuck' | 'degraded' | 'notice';
+type HealthStatus = 'ok' | 'degraded' | 'stuck';
 
 export type IntentFact = {
   id: string; hostId: string; mountId: string | null; uploadId: string | null; commitId: string;
@@ -73,7 +79,7 @@ export type JobFact = {
   id: string; seq: number; state: string; createdAt: Date; attempts: number; failures: number;
   notBefore: Date | null; error: string | null; commandId: string | null;
 };
-export type CommandFact = { id: string; hostId: string; status: string; createdAt: Date; pickedAt: Date | null; finishedAt: Date | null };
+type CommandFact = { id: string; hostId: string; status: string; createdAt: Date; pickedAt: Date | null; finishedAt: Date | null };
 export type MountFact = {
   id: string; sandboxId: string; hostId: string | null; mountPath: string; state: string; readOnly: boolean;
   mountedCommitId: string | null; pinnedCommitId: string | null; lastCommitAt: Date | null; updatedAt: Date; error: string | null;
@@ -93,19 +99,23 @@ export type HealthFacts = {
   merge: { pending: number; running: number; parked: number; oldestPending: JobFact | null; runningJob: JobFact | null; runningCommand: CommandFact | null; oldestParked: JobFact | null };
   mounts: { total: number; rows: MountFact[] };
   blocks: { pending: number; commits: number; oldest: Date | null; hosts: string[]; lost: number; lastLost: Date | null };
+  /** Fenced mount generations of the last lostRecentS, newest first. Absent: not read. */
+  fenced?: FencedDrop[];
   /** Unsaved writes lost with their host in the last lostRecentS, newest first. Absent: not read. */
   hostLost?: HostLostWrites[];
+  /** The writers whose image carries an unhandled ext4 feature (ext4Features.ts readExt4Features); absent: none. */
+  ext4?: Ext4Report[];
 };
 
-export type Reason = {
+type Reason = {
   code: string; severity: Severity; message: string;
   since: string | null; age_seconds: number | null;
   /** What it is about: an intent, a job, a mount, a command. */
   ref?: Record<string, string | number | null>;
 };
 
-export type LockHolder = { kind: string; id: string | null; host_id: string | null; since: string | null; age_seconds: number | null };
-export type LockView = { source: 'gateway' | 'inferred'; held: boolean; holder: LockHolder | null; waiters: number | null };
+type LockHolder = { kind: string; id: string | null; host_id: string | null; since: string | null; age_seconds: number | null };
+type LockView = { source: 'gateway' | 'inferred'; held: boolean; holder: LockHolder | null; waiters: number | null };
 
 const SEVERITY_RANK: Record<Severity, number> = { stuck: 0, degraded: 1, notice: 2 };
 
@@ -114,7 +124,7 @@ const iso = (d: Date | null | undefined) => (d ? d.toISOString() : null);
 const ageS = (d: Date | null | undefined, now: number) => (d ? Math.max(0, Math.floor((now - d.getTime()) / 1000)) : null);
 const plural = (n: number, one: string, many = `${one}s`) => `${n} ${n === 1 ? one : many}`;
 
-export type IntentKind = 'upload' | 'write' | 'mount_commit';
+type IntentKind = 'upload' | 'write' | 'mount_commit';
 export const intentKind = (i: Pick<IntentFact, 'uploadId' | 'mountId'>): IntentKind => (i.uploadId ? 'upload' : i.mountId ? 'mount_commit' : 'write');
 
 /**
@@ -265,6 +275,14 @@ export function judgeHealth(f: HealthFacts, now: number): { status: HealthStatus
     add('fast_ack_lost', 'notice', `${plural(b.lost, 'acknowledged block')} never reached object storage; the head was rewound to the last durable commit`, b.lastLost);
   }
 
+  // ── fenced writers ──
+  for (const d of f.fenced ?? []) {
+    if ((now - d.at.getTime()) / 1000 >= L.lostRecentS) continue;
+    add('mount_fenced_writes_dropped', 'notice',
+      `the writer of mount ${d.mountId}${d.sandboxId ? ` (on ${d.sandboxId})` : ''} was fenced at generation ${d.generation}; ${plural(d.bytes, 'byte')} in ${plural(d.blocks, 'block')} unsaved since commit ${d.sinceCommitId ?? 'unknown'} were dropped`,
+      d.at, { mount_id: d.mountId, sandbox_id: d.sandboxId, host_id: d.hostId, generation: d.generation, dropped_bytes: d.bytes, dropped_blocks: d.blocks, since_commit_id: d.sinceCommitId });
+  }
+
   // ── unsaved writes a lost host took with it ──
   for (const w of f.hostLost ?? []) {
     if ((now - w.at.getTime()) / 1000 >= L.lostRecentS) continue;
@@ -272,6 +290,12 @@ export function judgeHealth(f: HealthFacts, now: number): { status: HealthStatus
       mount_id: w.mountId, sandbox_id: w.sandboxId, host_id: w.hostId, generation: w.generation, lost_bytes: w.bytes,
       unsaved_since: iso(w.unsavedSince), last_report_at: iso(w.lastReportAt), last_commit_id: w.lastCommitId,
     });
+  }
+
+  // ── ext4 features the host does not handle (every writer's, as one set) ──
+  const ext4 = f.ext4 ?? []; // already the live writers' and the last week's (readExt4Features)
+  for (const n of ext4Notices(ext4)) {
+    add(n.code, n.severity, n.message, n.at, { mounts: n.mounts.join(','), features: EXT4_UNREAD.filter((x) => ext4.some((r) => n.mounts.includes(r.mountId) && r.features.includes(x))).join(',') });
   }
 
   out.sort((x, y) => SEVERITY_RANK[x.severity] - SEVERITY_RANK[y.severity] || (y.age_seconds ?? -1) - (x.age_seconds ?? -1));
@@ -401,16 +425,16 @@ async function readBlocks(volumeId: string): Promise<HealthFacts['blocks']> {
 }
 
 /** Everything judgeHealth needs, read in parallel. `probe: false` skips the gateway call. */
-export async function gatherHealth(vol: VolumeRecord, opts: { probe?: boolean } = {}): Promise<HealthFacts> {
+async function gatherHealth(vol: VolumeRecord, opts: { probe?: boolean } = {}): Promise<HealthFacts> {
   const probe = probeGatewayHealth(vol, PROBE_TIMEOUT_MS, opts.probe !== false);
-  const [gateway, intents, merge, mounts, blocks, hostLost] = await Promise.all([probe, readIntents(vol), readMerge(vol.id), readMounts(vol.id), readBlocks(vol.id),
-    readHostLostWrites(vol.id, HEALTH_LIMITS.lostRecentS)]);
+  const [gateway, intents, merge, mounts, blocks, fenced, hostLost, ext4] = await Promise.all([probe, readIntents(vol), readMerge(vol.id), readMounts(vol.id), readBlocks(vol.id),
+    readFencedDrops(vol.id, HEALTH_LIMITS.lostRecentS), readHostLostWrites(vol.id, HEALTH_LIMITS.lostRecentS), readExt4Features(vol.id, HEALTH_LIMITS.lostRecentS)]);
   return {
     volume: {
       id: vol.id, headCommitId: vol.headCommitId ?? null, commitSeq: num(vol.commitSeq), durableSeq: num(vol.durableSeq),
       lastCommitAt: toDate(vol.lastCommitAt), syncMode: vol.syncMode ?? 'git',
     },
-    gateway, intents, merge, mounts, blocks, hostLost,
+    gateway, intents, merge, mounts, blocks, fenced, hostLost, ext4,
   };
 }
 
@@ -482,7 +506,7 @@ export function serializeHealth(f: HealthFacts, now: number) {
   };
 }
 
-export type VolumeHealth = ReturnType<typeof serializeHealth>;
+type VolumeHealth = ReturnType<typeof serializeHealth>;
 
 export async function volumeHealth(vol: VolumeRecord, opts: { probe?: boolean } = {}): Promise<VolumeHealth> {
   const facts = await gatherHealth(vol, opts);
