@@ -795,6 +795,10 @@ func TestBehindIndexPagesUploadBesideThePins(t *testing.T) {
 	if n := len(r.cp.reqs[0].PendingBlocks); n != 2 {
 		t.Fatalf("%d blocks behind the ack, want both: the pins waited for the pages' turn", n)
 	}
+	// The two blocks still upload behind the ack. Let them finish, or they
+	// write into the rig's maps dir while the test's TempDir is removed
+	// ("unlinkat .../maps: directory not empty", Dev deploy-hosts 11-18).
+	r.waitIdle(t)
 }
 
 // A mount opened before the operator turned fast ack on follows the flag from
