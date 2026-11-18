@@ -1288,6 +1288,10 @@ def workers_cell_no_guest_access(ctx):
         code, c, _ = call(ctx, "POST", "/v1/sandboxes", {"runtime": "cell", "worker": "giga-guest-probe", "template": "pt-celld"})
         if code == 503:
             raise Skip(f"no room for a cell here: {show(c)}")
+        # The load lane turns Workers on but has no pt-celld runner (2026-11-18: 404 here
+        # failed #3583's lane run). The ssh_keys refusal above is proven by then.
+        if code == 404 and has_code(c) and c["code"] == "template_not_found":
+            raise Skip(f"no pt-celld runner here (ssh_keys refusal checked): {show(c)}")
         if code not in (200, 201) or not isinstance(c, dict) or not c.get("id"):
             raise Fail(f"a cell create -> HTTP {code}: {show(c)}")
         sid = c["id"]
