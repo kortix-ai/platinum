@@ -10,6 +10,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/kortix-ai/platinum/hosts/host-agent/internal/monoclock"
 )
 
 // The tests that predate M0 assert the older behaviour (the five-minute
@@ -167,7 +169,7 @@ func rpoWrite(t *testing.T, m *Mount, u int64, s string) {
 
 // age makes the active epoch's oldest unsaved write d old.
 func age(m *Mount, d time.Duration) {
-	m.ls.Load().active.firstWrite.Store(time.Now().Add(-d).UnixNano())
+	m.ls.Load().active.firstWrite.Store(monoclock.Now() - int64(d))
 }
 
 // Past the cut deadline a cadence commit asks the guest for nothing: no
@@ -350,7 +352,7 @@ func TestRpoCheckProportionalAndAlerts(t *testing.T) {
 	if m.bpRate.Load() != 0 || !m.bp.Load() {
 		t.Fatalf("after the commit: rate %d bp %v, want no throttle and the flag kept", m.bpRate.Load(), m.bp.Load())
 	}
-	m.bpZeroAt.Store(time.Now().Add(-bpLiftAfter).UnixNano())
+	m.bpZeroAt.Store(monoclock.Now() - int64(bpLiftAfter))
 	m.rpoCheck(time.Now())
 	if m.bp.Load() {
 		t.Fatal("backpressure flag kept past bpLiftAfter")
@@ -372,7 +374,7 @@ func TestRpoBackpressureFlagOutlivesAGap(t *testing.T) {
 	}
 	m.setRate(4<<20, time.Minute) // pressing again: the grace resets
 	m.setRate(0, 0)
-	m.bpZeroAt.Store(time.Now().Add(-bpLiftAfter).UnixNano())
+	m.bpZeroAt.Store(monoclock.Now() - int64(bpLiftAfter))
 	m.setRate(0, 0)
 	if m.bp.Load() {
 		t.Fatal("not lifted after the grace")

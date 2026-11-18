@@ -56,7 +56,7 @@
 // (user's rule: compare here, don't name-drop in copy). Keep this block in sync
 // with the numbers below whenever a rate is touched.
 
-import { useState } from 'react';
+import { useId, useState } from 'react';
 
 const HOURS_PER_MONTH = 730; // avg hours/month — the divisor that prorates a $/GB·mo disk rate to a running hour
 
@@ -98,16 +98,20 @@ function Picker({
 }: {
   label: string; unit: string; opts: number[]; value: number; onChange: (v: number) => void;
 }) {
+  // The chosen value was only a style (data-on): a screen reader heard "2, button" for every option and never
+  // which one the prices used. aria-pressed says it, and the group carries the visible label.
+  const id = useId();
   return (
     <div>
-      <div className="text-[10px] uppercase tracking-[0.18em] mb-2.5" style={{ color: 'var(--pt-400)' }}>{label}</div>
-      <div className="flex">
+      <div id={id} className="text-[10px] uppercase tracking-[0.18em] mb-2.5" style={{ color: 'var(--pt-400)' }}>{label}</div>
+      <div className="flex" role="group" aria-labelledby={id}>
         {opts.map((o) => (
           <button
             key={o}
             type="button"
             onClick={() => onChange(o)}
             data-on={o === value}
+            aria-pressed={o === value}
             className="pt-seg tabular-nums"
           >
             {o}{unit && <span className="pt-seg-unit">{unit}</span>}

@@ -16,7 +16,7 @@ import { gatePreviewRequest } from './previewGate';
 import { makeWsProxyHandlers, prepareWsProxy, type PreparedWsProxy } from './wsProxy';
 import { forwardWithWakeRetry } from './wakeRetry';
 import { initObservability, captureException, flushSentry } from './observability';
-import { forwardViaRawSocket, suspendServerIdleTimeout } from './rawHttpForward';
+import { forwardViaRawSocket, suspendServerIdleTimeout, EDGE_RESPONSE_HEAD_TIMEOUT_MS, EDGE_RESPONSE_IDLE_MS, EDGE_DRAIN_IDLE_TIMEOUT_S } from './rawHttpForward';
 import { assertSupportedBunRuntime } from './bunRuntime';
 import { isTcpTunnelRequest, isTcpExposure, makeTcpClaimVerifier, prepareTcpTunnel, trustedProxyV1Line, TCP_CLAIM_MAX_AGE_MS } from './tcpTunnel';
 import { isGuestUpstream } from './upstreamPin';
@@ -422,6 +422,13 @@ for (const sig of ['SIGTERM', 'SIGINT'] as const) {
 // connection mid-resume. Lift it generously. An open guest response body
 // suspends it and uses it for a silent guest instead (rawHttpForward.ts).
 const EDGE_IDLE_TIMEOUT_S = Math.max(30, Math.ceil(AUTO_RESUME_MS / 1000) + 5);
+// A forward gives the guest EDGE_RESPONSE_HEAD_TIMEOUT_MS (100 s) to start its
+// response, and answers 504 past it (rawHttpForward.ts). Bun's idle timer would
+// cut the CP's connection first: a request waiting on a guest's first byte reads
+// and writes nothing, so EDGE_IDLE_TIMEOUT_S (35 s) was the real limit, and the
+// CP turned the closed socket into a 502. Each forward holds the timer above the
+// head limit; an open response body then re-arms it (EdgeIdleControl).
+const EDGE_HEAD_HOLD_S = Math.min(EDGE_DRAIN_IDLE_TIMEOUT_S, Math.ceil(EDGE_RESPONSE_HEAD_TIMEOUT_MS / 1000) + 10);
 
 const server = Bun.serve<WSData>({
   port: PORT,
@@ -602,6 +609,7 @@ const server = Bun.serve<WSData>({
       // (a resume is a cold boot): wakeRetry.ts retries connect-level failures
       // for GET/HEAD for a few seconds. Every other request forwards once.
       const upstream = route;
+      try { srv.timeout(req, EDGE_HEAD_HOLD_S); } catch {}
       const resp = await forwardWithWakeRetry(() => forwardViaRawSocket({
         method:    req.method,
         hostname:  upstream.internalIp!,
@@ -611,7 +619,8 @@ const server = Bun.serve<WSData>({
         body:      ['GET', 'HEAD'].includes(req.method) ? null : (req.body ?? null),
         signal:    req.signal,
         sandboxKey: parsed.shortId,
-        idle:      { suspend: () => suspendServerIdleTimeout(srv, req), upstreamIdleMs: EDGE_IDLE_TIMEOUT_S * 1000 },
+        idle:      { suspend: () => suspendServerIdleTimeout(srv, req), upstreamIdleMs: EDGE_RESPONSE_IDLE_MS },
+        headTimeoutMs: EDGE_RESPONSE_HEAD_TIMEOUT_MS,
       }), { justWoke, method: req.method, log: (l) => console.log(l) });
       const dur = (performance.now() - start).toFixed(1);
       console.log(`[edge] ${req.method} ${host}${url.pathname} → ${route.internalIp}:${parsed.port} ${resp.status} ${dur}ms`);

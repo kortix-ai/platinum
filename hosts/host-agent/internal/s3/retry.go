@@ -57,18 +57,6 @@ func Backoff(attempt int) time.Duration {
 	return d/2 + rand.N(d/2+1)
 }
 
-// SleepBackoff waits Backoff(attempt), or until ctx ends.
-func SleepBackoff(ctx context.Context, attempt int) error {
-	t := time.NewTimer(Backoff(attempt))
-	defer t.Stop()
-	select {
-	case <-t.C:
-		return nil
-	case <-ctx.Done():
-		return ctx.Err()
-	}
-}
-
 // Retry runs op until it succeeds, fails with an error Transient rejects, ctx
 // ends, or attempts rounds are spent, backing off between rounds. It returns
 // op's last error.

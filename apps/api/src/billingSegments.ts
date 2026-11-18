@@ -34,7 +34,7 @@ import { periodStartMs } from './billingAccumulator';
  */
 export type ResourceKind = 'compute' | 'storage';
 
-export const RESOURCE_KINDS: readonly ResourceKind[] = Object.freeze(['compute', 'storage']);
+const RESOURCE_KINDS: readonly ResourceKind[] = Object.freeze(['compute', 'storage']);
 
 /**
  * Why a segment closed. Recorded because "the shape changed" and "the customer
@@ -119,7 +119,7 @@ function isolates(s: ResourceSettlement): boolean {
   return s.truncated || s.toMs - s.fromMs - s.secs * 1000 >= 1000;
 }
 
-export type AccumulateOp = {
+type AccumulateOp = {
   id: string;
   cpuSecs: number;
   ramGibSecs: number;
@@ -129,7 +129,7 @@ export type AccumulateOp = {
   settledThroughMs: number;
 };
 
-export type CloseOp = { id: string; endedAtMs: number; reason: CloseReason };
+type CloseOp = { id: string; endedAtMs: number; reason: CloseReason };
 
 export type OpenOp = {
   sandboxId: string;
@@ -158,7 +158,7 @@ export type OpenOp = {
 
 export type SegmentPlan = { accumulate: AccumulateOp[]; close: CloseOp[]; open: OpenOp[] };
 
-export const EMPTY_PLAN: SegmentPlan = Object.freeze({ accumulate: [], close: [], open: [] });
+const EMPTY_PLAN: SegmentPlan = Object.freeze({ accumulate: [], close: [], open: [] });
 
 /**
  * The coverage boundary as the WRITER must read it: from the database, strictly.

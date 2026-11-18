@@ -89,7 +89,19 @@ function safeHeaders(input?: Record<string, string | undefined>): Record<string,
   return out;
 }
 
-export function makeClient(opts: { apiUrl: string; token?: string; debug?: boolean; fetch?: typeof fetch }): Client {
+/** Retries a 429 gets: the org's rate limiter refuses a request before running it, so sending it again is safe
+ *  for a write too. The TS and Python SDKs retry it the same way (sdk-ts index.ts, `retries`, default 3). Before,
+ *  the CLI failed at once: 2026-11-17 the lane's own-clients check died on `pt sandbox exec` → "429 too many
+ *  write requests for this org (20/s sustained) — retry shortly" while the org's other writes were in flight. */
+export const RATE_LIMIT_RETRIES = 3;
+/** Wait before retry n (1-based): Retry-After when the server sent one, capped; else 0.5 s, 1 s, 2 s. */
+export function rateLimitWaitMs(attempt: number, retryAfter: string | null): number {
+  const secs = retryAfter !== null && /^\d+(\.\d+)?$/.test(retryAfter.trim()) ? Number(retryAfter) : NaN;
+  if (Number.isFinite(secs)) return Math.min(Math.max(secs * 1000, 100), 10_000);
+  return 500 * 2 ** (attempt - 1);
+}
+
+export function makeClient(opts: { apiUrl: string; token?: string; debug?: boolean; fetch?: typeof fetch; sleep?: (ms: number) => Promise<void> }): Client {
   const base = opts.apiUrl.replace(/\/+$/, '');
   const debug = opts.debug ?? !!process.env.PLATINUM_DEBUG;
 
@@ -132,10 +144,18 @@ export function makeClient(opts: { apiUrl: string; token?: string; debug?: boole
     if (debug) process.stderr.write(`\x1b[2m[debug] → ${method} ${url}  auth=${redact(opts.token)}${bodyLog ? `  body=${bodyLog}` : ''}\x1b[0m\n`);
     const t0 = Date.now();
     let res: Response;
-    try {
-      res = await (opts.fetch ?? fetch)(url, { method, headers, body: bodyInit });
-    } catch (e: any) {
-      throw new ApiError(0, `network error reaching ${base}: ${e?.message ?? e}`, 'network');
+    const sleep = opts.sleep ?? ((ms: number) => new Promise<void>((r) => setTimeout(r, ms)));
+    for (let attempt = 0; ; attempt++) {
+      try {
+        res = await (opts.fetch ?? fetch)(url, { method, headers, body: bodyInit });
+      } catch (e: any) {
+        throw new ApiError(0, `network error reaching ${base}: ${e?.message ?? e}`, 'network');
+      }
+      if (res.status !== 429 || attempt >= RATE_LIMIT_RETRIES) break;
+      const wait = rateLimitWaitMs(attempt + 1, res.headers.get('retry-after'));
+      await res.body?.cancel().catch(() => {});
+      if (debug) process.stderr.write(`\x1b[2m[debug] ← 429, retry ${attempt + 1}/${RATE_LIMIT_RETRIES} in ${wait}ms\x1b[0m\n`);
+      await sleep(wait);
     }
     if (debug) process.stderr.write(`\x1b[2m[debug] ← ${res.status} ${res.statusText} (${Date.now() - t0}ms)\x1b[0m\n`);
 

@@ -56,10 +56,13 @@ export default function InstallCode({ html }: { html: Record<Tab, string> }) {
 
   return (
     <div>
-      <div className="flex" style={{ borderBottom: '1px solid var(--pt-800)', overflowX: 'auto', overflowY: 'hidden', scrollbarWidth: 'none', touchAction: 'pan-x', overscrollBehaviorX: 'contain' }}>
+      {/* The shown tab was only a colour; aria-pressed tells a screen reader which install snippet is on screen. */}
+      <div className="flex" role="group" aria-label="Install with" style={{ borderBottom: '1px solid var(--pt-800)', overflowX: 'auto', overflowY: 'hidden', scrollbarWidth: 'none', touchAction: 'pan-x', overscrollBehaviorX: 'contain' }}>
         {tabs.map(t => (
           <button
             key={t.id}
+            type="button"
+            aria-pressed={active === t.id}
             onClick={() => { setActive(t.id); setCopied(false); }}
             className="pt-code-tab px-4 py-2.5 text-[11px] tracking-[0.16em] uppercase transition-colors inline-flex items-center gap-2"
             style={{

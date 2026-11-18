@@ -1,5 +1,12 @@
 # @platinum-dev/cli changelog
 
+## Unreleased
+
+### Fixed
+- A command that hit the organization's rate limit failed at once with `429 too many write requests`. The CLI now
+  retries a 429 up to 3 times, waiting as long as the server's `Retry-After` says (at most 10 s) or 0.5 s, 1 s, 2 s,
+  like the SDKs. The limiter refuses before running anything, so a retried write runs once.
+
 ## 0.8.1
 
 ### Fixed

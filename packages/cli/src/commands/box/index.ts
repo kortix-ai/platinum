@@ -2,7 +2,7 @@
 // home. docs/internal/ptxp.md is the design.
 import { defineCommand } from 'citty';
 import { homedir } from 'node:os';
-import { dirname, resolve } from 'node:path';
+import { resolve } from 'node:path';
 import { CliError, type Ctx } from '../../context';
 import { paint, render } from '../../output';
 import { GLOBAL_ARGS, confirm, note, spinner } from '../../util';

@@ -1,0 +1,128 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "vold-bitmap-leaf-read",
+  "pr": 3271,
+  "commit": "cff005aa17559c42532774503ffb48c1dcc0745a",
+  "claim": "vold opens, reads and commits epoch bitmaps in the leaf layout (PTVL) as well as the dense one: 1 of 1 leaf files opens where the base build refused it; new epochs stay dense (65 MiB at 1 TiB).",
+  "metrics": [
+    {
+      "name": "leaf-layout (PTVL) bitmap of a 1 TiB image opened with its units intact (file written by the next PR's build)",
+      "unit": "files",
+      "before": 0,
+      "after": 1,
+      "n": 1,
+      "where": "local",
+      "source": "~/volgap-exp2/ev.sh on a scratch Ubuntu 24.04 host: VOLD_BM_XVER=create:xv/leaf.bm ./B.test -test.run ^TestBitmapCrossVersion$ (B = 9cc28fb8e), then VOLD_BM_XVER=open:xv/leaf.bm with ./base.test (7326cb3bf plus this PR's bitmap_xver_test.go) and ./A.test (this commit)"
+    },
+    {
+      "name": "host disk of a new epoch bitmap at open, 1 TiB image (new epochs still dense)",
+      "unit": "MiB",
+      "before": 65.0,
+      "after": 65.0,
+      "n": 1,
+      "where": "local",
+      "source": "VOLD_SIZESCALE_GIB=1024 ./base.test and ./A.test -test.run ^TestSizeScale$ (sizescale_test.go from the next PR copied into both trees), TMPDIR on an XFS loop filesystem; bm_open"
+    },
+    {
+      "name": "dirty scan of a small commit (one 4 KiB write in the epoch), 1 TiB image",
+      "unit": "us",
+      "before": 1023,
+      "after": 1,
+      "n": 1,
+      "where": "local",
+      "source": "VOLD_SIZESCALE_GIB=1024 ./base.test and ./A.test -test.run ^TestSizeScale$, TMPDIR on an XFS loop filesystem; scan_small (mean of 10 dirtyBlocks calls)"
+    },
+    {
+      "name": "random state lookup on a 1 TiB dense bitmap, median of 3",
+      "unit": "ns/op",
+      "before": 15.67,
+      "after": 22.35,
+      "n": 3,
+      "where": "local",
+      "source": "./base.test and ./A.test -test.run ^$ -test.bench BitmapState -test.benchtime 1000000x -test.count 3 (runs 12.09/15.67/16.15 and 44.44/20.86/22.35), 0 allocs/op"
+    },
+    {
+      "name": "sequential setWritten on a 1 TiB dense bitmap, median of 3",
+      "unit": "ns/op",
+      "before": 30.23,
+      "after": 48.88,
+      "n": 3,
+      "where": "local",
+      "source": "./base.test and ./A.test -test.run ^$ -test.bench BitmapSetSeq -test.benchtime 1000000x -test.count 3 (runs 39.55/29.05/30.23 and 48.10/52.61/48.88), 0 allocs/op"
+    },
+    {
+      "name": "allocated host disk of a mount's PTVL epoch bitmap that this read path served, 100 GiB volume",
+      "unit": "KiB",
+      "after": 16,
+      "n": 1,
+      "where": "bench",
+      "source": "giga volume.epoch_bitmap_layout_served on the test rig (hosts at git:32235b1ab482), run 20261112T044121-a627a4: stat -c %b of the newest epoch-N.bitmap under /var/platinum/data/vol/mounts/MOUNT_ID/gGEN x 512, apparent 6.26 MiB"
+    }
+  ],
+  "tests": [
+    {
+      "id": "hosts/host-agent/internal/vold/bitmap_xver_test.go::TestBitmapCrossVersion (open a PTVL file the next PR's build wrote)",
+      "kind": "integration",
+      "command": "cd ~/volgap-exp2/ev && VOLD_BM_XVER=create:xv/leaf.bm ./B.test -test.run '^TestBitmapCrossVersion$' -test.v && VOLD_BM_XVER=open:xv/leaf.bm ./A.test -test.run '^TestBitmapCrossVersion$' -test.v",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "base build 7326cb3bf with the test copied in: bitmap_xver_test.go:27: open xv/leaf.bm: bitmap xv/leaf.bm: size 67117056, want 68161536 / --- FAIL: TestBitmapCrossVersion. This commit: XVER open ok layout=PTVL, PASS."
+    },
+    {
+      "id": "hosts/host-agent/internal/vold/bitmap_xver_test.go::TestBitmapCrossVersion (dense file this build writes, opened by the next PR's build)",
+      "kind": "integration",
+      "command": "cd ~/volgap-exp2/ev && VOLD_BM_XVER=create:xv/dense.bm ./A.test -test.run '^TestBitmapCrossVersion$' -test.v && VOLD_BM_XVER=open:xv/dense.bm ./B.test -test.run '^TestBitmapCrossVersion$' -test.v",
+      "result": "pass",
+      "fails_without_change": false
+    },
+    {
+      "id": "hosts/host-agent/internal/vold/bitmap_alloc_test.go: TestOpenBitmapLeavesNoHoles, TestLeafBitmapCostsWhatIsWritten, TestDenseBitmapStillOpens, TestLeafBitmapFullDiskIsAnError, TestLeafBitmapSurvivesKill, TestLeafLayoutNeeds4KPages",
+      "kind": "integration",
+      "command": "cd ~/volgap-exp2/ev && sudo ./A.test -test.run 'Leaf|Bitmap|LargestSizeClass|Golden' -test.count=1 -test.v (as root: the full-disk case mounts a tmpfs)",
+      "result": "pass",
+      "fails_without_change": false
+    },
+    {
+      "id": "verify/giga/checks_vold_bitmap.py::volume.epoch_bitmap_layout_served",
+      "kind": "giga",
+      "command": "on the rig control plane: GIGA_TARGETS=targets.json python3 verify/giga/giga.py run --target rig --check volume.epoch_bitmap_layout_served --parallel 1 (meta.hosts_ssh = both rig sandbox hosts)",
+      "result": "pass",
+      "fails_without_change": false
+    }
+  ],
+  "eval": [
+    {
+      "kind": "giga",
+      "commit": "6e9e2082e4b39d680898a3020ff30ff826681cc8",
+      "result": "pass",
+      "detail": "volume.epoch_bitmap_layout_served: 1 pass, 0 fail (9.3 s) on the test rig, whose 2 sandbox hosts run git:32235b1ab482 (contains this PR's 6e9e2082e and the next PR): a 100 GiB mount's epoch bitmap was PTVL, 6.26 MiB apparent, 16 KiB allocated; 8 MiB written through it committed and read back.",
+      "source": "rig control plane, run 20261112T044121-a627a4: GIGA_TARGETS=$HOME/volgap-giga/targets.json python3 verify/giga/giga.py run --target rig --check volume.epoch_bitmap_layout_served --parallel 1 --out results.jsonl"
+    },
+    {
+      "kind": "bench",
+      "commit": "cff005aa17559c42532774503ffb48c1dcc0745a",
+      "result": "pass",
+      "detail": "Scratch Ubuntu 24.04 x86_64 host, not the load lane: cross-version matrix (this build opens a PTVL file of the next build and a PTVB file of the base; the next build opens this build's PTVB file) and the bitmap, leaf, golden and 1 TiB mount tests as root: 9 pass, 0 fail.",
+      "source": "~/volgap-exp2/ev.sh (go test -c of hosts/host-agent/internal/vold at 7326cb3bf, cff005aa1, 9cc28fb8e; log ~/volgap-exp2/ev.log) and sudo ./A.test -test.run 'Leaf|Bitmap|LargestSizeClass|Golden' -test.v"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "a dense epoch bitmap served through the product by a host on this build alone",
+      "why": "both rig hosts run the combined build that creates PTVL; the dense layout on this build is covered by TestDenseBitmapStillOpens and the cross-version matrix above, and the giga check accepts either layout"
+    },
+    {
+      "what": "volume.epoch_bitmap_layout_served on the load lane",
+      "why": "ran on the test rig (eval above); the bench submits lane runs on its own"
+    },
+    {
+      "what": "live-dev eval and the pre-prod gate run",
+      "why": "not deployed: the owner merges and deploys"
+    }
+  ],
+  "rollback": "Revert this PR, only while no host runs the next PR (leaf creation): a host on a build before this one refuses a PTVL bitmap. With creation still dense, every epoch file this build writes is PTVB, which older builds open.",
+  "links": [
+    "https://github.com/kortix-ai/platinum/pull/3271",
+    "hosts/host-agent/internal/vold/bitmap.go"
+  ]
+}

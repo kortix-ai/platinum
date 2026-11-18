@@ -3,7 +3,7 @@
 // overlapping loads of 53-128 s on the request pool, 4 of them 503 at the timeout.
 import { afterAll, beforeEach, expect, spyOn } from 'bun:test';
 import { Hono } from 'hono';
-import { DB_READY, dbTest, intPg } from '../test/integration';
+import { dbTest, intPg } from '../test/integration';
 import { db } from '../db/client';
 import { adminReadDb } from '../adminReadDb';
 import { _resetAnalyticsCache } from '../analyticsCache';

@@ -118,7 +118,7 @@ See [managed processes](../processes.md) for when to use this API and the
 
 ## Work with files
 
-One `write` body is at most 128 MiB less 4 KiB. A larger body gets `413 payload_too_large` with the limit in `max_bytes`, and nothing is written. For bulk data, fetch it inside the guest with `exec`, or use a [volume](#volumes).
+One `write` body is at most 100 MiB through `api.platinum.dev` (the edge refuses a larger body with an HTML `413`); the API's own limit, 128 MiB less 4 KiB, gets `413 payload_too_large` with `max_bytes`. Either way nothing is written. For bulk data, fetch it inside the guest with `exec`, or use a [volume](#volumes).
 
 ```ts
 await sbx.files.write("/app/config.json", JSON.stringify({ debug: true }));
