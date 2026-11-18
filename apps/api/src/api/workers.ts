@@ -26,6 +26,8 @@ import { sandboxes } from '../db/schema';
 import type { AuthCtx } from '../auth';
 import { s3Cfg, makeClient } from '../s3';
 import { audit } from '../audit';
+import { workerUploadsClient, sweepUploads, type UploadsClient } from '../workerUploads';
+import { JsonBodyTooLargeError, readBytesCapped } from '../jsonBodyCap';
 import { mintWorkerStorageCredential, WORKER_STORAGE_PATH, WORKER_STORAGE_REGION, CREDENTIAL_TTL_DEFAULT_S, CREDENTIAL_TTL_MAX_S } from '../workerStorage';
 
 const NAME = /^[a-z0-9][a-z0-9-]{0,62}$/;
@@ -35,6 +37,18 @@ const MAX_BUNDLE_BYTES = 32 * 1024 * 1024;
 const MAX_MANIFEST_BYTES = 256 * 1024;
 
 const RESERVED_MODULE_NAMES = new Set(['manifest.json', '.', '..']);
+// `limits` in the manifest is what `celld deploy` writes for the config's
+// `limits.cpu_ms` and `limits.subrequests`. Platinum's celld (fork pt.10) stops
+// a request at that much CPU (30 s when absent) and refuses its subrequests past
+// that count (10 000 when absent); it ignores a value outside 1 ms-5 min or
+// 1-10 000 000 rather than trust it, so one is refused here instead of silently
+// running at the default.
+const MAX_CPU_MS = 300_000;
+const MAX_SUBREQUESTS = 10_000_000;
+const Limits = z.object({
+  cpu_ms: z.number().int().min(1).max(MAX_CPU_MS).optional(),
+  subrequests: z.number().int().min(1).max(MAX_SUBREQUESTS).optional(),
+}).strict();
 const Manifest = z.object({
   script_name: z.string().regex(NAME, 'script_name is 1-63 of [a-z0-9-]'),
   // The bundle's file name INSIDE the version folder. Two names in that folder
@@ -45,12 +59,25 @@ const Manifest = z.object({
     .refine((v) => !RESERVED_MODULE_NAMES.has(v), { message: 'main_module cannot be manifest.json, "." or ".." — those are not the bundle' }),
   do_classes: z.array(z.string()).default([]),
   sqlite_classes: z.array(z.string()).default([]),
-  raw_metadata: z.record(z.string(), z.unknown()).default({}),
+  raw_metadata: z.record(z.string(), z.unknown()).default({}).superRefine((md, ctx) => {
+    if (md.limits !== undefined && !Limits.safeParse(md.limits).success) {
+      ctx.addIssue({ code: 'custom', path: ['limits'], message: `limits takes cpu_ms (a whole number of milliseconds from 1 to ${MAX_CPU_MS}) and subrequests (a whole number from 1 to ${MAX_SUBREQUESTS}) only` });
+    }
+  }),
 }).strip();
 
 const root = (orgId: string, name: string) => `orgs/${orgId}/workers/${name}/`;
 const pointer = (script: string, version: string) =>
   JSON.stringify({ script_name: script, version, prefix: `deploy/${script}/${version}`, rollout: { percent: 100 } }, null, 2) + '\n';
+
+/** Test seam: the multipart client Worker DELETE aborts uploads with. */
+let uploadsOverride: UploadsClient | null = null;
+export function __setWorkerUploadsClient(c: UploadsClient | null): void { uploadsOverride = c; }
+function uploadsClient(): UploadsClient | null {
+  if (uploadsOverride) return uploadsOverride;
+  const cfg = s3Cfg();
+  return cfg ? workerUploadsClient(cfg) : null;
+}
 
 function store() {
   const cfg = s3Cfg();
@@ -199,7 +226,10 @@ export const workersRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
   })
   // DELETE /:name — `wrangler delete`: the whole folder, which is every version
   // and pointer plus everything its cells wrote (Durable Objects, KV, D1,
-  // queues, R2, node logs — celld keeps all of it under the fleet root).
+  // queues, R2, node logs — celld keeps all of it under the fleet root), and
+  // every unfinished multipart upload in it: their parts are stored and billed
+  // to Platinum but are not objects, so the object loop never saw them
+  // (workerUploads.ts).
   // Refused while any cell, running or stopped, still serves it: it would boot
   // into an empty folder, or write a new one behind the delete.
   .delete('/:name', async (c) => {
@@ -220,10 +250,19 @@ export const workersRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       deleted += keys.length;
       token = page?.isTruncated ? page?.nextContinuationToken : undefined;
     } while (token);
-    if (deleted === 0) return c.json({ error: 'no such worker', code: 'not_found' }, 404);
+    // Every upload goes, whatever its age. A failed abort is left to the
+    // meter's pass, which aborts what is older than seven days.
+    const up = uploadsClient();
+    const sw = up ? await sweepUploads(up, prefix, Infinity, (k) => k.startsWith(prefix) ? name : null).catch((e: any) => {
+      console.warn(`[workers] delete ${auth.orgId}/${name}: listing unfinished uploads failed, left to the meter: ${e?.message ?? e}`);
+      return null;
+    }) : null;
+    const aborted = sw?.aborted ?? 0;
+    if (sw?.failed) console.warn(`[workers] delete ${auth.orgId}/${name}: ${sw.failed} unfinished upload(s) not aborted`);
+    if (deleted === 0 && aborted === 0) return c.json({ error: 'no such worker', code: 'not_found' }, 404);
     forgetWorkerList(auth.orgId);
-    await audit(c, 'worker.delete', { resourceType: 'worker', resourceId: name, metadata: { objects: deleted } });
-    return c.json({ name, deleted_objects: deleted });
+    await audit(c, 'worker.delete', { resourceType: 'worker', resourceId: name, metadata: { objects: deleted, aborted_uploads: aborted } });
+    return c.json({ name, deleted_objects: deleted, aborted_uploads: aborted });
   })
   // GET /:name/versions — every uploaded version, newest first, with the active
   // one marked. The Workers page activates from this list; until it existed the
@@ -247,9 +286,18 @@ export const workersRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     if (Number.isFinite(declared) && declared > MAX_BUNDLE_BYTES + MAX_MANIFEST_BYTES) {
       return c.json({ error: 'bundle too large', code: 'payload_too_large', max_bytes: MAX_BUNDLE_BYTES }, 413);
     }
-    const body = await c.req.parseBody();
-    const bundle = body['bundle'];
-    const manifestRaw = body['manifest'];
+    // Read no further than the caps allow: the Content-Length check above
+    // does not see a chunked body, which parseBody buffered to Bun's 128 MiB.
+    let raw: Uint8Array;
+    try {
+      raw = await readBytesCapped(c.req.raw, MAX_BUNDLE_BYTES + MAX_MANIFEST_BYTES);
+    } catch (e) {
+      if (e instanceof JsonBodyTooLargeError) return c.json({ error: 'bundle too large', code: 'payload_too_large', max_bytes: MAX_BUNDLE_BYTES }, 413);
+      throw e;
+    }
+    const form = await new Response(raw, { headers: { 'content-type': c.req.header('content-type') ?? '' } }).formData().catch(() => null);
+    const bundle = form?.get('bundle');
+    const manifestRaw = form?.get('manifest');
     if (!(bundle instanceof Blob)) return c.json({ error: 'multipart field "bundle" (the built module) is required', code: 'bad_request' }, 400);
     if (bundle.size > MAX_BUNDLE_BYTES) return c.json({ error: 'bundle too large', code: 'payload_too_large', max_bytes: MAX_BUNDLE_BYTES }, 413);
     const manifestText = manifestRaw instanceof Blob ? await manifestRaw.text() : typeof manifestRaw === 'string' ? manifestRaw : '';
@@ -359,6 +407,18 @@ export const workersRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const auth = c.get('auth');
     const name = c.req.param('name');
     if (!NAME.test(name)) return c.json({ error: 'a worker name is 1-63 of [a-z0-9-], not starting with -', code: 'bad_request' }, 400);
+    // Not through an OAuth grant. Such a credential carried apiKeyId
+    // `oauth:<client>`, which the worker-storage gateway looks up as an API key,
+    // never finds, and refuses: it was dead on arrival (2026-11-15 abuse audit).
+    // Making it live would open a worse hole: revoking the app could not reach
+    // a credential that only names the client, and it lives up to 12 h. Refused
+    // here, by name, so the app is told instead of handed something that fails.
+    if (auth.oauth || (auth.apiKeyId ?? '').startsWith('oauth:')) {
+      return c.json({
+        error: 'Worker storage credentials cannot be minted through an OAuth grant: revoking the app could not reach them. Use an API key or the dashboard.',
+        code: 'oauth_storage_credential',
+      }, 403);
+    }
     if (!s3Cfg()) return c.json({ error: 'object storage is not configured', code: 'storage_unconfigured' }, 503);
     const body = z.object({ ttl_seconds: z.number().int().min(60).max(CREDENTIAL_TTL_MAX_S).optional() })
       .safeParse(await c.req.json().catch(() => ({})));

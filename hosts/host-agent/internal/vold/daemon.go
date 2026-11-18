@@ -20,6 +20,7 @@ import (
 
 	"golang.org/x/sys/unix"
 
+	"github.com/kortix-ai/platinum/hosts/host-agent/internal/monoclock"
 	"github.com/kortix-ai/platinum/hosts/host-agent/internal/nodefs"
 	"github.com/kortix-ai/platinum/hosts/host-agent/internal/vold/ublk"
 )
@@ -193,6 +194,9 @@ type Daemon struct {
 
 	// retiring: the retireUnrecovered goroutines.
 	retiring sync.WaitGroup
+	// unreplay: the final journal replay verdicts of this host's volumes
+	// (unreplayable.go).
+	unreplay unreplayState
 
 	driveLogQs sync.Map // mountId -> *driveLogQueue (drivelog.go)
 
@@ -291,6 +295,9 @@ type Daemon struct {
 	devs        map[int]*Mount
 	devStarting int
 	reapOnce    sync.Once
+
+	// routineBehind sums the behind jobs logBehind does not print one by one.
+	routineBehind behindRoll
 
 	ctx    context.Context
 	cancel context.CancelFunc
@@ -949,7 +956,7 @@ func (d *Daemon) load(dir string) (*Mount, error) {
 	if err := json.Unmarshal(b, &m.st); err != nil {
 		return nil, fmt.Errorf("%s: %w", dir, err)
 	}
-	m.loadedAt.Store(time.Now().UnixNano())
+	m.loadedAt.Store(monoclock.Now())
 	m.cold.Store(coldRecovered) // a recovered mount is not a cold start
 	m.rpoOn.Store(m.st.Policy.recordsFirstWrite())
 	base, err := d.loadBase(dir, m.st)
@@ -967,7 +974,12 @@ func (d *Daemon) load(dir string) (*Mount, error) {
 		e.commitID = r.CommitID
 		e.crash = r.Crash || r.LiveCrash
 		e.live.Store(r.LiveCrash)
-		e.firstWrite.Store(r.FirstWrite)
+		fw, future := recordStamp(r.FirstWrite)
+		if future {
+			log.Printf("[vold] %s epoch %d: its first write is on record %s in the future (the clock stepped back); counting it from now",
+				dir, r.E, time.Until(time.Unix(0, r.FirstWrite)).Round(time.Second))
+		}
+		e.firstWrite.Store(fw)
 		switch r.State {
 		case epActive:
 			e.ageUnknown.Store(r.FirstWrite == 0)
@@ -1407,6 +1419,11 @@ func (m *Mount) closeFiles() {
 func (d *Daemon) Recover(ctx context.Context) ([]*Mount, error) {
 	// Late indexes first: they read committed images, never a mount.
 	d.RecoverIndexJobs()
+	if _, err := os.Stat(droppedRoot(d)); err == nil {
+		// Kept epochs expire and go with their volumes from the start,
+		// not from the next drop (unreplayable.go).
+		d.startDroppedSweep()
+	}
 	ids, _ := os.ReadDir(filepath.Join(d.cfg.DataDir, "mounts"))
 	var (
 		mu  sync.Mutex

@@ -14,7 +14,7 @@ import { createHash } from 'node:crypto';
 import { s3Cfg } from '../s3';
 import { acquireBodyTransfer, acquireBodyBudget, BodyBudgetExhausted } from '../bodyBudget';
 import { releaseOnSettle } from '../responseStream';
-import { spoolFileUpload, FileUploadSpoolExhausted, FILE_UPLOAD_SPOOL_BYTES, type FileUploadSpool } from '../fileUploadSpool';
+import { spoolFileUpload, splitBodyChunks, FileUploadSpoolExhausted, FILE_UPLOAD_SPOOL_BYTES, type FileUploadSpool } from '../fileUploadSpool';
 import { auditRaw } from '../audit';
 import { SERVER_IDLE_TIMEOUT_S } from '../limits';
 import { forgetWorkerList } from './workers';
@@ -26,6 +26,7 @@ import { billingSinks, cellRuntimeEnabled, configLoaded, K } from '../config';
 import { debitScope, meterPrice, recordCharge } from '../meterCharge';
 import { shipKeys } from '../billingSettlementShip';
 import { db } from '../db/client';
+import { sql } from 'drizzle-orm';
 import { ulid } from 'ulid';
 
 const XML_RESPONSE_MAX = 8 << 20;
@@ -60,12 +61,37 @@ const denied = () => s3Error(403, 'AccessDenied', 'access denied');
 const keyLive = new Map<string, { live: boolean; at: number }>();
 let keyStatus: (id: string) => Promise<boolean> = apiKeyIsLive;
 export function _setKeyStatusForTests(fn: (id: string) => Promise<boolean>) { keyStatus = fn; keyLive.clear(); }
+const memberLive = new Map<string, { live: boolean; at: number }>();
+let memberStatus: (orgId: string, userId: string) => Promise<boolean> = async (orgId, userId) => {
+  const rows = await db.execute(sql`
+    SELECT u.banned AS banned, u.ban_expires AS ban_expires
+      FROM bauth_member m JOIN bauth_user u ON u.id = m.user_id
+     WHERE m.organization_id = ${orgId} AND m.user_id = ${userId} LIMIT 1`) as any[];
+  const r = rows[0];
+  if (!r) return false;
+  return !(r.banned && (!r.ban_expires || new Date(r.ban_expires).getTime() > Date.now()));
+};
+export function _setMemberStatusForTests(fn: (orgId: string, userId: string) => Promise<boolean>) { memberStatus = fn; memberLive.clear(); }
+export function _clearMemberCacheForTests() { memberLive.clear(); }
+async function memberIsLive(orgId: string, userId: string): Promise<boolean> {
+  const k = `${orgId}:${userId}`;
+  const hit = memberLive.get(k);
+  if (hit && Date.now() - hit.at < 30_000) return hit.live;
+  const live = await memberStatus(orgId, userId).catch(() => false);
+  if (memberLive.size > 10_000) memberLive.clear();
+  memberLive.set(k, { live, at: Date.now() });
+  return live;
+}
 async function grantIsLive(g: WorkerStorageGrant): Promise<boolean> {
   if (await isOrgTombstoned(g.orgId)) return false;
   if (await getOrgSuspension(g.orgId)) return false;
   // The org lost Workers: a credential minted before that stops here, not at its expiry.
   if (!cellRuntimeEnabled(g.orgId)) return false;
-  if (!g.apiKeyId) return true;
+  // Minted from a session: alive while that user is still an unbanned member
+  // of the org. It is stateless, so member removal and bans (which revoke
+  // keys and sessions) never reached it, and a removed member kept deploying
+  // into the org for up to the 12 h TTL (review 2026-11-16).
+  if (!g.apiKeyId) return g.userId ? memberIsLive(g.orgId, g.userId) : true;
   const hit = keyLive.get(g.apiKeyId);
   if (hit && Date.now() - hit.at < 30_000) return hit.live;
   const live = await keyStatus(g.apiKeyId).catch(() => false);
@@ -301,7 +327,13 @@ async function serveWorkerStorage(req: Request): Promise<Response> {
     const declared = Number(upstream.headers.get('content-length') ?? NaN);
     const decoded = viaCloudflare && upstream.headers.has('content-encoding');
     if (Number.isSafeInteger(declared) && declared >= 0 && declared <= OBJECT_BUFFER_MAX) {
-      const lease = await acquireBodyBudget(Math.max(declared, 1)).catch(() => null);
+      // Reserve what this will HOLD. A decoded body is not its declared length:
+      // Bun inflates it and readCapped takes up to OBJECT_BUFFER_MAX. Reserving
+      // the compressed length let a 64 KB gzip of 64 MiB pass as 64 KB, so one
+      // org's 64 concurrent GETs of such an object held ~4 GiB against a budget
+      // that saw ~4 MB (2026-11-15 abuse audit). `decoded` is also reachable
+      // off Cloudflare: it keys on a cf-ray header any client can send.
+      const lease = await acquireBodyBudget(decoded ? OBJECT_BUFFER_MAX : Math.max(declared, 1)).catch(() => null);
       if (!lease) { await upstream.body.cancel().catch(() => {}); return s3Error(503, 'SlowDown', 'the control plane is at capacity', { 'retry-after': '1' }); }
       try {
         const bytes = await readCapped(upstream.body, decoded ? OBJECT_BUFFER_MAX : declared);
@@ -319,7 +351,9 @@ async function serveWorkerStorage(req: Request): Promise<Response> {
       release();
       let spool: FileUploadSpool;
       try {
-        spool = await spoolFileUpload(upstream.body, decoded ? null : declared, req.signal, { orgId: grant.orgId, maxBytes: FILE_UPLOAD_SPOOL_BYTES });
+        // The upstream's chunks are already in memory; the spool's per-chunk cap is
+        // for client bodies, so re-cut them rather than fail on a large one.
+        spool = await spoolFileUpload(splitBodyChunks(upstream.body), decoded ? null : declared, req.signal, { orgId: grant.orgId, maxBytes: FILE_UPLOAD_SPOOL_BYTES });
       } catch (e: any) {
         await upstream.body.cancel().catch(() => {});
         if (e instanceof FileUploadSpoolExhausted) return s3Error(503, 'SlowDown', 'the control plane is at capacity', { 'retry-after': '1' });
@@ -405,7 +439,7 @@ async function meterWorkerStoragePut(grant: WorkerStorageGrant, bytes: number): 
 // streams to the provider), so it gets a listener of its own (server.ts,
 // PT_WORKER_STORAGE_PORT) that takes S3's single-PUT limit and serves nothing
 // else. It runs the app, so the request log and the drain gate still apply.
-export const WORKER_STORAGE_BODY_MAX = 5 * 1024 ** 3;
+const WORKER_STORAGE_BODY_MAX = 5 * 1024 ** 3;
 export function workerStorageServeOptions(app: { fetch(req: Request): Response | Promise<Response> }) {
   return {
     hostname: '127.0.0.1',

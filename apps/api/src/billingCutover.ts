@@ -32,8 +32,7 @@ import { sql } from 'drizzle-orm';
 import { db } from './db/client';
 import { billingReadDb } from './billingReadDb';
 import { fenceArmed } from './accumulatorsReadiness';
-import { loadConfig, cfgString, billingSinks, K, CUTOVER_ACTOR_PREFIX, BILLING_CONFIG_LOCK,
-         lockBillingConfig, WRITER_FENCE_WINDOW_MS } from './config';
+import { loadConfig, cfgString, billingSinks, K, CUTOVER_ACTOR_PREFIX, lockBillingConfig, WRITER_FENCE_WINDOW_MS } from './config';
 import { closeOpenSegments } from './billingSegmentWriter';
 import { lit } from './billingAccumulator';
 import { reconcileSegments, reconcileSummary, segmentInvariants, SEGMENT_PARITY_PERIODS,
@@ -50,14 +49,14 @@ function boundaryLiteral(raw: unknown): string {
   return (s.length >= 2 && s.startsWith('"') && s.endsWith('"') ? s.slice(1, -1) : s).trim();
 }
 
-export type CutoverBlocker = { code: string; detail: string };
+type CutoverBlocker = { code: string; detail: string };
 
 /**
  * How far back to look for a settlement made by a process without the segment
  * writer. Long enough to span a rolling deploy's drain, short enough that a
  * fleet which finished upgrading an hour ago is not held back by history.
  */
-export const FLEET_READY_WINDOW_MS = 30 * 60_000;
+const FLEET_READY_WINDOW_MS = 30 * 60_000;
 
 /**
  * How far ahead of the cutover commit the boundary is placed, so that every
@@ -65,7 +64,7 @@ export const FLEET_READY_WINDOW_MS = 30 * 60_000;
  * Comfortably more than the config refresh interval, because being early here
  * costs nothing and being late double-counts.
  */
-export const BOUNDARY_LEAD_MS = 120_000;
+const BOUNDARY_LEAD_MS = 120_000;
 
 /**
  * How many (org, period) parity rows the cutover gate asks for.
@@ -76,7 +75,7 @@ export const BOUNDARY_LEAD_MS = 120_000;
  * so "200 orgs disagree" is never rendered as "200 orgs disagree, and that is
  * all of them". The scan itself is bounded by SEGMENT_PARITY_PERIODS.
  */
-export const SEGMENT_PARITY_LIMIT = 200;
+const SEGMENT_PARITY_LIMIT = 200;
 
 /**
  * Everything that must be true before the boundary may move.
@@ -354,7 +353,7 @@ export async function writerFenceHits(
   return { count: Number(r?.n ?? 0), newest: r?.newest ?? null, who: String(r?.who ?? 'an unnamed process') };
 }
 
-export type CutoverResult = {
+type CutoverResult = {
   boundary: string;
   segmentsClosed: number;
   watermarksFenced: number;
@@ -601,7 +600,7 @@ export const cutoverActor = (who: string): string => `${CUTOVER_ACTOR_PREFIX}${w
 // and, through reconcileSegments, billing_events), so it runs on its own slower
 // sub-cadence rather than every tick. See SENTINEL_SUMMARY_EVERY_MS.
 
-export type SentinelFinding = {
+type SentinelFinding = {
   /**
    * 'uncovered_rows'     — THE ONE THIS EXISTS FOR. Metered rows above the
    *                        boundary that no segment covers: billed to the wallet,
@@ -633,7 +632,7 @@ export type SentinelFinding = {
   detail: string;
 };
 
-export type SentinelReport = {
+type SentinelReport = {
   /** When this scan finished (ms). 0 in the never-ran snapshot. */
   at: number;
   /** The boundary the scan was judged against; null when none is set. */
@@ -805,7 +804,7 @@ export async function boundarySentinelScan(
  *  the thing being watched is written on that cadence, so watching faster only
  *  costs queries and watching slower widens the window in which a silent bleed
  *  goes unreported. */
-export const SENTINEL_TICK_MS = 60_000;
+const SENTINEL_TICK_MS = 60_000;
 /**
  * The expensive half, and it is expensive by a MEASURED amount rather than a
  * guessed one. reconcileSummary aggregates credit_ledger by org and runs the
@@ -817,7 +816,7 @@ export const SENTINEL_TICK_MS = 60_000;
  * on the order of hours, and running them ten times as often would buy nothing
  * and cost a connection on the busiest process in the fleet.
  */
-export const SENTINEL_SUMMARY_EVERY_MS = 30 * 60_000;
+const SENTINEL_SUMMARY_EVERY_MS = 30 * 60_000;
 
 /**
  * How often the tick reads segmentInvariants: not every 60 s.
@@ -833,7 +832,7 @@ export const SENTINEL_SUMMARY_EVERY_MS = 30 * 60_000;
  * it, a closed segment is never written again, and one that closes between passes
  * is still inside SENTINEL_INVARIANT_RECENT_HOURS at the next pass.
  */
-export const SENTINEL_INVARIANT_EVERY_MS = 10 * 60_000;
+const SENTINEL_INVARIANT_EVERY_MS = 10 * 60_000;
 
 /**
  * How far back the 60 s tick looks for closed segments. Only a segment closed

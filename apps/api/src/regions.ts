@@ -18,8 +18,6 @@ import { DEFAULT_REGIONS, type RegionDef } from './regionsDefault';
 import { cfgJson, K } from './config';
 import { PT_REGION, PT_HOME_REGION, isHomeRegion } from './cpRegion';
 
-export type { RegionDef };
-
 // The datacenters THIS control plane's region owns, resolved from PT_REGION, or
 // null = manage ALL hosts (single-region / legacy CP). Region-scoped singletons
 // (reconciler, host-reachability probe) filter their host/sandbox queries through
@@ -48,7 +46,7 @@ function getRegions(): Record<string, RegionDef> {
 export const regionKeys = (): string[] => Object.keys(getRegions());
 
 // Every internal DC code that belongs to some public region.
-export const knownDatacenters = (): string[] =>
+const knownDatacenters = (): string[] =>
   [...new Set(Object.values(getRegions()).flatMap((r) => r.datacenters))];
 
 export const isPublicRegion = (s: string): boolean =>

@@ -31,8 +31,8 @@ import { connectionAgeFields } from './dbErrors';
 import { clientIp } from './rateLimit';
 import type { AuthCtx } from './auth';
 
-export type AuditStatus = 'ok' | 'denied' | 'error';
-export type ActorType = 'user' | 'api_key' | 'admin_token' | 'system';
+type AuditStatus = 'ok' | 'denied' | 'error';
+type ActorType = 'user' | 'api_key' | 'admin_token' | 'system';
 
 export type AuditRow = {
   orgId: string | null;
@@ -331,7 +331,7 @@ export function ctxActor(c: any): {
   };
 }
 
-export type AuditOpts = {
+type AuditOpts = {
   /** Owner-org override for internal admin operations on another org's resource. */
   orgId?: string;
   resourceType?: string;

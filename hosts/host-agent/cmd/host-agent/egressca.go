@@ -38,6 +38,7 @@ import (
 	"encoding/base64"
 	"encoding/pem"
 	"fmt"
+	"io"
 	"log"
 	"math/big"
 	"os"
@@ -245,7 +246,7 @@ func prepareCAInOverlay(overlayPath, jailDir string, ca *sandboxCA) (map[string]
 	if err := replaceFileInExt4(overlayPath, guestCAPath, certStage, 0o100644); err != nil {
 		return nil, fmt.Errorf("inject guest CA: %w", err)
 	}
-	if got, err := ext4FileSize(overlayPath, guestCAPath); err != nil || got != int64(len(ca.pemCert)) {
+	if got, err := ext4FileSizeWithin(overlayPath, guestCAPath, guestCADebugfsTimeout); err != nil || got != int64(len(ca.pemCert)) {
 		return nil, fmt.Errorf("verify guest CA: size=%d want=%d err=%v", got, len(ca.pemCert), err)
 	}
 
@@ -255,24 +256,16 @@ func prepareCAInOverlay(overlayPath, jailDir string, ca *sandboxCA) (map[string]
 	bundleStage := filepath.Join(jailDir, "egress-ca.bundle")
 	defer os.Remove(bundleStage)
 	var source string
+	var base []byte
 	for _, candidate := range []string{
 		"/etc/ssl/certs/ca-certificates.crt",
 		"/etc/pki/tls/certs/ca-bundle.crt",
 		"/etc/ssl/cert.pem",
 	} {
 		_ = os.Remove(bundleStage)
-		dump := guestFS(overlayPath, "debugfs", "-R", "dump "+candidate+" "+bundleStage, overlayPath).readOnly()
-		dump.Writes = []string{bundleStage} // guestfs_jail.go: the one host file it may write
-		if out, err := dump.combinedOutput(); err == nil {
-			if fi, statErr := os.Stat(bundleStage); statErr == nil && fi.Size() > 0 {
-				if candidateBytes, readErr := os.ReadFile(bundleStage); readErr == nil &&
-					bytes.Contains(candidateBytes, []byte("-----BEGIN CERTIFICATE-----")) {
-					source = candidate
-					break
-				}
-			}
-		} else {
-			_ = out // debugfs diagnostics are noisy for expected missing candidates
+		if b, ok := dumpGuestCABundle(overlayPath, candidate, bundleStage, ca.sandboxID); ok {
+			source, base = candidate, b
+			break
 		}
 	}
 	// NO BUNDLE IN THE IMAGE IS NOT A FAILURE.
@@ -292,16 +285,10 @@ func prepareCAInOverlay(overlayPath, jailDir string, ca *sandboxCA) (map[string]
 	// difference between the guest's HTTPS working and the sandbox not booting.
 	//
 	// An image WITH a bundle keeps the old behaviour exactly: its roots first,
-	// ours appended behind the marker.
-	var base []byte
+	// ours appended behind the marker. A bundle over guestCABundleMax is
+	// treated as no bundle (dumpGuestCABundle).
 	if source == "" {
 		source = "(none — image ships no CA bundle)"
-	} else {
-		b, err := os.ReadFile(bundleStage)
-		if err != nil {
-			return nil, fmt.Errorf("read staged guest CA bundle: %w", err)
-		}
-		base = b
 	}
 	combined := bytes.NewBuffer(combineCABundle(base, ca.pemCert))
 	if err := os.WriteFile(bundleStage, combined.Bytes(), 0o644); err != nil {
@@ -310,7 +297,7 @@ func prepareCAInOverlay(overlayPath, jailDir string, ca *sandboxCA) (map[string]
 	if err := replaceFileInExt4(overlayPath, guestCABundlePath, bundleStage, 0o100644); err != nil {
 		return nil, fmt.Errorf("inject combined guest CA bundle: %w", err)
 	}
-	if got, err := ext4FileSize(overlayPath, guestCABundlePath); err != nil || got != int64(combined.Len()) {
+	if got, err := ext4FileSizeWithin(overlayPath, guestCABundlePath, guestCADebugfsTimeout); err != nil || got != int64(combined.Len()) {
 		return nil, fmt.Errorf("verify combined guest CA bundle: size=%d want=%d err=%v", got, combined.Len(), err)
 	}
 
@@ -324,6 +311,75 @@ func prepareCAInOverlay(overlayPath, jailDir string, ca *sandboxCA) (map[string]
 		"SSL_CERT_FILE":       guestCABundlePath,
 		"CURL_CA_BUNDLE":      guestCABundlePath,
 	}, nil
+}
+
+// guestCABundleMax is the largest image CA bundle copied out of a guest's
+// rootfs. A real one is 200-300 KiB (Debian/Ubuntu ca-certificates, RHEL's
+// ca-bundle.crt). The file is the guest's to write: root in the VM can make
+// /etc/ssl/certs/ca-certificates.crt gigabytes long, or a sparse terabyte,
+// and then stop and start. debugfs dump wrote all of it onto the host data
+// disk and os.ReadFile then read all of it into the agent, on every cold boot
+// and on every retry of one: a disk filled, or an agent killed for memory,
+// by one tenant.
+const guestCABundleMax = 4 << 20
+
+// guestCADebugfsTimeout bounds each debugfs run over the guest's image here.
+// They take milliseconds; one that runs longer is parsing an image built to
+// make it, and it would hold the sandbox's start for as long as it ran.
+const guestCADebugfsTimeout = 20 * time.Second
+
+// dumpGuestCABundle copies one candidate CA bundle out of the image to stage
+// and returns its bytes, or false when the candidate is not a usable bundle.
+//
+// Its size is read from the inode BEFORE anything is copied, and one over
+// guestCABundleMax is refused without a dump. A refused bundle is a missing
+// bundle, exactly: the next candidate is tried, and with none the guest
+// trusts our CA alone (see NO BUNDLE IN THE IMAGE below). The read of the
+// staged copy is capped as well, so a dump larger than the size stat reported
+// is refused too, never read whole.
+func dumpGuestCABundle(overlayPath, candidate, stage, sandboxID string) ([]byte, bool) {
+	size, err := ext4FileSizeWithin(overlayPath, candidate, guestCADebugfsTimeout)
+	if err != nil || size <= 0 {
+		return nil, false // absent (debugfs prints no Size), or empty
+	}
+	if size > guestCABundleMax {
+		log.Printf("[egress-ca] %s: %s in the image is %d bytes, over the %d byte cap; not copied (treated as absent)",
+			sandboxID, candidate, size, guestCABundleMax)
+		return nil, false
+	}
+	dump := guestFS(overlayPath, "debugfs", "-R", "dump "+candidate+" "+stage, overlayPath).readOnly()
+	dump.Writes = []string{stage} // guestfs_jail.go: the one host file it may write
+	dump.Timeout = guestCADebugfsTimeout
+	if _, err := dump.combinedOutput(); err != nil {
+		return nil, false // debugfs diagnostics are noisy for expected missing candidates
+	}
+	b, err := readFileCapped(stage, guestCABundleMax)
+	if err != nil {
+		log.Printf("[egress-ca] %s: staged %s: %v (treated as absent)", sandboxID, candidate, err)
+		return nil, false
+	}
+	if len(b) == 0 || !bytes.Contains(b, []byte("-----BEGIN CERTIFICATE-----")) {
+		return nil, false
+	}
+	return b, true
+}
+
+// readFileCapped reads path whole, or fails without reading more than limit+1
+// bytes of it.
+func readFileCapped(path string, limit int64) ([]byte, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	b, err := io.ReadAll(io.LimitReader(f, limit+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(b)) > limit {
+		return nil, fmt.Errorf("larger than %d bytes", limit)
+	}
+	return b, nil
 }
 
 func caPreparedForBoot(sandboxID string, ca *sandboxCA) bool {

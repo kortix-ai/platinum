@@ -48,3 +48,13 @@ test('sandboxHostServable applies the port check to the row it looked up', async
   const at = src.indexOf('export async function sandboxHostServable');
   expect(src.slice(at, src.indexOf('\n}\n', at))).toContain('tlsPortServable(row.exposedPorts, m.port, !!matchEnvdHost(hostHeader))');
 });
+
+test('a padded port spelling (08080-<id>) gets no certificate, refused before any lookup', async () => {
+  process.env.PT_SBX_DOMAIN = 'sbx.tlsask.test';
+  const sp = await import('./sandboxProxy');
+  (sp as any).__resetSbxDomainForTests?.();
+  const id = '01jdz8q3s7m5x2n4p6r8t0v1w3';
+  for (const host of [`08080-${id}.sbx.tlsask.test`, `008080-${id}.eu-west.sbx.tlsask.test`, `0003000-${id}.sbx.tlsask.test:443`]) {
+    expect({ host, ok: await sp.sandboxHostServable(host) }).toEqual({ host, ok: false });
+  }
+});

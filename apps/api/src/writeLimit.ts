@@ -60,8 +60,8 @@ import { orgMutationCheck, orgMutRatePerS, orgMutBurst } from './orgMutationLimi
 const DEFAULT_PROC_IO_RATE = 1000;
 const DEFAULT_PROC_IO_BURST = 2000;
 
-export const orgProcIoRatePerS = (): number => envInt('PT_ORG_PROC_IO_RATE', DEFAULT_PROC_IO_RATE);
-export const orgProcIoBurst = (): number => envInt('PT_ORG_PROC_IO_BURST', DEFAULT_PROC_IO_BURST);
+const orgProcIoRatePerS = (): number => envInt('PT_ORG_PROC_IO_RATE', DEFAULT_PROC_IO_RATE);
+const orgProcIoBurst = (): number => envInt('PT_ORG_PROC_IO_BURST', DEFAULT_PROC_IO_BURST);
 
 // Matches the id segments loosely on purpose: a sandbox id may arrive in its
 // canonical `sbx_…` form or as a compat short id (canonicalised later), and a
@@ -73,7 +73,7 @@ const PROC_IO_RE = /^\/v1\/sandboxes\/[^/]+\/processes\/[^/]+\/(stdin|resize|sig
 const EXPOSE_RE = /^\/v1\/sandboxes\/[^/]+\/expose\/?$/;
 const UNEXPOSE_RE = /^\/v1\/sandboxes\/[^/]+\/expose\/[^/]+\/?$/;
 
-export type WriteClass = 'proc_io' | 'expose' | 'mutation' | 'none';
+type WriteClass = 'proc_io' | 'expose' | 'mutation' | 'none';
 
 export function writeClass(method: string, path: string): WriteClass {
   const m = method.toUpperCase();
@@ -86,7 +86,7 @@ export function writeClass(method: string, path: string): WriteClass {
 let procIoDenied = 0;
 let exposeDenied = 0;
 
-export type WriteDecision =
+type WriteDecision =
   | { ok: true; class: WriteClass }
   | { ok: false; class: 'proc_io' | 'expose' | 'mutation'; ratePerS: number; burst: number; retryAfterS: number };
 

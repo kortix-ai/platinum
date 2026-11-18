@@ -86,13 +86,15 @@ curl -X POST "$PT_API_URL/v1/sandboxes/$SBX/fork" -H "Authorization: Bearer $PT_
 
 The parent keeps running untouched. The fork cold-boots from disk. It does not carry memory or processes.
 
+A clone or fork keeps the parent's `auto_stop_minutes`, `auto_archive_days`, `auto_delete_days` and `auto_resume`.
+
 Snapshots, clones, and forks cover the sandbox's own disk, not its [volumes](volumes.md). A volume keeps its own history. `clone` and `fork` fail with `volume_busy` while the source has volumes mounted: detach them first, then attach them to the new sandbox.
 
 ## Back up and restore from backup
 
 `backup` copies a **running** sandbox's root filesystem off-host. It pauses the sandbox for the copy, then resumes it. The tar and upload run in the background.
 
-`restore-from-backup` **cold-boots** the latest backup. Files as of the backup survive. Process state does not.
+`restore-from-backup` **cold-boots** the latest completed backup, and answers `409` until one has completed. Files as of the backup survive. Process state does not.
 
 ```ts
 const b = await sbx.backup();

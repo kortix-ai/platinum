@@ -116,29 +116,6 @@ const (
 	guestProbeReplyMax = 64 << 10
 )
 
-// guestFreeTempSpace asks the in-VM agent to run its safe-cleanup sweep.
-// Invoked by the reconciler-side self-heal trigger when in-VM disk usage
-// crosses critical. 30 s ceiling — the cleanup is mostly Remove() calls but
-// large bun-pty piles can take a few seconds.
-func guestFreeTempSpace(sandboxID string) (int64, error) {
-	conn, err := dialGuestForSandbox(sandboxID, guestPort, 5*time.Second)
-	if err != nil {
-		return 0, err
-	}
-	defer conn.Close()
-	if err := writeJSON(conn, guestReq{Op: "free_temp_space"}); err != nil {
-		return 0, err
-	}
-	var r guestResp
-	if err := readJSON(conn, &r, 30*time.Second); err != nil {
-		return 0, err
-	}
-	if !r.OK {
-		return 0, fmt.Errorf("free_temp_space: %s", r.Error)
-	}
-	return r.FreedBytes, nil
-}
-
 // dialGuestVsock dials the in-VM agent via Cloud Hypervisor's vsock unix
 // socket using the CONNECT <port>\n handshake. Replaces the prior TCP path
 // that left invm-agent reachable from anything on the L2 bridge.
@@ -159,6 +136,12 @@ func guestFreeTempSpace(sandboxID string) (int64, error) {
 // backoff (vsockBackoff) instead of a 20 ms spin that only adds to the
 // queue of every caller dialling the same VM.
 func dialGuestVsock(jailDir string, port int, timeout time.Duration) (net.Conn, error) {
+	return dialGuestVsockWithPause(jailDir, port, timeout, vsockRetryPause)
+}
+
+// Readiness can arrive between CONNECT retries. Its caller uses a shorter
+// pause; full listen backlogs still use the ordinary jittered backoff.
+func dialGuestVsockWithPause(jailDir string, port int, timeout, retryPause time.Duration) (net.Conn, error) {
 	sockPath := filepath.Join(jailDir, "vsock.sock")
 	deadline := time.Now().Add(timeout)
 	var lastErr error
@@ -175,7 +158,7 @@ func dialGuestVsock(jailDir string, port int, timeout time.Duration) (net.Conn, 
 		conn, err := net.DialTimeout("unix", sockPath, shorter(time.Second, left))
 		if err != nil {
 			lastErr = err
-			pause := vsockRetryPause
+			pause := retryPause
 			if errors.Is(err, syscall.EAGAIN) {
 				full++
 				pause = vsockBackoff(full)
@@ -187,7 +170,7 @@ func dialGuestVsock(jailDir string, port int, timeout time.Duration) (net.Conn, 
 		if _, err := fmt.Fprintf(conn, "CONNECT %d\n", port); err != nil {
 			conn.Close()
 			lastErr = err
-			sleepUntil(deadline, vsockRetryPause)
+			sleepUntil(deadline, retryPause)
 			continue
 		}
 		hdr := make([]byte, 0, 32)
@@ -219,7 +202,7 @@ func dialGuestVsock(jailDir string, port int, timeout time.Duration) (net.Conn, 
 			iterErr = fmt.Errorf("vsock CONNECT got %q", string(hdr))
 		}
 		lastErr = iterErr
-		sleepUntil(deadline, vsockRetryPause)
+		sleepUntil(deadline, retryPause)
 	}
 	if lastErr == nil {
 		lastErr = errors.New("no time left to dial")
@@ -263,6 +246,10 @@ func shorter(a, b time.Duration) time.Duration {
 // from the in-memory vms map (or falls back to the dataRoot convention if
 // the entry was lost in a host-agent restart) and dials the vsock socket.
 func dialGuestForSandbox(sandboxID string, port int, timeout time.Duration) (net.Conn, error) {
+	return dialGuestForSandboxWithPause(sandboxID, port, timeout, vsockRetryPause)
+}
+
+func dialGuestForSandboxWithPause(sandboxID string, port int, timeout, retryPause time.Duration) (net.Conn, error) {
 	vmsMu.Lock()
 	v, ok := vms[sandboxID]
 	vmsMu.Unlock()
@@ -270,7 +257,7 @@ func dialGuestForSandbox(sandboxID string, port int, timeout time.Duration) (net
 	if ok && v.jailDir != "" {
 		jailDir = v.jailDir
 	}
-	return dialGuestVsock(jailDir, port, timeout)
+	return dialGuestVsockWithPause(jailDir, port, timeout, retryPause)
 }
 
 func waitForGuestReady(sandboxID string, timeout time.Duration) bool {
@@ -309,7 +296,7 @@ func waitForGuestReady(sandboxID string, timeout time.Duration) bool {
 			return false
 		}
 		dials++
-		conn, err := dialGuestForSandbox(sandboxID, guestPort, 2*time.Second)
+		conn, err := dialGuestForSandboxWithPause(sandboxID, guestPort, 2*time.Second, 5*time.Millisecond)
 		if err == nil {
 			if firstAnswer == 0 {
 				firstAnswer = time.Since(t0)

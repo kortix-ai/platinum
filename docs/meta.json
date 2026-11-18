@@ -28,11 +28,15 @@
     "inference",
     "---Clients---",
     "sdk",
+    "migrate-from-e2b",
+    "migrate-from-modal",
     "cli",
     "agents",
     "dev-sandbox",
     "---Self-hosting---",
     "self-hosting",
+    "---Compare---",
+    "compare",
     "---API Reference---",
     "api"
   ]

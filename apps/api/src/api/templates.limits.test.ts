@@ -14,7 +14,7 @@ mock.module('../db/client', () => {
     const st: { limit?: number; offset?: number } = {};
     selects.push(st);
     const b: any = {
-      from() { return b; }, where() { return b; }, orderBy() { return b; }, leftJoin() { return b; },
+      from() { return b; }, where() { return b; }, orderBy() { return b; }, leftJoin() { return b; }, $dynamic() { return b; },
       limit(n: number) { st.limit = n; return b; },
       offset(n: number) { st.offset = n; return b; },
       then(res: any, rej: any) { return Promise.resolve([]).then(res, rej); },
@@ -58,12 +58,23 @@ const send = (method: string, path: string, body?: unknown) => app.request(path,
 
 // ── item: limit/offset parse ────────────────────────────────────────────────
 test('GET / with a non-numeric limit/offset keeps the default LIMIT 50 OFFSET 0', async () => {
-  for (const q of ['?limit=abc&offset=xyz', '?limit=&offset=', '?limit=NaN&offset=Infinity', '']) {
+  for (const q of ['?limit=abc&offset=xyz', '?limit=&offset=', '?limit=NaN&offset=Infinity']) {
     selects.length = 0;
     const r = await send('GET', `/${q}`);
     expect(r.status).toBe(200);
     expect(selects[0]).toEqual({ limit: 50, offset: 0 });
   }
+});
+
+test('GET / with no limit, offset or paginated reads every visible template (no LIMIT)', async () => {
+  for (const q of ['', '?name=pt-base']) {
+    selects.length = 0;
+    expect((await send('GET', `/${q}`)).status).toBe(200);
+    expect(selects[0]).toEqual({});
+  }
+  selects.length = 0;
+  expect((await send('GET', '/?paginated=true')).status).toBe(200);
+  expect(selects[0]).toEqual({ limit: 50, offset: 0 });
 });
 
 test('GET / clamps limit to 1..200 and offset to >= 0, as before', async () => {

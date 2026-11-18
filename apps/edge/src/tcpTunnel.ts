@@ -6,7 +6,6 @@
 // It plugs into the WebSocket proxy as a PreparedWsProxy (wsProxy.ts): the guest
 // socket is connected BEFORE the edge answers 101, so a guest that is not
 // listening is an ordinary 502 rather than an accepted upgrade that dies.
-import type { Socket } from 'bun';
 import type { ClientSocket, PreparedWsProxy } from './wsProxy';
 
 // Guest → client bytes the edge holds while the client leg is backed up, and

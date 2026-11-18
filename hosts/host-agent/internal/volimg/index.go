@@ -757,7 +757,6 @@ func SaveIndex(ctx context.Context, st BlockStore, dir string, x *Index) error {
 
 type pendingPage struct {
 	raw []byte
-	ref PageRef
 }
 
 type inoOp struct {
