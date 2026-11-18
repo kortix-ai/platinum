@@ -181,11 +181,15 @@ Inside a sandbox, `pt-vol commit|pull|status /data` does the same for a mount wi
 
 | Command | What it does |
 |---|---|
-| `pt browser create [--name n] [--idle-timeout minutes] [--region r]` | Create a browser and print its CDP URL. |
+| `pt browser create [--name n] [--idle-timeout minutes] [--region r] [--browser-profile bpf_…]` | Create a browser and print its CDP URL. `--browser-profile` starts it with a saved profile's cookies and localStorage. |
 | `pt browser list` / `get <id>` | List browsers / show one. |
 | `pt browser pause <id>` / `resume <id>` | Pause (closes every CDP connection) / resume and print a fresh CDP URL. |
 | `pt browser cdp-url <id> [--ttl seconds] [--rotate]` | Mint a CDP URL. `--rotate` invalidates every earlier URL. |
 | `pt browser rm <id>` | Delete the browser and its profile permanently. |
+| `pt browser save-profile <id> <profile-id>` | Save the browser's cookies and localStorage into a saved profile. Prints the cookie count and origins, never values. |
+| `pt browser profile create <name>` / `list` / `get <id>` / `rm <id>` | Manage saved profiles. |
+| `pt browser profile upload <id> <file.json>` | Replace a profile with a Playwright `storageState` file. |
+| `pt browser profile download <id> [file]` | Write the profile's `storageState` JSON to a file (mode 0600), or stdout. It holds live session cookies, so treat it as a credential. |
 
 ## Deploy apps
 
