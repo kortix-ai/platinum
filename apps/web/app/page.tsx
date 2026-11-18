@@ -19,6 +19,7 @@ import Faq, { FAQ_ITEMS } from './_landing/faq';
 import { highlight } from './_landing/highlight';
 import { SNIPPETS, type Tab } from './_landing/snippets';
 import { SITE_ORIGIN } from '@/lib/site';
+import { hasPosts } from '@/lib/blog-source';
 import type { Metadata } from 'next';
 
 export const metadata: Metadata = { alternates: { canonical: '/' } };
@@ -137,7 +138,7 @@ export default async function Home() {
       </aside>
 
       {/* ───────────────────────── RIGHT (scrollable) ─────────────────────── */}
-      <RightPane>
+      <RightPane blog={hasPosts}>
         {/* ── README ───────────────────────────────────────────────────── */}
         <section id="readme" className="px-6 sm:px-10 lg:px-14 py-16" style={{ scrollMarginTop: 60 }}>
           <div className="pt-band">
