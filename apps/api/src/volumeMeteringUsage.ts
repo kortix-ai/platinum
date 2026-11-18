@@ -8,7 +8,7 @@
 import { sql, type SQL } from 'drizzle-orm';
 import { db } from './db/client';
 
-export type VolumeUsageRow = {
+type VolumeUsageRow = {
   resource_kind: 'volume' | 'volume_snapshot' | 'scratch' | 'worker_storage';
   resource_id: string;
   gib_hours: number;
@@ -25,7 +25,7 @@ export type VolumeUsageRow = {
   mount_image_pins?: import('./vol/gc').MountImagePins | null;
 };
 
-export type VolumeUsageSummary = {
+type VolumeUsageSummary = {
   from_day: string | null;
   to_day: string | null;
   total_gib_hours: number;

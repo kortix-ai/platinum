@@ -29,15 +29,15 @@
 import type postgres from 'postgres';
 import { AUDIO_MODELS, INFERENCE_MODELS, MIN_VENDORS_PER_MODEL, upstreamAccess, upstreamAuth, type UpstreamName } from './inferenceModels';
 
-export type Severity = 'critical' | 'warning';
-export interface VendorAlert { key: string; severity: Severity; message: string; count: number }
+type Severity = 'critical' | 'warning';
+interface VendorAlert { key: string; severity: Severity; message: string; count: number }
 
 /** ok: the vendor served the probe. refused: it rejected Platinum's key, balance or model. down: no usable answer (transient or not). */
-export type VendorVerdict = 'ok' | 'refused' | 'down' | 'unconfigured';
+type VendorVerdict = 'ok' | 'refused' | 'down' | 'unconfigured';
 export interface VendorProbe { upstream: UpstreamName; verdict: VendorVerdict; status?: number; detail: string; ms: number }
 
 /** Refusals a vendor gives for Platinum's own account: key, balance, permission. */
-export const REFUSED_STATUSES = [401, 402, 403] as const;
+const REFUSED_STATUSES = [401, 402, 403] as const;
 
 /** Every vendor some model or audio model routes to, with the ids behind it, in routing order. */
 export function vendorsInUse(): Map<UpstreamName, string[]> {
@@ -130,11 +130,11 @@ export function vendorMessage(body: string): string {
   return String(text).replace(/\s+/g, ' ').replace(/\b(sk|gsk|AIza)[\w-]{8,}/g, '[key]').slice(0, 160);
 }
 
-export interface TrafficRefusal { upstream: string; status: number; n: number }
-export interface Unserved { model: string; n: number; errorClass: string | null }
+interface TrafficRefusal { upstream: string; status: number; n: number }
+interface Unserved { model: string; n: number; errorClass: string | null }
 
 /** Refusals real requests met in the last `windowMin` minutes, per vendor and status (inference_requests.trail). */
-export async function readTrafficRefusals(sql: postgres.Sql, windowMin: number): Promise<TrafficRefusal[]> {
+async function readTrafficRefusals(sql: postgres.Sql, windowMin: number): Promise<TrafficRefusal[]> {
   const rows = await sql`
     SELECT a->>'upstream' AS upstream, (a->>'status')::int AS status, count(*)::int AS n
       FROM inference_requests r, jsonb_array_elements(r.trail) a
@@ -146,7 +146,7 @@ export async function readTrafficRefusals(sql: postgres.Sql, windowMin: number):
 }
 
 /** Requests in the last `windowMin` minutes that no vendor served, per model, with the most common error class. */
-export async function readUnserved(sql: postgres.Sql, windowMin: number): Promise<Unserved[]> {
+async function readUnserved(sql: postgres.Sql, windowMin: number): Promise<Unserved[]> {
   const rows = await sql`
     SELECT model, count(*)::int AS n, mode() WITHIN GROUP (ORDER BY error_class) AS error_class
       FROM inference_requests
@@ -168,7 +168,7 @@ const VENDOR_FIX: Partial<Record<UpstreamName, string>> = {
   groq: 'remove PT_INFERENCE_GROQ_API_KEY (Groq is not a vendor)',
 };
 
-export interface InferenceAlertConfig { unservedMin: number; windowMin: number }
+interface InferenceAlertConfig { unservedMin: number; windowMin: number }
 
 /**
  * The alerts from one tick's probes, refusals and unserved requests. Messages

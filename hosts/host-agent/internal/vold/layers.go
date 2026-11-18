@@ -52,7 +52,7 @@ type epoch struct {
 	// idxKeep: the file index a failed try built, for the next try of the
 	// same epoch over the same base (idxkeep.go).
 	idxKeep atomic.Pointer[keptIndex]
-	// firstWrite (unix ns): the epoch's first write (noteWrite), the age of
+	// firstWrite (a monoclock stamp; the record holds its wall time): the epoch's first write (noteWrite), the age of
 	// its oldest unsaved byte. 0: none yet, or unknown (see UnsavedSince).
 	firstWrite atomic.Int64
 	// firstWriteNoise: the look found only thaw noise, so state.json holds

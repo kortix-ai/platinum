@@ -28,7 +28,7 @@ import { AsyncLocalStorage } from 'node:async_hooks';
 // app_config limits.db_warm_on_open is the live cap under it (default 32), applied
 // by server.ts on the config refresh beat: 0 stops warming within ~20 s.
 
-export type WarmStats = { eligible: number; sent: number; ok: number; failed: number; ms: number; pad?: number };
+type WarmStats = { eligible: number; sent: number; ok: number; failed: number; ms: number; pad?: number };
 
 // ── WHAT A PERSON IS WAITING ON ──────────────────────────────────────────────
 //
@@ -196,7 +196,7 @@ export function applyWarmCap(cap: number): void {
  * use count when written, `rank` its slower count (what orders it under the
  * cap). A snapshot from before `rank` existed has none: it starts from `score`.
  */
-export type WarmEntry = { signature: string; string: string; types: number[]; score: number; rank?: number; tx: boolean; pin?: boolean };
+type WarmEntry = { signature: string; string: string; types: number[]; score: number; rank?: number; tx: boolean; pin?: boolean };
 
 export const WARM_SNAPSHOT_EVERY_MS = 60_000;
 /** Older than this, a snapshot is ignored: every score in it has decayed by 2^12. */

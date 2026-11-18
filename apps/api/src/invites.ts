@@ -11,7 +11,7 @@
 import { db } from './db/client';
 // bauth_invitation is GLOBAL (db/ownership.ts): the insert goes through dbGlobal.
 import { dbGlobal } from './db/global';
-import { bauthInvitation, bauthMember, bauthOrganization, bauthUser } from './auth/schema';
+import { bauthInvitation, bauthOrganization, bauthUser } from './auth/schema';
 import { eq, and, gt, sql } from 'drizzle-orm';
 import { ulid } from 'ulid';
 import { auditRaw, ctxActor } from './audit';
@@ -115,7 +115,7 @@ export function receivedInvitesPredicate(userEmail: string, userId: string) {
          AND m.user_id = ${userId})`;
 }
 
-export type CreateInviteInput = {
+type CreateInviteInput = {
   orgId: string;
   email: string;   // caller must lowercase + trim (both callers already do via zod)
   role: 'admin' | 'member';
@@ -124,7 +124,7 @@ export type CreateInviteInput = {
   bypassSendLimits?: boolean;
 };
 
-export type CreateInviteResult =
+type CreateInviteResult =
   | {
       ok: true;
       id: string;

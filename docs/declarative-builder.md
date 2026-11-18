@@ -140,7 +140,7 @@ The SDK polls every 3 s until the template leaves `building`.
 
 ## Build inline at sandbox create
 
-Inline builds must finish within 300 s. A slower build fails the create. For large images, `build()` a named template first, then create from it by name.
+Inline builds must finish within 240 s. A slower build fails the create. For large images, `build()` a named template first, then create from it by name.
 
 Pass the builder as `image`. Platinum builds and boots in one call.
 
@@ -174,6 +174,15 @@ curl -X POST "$PT_API_URL/v1/sandboxes?wait_for_state=running&wait_timeout_ms=60
     }
   }'
 ```
+
+If the image does not build, the create answers `422` with code `image_build_failed`, the failed `template_id`, and the last 4,000 characters of `build_logs`. Fix the step the log names and create again.
+
+```json
+{ "error": "inline-image build failed", "code": "image_build_failed",
+  "template_id": "tpl_…", "build_logs": "…ERROR: unable to select packages:\n  nosuchpkg (no such package):\n    required by: world[nosuchpkg]\n…" }
+```
+
+If the build failed because Platinum lost its build host, the create answers `503` with code `image_build_unavailable` and `retryable: true`. The image may be fine, and the SDKs retry it. A build still running at 240 s fails the create with a `502`.
 
 | Rule | Behavior |
 |---|---|

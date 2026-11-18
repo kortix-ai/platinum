@@ -91,7 +91,7 @@ export const appDeployments = pgTable('app_deployments', {
 //                                installation_id via the App private key)
 // Referenced by a git AppSource's connection_id → resolved to a fresh clone
 // token at build time. Isolated + additive; drop with the apps feature.
-export type GitConnectionKind = 'pat' | 'github_app_installation';
+type GitConnectionKind = 'pat' | 'github_app_installation';
 export const gitConnections = pgTable('git_connections', {
   id: text('id').primaryKey(),                        // gc_<ulid>
   orgId: text('org_id').notNull().references(() => bauthOrganization.id),

@@ -82,11 +82,11 @@ import { LIVE_MOUNT_STATES } from './volumeMountState';
 export const VOL_CONVERT_OP = 'volume.gateway.convert';
 export const VOL_CONVERT_V = 1;
 /** volConvertV of a host that converts against a base commit (ConvertReq.Base). */
-export const VOL_CONVERT_BASE_V = 3;
+const VOL_CONVERT_BASE_V = 3;
 /** Rounds of convert-then-flip a volume written meanwhile gets. */
 export const MAX_ROUNDS = 3;
 
-export type ConvertOpts = {
+type ConvertOpts = {
   hostId?: string | null;
   /** Only verify the recipes that exist; flips nothing. */
   verifyOnly?: boolean;
@@ -109,8 +109,8 @@ export type ConvertOpts = {
   maxDeltaBlocks?: number;
 };
 
-export type ConvertRefusal = { error: string; code: string; status: 404 | 409 | 503 };
-export type ConvertStarted =
+type ConvertRefusal = { error: string; code: string; status: 404 | 409 | 503 };
+type ConvertStarted =
   | { ok: true; state: 'converted'; volFormat: number }
   | { ok: true; state: 'flipped'; volFormat: number; commitId: string }
   | { ok: true; state: 'queued' | 'running'; commandId: string; hostId: string; commitId: string }
@@ -210,7 +210,7 @@ export async function liveWriterMoves(volumeId: string): Promise<{ live: number;
  * cordoned, on the volume's object store, reading and writing chunked blocks
  * and advertising volConvertV. The volume's own gateway host first.
  */
-export async function pickConvertHost(vol: Pick<VolumeRecord, 'storageConfigFingerprint' | 'gatewayHostId'>, only: string | null = null, minConvertV = VOL_CONVERT_V): Promise<string | null> {
+async function pickConvertHost(vol: Pick<VolumeRecord, 'storageConfigFingerprint' | 'gatewayHostId'>, only: string | null = null, minConvertV = VOL_CONVERT_V): Promise<string | null> {
   const dcs = myDatacenters();
   const rows = await db.execute(sql`
     SELECT h.id FROM hosts h
@@ -490,7 +490,7 @@ export const ROOT_PRECONVERT_KEY = 'rootPreconvert';
  * while the start goes on), and under the reconciler's START_CLAIM_GRACE_MS
  * (90 s), which the hold's end re-stamps.
  */
-export const HOLD_MS = 45_000;
+const HOLD_MS = 45_000;
 const SETTLE_MS = 15_000;
 const JOIN_PASS_MS = 10_000;
 /** Batches of a held start's delta at once: its blocks are scattered, one or two per 1 GiB window. */
@@ -504,9 +504,9 @@ const HELD_REQUEST_MS = 55_000;
 /** What is left of a held request's time for its own wait after the hold. */
 export const heldWaitMs = (since: number, now = Date.now()): number => Math.max(0, HELD_REQUEST_MS - (now - since));
 /** The largest delta a held start converts, in 1 MiB blocks: about 25 s at 60 MiB/s. A root disk 15 min behind is a few hundred. */
-export const HOLD_MAX_DELTA_BLOCKS = 1536;
+const HOLD_MAX_DELTA_BLOCKS = 1536;
 /** A verified pass this old no longer stands for the volume: the sweep keeps its packs for PRECONVERT_KEEP_DAYS. */
-export const PRECONVERT_BASE_MAX_DAYS = 7;
+const PRECONVERT_BASE_MAX_DAYS = 7;
 export const PRECONVERT_KEEP_DAYS = 14;
 
 /** A host_commands row (alias `h`) whose conversion finished, verified the commit it was given, and was not aborted. */
@@ -545,7 +545,7 @@ export async function preconvertRoot(vol: VolumeRecord, opts: Pick<ConvertOpts, 
   return startConversion(vol, { hostId: opts.hostId, batchBlocks: opts.batchBlocks, parallel: opts.parallel, allowRoot: true, noFlip: true, ...(base ? { base } : {}) });
 }
 
-export type HoldOutcome = 'flipped' | 'format1' | 'not_root' | 'not_settled' | 'pass_running' | 'no_base' | 'no_host' | 'refused' | 'too_large' | 'failed' | 'timeout' | 'error';
+type HoldOutcome = 'flipped' | 'format1' | 'not_root' | 'not_settled' | 'pass_running' | 'no_base' | 'no_host' | 'refused' | 'too_large' | 'failed' | 'timeout' | 'error';
 
 const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
 const openConvert = async (volumeId: string) => (await db.execute(sql`

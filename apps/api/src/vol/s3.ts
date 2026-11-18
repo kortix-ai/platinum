@@ -221,7 +221,7 @@ function awsClient(cfg: S3Cfg): Promise<any> {
 }
 
 /** Test seam: replace server-side copy without reaching S3. */
-export type VolCopyFn = (srcKey: string, dstKey: string, opts?: { refresh?: boolean }) => Promise<void>;
+type VolCopyFn = (srcKey: string, dstKey: string, opts?: { refresh?: boolean }) => Promise<void>;
 let copyImpl: VolCopyFn | null = null;
 export function __setVolCopyImpl(fn: VolCopyFn | null): void { copyImpl = fn; }
 

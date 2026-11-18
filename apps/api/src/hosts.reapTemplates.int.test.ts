@@ -4,7 +4,7 @@
 // templates still lived in `…__kortix-ci-v12-*-base/`; keyed on `org__name`
 // alone, every heartbeat told every host to delete them, so each spawn
 // re-fetched 7 GB and a freshly added host lost creates mid-materialize.
-import { test, expect, beforeAll, afterAll } from 'bun:test';
+import { expect, beforeAll, afterAll } from 'bun:test';
 import type postgres from 'postgres';
 import { Hono } from 'hono';
 import { dbTest, intPg, DB_READY } from './test/integration';

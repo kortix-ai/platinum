@@ -23,7 +23,7 @@ export function notifyVol(key: string): void {
 }
 
 /** Resolve true when `key` is notified, false when `timeoutMs` passes first. */
-export function waitVol(key: string, timeoutMs: number): Promise<boolean> {
+function waitVol(key: string, timeoutMs: number): Promise<boolean> {
   return new Promise((resolve) => {
     let done = false;
     const set = waiters.get(key) ?? new Set<() => void>();

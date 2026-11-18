@@ -11,7 +11,7 @@ Inference serves large language models behind an OpenAI-compatible API. Use any 
 - **Tools, vision and reasoning.** Function calling on every model; image input and `reasoning_effort` where the model lists them.
 - **Billed from your credits**, per token, like every other Platinum meter.
 
-> **Available to every organization.** No sign-up step: create a key with the `inference` scope and call it. Usage is billed to your credits like every other Platinum resource; when your organization is billed and its balance is zero, a request gets `402 insufficient_credits` before anything runs.
+> **Available to every organization that has paid by card.** Trial and promotion credit cover sandboxes only: an organization that has never added credits by card gets `402 payment_required` on every inference request except the model list and usage reads, and its first card top-up unlocks inference within 15 seconds. No sign-up step: create a key with the `inference` scope and call it. Usage is billed to your credits like every other Platinum resource; when your organization is billed and its balance is zero, a request gets `402 insufficient_credits` before anything runs.
 
 ## Base URL and authentication
 
@@ -219,6 +219,7 @@ Errors use the OpenAI shape: `{"error": {"message", "type", "code"}}`.
 | `403` `inference_not_enabled` | Inference was turned off for your organization | [Contact us](https://platinum.dev/contact) |
 | `403` scope | The key lacks the `inference` scope | Use a key with `inference` |
 | `404` | Inference is temporarily unavailable on this deployment | Retry later |
+| `402` `payment_required` | Your organization has never added credits by card; trial and promotion credit do not cover inference | Add credits by card |
 | `402` `insufficient_credits` | No credits left, or a spend limit is reached | Add credits or raise the limit |
 | `429` | The model is busy | Retry with exponential backoff, starting at 1 s |
 | `503` | The model is temporarily unavailable | Retry with backoff |
