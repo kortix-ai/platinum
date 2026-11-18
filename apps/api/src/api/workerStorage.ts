@@ -430,7 +430,7 @@ async function meterWorkerStoragePut(grant: WorkerStorageGrant, bytes: number): 
 // streams to the provider), so it gets a listener of its own (server.ts,
 // PT_WORKER_STORAGE_PORT) that takes S3's single-PUT limit and serves nothing
 // else. It runs the app, so the request log and the drain gate still apply.
-export const WORKER_STORAGE_BODY_MAX = 5 * 1024 ** 3;
+const WORKER_STORAGE_BODY_MAX = 5 * 1024 ** 3;
 export function workerStorageServeOptions(app: { fetch(req: Request): Response | Promise<Response> }) {
   return {
     hostname: '127.0.0.1',

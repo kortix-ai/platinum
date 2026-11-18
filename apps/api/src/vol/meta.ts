@@ -124,7 +124,7 @@ export const META_INLINE_MAX_BYTES = 1024 * 1024;
 /** Most metadata objects one commit may carry inline. */
 export const META_INLINE_MAX_ENTRIES = 64;
 /** The CP flushes what the host has not reported flushed after this long. */
-export const META_FLUSH_AFTER_MS = 30_000;
+const META_FLUSH_AFTER_MS = 30_000;
 /** Unflushed metadata older than this stops the block sweep (fail closed). */
 export const META_UNFLUSHED_SWEEP_BLOCK_MS = 3_600_000;
 
@@ -177,16 +177,12 @@ export function verifyInlineMeta(raw: Array<{ kind: string; sha: string; body: s
 }
 
 /** Where one metadata object lives in S3: the commit dir for image/index, the org namespace otherwise. */
-export function metaKey(s3: VolS3, c: { orgId: string; volumeId: string; commitId: string }, kind: MetaKind, sha: string): string {
+function metaKey(s3: VolS3, c: { orgId: string; volumeId: string; commitId: string }, kind: MetaKind, sha: string): string {
   if (kind === 'image') return `${commitDir(s3.cfg, c.orgId, c.volumeId, c.commitId)}image.json`;
   if (kind === 'index') return `${commitDir(s3.cfg, c.orgId, c.volumeId, c.commitId)}index.bin`;
   return objKey(s3.cfg, c.orgId, kind, sha);
 }
 
-/** Insert inline metadata rows; the caller's transaction also inserts the commit. */
-export async function insertCommitMeta(tx: any, c: { commitId: string; volumeId: string; orgId: string }, entries: MetaEntry[]): Promise<void> {
-  for (const q of commitMetaQueries(tx, c, entries)) await q;
-}
 
 /** The statements insertCommitMeta runs, unsent, for a batch. */
 export function commitMetaQueries(tx: any, c: { commitId: string; volumeId: string; orgId: string }, entries: MetaEntry[]) {

@@ -24,7 +24,7 @@ import { eachLimit } from './sweep';
 /** How long a bundle is kept after it was written. */
 export const BUNDLE_TTL_MS = 14 * 24 * 3_600_000;
 /** Most bundles one reap deletes: a big org's backlog goes over several sweeps. */
-export const BUNDLE_REAP_MAX = 20_000;
+const BUNDLE_REAP_MAX = 20_000;
 const REAP_PARALLEL = 16;
 
 export type BundleReapIO = {
@@ -32,7 +32,7 @@ export type BundleReapIO = {
   del(key: string): Promise<void>;
 };
 
-export type BundleReapResult = { listed: number; deleted: number; kept: number };
+type BundleReapResult = { listed: number; deleted: number; kept: number };
 
 /**
  * Deletes the org's bundles older than the ttl. `prefix` is the org's

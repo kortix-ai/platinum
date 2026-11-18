@@ -29,7 +29,7 @@
 // real socket so a future reader does not "fix" this to match the other file.
 import { RUNTIMES, DEFAULT_RUNTIME, type RuntimeCapabilities } from './runtimes';
 
-export interface GatedRoute {
+interface GatedRoute {
   // Matched against the path AFTER the router's mount prefix, i.e. `/:id/...`.
   test: RegExp;
   cap: keyof RuntimeCapabilities;
@@ -92,7 +92,7 @@ export function requiredCapability(path: string): GatedRoute | null {
   return null;
 }
 
-export interface RuntimeRefusal {
+interface RuntimeRefusal {
   status: 501;
   body: { error: string; code: 'runtime_capability_unsupported'; runtime: string; capability: string };
 }
@@ -144,7 +144,7 @@ export function runtimeRefusal(path: string, runtimeKey: string | null | undefin
 // Both are the same failure as the billing declaration next door: a registry
 // entry that other code is meant to branch on, which nothing branches on.
 
-export interface CreateRefusal {
+interface CreateRefusal {
   status: 400;
   body: { error: string; code: string; runtime: string; capability: keyof RuntimeCapabilities };
 }

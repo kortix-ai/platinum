@@ -44,7 +44,7 @@ export const PLACEHOLDER_ENTROPY_BITS = PLACEHOLDER_BODY_CHARS * 5;             
 // [0-9 A-H J K M N P-T V-Z] — the Crockford alphabet with I, L, O, U removed.
 const BODY_CLASS = '[0-9A-HJKMNP-TV-Z]';
 /** Anchored: the whole string is a placeholder and nothing else. */
-export const PLACEHOLDER_RE = new RegExp(`^${PLACEHOLDER_PREFIX}${BODY_CLASS}{${PLACEHOLDER_BODY_CHARS}}$`);
+const PLACEHOLDER_RE = new RegExp(`^${PLACEHOLDER_PREFIX}${BODY_CLASS}{${PLACEHOLDER_BODY_CHARS}}$`);
 // Unanchored twin for containment scans. Kept non-global: a `g` regex carries
 // mutable lastIndex, and a shared module-level `g` regex used with .test() is a
 // classic every-other-call-returns-false bug.

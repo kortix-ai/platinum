@@ -155,7 +155,7 @@ export function sandboxListPeers(c: Context): string[] {
   return siblingRegions().filter(r => orgMayUseRegion(auth?.orgId, r));
 }
 
-export type RegionalPageReply = RegionReply & { total?: number };
+type RegionalPageReply = RegionReply & { total?: number };
 /** A global offset applies AFTER the merge, never separately to each region.
  * Collect each sorted prefix in bounded pages under one peer deadline. Counts
  * come from the remote query's total, not the number of rows in its first page.
@@ -192,7 +192,7 @@ export async function regionalSandboxPages(c: Context, regions: string[], prefix
 // a few seconds rather than paid per request. Only a SUCCESSFUL answer is
 // cached: one caller presenting a credential the sibling rejects must not blank
 // the picker for everyone else until the entry expires.
-export const SIBLING_REGIONS_TTL_MS = 10_000;
+const SIBLING_REGIONS_TTL_MS = 10_000;
 // A sibling that keeps refusing (a credential it does not accept, a region that
 // is down) would otherwise be re-dialled on EVERY request, because only a good
 // answer was being cached — measured at ~0.5 s per call on us-east while EU

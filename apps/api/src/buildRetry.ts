@@ -567,7 +567,7 @@ export function isDeferredDeleteFailure(op?: string | null, errorMessage?: strin
  * isDeferredNotFailed. pageGateMirror.test.ts pins this text in all three
  * places (here, the throw, and the host), so a reworded 409 cannot page again.
  */
-export const MERGE_REQUEUED_CONFLICT = 'the head moved while the merge ran; the jobs were requeued';
+const MERGE_REQUEUED_CONFLICT = 'the head moved while the merge ran; the jobs were requeued';
 export function isRequeuedMergeConflict(op?: string | null, errorMessage?: string | null): boolean {
   return op === 'volume.gateway.merge' && (errorMessage ?? '').includes(MERGE_REQUEUED_CONFLICT);
 }

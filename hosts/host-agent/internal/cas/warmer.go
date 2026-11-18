@@ -126,19 +126,6 @@ func (w *Warmer) Warmed() []string {
 	return out
 }
 
-// QueueDepth returns the current queue size. Used for metrics + the
-// admin dashboard's "warming N templates" indicator.
-func (w *Warmer) QueueDepth() int {
-	w.mu.Lock()
-	defer w.mu.Unlock()
-	return len(w.queue) + (func() int {
-		if w.inProgress != "" {
-			return 1
-		}
-		return 0
-	}())
-}
-
 // Run drains the queue forever. Cancel via ctx. Single goroutine. The
 // outer loop pulls one target at a time so we never warm two templates
 // in parallel (real spawns get priority for S3 + disk bandwidth).

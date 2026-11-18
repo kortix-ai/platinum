@@ -6,7 +6,7 @@ import { issueCacheGrant } from './cacheGrant';
 const TOPOLOGY_CACHE_MS = 5_000;
 const NODE_FRESH_MS = 30_000;
 
-export type RegionalCacheConfig = {
+type RegionalCacheConfig = {
   version: 1;
   region: string;
   endpoints: Array<{ url: string; weight: number; pin?: string[] }>;
@@ -44,14 +44,14 @@ export const CACHE_NODE_DEPOOL_AFTER_BAD_BEATS = 3;
 export const CACHE_NODE_REPOOL_AFTER_GOOD_BEATS = 3;
 
 /** What a node reported about its own storage on one beat. */
-export type CacheNodeBeatHealth = {
+type CacheNodeBeatHealth = {
   diskHealthy?: boolean | null;
   storageGuardError?: string | null;
   serveRefusal?: string | null;
 };
 
 /** The hysteresis counters, carried in the node's existing jsonb metadata. */
-export type CacheNodeDepoolState = {
+type CacheNodeDepoolState = {
   consecutive_bad_beats: number;
   consecutive_good_beats: number;
   topology_depooled: boolean;
