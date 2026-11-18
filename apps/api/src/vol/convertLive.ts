@@ -18,7 +18,7 @@ import { db } from '../db/client';
 import { resolveVolume } from './service';
 import { finishConversion, liveWriterMoves, moveLiveWriters, startConversion, VOL_CONVERT_OP, VOL_FORMAT_OP } from './convert';
 
-export type LiveOutcome = {
+type LiveOutcome = {
   volumeId: string;
   /** Where it ended: 'done' (format 2, writers moved, finish verified), or the step that stopped it. */
   result: 'done' | 'refused' | 'convert_failed' | 'not_flipped' | 'not_moved' | 'finish_failed' | 'gone';

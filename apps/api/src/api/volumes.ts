@@ -89,7 +89,6 @@ const orgStoredBytesForLimits = storedBytesCache((orgId) => orgStoredBytes(orgId
 
 type Env = { Variables: { auth: AuthCtx } };
 
-export { SINGLE_PUT_MAX_BYTES };
 const BUFFERED_WRITE_MAX_BYTES = 4 * 1024 * 1024;
 /** Upload plans in progress per org on one gateway (volgw upload.go maxUploadsPerOrg). */
 const UPLOADS_PER_ORG = 4;
@@ -186,7 +185,7 @@ async function loadVolume(c: any) {
 }
 
 /** "<iso time>~<commit id>" (GET /:v/conflicts), null for none, undefined when malformed. */
-export function parseConflictCursor(raw: string | undefined): { at: string; id: string } | null | undefined {
+function parseConflictCursor(raw: string | undefined): { at: string; id: string } | null | undefined {
   if (!raw) return null;
   const i = raw.lastIndexOf('~');
   const at = raw.slice(0, i), id = raw.slice(i + 1);

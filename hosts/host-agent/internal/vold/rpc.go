@@ -866,11 +866,6 @@ func (c *Client) SetFormat(ctx context.Context, id string, gen int, format int) 
 	return out.Format, err
 }
 
-// Hold keeps the mount's commits from starting for d (0 releases).
-func (c *Client) Hold(ctx context.Context, id string, gen int, d time.Duration) error {
-	return c.HoldAs(ctx, id, gen, "", d)
-}
-
 // HoldAs is Hold on behalf of holder: releasing it ends that holder's hold
 // only, and commits wait while any hold lasts.
 func (c *Client) HoldAs(ctx context.Context, id string, gen int, holder string, d time.Duration) error {

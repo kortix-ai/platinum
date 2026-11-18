@@ -47,7 +47,7 @@ export const ROOT_MOUNT_PATH = '/';
 /** How long a create waits for a seed that is being built before it answers 503. */
 const SEED_WAIT_MS = 60_000;
 
-export type RootVolumeOpt = true | { volume: string; deleteWithSandbox?: boolean };
+type RootVolumeOpt = true | { volume: string; deleteWithSandbox?: boolean };
 
 /**
  * Parse the create option: `true` (a new volume from the template, deleted
@@ -89,14 +89,14 @@ const seedStateKey = (fp: string, key: string) => `${SEED_PREFIX}${fp}.${key}`;
  * it again. Prod 2026-11-05: 1,098 seeds of 894 templates, ~1.4 TB of blocks
  * under _platform, built by every template build for two live root volumes.
  */
-export const seedIdleMs = (): number => Math.max(1, cfgNumber(K.VOL_ROOT_SEED_IDLE_DAYS) || 7) * DAY;
+const seedIdleMs = (): number => Math.max(1, cfgNumber(K.VOL_ROOT_SEED_IDLE_DAYS) || 7) * DAY;
 /**
  * How long a retired seed keeps its image.json and index.bin: the block
  * sweep's trash window. A create that read the seed's row before it was
  * retired copies them seconds later and is a volume, walked by every _platform
  * sweep, long before they go; the _platform sweep roots every seed dir there is.
  */
-export const seedGraceMs = (): number => Math.max(48, cfgNumber(K.VOL_GC_TRASH_HOURS) || 48) * HOUR;
+const seedGraceMs = (): number => Math.max(48, cfgNumber(K.VOL_GC_TRASH_HOURS) || 48) * HOUR;
 /**
  * Whether a seed is retired in two steps (marked, then its files a grace
  * period later): under the lazy policy, and whenever the _platform sweep runs,
@@ -329,7 +329,7 @@ async function volumeMountCount(volumeId: string, ex: Tx = db): Promise<number> 
   return Number(r?.n ?? 0);
 }
 
-export type PreparedRootMount = PreparedMount & { ownedRoot: boolean };
+type PreparedRootMount = PreparedMount & { ownedRoot: boolean };
 
 /** The prepared root mount of a create: a new volume from the template, or an existing volume nobody mounts. */
 export async function prepareRootMount(orgId: string, opt: RootVolumeOpt, tpl: TemplateLike, diskGb: number, author: Author): Promise<PreparedRootMount> {
@@ -537,10 +537,6 @@ export async function isRootSandbox(sandboxId: string, ex: Tx = db): Promise<boo
   return rows.length > 0;
 }
 
-/** The refusal for a lifecycle operation that has no meaning for a root-volume sandbox. */
-export function rootVolumeRefusal(op: string, hint: string): VolConflict {
-  return new VolConflict(409, 'root_volume', `${op} is not available for a sandbox whose root disk is a volume: ${hint}`);
-}
 
 // ── a root disk whose last session could not be saved ─────────────────────
 //
@@ -564,7 +560,7 @@ export function rootVolumeRefusal(op: string, hint: string): VolConflict {
 
 /** The refusal of a start whose last session's writes could not be saved
  *  because the folder tree is too large to index; null for any other row. */
-export function unsavedRootRefusal(row: {
+function unsavedRootRefusal(row: {
   state: string; error: string | null; hostId: string | null; dirtyBytes: number | null;
   lastCommitAt: Date | null; lastCommitId: string | null;
 }): VolConflict | null {
@@ -585,7 +581,7 @@ export function unsavedRootRefusal(row: {
 export const STRANDED_ROOT_GRACE_MS = 2 * 60_000;
 
 /** volume.status as the host answers it (hosts/host-agent vol_attach.go). */
-export type HostMountStatus = {
+type HostMountStatus = {
   known: boolean; closed?: boolean; clean?: boolean; unflushed?: boolean; generation?: number;
   dirtyBytes?: number; lastError?: string; onDisk?: string[] | null;
 };
@@ -606,7 +602,7 @@ async function askHostMountStatus(hostId: string, mountId: string, waitMs: numbe
  * row is parked; 'held': the host still holds it; 'unknown': no answer;
  * 'skipped': nothing to settle.
  */
-export type SettleOpts = { now?: number; waitMs?: number; ask?: (hostId: string, mountId: string) => Promise<HostMountStatus | null> };
+type SettleOpts = { now?: number; waitMs?: number; ask?: (hostId: string, mountId: string) => Promise<HostMountStatus | null> };
 
 export async function settleStrandedRootMount(sandboxId: string, opts: SettleOpts = {}): Promise<'released' | 'held' | 'unknown' | 'skipped'> {
   return settleStrandedMount(sandboxId, await sandboxRootMount(sandboxId), 'root-volume', opts);
@@ -626,7 +622,7 @@ export async function settleStrandedExclusiveMounts(sandboxId: string, opts: Set
 }
 
 /** A host silent this long is gone for a settle: its mounts are released without its answer. */
-export const LOST_HOST_RELEASE_MS = 10 * 60_000;
+const LOST_HOST_RELEASE_MS = 10 * 60_000;
 
 /**
  * Why a mount may be released without its host's word: its sandbox's restart
@@ -635,7 +631,7 @@ export const LOST_HOST_RELEASE_MS = 10 * 60_000;
  * the start opens next fences any later commit from that host, and what it
  * had not saved is reported lost, never silently merged.
  */
-export function fencedRelease(f: { restartFenced: boolean; hostState: string | null; hostLastHeartbeat: Date | null }, now = Date.now()):
+function fencedRelease(f: { restartFenced: boolean; hostState: string | null; hostLastHeartbeat: Date | null }, now = Date.now()):
   null | 'fenced' | 'host_lost' {
   // A dead host is never asked (the ask would only wait out its timeout).
   const silent = !f.hostLastHeartbeat || now - f.hostLastHeartbeat.getTime() > LOST_HOST_RELEASE_MS;
@@ -915,7 +911,7 @@ export async function liveExclusiveMount(sandboxId: string, ex: Tx = db): Promis
 /** Sandbox states in which a single-writer mount's writer is leaving or gone. */
 const WRITER_LEAVING_STATES = ['stopping', 'stopped', 'paused', 'archiving', 'archived', 'failed-start', 'deleting', 'deleted'];
 
-export type WriterSettle = 'settled' | 'closing' | 'flushing';
+type WriterSettle = 'settled' | 'closing' | 'flushing';
 
 /**
  * Where the single writer (root disk or exclusive mount) of a volume stands
@@ -946,7 +942,7 @@ export async function singleWriterState(volumeId: string): Promise<WriterSettle>
 }
 
 /** How long a fork at head waits for a stopped writer's last save (a start waits as long). */
-export const FORK_SETTLE_WAIT_MS = 15_000;
+const FORK_SETTLE_WAIT_MS = 15_000;
 
 /**
  * Wait until a fork at `head` of this volume sees everything its single
@@ -1200,7 +1196,7 @@ type SeedTemplate = { id: string; state: string; rootfsPath: string; contentHash
  *   create having used it (usedAt) or built it (at) within idleMs.
  * - From before templateId was recorded: kept; under lazy, retired once idle.
  */
-export function seedRetires(key: string, v: any, templatesById: Map<string, SeedTemplate>, now: number, idleMs: number | null): boolean {
+function seedRetires(key: string, v: any, templatesById: Map<string, SeedTemplate>, now: number, idleMs: number | null): boolean {
   const at = Date.parse(v?.at ?? '');
   const used = Date.parse(v?.usedAt ?? '');
   const lastUse = Math.max(Number.isFinite(at) ? at : 0, Number.isFinite(used) ? used : 0);

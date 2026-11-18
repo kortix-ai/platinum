@@ -71,7 +71,7 @@ export function normalizePool(pool: string | null | undefined): string | null {
   return p && p !== GENERAL_POOL ? p : null;
 }
 
-export type PoolRequest = { pool?: string | null; poolFallback?: PoolFallback | string | null };
+type PoolRequest = { pool?: string | null; poolFallback?: PoolFallback | string | null };
 
 /**
  * The ordered list of pools schedule() tries for a request: the named pool,
