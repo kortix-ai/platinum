@@ -87,7 +87,10 @@ class CellRecreateRaced extends Error {}
 
 /**
  * The runner template POST /v1/sandboxes gives a new cell of `orgId`: the first
- * allowlisted name, the org's own row ahead of a global one, ready, newest.
+ * allowlisted name, ready, newest; the platform's global row ahead of the
+ * org's own. An org row is used only where no global runner exists (Dev builds
+ * its runners per org): anywhere else it would be an image any member who can
+ * build templates chose, booted as celld (see the create path).
  */
 export async function currentCellRunnerTemplate(orgId: string, dbh: any = db): Promise<CellRunnerTemplate | null> {
   const name = cellTemplateAllowlist()[0];
@@ -97,7 +100,7 @@ export async function currentCellRunnerTemplate(orgId: string, dbh: any = db): P
   const [row] = await dbh.select(CELL_RUNNER_TEMPLATE_COLUMNS).from(templates)
     .where(sql`LOWER(${templates.name}) = LOWER(${name}) AND ${templates.state} = 'ready'
                AND (${templates.orgId} = ${orgId} OR ${templates.orgId} IS NULL)`)
-    .orderBy(sql`CASE WHEN ${templates.orgId} = ${orgId} THEN 0 ELSE 1 END`, sql`${templates.createdAt} DESC`)
+    .orderBy(sql`CASE WHEN ${templates.orgId} IS NULL THEN 0 ELSE 1 END`, sql`${templates.createdAt} DESC`)
     .limit(1);
   return (row ?? null) as CellRunnerTemplate | null;
 }

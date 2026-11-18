@@ -120,7 +120,7 @@ export const REGIONAL_TABLES: ReadonlySet<string> = new Set([
   // sub_path images. All keyed to volumes, which is regional.
   'volume_commits', 'volume_tags', 'volume_mounts', 'volume_node_replicas', 'volume_commit_intents', 'volume_merge_jobs',
   'volume_drive_log', 'volume_retention_marks',
-  'volume_subimages', 'volume_commit_meta', 'volume_pending_blocks', 'volume_commit_uploads',
+  'volume_subimages', 'volume_commit_meta', 'volume_pending_blocks', 'volume_commit_uploads', 'volume_ext4_features',
   // Format 2's chunk catalog: per org, the packs a region's volumes store chunks in.
   'volume_chunks',
   // metering, produced where the sandboxes run; settled into the global ledger
@@ -165,7 +165,7 @@ export const REGIONAL_TABLES: ReadonlySet<string> = new Set([
   'leader_lease',
 ]);
 
-export type TableOwner = 'global' | 'regional';
+type TableOwner = 'global' | 'regional';
 
 export function ownerOf(table: string): TableOwner {
   if (GLOBAL_TABLES.has(table)) return 'global';

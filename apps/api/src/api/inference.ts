@@ -99,9 +99,9 @@ const METER_ATTEMPTS = 4;
 /** idle_in_transaction_session_timeout of a metering transaction (ms); PT_INFERENCE_IDLE_TX_MS for tests. */
 const inferenceIdleTxMs = () => Math.max(100, Number(process.env.PT_INFERENCE_IDLE_TX_MS) || 30_000);
 const METER_BACKOFF_MS = [250, 1_000, 4_000];
-export type MeterLine = { sizeClass: string; quantity: number; unitPriceMicros: number };
+type MeterLine = { sizeClass: string; quantity: number; unitPriceMicros: number };
 
-export async function meterTokens(orgId: string, userId: string | null, model: string | null, usage: unknown): Promise<void> {
+async function meterTokens(orgId: string, userId: string | null, model: string | null, usage: unknown): Promise<void> {
   const u = usage as { prompt_tokens?: unknown; completion_tokens?: unknown } | null | undefined;
   const inTok = Math.max(0, Math.floor(Number(u?.prompt_tokens ?? 0)) || 0);
   const outTok = Math.max(0, Math.floor(Number(u?.completion_tokens ?? 0)) || 0);
@@ -390,7 +390,7 @@ const FAILOVER_STATUS = (s: number) => s >= 500 || [401, 402, 403, 404, 408, 409
  * OpenRouter answers 200 at once and reports an endpoint's rejection as the
  * first `data:` frame; an error there served nothing, so it fails over.
  */
-export const STREAM_COMMIT_MS = 10_000;
+const STREAM_COMMIT_MS = 10_000;
 
 /**
  * How long a streamed request waits for an upstream's response headers before
@@ -429,7 +429,7 @@ type Settled = { tokens: TokenCounts; chargeMicros: number; upstreamCostMicros: 
 // characters per token, input from the request, output from what was actually
 // delivered. Flagged `estimated` in the settlement metadata and the log.
 const CHARS_PER_TOKEN = 4;
-export const promptChars = (body: Record<string, any>) =>
+const promptChars = (body: Record<string, any>) =>
   JSON.stringify(body.messages ?? '').length + (body.tools ? JSON.stringify(body.tools).length : 0);
 /** Characters of model output in one choice delta or message. */
 function outputChars(part: any): number {
@@ -464,7 +464,7 @@ function settleUsage(usage: Record<string, any>, model: InferenceModel, req: Ups
 // Upstream names that must never reach a caller. Platinum Inference is the
 // provider; which vendor served a request is internal (logged, never returned).
 const UPSTREAM_NAMES = /\b(open ?router|morph(?:llm)?|open ?code(?: zen)?|zen|deep ?infra|fireworks(?:\.ai)?|together(?:\.ai)?|parasail|modal|crusoe|novita|silicon ?flow|inference\.net|near ?ai|prime ?intellect|venice|makora|wafer|cloudflare|z\.ai|zhipu|deepseek platform|groq|inworld|google ?vertex|google ai studio|generativelanguage(?:\.googleapis\.com)?|gemini api)\b/gi;
-export const scrubUpstreamNames = (text: string) => text.replace(UPSTREAM_NAMES, 'the provider');
+const scrubUpstreamNames = (text: string) => text.replace(UPSTREAM_NAMES, 'the provider');
 
 /**
  * One response object as the caller sees it: Platinum's response id, the
@@ -662,7 +662,7 @@ function errorBody(status: number, raw: string, requestError = false): string {
  * in ms from arrival (internal only: logged and stored on inference_requests,
  * never returned). `middleware` covers auth and every /v1 gate.
  */
-export type Phases = {
+type Phases = {
   middleware?: number; parse?: number; gate?: number; prep?: number;
   upstreamHeaders?: number; peek?: number; ttft?: number;
 };
@@ -671,7 +671,7 @@ const round1 = (n: number) => Math.round(n * 10) / 10;
 const isObject = (v: unknown) => typeof v === 'object' && v !== null && !Array.isArray(v);
 
 /** Why `messages` is not a well-formed chat history, or null. Entries are never dropped: the caller fixes the request. */
-export function malformedMessages(messages: unknown): string | null {
+function malformedMessages(messages: unknown): string | null {
   if (messages === undefined) return null;
   if (!Array.isArray(messages)) return "'messages' must be an array of message objects";
   for (let i = 0; i < messages.length; i++) {
@@ -1115,7 +1115,7 @@ export function inworldPrompts(prompt: unknown): string[] {
   return out;
 }
 
-export function inworldTranscribeBody(form: FormData, modelId: string): { body: Blob; contentType: string } {
+function inworldTranscribeBody(form: FormData, modelId: string): { body: Blob; contentType: string } {
   const language = String(form.get('language') ?? '').trim();
   const prompts = inworldPrompts(form.get('prompt'));
   const config = {
@@ -1157,7 +1157,7 @@ export function wavSeconds(buf: Uint8Array): number | undefined {
  * an empty transcript and no segment. Duration: what Inworld says it
  * transcribed, else the WAV header, else the last word's end.
  */
-export function inworldVerbose(j: Record<string, any>, language: string, audio: Uint8Array): Record<string, unknown> {
+function inworldVerbose(j: Record<string, any>, language: string, audio: Uint8Array): Record<string, unknown> {
   const text = String(j.transcription?.transcript ?? '').trim();
   const words = Array.isArray(j.transcription?.wordTimestamps) ? j.transcription.wordTimestamps : [];
   const lastEnd = Number(words[words.length - 1]?.endTimeMs) || 0;
@@ -1515,7 +1515,7 @@ const inworldChunks = (body: ReadableStream<Uint8Array>) => lineChunks(body, (li
 });
 
 /** Gemini's stream (server-sent events): `data:` lines carrying candidates[0].content.parts[].inlineData, or `error`. */
-export const geminiChunks = (body: ReadableStream<Uint8Array>) => lineChunks(body, (line) => {
+const geminiChunks = (body: ReadableStream<Uint8Array>) => lineChunks(body, (line) => {
   if (!line.startsWith('data:')) return undefined;
   const m = JSON.parse(line.slice(5)) as { error?: { message?: string }; candidates?: Array<{ content?: { parts?: Array<{ inlineData?: { data?: string } }> } }> };
   if (m.error) throw new Error(scrubUpstreamNames(m.error.message ?? 'speech failed'));

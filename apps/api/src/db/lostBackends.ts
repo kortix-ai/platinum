@@ -41,8 +41,8 @@
 import { sql } from 'drizzle-orm';
 
 /** What the socket had on it when it went (connection.js reportLost). */
-export type LostOn = 'statement' | 'transaction' | 'warm-up' | 'nothing';
-export type LostBackend = { pid: number; app: string; on?: LostOn };
+type LostOn = 'statement' | 'transaction' | 'warm-up' | 'nothing';
+type LostBackend = { pid: number; app: string; on?: LostOn };
 type Ended = {
   pid: number; app: string; state: string | null; wait_event: string | null; query: string | null;
   terminated: boolean; connection_s: number | null; wrote: boolean;

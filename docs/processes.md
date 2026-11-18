@@ -14,12 +14,12 @@ Start the program, then keep its handle to check it, read its output, or stop it
 later.
 
 ```ts
-const process = await sandbox.process.start({
+const proc = await sandbox.process.start({
   cmd: ["npm", "run", "dev"],
   cwd: "/workspace",
 });
 
-for await (const event of process.stream()) {
+for await (const event of proc.stream()) {
   if (event.type === "stdout") process.stdout.write(event.text);
   if (event.type === "exit") break;
 }

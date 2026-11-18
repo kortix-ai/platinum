@@ -227,3 +227,50 @@ dbTest('the meter\'s pass ending while the sweep waits: the held volumes are bil
   expect(await bills(s)).toEqual(MEASURED);
   expect((await pg`SELECT 1 FROM region_state WHERE key LIKE ${'vol.gc.block_sweep.bill.%' + s.org}`).length).toBe(0);
 }, 90_000);
+
+dbTest('a volume whose own bill statement never finishes: the org still completes, reclaims, and leaves that one bill pending', async () => {
+  // Prod 2026-11-15: Kortix's bill of one volume hit statement_timeout on every
+  // try (not a meter lock: the statement itself ran past the limit). The sweep
+  // threw, the org aborted with nothing deleted, and its progress never cleared,
+  // so every run re-walked the org to fail the same way. A trigger that sleeps
+  // on that one volume's UPDATE stands in for the slow statement.
+  const gc = await import('./gc');
+  const s = await seed('slw');
+  const slow = s.vols[1]!;
+  const fn = `slow_bill_${process.pid}_${Math.random().toString(36).slice(2, 8)}`;
+  await pg.unsafe(`CREATE FUNCTION ${fn}() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN
+    IF NEW.id = '${slow}' THEN PERFORM pg_sleep(3); END IF; RETURN NEW; END $$`);
+  await pg.unsafe(`CREATE TRIGGER ${fn} BEFORE UPDATE OF unique_bytes ON volumes FOR EACH ROW EXECUTE FUNCTION ${fn}()`);
+  let r: Awaited<ReturnType<typeof gc.sweepOrg>>;
+  try {
+    await cpStatementTimeout(1000);
+    try {
+      r = await gc.sweepOrg(s.org, { shards: 1, shardsPerPass: 1 });
+    } finally {
+      await cpStatementTimeout(0);
+    }
+    expect(r.reason, 'the org completes').toBeUndefined();
+    expect(r.ran).toBe(true);
+    expect(r.billPending).toBe(1);
+    expect(s.garbage.filter((g) => store.has(ok(s.org, 'blocks', g))), 'reclaim stands').toEqual([]);
+    expect(await bills(s)).toEqual([MEASURED[0]!, 1, MEASURED[2]!]);
+    expect((await pg`SELECT 1 FROM region_state WHERE key = ${gc.sweepProgressKey(s.org)}`).length, 'progress cleared').toBe(0);
+
+    // Still slow: the retry keeps it pending and does not throw.
+    await cpStatementTimeout(1000);
+    try {
+      await gc.retryPendingSweepBills();
+    } finally {
+      await cpStatementTimeout(0);
+    }
+    expect((await bills(s))[1]).toBe(1);
+    expect((await pg`SELECT 1 FROM region_state WHERE key LIKE ${'vol.gc.block_sweep.bill.%' + s.org}`).length).toBe(1);
+  } finally {
+    await pg.unsafe(`DROP TRIGGER IF EXISTS ${fn} ON volumes`);
+    await pg.unsafe(`DROP FUNCTION IF EXISTS ${fn}()`);
+  }
+  // Fast again: the next retry writes it, once.
+  await gc.retryPendingSweepBills();
+  expect(await bills(s)).toEqual(MEASURED);
+  expect((await pg`SELECT 1 FROM region_state WHERE key LIKE ${'vol.gc.block_sweep.bill.%' + s.org}`).length).toBe(0);
+}, 120_000);

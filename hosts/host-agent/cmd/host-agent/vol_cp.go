@@ -158,6 +158,17 @@ func (volCP) ReportMount(ctx context.Context, mountID string, r vold.MountReport
 	return volPost(ctx, volPath("mounts/%s/report", url.PathEscape(mountID)), r, nil, 15*time.Second)
 }
 
+var _ vold.Ext4CP = volCP{}
+
+// Ext4Features reports the ext4 features a mount's image carries that the
+// host does not handle (vold.Ext4CP); none, when it carries none.
+func (volCP) Ext4Features(ctx context.Context, mountID string, features []string) error {
+	if features == nil {
+		features = []string{}
+	}
+	return volPost(ctx, volPath("mounts/%s/ext4-features", url.PathEscape(mountID)), map[string]any{"features": features}, nil, 15*time.Second)
+}
+
 // AwaitHead long-polls for the head, optionally until a merge job finishes.
 func (volCP) AwaitHead(ctx context.Context, mountID, afterJob string, wait time.Duration) (vold.HeadResp, error) {
 	return volCP{}.awaitHead(ctx, mountID, afterJob, "", wait, false)

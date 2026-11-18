@@ -9,7 +9,7 @@
 // Visual language mirrors the dashboard: near-black surface, platinum text,
 // hairline borders, sharp edges (border-radius:0), a single metallic CTA.
 
-export type ResetPasswordEmailProps = {
+type ResetPasswordEmailProps = {
   resetUrl: string;
   recipientEmail: string;
   expiresInHours: number;

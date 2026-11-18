@@ -127,7 +127,7 @@ function canonicalQuery(search: URLSearchParams): string {
   return parts.sort().join('&');
 }
 
-export type VerifiedRequest = { grant: WorkerStorageGrant };
+type VerifiedRequest = { grant: WorkerStorageGrant };
 
 export function verifyWorkerStorageSignature(req: Request, now = Date.now()): VerifiedRequest | null {
   const h = req.headers;
@@ -216,7 +216,6 @@ export function scopeWorkerPrefix(root: string, raw: string): string {
   return scoped + tail;
 }
 
-const KEY_VALUED_PARAMS = ['prefix', 'start-after', 'marker', 'key-marker'];
 
 /** Refused outright: each reaches something the path fence cannot see (see cell_s3_forward.go). */
 const FORBIDDEN_REQUEST_HEADERS = new Set([
@@ -331,7 +330,7 @@ export function scopeDeleteBody(xml: string, root: string): string {
 
 // ── request plumbing ────────────────────────────────────────────────────────
 
-export type ParsedTarget = { worker: string; key: string };
+type ParsedTarget = { worker: string; key: string };
 
 /** `/v1/worker-storage/<bucket>/<key…>`, path-style only, decoded per segment. */
 export function parseWorkerStorageTarget(pathname: string): ParsedTarget | null {
@@ -374,8 +373,6 @@ export function isProtocolXml(key: string, q: URLSearchParams, status: number, c
   return ['uploads', 'uploadId', 'list-type', 'versions', 'acl', 'tagging', 'delete'].some((p) => q.has(p));
 }
 
-/** For tests: the revocation lookup the handler uses, swappable. */
-export type KeyStatus = (apiKeyId: string) => Promise<boolean>;
 export async function apiKeyIsLive(apiKeyId: string): Promise<boolean> {
   const { db } = await import('./db/client');
   const { apiKeys } = await import('./db/schema');

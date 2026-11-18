@@ -172,6 +172,11 @@ func TestReadRetainsImageBlockAcrossFileHoles(t *testing.T) {
 	}{{"block-zero", 0}, {"block-two", 2}} {
 		t.Run(location.name, func(t *testing.T) {
 			g, image, entry, want, store := sparseReadCase(t, location.block, 256)
+			// The ext4 probe of a first read reads block 0 once per image
+			// (kept by its sha): done here, so the counts are the read's own.
+			if _, err := volimg.ImageGuard(context.Background(), store, "org", image); err != nil {
+				t.Fatal(err)
+			}
 			for _, tc := range []struct {
 				name string
 				off  int64

@@ -1,8 +1,13 @@
 // judgeHealth: every verdict GET /v1/volumes/:v/health can give, from facts
 // alone. The database side (what gatherHealth reads, and that it writes
 // nothing) is health.int.test.ts.
-import { describe, expect, test } from 'bun:test';
-import { HEALTH_LIMITS, intentKind, judgeHealth, lockView, serializeHealth, type HealthFacts, type IntentFact, type JobFact, type MountFact } from './health';
+import { describe, expect, mock, test } from 'bun:test';
+import type { HealthFacts, IntentFact, JobFact, MountFact } from './health';
+// judgeHealth needs no database: the client module is stubbed so importing
+// health.ts opens no connection (its import-time pool probe would otherwise
+// reach whatever DATABASE_URL names, or the default local Postgres).
+mock.module('../db/client', () => ({ db: {}, dbControl: {}, sql: () => [], sqlControl: () => [], url: '' }));
+const { HEALTH_LIMITS, intentKind, judgeHealth, lockView, serializeHealth } = await import('./health');
 
 const NOW = Date.parse('2026-10-26T12:00:00Z');
 const ago = (s: number) => new Date(NOW - s * 1000);
@@ -167,6 +172,30 @@ describe('judgeHealth', () => {
     expect(judgeHealth(f, NOW)).toMatchObject({ status: 'degraded', reason: 'fast_ack_blocks_stuck' });
     expect(codes(f)).toEqual(['fast_ack_blocks_stuck', 'fast_ack_lost']);
     expect(codes(facts({ blocks: { pending: 0, commits: 0, oldest: null, hosts: [], lost: 4, lastLost: ago(8 * 86_400) } }))).toEqual([]);
+  });
+
+  test('ext4 features a writer turned on: the files-path ones are degraded, fast_commit a notice, every writer as one set, never stuck', () => {
+    const r = (mountId: string, features: any[], at = ago(60)) => ({ at, hostId: 'h1', mountId, features });
+    const fc = judgeHealth(facts({ ext4: [r('vm_1', ['fast_commit'])] }), NOW);
+    expect(fc.status).toBe('ok');
+    expect(fc.reasons.map((x) => [x.code, x.severity])).toEqual([['ext4_fast_commit_on', 'notice']]);
+    expect(fc.reasons[0]!.message).toContain('tune2fs -O ^fast_commit');
+    for (const f of ['inline_data', 'encrypt', 'casefold']) {
+      const v = judgeHealth(facts({ ext4: [r('vm_1', [f])] }), NOW);
+      expect(v.status, f).toBe('degraded');
+      expect(v.reasons.map((x) => [x.code, x.severity]), f).toEqual([['ext4_files_api_refused', 'degraded']]);
+      expect(v.reasons[0]!.message, f).toContain(`has ${f} on`);
+      expect(v.reasons[0]!.message, f).toContain('refused with 409 ext4_feature_unsupported');
+      expect(v.reasons[0]!.ref, f).toMatchObject({ mounts: 'vm_1', features: f });
+    }
+    // Two writers: the union, each named; one writer's none (absent here: reads skip it) hides nothing.
+    const two = judgeHealth(facts({ ext4: [r('vm_a', ['encrypt']), r('vm_b', ['casefold', 'fast_commit'])] }), NOW);
+    expect(two.reasons.map((x) => x.code)).toEqual(['ext4_files_api_refused', 'ext4_fast_commit_on']);
+    expect(two.reasons[0]!.message).toContain('has encrypt, casefold on');
+    expect(two.reasons[0]!.ref).toMatchObject({ mounts: 'vm_a,vm_b', features: 'fast_commit,encrypt,casefold' });
+    // A live writer's set stands however old (gatherHealth keeps only live and recent writers); none: nothing.
+    expect(codes(facts({ ext4: [r('vm_1', ['encrypt'], ago(30 * 86_400))] }))).toEqual(['ext4_files_api_refused']);
+    expect(codes(facts({ ext4: [] }))).toEqual([]);
   });
 
   test('a fenced writer that dropped unsaved writes is a notice naming what it dropped, for a week', () => {

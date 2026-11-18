@@ -26,7 +26,7 @@
 // State lives in this control-plane process: each node learns on its own
 // traffic, which is enough to stop the bleeding within a few requests.
 
-export type BreakerState = 'closed' | 'open' | 'half_open';
+type BreakerState = 'closed' | 'open' | 'half_open';
 
 const OPEN_CONSECUTIVE = 5;
 const WINDOW_MS = 30_000;

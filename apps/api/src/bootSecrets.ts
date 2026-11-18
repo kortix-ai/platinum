@@ -22,13 +22,13 @@ export const PUBLISHED_DEV_ADMIN_TOKEN = 'dev_admin_token_change_me';
 type Env = Record<string, string | undefined>;
 
 /** A local dev or test process: the only place a published default is honoured. */
-export function isLocalDevOrTest(env: Env = process.env): boolean {
+function isLocalDevOrTest(env: Env = process.env): boolean {
   if (env.PT_PRODUCTION === '1') return false;
   return env.NODE_ENV === 'test' || env.NODE_ENV === 'development';
 }
 
 /** Empty, the published default, or an unfilled `<...>` value copied from .env.example. */
-export function isPlaceholderSecret(value: string | undefined, published?: string): boolean {
+function isPlaceholderSecret(value: string | undefined, published?: string): boolean {
   const v = (value ?? '').trim();
   return !v || v === published || /^<.*>$/.test(v);
 }
