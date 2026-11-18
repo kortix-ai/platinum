@@ -4,8 +4,6 @@ description: "Compare Firecracker vs Cloud Hypervisor for agent sandboxes: devic
 date: "2026-11-18"
 author: "Platinum team"
 tags: [microvm, infrastructure, agents]
-image: /blog/firecracker-vs-cloud-hypervisor/firecracker-vs-cloud-hypervisor.svg
-imageAlt: "Firecracker (minimal devices, a balloon within boot RAM, memory snapshots) and Cloud Hypervisor (CPU, memory and PCI hotplug, virtio-mem, snapshot and restore) both power a provider API, which decides whether stop keeps RAM, fork copies RAM and resize is live."
 ---
 
 Firecracker vs Cloud Hypervisor is a choice between a deliberately minimal microVM monitor for container and function workloads and a cloud VM monitor with CPU, memory, and PCI hotplug. Both support memory snapshots. For agent sandboxes, choose by the provider's persistence and resize API, not by assuming that the monitor's features automatically reach your application.
