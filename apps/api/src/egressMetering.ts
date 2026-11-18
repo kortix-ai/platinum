@@ -32,7 +32,7 @@ import { billingSinks, configLoaded, K } from './config';
 import { shipKeys } from './billingSettlementShip';
 import { debitScope, meterPrice, recordCharge } from './meterCharge';
 
-export const NET_USAGE_MAX_RECORDS = 2000;
+const NET_USAGE_MAX_RECORDS = 2000;
 
 export const NetUsageBody = z.object({
   agentInstanceId: z.string().max(128),
@@ -48,10 +48,10 @@ const NetUsageRecord = z.object({
   final: z.boolean().optional(),
 });
 
-export type NetUsageAck = { sandboxId: string; epoch: string };
+type NetUsageAck = { sandboxId: string; epoch: string };
 
 /** The fastest a sandbox can send: 10 Gbit/s, in bytes per second. */
-export const EGRESS_MAX_BYTES_PER_SEC = 1.25e9;
+const EGRESS_MAX_BYTES_PER_SEC = 1.25e9;
 /** The least time an increase is checked against, so report jitter never clamps. */
 const EGRESS_MIN_WINDOW_SECS = 60;
 

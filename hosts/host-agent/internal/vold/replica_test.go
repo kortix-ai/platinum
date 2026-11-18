@@ -37,7 +37,8 @@ type fakeReplicaFS struct {
 	// gate, when set, holds every FIFREEZE until it is closed.
 	gate     chan struct{}
 	onFreeze func()
-	thawFail int // thaws that fail before one succeeds
+	onMount  func() // runs before each mount, outside mu
+	thawFail int    // thaws that fail before one succeeds
 }
 
 func newFakeReplicaFS() *fakeReplicaFS {
@@ -50,6 +51,12 @@ func (f *fakeReplicaFS) Mount(src, tgt string) error {
 	n, err := strconv.Atoi(strings.TrimPrefix(src, "/dev/ublkb"))
 	if err != nil {
 		return fmt.Errorf("fake mount of %q", src)
+	}
+	f.mu.Lock()
+	hook := f.onMount
+	f.mu.Unlock()
+	if hook != nil {
+		hook()
 	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -186,6 +193,7 @@ type replicaEnv struct {
 	store   *memStore
 	objs    *memObjects
 	cp      *fastCP
+	cpc     CPClient // the daemon's control plane when set (cp otherwise)
 	index   *recIndex
 	fs      *fakeReplicaFS
 	base    CommitRef
@@ -232,8 +240,12 @@ func seedImage(t *testing.T, st *memStore, objs *memObjects, id string, raw []by
 // daemon starts a daemon over the env's data dir, as a restarted vold does.
 func (e *replicaEnv) daemon() *Daemon {
 	e.t.Helper()
+	var cp CPClient = e.cp
+	if e.cpc != nil {
+		cp = e.cpc
+	}
 	d, err := New(Config{DataDir: filepath.Join(e.root, "vol"), L1Dir: filepath.Join(e.root, "l1"), Store: e.store, Objects: e.objs,
-		CP: e.cp, Index: e.index, Parallelism: 4})
+		CP: cp, Index: e.index, Parallelism: 4})
 	if err != nil {
 		e.t.Fatal(err)
 	}

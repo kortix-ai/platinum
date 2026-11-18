@@ -127,6 +127,7 @@ export default function ScrollSpyTabs({ tabs, cta, scrollRoot }: Props) {
           key={t.id}
           onClick={() => jump(t)}
           data-active={active === t.id}
+          aria-current={active === t.id ? 'location' : undefined}
           className={`pt-tab pt-frame-r${t.wide ? ' pt-tab-wide' : ''}`}
           style={{ borderRightColor: 'var(--pt-800)', flex: '0 0 auto', padding: '0 28px' }}
         >

@@ -31,7 +31,7 @@ import { ROOT_MOUNT_PATH } from './rootVolume';
 export type BulkClass = 'vulcan_source' | 'kortix_drive' | 'vulcan_fork' | 'kortix_other' | 'other';
 /** Priority order: earlier converts first. */
 export const BULK_CLASS_ORDER: BulkClass[] = ['vulcan_source', 'kortix_drive', 'vulcan_fork', 'kortix_other', 'other'];
-export const BULK_DEFAULT_INCLUDE: BulkClass[] = ['vulcan_source', 'kortix_drive'];
+const BULK_DEFAULT_INCLUDE: BulkClass[] = ['vulcan_source', 'kortix_drive'];
 
 export type BulkOpts = {
   /** Org ids or slugs. */
@@ -60,9 +60,9 @@ export const bulkDefaults = (o: Partial<BulkOpts> = {}): BulkOpts => ({
   budgetBytesPerHour: 200 * 2 ** 30, maxAttempts: 2, maxVolumes: 0, pollMs: 10_000, stuckAfterMs: 5 * 3600_000, ...o,
 });
 
-export type SkipReason = 'mounted' | 'root_disk' | 'head_not_durable' | 'no_head' | 'retry_limit' | 'in_flight' | 'aborted' | 'out_of_scope';
+type SkipReason = 'mounted' | 'root_disk' | 'head_not_durable' | 'no_head' | 'retry_limit' | 'in_flight' | 'aborted' | 'out_of_scope';
 
-export type BulkRow = {
+type BulkRow = {
   volumeId: string; orgId: string; name: string; cls: BulkClass; mountPath: string | null; syncMode: string;
   /** Estimated bytes to read: the volume's logical bytes, else its image size. */
   bytes: number; imageBytes: number; attempts: number; skip: SkipReason | null;
@@ -73,7 +73,7 @@ export type BulkRow = {
 const arr = (xs: string[]) => sql`ARRAY[${xs.length ? sql.join(xs.map((x) => sql`${x}`), sql`, `) : sql`''`}]::text[]`;
 
 /** Org ids for a mix of ids and slugs. An unknown name is an error: a typo must not silently empty or widen the scope. */
-export async function resolveOrgs(names: string[]): Promise<string[]> {
+async function resolveOrgs(names: string[]): Promise<string[]> {
   if (!names.length) return [];
   const rows = await db.execute(sql`SELECT id, slug FROM bauth_organization WHERE id = ANY(${arr(names)}) OR slug = ANY(${arr(names)})`) as Array<{ id: string; slug: string | null }>;
   const known = new Set(rows.flatMap((r) => [r.id, r.slug ?? '']));
@@ -127,7 +127,7 @@ export async function listBulkCandidates(opts: BulkOpts, orgs?: { vulcan: string
   return out;
 }
 
-export type BulkPlan = {
+type BulkPlan = {
   eligible: BulkRow[];
   /** Every skipped volume in scope, with its reason. */
   skippedRows: BulkRow[];
@@ -166,7 +166,7 @@ export function buildPlan(rows: BulkRow[], opts: Pick<BulkOpts, 'budgetBytesPerH
 export const gib = (n: number) => `${(n / 2 ** 30).toFixed(2)} GiB`;
 
 /** What the runner does with an eligible volume, in words. */
-export const actionOf = (r: BulkRow): string => `convert, flip${r.idleRows ? ` (${r.idleRows} parked/lost rows take format 2 at their next start)` : ''}`;
+const actionOf = (r: BulkRow): string => `convert, flip${r.idleRows ? ` (${r.idleRows} parked/lost rows take format 2 at their next start)` : ''}`;
 
 /**
  * Ends the conversions of these volumes before their flips (abortConversion):
@@ -235,8 +235,8 @@ async function convertHosts(): Promise<string[]> {
   return rows.map((r) => r.id);
 }
 
-export type BulkFailure = { volumeId: string; orgId: string; code: string; error: string };
-export type BulkProgress = {
+type BulkFailure = { volumeId: string; orgId: string; code: string; error: string };
+type BulkProgress = {
   startedAt: string; updatedAt: string; started: number; converted: number; failed: BulkFailure[];
   /** Refusals that clear on their own, counted once per volume. */
   deferred: Record<string, number>; startedBytes: number; convertedBytes: number; inFlight: number; remaining: number; done: boolean; stopped?: string;
@@ -367,7 +367,7 @@ export async function runBulkConvert(
   }
 }
 
-export type PreconvertOutcome = { volumeId: string; state: 'flipped' | 'gone' | 'not_root'; passes: number };
+type PreconvertOutcome = { volumeId: string; state: 'flipped' | 'gone' | 'not_root'; passes: number };
 
 /**
  * Keeps each root disk's newest durable commit converted (no flip) until its

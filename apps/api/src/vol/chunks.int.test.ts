@@ -499,3 +499,25 @@ dbTest('with every catalog connection busy: requests are unaffected, a claim ans
   const rows = await pg`SELECT 1 FROM volume_chunks WHERE org_id = ${orgId} AND sha = ${kept}`;
   expect(rows.length).toBe(1);
 }, 30_000);
+
+// The filter's table read sends one row per org a page range holds, its prefixes end to end (2026-11-16: a
+// rebuild was 91.5% of the CP's database egress at a row per chunk). It must read exactly what a row per
+// chunk read: every chunk of each org asked for, nothing of the others.
+dbTest('a filter scan reads every chunk of the orgs it asks for, and none of the others', async () => {
+  const { chunkFilterSource } = await import('./chunks');
+  const a = await bulkOrg(), b = await bulkOrg(), c = await bulkOrg();
+  const sa = Array.from({ length: 30 }, (_, i) => sha(`scan-a-${i}`));
+  const sb = Array.from({ length: 7 }, (_, i) => sha(`scan-b-${i}`));
+  await reported(a, 'vc_sa', sa.map((x) => ref(x, sha('scan-pack-a'))));
+  await reported(b, 'vc_sb', sb.map((x) => ref(x, sha('scan-pack-b'))));
+  await reported(c, 'vc_sc', [ref(sha('scan-c'), sha('scan-pack-c'))]);
+  const pages = await chunkFilterSource.pages();
+  const got = await chunkFilterSource.scan([a, b], 0, pages + 1);
+  const want = await pg<{ o: string; p: string }[]>`
+    SELECT org_id AS o, substr(sha, 1, 10) AS p FROM volume_chunks WHERE org_id IN (${a}, ${b})`;
+  const key = (r: { o: string; p: string }) => `${r.o}/${r.p}`;
+  expect(got.map(key).sort()).toEqual(want.map(key).sort());
+  expect(got.filter((r) => r.o === a).map((r) => r.p).sort()).toEqual(sa.map((x) => x.slice(0, 10)).sort());
+  expect(got.filter((r) => r.o === b).length).toBe(7);
+  expect(got.some((r) => r.o === c)).toBe(false);
+});

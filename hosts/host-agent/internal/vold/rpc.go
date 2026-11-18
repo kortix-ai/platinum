@@ -18,6 +18,8 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"github.com/kortix-ai/platinum/hosts/host-agent/internal/monoclock"
 )
 
 // The daemon runs in its own process so a host-agent restart never stalls a
@@ -73,7 +75,7 @@ func (m *Mount) InfoNow() MountInfo {
 		mi.StaleMs = now.Sub(v.At).Milliseconds()
 	}
 	if t := m.logSeen.Load(); logStale && t > 0 {
-		if age := (now.UnixNano() - t) / int64(time.Millisecond); age > mi.StaleMs {
+		if age := (monoclock.FromTime(now) - t) / int64(time.Millisecond); age > mi.StaleMs {
 			mi.StaleMs = age
 		}
 	}

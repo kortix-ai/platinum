@@ -424,3 +424,70 @@ for (const queryWait of [false, true]) dbTest(`waiting mounted create reads host
     expect(body.volume_mounts).toEqual(await sandboxMounts(body.id));
   } finally { wait.mockRestore(); await pg`UPDATE volumes SET name = ${originalName} WHERE id = ${volume}`; }
 });
+
+for (const queryWait of [false, true]) dbTest(`completion hands waited CREATE the live mount snapshot query=${queryWait}`, async () => {
+  const { hostsRoute } = await import('./hosts');
+  const hostApp = new Hono<{ Variables: { auth: any } }>();
+  hostApp.use('*', async (c, next) => { c.set('auth', { role: 'host', hostId: host }); await next(); });
+  hostApp.route('/h', hostsRoute);
+  hostApp.onError((e, c) => c.json({ error: String(e) }, 500));
+  const originalWait = sandboxEvents.waitForSandboxState;
+  const originalName = volume.toLowerCase(), reportedName = `event-report-${++seq}`;
+  const wait = spyOn(sandboxEvents, 'waitForSandboxState').mockImplementation(async (id: string, timeout: number) => {
+    // A host report landed after CREATE committed, not a copy of its boot rows.
+    await pg`UPDATE volume_mounts SET state = 'mounted', dirty_bytes = 987 WHERE sandbox_id = ${id}`;
+    await pg`UPDATE volumes SET name = ${reportedName} WHERE id = ${volume}`;
+    const [cmd] = await pg`SELECT id FROM host_commands WHERE sandbox_id = ${id}`;
+    const pending = originalWait(id, timeout);
+    const res = await hostApp.request(`/h/${host}/commands/complete`, {
+      method: 'POST', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ commandId: cmd.id, status: 'done', result: { ok: true },
+        sandboxStateUpdate: { sandboxId: id, state: 'running', internalIp: '10.77.250.1' } }),
+    });
+    expect(res.status, await res.clone().text()).toBe(200);
+    const event = await pending;
+    expect(event.payload).toHaveProperty('createMounts');
+    return event;
+  });
+  try {
+    const res = await create(name(), { wait: !queryWait }, undefined, queryWait ? '?wait_for_state=running' : '');
+    expect(res.status, await res.clone().text()).toBe(201);
+    const body = await res.json() as any;
+    expect(body.state).toBe('running');
+    expect(body.volume_mounts).toHaveLength(2);
+    expect(body.volume_mounts.every((m: any) => m.state === 'mounted' && m.dirty_bytes === 987 && m.volume_name === reportedName)).toBe(true);
+    expect(body.volume_mounts).toEqual(await sandboxMounts(body.id));
+  } finally { wait.mockRestore(); await pg`UPDATE volumes SET name = ${originalName} WHERE id = ${volume}`; }
+});
+
+dbTest('intermediate mount event never survives a later payloadless/backstop state read', async () => {
+  let wakes = 0;
+  const wait = spyOn(sandboxEvents, 'waitForSandboxState').mockImplementation(async (id: string) => {
+    if (++wakes === 1) return { woken: true, payload: { state: 'starting', createMounts: [] } };
+    await pg`UPDATE volume_mounts SET dirty_bytes = 246 WHERE sandbox_id = ${id}`;
+    await pg`UPDATE sandboxes SET state = 'running' WHERE id = ${id}`;
+    return { woken: false };
+  });
+  try {
+    const r = await create(name(), { wait: true });
+    expect(r.status, await r.clone().text()).toBe(201);
+    const body = await r.json() as any;
+    expect(body.state).toBe('running'); expect(body.volume_mounts).toHaveLength(2);
+    expect(body.volume_mounts.every((m: any) => m.dirty_bytes === 246)).toBe(true);
+    expect(body.volume_mounts).toEqual(await sandboxMounts(body.id));
+  } finally { wait.mockRestore(); }
+});
+
+dbTest('bad event mount decoder remains best effort and never retries committed create', async () => {
+  const wait = spyOn(sandboxEvents, 'waitForSandboxState').mockImplementation(async () => ({
+    woken: true, payload: { state: 'running', createMounts: [{ m: null }] },
+  }));
+  try {
+    const r = await create(name(), { wait: true });
+    expect(r.status, await r.clone().text()).toBe(201);
+    const body = await r.json() as any;
+    expect(body.mounts_unavailable).toBe(true); expect(body.volume_mounts).toBeUndefined();
+    expect((await pg`SELECT count(*)::int AS n FROM audit_events WHERE resource_id = ${body.id} AND action = 'sandbox.create'`)[0].n).toBe(1);
+    expect((await pg`SELECT count(*)::int AS n FROM volume_mounts WHERE sandbox_id = ${body.id}`)[0].n).toBe(2);
+  } finally { wait.mockRestore(); }
+});

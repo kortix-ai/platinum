@@ -327,7 +327,11 @@ class WorkerLifecycle:
         self.ctx.metric("worker_lifecycle_verified", True)
 
 
-@check("workers.lifecycle_under_load", "workers", cost="heavy")
+# Serial (2026-11-16): its measured requests take no retries, so a 429 from the org write limiter is a failure,
+# and in a parallel heavy tier the other checks' writes are what trip it. An A/B ran the tier eight wide twice:
+# 11 and 14 retried 429s across the tier (four wide: 3-5) and this check failed once, "Worker POST
+# /v1/workers/<name>/versions: HTTP 429, expected 201"; it also failed twice at four wide. Alone it takes ~1 s.
+@check("workers.lifecycle_under_load", "workers", cost="heavy", serial=True)
 def lifecycle_under_load(ctx):
     """Owned A/B upload, byte-exact storage/manifest/index, activation, enumeration and proven deletion; no guest execution."""
     mutating(ctx)

@@ -68,7 +68,7 @@ Fumadocs `--color-fd-*` (HSL) for "showroom" (light) and "night shift" (dark), p
 ## 3. Type
 
 Loaded in `app/layout.tsx`: JetBrains Mono via `next/font/google` (`--font-jetbrains`, weights 300–600) and
-Inter from `app/fonts/inter/Inter.woff2` via `next/font/local` (`--font-inter`, 400–600).
+Inter via `next/font/local` (`--font-inter`, 400–600): one face per script from `app/fonts/inter.ts` (generated from `app/fonts/inter/Inter.woff2` by `scripts/build-inter-subsets.py`); a Latin page downloads only the Latin file.
 
 | Role (site) | How | Spec |
 |---|---|---|

@@ -25,12 +25,12 @@ import {
   CDP_READY_TIMEOUT_MS, SANDBOX_RUNNING_TIMEOUT_MS,
 } from './steel';
 
-export type BrowserStatus = 'starting' | 'running' | 'pausing' | 'paused' | 'resuming' | 'failed' | 'deleted';
+type BrowserStatus = 'starting' | 'running' | 'pausing' | 'paused' | 'resuming' | 'failed' | 'deleted';
 type Row = typeof browsers.$inferSelect;
 type Sbx = { state: string; deletedAt: Date | null; region: string | null } | null;
 
 /** Longer than any create can take, so a row still unready after it was left by a crashed create. */
-export const STARTING_STALE_MS = 5 * 60_000;
+const STARTING_STALE_MS = 5 * 60_000;
 const INTERRUPTED = 'browser creation was interrupted before Chromium was ready';
 export const DEFAULT_CDP_TTL_S = 3600;
 
@@ -44,7 +44,7 @@ const passthrough = (res: { status: number; body: any }) =>
   new BrowserError(res.status, String(res.body?.code ?? 'sandbox_error'), String(res.body?.error ?? `sandbox request failed (${res.status})`));
 
 /** The one place status is decided: the browser's own markers first, then its sandbox's state. */
-export function deriveStatus(b: Row, sbx: Sbx, now = Date.now()): { status: BrowserStatus; lastError: string | null } {
+function deriveStatus(b: Row, sbx: Sbx, now = Date.now()): { status: BrowserStatus; lastError: string | null } {
   if (b.deletedAt) return { status: 'deleted', lastError: b.lastError };
   if (b.failedAt) return { status: 'failed', lastError: b.lastError };
   if (!b.readyAt) {
@@ -63,7 +63,7 @@ export function deriveStatus(b: Row, sbx: Sbx, now = Date.now()): { status: Brow
   }
 }
 
-export function view(b: Row, sbx: Sbx) {
+function view(b: Row, sbx: Sbx) {
   const { status, lastError } = deriveStatus(b, sbx);
   return {
     id: b.id, name: b.name, status, sandbox_id: b.sandboxId,
@@ -71,7 +71,7 @@ export function view(b: Row, sbx: Sbx) {
     last_error: lastError, created_at: b.createdAt.toISOString(), updated_at: b.updatedAt.toISOString(),
   };
 }
-export type BrowserView = ReturnType<typeof view>;
+type BrowserView = ReturnType<typeof view>;
 
 const SBX_COLS = { state: sandboxes.state, deletedAt: sandboxes.deletedAt, region: sandboxes.region };
 
@@ -212,7 +212,7 @@ async function failAndClean(auth: AuthCtx, id: string, why: string): Promise<voi
 
 // ── operations ──────────────────────────────────────────────────────────────
 
-export type CreateInput = { name?: string; idle_timeout_minutes?: number; region?: string };
+type CreateInput = { name?: string; idle_timeout_minutes?: number; region?: string };
 
 export async function createBrowser(auth: AuthCtx, input: CreateInput, idemKey: string | null): Promise<{ status: 200 | 201; body: any }> {
   const actorKey = auth.apiKeyId ?? auth.userId ?? 'org';

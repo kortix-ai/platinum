@@ -173,6 +173,21 @@ def _install_and_build(web: pathlib.Path, env: dict):
     return None
 
 
+# Builds kept per cache, least recently used dropped first (2026-11-16). One build was kept, and lane runs alternate
+# between trees whose apps/web or docs differ (main, a web PR's merge, the gate's candidate), so ~60% of rolls missed
+# and spent ~200 s building inside the light tier, its floor. A build is ~1.4 GB (node_modules ~1.1 GB); the bench
+# disk was grown to 90 GB the same day.
+WEB_BUILDS_KEPT = 4
+
+
+def _prune_builds(root: pathlib.Path, top: pathlib.Path):
+    """Make room for `top`: drop it if a failed attempt left it, and every build past the newest WEB_BUILDS_KEPT - 1."""
+    shutil.rmtree(top, ignore_errors=True)
+    others = sorted((p for p in root.iterdir() if p != top), key=lambda p: p.stat().st_mtime, reverse=True)
+    for old in others[WEB_BUILDS_KEPT - 1:]:
+        shutil.rmtree(old, ignore_errors=True)
+
+
 def _built(repo: pathlib.Path, note=lambda msg: None) -> pathlib.Path:
     """A built copy of apps/web in the cache, in the repo's layout (one kept); installs and builds on a miss.
     A failed build is tried once more from a fresh copy: 2026-11-14 (gate on 3d4bf8355) web.cm_qr_link's build
@@ -182,6 +197,7 @@ def _built(repo: pathlib.Path, note=lambda msg: None) -> pathlib.Path:
     top = root / _web_key(repo)
     web = top / "apps" / "web"
     if (web / ".next" / "BUILD_ID").exists():
+        os.utime(top)                                # used now: the last to be dropped
         return web
     root.mkdir(parents=True, exist_ok=True)
     log = root.parent / BUILD_LOG
@@ -191,11 +207,11 @@ def _built(repo: pathlib.Path, note=lambda msg: None) -> pathlib.Path:
     with open(root.parent / "giga-web.lock", "w") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         if (web / ".next" / "BUILD_ID").exists():   # built by the check that held the lock first
+            os.utime(top)
             return web
         first = None
         for attempt in (1, 2):
-            for old in root.iterdir():   # one build only: the bench disk is shared by every lane run
-                shutil.rmtree(old, ignore_errors=True)
+            _prune_builds(root, top)
             for d in BUILD_INPUTS:
                 s = repo / d
                 if s.is_file():

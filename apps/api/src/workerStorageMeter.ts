@@ -52,7 +52,7 @@ export type ListClient = {
   }>;
 };
 
-export type WorkerStorageMeasure = {
+type WorkerStorageMeasure = {
   orgs: number; folders: number; bytes: number; failedOrgs: string[]; gone: number; skipped?: string;
   /** Unfinished uploads in Worker folders: seen, aborted for age, failed (left for the next pass), and their part bytes (in `bytes`). */
   uploads: { seen: number; aborted: number; failed: number; bytes: number; listFailed?: boolean };

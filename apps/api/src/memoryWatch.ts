@@ -324,7 +324,7 @@ export function shouldForceCollection(a: {
 // event loop for seconds, which a handover would cost anyway.
 export const HEAP_SNAPSHOT_AT_BYTES = parseBytesEnv('PT_HEAP_SNAPSHOT_AT_BYTES', 2.5 * 1024 ** 3);
 export const HEAP_SNAPSHOT_MIN_INTERVAL_MS = 60 * 60_000;
-export const HEAP_SNAPSHOT_DIR = process.env.PT_HEAP_SNAPSHOT_DIR || '/var/lib/platinum/heap';
+const HEAP_SNAPSHOT_DIR = process.env.PT_HEAP_SNAPSHOT_DIR || '/var/lib/platinum/heap';
 
 /**
  * The same directory, resolved per call.
@@ -337,7 +337,7 @@ export const HEAP_SNAPSHOT_DIR = process.env.PT_HEAP_SNAPSHOT_DIR || '/var/lib/p
 export function heapSnapshotDir(): string {
   return process.env.PT_HEAP_SNAPSHOT_DIR || '/var/lib/platinum/heap';
 }
-export const HEAP_SNAPSHOT_KEEP = 3;
+const HEAP_SNAPSHOT_KEEP = 3;
 
 function parseBytesEnv(name: string, dflt: number): number {
   const v = Number(process.env[name]);
@@ -422,7 +422,7 @@ async function sweepInProgressSafe(): Promise<boolean> {
  * Run the collection and say what it did. Returns what the next sample should
  * see; the caller logs it on the [mem] stream.
  */
-export async function forceCollection(reason: string, before: { external: number; rss: number }): Promise<void> {
+async function forceCollection(reason: string, before: { external: number; rss: number }): Promise<void> {
   const t0 = performance.now();
   try { Bun.gc(true); } catch { /* not running under Bun — nothing to force */ }
   const pauseMs = Math.round(performance.now() - t0);
@@ -462,7 +462,7 @@ export async function forceCollection(reason: string, before: { external: number
 }
 
 /** Samples used for the growth rate. 10 x 30 s = a 5-minute window. */
-export const SAMPLES_FOR_RATE = 10;
+const SAMPLES_FOR_RATE = 10;
 
 // ── SAMPLING CADENCE vs REPORTING CADENCE ───────────────────────────────────
 //
@@ -527,7 +527,7 @@ export const REPORT_INTERVAL_MS = 30_000;
 export const EXCURSION_BYTES_PER_S = 256 * 1024 ** 2;
 
 /** How often cp.memory.selfheal_exhausted may re-raise while the condition holds. */
-export const BUDGET_ALERT_INTERVAL_MS = 60 * 60_000;
+const BUDGET_ALERT_INTERVAL_MS = 60 * 60_000;
 
 /**
  * MB/min across the sample window, or null if we cannot yet say.
@@ -630,7 +630,7 @@ function stateDir(): string {
 }
 const peakStatePath = (): string => `${stateDir()}/cp-memory-peak.json`;
 
-export interface MemoryPeakRecord {
+interface MemoryPeakRecord {
   peakBytes: number;
   peakAt: string;
   limitBytes: number;

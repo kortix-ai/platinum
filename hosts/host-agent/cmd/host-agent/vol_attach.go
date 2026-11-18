@@ -2031,9 +2031,14 @@ func volPullSyncedClean(ctx context.Context, c *vold.Client, g volGuest, sandbox
 // guest shows. Never the request's head alone: it may predate them.
 func volPullHeadAfterNoop(ctx context.Context, mountID string, mi vold.MountInfo, base, reqHead *vold.CommitRef) *vold.CommitRef {
 	if mi.SubPath == "" {
+		// Only the mount's own commits move its base off the commit its
+		// generation opened at. Without one, the base is older than the
+		// request's head (another mount committed), not newer.
+		own := base.CommitID != mi.Mounted.CommitID
 		hr, err := (volCP{}).AwaitSettledHead(ctx, mountID, base.CommitID, 10*time.Second)
-		// The same stale head again is no answer: the base is newer than it.
-		if err == nil && !hr.Unsettled && hr.Head.ImageSha != "" && hr.Head.CommitID != reqHead.CommitID {
+		// The same stale head again is no answer when the base holds the
+		// mount's own commits: the base is newer than it.
+		if err == nil && !hr.Unsettled && hr.Head.ImageSha != "" && (!own || hr.Head.CommitID != reqHead.CommitID) {
 			return &hr.Head
 		}
 		log.Printf("[host-agent] pull %s: no settled head after a noop on %s (%v, unsettled=%v); opening at the mount's base", mountID, base.CommitID, err, hr.Unsettled)
@@ -3367,11 +3372,39 @@ func volAfterRestore(sandboxID, snapDir string, together bool) {
 	// final commit leaves the head past it, so each mount now pulls to head.
 	// Off the resume path; a mount with open files stays where it is. Only
 	// once the control plane knows the mounts: after the reports above, and
-	// after the completion that carries the rest (vol_carry.go).
-	pull := func() { volPullAfterRestore(sandboxID, metas) }
+	// after the completion that carries the rest (vol_carry.go). An exclusive
+	// mount is not pulled (volResumePullTargets).
+	targets := volResumePullTargets(sandboxID, metas)
+	pull := func() { volPullAfterRestore(sandboxID, targets) }
 	if !volCarryAfter(sandboxID, pull) {
 		go pull()
 	}
+}
+
+// volResumePullTargets are the mounts a memory resume pulls to head
+// afterwards: all but an exclusive mount, which is the volume's one writer
+// and is never pulled (volPullToHead). The control plane resumes one only at
+// the head its stop saved, so there is nothing to pull; a pull would unmount
+// it in the guest and open a generation the control plane did not choose.
+// vol-meta.json does not say which mounts are exclusive; the start's own
+// mount set does, and it is read now, while the start still holds it.
+func volResumePullTargets(sandboxID string, metas []volMeta) []volMeta {
+	volBootMu.Lock()
+	start := volPendingStart[sandboxID]
+	volBootMu.Unlock()
+	exclusive := map[string]bool{}
+	for _, s := range start {
+		if s.Exclusive {
+			exclusive[s.MountID] = true
+		}
+	}
+	var out []volMeta
+	for _, m := range metas {
+		if !m.Mount.Exclusive && !exclusive[m.Mount.MountID] {
+			out = append(out, m)
+		}
+	}
+	return out
 }
 
 // volResumeReport is the mounted report of a mount a memory image serves.
