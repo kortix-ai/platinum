@@ -567,7 +567,7 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const limit  = Math.min(Math.max(parseInt(c.req.query('limit')  ?? '50'), 1), 500);
     const offset = Math.max(parseInt(c.req.query('offset') ?? '0'), 0);
     const q = (c.req.query('q') ?? '').trim().toLowerCase();
-    const filters = sql`true ${q ? sql`AND (lower(name) LIKE ${'%' + q + '%'} OR lower(coalesce(base_image,'')) LIKE ${'%' + q + '%'})` : sql``}`;
+    const filters = sql`true ${q ? sql`AND (lower(name) LIKE ${'%' + q + '%'} OR lower(coalesce(image,'')) LIKE ${'%' + q + '%'})` : sql``}`;
     // Excludes build_logs and build_spec (see TEMPLATE_SPEC_SUMMARY).
     const { rows, hasMore } = await pageRows(
       sql`SELECT id, org_id, name, version, region, kernel_path, rootfs_path,
