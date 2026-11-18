@@ -72,7 +72,9 @@ test('POST /v1/sandboxes/{id}/network and the create network field publish what 
   const network = src('api/network.ts');
   const policy = zodKeys(network, '  network: z.object({', '    ').filter(snake);
   expect(policy).toContain('allow_out');
-  const top = zodKeys(network, 'export const NetworkInputZ = z.object({').filter(snake);
+  // Not 'export const': #3395 un-exported NetworkInputZ (nothing outside network.ts imports it) while this
+  // test was in review, and main's api-unit went red on the merge of the two (2026-11-18).
+  const top = zodKeys(network, 'const NetworkInputZ = z.object({').filter(snake);
   expect(top).toEqual(['allow_internet_access', 'network']);
 
   const update = published('POST /v1/sandboxes/{id}/network').fields;
