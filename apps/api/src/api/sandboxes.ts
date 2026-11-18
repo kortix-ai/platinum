@@ -5625,9 +5625,12 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
             // checked is byte-identical to the set that is stored.
             placeholder: attachPlaceholders[i],
           };
-          await tx.insert(sandboxSecretBindings).values(binding);
           policyBindings.push(binding);
         }
+        // The set is already validated under the same secret locks. Persist it
+        // in one statement, still awaited before deriving/enqueueing boot policy:
+        // any row's constraint failure aborts the whole create transaction.
+        await tx.insert(sandboxSecretBindings).values(policyBindings);
         // Exact inserted IDs matter: deriveRules breaks header ties by ID.
         // A separate global database cannot hold these locks over our regional
         // writes; keep its existing live readback rather than carrying a snapshot.

@@ -120,6 +120,7 @@ const DEFAULTS: Record<string, Row> = {
 
 let selectedTables: string[] = [];
 let selectsAtCreateEnqueue: string[] = [];
+let bindingInsertSizes: number[] = [];
 let execQueue: any[][] = [];
 const enqueued: Array<{ hostId: string; sandboxId?: string | null; op: string; payload: any }> = [];
 let applyFails = false;
@@ -166,7 +167,10 @@ function makeHandle() {
     values(v: any) {
       const name = getTableName(table);
       const rows = (Array.isArray(v) ? v : [v]).map((r: Row) => ({ createdAt: new Date(), ...(DEFAULTS[name] ?? {}), ...r }));
-      const apply = () => { (store[name] ??= []).push(...rows); return rows.map((r) => ({ ...r })); };
+      const apply = () => {
+        if (name === 'sandbox_secret_bindings') bindingInsertSizes.push(rows.length);
+        (store[name] ??= []).push(...rows); return rows.map((r) => ({ ...r }));
+      };
       return {
         then(res: any, rej: any) { try { res(apply()); } catch (e) { rej(e); } },
         returning() { return { then(res: any, rej: any) { try { res(apply()); } catch (e) { rej(e); } } }; },
@@ -394,7 +398,7 @@ const SEC = (over: Row = {}) => ({
 
 function reset() {
   for (const k of Object.keys(store)) store[k] = [];
-  selectedTables = []; selectsAtCreateEnqueue = [];
+  selectedTables = []; selectsAtCreateEnqueue = []; bindingInsertSizes = [];
   enqueued.length = 0; audits.length = 0; applyFails = false;
   failNextApplies = 0; beforeFailedApplyReturn = null;
   beforeNextTx = null;
@@ -817,6 +821,9 @@ test('create reuses locked routing and inserted bindings without policy readback
   if (GLOBAL_DB_IS_SEPARATE) expect(selectsAtCreateEnqueue).toContain('sandbox_secret_bindings');
   else expect(selectsAtCreateEnqueue).not.toContain('sandbox_secret_bindings');
   expect(bindings().length).toBe(2);
+  expect(bindingInsertSizes).toEqual([2]);
+  expect(new Set(bindings().map(b => b.id)).size).toBe(2);
+  expect(new Set(bindings().map(b => b.placeholder)).size).toBe(2);
   expect(createCmd()!.payload.egress).toMatchObject((await effectivePolicy(makeHandle(), id, null))!);
 });
 

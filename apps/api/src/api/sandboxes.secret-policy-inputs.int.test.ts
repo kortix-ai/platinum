@@ -15,15 +15,15 @@ const { effectivePolicy } = await import('./network');
 const { db } = await import('../db/client');
 const { flushAudit } = await import('../audit');
 const pg = intPg();
-let org = '', host = '', tpl = '', secret = '', seq = 0;
+let org = '', host = '', tpl = '', secret = '', secondSecret = '', seq = 0;
 const flags = [K.ORG_OVERRIDES, K.SPAWN_SKIP_LOCK_UNLIMITED_ORGS, K.SPAWN_RESERVE_BEFORE_TX, K.COLLAPSE_SPAWN_TX, K.BILLING_ENFORCED];
 let saved: any[] = [];
 const app = new Hono<{ Variables: { auth: any } }>();
 app.use('*', async (c, next) => { c.set('auth', { role: 'org', orgId: org, orgRole: 'owner', userId: null, apiKeyId: 'secret-create-test', scopes: ['*'] }); await next(); });
 app.route('/v1/sandboxes', sandboxesRoute);
 app.onError((e, c) => c.json({ error: String(e) }, 500));
-const create = () => app.request('/v1/sandboxes', { method: 'POST', headers: { 'content-type': 'application/json', 'idempotency-key': `secret-create-${process.pid}-${++seq}` },
-  body: JSON.stringify({ template: tpl, name: `secret-create-${process.pid}-${seq}`, cpu: 1, ram_mb: 512, disk_gb: 2, wait: false, secrets: [secret] }) });
+const create = (attached: string[] = [secret]) => app.request('/v1/sandboxes', { method: 'POST', headers: { 'content-type': 'application/json', 'idempotency-key': `secret-create-${process.pid}-${++seq}` },
+  body: JSON.stringify({ template: tpl, name: `secret-create-${process.pid}-${seq}`, cpu: 1, ram_mb: 512, disk_gb: 2, wait: false, secrets: attached }) });
 async function counts() {
   const [r] = await pg`SELECT cpu_allocated,
     (SELECT count(*)::int FROM sandboxes WHERE org_id = ${org}) AS boxes,
@@ -44,6 +44,8 @@ beforeAll(async () => {
     metadata = ${pg.json({ s3Configured: true, netPolicyV: 2, cpu_used_pct: 1, mem_used_pct: 1, load1: 0 })} WHERE id = ${host}`;
   secret = `sec_${String(process.pid).padStart(26, '0')}`;
   await pg`INSERT INTO org_secrets (id, org_id, name, allow, headers) VALUES (${secret}, ${org}, 'test-create', ${pg.json(['api.example.com'])}, ${pg.json(['authorization'])})`;
+  secondSecret = `sec_${String(process.pid + 1).padStart(26, '0')}`;
+  await pg`INSERT INTO org_secrets (id, org_id, name, allow, headers) VALUES (${secondSecret}, ${org}, 'test-create-second', ${pg.json(['second.example.com'])}, ${pg.json(['x-api-key'])})`;
   saved = await pg`SELECT key, value FROM app_config WHERE key = ANY(${flags})`;
   await setConfig(K.ORG_OVERRIDES, { ...(saved.find(r => r.key === K.ORG_OVERRIDES)?.value ?? {}), [org]: { tier: 'enterprise', inflight: 1000 } }, 'secret-create-test');
   for (const key of flags.filter(k => k !== K.ORG_OVERRIDES)) await setConfig(key, key !== K.BILLING_ENFORCED, 'secret-create-test');
@@ -114,4 +116,39 @@ dbTest('command failure after deriving the policy rolls bindings and all parent 
   try {
     const r = await create(); expect(r.status).toBe(500); expect(await counts()).toEqual(before);
   } finally { enqueue.mockRestore(); }
+});
+
+// Exercise a set, not just the one-row case: every stored identity/placeholder
+// must feed the initial command, including after batching the binding INSERT.
+dbTest('multi-secret create preserves exact persisted policy and placeholder identities', async () => {
+  const r = await create([secret, secondSecret]); expect(r.status, await r.clone().text()).toBe(201);
+  const id = (await r.json() as any).id;
+  const bindings = await pg`SELECT id, secret_id, placeholder FROM sandbox_secret_bindings WHERE sandbox_id = ${id}`;
+  expect(bindings).toHaveLength(2);
+  expect(new Set(bindings.map(b => b.id)).size).toBe(2);
+  expect(new Set(bindings.map(b => b.placeholder)).size).toBe(2);
+  const [c] = await pg`SELECT payload FROM host_commands WHERE sandbox_id = ${id}`;
+  expect(c.payload.egress).toMatchObject((await db.transaction(tx => effectivePolicy(tx, id, null)))!);
+  expect(c.payload.egress.rules).toEqual([
+    { host: 'api.example.com', headers: { authorization: bindings.find(b => b.secret_id === secret)!.placeholder } },
+    { host: 'second.example.com', headers: { 'x-api-key': bindings.find(b => b.secret_id === secondSecret)!.placeholder } },
+  ]);
+});
+
+dbTest('second binding constraint failure rolls back first binding and parent writes', async () => {
+  const before = await counts();
+  // Only this org's injected alias is rejected; concurrent suites are unaffected.
+  const fn = `secret_batch_refuse_${process.pid}`;
+  await pg.unsafe(`CREATE FUNCTION ${fn}() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN
+    IF NEW.org_id = '${org}' AND NEW.env_name = 'test-create-second' THEN
+      RAISE EXCEPTION 'injected second binding failure' USING ERRCODE = '23514';
+    END IF; RETURN NEW; END $$`);
+  await pg.unsafe(`CREATE TRIGGER ${fn} BEFORE INSERT ON sandbox_secret_bindings FOR EACH ROW EXECUTE FUNCTION ${fn}()`);
+  try {
+    const r = await create([secret, secondSecret]); expect(r.status).toBe(500);
+    expect(await counts()).toEqual(before);
+  } finally {
+    await pg.unsafe(`DROP TRIGGER ${fn} ON sandbox_secret_bindings`);
+    await pg.unsafe(`DROP FUNCTION ${fn}()`);
+  }
 });
