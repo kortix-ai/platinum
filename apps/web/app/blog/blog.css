@@ -151,6 +151,8 @@
   text-align: left; color: var(--pt-500); padding: 11px 14px; border-bottom: var(--pt-hair); white-space: nowrap;
 }
 .landing-root .pt-blog-table td { padding: 11px 14px; border-top: 1px solid var(--pt-850); color: var(--pt-300); vertical-align: top; }
+/* an identifier in a cell stays whole (the prose rule breaks it anywhere); the table box scrolls instead */
+.landing-root .pt-blog-table :not(pre) > code { white-space: nowrap; overflow-wrap: normal; }
 .landing-root .pt-blog-table tr:first-child td { border-top: 0; }
 /* globals.css gives every th a grey header bar and every row a hover tint (the dashboard's tables): not here */
 .landing-root .pt-blog-table th { background: transparent; }

@@ -1,0 +1,13 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="640" viewBox="0 0 1200 640" role="img" aria-labelledby="title desc">
+<title id="title">Stop resumes execution; fork copies disk</title><desc id="desc">Running to stop saves memory and disk with disk-only billing, then start restores processes when memory is available. Fork creates a disk-only child that cold-boots.</desc>
+<defs><marker id="arrow" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto"><path d="M0 0L8 4L0 8" fill="none" stroke="#a1a1aa"/></marker></defs>
+<rect width="1200" height="640" fill="#09090b"/>
+<g font-family="'JetBrains Mono',monospace" fill="#e4e4e7">
+<text x="48" y="58" font-size="24">Keep execution. Or branch files.</text><text x="48" y="88" font-size="14" fill="#a1a1aa">PLATINUM / SANDBOX LIFECYCLE</text>
+<g fill="#131316" stroke="#71717a"><rect x="48" y="150" width="280" height="156" rx="0"/><rect x="460" y="150" width="280" height="156" rx="0"/><rect x="872" y="150" width="280" height="156" rx="0"/><rect x="460" y="410" width="280" height="140" rx="0"/></g>
+<g font-size="21"><text x="70" y="188">RUNNING</text><text x="482" y="188">STOPPED</text><text x="894" y="188">RUNNING</text><text x="482" y="448">NEW CHILD</text></g>
+<g font-size="15" fill="#a1a1aa"><text x="70" y="226">Memory + processes</text><text x="70" y="254">Disk + files</text><text x="482" y="226">Memory + disk saved*</text><text x="482" y="254">Billing: disk only†</text><text x="894" y="226">Memory restored*</text><text x="894" y="254">Processes continue*</text><text x="482" y="484">Disk copied</text><text x="482" y="512">Cold boot / no RAM copy</text></g>
+<g stroke="#a1a1aa" fill="none" marker-end="url(#arrow)"><path d="M328 222H450"/><path d="M740 222H862"/><path d="M188 306V480H450"/></g>
+<g font-size="16"><text x="365" y="202">stop</text><text x="772" y="202">start</text><text x="250" y="458">fork</text></g>
+<g font-size="13" fill="#a1a1aa"><text x="48" y="586">* Check memory_saved and restore. Disk-only fallback loses processes.</text><text x="48" y="613">† CPU + RAM stop billing. Separately retained snapshots still bill.</text></g>
+</g></svg>
