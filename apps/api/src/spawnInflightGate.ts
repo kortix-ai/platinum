@@ -67,9 +67,9 @@ import { sandboxSpawnAdmissions } from './db/schema';
  * Short enough that a control plane dying mid-create holds the slot for a
  * minute, not until someone notices.
  */
-export const ADMISSION_TTL_S = 60;
+const ADMISSION_TTL_S = 60;
 
-export type InflightAdmission =
+type InflightAdmission =
   // gated=false: the admission statement failed and this create was let
   // through without it (see admitInflight); the caller keeps its old counts.
   | { admitted: true; id: string; inflight: number; gated: boolean }
@@ -77,7 +77,7 @@ export type InflightAdmission =
   | { admitted: false; kind: 'pool'; resource: 'cpu' | 'ram_mb' | 'disk_gb'; used: number; adding: number; cap: number };
 
 /** What one create asks for, and the org's pool it must fit in. */
-export type PoolAsk = {
+type PoolAsk = {
   cpu: number; ramMb: number; diskGb: number;
   maxTotalCpu: number; maxTotalRamMb: number; maxTotalDiskGb: number;
 };

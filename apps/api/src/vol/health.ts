@@ -63,13 +63,13 @@ export const HEALTH_LIMITS = {
   lostRecentS: 7 * 86_400,
 } as const;
 
-export const PROBE_TIMEOUT_MS = 1_500;
+const PROBE_TIMEOUT_MS = 1_500;
 const MAX_INTENTS = 50;
 const MAX_MOUNTS = 200;
 const MAX_BEHIND = 1000;
 
-export type Severity = 'stuck' | 'degraded' | 'notice';
-export type HealthStatus = 'ok' | 'degraded' | 'stuck';
+type Severity = 'stuck' | 'degraded' | 'notice';
+type HealthStatus = 'ok' | 'degraded' | 'stuck';
 
 export type IntentFact = {
   id: string; hostId: string; mountId: string | null; uploadId: string | null; commitId: string;
@@ -79,7 +79,7 @@ export type JobFact = {
   id: string; seq: number; state: string; createdAt: Date; attempts: number; failures: number;
   notBefore: Date | null; error: string | null; commandId: string | null;
 };
-export type CommandFact = { id: string; hostId: string; status: string; createdAt: Date; pickedAt: Date | null; finishedAt: Date | null };
+type CommandFact = { id: string; hostId: string; status: string; createdAt: Date; pickedAt: Date | null; finishedAt: Date | null };
 export type MountFact = {
   id: string; sandboxId: string; hostId: string | null; mountPath: string; state: string; readOnly: boolean;
   mountedCommitId: string | null; pinnedCommitId: string | null; lastCommitAt: Date | null; updatedAt: Date; error: string | null;
@@ -107,15 +107,15 @@ export type HealthFacts = {
   ext4?: Ext4Report[];
 };
 
-export type Reason = {
+type Reason = {
   code: string; severity: Severity; message: string;
   since: string | null; age_seconds: number | null;
   /** What it is about: an intent, a job, a mount, a command. */
   ref?: Record<string, string | number | null>;
 };
 
-export type LockHolder = { kind: string; id: string | null; host_id: string | null; since: string | null; age_seconds: number | null };
-export type LockView = { source: 'gateway' | 'inferred'; held: boolean; holder: LockHolder | null; waiters: number | null };
+type LockHolder = { kind: string; id: string | null; host_id: string | null; since: string | null; age_seconds: number | null };
+type LockView = { source: 'gateway' | 'inferred'; held: boolean; holder: LockHolder | null; waiters: number | null };
 
 const SEVERITY_RANK: Record<Severity, number> = { stuck: 0, degraded: 1, notice: 2 };
 
@@ -124,7 +124,7 @@ const iso = (d: Date | null | undefined) => (d ? d.toISOString() : null);
 const ageS = (d: Date | null | undefined, now: number) => (d ? Math.max(0, Math.floor((now - d.getTime()) / 1000)) : null);
 const plural = (n: number, one: string, many = `${one}s`) => `${n} ${n === 1 ? one : many}`;
 
-export type IntentKind = 'upload' | 'write' | 'mount_commit';
+type IntentKind = 'upload' | 'write' | 'mount_commit';
 export const intentKind = (i: Pick<IntentFact, 'uploadId' | 'mountId'>): IntentKind => (i.uploadId ? 'upload' : i.mountId ? 'mount_commit' : 'write');
 
 /**
@@ -425,7 +425,7 @@ async function readBlocks(volumeId: string): Promise<HealthFacts['blocks']> {
 }
 
 /** Everything judgeHealth needs, read in parallel. `probe: false` skips the gateway call. */
-export async function gatherHealth(vol: VolumeRecord, opts: { probe?: boolean } = {}): Promise<HealthFacts> {
+async function gatherHealth(vol: VolumeRecord, opts: { probe?: boolean } = {}): Promise<HealthFacts> {
   const probe = probeGatewayHealth(vol, PROBE_TIMEOUT_MS, opts.probe !== false);
   const [gateway, intents, merge, mounts, blocks, fenced, hostLost, ext4] = await Promise.all([probe, readIntents(vol), readMerge(vol.id), readMounts(vol.id), readBlocks(vol.id),
     readFencedDrops(vol.id, HEALTH_LIMITS.lostRecentS), readHostLostWrites(vol.id, HEALTH_LIMITS.lostRecentS), readExt4Features(vol.id, HEALTH_LIMITS.lostRecentS)]);
@@ -506,7 +506,7 @@ export function serializeHealth(f: HealthFacts, now: number) {
   };
 }
 
-export type VolumeHealth = ReturnType<typeof serializeHealth>;
+type VolumeHealth = ReturnType<typeof serializeHealth>;
 
 export async function volumeHealth(vol: VolumeRecord, opts: { probe?: boolean } = {}): Promise<VolumeHealth> {
   const facts = await gatherHealth(vol, opts);

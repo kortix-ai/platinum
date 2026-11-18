@@ -1,0 +1,84 @@
+// The published request bodies (REQUEST_BODIES, served as /openapi.json and rendered as platinum.dev/docs/api) must
+// name the fields the handlers actually read. On 2026-11-16 they did not:
+//   - POST /v1/sandboxes listed `type` (persistent/ephemeral), which CreateBody does not have, so the server drops it
+//     (docs/sandboxes.md says so), and left out parent_id, network and allow_internet_access, which the docs teach;
+//   - PATCH /v1/volumes/{v} required `name` and listed nothing else, while the handler takes any of name, sync_mode
+//     and durability (docs/volumes.md switches durability with {"durability":"fsync"});
+//   - POST /v1/sandboxes/{id}/network had no body schema at all;
+//   - POST /v1/volumes and PUT /v1/volumes/{v} left out sync_mode, which both read.
+// The handlers' schemas are read from source so this test needs no database and no server boot.
+import { test, expect } from 'bun:test';
+import { readFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { REQUEST_BODIES } from './registry';
+
+const src = (rel: string) => readFileSync(join(import.meta.dir, '..', rel), 'utf8');
+const published = (op: string) => {
+  const body = REQUEST_BODIES[op] as { properties?: Record<string, unknown>; required?: string[] } | undefined;
+  expect(body, `${op} has a published request body`).toBeTruthy();
+  return { fields: Object.keys(body!.properties ?? {}).sort(), required: body!.required ?? [] };
+};
+/** The top-level keys of the `z.object({ ... })` that starts at `marker` in `text` (two-space indented members). */
+function zodKeys(text: string, marker: string, indent = '  '): string[] {
+  const start = text.indexOf(marker);
+  expect(start, `found ${marker}`).toBeGreaterThan(-1);
+  const end = text.indexOf(`\n${indent.slice(2)}})`, start);
+  const block = text.slice(start + marker.length, end);
+  return [...block.matchAll(new RegExp(`^${indent}([A-Za-z_]+):`, 'gm'))].map((m) => m[1]);
+}
+const snake = (k: string) => !/[A-Z]/.test(k);
+
+// Accepted by CreateBody and deliberately left out of the public reference.
+const UNPUBLISHED_CREATE: Record<string, string> = {
+  worker: 'Platinum Workers cells, behind a per-org flag',
+  volume_ids: 'legacy array form of volumes',
+  root_volume: 'PTXP root disks, not a public feature',
+  runtime: 'only microvm is implemented',
+  wait: 'legacy spelling of ?wait_for_state=running',
+  exposed_ports: 'z.never(): a 400 that names expose',
+  ports: 'z.never(): a 400 that names expose',
+};
+
+test('POST /v1/sandboxes publishes every field CreateBody takes, and none it drops', () => {
+  const accepted = zodKeys(src('api/sandboxes.ts'), 'const CreateBody = z.object({').filter(snake);
+  expect(accepted).toContain('parent_id');
+  const { fields } = published('POST /v1/sandboxes');
+  const missing = accepted.filter((k) => !fields.includes(k) && !(k in UNPUBLISHED_CREATE));
+  const ignored = fields.filter((k) => !accepted.includes(k));
+  expect({ missing, ignored }).toEqual({ missing: [], ignored: [] });
+});
+
+test('PATCH /v1/volumes/{v} publishes name, sync_mode and durability, none required', () => {
+  const volumes = src('api/volumes.ts');
+  const at = volumes.indexOf(".patch('/:v',");
+  expect(at, 'found the PATCH /v1/volumes/:v handler').toBeGreaterThan(-1);
+  const handler = volumes.slice(at, volumes.indexOf('\n  }))', at));
+  const read = [...handler.matchAll(/body\.(\w+) === undefined/g)].map((m) => m[1]);
+  expect(read.sort()).toEqual(['durability', 'name', 'sync_mode']);
+  const { fields, required } = published('PATCH /v1/volumes/{v}');
+  expect(fields).toEqual(['durability', 'name', 'sync_mode']);
+  expect(required).toEqual([]);
+});
+
+test('POST and PUT /v1/volumes publish sync_mode, which both handlers read', () => {
+  const volumes = src('api/volumes.ts');
+  expect(volumes).toContain('parseSyncMode(body?.sync_mode)');
+  expect(volumes).toContain("body.sync_mode ?? c.req.query('sync_mode')");
+  expect(published('POST /v1/volumes').fields).toEqual(['name', 'sync_mode', 'temporary']);
+  expect(published('PUT /v1/volumes/{v}').fields).toEqual(['sync_mode']);
+});
+
+test('POST /v1/sandboxes/{id}/network and the create network field publish what NetworkInputZ takes', () => {
+  const network = src('api/network.ts');
+  const policy = zodKeys(network, '  network: z.object({', '    ').filter(snake);
+  expect(policy).toContain('allow_out');
+  const top = zodKeys(network, 'export const NetworkInputZ = z.object({').filter(snake);
+  expect(top).toEqual(['allow_internet_access', 'network']);
+
+  const update = published('POST /v1/sandboxes/{id}/network').fields;
+  expect(update).toEqual([...new Set([...policy, 'allow_internet_access'])].sort());
+
+  const create = REQUEST_BODIES['POST /v1/sandboxes'] as { properties: Record<string, { properties?: object }> };
+  expect(Object.keys(create.properties.network.properties ?? {}).sort()).toEqual(policy.filter((k) => k !== 'allow_internet_access').sort());
+  expect(create.properties.allow_internet_access).toBeTruthy();
+});

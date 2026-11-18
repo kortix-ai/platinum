@@ -26,6 +26,7 @@ import { sandboxes } from '../db/schema';
 import type { AuthCtx } from '../auth';
 import { s3Cfg, makeClient } from '../s3';
 import { audit } from '../audit';
+import { workerUploadsClient, sweepUploads, type UploadsClient } from '../workerUploads';
 import { JsonBodyTooLargeError, readBytesCapped } from '../jsonBodyCap';
 import { mintWorkerStorageCredential, WORKER_STORAGE_PATH, WORKER_STORAGE_REGION, CREDENTIAL_TTL_DEFAULT_S, CREDENTIAL_TTL_MAX_S } from '../workerStorage';
 
@@ -52,6 +53,15 @@ const Manifest = z.object({
 const root = (orgId: string, name: string) => `orgs/${orgId}/workers/${name}/`;
 const pointer = (script: string, version: string) =>
   JSON.stringify({ script_name: script, version, prefix: `deploy/${script}/${version}`, rollout: { percent: 100 } }, null, 2) + '\n';
+
+/** Test seam: the multipart client Worker DELETE aborts uploads with. */
+let uploadsOverride: UploadsClient | null = null;
+export function __setWorkerUploadsClient(c: UploadsClient | null): void { uploadsOverride = c; }
+function uploadsClient(): UploadsClient | null {
+  if (uploadsOverride) return uploadsOverride;
+  const cfg = s3Cfg();
+  return cfg ? workerUploadsClient(cfg) : null;
+}
 
 function store() {
   const cfg = s3Cfg();
@@ -200,7 +210,10 @@ export const workersRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
   })
   // DELETE /:name — `wrangler delete`: the whole folder, which is every version
   // and pointer plus everything its cells wrote (Durable Objects, KV, D1,
-  // queues, R2, node logs — celld keeps all of it under the fleet root).
+  // queues, R2, node logs — celld keeps all of it under the fleet root), and
+  // every unfinished multipart upload in it: their parts are stored and billed
+  // to Platinum but are not objects, so the object loop never saw them
+  // (workerUploads.ts).
   // Refused while any cell, running or stopped, still serves it: it would boot
   // into an empty folder, or write a new one behind the delete.
   .delete('/:name', async (c) => {
@@ -221,10 +234,19 @@ export const workersRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       deleted += keys.length;
       token = page?.isTruncated ? page?.nextContinuationToken : undefined;
     } while (token);
-    if (deleted === 0) return c.json({ error: 'no such worker', code: 'not_found' }, 404);
+    // Every upload goes, whatever its age. A failed abort is left to the
+    // meter's pass, which aborts what is older than seven days.
+    const up = uploadsClient();
+    const sw = up ? await sweepUploads(up, prefix, Infinity, (k) => k.startsWith(prefix) ? name : null).catch((e: any) => {
+      console.warn(`[workers] delete ${auth.orgId}/${name}: listing unfinished uploads failed, left to the meter: ${e?.message ?? e}`);
+      return null;
+    }) : null;
+    const aborted = sw?.aborted ?? 0;
+    if (sw?.failed) console.warn(`[workers] delete ${auth.orgId}/${name}: ${sw.failed} unfinished upload(s) not aborted`);
+    if (deleted === 0 && aborted === 0) return c.json({ error: 'no such worker', code: 'not_found' }, 404);
     forgetWorkerList(auth.orgId);
-    await audit(c, 'worker.delete', { resourceType: 'worker', resourceId: name, metadata: { objects: deleted } });
-    return c.json({ name, deleted_objects: deleted });
+    await audit(c, 'worker.delete', { resourceType: 'worker', resourceId: name, metadata: { objects: deleted, aborted_uploads: aborted } });
+    return c.json({ name, deleted_objects: deleted, aborted_uploads: aborted });
   })
   // GET /:name/versions — every uploaded version, newest first, with the active
   // one marked. The Workers page activates from this list; until it existed the

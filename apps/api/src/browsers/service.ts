@@ -26,12 +26,12 @@ import {
 } from './steel';
 import { STEEL_TEMPLATE_PREFIX, oneCdpProbe, type SteelRamMb } from './steel';
 
-export type BrowserStatus = 'starting' | 'running' | 'unresponsive' | 'pausing' | 'paused' | 'resuming' | 'failed' | 'deleted';
+type BrowserStatus = 'starting' | 'running' | 'unresponsive' | 'pausing' | 'paused' | 'resuming' | 'failed' | 'deleted';
 type Row = typeof browsers.$inferSelect;
 type Sbx = { state: string; deletedAt: Date | null; region: string | null; ramMb: number | null } | null;
 
 /** Longer than any create can take, so a row still unready after it was left by a crashed create. */
-export const STARTING_STALE_MS = 5 * 60_000;
+const STARTING_STALE_MS = 5 * 60_000;
 const INTERRUPTED = 'browser creation was interrupted before Chromium was ready';
 export const DEFAULT_CDP_TTL_S = 3600;
 
@@ -45,14 +45,14 @@ const passthrough = (res: { status: number; body: any }) =>
   new BrowserError(res.status, String(res.body?.code ?? 'sandbox_error'), String(res.body?.error ?? `sandbox request failed (${res.status})`));
 
 /** Why a browser is `unresponsive`: its sandbox runs, Chromium does not answer. */
-export const NOT_ANSWERING = 'Chromium is not answering on its CDP endpoint. The browser server restarts by itself '
+const NOT_ANSWERING = 'Chromium is not answering on its CDP endpoint. The browser server restarts by itself '
   + 'within seconds, without the tabs that were open; retry shortly.';
 /** How long a caller waits before asking again after NOT_ANSWERING. */
-export const NOT_ANSWERING_RETRY_S = 5;
+const NOT_ANSWERING_RETRY_S = 5;
 
 /** The one place status is decided: the browser's own markers first, then its sandbox's
  *  state, then (when the caller asked the guest) whether Chromium answers. */
-export function deriveStatus(b: Row, sbx: Sbx, now = Date.now(), cdpAnswers = true): { status: BrowserStatus; lastError: string | null } {
+function deriveStatus(b: Row, sbx: Sbx, now = Date.now(), cdpAnswers = true): { status: BrowserStatus; lastError: string | null } {
   if (b.deletedAt) return { status: 'deleted', lastError: b.lastError };
   if (b.failedAt) return { status: 'failed', lastError: b.lastError };
   if (!b.readyAt) {
@@ -71,7 +71,7 @@ export function deriveStatus(b: Row, sbx: Sbx, now = Date.now(), cdpAnswers = tr
   }
 }
 
-export function view(b: Row, sbx: Sbx, cdpAnswers = true) {
+function view(b: Row, sbx: Sbx, cdpAnswers = true) {
   const { status, lastError } = deriveStatus(b, sbx, Date.now(), cdpAnswers);
   return {
     id: b.id, name: b.name, status, sandbox_id: b.sandboxId,
@@ -80,7 +80,7 @@ export function view(b: Row, sbx: Sbx, cdpAnswers = true) {
     last_error: lastError, created_at: b.createdAt.toISOString(), updated_at: b.updatedAt.toISOString(),
   };
 }
-export type BrowserView = ReturnType<typeof view>;
+type BrowserView = ReturnType<typeof view>;
 
 const SBX_COLS = { state: sandboxes.state, deletedAt: sandboxes.deletedAt, region: sandboxes.region, ramMb: sandboxes.ramMb };
 
@@ -270,7 +270,7 @@ async function failAndClean(auth: AuthCtx, id: string, why: string): Promise<voi
 
 // ── operations ──────────────────────────────────────────────────────────────
 
-export type CreateInput = { name?: string; idle_timeout_minutes?: number; region?: string; ram_mb?: SteelRamMb };
+type CreateInput = { name?: string; idle_timeout_minutes?: number; region?: string; ram_mb?: SteelRamMb };
 
 export async function createBrowser(auth: AuthCtx, input: CreateInput, idemKey: string | null): Promise<{ status: 200 | 201; body: any }> {
   const actorKey = auth.apiKeyId ?? auth.userId ?? 'org';

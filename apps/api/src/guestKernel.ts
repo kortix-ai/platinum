@@ -50,7 +50,7 @@ export function normalizeGuestKernel(v: unknown): string | null {
  * The kernel an unreported host or an unstamped template is taken to stage
  * (placement.unreported_guest_kernel), or null for fail-open. Read per call.
  */
-export function unreportedGuestKernel(): string | null {
+function unreportedGuestKernel(): string | null {
   try {
     return normalizeGuestKernel(config.cfgString(config.K.UNREPORTED_GUEST_KERNEL));
   } catch {

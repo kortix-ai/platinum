@@ -1,0 +1,107 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "exclusive-memory-seed-inode-transfer",
+  "pr": 3538,
+  "commit": "227cf3573f729f9779f9aa055a0855cc38fc6965",
+  "claim": "Exclusive verified seed inode transfer reduces measured same-host remote restore447.8 to265.7ms, preserving full synchronous warming. No production or cross-host gain claimed.",
+  "metrics": [
+    {
+      "name": "restore_ms",
+      "unit": "ms",
+      "before": 447.8,
+      "after": 265.7,
+      "n_before": 3,
+      "n_after": 3,
+      "where": "bench",
+      "source": "Official x1 KEPT2026-11-17T07:17:31Z. Base445.2/447.8/493.6; candidate295.8/253.4/265.7. Independent confirmation236.3/267.1/241.0. Full-population bench gate decides."
+    },
+    {
+      "name": "resume_ms",
+      "unit": "ms",
+      "before": 155,
+      "after": 152,
+      "n_before": 3,
+      "n_after": 3,
+      "where": "bench",
+      "source": "Same official comparison, base150/171/155 candidate152/160/151. Hold passes; no independent local gain claimed."
+    },
+    {
+      "name": "create_phase_host_excl_materialize_ms",
+      "unit": "ms",
+      "before": 429,
+      "after": 429,
+      "n_before": 24,
+      "n_after": 24,
+      "where": "bench",
+      "source": "Official holds20261117T080506-750189a2fbbd-20380 and20261117T075523-227cf3573f72-10982; create_fails0 on both. Raw host460 to432ms includes variable bench manifest HEAD; not a gain."
+    },
+    {
+      "name": "resume_cold_load_ms",
+      "unit": "ms",
+      "before": 196,
+      "after": 206,
+      "n_before": 6,
+      "n_after": 6,
+      "where": "bench",
+      "source": "Same separate hold runs080506/075523. Both zero failures; one pair slower by10ms, not an established latency hold or gain. Local-only path does not consume CAS seed; gate owns population judgment."
+    }
+  ],
+  "tests": [
+    {
+      "id": "hosts/host-agent/internal/cas/memory_seed_transfer_test.go::TestMemorySeedTransferMaterializePreservesVerifiedInode",
+      "kind": "unit",
+      "command": ". /workspace/bin/env.sh && cd hosts/host-agent && go test ./internal/cas -run ^TestMemorySeedTransferMaterializePreservesVerifiedInode$ -count=1",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "On shipping668becfb disabling only takeMemorySeed dispatch fails: materializer invalidated verified inode residency with a clone. Exact source restored; test passes."
+    },
+    {
+      "id": "hosts/host-agent guard and memory seed race",
+      "kind": "unit",
+      "command": ". /workspace/bin/env.sh && cd hosts/host-agent && go vet ./... && go test ./... && go test -race ./internal/cas -run TestMemorySeed -count=1",
+      "result": "pass",
+      "fails_without_change": false
+    },
+    {
+      "id": "verify/giga/checks_memory_cache_source.py::integrity.memory_cache_source_generations",
+      "kind": "giga",
+      "command": "bench giga-status integrity.memory_cache_source_generations 668becfb91d4",
+      "result": "pass",
+      "fails_without_change": false
+    }
+  ],
+  "eval": [
+    {
+      "kind": "bench",
+      "commit": "227cf3573f729f9779f9aa055a0855cc38fc6965",
+      "result": "pass",
+      "detail": "x1 KEPT447.8 to265.7ms40.7% whole-restore reduction; zero failures and local hold pass. Confirmation meets320ms target. Existing full warm retained: latest remote warm58.5ms, rootfs68ms, no range/byte/readiness skip.",
+      "source": "Official climb result07:17:31Z, confirmation07:51:54Z, runs071732/073055/074111."
+    },
+    {
+      "kind": "giga",
+      "commit": "668becfb91d440291aa7e0647973ccf9257b31a6",
+      "result": "pass",
+      "detail": "PASS integrity.memory_cache_source_generations31.1s source_generation_resume_verified3019ms. Dev runs main: proves lifecycle oracle only, not candidate effect.",
+      "source": "giga run20261117T082305-8d5864, verified08:27Z."
+    },
+    {
+      "kind": "ci",
+      "commit": "668becfb91d440291aa7e0647973ccf9257b31a6",
+      "result": "pass",
+      "detail": "Shipping-tree full host vet/tests and focused memory seed race pass; dispatch-disable discrimination fails and exact restoration passes. Exact measured commit is merged ancestor; CAS tree equality verified.",
+      "source": "Local guard08:15-08:22Z; measured227cf357 merged into shipping668becfb."
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "Production latency, cross-host hit rate, multi-run cold-load latency",
+      "why": "No production access. Seed is process-local opportunistic5minute16GiB cache. Cross-host, expiry, unsupported filesystem, identity miss or link failure retain clone/chunk fallback. Only one6-trial cold-load pair completed; all failures0."
+    }
+  ],
+  "rollback": "Revert exclusive inode transfer changes. No disk/remote format, flag or migration changes; original verified reflink/chunk assembly and mandatory full warming remain fallback.",
+  "links": [
+    "https://github.com/kortix-ai/platinum/pull/3481",
+    "https://github.com/kortix-ai/platinum/pull/3512"
+  ]
+}

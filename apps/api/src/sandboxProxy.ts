@@ -94,7 +94,7 @@ const EDGE_PORT = edgeListenPort();
 // Set by the host edge on every response it generates itself (apps/edge/src/verdict.ts).
 export const EDGE_VERDICT_HEADER = 'x-pt-edge-verdict';
 /** Positive edge protocol proof required before HTTP request metering. */
-export const EDGE_SERVED_HEADER = 'x-pt-edge-served';
+const EDGE_SERVED_HEADER = 'x-pt-edge-served';
 let ambiguousLegacyEdgeResponses = 0;
 let activeTcpForwards = 0;
 // Forwards whose upstream socket is paused because their client stopped reading.
@@ -534,7 +534,7 @@ export function isPlumbing(req: Request): boolean {
 // sandbox per 30 s; the lag is negligible vs the 15-min auto-stop window. The
 // map is bounded by recently-active sandboxes and clears on CP restart.
 const lastActivityWrite = new Map<string, number>();
-export const ACTIVITY_CACHE_MAX_ENTRIES = 50_000;
+const ACTIVITY_CACHE_MAX_ENTRIES = 50_000;
 export function touchActivity(sbxId: string): void {
   const now = Date.now();
   if (now - (lastActivityWrite.get(sbxId) ?? 0) < 30_000) return;
@@ -1247,9 +1247,9 @@ export async function proxySandboxRequest(req: Request, signal?: AbortSignal, su
  * this queue, one socket read beyond it, and the kernel buffers; never the
  * rest of the upstream response.
  */
-export const PROXY_RESPONSE_HIGH_WATER_BYTES = 256 * 1024;
+const PROXY_RESPONSE_HIGH_WATER_BYTES = 256 * 1024;
 /** Each enqueued chunk is a fresh allocation of at most this size. */
-export const PROXY_RESPONSE_MAX_CHUNK_BYTES = 64 * 1024;
+const PROXY_RESPONSE_MAX_CHUNK_BYTES = 64 * 1024;
 const MAX_CHUNK_METADATA_BYTES = 64 * 1024;
 
 /**
@@ -1269,8 +1269,8 @@ const MAX_CHUNK_METADATA_BYTES = 64 * 1024;
  * Normal completion re-arms the drain timeout for buffered bytes. Failure
  * instead arms a short timeout to close a downstream Bun is no longer pulling.
  */
-export const PROXY_CLIENT_STALL_MS = 300_000;
-export type ProxyIdleControl = {
+const PROXY_CLIENT_STALL_MS = 300_000;
+type ProxyIdleControl = {
   /** Returns the restore, called once with true on failure and false on completion. */
   suspend: () => (failed: boolean) => void;
   upstreamIdleMs: number;

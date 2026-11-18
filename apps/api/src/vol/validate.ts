@@ -34,7 +34,7 @@ export function parseModeValue(v: unknown, what: string): number {
 }
 
 /** The latest mtime (unix ms) the host can hold: it keeps nanoseconds in an int64. */
-export const MAX_MTIME_MS = 9_223_372_036_853;
+const MAX_MTIME_MS = 9_223_372_036_853;
 
 /** A modification time in a JSON body: unix milliseconds, an integer 0..MAX_MTIME_MS. */
 export function parseMtimeValue(v: unknown, what: string): number {
@@ -120,7 +120,7 @@ export function unpinDiffCursor(raw: string | undefined): { from: string; to: st
 }
 
 /** The mkfs directory every volume image carries at its root: kept on the image, never shown or written through the files API. */
-export const LOST_FOUND = 'lost+found';
+const LOST_FOUND = 'lost+found';
 
 /** Is this normalized (relative) path lost+found or inside it? */
 export const isLostFound = (rel: string) => rel === LOST_FOUND || rel.startsWith(`${LOST_FOUND}/`);

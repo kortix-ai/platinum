@@ -1044,6 +1044,37 @@ export const COMPONENTS: Record<string, JSON> = {
   },
 };
 
+// The outbound policy a create's `network` and POST /v1/sandboxes/{id}/network take (api/network.ts NetworkInputZ,
+// which also accepts the camelCase spellings). Lists hold at most 64 entries of at most 300 characters.
+const egressList = (description: string): JSON => ({ type: 'array', maxItems: 64, items: { type: 'string', maxLength: 300 }, description });
+const NetworkSpec: JSON = {
+  type: 'object',
+  properties: {
+    allow_out: egressList('IP addresses, CIDR blocks, hostnames and `*.` wildcards to allow. A hostname allow needs deny_out ["0.0.0.0/0"].'),
+    deny_out: egressList('IP addresses and CIDR blocks to block. "0.0.0.0/0" blocks everything allow_out does not name.'),
+    rules: {
+      type: 'object',
+      description: 'Headers injected into requests to one host, keyed by hostname: {"api.example.com": [{"transform": {"headers": {"X-Tenant": "acme"}}}]}. At most 8 rules per host.',
+      additionalProperties: {
+        type: 'array', maxItems: 8,
+        items: { type: 'object', properties: { transform: { type: 'object', properties: { headers: { type: 'object', additionalProperties: { type: 'string' } } } } } },
+      },
+    },
+    residential_proxy: {
+      description: 'Send web traffic (ports 80 and 443) out through a residential IP: true, or {country, bypass}. Needs bought credits (402 residential_proxy_requires_payment otherwise).',
+      oneOf: [
+        { type: 'boolean' },
+        { type: 'object', additionalProperties: false, properties: { country: { type: 'string', maxLength: 8 }, bypass: { type: 'array', maxItems: 32, items: { type: 'string', maxLength: 300 } } } },
+      ],
+    },
+  },
+};
+const syncMode: JSON = {
+  type: 'string', enum: ['drive', 'git'],
+  description: '"drive" (the default for new volumes): live mounts take in each new commit file by file, on their own. "git": a mount takes others\' commits only on pull, which swaps the whole disk.',
+};
+const allowInternetAccess: JSON = { type: 'boolean', description: 'false blocks every outbound connection: the same as network {"deny_out": ["0.0.0.0/0"]}.' };
+
 // Curated create request — one canonical key per option (no dual aliases). The
 // runtime CreateBody still accepts ram_mb+ramMb+env+envVars for compatibility.
 const CreateRequest: JSON = {
@@ -1052,7 +1083,9 @@ const CreateRequest: JSON = {
     template: { type: 'string', description: 'Pre-built template name or id. Mutually exclusive with image.' },
     image: ImageSpec,
     name: { type: 'string' },
-    type: { type: 'string', enum: ['persistent', 'ephemeral'] },
+    parent_id: { type: 'string', description: 'A running sandbox of this organization to create this one under (404 if missing). Set once: a sandbox never moves to another parent. GET /v1/sandboxes/{id}/children lists them.' },
+    network: { ...NetworkSpec, description: 'Outbound network policy, applied before the sandbox first boots.' },
+    allow_internet_access: allowInternetAccess,
     region: { type: 'string' },
     pool: { type: 'string', pattern: '^[a-z0-9][a-z0-9-]{0,31}$', description: "Host pool to place on, e.g. 'fast'. Omitted or 'general' = the general fleet only; a dedicated pool is never used for a create that does not name it, and must be enabled for the organization (403 pool_not_enabled). Region still applies within the pool." },
     pool_fallback: { type: 'string', enum: ['any', 'none'], default: 'any', description: "When `pool` has no room: 'any' places on the general fleet, 'none' fails with the no-capacity 503. Only valid with `pool`." },
@@ -1151,10 +1184,23 @@ export const REQUEST_BODIES: Record<string, JSON> = {
   'POST /v1/volumes': {
     type: 'object',
     description: 'Either a name or {"temporary": true}.',
-    properties: { name: { type: 'string', pattern: '^[A-Za-z0-9][A-Za-z0-9._-]{0,62}$' }, temporary: { type: 'boolean' } },
+    properties: { name: { type: 'string', pattern: '^[A-Za-z0-9][A-Za-z0-9._-]{0,62}$' }, temporary: { type: 'boolean' }, sync_mode: syncMode },
   },
-  'PUT /v1/volumes/{v}': { type: 'object', properties: {} },
-  'PATCH /v1/volumes/{v}': { type: 'object', properties: { name: { type: 'string' } }, required: ['name'] },
+  'PUT /v1/volumes/{v}': {
+    type: 'object',
+    description: 'Open the volume named in the path, or create it. A sync_mode that differs from an existing volume\'s is a 409 sync_mode_mismatch; omit it to open whatever exists.',
+    properties: { sync_mode: syncMode },
+  },
+  'PATCH /v1/volumes/{v}': {
+    type: 'object',
+    description: 'Any of name, sync_mode and durability, in one update (vol/service.ts updateVolume). An empty body is a 400.',
+    minProperties: 1,
+    properties: {
+      name: { type: 'string', pattern: '^[A-Za-z0-9][A-Za-z0-9._-]{0,62}$' },
+      sync_mode: syncMode,
+      durability: { type: 'string', enum: ['async', 'fsync'], description: '"fsync": an acknowledged fsync survives losing the host, on a root disk or an exclusive mount only, from each mount\'s next start.' },
+    },
+  },
   'PUT /v1/volumes/{v}/tags/{tag}': { type: 'object', properties: { commit: { type: 'string', description: 'A commit id, a tag, or "head" (default).' } } },
   'POST /v1/volumes/{v}/restore': { type: 'object', properties: { to: { type: 'string', description: 'A commit id or tag.' } }, required: ['to'] },
   'POST /v1/volumes/{v}/commit': { type: 'object', properties: { mount_id: { type: 'string', description: 'Commit only this mount (default: every read/write mount in a running sandbox).' }, command_ids: { type: 'array', items: { type: 'string' }, description: 'Poll the commits a 202 of this volume named instead of starting new ones.' } } },
@@ -1196,6 +1242,11 @@ export const REQUEST_BODIES: Record<string, JSON> = {
   },
   'POST /v1/sandboxes/{id}/volumes/{mount}/commit': { type: 'object', properties: { wait: { type: 'boolean', default: true }, command_id: { type: 'string', description: 'Poll a commit this mount already started (the command_id of its 202) instead of starting one.' } } },
   'POST /v1/sandboxes/{id}/volumes/{mount}/pull': { type: 'object', properties: { command_id: { type: 'string', description: 'Poll a pull this mount already started (the command_id of its 202, or of a 503 commit_failed) instead of starting one.' } } },
+  'POST /v1/sandboxes/{id}/network': {
+    ...NetworkSpec,
+    description: 'Replaces the whole policy: {} clears every rule. The wrapped create form {"network": {...}, "allow_internet_access": false} is accepted too.',
+    properties: { ...(NetworkSpec.properties as Record<string, JSON>), allow_internet_access: allowInternetAccess },
+  },
   'POST /v1/sandboxes/{id}/clone': {
     type: 'object',
     description: 'Clone the latest or selected sandbox snapshot.',
@@ -1442,7 +1493,7 @@ export const RESPONSES: Record<string, Record<string, JSON>> = {
   'GET /v1/workers': { '200': { type: 'object', properties: { workers: { type: 'array', items: ref('Worker') } }, required: ['workers'] } },
   'GET /v1/workers/{name}': { '200': ref('Worker') },
   'DELETE /v1/workers/{name}': {
-    '200': { type: 'object', properties: { name: { type: 'string' }, deleted_objects: { type: 'integer' } }, required: ['name', 'deleted_objects'] },
+    '200': { type: 'object', properties: { name: { type: 'string' }, deleted_objects: { type: 'integer' }, aborted_uploads: { type: 'integer', description: 'Unfinished multipart uploads in the folder, aborted.' } }, required: ['name', 'deleted_objects', 'aborted_uploads'] },
     '409': { type: 'object', description: 'code worker_has_cells: delete its cells first.' },
   },
   'POST /v1/workers/{name}/versions': { '201': ref('WorkerVersion') },

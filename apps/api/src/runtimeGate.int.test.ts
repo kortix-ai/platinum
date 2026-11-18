@@ -7,7 +7,7 @@
 //
 // So this drives the real router over a real database: a cell row, a real HTTP
 // request, and the status the caller would actually receive.
-import { test, expect, beforeAll, afterAll } from 'bun:test';
+import { expect, beforeAll, afterAll } from 'bun:test';
 import type postgres from 'postgres';
 import { Hono } from 'hono';
 import { dbTest, intPg, DB_READY } from './test/integration';

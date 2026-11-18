@@ -959,11 +959,6 @@ func (s *S3Store) putObject(ctx context.Context, kind Kind, org string, raw []by
 	return sha, true, nil
 }
 
-// PutBlock uploads one image block. See BlockStore.Put.
-func PutBlock(ctx context.Context, st BlockStore, org string, raw []byte) (string, bool, error) {
-	return st.Put(ctx, org, raw)
-}
-
 func (s *S3Store) Put(ctx context.Context, org string, raw []byte) (string, bool, error) {
 	if IsZero(raw) {
 		return "", false, nil

@@ -58,7 +58,7 @@ const key = await client.request("POST", "/v1/auth/api-keys", {
 ```
 
 ```python
-key = client.request("POST", "/v1/auth/api-keys", {
+key = client.request("POST", "/v1/auth/api-keys", json={
     "name": "ci-bot",
     "scopes": ["sandboxes:*"],
     "expires_at": "2026-10-15T00:00:00Z",
@@ -154,7 +154,7 @@ await client.sandboxes.create({ template: "pt-base", parent_id: sbx.id, env: { P
 ```python
 # The SDK has no key-management surface. Mint the key with the CLI or REST below,
 # then inject the token when you create the child sandbox.
-client.sandboxes.create(template="pt-base", parent_id=sbx["id"], env={"PT_TOKEN": scoped_token})
+client.sandboxes.create(template="pt-base", parent_id=sbx.id, env={"PT_TOKEN": scoped_token})
 ```
 
 ```bash

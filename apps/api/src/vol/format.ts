@@ -150,7 +150,7 @@ export type CommitRow = {
 };
 
 /** RFC 3339 with microseconds and a Z, the form commit.json uses. */
-export function rfc3339Micro(d: Date | string): string {
+function rfc3339Micro(d: Date | string): string {
   const iso = new Date(d).toISOString(); // ms precision
   return `${iso.slice(0, 23)}000Z`;
 }

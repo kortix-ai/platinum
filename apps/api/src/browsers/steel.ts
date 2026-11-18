@@ -6,7 +6,7 @@
 import { createHash } from 'node:crypto';
 
 /** Upstream publishes only `latest`, so the pin is the digest (source read at v0.5.5-beta). */
-export const STEEL_IMAGE = 'ghcr.io/steel-dev/steel-browser-api@sha256:9ba1a6d6aa30c658cbeff2b3aa0ff2a2b5a0a423d41465b2d28bb157a6d6767a';
+const STEEL_IMAGE = 'ghcr.io/steel-dev/steel-browser-api@sha256:9ba1a6d6aa30c658cbeff2b3aa0ff2a2b5a0a423d41465b2d28bb157a6d6767a';
 
 /** Steel's HTTP API and CDP WebSocket proxy. The only port ever exposed, and only privately. */
 export const STEEL_PORT = 3000;

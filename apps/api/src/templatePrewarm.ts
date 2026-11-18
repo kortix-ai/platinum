@@ -129,14 +129,14 @@ async function activeTemplateMaterialization(
   return rows[0] ?? null;
 }
 
-export type TemplateMaterializationTarget = {
+type TemplateMaterializationTarget = {
   cpu?: number;
   ramMb?: number;
   diskGb?: number;
   datacenters?: string[] | null;
 };
 
-export type TemplateMaterializationResult = {
+type TemplateMaterializationResult = {
   status: 'in_progress' | 'ready' | 'unavailable' | 'failed';
   queued: number;
   hostId?: string;

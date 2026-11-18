@@ -755,26 +755,7 @@ func (m *Mount) freezeSwitch(ctx context.Context, o CommitOpts) (*epoch, time.Du
 	return e, pause, err
 }
 
-// noFreeze answers a commit of a running guest that did not freeze (err).
-// It fails the commit until a run of such failures, with no freeze of the
-// guest in between (guestBack) and none more than CrashFallbackAfter apart,
-// has lasted CrashFallbackAfter and crashFallbackTries tries. From then on
-// it takes a crash-consistent epoch of the guest as it runs: what reached
-// the device is saved, what is still in the guest's page cache is not (a
-// power loss loses the same). Only with a journal replayer: the epoch's
-// image is only a clean filesystem after its replay.
-//
-// While hostStallMounts or more mounts of this host are failing their
-// freezes together, the host itself is stalled (prod node-5, 2026-11-02:
-// 58 guests unreachable for 6 minutes, all of which came back): it waits
-// for that to clear, up to crashFallbackCeiling. An active epoch that holds
-// nothing but the copies the last shield made (onlyShield) is not committed
-// again. Callers hold commitMu and freezeMu.
-func (m *Mount) noFreeze(err error) (*epoch, time.Duration, error) {
-	return m.noFreezeAs(err, false, false)
-}
-
-// noFreezeFor is noFreeze for commit o: a cadence commit under a bounded RPO
+// noFreezeFor is noFreezeAs for commit o: a cadence commit under a bounded RPO
 // is taken crash-consistently once its oldest write passes the cut deadline.
 // Any other commit (an explicit one, a drive sync, which must hold the
 // guest's page cache) keeps the older run of failures.
@@ -814,7 +795,23 @@ func (m *Mount) rpoBudget(o CommitOpts) (cut, age time.Duration, ok bool) {
 	return rpoCutAfter(t), age, true
 }
 
-// noFreezeAs is noFreeze; with force set (rpoCrashCut) the crash-consistent
+// noFreezeAs answers a commit of a running guest that did not freeze (err).
+// It fails the commit until a run of such failures, with no freeze of the
+// guest in between (guestBack) and none more than CrashFallbackAfter apart,
+// has lasted CrashFallbackAfter and crashFallbackTries tries. From then on
+// it takes a crash-consistent epoch of the guest as it runs: what reached
+// the device is saved, what is still in the guest's page cache is not (a
+// power loss loses the same). Only with a journal replayer: the epoch's
+// image is only a clean filesystem after its replay.
+//
+// While hostStallMounts or more mounts of this host are failing their
+// freezes together, the host itself is stalled (prod node-5, 2026-11-02:
+// 58 guests unreachable for 6 minutes, all of which came back): it waits
+// for that to clear, up to crashFallbackCeiling. An active epoch that holds
+// nothing but the copies the last shield made (onlyShield) is not committed
+// again. Callers hold commitMu and freezeMu.
+//
+// With force set (rpoCrashCut) the crash-consistent
 // epoch is taken at once. With bounded set (a cadence commit under a bounded
 // RPO, rpoBudget) a mount whose oldest unsaved write is past the cut deadline
 // is taken at once too, and the wait for a host-wide stall to clear ends at

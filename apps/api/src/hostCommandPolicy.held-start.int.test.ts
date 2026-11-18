@@ -22,7 +22,6 @@ app.use('*', async (c, next) => {
 });
 app.route('/v1/sandboxes', sandboxesRoute);
 app.onError((e, c) => c.json({ error: String(e) }, 500));
-const start = (id: string) => app.request(`/v1/sandboxes/${id}/start`, { method: 'POST' });
 const meta = { egress: { mode: 'deny', cidrs: ['1.1.1.1/32'] } };
 async function fixture(state = 'starting') {
   const id = await makeSandbox(pg, { orgId: org, hostId: host, templateId: tpl }, { state });
@@ -46,7 +45,6 @@ const args = (id: string, payload: Record<string, unknown> = {}) => ({ hostId: h
 const prepare = (id: string, payload?: Record<string, unknown>) => policy.prepareHostCommand(args(id, payload), { mountedStart: true });
 const fence = (token: string) => sql`state = 'starting' AND deleted_at IS NULL AND extract(epoch from lifecycle_claimed_at)::text = ${token}`;
 const command = async (id: string) => (await pg`SELECT payload, visibility_timeout_s FROM host_commands WHERE sandbox_id = ${id}`)[0];
-const mountRow = async (id: string) => (await pg`SELECT state, generation, unmounted_at FROM volume_mounts WHERE id = ${id}`)[0]!;
 beforeAll(async () => {
   if (!DB_READY) return;
   org = await makeOrg(pg); host = await makeHost(pg, { state: 'ready' }); tpl = await makeTemplate(pg);

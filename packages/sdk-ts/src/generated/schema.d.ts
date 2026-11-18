@@ -964,6 +964,22 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/v1/sandboxes/{id}/network": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["postV1SandboxesIdNetwork"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v1/sandboxes/{id}/processes/{handle}/resize": {
         parameters: {
             query?: never;
@@ -3099,7 +3115,13 @@ export interface operations {
         };
         requestBody?: {
             content: {
-                "application/json": Record<string, never>;
+                "application/json": {
+                    /**
+                     * @description "drive" (the default for new volumes): live mounts take in each new commit file by file, on their own. "git": a mount takes others' commits only on pull, which swaps the whole disk.
+                     * @enum {string}
+                     */
+                    sync_mode?: "drive" | "git";
+                };
             };
         };
         responses: {
@@ -3191,7 +3213,17 @@ export interface operations {
         requestBody?: {
             content: {
                 "application/json": {
-                    name: string;
+                    name?: string;
+                    /**
+                     * @description "drive" (the default for new volumes): live mounts take in each new commit file by file, on their own. "git": a mount takes others' commits only on pull, which swaps the whole disk.
+                     * @enum {string}
+                     */
+                    sync_mode?: "drive" | "git";
+                    /**
+                     * @description "fsync": an acknowledged fsync survives losing the host, on a root disk or an exclusive mount only, from each mount's next start.
+                     * @enum {string}
+                     */
+                    durability?: "async" | "fsync";
                 };
             };
         };
@@ -3462,6 +3494,8 @@ export interface operations {
                     "application/json": {
                         name: string;
                         deleted_objects: number;
+                        /** @description Unfinished multipart uploads in the folder, aborted. */
+                        aborted_uploads: number;
                     };
                 };
             };
@@ -3839,8 +3873,32 @@ export interface operations {
                         size_mb?: number;
                     };
                     name?: string;
-                    /** @enum {string} */
-                    type?: "persistent" | "ephemeral";
+                    /** @description A running sandbox of this organization to create this one under (404 if missing). Set once: a sandbox never moves to another parent. GET /v1/sandboxes/{id}/children lists them. */
+                    parent_id?: string;
+                    /** @description Outbound network policy, applied before the sandbox first boots. */
+                    network?: {
+                        /** @description IP addresses, CIDR blocks, hostnames and `*.` wildcards to allow. A hostname allow needs deny_out ["0.0.0.0/0"]. */
+                        allow_out?: string[];
+                        /** @description IP addresses and CIDR blocks to block. "0.0.0.0/0" blocks everything allow_out does not name. */
+                        deny_out?: string[];
+                        /** @description Headers injected into requests to one host, keyed by hostname: {"api.example.com": [{"transform": {"headers": {"X-Tenant": "acme"}}}]}. At most 8 rules per host. */
+                        rules?: {
+                            [key: string]: {
+                                transform?: {
+                                    headers?: {
+                                        [key: string]: string;
+                                    };
+                                };
+                            }[];
+                        };
+                        /** @description Send web traffic (ports 80 and 443) out through a residential IP: true, or {country, bypass}. Needs bought credits (402 residential_proxy_requires_payment otherwise). */
+                        residential_proxy?: boolean | {
+                            country?: string;
+                            bypass?: string[];
+                        };
+                    };
+                    /** @description false blocks every outbound connection: the same as network {"deny_out": ["0.0.0.0/0"]}. */
+                    allow_internet_access?: boolean;
                     region?: string;
                     /** @description Host pool to place on, e.g. 'fast'. Omitted or 'general' = the general fleet only; a dedicated pool is never used for a create that does not name it, and must be enabled for the organization (403 pool_not_enabled). Region still applies within the pool. */
                     pool?: string;
@@ -4538,6 +4596,11 @@ export interface operations {
                 "application/json": {
                     name?: string;
                     temporary?: boolean;
+                    /**
+                     * @description "drive" (the default for new volumes): live mounts take in each new commit file by file, on their own. "git": a mount takes others' commits only on pull, which swaps the whole disk.
+                     * @enum {string}
+                     */
+                    sync_mode?: "drive" | "git";
                 };
             };
         };
@@ -5724,6 +5787,59 @@ export interface operations {
                 content: {
                     "application/json": components["schemas"]["SandboxForkResult"];
                 };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    postV1SandboxesIdNetwork: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: {
+            content: {
+                "application/json": {
+                    /** @description IP addresses, CIDR blocks, hostnames and `*.` wildcards to allow. A hostname allow needs deny_out ["0.0.0.0/0"]. */
+                    allow_out?: string[];
+                    /** @description IP addresses and CIDR blocks to block. "0.0.0.0/0" blocks everything allow_out does not name. */
+                    deny_out?: string[];
+                    /** @description Headers injected into requests to one host, keyed by hostname: {"api.example.com": [{"transform": {"headers": {"X-Tenant": "acme"}}}]}. At most 8 rules per host. */
+                    rules?: {
+                        [key: string]: {
+                            transform?: {
+                                headers?: {
+                                    [key: string]: string;
+                                };
+                            };
+                        }[];
+                    };
+                    /** @description Send web traffic (ports 80 and 443) out through a residential IP: true, or {country, bypass}. Needs bought credits (402 residential_proxy_requires_payment otherwise). */
+                    residential_proxy?: boolean | {
+                        country?: string;
+                        bypass?: string[];
+                    };
+                    /** @description false blocks every outbound connection: the same as network {"deny_out": ["0.0.0.0/0"]}. */
+                    allow_internet_access?: boolean;
+                };
+            };
+        };
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
             /** @description Unauthorized */
             401: {
