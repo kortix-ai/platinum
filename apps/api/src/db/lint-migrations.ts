@@ -112,7 +112,7 @@ export const GRANDFATHERED = new Set([
   '2026-10-28-sandboxes-probation-probe-index.sql', // merged while this rule was in review; built valid on Dev, staging and prod
 ]);
 
-export type Problem = {
+type Problem = {
   file: string;
   line: number;
   rule: 'R1' | 'R2' | 'R3' | 'R4' | 'R5';

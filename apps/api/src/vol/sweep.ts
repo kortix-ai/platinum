@@ -180,9 +180,9 @@ export type SweepProgress = {
   /** A sample of the objects the measured heads reach, for the census's at-head split (HeadObjs). */
   headObjs?: { level: number; keys: string[] };
 };
-export type SweepCounters = { live: number; listed: number; quarantined: number; skippedRelive: number; trashDeleted: number; trashRestored: number; deletedMissing: number; unreadable?: number; copyDeferred?: number };
+type SweepCounters = { live: number; listed: number; quarantined: number; skippedRelive: number; trashDeleted: number; trashRestored: number; deletedMissing: number; unreadable?: number; copyDeferred?: number };
 
-export type SweepOpts = {
+type SweepOpts = {
   now: number;
   trashMs: number;
   dryRun?: boolean;
@@ -265,7 +265,7 @@ export type HeadDedup = {
  * (packs, recipes, blocks only; the rest is history, maps and index pages are
  * not split), estimated from a sha sample (HeadObjs); a count of objects is exact.
  */
-export type KindCensus = { objects: number; billed: number; held: number; unreferenced: number; atHead?: number };
+type KindCensus = { objects: number; billed: number; held: number; unreferenced: number; atHead?: number };
 export type Census = {
   kinds: Partial<Record<ObjKind, KindCensus>>;
   /** Sum of the volumes' bill: equals the sum of `billed` over kinds. */
@@ -322,8 +322,8 @@ export type SweepOutcome = SweepCounters & {
 };
 export type DryRunCandidates = { objects: number; bytes: number; kinds: Partial<Record<ObjKind, { objects: number; bytes: number }>> };
 
-export const DEFAULT_SHARDS = 256;
-export const DEFAULT_SHARDS_PER_PASS = 16;
+const DEFAULT_SHARDS = 256;
+const DEFAULT_SHARDS_PER_PASS = 16;
 /**
  * A run's saved progress is resumed until its clock is this old, and a run
  * older than this starts over: its finished shards' bill and its clock are
@@ -359,7 +359,7 @@ export async function eachLimit<T>(items: T[], limit: number, fn: (x: T) => Prom
   if (failed !== null) throw failed;
 }
 
-export function shardPrefixes(n: number): string[] {
+function shardPrefixes(n: number): string[] {
   const width = n === 1 ? 0 : n === 16 ? 1 : n === 256 ? 2 : -1;
   if (width < 0) throw new Error(`sweep shards must be 1, 16 or 256, not ${n}`);
   if (!width) return [''];
@@ -768,7 +768,7 @@ const CHUNK = REC * 32_768;
  * live one's owner, and nothing live is ever reclaimed for it. 20-byte records
  * in place of 36: the pass spill and the live set's keys are 44% smaller.
  */
-export const LIVE_KEY = 16;
+const LIVE_KEY = 16;
 const LIVE_HEX = LIVE_KEY * 2;
 
 const SPILL_PREFIX = 'pt-vol-sweep-';
@@ -784,7 +784,7 @@ let spillSeq = 0;
  * (Spill.open). Prod 2026-11-06: an org's sweep stopped at the floor on /tmp,
  * 2.5 GiB free, for 35 h; it took no other disk into account.
  */
-export function spillCandidates(env: NodeJS.ProcessEnv = process.env): string[] {
+function spillCandidates(env: NodeJS.ProcessEnv = process.env): string[] {
   const state = (env.STATE_DIRECTORY ?? '').split(':').map((d) => d.trim()).filter(Boolean);
   return [...new Set([...(state.length ? state : ['/var/lib/platinum']), tmpdir()])];
 }
@@ -844,10 +844,10 @@ export async function reapDeadSpills(base: string, self: number = process.pid, b
 // a floor above the upload spool's own (1 GiB), the way any aborted sweep stops:
 // nothing deleted in this pass, and the spill removed by the sweep's finally.
 const envSpillFloor = Number(process.env.PT_VOL_SWEEP_SPILL_MIN_FREE_BYTES);
-export const SPILL_MIN_FREE_BYTES = Number.isSafeInteger(envSpillFloor) && envSpillFloor > 0 ? envSpillFloor : 4 * 2 ** 30;
+const SPILL_MIN_FREE_BYTES = Number.isSafeInteger(envSpillFloor) && envSpillFloor > 0 ? envSpillFloor : 4 * 2 ** 30;
 const SPILL_FLOOR_CHECK_BYTES = 64 * 2 ** 20;
 
-export type SpillDiskOpts = {
+type SpillDiskOpts = {
   minFreeBytes?: number;
   /** Bytes spilled between two reads of the free space. */
   checkBytes?: number;

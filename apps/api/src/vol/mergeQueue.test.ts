@@ -20,6 +20,13 @@ describe('classifyMergeFailure', () => {
       { code: 'merge_job_failed', failedJobId: VJ, retryable: false }, { failedJobId: VJ, transient: false }],
     ['retryable:false wins over "internal error" and 500', `merge job ${VJ}: internal error 500`,
       { failedJobId: VJ, retryable: false }, { failedJobId: VJ, transient: false }],
+    // A side (or head) whose guest turned on an ext4 feature the files path
+    // cannot handle: the gateway's 409 is the job's, charged and parked, never
+    // retried as an outage.
+    ['an unhandled ext4 feature on the side is that job\'s', `ext4_feature_unsupported: merge job ${VJ}: side image: ext4 feature the host does not handle: casefold`,
+      { code: 'ext4_feature_unsupported', failedJobId: VJ, retryable: false }, { failedJobId: VJ, transient: false }],
+    ['an unhandled ext4 feature on the head charges no job: the queue backs off whole', 'ext4_feature_unsupported: volfs: ext4 feature the host does not handle: encrypt',
+      { code: 'ext4_feature_unsupported', retryable: false }, { failedJobId: null, transient: true }],
     ['the gateway marks an outage retryable', 'volgw: merge job x: GET blocks/ab: connection reset', { code: 'unavailable', retryable: true }, { failedJobId: null, transient: true }],
     ['no gateway on the host yet', 'this host serves no volume gateway', null, { failedJobId: null, transient: true }],
     ['the hand-off to the CP failed', 'volgw: merge complete: connection refused', null, { failedJobId: null, transient: true, guessed: true }],
@@ -189,5 +196,17 @@ describe('a batch past its deadline is split', () => {
   test('an outage is not a reason to split', () => {
     const outage = classifyMergeFailure('gateway host lost before the merge finished', null);
     expect(planMergeFailure(range(16), outage, 'x', NOW).every((u) => u.failures === 1)).toBe(true);
+  });
+});
+
+describe('an ext4 refusal of the head', () => {
+  test('charges and parks no job, however often it repeats: the whole queue backs off', () => {
+    const f = classifyMergeFailure('ext4_feature_unsupported: volfs: ext4 feature the host does not handle: casefold', { code: 'ext4_feature_unsupported', retryable: false });
+    let jobs = range(3).map(({ notBefore: _n, ...j }) => j);
+    for (let i = 0; i < 20; i++) {
+      const up = planMergeFailure(jobs, f, 'ext4', NOW);
+      expect(up.every((u) => u.state === 'pending' && u.attempts === 0 && u.notBefore !== null)).toBe(true);
+      jobs = jobs.map((j, k) => ({ ...j, failures: up[k]!.failures }));
+    }
   });
 });

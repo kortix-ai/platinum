@@ -30,13 +30,13 @@ import type { CommitRef } from './format';
 
 type Tx = any;
 
-export const VOL_PREWARM_OP = 'volume.prewarm';
-export const VOL_PREWARM_V = 1;
+const VOL_PREWARM_OP = 'volume.prewarm';
+const VOL_PREWARM_V = 1;
 const DEDUPE_WINDOW_S = 600;
 const MAX_PENDING_PER_HOST = 4;
 
 /** format: the volume's storage format (vol/chunks.ts); a format 2 volume's blocks are read as recipes first. */
-export type PrewarmTarget = { hostId: string; orgId: string; volumeId: string; commit: CommitRef; format?: number };
+type PrewarmTarget = { hostId: string; orgId: string; volumeId: string; commit: CommitRef; format?: number };
 
 /** Whether the host runs volume.prewarm (heartbeat volPrewarmV). */
 export async function hostTakesPrewarm(hostId: string, ex: Tx = db): Promise<boolean> {
@@ -50,7 +50,7 @@ export async function hostTakesPrewarm(hostId: string, ex: Tx = db): Promise<boo
  * policy (flags.vol_l2_enabled), so a prewarm reads through and fills the
  * regional cache exactly when a mount would.
  */
-export function prewarmPayload(t: PrewarmTarget, opts: { drop?: boolean; maxBytes?: number } = {}): Record<string, unknown> {
+function prewarmPayload(t: PrewarmTarget, opts: { drop?: boolean; maxBytes?: number } = {}): Record<string, unknown> {
   const maxBytes = opts.maxBytes ?? cfgNumber(K.VOL_PREWARM_MAX_BYTES);
   return {
     orgId: t.orgId, volumeId: t.volumeId, commit: t.commit, l2: cfgBool(K.VOL_L2_ENABLED),

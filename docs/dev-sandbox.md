@@ -146,7 +146,7 @@ This is the payoff. The agent runs a build, a migration, or a load test in a **c
 pt sandbox create -t debian-dev --cpu 2 --ram 6144 --disk 20 --no-wait
 pt sandbox list --parent <this-sandbox-id>
 pt sandbox exec <child-id> -- bash -lc 'cargo check'
-pt sandbox rm <child-id> --yes
+pt sandbox rm <child-id>
 ```
 
 A scoped key needs no `--parent`. New sandboxes are parented to the scoped sandbox automatically, so the agent cannot create a sandbox it later cannot see.

@@ -9,6 +9,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"syscall"
@@ -101,7 +102,7 @@ var (
 )
 
 func volHelperSocket(sandboxID string) string {
-	return filepath.Join(jailDirFor(sandboxID), "vsock.sock_18049")
+	return filepath.Join(jailDirFor(sandboxID), "vsock.sock_"+strconv.Itoa(volHelperPort))
 }
 
 // volEnsureHelperListener starts the sandbox's helper socket if it is not

@@ -411,6 +411,63 @@ class ReleaseGatePass(unittest.TestCase):
         self.assertEqual((g.posted, b.submitted), ([], []))
 
 
+class FakeRelayGitHub(FakeGateGitHub):
+    """Staging's newest commits with a preprod-gate state each."""
+
+    def __init__(self, head, states, commits):
+        super().__init__(states.get(head), head=head)
+        self.states, self.commits = states, commits
+
+    def dynamic_state(self, sha, context=None):
+        return self.states.get(sha)
+
+    def recent_commits(self, branch, n):
+        return self.commits[:n]
+
+
+class FakeRelayBench(FakeGateBench):
+    def __init__(self, results):
+        super().__init__(None)
+        self.results = results
+
+    def gate_status(self, sha):
+        return self.results.get(sha)
+
+
+OLD = "b" * 40
+
+
+class RelaySupersededGates(unittest.TestCase):
+    """2026-11-17: 59ed6503b passed its gate at 17:18 after staging moved to a87bafd9f at 17:06, and the pass
+    only ever relayed staging's head, so the success never reached GitHub and prod could not be promoted."""
+
+    def test_a_finished_gate_of_an_earlier_head_is_posted(self):
+        g = FakeRelayGitHub(SHA, {SHA: "pending", OLD: "pending"}, [SHA, OLD])
+        b = FakeRelayBench({OLD: dict(GOOD, sha=OLD)})
+        pdc.release_gate_pass(g, b, NOW, log=lambda *_: None)
+        self.assertIn((OLD, "success", "gate PASS", "https://claude.ai/artifact/x"), g.posted)
+        self.assertEqual(b.submitted, [])
+
+    def test_an_earlier_head_with_no_bench_result_is_never_submitted(self):
+        g = FakeRelayGitHub(SHA, {SHA: "pending", OLD: "pending"}, [SHA, OLD])
+        b = FakeRelayBench({})
+        pdc.release_gate_pass(g, b, NOW, log=lambda *_: None)
+        self.assertEqual([p for p in g.posted if p[0] == OLD], [])
+        self.assertNotIn(OLD, b.submitted)
+
+    def test_a_settled_earlier_head_is_left_alone(self):
+        g = FakeRelayGitHub(SHA, {SHA: "pending", OLD: "success"}, [SHA, OLD])
+        b = FakeRelayBench({OLD: dict(GOOD, sha=OLD, state="failure", description="gate FAIL")})
+        pdc.release_gate_pass(g, b, NOW, log=lambda *_: None)
+        self.assertEqual([p for p in g.posted if p[0] == OLD], [])
+
+    def test_a_result_naming_another_commit_is_not_posted(self):
+        g = FakeRelayGitHub(SHA, {SHA: "pending", OLD: "pending"}, [SHA, OLD])
+        b = FakeRelayBench({OLD: dict(GOOD, sha=SHA)})
+        pdc.release_gate_pass(g, b, NOW, log=lambda *_: None)
+        self.assertEqual([p for p in g.posted if p[0] == OLD], [])
+
+
 # ------------------------------------------------------------------ the release train
 def c(n):
     return f"{n:040x}"

@@ -145,7 +145,7 @@ dispatcher.use('*', auditSafetyNet);
 //    `.get('/:id')` = get, `.post('/:id/exec')` = exec, etc.
 dispatcher.route('/', sandboxesRoute);
 
-export interface InternalResponse<T = unknown> { status: number; body: T; }
+interface InternalResponse<T = unknown> { status: number; body: T; }
 
 // Dispatch a Platinum sandboxes-route call with a pre-resolved auth context.
 // `path` is relative to the sandboxes route root (e.g. '/', '/sbx_x',

@@ -19,6 +19,7 @@ import (
 
 	"golang.org/x/sys/unix"
 
+	"github.com/kortix-ai/platinum/hosts/host-agent/internal/monoclock"
 	"github.com/kortix-ai/platinum/hosts/host-agent/internal/regionalcache"
 )
 
@@ -261,7 +262,7 @@ func (d *Daemon) behindBounds() (mount, host int64) {
 // diskFree is the data disk's free space less a twentieth of it (cached a
 // second).
 func (d *Daemon) diskFree() (int64, bool) {
-	now := time.Now().UnixNano()
+	now := monoclock.Now()
 	if at := d.diskAt.Load(); at != 0 && now-at < int64(time.Second) {
 		return d.diskFreeB.Load(), true
 	}

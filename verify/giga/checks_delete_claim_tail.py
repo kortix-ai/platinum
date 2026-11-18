@@ -5,7 +5,12 @@ import gutil as g
 from core import Fail, check
 
 
-@check("sandbox.delete_claim_tail_burst", "concurrency", cost="heavy")
+# Serial (2026-11-17): its burst of terminal requests counts any non-terminal answer as a failure, and in
+# a parallel heavy tier the other checks' writes spend the lane org's write limiter: six wide on 11-17
+# sandbox.delete_plan_tail_burst got twenty 429s ("terminal DELETE burst did not finish cleanly",
+# #3496, 1 of 5 runs) and an eight-wide A/B failed sandbox.delete_claim_tail_burst the same way. A 429 from
+# limits other checks drained is not what these checks measure (workers.lifecycle_under_load, #3488).
+@check("sandbox.delete_claim_tail_burst", "concurrency", cost="heavy", serial=True)
 def delete_claim_tail_burst(ctx):
     """DELETE must release its checkout and never let a tombstone start again.
 
