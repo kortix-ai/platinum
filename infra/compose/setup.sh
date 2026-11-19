@@ -224,13 +224,18 @@ PRIVATE_IP="$(env_get PT_PRIVATE_IP)"
 
 # ── Images ────────────────────────────────────────────────────────────────
 # Build mode is remembered as COMPOSE_FILE, so plain `docker compose` commands
-# pick up docker-compose.build.yml with no -f flags.
-BUILD_FILES="docker-compose.yml:docker-compose.build.yml"
+# pick up docker-compose.build.yml with no -f flags. Any other file listed there
+# (docker-compose.single-server.yml) is kept, after the base and build files.
+compose_files="$(env_get COMPOSE_FILE)"
+EXTRA_FILES="$(printf '%s' "$compose_files" | awk -v RS=: '$0 != "" && $0 != "docker-compose.yml" && $0 != "docker-compose.build.yml" { printf "%s%s", (n++ ? ":" : ""), $0 }')"
 if [ -z "$BUILD" ]; then
-  if [ "$(env_get COMPOSE_FILE)" = "$BUILD_FILES" ]; then BUILD=1; else BUILD=0; fi
+  case ":$compose_files:" in *:docker-compose.build.yml:*) BUILD=1 ;; *) BUILD=0 ;; esac
 fi
+compose_files="docker-compose.yml"
+[ "$BUILD" = 0 ] || compose_files="$compose_files:docker-compose.build.yml"
+[ -z "$EXTRA_FILES" ] || compose_files="$compose_files:$EXTRA_FILES"
+if [ "$compose_files" = docker-compose.yml ]; then env_del COMPOSE_FILE; else env_set COMPOSE_FILE "$compose_files"; fi
 if [ "$BUILD" = 1 ]; then
-  env_set COMPOSE_FILE "$BUILD_FILES"
   env_set PLATINUM_VERSION local
   # The stamp for the image and its host agent, as git:<12 hex>: the server
   # serves the host bundle only when the agent carries exactly this stamp.
@@ -244,7 +249,6 @@ if [ "$BUILD" = 1 ]; then
   if [ -n "$SOURCE_VERSION" ]; then env_set PT_VERSION "$SOURCE_VERSION"
   elif [ -z "$(env_get PT_VERSION)" ]; then die "not a git checkout: pass --source-version git:<12 hex commit>"; fi
 else
-  env_del COMPOSE_FILE
   env_del PT_VERSION
   if [ -z "$VERSION" ] && command -v git >/dev/null 2>&1 && git -C "$HERE" rev-parse --git-dir >/dev/null 2>&1; then
     t="$(git -C "$HERE" describe --tags --exact-match HEAD 2>/dev/null || true)"
@@ -339,7 +343,9 @@ fi
 say "  profiles:   $(or_else COMPOSE_PROFILES '(none)')"
 [ -z "$GENERATED" ] || say "  generated:  ${GENERATED# }"
 [ -z "$KEPT" ] || say "  kept:       ${KEPT# }"
-if ! is_private_ipv4 "$PRIVATE_IP" && [ "$PRIVATE_IP" != "127.0.0.1" ]; then
+# The single-server override publishes nothing on PT_PRIVATE_IP.
+case ":$compose_files:" in *:docker-compose.single-server.yml:*) PUBLISHED=0 ;; *) PUBLISHED=1 ;; esac
+if [ "$PUBLISHED" = 1 ] && ! is_private_ipv4 "$PRIVATE_IP" && [ "$PRIVATE_IP" != "127.0.0.1" ]; then
   say ""
   s3note=""; if has_profile s3; then s3note=" and the S3 store (:$(or_else PT_S3_PORT 9000))"; fi
   say "NOTE: $PRIVATE_IP is a public address. Postgres (:$(or_else PT_POSTGRES_PORT 5432))$s3note"

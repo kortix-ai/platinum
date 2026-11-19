@@ -16,7 +16,7 @@
 // from these; the legacy tables are kept only so that `api_keys.user_id` FKs
 // don't break until we cut over the API-key plugin (next phase).
 
-import { pgTable, text, jsonb, timestamp, boolean, index, customType } from 'drizzle-orm/pg-core';
+import { pgTable, text, integer, jsonb, timestamp, boolean, index, uniqueIndex, customType } from 'drizzle-orm/pg-core';
 
 // Postgres bytea ↔ Node Buffer. Drizzle pg-core has no native bytea type, so
 // map it: raw bytes on disk/wire (no base64 33% inflation), Buffer in JS.
@@ -183,6 +183,17 @@ export const bauthOAuthClient = pgTable('bauth_oauth_client', {
   requirePKCE:            boolean('require_pkce'),
   referenceId:            text('reference_id'),
   metadata:               jsonb('metadata').$type<Record<string, unknown>>(),
+  // @better-auth/oauth-provider 1.7 client metadata (discovery documents,
+  // client-credentials scopes, back-channel logout, private_key_jwt, DPoP).
+  // All nullable: rows registered before 1.7 carry none of them.
+  clientDiscoveryId:      text('client_discovery_id'),
+  clientCredentialsScopes: text('client_credentials_scopes').array(),
+  backchannelLogoutUri:   text('backchannel_logout_uri'),
+  backchannelLogoutSessionRequired: boolean('backchannel_logout_session_required'),
+  applicationType:        text('application_type'),
+  jwks:                   text('jwks'),
+  jwksUri:                text('jwks_uri'),
+  dpopBoundAccessTokens:  boolean('dpop_bound_access_tokens'),
 }, (t) => ({
   userIdx: index('bauth_oauth_client_user_idx').on(t.userId),
   referenceIdx: index('bauth_oauth_client_reference_idx').on(t.referenceId),
@@ -200,6 +211,14 @@ export const bauthOAuthRefreshToken = pgTable('bauth_oauth_refresh_token', {
   revoked:     timestamp('revoked', { withTimezone: true }),
   authTime:    timestamp('auth_time', { withTimezone: true }),
   scopes:      text('scopes').array().notNull(),
+  // oauth-provider 1.7: resource binding, rotation replay, DPoP confirmation.
+  authorizationCodeId:     text('authorization_code_id'),
+  resources:               text('resources').array(),
+  requestedUserInfoClaims: text('requested_user_info_claims').array(),
+  rotatedAt:               timestamp('rotated_at', { withTimezone: true }),
+  rotationReplayResponse:  text('rotation_replay_response'),
+  rotationReplayExpiresAt: timestamp('rotation_replay_expires_at', { withTimezone: true }),
+  confirmation:            jsonb('confirmation').$type<Record<string, unknown>>(),
 }, (t) => ({
   clientIdx: index('bauth_oauth_refresh_token_client_idx').on(t.clientId),
   sessionIdx: index('bauth_oauth_refresh_token_session_idx').on(t.sessionId),
@@ -218,6 +237,12 @@ export const bauthOAuthAccessToken = pgTable('bauth_oauth_access_token', {
   expiresAt:   timestamp('expires_at', { withTimezone: true }).notNull(),
   createdAt:   timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
   scopes:      text('scopes').array().notNull(),
+  // oauth-provider 1.7: resource binding, session-end revocation, DPoP.
+  authorizationCodeId:     text('authorization_code_id'),
+  resources:               text('resources').array(),
+  requestedUserInfoClaims: text('requested_user_info_claims').array(),
+  revoked:                 timestamp('revoked', { withTimezone: true }),
+  confirmation:            jsonb('confirmation').$type<Record<string, unknown>>(),
 }, (t) => ({
   clientIdx: index('bauth_oauth_access_token_client_idx').on(t.clientId),
   sessionIdx: index('bauth_oauth_access_token_session_idx').on(t.sessionId),
@@ -234,6 +259,8 @@ export const bauthOAuthConsent = pgTable('bauth_oauth_consent', {
   scopes:      text('scopes').array().notNull(),
   createdAt:   timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
   updatedAt:   timestamp('updated_at', { withTimezone: true }).defaultNow().notNull(),
+  resources:               text('resources').array(),
+  requestedUserInfoClaims: text('requested_user_info_claims').array(),
 }, (t) => ({
   clientIdx: index('bauth_oauth_consent_client_idx').on(t.clientId),
   userIdx: index('bauth_oauth_consent_user_idx').on(t.userId),
@@ -246,4 +273,51 @@ export const bauthJwks = pgTable('bauth_jwks', {
   privateKey: text('private_key').notNull(),
   createdAt:  timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
   expiresAt:  timestamp('expires_at', { withTimezone: true }),
+  // better-auth 1.7 records each key's algorithm and curve (per-resource
+  // signing pins). Null on keys minted before it.
+  alg:        text('alg'),
+  crv:        text('crv'),
+});
+
+// ── oauth-provider 1.7 resources ─────────────────────────────────────────
+// Protected resources the provider issues access tokens for, seeded at boot
+// from oauthProvider({ resources }) in auth/index.ts (insert-only, keyed by
+// identifier). Like the token tables these are not in GLOBAL_TABLES: each
+// control plane seeds and reads its own copy from the same config.
+export const bauthOAuthResource = pgTable('bauth_oauth_resource', {
+  id:                            text('id').primaryKey(),
+  identifier:                    text('identifier').notNull().unique('bauth_oauth_resource_identifier_key'),
+  name:                          text('name').notNull(),
+  accessTokenTtl:                integer('access_token_ttl'),
+  refreshTokenTtl:               integer('refresh_token_ttl'),
+  signingAlgorithm:              text('signing_algorithm'),
+  signingKeyId:                  text('signing_key_id'),
+  allowedScopes:                 text('allowed_scopes').array(),
+  customClaims:                  jsonb('custom_claims').$type<Record<string, unknown>>(),
+  dpopBoundAccessTokensRequired: boolean('dpop_bound_access_tokens_required').default(false),
+  disabled:                      boolean('disabled').default(false),
+  createdAt:                     timestamp('created_at', { withTimezone: true }).defaultNow(),
+  updatedAt:                     timestamp('updated_at', { withTimezone: true }).defaultNow(),
+  policyVersion:                 integer('policy_version').default(1),
+  metadata:                      jsonb('metadata').$type<Record<string, unknown>>(),
+});
+
+// Which clients may request which resources. Only consulted when
+// enforcePerClientResources is on, which auth/index.ts leaves off.
+export const bauthOAuthClientResource = pgTable('bauth_oauth_client_resource', {
+  id:         text('id').primaryKey(),
+  clientId:   text('client_id').notNull().references(() => bauthOAuthClient.clientId, { onDelete: 'cascade' }),
+  resourceId: text('resource_id').notNull().references(() => bauthOAuthResource.identifier, { onDelete: 'cascade' }),
+  metadata:   jsonb('metadata').$type<Record<string, unknown>>(),
+  createdAt:  timestamp('created_at', { withTimezone: true }).defaultNow(),
+}, (t) => ({
+  clientIdx:   index('bauth_oauth_client_resource_client_idx').on(t.clientId),
+  resourceIdx: index('bauth_oauth_client_resource_resource_idx').on(t.resourceId),
+  pairKey:     uniqueIndex('bauth_oauth_client_resource_pair_key').on(t.clientId, t.resourceId),
+}));
+
+// Replay guard for private_key_jwt client assertions (jti until expiry).
+export const bauthOAuthClientAssertion = pgTable('bauth_oauth_client_assertion', {
+  id:        text('id').primaryKey(),
+  expiresAt: timestamp('expires_at', { withTimezone: true }).notNull(),
 });

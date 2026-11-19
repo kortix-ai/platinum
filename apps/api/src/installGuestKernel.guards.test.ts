@@ -8,7 +8,7 @@
 // one guest kernel; the installer must install it with its module set, pin it
 // for get-vmlinux.sh, and never silently overwrite what was there.
 import { test, expect } from 'bun:test';
-import { chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { cpSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
@@ -116,6 +116,27 @@ test('install.sh path: only the fleet kernel\'s bundle is installed; a differing
     expect(readFileSync(join(r.k, 'modules-6.8.0-88-generic.tar.zst')).toString('latin1')).toContain('# shipped');
     // A bundle for another kernel is neither installed nor allowed to clobber.
     expect(readFileSync(join(r.k, 'modules-6.8.0-50-generic.tar.zst')).toString('latin1')).toContain('# local-50');
+  } finally { r.cleanup(); }
+});
+
+test('install.sh path: a large real module tree is accepted under pipefail (no SIGPIPE false negative)', () => {
+  // modules.dep first, then enough entries that tar is still writing when a
+  // first-match grep -q exits: `tar | grep -q` dies of SIGPIPE and pipefail
+  // would reject a valid tree.
+  const r = runStage(({ inst }) => {
+    writeFileSync(join(inst, 'bin', 'vmlinux'), fakeKernel('6.8.0-88-generic'));
+    const src = mkdtempSync(join(tmpdir(), 'pt-mods-big-'));
+    writeFileSync(join(src, 'modules.dep'), 'kernel/net/vsock.ko: # big\n');
+    mkdirSync(join(src, 'kernel'));
+    for (let i = 0; i < 4000; i++) writeFileSync(join(src, 'kernel', `m${i}-${'x'.repeat(60)}.ko`), '');
+    const t = Bun.spawnSync(['tar', '-cf', join(inst, 'bin', 'modules-6.8.0-88-generic.tar.zst'), '-C', src, './modules.dep', './kernel']);
+    rmSync(src, { recursive: true, force: true });
+    expect(t.exitCode).toBe(0);
+  });
+  try {
+    expect(r.code).toBe(0);
+    expect(r.out).not.toContain('not a module tree');
+    expect(r.files).toContain('modules-6.8.0-88-generic.tar.zst');
   } finally { r.cleanup(); }
 });
 

@@ -61,6 +61,10 @@ on:
       - 'infra/env.sh'
       - 'infra/scripts/apply-host-cas-env.sh'
       - 'infra/scripts/render-edge-env.sh'   # the edge proxy's env is rendered on every host deploy
+      - 'infra/scripts/edge-watchdog.sh'     # restarts a hung edge (#3249); the roll installs and arms it
+      - 'infra/systemd/platinum-edge-watchdog.service'
+      - 'infra/systemd/platinum-edge-watchdog.timer'
+      - 'infra/test/edge-watchdog.test.sh'
       - 'infra/scripts/verify-control-plane-manifest.sh'
       - 'infra/scripts/verify-host-agent-readback.sh'
       - 'infra/scripts/select-cp-targets.py'
@@ -85,6 +89,8 @@ on:
       - 'infra/test/ensure-host-netfilter.test.sh'
       - 'infra/scripts/ensure-direct-tcp-firewall.sh'
       - 'infra/test/ensure-direct-tcp-firewall.test.sh'
+      - 'infra/scripts/verify-host-input-firewall.sh'
+      - 'infra/test/verify-host-input-firewall.test.sh'
       - 'infra/test/deploy-hosts-secret-carrier.test.sh'
       - 'infra/scripts/promote-host-secret-carrier.sh'
       - 'infra/test/promote-host-secret-carrier.test.sh'
@@ -179,6 +185,7 @@ jobs:
       actions: read
       pull-requests: write
       issues: write
+      statuses: read # tests.yml's gate reads a feature PR's head status (#3093); without it the call fails to start
 
   # NEVER ROLL THE FLEET BACKWARDS. The group above never cancels an in-flight
   # roll, and a push run that queued behind one can start after a NEWER push run

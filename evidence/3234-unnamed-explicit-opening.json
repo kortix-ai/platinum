@@ -1,0 +1,72 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "unnamed-explicit-opening",
+  "pr": 3234,
+  "commit": "64b3538138bb9fedf580f549223a387832a99366",
+  "claim": "Unnamed unkeyed unmounted explicit-template creates take 3 sequential database round trips instead of 4 by reusing the bounded authenticated read opening.",
+  "metrics": [
+    {
+      "name": "unnamed explicit-template create sequential database round trips",
+      "unit": "RT",
+      "before": 4,
+      "after": 3,
+      "n": 1,
+      "where": "bench",
+      "source": "bin/rt default13 base20261111T000614-51a3c01a39e8-2278 candidate20261111T001642-64b3538138bb-16359"
+    },
+    {
+      "name": "unnamed explicit-template create pre-enqueue database round trips",
+      "unit": "RT",
+      "before": 4,
+      "after": 3,
+      "n": 1,
+      "where": "bench",
+      "source": "Same default13 pair; all other12 scenarios unchanged."
+    }
+  ],
+  "tests": [
+    {
+      "id": "apps/api/src/sandboxCreateOpening.unnamed.test.ts::unnamed explicit native id dispatches bounded template and credit opening before either answers",
+      "kind": "unit",
+      "command": "cd apps/api && bun test src/sandboxCreateOpening.unnamed.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "Committed proof3f784c0a fails before implementation: unnamed explicit opening is undefined. climb_measure x5 reports proof passes with eb715700; isolated implementation retains identical eligibility change."
+    },
+    {
+      "id": "verify/giga/checks_unnamed_explicit.py::lifecycle.create_unnamed_explicit",
+      "kind": "giga",
+      "command": "bench giga-request lifecycle.create_unnamed_explicit 64b3538138bb9fedf580f549223a387832a99366",
+      "result": "pass",
+      "fails_without_change": false,
+      "without_change": "PASS lifecycle.create_unnamed_explicit25.8s; giga run20261111T001035-a6e80e. Dev main executed candidate check: public contract/test validation only, not candidate effect."
+    }
+  ],
+  "eval": [
+    {
+      "kind": "bench",
+      "commit": "64b3538138bb9fedf580f549223a387832a99366",
+      "result": "pass",
+      "detail": "Default13 official counts reduce create and create_pre_enqueue4 to3; all other12 shapes hold. Host/infra trees unchanged. Local48 unit,16 real-Postgres route/auth tests, tsc and3 Python oracle tests pass.",
+      "source": "bin/rt base20261111T000614-51a3c01a39e8-2278 candidate20261111T001642-64b3538138bb-16359; /tmp/unnamed-ship-unit.log /tmp/unnamed-ship-route.log /tmp/unnamed-ship-tsc.log"
+    },
+    {
+      "kind": "live-dev",
+      "commit": "64b3538138bb9fedf580f549223a387832a99366",
+      "result": "pass",
+      "detail": "Explicit-template unnamed unkeyed creates remain distinct and executable; missing template refuses404. Main runtime, not candidate effect.",
+      "source": "bench giga-status lifecycle.create_unnamed_explicit64b3538138bb; PASS; giga run20261111T001035-a6e80e"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "Candidate live runtime and release-lane validation",
+      "why": "Dev check runner runs main's code, not the candidate API. Independent release lane remains required."
+    },
+    {
+      "what": "Production wall-clock latency",
+      "why": "Official RT instrument counts sequential DB waits; no production timing measured or claimed."
+    }
+  ],
+  "rollback": "Revert this PR; no migration, host or guest change. Unnamed prerequisite reads return to their ordinary handler path."
+}

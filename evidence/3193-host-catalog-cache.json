@@ -1,0 +1,103 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "host-catalog-cache",
+  "pr": 3193,
+  "commit": "21eb72b7237ce91021eb139c9da3d6c241141c84",
+  "claim": "A host answers chunk-catalog claims for chunks it already knows from a per-org cache: 10 boxes saving the same 4 chunks ask the catalog about 4 chunks, not 40.",
+  "metrics": [
+    {
+      "name": "chunks asked of the control plane's catalog when 10 saves on one host claim the same 4 chunks",
+      "unit": "chunks",
+      "before": 40,
+      "after": 4,
+      "n": 10,
+      "where": "bench",
+      "source": "go test -run CatalogCacheAnswersRepeatedChunks ./internal/volimg on the bench (giga-pr); before is the same test with Wrap returning the catalog itself: 'nine more boxes asked the catalog 36 chunks in 9 claims'"
+    },
+    {
+      "name": "chunks hosts reported stored that the catalog already held, prod 16:45-17:30 UTC 2026-11-09",
+      "unit": "chunks",
+      "before": 3682579,
+      "after": null,
+      "n_before": 45,
+      "where_before": "prod",
+      "source": "CP journal [vol] catalog: tallies, 45 one-minute lines 16:45-17:30: 4,012,460 chunks reported, 3,682,579 already stored; 17:09: 409,384 reported, 388,925 already stored"
+    },
+    {
+      "name": "lane lifecycle create, client p50, main vs this PR's merge (no regression wanted)",
+      "unit": "ms",
+      "before": 717,
+      "after": 710,
+      "n": 10,
+      "where": "lane",
+      "source": "bench worker result for 4b5c8b142 (lifecycle before = reference run of main, after = this PR's merge d3f84445e), 10 cycles each"
+    },
+    {
+      "name": "lane lifecycle start, client p50, main vs this PR's merge (no regression wanted)",
+      "unit": "ms",
+      "before": 279,
+      "after": 287,
+      "n": 10,
+      "where": "lane",
+      "source": "bench worker result for 4b5c8b142 (lifecycle before = reference run of main, after = this PR's merge d3f84445e), 10 cycles each"
+    },
+    {
+      "name": "lane lifecycle stop, client p50, main vs this PR's merge (no regression wanted)",
+      "unit": "ms",
+      "before": 522,
+      "after": 514,
+      "n": 10,
+      "where": "lane",
+      "source": "bench worker result for 4b5c8b142 (lifecycle before = reference run of main, after = this PR's merge d3f84445e), 10 cycles each"
+    }
+  ],
+  "tests": [
+    {
+      "id": "hosts/host-agent/internal/volimg/catalogcache_test.go (11 tests)",
+      "kind": "unit",
+      "command": "cd hosts/host-agent && go test -race -count=3 -run CatalogCache ./internal/volimg",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "With Wrap returning the catalog itself 6 of 11 fail, among them 'nine more boxes asked the catalog 36 chunks in 9 claims; want none after the first' and, with a catalog that answers nothing, 'got map[] (no error); want the hit answered'."
+    },
+    {
+      "id": "hosts/host-agent: go test ./internal/volimg and ./cmd/host-agent (CI jobs go-volimg and go (hosts/host-agent))",
+      "kind": "unit",
+      "command": "CI: tests.yml go-volimg (chunk, bundle, rest) and go (hosts/host-agent) on this PR's head",
+      "result": "pass",
+      "fails_without_change": false,
+      "without_change": "Regression suites of the chunk writer and the host-agent: they pass on main too. On the bench they passed on an earlier revision of this change (volimg 341 s, cmd/host-agent vol tests 272 s); on the final head they are CI's required jobs, and the merge waits for them."
+    },
+    {
+      "id": "verify/giga/checks_deep_volumes.py::volume.deep.catalog_cache_same_bytes_two_volumes",
+      "kind": "giga",
+      "command": "python3 verify/giga/giga.py run --target lane --check volume.deep.catalog_cache_same_bytes_two_volumes",
+      "result": "pass",
+      "fails_without_change": false,
+      "without_change": "Not run against main: the check is new, so the lane's reference run of main has no row for it (main's host-agent prints no cache line, so its cache condition could not hold there). Passed on the lane on 4b5c8b142: first save new=368 dedup=32, second save of the same bytes new=6 dedup=691, mount commits 1,140 and 341 ms, both volumes read back byte for byte."
+    }
+  ],
+  "eval": [
+    {
+      "kind": "giga",
+      "commit": "4b5c8b1422a3210965551c3efc4319e6fd91f2c3",
+      "result": "pass",
+      "detail": "Bench PR lane run of this PR's merge into main (d3f84445e): volume.deep.catalog_cache_same_bytes_two_volumes PASS, light 163/163, heavy+destructive 85/85, ch_round PASS. The later heads change only comments and this file.",
+      "source": "/var/lib/pr-dynamic/results/4b5c8b1422a3210965551c3efc4319e6fd91f2c3.json on the bench, 2026-11-09 18:56-19:24 UTC"
+    },
+    {
+      "kind": "bench",
+      "commit": "21eb72b7237ce91021eb139c9da3d6c241141c84",
+      "result": "pass",
+      "detail": "go vet ./internal/volimg ./cmd/host-agent clean, go build ./cmd/host-agent ok, the 11 cache tests 3 times under -race (code of this commit; comments and one log string changed after); 6 of 11 fail with Wrap returning the catalog itself; 100k refs hold 27.8 MiB (292 B each, runtime.MemStats).",
+      "source": "bench 78.232.61.137 as giga-pr: /var/lib/giga-pr/catcache2, catcache-off, catcache-mem, 17:40-19:45 UTC 2026-11-09"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "prod effect on already-stored reports and catalog index reads",
+      "why": "needs the host roll; after it, the hosts' minute cache line and the CP's already-stored tally give the after number for the second metric"
+    }
+  ],
+  "rollback": "Revert #3193 and roll the hosts. No schema, flag or control plane change."
+}

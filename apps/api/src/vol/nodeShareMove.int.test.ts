@@ -17,6 +17,9 @@ import { sandboxVolumesRoute } from '../api/volumes';
 import {
   MoveRefused, nodeAttachmentsOf, planMove, privateMountCount, rebalanceNodeShares, rebalanceSeams, rehomeNodeAttachments,
 } from './nodeShareMove';
+import { objectStorageForFile } from '../test/objectStorage';
+// Volumes follow object storage; a placeholder bucket turns them on.
+objectStorageForFile();
 
 const pg = intPg();
 const sha = (c: string) => c.repeat(64).slice(0, 64);
@@ -24,7 +27,7 @@ const FP = 'e'.repeat(64);
 let ORG = '', hostA = '', hostB = '', hostC = '', hostOld = '', tpl = '';
 const volIds: string[] = [];
 const sbxIds: string[] = [];
-const FLAGS = [K.VOLUMES_ENABLED, K.VOL_V1_ENABLED, K.VOL_NODE_SHARE, K.VOL_NODE_SHARE_DRAIN, K.VOL_NODE_SHARE_XNODE, K.VOL_NODE_SHARE_REBALANCE] as const;
+const FLAGS = [K.VOL_NODE_SHARE, K.VOL_NODE_SHARE_DRAIN, K.VOL_NODE_SHARE_XNODE, K.VOL_NODE_SHARE_REBALANCE] as const;
 let flagsBefore: Array<{ key: string; value: unknown }> = [];
 
 const app = new Hono<{ Variables: { auth: any } }>();
@@ -115,7 +118,7 @@ async function refusal(p: Promise<unknown>): Promise<string> {
 beforeAll(async () => {
   if (!DB_READY) return;
   flagsBefore = await pg`SELECT key, value FROM app_config WHERE key IN ${pg(FLAGS as unknown as string[])}` as any;
-  for (const k of [K.VOLUMES_ENABLED, K.VOL_V1_ENABLED, K.VOL_NODE_SHARE, K.VOL_NODE_SHARE_XNODE]) await setConfig(k, true, 'nodeShareMove.int');
+  for (const k of [K.VOL_NODE_SHARE, K.VOL_NODE_SHARE_XNODE]) await setConfig(k, true, 'nodeShareMove.int');
   await setConfig(K.VOL_NODE_SHARE_DRAIN, false, 'nodeShareMove.int');
   await setConfig(K.VOL_NODE_SHARE_REBALANCE, false, 'nodeShareMove.int');
   ORG = await makeOrg(pg);

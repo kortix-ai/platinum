@@ -1,4 +1,4 @@
-import { NextRequest, NextResponse } from 'next/server';
+import { NextRequest, NextResponse, type NextFetchEvent } from 'next/server';
 import {
   acceptsMarkdown,
   HOMEPAGE_MARKDOWN,
@@ -6,9 +6,34 @@ import {
 } from '@/lib/agent-discovery';
 import { PTXP_PATHS } from '@/lib/ptxp-access';
 import { ptxpGate } from '@/lib/ptxp-gate';
+import { isApiProxyPath } from '@/lib/api-proxy';
+import { API_ORIGIN } from '@/lib/site';
+import { RecentUserAgents } from '@/lib/user-agent-observation';
 
-export async function proxy(request: NextRequest) {
+const recentUserAgents = new RecentUserAgents();
+
+export async function proxy(request: NextRequest, event: NextFetchEvent) {
   const { pathname } = request.nextUrl;
+  const userAgent = request.headers.get('user-agent');
+  if (userAgent !== null && !isApiProxyPath(pathname) && recentUserAgents.claim(userAgent)) {
+    // Keep collection alive after the response without holding up routing or
+    // forwarding any request context beyond the original, unparsed header.
+    event.waitUntil(
+      fetch(`${API_ORIGIN}/telemetry/user-agent`, {
+        method: 'POST',
+        headers: { 'user-agent': userAgent },
+        credentials: 'omit',
+        redirect: 'error',
+        cache: 'no-store',
+        signal: AbortSignal.timeout(5000),
+      }).then((response) => {
+        if (response.status !== 204) recentUserAgents.forget(userAgent);
+      }).catch(() => {
+        // Retry on a later request after failure, but never hold up access.
+        recentUserAgents.forget(userAgent);
+      }),
+    );
+  }
   // PTXP is private (lib/ptxp-access.ts): 404 unless the caller's org has it.
   if (PTXP_PATHS.test(pathname)) return ptxpGate(request);
   if (pathname !== '/') return NextResponse.next();
@@ -27,4 +52,8 @@ export async function proxy(request: NextRequest) {
   return NextResponse.next();
 }
 
-export const config = { matcher: ['/', '/ptxp', '/ptxp/:path*', '/experience', '/experience/:path*'] };
+// Include pages, public resources, RSC/prefetch and unknown paths regardless of
+// extension or client type. Only framework bundles and image optimization are
+// excluded to avoid a telemetry POST per framework asset. Control-plane
+// rewrites are observed by the API instead, without a second web report.
+export const config = { matcher: '/((?!_next/static(?:/|$)|_next/image(?:/|$)).*)' };

@@ -1,0 +1,125 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "resume-reports-beside-restore",
+  "pr": 3106,
+  "commit": "3a0274873239c850a4d82ee162e13236f6f5b59d",
+  "claim": "A memory resume with a volume sends its mounted report while the image restores, saving 60 ms p50 of a 623 ms start on the rig.",
+  "metrics": [
+    {
+      "name": "start_one_volume_p50",
+      "unit": "ms",
+      "before": 623,
+      "after": 563,
+      "n": 40,
+      "where": "dev",
+      "source": "python3 bench.py main|branch 20 none,fresh,existing,multi against a CP at origin/main 8aa02d5b3 with allen-metal on each build, gv-base-h2 2 vCPU 2 GiB, POST /v1/sandboxes/:id/start?wait_for_state=running wall time, interleaved random order"
+    },
+    {
+      "name": "start_one_volume_p95",
+      "unit": "ms",
+      "before": 1057,
+      "after": 969,
+      "n": 40,
+      "where": "dev",
+      "source": "python3 bench.py main|branch 20 none,fresh,existing,multi against a CP at origin/main 8aa02d5b3 with allen-metal on each build, gv-base-h2 2 vCPU 2 GiB, POST /v1/sandboxes/:id/start?wait_for_state=running wall time, interleaved random order"
+    },
+    {
+      "name": "start_no_volume_p50_control",
+      "unit": "ms",
+      "before": 348,
+      "after": 364,
+      "n_before": 19,
+      "n_after": 20,
+      "where": "dev",
+      "source": "python3 bench.py main|branch 20 none,fresh,existing,multi against a CP at origin/main 8aa02d5b3 with allen-metal on each build, gv-base-h2 2 vCPU 2 GiB, POST /v1/sandboxes/:id/start?wait_for_state=running wall time, interleaved random order"
+    },
+    {
+      "name": "thaw_to_clock_one_volume_p50",
+      "unit": "ms",
+      "before": 275,
+      "after": 221,
+      "n": 40,
+      "where": "dev",
+      "source": "journalctl -u platinum-host-agent -o short-precise on allen-metal: time from the 'guest fs thawed' line to the 'clock-sync' line, per resume"
+    },
+    {
+      "name": "thaw_to_clock_with_volume_p50",
+      "unit": "ms",
+      "before": 45,
+      "n": 253,
+      "where": "prod",
+      "source": "journalctl -o short-precise on 5 of 6 EU hosts since 2026-11-08 12:46 UTC joined to host_commands op=sandbox.start by sandbox_id: 'guest fs thawed' to 'clock-sync'"
+    },
+    {
+      "name": "thaw_to_clock_no_volume_p50",
+      "unit": "ms",
+      "before": 1,
+      "n": 54,
+      "where": "prod",
+      "source": "journalctl -o short-precise on 5 of 6 EU hosts since 2026-11-08 12:46 UTC joined to host_commands op=sandbox.start by sandbox_id: 'guest fs thawed' to 'clock-sync'"
+    },
+    {
+      "name": "mid_resume_hypervisor_kill_mount_parked",
+      "unit": "count",
+      "after": 9,
+      "n": 9,
+      "where": "dev",
+      "source": "kill -9 of the sandbox's own cloud-hypervisor pid during POST /start, then volume_mounts.state read from the rig database and the file read back after a second start"
+    }
+  ],
+  "tests": [
+    {
+      "id": "TestVolResumeReportsGoOutBesideTheRestore",
+      "kind": "unit",
+      "command": "go test -count=1 -run 'VolResumeReportsGoOut|VolAfterRestoreReports' ./cmd/host-agent (linux)",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "With volReportResumeWhileRestoring disabled: 'no report while the image restored' and 'got 0 reports before volAfterRestore returned, want 3'."
+    },
+    {
+      "id": "TestVolResumeCarriedReportIsNotSentEarly",
+      "kind": "unit",
+      "command": "go test -count=1 -run VolResumeCarried ./cmd/host-agent (linux)",
+      "result": "pass",
+      "fails_without_change": false
+    },
+    {
+      "id": "host-agent package",
+      "kind": "unit",
+      "command": "go test -count=1 -timeout 520s ./cmd/host-agent (linux)",
+      "result": "pass",
+      "fails_without_change": false
+    },
+    {
+      "id": "verify/giga/checks_resume_mount_report.py::volume.deep.resume_answers_mounted",
+      "kind": "giga",
+      "command": "python3 verify/giga/giga.py run --target rig --check volume.deep.resume_answers_mounted",
+      "result": "pass",
+      "fails_without_change": false
+    }
+  ],
+  "eval": [
+    {
+      "kind": "bench",
+      "commit": "3a0274873239c850a4d82ee162e13236f6f5b59d",
+      "result": "pass",
+      "detail": "Rig A/B on allen-metal: 80 cycles on main and 80 on this commit, 1 start failure on main with no volume (a create guard, unrelated). 9 of 9 hypervisor kills left the mount parked and the retry resumed with the file intact. The new giga check passed against the same build.",
+      "source": "bench.py and fault.py runs of 2026-11-08 15:08-15:23 UTC"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "Production latency after the change",
+      "why": "Needs a deploy, which this task does not do. The rig's host-to-control-plane round trip (500 ms or more that hour) outlasts its 40 ms restore, so the rig cannot show the whole report leaving the path."
+    },
+    {
+      "what": "Pre-production gate run on this head",
+      "why": "The gate needs the release lane; no lane run in this session. A live-dev eval is also absent: the dynamic check ran on the rig only."
+    },
+    {
+      "what": "Dynamic check on the unchanged build",
+      "why": "The check asserts the contract a caller sees, which the unchanged build also meets; the unit test is the discriminating one."
+    }
+  ],
+  "rollback": "Revert this PR. Host-agent only: no schema, control-plane, guest or configuration change."
+}

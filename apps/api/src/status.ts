@@ -7,6 +7,7 @@
 // launch (we never backfill uptime we didn't measure).
 
 import { readFileSync, renameSync, writeFileSync } from 'node:fs';
+import { capabilityLost } from './capabilityLoss';
 import * as dbClient from './db/client';
 import { db } from './db/client';
 import { STATUS_DB_MAX } from './db/poolSize';
@@ -18,7 +19,7 @@ export type Level = 'operational' | 'degraded' | 'partial_outage' | 'major_outag
 const RANK: Record<Level, number> = { operational: 0, degraded: 1, partial_outage: 2, major_outage: 3 };
 const worst = (a: Level, b: Level): Level => (RANK[a] >= RANK[b] ? a : b);
 
-export type Component = { key: string; name: string; status: Level; detail: string };
+type Component = { key: string; name: string; status: Level; detail: string };
 
 const CREATE_OPS_SQL = sql`('sandbox.create','sandbox.restore_clone','sandbox.fork','sandbox.restore_from_backup')`;
 
@@ -34,17 +35,61 @@ const CREATE_OPS_SQL = sql`('sandbox.create','sandbox.restore_clone','sandbox.fo
 export const COUNTED_HOST = sql`state <> 'gone'
   AND NOT (state = 'draining' AND last_heartbeat > now() - interval '60 seconds')`;
 
-export async function computeComponents(): Promise<Component[]> {
+/** What a sample saw beyond the public detail: the API probe's timings and the counted hosts
+ *  that were not ready. Logged and alerted by the sampler, never served (the public page must not
+ *  leak fleet inventory). */
+export type StatusDiag = { apiMs?: number; apiRecheckMs?: number; notReady?: { id: string; state: string; heartbeatAgeS: number | null }[];
+  computeFirst?: Fleet };
+
+/** The API component from its liveness probe: degraded only when the probe AND one immediate re-check
+ *  both take over API_SLOW_MS. One slow SELECT 1 followed by a fast one is a momentary stall (a pooled
+ *  connection replaced after a lost reply), not elevated latency: 2026-11-12, -13 and -14 each turned
+ *  the public day yellow on a single such minute. A sustained pool wait (2026-11-10, 42 minutes) is
+ *  slow on both and stays degraded. The sampler still alerts on the first slow probe. */
+export const API_SLOW_MS = 1000;
+export function apiLatencyStatus(firstMs: number, recheckMs: number | null): { status: Level; detail: string } {
+  if (firstMs <= API_SLOW_MS) return { status: 'operational', detail: 'operational' };
+  if (recheckMs !== null && recheckMs <= API_SLOW_MS) return { status: 'operational', detail: 'operational' };
+  return { status: 'degraded', detail: 'elevated latency' };
+}
+
+export type Fleet = { known: number; ready: number; placeable: number };
+
+/** How long the sampler waits before it counts the fleet again when a counted host reads not ready. */
+export const COMPUTE_RECHECK_MS = 15_000;
+
+/** The fleet as a sample should report it. A counted host that reads not ready (state, or a heartbeat
+ *  over 60 s old) is counted again after `recheckMs`, and the second count is the sample: prod
+ *  2026-11-18 18:14:58, the first sample of a fresh control plane (prod deploy-cp swapped colours at
+ *  18:14:37-18:14:57 during a host roll) read node-4 "ready hb 66s", one heartbeat late, and turned the
+ *  public day yellow; the host was serving again within the minute. A host that is really down reads
+ *  not ready again and the sample says so. `first` is the count before the re-check, when one ran. */
+export async function settledFleet(count: () => Promise<Fleet>, recheckMs: number,
+                                   sleep: (ms: number) => Promise<unknown> = (ms) => Bun.sleep(ms)): Promise<{ fleet: Fleet; first?: Fleet }> {
+  const first = await count();
+  if (first.ready >= first.known || recheckMs <= 0) return { fleet: first };
+  await sleep(recheckMs);
+  return { fleet: await count(), first };
+}
+
+export async function computeComponents(diag?: StatusDiag, opts: { recheckMs?: number } = {}): Promise<Component[]> {
   // 1) Control plane + DB. If this query runs, both are up; latency is the
   //    only thing that degrades silently. (If the CP is down the page won't
   //    load at all — which is itself the honest signal.)
   let api: Level = 'operational';
   let apiDetail: string;
   try {
-    const t0 = performance.now();
+    let t0 = performance.now();
     await db.execute(sql`SELECT 1`);
-    apiDetail = 'operational';
-    if (performance.now() - t0 > 1000) { api = 'degraded'; apiDetail = 'elevated latency'; }
+    const firstMs = performance.now() - t0;
+    let recheckMs: number | null = null;
+    if (firstMs > API_SLOW_MS) {
+      t0 = performance.now();
+      await db.execute(sql`SELECT 1`);
+      recheckMs = performance.now() - t0;
+    }
+    if (diag) { diag.apiMs = Math.round(firstMs); if (recheckMs !== null) diag.apiRecheckMs = Math.round(recheckMs); }
+    ({ status: api, detail: apiDetail } = apiLatencyStatus(firstMs, recheckMs));
   } catch { api = 'major_outage'; apiDetail = 'unavailable'; }
 
   // 2) Per-region compute. ready = state ready + fresh heartbeat; placeable =
@@ -75,7 +120,8 @@ export async function computeComponents(): Promise<Component[]> {
   // IO/DataFileRead on a request connection, three request statements queued
   // behind it. The liveness SELECT 1 above stays on the request pool: what it
   // measures is that pool.
-  const f = ((await statusDb().execute(sql`
+  const countFleet = async (): Promise<Fleet> => {
+    const f = ((await statusDb().execute(sql`
     SELECT count(*) FILTER (WHERE ${COUNTED_HOST})                                                    AS known,
            count(*) FILTER (WHERE state = 'ready' AND last_heartbeat > now() - interval '60 seconds')  AS ready,
            count(*) FILTER (WHERE state = 'ready' AND last_heartbeat > now() - interval '60 seconds'
@@ -85,9 +131,21 @@ export async function computeComponents(): Promise<Component[]> {
                               AND ${hostHealthGate()}) AS placeable
       FROM hosts
   `)) as any[])[0];
-  const known = Number(f.known), ready = Number(f.ready), placeable = Number(f.placeable);
+    return { known: Number(f.known), ready: Number(f.ready), placeable: Number(f.placeable) };
+  };
+  const settled = await settledFleet(countFleet, opts.recheckMs ?? 0);
+  if (diag && settled.first) diag.computeFirst = settled.first;
+  const { known, ready, placeable } = settled.fleet;
   const anyPlaceable = placeable > 0;
   const compute = capacityStatus(known, ready, placeable);
+  if (diag && ready < known) {
+    diag.notReady = ((await statusDb().execute(sql`
+      SELECT id, state, EXTRACT(EPOCH FROM now() - last_heartbeat)::int AS age
+        FROM hosts
+       WHERE ${COUNTED_HOST} AND NOT (state = 'ready' AND last_heartbeat > now() - interval '60 seconds')
+       ORDER BY id LIMIT 20
+    `)) as any[]).map((h) => ({ id: String(h.id), state: String(h.state), heartbeatAgeS: h.age == null ? null : Number(h.age) }));
+  }
 
   // 3) Sandbox provisioning — the real "can users spawn" SLI: recent create-op
   //    success rate (with idle→capacity fallback). See provisioningStatus.
@@ -143,6 +201,23 @@ export function provisioningStatus(attempts: number, ok: number, anyPlaceable: b
   if (rate >= 0.80)              return { status: 'degraded',       detail: 'elevated spawn failures' };
   if (rate >= 0.50)              return { status: 'partial_outage', detail: 'spawns frequently failing' };
   return { status: 'major_outage', detail: 'spawns failing' };
+}
+
+/** One line per component that is not operational, with what the public detail leaves out. */
+export function sampleFindings(components: Component[], diag: StatusDiag): { key: string; status: Level; line: string }[] {
+  const out: { key: string; status: Level; line: string }[] = [];
+  for (const c of components) {
+    if (c.status === 'operational') continue;
+    let why = c.detail;
+    if (c.key === 'api' && diag.apiMs !== undefined) {
+      why += ` (SELECT 1 ${diag.apiMs} ms${diag.apiRecheckMs !== undefined ? `, re-check ${diag.apiRecheckMs} ms` : ''})`;
+    }
+    if (c.key === 'compute' && diag.notReady?.length) {
+      why += ` (not ready: ${diag.notReady.map((h) => `${h.id} ${h.state} hb ${h.heartbeatAgeS ?? '?'}s`).join(', ')})`;
+    }
+    out.push({ key: c.key, status: c.status, line: `${c.key} ${c.status}: ${why}` });
+  }
+  return out;
 }
 
 export function overall(components: Component[]): Level {
@@ -227,10 +302,10 @@ const VOLUME_METRICS = [
   { key: 'fork',   name: 'Fork' },
 ] as const;
 
-export type PerfPoint = { t: string; median_s: number };
-export type PerfMetric = { key: string; name: string; median_s: number | null; series: PerfPoint[] };
-export type Performance = { from: string; bucket_hours: number; metrics: PerfMetric[] };
-export type Volumes = Performance & { dedup_ratio: number | null; storage_ratio: number | null; bill_ratio: number | null };
+type PerfPoint = { t: string; median_s: number };
+type PerfMetric = { key: string; name: string; median_s: number | null; series: PerfPoint[] };
+type Performance = { from: string; bucket_hours: number; metrics: PerfMetric[] };
+type Volumes = Performance & { dedup_ratio: number | null };
 
 const r2 = (n: number) => Math.round(n * 100) / 100;
 
@@ -323,13 +398,6 @@ export function performanceSql(firstBucket: number) {
 // that is the bill (compressed, history included) and stays as it is. A
 // figure older than two weeks (an org no longer swept) is left out. No bytes
 // shown, only the ratio, for the same inventory reason as above.
-// Storage ratio: the file bytes of every live head, forks at full size, ÷ the
-// bytes those heads are stored in, each chunk's share of its compressed frame,
-// so compression counts. Only orgs whose figure carries stored bytes (a sweep
-// since it was added) are in it.
-// Bill ratio: the file bytes of every live volume ÷ everything the org is
-// billed for (history, maps, index pages and whole blocks included), from the
-// sweep's census. Only orgs with a census are in it.
 export async function queryVolumes(nowMs = Date.now()): Promise<Volumes> {
   const firstBucket = Math.floor(nowMs / 1000 / PERF_BUCKET_S) - (PERF_BUCKETS - 1);
   const rows = (await statusDb().execute(sql`
@@ -342,15 +410,11 @@ export async function queryVolumes(nowMs = Date.now()): Promise<Volumes> {
      GROUP BY GROUPING SETS ((metric, bucket), (metric))
   `)) as any[];
   const [d] = (await statusDb().execute(sql`
-    SELECT sum((value->'own'->>'logical')::float8) / nullif(sum((value->'own'->>'raw')::float8), 0) AS ratio,
-           sum((value->'all'->>'logical')::float8) FILTER (WHERE value->'all'->>'stored' IS NOT NULL)
-             / nullif(sum((value->'all'->>'stored')::float8), 0) AS storage_ratio,
-           sum((value->'census'->>'logical')::float8) FILTER (WHERE (value->'census'->>'billed')::float8 > 0)
-             / nullif(sum((value->'census'->>'billed')::float8), 0) AS bill_ratio
+    SELECT sum((value->'own'->>'logical')::float8) / nullif(sum((value->'own'->>'raw')::float8), 0) AS ratio
       FROM region_state
      WHERE key LIKE 'vol.gc.dedup.org.%' AND updated_at > now() - interval '14 days'
   `)) as any[];
-  return { ...buildPerformance(rows, firstBucket, VOLUME_METRICS), dedup_ratio: d?.ratio == null ? null : r2(Number(d.ratio)), storage_ratio: d?.storage_ratio == null ? null : r2(Number(d.storage_ratio)), bill_ratio: d?.bill_ratio == null ? null : r2(Number(d.bill_ratio)) };
+  return { ...buildPerformance(rows, firstBucket, VOLUME_METRICS), dedup_ratio: d?.ratio == null ? null : r2(Number(d.ratio)) };
 }
 
 // Stale-while-revalidate, single-flight. A failing or slow query can never take
@@ -372,7 +436,15 @@ const PERF_CACHE_MS = 10 * 60_000;
 // /status.json served `performance: null` until that read landed. The deploy's
 // smoke failed on it with both control planes already live, which stopped the
 // host roll. A section older than this is not served.
-export const STATUS_SNAPSHOT_MAX_AGE_MS = 60 * 60_000;
+//
+// 12 hours, not one: the old colour refreshes a section only when someone opens
+// /status.json, so on a quiet night the last good result ages without anyone
+// asking. Prod 2026-11-12 01:59: the snapshot was from 23:36 (2.5 h, past the old
+// 60-minute limit), the new colour's first performance read hit the 30 s
+// statement_timeout again, and the deploy's smoke failed on `performance: null`
+// with prod live; the next read landed 11 minutes later. The section is a 7-day
+// chart in 3-hour buckets: hours of age cost its newest bucket, not its truth.
+export const STATUS_SNAPSHOT_MAX_AGE_MS = 12 * 60 * 60_000;
 
 /** Where a section's last good result is kept: $STATE_DIRECTORY/status-<name>.json, else nowhere. */
 export function statusSnapshotPath(name: string, env: Record<string, string | undefined> = process.env): string | null {
@@ -464,6 +536,37 @@ export function statusWarm(): boolean {
   return warm;
 }
 
+/** A component's day bars as of `today` (YYYY-MM-DD, UTC). The 90 days come from
+ *  a cache of up to 10 min (seeded from a snapshot across restarts), and a day's
+ *  bar is built from the samples stored by then. So past midnight the bars can
+ *  end on yesterday, and until the new day's first sample is in the table and the
+ *  cache reloads, today reads `no_data`: prod 2026-11-18 00:01 served every
+ *  component's today bar grey ("no data") through a night with every sample
+ *  operational. Days the cache does not have yet roll in at the end (the oldest
+ *  roll off); today with no stored sample takes the sampler's live reading of the
+ *  component, the sample that is about to be stored, weighted as getUptime
+ *  weights one. Past days are never touched. */
+export function barsAsOf(days: any[], today: string, live: Level): any[] {
+  if (!days.length) return days;
+  let out = days;
+  const last: string = out[out.length - 1].date;
+  if (last < today) {
+    const add: any[] = [];
+    for (let t = Date.parse(`${last}T00:00:00Z`) + 86_400_000; ; t += 86_400_000) {
+      const date = new Date(t).toISOString().slice(0, 10);
+      if (date > today) break;
+      add.push({ date, status: 'no_data', downtime_min: 0, uptime_pct: null });
+    }
+    out = [...out, ...add].slice(-days.length);
+  }
+  const i = out.length - 1;
+  if (out[i].date === today && out[i].status === 'no_data') {
+    const bad = live === 'major_outage' ? 1 : live === 'partial_outage' ? 0.3 : 0;
+    out = [...out.slice(0, i), { date: today, status: live, downtime_min: 0, uptime_pct: +(100 * (1 - bad)).toFixed(2) }];
+  }
+  return out;
+}
+
 // Full payload (live components + per-component 90-day uptime), cached 15s so a
 // traffic spike during an incident can't hammer the DB.
 let cache: { at: number; data: any } | null = null;
@@ -473,7 +576,11 @@ export async function getStatus(): Promise<any> {
   const components = sampled && Date.now() - sampled.at <= SAMPLED_MAX_AGE_MS
     ? sampled.components : await computeComponents();
   const [uptimes, performance, volumes] = await Promise.all([getUptimes(), getPerformance(), getVolumes()]);
-  const withUptime = components.map((c) => ({ ...c, ...(uptimes?.[c.key] ?? { uptime_pct: null, days: [] }) }));
+  const today = new Date().toISOString().slice(0, 10);
+  const withUptime = components.map((c) => {
+    const u = uptimes?.[c.key] ?? { uptime_pct: null, days: [] };
+    return { ...c, ...u, days: barsAsOf(u.days, today, c.status) };
+  });
   const data = {
     updated_at: new Date().toISOString(), overall: overall(components), components: withUptime,
     performance, volumes,
@@ -543,12 +650,10 @@ function renderPerformance(p: Performance | null | undefined, title = 'Performan
       ${perfGraph(m, p.from, p.bucket_hours)}</div>`).join('')}${extra}</div>`;
 }
 
-const STORAGE_TITLE = 'File bytes of every live volume head, forks at full size, ÷ the bytes those heads are stored in. Deduplication and compression counted; version history left out.';
-const BILL_TITLE = 'File bytes of every live volume ÷ everything the volumes are billed for: version history, metadata and whole blocks included.';
-const ratioCard = (name: string, title: string, r: number | null) => `<div class=c>
-      <div class=h><span class=n title="${title}">${name}</span><span class=u title="${title}"><b>${fmtRatio(r)}</b><small> files ÷ stored</small></span></div></div>`;
+const DEDUP_TITLE = 'File bytes at the head of every live data volume ÷ the raw bytes those heads reference, each distinct chunk once. Forks, compression and version history left out.';
 const renderVolumes = (v: Volumes | null | undefined): string => renderPerformance(v, 'Volumes · last 7 days', v
-  ? ratioCard('Storage ratio', STORAGE_TITLE, v.storage_ratio) + ratioCard('Bill ratio', BILL_TITLE, v.bill_ratio).replace('files ÷ stored', 'files ÷ billed')
+  ? `<div class=c>
+      <div class=h><span class=n title="${DEDUP_TITLE}">Dedupe</span><span class=u title="${DEDUP_TITLE}"><b>${fmtRatio(v.dedup_ratio)}</b><small> files ÷ unique</small></span></div></div>`
   : '');
 
 export function renderStatusHtml(data: any): string {
@@ -610,8 +715,22 @@ export function startStatusSampler(): void {
   (async () => {
     while (true) {
       try {
-        const comps = await computeComponents();
+        const diag: StatusDiag = {};
+        const comps = await computeComponents(diag, { recheckMs: COMPUTE_RECHECK_MS });
         noteSampledComponents(comps);
+        // A non-green sample turns the public day yellow or worse; it must reach Better Stack at once,
+        // with what caused it (the public detail cannot say which host or how slow). Degraded is a
+        // warning, an outage pages.
+        for (const f of sampleFindings(comps, diag)) {
+          capabilityLost(`status.${f.key}`, `public status sample ${f.line}`, { component: f.key, status: f.status }, f.status === 'degraded' ? 'warning' : 'error');
+        }
+        if (diag.apiMs !== undefined && diag.apiMs > API_SLOW_MS && diag.apiRecheckMs !== undefined && diag.apiRecheckMs <= API_SLOW_MS) {
+          console.warn(`[status] api probe stalled once: SELECT 1 ${diag.apiMs} ms, re-check ${diag.apiRecheckMs} ms (sample stays operational)`);
+        }
+        const cf = diag.computeFirst;
+        if (cf && comps.find((c) => c.key === 'compute')?.status === 'operational') {
+          console.warn(`[status] compute stale once: ${cf.known - cf.ready} of ${cf.known} host(s) not ready, ready on the re-check ${COMPUTE_RECHECK_MS / 1000}s later (sample stays operational)`);
+        }
         const at = new Date().toISOString();
         const values = comps.map((c) => sql`(${c.key}, ${c.status}, ${at}::timestamptz)`);
         await db.execute(sql`INSERT INTO status_samples (component, status, ts) VALUES ${sql.join(values, sql`, `)} ON CONFLICT DO NOTHING`);

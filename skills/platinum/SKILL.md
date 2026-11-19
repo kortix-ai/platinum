@@ -12,6 +12,14 @@ Use this skill when the user wants to spin up an isolated Linux environment to:
 - host a small HTTP service with a shareable URL
 - build a custom Docker-based template
 
+## HTTP identification
+
+Automated clients MUST include an operator contact email in `User-Agent`.
+Send the operator contact email on every automated request.
+Never include credentials, tokens, or private account data in the header.
+Platinum retains complete raw User-Agent values for operational observability.
+Read <https://www.platinum.dev/automation.md> for the policy.
+
 ## Authentication
 
 For autonomous setup, read <https://www.platinum.dev/auth.md>. Discover OAuth
@@ -53,7 +61,7 @@ const { stdout } = await sbx.exec(["uname", "-a"]);
 // 3. Run code.
 await sbx.runCode("print(2+2)", { lang: "python" });
 
-// 4. Files — read/write anywhere in the guest FS over vsock (≤ 16 MiB per write).
+// 4. Files — read/write anywhere in the guest FS over vsock (≤ 128 MiB - 4 KiB per write).
 await sbx.files.write("/root/inputs/data.json", JSON.stringify({ hello: "world" }));
 await sbx.exec(["python", "train.py", "--in", "/root/inputs/data.json",
                                       "--out", "/root/outputs/"]);

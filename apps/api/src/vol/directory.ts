@@ -74,16 +74,40 @@ export async function unpublishVolume(volumeId: string, at = new Date()): Promis
 
 const BATCH = 500;
 
+/** How often a pass checks every volume instead of the ones that changed. */
+const DIRECTORY_FULL_MS = 86_400_000;
+/** How far a pass reads back before the last one began: a change whose transaction was still open then. */
+const DIRECTORY_OVERLAP_MS = 10 * 60_000;
+
+let lastPass: { fullAt: number; startedAt: number } | null = null;
+
+/**
+ * One timer's pass: the volumes changed since the last pass, and all of them
+ * on a control plane's first pass and once a day (a volume removed without
+ * passing through deleted_at, or a change no timestamp shows). A failed pass
+ * leaves the mark, so the next one reads the same changes again.
+ */
+export async function directoryPass(now = Date.now()): Promise<{ upserted: number; tombstoned: number }> {
+  const since = lastPass && now - lastPass.fullAt < DIRECTORY_FULL_MS ? new Date(lastPass.startedAt - DIRECTORY_OVERLAP_MS) : undefined;
+  const r = await reconcileVolumeDirectory(since);
+  lastPass = { fullAt: since ? lastPass!.fullAt : now, startedAt: now };
+  return r;
+}
+
+/** Tests only: the next pass is a control plane's first. */
+export function resetDirectoryPassForTests(): void { lastPass = null; }
+
 /**
  * Make the directory agree with this region's volumes: every live listed
  * volume has a current entry, and every entry this region owns whose volume
  * is gone is tombstoned. The first run is the backfill. Runs under the region
- * leader (vol/gc.ts startVolumeLoops).
+ * leader (vol/gc.ts startVolumeLoops). `since` limits it to volumes changed
+ * or deleted from then on.
  */
-export async function reconcileVolumeDirectory(): Promise<{ upserted: number; tombstoned: number }> {
+export async function reconcileVolumeDirectory(since?: Date): Promise<{ upserted: number; tombstoned: number }> {
   const live = await db.select().from(volumes)
-    .where(and(eq(volumes.driver, 'vold'), isNull(volumes.deletedAt), eq(volumes.temporary, false)));
-  const liveIds = new Set(live.map((v) => v.id));
+    .where(and(eq(volumes.driver, 'vold'), isNull(volumes.deletedAt), eq(volumes.temporary, false),
+      since ? sql`COALESCE(${volumes.updatedAt}, ${volumes.createdAt}) >= ${since.toISOString()}::timestamptz` : undefined));
 
   // Upsert only what differs, so a quiet region writes nothing.
   const current = new Map<string, DirectoryRow>();
@@ -109,16 +133,26 @@ export async function reconcileVolumeDirectory(): Promise<{ upserted: number; to
 
   // Tombstone this region's entries whose volume is no longer live here. A
   // single-region deployment owns every entry.
-  const mine = landingRegionFor(null, PT_REGION);
-  const owned = await dbGlobal.select({ volumeId: volumeDirectory.volumeId }).from(volumeDirectory)
-    .where(and(isNull(volumeDirectory.deletedAt), mine ? eq(volumeDirectory.region, mine) : undefined));
-  const gone = owned.map((r) => r.volumeId).filter((id) => !liveIds.has(id));
+  const gone = since ? await deletedSince(since) : await ownedWithoutVolume(new Set(live.map((v) => v.id)));
   const now = new Date();
   for (let i = 0; i < gone.length; i += BATCH) {
     await dbGlobal.update(volumeDirectory).set({ deletedAt: now, updatedAt: now })
       .where(and(inArray(volumeDirectory.volumeId, gone.slice(i, i + BATCH)), isNull(volumeDirectory.deletedAt)));
   }
   return { upserted: stale.length, tombstoned: gone.length };
+}
+
+async function deletedSince(since: Date): Promise<string[]> {
+  const rows = await db.select({ id: volumes.id }).from(volumes)
+    .where(and(eq(volumes.driver, 'vold'), sql`${volumes.deletedAt} >= ${since.toISOString()}::timestamptz`));
+  return rows.map((r) => r.id);
+}
+
+async function ownedWithoutVolume(liveIds: Set<string>): Promise<string[]> {
+  const mine = landingRegionFor(null, PT_REGION);
+  const owned = await dbGlobal.select({ volumeId: volumeDirectory.volumeId }).from(volumeDirectory)
+    .where(and(isNull(volumeDirectory.deletedAt), mine ? eq(volumeDirectory.region, mine) : undefined));
+  return owned.map((r) => r.volumeId).filter((id) => !liveIds.has(id));
 }
 
 /** False on a single-region deployment, where no volume can live anywhere else. */

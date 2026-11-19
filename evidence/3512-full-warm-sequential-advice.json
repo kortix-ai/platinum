@@ -1,0 +1,104 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "full-warm-sequential-advice",
+  "pr": 3512,
+  "commit": "1d8b087669630d161d638abb19b090d30a881cf5",
+  "claim": "Private full-memory warm sequential advice reduced whole remote restore546.9 to521.7ms in three official runs per side; local resume and zero-failure holds pass. No production result is claimed.",
+  "metrics": [
+    {
+      "name": "restore_ms",
+      "unit": "ms",
+      "before": 546.9,
+      "after": 521.7,
+      "n_before": 3,
+      "n_after": 3,
+      "where": "bench",
+      "source": "climb x1: base877ea28f8023 values546.9,553.9,545.3; candidate runs20261116T165758-1d8b08766963-5976,20261116T170541-1d8b08766963-10902,20261116T171454-1d8b08766963-16864 values518.5,521.7,535.7. Gate judges full population."
+    },
+    {
+      "name": "resume_ms",
+      "unit": "ms",
+      "before": 158,
+      "after": 158,
+      "n_before": 3,
+      "n_after": 3,
+      "where": "bench",
+      "source": "Same official x1 population. Restore and resume failures zero in every run; this is a hold, not a local-resume gain."
+    },
+    {
+      "name": "create_phase_host_excl_materialize_ms",
+      "unit": "ms",
+      "before": 429,
+      "after": 432,
+      "n_before": 24,
+      "n_after": 24,
+      "where": "bench",
+      "source": "Hold runs20261116T174210-877ea28f8023-12274 and20261116T173222-1d8b08766963-19887. Create fails0; host435 to436ms. Not a gain."
+    },
+    {
+      "name": "resume_cold_load_ms",
+      "unit": "ms",
+      "before": 190,
+      "after": 172,
+      "n_before": 6,
+      "n_after": 6,
+      "where": "bench",
+      "source": "Same hold runs174210 and173222, failures0. One pair proves correctness/hold only, not an established cold-load latency improvement."
+    }
+  ],
+  "tests": [
+    {
+      "id": "hosts/host-agent/cmd/host-agent/snapshot_warm_sequential_linux_test.go::TestFullWarmSequentialAdviceRetainsResidencyOnFailure",
+      "kind": "unit",
+      "command": ". /workspace/bin/env.sh && cd hosts/host-agent && go test ./cmd/host-agent -run ^TestFullWarm -count=1",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "On shipping tree, disabling only advice dispatch while retaining tests fails all six sparse/dense supported/EINVAL/ENOSYS cases: calls=0 read=2097152. Restoring exact implementation passes with actual mincore residency."
+    },
+    {
+      "id": "host full guard and warming race tests",
+      "kind": "unit",
+      "command": ". /workspace/bin/env.sh && cd hosts/host-agent && go vet ./... && go test ./... && go test -race ./cmd/host-agent -run \"TestFullWarm|TestWarmExtent|TestWarmOneSnapshot\" -count=1",
+      "result": "pass",
+      "fails_without_change": false
+    },
+    {
+      "id": "verify/giga/checks_memory_cache_source.py::integrity.memory_cache_source_generations",
+      "kind": "giga",
+      "command": "bench giga-status integrity.memory_cache_source_generations aad5b82dbe21",
+      "result": "pass",
+      "fails_without_change": false
+    }
+  ],
+  "eval": [
+    {
+      "kind": "bench",
+      "commit": "1d8b087669630d161d638abb19b090d30a881cf5",
+      "result": "pass",
+      "detail": "Official extension x1 KEPT whole restore546.9 to521.7ms (4.6%); resume158 to158ms; restore/resume fails0. Separate CREATE and cold-load holds zero failures. Full warm remains synchronous, extent order and exact byte ranges unchanged.",
+      "source": "climb result2026-11-16T17:24:36Z; bench results165758/170541/171454; holds173222/174210."
+    },
+    {
+      "kind": "giga",
+      "commit": "aad5b82dbe21",
+      "result": "pass",
+      "detail": "PASS integrity.memory_cache_source_generations23.3s source_generation_resume_verified1043ms. Dev runs main code: proves test, not candidate effect.",
+      "source": "giga run20261116T175903-73bd06"
+    },
+    {
+      "kind": "ci",
+      "commit": "aad5b82dbe21",
+      "result": "pass",
+      "detail": "Shipping branch merges measured commit as ancestor. Host full tests/vet, focused race, and dispatch-disable discrimination pass on shipping tree.",
+      "source": "Local shipping guard2026-11-16; measured SHA ancestry verified."
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "Production restore latency and storage-specific benefit",
+      "why": "No production access; advice is best-effort and per private descriptor, so kernel/filesystem dependent. Remote restore is a small fraction of starts."
+    }
+  ],
+  "rollback": "Revert the sequential-advice merge/change. No flags, disk formats or remote identities changed. Existing sendfile/ReadAt behavior remains on unsupported advice.",
+  "links": []
+}

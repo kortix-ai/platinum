@@ -66,10 +66,16 @@ export function selfHostedApiOrigin(): string | undefined {
   return u.origin;
 }
 
-/**
- * The configured public origins Better Auth should trust, minus any already in
- * `existing`. Only ever ADDS: the hosted entries are never removed.
- */
+/** The origins every control plane trusts: local dev servers and PT_AUTH_TRUSTED_ORIGINS. */
+export function baseTrustedOrigins(env: NodeJS.ProcessEnv = process.env): string[] {
+  return [
+    'http://localhost:3000',
+    'http://localhost:5173',
+    ...(env.PT_AUTH_TRUSTED_ORIGINS?.split(',').map((s) => s.trim()).filter(Boolean) ?? []),
+  ];
+}
+
+/** The configured public origins Better Auth should trust, minus any already in `existing`. */
 export function configuredTrustedOrigins(existing: readonly string[]): string[] {
   const out: string[] = [];
   for (const raw of [configuredPublicAppOrigin(), configuredPublicApiUrl()]) {

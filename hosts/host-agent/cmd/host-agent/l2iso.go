@@ -639,7 +639,10 @@ func ensureAntispoof() {
 
 	mode := l2Mode()
 	doc := listTable("bridge", l2iso.BridgeTable)
-	if antispoofInstalled && doc.RuleCount(l2iso.AntispoofChain) == len(l2iso.AntispoofRules(mode)) {
+	// Verified by content, not by rule count: a count passed a chain an older
+	// agent armed without the EtherType allowlist (l2iso.AntispoofRules), so
+	// an upgraded host would have kept letting VLAN-tagged frames past.
+	if antispoofInstalled && l2iso.VerifyAntispoof(doc, mode) == nil {
 		return // steady state: no transaction
 	}
 	if out, err := runNftScript(l2iso.AntispoofScript(mode)); err != nil {
@@ -647,8 +650,8 @@ func ensureAntispoof() {
 		antispoofInstalled = false
 		return
 	}
-	if n := listTable("bridge", l2iso.BridgeTable).RuleCount(l2iso.AntispoofChain); n != len(l2iso.AntispoofRules(mode)) {
-		log.Printf("[host-agent] WARN l2iso: anti-spoof read-back shows %d rules, expected %d", n, len(l2iso.AntispoofRules(mode)))
+	if err := l2iso.VerifyAntispoof(listTable("bridge", l2iso.BridgeTable), mode); err != nil {
+		log.Printf("[host-agent] WARN l2iso: anti-spoof read-back: %v", err)
 		antispoofInstalled = false
 		return
 	}
@@ -800,8 +803,9 @@ func peerGroupsEqual(a, b []peerGroupWire) bool {
 // the box, cell or not. That blast radius is the reason for a ceiling here
 // rather than trust in the sender.
 //
-// 8192 is ~4.5x the CP's worst case (32 groups x 112 = 3,584), so a legitimate
-// widening of the CP's policy does not trip it, while the pathological case
+// 8192 is 2x the CP's own element budget (peerGroups.ts
+// PEER_GROUP_ELEMENT_BUDGET = 4096, costed with the same 2·n·(n−1)), so a
+// stale or mis-resolved beat does not trip it, while the pathological case
 // stays bounded.
 //
 // Truncation drops WHOLE GROUPS, never part of one: half a group is an

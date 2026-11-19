@@ -16,33 +16,31 @@
 //
 // Both halves are fixed by scoping the live set to the CP's own datacenters.
 // These tests assert the scoping is REAL (it filters) and INERT today (a
-// single-region fleet is byte-identical to before).
+// single-region fleet is byte-identical to before). The template cases run the
+// sweep's own query (liveTemplates), not a copy of its SQL.
 
 import { expect, beforeAll, afterAll, describe } from 'bun:test';
 import type postgres from 'postgres';
 import { dbTest, intPg, DB_READY } from './test/integration';
 import { makeOrg, makeHost, makeTemplate, makeSandbox, cleanupOrg } from './test/factories';
+import { liveTemplates } from './casGC';
 
 let pg: ReturnType<typeof postgres> | null = null;
 let ORG = '', HOST = '';
 const tplIds: string[] = [];
 const sbxIds: string[] = [];
 
-/** The predicate casGC.ts applies, in both of its query sites. */
-async function liveTemplateKeys(dcs: string[] | null): Promise<string[]> {
-  const rows = await pg!`
-    SELECT manifest_s3_key AS key FROM templates
-     WHERE manifest_s3_key IS NOT NULL AND state IN ('ready','building')
-       AND name NOT LIKE '%__deleted%'
-       AND (${dcs === null} OR region IS NULL OR region = ''
-            OR region = ANY(${dcs ?? []}::text[]))`;
+/** The sweep's own template query (casGC.ts liveTemplates), run against this database. */
+async function liveTemplateKeys(dcs: string[] | null, bucket: string | null = 'bkt-eu'): Promise<string[]> {
+  const rows = await liveTemplates(pg!, dcs, bucket);
   return rows.map((r: any) => r.key);
 }
 
-async function template(region: string | null, key: string): Promise<string> {
+async function template(region: string | null, key: string, name?: string): Promise<string> {
   const id = await makeTemplate(pg!);
   tplIds.push(id);
-  await pg!`UPDATE templates SET manifest_s3_key = ${key}, state = 'ready', region = ${region}
+  await pg!`UPDATE templates SET manifest_s3_key = ${key}, state = 'ready', region = ${region},
+                                 name = COALESCE(${name ?? null}::text, name)
              WHERE id = ${id}`;
   return id;
 }
@@ -117,6 +115,30 @@ describe('the live set is scoped to the sweeping CP', () => {
     expect(scoped).toContain(nullKey);
     expect(scoped).toContain(emptyKey);
     expect(await liveTemplateKeys(null)).toContain(nullKey);
+  });
+});
+
+describe('a soft-deleted template is left out by its name, literally', () => {
+  dbTest('THE WILDCARD BUG: a ready template whose name merely contains "deleted" stays live', async () => {
+    // `NOT LIKE '%__deleted%'` read `_` as "any character", so `app-deleted-x`
+    // (two characters, then "deleted") dropped out of the live set and the
+    // sweep took its chunks.
+    const k = `prod/templates/wild_${Date.now()}/manifest.json`;
+    await template('nl-ams', k, `app-deleted-x-${Date.now()}`);
+    expect(await liveTemplateKeys(['eu-west', 'fr-par', 'nl-ams'])).toContain(k);
+    expect(await liveTemplateKeys(null)).toContain(k);
+  });
+
+  dbTest('a template renamed the way delete renames it is out, even if its state reads ready', async () => {
+    // api/templates.ts: `${name}__deleted_${id.slice(4, 12)}`. The state is
+    // set too, but a host report can flip a mangled row back to `ready`
+    // (api/hosts.ts), which is what the name check is for.
+    const k = `prod/templates/gone_${Date.now()}/manifest.json`;
+    const id = await template('nl-ams', k);
+    const name = `my-tpl-${Date.now()}`;
+    await pg!`UPDATE templates SET name = ${`${name}__deleted_${id.slice(4, 12)}`} WHERE id = ${id}`;
+    expect(await liveTemplateKeys(['eu-west', 'fr-par', 'nl-ams'])).not.toContain(k);
+    expect(await liveTemplateKeys(null)).not.toContain(k);
   });
 });
 

@@ -21,7 +21,7 @@ import type { Message } from '@bufbuild/protobuf'
 /**
  * Describes the file filesystem/filesystem.proto.
  */
-export const file_filesystem_filesystem: GenFile =
+const file_filesystem_filesystem: GenFile =
   /*@__PURE__*/
   fileDesc(
     'ChtmaWxlc3lzdGVtL2ZpbGVzeXN0ZW0ucHJvdG8SCmZpbGVzeXN0ZW0iMgoLTW92ZVJlcXVlc3QSDgoGc291cmNlGAEgASgJEhMKC2Rlc3RpbmF0aW9uGAIgASgJIjQKDE1vdmVSZXNwb25zZRIkCgVlbnRyeRgBIAEoCzIVLmZpbGVzeXN0ZW0uRW50cnlJbmZvIh4KDk1ha2VEaXJSZXF1ZXN0EgwKBHBhdGgYASABKAkiNwoPTWFrZURpclJlc3BvbnNlEiQKBWVudHJ5GAEgASgLMhUuZmlsZXN5c3RlbS5FbnRyeUluZm8iHQoNUmVtb3ZlUmVxdWVzdBIMCgRwYXRoGAEgASgJIhAKDlJlbW92ZVJlc3BvbnNlIhsKC1N0YXRSZXF1ZXN0EgwKBHBhdGgYASABKAkiNAoMU3RhdFJlc3BvbnNlEiQKBWVudHJ5GAEgASgLMhUuZmlsZXN5c3RlbS5FbnRyeUluZm8i5QIKCUVudHJ5SW5mbxIMCgRuYW1lGAEgASgJEiIKBHR5cGUYAiABKA4yFC5maWxlc3lzdGVtLkZpbGVUeXBlEgwKBHBhdGgYAyABKAkSDAoEc2l6ZRgEIAEoAxIMCgRtb2RlGAUgASgNEhMKC3Blcm1pc3Npb25zGAYgASgJEg0KBW93bmVyGAcgASgJEg0KBWdyb3VwGAggASgJEjEKDW1vZGlmaWVkX3RpbWUYCSABKAsyGi5nb29nbGUucHJvdG9idWYuVGltZXN0YW1wEhsKDnN5bWxpbmtfdGFyZ2V0GAogASgJSACIAQESNQoIbWV0YWRhdGEYCyADKAsyIy5maWxlc3lzdGVtLkVudHJ5SW5mby5NZXRhZGF0YUVudHJ5Gi8KDU1ldGFkYXRhRW50cnkSCwoDa2V5GAEgASgJEg0KBXZhbHVlGAIgASgJOgI4AUIRCg9fc3ltbGlua190YXJnZXQiLQoOTGlzdERpclJlcXVlc3QSDAoEcGF0aBgBIAEoCRINCgVkZXB0aBgCIAEoDSI5Cg9MaXN0RGlyUmVzcG9uc2USJgoHZW50cmllcxgBIAMoCzIVLmZpbGVzeXN0ZW0uRW50cnlJbmZvImcKD1dhdGNoRGlyUmVxdWVzdBIMCgRwYXRoGAEgASgJEhEKCXJlY3Vyc2l2ZRgCIAEoCBIVCg1pbmNsdWRlX2VudHJ5GAMgASgIEhwKFGFsbG93X25ldHdvcmtfbW91bnRzGAQgASgIInkKD0ZpbGVzeXN0ZW1FdmVudBIMCgRuYW1lGAEgASgJEiMKBHR5cGUYAiABKA4yFS5maWxlc3lzdGVtLkV2ZW50VHlwZRIpCgVlbnRyeRgDIAEoCzIVLmZpbGVzeXN0ZW0uRW50cnlJbmZvSACIAQFCCAoGX2VudHJ5IuABChBXYXRjaERpclJlc3BvbnNlEjgKBXN0YXJ0GAEgASgLMicuZmlsZXN5c3RlbS5XYXRjaERpclJlc3BvbnNlLlN0YXJ0RXZlbnRIABIxCgpmaWxlc3lzdGVtGAIgASgLMhsuZmlsZXN5c3RlbS5GaWxlc3lzdGVtRXZlbnRIABI7CglrZWVwYWxpdmUYAyABKAsyJi5maWxlc3lzdGVtLldhdGNoRGlyUmVzcG9uc2UuS2VlcEFsaXZlSAAaDAoKU3RhcnRFdmVudBoLCglLZWVwQWxpdmVCBwoFZXZlbnQibAoUQ3JlYXRlV2F0Y2hlclJlcXVlc3QSDAoEcGF0aBgBIAEoCRIRCglyZWN1cnNpdmUYAiABKAgSFQoNaW5jbHVkZV9lbnRyeRgDIAEoCBIcChRhbGxvd19uZXR3b3JrX21vdW50cxgEIAEoCCIrChVDcmVhdGVXYXRjaGVyUmVzcG9uc2USEgoKd2F0Y2hlcl9pZBgBIAEoCSItChdHZXRXYXRjaGVyRXZlbnRzUmVxdWVzdBISCgp3YXRjaGVyX2lkGAEgASgJIkcKGEdldFdhdGNoZXJFdmVudHNSZXNwb25zZRIrCgZldmVudHMYASADKAsyGy5maWxlc3lzdGVtLkZpbGVzeXN0ZW1FdmVudCIqChRSZW1vdmVXYXRjaGVyUmVxdWVzdBISCgp3YXRjaGVyX2lkGAEgASgJIhcKFVJlbW92ZVdhdGNoZXJSZXNwb25zZSpSCghGaWxlVHlwZRIZChVGSUxFX1RZUEVfVU5TUEVDSUZJRUQQABISCg5GSUxFX1RZUEVfRklMRRABEhcKE0ZJTEVfVFlQRV9ESVJFQ1RPUlkQAiqYAQoJRXZlbnRUeXBlEhoKFkVWRU5UX1RZUEVfVU5TUEVDSUZJRUQQABIVChFFVkVOVF9UWVBFX0NSRUFURRABEhQKEEVWRU5UX1RZUEVfV1JJVEUQAhIVChFFVkVOVF9UWVBFX1JFTU9WRRADEhUKEUVWRU5UX1RZUEVfUkVOQU1FEAQSFAoQRVZFTlRfVFlQRV9DSE1PRBAFMp8FCgpGaWxlc3lzdGVtEjkKBFN0YXQSFy5maWxlc3lzdGVtLlN0YXRSZXF1ZXN0GhguZmlsZXN5c3RlbS5TdGF0UmVzcG9uc2USQgoHTWFrZURpchIaLmZpbGVzeXN0ZW0uTWFrZURpclJlcXVlc3QaGy5maWxlc3lzdGVtLk1ha2VEaXJSZXNwb25zZRI5CgRNb3ZlEhcuZmlsZXN5c3RlbS5Nb3ZlUmVxdWVzdBoYLmZpbGVzeXN0ZW0uTW92ZVJlc3BvbnNlEkIKB0xpc3REaXISGi5maWxlc3lzdGVtLkxpc3REaXJSZXF1ZXN0GhsuZmlsZXN5c3RlbS5MaXN0RGlyUmVzcG9uc2USPwoGUmVtb3ZlEhkuZmlsZXN5c3RlbS5SZW1vdmVSZXF1ZXN0GhouZmlsZXN5c3RlbS5SZW1vdmVSZXNwb25zZRJHCghXYXRjaERpchIbLmZpbGVzeXN0ZW0uV2F0Y2hEaXJSZXF1ZXN0GhwuZmlsZXN5c3RlbS5XYXRjaERpclJlc3BvbnNlMAESVAoNQ3JlYXRlV2F0Y2hlchIgLmZpbGVzeXN0ZW0uQ3JlYXRlV2F0Y2hlclJlcXVlc3QaIS5maWxlc3lzdGVtLkNyZWF0ZVdhdGNoZXJSZXNwb25zZRJdChBHZXRXYXRjaGVyRXZlbnRzEiMuZmlsZXN5c3RlbS5HZXRXYXRjaGVyRXZlbnRzUmVxdWVzdBokLmZpbGVzeXN0ZW0uR2V0V2F0Y2hlckV2ZW50c1Jlc3BvbnNlElQKDVJlbW92ZVdhdGNoZXISIC5maWxlc3lzdGVtLlJlbW92ZVdhdGNoZXJSZXF1ZXN0GiEuZmlsZXN5c3RlbS5SZW1vdmVXYXRjaGVyUmVzcG9uc2VCaQoOY29tLmZpbGVzeXN0ZW1CD0ZpbGVzeXN0ZW1Qcm90b1ABogIDRlhYqgIKRmlsZXN5c3RlbcoCCkZpbGVzeXN0ZW3iAhZGaWxlc3lzdGVtXEdQQk1ldGFkYXRh6gIKRmlsZXN5c3RlbWIGcHJvdG8z',
@@ -31,7 +31,7 @@ export const file_filesystem_filesystem: GenFile =
 /**
  * @generated from message filesystem.MoveRequest
  */
-export type MoveRequest = Message<'filesystem.MoveRequest'> & {
+type MoveRequest = Message<'filesystem.MoveRequest'> & {
   /**
    * @generated from field: string source = 1;
    */
@@ -54,7 +54,7 @@ export const MoveRequestSchema: GenMessage<MoveRequest> =
 /**
  * @generated from message filesystem.MoveResponse
  */
-export type MoveResponse = Message<'filesystem.MoveResponse'> & {
+type MoveResponse = Message<'filesystem.MoveResponse'> & {
   /**
    * @generated from field: filesystem.EntryInfo entry = 1;
    */
@@ -72,7 +72,7 @@ export const MoveResponseSchema: GenMessage<MoveResponse> =
 /**
  * @generated from message filesystem.MakeDirRequest
  */
-export type MakeDirRequest = Message<'filesystem.MakeDirRequest'> & {
+type MakeDirRequest = Message<'filesystem.MakeDirRequest'> & {
   /**
    * @generated from field: string path = 1;
    */
@@ -90,7 +90,7 @@ export const MakeDirRequestSchema: GenMessage<MakeDirRequest> =
 /**
  * @generated from message filesystem.MakeDirResponse
  */
-export type MakeDirResponse = Message<'filesystem.MakeDirResponse'> & {
+type MakeDirResponse = Message<'filesystem.MakeDirResponse'> & {
   /**
    * @generated from field: filesystem.EntryInfo entry = 1;
    */
@@ -108,7 +108,7 @@ export const MakeDirResponseSchema: GenMessage<MakeDirResponse> =
 /**
  * @generated from message filesystem.RemoveRequest
  */
-export type RemoveRequest = Message<'filesystem.RemoveRequest'> & {
+type RemoveRequest = Message<'filesystem.RemoveRequest'> & {
   /**
    * @generated from field: string path = 1;
    */
@@ -126,7 +126,7 @@ export const RemoveRequestSchema: GenMessage<RemoveRequest> =
 /**
  * @generated from message filesystem.RemoveResponse
  */
-export type RemoveResponse = Message<'filesystem.RemoveResponse'> & {}
+type RemoveResponse = Message<'filesystem.RemoveResponse'> & {}
 
 /**
  * Describes the message filesystem.RemoveResponse.
@@ -139,7 +139,7 @@ export const RemoveResponseSchema: GenMessage<RemoveResponse> =
 /**
  * @generated from message filesystem.StatRequest
  */
-export type StatRequest = Message<'filesystem.StatRequest'> & {
+type StatRequest = Message<'filesystem.StatRequest'> & {
   /**
    * @generated from field: string path = 1;
    */
@@ -157,7 +157,7 @@ export const StatRequestSchema: GenMessage<StatRequest> =
 /**
  * @generated from message filesystem.StatResponse
  */
-export type StatResponse = Message<'filesystem.StatResponse'> & {
+type StatResponse = Message<'filesystem.StatResponse'> & {
   /**
    * @generated from field: filesystem.EntryInfo entry = 1;
    */
@@ -175,7 +175,7 @@ export const StatResponseSchema: GenMessage<StatResponse> =
 /**
  * @generated from message filesystem.EntryInfo
  */
-export type EntryInfo = Message<'filesystem.EntryInfo'> & {
+type EntryInfo = Message<'filesystem.EntryInfo'> & {
   /**
    * @generated from field: string name = 1;
    */
@@ -242,14 +242,14 @@ export type EntryInfo = Message<'filesystem.EntryInfo'> & {
  * Describes the message filesystem.EntryInfo.
  * Use `create(EntryInfoSchema)` to create a new message.
  */
-export const EntryInfoSchema: GenMessage<EntryInfo> =
+const EntryInfoSchema: GenMessage<EntryInfo> =
   /*@__PURE__*/
   messageDesc(file_filesystem_filesystem, 8)
 
 /**
  * @generated from message filesystem.ListDirRequest
  */
-export type ListDirRequest = Message<'filesystem.ListDirRequest'> & {
+type ListDirRequest = Message<'filesystem.ListDirRequest'> & {
   /**
    * @generated from field: string path = 1;
    */
@@ -272,7 +272,7 @@ export const ListDirRequestSchema: GenMessage<ListDirRequest> =
 /**
  * @generated from message filesystem.ListDirResponse
  */
-export type ListDirResponse = Message<'filesystem.ListDirResponse'> & {
+type ListDirResponse = Message<'filesystem.ListDirResponse'> & {
   /**
    * @generated from field: repeated filesystem.EntryInfo entries = 1;
    */
@@ -290,7 +290,7 @@ export const ListDirResponseSchema: GenMessage<ListDirResponse> =
 /**
  * @generated from message filesystem.WatchDirRequest
  */
-export type WatchDirRequest = Message<'filesystem.WatchDirRequest'> & {
+type WatchDirRequest = Message<'filesystem.WatchDirRequest'> & {
   /**
    * @generated from field: string path = 1;
    */
@@ -328,7 +328,7 @@ export const WatchDirRequestSchema: GenMessage<WatchDirRequest> =
 /**
  * @generated from message filesystem.FilesystemEvent
  */
-export type FilesystemEvent = Message<'filesystem.FilesystemEvent'> & {
+type FilesystemEvent = Message<'filesystem.FilesystemEvent'> & {
   /**
    * @generated from field: string name = 1;
    */
@@ -353,14 +353,14 @@ export type FilesystemEvent = Message<'filesystem.FilesystemEvent'> & {
  * Describes the message filesystem.FilesystemEvent.
  * Use `create(FilesystemEventSchema)` to create a new message.
  */
-export const FilesystemEventSchema: GenMessage<FilesystemEvent> =
+const FilesystemEventSchema: GenMessage<FilesystemEvent> =
   /*@__PURE__*/
   messageDesc(file_filesystem_filesystem, 12)
 
 /**
  * @generated from message filesystem.WatchDirResponse
  */
-export type WatchDirResponse = Message<'filesystem.WatchDirResponse'> & {
+type WatchDirResponse = Message<'filesystem.WatchDirResponse'> & {
   /**
    * @generated from oneof filesystem.WatchDirResponse.event
    */
@@ -400,35 +400,35 @@ export const WatchDirResponseSchema: GenMessage<WatchDirResponse> =
 /**
  * @generated from message filesystem.WatchDirResponse.StartEvent
  */
-export type WatchDirResponse_StartEvent =
+type WatchDirResponse_StartEvent =
   Message<'filesystem.WatchDirResponse.StartEvent'> & {}
 
 /**
  * Describes the message filesystem.WatchDirResponse.StartEvent.
  * Use `create(WatchDirResponse_StartEventSchema)` to create a new message.
  */
-export const WatchDirResponse_StartEventSchema: GenMessage<WatchDirResponse_StartEvent> =
+const WatchDirResponse_StartEventSchema: GenMessage<WatchDirResponse_StartEvent> =
   /*@__PURE__*/
   messageDesc(file_filesystem_filesystem, 13, 0)
 
 /**
  * @generated from message filesystem.WatchDirResponse.KeepAlive
  */
-export type WatchDirResponse_KeepAlive =
+type WatchDirResponse_KeepAlive =
   Message<'filesystem.WatchDirResponse.KeepAlive'> & {}
 
 /**
  * Describes the message filesystem.WatchDirResponse.KeepAlive.
  * Use `create(WatchDirResponse_KeepAliveSchema)` to create a new message.
  */
-export const WatchDirResponse_KeepAliveSchema: GenMessage<WatchDirResponse_KeepAlive> =
+const WatchDirResponse_KeepAliveSchema: GenMessage<WatchDirResponse_KeepAlive> =
   /*@__PURE__*/
   messageDesc(file_filesystem_filesystem, 13, 1)
 
 /**
  * @generated from message filesystem.CreateWatcherRequest
  */
-export type CreateWatcherRequest =
+type CreateWatcherRequest =
   Message<'filesystem.CreateWatcherRequest'> & {
     /**
      * @generated from field: string path = 1;
@@ -467,7 +467,7 @@ export const CreateWatcherRequestSchema: GenMessage<CreateWatcherRequest> =
 /**
  * @generated from message filesystem.CreateWatcherResponse
  */
-export type CreateWatcherResponse =
+type CreateWatcherResponse =
   Message<'filesystem.CreateWatcherResponse'> & {
     /**
      * @generated from field: string watcher_id = 1;
@@ -486,7 +486,7 @@ export const CreateWatcherResponseSchema: GenMessage<CreateWatcherResponse> =
 /**
  * @generated from message filesystem.GetWatcherEventsRequest
  */
-export type GetWatcherEventsRequest =
+type GetWatcherEventsRequest =
   Message<'filesystem.GetWatcherEventsRequest'> & {
     /**
      * @generated from field: string watcher_id = 1;
@@ -505,7 +505,7 @@ export const GetWatcherEventsRequestSchema: GenMessage<GetWatcherEventsRequest> 
 /**
  * @generated from message filesystem.GetWatcherEventsResponse
  */
-export type GetWatcherEventsResponse =
+type GetWatcherEventsResponse =
   Message<'filesystem.GetWatcherEventsResponse'> & {
     /**
      * @generated from field: repeated filesystem.FilesystemEvent events = 1;
@@ -524,7 +524,7 @@ export const GetWatcherEventsResponseSchema: GenMessage<GetWatcherEventsResponse
 /**
  * @generated from message filesystem.RemoveWatcherRequest
  */
-export type RemoveWatcherRequest =
+type RemoveWatcherRequest =
   Message<'filesystem.RemoveWatcherRequest'> & {
     /**
      * @generated from field: string watcher_id = 1;
@@ -543,7 +543,7 @@ export const RemoveWatcherRequestSchema: GenMessage<RemoveWatcherRequest> =
 /**
  * @generated from message filesystem.RemoveWatcherResponse
  */
-export type RemoveWatcherResponse =
+type RemoveWatcherResponse =
   Message<'filesystem.RemoveWatcherResponse'> & {}
 
 /**
@@ -557,7 +557,7 @@ export const RemoveWatcherResponseSchema: GenMessage<RemoveWatcherResponse> =
 /**
  * @generated from enum filesystem.FileType
  */
-export enum FileType {
+enum FileType {
   /**
    * @generated from enum value: FILE_TYPE_UNSPECIFIED = 0;
    */
@@ -577,14 +577,14 @@ export enum FileType {
 /**
  * Describes the enum filesystem.FileType.
  */
-export const FileTypeSchema: GenEnum<FileType> =
+const FileTypeSchema: GenEnum<FileType> =
   /*@__PURE__*/
   enumDesc(file_filesystem_filesystem, 0)
 
 /**
  * @generated from enum filesystem.EventType
  */
-export enum EventType {
+enum EventType {
   /**
    * @generated from enum value: EVENT_TYPE_UNSPECIFIED = 0;
    */
@@ -619,14 +619,14 @@ export enum EventType {
 /**
  * Describes the enum filesystem.EventType.
  */
-export const EventTypeSchema: GenEnum<EventType> =
+const EventTypeSchema: GenEnum<EventType> =
   /*@__PURE__*/
   enumDesc(file_filesystem_filesystem, 1)
 
 /**
  * @generated from service filesystem.Filesystem
  */
-export const Filesystem: GenService<{
+const Filesystem: GenService<{
   /**
    * @generated from rpc filesystem.Filesystem.Stat
    */

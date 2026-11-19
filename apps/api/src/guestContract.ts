@@ -62,8 +62,41 @@ export const GUEST_CONTRACT = 5;
  *  It does reach a guest, but it is a speed-up, not a fix, and with
  *  templates.inline_guest_contract on a bump rebuilds every org's default
  *  template. Named templates get it on their next build; default templates get
- *  it with the next real GUEST_CONTRACT bump. */
-export const GUEST_CONTRACT_SCRIPT_SHA256 = '6377342edcf34c34883bb50049bbeb6806071c634532e5942e3518ca39378eb6';
+ *  it with the next real GUEST_CONTRACT bump.
+ *  Digest-only bump 2026-11-10: pt-init reads the env files in one read
+ *  instead of a dash `read` per byte; it exports exactly what it did before
+ *  (infra/test/pt-init-env-export.test.sh). A speed-up for big envs (Kortix's
+ *  ~196 KB: guest ready 600 vs 386 ms), which rebuild their named templates
+ *  constantly; a default template carries a small env. */
+/* 2026-11-11 (no GUEST_CONTRACT bump): host-side writes into the rootfs
+ *  resolve in-root and chroot runs get `env -i` (the audit's tenant-to-host
+ *  fixes). A well-formed image builds the same rootfs: in-root links are
+ *  followed as before, so guests are unchanged and default templates need
+ *  no rebuild. */
+/* 2026-11-15 (no GUEST_CONTRACT bump): the image's own module tree for the
+ *  guest kernel is kept again (only links planted where the copy writes are
+ *  dropped), dnah-init is linked beside pt-init, and a vanished rootfs process
+ *  no longer fails the build. The rootfs a well-formed image builds is main's. */
+/* 2026-11-16 (no GUEST_CONTRACT bump): rfs_w replaces a device node, FIFO or
+ *  socket the image left at a path the build writes, instead of opening it as
+ *  host root. Such an image used to hang or write into a host device; every
+ *  other image's rootfs is byte-identical. */
+/* 2026-11-16 (digest only, GUEST_CONTRACT bump to follow): pt-init exports
+ *  /etc/environment only when it wrote the create-time env there this boot.
+ *  With no create-time env it exported the image's own pam_env file, so on
+ *  Ubuntu images every command got a PATH with literal quotes that replaced
+ *  the image's ENV PATH (infra/test/pt-init-image-environment.test.sh). And
+ *  the build creates the image's WORKDIR in the rootfs, which a final
+ *  `WORKDIR /app` with no later step left out (pt-image-workdir.test.sh). And
+ *  what the image ships in /tmp, hidden by pt-init's fresh /tmp mount, is
+ *  kept at build and copied in at boot (pt-image-tmp.test.sh). pt-home and the
+ *  agent's HOME check no longer read the image's own /etc/environment, which
+ *  pt-init stopped exporting (guest-init-signals-home.test.sh).
+ *  Guest fixes, but the bump waits: prod hosts get this script by a manual
+ *  deploy-hosts dispatch, and a default template rebuilt for a new contract on
+ *  a host still running the old script would bake the old pt-init under the
+ *  new number, where nothing rebuilds it. Bump once prod hosts run it. */
+export const GUEST_CONTRACT_SCRIPT_SHA256 = 'f8fc719668ed90b9bf641ae45d5e320a39d930a738b30e1b665e40b8e10fd2e5';
 
 /** The cache-key component a contract adds to an inline template's spec hash. */
 export function contractedSpecHash(specHash: string, contract: number): string {

@@ -211,6 +211,12 @@ func (p Policy) rpoTargetWith(def int64) int64 {
 	return max(def, 0)
 }
 
+// recordsFirstWrite reports whether a mount of this policy keeps its epochs'
+// first writes in state.json as they happen.
+func (p Policy) recordsFirstWrite() bool {
+	return p.rpoTarget() > 0 || p.RpoAlertS > 0 || p.BackpressureS > 0 || p.BackpressureBytes > 0 || p.ReportSave
+}
+
 // Flush durability levels (Policy.Durability).
 const (
 	DurabilityCommit = "commit"
@@ -278,10 +284,9 @@ const VolCapability = 16
 // blocks (mounts, the gateway, prewarm). The control plane places format 2
 // volumes only on such hosts. 2: a format 2 mount (Policy.Format) commits its
 // changed blocks as recipes (Config.Chunks), deduplicated through the chunk
-// catalog. 3: format 3 (packed blocks, volimg/locator.go): a format 3 mount
-// reads its blocks through the segment locators, a pack range at a time, and
-// commits its changed blocks whole into packs, with a locator per changed
-// segment.
+// catalog. 3 is the highest step any host has reported: its meaning (a format
+// that is gone) is retired, and the number stays so the ladder never steps
+// back during a host roll.
 const VolChunkV = 3
 
 // VolRecipeSpansV is the heartbeat's volRecipeSpansV: 1 once the host reads
@@ -583,6 +588,17 @@ type CommitResp struct {
 	// CommandsFinished: the ids of CommitReq.Command finished with this
 	// commit as their answer (CommitReq.Command's result).
 	CommandsFinished []string `json:"commandsFinished,omitempty"`
+	// AckPolicy: the operator's L2 and fast-ack flags as they are now. Absent
+	// from an older control plane.
+	AckPolicy *AckPolicy `json:"ackPolicy,omitempty"`
+}
+
+// AckPolicy is the part of a mount's Policy the operator's flags decide, sent
+// with each commit's answer: a mount's Policy is otherwise fixed when it opens,
+// and a sandbox can run for weeks after a flag changes.
+type AckPolicy struct {
+	L2      bool `json:"l2"`
+	FastAck bool `json:"fastAck"`
 }
 
 // SupersededBy is the resubmission that carries a superseded job's changes:
@@ -619,6 +635,12 @@ type HeadResp struct {
 	Behind       bool   `json:"behind,omitempty"`
 	Deriving     bool   `json:"deriving,omitempty"`
 	HeadCommitID string `json:"headCommitId,omitempty"`
+	// FromLanded (a read that asked for it, fromLanded=1, of a mount without
+	// a sub_path): whether the commit named by from is on Head, as a head
+	// commit at or before it or a side commit whose merge landed at or
+	// before it. Ordered by the control plane's head sequence, never by
+	// commit ids. nil: the control plane did not say (one that predates it).
+	FromLanded *bool `json:"fromLanded,omitempty"`
 }
 
 type MountReport struct {
@@ -627,11 +649,14 @@ type MountReport struct {
 	Code string `json:"code,omitempty"`
 	// GuestCaps are the guest agent's capabilities, sent with a refusal for
 	// lack of support so the CP can mark the template.
-	GuestCaps    []string `json:"guestCaps,omitempty"`
-	DirtyBytes   int64    `json:"dirtyBytes"`
-	LastCommitID string   `json:"lastCommitId,omitempty"`
-	LastCommitAt string   `json:"lastCommitAt,omitempty"`
-	Error        string   `json:"error,omitempty"`
+	GuestCaps  []string `json:"guestCaps,omitempty"`
+	DirtyBytes int64    `json:"dirtyBytes"`
+	// DroppedBlocks: with code mount_fenced, the 1 MiB blocks DirtyBytes
+	// (the unsaved bytes the fenced generation dropped) lie in.
+	DroppedBlocks int64  `json:"droppedBlocks,omitempty"`
+	LastCommitID  string `json:"lastCommitId,omitempty"`
+	LastCommitAt  string `json:"lastCommitAt,omitempty"`
+	Error         string `json:"error,omitempty"`
 	// What the device now serves, sent with "mounted". A memory resume
 	// reopens the generation its snapshot recorded, which is not the one the
 	// start command asked for, so the host is the authority here.
@@ -739,6 +764,13 @@ type L2 interface {
 	Get(ctx context.Context, sha string) ([]byte, error)
 	Put(ctx context.Context, sha string, encoded []byte) error
 	PutProducer(ctx context.Context, sha string, encoded []byte) error
+}
+
+// L2Ready is the optional side of an L2 that says whether it can take a write
+// now (regionalcache.Manager: a ring is selected). An L2 without it is taken
+// as always ready.
+type L2Ready interface {
+	Ready() bool
 }
 
 // ImageView is a read-only view of an image at a point in time.
@@ -989,9 +1021,6 @@ type ChunkedReq struct {
 	Files []FileExtents
 	// Known looks up a chunk an earlier try of this commit stored.
 	Known func(Sha) (ChunkRef, bool)
-	// Whole (format 3): each block is stored whole, one chunk, packed in
-	// block order; Files is not needed.
-	Whole bool
 	// DenseRecipes (Policy.DenseRecipes): the write may produce recipes above
 	// 4096 spans. False: it plans within that bound.
 	DenseRecipes bool
@@ -1036,8 +1065,6 @@ type ChunkedResult struct {
 	// catalog wall time per lane and the summed reports.
 	PlanBlockedMs, PlanDrainMs          int64
 	ClaimsMs, RegMs, PollsMs, ReportsMs int64
-	// Placed (Whole): each block stored as one whole-block chunk, by block.
-	Placed map[int64]ChunkRef
 	// Seeded (Seed): each checked recipe, encoded, by block.
 	Seeded map[int64][]byte
 	// Prepared: the blocks stored from ChunkedReq.Prepared.

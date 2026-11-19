@@ -1,0 +1,75 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "get-opening-annotations",
+  "pr": 3292,
+  "commit": "cb5d69b5f4878a6327b7bc0e723df8d09908ef93",
+  "claim": "GET uses one sequential database wave instead of two while retaining authoritative disk annotations, live mounts, readiness probes and tenant boundaries.",
+  "metrics": [
+    {
+      "name": "get_db_rt",
+      "unit": "round trips",
+      "before": 2,
+      "after": 1,
+      "n_before": 1,
+      "n_after": 1,
+      "where": "bench",
+      "source": "Full-default bash /workspace/bin/rt: base 1539d03a15552546f6babf152929c4aac4769368 run 20261112T160133-1539d03a1555-1301; candidate cb5d69b5f4878a6327b7bc0e723df8d09908ef93 run 20261112T154036-cb5d69b5f487-24362. Every other scenario and pre-enqueue count identical."
+    }
+  ],
+  "tests": [
+    {
+      "id": "apps/api/src/getOpeningSideReads.int.test.ts::GET side reads overlap the org opening while mounts and readiness still work",
+      "kind": "integration",
+      "command": ". /workspace/bin/env.sh && cd apps/api && PGHOST=/var/run/postgresql PGUSER=kortix DATABASE_URL=postgres:///platinum_c_test bun test src/getOpeningSideReads.int.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "Reverted x5 implementation to 40f9c300 with regression retained: exit 1, 0 pass / 1 fail; expected false, received true for the later SELECT h.public_ip, h.internal_ip query. The real TLS stand-in received its readiness ping and mounts were checked before that failure. Candidate passes all three tests, including mount-read failure and foreign-org refusal."
+    },
+    {
+      "id": "apps/api/src/getOpeningAnnotations.int.test.ts::GET opening annotations: authorized source and annotations need no later SQL wave",
+      "kind": "integration",
+      "command": ". /workspace/bin/env.sh && cd apps/api && PGHOST=/var/run/postgresql PGUSER=kortix DATABASE_URL=postgres:///platinum_c_test bun test src/getOpeningAnnotations.int.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "Before annotation implementation at 98c2d9ca, regression exits 1: expected 1 later-read count, received 5. Candidate passes all five real-PostgreSQL annotation parity tests."
+    },
+    {
+      "id": "verify/giga/checks_get_opening.py::lifecycle.get_opening_fresh_and_private",
+      "kind": "giga",
+      "command": "bench giga-request lifecycle.get_opening_fresh_and_private cb5d69b5f4878a6327b7bc0e723df8d09908ef93; bench giga-status lifecycle.get_opening_fresh_and_private cb5d69b5f487",
+      "result": "pass",
+      "fails_without_change": false,
+      "without_change": "PASS 4.2s; giga run 20261112T154208-08f098. Development runs main, so this verifies the committed freshness/privacy contract, not candidate deployment."
+    },
+    {
+      "id": "apps/api GET opening, inventory, mounts and invmAgent regression suites",
+      "kind": "integration",
+      "command": "bunx tsc --noEmit; pinned Bun1.4.2 test files individually: sandboxGetOpening*.test.ts, getOpening*.int.test.ts, invmAgent.readinessOpening.test.ts, vol/mountResponseTail.int.test.ts, listsandboxes.annotations.int.test.ts, listRoundTrips.int.test.ts, invmAgent.restartRetry.test.ts, hostAgentRestartRetry.test.ts, invmAgent.proxyreply*.test.ts",
+      "result": "pass",
+      "fails_without_change": false
+    }
+  ],
+  "eval": [
+    {
+      "kind": "bench",
+      "commit": "cb5d69b5f4878a6327b7bc0e723df8d09908ef93",
+      "result": "pass",
+      "detail": "Full-default GET 2->1, ordinary START3, mounted START4, DELETE3, LIST1 unchanged; every create scenario and pre-enqueue count unchanged. Host and guest trees identical to base.",
+      "source": "bench result 20261112T160133-1539d03a1555-1301; bench result 20261112T154036-cb5d69b5f487-24362"
+    },
+    {
+      "kind": "giga",
+      "commit": "cb5d69b5f4878a6327b7bc0e723df8d09908ef93",
+      "result": "pass",
+      "detail": "Fresh/private repeated GET dynamic contract passed on Development main in 4.2s, get_opening_read=250ms; not candidate deployed-effect evidence.",
+      "source": "giga run 20261112T154208-08f098; bench giga-status lifecycle.get_opening_fresh_and_private cb5d69b5f487"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "Candidate deployed effect and full correctness release lane",
+      "why": "Development executes main. Cloud-ships and the release lane own candidate deployment and merge; no production access."
+    }
+  ],
+  "rollback": "Revert df26f7f98946fb927f975c0e095423885441ee43 and 40f9c3004ff6ac31190b02f7b3898be022a9c544. No migration or configuration changes."
+}

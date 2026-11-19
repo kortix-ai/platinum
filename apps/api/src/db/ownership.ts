@@ -50,11 +50,17 @@ export const GLOBAL_TABLES: ReadonlySet<string> = new Set([
   'webhooks', 'webhook_deliveries',
   // audit: buffered inserts, through dbGlobal
   'audit_events',
+  // Raw User-Agent observations from every ingress, through dbGlobal.
+  'user_agents',
   // money: the ledger and everything Stripe-facing
   'credit_accounts', 'credit_ledger', 'billing_customers', 'billing_invoices', 'billing_orders',
   'billing_payment_methods', 'billing_promotions', 'billing_promotion_redemptions',
   'billing_refund_requests', 'billing_tier_grants', 'billing_milestone_claims',
   'billing_notifications', 'stripe_webhook_events', 'topup_attempts',
+  // QR card links (platinum.dev/cm/<id>) and their scan records, beside the
+  // printed promo codes: made in the admin surface, and every scan record is
+  // written through dbGlobal (api/cardLinksAdmin.ts), so one list holds them all
+  'card_links', 'card_link_scans',
   // month-to-date usage per org/user is what invoices read: one copy, written by
   // the settlement path through dbGlobal
   'billing_usage_period_org', 'billing_usage_period_user',
@@ -84,6 +90,8 @@ export const REGIONAL_TABLES: ReadonlySet<string> = new Set([
   // in-flight create admissions: counted with this region's sandboxes rows
   'sandbox_spawn_admissions',
   'orphan_backups', 'sandbox_secret_bindings', 'app_deployments',
+  // a browser is its sandbox plus a name: written where the sandbox is
+  'browsers',
   // which templates are resident in THIS region's bucket — written by this
   // region's replicator, read by this region's placement; nothing else needs it
   'template_regions',
@@ -105,8 +113,8 @@ export const REGIONAL_TABLES: ReadonlySet<string> = new Set([
   // Volumes v1: commit chain, mounts, write intents, the merge FIFO and derived
   // sub_path images. All keyed to volumes, which is regional.
   'volume_commits', 'volume_tags', 'volume_mounts', 'volume_node_replicas', 'volume_commit_intents', 'volume_merge_jobs',
-  'volume_drive_log',
-  'volume_subimages', 'volume_commit_meta', 'volume_pending_blocks', 'volume_commit_uploads',
+  'volume_drive_log', 'volume_retention_marks',
+  'volume_subimages', 'volume_commit_meta', 'volume_pending_blocks', 'volume_commit_uploads', 'volume_ext4_features',
   // Format 2's chunk catalog: per org, the packs a region's volumes store chunks in.
   'volume_chunks',
   // metering, produced where the sandboxes run; settled into the global ledger
@@ -123,6 +131,8 @@ export const REGIONAL_TABLES: ReadonlySet<string> = new Set([
   // this region's allocation per org and host pool, every 5 minutes: the
   // demand side of the capacity plan (capacitySampler.ts)
   'capacity_samples',
+  // admin analytics rollups (adminRollups.ts), built by each region's leader from its own tables
+  'admin_usage_hourly', 'admin_inference_hourly', 'admin_inference_upstream_hourly', 'admin_op_latency_daily',
   'billing_request_watermarks', 'billing_request_journal', 'billing_writer_fence_hits', 'status_samples',
   // one row per named-model inference request, written by the serving region
   'inference_requests',
@@ -149,7 +159,7 @@ export const REGIONAL_TABLES: ReadonlySet<string> = new Set([
   'leader_lease',
 ]);
 
-export type TableOwner = 'global' | 'regional';
+type TableOwner = 'global' | 'regional';
 
 export function ownerOf(table: string): TableOwner {
   if (GLOBAL_TABLES.has(table)) return 'global';

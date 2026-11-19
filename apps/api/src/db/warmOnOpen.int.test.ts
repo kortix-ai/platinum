@@ -178,7 +178,8 @@ run('the warm-up carries the TCP window primer: a padded SET the server accepts,
   const primer = ' /*' + 'x'.repeat(64 * 1024) + '*/';
   expect(off.wire).not.toContain(primer);
   expect(on.wire).toContain('SET lock_timeout = 5' + primer + '\0');
-});
+}, 30_000); // two recycles through a proxy delaying every server byte 30 ms, 1.5 s idle each: past bun's 5 s
+            // default on a loaded runner (Dev deploy-cp 42475428220 at 65bc6de94)
 
 run('a recycled connection runs a rare transaction at warm speed, not ~2 round trips per statement', async () => {
   await seed();

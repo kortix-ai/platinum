@@ -51,24 +51,9 @@ export const LIVE_SANDBOX_STATES = [
  */
 export const BILLABLE_COMPUTE_STATES = ['running', 'stopping'] as const satisfies readonly SandboxState[];
 
-/**
- * No further transition is expected without a caller acting. 'deleted' is the
- * only true end (and even it can be undone by restore-from-backup);
- * 'failed-start' waits for a /start, a restore or the sweep. The API-only
- * failure states are terminal for the clients that know them.
- */
-export const TERMINAL_SANDBOX_STATES = ['failed-start', 'deleted'] as const satisfies readonly SandboxState[];
 export const TERMINAL_API_SANDBOX_STATES = ['failed-provision', 'failed-start', 'lost', 'deleted'] as const;
 
-/**
- * /start claims a row from these. 'failed-start' only when it once ran
- * (started_at set): a box that never booted has nothing to start from. The SQL
- * claim carries that extra clause; this list is the state part of it.
- */
-export const STARTABLE_SANDBOX_STATES = ['stopped', 'archived', 'failed-start'] as const satisfies readonly SandboxState[];
 
-/** /resume claims a row from these. */
-export const RESUMABLE_SANDBOX_STATES = ['stopped', 'archived'] as const satisfies readonly SandboxState[];
 
 /** A start is in flight: a second /start joins it. */
 export const START_JOINABLE_STATES = ['starting', 'unarchiving', 'resuming'] as const satisfies readonly SandboxState[];
@@ -121,7 +106,7 @@ export const canTransition = (from: string, to: string): boolean =>
   isSandboxState(from) && isSandboxState(to) && SANDBOX_TRANSITIONS[from].has(to);
 
 /** Every state `to` may be entered from. */
-export const statesInto = (to: SandboxState): SandboxState[] =>
+const statesInto = (to: SandboxState): SandboxState[] =>
   SANDBOX_STATES.filter((from) => SANDBOX_TRANSITIONS[from].has(to));
 
 /** What a host may report in a command completion (the host agent writes no other). */
@@ -141,7 +126,7 @@ export function hostReportFromStates(to: string): SandboxState[] | null {
   return statesInto(to as SandboxState).filter((s) => s !== 'archiving' && s !== 'archived' && s !== 'deleted');
 }
 
-export type SandboxTransition = {
+type SandboxTransition = {
   /** The state(s) the caller read or claimed. The row moves only while it is still in one. */
   from: SandboxState | readonly SandboxState[];
   to: SandboxState;

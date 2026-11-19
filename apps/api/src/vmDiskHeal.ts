@@ -11,8 +11,8 @@ import { dbControl as db } from './db/client';
 
 /** A heal that frees less than this did nothing for the box. */
 export const VM_HEAL_USEFUL_BYTES = 1024 * 1024;
-export const VM_HEAL_BASE_MIN = 60;
-export const VM_HEAL_MAX_MIN = 24 * 60;
+const VM_HEAL_BASE_MIN = 60;
+const VM_HEAL_MAX_MIN = 24 * 60;
 /** How many past heals are read: enough to reach the cap. */
 const STREAK_LOOKBACK = 6;
 

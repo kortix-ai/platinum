@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"strings"
 	"testing"
 	"time"
 
@@ -239,5 +240,80 @@ func TestConvertSkipStoredWritesNoRecipeOver(t *testing.T) {
 	r.must(err)
 	if !res.AllVerified || res.Converted != 0 || res.Skipped != first.Distinct || r.st.Puts != puts {
 		t.Fatalf("finish over stored recipes: %+v, %d objects written", res, r.st.Puts-puts)
+	}
+}
+
+// With a verified base, only the blocks the base does not name are converted
+// and verified, and they verify from their recipes alone.
+func TestConvertBaseConvertsAndVerifiesOnlyTheDelta(t *testing.T) {
+	r := newConvRig(t)
+	if _, err := r.g.Convert(r.ctx, r.req()); err != nil {
+		t.Fatal(err)
+	}
+	next := r.side(r.head, func(fs *volimg.Volfs, img *volimg.Layered) {
+		writeBench(r.mergeRig, fs, img, "d/late", benchBytes(900, 2<<20+77))
+	})
+	base := r.head
+	rq := r.req()
+	rq.Commit = next
+	rq.Base = &base
+	res, err := r.g.Convert(r.ctx, rq)
+	r.must(err)
+	bm, _ := volimg.LoadImage(r.ctx, r.st, r.org, r.vol, base)
+	nm, _ := volimg.LoadImage(r.ctx, r.st, r.org, r.vol, next)
+	have := map[string]bool{}
+	for i := int64(0); i < bm.NumBlocks(); i++ {
+		if s, hole := bm.Block(i); !hole {
+			have[s] = true
+		}
+	}
+	delta := map[string]bool{}
+	for i := int64(0); i < nm.NumBlocks(); i++ {
+		if s, hole := nm.Block(i); !hole && !have[s] {
+			delta[s] = true
+		}
+	}
+	if !res.AllVerified || res.Distinct != len(delta) || res.Verified != len(delta) || res.BaseDistinct == 0 {
+		t.Fatalf("delta %d: %+v", len(delta), res)
+	}
+	for s := range delta {
+		if _, err := r.st.GetRecipe(r.ctx, r.org, s); err != nil {
+			t.Fatalf("delta block %s has no recipe: %v", s, err)
+		}
+	}
+}
+
+// A delta over the limit is refused before anything is stored.
+func TestConvertBaseRefusesATooLargeDelta(t *testing.T) {
+	r := newConvRig(t)
+	if _, err := r.g.Convert(r.ctx, r.req()); err != nil {
+		t.Fatal(err)
+	}
+	next := r.side(r.head, func(fs *volimg.Volfs, img *volimg.Layered) {
+		writeBench(r.mergeRig, fs, img, "d/late", benchBytes(901, 2<<20+77))
+	})
+	base := r.head
+	rq := r.req()
+	rq.Commit, rq.Base, rq.MaxDeltaBlocks = next, &base, 1
+	puts := r.st.Puts
+	_, err := r.g.Convert(r.ctx, rq)
+	if err == nil || !strings.Contains(err.Error(), "delta_too_large") {
+		t.Fatalf("want delta_too_large, got %v", err)
+	}
+	if r.st.Puts != puts {
+		t.Fatalf("stored %d objects before refusing", r.st.Puts-puts)
+	}
+}
+
+// A base that cannot be loaded fails the run (the hold falls back; a no-flip pass starts over).
+func TestConvertBaseUnavailableFails(t *testing.T) {
+	r := newConvRig(t)
+	bad := r.head
+	bad.CommitID = "vc_nothere"
+	bad.ImageSha = strings.Repeat("d", 64)
+	rq := r.req()
+	rq.Base = &bad
+	if _, err := r.g.Convert(r.ctx, rq); err == nil || !strings.Contains(err.Error(), "base_unavailable") {
+		t.Fatalf("want base_unavailable, got %v", err)
 	}
 }

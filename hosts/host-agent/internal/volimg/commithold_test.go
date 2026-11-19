@@ -235,7 +235,7 @@ func TestCommitOverThePoolRunsAlone(t *testing.T) {
 	SetMaxWalkBytes(pool)
 	other, releaseOther := WithWalkHold(context.Background())
 	KeepHeld(other, 2*smallWalkBytes)
-	big, releaseBig, err := WithCommitHold(context.Background(), time.Now().Add(-time.Hour), 0, 0, false)
+	big, releaseBig, err := WithCommitHold(context.Background(), time.Now().Add(-time.Hour), 0, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -296,18 +296,18 @@ func TestCommitHoldAdmitsUpFront(t *testing.T) {
 	t.Cleanup(func() { SetMaxWalkBytes(0) })
 	const pool = 8 * smallWalkBytes
 	SetMaxWalkBytes(pool)
-	old, releaseOld, err := WithCommitHold(context.Background(), time.Now().Add(-time.Hour), 0, 0, false)
+	old, releaseOld, err := WithCommitHold(context.Background(), time.Now().Add(-time.Hour), 0, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
 	KeepHeld(old, 5*smallWalkBytes)
-	if _, _, err := WithCommitHold(context.Background(), time.Now(), 4*smallWalkBytes, 0, false); !errors.Is(err, ErrWalkBusy) {
+	if _, _, err := WithCommitHold(context.Background(), time.Now(), 4*smallWalkBytes, 0); !errors.Is(err, ErrWalkBusy) {
 		t.Fatalf("a younger retry that cannot fit: %v", err)
 	}
 	if n := HeldNow(); n != 5*smallWalkBytes {
 		t.Fatalf("the refused try still holds: %d", n-5*smallWalkBytes)
 	}
-	older, releaseOlder, err := WithCommitHold(context.Background(), time.Now().Add(-2*time.Hour), 4*smallWalkBytes, 0, false)
+	older, releaseOlder, err := WithCommitHold(context.Background(), time.Now().Add(-2*time.Hour), 4*smallWalkBytes, 0)
 	if err != nil {
 		t.Fatalf("an older retry: %v", err)
 	}
@@ -317,7 +317,7 @@ func TestCommitHoldAdmitsUpFront(t *testing.T) {
 	releaseOld()
 
 	const blocks = 3
-	ctx, release, err := WithCommitHold(context.Background(), time.Now(), 0, blocks, false)
+	ctx, release, err := WithCommitHold(context.Background(), time.Now(), 0, blocks)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -371,27 +371,5 @@ func TestPlannedChunksAddsFilesAndBlocks(t *testing.T) {
 	in := ChunkPlanIn{Files: make([]FileExtents, 1000), Blocks: make([]int64, 10)}
 	if got, want := plannedChunks(in), 1000+10*chunksPerBlock; got != want {
 		t.Fatalf("planned %d, want %d", got, want)
-	}
-}
-
-// A commit whose blocks are stored whole (format 3) charges one planned
-// chunk a block up front, a format 2 one chunksPerBlock.
-func TestCommitHoldWholeBlocks(t *testing.T) {
-	const blocks = 5
-	for _, c := range []struct {
-		whole bool
-		want  int64
-	}{{true, blocks * plannedChunkBytes}, {false, blocks * chunksPerBlock * plannedChunkBytes}} {
-		_, release, err := WithCommitHold(context.Background(), time.Now(), 0, blocks, c.whole)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if n := HeldNow(); n != c.want {
-			t.Fatalf("whole=%v: charged %d, want %d", c.whole, n, c.want)
-		}
-		release()
-		if n := HeldNow(); n != 0 {
-			t.Fatalf("whole=%v: held after release: %d", c.whole, n)
-		}
 	}
 }

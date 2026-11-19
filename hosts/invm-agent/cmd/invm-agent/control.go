@@ -38,6 +38,7 @@ func startAgentMemoryLock(lock func()) func() {
 
 // lockAgentMemory locks the agent's current mappings. Best-effort.
 func lockAgentMemory() {
+	prefaultAnonymousControlMemory()
 	if err := unix.Mlockall(unix.MCL_CURRENT); err != nil {
 		log.Printf("[invm-agent] mlockall: %v (the agent's pages stay evictable)", err)
 	}

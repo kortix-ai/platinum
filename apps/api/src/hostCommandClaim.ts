@@ -148,6 +148,9 @@ export function claimHostCommandsSql(hostId: string, max: number) {
     UPDATE ${hostCommands}
        SET status = 'in_progress', picked_at = now()
      WHERE id IN (SELECT id FROM picked)
-     RETURNING *
+     -- The sandbox's env version rides the claim (one primary-key read per returned row) so the poll
+     -- can attach a by-reference env from the control plane's cache without another round trip
+     -- (hostCommandEnv.ts). attachEnvByRef takes the column off before the host sees the row.
+     RETURNING *, (SELECT s.env_version FROM sandboxes s WHERE s.id = ${hostCommands}.sandbox_id) AS sandbox_env_version
   `;
 }

@@ -25,6 +25,7 @@ import { PT_HOME_REGION as PT_HOME_REGION_FOR_GRANTS } from './cpRegion';
 import { DEFAULT_PEER_REPLICA_FANOUT, PEER_REPLICA_FANOUT_HARD_MAX } from './peerReplicaPolicy';
 import { closeOpenSegments } from './billingSegmentWriter';
 import { capabilityLost } from './capabilityLoss';
+import { s3Cfg } from './s3';
 import { EGRESS_BUDGET_MBPS_DEFAULT } from './db/egressMeter';
 
 type CfgType = 'number' | 'boolean' | 'string' | 'json';
@@ -48,6 +49,13 @@ interface CfgDef {
    * the code default is used — fail-safe, same as an out-of-bounds number).
    */
   validate?: (v: unknown) => string | null;
+  /**
+   * Holds a credential (private key, client secret, webhook secret). The value
+   * and the default are WRITE-ONLY through every operator read path: the admin
+   * listing and the write responses/audit rows carry `set: boolean` instead
+   * (see redactSecret). Reading the value inside the control plane is unchanged.
+   */
+  secret?: boolean;
   /**
    * Owned by code, never by an operator. The row exists because SQL (fence and
    * volume-billing triggers) or an older build in a blue-green overlap reads it,
@@ -131,13 +139,13 @@ export function validateTierMode(v: unknown): string | null {
 }
 
 /** storage.*_reap — the mode of one storage-leak reaper (storageLeakReap.ts). */
-export function validateReapMode(v: unknown): string | null {
+function validateReapMode(v: unknown): string | null {
   if (v !== 'off' && v !== 'dry_run' && v !== 'apply') return `must be exactly "off", "dry_run" or "apply", got ${j(v)}`;
   return null;
 }
 
 /** billing.tier_eligibility_started_at — "" (no cutoff) or an ISO-8601 timestamp. */
-export function validateEligibilityStartedAt(v: unknown): string | null {
+function validateEligibilityStartedAt(v: unknown): string | null {
   if (typeof v !== 'string') return `must be a string ("" for no cutoff, else an ISO-8601 timestamp), got ${j(v)}`;
   if (v.trim() === '') return null;
   if (!Number.isFinite(Date.parse(v))) return `must be "" or a valid ISO-8601 timestamp, got ${j(v)}`;
@@ -171,7 +179,8 @@ const TIER_BOOL_OR_NUMERIC_FIELDS = new Set(['apps', 'inference', 'volumes', 'vo
 // would read as absent, so the operator who typed {"residentialProxy": 1} would
 // see the org still refused with no feedback.
 // cell turns the `cell` runtime on or off for one org (cellRuntimeEnabled).
-const ORG_BOOL_FIELDS = new Set(['residentialProxy', 'cell']);
+// browsers switches Platinum Browsers off for one org (browsersEnabled).
+const ORG_BOOL_FIELDS = new Set(['residentialProxy', 'cell', 'browsers']);
 
 // Fields which the Admin UI may patch on one organization.  This is deliberately
 // an allow-list for *writes*, while validateOrgOverrides remains forward
@@ -205,6 +214,8 @@ export const ORG_OVERRIDE_PATCH_FIELDS = new Set([
   'cell',
   // The residential proxy for one org before it has paid, or never: residentialProxyPaidFor().
   'residentialProxy',
+  // Platinum Browsers off for one org: flags.browsers_enabled, browsersEnabled().
+  'browsers',
 ]);
 
 /**
@@ -244,7 +255,7 @@ function checkLimitField(at: string, field: string, raw: unknown): string | null
  * than the operator typed, with no feedback at write time. That is the worst
  * kind of config bug: it looks applied.
  */
-export function validateTiers(v: unknown): string | null {
+function validateTiers(v: unknown): string | null {
   if (v === null || typeof v !== 'object' || Array.isArray(v)) {
     return `must be an OBJECT of {"<tier>":{...}}, got ${j(v)}`;
   }
@@ -269,7 +280,7 @@ export function validateTiers(v: unknown): string | null {
  * /v1/auth/orgs/quota response, so writing {"tier":12345} served a raw number
  * where the documented shape is string|null.
  */
-export function validateVolFileOrgRate(v: unknown): string | null {
+function validateVolFileOrgRate(v: unknown): string | null {
   if (v === null || typeof v !== 'object' || Array.isArray(v)) return `must be an OBJECT keyed by org id or "*", got ${j(v)}`;
   for (const [orgId, rate] of Object.entries(v as Record<string, unknown>)) {
     if (orgId !== '*' && !/^[A-Za-z0-9_-]+$/.test(orgId)) return `vol_file_org_rate[${JSON.stringify(orgId)}]: key must be an org id or "*"`;
@@ -281,7 +292,7 @@ export function validateVolFileOrgRate(v: unknown): string | null {
 }
 
 /** limits.vol_transfer_org_inflight_bytes: {"<orgId>"|"*": bytes in [0, 1 TiB]}. */
-export function validateVolTransferOrgInflight(v: unknown): string | null {
+function validateVolTransferOrgInflight(v: unknown): string | null {
   if (v === null || typeof v !== 'object' || Array.isArray(v)) return `must be an OBJECT keyed by org id or "*", got ${j(v)}`;
   for (const [orgId, n] of Object.entries(v as Record<string, unknown>)) {
     if (orgId !== '*' && !/^[A-Za-z0-9_-]+$/.test(orgId)) return `vol_transfer_org_inflight_bytes[${JSON.stringify(orgId)}]: key must be an org id or "*"`;
@@ -446,10 +457,10 @@ function validateGuestKernelSetting(v: unknown): string | null {
   return `must be empty or a kernel version like 6.8.0-88-generic, got ${JSON.stringify(v)}`;
 }
 
-import { resolveMeteringSource, validateMeteringSource, type MeteringSource } from './openmeter/meteringSource';
+import { resolveMeteringSource, type MeteringSource } from './openmeter/meteringSource';
 
-export const BILLING_MODES = ['off', 'shadow', 'live'] as const;
-export type BillingMode = typeof BILLING_MODES[number];
+const BILLING_MODES = ['off', 'shadow', 'live'] as const;
+type BillingMode = typeof BILLING_MODES[number];
 function validateBillingMode(v: unknown): string | null {
   return (BILLING_MODES as readonly string[]).includes(String(v))
     ? null
@@ -457,16 +468,16 @@ function validateBillingMode(v: unknown): string | null {
 }
 
 /** vol.gc.platform_sweep: what the _platform block sweep (vol/platformSweep.ts) does. */
-export const PLATFORM_SWEEP_MODES = ['off', 'dry_run', 'on'] as const;
-export type PlatformSweepMode = typeof PLATFORM_SWEEP_MODES[number];
+const PLATFORM_SWEEP_MODES = ['off', 'dry_run', 'on'] as const;
+type PlatformSweepMode = typeof PLATFORM_SWEEP_MODES[number];
 function validatePlatformSweepMode(v: unknown): string | null {
   return (PLATFORM_SWEEP_MODES as readonly string[]).includes(String(v))
     ? null
     : `must be one of ${PLATFORM_SWEEP_MODES.join(' | ')}, got ${JSON.stringify(v)}`;
 }
 /** vol.root_seed_policy: when root-volume seeds are built and retired (vol/rootVolume.ts). */
-export const ROOT_SEED_POLICIES = ['eager', 'lazy'] as const;
-export type RootSeedPolicy = typeof ROOT_SEED_POLICIES[number];
+const ROOT_SEED_POLICIES = ['eager', 'lazy'] as const;
+type RootSeedPolicy = typeof ROOT_SEED_POLICIES[number];
 function validateRootSeedPolicy(v: unknown): string | null {
   return (ROOT_SEED_POLICIES as readonly string[]).includes(String(v))
     ? null
@@ -830,18 +841,14 @@ export const REGISTRY: Record<string, CfgDef> = {
   // EXPERIMENTAL on-demand app deployments (/v1/apps). OFF by default → the whole
   // namespace 404s and no apps code, service, or DB query runs (feature invisible).
   // Per-org dark-launch via limits.org_overrides[orgId].apps. See appsEnabled().
-  // Volumes. flags.volumes_enabled is the namespace switch; flags.vol_v1_enabled
-  // dark-launches this implementation under it (per-org override .volV1 wins).
-  'flags.volumes_enabled': { type: 'boolean', default: false, category: 'flags', description: 'Persistent volumes (/v1/volumes). OFF = the namespace 404s, is hidden from the OpenAPI spec/SDK, and the dashboard tab is hidden.' },
-  'flags.vol_v1_enabled': { type: 'boolean', default: false, category: 'flags', description: 'Volumes v1 (block-level commits, per-file merge). Requires flags.volumes_enabled. Per-org: limits.org_overrides[orgId].volV1 = true enables one org while this is off, false disables one org while it is on.' },
-  'flags.vol_root_volume_enabled': { type: 'boolean', default: false, category: 'flags', description: 'Sandboxes may boot from a volume (create option root_volume): the root disk is a volume, a stop is a final commit and nothing stays on the host, a start cold-boots the head on any host. Requires volumes v1 for the org. Per-org: limits.org_overrides[orgId].rootVolume = true enables one org while this is off, false disables one org while it is on. While on, every template build also builds its root-volume seed (vol.root_seed_policy = eager, the default; lazy builds a seed on its template\'s first root_volume create).' },
-  'flags.vol_exclusive_mounts_enabled': { type: 'boolean', default: false, category: 'flags', description: 'A create may mount a volume exclusively (volumes: {"/work": {volume, exclusive: true}}): one writer, fenced like a root disk (generation, host, base = head), commits only fast-forward and never merge, the start waits for the last session\'s writes, and a fork of a root-volume sandbox copies the volume instead of sharing it (docs/internal/ptxp-v2.md, the work volume). Requires volumes v1 for the org. Per-org: limits.org_overrides[orgId].exclusiveMounts = true enables one org while this is off, false disables one org while it is on.' },
-  'flags.vol_node_share_enabled': { type: 'boolean', default: false, category: 'flags', description: 'Node share (docs/internal/volume-node-share-plan.md): a mount attached with share "node" is served from one replica per compute node instead of a private disk. A request only; the control plane records share_effective and falls back to private when the host, guest or mount does not allow it. Requires volumes v1 for the org. Per-org: limits.org_overrides[orgId].volNodeShare = true enables one org while this is off, false disables one org while it is on. In P1 a volume is node-shared on one host at a time; a node request on another host runs private (replica_elsewhere).' },
+  'flags.vol_root_volume_enabled': { type: 'boolean', default: false, category: 'flags', description: 'Sandboxes may boot from a volume (create option root_volume): the root disk is a volume, a stop is a final commit and nothing stays on the host, a start cold-boots the head on any host. Requires volumes for the org. Per-org: limits.org_overrides[orgId].rootVolume = true enables one org while this is off, false disables one org while it is on. While on, every template build also builds its root-volume seed (vol.root_seed_policy = eager, the default; lazy builds a seed on its template\'s first root_volume create).' },
+  'flags.vol_exclusive_mounts_enabled': { type: 'boolean', default: false, category: 'flags', description: 'A create may mount a volume exclusively (volumes: {"/work": {volume, exclusive: true}}): one writer, fenced like a root disk (generation, host, base = head), commits only fast-forward and never merge, the start waits for the last session\'s writes, and a fork of a root-volume sandbox copies the volume instead of sharing it (docs/internal/ptxp-v2.md, the work volume). Requires volumes for the org. Per-org: limits.org_overrides[orgId].exclusiveMounts = true enables one org while this is off, false disables one org while it is on.' },
+  'flags.vol_node_share_enabled': { type: 'boolean', default: false, category: 'flags', description: 'Node share (docs/internal/volume-node-share-plan.md): a mount attached with share "node" is served from one replica per compute node instead of a private disk. A request only; the control plane records share_effective and falls back to private when the host, guest or mount does not allow it. Requires volumes for the org. Per-org: limits.org_overrides[orgId].volNodeShare = true enables one org while this is off, false disables one org while it is on. In P1 a volume is node-shared on one host at a time; a node request on another host runs private (replica_elsewhere).' },
   'flags.vol_node_share_xnode': { type: 'boolean', default: false, category: 'flags', description: 'Node share across nodes (docs/internal/volume-node-share-plan.md, P2). On: a node replica on a host at vol_v >= 9 is a full drive-sync participant (other writers\' changes reach it through volume.logapply / volume.sync, applied into the host filesystem), and a volume may have one replica per such host, so node attachments on several hosts converge through the drive change log. Off: P1 (one replica host per volume, replica_elsewhere elsewhere; replicas see other writers only after they reopen). Needs flags.vol_node_share_enabled (or the org\'s volNodeShare). Per-org: limits.org_overrides[orgId].volNodeShareXnode = true / false. To revert fully once replicas on several hosts exist, turn on flags.vol_node_share_drain.' },
   'flags.vol_seq_stream': { type: 'boolean', default: false, category: 'flags', description: 'Sequencer stream for node replicas (docs/internal/volume-node-share-plan.md, P3). On: a node-shared volume whose every replica host is at vol_v >= 10 streams each closed small-file change (put of a file up to 64 KiB, delete, empty folder made or removed) from the writer replica to the control plane as it happens, which orders it in the volume\'s drive change log and pushes it to every other replica at once (cross-node visibility in tens of ms instead of ~1.2 s). Everything else, and every change\'s durability, still goes through the commit and the merge, which stay the authority. Off: the P2 path alone. Needs flags.vol_node_share_xnode (or the org\'s volNodeShareXnode). Per-org: limits.org_overrides[orgId].volSeqStream = true / false.' },
   'flags.vol_node_share_drain': { type: 'boolean', default: false, category: 'flags', description: 'Node share drain: every new attachment runs private (share_fallback_reason "draining") regardless of flags.vol_node_share_enabled, and existing node attachments are converted back to private by the region leader every 15 s (vol/nodeReplicas.ts reconcileNodeShareDrain; on demand: POST /internal/admin/vol/node-share/drain).' },
   'flags.template_publish_prewarm': { type: 'boolean', default: false, category: 'flags', description: 'Pre-assemble a NEW template on every eligible host when it is published (templatePrewarm.ts prewarmFreshTemplates), so the first create on each host clones a ready rootfs instead of fetching and assembling it. Lane 2026-10-17: the first creates after a new 2 GB template took 10-16 s (4-5x warm) because every host pulled it inside the first wave. Bounded: templates created in the last 2 h whose org spawned from any of its templates in the last 24 h (or global ones), newest first; general-pool, healthy hosts under 75% data disk; one template.materialize in flight per host; at most 6 publish prewarms per host per hour and 8 in flight per region; once per (host, template). The host runs it in its background heavy-op slot, behind any user create. Per-org: limits.org_overrides[orgId].templatePublishPrewarm = true/false.' },
-  'flags.vol_chunked_format': { type: 'boolean', default: false, category: 'flags', description: 'No effect: every new volume is format 2 whatever this says (vol/service.ts NEW_VOLUME_FORMAT), and so is every fork, whatever its source\'s format. Format 2 (P5, docs/internal/volume-node-share-plan.md) stores each committed block as a recipe of file-aligned, content-defined chunks packed into packs and deduplicated per org through the chunk catalog. A format 2 volume mounts only on hosts that read it (heartbeat volChunkV >= 1), and its commits are chunked only on hosts that write it (volChunkV >= 2); elsewhere they store whole blocks, which a format 2 volume reads as well. Existing format 1 and 3 volumes keep their format until converted (vol/convert.ts). Kept, with the inert per-org limits.org_overrides[orgId].volChunked, so stored values still validate.' },
+  'flags.vol_chunked_format': { type: 'boolean', default: false, category: 'flags', description: 'No effect: every new volume is format 2 whatever this says (vol/service.ts NEW_VOLUME_FORMAT), and so is every fork, whatever its source\'s format. Format 2 (P5, docs/internal/volume-node-share-plan.md) stores each committed block as a recipe of file-aligned, content-defined chunks packed into packs and deduplicated per org through the chunk catalog. A format 2 volume mounts only on hosts that read it (heartbeat volChunkV >= 1), and its commits are chunked only on hosts that write it (volChunkV >= 2); elsewhere they store whole blocks, which a format 2 volume reads as well. Existing format 1 volumes keep their format until converted (vol/convert.ts). Kept, with the inert per-org limits.org_overrides[orgId].volChunked, so stored values still validate.' },
   'flags.vol_async_index_enabled': { type: 'boolean', default: false, category: 'flags', description: 'ptxp-v2 P1 (docs/internal/ptxp-v2.md, component A): a single-writer mount (a root disk; an exclusive data volume) commits without its file index (policy.asyncIndex). A commit is accepted once its blocks and image.json are durable; the host builds the index afterwards, in commit order, and reports it (POST vol/commits/:id/index). A failed or too-large index never fails a save, holds a stop or refuses a start; the files API answers 409 index_pending for a commit whose index has not landed. Only hosts that advertise vol_v >= 12. Per-org: limits.org_overrides[orgId].volAsyncIndex = true/false.' },
   'flags.vol_rpo_enabled': { type: 'boolean', default: true, category: 'flags', description: 'The bounded RPO (M0, docs/internal/vol-rpo.md), on for everyone: every saved mount (a root disk, an exclusive work volume, a writable home/drive mount) loses at most vol.rpo_target_s of acknowledged writes to a host loss while object storage and the control plane accept commits. Its host commits crash-consistently from the host side once the oldest unsaved write is a quarter of the target old (never waiting on the guest), slows writes smoothly (never fails them) as the projected unsaved age nears the target, alerts vold.rpo_at_risk at three quarters and vold.rpo_breach past it, and reports the unsaved age in every heartbeat (volSave): root_disk/work_disk/home_disk.unsaved_age_s and rpo_target_s, ptxp status, the aec_vol_rpo_* metrics, alert-cron vol_rpo_breach. Older hosts (vol_v 12-14) keep the older alert/backpressure limits below. Per-org: limits.org_overrides[orgId].volRpo = true/false (false is an incident switch, not a product setting).' },
   'flags.residential_proxy_enabled': { type: 'boolean', default: true, category: 'flags', description: 'Residential proxy (network.residential_proxy on create and POST /v1/sandboxes/:id/network, residentialProxy.ts): the sandbox\'s :80/:443 leaves through a residential IP from the configured provider (RESIDENTIAL_PROXY_PROVIDER, default iproyal, credential IPROYAL_PROXY_USERNAME/IPROYAL_PROXY_PASSWORD), UDP except DNS is dropped, and the bytes are billed at pricing.residential_proxy_gib_micros. Off: a new request answers 400 residential_proxy_unavailable and hosts are refused the proxy URL within 5 minutes, so every residential sandbox fails its web connections closed (never falls back to its datacenter address). Has no effect while no provider credential is configured. While on, only an org that has paid real money (purchases and auto top-ups net of refunds; trial, promotion and admin credit do not count), an internal or a postpaid org may use it; any other org gets 402 residential_proxy_requires_payment and its hosts are refused the URL the same way. Per-org: limits.org_overrides[orgId].residentialProxy = true allows one org before it has paid, false refuses one org. Neither overrides this flag being off.' },
@@ -857,6 +864,7 @@ export const REGISTRY: Record<string, CfgDef> = {
   'flags.cas_trash_purge_enabled': { type: 'boolean', default: false, category: 'flags', description: 'Let the nightly CAS sweep DELETE chunks-trash/ objects that no live manifest references and that have sat in trash at least 7 days, in DeleteObjects batches of 1,000. Trash otherwise only grows: the sweep MOVES orphans there and nothing empties it (18.8 TiB on 2026-09-29). A chunk any live manifest references is never purged, and manifests published during the pass are re-read before every batch. IRREVERSIBLE. Read POST /internal/gc/cas-sweep?dryRun=1 (trashPurgeable) first. PT_CAS_TRASH_PURGE=1/0 overrides.' },
   'flags.bill_volumes': { type: 'boolean', default: false, category: 'flags', description: 'Meter Volumes (v1: unique stored bytes, as the daily block sweep measured them plus uploads since, refreshed hourly). Projected from billing.mode: always on. Snapshotted into volume_billing_config_epochs.', internal: true },
   'flags.apps_enabled': { type: 'boolean', default: false, category: 'flags', description: 'EXPERIMENTAL on-demand app deployments (/v1/apps). OFF = the namespace 404s and no apps code runs. Per-org dark-launch via limits.org_overrides[orgId].apps.' },
+  'flags.browsers_enabled': { type: 'boolean', default: false, category: 'flags', description: 'Platinum Browsers (/v1/browsers): a headless Chromium per browser, each in its own sandbox, reached over CDP through a private preview URL. OFF = the namespace 404s for everyone and the dashboard hides the tab. ON = every org, admins always; limits.org_overrides[orgId].browsers = false switches one org off. Turning it on also builds the browser template if it is missing (about 1-2 min).' },
   'flags.inference_enabled': { type: 'boolean', default: true, category: 'flags', description: 'Inference (/v1/inference, OpenAI-compatible). ON by default for every org: a global KILL SWITCH only. OFF = the namespace 404s for every org without an explicit `inference: true` override. One org is switched off with limits.org_overrides[org].inference = false (the abuse switch). Named-model usage is always charged to credits for non-internal orgs, whatever billing.mode says.' },
   // Promotions / coupon redemption. OFF = the redeem endpoint 404s and no promo
   // code can be entered; admins can still create campaigns so they are ready to
@@ -1081,6 +1089,7 @@ export const REGISTRY: Record<string, CfgDef> = {
   // orgs with an unlimited pool, and there are none now (orgPoolLimits).
   'limits.spawn_skip_lock_unlimited_orgs': { type: 'boolean', default: false, category: 'limits', description: 'PERF: skip the per-org/region sbx-spawn advisory lock on create, for every org. OFF (default) = every non-admin create takes the lock — FAIL-SAFE. With the lock skipped, the two counts it protected are admitted before the create transaction instead, atomically, by one short statement (sandbox_spawn_admit_pool, spawnInflightGate.ts): the in-flight cap and the org\'s aggregate CPU/RAM/disk pool. Name uniqueness is backstopped by sandboxes_org_name_uniq (post-tx 23505 -> 409 name_taken), vsock-cid by sandboxes_host_vsock_cid_uniq + withRetry (post-tx 503), host capacity by schedule() SELECT..FOR UPDATE + atomic UPDATE hosts. After enabling, watch create pickup p90 and the name_taken/vsock 409/503 rates.' },
   'create.env_by_ref_min_bytes': { type: 'number', default: 16384, min: 0, max: 10_000_000, category: 'limits', description: 'PERF: a sandbox.create / restore_clone whose env JSON is at least this many bytes carries a reference instead of the env; the host command poll reads it from the sandbox row the spawn transaction inserted (hostCommandEnv.ts). One tenant\'s creates wrote 117-204 KB of env into the command (writes 168-223 ms p50, prod 2026-11-03). 0 = always copy the env (the old path).' },
+  'hosts.env_value_hash_min_bytes': { type: 'number', default: 16384, min: 0, max: 10_000_000, category: 'limits', description: 'PERF: the host command poll reads a by-reference env with every string value at or over this many bytes as its sha256, and fills those values from the control plane\'s own cache of values it has read before (hostCommandEnv.ts). One tenant\'s 117-204 KB env took 59-90 ms to come back over new PlanetScale sockets on every start and create (prod 2026-11-08) while its big values repeat. 0 = read the whole env every time (the old path).' },
   'start.env_by_ref_min_bytes': { type: 'number', default: 16384, min: 0, max: 10_000_000, category: 'limits', description: 'PERF: a sandbox.start whose env JSON is at least this many bytes carries a reference instead of the env, and the host command poll reads the env from the sandbox row at delivery (hostCommandEnv.ts). Writing ~166 KB of env into every start command cost 121 ms p50 of the start (prod 2026-11-03); reading it back costs one round trip. 0 = always copy the env into the command (the old path).' },
   'create.collapse_spawn_tx': { type: 'boolean', default: false, category: 'limits', description: 'PERF: collapse the spawn transaction\'s round trips. Reuses the already-read host row for the snapshot-presence check, and on the plain create path (no secret bindings, no mounts, no idempotency key) pipelines the sandbox INSERT, billing watermark and host command on the transaction\'s connection. OFF (default) = the sequential path, current behaviour.' },
   // EXPERIMENTAL apps quota (flags.apps_enabled). Default max live apps per org.
@@ -1090,10 +1099,10 @@ export const REGISTRY: Record<string, CfgDef> = {
   // Empty = the App connect flow is disabled; PAT connections still work.
   'github.app_id':          { type: 'string', default: process.env.GITHUB_APP_ID ?? '',          category: 'github', description: 'GitHub App id (or client id) — iss claim for installation-token JWTs.' },
   'github.app_slug':        { type: 'string', default: process.env.GITHUB_APP_SLUG ?? '',        category: 'github', description: 'GitHub App slug → the install URL github.com/apps/<slug>/installations/new.' },
-  'github.app_private_key': { type: 'string', default: process.env.GITHUB_APP_PRIVATE_KEY ?? '', category: 'github', description: 'GitHub App private key (PEM). Signs the RS256 JWT that mints installation tokens.' },
+  'github.app_private_key': { type: 'string', secret: true, default: process.env.GITHUB_APP_PRIVATE_KEY ?? '', category: 'github', description: 'GitHub App private key (PEM). Signs the RS256 JWT that mints installation tokens.' },
   'github.app_client_id':     { type: 'string', default: process.env.GITHUB_APP_CLIENT_ID ?? '',     category: 'github', description: 'GitHub App OAuth client id (verify installer via code→user token).' },
-  'github.app_client_secret': { type: 'string', default: process.env.GITHUB_APP_CLIENT_SECRET ?? '', category: 'github', description: 'GitHub App OAuth client secret.' },
-  'github.webhook_secret':  { type: 'string', default: process.env.GITHUB_WEBHOOK_SECRET ?? '',   category: 'github', description: 'GitHub App webhook secret — verifies X-Hub-Signature-256 on the shared app webhook.' },
+  'github.app_client_secret': { type: 'string', secret: true, default: process.env.GITHUB_APP_CLIENT_SECRET ?? '', category: 'github', description: 'GitHub App OAuth client secret.' },
+  'github.webhook_secret':  { type: 'string', secret: true, default: process.env.GITHUB_WEBHOOK_SECRET ?? '',   category: 'github', description: 'GitHub App webhook secret — verifies X-Hub-Signature-256 on the shared app webhook.' },
   // Named tiers: a tier bundles {sandboxes,inflight,templates}. An org is put on
   // a tier via limits.org_overrides[orgId].tier; the tier supplies the base caps.
   // Tiers are pure UI/operator convenience — the resolver still reads numbers, so
@@ -1221,7 +1230,7 @@ export const REGISTRY: Record<string, CfgDef> = {
   'vol.node_share_rebalance_cooldown_s': { type: 'number', default: 3600, min: 60, max: 604800, category: 'volumes', description: 'Node share rebalancer (P7): a sandbox moved (by the rebalancer or POST /move) within this many seconds is not moved again by the rebalancer.' },
   'vol.node_share_replica_cap': { type: 'number', default: 64, min: 1, max: 100000, category: 'volumes', description: 'Placement (P4, docs/internal/volume-node-share-plan.md): a host serving this many live node attachments of a volume stops being preferred for more sandboxes of it, so a fan-out of hundreds of children spills over the other hosts instead of filling one. A spilled node attachment runs private with share_fallback_reason "replica_host_full" until multi-host replicas (P2) land. Soft: CPU, RAM and the other placement gates still decide.' },
   'vol.prewarm_max_bytes': { type: 'number', default: 8589934592, min: 1048576, max: 1099511627776, category: 'volumes', description: 'The most one volume.prewarm pulls into a host block cache (bytes); the host also caps it at a quarter of its cache.' },
-  'vol.subdir_max_bytes':     { type: 'number', default: 10737418240, min: 1048576, max: 1099511627776, category: 'volumes', description: 'Default folder-mount cap: the largest folder (sum of its file sizes) a sub_path mount may derive, in bytes. Bounds the gateway work of one derivation. An org override volSubPathMaxGiB replaces it; a volume never gets more than its own size cap. Over it a mount fails 422 sub_path_too_large, and a file-API write that would take a mounted folder over it is refused with the same code (vol/folderUsage.ts). Published as sub_path_max_bytes on GET /v1/volumes/limits.' },
+  'vol.subdir_max_bytes':     { type: 'number', default: 10737418240, min: 1048576, max: 1099511627776, category: 'volumes', description: 'Folder cap: the most the file API puts into a folder a sandbox mounts by sub_path (sum of its file sizes), in bytes. A write past it is refused 422 sub_path_too_large. A folder past it, however it got there, still mounts. An org override volSubPathMaxGiB replaces it; a volume never gets more than its own size cap.' },
   'vol.subimage_settle_ms':   { type: 'number', default: 500, min: 0, max: 20000, category: 'volumes', description: 'How long a new sub_path mount of a drive volume waits for the head\'s sub_path image before it opens on the newest image of the folder derived at an earlier head; volume.sync then catches it up once the sandbox runs (vol/mounts.ts driveSubimage). 20000 = always wait for the head, as before.' },
   'vol.subimage_fallback_max_age_s': { type: 'number', default: 3600, min: 0, max: 604800, category: 'volumes', description: 'The oldest earlier-head sub_path image (by its commit\'s age, seconds) a new drive mount may open on while the head\'s is derived. 0 = never: every sub_path mount waits for the head\'s image.' },
   'vol.subimage_failed_fallback': { type: 'boolean', default: true, category: 'volumes', description: 'When a new drive mount\'s wait for the head\'s sub_path image ends without it (the derivation failed, or outlasted the wait), the mount opens on the newest retained image of the folder from an earlier head, whatever its age, instead of the create answering 503; volume.sync catches it up once the sandbox runs (vol/mounts.ts driveSubimage). Prod 2026-10-31: one stalled S3 block failed every derivation of one folder for 37 min and 75 creates answered 503. false = 503 as before.' },
@@ -1299,9 +1308,8 @@ export const K = {
   GITHUB_APP_CLIENT_SECRET: 'github.app_client_secret',
   GITHUB_WEBHOOK_SECRET:  'github.webhook_secret',
   APPS_ENABLED:     'flags.apps_enabled',
+  BROWSERS_ENABLED: 'flags.browsers_enabled',
   INFERENCE_ENABLED: 'flags.inference_enabled',
-  VOLUMES_ENABLED:  'flags.volumes_enabled',
-  VOL_V1_ENABLED:   'flags.vol_v1_enabled',
   VOL_L2_ENABLED:   'flags.vol_l2_enabled',
   VOL_ROOT_VOLUME:  'flags.vol_root_volume_enabled',
   VOL_EXCLUSIVE_MOUNTS: 'flags.vol_exclusive_mounts_enabled',
@@ -1491,6 +1499,7 @@ export const K = {
   // effect to the sequential one — see the spawn handler in api/sandboxes.ts.
   COLLAPSE_SPAWN_TX: 'create.collapse_spawn_tx',
   START_ENV_BY_REF_MIN_BYTES: 'start.env_by_ref_min_bytes',
+  ENV_VALUE_HASH_MIN_BYTES: 'hosts.env_value_hash_min_bytes',
   CREATE_ENV_BY_REF_MIN_BYTES: 'create.env_by_ref_min_bytes',
 } as const;
 
@@ -1519,9 +1528,6 @@ async function loadAutoTiers(): Promise<void> {
   }
 }
 
-// Force an immediate auto-tier cache refresh (called right after the engine
-// upserts org_auto_tier, so a just-upgraded org sees its new limits at once).
-export async function refreshAutoTierCache(): Promise<void> { await loadAutoTiers(); }
 
 // Refresh ONE org's auto-tier cache entry (single-row read), so an upgrade doesn't
 // reload the whole fleet's table — avoids O(N^2) reads when many orgs upgrade in a
@@ -1563,9 +1569,6 @@ export function configValidationError(def: CfgDef, v: unknown): string | null {
   catch (e: any) { return `validator threw: ${e?.message ?? e}`; }
 }
 
-function isValid(def: CfgDef, v: unknown): boolean {
-  return configValidationError(def, v) === null;
-}
 
 // Load all overrides from the DB into the cache. Never throws — on DB error it
 // keeps the last-known cache (or, if never loaded, leaves it empty == defaults).
@@ -1587,10 +1590,6 @@ export function rejectedConfigKeys(): string[] {
 }
 export function __resetRejectedConfigForTest(): void { rejectedKeys.clear(); }
 
-/** When `billing.compact_read_from` was last written, or null if it is unset. */
-export function boundarySetAtMs(): number | null {
-  return String(cfgString(K.COMPACT_READ_FROM) ?? '').trim() === '' ? null : boundaryWrittenAtMs;
-}
 
 /**
  * Reload the cache from app_config. Reloads run one at a time, and the promise
@@ -1776,7 +1775,7 @@ const MANUAL_NUMERIC_KEYS = ['inflight','templates','maxCpu','maxRamMb','maxDisk
 
 // Does a manual override entry express a TIER or an explicit LIMIT (vs only an
 // orthogonal dark-launch flag)? If so the org is admin-managed. Never throws.
-export function manualExpressesTier(entry: any): boolean {
+function manualExpressesTier(entry: any): boolean {
   if (!entry || typeof entry !== 'object') return false;
   if (entry.tier != null && entry.tier !== '') return true;
   for (const k of MANUAL_NUMERIC_KEYS) {
@@ -1794,7 +1793,7 @@ export function manualExpressesTier(entry: any): boolean {
  * not leave that tier without a bundle, which would resolve its orgs to free.
  * Never throws; an unknown or empty name is {}.
  */
-export function tierBundle(name: unknown): Record<string, any> {
+function tierBundle(name: unknown): Record<string, any> {
   if (typeof name !== 'string' || !name) return {};
   let stored: unknown;
   try { stored = (cfgJson<Record<string, unknown>>(K.TIERS) || {})[name]; } catch { stored = undefined; }
@@ -1912,7 +1911,7 @@ export function orgSpecLimits(orgId: string): { maxCpu: number; maxRamMb: number
 }
 
 /** How many times its plan's per-sandbox disk cap a root-volume sandbox's disk may be. */
-export const ROOT_DISK_CAP_FACTOR = 5;
+const ROOT_DISK_CAP_FACTOR = 5;
 
 /**
  * The largest disk (GB) one sandbox of this org may have when its root disk
@@ -1975,8 +1974,8 @@ export function orgTemplateSizeCapMb(orgId: string): number {
 // Writes refuse a 0 (unlimitedPoolWriteError); migration 0169 rewrote the 0s
 // stored before this rule. Prod 2026-11-02: three orgs resolved to 0 =
 // "unlimited", and one of them took 1.3 TB of the shared fleet.
-export const POOL_FIELDS = ['maxTotalCpu', 'maxTotalRamMb', 'maxTotalDiskGb'] as const;
-export type PoolField = typeof POOL_FIELDS[number];
+const POOL_FIELDS = ['maxTotalCpu', 'maxTotalRamMb', 'maxTotalDiskGb'] as const;
+type PoolField = typeof POOL_FIELDS[number];
 export type PoolLimits = { maxTotalCpu: number; maxTotalRamMb: number; maxTotalDiskGb: number };
 
 const POOL_DEFAULT_KEY: Record<PoolField, string> = {
@@ -2067,6 +2066,17 @@ export function appsEnabled(orgId: string, isAdmin: boolean): boolean {
   } catch { return true; }
 }
 
+// /v1/browsers gate, the same shape as appsEnabled: the global flag first, then
+// admins always, then every org that is not switched off by its override.
+export function browsersEnabled(orgId: string, isAdmin: boolean): boolean {
+  if (!cfgBool(K.BROWSERS_ENABLED)) return false;
+  if (isAdmin) return true;
+  try {
+    const map = cfgJson<Record<string, { browsers?: boolean }>>(K.ORG_OVERRIDES) || {};
+    return map?.[orgId]?.browsers !== false;
+  } catch { return true; }
+}
+
 /**
  * /v1/inference gate: the org's explicit `inference` override, else
  * flags.inference_enabled. `true` enables one org while the flag is off (the
@@ -2095,39 +2105,36 @@ export function namedInferenceAllowed(orgId: string): boolean {
   catch { return true; }
 }
 
-// Volumes namespace gate — same shape as appsEnabled(): master off → nobody,
-// admin bypasses when on, otherwise an explicit per-org `volumes: false` opts out.
-export function volumesEnabled(orgId: string, isAdmin: boolean): boolean {
-  if (!cfgBool(K.VOLUMES_ENABLED)) return false;
-  if (isAdmin) return true;
-  try {
-    const map = cfgJson<Record<string, { volumes?: boolean }>>(K.ORG_OVERRIDES) || {};
-    return map?.[orgId]?.volumes !== false;
-  } catch { return true; }
-}
-
 /**
- * Volumes v1 gate: the namespace switch AND (the org's explicit volV1 override,
- * else the global dark-launch flag). An override of `true` enables one org while
- * flags.vol_v1_enabled is off; `false` disables one org while it is on. Every
- * /v1/volumes* route and the `volumes` field on sandbox create go through it.
+ * Volumes are available exactly when this control plane has object storage
+ * (PT_S3_*): every volume is a chain of commits in the bucket. Without it every
+ * /v1/volumes* route, the sandbox volume routes and the `volumes` field on
+ * sandbox create answer 503 with VOLUMES_UNAVAILABLE_MESSAGE.
  */
-export function volV1Enabled(orgId: string): boolean {
-  if (!cfgBool(K.VOLUMES_ENABLED)) return false;
-  let override: unknown;
-  try { override = (cfgJson<Record<string, { volV1?: unknown }>>(K.ORG_OVERRIDES) || {})?.[orgId]?.volV1; }
-  catch { override = undefined; }
-  if (override === true) return true;
-  if (override === false) return false;
-  return cfgBool(K.VOL_V1_ENABLED);
+export function volumesAvailable(): boolean {
+  return s3Cfg() !== null;
+}
+
+export const VOLUMES_UNAVAILABLE_MESSAGE = 'volumes need object storage: set PT_S3_BUCKET, PT_S3_ENDPOINT, PT_S3_ACCESS_KEY and PT_S3_SECRET_KEY on the control plane';
+
+/**
+ * Volumes for one org: object storage (volumesAvailable) AND no explicit
+ * opt-out. limits.org_overrides[orgId].volV1 = false switches one org off (its
+ * volume routes answer 404); any other value, `true` included, changes nothing.
+ * Every per-org volume gate below starts here.
+ */
+export function orgVolumesEnabled(orgId: string): boolean {
+  if (!volumesAvailable()) return false;
+  try { return (cfgJson<Record<string, { volV1?: unknown }>>(K.ORG_OVERRIDES) || {})?.[orgId]?.volV1 !== false; }
+  catch { return true; }
 }
 
 /**
- * Root volumes (create option root_volume): volumes v1 for the org AND (the
+ * Root volumes (create option root_volume): volumes for the org AND (the
  * org's rootVolume override, else flags.vol_root_volume_enabled).
  */
 export function rootVolumeEnabled(orgId: string): boolean {
-  if (!volV1Enabled(orgId)) return false;
+  if (!orgVolumesEnabled(orgId)) return false;
   let override: unknown;
   try { override = (cfgJson<Record<string, { rootVolume?: unknown }>>(K.ORG_OVERRIDES) || {})?.[orgId]?.rootVolume; }
   catch { override = undefined; }
@@ -2152,11 +2159,11 @@ export function rootSeedPolicy(): RootSeedPolicy {
 
 /**
  * Exclusive mounts (a create's volumes entry with exclusive: true, the PTXP v2
- * work volume): volumes v1 for the org AND (the org's exclusiveMounts
+ * work volume): volumes for the org AND (the org's exclusiveMounts
  * override, else flags.vol_exclusive_mounts_enabled).
  */
 export function exclusiveMountsEnabled(orgId: string): boolean {
-  if (!volV1Enabled(orgId)) return false;
+  if (!orgVolumesEnabled(orgId)) return false;
   let override: unknown;
   try { override = (cfgJson<Record<string, { exclusiveMounts?: unknown }>>(K.ORG_OVERRIDES) || {})?.[orgId]?.exclusiveMounts; }
   catch { override = undefined; }
@@ -2166,13 +2173,13 @@ export function exclusiveMountsEnabled(orgId: string): boolean {
 }
 
 /**
- * Node share (attach option share: "node"): volumes v1 for the org AND (the
+ * Node share (attach option share: "node"): volumes for the org AND (the
  * org's volNodeShare override, else flags.vol_node_share_enabled). Only the
  * first condition of the effective-mode rule (vol/nodeShare.ts); a true here
  * never means a mount runs node-shared.
  */
 export function volNodeShareEnabled(orgId: string): boolean {
-  if (!volV1Enabled(orgId)) return false;
+  if (!orgVolumesEnabled(orgId)) return false;
   let override: unknown;
   try { override = (cfgJson<Record<string, { volNodeShare?: unknown }>>(K.ORG_OVERRIDES) || {})?.[orgId]?.volNodeShare; }
   catch { override = undefined; }
@@ -2218,7 +2225,7 @@ export function volSeqStream(orgId: string): boolean {
 
 /** An org's boolean override of a volume flag: true/false, else the flag. */
 function volOrgFlag(orgId: string, field: string, key: string): boolean {
-  if (!volV1Enabled(orgId)) return false;
+  if (!orgVolumesEnabled(orgId)) return false;
   let override: unknown;
   try { override = (cfgJson<Record<string, Record<string, unknown>>>(K.ORG_OVERRIDES) || {})?.[orgId]?.[field]; }
   catch { override = undefined; }
@@ -2229,7 +2236,7 @@ function volOrgFlag(orgId: string, field: string, key: string): boolean {
 
 /**
  * ptxp-v2 P1, the index off the save path (vol/mounts.ts policy.asyncIndex):
- * volumes v1 for the org AND (the org's volAsyncIndex override, else
+ * volumes for the org AND (the org's volAsyncIndex override, else
  * flags.vol_async_index_enabled).
  */
 export function volAsyncIndexEnabled(orgId: string): boolean {
@@ -2238,7 +2245,7 @@ export function volAsyncIndexEnabled(orgId: string): boolean {
 
 /**
  * ptxp-v2 P1, the enforced work RPO (vol/mounts.ts policy.rpo*, the
- * heartbeat's volSave, root_disk.unsaved_age_s): volumes v1 for the org AND
+ * heartbeat's volSave, root_disk.unsaved_age_s): volumes for the org AND
  * (the org's volRpo override, else flags.vol_rpo_enabled).
  */
 export function volRpoEnabled(orgId: string): boolean {
@@ -2258,7 +2265,7 @@ export function volRpoLimits(): { targetS: number; warnS: number; alertS: number
 }
 
 /**
- * Volume prewarm (vol/prewarm.ts): volumes v1 for the org AND (the org's
+ * Volume prewarm (vol/prewarm.ts): volumes for the org AND (the org's
  * volPrewarm override, else flags.vol_prewarm_enabled).
  */
 /**
@@ -2321,7 +2328,7 @@ export const SCRATCH_MAX_GB = 400;
 export const SCRATCH_KEEP_STOPPED_MS = 7 * 86_400_000;
 
 export function volPrewarmEnabled(orgId: string): boolean {
-  if (!volV1Enabled(orgId)) return false;
+  if (!orgVolumesEnabled(orgId)) return false;
   let override: unknown;
   try { override = (cfgJson<Record<string, { volPrewarm?: unknown }>>(K.ORG_OVERRIDES) || {})?.[orgId]?.volPrewarm; }
   catch { override = undefined; }
@@ -2350,27 +2357,6 @@ export function templatePublishPrewarmScope(): { all: boolean; on: string[]; off
   return { all: cfgBool(K.TEMPLATE_PUBLISH_PREWARM), on, off };
 }
 
-/**
- * Volume format 2 for an org's new volumes (vol/chunks.ts): volumes v1 for
- * the org AND (the org's volChunked override, else flags.vol_chunked_format).
- */
-export function volChunkedEnabled(orgId: string): boolean {
-  if (!volV1Enabled(orgId)) return false;
-  let override: unknown;
-  try { override = (cfgJson<Record<string, { volChunked?: unknown }>>(K.ORG_OVERRIDES) || {})?.[orgId]?.volChunked; }
-  catch { override = undefined; }
-  if (override === true || override === 3) return true;
-  if (override === false) return false;
-  return cfgBool(K.VOL_CHUNKED);
-}
-
-/** The org's volChunked override when it names a format (3: packed blocks), else null. */
-export function volChunkedFormat(orgId: string): number | null {
-  let override: unknown;
-  try { override = (cfgJson<Record<string, { volChunked?: unknown }>>(K.ORG_OVERRIDES) || {})?.[orgId]?.volChunked; }
-  catch { override = undefined; }
-  return override === 3 ? 3 : null;
-}
 
 /** flags.vol_node_share_drain: every attachment runs private. */
 export function volNodeShareDraining(): boolean {
@@ -2382,7 +2368,7 @@ export function volNodeShareDraining(): boolean {
  * unlimited. volMaxStoredGiB is the org's stored-bytes budget across all its
  * volumes, history, tags and pending uploads included.
  */
-export type VolLimits = {
+type VolLimits = {
   volMaxCount: number | null; volMaxGiB: number; volCommitsPerMinute: number;
   volMaxMountsPerSandbox: number; volMaxStoredGiB: number | null;
   /** The folder-mount cap in bytes (sub_path), at most volMaxGiB: volSubPathMaxGiB, else vol.subdir_max_bytes. */
@@ -2395,7 +2381,7 @@ type VolDefaults = { volMaxCount: number; volMaxGiB: number; volCommitsPerMinute
  * unlimited for volMaxCount and volMaxStoredGiB. A tier without
  * volMaxStoredGiB stores at most volMaxCount x volMaxGiB x vol.stored_bytes_factor.
  */
-export const VOL_TIER_DEFAULTS: Record<string, VolDefaults> = {
+const VOL_TIER_DEFAULTS: Record<string, VolDefaults> = {
   free:       { volMaxCount: 3,  volMaxGiB: 10,  volCommitsPerMinute: 30,  volMaxMountsPerSandbox: 8 },
   t1:         { volMaxCount: 10, volMaxGiB: 50,  volCommitsPerMinute: 120, volMaxMountsPerSandbox: 8 },
   t2:         { volMaxCount: 25, volMaxGiB: 100, volCommitsPerMinute: 600, volMaxMountsPerSandbox: 8 },
@@ -2535,7 +2521,7 @@ export function grantedInferenceModelsFrom(map: unknown, orgId: string | null | 
   return Array.isArray(r) ? r.filter((x: unknown): x is string => typeof x === 'string' && !!x) : [];
 }
 
-export function orgGrantedInferenceModels(orgId: string | null | undefined): string[] {
+function orgGrantedInferenceModels(orgId: string | null | undefined): string[] {
   try { return grantedInferenceModelsFrom(cfgJson<unknown>(K.ORG_OVERRIDES), orgId); }
   catch { return []; }
 }
@@ -2573,18 +2559,38 @@ export function orgMaxApps(orgId: string): number {
 export function effectiveConfig() {
   return Object.entries(REGISTRY).filter(([, def]) => !def.internal).map(([key, def]) => {
     const derived = key === K.BILLING_MODE;
+    const effective = derived ? billingMode() : cache.has(key) ? cache.get(key) : def.default;
+    // A secret's value and default never leave the server: only whether each is set.
+    const secret: { secret?: true; set?: boolean; default_set?: boolean } = def.secret
+      ? { secret: true, set: isSecretSet(effective), default_set: isSecretSet(def.default) } : {};
     return {
       key,
       category: def.category,
       type: def.type,
       description: def.description,
-      default: def.default,
-      value: derived ? billingMode() : cache.has(key) ? cache.get(key) : def.default,
+      default: def.secret ? null : def.default,
+      value: def.secret ? null : effective,
       source: derived ? 'derived' : cache.has(key) ? 'db' : 'default',
       ...(def.min !== undefined ? { min: def.min } : {}),
       ...(def.max !== undefined ? { max: def.max } : {}),
+      ...secret,
     };
   });
+}
+
+const isSecretSet = (v: unknown): boolean => typeof v === 'string' ? v.length > 0 : v != null;
+
+/** Is this registry key a credential whose value must never leave the server? */
+export function isSecretKey(key: string): boolean {
+  return !!REGISTRY[key]?.secret;
+}
+
+/**
+ * The shape an operator-facing response or audit row may carry for a key's
+ * value: the value itself, or for a secret key `{ value: null, set }`.
+ */
+export function redactConfigValue(key: string, v: unknown): { value: unknown; set?: boolean } {
+  return isSecretKey(key) ? { value: null, set: isSecretSet(v) } : { value: v };
 }
 
 /** May an operator write this key through the admin API? */
@@ -2593,7 +2599,7 @@ export function isOperatorKey(key: string): boolean {
   return !!def && !def.internal;
 }
 
-export type OrgOverridePatch = {
+type OrgOverridePatch = {
   set?: Record<string, unknown>;
   unset?: string[];
 };
@@ -2741,7 +2747,7 @@ async function reanchorIfMeteringResumes(
 export const BILLING_CONFIG_LOCK = 'billing-config';
 
 /** The boundary as the refusals must judge it: from the row, under the lock. */
-export type BoundaryNow = { text: string; setAtMs: number | null;
+type BoundaryNow = { text: string; setAtMs: number | null;
   /** billing.write_mode as the row holds it, read under the same lock. */
   mode: string;
   /** Latest disabled -> enabled epoch, as an ISO string or empty when absent. */
@@ -3114,51 +3120,6 @@ function refuseCrossRegionPairedEdit(key: string): void {
   );
 }
 
-/**
- * Atomically edit one JSON configuration document.  Admin views for a single
- * product must never read the full tier/organization map in the browser and
- * then replace it: those maps also carry unrelated billing and future
- * product fields.  The row lock makes two independent
- * product panels serialize their read/merge/write cycles.
- *
- * The merger is deliberately supplied by server code only.  It receives a
- * shallow-cloned JSON value, returns the next value, and the normal registry
- * validator still owns all bounds and shape validation before the row changes.
- */
-export async function mergeJsonConfig(
-  key: string,
-  updatedBy: string,
-  merger: (current: Record<string, unknown>) => Record<string, unknown>,
-): Promise<{ old: Record<string, unknown>; value: Record<string, unknown> }> {
-  const def = REGISTRY[key];
-  if (!def || def.type !== 'json') throw new Error(`unknown JSON config key: ${key}`);
-  let old: Record<string, unknown> = {};
-  let value: Record<string, unknown> = {};
-  await dbGlobal.transaction(async (tx) => {
-    // `FOR UPDATE` cannot lock an absent override row. Serialize by the
-    // immutable config key first so two first-tier/org edits merge against the
-    // same post-default JSON instead of racing two last-writer-wins upserts.
-    // hashtext collisions only serialize unrelated config writes; they cannot
-    // lose a field and keep this lock transaction-scoped/no external state.
-    await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtext(${key}))`);
-    const rows: any = await tx.execute(sql`SELECT value FROM ${appConfig} WHERE key = ${key} FOR UPDATE`);
-    const persisted = rows?.[0]?.value;
-    const fallback = def.default;
-    const source = persisted && typeof persisted === 'object' && !Array.isArray(persisted)
-      ? persisted
-      : (fallback && typeof fallback === 'object' && !Array.isArray(fallback) ? fallback : {});
-    // JSON configuration must not carry mutable references across a merge.
-    old = JSON.parse(JSON.stringify(source));
-    value = merger(JSON.parse(JSON.stringify(source)));
-    const why = configValidationError(def, value);
-    if (why) throw new Error(`invalid value for ${key}: ${why}`);
-    await tx.insert(appConfig).values({ key, value: value as any, updatedBy, updatedAt: new Date() })
-      .onConflictDoUpdate({ target: appConfig.key, set: { value: value as any, updatedBy, updatedAt: new Date() } });
-  });
-  await loadConfig();
-  cache.set(key, value as any);   // see setConfig: the replica is one lag behind
-  return { old, value };
-}
 
 // Revert a key to its default (deletes the override row).
 //
@@ -3298,7 +3259,7 @@ async function resumeWriteMode(tx: Ex, now: BoundaryNow): Promise<BillingWriteMo
 
 export const GO_LIVE_TOPUP_REASON = 'billing went live: re-enable auto top-up to confirm';
 
-export type BillingModeChange = {
+type BillingModeChange = {
   old: BillingMode; value: BillingMode; writeMode: BillingWriteMode;
   projected: string[]; topupsSuspended: number;
 };
@@ -3496,8 +3457,8 @@ async function stampTierEligibilityOnce(tx: Ex, updatedBy: string): Promise<void
 // it twice inside one settlement lets a legal transition be observed as two
 // different generations — old accumulator answer, new rows answer — and that
 // interval advances the watermark while landing in neither sink.
-export type BillingWriteMode = 'disabled' | 'events' | 'dual' | 'accumulators';
-export type BillingSinks = {
+type BillingWriteMode = 'disabled' | 'events' | 'dual' | 'accumulators';
+type BillingSinks = {
   /** False in `disabled`: no metering happens at all. Check this FIRST. */
   metering: boolean;
   rows: boolean;

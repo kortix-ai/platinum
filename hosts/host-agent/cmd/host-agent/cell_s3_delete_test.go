@@ -25,8 +25,8 @@ import (
 
 const cellS3DeleteBody = `<?xml version="1.0" encoding="UTF-8"?>` +
 	`<Delete xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><Quiet>false</Quiet>` +
-	`<Object><Key>r2/parity-r2/a b&amp;c.txt</Key></Object>` +
-	`<Object><Key>log/node-1/bundle/e1-2.ltxb</Key><VersionId>v1</VersionId></Object>` +
+	`<Object><Key>workers/w/r2/parity-r2/a b&amp;c.txt</Key></Object>` +
+	`<Object><Key>workers/w/log/node-1/bundle/e1-2.ltxb</Key><VersionId>v1</VersionId></Object>` +
 	`</Delete>`
 
 func deleteRequest(t *testing.T, id *cellS3Identity, body string, hdrs map[string]string) *http.Request {
@@ -49,8 +49,8 @@ func TestGatewayScopesEveryKeyInADeleteObjectsBody(t *testing.T) {
 		mu.Unlock()
 		w.Header().Set("Content-Type", "application/xml")
 		_, _ = io.WriteString(w, `<?xml version="1.0" encoding="UTF-8"?><DeleteResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/">`+
-			`<Deleted><Key>orgs/org_1/r2/parity-r2/a b&amp;c.txt</Key></Deleted>`+
-			`<Error><Key>orgs/org_1/log/node-1/bundle/e1-2.ltxb</Key><Code>AccessDenied</Code><Message>no</Message></Error>`+
+			`<Deleted><Key>orgs/org_1/workers/w/r2/parity-r2/a b&amp;c.txt</Key></Deleted>`+
+			`<Error><Key>orgs/org_1/workers/w/log/node-1/bundle/e1-2.ltxb</Key><Code>AccessDenied</Code><Message>no</Message></Error>`+
 			`</DeleteResult>`)
 	}
 	g := newTestCellGateway(t, fp)
@@ -73,8 +73,8 @@ func TestGatewayScopesEveryKeyInADeleteObjectsBody(t *testing.T) {
 		t.Fatalf("provider saw %s?%s", p, q)
 	}
 	for _, want := range []string{
-		"<Key>orgs/org_1/r2/parity-r2/a b&amp;c.txt</Key>",
-		"<Key>orgs/org_1/log/node-1/bundle/e1-2.ltxb</Key>",
+		"<Key>orgs/org_1/workers/w/r2/parity-r2/a b&amp;c.txt</Key>",
+		"<Key>orgs/org_1/workers/w/log/node-1/bundle/e1-2.ltxb</Key>",
 		"<VersionId>v1</VersionId>",
 	} {
 		if !strings.Contains(body, want) {
@@ -93,8 +93,8 @@ func TestGatewayScopesEveryKeyInADeleteObjectsBody(t *testing.T) {
 		t.Fatal("the guest's checksum of a body that no longer exists was forwarded")
 	}
 	out := rec.Body.String()
-	if strings.Contains(out, "orgs/") || !strings.Contains(out, "<Key>r2/parity-r2/a b&amp;c.txt</Key>") ||
-		!strings.Contains(out, "<Key>log/node-1/bundle/e1-2.ltxb</Key>") {
+	if strings.Contains(out, "orgs/") || !strings.Contains(out, "<Key>workers/w/r2/parity-r2/a b&amp;c.txt</Key>") ||
+		!strings.Contains(out, "<Key>workers/w/log/node-1/bundle/e1-2.ltxb</Key>") {
 		t.Fatalf("result not in the guest's namespace:\n%s", out)
 	}
 }
@@ -108,13 +108,15 @@ func TestGatewayRefusesADeleteObjectsBodyItCannotFence(t *testing.T) {
 	id := mustMintCellS3(t, "sbx_A", "org_1", "10.42.0.5")
 
 	for name, body := range map[string]string{
-		"traversal":          `<Delete><Object><Key>../org_2/secret</Key></Object></Delete>`,
-		"traversal mid-key":  `<Delete><Object><Key>a/../../org_2/x</Key></Object></Delete>`,
-		"NUL":                "<Delete><Object><Key>a\x00b</Key></Object></Delete>",
-		"unknown element":    `<Delete><Object><Key>a</Key><Bucket>other</Bucket></Object></Delete>`,
-		"key outside Object": `<Delete><Key>a</Key></Delete>`,
-		"second root":        `<Delete><Object><Key>a</Key></Object></Delete><Delete><Object><Key>b</Key></Object></Delete>`,
-		"wrong root":         `<Other><Object><Key>a</Key></Object></Other>`,
+		"traversal":          `<Delete><Object><Key>workers/w/../../org_2/secret</Key></Object></Delete>`,
+		"traversal mid-key":  `<Delete><Object><Key>workers/w/a/../../../org_2/x</Key></Object></Delete>`,
+		"NUL":                "<Delete><Object><Key>workers/w/a\x00b</Key></Object></Delete>",
+		"unknown element":    `<Delete><Object><Key>workers/w/a</Key><Bucket>other</Bucket></Object></Delete>`,
+		"key outside Object": `<Delete><Key>workers/w/a</Key></Delete>`,
+		"second root":        `<Delete><Object><Key>workers/w/a</Key></Object></Delete><Delete><Object><Key>workers/w/b</Key></Object></Delete>`,
+		"wrong root":         `<Other><Object><Key>workers/w/a</Key></Object></Other>`,
+		"sibling worker":     `<Delete><Object><Key>workers/w/a</Key></Object><Object><Key>workers/other/deploy/current.json</Key></Object></Delete>`,
+		"org root":           `<Delete><Object><Key>deploy/current.json</Key></Object></Delete>`,
 		"no key":             `<Delete><Quiet>true</Quiet></Delete>`,
 		"doctype":            `<!DOCTYPE d [<!ENTITY x "../org_2/k">]><Delete><Object><Key>&x;</Key></Object></Delete>`,
 		"truncated":          `<Delete><Object><Key>a`,
@@ -136,11 +138,12 @@ func TestGatewayRefusesADeleteObjectsBodyItCannotFence(t *testing.T) {
 // spelling rules: whatever cellS3ScopeKey does to a key in a URL, it does to the
 // same key in a body. Otherwise PUT k and DELETE-batch k address two objects.
 func TestDeleteObjectsScopesKeysExactlyAsThePathDoes(t *testing.T) {
-	for _, key := range []string{"a/b", "a//b", "x/", "./a", "sp ace/ü~*.txt", "%2F"} {
-		want, werr := cellS3ScopeKey("org_1", key)
+	for _, key := range []string{gk("a/b"), gk("a//b"), gk("x/"), "./" + gk("a"), gk("sp ace/ü~*.txt"), gk("%2F"),
+		"a/b", "workers/other/a", "workers/" + testCellWorker} {
+		want, werr := cellS3ScopeKey(tf("org_1"), key)
 		var esc strings.Builder
 		_ = xml.EscapeText(&esc, []byte(key))
-		got, gerr := scopeCellS3DeleteBody([]byte("<Delete><Object><Key>"+esc.String()+"</Key></Object></Delete>"), "org_1")
+		got, gerr := scopeCellS3DeleteBody([]byte("<Delete><Object><Key>"+esc.String()+"</Key></Object></Delete>"), tf("org_1"))
 		if (werr != nil) != (gerr != nil) {
 			t.Fatalf("%q: path err %v, body err %v", key, werr, gerr)
 		}
@@ -205,7 +208,7 @@ func TestDeleteObjectsSignatureSurvivesTheBodyRewrite(t *testing.T) {
 		}
 		_, _ = io.Copy(io.Discard, r.Body)
 		w.Header().Set("Content-Type", "application/xml")
-		_, _ = io.WriteString(w, `<DeleteResult><Deleted><Key>orgs/org_1/r2/b/k</Key></Deleted></DeleteResult>`)
+		_, _ = io.WriteString(w, `<DeleteResult><Deleted><Key>orgs/org_1/workers/w/r2/b/k</Key></Deleted></DeleteResult>`)
 	}
 	gw := httptest.NewServer(newTestCellGateway(t, fp))
 	t.Cleanup(gw.Close)
@@ -233,10 +236,10 @@ func TestDeleteObjectsSignatureSurvivesTheBodyRewrite(t *testing.T) {
 	}
 
 	// The control: a body the gateway forwards untouched signs fine.
-	if code, out := send("PUT", "/bkt/r2/b/k", "x", nil); code != 200 {
+	if code, out := send("PUT", "/bkt/workers/w/r2/b/k", "x", nil); code != 200 {
 		t.Fatalf("control PUT: %d %s", code, out)
 	}
-	body := `<Delete><Object><Key>r2/b/k</Key></Object></Delete>`
+	body := `<Delete><Object><Key>workers/w/r2/b/k</Key></Object></Delete>`
 	sum := md5.Sum([]byte(body))
 	code, out := send("POST", "/bkt/?delete", body, map[string]string{
 		"Content-Type": "application/xml",
@@ -245,7 +248,7 @@ func TestDeleteObjectsSignatureSurvivesTheBodyRewrite(t *testing.T) {
 	if code != 200 {
 		t.Fatalf("the provider refused the rewritten DeleteObjects: %d %s", code, out)
 	}
-	if !strings.Contains(out, "<Key>r2/b/k</Key>") {
+	if !strings.Contains(out, "<Key>workers/w/r2/b/k</Key>") {
 		t.Fatalf("result not in the guest's namespace: %s", out)
 	}
 }

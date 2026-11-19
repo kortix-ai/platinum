@@ -1152,3 +1152,54 @@ describe('residential proxy', () => {
     expect(serializeNetwork({ allowOut: ['1.1.1.1'] })).toEqual({ allow_out: ['1.1.1.1'] });
   });
 });
+
+test('events sends limit and before as query params and omits them when unset', async () => {
+  const page = { events: [{ id: 'evt_1', time: '2026-01-01T00:00:00.000Z', type: 'start_failed', severity: 'error', message: 'm', detail: {} }], next_cursor: 'evt_1' };
+  const { dn, calls } = client(() => json(200, page));
+  const sbx = new Sandbox(dn, 'sbx_1');
+  expect(await sbx.events({ limit: 2, before: 'evt_9' })).toEqual(page);
+  expect(calls[0].method).toBe('GET');
+  expect(calls[0].url.pathname).toBe('/v1/sandboxes/sbx_1/events');
+  expect(calls[0].url.searchParams.get('limit')).toBe('2');
+  expect(calls[0].url.searchParams.get('before')).toBe('evt_9');
+  await sbx.events();
+  expect(calls[1].url.search).toBe('');
+});
+
+test('browser create, pause and resume wait out the server, or longer when the client allows it', async () => {
+  // The server may take ~120 s for the sandbox plus ~90 s for CDP, inside its
+  // 255 s request cap; a client deadline under that turns a slow success into an error.
+  for (const [clientMs, want] of [[60_000, 260_000], [600_000, 600_000]] as const) {
+    const dn = new Platinum({ token: 't', apiUrl: 'http://t', timeoutMs: clientMs });
+    const seen: (number | undefined)[] = [];
+    (dn as any).request = async (_m: string, _p: string, _b: unknown, o?: { timeoutMs?: number }) => { seen.push(o?.timeoutMs); return {}; };
+    await dn.browsers.create();
+    await dn.browsers.pause('brw_1');
+    await dn.browsers.resume('brw_1');
+    expect(seen).toEqual([want, want, want]);
+  }
+});
+
+test('browsers namespace sends method, path, body and the idempotency header', async () => {
+  const b = { id: 'brw_1', name: 'x', status: 'running', cdp_url: 'wss://u/?t=k', cdp_url_expires_at: 'z' };
+  const { dn, calls } = client(() => json(200, b));
+  await dn.browsers.create({ name: 'x', idle_timeout_minutes: 5, idempotencyKey: 'key-12345' });
+  await dn.browsers.create();
+  await dn.browsers.list({ limit: 2, offset: 4 });
+  await dn.browsers.get('brw_1');
+  await dn.browsers.pause('brw_1');
+  await dn.browsers.resume('brw_1');
+  await dn.browsers.cdpUrl('brw_1', { ttlSeconds: 120, rotate: true });
+  await dn.browsers.delete('brw_1');
+  expect(calls.map(c => `${c.method} ${c.url.pathname}`)).toEqual([
+    'POST /v1/browsers', 'POST /v1/browsers', 'GET /v1/browsers', 'GET /v1/browsers/brw_1',
+    'POST /v1/browsers/brw_1/pause', 'POST /v1/browsers/brw_1/resume',
+    'POST /v1/browsers/brw_1/cdp-url', 'DELETE /v1/browsers/brw_1',
+  ]);
+  expect(JSON.parse(calls[0].body as string)).toEqual({ name: 'x', idle_timeout_minutes: 5 });
+  expect(calls[0].headers!.get('idempotency-key')).toBe('key-12345');
+  expect(calls[1].headers!.get('idempotency-key')).toBeNull();
+  expect(calls[2].url.search).toBe('?limit=2&offset=4');
+  expect(JSON.parse(calls[6].body as string)).toEqual({ ttl_seconds: 120, rotate: true });
+  await expect(dn.browsers.get('../x')).rejects.toMatchObject({ code: 'invalid_resource_id' });
+});

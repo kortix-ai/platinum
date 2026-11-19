@@ -30,6 +30,7 @@ mock.module('../hostCommandPolicy', () => ({
   stageCloneBudgetS: () => 0,
 }));
 mock.module('../audit', () => ({
+  deleteAuditTail: () => ({ token: 'delete-audit-test', query: {} as any, finish: async () => {} }),
   auditRaw: async () => undefined,
   ctxActor: () => ({ actorUserId: null, actorType: 'admin_token', source: null, ip: '127.0.0.1', apiKeyId: null }),
   audit: async () => undefined,
@@ -41,6 +42,7 @@ mock.module('drizzle-orm', () => ({
     return out;
   }, { raw: (s: string) => s, join: () => '' }),
   eq: () => ({}), asc: () => ({}), and: () => ({}), gt: () => ({}), lt: () => ({}), ne: () => ({}), or: () => ({}), inArray: () => ({}), isNull: () => ({}),
+  desc: () => ({}),
   // billingFinalize reaches db/pipeline through adminRoute's import graph.
   is: () => false,
   SQL: class {},

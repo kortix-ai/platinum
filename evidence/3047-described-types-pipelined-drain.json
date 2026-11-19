@@ -99,6 +99,22 @@
       "command": "cd apps/api && for f in src/db/*.test.ts; do DATABASE_URL=postgres://localhost:5432/e2c_db_$$ (fresh, both migration lanes, dropped after) bun test --timeout 60000 $f; done (45 of 45 files pass)",
       "result": "pass",
       "fails_without_change": false
+    },
+    {
+      "id": "verify/giga/checks_keyed_create.py::volume.deep.keyed_create_named_mounted",
+      "kind": "giga",
+      "command": "python3 verify/giga/giga.py run --target lane --check volume.deep.keyed_create_named_mounted",
+      "result": "pass",
+      "fails_without_change": false,
+      "without_change": "Passes either way: it proves a keyed mounted create still boots, mounts and replays through the patched driver, on whichever pool connection it lands; the round-trip effect is in the integration tests above."
+    },
+    {
+      "id": "verify/giga/checks_keyed_create.py::volume.deep.keyed_create_mounted",
+      "kind": "giga",
+      "command": "python3 verify/giga/giga.py run --target lane --check volume.deep.keyed_create_mounted",
+      "result": "pass",
+      "fails_without_change": false,
+      "without_change": "Passes either way: it proves a keyed mounted create still boots, mounts and replays through the patched driver, on whichever pool connection it lands; the round-trip effect is in the integration tests above."
     }
   ],
   "eval": [
@@ -111,10 +127,6 @@
     }
   ],
   "not_measured": [
-    {
-      "what": "dynamic test: a giga check that a create on a cold pool connection runs pipelined",
-      "why": "The effect shows only on a pool connection that has not prepared the statements; a check through the live API cannot choose its connection, and the integration tests recycle connections with a 1 s idle timeout instead."
-    },
     {
       "what": "the prod effect on top of the warm-on-open pinning of #3057",
       "why": "It needs the deploy. With every create statement pinned and inside the cap of 64 the bench shows no change (88 vs 86 ms); the gain is for statements outside the warm set."

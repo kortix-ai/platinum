@@ -8,7 +8,7 @@ A template is a reusable image with your packages, files, and default CPU/RAM/di
 
 Builds run in the background: `building` → `ready` or `failed`. You can also manage templates in the [dashboard](https://platinum.dev/dashboard#templates).
 
-While a build is `building`, `build_phase` says where it is. `queued` means it waits for a free build slot: each build host runs a fixed number of builds at once, and Platinum starts a queued build on the first host in its region that frees a slot. Once it starts, `build_phase` follows the build's progress.
+While a build is `building`, `buildPhase` says where it is. `queued` means it waits for a free build slot: each build host runs a fixed number of builds at once, and Platinum starts a queued build on the first host in its region that frees a slot. Once it starts, `buildPhase` follows the build's progress.
 
 ## Build from an image
 
@@ -104,7 +104,9 @@ When the **apps** feature is enabled for your org, `POST /v1/templates/from-git`
 
 ## List and get
 
-`get` returns the template's current `state` and, after a build finishes, its `buildLogs`.
+`list` returns every template your org can see, newest first, global templates included. To read one page, pass `limit` (at most 200) and `offset`, or `paginated=true` for `{ rows, total, has_more }`.
+
+`get` returns the template's current `state` and, after a build finishes, its `buildLogs`. `pt template get` prints the last lines of the logs, and `pt template build --wait` prints them when a build fails.
 
 ```ts
 const all = await client.templates.list();
@@ -135,7 +137,7 @@ The image and rootfs are baked in. To change them, rebuild. `PATCH` updates the 
 ```
 
 ```python
-# no typed method — use client.request("PATCH", "/v1/templates/tpl_01K…", ...)
+# no typed method — use client.request("PATCH", "/v1/templates/tpl_01K…", json={"version": "1.1.0", "default_ram_mb": 2048})
 ```
 
 ```bash

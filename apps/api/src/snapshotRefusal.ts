@@ -7,7 +7,7 @@
 // same request forever. Both refusals have a cause the caller can fix, so they
 // get a status and a machine code.
 
-export type SnapshotRefusal = { status: 409 | 503; code: string; error: string };
+type SnapshotRefusal = { status: 409 | 503; code: string; error: string };
 
 const UNSUPPORTED = "snapshot refused: this sandbox's template was built with an agent";
 const UNVERIFIABLE = 'snapshot refused: could not confirm the guest agent removes secrets';

@@ -28,7 +28,7 @@ export type HoldDecision = {
   code: string;
   /** Human sentence. */
   error: string;
-  /** Extra fields the caller sees: bytes and max_bytes for sub_path_too_large. */
+  /** Extra fields the caller sees. */
   detail: Record<string, unknown>;
 };
 
@@ -47,16 +47,11 @@ export function withHoldCode<E extends Error>(e: E, code: string): E {
 
 /** Codes whose cause is in the data or the request: no retry clears them while nothing changes. */
 const DETERMINISTIC = new Set([
-  'sub_path_too_large', 'sub_path_not_found', 'not_a_directory', 'volume_not_found', 'volume_in_other_region',
+  'sub_path_not_found', 'not_a_directory', 'volume_not_found', 'volume_in_other_region',
   'ref_not_found', 'ref_expired', 'conflict', 'template_lacks_volume_support', 'volume_store_mismatch',
   'bad_request', 'insufficient_scope', 'read_only_mount', 'path_exists', 'mount_path_invalid',
 ]);
 
-/** Codes a mount is held pending for, beside every code not listed (an unknown failure is retried). */
-export const RETRYABLE_EXAMPLES = [
-  'sub_path_deriving', 'sub_path_derive_failed', 'volume_head_missing', 'gateway_unavailable', 'volume_flushing',
-  'volume_busy', 'volume_in_use', 'root_volume_in_use', 'quota_exceeded', 'host_cannot_mount', 'attach_failed', 'unavailable',
-] as const;
 
 /**
  * What a failure means for an optional mount. Anything the classifier does
@@ -72,16 +67,12 @@ export function classifyMountFailure(e: unknown): HoldDecision {
   const error = String(any?.message ?? e ?? 'the mount could not be prepared').slice(0, 1000);
   const extra = any?.extra ?? {};
   const detail: Record<string, unknown> = {};
-  if (code === 'sub_path_too_large') {
-    if (extra.bytes !== undefined) detail.bytes = Number(extra.bytes);
-    if (extra.max_bytes !== undefined) detail.max_bytes = Number(extra.max_bytes);
-  }
   if (typeof extra.retry_after === 'number') detail.retry_after = extra.retry_after;
   return { state: DETERMINISTIC.has(code) ? 'failed' : 'pending', code, error, detail };
 }
 
 /** The first retry of a pending mount, and the cap its doubling stops at. */
-export const HOLD_BACKOFF_MIN_MS = 2_000;
+const HOLD_BACKOFF_MIN_MS = 2_000;
 export const HOLD_BACKOFF_MAX_MS = 5 * 60_000;
 
 /**

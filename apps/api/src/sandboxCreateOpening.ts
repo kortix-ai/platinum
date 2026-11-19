@@ -1,12 +1,65 @@
-// Request-local, read-only opening for small named unkeyed native creates.
+// Request-local, read-only opening for small native creates.
 // Auth calls this only after validating an org API key. This is NOT body or
 // template validation: the route keeps all its existing checks and their order.
-import { lookupTemplate } from './templateLookup';
+import { lookupFreshTemplate, lookupTemplate } from './templateLookup';
 import { creditGateBlockReason, type GateBlockReason } from './billingGate';
 import { isDefaultTemplateRequest } from './defaultTemplate';
 import { scopeAllows } from './scopes';
-import { cfgBool, cfgNumber, K } from './config';
+import { cfgBool, cfgNumber, K, orgVolumesEnabled, volLimits } from './config';
 import { rateAllow } from './rateLimit';
+import { db } from './db/client';
+import { sandboxIdempotencyKeys } from './db/schema';
+import { and, eq } from 'drizzle-orm';
+import { idemKeyInvalid } from './idempotency';
+import { directoryMatters } from './vol/directory';
+import { VOLUME_ID_RE } from './vol/paths';
+import { parseSandboxVolumes, mountScopeAllowed, isOptionalSpec, resolveMountVolumes, openingVolumeAffinity, type MountSpec, type ResolvedVolumes } from './vol/mounts';
+
+// Narrow extension of the named opening: no aliases/defaults, replay or mount
+// prerequisites. Missing is intentional: blank/null/malformed names still take
+// the handler's ordinary schema path. This predicate never validates a create.
+function unnamedExplicitOpening(raw: any, idemKey: string | null): boolean {
+  return raw.name === undefined && !idemKey && typeof raw.template === 'string'
+    && raw.template.startsWith('tpl_') && !raw.root_volume
+    && !raw.volume_ids?.length
+    && (raw.volumes === undefined || (Array.isArray(raw.volumes) ? raw.volumes.length === 0
+      : raw.volumes !== null && typeof raw.volumes === 'object' && Object.keys(raw.volumes).length === 0));
+}
+
+const mountIdentity = (specs: MountSpec[]) => JSON.stringify(specs);
+export async function readCreateMountOpening(orgId: string, specs: MountSpec[]) {
+  const required = specs.filter(s => !isOptionalSpec(s));
+  const routing = required.length ? required : specs;
+  const ids = [...new Set(routing.map(s => s.volume))];
+  const resolved: ResolvedVolumes = new Map();
+  const reads = resolveMountVolumes(orgId, routing, resolved, ids);
+  const read = openingVolumeAffinity(orgId, routing, resolved)!;
+  // Even a replay/refusal that never consumes this opening leaves no live
+  // siblings or unhandled errors. The original prepare/routing gates judge.
+  await Promise.allSettled([...reads, read]);
+  return { ids, resolved, read };
+}
+function mountedSpecs(raw: any, orgId: string, scopes: string[]): MountSpec[] | undefined {
+  if (raw.root_volume || raw.volume_ids?.length || !orgVolumesEnabled(orgId) || !directoryMatters()) return;
+  try {
+    const specs = parseSandboxVolumes(raw.volumes);
+    if (!specs.length || specs.length > 8 || !mountScopeAllowed({ role: 'org', scopes }, specs)
+      || specs.some(s => !VOLUME_ID_RE.test(s.volume) || s.ref || s.exclusive)
+      || specs.filter(s => s.share !== 'node').length > volLimits(orgId).volMaxMountsPerSandbox) return;
+    return specs;
+  } catch { return; } // Schema/refusal priority stays in the route.
+}
+
+
+// Advisory only: the handler still locks and rechecks in the spawn transaction.
+export async function readCreateReplayOpening(orgId: string, actorKey: string, key: string): Promise<typeof sandboxIdempotencyKeys.$inferSelect | undefined> {
+  const [row] = await db.select().from(sandboxIdempotencyKeys).where(and(
+    eq(sandboxIdempotencyKeys.orgId, orgId),
+    eq(sandboxIdempotencyKeys.actorKey, actorKey),
+    eq(sandboxIdempotencyKeys.key, key),
+  )).limit(1);
+  return row;
+}
 
 // Speculation cannot bypass the handler's abuse defence with unbounded SQL.
 // This separate conservative read budget never consumes the spawn bucket and
@@ -57,17 +110,27 @@ export function createCreateOpeningStore(
   now: () => number = () => performance.now(),
   wall: () => number = () => Date.now(),
   admit: (orgId: string) => boolean = admitOpening,
+  replay: typeof readCreateReplayOpening = readCreateReplayOpening,
+  fresh: typeof lookupFreshTemplate = lookupFreshTemplate,
+  mounts: typeof readCreateMountOpening = readCreateMountOpening,
 ) {
-  type Entry = { orgId: string; key: string; asked: number; creditAsked: number;
+  type Entry = { orgId: string; key: string; asked: number; creditAsked: number; unnamed: boolean;
+    actorKey: string | null; idemKey: string | null;
+    mountKey?: string; mounts?: Promise<Answer<Awaited<ReturnType<typeof readCreateMountOpening>>>>;
+    replay?: Promise<Answer<Awaited<ReturnType<typeof readCreateReplayOpening>>>>;
     template: Promise<Answer<Awaited<ReturnType<typeof lookupTemplate>>>>;
     credit: Promise<Answer<GateBlockReason | null>> };
   const pending = new WeakMap<Request, Promise<Entry | undefined>>();
-  function prefetch(req: Request, orgId: string, scopes: string[] = ['*']): void {
+  function prefetch(req: Request, orgId: string, scopes: string[] = ['*'], apiKeyId?: string): void {
     // A confined sandbox key may create children, not arbitrary named boxes;
     // leave its object-level authorization at the original handler boundary.
     if (!scopeAllows(scopes, 'sandboxes', 'write') || (!scopes.includes('*') && scopes.some(s => s.startsWith('sandbox:')))) return;
+    const idemKey = req.headers.get('idempotency-key')?.trim() || null;
+    // Auth supplies the validated API-key identity, never a body/header actor.
+    // Other credential paths keep their ordinary route lookup.
+    if (idemKey && (!apiKeyId || idemKeyInvalid(idemKey))) return;
     if (pending.has(req) || !orgId || req.method !== 'POST' || new URL(req.url).pathname !== '/v1/sandboxes'
-      || req.headers.get('idempotency-key')?.trim() || !/^application\/json(?:\s*;|$)/i.test(req.headers.get('content-type') ?? '')) return;
+      || !/^application\/json(?:\s*;|$)/i.test(req.headers.get('content-type') ?? '')) return;
     const length = req.headers.get('content-length');
     if (length !== null && (!/^\d+$/.test(length) || Number(length) > CREATE_OPENING_BODY_MAX)) return;
     const start = now();
@@ -75,27 +138,51 @@ export function createCreateOpeningStore(
       const raw = await smallBody(req);
       // Avoid alias/default/image rewrites, and limit speculation to the traffic
       // shape this opening serves. The route's schema remains authoritative.
-      if (!raw || typeof raw !== 'object' || Array.isArray(raw) || typeof raw.name !== 'string' || !raw.name
+      if (!raw || typeof raw !== 'object' || Array.isArray(raw)
+        || (!(typeof raw.name === 'string' && raw.name) && !unnamedExplicitOpening(raw, idemKey))
         || typeof raw.template !== 'string' || !raw.template.trim() || raw.image
         || isDefaultTemplateRequest(raw.template) || now() - start >= CREATE_OPENING_REUSE_MS || !admit(orgId)) return;
       const asked = now(), creditAsked = wall(), key = raw.template;
-      return { orgId, key, asked, creditAsked,
-        template: answer(() => read(key, { role: 'org', orgId, apiKeyId: null })),
-        credit: answer(() => credit(orgId)) };
+      const actorKey = idemKey ? apiKeyId! : null;
+      const specs = idemKey && !key.startsWith('tpl_') ? mountedSpecs(raw, orgId, scopes) : undefined;
+      return { orgId, key, asked, creditAsked, unnamed: raw.name === undefined, actorKey, idemKey,
+        mountKey: specs ? mountIdentity(specs) : undefined,
+        mounts: specs ? answer(() => mounts(orgId, specs)) : undefined,
+        template: answer(() => (specs ? fresh : read)(key, { role: 'org', orgId, apiKeyId: null })),
+        credit: answer(() => credit(orgId)),
+        replay: idemKey ? answer(() => replay(orgId, actorKey!, idemKey)) : undefined };
     })().catch(() => undefined));
   }
-  async function consume(req: Request, orgId: string, raw: { template?: string | null; name?: string | null; image?: unknown }) {
+  async function consume(req: Request, orgId: string, raw: { template?: string | null; name?: string | null; image?: unknown }, actorKey?: string) {
     const promise = pending.get(req);
     pending.delete(req);
     const entry = await promise;
-    if (!entry || entry.orgId !== orgId || entry.key !== raw.template || !raw.name || raw.image
+    if (!entry || entry.orgId !== orgId || entry.key !== raw.template
+      || (entry.unnamed ? raw.name !== undefined : !raw.name) || raw.image
+      || entry.idemKey !== (req.headers.get('idempotency-key')?.trim() || null)
+      || (entry.idemKey && entry.actorKey !== actorKey)
       || now() - entry.asked >= CREATE_OPENING_REUSE_MS) return;
     return { key: entry.key, creditAsked: entry.creditAsked,
+      mounts: entry.mounts ? async (specs: MountSpec[]) => {
+        if (entry.mountKey !== mountIdentity(specs) || now() - entry.asked >= CREATE_OPENING_REUSE_MS) return;
+        const result = await entry.mounts!;
+        // Expired/failed speculation is not authoritative. Retry all original
+        // reads together, never mix an aged routing snapshot with fresh caps.
+        if (!result.ok || now() - entry.asked >= CREATE_OPENING_REUSE_MS) return;
+        return result.value;
+      } : undefined,
+      replay: entry.replay ? async () => {
+        const result = await entry.replay!;
+        // A key may have been committed while auth/validation was waiting.
+        // Aged misses, hits AND errors all re-read at the original gate.
+        if (now() - entry.asked >= CREATE_OPENING_REUSE_MS) return replay(orgId, entry.actorKey!, entry.idemKey!);
+        return unwrap(result);
+      } : undefined,
       template: async () => {
         const result = await entry.template;
         // A slow reply must not freeze a template result beyond the short
         // opening deadline. Fall back at the route's normal lookup boundary.
-        if (now() - entry.asked >= CREATE_OPENING_REUSE_MS) return read(entry.key, { role: 'org', orgId, apiKeyId: null });
+        if (now() - entry.asked >= CREATE_OPENING_REUSE_MS) return (entry.mounts ? fresh : read)(entry.key, { role: 'org', orgId, apiKeyId: null });
         return unwrap(result);
       },
       credit: async () => unwrap(await entry.credit),

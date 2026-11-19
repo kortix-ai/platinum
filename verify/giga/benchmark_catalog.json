@@ -470,6 +470,19 @@
       ]
     },
     {
+      "id": "admin-user-agents",
+      "name": "Raw User-Agent administration",
+      "description": "Read complete client-provided User-Agent observations with optional contact-text filtering.",
+      "flow_refs": ["admin-user-agent-observability"],
+      "suites": ["admin-user-agents", "admin-user-agents-db"],
+      "eval_suites": [],
+      "eval_profiles": [],
+      "check_ids": ["meta.admin_user_agents"],
+      "check_prefixes": [],
+      "scenario_ids": [],
+      "limitations": ["Native checks require this target's operator credential; browser layout and clipboard behavior require the dedicated admin flow fixture."]
+    },
+    {
       "id": "discovery",
       "name": "Documentation and public discovery",
       "description": "Documentation and public discovery: additive refs to executable registries, never copied commands or run results.",

@@ -3,7 +3,7 @@
 // loop, passes over a fake table, catch-up, rebuild, and its bounds.
 import { describe, expect, test } from 'bun:test';
 import { createHash } from 'node:crypto';
-import { ChunkFilters, FILTER_BITS_PER_ENTRY, FILTER_EARLY_PASSES, FILTER_MAX_BYTES, FILTER_MIN_CAP, FILTER_REBUILD_MS, ShaBloom, type FilterOptions, type FilterSnapshot, type FilterSource, type SnapshotStore } from './chunkFilter';
+import { ChunkFilters, FILTER_BITS_PER_ENTRY, FILTER_EARLY_PASSES, FILTER_MAX_BYTES, FILTER_MIN_CAP, FILTER_REBUILD_MS, FILTER_SCAN_PAGES, FILTER_SCAN_PAUSE_MAX_MS, FILTER_SCAN_PAUSE_MS, FILTER_STALE_SNAPSHOT_REBUILDS, scanPause, ShaBloom, type FilterOptions, type FilterSnapshot, type FilterSource, type SnapshotStore } from './chunkFilter';
 
 const sha = (s: string) => createHash('sha256').update(s).digest('hex');
 const key = (s: string) => s.slice(0, 10);
@@ -59,7 +59,7 @@ describe('ShaBloom', () => {
     expect(f.bytes / n).toBe(1.25);
     // Prod 2026-11-06: 44 M rows across orgs fit FILTER_MAX_BYTES at full precision, with room for ~80 M.
     expect(Math.floor((FILTER_MAX_BYTES * 8) / FILTER_BITS_PER_ENTRY)).toBeGreaterThan(80_000_000);
-  });
+  }, 60_000); // 1.2 M sha256s: 6.3 s on a loaded CI runner (Dev host roll 42467554656) against bun's 5 s default
 
   test('grown a layer at a time from its smallest size, or filled past its size, it still never answers no for a sha it was given', () => {
     const grown = ShaBloom.sized(FILTER_MIN_CAP);
@@ -113,6 +113,35 @@ describe('ChunkFilters', () => {
     const got = f.probable('org_a', [sha('l0'), sha('l5'), sha('l7'), sha('reported'), sha('nope')])!;
     expect([...got].sort()).toEqual([sha('l0'), sha('l5'), sha('l7'), sha('reported')].sort());
     expect(t.scans.length).toBe(3);
+  });
+
+  test('a chunk recorded while a pass still reads the table\'s size is kept: the next claim finds it, for a new org and on a rebuild', async () => {
+    const t = table();
+    let open: () => void = () => {};
+    let held: Promise<void> | null = null;
+    // The size is read before the row lands; the pass then waits, as on a
+    // round trip, before it builds its filters.
+    const src: FilterSource = { ...t.src, async pages() { const n = await t.src.pages(); if (held) await held; return n; } };
+    const hold = () => { held = new Promise((r) => { open = () => { held = null; r(); }; }); };
+    let now = 0;
+    const f = new ChunkFilters(src, { scanPages: 1, pauseMs: 0, now: () => now });
+    hold();
+    expect(f.probable('org_a', [sha('x')])).toBeNull();
+    t.insert('org_a', sha('x'));
+    f.stored('org_a', [sha('x')]);
+    open();
+    await f.settled();
+    expect([...f.probable('org_a', [sha('x')])!]).toEqual([sha('x')]);
+    // A rebuild replaces a ready org's filter: a row recorded while it sizes
+    // must not go with the old one.
+    now += FILTER_REBUILD_MS;
+    hold();
+    f.probable('org_a', [sha('y')]);
+    t.insert('org_a', sha('y'));
+    f.stored('org_a', [sha('y')]);
+    open();
+    await f.settled();
+    expect([...f.probable('org_a', [sha('x'), sha('y')])!].sort()).toEqual([sha('x'), sha('y')].sort());
   });
 
   test('one pass reads the heap once for every org waiting; an org first claimed after it waits for the next, at most one per interval', async () => {
@@ -341,6 +370,40 @@ describe('ChunkFilters', () => {
   }, 60_000); // hashes 2M rows: CPU-bound, slow on a shared CI runner
 });
 
+describe('ChunkFilters gives way to a slow database', () => {
+  // Prod 2026-11-16 17:50-18:10: a pass at a fixed 400 ms pause kept reading through a stretch where the disk reads
+  // were saturated (customer requests over 3 s 0-4 -> 19-26 per 10 min). Its pause now follows its own statements.
+  test('the pause is the base when a statement is quick, twice the statement when it is slow, capped', () => {
+    expect(scanPause(FILTER_SCAN_PAUSE_MS, 150)).toBe(FILTER_SCAN_PAUSE_MS);            // a quiet prod statement
+    expect(scanPause(FILTER_SCAN_PAUSE_MS, 1500)).toBe(3000);
+    expect(scanPause(FILTER_SCAN_PAUSE_MS, 60_000)).toBe(FILTER_SCAN_PAUSE_MAX_MS);
+    expect(scanPause(0, 0)).toBe(0);                                                      // tests: no wait at all
+    expect(scanPause(20_000, 0)).toBe(20_000);                                            // a base above the cap stays
+  });
+
+  test('a pass and a catch-up pause after each statement as long as the database made it take', async () => {
+    const t = table(1);
+    for (let i = 0; i < 4; i++) t.insert('org_a', sha(`a-${i}`));
+    let now = 0;
+    const took = [100, 1500, 8000, 100];        // ms each statement takes, in order
+    const src: FilterSource = { ...t.src, async scan(orgs, from, to) { now += took.shift() ?? 100; return t.src.scan(orgs, from, to); } };
+    const slept: number[] = [];
+    const lines: string[] = [];
+    const log = console.log;
+    console.log = (m: string) => { lines.push(String(m)); };
+    try {
+      const f = new ChunkFilters(src, { scanPages: 1, now: () => now, sleep: async (ms) => { slept.push(ms); }, log: () => {} });
+      f.probable('org_a', [sha('a-0')]);
+      await f.settled();
+      expect([...f.probable('org_a', [sha('a-3')])!]).toEqual([sha('a-3')]);             // the pass still reads every page
+      expect(slept).toEqual([FILTER_SCAN_PAUSE_MS, 3000, FILTER_SCAN_PAUSE_MAX_MS]);
+      expect(lines.some((l) => l.includes('paused longer after 2 slow statement(s)'))).toBe(true);
+    } finally {
+      console.log = log;
+    }
+  });
+});
+
 describe('ChunkFilters snapshots', () => {
   /** A store in memory: what the last save left is what the next process loads. */
   function memStore() {
@@ -407,7 +470,34 @@ describe('ChunkFilters snapshots', () => {
     expect(f2.passes).toBe(1);
   });
 
-  test('a snapshot past the rebuild interval, from a larger table, or malformed is not used: the first claim\'s pass reads the table', async () => {
+  test('a snapshot just past the rebuild interval is still used: its orgs are filtered at once and the rebuild that starts reads every one of them', async () => {
+    // Prod 2026-11-14 15:38: the snapshot held 6 orgs, was 367 min old, and the first claim after the
+    // start came from another org. Discarded, the rebuild read that one org and the others asked the
+    // database for every chunk until a later pass.
+    const t = table(1);
+    for (let i = 0; i < 6; i++) { t.insert('org_a', sha(`sa${i}`)); t.insert('org_b', sha(`sb${i}`)); t.insert('org_c', sha(`sc${i}`)); }
+    let now = 0;
+    const { store } = memStore();
+    const warn: string[] = [];
+    const opts: FilterOptions = { scanPages: 100, pauseMs: 0, now: () => now, store, log: (x) => warn.push(x) };
+    const f1 = new ChunkFilters(t.src, opts);
+    f1.probable('org_a', []);
+    f1.probable('org_b', []);
+    await f1.settled();
+    expect(f1.passes).toBe(1);
+    now = FILTER_REBUILD_MS + 7 * MIN;
+    const f2 = new ChunkFilters(t.src, opts);
+    f2.probable('org_c', []); // the first claim after the start is not one of the snapshot's orgs
+    await f2.settled();
+    for (const org of ['org_a', 'org_b', 'org_c']) expect(f2.state(org), `${org} filtered after the start`).toBe('ready');
+    expect([...f2.probable('org_a', [sha('sa2'), sha('sb2'), sha('none')])!]).toEqual([sha('sa2')]);
+    expect([...f2.probable('org_b', [sha('sb4'), sha('sa4')])!]).toEqual([sha('sb4')]);
+    expect([...f2.probable('org_c', [sha('sc1'), sha('sa1')])!]).toEqual([sha('sc1')]);
+    expect(f2.passes, 'one rebuild, at once').toBe(1);
+    expect(warn.some((w) => w.includes('past the rebuild interval') && w.includes('rebuild, which starts now'))).toBe(true);
+  });
+
+  test(`a snapshot ${FILTER_STALE_SNAPSHOT_REBUILDS} rebuild intervals old, from a larger table, or malformed is not used: the first claim's pass reads the table`, async () => {
     const t = table(1);
     for (let i = 0; i < 4; i++) t.insert('org_a', sha(`u${i}`));
     let now = 0;
@@ -425,9 +515,9 @@ describe('ChunkFilters snapshots', () => {
       await f.settled();
       return f;
     };
-    now = FILTER_REBUILD_MS;
+    now = FILTER_STALE_SNAPSHOT_REBUILDS * FILTER_REBUILD_MS;
     expect((await restart(good)).passes).toBe(1);
-    expect(warn.pop()).toContain('past the rebuild interval');
+    expect(warn.pop()).toContain(`past ${FILTER_STALE_SNAPSHOT_REBUILDS} rebuild intervals`);
     now = MIN;
     expect((await restart({ ...good, pages: 999 })).passes).toBe(1);
     expect(warn.pop()).toContain('the table has 4');
@@ -485,5 +575,20 @@ describe('ChunkFilters snapshots', () => {
     await g.settled();
     expect(g.passes).toBe(0);
     expect(g.probable('org_a', [sha('c11')])!.size).toBe(1);
+  });
+});
+
+// A pass reads the whole volume_chunks heap through shared buffers. Prod 2026-11-13: at a 50 ms pause it read
+// 5.35 M pages (41 GB) in 17.7 min, ~79% of the database's disk reads, and the evicted working set moved user
+// latency (create p50 87 → 473-2,638 ms, start p50 240 → 2,773 ms during 21:55-22:12). The pace is the guard.
+describe('chunk filter pass pacing', () => {
+  const PROD_PAGES = 5_350_903;   // volume_chunks heap pages on prod, 2026-11-13
+  const statements = Math.ceil(PROD_PAGES / FILTER_SCAN_PAGES);
+  const pausedMs = (statements - 1) * FILTER_SCAN_PAUSE_MS;
+  test('a pass of prod\'s table spreads over at least 30 minutes of pauses', () => {
+    expect(pausedMs).toBeGreaterThanOrEqual(30 * 60_000);
+  });
+  test('and still ends well inside the rebuild interval', () => {
+    expect(pausedMs).toBeLessThanOrEqual(FILTER_REBUILD_MS / 3);
   });
 });

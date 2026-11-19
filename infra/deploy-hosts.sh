@@ -230,6 +230,18 @@ for H in "${HOSTS[@]}"; do
       fi
       echo \"    host control-plane gate: \$actual_cp\"
     fi
+    # The host's inbound fence: :18048 (vsock-rpc) only from the control plane,
+    # new connections dropped. host-install.sh writes it once and nothing
+    # re-asserts it; a Development host had lost it on 2026-11-16 and served
+    # :18048 to the internet. Checked before anything changes, from staging, so a
+    # host that fails is left exactly as it was.
+    # Captured, not piped: this shell has no pipefail, so a pipe into sed would
+    # take sed's status and the gate could never fail.
+    if ! fw_out=\$(sudo bash /tmp/pt-staging/infra/scripts/verify-host-input-firewall.sh 2>&1); then
+      echo \"    \$fw_out\"
+      echo \"    GATE FAIL: host inbound firewall (re-apply infra/scripts/setup-vsock-rpc.sh)\"; exit 33
+    fi
+    echo \"    \$fw_out\"
     # Install the Bun the synced apps require BEFORE the synced source lands in
     # /opt/platinum. Every gate below can exit the roll; anything that restarts
     # the edge afterwards (reboot, restart-edge-proxy.sh, a crash) must find a
@@ -362,6 +374,8 @@ for H in "${HOSTS[@]}"; do
       /opt/platinum/infra/systemd/platinum-host-agent-alert.service \
       /opt/platinum/infra/systemd/platinum-edge-proxy.service \
       /opt/platinum/infra/systemd/platinum-edge-proxy-alert.service \
+      /opt/platinum/infra/systemd/platinum-edge-watchdog.service \
+      /opt/platinum/infra/systemd/platinum-edge-watchdog.timer \
       /etc/systemd/system/
     sudo systemctl daemon-reload
     # Migration rsync forced-command guard. SAME class of gap as the systemd
@@ -431,6 +445,11 @@ for H in "${HOSTS[@]}"; do
       *) echo \"    GATE FAIL: edge loopback returned HTTP \$edge_code\"; exit 16;;
     esac
     echo \"    edge gate: active, listening on :80, loopback HTTP \$edge_code\"
+    # The edge watchdog (infra/scripts/edge-watchdog.sh, #3249) restarts an edge
+    # that stops answering routed requests. Armed only after the gate above, so
+    # a roll never points it at an edge that did not come up.
+    sudo systemctl enable --now platinum-edge-watchdog.timer \
+      || echo \"    WARN: platinum-edge-watchdog.timer not enabled: a hung edge on this host will not be restarted\"
 
     # Repair incomplete running-kernel module packages before the first agent
     # restart. The restart installs audit-mode counters with the current binary.
@@ -580,7 +599,13 @@ for H in "${HOSTS[@]}"; do
     # killed (pt-host-ams-5 2026-11-04: an archived box's VMM, exiting since
     # 17:37, aborted the 20:03 roll). /proc/PID/stat is read without the mmap lock.
     exiting_pid() { set -- \$(cat /proc/\$1/stat 2>/dev/null); [ \"\${3:-}\" = Z ] || [ \$(( \${9:-0} & 4 )) -ne 0 ]; }
-    live_vms() { for p in \$(ch_pids); do exiting_pid \$p && continue; sed -n 's#.*\\(sbx_[A-Za-z0-9]*\\).*#\\1#p' /proc/\$p/cgroup 2>/dev/null | head -1; done | sort -u; }
+    # A VMM younger than 120 s is a boot in progress, not a session VM: a start whose guest has not
+    # answered yet, which can still fail and take its VMM with it. Counted as live, node-4's five
+    # boxes stuck in disk-only failed starts (each retried every 15 min, 64 s to give up) read as
+    # VMs the restart killed and aborted the 2026-11-08 17:35 prod roll (17 -> 12). A restart that
+    # kills session VMs (KillMode) kills the older ones too, so the gate keeps that catch.
+    young_pid() { set -- \$(cat /proc/\$1/stat 2>/dev/null); [ -n \"\${22:-}\" ] || return 1; up=\$(cut -d. -f1 /proc/uptime); [ \$(( up - \${22} / \$(getconf CLK_TCK 2>/dev/null || echo 100) )) -lt 120 ]; }
+    live_vms() { for p in \$(ch_pids); do exiting_pid \$p && continue; young_pid \$p && continue; sed -n 's#.*\\(sbx_[A-Za-z0-9]*\\).*#\\1#p' /proc/\$p/cgroup 2>/dev/null | head -1; done | sort -u; }
     # vm_lost PRE POST JOURNAL: of the session VMs in PRE that are gone from
     # POST, how many ended by a stop/delete/archive/transfer command for that
     # very sandbox in JOURNAL (excused) and how many did not (lost, lost_ids).
@@ -748,12 +773,14 @@ for H in "${HOSTS[@]}"; do
       carrier_rec_line=\$(journalctl -u platinum-host-agent --since \"@\$carrier_restart_epoch\" --no-pager 2>/dev/null \
         | grep -oE 'recovered [0-9]+ in-flight VMs' | tail -1)
       carrier_chain=\$(sudo nft list chain bridge pt_l2_v1 antispoof 2>/dev/null || true)
-      carrier_rule_count=\$(printf '%s\n' \"\$carrier_chain\" | grep -cE ' counter name .* drop$' || true)
+      carrier_rule_count=\$(printf '%s\n' \"\$carrier_chain\" | grep -cE ' counter name .* drop( comment \"[^\"]*\")?$' || true)
       # Every anti-spoof rule must be enforcing: IPv4, ARP and MAC, plus the
-      # IPv6 source and neighbour-advert rules the agent always installs now.
+      # IPv6 source and neighbour-advert rules the agent always installs now,
+      # and the EtherType allowlist (VLAN-tagged frames) that runs first. That
+      # one carries a comment after its verdict, hence the optional tail.
       carrier_missing=''
-      for carrier_counter in c_spoof_ip c_spoof_arp c_spoof_mac c_spoof_ip6 c_spoof_nd; do
-        printf '%s\n' \"\$carrier_chain\" | grep -E ' drop$' | grep -qw \"\$carrier_counter\" \
+      for carrier_counter in c_spoof_etype c_spoof_ip c_spoof_arp c_spoof_mac c_spoof_ip6 c_spoof_nd; do
+        printf '%s\n' \"\$carrier_chain\" | grep -E ' drop( comment \"[^\"]*\")?$' | grep -qw \"\$carrier_counter\" \
           || carrier_missing=\"\$carrier_missing \$carrier_counter\"
       done
       if [ -z \"\$carrier_rec_line\" ]; then

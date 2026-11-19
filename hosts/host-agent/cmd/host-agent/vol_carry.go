@@ -76,6 +76,13 @@ func volCarryReports(sandboxID string) (take func() volCarriedSet) {
 	}
 }
 
+// volCarryArmed says whether a carry is armed for the sandbox's boot.
+func volCarryArmed(sandboxID string) bool {
+	volCarryMu.Lock()
+	defer volCarryMu.Unlock()
+	return volCarries[sandboxID] != nil
+}
+
 // volCarried keeps a mounted report for the boot's completion when a carry
 // is armed for the sandbox, and says whether it did.
 func volCarried(sandboxID, mountID string, r vold.MountReport) bool {

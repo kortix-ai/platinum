@@ -36,8 +36,10 @@
     "recharts": "^3.8.1",
     "shiki": "^4.3.1",
     "three": "^0.184.0",
+    "uqr": "0.1.2",
     "xterm": "5.3.0",
-    "xterm-addon-fit": "0.8.0"
+    "xterm-addon-fit": "0.8.0",
+    "zod": "4.4.3"
   },
   "devDependencies": {
     "@tailwindcss/postcss": "^4",
@@ -57,5 +59,8 @@
   "trustedDependencies": [
     "sharp",
     "unrs-resolver"
-  ]
+  ],
+  "patchedDependencies": {
+    "@fumadocs/api-docs@0.0.4": "patches/@fumadocs%2Fapi-docs@0.0.4.patch"
+  }
 }

@@ -66,17 +66,28 @@ type guestDiskStats struct {
 // with "unknown op" and would be misreported as agent_ready=false even though
 // they exec fine. disk_stats stays best-effort: a nil disk just means "no
 // fresh disk sample", not "agent dead".
+//
+// The whole probe (dial, both requests, both replies) runs inside one
+// guestProbeBudget, and each reply frame may be at most guestProbeReplyMax.
+// Each step used to get a fresh 2 s read deadline (and each write 15 s) and a
+// 16 MiB frame, and the heartbeat waits for every probe, eight at a time. The
+// dial keeps its 2 s and the ping its 2 s after that, so a guest that passed
+// before still passes; only the best-effort disk sample shares what is left.
 func guestProbe(sandboxID string) (alive bool, disk *guestDiskStats, runtimeReady *bool, runtimeReason string) {
-	conn, err := dialGuestForSandbox(sandboxID, guestPort, 2*time.Second)
+	deadline := time.Now().Add(guestProbeBudget)
+	conn, err := dialGuestForSandbox(sandboxID, guestPort, shorter(guestProbeDialMax, guestProbeBudget))
 	if err != nil {
 		return false, nil, nil, ""
 	}
 	defer conn.Close()
+	// The caller's deadline, writes included: writeJSON's per-frame bound
+	// stands aside for it (guest_conn.go).
+	_ = conn.SetDeadline(deadline)
 	if writeJSON(conn, guestReq{Op: "ping"}) != nil {
 		return false, nil, nil, ""
 	}
 	var pr guestResp
-	if readJSON(conn, &pr, 2*time.Second) != nil || !pr.OK {
+	if readJSONMax(conn, &pr, time.Until(deadline), guestProbeReplyMax) != nil || !pr.OK {
 		return false, nil, nil, ""
 	}
 	alive = true
@@ -88,35 +99,22 @@ func guestProbe(sandboxID string) (alive bool, disk *guestDiskStats, runtimeRead
 	// Best-effort disk sample on the same conn — failure/absence is non-fatal.
 	if writeJSON(conn, guestReq{Op: "disk_stats"}) == nil {
 		var dr guestResp
-		if readJSON(conn, &dr, 2*time.Second) == nil && dr.OK {
+		if readJSONMax(conn, &dr, time.Until(deadline), guestProbeReplyMax) == nil && dr.OK {
 			disk = dr.Disk
 		}
 	}
 	return alive, disk, runtimeReady, runtimeReason
 }
 
-// guestFreeTempSpace asks the in-VM agent to run its safe-cleanup sweep.
-// Invoked by the reconciler-side self-heal trigger when in-VM disk usage
-// crosses critical. 30 s ceiling — the cleanup is mostly Remove() calls but
-// large bun-pty piles can take a few seconds.
-func guestFreeTempSpace(sandboxID string) (int64, error) {
-	conn, err := dialGuestForSandbox(sandboxID, guestPort, 5*time.Second)
-	if err != nil {
-		return 0, err
-	}
-	defer conn.Close()
-	if err := writeJSON(conn, guestReq{Op: "free_temp_space"}); err != nil {
-		return 0, err
-	}
-	var r guestResp
-	if err := readJSON(conn, &r, 30*time.Second); err != nil {
-		return 0, err
-	}
-	if !r.OK {
-		return 0, fmt.Errorf("free_temp_space: %s", r.Error)
-	}
-	return r.FreedBytes, nil
-}
+// guestProbeBudget bounds one guestProbe end to end; guestProbeDialMax is the
+// part of it the dial may take. guestProbeReplyMax bounds each reply frame: a
+// ping or disk_stats answer is a few hundred bytes.
+var guestProbeBudget = 4 * time.Second
+
+const (
+	guestProbeDialMax  = 2 * time.Second
+	guestProbeReplyMax = 64 << 10
+)
 
 // dialGuestVsock dials the in-VM agent via Cloud Hypervisor's vsock unix
 // socket using the CONNECT <port>\n handshake. Replaces the prior TCP path
@@ -138,6 +136,12 @@ func guestFreeTempSpace(sandboxID string) (int64, error) {
 // backoff (vsockBackoff) instead of a 20 ms spin that only adds to the
 // queue of every caller dialling the same VM.
 func dialGuestVsock(jailDir string, port int, timeout time.Duration) (net.Conn, error) {
+	return dialGuestVsockWithPause(jailDir, port, timeout, vsockRetryPause)
+}
+
+// Readiness can arrive between CONNECT retries. Its caller uses a shorter
+// pause; full listen backlogs still use the ordinary jittered backoff.
+func dialGuestVsockWithPause(jailDir string, port int, timeout, retryPause time.Duration) (net.Conn, error) {
 	sockPath := filepath.Join(jailDir, "vsock.sock")
 	deadline := time.Now().Add(timeout)
 	var lastErr error
@@ -154,7 +158,7 @@ func dialGuestVsock(jailDir string, port int, timeout time.Duration) (net.Conn, 
 		conn, err := net.DialTimeout("unix", sockPath, shorter(time.Second, left))
 		if err != nil {
 			lastErr = err
-			pause := vsockRetryPause
+			pause := retryPause
 			if errors.Is(err, syscall.EAGAIN) {
 				full++
 				pause = vsockBackoff(full)
@@ -166,7 +170,7 @@ func dialGuestVsock(jailDir string, port int, timeout time.Duration) (net.Conn, 
 		if _, err := fmt.Fprintf(conn, "CONNECT %d\n", port); err != nil {
 			conn.Close()
 			lastErr = err
-			sleepUntil(deadline, vsockRetryPause)
+			sleepUntil(deadline, retryPause)
 			continue
 		}
 		hdr := make([]byte, 0, 32)
@@ -198,7 +202,7 @@ func dialGuestVsock(jailDir string, port int, timeout time.Duration) (net.Conn, 
 			iterErr = fmt.Errorf("vsock CONNECT got %q", string(hdr))
 		}
 		lastErr = iterErr
-		sleepUntil(deadline, vsockRetryPause)
+		sleepUntil(deadline, retryPause)
 	}
 	if lastErr == nil {
 		lastErr = errors.New("no time left to dial")
@@ -242,6 +246,10 @@ func shorter(a, b time.Duration) time.Duration {
 // from the in-memory vms map (or falls back to the dataRoot convention if
 // the entry was lost in a host-agent restart) and dials the vsock socket.
 func dialGuestForSandbox(sandboxID string, port int, timeout time.Duration) (net.Conn, error) {
+	return dialGuestForSandboxWithPause(sandboxID, port, timeout, vsockRetryPause)
+}
+
+func dialGuestForSandboxWithPause(sandboxID string, port int, timeout, retryPause time.Duration) (net.Conn, error) {
 	vmsMu.Lock()
 	v, ok := vms[sandboxID]
 	vmsMu.Unlock()
@@ -249,7 +257,7 @@ func dialGuestForSandbox(sandboxID string, port int, timeout time.Duration) (net
 	if ok && v.jailDir != "" {
 		jailDir = v.jailDir
 	}
-	return dialGuestVsock(jailDir, port, timeout)
+	return dialGuestVsockWithPause(jailDir, port, timeout, retryPause)
 }
 
 func waitForGuestReady(sandboxID string, timeout time.Duration) bool {
@@ -288,7 +296,7 @@ func waitForGuestReady(sandboxID string, timeout time.Duration) bool {
 			return false
 		}
 		dials++
-		conn, err := dialGuestForSandbox(sandboxID, guestPort, 2*time.Second)
+		conn, err := dialGuestForSandboxWithPause(sandboxID, guestPort, 2*time.Second, 5*time.Millisecond)
 		if err == nil {
 			if firstAnswer == 0 {
 				firstAnswer = time.Since(t0)
@@ -361,13 +369,20 @@ func writeJSON(c net.Conn, v any) error {
 }
 
 func readJSON(c net.Conn, v any, deadline time.Duration) error {
+	return readJSONMax(c, v, deadline, 16*1024*1024)
+}
+
+// readJSONMax is readJSON with the frame bound the caller's messages need,
+// checked before the frame's buffer is allocated. A guest-facing listener
+// passes its own small bound: the length prefix is the guest's to choose.
+func readJSONMax(c net.Conn, v any, deadline time.Duration, max uint32) error {
 	c.SetReadDeadline(time.Now().Add(deadline))
 	hdr := make([]byte, 4)
 	if _, err := io.ReadFull(c, hdr); err != nil {
 		return err
 	}
 	n := binary.BigEndian.Uint32(hdr)
-	if n > 16*1024*1024 {
+	if n > max {
 		return fmt.Errorf("response too large: %d", n)
 	}
 	buf := make([]byte, n)

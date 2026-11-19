@@ -25,13 +25,13 @@
 import { sql } from 'drizzle-orm';
 import { db } from '../db/client';
 import { resolveVolume } from './service';
-import { abortConversion, startConversion, VOL_CONVERT_OP, VOL_CONVERT_V, writersSql } from './convert';
+import { abortConversion, passAccepted, preconvertRoot, ROOT_PRECONVERT_MISSES_KEY, startConversion, VOL_CONVERT_OP, VOL_CONVERT_V, writersSql } from './convert';
 import { ROOT_MOUNT_PATH } from './rootVolume';
 
 export type BulkClass = 'vulcan_source' | 'kortix_drive' | 'vulcan_fork' | 'kortix_other' | 'other';
 /** Priority order: earlier converts first. */
 export const BULK_CLASS_ORDER: BulkClass[] = ['vulcan_source', 'kortix_drive', 'vulcan_fork', 'kortix_other', 'other'];
-export const BULK_DEFAULT_INCLUDE: BulkClass[] = ['vulcan_source', 'kortix_drive'];
+const BULK_DEFAULT_INCLUDE: BulkClass[] = ['vulcan_source', 'kortix_drive'];
 
 export type BulkOpts = {
   /** Org ids or slugs. */
@@ -60,9 +60,9 @@ export const bulkDefaults = (o: Partial<BulkOpts> = {}): BulkOpts => ({
   budgetBytesPerHour: 200 * 2 ** 30, maxAttempts: 2, maxVolumes: 0, pollMs: 10_000, stuckAfterMs: 5 * 3600_000, ...o,
 });
 
-export type SkipReason = 'mounted' | 'root_disk' | 'head_not_durable' | 'no_head' | 'retry_limit' | 'in_flight' | 'aborted' | 'out_of_scope';
+type SkipReason = 'mounted' | 'root_disk' | 'head_not_durable' | 'no_head' | 'retry_limit' | 'in_flight' | 'aborted' | 'out_of_scope';
 
-export type BulkRow = {
+type BulkRow = {
   volumeId: string; orgId: string; name: string; cls: BulkClass; mountPath: string | null; syncMode: string;
   /** Estimated bytes to read: the volume's logical bytes, else its image size. */
   bytes: number; imageBytes: number; attempts: number; skip: SkipReason | null;
@@ -73,7 +73,7 @@ export type BulkRow = {
 const arr = (xs: string[]) => sql`ARRAY[${xs.length ? sql.join(xs.map((x) => sql`${x}`), sql`, `) : sql`''`}]::text[]`;
 
 /** Org ids for a mix of ids and slugs. An unknown name is an error: a typo must not silently empty or widen the scope. */
-export async function resolveOrgs(names: string[]): Promise<string[]> {
+async function resolveOrgs(names: string[]): Promise<string[]> {
   if (!names.length) return [];
   const rows = await db.execute(sql`SELECT id, slug FROM bauth_organization WHERE id = ANY(${arr(names)}) OR slug = ANY(${arr(names)})`) as Array<{ id: string; slug: string | null }>;
   const known = new Set(rows.flatMap((r) => [r.id, r.slug ?? '']));
@@ -127,7 +127,7 @@ export async function listBulkCandidates(opts: BulkOpts, orgs?: { vulcan: string
   return out;
 }
 
-export type BulkPlan = {
+type BulkPlan = {
   eligible: BulkRow[];
   /** Every skipped volume in scope, with its reason. */
   skippedRows: BulkRow[];
@@ -166,7 +166,7 @@ export function buildPlan(rows: BulkRow[], opts: Pick<BulkOpts, 'budgetBytesPerH
 export const gib = (n: number) => `${(n / 2 ** 30).toFixed(2)} GiB`;
 
 /** What the runner does with an eligible volume, in words. */
-export const actionOf = (r: BulkRow): string => `convert, flip${r.idleRows ? ` (${r.idleRows} parked/lost rows take format 2 at their next start)` : ''}`;
+const actionOf = (r: BulkRow): string => `convert, flip${r.idleRows ? ` (${r.idleRows} parked/lost rows take format 2 at their next start)` : ''}`;
 
 /**
  * Ends the conversions of these volumes before their flips (abortConversion):
@@ -235,8 +235,8 @@ async function convertHosts(): Promise<string[]> {
   return rows.map((r) => r.id);
 }
 
-export type BulkFailure = { volumeId: string; orgId: string; code: string; error: string };
-export type BulkProgress = {
+type BulkFailure = { volumeId: string; orgId: string; code: string; error: string };
+type BulkProgress = {
   startedAt: string; updatedAt: string; started: number; converted: number; failed: BulkFailure[];
   /** Refusals that clear on their own, counted once per volume. */
   deferred: Record<string, number>; startedBytes: number; convertedBytes: number; inFlight: number; remaining: number; done: boolean; stopped?: string;
@@ -365,4 +365,64 @@ export async function runBulkConvert(
     }
     await sleep(opts.pollMs);
   }
+}
+
+type PreconvertOutcome = { volumeId: string; state: 'flipped' | 'gone' | 'not_root'; passes: number };
+
+/**
+ * Keeps each root disk's newest durable commit converted (no flip) until its
+ * sandbox's next natural start flips it (vol/convert.ts convertRootAtStart):
+ * a pass, then `intervalMs`, then a pass of what changed. A root disk that
+ * stops being one, or is flipped or deleted, leaves the loop. The sandbox is
+ * never touched: a pass reads committed images only.
+ */
+export async function keepRootPreconverted(
+  volumeIds: string[], o: { intervalMs: number; hostId?: string | null; batchBlocks?: number; parallel?: number; pollMs?: number },
+  hooks: { sleep?: (ms: number) => Promise<void>; log?: (s: string) => void; shouldStop?: () => boolean } = {},
+): Promise<PreconvertOutcome[]> {
+  const sleep = hooks.sleep ?? ((ms: number) => new Promise<void>((r) => setTimeout(r, ms)));
+  const log = hooks.log ?? ((s: string) => console.log(s));
+  const done: PreconvertOutcome[] = [];
+  const passes = new Map(volumeIds.map((id) => [id, 0]));
+  const full = new Set<string>();
+  // A new run is a new try: holds missed by an earlier one no longer count.
+  for (const id of volumeIds) {
+    await db.execute(sql`UPDATE sandboxes SET metadata = metadata - ${ROOT_PRECONVERT_MISSES_KEY}::text
+       WHERE id = (SELECT sandbox_id FROM volume_mounts WHERE volume_id = ${id} AND mount_path = ${ROOT_MOUNT_PATH} AND unmounted_at IS NULL LIMIT 1)`);
+  }
+  while (passes.size && !hooks.shouldStop?.()) {
+    for (const id of [...passes.keys()]) {
+      const [row] = await db.execute(sql`SELECT org_id, deleted_at, COALESCE(vol_format, 1) AS f, mount_path FROM volumes WHERE id = ${id}`) as Array<{ org_id: string; deleted_at: unknown; f: number; mount_path: string | null }>;
+      const ended = !row || row.deleted_at ? 'gone' as const : Number(row.f) >= 2 ? 'flipped' as const : row.mount_path !== ROOT_MOUNT_PATH ? 'not_root' as const : null;
+      if (ended) {
+        log(`[preconvert] ${id}: ${ended} after ${passes.get(id)} pass(es)`);
+        done.push({ volumeId: id, state: ended, passes: passes.get(id)! });
+        passes.delete(id);
+        continue;
+      }
+      const vol = await resolveVolume(row.org_id, id);
+      const started = vol ? await preconvertRoot(vol, { hostId: o.hostId, batchBlocks: o.batchBlocks, parallel: o.parallel, full: full.has(id) }) : null;
+      if (!started || !started.ok) { log(`[preconvert] ${id}: not started: ${started && !started.ok ? started.refusal.code : 'no volume'}`); continue; }
+      if (started.state === 'converted' || started.state === 'flipped') continue;
+      passes.set(id, passes.get(id)! + 1);
+      for (;;) {
+        const [c] = await db.execute(sql`SELECT status, result, error_message, COALESCE((payload->>'aborted')::boolean, false) AS aborted FROM host_commands WHERE id = ${started.commandId}`) as Array<{ status: string; result: any; error_message: string | null; aborted: boolean }>;
+        if (!c || !['pending', 'in_progress'].includes(c.status)) {
+          if (passAccepted(c)) {
+            full.delete(id);
+            log(`[preconvert] ${id}: ${started.commitId} verified: ${c!.result.converted} blocks converted, ${c!.result.baseDistinct ?? 0} already held, ${c!.result.elapsedMs} ms`);
+          } else {
+            // The base is gone (retention, a failed load), or a verify failed: start over.
+            if (/base_unavailable|load base/.test(c?.error_message ?? '') || c?.result?.verified === false) full.add(id);
+            log(`[preconvert] ${id}: pass ended ${c?.status ?? 'missing'}: ${c?.error_message ?? `failed=${c?.result?.failed}`}`);
+          }
+          break;
+        }
+        if (hooks.shouldStop?.()) break;
+        await sleep(o.pollMs ?? 5000);
+      }
+    }
+    if (passes.size && !hooks.shouldStop?.()) await sleep(o.intervalMs);
+  }
+  return done;
 }

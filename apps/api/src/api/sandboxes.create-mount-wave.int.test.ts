@@ -8,18 +8,18 @@ import { makeOrg, makeTemplate, makeSandbox, cleanupOrg } from '../test/factorie
 import { db } from '../db/client';
 import { newVolumeId } from '../vol/paths';
 import { templates } from '../db/schema';
-import { K, setConfig } from '../config';
 import * as service from '../vol/service';
 import * as directory from '../vol/directory';
 import * as mounts from '../vol/mounts';
 import * as phaseClock from '../createPhaseClock';
 import { sandboxesRoute } from './sandboxes';
+import { objectStorageForFile } from '../test/objectStorage';
+// Volumes follow object storage; a placeholder bucket turns them on.
+objectStorageForFile();
 
 const pg = intPg();
 let org = '', tpl = '';
 const tplIds: string[] = [];
-const flags = [K.VOLUMES_ENABLED, K.VOL_V1_ENABLED];
-let beforeFlags: any[] = [];
 const app = new Hono<{ Variables: { auth: any } }>();
 app.use('*', async (c, next) => { c.set('auth', { role: 'org', orgId: org, scopes: undefined }); await next(); });
 app.route('/v1/sandboxes', sandboxesRoute);
@@ -43,8 +43,6 @@ beforeAll(async () => {
   // These creates are one burst, so the spawn rate limiter must not decide a test.
   prevIpRate = process.env.PT_SPAWN_RATE_PER_S;
   process.env.PT_SPAWN_RATE_PER_S = '0';
-  beforeFlags = await pg`SELECT key, value FROM app_config WHERE key = ANY(${flags})`;
-  for (const k of flags) await setConfig(k, true, 'mount-wave.int');
 });
 afterAll(async () => {
   if (prevIpRate === undefined) delete process.env.PT_SPAWN_RATE_PER_S; else process.env.PT_SPAWN_RATE_PER_S = prevIpRate;
@@ -53,11 +51,6 @@ afterAll(async () => {
   await pg`DELETE FROM sandboxes WHERE org_id = ${org}`;
   for (const id of tplIds) await pg`DELETE FROM templates WHERE id = ${id}`;
   await cleanupOrg(pg, org);
-  for (const k of flags) {
-    const row = beforeFlags.find((r) => r.key === k);
-    if (row) await setConfig(k, row.value, 'mount-wave.int.restore');
-    else await pg`DELETE FROM app_config WHERE key = ${k}`;
-  }
   await pg.end();
 });
 

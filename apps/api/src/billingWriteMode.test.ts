@@ -44,7 +44,8 @@ function bodyOf(src: string, decl: string): string {
 test('a settlement resolves the mode exactly once', () => {
   const cases: Array<[string, string, string]> = [
     ['billing.ts', SAMPLER, 'export async function sampleUptime'],
-    ['billingFinalize.ts', FINALIZE, 'export async function finalizeInterval'],
+    ['billingFinalize.ts', FINALIZE, 'async function finalizeOwnedInterval'],
+    ['billingFinalize.ts', FINALIZE, 'export function prepareDeleteInterval'],
   ];
   for (const [name, src, decl] of cases) {
     const body = bodyOf(src, decl);
@@ -53,6 +54,16 @@ test('a settlement resolves the mode exactly once', () => {
     expect(calls, `${name}: ${decl} calls billingSinks() ${calls} times — more than once means ` +
       `one settlement can straddle a config change and land in neither sink`).toBe(1);
   }
+  // Both entries join the same writer. An owned DELETE carries its one snapshot
+  // through readiness; the ordinary path resolves its own, never a second one.
+  const entry = bodyOf(FINALIZE, 'export async function finalizeInterval');
+  const owned = bodyOf(FINALIZE, 'async function finalizeOwnedInterval');
+  const prepare = bodyOf(FINALIZE, 'export function prepareDeleteInterval');
+  expect(entry).toContain('return finalizeOwnedInterval(args)');
+  expect(entry).not.toMatch(/billingSinks\(\)/);
+  expect(owned).toContain('owned?.cachedSinks ?? billingSinks()');
+  expect(prepare).toContain('const cachedSinks = billingSinks()');
+  expect(prepare).toContain('{ tx, initial, enforced, cachedSinks, alive: d.alive }');
 });
 
 // THE SAME HAZARD ONE VALUE OVER, and it needs the same structural pin. The
@@ -65,12 +76,19 @@ test('a settlement resolves the mode exactly once', () => {
 // the watermark row on a second connection; this pins the ordering so it cannot
 // drift back.
 test('the flush reads the boundary INSIDE the watermark row lock', () => {
-  const body = bodyOf(FINALIZE, 'export async function finalizeInterval');
+  // The shared read batch is used by BOTH ordinary and prepared DELETE
+  // settlement, on the same transaction owner. Pin its SQL order rather than
+  // the public wrapper: the lock and boundary moved here together.
+  const body = bodyOf(FINALIZE, 'async function intervalReads');
   expect(body.length).toBeGreaterThan(0);
   const lock = body.indexOf('FOR UPDATE');
   const read = body.indexOf('K.COMPACT_READ_FROM');
-  expect(lock, 'finalizeInterval must lock the watermark row').toBeGreaterThan(-1);
-  expect(read, 'finalizeInterval must read the boundary from app_config').toBeGreaterThan(-1);
+  expect(lock, 'intervalReads must lock the watermark row').toBeGreaterThan(-1);
+  expect(read, 'intervalReads must read the boundary from app_config').toBeGreaterThan(-1);
+  const prepare = bodyOf(FINALIZE, 'export function prepareDeleteInterval');
+  const owned = bodyOf(FINALIZE, 'async function finalizeOwnedInterval');
+  expect(prepare).toContain('await intervalReads(tx, sandboxId, orgId, true)');
+  expect(owned).toContain('owned?.initial ?? await intervalReads(tx, spec.sandboxId)');
   expect(read > lock,
     'the boundary must be read AFTER the FOR UPDATE — a cutover committing between the two '
     + 'gives a settlement that wins its claim but was planned with no boundary at all').toBe(true);

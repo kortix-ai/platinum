@@ -10,6 +10,7 @@
 // Multi-CP HA caveat: each CP keeps its own buckets, so the effective
 // global rate is N × the configured rate. Document if/when HA lands.
 
+import { BlockList, isIP } from 'node:net';
 import { dashboardCorsHeaders } from './dashboardOrigins';
 // sheddingBrake is a leaf (it imports nothing), so this cannot close a cycle.
 import { spreadRetryAfterSeconds } from './sheddingBrake';
@@ -17,6 +18,11 @@ import { spreadRetryAfterSeconds } from './sheddingBrake';
 interface Bucket {
   tokens: number;
   lastRefillMs: number;
+  // The rate and burst it was last checked with, so eviction can tell a bucket
+  // that has refilled to full (forgetting it changes nothing) from one that is
+  // holding a caller back.
+  ratePerS: number;
+  burst: number;
 }
 
 const buckets = new Map<string, Bucket>();
@@ -28,21 +34,28 @@ const buckets = new Map<string, Bucket>();
 const maxBuckets = (): number => envInt('PT_RATE_MAX_BUCKETS', 200_000);
 const EVICT_SAMPLE = 16;
 
-// Sampled-LRU eviction. Deliberately NOT `buckets.keys().next().value`: rateCheck
-// mutates entries in place and never re-inserts, so Map order is INSERTION order.
-// Evicting the head therefore drops the longest-lived legitimate limiter while a
-// key-rotation flood's freshly inserted keys survive — exactly backwards. Sample
-// a handful of entries and drop the least recently used one instead. Same shape
-// as the adminTokenAuditTouch cap in auth.ts.
-function evictOneBucket(): void {
-  let victim: string | undefined;
-  let oldest = Infinity;
+/** Has this bucket refilled to its burst by `now`? */
+function isFull(b: Bucket, now: number): boolean {
+  return b.tokens + (Math.max(0, now - b.lastRefillMs) / 1000) * b.ratePerS >= b.burst;
+}
+
+// Map order is LEAST RECENTLY USED first: rateCheck moves a key to the back on
+// every use. (It used to mutate in place, so the order was insertion order, and
+// a sample of the first entries was a sample of the longest-lived, most active
+// limiters: with 16 of them at the head, a flood of one-shot keys evicted every
+// one of them, a fresh full bucket each, while the flood's own keys survived.)
+// Among the EVICT_SAMPLE least recently used, drop the first that has refilled
+// to full, since a new bucket starts full anyway; with none full, drop the least
+// recently used.
+function evictOneBucket(now: number): void {
+  let lru: string | undefined;
   let seen = 0;
   for (const [k, b] of buckets) {
-    if (b.lastRefillMs < oldest) { oldest = b.lastRefillMs; victim = k; }
+    lru ??= k;
+    if (isFull(b, now)) { buckets.delete(k); return; }
     if (++seen >= EVICT_SAMPLE) break;
   }
-  if (victim !== undefined) buckets.delete(victim);
+  if (lru !== undefined) buckets.delete(lru);
 }
 
 // Periodic eviction so stale IPs don't accumulate. 10 min idle → drop.
@@ -92,10 +105,15 @@ export function rateCheck(
 ): { ok: boolean; retryAfterS: number } {
   let b = buckets.get(key);
   if (!b) {
-    if (buckets.size >= maxBuckets()) evictOneBucket();
-    buckets.set(key, { tokens: burst - 1, lastRefillMs: now });
+    if (buckets.size >= maxBuckets()) evictOneBucket(now);
+    buckets.set(key, { tokens: burst - 1, lastRefillMs: now, ratePerS, burst });
     return { ok: true, retryAfterS: 0 };
   }
+  // To the back: Map order is the recency order eviction reads.
+  buckets.delete(key);
+  buckets.set(key, b);
+  b.ratePerS = ratePerS;
+  b.burst = burst;
   // A wall-clock correction must not turn available tokens into refill debt.
   const elapsedS = Math.max(0, now - b.lastRefillMs) / 1000;
   b.tokens = Math.min(burst, b.tokens + elapsedS * ratePerS);
@@ -163,31 +181,6 @@ export function shouldAuditThrottle(key: string, now: number = Date.now()): bool
 }
 
 /**
- * Extract caller IP from Hono context headers.
- *
- * x-pt-peer-ip is stamped by Bun.serve at the request entry (server.ts) from
- * `srv.requestIP(req)`. That's the actual TCP peer — can't be spoofed by a
- * client because Bun overwrites whatever the client sent. Prefer it.
- *
- * The other headers are upstream-supplied: cf-connecting-ip (Cloudflare),
- * x-real-ip (Caddy), x-forwarded-for (general). Trusted only as a fallback
- * for when CP runs behind a chain that does NOT carry the x-pt-peer-ip we
- * stamp ourselves — practically: dev mode talking direct to Bun without the
- * server.ts wrapper, which shouldn't happen in prod.
- *
- * Falls back to "unknown" so the bucket key stays consistent — better to
- * share-limit unknown callers than to silently disable.
- */
-// A loopback peer means the request arrived through our OWN same-host reverse
-// proxy (Caddy → 127.0.0.1:3000), so x-pt-peer-ip is the proxy, NOT the client —
-// this is why audit rows all showed ::ffff:127.0.0.1. In that case the real
-// client lives in the proxy-set headers (Caddy overwrites X-Real-IP with the
-// immediate peer + preserves the X-Forwarded-For chain, so they're trustworthy).
-const isLoopbackPeer = (ip: string): boolean =>
-  ip === '127.0.0.1' || ip === '::1' || ip === '::ffff:127.0.0.1' ||
-  ip.startsWith('127.') || ip.startsWith('::ffff:127.');
-
-/**
  * Env knobs are read PER CALL, never cached at module load. Every number here is
  * an incident dial: an operator who has to restart the CP to loosen a limiter
  * that is mis-tuned during a flood has no escape hatch at all.
@@ -214,19 +207,146 @@ export function envFloat(name: string, dflt: number): number {
   return Number.isFinite(n) && n >= 0 ? n : dflt;
 }
 
-export function clientIpFromHeaders(headers: Headers): string {
-  const peer = headers.get('x-pt-peer-ip');
-  // Direct-to-Bun (dev, or any non-proxied path): the TCP peer IS the client and
-  // can't be spoofed — trust it. Behind our proxy the peer is loopback, so fall
-  // through to the proxy-forwarded client IP.
-  if (peer && !isLoopbackPeer(peer)) return peer;
-  const forwarded =
-    headers.get('cf-connecting-ip') ??
-    headers.get('x-real-ip') ??
-    // .trim() yields '' (not nullish) when x-forwarded-for is absent, so coalesce
-    // on emptiness, not nullishness. Leftmost = original client.
-    ((headers.get('x-forwarded-for') ?? '').split(',')[0].trim() || '');
-  return forwarded || peer || 'unknown';
+// ─────────────────────────────────────────────────────────────────────────────
+// Client IP
+//
+// ONE answer for every caller that keys, audits or gates on the client address:
+// the per-IP rate limits, the sign-in gate, audit rows, the admin IP allowlist.
+//
+// A forwarded header is only as good as the hop that wrote it, so the address
+// is resolved from the TCP peer outward, trusting a header only when the hop
+// that set it is a known proxy layer:
+//
+//   1. The TCP peer (x-pt-peer-ip, stamped by server.ts from srv.requestIP and
+//      stripped of any client-supplied value). A peer that is not on loopback or
+//      a private network IS the client; nothing it sends about anyone else is
+//      read.
+//   2. A loopback / private peer is our own reverse proxy: the same-host Caddy
+//      on a hosted CP, the Caddy container on the Compose network. Its view of
+//      ITS peer is X-Real-IP (both Caddyfiles set it from {remote_host},
+//      overwriting any client value), else the RIGHTMOST X-Forwarded-For entry,
+//      the one the proxy appended. Further private hops (an internal load
+//      balancer) are walked past, right to left.
+//   3. When that hop is a Cloudflare edge (published ranges below) the client is
+//      cf-connecting-ip, which Cloudflare overwrites and a client cannot set
+//      through it. PT_TRUST_CF=1 trusts cf-connecting-ip from any hop (an origin
+//      reachable only through Cloudflare from addresses not listed here).
+//
+// Everything LEFT of the first untrusted hop was written by the client and is
+// never read: the leftmost X-Forwarded-For entry is whatever the caller typed.
+// ─────────────────────────────────────────────────────────────────────────────
+
+function blockList(v4: string[], v6: string[]): BlockList {
+  const b = new BlockList();
+  for (const c of v4) { const [a, n] = c.split('/'); b.addSubnet(a, Number(n), 'ipv4'); }
+  for (const c of v6) { const [a, n] = c.split('/'); b.addSubnet(a, Number(n), 'ipv6'); }
+  return b;
+}
+
+// Loopback, RFC 1918, link-local, IPv6 ULA. Same set a reverse proxy on the box
+// or the container network sits in. CGNAT 100.64/10 is deliberately absent.
+const INTERNAL = blockList(
+  ['127.0.0.0/8', '10.0.0.0/8', '172.16.0.0/12', '192.168.0.0/16', '169.254.0.0/16'],
+  ['::1/128', 'fc00::/7', 'fe80::/10'],
+);
+
+// https://www.cloudflare.com/ips/ (stable; last changed 2021).
+const CLOUDFLARE = blockList(
+  ['173.245.48.0/20', '103.21.244.0/22', '103.22.200.0/22', '103.31.4.0/22', '141.101.64.0/18',
+    '108.162.192.0/18', '190.93.240.0/20', '188.114.96.0/20', '197.234.240.0/22', '198.41.128.0/17',
+    '162.158.0.0/15', '104.16.0.0/13', '104.24.0.0/14', '172.64.0.0/13', '131.0.72.0/22'],
+  ['2400:cb00::/32', '2606:4700::/32', '2803:f800::/32', '2405:b500::/32', '2405:8100::/32',
+    '2a06:98c0::/29', '2c0f:f248::/32'],
+);
+
+/** A forwarded hop as an address: trimmed, `[v6]:port` and `v4:port` unwrapped. '' if not an IP. */
+function hopAddr(raw: string | null | undefined): string {
+  let s = (raw ?? '').trim();
+  const br = /^\[([^\]]+)\](?::\d+)?$/.exec(s);
+  if (br) s = br[1];
+  else if (/^\d{1,3}(?:\.\d{1,3}){3}:\d+$/.test(s)) s = s.slice(0, s.lastIndexOf(':'));
+  return isIP(s) ? s : '';
+}
+
+function inList(list: BlockList, ip: string): boolean {
+  const fam = isIP(ip);
+  return fam === 4 ? list.check(ip, 'ipv4') : fam === 6 ? list.check(ip, 'ipv6') : false;
+}
+
+/** Loopback or private: one of our own proxy layers, not a client. */
+export function isInternalIp(ip: string): boolean { return inList(INTERNAL, ip); }
+
+const LOOPBACK = blockList(['127.0.0.0/8'], ['::1/128']);
+/** 127/8 or ::1 (IPv4-mapped forms included): a proxy on this same box. */
+export function isLoopbackIp(ip: string): boolean { return inList(LOOPBACK, ip); }
+
+/**
+ * The client's IP address (see the block above), or 'unknown'. Never throws.
+ * A request built in-process carries no x-pt-peer-ip and is read like one
+ * that came through our own proxy.
+ */
+export function clientIp(headers: Headers): string {
+  const peer = hopAddr(headers.get('x-pt-peer-ip'));
+  if (peer && !isInternalIp(peer)) return peer;
+
+  const cf = hopAddr(headers.get('cf-connecting-ip'));
+  if (cf && process.env.PT_TRUST_CF === '1') return cf;
+
+  // Hops our proxies recorded, nearest last. X-Real-IP is the nearest proxy's
+  // own peer; it is the rightmost XFF entry too, so it is not counted twice.
+  const xff = (headers.get('x-forwarded-for') ?? '').split(',').map(hopAddr).filter(Boolean);
+  const real = hopAddr(headers.get('x-real-ip'));
+  const hops = real && xff[xff.length - 1] !== real ? [...xff, real] : xff;
+  for (let i = hops.length - 1; i >= 0; i--) {
+    const hop = hops[i];
+    if (isInternalIp(hop)) continue;
+    return cf && inList(CLOUDFLARE, hop) ? cf : hop;
+  }
+  return hops[hops.length - 1] || peer || 'unknown';
+}
+
+/**
+ * The address a per-IP LIMITER keys on: IPv4 as is, an IPv4-mapped IPv6
+ * address (::ffff:a.b.c.d, how a dual-stack socket reports an IPv4 peer) as
+ * its IPv4, and any other IPv6 address as its /64. One subscriber, one LAN or
+ * one VM is routinely handed a whole /64, so keyed on the full /128 an IPv6
+ * client got a fresh, full bucket for every address it rotated to:
+ * api.platinum.dev has AAAA records, and Cloudflare passes the client's /128 in
+ * cf-connecting-ip. Anything that is not an IP ('unknown') comes back as is.
+ *
+ * Bucket keys only. Logs, audit rows and allowlists (isInternalIp,
+ * isLoopbackIp, the admin IP allowlist) keep the exact clientIp.
+ */
+export function rateIpKey(ip: string): string {
+  if (isIP(ip) !== 6) return ip;
+  const h = ipv6Groups(ip);
+  if (!h) return ip;
+  if (h[0] === 0 && h[1] === 0 && h[2] === 0 && h[3] === 0 && h[4] === 0 && h[5] === 0xffff) {
+    return `${h[6] >> 8}.${h[6] & 255}.${h[7] >> 8}.${h[7] & 255}`;
+  }
+  return `${h.slice(0, 4).map((g) => g.toString(16)).join(':')}::/64`;
+}
+
+/** The eight 16-bit groups of an IPv6 address isIP already accepted; null if it does not expand to eight. */
+function ipv6Groups(ip: string): number[] | null {
+  let s = ip.split('%')[0].toLowerCase();
+  const last = s.lastIndexOf(':');
+  const tail = s.slice(last + 1);
+  if (tail.includes('.')) {
+    const o = tail.split('.').map(Number);
+    s = `${s.slice(0, last + 1)}${((o[0] << 8) | o[1]).toString(16)}:${((o[2] << 8) | o[3]).toString(16)}`;
+  }
+  const [head, rest] = s.split('::');
+  const hs = head ? head.split(':') : [];
+  let groups = hs;
+  if (rest !== undefined) {
+    const ts = rest ? rest.split(':') : [];
+    if (hs.length + ts.length > 7) return null;
+    groups = [...hs, ...Array(8 - hs.length - ts.length).fill('0'), ...ts];
+  }
+  if (groups.length !== 8) return null;
+  const n = groups.map((g) => parseInt(g, 16));
+  return n.every((x) => Number.isInteger(x) && x >= 0 && x <= 0xffff) ? n : null;
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -236,15 +356,15 @@ export function clientIpFromHeaders(headers: Headers): string {
 // short-circuit (e2b hosts, sandbox preview, terminal upgrade). That placement
 // is the whole point: no Hono middleware can cover those branches.
 //
-// READ THIS BEFORE TREATING IT AS A SECURITY CONTROL. It is not one. Behind our
-// own reverse proxy the TCP peer is loopback and the forwarded chain is
-// client-supplied, so an attacker can rotate the bucket key at will. This is a
-// courtesy limiter against accidents, runaway scripts and unsophisticated
-// floods. The load-bearing defences are the reserved control-loop DB pool
-// (db/client.ts) and the auth concurrency caps (authSemaphore.ts).
+// READ THIS BEFORE TREATING IT AS A SECURITY CONTROL. It is not one. The key is
+// the client IP (clientIp), which a caller cannot forge but can rotate by
+// owning many addresses, and it is per process. This is a courtesy limiter
+// against accidents, runaway scripts and unsophisticated floods. The
+// load-bearing defences are the reserved control-loop DB pool (db/client.ts)
+// and the auth concurrency caps (authSemaphore.ts).
 // ─────────────────────────────────────────────────────────────────────────────
 
-export type PreAuthMode = 'off' | 'log' | 'enforce';
+type PreAuthMode = 'off' | 'log' | 'enforce';
 
 /**
  * Denial counters by reason, exported for /metrics. In 'log' mode these still
@@ -262,41 +382,9 @@ export function rateLimitCounters(): Record<string, number> {
   return { ...denials };
 }
 
-export function preAuthMode(): PreAuthMode {
+function preAuthMode(): PreAuthMode {
   const m = process.env.PT_PREAUTH_MODE;
   return m === 'off' || m === 'enforce' ? m : 'log';
-}
-
-/**
- * Client IP for RATE LIMITING only.
- *
- * Deliberately separate from clientIpFromHeaders: that one feeds audit rows and
- * the /internal/admin allowlist and must keep its current semantics.
- *
- * Order:
- *  1. x-pt-peer-ip when it is NOT loopback — the real TCP peer, stamped by
- *     Bun.serve and stripped of any client-supplied value, so unspoofable.
- *  2. Loopback peer means we are behind our OWN reverse proxy. Take the
- *     LEFTMOST x-forwarded-for entry: the proxy appends and never replaces the
- *     chain, and the upstream CDN sets XFF[0] to the real client. x-real-ip is
- *     the immediate hop (the CDN egress), which is why it must NOT win here —
- *     preferring it collapses every dashboard user in the world into one bucket.
- *  3. x-real-ip, then cf-connecting-ip but ONLY with PT_TRUST_CF=1. Nothing
- *     proves the origin is only reachable through Cloudflare, and an untrusted
- *     cf-connecting-ip is fully client-controlled.
- */
-export function rateLimitIp(headers: Headers): string {
-  const peer = headers.get('x-pt-peer-ip');
-  if (peer && !isLoopbackPeer(peer)) return peer;
-  const xff = (headers.get('x-forwarded-for') ?? '').split(',')[0].trim();
-  if (xff) return xff;
-  const real = headers.get('x-real-ip')?.trim();
-  if (real) return real;
-  if (process.env.PT_TRUST_CF === '1') {
-    const cf = headers.get('cf-connecting-ip')?.trim();
-    if (cf) return cf;
-  }
-  return peer || 'unknown';
 }
 
 // /internal/hosts/<id>/… → <id>. Host agents behind one NAT egress must not
@@ -305,7 +393,7 @@ export function rateLimitIp(headers: Headers): string {
 // is already ADMIN_TOKEN / host-key gated with host confinement on top.
 function internalBucketKey(pathname: string, headers: Headers): string {
   const m = /^\/internal\/hosts\/([^/]+)/.exec(pathname);
-  return m ? `int-host:${m[1]}` : `int-ip:${rateLimitIp(headers)}`;
+  return m ? `int-host:${m[1]}` : `int-ip:${rateIpKey(clientIp(headers))}`;
 }
 
 const EXEMPT_PATHS = new Set(['/health', '/status', '/status.json']);
@@ -382,20 +470,20 @@ export function preAuthGate(
   } else if (method === 'POST' && pathname.startsWith('/api/auth/')) {
     reason = 'preauth_login';
     ok = rateAllow(
-      `pre-login:${rateLimitIp(headers)}`,
+      `pre-login:${rateIpKey(clientIp(headers))}`,
       envInt('PT_PREAUTH_LOGIN_RATE_PER_S', 5), envInt('PT_PREAUTH_LOGIN_BURST', 30), now,
     );
   } else {
     reason = 'preauth_default';
     ok = rateAllow(
-      `pre:${rateLimitIp(headers)}`,
+      `pre:${rateIpKey(clientIp(headers))}`,
       envInt('PT_PREAUTH_RATE_PER_S', 50), envInt('PT_PREAUTH_BURST', 200), now,
     );
   }
   if (ok) return null;
 
   noteRateDenial(reason);
-  sampledWarn(reason, rateLimitIp(headers), pathname, headers.get('host') ?? '');
+  sampledWarn(reason, clientIp(headers), pathname, headers.get('host') ?? '');
   // 'log' mode counts the denial and lets the request through. This is how the
   // defaults get validated against real traffic before anything is enforced.
   if (mode !== 'enforce') return null;

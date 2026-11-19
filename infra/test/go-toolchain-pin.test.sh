@@ -18,7 +18,7 @@ FAILED=0
 pass() { echo "  ok   $1"; }
 fail() { echo "  FAIL $1"; echo "     $2"; FAILED=1; }
 
-# The image may come through a registry mirror (public.ecr.aws/docker/library/,
+# The image may come through a registry mirror (mirror.gcr.io/library/,
 # #2602): the tag is what is pinned, wherever it is pulled from.
 img=$(sed -n 's#^[[:space:]]*\([^[:space:]]*/\)\{0,1\}golang:\([0-9][0-9.]*\)[[:space:]].*#\2#p' "$REPO/infra/build-host-binaries.sh")
 case "$img" in

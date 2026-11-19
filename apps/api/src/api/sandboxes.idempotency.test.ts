@@ -96,6 +96,7 @@ const actualPolicy = await import('../hostCommandPolicy');
 mock.module('../hostCommandPolicy', () => ({ ...actualPolicy, enqueueHostCommand: async () => undefined, enqueueSpawnAndCommit: async (_a: any, _tx: any, dispatched: () => void) => { dispatched(); return 'cmd_idem'; } }));
 
 mock.module('../billingGate', () => ({
+  liveFlags: () => ({ enforced: false, allowlist: [] }),
   // creditGateBlockReason is what the spawn paths call now: it returns
   // 'org_deleted' | 'insufficient_credits' | null, so a soft-deleted org gets a
   // 410 rather than a misleading 402 about credits.
@@ -116,6 +117,18 @@ const actualAudit = await import('../audit');
 mock.module('../audit', () => ({
   ...actualAudit,
   audit: async (_c: any, action: string) => { auditActions.push(action); },
+  // enqueueSpawnAndCommit above models dispatch, not the driver's terminal
+  // send/Sync. Its stub never drains setCommitTail's replies. Model the audit
+  // collaborator here too, retaining every route-level action/count assertion.
+  // Real durability, fallback and replay/duplicate audit behavior are exercised
+  // against PostgreSQL in createAuditTail.int.test.ts and db/commitTail.int.test.ts.
+  deleteAuditTail: () => ({
+    token: 'delete-audit-test', query: {} as any, finish: async () => {},
+  }),
+  createAuditTail: () => ({
+    token: 'test-audit-tail', query: {},
+    finish: async () => { auditActions.push('sandbox.create'); },
+  }),
 }));
 
 let createEnabled = true;

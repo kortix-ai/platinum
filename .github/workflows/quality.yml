@@ -71,6 +71,12 @@ jobs:
         with: { bun-version: 1.4.2 }
       - name: tsc --noEmit (apps/api)
         working-directory: apps/api
+        # The API check needs ~2.0-2.1 GB of heap (2.24 GB "memory used" in
+        # --extendedDiagnostics); node's default limit here is ~2 GB, so main sat
+        # at the edge and the 2026-11-15 security batch (+3% instantiations) went
+        # over it: "Ineffective mark-compacts near heap limit".
+        env:
+          NODE_OPTIONS: --max-old-space-size=4096
         run: bun install && bunx tsc --noEmit
 
   edge-typecheck:
@@ -138,7 +144,7 @@ jobs:
       pull-requests: write # sticky coverage comment
     services:
       postgres:
-        image: public.ecr.aws/docker/library/postgres:16
+        image: mirror.gcr.io/library/postgres:16
         env:
           POSTGRES_USER: platinum
           POSTGRES_PASSWORD: platinum
@@ -196,6 +202,11 @@ jobs:
         # Runs from apps/api so --all-sources src matches the cwd-relative
         # SF: paths bun wrote during the sweep above.
         working-directory: apps/api
+        # Step-level, not only the job's: a job-level continue-on-error still leaves the job's check RED, and a
+        # red non-required check makes GitHub call the PR 'unstable', which both merge bots refuse (#3141,
+        # 2026-11-09: after an infra rerun of api-int this step found no input and stalled the merge). With
+        # MIN_* at 0 a failure here is a missing input, never a verdict. Drop this when the threshold is raised.
+        continue-on-error: true
         run: |
           bun ../../scripts/merge-lcov.ts \
             --out "$RUNNER_TEMP/cov/merged.info" \
@@ -255,7 +266,7 @@ jobs:
     continue-on-error: true # report-only; ratchet via MIN_ROUTE_COVERAGE below
     services:
       postgres:
-        image: public.ecr.aws/docker/library/postgres:16
+        image: mirror.gcr.io/library/postgres:16
         env:
           POSTGRES_USER: platinum
           POSTGRES_PASSWORD: platinum
@@ -275,11 +286,17 @@ jobs:
         with: { bun-version: 1.4.2 }
       - name: emit the full route spec (boot the CP — openapi.json is a boot artifact, gitignored)
         working-directory: apps/api
+        # Step-level, not only the job's: a job-level continue-on-error still leaves the job's check RED, and a
+        # red non-required check makes GitHub call the PR 'unstable', which both merge bots refuse (#3141,
+        # 2026-11-09: after an infra rerun of api-int this step found no input and stalled the merge). With
+        # MIN_* at 0 a failure here is a missing input, never a verdict. Drop this when the threshold is raised.
+        continue-on-error: true
         run: |
           set -euo pipefail
           bun install
           bun run db:migrate
-          PORT=3112 bun src/server.ts > "$RUNNER_TEMP/route-cov-boot.log" 2>&1 &
+          # The CP refuses to start without a real ADMIN_TOKEN.
+          ADMIN_TOKEN="$(openssl rand -hex 32)" PORT=3112 bun src/server.ts > "$RUNNER_TEMP/route-cov-boot.log" 2>&1 &
           CP_PID=$!
           cleanup() {
             status=$?
@@ -304,6 +321,7 @@ jobs:
           curl -sf localhost:3112/openapi.json -o openapi.json
       - name: route coverage (apps/api)
         working-directory: apps/api
+        continue-on-error: true # report-only, as above
         run: bun scripts/route-coverage.ts --out route-coverage.json
         env:
           MIN_ROUTE_COVERAGE: "0" # raise to make the gate blocking

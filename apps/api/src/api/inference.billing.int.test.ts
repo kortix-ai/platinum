@@ -13,6 +13,17 @@ import { inferenceRoute } from './inference';
 import { adminRoute } from './admin';
 import { inferenceMetrics } from './adminInference';
 import { _resetAnalyticsCache } from '../analyticsCache';
+import { rebuildInference, rebuildUsage, HOUR_MS } from '../adminRollups';
+import { db } from '../db/client';
+
+// The P&L and the Inference panel read the hourly rollups (adminRollups.ts), which
+// the region leader rebuilds every 5 minutes. Rebuild the current hours as the tick
+// would. `+ 1000`: ts has microseconds, Date.now() milliseconds.
+async function rollUp() {
+  const from = Math.floor(Date.now() / HOUR_MS) * HOUR_MS - HOUR_MS, to = Date.now() + 1000;
+  await rebuildUsage(db, from, to);
+  await rebuildInference(db, from, to);
+}
 import { monthStartMs, orgPeriodSpendMicros } from '../spendLimits';
 import { userPeriodSpendMicros } from '../userSpendLimits';
 
@@ -153,6 +164,7 @@ dbTest('an enforced org with no credit is refused before any upstream call', asy
 
 dbTest('the admin P&L counts inference revenue at the price each event froze', async () => {
   _resetAnalyticsCache();
+  await rollUp();
   const pnl = await (await admin.request('/internal/admin/profitability.json?hours=1')).json() as any;
   // This org's inference µ$, as metered (two full requests + one estimate).
   const [{ micros }] = await pg!`SELECT SUM(quantity * unit_price_micros / 1000000.0)::float AS micros
@@ -168,6 +180,7 @@ dbTest('the admin P&L counts inference revenue at the price each event froze', a
 // panel reports the same line.
 dbTest('the admin P&L subtracts inference upstream cost; the Inference panel shows the same margin', async () => {
   _resetAnalyticsCache();
+  await rollUp();
   const [{ cost }] = await pg!`SELECT COALESCE(SUM(upstream_cost_micros), 0)::float8 AS cost FROM inference_requests WHERE org_id = ${ORG}`;
   expect(cost).toBeGreaterThan(0);
   const body = await (await admin.request('/internal/admin/profitability.json?hours=1')).json() as any;

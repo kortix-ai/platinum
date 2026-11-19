@@ -103,7 +103,7 @@ dbTest('the pass names a skipped volume and its step in the warn line', async ()
       if (id !== volId) return 0;
       throw Object.assign(new Error('canceling statement due to statement timeout'), { retentionStep: 'read', retentionMs: 31012 });
     };
-    const r = await runRetention(Date.now(), retain);
+    const r = await runRetention(Date.now(), retain, { all: true });
     expect(r.failed).toEqual([volId]);
     const line = warn.mock.calls.map((c) => String(c[0])).find((l) => l.startsWith('[vol] retention:'));
     expect(line).toContain(`skipped this pass: ${volId} at read after 31012 ms: canceling statement due to statement timeout`);

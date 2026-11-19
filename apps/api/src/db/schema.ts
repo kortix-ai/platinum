@@ -12,6 +12,20 @@ import { bauthOrganization, bauthUser } from '../auth/schema';
 
 const bytea = customType<{ data: Uint8Array; driverData: Uint8Array }>({ dataType: () => 'bytea' });
 
+// Operator-only operational observations. Never expose raw values via public
+// routes or journals; a fixed-size digest avoids PostgreSQL text-index limits.
+export const userAgents = pgTable('user_agents', {
+  fingerprint: text('fingerprint').primaryKey(),
+  rawUserAgent: text('raw_user_agent').notNull(),
+  firstSeen: timestamp('first_seen', { withTimezone: true }).notNull(),
+  lastSeen: timestamp('last_seen', { withTimezone: true }).notNull(),
+  observationCount: bigint('observation_count', { mode: 'bigint' }).notNull(),
+}, (t) => ({
+  fingerprintCk: check('user_agents_fingerprint_ck', sql`${t.fingerprint} ~ '^[0-9a-f]{64}$'`),
+  countCk: check('user_agents_count_ck', sql`${t.observationCount} > 0`),
+  seenCk: check('user_agents_seen_ck', sql`${t.firstSeen} <= ${t.lastSeen}`),
+}));
+
 export const apiKeys = pgTable('api_keys', {
   id: text('id').primaryKey(),
   orgId: text('org_id').notNull().references(() => bauthOrganization.id),
@@ -1293,6 +1307,86 @@ export const capacitySamples = pgTable('capacity_samples', {
   orgTsIdx: index('capacity_samples_org_ts_idx').on(t.orgId, t.ts),
 }));
 
+// ── Admin rollups (adminRollups.ts) ─────────────────────────────────────────
+// What the admin panel's analytics read instead of raw rows. Prod 2026-11-08:
+// inference.json scanned inference_requests nine times per load (7 and 30 days
+// never answered), profitability.json scanned 254k billing_events rows five
+// times (55 s for 24 h, 7 and 30 days 503), metrics.json read all 893k
+// host_commands (14 s). The region leader keeps these current every 5 minutes;
+// a page reads at most 720 hours of small rows. REGIONAL, like their sources.
+
+/** Metered usage per hour, apportioned exactly as usageSeries does. */
+export const adminUsageHourly = pgTable('admin_usage_hourly', {
+  bucket:    timestamp('bucket', { withTimezone: true }).notNull(),
+  orgId:     text('org_id').notNull(),
+  eventType: text('event_type').notNull(),
+  sizeClass: text('size_class').notNull(),
+  quantity:  doublePrecision('quantity').notNull(),
+  /** Σ usageMicros(): the µ$ every billing reader sums. */
+  micros:    doublePrecision('micros').notNull(),
+  /** Σ quantity × unit_price_micros, undivided (request revenue reads it). */
+  qtyPrice:  doublePrecision('qty_price').notNull(),
+}, (t) => ({
+  pk: primaryKey({ columns: [t.bucket, t.orgId, t.eventType, t.sizeClass] }),
+}));
+
+/** Inference requests per hour and group. Empty strings / 0 stand for NULL in the key. */
+export const adminInferenceHourly = pgTable('admin_inference_hourly', {
+  bucket:      timestamp('bucket', { withTimezone: true }).notNull(),
+  orgId:       text('org_id').notNull(),
+  upstream:    text('upstream').notNull(),
+  model:       text('model').notNull(),
+  status:      text('status').notNull(),
+  errorClass:  text('error_class').notNull(),
+  httpStatus:  integer('http_status').notNull(),
+  requests:    integer('requests').notNull(),
+  failedOver:  integer('failed_over').notNull(),
+  inputTokens:       doublePrecision('input_tokens').notNull(),
+  cachedInputTokens: doublePrecision('cached_input_tokens').notNull(),
+  outputTokens:      doublePrecision('output_tokens').notNull(),
+  chargeMicros:       doublePrecision('charge_micros').notNull(),
+  upstreamCostMicros: doublePrecision('upstream_cost_micros').notNull(),
+  /** Σ total_ms of served requests: busy time, for average concurrency. */
+  busyMs:      doublePrecision('busy_ms').notNull(),
+  /** Log-scale histograms of served requests (adminRollups.ts HIST): ttft and total. */
+  ttftHist:    integer('ttft_hist').array().notNull(),
+  totalHist:   integer('total_hist').array().notNull(),
+}, (t) => ({
+  pk: primaryKey({ columns: [t.bucket, t.orgId, t.upstream, t.model, t.status, t.errorClass, t.httpStatus] }),
+}));
+
+/** Per upstream and hour: the busiest minute, TTFT phase histograms, and attempts that did not serve. */
+export const adminInferenceUpstreamHourly = pgTable('admin_inference_upstream_hourly', {
+  bucket:     timestamp('bucket', { withTimezone: true }).notNull(),
+  upstream:   text('upstream').notNull(),
+  peakMinuteBusyMs: doublePrecision('peak_minute_busy_ms').notNull(),
+  phasesN:    integer('phases_n').notNull(),
+  /** One histogram per adminRollups.ts PHASE_KEYS entry, concatenated. */
+  phasesHist: integer('phases_hist').array().notNull(),
+  /** { "<outcome>|<status>": n } for attempts on this upstream that did not serve. */
+  failovers:  jsonb('failovers').notNull(),
+}, (t) => ({
+  pk: primaryKey({ columns: [t.bucket, t.upstream] }),
+}));
+
+/** host_commands latency per UTC day and op, exact (percentile_cont over the day's rows). */
+export const adminOpLatencyDaily = pgTable('admin_op_latency_daily', {
+  day:        text('day').notNull(),
+  op:         text('op').notNull(),
+  n:          integer('n').notNull(),
+  failed:     integer('failed').notNull(),
+  excluded:   integer('excluded').notNull(),
+  avgMs:      doublePrecision('avg_ms'),
+  p99Ms:      doublePrecision('p99_ms'),
+  queueAvgMs: doublePrecision('queue_avg_ms'),
+  queueP99Ms: doublePrecision('queue_p99_ms'),
+  runAvgMs:   doublePrecision('run_avg_ms'),
+  runP99Ms:   doublePrecision('run_p99_ms'),
+  computedAt: timestamp('computed_at', { withTimezone: true }).defaultNow().notNull(),
+}, (t) => ({
+  pk: primaryKey({ columns: [t.day, t.op] }),
+}));
+
 // Per-sandbox warm-cache replicas. After a sandbox's stop-snap finishes
 // uploading to S3, the CP enqueues `sandbox.warm_chunks` to each family
 // peer of the source host. The peer downloads the snap's chunks into its
@@ -1595,6 +1689,15 @@ export const volumeDirectory = pgTable('volume_directory', {
 // commits (seq NULL) are what a writer produced against a stale base, folded
 // into the head by a merge. commit.json in S3 mirrors every row, so the chain
 // can be rebuilt from the bucket alone.
+// When the retention pass next has a reason to read a volume (vol/gc.ts
+// nextRetentionVisit). Its own table: an UPDATE of volumes fires the billing
+// and org-usage triggers, and this row is written on every read.
+export const volumeRetentionMarks = pgTable('volume_retention_marks', {
+  volumeId: text('volume_id').primaryKey(),
+  visitedAt: timestamp('visited_at', { withTimezone: true }).notNull(),
+  nextAt: timestamp('next_at', { withTimezone: true }).notNull(),
+});
+
 export const volumeCommits = pgTable('volume_commits', {
   id: text('id').primaryKey(),
   volumeId: text('volume_id').notNull().references(() => volumes.id, { onDelete: 'cascade' }),
@@ -1759,6 +1862,11 @@ export const volumeMounts = pgTable('volume_mounts', {
   // its commits only fast-forward the head on its host and generation, and a
   // start waits for its last session's writes (vol/rootVolume.ts).
   exclusive: boolean('exclusive').notNull().default(false),
+  // The flush level the control plane sent this mount's current generation
+  // ('peer'; NULL: commit). A change to the volume's durability reaches a
+  // running mount only at its next start, so reads report this, not the
+  // setting (vol/mounts.ts mountDurability, recordOpenedDurability).
+  openedDurability: text('opened_durability'),
   generation: integer('generation').notNull().default(1),
   baseCommitId: text('base_commit_id'),
   mountedCommitId: text('mounted_commit_id'),
@@ -3539,7 +3647,9 @@ export const creditLedger = pgTable('credit_ledger', {
   // CREATE INDEX inside the transactional migrator blocks writers for the whole
   // build — so like every other index on this table it lives in
   // apps/api/migrations/ and is built CONCURRENTLY outside a transaction.
-  // See 2026-07-27-credit-ledger-payments-index.sql.
+  // See 2026-07-27-credit-ledger-payments-index.sql. Likewise
+  // credit_ledger_clawback_org_idx (refund/dispute rows per org, the payments
+  // list's clawback lateral): 2026-11-09-credit-ledger-clawback-index.sql.
 }));
 
 // DEPRECATED — no longer written to. Used to be a pre-INSERT dedup layer, but
@@ -4461,6 +4571,54 @@ export const billingPromotionRedemptions = pgTable('billing_promotion_redemption
   // (billing_not_ready) until the four uniques exist and are valid.
 }));
 
+// ── Card links (platinum.dev/cm/<id>) ─────────────────────────────────────
+// One row per QR card an admin made: the short id printed in the QR, what the
+// card's page shows (label, offer, and the drafted reply's subject and body),
+// and how often a person opened it. Written only through the admin surface
+// (api/cardLinksAdmin.ts) and the public scan record, both through dbGlobal.
+// A card is disabled (disabled_at), never deleted: once printed, its id is
+// forever. scan_window_* is the per-id-per-minute cap on scan records
+// (cardLinks.ts SCANS_PER_MINUTE), kept on the row so one UPDATE both checks
+// and counts under the row lock.
+export const cardLinks = pgTable('card_links', {
+  id:              text('id').primaryKey(),
+  label:           text('label').notNull(),
+  offer:           text('offer').notNull(),
+  subject:         text('subject').notNull(),
+  body:            text('body').notNull(),
+  notes:           text('notes'),                       // admin-only, never served publicly
+  enabled:         boolean('enabled').notNull().default(true),
+  createdBy:       text('created_by'),
+  createdAt:       timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
+  disabledAt:      timestamp('disabled_at', { withTimezone: true }),
+  scanCount:       integer('scan_count').notNull().default(0),
+  lastScanAt:      timestamp('last_scan_at', { withTimezone: true }),
+  scanWindowStart: timestamp('scan_window_start', { withTimezone: true }),
+  scanWindowCount: integer('scan_window_count').notNull().default(0),
+}, (t) => ({
+  // 6 characters, a-z and 2-9 without l, o, 0, 1 (apps/web/lib/cm-links.ts CM_ID_RE).
+  idCk: check('card_links_id_ck', sql`${t.id} ~ '^[a-km-np-z2-9]{6}$'`),
+  createdIdx: index('card_links_created_idx').on(t.createdAt.desc()),
+}));
+
+// One row per recorded open of a card's page ('open'), or per choice a person
+// clicked on it ('book' a call, 'email' us, start on their own: 'self'). Coarse
+// on purpose: the device family and Vercel's city/country geo headers. No IP
+// address, no User-Agent string, no cookie, no account. card_links.scan_count
+// counts the opens.
+export const cardLinkScans = pgTable('card_link_scans', {
+  id:        text('id').primaryKey(),                    // ulid
+  linkId:    text('link_id').notNull().references(() => cardLinks.id),
+  scannedAt: timestamp('scanned_at', { withTimezone: true }).defaultNow().notNull(),
+  action:    text('action').notNull().default('open'),
+  device:    text('device').notNull(),
+  city:      text('city'),
+  country:   text('country'),
+}, (t) => ({
+  actionCk: check('card_link_scans_action_ck', sql`${t.action} in ('open', 'book', 'email', 'self')`),
+  linkTimeIdx: index('card_link_scans_link_time_idx').on(t.linkId, t.scannedAt.desc()),
+}));
+
 // ── Automatic tier grants (tierUpgrade.ts) ────────────────────────────────
 // Append-only audit of every automatic tier decision: what the engine moved an
 // org from/to (or, in observe mode, WOULD have moved), the rank of the new tier,
@@ -4573,6 +4731,10 @@ export { apps, appDeployments } from '../apps/schema';
 // EMPTY migration and reports no error at all, so the feature ships with no
 // tables and the first INSERT is the thing that tells you.
 export { orgSecrets, orgSecretVersions, sandboxSecretBindings } from '../orgSecrets/schema';
+
+// Platinum Browsers (flags.browsers_enabled). Same self-contained shape; the
+// re-export is what makes drizzle-kit and the migrator see the table.
+export { browsers } from '../browsers/schema';
 
 // Append-only record of every sandbox tombstone, written by the
 // trg_record_sandbox_deletion TRIGGER (migration 0038) rather than by any code
@@ -4921,6 +5083,17 @@ export const billingSettlementClaims = pgTable('billing_settlement_claims', {
 // billing sampler's rotation cursor). app_config is a global table and a
 // read-only copy outside the home region, so per-region state cannot live
 // there.
+// The ext4 features a volume writer's image carries that the host does not
+// handle (vol/ext4Features.ts): one row per writer (a mount or a node replica)
+// whose image carries any, kept current by its host's reports; none, no row.
+export const volumeExt4Features = pgTable('volume_ext4_features', {
+  volumeId:  text('volume_id').notNull(),
+  mountId:   text('mount_id').notNull(),
+  hostId:    text('host_id').notNull(),
+  features:  text('features').array().notNull(),
+  updatedAt: timestamp('updated_at', { withTimezone: true }).defaultNow().notNull(),
+}, (t) => ({ pk: primaryKey({ columns: [t.volumeId, t.mountId] }) }));
+
 export const regionState = pgTable('region_state', {
   key:       text('key').primaryKey(),
   value:     jsonb('value').notNull(),

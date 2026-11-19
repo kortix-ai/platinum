@@ -33,8 +33,6 @@ Deny inbound by default and open only these ports.
 
 Keep SSH open from your own addresses on both.
 
-> **Warning:** Docker-published ports bypass ufw. Postgres and the bundled store are published on `PT_PRIVATE_IP`, so filter them in the `DOCKER-USER` chain, or keep the control plane and hosts on a private network and pass that address as `--private-ip`.
-
 ## Tighten the host firewall
 
 The installer writes `/etc/nftables.conf`. Its `input` chain accepts 22, 80, 443, 3000, 8080 and 20000–29999 from anywhere, and the control-channel setup allows `:18048` from the control plane only.

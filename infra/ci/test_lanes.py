@@ -240,17 +240,25 @@ def verdict(needs):
 FEATURE_TITLE = __import__("re").compile(r"^(feat|perf)(\([^)]*\))?!?:")
 
 
-def pr_rules(title, labels):
+def pr_rules(title, labels, subject=""):
     """What a pull request must carry before its suite counts: admission and, for a feature, the label.
     `gate` is the merge-blocking check, and a check that never runs reads as green to GitHub, so an
-    unadmitted PR is red here instead of skipped."""
+    unadmitted PR is red here instead of skipped. subject: the commit subject a squash merge of a
+    one-commit PR carries instead of the title (squash_subject); the release gate reads that subject."""
     labels = set(labels or [])
     problems = []
     if "ready-for-test" not in labels:
         problems.append("not admitted: label ready-for-test so the suite runs; a PR whose suite never ran cannot merge")
-    if FEATURE_TITLE.match(title or "") and "feature" not in labels:
-        problems.append("a feat or perf PR is a feature: label it `feature` and commit evidence/<pr>-<slug>.json with "
-                        "before/after metrics and a dynamic test (evidence/README.md)")
+    if "feature" not in labels:
+        if FEATURE_TITLE.match(title or ""):
+            problems.append("a feat or perf PR is a feature: label it `feature` and commit evidence/<pr>-<slug>.json with "
+                            "before/after metrics and a dynamic test (evidence/README.md)")
+        elif FEATURE_TITLE.match(subject or ""):
+            # 2026-11-15 #3359: titled fix(billing), its one commit perf(billing). The squash merged as
+            # perf(...), and every release gate after failed "Not proven: #3359 no evidence".
+            problems.append(f"this PR's only commit is a feat or perf commit ({subject[:80]!r}), and a squash merge "
+                            "carries that subject: label it `feature` and commit evidence/<pr>-<slug>.json, or reword "
+                            "the commit so the subject says what it is")
     return problems
 
 
@@ -291,11 +299,83 @@ def suite_of(jobs):
     return "failure" if any(j.get("conclusion") not in ("success", "skipped") for j in rest) else "success"
 
 
-def pr_verdict(needs, title, labels, prior):
+# The status the PR runner posts on a feature PR's head once its dynamic tests ran on the load lane
+# (research_notes/autoeng-loop/preprod/pr-dynamic.py: lane rolled to that head, the light suite, then
+# every giga check its evidence names). The release gate ran them only after merge: a feature that
+# failed there had already landed on main.
+DYNAMIC_CONTEXT = "Benchmaxxer / dynamic"
+
+
+def dynamic_problem(state):
+    """What a PR's head lacks, from its `Benchmaxxer / dynamic` status ((state, description) or None): None
+    when it passed on the lane."""
+    if state is None:
+        return ("the lane run has not happened on this head: the bench rolls the PR head onto the load lane, runs "
+                "the light suite (and a feature's evidence giga checks) and posts `Benchmaxxer / dynamic`; a PR "
+                "idle over 48 h is submitted once it moves (push, or update the branch)")
+    st, desc = state
+    if st == "success":
+        return None
+    if st == "pending":
+        return f"the dynamic test is running on the lane: {desc}"
+    return f"the dynamic test did not pass on the lane: {desc or st}"
+
+
+def dynamic_status(repo, sha, token):
+    """The newest `Benchmaxxer / dynamic` status on this commit: (state, description) or None."""
+    req = urllib.request.Request(f"https://api.github.com/repos/{repo}/commits/{urllib.parse.quote(sha)}/statuses?per_page=100", headers={
+        "Authorization": f"Bearer {token}", "Accept": "application/vnd.github+json", "X-GitHub-Api-Version": "2022-11-28"})
+    with urllib.request.urlopen(req, timeout=20) as r:
+        rows = [x for x in json.load(r) or [] if x.get("context") == DYNAMIC_CONTEXT]
+    if not rows:
+        return None
+    x = max(rows, key=lambda x: x.get("created_at") or "")
+    return x.get("state"), x.get("description") or ""
+
+
+def live_pr(repo, number, token):
+    """The PR as it is now: (title, [label names], draft). A run's event payload is the PR as it was when the
+    event fired: the opened event of a PR created with --label carries no labels, and when GitHub orders
+    that run's check suite after the labelled one's, its red 'not admitted' gate is the one the ruleset
+    reads (#3091, 2026-11-08: 'Required status check gate is failing' beside a green gate)."""
+    req = urllib.request.Request(f"https://api.github.com/repos/{repo}/pulls/{int(number)}", headers={
+        "Authorization": f"Bearer {token}", "Accept": "application/vnd.github+json", "X-GitHub-Api-Version": "2022-11-28"})
+    with urllib.request.urlopen(req, timeout=20) as r:
+        pr = json.load(r)
+    return (pr.get("title") or "", [l.get("name") for l in pr.get("labels") or [] if isinstance(l, dict)],
+            bool(pr.get("draft")))
+
+
+def squash_subject(repo, number, token):
+    """The subject of the PR's only commit, or "" when it has more than one. GitHub squash-merges a
+    one-commit PR with that commit's message, not the PR title, and the release gate reads the merged
+    subject (bench report.py release_features)."""
+    req = urllib.request.Request(f"https://api.github.com/repos/{repo}/pulls/{int(number)}/commits?per_page=2", headers={
+        "Authorization": f"Bearer {token}", "Accept": "application/vnd.github+json", "X-GitHub-Api-Version": "2022-11-28"})
+    with urllib.request.urlopen(req, timeout=20) as r:
+        commits = json.load(r)
+    if not isinstance(commits, list) or len(commits) != 1:
+        return ""
+    return str(((commits[0] or {}).get("commit") or {}).get("message") or "").split("\n", 1)[0].strip()
+
+
+def pr_verdict(needs, title, labels, prior, dynamic=None, draft=False, subject=""):
     """verdict() for a pull_request event: the suite, the PR's own rules, and on an event that did not
-    run the suite, the verdict of the run that did. prior: a callable returning that run's gate."""
+    run the suite, the verdict of the run that did. prior: a callable returning that run's gate.
+    dynamic: a callable returning the head's `Benchmaxxer / dynamic` status; every PR merges only once its
+    lane run passed on this exact head (no callable: not proven). Owner, 2026-11-09: "enforced before
+    merge, all should pass": a feature's named dynamic tests, every PR's light suite (pr_dynamic_controller)."""
     ok, problems, proven = verdict(needs)
-    problems = list(problems) + pr_rules(title, labels)
+    problems = list(problems) + pr_rules(title, labels, subject)
+    if draft:   # a skipped gate reads as green to GitHub, so a draft's gate runs and is red
+        problems.insert(0, "a draft: mark it ready for review to be judged (a draft's gate is never green)")
+    try:
+        state = dynamic() if dynamic else None
+    except (urllib.error.URLError, OSError, ValueError) as e:
+        state = ("error", f"status unreadable ({e.__class__.__name__})")
+    p = dynamic_problem(state)
+    if p:
+        problems.append(p)
     if (needs.get("changes") or {}).get("result") == "skipped" and "ready-for-test" in set(labels or []):
         try:
             last = prior()
@@ -356,9 +436,22 @@ def main(argv=None):
         needs = json.loads(os.environ.get("NEEDS") or "{}")
         if os.environ.get("PR_LABELS"):  # a pull_request event: tests.yml passes the PR's title and labels
             token = os.environ.get("GH_TOKEN") or os.environ.get("GITHUB_TOKEN") or ""
+            title, labels = os.environ.get("PR_TITLE", ""), json.loads(os.environ["PR_LABELS"])
+            draft = os.environ.get("PR_DRAFT", "").lower() == "true"
+            subject = ""
+            if os.environ.get("PR_NUMBER") and token:
+                try:   # the PR now, not as the event saw it: any run (and any rerun) judges the same PR
+                    title, labels, draft = live_pr(a.repo, os.environ["PR_NUMBER"], token)
+                except (urllib.error.URLError, OSError, ValueError):
+                    pass
+                try:
+                    subject = squash_subject(a.repo, os.environ["PR_NUMBER"], token)
+                except (urllib.error.URLError, OSError, ValueError):
+                    pass
             ok, problems, proven = pr_verdict(
-                needs, os.environ.get("PR_TITLE", ""), json.loads(os.environ["PR_LABELS"]),
-                lambda: prior_suite(a.repo, os.environ.get("PR_HEAD_SHA", ""), token, os.environ.get("GITHUB_RUN_ID", "")))
+                needs, title, labels,
+                lambda: prior_suite(a.repo, os.environ.get("PR_HEAD_SHA", ""), token, os.environ.get("GITHUB_RUN_ID", "")),
+                lambda: dynamic_status(a.repo, os.environ.get("PR_HEAD_SHA", ""), token), draft, subject)
         else:
             ok, problems, proven = verdict(needs)
         for p in problems:

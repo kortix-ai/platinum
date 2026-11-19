@@ -20,6 +20,7 @@ import (
 
 	"golang.org/x/sys/unix"
 
+	"github.com/kortix-ai/platinum/hosts/host-agent/internal/monoclock"
 	"github.com/kortix-ai/platinum/hosts/host-agent/internal/nodefs"
 	"github.com/kortix-ai/platinum/hosts/host-agent/internal/vold/ublk"
 )
@@ -47,11 +48,7 @@ type Config struct {
 	Index            IndexBuilder
 	// Chunks writes a format 2 mount's commits (Policy.Format). Without it
 	// such a mount commits whole blocks, which its volume reads as well.
-	Chunks ChunkWriter
-	// Packs reads and writes format 3 locators and reads blocks out of
-	// packs (packed.go). Without it a format 3 mount reads its blocks
-	// through their recipes and writes no locators.
-	Packs       PackStore
+	Chunks      ChunkWriter
 	Journal     JournalReplayer
 	Backend     string // "ublk"
 	Parallelism int
@@ -108,10 +105,8 @@ type HoldReq struct {
 	Since time.Time
 	// Need is the most the commit's earlier tries held.
 	Need int64
-	// Blocks are the dirty blocks a format 2 or 3 commit will chunk.
+	// Blocks are the dirty blocks a format 2 commit will chunk.
 	Blocks int
-	// Whole: they are stored whole (format 3), one chunk each.
-	Whole bool
 }
 
 // startMountDevice brings up a mount's block device (Mount.startDevice); a
@@ -199,11 +194,16 @@ type Daemon struct {
 
 	// retiring: the retireUnrecovered goroutines.
 	retiring sync.WaitGroup
+	// behindRuns: the runBehind goroutines in flight (startBehind), so a caller done with the data directory
+	// can wait out one still writing (a map segment it fetched into maps/, its markers).
+	behindRuns sync.WaitGroup
+	// unreplay: the final journal replay verdicts of this host's volumes
+	// (unreplayable.go).
+	unreplay unreplayState
 
 	driveLogQs sync.Map // mountId -> *driveLogQueue (drivelog.go)
 
 	raSem   chan struct{}
-	packs   packState // format 3 reads (packed.go)
 	l2      *l2Tier
 	s3Queue chan fastAckPut
 
@@ -298,6 +298,9 @@ type Daemon struct {
 	devs        map[int]*Mount
 	devStarting int
 	reapOnce    sync.Once
+
+	// routineBehind sums the behind jobs logBehind does not print one by one.
+	routineBehind behindRoll
 
 	ctx    context.Context
 	cancel context.CancelFunc
@@ -704,9 +707,6 @@ func (d *Daemon) openGated(ctx context.Context, spec MountSpec, key string, rele
 	if serr != nil && traceable(spec) {
 		m.startBootTrace()
 	}
-	if d.packed(spec.Policy.Format) {
-		go d.warmLocators(m.org(), m.ls.Load().base)
-	}
 	// Only a new mount's start is warmed: a reopened or recovered mount's
 	// reads are already warm, in its L1 and the recipe cache.
 	if serr != nil && spec.Policy.Format == FormatChunked && !spec.Root {
@@ -901,6 +901,7 @@ func (d *Daemon) create(ctx context.Context, dir string, spec MountSpec) (*Mount
 		BaseCommitID: spec.Commit.CommitID, BaseRef: spec.Commit, NextEpoch: 1, DevID: -1, BootID: d.bootID,
 		LocalWrites: spec.ReadOnly && spec.View, Drive: !spec.ReadOnly && spec.Drive && !spec.Root,
 	}
+	m.rpoOn.Store(spec.Policy.recordsFirstWrite())
 	policyApplied(spec.Policy)
 	if m.st.BaseCommitID == "" {
 		m.st.BaseCommitID = spec.BaseCommitID
@@ -958,6 +959,9 @@ func (d *Daemon) load(dir string) (*Mount, error) {
 	if err := json.Unmarshal(b, &m.st); err != nil {
 		return nil, fmt.Errorf("%s: %w", dir, err)
 	}
+	m.loadedAt.Store(monoclock.Now())
+	m.cold.Store(coldRecovered) // a recovered mount is not a cold start
+	m.rpoOn.Store(m.st.Policy.recordsFirstWrite())
 	base, err := d.loadBase(dir, m.st)
 	if err != nil {
 		return nil, err
@@ -973,9 +977,15 @@ func (d *Daemon) load(dir string) (*Mount, error) {
 		e.commitID = r.CommitID
 		e.crash = r.Crash || r.LiveCrash
 		e.live.Store(r.LiveCrash)
-		e.firstWrite.Store(r.FirstWrite)
+		fw, future := recordStamp(r.FirstWrite)
+		if future {
+			log.Printf("[vold] %s epoch %d: its first write is on record %s in the future (the clock stepped back); counting it from now",
+				dir, r.E, time.Until(time.Unix(0, r.FirstWrite)).Round(time.Second))
+		}
+		e.firstWrite.Store(fw)
 		switch r.State {
 		case epActive:
+			e.ageUnknown.Store(r.FirstWrite == 0)
 			if ls.active != nil { // two actives: the older one is frozen
 				ls.active.commitID = NewID("vc")
 				frozen = append(frozen, ls.active)
@@ -1236,27 +1246,6 @@ func (d *Daemon) prefetch(org string, sha Sha) {
 	}()
 }
 
-// prefetchAt is prefetch for block blk of base of a format 3 mount: through
-// its pack, and the rest of the pack with it (packAhead).
-func (d *Daemon) prefetchAt(org string, base *ImageMap, blk int64, sha Sha) {
-	h := sha.String()
-	if d.l1.Has(org, h) || !d.l1.admits() {
-		return
-	}
-	select {
-	case d.raSem <- struct{}{}:
-	default:
-		return
-	}
-	go func() {
-		defer func() { <-d.raSem }()
-		_ = safely(func() error {
-			_, err := d.l1.Ensure(d.ctx, org, h, d.fetchAt(org, base, blk, sha, false))
-			return err
-		})
-	}()
-}
-
 // ---- devices ----
 
 // startDevice creates or recovers the ublk device and its block node.
@@ -1433,6 +1422,11 @@ func (m *Mount) closeFiles() {
 func (d *Daemon) Recover(ctx context.Context) ([]*Mount, error) {
 	// Late indexes first: they read committed images, never a mount.
 	d.RecoverIndexJobs()
+	if _, err := os.Stat(droppedRoot(d)); err == nil {
+		// Kept epochs expire and go with their volumes from the start,
+		// not from the next drop (unreplayable.go).
+		d.startDroppedSweep()
+	}
 	ids, _ := os.ReadDir(filepath.Join(d.cfg.DataDir, "mounts"))
 	var (
 		mu  sync.Mutex

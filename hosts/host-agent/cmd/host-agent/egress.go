@@ -51,8 +51,9 @@ import (
 // The rules are deliberately not qualified by iifname either: at the IP forward
 // hook the iif is the bridge (pt-br0), never the TAP.
 //
-// Ships in counter-only mode by default. PT_EGRESS_GUARD_MODE=drop enforces;
-// PT_EGRESS_GUARD=off is the kill switch.
+// Blocks by default (reject: ICMP port unreachable, so a guest SDK probing
+// metadata fails fast). PT_EGRESS_GUARD_MODE=drop discards instead, =counter
+// only counts; PT_EGRESS_GUARD=off is the kill switch.
 // ---------------------------------------------------------------------------
 
 const guardChain = netguard.ChainName
@@ -80,9 +81,16 @@ func guardMode() string {
 	mode, ok := netguard.NormalizeMode(raw)
 	if !ok && !guardBadModeLog {
 		guardBadModeLog = true
-		log.Printf("[host-agent] WARN PT_EGRESS_GUARD_MODE=%q not understood, using counter", raw)
+		log.Printf("[host-agent] WARN PT_EGRESS_GUARD_MODE=%q not understood, using reject", raw)
 	}
 	return mode
+}
+
+// guestSMTPBlocked reports whether the guard refuses guest connections to
+// :25 (netguard.SMTPPort). On by default; PT_GUEST_SMTP=allow on a host is the
+// operator's opt-out, for a host whose tenants are vetted to run a mail relay.
+func guestSMTPBlocked() bool {
+	return !strings.EqualFold(strings.TrimSpace(os.Getenv("PT_GUEST_SMTP")), "allow")
 }
 
 // guardListRules returns the guard chain's current rules, normalised so they
@@ -179,7 +187,7 @@ func ensureEgressGuard() error {
 	}
 
 	mode := guardMode()
-	want, skipped := netguard.Rules(mode, bridgeSubnet, netguard.ParseCIDRList(os.Getenv("PT_EGRESS_BLOCK_CIDRS")))
+	want, skipped := netguard.Rules(mode, bridgeSubnet, netguard.ParseCIDRList(os.Getenv("PT_EGRESS_BLOCK_CIDRS")), guestSMTPBlocked())
 	for _, s := range skipped {
 		// Skip, never abort: one bad operator entry must not take the whole
 		// guard down.

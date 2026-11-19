@@ -24,8 +24,12 @@ type epoch struct {
 	crash    bool                    // switched without a guest freeze: publish after journal replay
 	replay   atomic.Pointer[Scratch] // the journal replay of a crash epoch, once done
 	live     atomic.Bool             // a crash epoch whose guest kept running: its replay stays off the device
-	pause    time.Duration           // how long the guest was frozen for it
-	sync     time.Duration           // the guest sync before the freeze
+	// unreplayable: the journal replay of this crash epoch failed for good
+	// (ErrJournalUnreplayable), the error it failed with. Its commit is not
+	// tried again: an epoch cut after it carries its writes (unreplayable.go).
+	unreplayable atomic.Pointer[error]
+	pause        time.Duration // how long the guest was frozen for it
+	sync         time.Duration // the guest sync before the freeze
 	// cut (unix ns): every guest change that completed before it is in
 	// this epoch's image or an earlier one (the freeze or unmount wrote it
 	// back). 0: unknown (a crash epoch, or one from an earlier process).
@@ -48,9 +52,15 @@ type epoch struct {
 	// idxKeep: the file index a failed try built, for the next try of the
 	// same epoch over the same base (idxkeep.go).
 	idxKeep atomic.Pointer[keptIndex]
-	// firstWrite (unix ns): the epoch's first write (noteWrite), the age of
+	// firstWrite (a monoclock stamp; the record holds its wall time): the epoch's first write (noteWrite), the age of
 	// its oldest unsaved byte. 0: none yet, or unknown (see UnsavedSince).
 	firstWrite atomic.Int64
+	// firstWriteNoise: the look found only thaw noise, so state.json holds
+	// no first write for this epoch; the next write that counts records one.
+	firstWriteNoise atomic.Bool
+	// ageUnknown: recovered with no record of its first write: its age is
+	// the last commit's, the most it could be (see rpoCheck).
+	ageUnknown atomic.Bool
 	// journal: what earlier tries to commit the epoch stored (format 2), so
 	// a try that fails part way leaves the next less to upload, in this
 	// process or after a restart (chunkjournal.go). Set by the first try,

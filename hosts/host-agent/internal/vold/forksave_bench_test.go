@@ -123,7 +123,7 @@ func (c fsChunker) WriteChunked(ctx context.Context, r ChunkedReq) (ChunkedResul
 		Org: r.Org, VolumeID: r.VolumeID, Upload: r.CommitID, Store: c.st, Catalog: c.cat, Shas: shas, Known: known,
 		OnStored: onStored, Prefetch: prefetch, Reported: r.Reported, Keep: r.Seed,
 		Plan: volimg.ChunkPlanIn{
-			Blocks: blocks, Files: files, Dirty: r.Dirty, Whole: r.Whole, SplitSpans: splitSpans,
+			Blocks: blocks, Files: files, Dirty: r.Dirty, SplitSpans: splitSpans,
 			Read: func(off int64, p []byte) error { return r.Image.ReadAt(ctx, p, off) },
 			Base: func(blk int64) (*volimg.Recipe, error) {
 				b := r.Base[blk]

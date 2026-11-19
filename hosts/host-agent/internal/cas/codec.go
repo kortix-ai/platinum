@@ -146,10 +146,13 @@ func getZstdEnc() *zstd.Encoder {
 // from keeping 48 sets of decoder buffers it never needs.
 const zstdDecodeMax = 16
 
+// zstdDecodeConcurrency is the decoder's slot count: the one number #3048 fixed (it was 1).
+func zstdDecodeConcurrency() int { return min(zstdDecodeMax, runtime.GOMAXPROCS(0)) }
+
 func getZstdDec() *zstd.Decoder {
 	zstdDecOnce.Do(func() {
 		d, err := zstd.NewReader(nil,
-			zstd.WithDecoderConcurrency(min(zstdDecodeMax, runtime.GOMAXPROCS(0))),
+			zstd.WithDecoderConcurrency(zstdDecodeConcurrency()),
 			zstd.WithDecoderLowmem(true),
 			// ChunkSize is a protocol invariant. Without this bound, one
 			// corrupt or hostile L2/S3 blob can advertise a huge decoded size

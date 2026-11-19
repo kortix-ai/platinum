@@ -4,7 +4,7 @@
 // route requires volume_mounts.host_id = the caller, a gateway route requires
 // volumes.gateway_host_id = the caller. Anything else is a 403.
 
-import { and, eq, isNull, ne, sql } from 'drizzle-orm';
+import { and, eq, isNotNull, isNull, ne, sql } from 'drizzle-orm';
 import { z } from 'zod';
 import { decodeTime } from 'ulid';
 import { db } from '../db/client';
@@ -14,7 +14,7 @@ import { enqueueHostCommand, MERGE_VISIBILITY_MAX_S, VOL_CARRY_REPORT_OPS } from
 import { wakeHost } from '../commandWake';
 import { beginIntent, beginIntentGuarded, commitById, completeMerge, dirtySeqOf, finishIntent, mergeJobState, onMergeCommandFailed, refOf, submitCommit, VolConflict, writeCommitJson } from './commits';
 import { COMMIT_ID_RE } from './paths';
-import { capsEvidenceTemplate, endGhostUnflushed, ensureSubimage, HOST_LOST_ERROR, markUnflushedOnDelete, onSandboxState, recordGuestCaps, recordSandboxGuestCaps, recordSubimage, reportMount, retryFolderDerivation, syncSubimage } from './mounts';
+import { capsEvidenceTemplate, endGhostUnflushed, ensureSubimage, HOST_LOST_ERROR, markUnflushedOnDelete, onSandboxState, recordGuestCaps, recordSandboxGuestCaps, recordSubimage, reportMount, retryFolderDerivation, syncSubimage, volAckPolicy } from './mounts';
 
 const TEMPLATE_LACKS_VOL = 'template_lacks_volume_support';
 import { recordEmptyImage, splitOverwritten } from './service';
@@ -24,8 +24,10 @@ import { hostReportedMetaFlushed, loadMetaBody, MetaRejected, META_INLINE_MAX_BY
 import { blocksFlushed, blocksFlushedUnscoped, onFlushL2Complete, PENDING_BLOCKS_MAX } from './fastack';
 import { clearSubCurrent, scheduleFolderSync, scheduleMountSync } from './driveSync';
 import { isReplicaId, NODE_SHARE_OPS, onNodeShareCommandComplete, releaseReplicasOf, replicaById } from './nodeReplicas';
-import { ChunkClaimBody, ChunkRefused, ChunkStoredBody, chunksStored, claimChunks, hostConverting } from './chunks';
+import { ChunkClaimBody, ChunkRefused, ChunkStoredBody, chunksStored, claimChunks, CLOSED_MOUNT_CATALOG_GRACE_MIN, hostConverting } from './chunks';
 import { withVolumeWriteSlot } from './writeSlots';
+import { recordFencedDrop } from './fencedDrops';
+import { withdrawHostLostWrites } from './hostLostWrites';
 import { volS3, commitDir, getObject, statObject } from './s3';
 
 // A host's head long-poll (up to 30 s) is woken in-process by notifyVol the
@@ -92,7 +94,7 @@ const CommitBody = IntentBody.extend({
   imageSha: sha, indexSha: sha.or(z.literal('')), sizeBytes: z.number().int().nonnegative(),
   indexPending: z.boolean().optional(),
   logicalBytes: z.number().int().nonnegative().default(0), fileCount: z.number().int().nonnegative().default(0),
-  stats: z.record(z.unknown()).default({}),
+  stats: z.record(z.string(), z.unknown()).default({}),
   // Inline metadata (hosts with vol_v >= VOL_V_INLINE_META): raw bodies,
   // base64. Rehashed and parsed before anything is stored (meta.ts).
   meta: z.array(z.object({
@@ -131,7 +133,7 @@ const CommitBody = IntentBody.extend({
 });
 const CommandBody = z.object({
   ids: z.array(z.string().min(1).max(64)).min(1).max(16),
-  result: z.record(z.unknown()).refine((r) => JSON.stringify(r).length <= COMMAND_RESULT_MAX, 'command result too large'),
+  result: z.record(z.string(), z.unknown()).refine((r) => JSON.stringify(r).length <= COMMAND_RESULT_MAX, 'command result too large'),
 });
 /** CommitBody.command, when it is one this control plane takes. */
 function commandOf(raw: unknown): z.infer<typeof CommandBody> | undefined {
@@ -143,6 +145,8 @@ const ReportBody = z.object({
   // lost: the host restarted and dropped the mount's uncommitted data.
   // failed: the guest could not mount it (code says why, e.g. template_lacks_volume_support).
   state: z.enum(['mounted', 'unflushed', 'unmounted', 'lost', 'failed']), dirtyBytes: z.number().nonnegative().default(0),
+  // With code mount_fenced: the 1 MiB blocks dirtyBytes (what the fenced generation dropped) lie in.
+  droppedBlocks: z.number().int().nonnegative().optional(),
   lastCommitId: z.string().max(64).nullish(), lastCommitAt: z.string().max(64).nullish(), error: z.string().max(4000).nullish(),
   // What the device serves (sent with "mounted"). A memory resume reopens the
   // generation its snapshot recorded, not the one the start re-pointed.
@@ -156,7 +160,7 @@ const MergeBody = z.object({
   imageSha: sha, indexSha: sha, sizeBytes: z.number().int().nonnegative(),
   logicalBytes: z.number().int().nonnegative().default(0), fileCount: z.number().int().nonnegative().default(0),
   jobs: z.array(z.object({ jobId: z.string().min(1).max(64), overwritten: z.array(Report).max(1000).default([]), skipped: z.array(Report).max(1000).default([]) })).min(1).max(64),
-  stats: z.record(z.unknown()).default({}),
+  stats: z.record(z.string(), z.unknown()).default({}),
   unchanged: z.boolean().default(false),
 });
 
@@ -190,6 +194,8 @@ function mountAuthorityOf(hostId: string, row: Awaited<ReturnType<typeof mountAu
   const owner = row.m.hostId === hostId;
   // A root disk or an exclusive mount has no departing writer: the host the
   // sandbox left is fenced (commits.ts assertRootWriter), never let through.
+  // Its own host keeps authority once the row has ended, so that a save it
+  // still holds reaches submitCommit, which never merges it (endedSoleWriter).
   const leftHost = !owner && row.m.mountPath !== '/' && !row.m.exclusive && !!row.sbx && row.prevHost === hostId && row.sbxHost !== hostId;
   return owner || leftHost ? { kind: 'mount', mount: row.m, sandboxDeleted: !row.sbx || !!row.deletedAt } : null;
 }
@@ -426,16 +432,16 @@ export async function hostReleaseIntent(hostId: string, intentId: string): Promi
  * is logged and the file taken as present (the commit is not worse off than
  * before the check).
  */
-export const COMMIT_CHECK_AFTER_DAYS = 6;
+const COMMIT_CHECK_AFTER_DAYS = 6;
 /** Whether missingCommitFiles looks in storage for this submit at all. */
-export function commitFilesCheckDue(b: z.infer<typeof CommitBody>, inline: boolean): boolean {
+function commitFilesCheckDue(b: z.infer<typeof CommitBody>, inline: boolean): boolean {
   if (!volS3() || inline || b.unchanged) return false;
   let mintedMs = NaN;
   try { mintedMs = decodeTime(b.commitId.slice(3)); } catch { /* not a ULID: checked */ }
   return !(Date.now() - mintedMs < COMMIT_CHECK_AFTER_DAYS * 86_400_000);
 }
 
-export async function missingCommitFiles(b: z.infer<typeof CommitBody>, noIndex: boolean, inline: boolean, subPath: string): Promise<string[]> {
+async function missingCommitFiles(b: z.infer<typeof CommitBody>, noIndex: boolean, inline: boolean, subPath: string): Promise<string[]> {
   if (!commitFilesCheckDue(b, inline)) return [];
   const s3 = volS3()!;
   const [[vol], landed, base, sub] = await Promise.all([
@@ -548,6 +554,7 @@ export async function hostSubmitCommit(hostId: string, raw: unknown): Promise<Ho
     if (r.seq !== undefined) body.seq = r.seq;
     if (r.mergeJobId) body.mergeJobId = r.mergeJobId;
     if (r.commandsFinished?.length) body.commandsFinished = r.commandsFinished;
+    if (mountId) body.ackPolicy = volAckPolicy();
     return ok(body);
   } catch (e) { return fail(e); }
 }
@@ -707,7 +714,7 @@ export const VOL_SAVE_MAX = 10_000;
  * run about ten minutes), and short against a volume whose every new writer
  * the row refuses.
  */
-export const GHOST_UNFLUSHED_GRACE_MS = 10 * 60_000;
+const GHOST_UNFLUSHED_GRACE_MS = 10 * 60_000;
 
 /**
  * When this process first saw each unflushed row missing from its host's
@@ -802,7 +809,9 @@ export async function hostVolSave(hostId: string, raw: unknown[], complete = fal
        ORDER BY m.id FOR NO KEY UPDATE OF m SKIP LOCKED)
     UPDATE volume_mounts m SET state = 'mounted', error = NULL, updated_at = now()
       FROM l WHERE m.id = l.id AND m.state = 'lost' AND m.unmounted_at IS NULL
-    RETURNING m.id`) as unknown as Array<{ id: string }>;
+    RETURNING m.id, m.generation`) as unknown as Array<{ id: string; generation: number }>;
+  // What these generations held was not lost after all (hostLostWrites.ts).
+  if (revived.length) await withdrawHostLostWrites(hostId, revived.map((r) => ({ id: r.id, generation: Number(r.generation) })));
   for (const r of revived) {
     console.warn(`[vol] mount ${r.id} on host ${hostId} was marked lost with its host, which still serves it; mounted again`);
     notifyVol(mountKey(r.id));
@@ -894,7 +903,7 @@ export async function hostBlocksFlushed(hostId: string, raw: unknown): Promise<H
   } catch (e) { return fail(e); }
 }
 
-export type MetaReply = { status: number; body: Record<string, unknown> } | { status: 200; bytes: Uint8Array };
+type MetaReply = { status: number; body: Record<string, unknown> } | { status: 200; bytes: Uint8Array };
 
 /**
  * GET /vol/meta/:kind/:sha?volumeId=: a metadata body still held in Postgres,
@@ -928,9 +937,13 @@ async function chunkAuthority(hostId: string, volumeId: string): Promise<{ orgId
   // committing mount's host is the usual caller, and the gateway's answer
   // just does not use it.
   const [[vol], [m]] = await Promise.all([
-    db.select({ orgId: volumes.orgId, gw: volumes.gatewayHostId, format: volumes.volFormat }).from(volumes).where(eq(volumes.id, volumeId)).limit(1),
-    db.select({ id: volumeMounts.id }).from(volumeMounts)
-      .where(and(eq(volumeMounts.volumeId, volumeId), eq(volumeMounts.hostId, hostId), isNull(volumeMounts.unmountedAt))).limit(1),
+    db.select({ orgId: volumes.orgId, gw: volumes.gatewayHostId, format: volumes.volFormat, deletedAt: volumes.deletedAt }).from(volumes).where(eq(volumes.id, volumeId)).limit(1),
+    // A mount closed within the grace still counts (chunks.ts CLOSED_MOUNT_CATALOG_GRACE_MIN):
+    // its host may still be storing the chunks of the save it acked last.
+    db.select({ id: volumeMounts.id, open: sql<boolean>`${volumeMounts.unmountedAt} IS NULL` }).from(volumeMounts)
+      .where(and(eq(volumeMounts.volumeId, volumeId), eq(volumeMounts.hostId, hostId),
+        sql`(${volumeMounts.unmountedAt} IS NULL OR ${volumeMounts.unmountedAt} > now() - interval '1 minute' * ${CLOSED_MOUNT_CATALOG_GRACE_MIN}::int)`))
+      .orderBy(sql`${volumeMounts.unmountedAt} IS NULL DESC`).limit(1),
   ]);
   if (!vol) return { status: 404, body: { error: 'volume not found', code: 'volume_not_found' } };
   // A conversion of the volume running on this host writes its recipes
@@ -938,8 +951,10 @@ async function chunkAuthority(hostId: string, volumeId: string): Promise<{ orgId
   // convertingSql): let in, asked only when the answer would be a refusal.
   let converting: boolean | null = null;
   const isConverting = async () => (converting ??= await hostConverting(hostId, volumeId));
+  // A closed mount's grace is for a volume that still exists (holdsSql).
+  const mounts = !!m && (m.open || !vol.deletedAt);
   if (vol.gw !== hostId) {
-    if (!m && !(await hostHasReplica(hostId, volumeId)) && !(await isConverting())) return deny('this host neither mounts that volume nor is its gateway');
+    if (!mounts && !(await hostHasReplica(hostId, volumeId)) && !(await isConverting())) return deny('this host neither mounts that volume nor is its gateway');
   }
   if (Number(vol.format ?? 1) < 2 && !(await isConverting())) return formatOne;
   rememberVolumeOrg(volumeId, vol.orgId);
@@ -1013,6 +1028,25 @@ export async function hostChunksStored(hostId: string, raw: unknown): Promise<Ho
 }
 
 /**
+ * Whether commit `id` of the volume is on the head at sequence `headSeq`: a
+ * head commit at or before it, or a side commit whose merge landed at or
+ * before it (the landed seq givenRemovedCopies reads). Ordered by the head
+ * sequence, never by commit ids, whose ULID time comes from whichever
+ * machine minted them. A commit of no such row (another volume's, or a
+ * computed id) is not on it. Primary-key and unique-index lookups only.
+ */
+export async function commitLandedBy(volumeId: string, id: string, headSeq: number): Promise<boolean> {
+  const [r] = await db.execute(sql`
+    SELECT CASE WHEN c.on_head THEN c.seq ELSE rc.seq END AS landed
+      FROM volume_commits c
+      LEFT JOIN volume_merge_jobs j ON j.side_commit_id = c.id AND j.state = 'done' AND NOT c.on_head
+      LEFT JOIN volume_commits rc ON rc.id = j.result_commit_id
+     WHERE c.volume_id = ${volumeId} AND c.id = ${id}
+  `) as Array<{ landed: number | string | null }>;
+  return r?.landed != null && Number(r.landed) <= headSeq;
+}
+
+/**
  * The head a mount should pull to, as a CommitRef (derived for sub_path
  * mounts). With `afterJob`, first long-polls until that merge job leaves
  * pending and returns its outcome as a HostCommitResult.
@@ -1051,7 +1085,7 @@ export async function hostMountWait(hostId: string, mountId: string, q: { commit
   }
 }
 
-export async function hostMountHead(hostId: string, mountId: string, q: { afterJob?: string; waitMs?: string; settled?: string; from?: string }): Promise<HostReply> {
+export async function hostMountHead(hostId: string, mountId: string, q: { afterJob?: string; waitMs?: string; settled?: string; from?: string; fromLanded?: string }): Promise<HostReply> {
   try {
     if (isReplicaId(mountId)) return await replicaMountHead(hostId, mountId, q);
     const waitMs = Math.max(0, Math.min(30_000, Number(q.waitMs ?? 30_000) || 0));
@@ -1159,6 +1193,15 @@ export async function hostMountHead(hostId: string, mountId: string, q: { afterJ
       out.head = derived;
     } else {
       out.head = refOf(head);
+      if (q.fromLanded === '1' && q.from && COMMIT_ID_RE.test(q.from) && head.seq != null) {
+        // A pull whose commit was a noop on base `from`, with this head the
+        // same as the one its request carried (host-agent
+        // volPullHeadAfterNoop): only a base on this head is behind it. One
+        // that is not may hold a save of the mount's that is on no head
+        // (its merge given up), and the pull keeps it rather than open a
+        // head without it. Asked by pulls only, never by a drive sync.
+        out.fromLanded = await commitLandedBy(vol.id, q.from, Number(head.seq));
+      }
     }
     // Recorded before the host has it: a drive sync places copies of this
     // head's files, even when it stops part way and mounted_commit_id stays
@@ -1175,6 +1218,11 @@ export async function hostMountHead(hostId: string, mountId: string, q: { afterJ
 export async function hostReportMount(hostId: string, mountId: string, raw: unknown): Promise<HostReply> {
   try {
     const b = ReportBody.parse(raw);
+    // A fenced generation saying what it dropped (vol/fencedDrops.ts): kept
+    // for the volume's owner; the row belongs to the generation that took over.
+    if (b.code === 'mount_fenced') {
+      return (await recordFencedDrop(hostId, mountId, b)) ? ok({}) : deny('this host did not hold that mount generation');
+    }
     if (isReplicaId(mountId)) return await replicaReportMount(hostId, mountId, b);
     const found = await reportMount(hostId, mountId, b);
     if (found) return ok({});
@@ -1186,7 +1234,7 @@ export async function hostReportMount(hostId: string, mountId: string, raw: unkn
   } catch (e) { return fail(e); }
 }
 
-export type CarriedMountReport = z.infer<typeof ReportBody> & { mountId: string };
+type CarriedMountReport = z.infer<typeof ReportBody> & { mountId: string };
 
 /**
  * The mounted reports a boot's completion carries (result.volMounted): a host
@@ -1317,9 +1365,9 @@ const DIES_WITH_AGENT = ['volume.gateway.merge', 'volume.sync', 'volume.logapply
  * whose agent dies on every detach from looping. Past it the mount goes back
  * to mounted with the detach's error (gc.ts settleStuckMountCommands).
  */
-export const DETACH_RESUMES_MAX = 3;
+const DETACH_RESUMES_MAX = 3;
 /** The host's code for a detach that could not reach its volume daemon and changed nothing (vol_attach.go). */
-export const DETACH_DAEMON_UNAVAILABLE = 'volume_unavailable';
+const DETACH_DAEMON_UNAVAILABLE = 'volume_unavailable';
 
 /**
  * The rows a detach's done completion ends (with the fence that the row still
@@ -1331,7 +1379,7 @@ export const DETACH_DAEMON_UNAVAILABLE = 'volume_unavailable';
 const DETACH_ENDS_FROM: readonly MountState[] = ['unmounting', 'parked', 'unflushed', 'lost'];
 /** How long a detach the daemon could not take waits before it is sent again. Overridable for tests only. */
 const detachResendDelayMs = () => Number(process.env.PT_DETACH_RESEND_DELAY_MS) || 5_000;
-export const AGENT_RESTARTED = 'host agent restarted while this was running';
+const AGENT_RESTARTED = 'host agent restarted while this was running';
 
 /**
  * A volume command this host still has in_progress that its agent no longer
@@ -1671,12 +1719,17 @@ export async function onVolCommandComplete(cmd: Cmd | undefined, body: Completio
           await recordSubimage(p.volumeId, p.commit.commitId, p.subPath ?? '', r);
           // A drive mount of the folder that synced to an earlier image, or
           // was told its head is still being derived, catches up now.
-          if (p.subPath) await scheduleFolderSync(p.volumeId, p.subPath);
+          if (p.subPath) {
+            await scheduleFolderSync(p.volumeId, p.subPath);
+            // A mount held for this folder's image need not wait out its backoff.
+            await db.update(volumeMounts).set({ retryAt: new Date() })
+              .where(and(eq(volumeMounts.volumeId, p.volumeId), eq(volumeMounts.subPath, p.subPath), eq(volumeMounts.state, 'pending'), isNotNull(volumeMounts.retryAt), isNull(volumeMounts.unmountedAt)));
+          }
         } else if (p.volumeId) {
           notifyVol(`vol-sub:${p.volumeId}`);
           // Failed: asked for again once, so a mount told it was being
           // derived is not left to the minute reconcile.
-          if (body.status === 'failed' && p.subPath && r.code !== 'sub_path_too_large') {
+          if (body.status === 'failed' && p.subPath) {
             await retryFolderDerivation(p.volumeId, p.subPath);
           }
         }

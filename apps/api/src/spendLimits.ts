@@ -188,7 +188,7 @@ function idArrayLiteral(ids: string[]): string | null {
   return clean.length ? '{' + clean.join(',') + '}' : null;
 }
 
-export interface UsageLimits {
+interface UsageLimits {
   usageLimitMicros: number | null;
   usageAlertMicros: number | null;
   periodSpendMicros: number;
@@ -334,7 +334,7 @@ async function orgPeriodSpendParts(
  * org the guard takes minutes (it is read in the background either way). Prod
  * 2026-10-28 at 1.5 s (org then member, one after the other): 3.2 s a call.
  */
-export const LIMITS_LOCAL_BUDGET_MS = 400;
+const LIMITS_LOCAL_BUDGET_MS = 400;
 
 /**
  * THE SAME FIGURE AS orgPeriodSpendMicros, FAST: what the request path and the
@@ -344,7 +344,7 @@ export const LIMITS_LOCAL_BUDGET_MS = 400;
  * global + pending, and never above the true spend. Under 'events' it is
  * orgPeriodSpendMicros exactly.
  */
-export async function orgPeriodSpendFast(
+async function orgPeriodSpendFast(
   orgId: string, periodStartMs: number, opts: { budgetMs?: number; ex?: Executor } = {},
 ): Promise<number> {
   const ex = opts.ex ?? db;

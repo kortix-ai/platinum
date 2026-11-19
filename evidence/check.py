@@ -30,6 +30,10 @@ DYNAMIC_FROM_PR = 2685
 # in not_measured, and at least one metric measured both before AND after. The release gate's
 # Features check then fails a release whose feature's dynamic test did not pass on the lane.
 STRICT_FROM_PR = 3058
+# The PR this run checks for merge (--pr): it merges now, so it gets the rule of now whatever its
+# number. #3047 was opened before #3058 and merged after it with a waiver, 2026-11-08: the number
+# alone let a feature merging that day ship with no dynamic test.
+MERGING_PR = None
 # A registered check: @check(id, category, kind="correctness", cost=...) in a verify/giga/checks_*.py module
 # (giga.py imports every one; the gate runs the correctness checks of every cost on the lane).
 GIGA_FILE = re.compile(r"verify/giga/checks_[\w-]+\.py")
@@ -275,12 +279,13 @@ def check_doc(doc, name="evidence", *, git=False):
                 continue
             _text(r, f"not_measured[{i}].what", g["what"], 5, 200)
             _text(r, f"not_measured[{i}].why", g["why"], 10, 300, prose=True)
-    if isinstance(pr, int) and not isinstance(pr, bool) and pr >= DYNAMIC_FROM_PR:
+    merging = isinstance(pr, int) and not isinstance(pr, bool) and pr == MERGING_PR
+    if isinstance(pr, int) and not isinstance(pr, bool) and (pr >= DYNAMIC_FROM_PR or merging):
         tests = doc.get("tests") if isinstance(doc.get("tests"), list) else []
         dynamic = [t for t in tests if isinstance(t, dict) and t.get("kind") == "giga" and GIGA_FILE.search(str(t.get("id", "")))]
         waived = isinstance(gaps, list) and any(
             isinstance(g, dict) and str(g.get("what", "")).strip().lower().startswith("dynamic test") for g in gaps)
-        strict = pr >= STRICT_FROM_PR
+        strict = pr >= STRICT_FROM_PR or merging
         if not dynamic and (strict or not waived):
             r.err("tests", "a feature needs a dynamic test: a tests[] entry with kind \"giga\" whose id names its check "
                            "(@check(id, category, kind=\"correctness\", cost=...)) as verify/giga/checks_<area>.py::<check id> "
@@ -315,8 +320,16 @@ def main(argv=None):
     ap.add_argument("--git", action="store_true", help="also prove the commits are in this repository's HEAD history")
     ap.add_argument("--repo", help="the checkout the --git checks read (default: this file's own repository)")
     a = ap.parse_args(argv)
-    global REPO
+    global REPO, MERGING_PR
     REPO = a.repo or REPO
+    MERGING_PR = a.pr
+    try:
+        return _run(a)
+    finally:
+        MERGING_PR = None
+
+
+def _run(a):
     files = a.files or sorted(glob.glob(os.path.join(HERE, "[0-9]*-*.json")))
     if a.pr is not None:
         mine = [f for f in files if os.path.basename(f).startswith(f"{a.pr}-")]

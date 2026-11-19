@@ -7,14 +7,26 @@ import { db } from './db/client';
 import { sandboxes } from './db/schema';
 import { startEnvRefMinBytes } from './hostCommandEnv';
 import { creditGateBlockReason, type GateBlockReason } from './billingGate';
+import { bootImageMountOpening } from './vol/bootImageOpening';
 
 // Keep large envs out of this read just as the route's original prepared
 // START query did: the host can resolve those by reference at delivery.
 // A big env used to ride this path twice even though nothing used its bytes:
 // on the control plane's DB link, 168 KB took 71–133 ms against 30 ms for 1 KB.
+export type HeldStartOpening = { mounts: Array<Record<string, unknown>>; placement: Array<{ id: string; fp: string | null; format: number | null }> };
 const { envVars: _env, ...columns } = getTableColumns(sandboxes);
 export const START_SANDBOX_COLUMNS = {
   ...columns,
+  // Only carry mount identities. Resolve heads/derive images after the route's
+  // startability gate, never in authentication. A stopping row is re-read.
+  bootImageMounts: bootImageMountOpening(sandboxes.id),
+  // Read-only speculation only. Publication locks and compares this complete
+  // layout after its durable claim; this opening cannot authorize a boot.
+  heldStartOpening: sql<HeldStartOpening>`jsonb_build_object(
+    'mounts', (SELECT coalesce(jsonb_agg(to_jsonb(m) ORDER BY m.created_at, m.mount_path, m.id), '[]'::jsonb)
+      FROM volume_mounts m WHERE m.sandbox_id = ${sql.raw('"sandboxes"."id"')} AND m.unmounted_at IS NULL),
+    'placement', (SELECT coalesce(jsonb_agg(jsonb_build_object('id', v.id, 'fp', v.storage_config_fingerprint, 'format', v.vol_format) ORDER BY v.id), '[]'::jsonb)
+      FROM volumes v WHERE v.id IN (SELECT m.volume_id FROM volume_mounts m WHERE m.sandbox_id = ${sql.raw('"sandboxes"."id"')} AND m.unmounted_at IS NULL)))`,
   envVars: sql<Record<string, string> | null>`CASE WHEN pg_column_size(${sandboxes.envVars}) < ${sql.placeholder('envRefMin')} THEN ${sandboxes.envVars} END`.mapWith(sandboxes.envVars),
   envByRef: sql<boolean>`COALESCE(pg_column_size(${sandboxes.envVars}) >= ${sql.placeholder('envRefMin')}, false)`,
 };
@@ -29,6 +41,8 @@ export async function readSandboxStartOpening(orgId: string, id: string, crossOr
   if (!canPrepare()) {
     // Unit-test doubles do not implement prepared queries or placeholder binding.
     const [row] = await db.select({ ...columns,
+      bootImageMounts: bootImageMountOpening(sandboxes.id),
+      heldStartOpening: START_SANDBOX_COLUMNS.heldStartOpening,
       envVars: sql<Record<string, string> | null>`CASE WHEN pg_column_size(${sandboxes.envVars}) < ${envRefMin} THEN ${sandboxes.envVars} END`.mapWith(sandboxes.envVars),
       envByRef: sql<boolean>`COALESCE(pg_column_size(${sandboxes.envVars}) >= ${envRefMin}, false)`,
     }).from(sandboxes).where(crossOrg ? eq(sandboxes.id, id)

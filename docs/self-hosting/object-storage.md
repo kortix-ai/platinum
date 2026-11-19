@@ -11,7 +11,7 @@ Object storage lets every sandbox host share templates and keep sandbox data off
 | Feature | Without object storage |
 |---|---|
 | More than one sandbox host | A template exists only on the host that built it, so its sandboxes all land there. |
-| Volumes | Unavailable. They are also off by default: see [Turn on volumes](#turn-on-volumes). |
+| Volumes | Unavailable: every volume route answers `503 unavailable`. With it, volumes are on. |
 | Snapshot and template offload | Stays on the host's local disk. |
 | Backups and cross-host restore | Unavailable. |
 
@@ -44,6 +44,21 @@ PT_S3_PREFIX=                 # optional key prefix
 
 `PT_S3_ENDPOINT` takes `host[:port]`, which means HTTPS, or a full `http(s)://host[:port]` URL. Apply it with `docker compose up -d`. The endpoint must be reachable from the control plane and from every host.
 
+## Let clients upload build contexts
+
+Dockerfile builds upload the build context from the client straight to the bucket, through a presigned URL from `POST /v1/templates/from-build/presign`. By default that URL is signed for `PT_S3_ENDPOINT`. With the bundled store that is a private address, so a client on another network cannot use it.
+
+Set `PT_S3_PUBLIC_ENDPOINT` to an address clients can reach. Upload URLs are then signed for it, while the control plane and hosts keep using `PT_S3_ENDPOINT`. It takes the same forms as `PT_S3_ENDPOINT`. Unset, nothing changes.
+
+To serve the bundled store on a public name through Caddy, point a DNS name such as `s3.example.com` at this box and set it in `.env`:
+
+```bash
+PT_S3_PUBLIC_DOMAIN=s3.example.com
+PT_S3_PUBLIC_ENDPOINT=https://s3.example.com
+```
+
+Uncomment the public endpoint block at the end of `infra/compose/Caddyfile`, then run `docker compose --profile s3 up -d --force-recreate server caddy`.
+
 ## Give each host the same values
 
 The installer copies the `PT_S3_*` values into each host's `/etc/platinum/host.env` when it runs. A host enrolled before you set up storage needs them added by hand:
@@ -67,22 +82,11 @@ sudo journalctl -u platinum-host-agent -b | grep 'host-agent\] s3:'
 | `s3: DEGRADED … CANNOT READ: <error>` | Keys are set, but the store refused them or is unreachable |
 | `s3: disabled` | `PT_S3_ENDPOINT`, `PT_S3_BUCKET` or `PT_S3_ACCESS_KEY` is missing from `host.env` |
 
-## Turn on volumes
+## Volumes
 
-Volumes are off by default. With object storage working, turn them on with the admin token:
-
-```bash
-for k in flags.volumes_enabled flags.vol_v1_enabled; do
-  curl -s -X PUT "https://api.example.com/internal/admin/config/$k" \
-    -H "Authorization: Bearer $ADMIN_TOKEN" -H 'content-type: application/json' -d '{"value":true}'
-done
-```
-
-The change is live with no restart. See [Volumes](../volumes.md) for using them.
+Volumes are on whenever the control plane has object storage. No setting turns them on. Without `PT_S3_*` on the control plane, every volume route answers `503 unavailable` and the dashboard hides the Volumes tab. See [Volumes](../volumes.md) for using them.
 
 ## Keep the bucket safe
-
-> **Warning:** Never add lifecycle or expiry rules to the bucket. Storage chunks are shared across templates and snapshots, so an expiry rule deletes data that live sandboxes still need.
 
 - The control plane removes unreferenced chunks itself, nightly (`PT_CAS_GC_IN_PROCESS=1`).
 - Never change `PT_S3_BUCKET` or `PT_S3_PREFIX` on a running install. Keep them identical on the control plane and every host.

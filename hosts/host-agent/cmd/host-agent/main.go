@@ -88,8 +88,7 @@ var (
 	// The control plane recorded alongside the persisted key, and whether it
 	// disagrees with CONTROL_PLANE_URL. Set once at boot; see
 	// hostKeyControlPlaneFile.
-	hostKeyMintedBy            string
-	hostKeyControlPlaneChanged bool
+	hostKeyMintedBy string
 	// host→CP credential OVERRIDE. When PT_HOST_KEY is set it pins the outbound
 	// bearer (operator escape hatch). When EMPTY (the default) the bearer tracks
 	// adminToken via bearerToken() — and adminToken becomes the per-host pt_live_…
@@ -733,6 +732,15 @@ func acquireSingletonLock() {
 	log.Printf("[host-agent] singleton lock acquired (%s)", path)
 }
 
+// quietCmdReceipt are the ops whose "[host-agent] cmd … op=" receipt line is
+// not logged. A volume.gateway.merge is background work the gateway runs ~35
+// times a minute on a busy host, and its own [perf] volgw line already says what
+// it did: its receipt line was a quarter of a prod host's journal (2026-11-15,
+// .121: 1,059 of 4,478 lines in 30 min). Every other op keeps it, because the
+// latency attribution reads it (apps/api/src/hostPollTiming.ts, alert-cron's
+// stop hint).
+var quietCmdReceipt = map[string]bool{"volume.gateway.merge": true}
+
 func main() {
 	// The volume daemon is this binary run as a child of the agent; see
 	// vol_daemon.go. It must not take the agent's singleton lock.
@@ -900,13 +908,13 @@ func main() {
 				EncodedChunkCache: regionalCacheClient,
 			})
 			// Throttle the warmer when the host is genuinely busy serving
-			// real spawns. The heartbeat already polls readCPUUsedPct(); use
+			// real spawns. The heartbeat already polls readCPUUsedAndStealPct(); use
 			// the most recent sample. Above 70% real-CPU we pause warming
 			// — the warmer's 5 s outer tick will re-check.
 			// Throttle callback reads the atomic snapshot the heartbeat
-			// publishes — NOT readCPUUsedPct() — because the warmer fires
+			// publishes — NOT readCPUUsedAndStealPct() — because the warmer fires
 			// many times per second during a fetch loop, and every call to
-			// readCPUUsedPct mutates the prev-counters shared with the
+			// readCPUUsedAndStealPct mutates the prev-counters shared with the
 			// heartbeat. Pre-fix that caused cpu_used_pct to oscillate
 			// 99→5→99 in the dashboard. Now the heartbeat owns the sample
 			// and broadcasts; the warmer just reads. 70% threshold unchanged.
@@ -989,7 +997,6 @@ func main() {
 		persistedHostKeyAtBoot = true
 		hostKeyMintedBy = loadHostKeyControlPlane()
 		if hostKeyBelongsToAnotherControlPlane(hostKeyMintedBy, cpURL) {
-			hostKeyControlPlaneChanged = true
 			// LOUD, once, at boot — before the first 403 that would otherwise be
 			// the only symptom. A silent brick is the defect; a re-home that is
 			// simply not authorized must still say what it tried and what to do.
@@ -1272,6 +1279,7 @@ func main() {
 	// Before the first new build: keep podman's image store and layer staging
 	// on the data volume, not the OS root. See podman_storage.go.
 	ensurePodmanStorage()
+	ensureRootlessBuildDirs()
 	go func() {
 		defer guard("reapOrphanedBuilds")
 		t := time.NewTicker(5 * time.Minute)
@@ -2464,6 +2472,9 @@ func reapStaleVM(sandboxID string) {
 			releaseIP((hi << 8) | lo)
 		}
 	}
+	// A cell's storage identity is bound to that address: it dies with it, as in
+	// teardownVM (2026-11-18 review).
+	releaseCellS3Identity(sandboxID)
 	// Release any GPUs the reaped VM was holding back to the pool. Without this,
 	// VFIO group stayed busy in /dev/vfio/<n> (open fd on the dead CH process)
 	// AND gpuInUse still pointed at the sandbox — so the next spawn requesting
@@ -2804,7 +2815,9 @@ func handle(ctx context.Context, c hostCommand) {
 	if c.SandboxID != nil {
 		sbxLabel = *c.SandboxID
 	}
-	log.Printf("[host-agent] cmd %s op=%s sbx=%s", c.ID, c.Op, sbxLabel)
+	if !quietCmdReceipt[c.Op] { // quietCmdReceipt says why
+		log.Printf("[host-agent] cmd %s op=%s sbx=%s", c.ID, c.Op, sbxLabel)
+	}
 	// A row the control plane addressed to ANOTHER host never runs here, and
 	// is not completed from here either (its completion is that host's to
 	// post). The claim only ever returns this host's rows (hostCommandClaim.ts:
@@ -2982,7 +2995,7 @@ func handle(ctx context.Context, c hostCommand) {
 		// exactly the rollout window where it would matter.
 		env := p.EnvVars
 		if cellRuntimeManagesStorage(p.Runtime) {
-			managed, err := prepareCellStorageFor(p.SandboxID, p.OrgID, p.Worker)
+			managed, err := prepareCellStorage(p.SandboxID, p.OrgID, p.Worker)
 			if err != nil {
 				errMsg = fmt.Sprintf("sandbox.create: cell storage unavailable: %v", err)
 				volAbandonBootPrepare(p.SandboxID)
@@ -4086,6 +4099,13 @@ func handle(ctx context.Context, c hostCommand) {
 		// This used to ALSO captureErr 'backup-fsck-rejected' here — two error
 		// events per refusal, and on 2026-08-21 the pair fired every reconciler
 		// cycle for one unfreezable guest until Better Stack called it a spike.
+		if errors.Is(ferr, errFsckTimedOut) {
+			// The check did not finish, so it is neither a refusal nor damage
+			// to repair at the next cold boot: this backup fails, the next
+			// one tries again.
+			errMsg = fmt.Sprintf("backup rootfs integrity check: %v", ferr)
+			break
+		}
 		if ferr != nil {
 			// Name the capture's consistency in the refusal, because it decides
 			// who needs to hear about it. An UNFROZEN capture (old guest agent,
@@ -4624,8 +4644,12 @@ func handle(ctx context.Context, c hostCommand) {
 			SnapshotID string `json:"snapshotId"`
 		}
 		_ = json.Unmarshal(c.Payload, &p)
-		if p.SandboxID == "" || p.SnapshotID == "" || strings.ContainsAny(p.SandboxID+p.SnapshotID, "/\\") {
-			errMsg = "invalid sandboxId/snapshotId"
+		// validateIdentifier, not a slash check: ".." passed that one and would
+		// have removed dataRoot itself (snapshots/../..).
+		if err := validateIdentifier("sandboxId", p.SandboxID); err != nil {
+			errMsg = "invalid sandboxId/snapshotId: " + err.Error()
+		} else if err := validateIdentifier("snapshotId", p.SnapshotID); err != nil {
+			errMsg = "invalid sandboxId/snapshotId: " + err.Error()
 		} else {
 			snapPath := filepath.Join(dataRoot, "snapshots", p.SandboxID, p.SnapshotID)
 			_ = os.RemoveAll(snapPath)
@@ -4842,7 +4866,7 @@ func handle(ctx context.Context, c hostCommand) {
 		// own env away on every resume.
 		startEnv := p.EnvVars
 		if cellRuntimeManagesStorage(p.Runtime) {
-			if managed, err := prepareCellStorageFor(p.SandboxID, p.OrgID, p.Worker); err != nil {
+			if managed, err := prepareCellStorage(p.SandboxID, p.OrgID, p.Worker); err != nil {
 				errMsg = fmt.Sprintf("sandbox.start: cell storage unavailable: %v", err)
 				break
 			} else {
@@ -5831,6 +5855,12 @@ func startVMAt(sandboxID string, cpu, ramMb, gpus, diskGb int, kernelPath, rootf
 		// buys no throughput at all here.
 		// A copy of this template already grown to this disk size, if the host
 		// has one (template_pregrow.go); the grow below then has nothing to do.
+		// A jail a stopped sandbox left keeps its old overlay, owned by the
+		// per-VM CH user: clone into a new file, or the capability-less grow
+		// below cannot open it (overlay_replace.go).
+		if err := clearStaleOverlay(overlayPath); err != nil {
+			return "", fmt.Errorf("clone rootfs: %w", err)
+		}
 		cloneSrc, releaseSrc := pregrownSource(rootfsPath, diskGb)
 		if cloneSrc != rootfsPath {
 			reflinkMode = "pregrown"
@@ -6503,6 +6533,14 @@ func releaseDeadVM(sandboxID, who string, epoch uint64) {
 			delete(vmGpuAssignments, sandboxID)
 		}
 		vmGpuAssignmentsMu.Unlock()
+	}
+	// The address just went back to the pool, so a cell's storage identity
+	// (bound to it) goes too, as teardownVM's does: the next guest given the
+	// address must not inherit it. Not during a cold-boot retry, which re-binds
+	// the same identity to its next address; a later start or recreate mints it
+	// again (prepareCellStorage). 2026-11-18 review.
+	if !retrying {
+		releaseCellS3Identity(sandboxID)
 	}
 
 	// If a cold-boot retry is mid-flight for this sandbox, DON'T publish
@@ -7590,11 +7628,6 @@ func envOr(k, def string) string {
 	return def
 }
 
-func openLog(dir, name string) *os.File {
-	f, _ := os.OpenFile(filepath.Join(dir, name), os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0644)
-	return f
-}
-
 // Open one log file and return a single *os.File the caller can use for BOTH
 // stdout and stderr. The caller owns the parent descriptor: after cmd.Start
 // has duplicated it into the child, the parent copy should be closed
@@ -8139,7 +8172,7 @@ func publishSandboxFailed(sandboxID, errMsg string) {
 	_ = postJSON(fmt.Sprintf("/internal/hosts/%s/commands/complete", hostID), body, nil)
 }
 
-// readCPUUsedPct returns the host's (user+system+irq+softirq+steal, guests
+// readCPUUsedAndStealPct returns the host's (user+system+irq+softirq+steal, guests
 // counted once, niced background work and iowait counted as free; see
 // parseCPUStatLine) CPU% over the interval since the previous call, plus load1. Used by the
 // heartbeat so the CP can alert on actual saturation rather than just
@@ -8170,7 +8203,7 @@ func primeCPUStat() {
 // Why one owner: the function computes a per-call delta on /proc/stat
 // cumulative counters. Multiple callers racing on the same prev state
 // produced random sub-second windows ("CPU 99% on host A, then 5% next
-// reading"), because each readCPUUsedPct call clobbers prev so the next
+// reading"), because each readCPUUsedAndStealPct call clobbers prev so the next
 // caller's delta covers an unpredictable interval. Symptom: dashboard
 // shows cpu_real bouncing between high and low values on the same host
 // even when load is steady. Industry-standard fix: one canonical sampler
@@ -8202,14 +8235,6 @@ func readCPUUsedAndStealPct() (used float64, steal float64, loadAvg float64, ok 
 		fmt.Sscanf(string(b), "%f", &loadAvg)
 	}
 	return used, steal, loadAvg, true
-}
-
-// readCPUUsedPct preserves the old single-return shape for legacy callers.
-// Same single-owner constraint applies — DON'T call from goroutines other
-// than heartbeatLoop. For throttle-style polling use latestCPUUsedPct().
-func readCPUUsedPct() (pct float64, loadAvg float64, ok bool) {
-	pct, _, loadAvg, ok = readCPUUsedAndStealPct()
-	return
 }
 
 // readIOPressure returns /proc/pressure/io's "some avg10" — the share of the

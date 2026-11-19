@@ -34,7 +34,7 @@ import { mergeRegionalCapacity, pickRegionalCapacity } from '../adminRegionCapac
 import { loadCapacityPlans } from '../capacitySampler';
 import { allocationHeadroom, rejectionSummary } from '../adminCapacity';
 import { hostHealthGate, ramAllocRatioFor, ramAllocRatioSql, cpuAllocRatio } from '../scheduler';
-import { cellRuntimeEnabled, effectiveConfig, setConfig, resetConfig, patchOrgOverride, volLimitsDetail, orgGrantedRegions, cfgBool, cfgNumber, cfgJson, cfgString, meteringSource, K, REGISTRY, isOperatorKey, isBillingPolicyKey, setBillingMode } from '../config';
+import { cellRuntimeEnabled, effectiveConfig, isSecretKey, redactConfigValue, setConfig, resetConfig, patchOrgOverride, volLimitsDetail, orgGrantedRegions, cfgBool, cfgNumber, cfgJson, cfgString, meteringSource, K, REGISTRY, isOperatorKey, isBillingPolicyKey, setBillingMode } from '../config';
 import { meteringSourceStatus } from '../openmeter/meteringSource';
 import { WIRED_METERS } from '../openmeter/contract';
 import { usageExportDiagnostics } from '../openmeter/runtime';
@@ -44,6 +44,7 @@ import { applyCreditAdjustment, getAccount, getLedger, grantLegacyTrialCredits }
 import { billingEnforcedFor } from '../billingGate';
 import { usageWindow, usageSeries, usageMicros } from '../usageSource';
 import { inferencePnl } from './adminInference';
+import { rollupCoverage } from '../adminRollups';
 import { reconcileWallets, reconcileAccruals, reconcilePayments, cashLedgerRows,
          fetchProviderCashTxns, reconcileSegments, COMPARED_KINDS } from '../billingReconcile';
 import { invalidateOrgSuspension } from '../orgSuspension';
@@ -58,6 +59,9 @@ import { ARCHIVE_MEM_RESTORE_MAX_AGE_DAYS, dropArchivedMemory, restoreDroppedArc
 import { REAPERS as LEAK_REAPERS, MODE_KEY as LEAK_MODE_KEY, reapMode, type LeakReaper } from '../storageLeakReap';
 import { proveBackupObject } from '../s3';
 import { GENERAL_POOL, POOL_NAME_MSG, POOL_NAME_RE } from '../hostPools';
+import { adminUserAgentsRoute } from './adminUserAgents';
+import { adminGrowthRoute } from './adminGrowth';
+import { sandboxEventRows } from '../sandboxTimeline';
 
 // Billing is three operator knobs (billing.mode, flags.tier_auto_upgrade,
 // billing.trial_credit_usd) plus the egress, template build and snapshot
@@ -93,9 +97,90 @@ const TOP_ORGS_TTL_MS = 5 * 60_000;
 const CAPACITY_PLAN_TTL_MS = 60_000;
 const CAPACITY_PLAN_STALE_MS = 15 * 60_000;
 const TOP_ORGS_STALE_MS = 60 * 60_000;
+
+/**
+ * Keep this process's top-orgs answer warm. Its cold read is ~5 s on prod
+ * (2026-11-09: the archived count walks ~69k index entries, each a heap visit
+ * on a hot table), so the first viewer after a deploy or an idle hour waited for
+ * it. Once 90 s after start, then every 50 minutes: inside the stale window, so
+ * every viewer gets an answer at once while cachedAnalytics refreshes behind it.
+ * Same key and read as the route below, so they share one cache entry.
+ */
+export function startAdminWarmers(): void {
+  const warm = () => {
+    void cachedAnalytics('admin:top-orgs', TOP_ORGS_TTL_MS, () => adminReadDb().execute(topOrgsQuery()), { staleMs: TOP_ORGS_STALE_MS })
+      .catch((e: any) => console.warn(`[admin] top-orgs warm failed: ${e?.message ?? e}`));
+  };
+  setTimeout(warm, 90_000).unref?.();
+  setInterval(warm, 50 * 60_000).unref?.();
+}
 /** profitability.json: fresh for a minute, served stale up to 15 min while it refreshes. */
 const PROFITABILITY_TTL_MS = 60_000;
 const PROFITABILITY_STALE_MS = 15 * 60_000;
+/** topology.json's per-template usage counts: fresh for 30 s, served stale up to 30 min while it refreshes. */
+const TOPOLOGY_TEMPLATES_TTL_MS = 30_000;
+const TOPOLOGY_TEMPLATES_STALE_MS = 30 * 60_000;
+
+/**
+ * The templates tab's rows (topology.json): every ready or building template
+ * with how many live sandboxes use it, how many ever did, and when the last
+ * one was created. `total_sbx` counts soft-deleted sandboxes too ("0.8.44 had
+ * 5618 sandboxes ever but 0 today" is the deprecation signal).
+ *
+ * `live_sbx` is ONE grouped read over the live set, not a subquery per
+ * template. Prod 2026-11-09 (1,413 templates, 289,745 sandboxes): as a
+ * correlated subquery it was a BitmapAnd per template, 82k of the query's
+ * 106k buffer touches, and cold it took 14.5-17.9 s; this form touches 24k
+ * buffers (5.1 s cold, 355 ms warm). The two per-template subqueries left
+ * are index-only (sbx_template_id_idx, sandboxes_template_created_pool_idx).
+ * Prod read-only comparison of the two forms on the same snapshot: 0 rows
+ * differ.
+ */
+export function topologyTemplatesQuery() {
+  return sql`
+    WITH live AS (
+      SELECT template_id, count(*)::int AS live_sbx
+        FROM sandboxes
+       WHERE deleted_at IS NULL
+         AND state IN ('running','provisioning','stopped','paused')
+       GROUP BY template_id
+    )
+    SELECT t.id, t.org_id, t.name, t.version, t.region, t.state, t.host_id, t.image,
+           t.rootfs_path, t.manifest_s3_key, t.manifest_sha256,
+           t.chunk_size, t.total_size_bytes, t.chunk_count, t.created_at,
+           COALESCE(l.live_sbx, 0) AS live_sbx,
+           (SELECT count(*)::int FROM sandboxes s WHERE s.template_id = t.id) AS total_sbx,
+           (SELECT max(s.created_at) FROM sandboxes s WHERE s.template_id = t.id) AS last_used_at
+      FROM templates t
+      LEFT JOIN live l ON l.template_id = t.id
+     WHERE t.state IN ('ready','building')
+     ORDER BY (t.org_id IS NULL) DESC, t.name, t.created_at DESC`;
+}
+
+/**
+ * The host metadata the templates tab reads, and nothing else
+ * (admin-app.tsx: templatePresenceByHost and TopologyView). A presence entry
+ * counts only when it has a rootfs, so the others are dropped, and so is every
+ * other metadata key. Prod 2026-11-09: hosts.metadata was 804 kB of the 1.85 MB
+ * response (templatePresence 771 kB, 7 hosts × 245-1,286 entries, 788 with a
+ * rootfs). Field names are unchanged, so a panel bundle that is still open
+ * across this deploy reads the same answers from it.
+ */
+export function topologyHostMetadata(metadata: unknown): { templatePresence: Record<string, unknown> | null; warmedTemplates: unknown[] } {
+  const m = metadata && typeof metadata === 'object' ? metadata as Record<string, any> : {};
+  const tp = m.templatePresence && typeof m.templatePresence === 'object' ? m.templatePresence as Record<string, any> : null;
+  return {
+    templatePresence: tp ? {
+      templates: Array.isArray(tp.templates)
+        ? tp.templates.filter((e: any) => e && e.hasRootfs === true).map((e: any) => ({ name: e.name, hasRootfs: true }))
+        : [],
+      kernelPresent: tp.kernelPresent ?? null,
+      casChunksBytes: tp.casChunksBytes ?? null,
+      casChunksCount: tp.casChunksCount ?? null,
+    } : null,
+    warmedTemplates: Array.isArray(m.warmedTemplates) ? m.warmedTemplates : [],
+  };
+}
 
 // Upper bound on rows a pagination total is allowed to touch.
 //
@@ -222,7 +307,7 @@ const HOST_COMMAND_LIST_COLS_C = HOST_COMMAND_COLS.map((n) => `c.${n}`).join(', 
 //
 // Kept a plain string and wrapped in sql.raw() at the call sites for the same
 // reason as SANDBOX_LIST_COLS.
-export const TEMPLATE_SPEC_SUMMARY = 'pg_column_size(build_spec) AS build_spec_bytes';
+const TEMPLATE_SPEC_SUMMARY = 'pg_column_size(build_spec) AS build_spec_bytes';
 
 /**
  * One page of rows, plus an EXACT `has_more`.
@@ -266,8 +351,18 @@ export async function pageRows(rowsQuery: any, limit: number, offset: number): P
  * and its next button is driven by has_more, so an understated total cannot
  * strand it. The new bundle renders "50+" and suppresses the page count.
  */
-export async function boundedCount(countable: any | null, atLeast: number): Promise<{ total: number; exact: boolean }> {
+export async function boundedCount(countable: any | null, atLeast: number, opts: { table?: string } = {}): Promise<{ total: number; exact: boolean }> {
   if (!countable) return { total: atLeast, exact: false };
+  // A LIMITED COUNT IS NOT CHEAP ON A HOT TABLE. Counting 10,001 rows of
+  // host_commands took 11.7 s on prod (2026-11-09): an index-only scan, but the
+  // table is updated constantly, so every entry was a random heap fetch. When the
+  // planner's estimate for the table is far past the cap, the answer is "more
+  // than COUNT_CAP" without reading a row. 5× keeps a stale estimate from
+  // claiming that for a table that really holds fewer.
+  if (opts.table) {
+    const [e] = (await db.execute(sql`SELECT reltuples::float8 AS n FROM pg_class WHERE oid = to_regclass(${opts.table})`)) as any[];
+    if (Number(e?.n ?? -1) > COUNT_CAP * 5) return { total: COUNT_CAP, exact: false };
+  }
   const r = await db.execute(sql`SELECT count(*)::int AS count FROM (${countable} LIMIT ${COUNT_CAP + 1}) t`);
   const n = Number((r as any[])[0]?.count ?? 0);
   return n > COUNT_CAP ? { total: COUNT_CAP, exact: false } : { total: n, exact: true };
@@ -363,6 +458,9 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
 
   // ── JSON endpoints — what the React panel consumes ─────────────────────────
 
+  .route('/', adminUserAgentsRoute)
+  .route('/', adminGrowthRoute)
+
   .get('/hosts.json', async (c) => c.json(await db.select().from(hosts).orderBy(hosts.region, hosts.zone)))
 
   // POST /internal/admin/heap-snapshot — take one NOW, on this colour.
@@ -448,17 +546,28 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
        ${stateFilter ? sql`AND state = ${stateFilter}` : sql``}
        ${q ? sql`AND (lower(id) LIKE ${'%' + q + '%'} OR lower(coalesce(template_id, '')) LIKE ${'%' + q + '%'} OR lower(coalesce(internal_ip, '')) LIKE ${'%' + q + '%'} OR lower(coalesce(org_id, '')) LIKE ${'%' + q + '%'})` : sql``}`;
     // `id` tiebreaks for the same reason as audit.json — see the note there.
-    const rows = await db.execute(sql`SELECT ${sql.raw(SANDBOX_LIST_COLS)} FROM sandboxes WHERE ${filters} ORDER BY created_at DESC, id DESC LIMIT ${limit} OFFSET ${offset}`);
-    const cnt  = await db.execute(sql`SELECT count(*)::int AS count FROM sandboxes WHERE ${filters}`);
-    const total = Number((cnt as any[])[0]?.count ?? 0);
-    return c.json({ rows: camelizeAll(rows as any[]), total, offset, limit, has_more: offset + (rows as any[]).length < total });
+    const { rows, hasMore } = await pageRows(
+      sql`SELECT ${sql.raw(SANDBOX_LIST_COLS)} FROM sandboxes WHERE ${filters} ORDER BY created_at DESC, id DESC`, limit, offset);
+    // The total is bounded like every other admin list (boundedCount). It was an
+    // exact count of every live sandbox: prod 2026-11-09, 70,701 rows, 838 ms
+    // warm and 2.4-7.5 s on a first load, against 41 ms for the page itself.
+    // Unfiltered, the live-set partial index's estimate answers "10,000+" without
+    // reading a row (its reltuples tracks deleted_at IS NULL, unlike the table's,
+    // which counts ~4x more with the deleted rows); a state filter counts up to
+    // the cap; a text search declines, as in templates.json and audit.json.
+    const { total, exact } = await boundedCount(
+      q ? null : sql`SELECT 1 FROM sandboxes WHERE ${filters}`,
+      offset + rows.length + (hasMore ? 1 : 0),
+      stateFilter ? {} : { table: 'sandboxes_org_live_count_idx' },
+    );
+    return c.json({ rows: camelizeAll(rows), total, total_exact: exact, offset, limit, has_more: hasMore });
   })
 
   .get('/templates.json', async (c) => {
     const limit  = Math.min(Math.max(parseInt(c.req.query('limit')  ?? '50'), 1), 500);
     const offset = Math.max(parseInt(c.req.query('offset') ?? '0'), 0);
     const q = (c.req.query('q') ?? '').trim().toLowerCase();
-    const filters = sql`true ${q ? sql`AND (lower(name) LIKE ${'%' + q + '%'} OR lower(coalesce(base_image,'')) LIKE ${'%' + q + '%'})` : sql``}`;
+    const filters = sql`true ${q ? sql`AND (lower(name) LIKE ${'%' + q + '%'} OR lower(coalesce(image,'')) LIKE ${'%' + q + '%'})` : sql``}`;
     // Excludes build_logs and build_spec (see TEMPLATE_SPEC_SUMMARY).
     const { rows, hasMore } = await pageRows(
       sql`SELECT id, org_id, name, version, region, kernel_path, rootfs_path,
@@ -497,6 +606,7 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const { total, exact } = await boundedCount(
       q ? null : sql`SELECT 1 FROM audit_events`,
       offset + rows.length + (hasMore ? 1 : 0),
+      { table: 'audit_events' },
     );
     return c.json({ rows: camelizeAll(rows), total, total_exact: exact, offset, limit, has_more: hasMore });
   })
@@ -567,6 +677,7 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const { total, exact } = await boundedCount(
       q || statusFilter ? null : sql`SELECT 1 FROM host_commands c`,
       offset + rows.length + (hasMore ? 1 : 0),
+      { table: 'host_commands' },
     );
     return c.json({ rows: camelizeAll(rows), total, total_exact: exact, offset, limit, has_more: hasMore });
   })
@@ -592,6 +703,9 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // several admins may hold that tab at once. Recomputing a GROUP BY over a
     // day of billing_events per poll, per tab, is work the product never asked
     // for — see analyticsCache.ts. Keyed on `hours`, its only input.
+    // From the hourly rollup (adminRollups.ts): whole hours, the current one
+    // included. The raw read took 9.7 s for 24 h on prod (2026-11-08).
+    const fromIso = new Date(Math.floor(Date.now() / 3600_000) * 3600_000 - (hours - 1) * 3600_000).toISOString();
     const r = await cachedAnalytics(`admin:billing.json:${hours}`, ANALYTICS_TTL_MS, () => adminReadDb().execute(sql`
       SELECT org_id,
              SUM(CASE WHEN event_type = 'sandbox.uptime' AND size_class = 'cpu'    THEN quantity ELSE 0 END)::bigint AS cpu_seconds,
@@ -599,9 +713,10 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
                       WHEN event_type = 'sandbox.uptime' AND size_class = 'ram_gib' THEN quantity * 1024
                       ELSE 0 END)::bigint AS ram_mb_seconds,
              SUM(CASE WHEN event_type = 'sandbox.requests' THEN quantity ELSE 0 END)::bigint AS requests,
-             SUM(${usageMicros()})::bigint AS micros_total
-      FROM ${usageWindow(Date.now() - hours * 3600_000)} usage_events
-      GROUP BY org_id ORDER BY micros_total DESC NULLS LAST
+             SUM(micros)::bigint AS micros_total
+        FROM admin_usage_hourly
+       WHERE bucket >= ${fromIso}::timestamptz
+       GROUP BY org_id ORDER BY micros_total DESC NULLS LAST
     `));
     return c.json(camelizeAll(r as any[]));
   })
@@ -1247,18 +1362,11 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
   // competitor reference × pricing.platinum_target_factor (default 0.67). ?hours
   // window (default 30d).
   .get('/profitability.json', async (c) => {
-    // WINDOW CAP. This handler runs FOUR separate aggregations over
-    // billing_events (external usage, internal usage, per-org internal, and the
-    // revenue series). The default was 720 h and the ceiling 2160 h — against a
-    // table holding ~30 days of rows, a 30-day window IS the whole table, so one
-    // page load scanned all of it four times. `event_type='sandbox.uptime'`
-    // does not help: 99% of rows are that type, so the predicate selects
-    // everything and no index can rescue the shape.
-    //
-    // 24 h by default, 7 days maximum. Anything longer is a finance question,
-    // and finance questions belong on a pre-aggregated rollup, not on the raw
-    // event table on a request path. (prod incident 2026-08-08)
-    const hours = Math.max(1, Math.min(24 * 7, parseInt(c.req.query('hours') ?? '24') || 24));
+    // Usage comes from the hourly rollup (adminRollups.ts). The raw reads it
+    // replaced ran five aggregations over the usage events: 55.6 s for 24 h,
+    // 7 and 30 days ended 503 (prod 2026-11-08, after the 2026-08-08 incident
+    // that first capped this window). The rollup makes 30 days as cheap as 24 h.
+    const hours = Math.max(1, Math.min(24 * 30, parseInt(c.req.query('hours') ?? '24') || 24));
     // The panel polls this and a reload starts it again, so without this every
     // load ran the whole aggregate, on request connections. Prod 2026-11-07 12:04-12:08:
     // one open panel, 7 overlapping loads of 53-128 s, 4 ended 503 at the statement
@@ -1316,36 +1424,6 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       const ramRatio = Number(cap.ram_total_mb ?? 0) > 0
         ? Number(cap.ram_sellable_mb) / Number(cap.ram_total_mb)
         : cfgNumber(K.RAM_ALLOC_RATIO);
-      const [dem] = (await read.execute(sql`
-        SELECT COALESCE(AVG(ram_mb::numeric / NULLIF(cpu, 0)), 0)::float AS mb_per_vcpu,
-               COUNT(*)::int AS n
-          FROM ${sandboxes}
-         WHERE created_at > NOW() - (${hours} || ' hours')::INTERVAL AND cpu > 0
-      `)) as any[];
-      const demandMbPerVcpu = Number(dem?.mb_per_vcpu ?? 0);
-      const capRamMb = Number(cap.ram_total_mb ?? 0);
-      // What one vCPU can actually be paired with, after the placement reserve.
-      const supplyMbPerVcpu = capCpu > 0 ? (capRamMb * ramRatio) / capCpu : 0;
-      // <1 ⇒ RAM binds and that fraction of CPU is sellable. ≥1 ⇒ CPU binds; RAM is
-      // the stranded side. Guarded so a fleet with no demand sample reports 1 (no
-      // claim) rather than dividing by zero and inventing a number.
-      const sellableCpuFrac = demandMbPerVcpu > 0 && supplyMbPerVcpu > 0
-        ? Math.min(1, supplyMbPerVcpu / demandMbPerVcpu) : 1;
-      const bindingResource = sellableCpuFrac < 0.995 ? 'ram' : 'cpu';
-      const capacityShape = {
-        demand_mb_per_vcpu: demandMbPerVcpu,
-        demand_sample_n: Number(dem?.n ?? 0),
-        supply_mb_per_vcpu_raw: capCpu > 0 ? capRamMb / capCpu : 0,
-        supply_mb_per_vcpu_sellable: supplyMbPerVcpu,
-        ram_alloc_ratio: ramRatio,
-        binding_resource: bindingResource,
-        sellable_cpu_frac: sellableCpuFrac,
-        stranded_cpu_pct: (1 - sellableCpuFrac) * 100,
-        stranded_vcpu: capCpu * (1 - sellableCpuFrac),
-        // The burn attributable to CPU we can never sell at this workload mix.
-        stranded_cost_usd_hr: burnUsdHr * (1 - sellableCpuFrac),
-        cost_per_sellable_vcpu_hr: sellableCpuFrac > 0 ? costPerVcpuHr / sellableCpuFrac : 0,
-      };
       // revenue/usage over the window. Units: cpu rows = vCPU-seconds, ram_gib =
       // GiB-seconds (legacy ram_mb ×10/1024), storage = GiB-seconds. Orgs flagged
       // internal (bauth_organization.metadata.internal) plus the warm pool are
@@ -1365,27 +1443,72 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       // be the only surface that could not see request revenue at all — requests
       // were metered, priced, charged and shown on the customer's dashboard, and
       // reported here as nothing.
+      // FROM THE HOURLY ROLLUP (adminRollups.ts), not the raw usage: whole hours,
+      // the current one included, so the window is `hours` buckets ending now.
+      // One read of at most hours × (orgs × classes) small rows replaces five
+      // scans of the raw events (prod 2026-11-08: 55.6 s for 24 h; 7 and 30
+      // days never answered).
       const toMs = Date.now();
-      const fromMs = toMs - hours * 3600_000;
-      const usageQ = (pred: any) => sql`
-        SELECT
-          COALESCE(SUM(CASE WHEN size_class='cpu'     THEN quantity END),0)::bigint AS cpu_s,
-          COALESCE(SUM(CASE WHEN size_class='ram_gib' THEN quantity
-                            WHEN size_class='ram_mb'  THEN quantity*10/1024 END),0)::bigint AS ram_gib_s,
-          COALESCE(SUM(CASE WHEN size_class='storage' AND event_type='sandbox.uptime' THEN quantity END),0)::bigint AS storage_gib_s,
-          COALESCE(SUM(CASE WHEN size_class='requests' THEN quantity END),0)::bigint AS requests,
-          -- Requests are priced per request, not per unit-second, so they cannot be
-          -- recomputed from a quantity and a current rate the way cpu/ram/storage
-          -- are. The µ$ the receipt froze is the only honest figure, and it is
-          -- summed here rather than modelled.
-          COALESCE(SUM(CASE WHEN size_class='requests' THEN quantity*unit_price_micros END),0)::bigint AS request_micros,
-          -- Egress, template builds and user snapshots: likewise summed at the
-          -- price each settlement stamped, never modelled.
-          COALESCE(SUM(CASE WHEN event_type IN (${meterEventTypes()}) THEN ${usageMicros()} END),0)::bigint AS meter_micros
-        FROM ${usageWindow(fromMs)} usage_events
-        WHERE event_type IN ('sandbox.uptime','sandbox.requests',${meterEventTypes()}) AND ${pred}`;
-      const [u]   = (await read.execute(usageQ(sql`NOT ${internalPred}`))) as any[];   // external → revenue
-      const [uin] = (await read.execute(usageQ(internalPred))) as any[];               // internal → spend
+      const fromMs = Math.floor(toMs / 3600_000) * 3600_000 - (hours - 1) * 3600_000;
+      const F = sql`bucket >= ${new Date(fromMs).toISOString()}::timestamptz`;
+      const usageRows = (await read.execute(sql`
+        SELECT org_id, event_type, size_class,
+               COALESCE(SUM(quantity), 0)::float8 AS q, COALESCE(SUM(micros), 0)::float8 AS m, COALESCE(SUM(qty_price), 0)::float8 AS qp
+          FROM admin_usage_hourly
+         WHERE ${F} AND event_type IN ('sandbox.uptime','sandbox.requests',${meterEventTypes()})
+         GROUP BY 1, 2, 3`)) as any[];
+      const internalIds = new Set<string>(['org_pool_warm_internal', ...internalRows.map((r: any) => String(r.id))]);
+      const METER = new Set(['sandbox.egress', 'sandbox.residential_proxy', 'template.build', 'sandbox.snapshot', 'inference.tokens']);
+      // The same sums the raw read made, per org: cpu/ram/storage unit-seconds,
+      // requests at their frozen price, meters at the price each settlement stamped.
+      const sumUse = (rs: any[]) => {
+        const o = { cpu_s: 0, ram_gib_s: 0, storage_gib_s: 0, requests: 0, request_micros: 0, meter_micros: 0 };
+        for (const r of rs) {
+          const q = Number(r.q) || 0;
+          if (r.size_class === 'cpu') o.cpu_s += q;
+          else if (r.size_class === 'ram_gib') o.ram_gib_s += q;
+          else if (r.size_class === 'ram_mb') o.ram_gib_s += (q * 10) / 1024;
+          else if (r.size_class === 'storage' && r.event_type === 'sandbox.uptime') o.storage_gib_s += q;
+          if (r.size_class === 'requests') { o.requests += q; o.request_micros += Number(r.qp) || 0; }
+          if (METER.has(r.event_type)) o.meter_micros += Number(r.m) || 0;
+        }
+        return o;
+      };
+      const u = sumUse(usageRows.filter((r) => !internalIds.has(r.org_id)));    // external → revenue
+      const uin = sumUse(usageRows.filter((r) => internalIds.has(r.org_id)));  // internal → spend
+      // DEMAND SHAPE from the compute that RAN in the window (the rollup rows above,
+      // every org): Σ RAM GiB-seconds × 1024 / Σ vCPU-seconds. Weighted by runtime,
+      // which is what hosts must supply: a sandbox that lived a minute no longer
+      // counts as much as one that ran all week. It replaced an AVG(ram_mb / cpu)
+      // over every sandbox CREATED in the window, a heap fetch per row: 3.2 s for
+      // 24 h and past the 30 s statement timeout for 7 days on prod (2026-11-09),
+      // so the 7-day page never answered.
+      const ran = sumUse(usageRows);
+      const demandMbPerVcpu = ran.cpu_s > 0 ? (ran.ram_gib_s * 1024) / ran.cpu_s : 0;
+      const capRamMb = Number(cap.ram_total_mb ?? 0);
+      // What one vCPU can actually be paired with, after the placement reserve.
+      const supplyMbPerVcpu = capCpu > 0 ? (capRamMb * ramRatio) / capCpu : 0;
+      // <1 ⇒ RAM binds and that fraction of CPU is sellable. ≥1 ⇒ CPU binds; RAM is
+      // the stranded side. Guarded so a fleet with no demand sample reports 1 (no
+      // claim) rather than dividing by zero and inventing a number.
+      const sellableCpuFrac = demandMbPerVcpu > 0 && supplyMbPerVcpu > 0
+        ? Math.min(1, supplyMbPerVcpu / demandMbPerVcpu) : 1;
+      const bindingResource = sellableCpuFrac < 0.995 ? 'ram' : 'cpu';
+      const capacityShape = {
+        demand_mb_per_vcpu: demandMbPerVcpu,
+        // vCPU-hours of compute the ratio is weighted by (0 = no sample, no claim).
+        demand_sample_n: Math.round(ran.cpu_s / 3600),
+        supply_mb_per_vcpu_raw: capCpu > 0 ? capRamMb / capCpu : 0,
+        supply_mb_per_vcpu_sellable: supplyMbPerVcpu,
+        ram_alloc_ratio: ramRatio,
+        binding_resource: bindingResource,
+        sellable_cpu_frac: sellableCpuFrac,
+        stranded_cpu_pct: (1 - sellableCpuFrac) * 100,
+        stranded_vcpu: capCpu * (1 - sellableCpuFrac),
+        // The burn attributable to CPU we can never sell at this workload mix.
+        stranded_cost_usd_hr: burnUsdHr * (1 - sellableCpuFrac),
+        cost_per_sellable_vcpu_hr: sellableCpuFrac > 0 ? costPerVcpuHr / sellableCpuFrac : 0,
+      };
       const useOf = (r: any) => ({
         cpu: Number(r.cpu_s), ram: Number(r.ram_gib_s), storage: Number(r.storage_gib_s),
         requests: Number(r.requests ?? 0),
@@ -1406,19 +1529,8 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       const revUsd = (p: { cpu: number; ram: number; storage: number }) => costOf(extUse, p);   // external only
       const internalSpendUsd = costOf(intUse, cur);
       // per-internal-org spend at current rates, for the finance panel breakdown.
-      const intByOrg = (await read.execute(sql`
-        SELECT org_id,
-               COALESCE(SUM(CASE WHEN size_class='cpu'     THEN quantity END),0)::bigint AS cpu_s,
-               COALESCE(SUM(CASE WHEN size_class='ram_gib' THEN quantity
-                                 WHEN size_class='ram_mb'  THEN quantity*10/1024 END),0)::bigint AS ram_gib_s,
-               COALESCE(SUM(CASE WHEN size_class='storage' AND event_type='sandbox.uptime' THEN quantity END),0)::bigint AS storage_gib_s,
-               COALESCE(SUM(CASE WHEN size_class='requests' THEN quantity END),0)::bigint AS requests,
-               COALESCE(SUM(CASE WHEN size_class='requests' THEN quantity*unit_price_micros END),0)::bigint AS request_micros,
-               COALESCE(SUM(CASE WHEN event_type IN (${meterEventTypes()}) THEN ${usageMicros()} END),0)::bigint AS meter_micros
-          FROM ${usageWindow(fromMs)} usage_events
-         WHERE event_type IN ('sandbox.uptime','sandbox.requests',${meterEventTypes()}) AND ${internalPred}
-         GROUP BY org_id
-      `)) as any[];
+      const intByOrg = [...internalIds].map((org_id) => ({ org_id, ...sumUse(usageRows.filter((r) => r.org_id === org_id)) }))
+        .filter((r) => r.cpu_s || r.ram_gib_s || r.storage_gib_s || r.requests || r.meter_micros);
       const intName = new Map<string, string | null>(internalRows.map((r: any) => [r.id, r.name]));
       intName.set('org_pool_warm_internal', 'warm pool');
       const internalOrgs = intByOrg
@@ -1439,10 +1551,9 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       // frozen on each event) + the live per-host cost list for the inline editor.
       const bucket = hours <= 48 ? 'hour' : 'day';
       const seriesRows = (await read.execute(sql`
-        SELECT date_trunc(${bucket}, ts) AS bucket,
-               SUM(${usageMicros()})/1e6 AS revenue_usd
-          FROM ${usageSeries(fromMs, toMs, bucket)} usage_events
-         WHERE event_type IN ('sandbox.uptime','sandbox.requests',${meterEventTypes()}) AND NOT ${internalPred}
+        SELECT date_trunc(${bucket}, bucket AT TIME ZONE 'UTC') AT TIME ZONE 'UTC' AS bucket, SUM(micros)/1e6 AS revenue_usd
+          FROM admin_usage_hourly
+         WHERE ${F} AND event_type IN ('sandbox.uptime','sandbox.requests',${meterEventTypes()}) AND NOT ${internalPred}
          GROUP BY 1 ORDER BY 1
       `)) as any[];
       const hostRows = (await read.execute(sql`
@@ -1451,9 +1562,13 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
                COALESCE(lifetime_cost_cents,0)::int AS lifetime_cost_cents
           FROM hosts WHERE state NOT IN ('lost','gone') ORDER BY price_per_hour_cents DESC NULLS LAST, id
       `)) as any[];
+      // The oldest hour the usage rollup holds: a window that starts earlier sums
+      // fewer hours than its label says, and the panel shows that.
+      const usageCov = await rollupCoverage(read, 'usage').catch(() => null);
       return {
         generated_at: new Date().toISOString(),
         window_hours: hours,
+        usage_covered_from: usageCov ? new Date(usageCov.from).toISOString() : null,
         pricing: {
           micros: { competitor: comp, current: cur, target },
           usd_per_hour: { competitor: perHr(comp), current: perHr(cur), target: perHr(target) },
@@ -1935,6 +2050,8 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
              -- request path uses, so the admin list can never show a tenant as
              -- frozen after the freeze has already lapsed.
              (sus.org_id IS NOT NULL) AS suspended,
+             -- Archived (soft-deleted): the panel hides these by default.
+             EXISTS (SELECT 1 FROM org_tombstones t WHERE t.org_id = o.id) AS archived,
              sus.reason AS suspension_reason,
              sus.expires_at AS suspension_expires_at,
              sus.cleanup_grace_hours AS suspension_cleanup_grace_hours
@@ -1942,10 +2059,15 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
    LEFT JOIN org_suspensions sus
           ON sus.org_id = o.id AND sus.expires_at > now()
    LEFT JOIN (
-              SELECT org_id,
-                     COUNT(*) FILTER (WHERE deleted_at IS NULL AND state NOT IN ('stopped','archived','failed-start','deleted')) AS active,
-                     COALESCE(SUM(CASE WHEN deleted_at IS NULL AND state NOT IN ('stopped','archived','failed-start','deleted') THEN gpus ELSE 0 END), 0) AS gpus_in_use
+              -- THE ALLOCATED SET, stated verbatim as the live-disk partial indexes'
+              -- predicate (and as capacitySampler.ts / orgPool.ts count it), so the
+              -- planner reads only the ~100 sandboxes holding a host. With the old
+              -- predicate (no 'archiving') it walked all 70k live rows of
+              -- sandboxes_live_state_idx with a heap fetch each: 3.7 s on prod,
+              -- 0.9 ms this way (2026-11-09). An archiving sandbox is not active.
+              SELECT org_id, COUNT(*) AS active, COALESCE(SUM(gpus), 0) AS gpus_in_use
                 FROM sandboxes
+               WHERE deleted_at IS NULL AND state NOT IN ('failed-start', 'archived', 'archiving', 'stopped', 'deleted')
                GROUP BY org_id
              ) s ON s.org_id = o.id
        WHERE o.id != 'org_pool_warm_internal'
@@ -2417,7 +2539,7 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
   // GET every key with its effective value, default, source (db|default), bounds.
   .get('/config.json', (c) => c.json({ config: effectiveConfig() }))
 
-  // POST /internal/admin/vol/gc/run  {org_id?, retention?, dry_run?, now_ms?, wait?}
+  // POST /internal/admin/vol/gc/run  {org_id?, retention?, dry_run?, now_ms?, wait?, retain_volume?}
   // Volumes v1 GC on demand: the retention pass (hourly on the region leader)
   // then the block sweep (daily) for one org, or every org under the sweep
   // lease. A big org's sweep takes minutes, so this answers 202 with a run id
@@ -2428,14 +2550,19 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
   // trash cycle); the sweep still keeps anything an active intent or the live
   // set holds, so it can only reclaim what is unreachable. One org at now_ms
   // records no progress, bill or reach (gc.ts sweepOrgHoldingLease).
+  // retain_volume runs that one volume's turn of the hourly pass and nothing
+  // else: read only if the pass would, answered at once as {retention:
+  // {volumes: 0|1, expired}}, no sweep and no lease.
   .post('/vol/gc/run', async (c) => {
     const body = z.object({
       org_id: z.string().min(1).max(128).optional(), retention: z.boolean().default(true),
       dry_run: z.boolean().default(false), now_ms: z.number().int().positive().optional(), wait: z.boolean().default(false),
+      retain_volume: z.string().min(1).max(128).optional(),
     }).safeParse(await c.req.json().catch(() => ({})));
     if (!body.success) return c.json({ error: body.error.issues.map((i) => `${i.path.join('.')}: ${i.message}`).join('; '), code: 'bad_request' }, 400);
-    const { org_id: orgId, retention, dry_run: dryRun, now_ms: nowMs, wait } = body.data;
+    const { org_id: orgId, retention, dry_run: dryRun, now_ms: nowMs, wait, retain_volume: retainOne } = body.data;
     const gc = await import('../vol/gc');
+    if (retainOne) return c.json({ retention: await gc.retainVolumeIfDue(retainOne, nowMs) });
     // One org: under the sweep lease, never beside the real run (gc.ts acquireOrgSweep).
     const run = await gc.startAdminGc({ org: orgId, retention, dryRun, now: nowMs });
     if (!run) return c.json({ error: 'block sweep running: try again when it ends', code: 'conflict' }, 409);
@@ -2457,6 +2584,16 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       }
     }
     return c.json({ run_id: run.id, state: 'running', status_url: `/internal/admin/vol/gc/run/${run.id}` }, 202);
+  })
+
+  // GET /internal/admin/vol/stored-budget-alerts/preview?org_id=&budget_gib=
+  // What the stored-bytes alert pass would decide for an org that has not been
+  // mailed yet (vol/storedBudgetAlerts.ts). Sends nothing and records nothing.
+  .get('/vol/stored-budget-alerts/preview', async (c) => {
+    const body = z.object({ org_id: z.string().min(1).max(128), budget_gib: z.coerce.number().positive().optional() }).safeParse(c.req.query());
+    if (!body.success) return c.json({ error: body.error.issues.map((i) => `${i.path.join('.')}: ${i.message}`).join('; '), code: 'bad_request' }, 400);
+    const out = await (await import('../vol/storedBudgetAlerts')).previewStoredAlert(body.data.org_id, body.data.budget_gib);
+    return out ? c.json(out) : c.json({ error: 'this org has no stored-bytes budget', code: 'not_found' }, 404);
   })
 
   // GET /internal/admin/vol/gc/run/:id: a gc/run's state, result and progress.
@@ -2846,16 +2983,31 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       // billing.mode moves several rows at once; the audit row records all of it.
       const change = key === K.BILLING_MODE ? await setBillingMode(body.value, by) : null;
       const { old, value } = change ?? await setConfig(key, body.value, by);
+      // Turning Browsers on is the only step: the pinned browser template is
+      // built with this admin's own authority if it is missing (a no-op when it
+      // is ready or already building). It runs in the background, ~1-2 min.
+      if (key === K.BROWSERS_ENABLED && value === true && auth) {
+        import('../browsers/service').then(({ buildTemplate }) => buildTemplate(auth))
+          .then((r) => { if (r.status >= 400) console.warn(`[browsers] template build on enable -> ${r.status}: ${JSON.stringify(r.body).slice(0, 200)}`); })
+          .catch((e) => console.warn(`[browsers] template build on enable: ${(e as Error).message}`));
+      }
+      // A secret's old and new values are never echoed or audited: only whether each is set.
+      const secret = isSecretKey(key);
+      const shownOld = redactConfigValue(key, old);
+      const shownNew = redactConfigValue(key, value);
       await auditRaw({
         orgId: null, apiKeyId: auth?.apiKeyId ?? null,
         action: 'config.set', resourceType: 'config', resourceId: key,
         actorUserId: auth?.userId ?? null, actorType: 'admin_token', status: 'ok',
         metadata: {
-          old, new: value, actor_role: auth?.role ?? 'unknown',
+          old: shownOld.value, new: shownNew.value,
+          ...(secret ? { secret: true, old_set: shownOld.set, new_set: shownNew.set } : {}),
+          actor_role: auth?.role ?? 'unknown',
           ...(change ? { write_mode: change.writeMode, projected: change.projected, topups_suspended: change.topupsSuspended } : {}),
         },
       }, { sync: true });
-      return c.json({ ok: true, key, old, value, ...(change ? { write_mode: change.writeMode, topups_suspended: change.topupsSuspended } : {}) });
+      return c.json({ ok: true, key, old: shownOld.value, value: shownNew.value,
+        ...(secret ? { secret: true, old_set: shownOld.set, set: shownNew.set } : {}), ...(change ? { write_mode: change.writeMode, topups_suspended: change.topupsSuspended } : {}) });
     } catch (e: any) {
       return c.json({ error: e?.message ?? 'invalid value' }, 400);
     }
@@ -2933,10 +3085,14 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
   //
   // No new persistence — pulls from existing rows. Presence comes from
   // hosts.metadata.templatePresence which the heartbeat handler stamps.
-  // Templates outer-joined with their presence-by-host so the matrix is
-  // "ready to render" with one map lookup per (host, template) cell.
+  //
+  // Every read runs on the admin read pool (adminReadDb.ts), never on the
+  // request pool. The per-template usage counts come from the analytics cache:
+  // prod 2026-11-09, the first open of the templates tab after a quiet minute
+  // took 14.5-17.9 s (5 of 5 cold reads), all of it in that aggregate.
   .get('/topology.json', async (c) => {
-    const hostRows = await db.execute(sql`
+    const read = adminReadDb();
+    const hostRows = await read.execute(sql`
       SELECT id, region, zone, public_ip, internal_ip, state,
              cpu_total, cpu_allocated, ram_total_mb, ram_allocated_mb,
              disk_total_gb, disk_allocated_gb, gpu_total, gpu_allocated,
@@ -2951,28 +3107,12 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
        ORDER BY region, zone, public_ip
     `);
 
-    // Templates with per-template usage stats so the dashboard can sort by
-    // "most-used" and surface "deletable orphans". live_sbx = active sandboxes
-    // (excludes archived/deleted/failed-start). total_sbx = lifetime including
-    // soft-deleted — useful for "kortix-computer 0.8.44 had 5618 sandboxes ever
-    // but 0 today" deprecation context.
-    const tplRows = await db.execute(sql`
-      SELECT t.id, t.org_id, t.name, t.version, t.region, t.state, t.host_id, t.image,
-             t.rootfs_path, t.manifest_s3_key, t.manifest_sha256,
-             t.chunk_size, t.total_size_bytes, t.chunk_count, t.created_at,
-             (SELECT count(*)::int FROM sandboxes s
-                WHERE s.template_id = t.id AND s.deleted_at IS NULL
-                  AND s.state IN ('running','provisioning','stopped','paused')) AS live_sbx,
-             (SELECT count(*)::int FROM sandboxes s WHERE s.template_id = t.id) AS total_sbx,
-             (SELECT max(s.created_at) FROM sandboxes s WHERE s.template_id = t.id) AS last_used_at
-        FROM templates t
-       WHERE t.state IN ('ready','building')
-       ORDER BY (t.org_id IS NULL) DESC, t.name, t.created_at DESC
-    `);
+    const tplRows = await cachedAnalytics('admin:topology:templates', TOPOLOGY_TEMPLATES_TTL_MS,
+      () => read.execute(topologyTemplatesQuery()), { staleMs: TOPOLOGY_TEMPLATES_STALE_MS });
 
     // Activity strip: last 25 interesting host_commands. Filtered to the
     // ops the dashboard surfaces — templates + sandbox lifecycle.
-    const actRows = await db.execute(sql`
+    const actRows = await read.execute(sql`
       SELECT id, host_id, sandbox_id, op, status, error_message,
              created_at, finished_at,
              COALESCE(result->>'templateId', payload->>'templateId') AS template_id
@@ -2985,7 +3125,7 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     `);
 
     return c.json({
-      hosts:     camelizeAll(hostRows as any[]),
+      hosts:     camelizeAll(hostRows as any[]).map((h) => ({ ...h, metadata: topologyHostMetadata(h.metadata) })),
       templates: camelizeAll(tplRows  as any[]),
       activity:  camelizeAll(actRows  as any[]),
       // S3 storage-layer summary: chunk count and bytes are aggregated from
@@ -3142,19 +3282,43 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     `);
     return c.json(rows);
   })
+  // POST /internal/admin/admin-emails/confirm {email, password}
+  // Marks a PT_ADMIN_EMAILS account verified and makes it platform admin, for
+  // an install with no email provider (no verification link can arrive). The
+  // account's password must match, so an account someone else registered
+  // under the listed address first is refused. See confirmAdminEmail.
+  .post('/admin-emails/confirm', async (c) => {
+    const auth = c.get('auth');
+    if (auth?.role !== 'admin') return c.json({ error: 'admin only' }, 403);
+    const Body = z.object({ email: z.string().email(), password: z.string().min(1).max(256) });
+    let body: z.infer<typeof Body>;
+    try { body = Body.parse(await c.req.json()); }
+    catch { return c.json({ error: 'body must be {"email": "...", "password": "..."}', code: 'invalid_body' }, 400); }
+    const { confirmAdminEmail } = await import('../auth/index');
+    const res = await confirmAdminEmail(body.email, body.password);
+    if (!res.ok) {
+      const why = {
+        not_listed: [400, 'this address is not in PT_ADMIN_EMAILS'],
+        no_account: [404, 'no account with this address: sign up in the console first'],
+        password_mismatch: [403, 'the password does not match this account. If you did not create it, someone else registered the address: do not confirm it'],
+      } as const;
+      const [status, error] = why[res.code];
+      return c.json({ error, code: res.code }, status);
+    }
+    await auditRaw({
+      orgId: auth.orgId, apiKeyId: auth.apiKeyId, actorUserId: auth.userId ?? null,
+      actorType: 'admin_token', action: 'admin.admin_email_confirmed',
+      resourceType: 'user', resourceId: res.userId, status: 'ok',
+      metadata: { email: res.email },
+    }, { sync: true });
+    return c.json({ email: res.email, role: 'admin' });
+  })
+
   // GET /internal/admin/sandboxes/:id/events — per-sandbox timeline.
   // Useful for "why did this sandbox fail" investigations — joins the
   // failed_start + invm_unreachable + phantom_reaped events in one place.
   .get('/sandboxes/:id/events', async (c) => {
-    const id = c.req.param('id');
-    const rows = await db.execute(sql`
-      SELECT id, ts, host_id, sandbox_id, kind, severity, message, context
-        FROM host_events
-       WHERE sandbox_id = ${id}
-       ORDER BY ts DESC
-       LIMIT 200
-    `);
-    return c.json(rows);
+    return c.json(await sandboxEventRows(c.req.param('id')));
   })
   // GET /internal/admin/events — fleet-wide event search. Same filters as
   // per-host, plus host_id and severity. Use this for "what's broken right
@@ -3260,12 +3424,13 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     orgId = orgId!;
 
     const res = await createInvite(c, {
-      orgId, email: body.email, role: body.role, inviterUserId,
+      orgId, email: body.email, role: body.role, inviterUserId, bypassSendLimits: true,
     });
     if (!res.ok) {
       if (res.code === 'already_member') {
         return c.json({ error: `${res.email} is already a member of this org`, code: 'already_member', orgId, orgCreated }, 409);
       }
+      if (res.code === 'rate_limited') return c.json({ error: 'too many invitations sent', code: 'invite_rate_limited', orgId, orgCreated }, 429);
       return c.json({ error: `too many pending invites (max ${res.cap})`, code: 'invite_cap_reached', orgId, orgCreated }, 429);
     }
     return c.json({

@@ -302,3 +302,55 @@ func TestRootlessPausePID(t *testing.T) {
 		}
 	}
 }
+
+// Agent start repairs a store that lost its dirs (and the bind mount it hangs off
+// when that points at the wrong directory), leaves a healthy one alone, and
+// does nothing with the flag off.
+func TestEnsureRootlessBuildDirs(t *testing.T) {
+	prevRoot, prevHome, prevRemount, prevIDs, prevChown := dataRoot, rootlessHome, remountRootlessStore, lookupRootlessIDs, lchown
+	defer func() {
+		dataRoot, rootlessHome, remountRootlessStore, lookupRootlessIDs, lchown = prevRoot, prevHome, prevRemount, prevIDs, prevChown
+	}()
+	dataRoot = t.TempDir()
+	store := filepath.Join(dataRoot, "pt-builder")
+	if err := os.MkdirAll(store, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	rootlessHome = store // a healthy bind mount: the same directory
+	lookupRootlessIDs = func() (int, int, error) { return 995, 986, nil }
+	var chowned []string
+	lchown = func(p string, _, _ int) error { chowned = append(chowned, p); return nil }
+	remounts := 0
+	remountRootlessStore = func() error { remounts++; return nil }
+
+	t.Setenv(buildRootlessEnv, "")
+	ensureRootlessBuildDirs()
+	if _, err := os.Stat(filepath.Join(store, "tmp")); !os.IsNotExist(err) {
+		t.Fatalf("flag off created tmp: %v", err)
+	}
+
+	t.Setenv(buildRootlessEnv, "1")
+	ensureRootlessBuildDirs()
+	for _, d := range []string{"storage", "tmp"} {
+		if st, err := os.Stat(filepath.Join(store, d)); err != nil || !st.IsDir() {
+			t.Fatalf("%s not created: %v", d, err)
+		}
+	}
+	if len(chowned) != 2 || remounts != 0 {
+		t.Fatalf("chowned %v, remounts %d; want both dirs chowned, no remount", chowned, remounts)
+	}
+	chowned = nil
+	ensureRootlessBuildDirs()
+	if len(chowned) != 0 {
+		t.Fatalf("a healthy store was changed: %v", chowned)
+	}
+
+	// The bind mount points elsewhere and the remount fixes it.
+	stale := t.TempDir()
+	rootlessHome = stale
+	remountRootlessStore = func() error { remounts++; rootlessHome = store; return nil }
+	ensureRootlessBuildDirs()
+	if remounts != 1 {
+		t.Fatalf("stale bind mount: remounts = %d, want 1", remounts)
+	}
+}

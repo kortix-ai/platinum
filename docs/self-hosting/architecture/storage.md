@@ -20,8 +20,6 @@ The host agent keeps everything under `DATA_ROOT` (default `/var/platinum/data`)
 
 The data root must be XFS with reflinks enabled. `infra/scripts/setup-data-dir.sh` formats it with `mkfs.xfs -m reflink=1`.
 
-> **Warning:** On a filesystem without reflinks, every create copies the full template image. Use XFS with `reflink=1` for the data root.
-
 ## Build templates
 
 A template is a bootable ext4 image plus a row in Postgres. Every template contains the in-VM agent and `/sbin/pt-init`.

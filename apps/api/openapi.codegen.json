@@ -17,6 +17,112 @@
       }
     },
     "schemas": {
+      "Browser": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string",
+            "description": "brw_<ulid>"
+          },
+          "name": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "status": {
+            "type": "string",
+            "enum": [
+              "starting",
+              "running",
+              "pausing",
+              "paused",
+              "resuming",
+              "failed",
+              "deleted"
+            ],
+            "description": "Derived from the browser sandbox. `deleted` also when the sandbox was deleted through the sandbox API."
+          },
+          "sandbox_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "region": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "idle_timeout_minutes": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "0 = never paused for idleness. A CDP session does not count as activity."
+          },
+          "last_error": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "created_at": {
+            "type": "string"
+          },
+          "updated_at": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "name",
+          "status",
+          "sandbox_id",
+          "region",
+          "idle_timeout_minutes",
+          "last_error",
+          "created_at",
+          "updated_at"
+        ]
+      },
+      "BrowserCdpUrl": {
+        "type": "object",
+        "properties": {
+          "cdp_url": {
+            "type": "string",
+            "description": "wss://… with ?t=<token>. Pass to Playwright `chromium.connectOverCDP(cdp_url)`. Connecting to a paused browser resumes it."
+          },
+          "expires_at": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "cdp_url",
+          "expires_at"
+        ]
+      },
+      "BrowserWithCdpUrl": {
+        "allOf": [
+          {
+            "$ref": "#/components/schemas/Browser"
+          },
+          {
+            "type": "object",
+            "properties": {
+              "cdp_url": {
+                "type": "string"
+              },
+              "cdp_url_expires_at": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "cdp_url",
+              "cdp_url_expires_at"
+            ]
+          }
+        ]
+      },
       "InferenceModel": {
         "type": "object",
         "description": "A model Inference serves. One fixed price per model at all hours; zero data retention.",
@@ -1250,6 +1356,74 @@
           "truncated"
         ]
       },
+      "SandboxEvent": {
+        "type": "object",
+        "description": "One thing that happened to a sandbox. Fixed wording; nothing about the machines it ran on.",
+        "properties": {
+          "id": {
+            "type": "string",
+            "description": "Opaque event id; pass the last one as ?before= for the next page."
+          },
+          "time": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "type": {
+            "type": "string",
+            "description": "start_failed | start_retried | restore_refused | vm_exited | vm_lost | agent_unreachable | resume_deferred | resume_retried | memory_not_restored | memory_not_saved | stop_not_saved | archived | disk_pressure | disk_space_freed | disk_resized | resized_live | unsaved_writes_lost. New types may be added; treat an unknown one as informational."
+          },
+          "severity": {
+            "type": "string",
+            "enum": [
+              "info",
+              "warn",
+              "error"
+            ]
+          },
+          "message": {
+            "type": "string",
+            "description": "A short sentence for people. Do not parse it; use `type`."
+          },
+          "detail": {
+            "type": "object",
+            "additionalProperties": {
+              "type": "number"
+            },
+            "description": "Numeric facts for some types, e.g. used_pct and avail_bytes on disk_pressure, disk_gb and from_gb on disk_resized, freed_bytes on disk_space_freed. Empty otherwise."
+          }
+        },
+        "required": [
+          "id",
+          "time",
+          "type",
+          "severity",
+          "message",
+          "detail"
+        ]
+      },
+      "SandboxEvents": {
+        "type": "object",
+        "properties": {
+          "events": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/SandboxEvent"
+            },
+            "description": "Newest first."
+          },
+          "next_cursor": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Pass as ?before= to read older events; null when there are none."
+          }
+        },
+        "required": [
+          "events",
+          "next_cursor"
+        ]
+      },
       "SandboxState": {
         "type": "object",
         "properties": {
@@ -1888,6 +2062,24 @@
           },
           "live_mounts": {
             "type": "integer"
+          },
+          "durability": {
+            "type": "string",
+            "description": "The volume's setting (PATCH): \"async\" (default) or \"fsync\". \"fsync\" makes an acknowledged fsync survive losing the host only on a sandbox's root disk or an exclusive mount, on a host that supports it, from the mount's next start; every other mount runs \"commit\". Each mount's durability says what it gets."
+          },
+          "durability_effective": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "GET and PATCH /v1/volumes/{v} only: what the volume's live writable mounts run now. \"fsync\" when every one runs \"peer\"; \"async\" when any runs \"commit\" (see durability_fallback_reason); null when an \"fsync\" volume has none. A running mount keeps the level it was opened with until its next start, so after a change to durability this reads the old level until then."
+          },
+          "durability_fallback_reason": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "GET and PATCH /v1/volumes/{v} only: why durability_effective is not \"fsync\" for an \"fsync\" volume (read_only, sub_path, shared_mount, no_host, host_too_old, restart_pending: the first such mount's reason; not_mounted); null otherwise."
           }
         },
         "required": [
@@ -2421,7 +2613,14 @@
               "node",
               "peer"
             ],
-            "description": "When a write through the mount is safe from the loss of its host. \"commit\" (every mount today): once a commit carrying it is stored, not when fsync returns."
+            "description": "When a write through the mount is safe from the loss of its host. \"commit\": once a commit carrying it is stored, not when fsync returns. \"peer\": an acknowledged fsync is already off the host; only a root disk or exclusive mount of a volume with durability \"fsync\", on a host that supports it. The level the mount was opened with: a change to the volume's durability reaches a running mount at its next start."
+          },
+          "durability_fallback_reason": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Why a mount of a volume with durability \"fsync\" runs \"commit\": read_only, sub_path, shared_mount (not the volume's single writer: only a root disk or exclusive mount can be), no_host, host_too_old, restart_pending (opened before the volume asked for \"fsync\"; its next start runs \"peer\"). null otherwise."
           },
           "exclusive": {
             "type": "boolean",
@@ -2454,14 +2653,14 @@
               "integer",
               "null"
             ],
-            "description": "sub_path_too_large: the size of the folder."
+            "description": "Older mounts only (sub_path_too_large): the size of the folder."
           },
           "max_bytes": {
             "type": [
               "integer",
               "null"
             ],
-            "description": "sub_path_too_large: the largest folder a sub_path mount may take."
+            "description": "Older mounts only (sub_path_too_large): the folder cap they were judged by."
           },
           "created_at": {
             "type": "string"
@@ -2557,7 +2756,7 @@
           "exclusive": {
             "type": "boolean",
             "default": false,
-            "description": "Preview, off unless enabled for the organization, and only with root_volume. Mount the volume as its one writer: the create is refused while the volume has any other mount (409 volume_in_use) and every later mount of it is refused while this one lives; its commits only move the head forward, never merge; a start waits for the last session's writes; a fork of the sandbox mounts a copy of it. Read/write, the whole volume (no subdir, no ref), share \"private\" only. Map form only."
+            "description": "Preview, off unless enabled for the organization; with or without root_volume. Mount the volume as its one writer: the create is refused while the volume has any other mount (409 volume_in_use) and every later mount of it is refused while this one lives; its commits only move the head forward, never merge; a start waits for the last session's writes; a fork of a root_volume sandbox mounts a copy of it, and a sandbox without one is never snapshotted, cloned, forked, migrated or restored from a memory image (409 exclusive_volume). Read/write, the whole volume (no subdir, no ref), share \"private\" only. Map form only."
           },
           "delete_with_sandbox": {
             "type": "boolean",
@@ -2628,7 +2827,7 @@
       },
       "VolumeLimitsOfVolume": {
         "type": "object",
-        "description": "The limits of one volume. A folder a sandbox mounts by sub_path holds at most sub_path_max_bytes; a write that would take a mounted folder past it is refused 422 sub_path_too_large.",
+        "description": "The limits of one volume. sub_path_max_bytes is the most the file API puts into a folder a sandbox mounts by sub_path: a write that would take a mounted folder past it is refused 422 sub_path_too_large. A folder past it still mounts.",
         "properties": {
           "size_bytes": {
             "type": "integer",
@@ -2640,7 +2839,7 @@
           },
           "sub_path_max_bytes": {
             "type": "integer",
-            "description": "The folder-mount cap: the sum of file sizes a sub_path mount may hold."
+            "description": "The folder cap: the sum of file sizes the file API puts into a folder a sandbox mounts by sub_path. A larger folder still mounts."
           },
           "max_file_bytes": {
             "type": "integer",
@@ -3415,6 +3614,89 @@
     }
   },
   "paths": {
+    "/v1/browsers/{id}": {
+      "delete": {
+        "operationId": "deleteV1BrowsersId",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "id": {
+                      "type": "string"
+                    },
+                    "status": {
+                      "type": "string",
+                      "enum": [
+                        "deleted"
+                      ]
+                    }
+                  },
+                  "required": [
+                    "id",
+                    "status"
+                  ]
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized"
+          }
+        }
+      },
+      "get": {
+        "operationId": "getV1BrowsersId",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Browser"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized"
+          }
+        }
+      }
+    },
     "/v1/sandboxes/{id}": {
       "delete": {
         "operationId": "deleteV1SandboxesId",
@@ -3511,7 +3793,7 @@
             "application/json": {
               "schema": {
                 "type": "object",
-                "description": "Fields that are absent are left unchanged. A body naming neither field clears the name.",
+                "description": "Fields that are absent are left unchanged, including a body that names neither field. Only an explicit name of null or blank clears the name.",
                 "properties": {
                   "name": {
                     "type": [
@@ -3661,7 +3943,8 @@
             "in": "query",
             "required": false,
             "schema": {
-              "type": "string"
+              "type": "string",
+              "description": "Octal permission bits (e.g. `0755`), applied to the file whether it is new or not. Without it a new file is 0644 and an existing file keeps its mode. The response `mode` is the mode the file has after the write. Not octal, or over 7777: 400 invalid_mode."
             }
           }
         ],
@@ -4435,14 +4718,30 @@
             "application/json": {
               "schema": {
                 "type": "object",
+                "description": "Any of name, sync_mode and durability, in one update (vol/service.ts updateVolume). An empty body is a 400.",
+                "minProperties": 1,
                 "properties": {
                   "name": {
-                    "type": "string"
+                    "type": "string",
+                    "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,62}$"
+                  },
+                  "sync_mode": {
+                    "type": "string",
+                    "enum": [
+                      "drive",
+                      "git"
+                    ],
+                    "description": "\"drive\" (the default for new volumes): live mounts take in each new commit file by file, on their own. \"git\": a mount takes others' commits only on pull, which swaps the whole disk."
+                  },
+                  "durability": {
+                    "type": "string",
+                    "enum": [
+                      "async",
+                      "fsync"
+                    ],
+                    "description": "\"fsync\": an acknowledged fsync survives losing the host, on a root disk or an exclusive mount only, from each mount's next start."
                   }
-                },
-                "required": [
-                  "name"
-                ]
+                }
               }
             }
           }
@@ -4495,7 +4794,17 @@
             "application/json": {
               "schema": {
                 "type": "object",
-                "properties": {}
+                "description": "Open the volume named in the path, or create it. A sync_mode that differs from an existing volume's is a 409 sync_mode_mismatch; omit it to open whatever exists.",
+                "properties": {
+                  "sync_mode": {
+                    "type": "string",
+                    "enum": [
+                      "drive",
+                      "git"
+                    ],
+                    "description": "\"drive\" (the default for new volumes): live mounts take in each new commit file by file, on their own. \"git\": a mount takes others' commits only on pull, which swaps the whole disk."
+                  }
+                }
               }
             }
           }
@@ -4893,11 +5202,16 @@
                     },
                     "deleted_objects": {
                       "type": "integer"
+                    },
+                    "aborted_uploads": {
+                      "type": "integer",
+                      "description": "Unfinished multipart uploads in the folder, aborted."
                     }
                   },
                   "required": [
                     "name",
-                    "deleted_objects"
+                    "deleted_objects",
+                    "aborted_uploads"
                   ]
                 }
               }
@@ -5072,6 +5386,145 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/VolumeUsage"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized"
+          }
+        }
+      }
+    },
+    "/v1/browsers": {
+      "get": {
+        "operationId": "getV1Browsers",
+        "parameters": [
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 200,
+              "description": "Default 50."
+            }
+          },
+          {
+            "name": "offset",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "minimum": 0
+            }
+          }
+        ],
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "rows": {
+                      "type": "array",
+                      "items": {
+                        "$ref": "#/components/schemas/Browser"
+                      }
+                    },
+                    "total": {
+                      "type": "integer"
+                    },
+                    "has_more": {
+                      "type": "boolean"
+                    }
+                  },
+                  "required": [
+                    "rows",
+                    "total",
+                    "has_more"
+                  ]
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized"
+          }
+        }
+      },
+      "post": {
+        "operationId": "postV1Browsers",
+        "parameters": [
+          {
+            "name": "Idempotency-Key",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "minLength": 8,
+              "maxLength": 255
+            },
+            "description": "Replaying the same key returns the same browser (200) with a fresh CDP URL."
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "name": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 64
+                  },
+                  "idle_timeout_minutes": {
+                    "type": "integer",
+                    "minimum": 0,
+                    "maximum": 43200,
+                    "default": 0,
+                    "description": "Pause after this many idle minutes; 0 = never. Open CDP traffic is not counted as activity."
+                  },
+                  "region": {
+                    "type": "string",
+                    "description": "Public region, as GET /v1/regions lists them."
+                  }
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BrowserWithCdpUrl"
+                }
+              }
+            }
+          },
+          "201": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BrowserWithCdpUrl"
                 }
               }
             }
@@ -5383,12 +5836,87 @@
                   "name": {
                     "type": "string"
                   },
-                  "type": {
+                  "parent_id": {
                     "type": "string",
-                    "enum": [
-                      "persistent",
-                      "ephemeral"
-                    ]
+                    "description": "A running sandbox of this organization to create this one under (404 if missing). Set once: a sandbox never moves to another parent. GET /v1/sandboxes/{id}/children lists them."
+                  },
+                  "network": {
+                    "type": "object",
+                    "properties": {
+                      "allow_out": {
+                        "type": "array",
+                        "maxItems": 64,
+                        "items": {
+                          "type": "string",
+                          "maxLength": 300
+                        },
+                        "description": "IP addresses, CIDR blocks, hostnames and `*.` wildcards to allow. A hostname allow needs deny_out [\"0.0.0.0/0\"]."
+                      },
+                      "deny_out": {
+                        "type": "array",
+                        "maxItems": 64,
+                        "items": {
+                          "type": "string",
+                          "maxLength": 300
+                        },
+                        "description": "IP addresses and CIDR blocks to block. \"0.0.0.0/0\" blocks everything allow_out does not name."
+                      },
+                      "rules": {
+                        "type": "object",
+                        "description": "Headers injected into requests to one host, keyed by hostname: {\"api.example.com\": [{\"transform\": {\"headers\": {\"X-Tenant\": \"acme\"}}}]}. At most 8 rules per host.",
+                        "additionalProperties": {
+                          "type": "array",
+                          "maxItems": 8,
+                          "items": {
+                            "type": "object",
+                            "properties": {
+                              "transform": {
+                                "type": "object",
+                                "properties": {
+                                  "headers": {
+                                    "type": "object",
+                                    "additionalProperties": {
+                                      "type": "string"
+                                    }
+                                  }
+                                }
+                              }
+                            }
+                          }
+                        }
+                      },
+                      "residential_proxy": {
+                        "description": "Send web traffic (ports 80 and 443) out through a residential IP: true, or {country, bypass}. Needs bought credits (402 residential_proxy_requires_payment otherwise).",
+                        "oneOf": [
+                          {
+                            "type": "boolean"
+                          },
+                          {
+                            "type": "object",
+                            "additionalProperties": false,
+                            "properties": {
+                              "country": {
+                                "type": "string",
+                                "maxLength": 8
+                              },
+                              "bypass": {
+                                "type": "array",
+                                "maxItems": 32,
+                                "items": {
+                                  "type": "string",
+                                  "maxLength": 300
+                                }
+                              }
+                            }
+                          }
+                        ]
+                      }
+                    },
+                    "description": "Outbound network policy, applied before the sandbox first boots."
+                  },
+                  "allow_internet_access": {
+                    "type": "boolean",
+                    "description": "false blocks every outbound connection: the same as network {\"deny_out\": [\"0.0.0.0/0\"]}."
                   },
                   "region": {
                     "type": "string"
@@ -5565,6 +6093,71 @@
           },
           "401": {
             "description": "Unauthorized"
+          }
+        }
+      }
+    },
+    "/v1/sandboxes/{id}/events": {
+      "get": {
+        "operationId": "getV1SandboxesIdEvents",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 200,
+              "description": "Default 50."
+            }
+          },
+          {
+            "name": "before",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "description": "An event id: only older events come back."
+            }
+          }
+        ],
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SandboxEvents"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "404": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
           }
         }
       }
@@ -6574,6 +7167,14 @@
                   },
                   "temporary": {
                     "type": "boolean"
+                  },
+                  "sync_mode": {
+                    "type": "string",
+                    "enum": [
+                      "drive",
+                      "git"
+                    ],
+                    "description": "\"drive\" (the default for new volumes): live mounts take in each new commit file by file, on their own. \"git\": a mount takes others' commits only on pull, which swaps the whole disk."
                   }
                 }
               }
@@ -6683,7 +7284,7 @@
                     },
                     "sub_path_max_bytes": {
                       "type": "integer",
-                      "description": "The folder-mount cap: the sum of file sizes one sub_path mount may hold, at most max_bytes_per_volume. A mount of a larger folder: 422 sub_path_too_large. A file-API write that would take a mounted folder past it: the same 422, limit \"sub_path_bytes\"."
+                      "description": "The folder cap: the sum of file sizes the file API puts into a folder a sandbox mounts by sub_path, at most max_bytes_per_volume. A file-API write that would take a mounted folder past it: 422 sub_path_too_large, limit \"sub_path_bytes\". A larger folder still mounts."
                     },
                     "max_file_bytes": {
                       "type": "integer",
@@ -7571,7 +8172,7 @@
                         "properties": {
                           "code": {
                             "type": "string",
-                            "description": "gateway_lock_held, upload_intent_stale, write_intent_stale, commit_intent_stale, merge_queue_stalled, merge_backing_off, merge_job_parked, mount_stuck_pending, mount_stuck_pulling, mount_stuck_unmounting, mount_unflushed, mount_lost, mount_failed, mount_held, mount_stale, fast_ack_blocks_stuck, fast_ack_lost, gateway_unhealthy, gateway_probe_failed"
+                            "description": "gateway_lock_held, upload_intent_stale, write_intent_stale, commit_intent_stale, merge_queue_stalled, merge_backing_off, merge_job_parked, mount_stuck_pending, mount_stuck_pulling, mount_stuck_unmounting, mount_unflushed, mount_lost, mount_failed, mount_held, mount_stale, fast_ack_blocks_stuck, fast_ack_lost, mount_fenced_writes_dropped, mount_host_lost_writes_dropped, ext4_fast_commit_on, ext4_files_api_refused, gateway_unhealthy, gateway_probe_failed"
                           },
                           "severity": {
                             "type": "string",
@@ -8068,6 +8669,133 @@
         }
       }
     },
+    "/v1/browsers/{id}/cdp-url": {
+      "post": {
+        "operationId": "postV1BrowsersIdCdpurl",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "ttl_seconds": {
+                    "type": "integer",
+                    "minimum": 60,
+                    "maximum": 86400,
+                    "default": 3600
+                  },
+                  "rotate": {
+                    "type": "boolean",
+                    "default": false,
+                    "description": "Invalidate every earlier CDP URL of this browser. Needs a running browser."
+                  }
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BrowserCdpUrl"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized"
+          }
+        }
+      }
+    },
+    "/v1/browsers/{id}/pause": {
+      "post": {
+        "operationId": "postV1BrowsersIdPause",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Browser"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized"
+          }
+        }
+      }
+    },
+    "/v1/browsers/{id}/resume": {
+      "post": {
+        "operationId": "postV1BrowsersIdResume",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BrowserWithCdpUrl"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized"
+          }
+        }
+      }
+    },
     "/v1/inference/chat/completions": {
       "post": {
         "operationId": "postV1InferenceChatCompletions",
@@ -8437,6 +9165,118 @@
                 }
               }
             }
+          },
+          "401": {
+            "description": "Unauthorized"
+          }
+        }
+      }
+    },
+    "/v1/sandboxes/{id}/network": {
+      "post": {
+        "operationId": "postV1SandboxesIdNetwork",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "allow_out": {
+                    "type": "array",
+                    "maxItems": 64,
+                    "items": {
+                      "type": "string",
+                      "maxLength": 300
+                    },
+                    "description": "IP addresses, CIDR blocks, hostnames and `*.` wildcards to allow. A hostname allow needs deny_out [\"0.0.0.0/0\"]."
+                  },
+                  "deny_out": {
+                    "type": "array",
+                    "maxItems": 64,
+                    "items": {
+                      "type": "string",
+                      "maxLength": 300
+                    },
+                    "description": "IP addresses and CIDR blocks to block. \"0.0.0.0/0\" blocks everything allow_out does not name."
+                  },
+                  "rules": {
+                    "type": "object",
+                    "description": "Headers injected into requests to one host, keyed by hostname: {\"api.example.com\": [{\"transform\": {\"headers\": {\"X-Tenant\": \"acme\"}}}]}. At most 8 rules per host.",
+                    "additionalProperties": {
+                      "type": "array",
+                      "maxItems": 8,
+                      "items": {
+                        "type": "object",
+                        "properties": {
+                          "transform": {
+                            "type": "object",
+                            "properties": {
+                              "headers": {
+                                "type": "object",
+                                "additionalProperties": {
+                                  "type": "string"
+                                }
+                              }
+                            }
+                          }
+                        }
+                      }
+                    }
+                  },
+                  "residential_proxy": {
+                    "description": "Send web traffic (ports 80 and 443) out through a residential IP: true, or {country, bypass}. Needs bought credits (402 residential_proxy_requires_payment otherwise).",
+                    "oneOf": [
+                      {
+                        "type": "boolean"
+                      },
+                      {
+                        "type": "object",
+                        "additionalProperties": false,
+                        "properties": {
+                          "country": {
+                            "type": "string",
+                            "maxLength": 8
+                          },
+                          "bypass": {
+                            "type": "array",
+                            "maxItems": 32,
+                            "items": {
+                              "type": "string",
+                              "maxLength": 300
+                            }
+                          }
+                        }
+                      }
+                    ]
+                  },
+                  "allow_internet_access": {
+                    "type": "boolean",
+                    "description": "false blocks every outbound connection: the same as network {\"deny_out\": [\"0.0.0.0/0\"]}."
+                  }
+                },
+                "description": "Replaces the whole policy: {} clears every rule. The wrapped create form {\"network\": {...}, \"allow_internet_access\": false} is accepted too."
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK"
           },
           "401": {
             "description": "Unauthorized"
@@ -10051,7 +10891,8 @@
             "in": "query",
             "required": false,
             "schema": {
-              "type": "string"
+              "type": "string",
+              "description": "Octal permission bits (e.g. `0755`), applied to the file whether it is new or not. Without it a new file is 0644 and an existing file keeps its mode. The response `mode` is the mode the file has after the write. Not octal, or over 7777: 400 invalid_mode."
             }
           }
         ],

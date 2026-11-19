@@ -19,6 +19,8 @@ import { dbTest, intPg, DB_READY } from '../test/integration';
 import { makeOrg, cleanupOrg } from '../test/factories';
 import { adminRoute } from './admin';
 import { _resetAnalyticsCache } from '../analyticsCache';
+import { db } from '../db/client';
+import { rebuildUsage, HOUR_MS } from '../adminRollups';
 
 const ADMIN_TS = readFileSync(join(import.meta.dir, 'admin.ts'), 'utf8');
 
@@ -56,6 +58,14 @@ beforeAll(async () => {
 // snapshot taken by the test before it.
 beforeEach(() => _resetAnalyticsCache());
 
+// billing.json reads the hourly usage rollup (adminRollups.ts), which the region
+// leader rebuilds every 5 minutes. A test rebuilds the hours it touched, as the
+// tick would, then reads. `+ 1000`: ts has microseconds, Date.now() milliseconds.
+const billingJson = async (hours: number): Promise<any[]> => {
+  await rebuildUsage(db, Math.floor(Date.now() / HOUR_MS) * HOUR_MS - 6 * HOUR_MS, Date.now() + 1000);
+  return (await admin.request(`/internal/admin/billing.json?hours=${hours}`)).json() as Promise<any[]>;
+};
+
 afterAll(async () => {
   if (!pg) return;
   await cleanupOrg(pg, ORG);
@@ -63,7 +73,7 @@ afterAll(async () => {
 });
 
 dbTest('RAM counts BOTH size classes, normalized to MB-seconds', async () => {
-  const rows = await (await admin.request('/internal/admin/billing.json?hours=1')).json() as any[];
+  const rows = await billingJson(1);
   const row = rows.find((r) => r.orgId === ORG);
   expect(row, 'the seeded org must appear in the aggregate').toBeTruthy();
   expect(Number(row.cpuSeconds)).toBe(1000);
@@ -81,7 +91,7 @@ dbTest('requests are a column of their own AND priced into the total — the fou
             VALUES (${'bill_' + Math.random().toString(36).slice(2)}, ${ORG}, 'sbx_admin_billing_req', null,
                     'sandbox.requests', 'requests', 5, 7, now())`;
   try {
-    const rows = await (await admin.request('/internal/admin/billing.json?hours=1')).json() as any[];
+    const rows = await billingJson(1);
     const row = rows.find((r) => r.orgId === ORG);
     expect(Number(row.requests), 'the request count is its own column').toBe(5);
     expect(Number(row.microsTotal)).toBe(12_490 + 35);            // 5 × 7 micros on top of the uptime + storage revenue
@@ -91,7 +101,7 @@ dbTest('requests are a column of their own AND priced into the total — the fou
 });
 
 dbTest('storage revenue is divided by 3600, like every other reader', async () => {
-  const rows = await (await admin.request('/internal/admin/billing.json?hours=1')).json() as any[];
+  const rows = await billingJson(1);
   const row = rows.find((r) => r.orgId === ORG);
   // 10,000 (cpu) + 2,000 (ram_gib) + 400 (ram_mb) + 90 (storage) = 12,490
   expect(Number(row.microsTotal)).toBe(12_490);
@@ -105,9 +115,9 @@ dbTest('the window is honoured and bounded', async () => {
   await pg!`INSERT INTO billing_events (id, org_id, sandbox_id, user_id, event_type, size_class, quantity, unit_price_micros, ts)
             VALUES (${'be_adm_old'}, ${ORG}, 'sbx_adm', NULL, 'sandbox.uptime', 'cpu', 999999, 10, now() - INTERVAL '3 hours')`;
   try {
-    const oneHour = await (await admin.request('/internal/admin/billing.json?hours=1')).json() as any[];
+    const oneHour = await billingJson(1);
     expect(Number(oneHour.find((r) => r.orgId === ORG).microsTotal)).toBe(12_490);
-    const fourHours = await (await admin.request('/internal/admin/billing.json?hours=4')).json() as any[];
+    const fourHours = await billingJson(4);
     expect(Number(fourHours.find((r) => r.orgId === ORG).microsTotal)).toBe(12_490 + 9_999_990);
     // hours is clamped to [1, 168] so a hostile/typo'd value can't full-scan.
     for (const q of ['0', '-5', '99999', 'abc', '']) {
@@ -227,8 +237,13 @@ test('the aggregate SQL handles ram_gib and scales legacy ram_mb', () => {
 test('the aggregate SQL divides the storage class by 3600', () => {
   const q = ADMIN_TS.slice(ADMIN_TS.indexOf(".get('/billing.json'"), ADMIN_TS.indexOf("// ── Billing rescue levers"));
   // Priced through the shared usageMicros expression, which carries the /3600
-  // (billing.storage.test.ts fences the expression itself).
-  expect(q).toContain('SUM(${usageMicros()})');
+  // (billing.storage.test.ts fences the expression itself). Since 2026-11-09 the
+  // route sums the hourly rollup's `micros`, which the rollup writes as exactly
+  // that expression (adminRollups.ts rebuildUsage).
+  expect(q).toContain('SUM(micros)');
+  expect(q).toContain('FROM admin_usage_hourly');
+  const rollups = readFileSync(join(import.meta.dir, '..', 'adminRollups.ts'), 'utf8');
+  expect(rollups).toContain('COALESCE(sum(${usageMicros()}), 0)::float8');
   // And no un-divided total survives anywhere in the file's CODE (the fix's own
   // comment quotes the old expression, so strip line comments before checking).
   const code = ADMIN_TS.split('\n').filter((l) => !l.trim().startsWith('//')).join('\n');

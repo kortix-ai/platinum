@@ -10,6 +10,9 @@ process.env.PT_S3_SECRET_KEY ??= 'test';
 import { afterAll, beforeAll, expect } from 'bun:test';
 import { dbTest, intPg, DB_READY } from '../test/integration';
 import { cleanupOrg, makeHost, makeOrg, makeTemplate } from '../test/factories';
+import { objectStorageForFile } from '../test/objectStorage';
+// Volumes follow object storage; a placeholder bucket turns them on.
+objectStorageForFile();
 
 const pg = intPg();
 const GIB = 1024 ** 3;
@@ -43,8 +46,7 @@ beforeAll(async () => {
   await pg`INSERT INTO region_state (key, value, updated_by)
            VALUES (${`vol.rootfs.${fp}.${seedKey}`}, ${pg.json({ imageSha: sha('1'), indexSha: sha('2'), sizeBytes: 2 * GIB })}, ${reader})`;
   const { K, setConfig, patchOrgOverride, volLimits } = await import('../config');
-  await setConfig(K.VOLUMES_ENABLED, true, 'newVolumeFormat.int');
-  await patchOrgOverride(orgId, { set: { volV1: true, volMaxCount: 500 } }, 'newVolumeFormat.int');
+  await patchOrgOverride(orgId, { set: { volMaxCount: 500 } }, 'newVolumeFormat.int');
   // A fork keeps its source's size: no image to grow in a stubbed store.
   await setConfig(K.VOL_FORK_GROW, false, 'newVolumeFormat.int');
   const { recordEmptyImage } = await import('./service');
@@ -58,7 +60,7 @@ afterAll(async () => {
   const { __setVolCopyImpl } = await import('./s3');
   __setVolCopyImpl(null);
   const { patchOrgOverride, setConfig, K } = await import('../config');
-  await patchOrgOverride(orgId, { unset: ['volChunked', 'volV1', 'volMaxCount'] }, 'newVolumeFormat.int').catch(() => {});
+  await patchOrgOverride(orgId, { unset: ['volChunked', 'volMaxCount'] }, 'newVolumeFormat.int').catch(() => {});
   await pg`DELETE FROM app_config WHERE key = ${K.VOL_FORK_GROW}`.catch(() => {});
   await setConfig(K.VOL_L2_ENABLED, false, 'newVolumeFormat.int').catch(() => {});
   await setConfig(K.VOL_FAST_COMMIT_ACK, false, 'newVolumeFormat.int').catch(() => {});
@@ -75,7 +77,7 @@ afterAll(async () => {
   await pg.end();
 });
 
-/** The flag and override combinations that used to pick format 1 or 3. */
+/** The flag and override combinations that used to pick format 1. */
 async function eachSetting(fn: (label: string) => Promise<void>): Promise<void> {
   const { patchOrgOverride, setConfig, K } = await import('../config');
   const cases: Array<[string, () => Promise<unknown>]> = [
@@ -90,7 +92,6 @@ async function eachSetting(fn: (label: string) => Promise<void>): Promise<void> 
       await setConfig(K.VOL_L2_ENABLED, false, 'newVolumeFormat.int');
     }],
     ['org volChunked false', () => patchOrgOverride(orgId, { set: { volChunked: false } }, 'newVolumeFormat.int')],
-    ['org volChunked 3', () => patchOrgOverride(orgId, { set: { volChunked: 3 } }, 'newVolumeFormat.int')],
     ['global chunked flag off, no override', async () => {
       await setConfig(K.VOL_CHUNKED, false, 'newVolumeFormat.int');
       await patchOrgOverride(orgId, { unset: ['volChunked'] }, 'newVolumeFormat.int');
@@ -188,7 +189,7 @@ dbTest('a fork is format 2 whatever its source\'s format: a chain of forks of a 
   const { forkVolume } = await import('./service');
   const { resolveVolume, commitByIdFor } = await loadRecords();
   let n = 0;
-  for (const format of [null, 1, 2, 3]) {
+  for (const format of [null, 1, 2]) {
     for (const root of [false, true]) {
       const src = await source(format, root);
       const fork = await forkVolume(src.vol, src.at, `fork-${Date.now().toString(36)}-${n++}`, author, { root });
@@ -204,7 +205,7 @@ dbTest('a fork is format 2 whatever its source\'s format: a chain of forks of a 
       expect(Number(again.volFormat)).toBe(2);
     }
   }
-  // The source rows are untouched: existing format 1 and 3 volumes stay as they are.
+  // The source rows are untouched: existing format 1 volumes stay as they are.
   const left = await pg`SELECT DISTINCT COALESCE(vol_format, 1) AS f FROM volumes WHERE org_id = ${orgId} AND forked_from_volume_id IS NULL AND mount_path IS DISTINCT FROM '/' AND id = ANY(${vols})`;
-  expect(left.map((r: any) => Number(r.f)).sort()).toEqual([1, 2, 3]);
+  expect(left.map((r: any) => Number(r.f)).sort()).toEqual([1, 2]);
 });

@@ -6,14 +6,15 @@
 import { and, desc, eq, getTableColumns, inArray, isNotNull, isNull, notInArray, sql, type SQL, type SQLWrapper } from 'drizzle-orm';
 import { db } from '../db/client';
 import { startQuery } from '../db/startQuery';
+import { bootImageMountColumns, bootImageMountWhere, type BootImageMount } from './bootImageOpening';
 import { inOrder } from '../db/pipeline';
 import { dbGlobal } from '../db/global';
 import { hosts, sandboxes, templates, volumes, volumeCommits, volumeMounts, volumeNodeReplicas, volumeSubimages } from '../db/schema';
 import { cfgBool, cfgNumber, K, rootDiskCapGb, volAsyncIndexEnabled, volLimits, volPrewarmEnabled, volRpoEnabled, volRpoLimits } from '../config';
 import { newMountId, VOLUME_ID_RE, normalizeSubdir, validateGuestMountPath, volumeMountPathsOverlap, VolPathError, apiPath } from './paths';
 import { commitById, mergeInputsLive, refOf, VolConflict, type CommitRecord, type VolumeRecord } from './commits';
-import { subPathMaxBytes } from './limits';
-import { resolveRef, resolveVolume, volumeFormat, VOL_FORMAT_CHUNKED, VOL_FORMAT_PACKED } from './service';
+import { subPathImageMaxBytes } from './limits';
+import { resolveRef, resolveVolume, volumeFormat, VOL_FORMAT_CHUNKED } from './service';
 import { canMoveMount, guardedMountUpdate, HOST_LOSABLE_STATES, isMountState, type MountState } from './volumeMountState';
 import { clearSubCurrent, DRIVE_SYNC_MIN_VOL_V } from './driveSync';
 import { createPhaseClock, type PhaseClock } from '../createPhaseClock';
@@ -30,6 +31,7 @@ import { newsToMount, shownJoins, shownSeq } from './staleSql';
 import { enforceShareFallback, parseShare, parseShareFallback, platformOffShareColumns, requestedShare, type ShareColumns, type ShareFallback, type ShareMode } from './nodeShare';
 import { classifyMountFailure, DERIVE_RETRY_S, holdBackoffMs, withHoldCode, type HoldDecision } from './mountHolds';
 import { nodeBootEntry, nodeShareColumns, releaseReplicasOf, type VolShareMount } from './nodeReplicas';
+import { heldUnsavedWrites, recordHostLostWrites, type LostMountRow } from './hostLostWrites';
 
 type Tx = any;
 export type MountRow = typeof volumeMounts.$inferSelect;
@@ -250,7 +252,7 @@ export const OPTIONAL_DEPARTING_WAIT_MS = 2_000;
  */
 export const optionalSubimageWaitMs = (): number => Math.max(0, Math.min(2_000, cfgNumber(K.VOL_SUBIMAGE_SETTLE_MS)));
 
-export async function subimageOf(volumeId: string, commitId: string, subPath: string, ex: Tx = db): Promise<CommitRef | null> {
+async function subimageOf(volumeId: string, commitId: string, subPath: string, ex: Tx = db): Promise<CommitRef | null> {
   const [row] = await ex.select().from(volumeSubimages).where(and(
     eq(volumeSubimages.volumeId, volumeId), eq(volumeSubimages.commitId, commitId), eq(volumeSubimages.subPath, subPath),
   )).limit(1);
@@ -304,8 +306,7 @@ export async function recordSubimage(volumeId: string, commitId: string, subPath
 /**
  * The derived image of (commit, subPath), building it on the gateway when it
  * does not exist yet and waiting up to `waitMs`. Null on timeout — the build
- * keeps running and the next call finds it. A build that fails with
- * sub_path_too_large raises that error.
+ * keeps running and the next call finds it.
  *
  * `follow` (a caller that wants the folder at head, and `commit` was head
  * when it looked): an image of the folder at any later head serves too, and
@@ -363,7 +364,7 @@ export async function ensureSubimage(
   const start = (target: CommitRecord) => db.transaction(async (tx) => {
     await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtext(${lockKey}))`);
     const existing = await tx.execute(sql`
-      SELECT id, status, result, error_message, payload->>'maxBytes' AS max_bytes,
+      SELECT id, status, error_message, result->>'code' AS code, payload->>'maxBytes' AS max_bytes,
              created_at > now() - make_interval(secs => ${Math.max(0, opts.reuseFailureS ?? 0)}) AS recent
         FROM host_commands
        WHERE op = 'volume.gateway.subimage' AND payload->>'volumeId' = ${vol.id}
@@ -371,9 +372,13 @@ export async function ensureSubimage(
          AND created_at > now() - interval '1 hour'
        ORDER BY created_at DESC LIMIT 1
     `) as any[];
-    if (existing[0]?.id && existing[0].status !== 'failed') return { cmdId: existing[0].id as string, enqueued: false };
-    if (subimageTooLarge(existing[0], subPathMaxBytes(vol))) {
-      throw new VolConflict(422, 'sub_path_too_large', 'the subdir is larger than a sub_path mount allows', subPathTooLargeExtra(existing[0].result, subPathMaxBytes(vol), subPath));
+    // Done but with no image row (the hit above found none): a retention sweep took it, or its result was lost; ask again (a cached image answers at once).
+    if (existing[0]?.id && existing[0].status !== 'failed' && existing[0].status !== 'done') return { cmdId: existing[0].id as string, enqueued: false };
+    // Refused at everything the volume can hold: the same build refuses the
+    // same way, so it answers at once. One refused under a smaller limit (the
+    // folder cap, from a control plane before this one) is built again.
+    if (existing[0]?.status === 'failed' && existing[0].code === 'sub_path_too_large' && Number(existing[0].max_bytes) >= subPathImageMaxBytes(vol)) {
+      throw deriveFailed(existing[0].error_message);
     }
     if (opts.reuseFailureS && existing[0]?.status === 'failed' && existing[0].recent === true) {
       throw deriveFailed(existing[0].error_message);
@@ -392,7 +397,7 @@ export async function ensureSubimage(
     const from = await subimageReuseSource(tx, vol.id, target, subPath);
     const id = await enqueueHostCommand({
       hostId: gw.id, sandboxId: null, op: 'volume.gateway.subimage',
-      payload: { volumeId: vol.id, orgId: vol.orgId, commit: refOf(target), subPath, maxBytes: subPathMaxBytes(vol), ...(from ? { from } : {}) },
+      payload: { volumeId: vol.id, orgId: vol.orgId, commit: refOf(target), subPath, maxBytes: subPathImageMaxBytes(vol), ...(from ? { from } : {}) },
     }, tx);
     subimageDerives.enqueued++;
     return { cmdId: id as string | null, enqueued: true };
@@ -413,11 +418,8 @@ export async function ensureSubimage(
       if (enqueued) wakeHost(gw.id);
       return null;
     }
-    const [cmd] = await db.execute(sql`SELECT status, result, error_message, payload->>'maxBytes' AS max_bytes FROM host_commands WHERE id = ${cmdId}`) as any[];
+    const [cmd] = await db.execute(sql`SELECT status, error_message FROM host_commands WHERE id = ${cmdId}`) as any[];
     if (cmd?.status === 'failed') {
-      if (subimageTooLarge(cmd, subPathMaxBytes(vol))) {
-        throw new VolConflict(422, 'sub_path_too_large', 'the subdir is larger than a sub_path mount allows', subPathTooLargeExtra(cmd.result, subPathMaxBytes(vol), subPath));
-      }
       throw deriveFailed(cmd.error_message);
     }
     return null;
@@ -485,20 +487,6 @@ const deriveFailed = (msg: string | null | undefined) =>
 const stillDeriving = () =>
   withHoldCode(new VolConflict(503, 'unavailable', 'the sub_path image is still being derived; retry shortly', { retry_after: 2 }), 'sub_path_deriving');
 
-const subPathTooLargeExtra = (r: any, cap: number, subPath: string) => {
-  const bytes = Number(r?.bytes ?? 0);
-  return { limit: 'sub_path_bytes', max: cap, used: bytes, path: `/${subPath}`, max_bytes: cap, bytes };
-};
-
-/**
- * A derivation refused as sub_path_too_large fails the same way for as long as
- * its commit, folder and cap are the same, so it is not asked for again (a new
- * commit or cap may be); every other failure is.
- */
-const subimageTooLarge = (cmd: any, cap: number): boolean =>
-  cmd?.status === 'failed' && cmd.result?.code === 'sub_path_too_large'
-  && Number(cmd.max_bytes) === cap;
-
 /** How recently a derived image must have been used to be offered for reuse. */
 const SUBIMAGE_REUSE_MAX_IDLE = sql`interval '1 day'`;
 
@@ -511,7 +499,7 @@ const SUBIMAGE_REUSE_MAX_IDLE = sql`interval '1 day'`;
  * roots the blocks the copy names until the new row is recorded, and
  * dropIdleSubimages only takes rows idle for the whole retention window.
  */
-export async function subimageReuseSource(tx: Tx, volumeId: string, commit: CommitRecord, subPath: string): Promise<{
+async function subimageReuseSource(tx: Tx, volumeId: string, commit: CommitRecord, subPath: string): Promise<{
   commit: CommitRef; sub: { imageSha: string; indexSha: string; sizeBytes: number; contentBytes: number };
 } | null> {
   if (commit.seq == null || commit.indexSha == null) return null;
@@ -636,32 +624,76 @@ const shareFields = (s: MountSpec): Pick<PreparedMount, 'share' | 'shareFallback
 export async function assertMountableBeside(
   vol: { id: string; name: string }, exclusive: boolean, ex: Tx = db, opts: { refuseRootUse?: boolean } = {},
 ): Promise<void> {
-  const live = await ex.execute(sql`
-    SELECT exclusive, sandbox_id, mount_path FROM volume_mounts WHERE volume_id = ${vol.id} AND unmounted_at IS NULL
-  `) as Array<{ exclusive: boolean; sandbox_id: string; mount_path: string }>;
-  await assertMountableFromLive(vol, exclusive, live, ex, opts);
+  const [row] = await ex.execute(sql`SELECT ${liveHoldersSql(sql`${vol.id}`)} AS holders`) as Array<{ holders: LiveHolder[] }>;
+  await assertMountableFromLive(vol, exclusive, row?.holders ?? [], ex, opts);
 }
 
-type LiveHolder = { exclusive: boolean; sandbox_id: string; mount_path: string };
+/** `sandbox_deleted`: the mount's sandbox is gone or deleted (its row ends with the delete's close). */
+type LiveHolder = { exclusive: boolean; sandbox_id: string; mount_path: string; sandbox_deleted?: boolean };
+
+/**
+ * SQL, a boolean: the volume_mounts row aliased `m` is exclusive and its
+ * sandbox is gone or deleted. SQL text only (no bind parameter), parenthesised
+ * so a caller's `::boolean` cast covers all of it.
+ */
+const exclusiveHolderDeletedSql = (m: 'm' | 'lm') => sql.raw(
+  `(${m}.exclusive AND NOT EXISTS (SELECT 1 FROM sandboxes hs WHERE hs.id = ${m}.sandbox_id AND hs.deleted_at IS NULL))`);
+
+/** How long a create told that a deleted sandbox still holds the volume exclusively waits before it asks again. */
+export const EXCLUSIVE_RELEASE_RETRY_S = 10;
+
+/**
+ * The refusal of a mount next to an exclusive mount. A deleted sandbox's is
+ * on its way out: its row ends when its host reports the close (the final
+ * save landed or is kept for its host to drain), or, with that host silent,
+ * 10 minutes after the delete (gc.ts reapDeletedSandboxMounts; up to an hour
+ * while the delete command itself is still queued). The caller is told to
+ * retry. A live sandbox's holds until it is deleted.
+ */
+function exclusiveHolderRefusal(vol: { name: string }, holder: LiveHolder): VolConflict {
+  if (holder.sandbox_deleted) {
+    return new VolConflict(409, 'volume_in_use',
+      `volume ${vol.name} is still mounted exclusively by sandbox ${holder.sandbox_id}, which was deleted; it is released once that sandbox's host has closed it (its last save lands first), or 10 minutes after the delete if the host is gone; retry shortly`,
+      { sandbox_id: holder.sandbox_id, holder_deleted: true, retry_after: EXCLUSIVE_RELEASE_RETRY_S });
+  }
+  return new VolConflict(409, 'volume_in_use',
+    `volume ${vol.name} is mounted exclusively by sandbox ${holder.sandbox_id}; it has one writer. Delete that sandbox to release it`,
+    { sandbox_id: holder.sandbox_id, holder_deleted: false });
+}
+
+/**
+ * The volume's live root and exclusive mounts: all a shared mount asks of the
+ * others (volume_mounts_live_sole_idx holds only those, at most a few). Not
+ * every live row: a volume 10,000 sandboxes mount was 10,000 rows, as JSON,
+ * in every new mount.
+ */
+const liveHoldersSql = (volumeId: SQL) => sql<LiveHolder[]>`(SELECT COALESCE(jsonb_agg(jsonb_build_object(
+      'exclusive', lm.exclusive, 'sandbox_id', lm.sandbox_id, 'mount_path', lm.mount_path,
+      'sandbox_deleted', ${exclusiveHolderDeletedSql('lm')}::boolean)), '[]'::jsonb)
+    FROM volume_mounts lm WHERE lm.volume_id = ${volumeId} AND lm.unmounted_at IS NULL AND (lm.mount_path = '/' OR lm.exclusive))`;
 
 // Shared by the ordinary read and the no-wait preparation snapshot. The
 // transaction still rechecks this under its single-writer locks.
 async function assertMountableFromLive(
-  vol: { id: string; name: string }, exclusive: boolean, live: LiveHolder[], ex: Tx,
+  vol: { id: string; name: string }, exclusive: boolean, holders: LiveHolder[], ex: Tx,
   opts: { refuseRootUse?: boolean },
 ): Promise<void> {
   // A head mount's root-use refusal comes from the same read (it was a query
   // of its own in front of this one: one more round trip per mount).
-  if (opts.refuseRootUse && live.some((r) => r.mount_path === '/')) {
+  if (opts.refuseRootUse && holders.some((r) => r.mount_path === '/')) {
     throw new VolConflict(409, 'root_volume_in_use', `volume ${vol.name} is the root disk of a sandbox; it cannot be mounted elsewhere`);
   }
-  const holder = live.find((r) => r.exclusive === true);
-  if (holder) {
-    throw new VolConflict(409, 'volume_in_use', `volume ${vol.name} is mounted exclusively by sandbox ${holder.sandbox_id}; it has one writer`, { sandbox_id: holder.sandbox_id });
-  }
+  const holder = holders.find((r) => r.exclusive === true);
+  if (holder) throw exclusiveHolderRefusal(vol, holder);
   if (!exclusive) return;
-  if (live.length) {
-    throw new VolConflict(409, 'volume_in_use', `volume ${vol.name} is mounted by ${live.length} other mount(s); an exclusive mount must be its only mount`, { mounts: live.length });
+  // Only an exclusive request asks whether any mount is live, and how many
+  // for its refusal: a shared mount's check never counts them.
+  const [live] = await ex.execute(sql`
+    SELECT count(*)::int AS n FROM volume_mounts WHERE volume_id = ${vol.id} AND unmounted_at IS NULL
+  `) as Array<{ n: number }>;
+  if (Number(live?.n ?? 0) > 0) {
+    const n = Number(live!.n);
+    throw new VolConflict(409, 'volume_in_use', `volume ${vol.name} is mounted by ${n} other mount(s); an exclusive mount must be its only mount`, { mounts: n });
   }
   await assertNothingMovesHead(vol, ex);
 }
@@ -708,7 +740,7 @@ export async function assertNothingMovesHead(vol: { id: string; name: string }, 
 }
 
 /** What prepareMountSet resolved: the mounts it can open, and the optional ones it holds. */
-export type PreparedSet = { prepared: PreparedMount[]; held: HeldMount[] };
+type PreparedSet = { prepared: PreparedMount[]; held: HeldMount[] };
 
 type PrepareOpts = {
     subimageWaitMs: number; mayCreateSubdirs: boolean;
@@ -745,7 +777,8 @@ export async function prepareMountSet(orgId: string, specs: MountSpec[], opts: P
   const settled = await Promise.allSettled(specs.map((s, i) => (isOptionalSpec(s)
     ? prepareOne(orgId, s, optionalBy, optionalOpts, clocks[i]!)
     : prepareOne(orgId, s, settleBy, opts, clocks[i]!))));
-  const failed = settled.find((r, i): r is PromiseRejectedResult => r.status === 'rejected' && !isOptionalSpec(specs[i]!));
+  const over = await Promise.all(settled.map((r, i) => (r.status === 'rejected' && !isOptionalSpec(specs[i]!) ? overCapDeriving(orgId, specs[i]!, r.reason) : false)));
+  const failed = settled.find((r, i): r is PromiseRejectedResult => r.status === 'rejected' && !isOptionalSpec(specs[i]!) && !over[i]);
   if (failed) throw failed.reason;
   // The [create-timing] clock gets the slowest spec's steps: that chain is
   // the time the create waited.
@@ -765,6 +798,30 @@ export async function prepareMountSet(orgId: string, specs: MountSpec[], opts: P
     held.push(await holdFor(orgId, specs[i]!, r.reason, opts.mayCreateSubdirs));
   }
   return { prepared, held };
+}
+
+/**
+ * A required mount whose sub_path image is not ready after the wait is
+ * normally refused 503 and retried by its caller; the build lands and the
+ * retry mounts. A folder past the folder cap is the exception: its build can
+ * take minutes, and a folder too large for the file API must never be what
+ * stops a sandbox starting. It is held like an optional mount and attached
+ * when the image lands.
+ */
+async function overCapDeriving(orgId: string, spec: MountSpec, e: unknown): Promise<boolean> {
+  if (!spec.subdir) return false;
+  const code = classifyMountFailure(e).code;
+  if (code !== 'sub_path_deriving' && code !== 'sub_path_derive_failed') return false;
+  try {
+    const vol = await resolveVolume(orgId, spec.volume);
+    const head = vol?.headCommitId ? await commitById(vol.headCommitId) : null;
+    if (!vol || !head) return false;
+    const [{ measureFolder }, { subPathMaxBytes }] = await Promise.all([import('./folderUsage'), import('./limits')]);
+    const cap = subPathMaxBytes(vol);
+    return (await measureFolder(vol, head, spec.subdir, cap)).bytes > cap;
+  } catch {
+    return false; // Not known to be over: the ordinary refusal stands.
+  }
 }
 
 /**
@@ -1128,7 +1185,7 @@ export async function retryFolderDerivation(volumeId: string, subPath: string): 
  * (vol_sync.go), so it stays short; a delta derivation takes well under a
  * second, a host's poll another second or two.
  */
-export const SYNC_SUBIMAGE_WAIT_MS = 3_000;
+const SYNC_SUBIMAGE_WAIT_MS = 3_000;
 
 /** Syncs that caught a mount up to an earlier head's image while the head's was derived (the /metrics scrape). */
 export const syncSubimageServed = { behind: 0 };
@@ -1215,7 +1272,7 @@ const SAVE_STUCK = ['tree_too_large', 'scratch image over budget'] as const;
  *   children/a/ changes nothing a mount of children/b/ will ever read.
  * - `among`: only these, so a wait follows the departures it started with.
  */
-async function departingWriterIds(volumeId: string, opts: { subdir?: string; among?: Departing } = {}): Promise<Departing> {
+export async function departingWriterIds(volumeId: string, opts: { subdir?: string; among?: Departing } = {}): Promise<Departing> {
   const c = departingColumns(volumeId, opts);
   const [r] = await db.execute(sql`SELECT ${c.mounts} AS mounts, ${c.stuck} AS stuck, ${c.replicas} AS replicas, ${c.merges} AS merges`) as any[];
   return departingOf(r);
@@ -1271,13 +1328,24 @@ function departingColumns(volumeId: string, opts: { subdir?: string; among?: Dep
                     AND hc.status IN ('pending', 'in_progress')
                     AND COALESCE(hc.picked_at, hc.created_at) > now() - make_interval(secs => hc.visibility_timeout_s)))))`;
   const stuck = sql`(m.error LIKE ${SAVE_STUCK[0] + '%'} OR m.error LIKE ${'%' + SAVE_STUCK[1] + '%'})`;
+  // Only the volume's live writers can be departing ones: the mount-only
+  // half of `departing`, read first and once (MATERIALIZED), from
+  // volume_mounts_live_writer_idx (migrations/2026-11-13-volume-mounts-live-writer-index.sql),
+  // then joined to their sandboxes and hosts. In one plan with those joins
+  // the planner walked every host's live mounts, or every live mount of the
+  // volume: its readers too, 20,000 rows for a volume 10,000 sandboxes read.
+  // `departing` still applies in full to what it reads.
+  const fromWriters = (keep: SQL) => sql`(WITH m AS MATERIALIZED (
+        SELECT m.id, m.volume_id, m.sandbox_id, m.host_id, m.state, m.sub_path, m.error, m.unmounted_at, m.read_only,
+               m.share_effective, m.retry_at
+          FROM volume_mounts m WHERE m.volume_id = ${volumeId} AND m.unmounted_at IS NULL
+           AND m.read_only = false AND m.share_effective IS DISTINCT FROM 'node' AND m.retry_at IS NULL)
+      SELECT COALESCE(array_agg(m.id), '{}') FROM m LEFT JOIN sandboxes s ON s.id = m.sandbox_id
+         JOIN hosts h ON h.id = m.host_id
+        WHERE ${departing} AND ${keep})`;
   return {
-    mounts: sql`(SELECT COALESCE(array_agg(m.id), '{}') FROM volume_mounts m LEFT JOIN sandboxes s ON s.id = m.sandbox_id
-         JOIN hosts h ON h.id = m.host_id
-        WHERE ${departing} AND NOT COALESCE(${stuck}, false))`,
-    stuck: sql`(SELECT COALESCE(array_agg(m.id), '{}') FROM volume_mounts m LEFT JOIN sandboxes s ON s.id = m.sandbox_id
-         JOIN hosts h ON h.id = m.host_id
-        WHERE ${departing} AND COALESCE(${stuck}, false))`,
+    mounts: fromWriters(sql`NOT COALESCE(${stuck}, false)`),
+    stuck: fromWriters(sql`COALESCE(${stuck}, false)`),
     // A node replica closing (its last attachment left): its final commit
     // is a whole-volume writer's last data.
     replicas: sql`(SELECT COALESCE(array_agg(r.id), '{}') FROM volume_node_replicas r
@@ -1320,9 +1388,7 @@ async function departingAndVolume(orgId: string, volumeId: string, subdir: strin
     affinity$: affinityIds ? affinitySnapshot(orgId, affinityIds) : sql<VolumeAffinity | null>`NULL::jsonb`,
     head$: getTableColumns(volumeCommits),
     subimage$: getTableColumns(volumeSubimages),
-    live$: sql<LiveHolder[]>`(SELECT COALESCE(jsonb_agg(jsonb_build_object(
-      'exclusive', lm.exclusive, 'sandbox_id', lm.sandbox_id, 'mount_path', lm.mount_path)), '[]'::jsonb)
-      FROM volume_mounts lm WHERE lm.volume_id = ${volumes.id} AND lm.unmounted_at IS NULL)`,
+    live$: liveHoldersSql(sql`${volumeId}`),
   }).from(volumes)
     .leftJoin(volumeCommits, eq(volumeCommits.id, volumes.headCommitId))
     .leftJoin(volumeSubimages, and(
@@ -1418,22 +1484,13 @@ async function volumeFlushing(vol: { id: string; name: string }, left: Departing
 }
 
 /** What a host needs to mount a set of volumes (scheduler.ts volGate). */
-export type VolNeeds = { minVolV: number; volFingerprint: string | null; minVolChunkV?: number };
+type VolNeeds = { minVolV: number; volFingerprint: string | null; minVolChunkV?: number };
 
 /** A host that reads format 2 (chunked) blocks advertises volChunkV >= this. */
 export const VOL_CHUNK_READ_V = 1;
-/** A host that writes them (chunks a format 2 volume's commits) advertises volChunkV >= this. */
-export const VOL_CHUNK_WRITE_V = 2;
-/**
- * A host that reads and writes format 3 (packed blocks with locators)
- * advertises volChunkV >= this. An older host would read a format 3 volume
- * only through its recipes and commit it as format 2, so it gets none.
- */
-export const VOL_CHUNK_PACKED_V = 3;
 
 /** The volChunkV a host needs to mount volumes of these formats; 0 for none. */
 function minChunkVFor(formats: number[]): number {
-  if (formats.some((f) => f >= VOL_FORMAT_PACKED)) return VOL_CHUNK_PACKED_V;
   return formats.some((f) => f >= VOL_FORMAT_CHUNKED) ? VOL_CHUNK_READ_V : 0;
 }
 
@@ -1445,8 +1502,7 @@ export function hostChunkV(host: { metadata?: unknown } | null | undefined): num
 
 /**
  * Hosts a sandbox with these mounts may land on: vol_v >= 1 and the volumes'
- * object store, and one that reads chunked blocks when any is format 2 (one
- * at VOL_CHUNK_PACKED_V when any is format 3).
+ * object store, and one that reads chunked blocks when any is format 2.
  */
 export function mountPlacement(prepared: Array<{ vol: VolumeRecord; behindHead?: boolean }>): VolNeeds {
   if (!prepared.length) return { minVolV: 0, volFingerprint: null };
@@ -1478,7 +1534,7 @@ export function mountPlacement(prepared: Array<{ vol: VolumeRecord; behindHead?:
  * (share_fallback_reason replica_host_full, nodeReplicas.ts placeReplica)
  * until multi-host replicas (P2) let that host open a replica of its own.
  */
-export type VolumeAffinity = { preferHostIds: string[]; fullReplicaHostIds: string[] };
+type VolumeAffinity = { preferHostIds: string[]; fullReplicaHostIds: string[] };
 
 export function replicaHostCap(): number {
   const n = Math.floor(cfgNumber(K.VOL_NODE_SHARE_REPLICA_CAP));
@@ -1561,16 +1617,14 @@ export async function sandboxMountPlacement(sandboxId: string, ex: Tx = db): Pro
   const rows = await ex.select({ fp: volumes.storageConfigFingerprint, format: volumes.volFormat }).from(volumeMounts)
     .innerJoin(volumes, eq(volumes.id, volumeMounts.volumeId))
     .where(and(eq(volumeMounts.sandboxId, sandboxId), isNull(volumeMounts.unmountedAt))).limit(MAX_MOUNTS_PER_SANDBOX);
+  return mountPlacementForRows(rows);
+}
+
+/** Shared by the ordinary read and the ordered resident START batch. */
+export function mountPlacementForRows(rows: Array<{ fp: string | null; format: number | null }>): VolNeeds {
   if (!rows.length) return { minVolV: 0, volFingerprint: null };
   const minChunkV = minChunkVFor(rows.map((r: { format: number | null }) => volumeFormat({ volFormat: r.format })));
   return { minVolV: 1, volFingerprint: rows[0]!.fp ?? null, ...(minChunkV ? { minVolChunkV: minChunkV } : {}) };
-}
-
-/** Why a sandbox with these mounts found no host: the create's 503 message. */
-export function volHostRefusal(needs: VolNeeds): string {
-  return (needs.minVolChunkV ?? 0) >= VOL_CHUNK_PACKED_V
-    ? `no capacity on a host that can mount these volumes: a format 3 volume mounts only on hosts at volChunkV ${VOL_CHUNK_PACKED_V} or later`
-    : 'no capacity on a host that can mount these volumes';
 }
 
 /** Does an already-chosen host satisfy a sandbox's mount requirement? */
@@ -1588,6 +1642,16 @@ export function hostMeetsVol(host: { volV?: number | null; volConfigFingerprint?
  * volume did not resolve gets no row (volume_mounts.volume_id): the caller
  * answers it from the hold itself (serializeUnresolvedHold).
  */
+/** The fresh row shape, shared by ordinary insertion and terminal plan validation. */
+export function freshMountRow(p: PreparedMount, sandboxId: string, orgId: string, hostId: string, share: Partial<ShareColumns> = {}) {
+  return {
+    id: newMountId(), volumeId: p.vol.id, orgId, sandboxId, hostId, mountPath: p.mountPath, subPath: p.subPath,
+    readOnly: p.readOnly, generation: 1, baseCommitId: p.baseCommitId, mountedCommitId: p.commit.commitId, state: 'pending',
+    pinnedCommitId: p.pinnedCommitId ?? null, exclusive: p.exclusive === true,
+    ...(p.optional ? { required: false } : {}), ...share,
+  };
+}
+
 export async function insertMountRows(
   tx: Tx, sandboxId: string, orgId: string, hostId: string, prepared: PreparedMount[], templateId?: string | null, held: HeldMount[] = [],
   // Create only: called once after all INSERTs are queued, even for empty input.
@@ -1624,13 +1688,7 @@ export async function insertMountRows(
     } else if (p.share) {
       share = await nodeShareColumns(orgId, p.share, shareCtx, tx);
     }
-    values.push({
-      id: newMountId(), volumeId: p.vol.id, orgId, sandboxId, hostId, mountPath: p.mountPath, subPath: p.subPath,
-      readOnly: p.readOnly, generation: 1, baseCommitId: p.baseCommitId, mountedCommitId: p.commit.commitId, state: 'pending',
-      pinnedCommitId: p.pinnedCommitId ?? null, exclusive: p.exclusive === true,
-      ...(p.optional ? { required: false } : {}),
-      ...share,
-    });
+    values.push(freshMountRow(p, sandboxId, orgId, hostId, share));
   }
   // A node request this host cannot serve runs private: count it here, where
   // the share is decided. Mounts that asked to be private past the cap are
@@ -1701,7 +1759,7 @@ export function heldRowValues(h: HeldMount, sandboxId: string, orgId: string, ho
     id: newMountId(), volumeId: h.vol!.id, orgId, sandboxId, hostId, mountPath: h.spec.mountPath, subPath: h.spec.subdir,
     readOnly: h.spec.readOnly, generation: 1, baseCommitId: null, mountedCommitId: null, pinnedCommitId: null, exclusive: false,
     state: h.state, shareRequested: h.spec.share ?? null, shareEffective: null, shareFallbackReason: null, replicaId: null,
-    required: false, errorCode: h.code, error: h.error, errorDetail: { ...h.detail, request },
+    required: h.spec.required === false ? false : true, errorCode: h.code, error: h.error, errorDetail: { ...h.detail, request },
     // A failed hold is looked at again only when its head or cap changed;
     // a pending one after the first backoff step.
     retryAt: new Date(Date.now() + (h.state === 'pending' ? holdBackoffMs(0) : 0)), attempts: 0,
@@ -1772,7 +1830,7 @@ export function s3PrefixFor(orgId: string): string {
   return `${p ? `${p}/` : ''}vol/${orgId}/`;
 }
 
-export type VolPolicy = {
+type VolPolicy = {
   backgroundMs: number; minIntervalMs: number; l2: boolean; fastAck: boolean;
   /** Only to hosts with vol_v >= VOL_V_INLINE_META; older hosts keep today's commit path. */
   inlineMeta?: boolean; writeBehind?: boolean; flushDebounceMs?: number;
@@ -1862,7 +1920,17 @@ export const ROOT_POLICY = { backgroundMs: 10_000, minIntervalMs: 5_000, flushDe
 const INLINE_META_ON = process.env.PT_VOL_INLINE_META !== '0';
 
 /** How long vold lets a guest sync settle before it commits (was 200 ms; minIntervalMs still bounds the rate). */
-export const VOL_FLUSH_DEBOUNCE_MS = 25;
+const VOL_FLUSH_DEBOUNCE_MS = 25;
+
+/**
+ * The operator's L2 and fast-ack flags as a mount's commits should follow them.
+ * A mount's policy is fixed when it opens, so the commit reply carries these
+ * too: a mount opened before a flag changed follows it from its next commit.
+ */
+export function volAckPolicy(): { l2: boolean; fastAck: boolean } {
+  const l2 = cfgBool(K.VOL_L2_ENABLED);
+  return { l2, fastAck: l2 && cfgBool(K.VOL_FAST_COMMIT_ACK) };
+}
 
 /**
  * The commit policy for a mount on a host of capability `hostVolV`. The fast
@@ -1871,14 +1939,14 @@ export const VOL_FLUSH_DEBOUNCE_MS = 25;
  * but the host's own capability. Fast ack stays the one operator flag.
  */
 export function mountPolicy(orgId: string, hostVolV = 0, root = false, format = 1, singleWriter = root, explicitCommit = false): VolPolicy {
-  const l2 = cfgBool(K.VOL_L2_ENABLED);
+  const { l2, fastAck } = volAckPolicy();
   const perMinute = Math.max(1, volLimits(orgId).volCommitsPerMinute);
   const minIntervalMs = Math.floor(60_000 / perMinute);
   const policy: VolPolicy = {
     backgroundMs: cfgNumber(K.VOL_BACKGROUND_COMMIT_MS) || 5000,
     minIntervalMs,
     l2,
-    fastAck: l2 && cfgBool(K.VOL_FAST_COMMIT_ACK),
+    fastAck,
     zstdBody: true,
   };
   if (hostVolV >= VOL_V_INLINE_META && INLINE_META_ON) {
@@ -1893,9 +1961,9 @@ export function mountPolicy(orgId: string, hostVolV = 0, root = false, format = 
   // fast ack off. Both hold, and it saves chunked behind the ack like any
   // format 2 mount; whole blocks stay the fallback, so the control plane can
   // be deployed ahead of the hosts, and the hosts rolled ahead of the flag.
-  const wholeBlocks = explicitCommit && format < VOL_FORMAT_PACKED && !(hostVolV >= VOL_V_CHUNK_BEHIND && policy.fastAck);
+  const wholeBlocks = explicitCommit && !(hostVolV >= VOL_V_CHUNK_BEHIND && policy.fastAck);
   if (format >= VOL_FORMAT_CHUNKED && !wholeBlocks) {
-    policy.format = format >= VOL_FORMAT_PACKED ? VOL_FORMAT_PACKED : VOL_FORMAT_CHUNKED;
+    policy.format = VOL_FORMAT_CHUNKED;
     // The format 1 write-behind stores whole blocks in S3 ahead of the
     // commit, and a chunked volume's sweep keeps a whole block live beside
     // the recipe the commit writes for it, so a format 2 mount is sent
@@ -1907,12 +1975,9 @@ export function mountPolicy(orgId: string, hostVolV = 0, root = false, format = 
     // the chunk write (claims, packs, recipes) goes behind the ack, bounded
     // per mount and per host (vold chunkbehind.go). A commit past the bound
     // chunk-writes the rest before the ack. A host without fastAck, the L2
-    // or a chunk store commits the chunk write before the ack. Format 3
-    // stores whole blocks in packs with locators, and has neither fast ack
-    // nor staging.
+    // or a chunk store commits the chunk write before the ack.
     policy.writeBehind = false;
-    if (format >= VOL_FORMAT_PACKED) policy.fastAck = false;
-    else if (!root && denseRecipesAllowed()) policy.denseRecipes = true;
+    if (!root && denseRecipesAllowed()) policy.denseRecipes = true;
   }
   // A root disk's cadence, and an exclusive mount's (the work volume: a
   // commit every 10 s at most while dirty, at least 5 s apart).
@@ -1925,13 +1990,12 @@ export function mountPolicy(orgId: string, hostVolV = 0, root = false, format = 
   }
   // ptxp-v2 P1: a single writer (a root disk; an exclusive whole-volume git
   // mount) never merges, so nothing about its save needs the index, and its
-  // RPO is enforced. A chunked mount's blocks are cut along the files the
-  // index names, so a chunked data mount builds it inline and fails its save
-  // with it. A chunked root disk (format 2) is told asyncIndex too: its host
-  // still builds the index inline, but a failed build no longer fails the
-  // save (the commit goes without it and the late index follows), which is
-  // all a format 1 root's async index guarantees.
-  if (singleWriter && hostVolV >= VOL_V_ASYNC_INDEX && (policy.format === undefined || (root && policy.format === VOL_FORMAT_CHUNKED))) {
+  // RPO is enforced. A format 2 single writer is told asyncIndex too: its
+  // blocks are cut along the files the index names, so its host still tries
+  // the index inline, but a build that fails or runs past a few seconds no
+  // longer holds the save (the commit goes without it, cut plainly, and the
+  // late index follows), which is all a format 1 single writer's guarantees.
+  if (singleWriter && hostVolV >= VOL_V_ASYNC_INDEX) {
     if (volAsyncIndexEnabled(orgId)) policy.asyncIndex = true;
   }
   // M0: every single-writer mount carries the bounded RPO, whatever its
@@ -2106,8 +2170,8 @@ const json = <T>(v: unknown): T => (typeof v === 'string' ? JSON.parse(v) : v) a
  * enq_vol against reads of under a millisecond; at a 14 ms round trip, 176 ms
  * cold and 22 ms warm (bootReads.int). One statement is one Parse+Describe.
  */
-export async function bootReads(ex: Tx, sandboxId: string, hostId: string, withStartReplay = false): Promise<{
-  rows: MountRow[]; volV: number; modes: Map<string, MountVolume>; sbx: { disk_gb: number; org_id: string } | undefined; subimages: SubimageMap;
+export async function bootReads(ex: Tx, sandboxId: string, hostId: string, withStartReplay = false, readOnly = false): Promise<{
+  heldSnapshot?: string; rows: MountRow[]; volV: number; modes: Map<string, MountVolume>; sbx: { disk_gb: number; org_id: string } | undefined; subimages: SubimageMap;
   startReplay?: { metadata: unknown; secretPolicyV: number | null; hasLiveSecrets: boolean; hasVolMounts: boolean };
 }> {
   // The boot lists mounts in a fixed order: by when they were made, then by
@@ -2124,7 +2188,7 @@ export async function bootReads(ex: Tx, sandboxId: string, hostId: string, withS
   const [r] = await ex.execute(sql`
     SELECT
       (SELECT COALESCE(json_agg(to_jsonb(m) ORDER BY m.created_at, m.mount_path, m.id), '[]'::json)
-         FROM (SELECT * FROM ${volumeMounts} lk WHERE lk.sandbox_id = ${sandboxId} AND lk.unmounted_at IS NULL FOR UPDATE) m) AS mounts,
+         FROM (SELECT * FROM ${volumeMounts} lk WHERE lk.sandbox_id = ${sandboxId} AND lk.unmounted_at IS NULL ${readOnly ? sql`` : sql`FOR UPDATE`}) m) AS mounts,
       (SELECT h.vol_v FROM ${hosts} h WHERE h.id = ${hostId}) AS vol_v,
       (SELECT COALESCE(json_agg(json_build_object('id', v.id, 'sync_mode', v.sync_mode, 'vol_format', v.vol_format, 'forked', v.forked_from_volume_id IS NOT NULL, 'durability', v.durability,
                                                   'head_commit_id', v.head_commit_id, 'head', CASE WHEN c.id IS NULL THEN NULL ELSE to_jsonb(c) END)), '[]'::json)
@@ -2141,6 +2205,7 @@ export async function bootReads(ex: Tx, sandboxId: string, hostId: string, withS
   `) as Array<Record<string, unknown>>;
   const vols = json<Array<{ id: string; sync_mode: string; vol_format: number | null; forked?: boolean; durability?: string; head_commit_id: string | null; head: Record<string, unknown> | null }>>(r?.vols ?? []);
   return {
+    ...(readOnly ? { heldSnapshot: JSON.stringify(json<unknown[]>(r?.mounts ?? [])) } : {}),
     ...(withStartReplay ? { startReplay: r?.start_replay ? json<NonNullable<Awaited<ReturnType<typeof bootReads>>['startReplay']>>(r.start_replay) : undefined } : {}),
     rows: json<Array<Record<string, unknown>>>(r?.mounts ?? []).map((m) => rowFromJson<MountRow>(volumeMounts, m)),
     volV: Number(r?.vol_v ?? 0),
@@ -2168,12 +2233,66 @@ export type CreateBootSnapshot = {
 export type MountedStartContext = {
   sandboxId: string; hostId: string; data: Awaited<ReturnType<typeof bootReads>>;
 };
-export async function mountedStartContext(ex: Tx, sandboxId: string, hostId: string): Promise<MountedStartContext> {
-  return { sandboxId, hostId, data: await bootReads(ex, sandboxId, hostId, true) };
+export async function mountedStartContext(ex: Tx, sandboxId: string, hostId: string, readOnly = false): Promise<MountedStartContext> {
+  return { sandboxId, hostId, data: await bootReads(ex, sandboxId, hostId, true, readOnly) };
+}
+
+/** Only held mounts have no boot devices/head descriptors. The read-only
+ * post-COMMIT tail can carry them without running bootReads or moving scratch.
+ * Other shapes must use the ordinary late preparation. */
+export function residentHeldStartContext(sandboxId: string, ready: import('../sandboxStartClaim').ResidentReady): MountedStartContext | undefined {
+  if (!ready.noScratch || ready.hasLiveSecrets || !ready.hasVolMounts) return;
+  const raw = json<Array<Record<string, unknown>>>(ready.heldMounts ?? []);
+  const rows = raw.map((m) => rowFromJson<MountRow>(volumeMounts, m));
+  if (!rows.length || !rows.every((m) => isHeld(m) && m.required === false && m.mountPath !== '/')) return;
+  return { sandboxId, hostId: ready.hostId, data: {
+    rows, heldSnapshot: JSON.stringify(raw), volV: VOL_V_INLINE_META,
+    modes: new Map(), subimages: new Map(), sbx: undefined,
+  } };
+}
+
+/** A speculative snapshot contains ONLY held optional mounts. No boot descriptor,
+ * scratch move, metadata flush or row lock is allowed before capacity admission. */
+export function canSpeculateHeldStart(ctx: MountedStartContext): boolean {
+  return ctx.data.volV >= VOL_V_INLINE_META && ctx.data.rows.length > 0
+    && ctx.data.rows.every(isHeld) && ctx.data.heldSnapshot !== undefined;
+}
+/** Lock and compare complete live rows (not just state/id). A changed retry,
+ * generation, device/share decision, removed or newly attached mount falls back
+ * to the ordinary late build. Host downgrade also invalidates the snapshot. */
+export function heldStartSnapshotCTE(ctx: MountedStartContext, noWait = false): SQL {
+  return sql`held_locked AS MATERIALIZED (
+    SELECT to_jsonb(m) AS row FROM ${volumeMounts} m
+     WHERE m.sandbox_id = ${ctx.sandboxId} AND m.unmounted_at IS NULL
+       AND EXISTS (SELECT 1 FROM held_owner) FOR UPDATE ${noWait ? sql`NOWAIT` : sql``}
+  ), held_valid AS MATERIALIZED (
+    SELECT COALESCE((SELECT jsonb_agg(row ORDER BY row->>'created_at', row->>'mount_path', row->>'id') FROM held_locked), '[]'::jsonb)
+      = ${ctx.data.heldSnapshot!}::jsonb
+      AND (SELECT vol_v FROM ${hosts} WHERE id = ${ctx.hostId}) >= ${VOL_V_INLINE_META} AS ok
+  )`;
+}
+
+/** All-held START rows carry no boot devices. Their ordinary guarded writes may
+ * share the final fenced command statement, never an earlier admission read. */
+export type HeldStartRepoints = {
+  sandboxId: string; hostId: string; at: Date;
+  rows: Array<{ id: string; state: string; resetRetry: boolean }>;
+};
+export function heldStartRepointSQL(plan: HeldStartRepoints, gate: SQL = sql`TRUE`): SQL {
+  return sql`UPDATE ${volumeMounts} m
+    SET state = CASE WHEN p.reset_retry THEN 'pending' ELSE m.state END,
+        host_id = ${plan.hostId},
+        retry_at = CASE WHEN p.reset_retry THEN ${plan.at.toISOString()}::timestamptz ELSE m.retry_at END,
+        updated_at = ${plan.at.toISOString()}::timestamptz
+    FROM jsonb_to_recordset(${JSON.stringify(plan.rows.map((r) => ({ id: r.id, state: r.state, reset_retry: r.resetRetry })))}::jsonb)
+      AS p(id text, state text, reset_retry boolean)
+    WHERE m.id = p.id AND m.sandbox_id = ${plan.sandboxId}
+      AND m.state = p.state AND m.unmounted_at IS NULL AND ${gate}
+    RETURNING m.id`;
 }
 
 /** Host capability (heartbeat volV) from which sandbox.restore commits, closes and remounts the sandbox's volumes. */
-export const VOL_V_RESTORE_MOUNTS = 4;
+const VOL_V_RESTORE_MOUNTS = 4;
 
 /**
  * Called by enqueueHostCommand for boot and flush ops. Reads the sandbox's live
@@ -2183,7 +2302,7 @@ export const VOL_V_RESTORE_MOUNTS = 4;
  * A create's rows were written moments ago in the same transaction and are
  * passed through untouched.
  */
-export async function volMountsForCommand(ex: Tx, sandboxId: string, hostId: string, op: string, boot: boolean, createSnapshot?: CreateBootSnapshot, startContext?: MountedStartContext): Promise<{ volMounts: Array<VolMount | VolShareMount> | null; hasRw: boolean }> {
+export async function volMountsForCommand(ex: Tx, sandboxId: string, hostId: string, op: string, boot: boolean, createSnapshot?: CreateBootSnapshot, startContext?: MountedStartContext, deferHeldStart?: (plan: HeldStartRepoints) => void): Promise<{ volMounts: Array<VolMount | VolShareMount> | null; hasRw: boolean }> {
   if (!boot) {
     // One narrow read: the overwhelming majority of sandboxes have no
     // mounts, and for them this is the only query (an index probe).
@@ -2208,6 +2327,29 @@ export async function volMountsForCommand(ex: Tx, sandboxId: string, hostId: str
   const { rows, volV, modes, sbx: sbxRow, subimages } = startContext?.data ?? createSnapshot?.data ?? await bootReads(ex, sandboxId, hostId);
   if (!rows.length) return { volMounts: null, hasRw: false };
   const hasRw = rows.some((r) => r.readOnly !== true);
+  if (deferHeldStart && startContext && op === 'sandbox.start' && volV >= VOL_V_INLINE_META && rows.every(isHeld)) {
+    const writes = rows.filter((r) => (r.state !== 'pending' && r.state !== 'failed') || r.hostId !== hostId)
+      .map((r) => ({ id: r.id, state: r.state, resetRetry: r.state !== 'pending' && r.state !== 'failed' }));
+    if (writes.length) deferHeldStart({ sandboxId, hostId, at: new Date(), rows: writes });
+    return { volMounts: [], hasRw };
+  }
+  // A sandbox that boots from a volume: its start is a cold boot the root
+  // disk's re-point already fenced (rootVolume.ts repointRootMount). Any
+  // other sandbox's exclusive mount is judged here, under the rows' locks,
+  // before anything below may return without it: a memory image from another
+  // time is refused whatever the host's version (rootVolume.ts
+  // exclusiveBootRefusal).
+  const rootBoot = rows.some((r) => r.mountPath === '/');
+  const { exclusiveBootRefusal } = rows.some((r) => r.exclusive) ? await import('./rootVolume') : { exclusiveBootRefusal: null as never };
+  // A cold boot's own pending row (a fresh create, or a failed first boot's
+  // retry elsewhere: re-pointed at head below, its old generation fenced) is
+  // not asked.
+  const isTemplateExclusive = (r: MountRow) => r.exclusive && !rootBoot && !(op === 'sandbox.create' && r.state === 'pending');
+  for (const r of rows) {
+    if (!isTemplateExclusive(r)) continue;
+    const refusal = exclusiveBootRefusal(r, modes.get(r.volumeId)?.headCommitId, op, hostId);
+    if (refusal) throw refusal;
+  }
   // A host from before VOL_V_RESTORE_MOUNTS ignores a restore's mounts:
   // re-pointed here, the rows would wait for a boot that never opens them.
   if (op === 'sandbox.restore' && volV < VOL_V_RESTORE_MOUNTS) return { volMounts: null, hasRw };
@@ -2334,7 +2476,19 @@ export async function volMountsForCommand(ex: Tx, sandboxId: string, hostId: str
       continue;
     }
     const at = await headRefFor(row, ex, vinfo, subimages);
-    if (!at) continue;
+    if (!at) {
+      // A sub_path mount with no image to boot on (its head's is not built and
+      // its last one has aged out): held, not silently left out. The box
+      // starts, and the retry loop derives the image and attaches the mount.
+      if (row.subPath) {
+        repoints.push(startQuery(guardedMountUpdate(ex, row.id, [row.state as MountState], {
+          state: 'pending', hostId, retryAt: new Date(), errorCode: 'sub_path_deriving',
+          error: 'the sub_path image of this folder is being derived; the mount attaches when it is ready', updatedAt: new Date(),
+        }, { generation: Number(row.generation) }) as PromiseLike<MountRow[]>).then(() => {}));
+        repoints[repoints.length - 1]!.catch(() => {});
+      }
+      continue;
+    }
     // Each mount's re-point goes out now and is answered with the others': the
     // rows are independent, and the payload keeps the mounts' order (its slot).
     const slot = out.length;
@@ -2355,6 +2509,7 @@ export async function volMountsForCommand(ex: Tx, sandboxId: string, hostId: str
   await Promise.all(repoints);
   // A slot whose row moved before its re-point landed has no mount.
   for (let i = out.length - 1; i >= 0; i--) if (!out[i]) out.splice(i, 1);
+  await recordOpenedDurability(ex, out, rows);
   const sbx = sbxRow;
   if (sbx) {
     for (const m of out) {
@@ -2369,7 +2524,7 @@ export async function volMountsForCommand(ex: Tx, sandboxId: string, hostId: str
 const GIB = 1024 ** 3;
 
 /** An exclusive mount whose last session's writes are on another host's overlay. */
-export function exclusiveUnsavedElsewhere(row: { id: string; hostId: string | null; dirtyBytes: number | null }): VolConflict {
+function exclusiveUnsavedElsewhere(row: { id: string; hostId: string | null; dirtyBytes: number | null }): VolConflict {
   return new VolConflict(409, 'exclusive_volume_flushing',
     `the last session's writes to exclusive mount ${row.id} are still being saved on host ${row.hostId ?? 'unknown'}; retry shortly`,
     { retry_after: 5, mount_id: row.id, host_id: row.hostId, dirty_bytes: Number(row.dirtyBytes ?? 0) });
@@ -2382,7 +2537,7 @@ export function exclusiveUnsavedElsewhere(row: { id: string; hostId: string | nu
  * change size while it runs on the hosts' kernel. The extra space is holes,
  * so it costs no storage, and the device never shrinks below the image.
  */
-export function rootDeviceBytes(orgId: string, diskGb: number): number {
+function rootDeviceBytes(orgId: string, diskGb: number): number {
   return Math.max(rootDiskCapGb(orgId), Number.isFinite(diskGb) ? diskGb : 0) * GIB;
 }
 
@@ -2433,6 +2588,32 @@ async function headRefFor(row: MountRow, ex: Tx, known?: MountVolume, subimages?
   if (!row.mountedCommitId) return null;
   const last = subimages?.get(subimageKey3(row.volumeId, row.mountedCommitId, row.subPath)) ?? await subimageOf(row.volumeId, row.mountedCommitId, row.subPath, ex);
   return last ? { ref: last, base: row.mountedCommitId } : null;
+}
+
+/**
+ * Build the sub_path images a start's required mounts have nothing to boot on
+ * (no image at the head, none at the commit each last served), and wait for
+ * them, bounded, so the sandbox is not reported running without its mount: a
+ * guest's writes to the empty path would be hidden when it attached. Past the
+ * bound the boot holds the mount (state pending, sub_path_deriving) and the
+ * retry loop attaches it. Never throws: a start is not refused for an image.
+ */
+export async function settleBootImages(sandboxId: string, waitMs = 50_000, opening?: readonly BootImageMount[]): Promise<void> {
+  // Undefined retains the standalone caller's fresh read. An empty opening is
+  // a real answer (no required unpinned folder mounts), not a cache miss.
+  const rows = opening ?? await db.select(bootImageMountColumns)
+    .from(volumeMounts).where(bootImageMountWhere(sandboxId));
+  await Promise.all(rows.map(async (m) => {
+    try {
+      const vol = await resolveVolume(m.orgId, m.volumeId);
+      const head = vol?.headCommitId ? await commitById(vol.headCommitId) : null;
+      if (!vol || !head || await subimageOf(vol.id, head.id, m.subPath)) return;
+      if (m.mountedCommitId && await subimageOf(vol.id, m.mountedCommitId, m.subPath)) return;
+      await ensureSubimage(vol, head, m.subPath, waitMs);
+    } catch (e) {
+      console.warn(`[vol] start of ${sandboxId}: the image of /${m.subPath} is not ready: ${(e as Error)?.message ?? e}`);
+    }
+  }));
 }
 
 /** A pinned mount's image: its own commit (the derived image for a sub_path mount), never the head. */
@@ -2500,15 +2681,92 @@ export async function mountsBlockingMemoryClone(sourceSandboxId: string): Promis
 const iso = (d: Date | string | null | undefined) => (d ? new Date(d).toISOString() : null);
 
 /**
- * The level a write through a mount is acknowledged at. Every mount is
- * `commit` today: a write survives the loss of its host once the commit that
- * carries it is in object storage, not when the guest's fsync returns.
- * `node` (fsync reaches host NVMe) and `peer` (also a second node) are the
- * levels a volume may later ask for; reads name the level so a caller never
- * assumes more than it has.
+ * The level a write through a mount is acknowledged at. `commit`: a write
+ * survives the loss of its host once the commit that carries it is in object
+ * storage, not when the guest's fsync returns. `peer`: an acknowledged fsync
+ * is also off the host (vold flushdur.go). The control plane never sends
+ * `node`. A mount runs `peer` only when volMountPayload sends it
+ * (fsyncMount): its volume's durability is `fsync`, it is the volume's single
+ * writer (a root disk or an exclusive mount) and its host keeps flush chains.
+ * Reads name the level so a caller never assumes more than it has.
  */
-export type MountDurability = 'commit' | 'node' | 'peer';
-export const mountDurability = (_m: Pick<MountRow, 'readOnly' | 'shareEffective'>): MountDurability => 'commit';
+type MountDurability = 'commit' | 'node' | 'peer';
+/**
+ * Why a mount of an `fsync` volume runs `commit`. read_only: it writes
+ * nothing. sub_path: a folder mount is never the volume's single writer.
+ * shared_mount: a private or node-shared mount, one of possibly many writers
+ * whose commits are merged; a start replays the flush chain over the
+ * mount's own previous generation, which only a writer whose commits
+ * fast-forward the head can lay back (withReplay). no_host / host_too_old:
+ * its host is unknown, or below VOL_V_FSYNC. restart_pending: it would get
+ * `peer` now, but it was opened before the volume asked for `fsync`; its next
+ * start gives it `peer`.
+ */
+type DurabilityFallback = 'read_only' | 'sub_path' | 'shared_mount' | 'no_host' | 'host_too_old' | 'restart_pending';
+type MountDurabilityInputs = { durability?: string | null; syncMode?: string | null; hostVolV?: number | null };
+
+/**
+ * The level a mount runs at: what the control plane sent its current
+ * generation (opened_durability, stamped by recordOpenedDurability), never
+ * the volume's setting, which reaches a running mount only at its next
+ * start. With the reason, when its volume asks for `fsync`, that it runs
+ * `commit`: the rule volMountPayload applies at a start (fsyncMount), or
+ * restart_pending when that rule would give it `peer` now.
+ */
+function mountDurability(m: Pick<MountRow, 'mountPath' | 'readOnly' | 'subPath' | 'exclusive' | 'shareEffective' | 'hostId' | 'openedDurability'>, v: MountDurabilityInputs): { durability: MountDurability; reason: DurabilityFallback | null } {
+  if (m.openedDurability === 'peer') return { durability: 'peer', reason: null };
+  if (v.durability !== 'fsync') return { durability: 'commit', reason: null };
+  const node = m.shareEffective === 'node';
+  if (!node && fsyncMount(m, v.syncMode, v.durability, Number(v.hostVolV ?? 0))) return { durability: 'commit', reason: 'restart_pending' };
+  const reason: DurabilityFallback = m.readOnly ? 'read_only' : m.subPath ? 'sub_path'
+    : node || !singleWriterMount(m, v.syncMode) ? 'shared_mount' : !m.hostId ? 'no_host' : 'host_too_old';
+  return { durability: 'commit', reason };
+}
+
+/**
+ * Stamps each private mount a boot sends with the level sent to it
+ * (volume_mounts.opened_durability), guarded on the generation sent so a row
+ * a later boot re-pointed is left to that boot. Only a row whose stamp
+ * changes is written: a mount of an `async` volume, which never ran `peer`,
+ * costs no statement.
+ */
+async function recordOpenedDurability(ex: Tx, sent: Array<VolMount | VolShareMount>, rows: ReadonlyArray<Pick<MountRow, 'id' | 'openedDurability'>>): Promise<void> {
+  const had = new Map(rows.map((r) => [r.id, r.openedDurability ?? null]));
+  const changed: Array<{ id: string; generation: number; level: string | null }> = [];
+  for (const vm of sent) {
+    if (!vm.mountId) continue;
+    // A node share runs on its replica's host at commit.
+    const level = 'policy' in vm && vm.policy.durability === 'peer' ? 'peer' : null;
+    if ((had.get(vm.mountId) ?? null) !== level) changed.push({ id: vm.mountId, generation: vm.generation, level });
+  }
+  if (!changed.length) return;
+  const values = sql.join(changed.map((c) => sql`(${c.id}::text, ${c.generation}::int, ${c.level}::text)`), sql`, `);
+  await ex.execute(sql`UPDATE volume_mounts m SET opened_durability = v.level
+    FROM (VALUES ${values}) AS v(id, generation, level)
+    WHERE m.id = v.id AND m.generation = v.generation`);
+}
+
+/**
+ * What a volume's durability gets on its live writable mounts, for the
+ * volume's own reads (GET and PATCH /v1/volumes/{v}): `fsync` when every one
+ * runs `peer`; `async`, with the first such mount's reason, when any runs
+ * `commit`; for an `fsync` volume with none, null with `not_mounted`. It is
+ * what the mounts run now: after a change to the setting, the level they
+ * were opened with until each restarts.
+ */
+export async function volumeDurabilityEffective(vol: Pick<VolumeRecord, 'id' | 'durability' | 'syncMode'>, ex: Tx = db): Promise<{ durability_effective: 'async' | 'fsync' | null; durability_fallback_reason: DurabilityFallback | 'not_mounted' | null }> {
+  const rows = await ex.select({ m: volumeMounts, hostVolV: hosts.volV }).from(volumeMounts)
+    .leftJoin(hosts, eq(hosts.id, volumeMounts.hostId))
+    .where(and(eq(volumeMounts.volumeId, vol.id), isNull(volumeMounts.unmountedAt), eq(volumeMounts.readOnly, false))) as Array<{ m: MountRow; hostVolV: number | null }>;
+  if (!rows.length) {
+    return (vol.durability ?? 'async') === 'fsync' ? { durability_effective: null, durability_fallback_reason: 'not_mounted' } : { durability_effective: 'async', durability_fallback_reason: null };
+  }
+  for (const r of rows) {
+    const d = mountDurability(r.m, { durability: vol.durability, syncMode: vol.syncMode, hostVolV: r.hostVolV });
+    if (d.durability !== 'peer') return { durability_effective: 'async', durability_fallback_reason: d.reason };
+  }
+  return { durability_effective: 'fsync', durability_fallback_reason: null };
+}
 
 /**
  * Which of these mounts are stale: the volume's head holds a commit after the
@@ -2617,7 +2875,8 @@ async function staleForRead(rows: MountRow[]): Promise<Set<string>> {
   return probe.stale;
 }
 
-export function serializeMount(m: MountRow, volumeName: string | null, stale = false) {
+export function serializeMount(m: MountRow, volumeName: string | null, stale = false, vol: MountDurabilityInputs = {}) {
+  const dur = mountDurability(m, vol);
   return {
     id: m.id, sandbox_id: m.sandboxId, volume_id: m.volumeId, volume_name: volumeName, mount_path: m.mountPath,
     read_only: m.readOnly, subdir: m.subPath ? apiPath(m.subPath) : '/', state: m.state, generation: m.generation,
@@ -2626,7 +2885,7 @@ export function serializeMount(m: MountRow, volumeName: string | null, stale = f
     error: m.error ?? null,
     share: requestedShare(m.shareRequested), share_effective: m.shareEffective === 'node' ? 'node' : 'private',
     share_fallback_reason: m.shareFallbackReason ?? null,
-    stale, durability: mountDurability(m), exclusive: m.exclusive === true,
+    stale, durability: dur.durability, durability_fallback_reason: dur.reason, exclusive: m.exclusive === true,
     ...holdFields(m),
     created_at: iso(m.createdAt),
   };
@@ -2661,21 +2920,56 @@ export function serializeUnresolvedHold(h: HeldMount) {
   };
 }
 
-export async function mountsWithNames(where: any): Promise<Array<ReturnType<typeof serializeMount>>> {
-  const rows = await db.select({ m: volumeMounts, name: volumes.name, headCommitId: volumes.headCommitId }).from(volumeMounts)
-    .innerJoin(volumes, eq(volumes.id, volumeMounts.volumeId)).where(where).orderBy(volumeMounts.createdAt);
+function mountsWithNamesQuery(ex: Tx, where: any) {
+  return ex.select({ m: volumeMounts, name: volumes.name, headCommitId: volumes.headCommitId, durability: volumes.durability, syncMode: volumes.syncMode, hostVolV: hosts.volV })
+    .from(volumeMounts).innerJoin(volumes, eq(volumes.id, volumeMounts.volumeId)).leftJoin(hosts, eq(hosts.id, volumeMounts.hostId))
+    .where(where).orderBy(volumeMounts.createdAt);
+}
+
+type NamedMountRow = { m: MountRow; name: string; headCommitId: string | null } & MountDurabilityInputs;
+
+/** Live response rows at the completion's guarded UPDATE snapshot. No separate read flight. */
+export function sandboxMountsEventProjection(sandboxId: string): SQL<unknown> {
+  return sql`(SELECT coalesce(json_agg(json_build_object(
+    'm', to_jsonb(cm), 'name', cv.name, 'headCommitId', cv.head_commit_id,
+    'durability', cv.durability, 'syncMode', cv.sync_mode, 'hostVolV', ch.vol_v
+  ) ORDER BY cm.created_at), '[]'::json)
+    FROM volume_mounts cm JOIN volumes cv ON cv.id = cm.volume_id
+    LEFT JOIN hosts ch ON ch.id = cm.host_id
+    WHERE cm.sandbox_id = ${sandboxId} AND cm.unmounted_at IS NULL)`;
+}
+
+/** JSON bypasses drizzle's nested row mapper; use each column's normal decoder. */
+export function sandboxMountsFromEvent(value: unknown): ReturnType<typeof sandboxMounts> {
+  const rows = json<Array<Omit<NamedMountRow, 'm'> & { m: Record<string, unknown> }>>(value);
+  if (!Array.isArray(rows)) return Promise.reject(new Error('invalid committed mounts projection'));
+  return serializeNamedMountRows(rows.map(r => ({ ...r, m: rowFromJson<MountRow>(volumeMounts, r.m) })));
+}
+
+/** The shared live projection's rows, including the usual bounded stale lookup. */
+export async function serializeNamedMountRows(rows: NamedMountRow[]): Promise<Array<ReturnType<typeof serializeMount>>> {
   // The joined read already proves these mounts current at its snapshot (the
   // same head exclusions staleProbe uses). Do not spend another round trip on
   // fresh attaches. Unknown/different heads still take the bounded probe/walk;
   // this is only the advisory response field, never a write/merge decision.
   const stale = await staleForRead(rows.filter(({ m, headCommitId }) => !headCommitId
     || (headCommitId !== m.mountedCommitId && headCommitId !== m.subCurrentCommitId)).map((r) => r.m));
-  return rows.map((r) => serializeMount(r.m, r.name, stale.has(r.m.id)));
+  return rows.map((r) => serializeMount(r.m, r.name, stale.has(r.m.id), r));
+}
+
+export async function mountsWithNames(where: any): Promise<Array<ReturnType<typeof serializeMount>>> {
+  return serializeNamedMountRows(await mountsWithNamesQuery(db, where));
+}
+
+/** The same live joined read as GET, executable after COMMIT on its owned checkout. */
+export function sandboxMountsQuery(ex: Tx, sandboxId: string, orgId?: string) {
+  return mountsWithNamesQuery(ex, and(eq(volumeMounts.sandboxId, sandboxId), isNull(volumeMounts.unmountedAt),
+    orgId ? eq(volumeMounts.orgId, orgId) : undefined));
 }
 
 /** Live mounts of a sandbox, for the sandbox response's `volume_mounts`. */
-export function sandboxMounts(sandboxId: string) {
-  return mountsWithNames(and(eq(volumeMounts.sandboxId, sandboxId), isNull(volumeMounts.unmountedAt)));
+export async function sandboxMounts(sandboxId: string, orgId?: string) {
+  return serializeNamedMountRows(await sandboxMountsQuery(db, sandboxId, orgId));
 }
 
 /** `{mount}` in a URL: a mount id, or an absolute mount path (URL-decoded by the router). */
@@ -2778,7 +3072,7 @@ export async function hostCanMount(hostId: string, fingerprint: string | null): 
 }
 
 /** What hostCanMount reads of a host, read once by a caller that also needs its volV. */
-export type HostVolFacts = { volV: number; fp: string | null } | null;
+type HostVolFacts = { volV: number; fp: string | null } | null;
 export async function hostVolFacts(hostId: string): Promise<HostVolFacts> {
   const [h] = await db.select({ volV: hosts.volV, fp: hosts.volConfigFingerprint }).from(hosts).where(eq(hosts.id, hostId)).limit(1);
   return h ? { volV: Number(h.volV ?? 0), fp: h.fp ?? null } : null;
@@ -2891,12 +3185,38 @@ export const HOST_LOST_ERROR = 'its host stopped answering; the mount is lost un
  * deleted under it. If the host never returns the row stays unflushed and
  * vol_unflushed pages; if its overlays did not survive, the host reports the
  * mount lost itself.
+ *
+ * What a writable mount's last report held unsaved (its dirty bytes and the
+ * age of its oldest unsaved write) is recorded before anything overwrites it
+ * (hostLostWrites.ts): under the commit durability those writes may have been
+ * fsync-acknowledged, and the takeover that follows starts at the last commit.
  */
 export async function markHostMountsLost(hostId: string): Promise<number> {
-  const rows = await db.update(volumeMounts).set({ state: 'lost', error: HOST_LOST_ERROR, updatedAt: new Date() })
-    .where(and(eq(volumeMounts.hostId, hostId), isNull(volumeMounts.unmountedAt),
-      inArray(volumeMounts.state, [...HOST_LOSABLE_STATES])))
-    .returning({ id: volumeMounts.id });
+  // One transaction: a record that fails leaves the rows as they were, and
+  // the next reaper pass marks them (and records them) again.
+  const rows = await db.transaction(async (tx: any) => {
+    const got = await tx.execute(sql`
+      WITH prev AS MATERIALIZED (
+        SELECT id, state FROM volume_mounts
+         WHERE host_id = ${hostId} AND unmounted_at IS NULL
+           AND state IN (${sql.join(HOST_LOSABLE_STATES.map((s) => sql`${s}`), sql`, `)})
+         ORDER BY id FOR NO KEY UPDATE)
+      UPDATE volume_mounts m SET state = 'lost', error = ${HOST_LOST_ERROR}, updated_at = now()
+        FROM prev WHERE m.id = prev.id
+      RETURNING m.id, m.volume_id AS "volumeId", m.sandbox_id AS "sandboxId", m.mount_path AS "mountPath", m.generation,
+                m.read_only AS "readOnly", prev.state AS "prevState", m.opened_durability AS "openedDurability",
+                m.dirty_bytes AS "dirtyBytes", m.unsaved_since AS "unsavedSince", m.last_commit_id AS "lastCommitId",
+                m.last_commit_at AS "lastCommitAt"`) as any[];
+    const lost: LostMountRow[] = got.map((r) => ({
+      ...r, generation: Number(r.generation), dirtyBytes: Number(r.dirtyBytes ?? 0), readOnly: r.readOnly === true,
+      unsavedSince: r.unsavedSince ? new Date(r.unsavedSince) : null, lastCommitAt: r.lastCommitAt ? new Date(r.lastCommitAt) : null,
+    }));
+    if (lost.some(heldUnsavedWrites)) {
+      const [h] = await tx.execute(sql`SELECT last_heartbeat FROM hosts WHERE id = ${hostId}`) as any[];
+      await recordHostLostWrites(hostId, h?.last_heartbeat ? new Date(h.last_heartbeat) : null, lost, tx);
+    }
+    return lost;
+  });
   for (const r of rows) notifyVol(mountKey(r.id));
   return rows.length;
 }

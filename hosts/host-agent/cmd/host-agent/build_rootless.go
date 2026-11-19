@@ -3,7 +3,9 @@ package main
 import (
 	"fmt"
 	"io/fs"
+	"log"
 	"os"
+	"os/exec"
 	"os/user"
 	"path/filepath"
 	"strconv"
@@ -166,6 +168,67 @@ var lookupRootlessIDs = func() (int, int, error) {
 }
 
 var lchown = os.Lchown
+
+// rootlessHome is pt-builder's home, the bind mount of its store on the data
+// volume (ensure-build-rootless.sh). remountRootlessStore is a seam for tests.
+var (
+	rootlessHome         = "/var/lib/pt-builder"
+	remountRootlessStore = func() error {
+		return exec.Command("systemctl", "restart", `var-lib-pt\x2dbuilder.mount`).Run()
+	}
+)
+
+// sameDir reports whether two paths are the same directory. A bind mount of a
+// directory that was since removed or replaced is not.
+func sameDir(a, b string) bool {
+	sa, err := os.Stat(a)
+	if err != nil {
+		return false
+	}
+	sb, err := os.Stat(b)
+	return err == nil && os.SameFile(sa, sb)
+}
+
+// ensureRootlessBuildDirs repairs what rootless podman needs at start
+// (ensure-build-rootless.sh creates the same): a store bind mount left pointing
+// at a removed directory, and the storage and tmp dirs inside it. On a healthy
+// host it changes nothing. Called at agent start; failures are logged and the
+// build then refuses in pt-builder-podman.sh.
+func ensureRootlessBuildDirs() {
+	if !buildRootless() {
+		return
+	}
+	store := filepath.Join(dataRoot, "pt-builder")
+	if !sameDir(rootlessHome, store) {
+		if _, herr := os.Stat(rootlessHome); herr != nil {
+			log.Printf("[host-agent] rootless build: %s: %v; builds will refuse until ensure-build-rootless.sh runs", rootlessHome, herr)
+			return
+		}
+		if err := remountRootlessStore(); err != nil || !sameDir(rootlessHome, store) {
+			log.Printf("[host-agent] rootless build: %s is not %s and a remount did not fix it (%v); builds will refuse", rootlessHome, store, err)
+			return
+		}
+		log.Printf("[host-agent] rootless build: remounted %s on %s", rootlessHome, store)
+	}
+	uid, gid, err := lookupRootlessIDs()
+	if err != nil {
+		log.Printf("[host-agent] rootless build: %s: %v", rootlessBuildUser, err)
+		return
+	}
+	for _, name := range []string{"storage", "tmp"} {
+		dir := filepath.Join(rootlessHome, name)
+		if st, err := os.Stat(dir); err == nil && st.IsDir() {
+			continue
+		}
+		if err := os.Mkdir(dir, 0o700); err != nil && !os.IsExist(err) {
+			log.Printf("[host-agent] rootless build: mkdir %s: %v", dir, err)
+			continue
+		}
+		if err := lchown(dir, uid, gid); err != nil {
+			log.Printf("[host-agent] rootless build: chown %s: %v", dir, err)
+		}
+	}
+}
 
 // chownForRootlessBuild hands a build's work dir to pt-builder, which reads the
 // Dockerfile and the context as itself. WalkDir never descends a symlink and

@@ -50,8 +50,6 @@ Sandbox and template disks live at `/var/platinum/data`, which must be XFS with 
 
 For the best I/O, install the OS on a small partition and leave the rest of each drive free.
 
-> **Warning:** Step 2 formats every qualifying NVMe partition. Move data off unmounted NVMe partitions over 100 GiB before you install.
-
 ## Plan capacity
 
 | Rule | Default | Setting |

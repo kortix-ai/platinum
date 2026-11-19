@@ -53,7 +53,7 @@ async function invite(orgId: string, inviterId: string, opts: { email?: string; 
 function appAs(auth: Partial<AuthCtx>) {
   const app = new Hono();
   app.use('*', async (c: any, next: any) => {
-    c.set('auth', { orgId: '', apiKeyId: null, role: 'org', ...auth } as AuthCtx);
+    c.set('auth', { orgId: '', apiKeyId: null, sessionId: 'sess_test', role: 'org', ...auth } as AuthCtx);
     await next();
   });
   app.route('/v1/auth', authRoute);
@@ -80,6 +80,85 @@ afterAll(async () => {
     }
   }
   await pg.end();
+});
+
+describe('an invite code is for the invited address, proven', () => {
+  // Before: any member listed every pending invite (its id is the accept code), and an account that had only
+  // REGISTERED the invited address (sign-up does not wait for verification) could accept it.
+  const get = (auth: Partial<AuthCtx>, path: string) => appAs(auth).request(`/v1/auth${path}`);
+
+  dbTest('a member cannot list the org\'s invites; an owner or admin can', async () => {
+    const o = await org();
+    const inviter = await user();
+    const inv = await invite(o, inviter.id);
+    const member = await get({ orgId: o, userId: inviter.id, orgRole: 'member' } as any, '/orgs/invites');
+    expect(member.status).toBe(403);
+    for (const orgRole of ['owner', 'admin']) {
+      const r = await get({ orgId: o, userId: inviter.id, orgRole } as any, '/orgs/invites');
+      expect(r.status).toBe(200);
+      expect(((await r.json()) as any[]).map((x) => x.id)).toContain(inv);
+    }
+  });
+
+  dbTest('an unverified account at the invited address cannot accept while mail is on; verified, it can', async () => {
+    const o = await org();
+    const inviter = await user();
+    const u = await user();
+    await pg`UPDATE bauth_user SET email_verified = false WHERE id = ${u.id}`;
+    const inv = await invite(o, inviter.id, { email: u.email });
+    const prev = process.env.RESEND_API_KEY;
+    process.env.RESEND_API_KEY = 're_test_not_used';
+    try {
+      const r = await post({ orgId: 'org_elsewhere', userId: u.id }, '/orgs/invites/accept', { code: inv });
+      expect(r.status).toBe(403);
+      expect(((await r.json()) as any).code).toBe('email_unverified');
+      expect(await memberRows(o, u.id)).toBe(0);
+      expect(await statusOf(inv)).toBe('pending');
+      await pg`UPDATE bauth_user SET email_verified = true WHERE id = ${u.id}`;
+      const ok = await post({ orgId: 'org_elsewhere', userId: u.id }, '/orgs/invites/accept', { code: inv });
+      expect(ok.status).toBe(200);
+      expect(await memberRows(o, u.id)).toBe(1);
+    } finally {
+      if (prev === undefined) delete process.env.RESEND_API_KEY; else process.env.RESEND_API_KEY = prev;
+    }
+  });
+});
+
+describe('who is an admin stays an owner\'s call', () => {
+  // Before: role changes were owner-only, but an admin could remove another admin and invite (or re-role an
+  // invite to) admin, which made and unmade admins without an owner.
+  const req = (auth: Partial<AuthCtx>, method: string, path: string, body?: unknown) => appAs(auth).request(`/v1/auth${path}`, {
+    method, ...(body !== undefined ? { body: JSON.stringify(body), headers: { 'content-type': 'application/json' } } : {}),
+  });
+  const member = async (orgId: string, userId: string, role: string) =>
+    pg`INSERT INTO bauth_member (id, organization_id, user_id, role, created_at) VALUES (${uniq('mem')}, ${orgId}, ${userId}, ${role}, now())`;
+
+  dbTest('an admin cannot remove another admin; an owner can; an admin still removes a member', async () => {
+    const o = await org();
+    const [own, adm, adm2, mem] = [await user(), await user(), await user(), await user()];
+    await member(o, own.id, 'owner'); await member(o, adm.id, 'admin'); await member(o, adm2.id, 'admin'); await member(o, mem.id, 'member');
+    const asAdmin = { orgId: o, userId: adm.id, orgRole: 'admin' } as any;
+    const r = await req(asAdmin, 'DELETE', `/orgs/members/${adm2.id}`);
+    expect(r.status).toBe(403);
+    expect(((await r.json()) as any).code).toBe('owner_required');
+    expect(await memberRows(o, adm2.id)).toBe(1);
+    expect((await req(asAdmin, 'DELETE', `/orgs/members/${mem.id}`)).status).toBe(200);
+    expect((await req({ orgId: o, userId: own.id, orgRole: 'owner' } as any, 'DELETE', `/orgs/members/${adm2.id}`)).status).toBe(200);
+    expect(await memberRows(o, adm2.id)).toBe(0);
+  });
+
+  dbTest('an admin cannot invite an admin or turn an invite into an admin one; an owner can', async () => {
+    const o = await org();
+    const [own, adm] = [await user(), await user()];
+    await member(o, own.id, 'owner'); await member(o, adm.id, 'admin');
+    const asAdmin = { orgId: o, userId: adm.id, orgRole: 'admin' } as any;
+    const r = await req(asAdmin, 'POST', '/orgs/members/invite', { email: `${uniq('new')}@example.test`, role: 'admin' });
+    expect(r.status).toBe(403);
+    expect(((await r.json()) as any).code).toBe('owner_required');
+    const inv = await invite(o, own.id);
+    expect((await req(asAdmin, 'PATCH', `/orgs/invites/${inv}`, { role: 'admin' })).status).toBe(403);
+    expect((await req({ orgId: o, userId: own.id, orgRole: 'owner' } as any, 'PATCH', `/orgs/invites/${inv}`, { role: 'admin' })).status).toBe(200);
+  });
 });
 
 describe('accepting an invite is a guarded transition', () => {
@@ -152,5 +231,31 @@ describe('an expired invite does not block a re-invite', () => {
     const r = await post({ orgId: o, userId: owner.id, orgRole: 'owner' }, '/orgs/members/invite',
       { email: `${uniq('cap')}@example.test` });
     expect(r.status).toBe(200);
+  });
+});
+
+describe('revoking an invite does not refill the mail budget', () => {
+  dbTest('invite -> revoke -> re-invite to one address stops at the per-org mailbox budget', async () => {
+    const { INVITE_SEND_LIMITS } = await import('./invites');
+    const o = await org();
+    const owner = await user();
+    await pg`INSERT INTO bauth_member (id, organization_id, user_id, role, created_at)
+             VALUES (${uniq('mem')}, ${o}, ${owner.id}, 'owner', now())`;
+    const as = { orgId: o, userId: owner.id, orgRole: 'owner' as const };
+    const email = `${uniq('bomb')}@example.test`;
+    for (let i = 0; i < INVITE_SEND_LIMITS.orgMailbox.burst; i++) {
+      const r = await post(as, '/orgs/members/invite', { email });
+      expect(r.status).toBe(200);
+      const { id, deduped } = await r.json() as any;
+      expect(deduped).toBeUndefined();
+      const del = await appAs(as).request(`/v1/auth/orgs/invites/${id}`, { method: 'DELETE' });
+      expect(del.status).toBeLessThan(300);
+    }
+    const r = await post(as, '/orgs/members/invite', { email });
+    expect(r.status).toBe(429);
+    expect(((await r.json()) as any).code).toBe('invite_rate_limited');
+    expect(Number(r.headers.get('retry-after'))).toBeGreaterThan(0);
+    // nothing was written for the refused one
+    expect((await pg`SELECT count(*)::int AS n FROM bauth_invitation WHERE organization_id = ${o}`)[0].n).toBe(0);
   });
 });

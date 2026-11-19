@@ -64,8 +64,6 @@ Both lanes are no-ops when nothing is new. A failed migration stops the rollout 
 
 Migrations only add to the schema. So a server one release older normally still runs against it.
 
-> **Warning:** Never run `drizzle-kit push` (`db:push`) against your database. It makes the database match the schema file by any means, including dropping columns, and records nothing. Apply schema changes only through `migrate`.
-
 ## Roll back
 
 Pin the previous tag and restart.
@@ -76,5 +74,3 @@ docker compose pull && docker compose up -d
 ```
 
 Then reinstall each host from the older control plane, as above.
-
-> **Warning:** Moving back to an older image does not undo a migration. The only way to return the database to an earlier state is to restore a dump taken before the upgrade, which loses every write made since.

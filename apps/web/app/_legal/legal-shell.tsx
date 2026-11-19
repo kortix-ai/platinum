@@ -4,7 +4,8 @@
 // not a bolted-on afterthought. Prose styles are inlined + scoped under
 // .landing-root .legal-prose so nothing leaks into the dashboard/admin CSS.
 import '../_landing/landing.css';
-import PtLogo from '@/components/pt-logo';
+import BrandMenu from '@/components/brand-menu';
+import { hasPosts } from '@/lib/blog-source';
 
 const PROSE_CSS = `
 .landing-root .legal-prose h2 { color: var(--pt-100); font-size: 15px; letter-spacing: .02em; margin: 36px 0 12px; }
@@ -34,27 +35,26 @@ export function LegalShell({
     <div className="landing-root" style={{ minHeight: '100vh', display: 'flex', flexDirection: 'column' }}>
       <style dangerouslySetInnerHTML={{ __html: PROSE_CSS }} />
       <header style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', padding: '18px 28px', borderBottom: '1px solid var(--pt-800)' }}>
-        <a href="/" style={{ textDecoration: 'none', color: 'var(--pt-100)' }}>
-          <PtLogo />
-        </a>
+        <BrandMenu style={{ textDecoration: 'none', color: 'var(--pt-100)' }} />
         <nav style={{ display: 'flex', gap: 22, fontSize: 12, letterSpacing: '0.02em' }}>
           <a href="/terms" style={{ color: 'var(--pt-400)', textDecoration: 'none' }}>Terms</a>
           <a href="/privacy" style={{ color: 'var(--pt-400)', textDecoration: 'none' }}>Privacy</a>
           <a href="/docs" style={{ color: 'var(--pt-400)', textDecoration: 'none' }}>Docs</a>
+          {hasPosts ? <a href="/blog" style={{ color: 'var(--pt-400)', textDecoration: 'none' }}>Blog</a> : null}
         </nav>
       </header>
 
       <main style={{ maxWidth: 780, width: '100%', margin: '0 auto', padding: '54px 28px 90px', flex: '1 0 auto' }}>
-        <div className="pt-label" style={{ marginBottom: 14, color: 'var(--pt-600)', fontSize: 11, letterSpacing: '0.2em' }}>LEGAL</div>
+        <div className="pt-label" style={{ marginBottom: 14, color: 'var(--pt-500)', fontSize: 11, letterSpacing: '0.2em' }}>LEGAL</div>
         <h1 className="pt-metal" style={{ fontSize: 33, lineHeight: 1.12, margin: '0 0 12px' }}>{title}</h1>
-        <p style={{ color: 'var(--pt-600)', fontSize: 12, margin: '0 0 34px', letterSpacing: '0.03em' }}>
+        <p style={{ color: 'var(--pt-500)', fontSize: 12, margin: '0 0 34px', letterSpacing: '0.03em' }}>
           Effective {effective} · Platinum is operated by Kortix AI Corp.
         </p>
         <p style={{ color: 'var(--pt-400)', fontSize: 14, lineHeight: 1.7, margin: '0 0 8px', maxWidth: 700 }}>{intro}</p>
         <div className="legal-prose" style={{ marginTop: 26, maxWidth: 720 }}>{children}</div>
       </main>
 
-      <footer style={{ padding: '22px 28px', display: 'flex', justifyContent: 'space-between', flexWrap: 'wrap', gap: 10, fontSize: 11, color: 'var(--pt-600)', borderTop: '1px solid var(--pt-800)' }}>
+      <footer style={{ padding: '22px 28px', display: 'flex', justifyContent: 'space-between', flexWrap: 'wrap', gap: 10, fontSize: 11, color: 'var(--pt-500)', borderTop: '1px solid var(--pt-800)' }}>
         <span>© 2026 Kortix AI Corp · Austin, Texas</span>
         <a href="mailto:legal@kortix.com" style={{ color: 'var(--pt-500)' }}>legal@kortix.com</a>
       </footer>

@@ -2,7 +2,7 @@ import { defineCommand } from 'citty';
 import { readFileSync, writeFileSync, statSync } from 'node:fs';
 import { basename, join, posix } from 'node:path';
 import { Sandbox } from '@platinum-dev/sdk';
-import { GLOBAL_ARGS, handler, spinner, note, portSegment, resourceIdSegment, sdk, viaSdk } from '../util';
+import { GLOBAL_ARGS, handler, spinner, note, noFlag, portSegment, resourceIdSegment, sdk, viaSdk } from '../util';
 import { render, paint, type Column } from '../output';
 import { openUrl } from '../browser';
 import { CliError, type Ctx } from '../context';
@@ -33,6 +33,20 @@ async function readyTemplates(ctx: Ctx): Promise<any[]> {
   const r = await ctx.client.get('/v1/templates').catch(() => []);
   const rows = Array.isArray(r) ? r : (r?.rows ?? []);
   return rows.filter((t: any) => t.state === 'ready');
+}
+
+// The template a create names when -t is absent: pt-base or another ready one,
+// else none (undefined), and the API builds its default image on that create.
+async function defaultTemplate(ctx: Ctx, given: string | undefined): Promise<string | undefined> {
+  if (given) return given;
+  const ready = await readyTemplates(ctx);
+  if (!ready.length) {
+    note(ctx, paint.dim('no ready template yet: this first create builds the default one (a few minutes)'));
+    return undefined;
+  }
+  const template = String((ready.find((t) => t.name === 'pt-base') ?? ready[0]).name);
+  note(ctx, paint.dim(`using template ${paint.cyan(template)}  (no -t given; ${ready.length} ready)`));
+  return template;
 }
 
 const COLS: Column[] = [
@@ -237,15 +251,11 @@ const create = defineCommand({
   run: handler(async (ctx, args) => {
     // Resolve the template. No --template? Pick a real ready one from the org
     // (prefer pt-base if present, else the first) rather than assuming pt-base
-    // exists — it's org-scoped and often doesn't.
-    let template = args.template as string | undefined;
-    if (!template) {
-      const ready = await readyTemplates(ctx);
-      if (!ready.length) throw new CliError('no ready templates in this org', 'build one with `pt template build <name> --image <image>`, or pass -t <template>');
-      template = String((ready.find((t) => t.name === 'pt-base') ?? ready[0]).name);
-      note(ctx, paint.dim(`using template ${paint.cyan(template)}  (no -t given; ${ready.length} ready)`));
-    }
-    const body: Record<string, unknown> = { template };
+    // exists — it's org-scoped and often doesn't. With none at all, name none:
+    // the API builds its default image into a template on that first create.
+    const template = await defaultTemplate(ctx, args.template as string | undefined);
+    const body: Record<string, unknown> = {};
+    if (template) body.template = template;
     if (args.name) body.name = args.name;
     if (args.cpu) body.cpu = Number(args.cpu);
     if (args.ram) body.ram_mb = Number(args.ram);
@@ -277,15 +287,16 @@ const create = defineCommand({
     const residential = residentialFlag(args);
     if (residential !== undefined) body.network = { residential_proxy: residential };
     const sp = spinner('creating sandbox');
-    let sb;
+    let sb: any;
     try {
       sb = await ctx.client.post('/v1/sandboxes', body, createWaitQuery(args));
     } catch (e: any) {
       sp.stop();
-      // If the template was the problem, show what actually exists in this org.
-      if (/template/i.test(String(e?.message ?? e))) {
+      // If the template the caller named was the problem, show what exists in
+      // this org. With no template named the server chose, so its error stands.
+      if (template && /template/i.test(String(e?.message ?? e))) {
         const names = (await readyTemplates(ctx).catch(() => [])).map((t) => t.name);
-        throw new CliError(`template "${template}" not usable: ${e?.message ?? e}`,
+        throw new CliError(`template "${template ?? 'default'}" not usable: ${e?.message ?? e}`,
           names.length ? `available in this org: ${names.join(', ')}` : 'no ready templates — build one with `pt template build`');
       }
       throw e;
@@ -296,6 +307,11 @@ const create = defineCommand({
     }
     note(ctx, paint.green('✓') + ` ${sb.id} ${stateColor(sb.state)}`);
     if (ctx.output === 'table' && ctx.quiet) return void process.stdout.write(sb.id + '\n');
+    // The create answer leaves out size and template (only GET carries them),
+    // so the table printed `-` for cpu, ram_mb and template.
+    if (sb.cpu === undefined && sb.ramMb === undefined && sb.ram_mb === undefined) {
+      sb = await ctx.client.get(`/v1/sandboxes/${sb.id}`).catch(() => sb);
+    }
     render(publicSandbox(sb), ctx.output);
   }),
 });
@@ -856,13 +872,49 @@ const metrics = defineCommand({
   run: handler(async (ctx, args) => render(await ctx.client.get(`/v1/sandboxes/${args.id}/metrics`), ctx.output)),
 });
 
+const events = defineCommand({
+  meta: { name: 'events', description: 'Show what happened to a sandbox (failed starts, retries, disk pressure), newest first.' },
+  args: {
+    ...GLOBAL_ARGS,
+    id: { type: 'positional', required: true },
+    limit: { type: 'string', description: 'Events per page (default 50, max 200)' },
+    before: { type: 'string', description: 'Only events older than this event id (the previous next_cursor)' },
+  },
+  run: handler(async (ctx, args) => {
+    const q: Record<string, unknown> = {};
+    if (args.limit) q.limit = args.limit;
+    if (args.before) q.before = args.before;
+    render(await ctx.client.get(`/v1/sandboxes/${args.id}/events`, q), ctx.output);
+  }),
+});
+
+// The state each lifecycle verb settles in. The API waits for it server-side
+// (`wait_for_state`, as create does for running); archive has no wait.
+const LIFECYCLE_TARGET: Record<string, string> = { stop: 'stopped', pause: 'stopped', start: 'running', resume: 'running' };
+
 function lifecycle(name: string, verb: string, doneVerb = verb) {
+  const target = LIFECYCLE_TARGET[verb];
   return defineCommand({
     meta: { name, description: `${name[0].toUpperCase() + name.slice(1)} a sandbox.` },
-    args: { ...GLOBAL_ARGS, id: { type: 'positional', required: true } },
+    args: {
+      ...GLOBAL_ARGS,
+      id: { type: 'positional', required: true },
+      ...(target ? {
+        'no-wait': { type: 'boolean', description: `Return as soon as the ${verb} is accepted, without waiting for ${target}` },
+        timeout: { type: 'string', description: `Seconds to wait for ${target} (default 120)` },
+      } : {}),
+    },
     run: handler(async (ctx, args) => {
-      await ctx.client.post(`/v1/sandboxes/${args.id}/${verb}`, {});
-      note(ctx, paint.green('✓') + ` ${doneVerb} ${args.id}`);
+      const query = target && !noWait(args)
+        ? { wait_for_state: target, wait_timeout_ms: Math.min(Number(args.timeout || 120) * 1000, 180_000) }
+        : undefined;
+      const r: any = await ctx.client.post(`/v1/sandboxes/${args.id}/${verb}`, {}, query);
+      // Say what the sandbox actually is. `✓ stopped` used to print while it was
+      // still `stopping` (docs verification on prod, 2026-11-16).
+      const state = r?.state ?? r?.sandbox?.state;
+      if (target && state === target) note(ctx, paint.green('✓') + ` ${doneVerb} ${args.id}`);
+      else if (state) note(ctx, paint.green('✓') + ` ${verb} accepted: ${args.id} is ${stateColor(String(state))}`);
+      else note(ctx, paint.green('✓') + ` ${verb} accepted: ${args.id}`);
     }),
   });
 }
@@ -967,7 +1019,7 @@ const network = defineCommand({
     if (allowOut) body.allow_out = allowOut;
     if (denyOut) body.deny_out = denyOut;
     if (Object.keys(rules).length) body.rules = rules;
-    if (args['no-internet']) body.allow_internet_access = false;
+    if (noFlag(args, 'internet')) body.allow_internet_access = false;
     const residential = residentialFlag(args);
     if (residential !== undefined) body.residential_proxy = residential;
     render(await ctx.client.post(`/v1/sandboxes/${args.id}/network`, body), ctx.output);
@@ -1149,14 +1201,10 @@ export const shellCommand = defineCommand({
     timeout: { type: 'string', description: 'Seconds to wait for the sandbox to boot (default 120)' },
   },
   run: handler(async (ctx, args) => {
-    let template = args.template as string | undefined;
-    if (!template) {
-      const ready = await readyTemplates(ctx);
-      if (!ready.length) throw new CliError('no ready templates in this org', 'pass -t <template>');
-      template = String((ready.find((t) => t.name === 'pt-base') ?? ready[0]).name);
-    }
+    const template = await defaultTemplate(ctx, args.template as string | undefined);
     const volumes = volumeFlagsToMap(repeated(args.volume), '/mnt');
-    const body: Record<string, unknown> = { template };
+    const body: Record<string, unknown> = {};
+    if (template) body.template = template;
     if (volumes) body.volumes = volumes;
     if (args.region || ctx.region) body.region = args.region || ctx.region;
     const waitMs = Number(args.timeout || 120) * 1000;
@@ -1188,7 +1236,7 @@ export const sandboxCommand = defineCommand({
     expose, unexpose, revoke, open,
     cp, fs: fsCmd,
     snapshot, snapshots, 'snapshot-rm': snapshotRm, restore, backup, 'restore-from-backup': restoreFromBackup,
-    fork, clone, resize, metrics, egress, 'egress-clear': egressClear, network, secrets: secretsCmd,
+    fork, clone, resize, metrics, events, egress, 'egress-clear': egressClear, network, secrets: secretsCmd,
     stop: lifecycle('stop', 'stop', 'stopped'), start: lifecycle('start', 'start', 'started'),
     pause: lifecycle('pause', 'pause', 'paused'), resume: lifecycle('resume', 'resume', 'resumed'),
     archive: lifecycle('archive', 'archive', 'archived'),

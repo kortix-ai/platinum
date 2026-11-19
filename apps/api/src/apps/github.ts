@@ -21,7 +21,7 @@ export function githubAppSlug(): string { return cfgString(K.GITHUB_APP_SLUG); }
 
 // Thin fetch wrapper for api.github.com with a 10s timeout. `token` is a JWT
 // (App auth) or an access token — both go in the Bearer header.
-export async function callGitHub(path: string, token: string, opts: { method?: string; body?: any } = {}): Promise<any> {
+async function callGitHub(path: string, token: string, opts: { method?: string; body?: any } = {}): Promise<any> {
   const ctrl = new AbortController();
   const timer = setTimeout(() => ctrl.abort(), 10_000);
   try {
@@ -58,7 +58,7 @@ function githubAppJwt(): string {
 // Mint a 1-hour installation token, scoped read-only. Cached in-memory until
 // ~1 min before expiry so we don't mint per clone.
 const tokenCache = new Map<number, { token: string; exp: number }>();
-export async function mintInstallationToken(installationId: number): Promise<string> {
+async function mintInstallationToken(installationId: number): Promise<string> {
   const hit = tokenCache.get(installationId);
   if (hit && hit.exp > Date.now() + 60_000) return hit.token;
   const r = await callGitHub(`/app/installations/${installationId}/access_tokens`, githubAppJwt(), {
@@ -93,6 +93,24 @@ export async function exchangeOAuthCode(code: string): Promise<string | null> {
   } catch { return null; }
 }
 
+/**
+ * Does the GitHub user behind `userToken` have access to `installationId`?
+ * GitHub's own guidance: the `installation_id` on the setup callback is
+ * spoofable and must be checked against GET /user/installations with the
+ * installer's user token, or anyone could bind another account's install.
+ */
+export async function userHasInstallation(userToken: string, installationId: number): Promise<boolean> {
+  for (let page = 1; page <= 10; page++) {
+    let r: any;
+    try { r = await callGitHub(`/user/installations?per_page=100&page=${page}`, userToken); }
+    catch { return false; }
+    const list: any[] = Array.isArray(r?.installations) ? r.installations : [];
+    if (list.some((i) => Number(i?.id) === installationId)) return true;
+    if (list.length < 100) return false;
+  }
+  return false;
+}
+
 // Resolve a connection → a usable git clone token (never persisted for App kind).
 export async function connectionToken(conn: Conn): Promise<string> {
   if (conn.kind === 'pat') {
@@ -106,7 +124,7 @@ export async function connectionToken(conn: Conn): Promise<string> {
   throw new Error(`unknown connection kind: ${conn.kind}`);
 }
 
-export type RepoRef = { full_name: string; private: boolean; default_branch: string; clone_url: string };
+type RepoRef = { full_name: string; private: boolean; default_branch: string; clone_url: string };
 function mapRepo(x: any): RepoRef {
   return { full_name: x.full_name, private: !!x.private, default_branch: x.default_branch, clone_url: x.clone_url };
 }

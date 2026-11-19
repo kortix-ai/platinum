@@ -8,6 +8,7 @@ import (
 	"log"
 	"net"
 	"sort"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -81,7 +82,10 @@ func (c volChunker) WriteChunked(ctx context.Context, r vold.ChunkedReq) (vold.C
 	r.Files = nil
 	var cat volimg.ChunkCatalog
 	if c.cat != nil {
-		cat = c.cat(r.VolumeID)
+		// The host's catalog cache in front: a burst of near-identical boxes asks the catalog only
+		// about what is new to this host (volimg/catalogcache.go says why that is safe).
+		cat = hostCatalogCache.Wrap(c.cat(r.VolumeID))
+		volCatalogCacheLogStart.Do(func() { go volCatalogCacheLog() })
 	}
 	logf := func(format string, a ...any) {
 		log.Printf("[vold] chunked %s/%s: "+format, append([]any{r.VolumeID, r.CommitID}, a...)...)
@@ -123,7 +127,7 @@ func (c volChunker) WriteChunked(ctx context.Context, r vold.ChunkedReq) (vold.C
 		Org: r.Org, VolumeID: r.VolumeID, Upload: r.CommitID, Store: c.st, Catalog: cat, Shas: shas, Logf: logf, Known: known,
 		OnStored: onStored, Prefetch: prefetch, Reported: r.Reported, Keep: r.Seed,
 		Plan: volimg.ChunkPlanIn{
-			Blocks: blocks, Files: files, Dirty: r.Dirty, Whole: r.Whole, SplitSpans: splitSpans(r.DenseRecipes),
+			Blocks: blocks, Files: files, Dirty: r.Dirty, SplitSpans: splitSpans(r.DenseRecipes),
 			Read: func(off int64, p []byte) error { return r.Image.ReadAt(ctx, p, off) },
 			Base: func(blk int64) (*volimg.Recipe, error) {
 				b := r.Base[blk]
@@ -164,13 +168,6 @@ func (c volChunker) WriteChunked(ctx context.Context, r vold.ChunkedReq) (vold.C
 			},
 		},
 	})
-	var placed map[int64]vold.ChunkRef
-	if res.Placed != nil {
-		placed = make(map[int64]vold.ChunkRef, len(res.Placed))
-		for blk, k := range res.Placed {
-			placed[blk] = vold.ChunkRef{Sha: vold.Sha(k.Sha), Pack: vold.Sha(k.Pack), Off: k.Off, Stored: k.Stored, FrameRaw: k.FrameRaw, At: k.At, Raw: k.Raw}
-		}
-	}
 	var seeded map[int64][]byte
 	if res.Kept != nil {
 		seeded = make(map[int64][]byte, len(res.Kept))
@@ -179,7 +176,7 @@ func (c volChunker) WriteChunked(ctx context.Context, r vold.ChunkedReq) (vold.C
 		}
 	}
 	return vold.ChunkedResult{
-		Placed: placed, Seeded: seeded, Prepared: len(prepared),
+		Seeded: seeded, Prepared: len(prepared),
 		Recipes: res.Recipes + len(prepared), RawBlocks: res.RawBlocks, Packs: res.Packs,
 		NewChunks: res.NewChunks, DedupChunks: res.DedupChunks, WaitedChunks: res.WaitedChunks, CatalogErrors: res.CatalogErrors,
 		NewBytes: res.NewBytes, UploadedBytes: res.UploadedBytes,
@@ -274,6 +271,28 @@ func volIsTimeout(err error) bool {
 // volCatalogStoredMax: refs per Stored report (a pack holds ~500).
 const volCatalogStoredMax = 512
 
+// hostCatalogCache: one per host-agent process, shared by every commit and upload on the host. 100k refs
+// (292 B each with the list and map, 27.8 MiB for 100k: measured with runtime.MemStats on the bench) for
+// 30 minutes, against a pack trash window of at least 48 h (vol/gc.ts trashMs).
+var hostCatalogCache = volimg.NewCatalogCache(100_000, 30*time.Minute)
+
+var volCatalogCacheLogStart sync.Once
+
+// volCatalogCacheLog logs, once a minute while claims run, how many chunks the cache answered and how many
+// it passed on to the control plane's catalog.
+func volCatalogCacheLog() {
+	var lastHits, lastAsked, lastNothing int64
+	for range time.Tick(time.Minute) {
+		hits, asked, nothing := hostCatalogCache.Counts()
+		if hits == lastHits && asked == lastAsked && nothing == lastNothing {
+			continue
+		}
+		log.Printf("[host-agent] vol chunk catalog cache: last minute %d chunks answered here, %d asked of the catalog, %d claims it answered nothing (busy, or an upload's budget spent); %d refs held",
+			hits-lastHits, asked-lastAsked, nothing-lastNothing, hostCatalogCache.Len())
+		lastHits, lastAsked, lastNothing = hits, asked, nothing
+	}
+}
+
 func (c volCatalog) Claim(ctx context.Context, org, volumeID, upload string, chunks []volimg.CatalogChunk, gone []volimg.SHA) ([]volimg.CatalogEntry, error) {
 	body := struct {
 		VolumeID string        `json:"volumeId"`
@@ -336,35 +355,4 @@ func (c volCatalog) Stored(ctx context.Context, org, volumeID, upload string, re
 		refs = refs[n:]
 	}
 	return nil
-}
-
-// volPacks is the daemon's vold.PackStore (format 3, volimg/locator.go).
-type volPacks struct{ st *volimg.S3Store }
-
-func (p volPacks) GetLocator(ctx context.Context, org string, seg vold.Sha) (*vold.Locator, error) {
-	l, err := p.st.GetLocator(ctx, org, volimg.SHA(seg))
-	if err != nil {
-		return nil, err
-	}
-	out := &vold.Locator{Entries: make([]vold.LocEntry, len(l.Entries))}
-	for i, e := range l.Entries {
-		out.Entries[i] = vold.LocEntry{Pack: vold.Sha(e.Pack), Off: e.Off, Stored: e.Stored}
-	}
-	return out, nil
-}
-
-func (p volPacks) PutLocator(ctx context.Context, org string, seg vold.Sha, l *vold.Locator) error {
-	in := &volimg.Locator{Entries: make([]volimg.LocEntry, len(l.Entries))}
-	for i, e := range l.Entries {
-		in.Entries[i] = volimg.LocEntry{Pack: volimg.SHA(e.Pack), Off: e.Off, Stored: e.Stored}
-	}
-	return p.st.PutLocator(ctx, org, volimg.SHA(seg), in)
-}
-
-func (p volPacks) ReadBlocks(ctx context.Context, org string, refs []vold.ChunkRef) ([][]byte, error) {
-	in := make([]volimg.ChunkRef, len(refs))
-	for i, k := range refs {
-		in[i] = volimg.ChunkRef{Sha: volimg.SHA(k.Sha), Pack: volimg.SHA(k.Pack), Off: k.Off, Stored: k.Stored, FrameRaw: k.FrameRaw, At: k.At, Raw: k.Raw}
-	}
-	return p.st.ReadBlocks(ctx, org, in)
 }

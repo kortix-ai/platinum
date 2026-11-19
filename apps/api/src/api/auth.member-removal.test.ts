@@ -77,6 +77,7 @@ mock.module('../db/client', () => {
 });
 
 mock.module('../audit', () => ({
+  deleteAuditTail: () => ({ token: 'delete-audit-test', query: {} as any, finish: async () => {} }),
   audit: async (_c: any, event: string, options: any) => {
     auditCalls.push({ event, options });
   },

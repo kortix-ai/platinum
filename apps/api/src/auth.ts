@@ -4,8 +4,8 @@
 //                            Bearer <session-token>) — set by /api/auth/sign-in/*
 //   2. API key header       (`Authorization: Bearer pt_live_…`) — minted
 //                            via the api-keys route (programmatic clients)
-//   3. ADMIN_TOKEN env      — ops super-admin bypass; refuses to use the
-//                            dev default in PT_PRODUCTION mode.
+//   3. ADMIN_TOKEN env      — ops super-admin bypass; the CP refuses to
+//                            start with it unset or a published placeholder.
 //   4. Host bootstrap token (`htok_…`) — single-use, short-lived, lets a
 //                            fresh sandbox host self-register without
 //                            SSH-pasting ADMIN_TOKEN into systemd.
@@ -19,6 +19,7 @@ import { db } from './db/client';
 import { dbGlobal } from './db/global';
 import { apiKeys, hostBootstrapTokens, cacheNodeBootstrapTokens, auditEvents } from './db/schema';
 import { bauthMember, bauthOAuthClient, bauthSession, bauthUser } from './auth/schema';
+import { plantedSessionCookies } from './auth/plantedSessionCookie';
 import { eq, and, isNull, asc, sql, gt } from 'drizzle-orm';
 import { oauthProviderResourceClient } from '@better-auth/oauth-provider/resource-client';
 import { sha256Hex } from './crypto';
@@ -26,13 +27,17 @@ import { isOrgTombstoned } from './orgTombstone';
 import { getOrgSuspension } from './orgSuspension';
 import { prefetchSandboxRegion } from './crossRegionProxy';
 import { prefetchSandboxStartOpening } from './sandboxStartOpening';
+import { prefetchSandboxListOpening } from './sandboxListOpening';
+import { prefetchSandboxGetOpening } from './sandboxGetOpening';
 import { prefetchSandboxCreateOpening } from './sandboxCreateOpening';
-import { cached, cachedPositive, evict, evictPrefix, authCacheKey, TTL_SESSION_MS, SESSION_CACHE_ENABLED } from './authCache';
+import { cached, cachedPositive, authCacheKey, TTL_SESSION_MS, SESSION_CACHE_ENABLED } from './authCache';
 import { ulid } from 'ulid';
 import { timingSafeEqual } from 'node:crypto';
 import { withAuthSlot, AuthUnavailableError, type AuthLane } from './authSemaphore';
 import { isInfrastructureDbError } from './dbErrors';
 import { oauthIssuer, oauthResource, platinumScopesFromOAuth } from './oauth';
+import { clientIp } from './rateLimit';
+import { resolveAdminToken } from './bootSecrets';
 
 // Constant-time string compare — avoids leaking how many leading bytes matched
 // via response timing (relevant for the static ADMIN_TOKEN, which is compared
@@ -43,11 +48,9 @@ function ctEq(a: string, b: string): boolean {
   return ba.length === bb.length && timingSafeEqual(ba, bb);
 }
 
-const DEFAULT_ADMIN_TOKEN = 'dev_admin_token_change_me';
-const ADMIN_TOKEN = process.env.ADMIN_TOKEN ?? DEFAULT_ADMIN_TOKEN;
-if (process.env.PT_PRODUCTION === '1' && ADMIN_TOKEN === DEFAULT_ADMIN_TOKEN) {
-  throw new Error('refusing to start: ADMIN_TOKEN is the dev default but PT_PRODUCTION=1 — generate a real token (openssl rand -hex 32) and set it in the systemd unit');
-}
+// Throws (the CP refuses to start) when ADMIN_TOKEN is unset or a published
+// placeholder, except on a local dev/test process (bootSecrets.ts).
+const ADMIN_TOKEN = resolveAdminToken();
 
 // The admin org owns the host-agent's api key (hosts.ts mints it there),
 // every ADMIN_TOKEN-created resource, and the admin-token audit trail — so
@@ -304,7 +307,7 @@ function adminOrgIdIn(lane: AuthLane): Promise<string> {
  * Ordinary api keys are deliberately NOT described — those are guessable in a way
  * this is not, and they keep the generic 401.
  */
-export type BootstrapRejection = { reason: 'unknown' | 'used' | 'expired'; hint: string };
+type BootstrapRejection = { reason: 'unknown' | 'used' | 'expired'; hint: string };
 
 export async function classifyBootstrapToken(token: string): Promise<BootstrapRejection | null> {
   if (!token.startsWith('htok_')) return null;
@@ -489,7 +492,9 @@ async function authenticateInner(token: string, lane: AuthLane, write = false, r
       if (req) {
         prefetchSandboxRegion(req);
         prefetchSandboxStartOpening(req, key.orgId);
-        prefetchSandboxCreateOpening(req, key.orgId, scopes.length ? scopes : ['*']);
+        prefetchSandboxListOpening(req, key.orgId, scopes.length ? scopes : ['*']);
+        prefetchSandboxGetOpening(req, key.orgId);
+        prefetchSandboxCreateOpening(req, key.orgId, scopes.length ? scopes : ['*'], key.id);
       }
       const [tombstoned] = await Promise.all([isOrgTombstoned(key.orgId), write ? getOrgSuspension(key.orgId) : null]);
       if (tombstoned) return null;
@@ -540,10 +545,7 @@ setInterval(() => {
 }, ADMIN_TOKEN_AUDIT_TTL_MS).unref();
 function logAdminTokenUse(req: Request | undefined): void {
   if (!req) return;
-  const ip = req.headers.get('x-pt-peer-ip')
-    ?? req.headers.get('cf-connecting-ip')
-    ?? req.headers.get('x-real-ip')
-    ?? 'unknown';
+  const ip = clientIp(req.headers);
   // Route prefix only — `/v1/sandboxes/sbx_…/exec` collapses to
   // `/v1/sandboxes` so the audit bucket doesn't explode per sandbox id.
   let routePrefix = 'unknown';
@@ -595,7 +597,7 @@ async function authenticateOAuthAccessToken(token: string): Promise<AuthCtx | nu
   if (token.split('.').length !== 3) return null;
   try {
     const { auth } = await import('./auth/index');
-    const verify = oauthProviderResourceClient(auth).getActions().verifyAccessToken;
+    const verify = oauthProviderResourceClient(auth).getActions().verifyBearerToken;
     const resource = oauthResource();
     const payload = await verify(token, {
       jwksUrl: `${oauthIssuer()}/api/auth/jwks`,
@@ -651,6 +653,11 @@ async function authenticateOAuthAccessToken(token: string): Promise<AuthCtx | nu
   }
 }
 
+/** An API key, host bootstrap or cache-node token by its prefix (never a session token). */
+export function isOwnKeyFormat(token: string): boolean {
+  return token.startsWith('pt_live_') || token.startsWith('htok_') || token.startsWith('ctok_');
+}
+
 // authenticateRequest is the single entry-point the middleware uses. It tries
 // (in priority): API/admin/host bearer → OAuth resource JWT → Better Auth
 // session (cookie or bearer) → nothing. Returns null if no path resolves.
@@ -678,6 +685,12 @@ export async function authenticateRequest(authHeader: string | undefined, _cooki
       const oauth = await withAuthSlot(lane, () => authenticateOAuthAccessToken(bearer));
       if (oauth) return oauth;
     }
+    // A bearer in one of our own key formats that did not authenticate is not a
+    // Better Auth session token: falling through made every junk `pt_live_…`
+    // cost a second database read (the session lookup Better Auth's bearer
+    // plugin makes of it) in the session lane, 12 slots that dashboard
+    // sign-ins share. With a cookie the session path still runs, as before.
+    if (isOwnKeyFormat(bearer) && !rawReq?.headers.get('cookie')) return null;
   }
   // Better Auth session (cookie). Falls through to the bearer path if the
   // header doesn't carry one we recognise.
@@ -700,7 +713,15 @@ async function authBetterAuth(req: Request): Promise<AuthCtx | null> {
   return withAuthSlot('session', () => authBetterAuthInner(req));
 }
 
+/** The longest an impersonation session authenticates /v1 (better-auth's impersonationSessionDuration default). */
+export const IMPERSONATION_MAX_MS = 60 * 60 * 1000;
+
 async function authBetterAuthInner(req: Request): Promise<AuthCtx | null> {
+  // A session cookie name carried twice was planted by a sibling host (a
+  // sandbox preview page) and better-call would read the planted copy first:
+  // signed out (auth/plantedSessionCookie.ts). Ingress strips these already;
+  // this holds for any caller that hands in a request ingress never saw.
+  if (plantedSessionCookies(req.headers.get('cookie'))) return null;
   try {
     const { auth } = await import('./auth/index');
     const sess = await auth.api.getSession({ headers: req.headers });
@@ -738,6 +759,7 @@ async function authBetterAuthInner(req: Request): Promise<AuthCtx | null> {
       const [row] = await db.select({
         activeOrganizationId: bauthSession.activeOrganizationId,
         impersonatedBy: bauthSession.impersonatedBy,
+        createdAt: bauthSession.createdAt,
         userId: bauthSession.userId,
         token: bauthSession.token,
         platformRole: bauthUser.role,
@@ -770,6 +792,12 @@ async function authBetterAuthInner(req: Request): Promise<AuthCtx | null> {
     const platformRole = fresh.platformRole;
     let resolvedOrgId: string | null = fresh.activeOrganizationId;
     const impersonatedBy: string | undefined = fresh.impersonatedBy ?? undefined;
+    // An impersonation is one hour (better-auth's admin plugin), but that cap
+    // lives in the dont_remember COOKIE: the same token presented as a bearer
+    // (impersonate-user returns it in the body and set-auth-token) is slid
+    // forward by getSession to the normal 30 days. Counted from the row's
+    // creation here, however it is presented (review 2026-11-16).
+    if (impersonatedBy && Date.now() - new Date(fresh.createdAt as any).getTime() > IMPERSONATION_MAX_MS) return null;
     let orgRole: AuthCtx['orgRole'] | undefined;
     if (resolvedOrgId) {
       // Same key and same row shape as the API-key path above, so the member

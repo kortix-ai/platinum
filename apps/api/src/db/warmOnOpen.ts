@@ -28,7 +28,7 @@ import { AsyncLocalStorage } from 'node:async_hooks';
 // app_config limits.db_warm_on_open is the live cap under it (default 32), applied
 // by server.ts on the config refresh beat: 0 stops warming within ~20 s.
 
-export type WarmStats = { eligible: number; sent: number; ok: number; failed: number; ms: number; pad?: number };
+type WarmStats = { eligible: number; sent: number; ok: number; failed: number; ms: number; pad?: number };
 
 // ── WHAT A PERSON IS WAITING ON ──────────────────────────────────────────────
 //
@@ -73,7 +73,13 @@ export function warmCapFor(v: string | undefined): number {
 // after. Sent before the socket serves anyone, one primer opens the window, and
 // tcp_slow_start_after_idle=0 keeps it open. It goes upstream only (the reply is
 // one CommandComplete), so it adds no database egress.
-export const WARM_PAD_DEFAULT = 192 * 1024;
+// OFF by default. The primer rides the warm-up, and the query that opened the socket waits for the
+// warm-up, so every new socket's first query also pays the primer's own slow start: ~10.6 sockets a
+// minute on prod's request pool (no pool floor), each +~40 ms, against ~130 ms saved on about one
+// large-env Kortix create a minute (review of #3073, 2026-11-08). Turn it on with a measured window:
+// [db.warm] ms and the large-env create read, pad 0 vs 196608.
+export const WARM_PAD_DEFAULT = 0;
+export const WARM_PAD_SUGGESTED = 192 * 1024;
 export const WARM_PAD_MAX = 1024 * 1024;
 
 export function warmPadFor(v: string | undefined): number {
@@ -81,6 +87,37 @@ export function warmPadFor(v: string | undefined): number {
   const n = Number(v);
   if (!Number.isInteger(n) || n <= 0) return 0;
   return Math.min(n, WARM_PAD_MAX);
+}
+
+// One line per warm-up was one line per NEW POOL CONNECTION: prod 2026-11-15,
+// 1,410 an hour, every one ok. A warm-up that failed anything still prints at
+// once; the healthy ones fold into one line per pool every WARM_SUMMARY_MS.
+const WARM_SUMMARY_MS = 10 * 60_000;
+type WarmSum = { opens: number; sent: number; ok: number; failed: number; ms: number[] };
+const warmSums = new Map<string, WarmSum>();
+let warmTimer: ReturnType<typeof setInterval> | undefined;
+
+export function warmLine(pool: string, s: WarmStats): string {
+  return `[db.warm] pool=${pool} eligible=${s.eligible} sent=${s.sent} ok=${s.ok} failed=${s.failed} ms=${Math.round(s.ms)} pad=${s.pad ?? 0}`;
+}
+
+export function noteWarm(pool: string, s: WarmStats, log: (l: string) => void = console.log): void {
+  if (s.failed > 0) log(warmLine(pool, s));
+  let w = warmSums.get(pool);
+  if (!w) { w = { opens: 0, sent: 0, ok: 0, failed: 0, ms: [] }; warmSums.set(pool, w); }
+  w.opens++; w.sent += s.sent; w.ok += s.ok; w.failed += s.failed;
+  if (w.ms.length < 4096) w.ms.push(Math.round(s.ms));
+  if (!warmTimer) { warmTimer = setInterval(() => flushWarmSummary(), WARM_SUMMARY_MS); warmTimer.unref?.(); }
+}
+
+/** One line per pool that warmed since the last flush; then empty. */
+export function flushWarmSummary(log: (l: string) => void = console.log, windowMin = WARM_SUMMARY_MS / 60_000): void {
+  for (const [pool, w] of warmSums) {
+    const ms = w.ms.slice().sort((a, b) => a - b);
+    const p50 = ms[Math.floor(ms.length / 2)] ?? 0;
+    log(`[db.warm] ${windowMin}m pool=${pool} opens=${w.opens} sent=${w.sent} ok=${w.ok} failed=${w.failed} ms_p50=${p50} ms_max=${ms[ms.length - 1] ?? 0}`);
+  }
+  warmSums.clear();
 }
 
 /** postgres() options for one pool; empty when warm-on-open is off or the pool is unprepared. */
@@ -94,8 +131,7 @@ export function warmOptsFor(
     warm_statements: cap,
     warm_pinned: warmPinned,
     warm_pad_bytes: warmPadFor(padEnv),
-    onwarm: (s: WarmStats) => console.log(
-      `[db.warm] pool=${pool} eligible=${s.eligible} sent=${s.sent} ok=${s.ok} failed=${s.failed} ms=${Math.round(s.ms)} pad=${s.pad ?? 0}`),
+    onwarm: (s: WarmStats) => noteWarm(pool, s),
   };
 }
 
@@ -160,7 +196,7 @@ export function applyWarmCap(cap: number): void {
  * use count when written, `rank` its slower count (what orders it under the
  * cap). A snapshot from before `rank` existed has none: it starts from `score`.
  */
-export type WarmEntry = { signature: string; string: string; types: number[]; score: number; rank?: number; tx: boolean; pin?: boolean };
+type WarmEntry = { signature: string; string: string; types: number[]; score: number; rank?: number; tx: boolean; pin?: boolean };
 
 export const WARM_SNAPSHOT_EVERY_MS = 60_000;
 /** Older than this, a snapshot is ignored: every score in it has decayed by 2^12. */

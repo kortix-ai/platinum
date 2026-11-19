@@ -19,7 +19,25 @@ interface Numbers {
   phases: { k: string; v: string; d?: string }[];
 }
 
-const NUMBERS = JSON.parse(readFileSync(join(process.cwd(), '..', '..', 'reports', 'experience', 'numbers.json'), 'utf8')) as Numbers;
+// A checkout without reports/ (a source tarball, the console image built from
+// one) has no numbers file; a malformed one is treated the same. The page then
+// renders its Numbers section empty instead of failing the build.
+function loadNumbers(): Numbers {
+  const empty: Numbers = { label: '', date: '', where: '', box: '', note: '', source: '', stats: [], phases: [] };
+  try {
+    const raw = JSON.parse(readFileSync(join(process.cwd(), '..', '..', 'reports', 'experience', 'numbers.json'), 'utf8')) as Partial<Numbers>;
+    const str = (v: unknown) => (typeof v === 'string' ? v : '');
+    return {
+      label: str(raw.label), date: str(raw.date), where: str(raw.where), box: str(raw.box), note: str(raw.note), source: str(raw.source),
+      stats: Array.isArray(raw.stats) ? raw.stats : [],
+      phases: Array.isArray(raw.phases) ? raw.phases : [],
+    };
+  } catch {
+    return empty;
+  }
+}
+
+const NUMBERS = loadNumbers();
 
 export const RUN = { label: NUMBERS.label, date: NUMBERS.date, where: NUMBERS.where, box: NUMBERS.box, note: NUMBERS.note };
 
@@ -96,7 +114,7 @@ export const FAQ: { q: string; a: string }[] = [
   },
   {
     q: 'What does it cost?',
-    a: 'Platinum’s per-second prices while a box runs: $0.0324 per vCPU-hour and $0.0108 per GB of RAM-hour, so a 4 vCPU / 8 GB box is $0.216 per running hour. A stopped box costs only its disk.',
+    a: 'Platinum’s per-second prices while a box runs: $0.0324 per vCPU-hour and $0.0108 per GiB of RAM-hour, so a 4 vCPU / 8 GB box is $0.216 per running hour. A stopped box costs only its disk.',
   },
   {
     q: 'What runs ptxp?',

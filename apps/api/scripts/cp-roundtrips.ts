@@ -30,7 +30,7 @@
 // Setup, fixtures and the fake host run outside any context and are not counted.
 //
 // Sequencing is a virtual clock. Every counted statement's reply is held back by
-// the same latency (CPRT_LATENCY_MS, default 25; prod is ~14), so the run behaves
+// the same latency (CPRT_LATENCY_MS, default 60; prod is ~14), so the run behaves
 // like prod: the database is the slow part and CPU is free. A statement's depth
 // is 1 + the highest depth among the request's statements that had COMPLETED
 // when it was issued:
@@ -39,11 +39,16 @@
 //   an early read awaited later    overlaps whatever ran beside it
 //   BEGIN + first statement        same depth (BEGIN is pipelined); COMMIT is +1
 // <s>_db_rt is the clock (highest completed depth) when the response returns.
-// Fire-and-forget work cannot inflate it: at a fixed latency a detached chain
-// cannot complete a deeper statement before the awaited chain gets that deep.
 // The count depends only on the order of events, as long as the CPU between two
-// statements stays well under the injected latency; every scenario runs several
-// times and the run fails (exit 3) if they disagree.
+// statements stays well under the injected latency. Past it, detached work CAN
+// inflate the count: a subpath-mount create issues two volume_subimages touches
+// it never awaits, and when the work before its next read ran past 25 ms the
+// touches completed first and that read counted one level deeper. On the busy
+// bench CP create_mounts_subpath and create_named_idem_mounts came back 8/9 in
+// 31 of 117 runs at 25 ms; at 60 ms 12 of 12 iterations agreed, and every
+// scenario's totals are the same at 25 and 60 ms (2026-11-09). Hence 60, which
+// costs nothing (the gaps between iterations dominate the run). Every scenario
+// runs several times and the run fails (exit 3) if their totals disagree.
 //
 // One statement is one round trip. A cold prepared statement costs a second one
 // on the wire (Parse/Describe); prod's warm-on-open pool hides most of those, and
@@ -84,6 +89,13 @@
 //                         template by NAME, never a tpl_ id.
 // start_mounts            resident memory resume with two parked held optional
 //                         folder drives, as on stopped Kortix boxes.
+// create_wait, create_named_wait, create_named_idem_mounts_wait
+//                         the same creates with ?wait_for_state=running, the SDK
+//                         and CLI default (sdk-py create, `pt sandbox create`).
+//                         The host is slow, as for start: the count is round trips
+//                         to the spawn commit + round trips after the host's report.
+//                         2026-11-15: all 1,583 prod creates in 6 h used a template
+//                         with a region and no GPU, so those branches stay uncounted.
 // Legacy unnamed / explicit-id creates and unmounted starts remain controls.
 // A request that fails any check fails the run (exit 1): fewer round trips from
 // a request that stopped doing its work are not an improvement.
@@ -96,7 +108,7 @@
 //   cd apps/api && DATABASE_URL=postgres://u:p@127.0.0.1:PORT/db bun scripts/cp-roundtrips.ts
 //     (a loopback, migrated database with no live hosts but this script's own)
 //
-// Env: CPRT_LATENCY_MS (25), CPRT_ITERATIONS (3), CPRT_GAP_S (10),
+// Env: CPRT_LATENCY_MS (60), CPRT_ITERATIONS (3), CPRT_GAP_S (10),
 // CPRT_TRACE=1 (every statement with its depth and phase, to stderr),
 // CPRT_ONLY=create_mounts_subpath,... (count only these scenarios).
 
@@ -107,7 +119,7 @@ import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 
 const API_DIR = join(import.meta.dir, '..');
-const LATENCY_MS = Math.max(1, Number(process.env.CPRT_LATENCY_MS ?? 25));
+const LATENCY_MS = Math.max(1, Number(process.env.CPRT_LATENCY_MS ?? 60));
 const ITERATIONS = Math.max(1, Number(process.env.CPRT_ITERATIONS ?? 3));
 const GAP_MS = Math.max(0, Number(process.env.CPRT_GAP_S ?? 10)) * 1000;
 const TRACE = process.env.CPRT_TRACE === '1';
@@ -132,6 +144,18 @@ const url = process.env.DATABASE_URL ?? '';
 // sandbox's host region; a single-region CP skips that).
 process.env.PT_REGION ??= 'eu-west';
 process.env.PT_DB_POOL_MONITOR ??= '0';
+// The request pool recycles a connection after 120-150 s (db/poolSize.ts
+// requestLifetimeS). A full run lasts longer, and with replies held back a
+// recycle landed inside a transaction: `write CONNECTION_CLOSED`, HTTP 500, on
+// two of three full runs at 60 ms on the bench (2026-11-09). Recycling guards
+// prod's plan cache and write-dead backends; a count needs neither.
+process.env.PT_DB_REQUEST_LIFETIME_S ??= '3600';
+// Volumes follow object storage, as on prod. A placeholder bucket: the counted
+// routes make no object call, and a stray one fails at once.
+process.env.PT_S3_BUCKET ??= 'cprt';
+process.env.PT_S3_ENDPOINT ??= 'http://127.0.0.1:1';
+process.env.PT_S3_ACCESS_KEY ??= 'cprt';
+process.env.PT_S3_SECRET_KEY ??= 'cprt';
 const HOST_DC = process.env.CPRT_HOST_DC ?? 'fr-par';
 
 // A stand-in volume gateway for sub_path mounts. A create stats each mount's
@@ -388,8 +412,6 @@ const PROD_APP_CONFIG: Record<string, unknown> = {
   'flags.webhook_secret_aad': true,
   'flags.cell_runtime_enabled': true,
   'flags.tier_auto_upgrade': true,
-  'flags.volumes_enabled': true,
-  'flags.vol_v1_enabled': true,
   'flags.vol_root_volume_enabled': true,
   'flags.shared_volumes_enabled': true,
   'flags.shared_volume_creation_enabled': true,
@@ -549,6 +571,22 @@ async function slowHostCompletes(t: Trace, sandboxId: string): Promise<void> {
     if (cmd) break;
     await Bun.sleep(1);
   }
+  await reportWhenParked(t, sandboxId);
+}
+
+/** The same for a waited create, whose sandbox id exists only once the request made it:
+ *  the org's pending sandbox.create names it. */
+async function slowHostCompletesCreate(t: Trace, orgId: string): Promise<void> {
+  let sandboxId = '';
+  while (!t.ended && !sandboxId) {
+    const [cmd] = await pg`SELECT hc.sandbox_id FROM host_commands hc JOIN sandboxes s ON s.id = hc.sandbox_id
+      WHERE s.org_id = ${orgId} AND hc.op = 'sandbox.create' AND hc.status = 'pending' LIMIT 1` as any[];
+    if (cmd) sandboxId = cmd.sandbox_id; else await Bun.sleep(1);
+  }
+  if (sandboxId) await reportWhenParked(t, sandboxId);
+}
+
+async function reportWhenParked(t: Trace, sandboxId: string): Promise<void> {
   while (!t.ended && (t.inflight > 0 || performance.now() - t.lastActivity < 3 * LATENCY_MS)) await Bun.sleep(2);
   if (t.ended) return;
   const visible = t.visibility();
@@ -690,19 +728,25 @@ async function deleteOnce(label: string, t: Tenant, id: string): Promise<Result>
   return r;
 }
 
+// A waited create: the fake host reported it during the request, so the request
+// answered 201 with the box running and its one command is done.
+const WAITED = '?wait_for_state=running&wait_timeout_ms=10000';
+const waitedRunning = (r: Result, cmds: any[]) =>
+  r.status === 201 && r.body?.state === 'running' && cmds.length === 1 && cmds[0].status === 'done';
+
 // Legacy unnamed creates remain controls. Nov 7 traffic is named: VULCAN
 // unkeyed, Kortix keyed AND named (almost always mounted).
-async function createOnce(label: string, t: Tenant, idem = false, named = false): Promise<Result> {
+async function createOnce(label: string, t: Tenant, idem = false, named = false, wait = false): Promise<Result> {
   await resetHost();
   const key = idem ? `cprt-${label}-${++seq}` : undefined;
   const name = named ? `cprt-named-${RUN}-${++seq}` : undefined;
-  const r = await traced(label, () => api.request('/v1/sandboxes', {
+  const r = await traced(label, () => api.request(`/v1/sandboxes${wait ? WAITED : ''}`, {
     method: 'POST', headers: { ...headers(t), ...(key ? { 'idempotency-key': key } : {}) },
     body: JSON.stringify({ template: named ? TPL_NAME : TPL, name, cpu: 1, ram_mb: 512, disk_gb: 2 }),
-  }));
+  }), wait ? (trace) => slowHostCompletesCreate(trace, t.orgId) : undefined);
   const id = r.body?.id;
   const cmds = id ? await pg`SELECT op, status, host_id FROM host_commands WHERE sandbox_id = ${id}` as any[] : [];
-  const ran = id ? await hostCompletes(id) : false;
+  const ran = id ? (wait ? waitedRunning(r, cmds) : await hostCompletes(id)) : false;
   const [row] = id ? await pg`SELECT state FROM sandboxes WHERE id = ${id}` as any[] : [];
   await flushAudit();
   const [aud] = await pg`SELECT count(*)::int AS n FROM audit_events WHERE org_id = ${t.orgId} AND action = 'sandbox.create' AND resource_id = ${id ?? ''}` as any[];
@@ -754,24 +798,24 @@ async function createMountsOnce(label: string, t: Tenant, opt = false): Promise<
 // create_mounts_subpath: Kortix's own shape. One drive mounted twice, at
 // /drives/company (Company) and /drives/me (Users/<name>), both optional node
 // shares like create_mounts_opt, with an Idempotency-Key.
-async function createSubpathMountsOnce(label: string, t: Tenant, named = false): Promise<Result> {
+async function createSubpathMountsOnce(label: string, t: Tenant, named = false, wait = false): Promise<Result> {
   await resetHost();
   const drive = await subpathVolume(t);
   const extra = { share: 'node', required: false };
   const calls0 = gatewayCalls.length;
   const key = `cprt-${label}-${++seq}`;
   const name = named ? `cprt-named-mount-${RUN}-${++seq}` : undefined;
-  const r = await traced(label, () => api.request('/v1/sandboxes', {
+  const r = await traced(label, () => api.request(`/v1/sandboxes${wait ? WAITED : ''}`, {
     method: 'POST', headers: { ...headers(t), 'idempotency-key': key },
     body: JSON.stringify({ template: named ? TPL_NAME : TPL, name, cpu: 1, ram_mb: 512, disk_gb: 2, volumes: {
       '/drives/company': { volume: drive, subdir: `/${SUBPATHS[0]}`, ...extra },
       '/drives/me': { volume: drive, subdir: `/${SUBPATHS[1]}`, ...extra },
     } }),
-  }));
+  }), wait ? (trace) => slowHostCompletesCreate(trace, t.orgId) : undefined);
   const id = r.body?.id;
-  const cmds = id ? await pg`SELECT op, payload FROM host_commands WHERE sandbox_id = ${id}` as any[] : [];
+  const cmds = id ? await pg`SELECT op, status, payload FROM host_commands WHERE sandbox_id = ${id}` as any[] : [];
   const rows = id ? await pg`SELECT sub_path, host_id, mounted_commit_id, required, share_requested, share_effective, share_fallback_reason FROM volume_mounts WHERE sandbox_id = ${id} AND unmounted_at IS NULL ORDER BY sub_path` as any[] : [];
-  const ran = id ? await hostCompletes(id) : false;
+  const ran = id ? (wait ? waitedRunning(r, cmds) : await hostCompletes(id)) : false;
   const [row] = id ? await pg`SELECT state FROM sandboxes WHERE id = ${id}` as any[] : [];
   const problems: string[] = [];
   if (r.status !== 201) problems.push(`HTTP ${r.status} ${JSON.stringify(r.body)}`);
@@ -818,10 +862,14 @@ async function stoppedMountedSandbox(t: Tenant): Promise<string> {
 }
 
 const KINDS = ['start', 'get', 'list', 'delete', 'create', 'create_idem', 'create_mounts', 'create_mounts_opt', 'create_mounts_subpath',
-  'create_named', 'create_named_idem', 'create_named_idem_mounts', 'start_mounts'] as const;
+  'create_named', 'create_named_idem', 'create_named_idem_mounts', 'start_mounts',
+  'create_wait', 'create_named_wait', 'create_named_idem_mounts_wait'] as const;
 type Kind = typeof KINDS[number];
 const once = (kind: Kind, label: string, t: Tenant, sbx: string) =>
   kind === 'start_mounts' ? startOnce(label, t, sbx, true)
+    : kind === 'create_wait' ? createOnce(label, t, false, false, true)
+    : kind === 'create_named_wait' ? createOnce(label, t, false, true, true)
+    : kind === 'create_named_idem_mounts_wait' ? createSubpathMountsOnce(label, t, true, true)
     : kind === 'create_named' ? createOnce(label, t, false, true)
     : kind === 'create_named_idem' ? createOnce(label, t, true, true)
     : kind === 'create_named_idem_mounts' ? createSubpathMountsOnce(label, t, true)
@@ -882,10 +930,18 @@ try {
     await iteration(kind, `${kind}/warmup`); // module loads, JIT, pool connections
     const runs: string[][] = [];
     for (let i = 1; i <= ITERATIONS; i++) runs.push(lines(kind, await iteration(kind, `${kind}#${i}`)));
-    if (runs.some((r) => r.join('\n') !== runs[0].join('\n'))) {
+    // The count is the totals: round trips, statements, transactions, pre-enqueue and background. They must
+    // agree. Per-phase attribution (<s>_phase_<p>_*) is reported but not required to: since the request
+    // openings (#3062, #3072) overlap reads with auth, a few statements land in p_body or p_template by
+    // timing (2026-11-09: p_body 3/0/0 vs p_template 0/3/3 with every total equal), and that made honest
+    // counts exit 3 and blocked a real DELETE 7 -> 6 win on the bench.
+    const totals = (r: string[]) => r.filter((l) => !l.includes('_phase_')).join('\n');
+    if (runs.some((r) => totals(r) !== totals(runs[0]))) {
       log(`${kind}: iterations disagree, so this count is not deterministic at CPRT_LATENCY_MS=${LATENCY_MS}:`);
       runs.forEach((r, i) => log(`  #${i + 1}: ${r.join(' ')}`));
       exit = 3;
+    } else if (runs.some((r) => r.join('\n') !== runs[0].join('\n'))) {
+      log(`${kind}: totals agree; per-phase attribution varies between iterations (timing), reporting #1`);
     }
     out.push(...runs[0]);
   }

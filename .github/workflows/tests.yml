@@ -156,12 +156,18 @@ jobs:
         run: bun test infra/compute-market/test
       - name: Independent CI expiration guards
         run: python3 -m unittest discover -s infra/ci -p '*_test.py'
+      - name: PR-dynamic and release-gate controller (infra/ci/test_pr_dynamic_controller.py)
+        # Named test_*.py, so the *_test.py discovery above never ran it: the controller that posts every PR's
+        # lane verdict and staging's preprod-gate (the prod-promotion authority) merged untested until 2026-11-12.
+        run: python3 -m unittest discover -s infra/ci -p 'test_pr_dynamic_controller.py'
       - name: Feature evidence (evidence/README.md)
         # The validator's own tests, then every committed evidence file. A PR
         # labelled `feature` must also carry its own file (feature-evidence job).
         run: |
           python3 -m unittest discover -s evidence -p '*_test.py'
           python3 evidence/check.py
+      - name: Prod / load-lane configuration parity checker (verify/env-parity)
+        run: python3 -m unittest discover -s verify/env-parity -p 'test_*.py'
       - name: Giga benchmark evidence guards
         run: |
           python3 - <<'PY'
@@ -287,7 +293,7 @@ jobs:
     timeout-minutes: 15 # a hung DB test must not hold the required check for the 6h default
     services:
       postgres:
-        image: public.ecr.aws/docker/library/postgres:16
+        image: mirror.gcr.io/library/postgres:16
         env:
           POSTGRES_USER: platinum
           POSTGRES_PASSWORD: platinum
@@ -802,7 +808,7 @@ jobs:
             -e GOMODCACHE=/gomod -e GOCACHE=/tmp/gocache -e HOME=/tmp \
             -e GOPROXY=off -e GOTOOLCHAIN=local -e GOFLAGS=-buildvcs=false \
             -e PATH=/usr/local/go/bin:/usr/sbin:/usr/bin:/sbin:/bin \
-            public.ecr.aws/docker/library/debian:trixie-slim sh -ec '
+            mirror.gcr.io/library/debian:trixie-slim sh -ec '
               apt-get update -qq >/dev/null
               apt-get install -y -qq --no-install-recommends gcc make libc6-dev libext2fs-dev e2fsprogs >/dev/null
               dpkg-query -W -f "libext2fs-dev \${Version}\n" libext2fs-dev
@@ -836,10 +842,13 @@ jobs:
   # in one red-or-green `gate`; skipped only when nothing was admitted.
   gate:
     needs: [changes, test-guards, feature-evidence, api-unit, api-int, edge, native-runtime, sdk, mcp, cli, web-unit, infra-sh, go, go-volimg, go-volfs-trixie]
-    # Every non-draft PR event decides: `gate` is the check the main ruleset requires, and a check
-    # that is skipped reads as green to GitHub. An unadmitted PR, a feat/perf PR without the
-    # `feature` label, and a label event over a red suite are all red here (test_lanes.py pr_verdict).
-    if: ${{ always() && (github.event_name != 'pull_request' || !github.event.pull_request.draft) }}
+    # Every PR event decides, drafts included: `gate` is the check the main ruleset requires, and a
+    # check that is skipped reads as green to GitHub. An unadmitted PR, a feat/perf PR without the
+    # `feature` label, a feature head without its lane run, a label event over a red suite and a
+    # draft are all red here (test_lanes.py pr_verdict). A draft's gate used to be skipped: #3084's
+    # draft head a482d2ee1 read mergeable_state=clean with no `Benchmaxxer / dynamic` status, and
+    # the skipped gate stayed the newest until a ready_for_review run's gate replaced it.
+    if: ${{ always() }}
     runs-on: ${{ vars.CI_RUNNER_S || 'ubuntu-latest' }}
     timeout-minutes: 10
     permissions:
@@ -847,6 +856,7 @@ jobs:
       actions: read # the report reads this run's jobs and logs
       pull-requests: write # the report comment
       issues: write
+      statuses: read # a feature PR's head `Benchmaxxer / dynamic` status (test_lanes.py pr_verdict)
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
@@ -859,6 +869,8 @@ jobs:
           PR_TITLE: ${{ github.event.pull_request.title }}
           PR_LABELS: ${{ github.event_name == 'pull_request' && toJSON(github.event.pull_request.labels.*.name) || '' }}
           PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          PR_DRAFT: ${{ github.event_name == 'pull_request' && github.event.pull_request.draft || false }}
         run: python3 infra/ci/test_lanes.py verdict --suite tests
       - name: proof record
         run: |
@@ -885,7 +897,7 @@ jobs:
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with: { name: 'tests-proof-go-${{ needs.changes.outputs.go_digest }}', path: '${{ runner.temp }}/proof.json', retention-days: 30 }
       - name: check out the reporter (default branch, never the PR's code)
-        if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository
+        if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && !github.event.pull_request.draft
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           ref: ${{ github.event.repository.default_branch }}
@@ -893,7 +905,7 @@ jobs:
           sparse-checkout: evidence
           persist-credentials: false
       - name: PR report
-        if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository
+        if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && !github.event.pull_request.draft
         # A report that cannot post must not turn the suite red.
         continue-on-error: true
         env:

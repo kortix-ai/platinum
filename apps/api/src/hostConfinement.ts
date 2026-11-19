@@ -115,6 +115,7 @@ const ALLOWED: Route[] = [
   'POST /internal/hosts/:hostId/vol/mounts/:mountId/head',
   'GET /internal/hosts/:hostId/vol/mounts/:mountId/wait',
   'POST /internal/hosts/:hostId/vol/mounts/:mountId/report',
+  'POST /internal/hosts/:hostId/vol/mounts/:mountId/ext4-features',
   // The drive change log: a writer appends its closed-file changes, a reader
   // drains the entries after its cursor (vol/driveLog.ts).
   'POST /internal/hosts/:hostId/vol/mounts/:mountId/log',

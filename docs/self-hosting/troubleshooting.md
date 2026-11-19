@@ -43,6 +43,49 @@ sudo journalctl -u platinum-host-agent -u platinum-edge-proxy -f
 | `[install] no region` | Mint the token with a `region`, or pass it after the API URL. |
 | `curl: (22) … 403` on `/install.sh` (body: `forbidden: valid host bootstrap token required`) | The token is wrong, expired or already used. Mint a new one. |
 | `FATAL: edge-proxy is not active and listening on :80` | Another service holds `:80`, or the unit crashed. Read `journalctl -u platinum-edge-proxy`, free the port, and re-run the command. |
+| `FAILED: could not provision the rootless build user` | Read the error above it. The install stopped before the reboot: fix the cause, often a data volume that did not mount, and re-run the command. |
+
+## Fix a host that does not come back after the reboot
+
+The installer reboots the host to apply kernel settings. A bare-metal server takes about 4.5 minutes to return. Wait that long before you act.
+
+If it stays down, open the provider's console or rescue mode. A boot that hangs at an emergency shell is usually the data volume's line in `/etc/fstab`, which the installer adds: `LABEL=pt-data /var/platinum/data xfs …` or `/var/platinum/data.xfs /var/platinum/data xfs loop,…`.
+
+```bash
+# from rescue, with the OS disk mounted at /mnt
+grep ' /var/platinum/data ' /mnt/etc/fstab
+blkid -L pt-data
+```
+
+Fix the line, or comment it out to boot and repair from the running system, then re-run the host command.
+
+## Fix a template build that cannot stat its directories
+
+Partly wiped hosts can lose these directories. The host agent recreates them when it starts.
+
+| Message | Fix |
+|---|---|
+| `stat /var/lib/pt-builder/tmp: no such file or directory` | `sudo systemctl restart platinum-host-agent` |
+| `stat /var/platinum/data/podman-tmp: no such file or directory` | `sudo systemctl restart platinum-host-agent` |
+
+Check `sudo journalctl -u platinum-host-agent -b | grep 'rootless build'` if the error returns.
+
+## Fix memory that is not kept across stop
+
+A start that returns `restore: disk_only` booted the kept disk: files are back and every process is gone. See [What a stop saved](../sandboxes.md#what-a-stop-saved) for the common causes.
+
+One cause is specific to self-hosting. If the installer logged `patched CH build failed and no cached patched binary — using OFFICIAL cloud-hypervisor`, the host runs the official binary, and a sandbox that was already resumed once always stops disk-only. Its first stop keeps memory.
+
+`cloud-hypervisor --version` prints the same version for both binaries, so check the marker instead:
+
+```bash
+# on the sandbox host
+ls -l /var/platinum/data/builds/.ch-fork        # present: the patched binary
+sudo grep 'OFFICIAL cloud-hypervisor' /var/log/platinum-install.log
+sudo journalctl -u platinum-host-agent | grep 'no background-prefault marker'
+```
+
+The last line appears after such a stop. Re-run the host command to build the patched binary; the build needs `podman` and takes about ten minutes.
 
 ## Fix a host that never becomes ready
 
@@ -87,4 +130,4 @@ An app's own `404` usually means it listens on `127.0.0.1`. Bind it to `0.0.0.0`
 |---|---|
 | No email arrives | With no provider, the log shows `[email] no provider configured` and nothing is sent. Set `RESEND_API_KEY` or `MAILTRAP_API_TOKEN`. |
 | Sign-up refused | `PT_SIGNUP_MODE` is `invite-only` or `closed`. Use an address in `PT_ADMIN_EMAILS`, or invite it. |
-| Signed in, but not a platform admin | The address is not verified yet. See [Console](console.md#create-the-first-account). |
+| Signed in, but not a platform admin | The address is not verified yet. With no email provider, confirm it with the admin token. See [Console](console.md#without-an-email-provider). |

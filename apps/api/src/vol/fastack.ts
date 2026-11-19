@@ -20,6 +20,7 @@
 
 import { and, eq, inArray, isNull, or, sql, type SQL } from 'drizzle-orm';
 import { db } from '../db/client';
+import { retentionDb } from '../retentionDb';
 import { hosts, volumes, volumeCommits, volumeMergeJobs, volumeMounts, volumePendingBlocks } from '../db/schema';
 import { enqueueHostCommand } from '../hostCommandPolicy';
 import { wakeHost } from '../commandWake';
@@ -28,9 +29,9 @@ import { notifyVol, headKey, mountKey } from './events';
 import { VOL_V_INLINE_META } from './meta';
 
 /** A writer silent this long has its pending blocks copied from L2 by another host. */
-export const FAST_ACK_SILENT_MS = 30_000;
+const FAST_ACK_SILENT_MS = 30_000;
 /** A merge waits at most this long for a side commit's blocks to reach S3. */
-export const MERGE_PENDING_WAIT_MS = 5_000;
+const MERGE_PENDING_WAIT_MS = 5_000;
 /** Most pending blocks one commit may name. */
 export const PENDING_BLOCKS_MAX = 65_536;
 /** Most blocks one volume.flush_l2 command carries. */
@@ -38,10 +39,6 @@ const FLUSH_L2_BATCH = 4096;
 
 type Tx = any;
 
-/** Record a commit's not-yet-in-S3 blocks, inside the commit's transaction. */
-export async function insertPendingBlocks(tx: Tx, c: { commitId: string; volumeId: string; orgId: string; hostId: string; l2Node: string | null }, shas: string[], nodes?: string[]): Promise<void> {
-  for (const q of pendingBlockQueries(tx, c, shas, nodes)) await q;
-}
 
 /** The statements insertPendingBlocks runs (one per 5000 shas), unsent, for a batch. */
 export function pendingBlockQueries(tx: Tx, c: { commitId: string; volumeId: string; orgId: string; hostId: string; l2Node: string | null }, shas: string[], nodes?: string[]) {
@@ -136,17 +133,35 @@ const forkCopyOf = (commitId: string) => sql`EXISTS (
          SELECT id FROM up))`;
 
 /**
- * The durable_seq a volume should have now: one below the lowest head seq
+ * The lowest head seq a pending block of the volume holds back, or NULL.
+ *
+ * The pending rows collapse to their distinct commits first, and each commit's
+ * seq (or its merge's) is one index probe: every lookup is a scalar subquery,
+ * so there is no join for the planner to turn into a hash over a whole table.
+ * The join this replaces did exactly that on prod 2026-11-10: a Kortix volume
+ * with 75k pending blocks (1,899 commits) made the plan seq-scan all 383k
+ * volume_merge_jobs and probe volume_commits for each, twice per UPDATE; every
+ * flush report then held a request-pool connection ~14 s, they queued on the
+ * volume's row lock (54-74 s transactions, flush reports 503 at 60 s), and
+ * GET /v1/sandboxes/:id went to a p90 of 1.8 s.
+ * volume_merge_jobs.side_commit_id is unique, so the merge lookup is one row.
+ */
+const PENDING_MIN_SEQ_SQL = (volumeId: string) => sql`(SELECT min(p.seq) FROM (
+    SELECT (SELECT COALESCE(c.seq, (SELECT (SELECT mc.seq FROM volume_commits mc WHERE mc.id = j.result_commit_id)
+                                      FROM volume_merge_jobs j WHERE j.side_commit_id = c.id AND j.state = 'done'))
+              FROM volume_commits c WHERE c.id = b.commit_id) AS seq
+      FROM (SELECT DISTINCT commit_id FROM volume_pending_blocks WHERE volume_id = ${volumeId} AND lost_at IS NULL) b) p)`;
+
+/**
+ * Sets the durable_seq a volume should have now: one below the lowest head seq
  * still waiting on a block (an on-head commit's own seq, or the seq of the
  * merge that folded a side commit in), else the head seq. A side commit not
- * merged yet is not on the head and holds nothing back.
+ * merged yet is not on the head and holds nothing back. The pending minimum is
+ * read once: a CTE named twice is materialized.
  */
-export const DURABLE_SEQ_SQL = (volumeId: string) => sql`LEAST(commit_seq, COALESCE((
-  SELECT min(COALESCE(c.seq, mc.seq)) - 1 FROM volume_pending_blocks b
-    JOIN volume_commits c ON c.id = b.commit_id
-    LEFT JOIN volume_merge_jobs j ON j.side_commit_id = c.id AND j.state = 'done'
-    LEFT JOIN volume_commits mc ON mc.id = j.result_commit_id
-   WHERE b.volume_id = ${volumeId} AND b.lost_at IS NULL AND COALESCE(c.seq, mc.seq) IS NOT NULL), commit_seq))`;
+const durableSeqUpdateSql = (volumeId: string) => sql`WITH p AS (SELECT ${PENDING_MIN_SEQ_SQL(volumeId)} AS seq)
+  UPDATE volumes SET durable_seq = LEAST(commit_seq, COALESCE((SELECT seq FROM p) - 1, commit_seq))
+   WHERE id = ${volumeId} AND durable_seq IS DISTINCT FROM LEAST(commit_seq, COALESCE((SELECT seq FROM p) - 1, commit_seq))`;
 
 export async function recomputeDurableSeq(volumeId: string, ex: Tx = db): Promise<void> {
   // The row lock first: a commit that is inserting its own pending rows holds
@@ -156,12 +171,37 @@ export async function recomputeDurableSeq(volumeId: string, ex: Tx = db): Promis
   // of the volume do not wait on it.
   const run = async (tx: Tx) => {
     await tx.execute(sql`SELECT 1 FROM volumes WHERE id = ${volumeId} FOR NO KEY UPDATE`);
-    await tx.execute(sql`UPDATE volumes SET durable_seq = ${DURABLE_SEQ_SQL(volumeId)}
-      WHERE id = ${volumeId} AND durable_seq IS DISTINCT FROM ${DURABLE_SEQ_SQL(volumeId)}`);
+    await tx.execute(durableSeqUpdateSql(volumeId));
   };
   if (ex === db) await db.transaction(run);
   else await run(ex);
 }
+
+/**
+ * Per key, at most one run in progress and one waiting. A call while a run is
+ * in progress joins the waiting run, which starts after the current one ends,
+ * so it still starts after the caller's own writes; a call while one is
+ * waiting shares it. N reports for one volume cost at most 2 recomputes in a
+ * row, not N queued on its row lock, each holding a pool connection.
+ */
+export function rerunPerKey() {
+  const state = new Map<string, { tail: Promise<void>; next: Promise<void> | null }>();
+  return (key: string, fn: () => Promise<void>): Promise<void> => {
+    let s = state.get(key);
+    if (!s) state.set(key, s = { tail: Promise.resolve(), next: null });
+    if (s.next) return s.next;
+    const st = s;
+    const run: Promise<void> = st.tail.catch(() => {}).then(() => { st.next = null; return fn(); });
+    st.next = run;
+    st.tail = run;
+    run.catch(() => {}).finally(() => { if (st.tail === run && state.get(key) === st) state.delete(key); });
+    return run;
+  };
+}
+
+const durableRecompute = rerunPerKey();
+/** recomputeDurableSeq in its own transaction, coalesced per volume (rerunPerKey). */
+const recomputeDurableSeqSoon = (volumeId: string) => durableRecompute(volumeId, () => recomputeDurableSeq(volumeId));
 
 /**
  * The durable_seq to store with a head that just moved to `seq`, in the same
@@ -193,7 +233,7 @@ export async function blocksFlushed(hostId: string, shas: string[], commitId?: s
   }
   const vols = [...new Set(deleted.map((d) => d.volumeId))];
   for (const v of vols) {
-    await recomputeDurableSeq(v);
+    await recomputeDurableSeqSoon(v);
     const { dispatchMerge } = await import('./commits');
     void dispatchMerge(v).catch((e) => console.warn(`[vol] merge dispatch ${v}: ${e?.message ?? e}`));
   }
@@ -366,7 +406,13 @@ export async function reconcileFastAck(opts: { now?: number } = {}): Promise<{ d
   // process has seen the fleet's beats arrive for that long, only a host
   // that is deleted or gone counts as silent.
   const judged = await heartbeatsJudgeable(opts.now ?? Date.now());
-  const groups = await db.execute(sql`
+  // Every read here is the reconciler's, on the background client, never the request pool: the
+  // groups scan of volume_pending_blocks took 2,350 ms on a request connection on prod
+  // (2026-11-09 16:40, '[db.background.slow] … on the request pool, outside any request'), and
+  // the statements pipelined behind it waited, then hit the 5 s hedge: 22 Kortix GETs at 5-9.6 s.
+  // The command it enqueues is a write and stays where enqueueHostCommand puts it.
+  const bg = retentionDb();
+  const groups = await bg.execute(sql`
     SELECT b.volume_id, b.org_id, b.host_id, b.l2_node, count(*)::int AS n
       FROM volume_pending_blocks b
       LEFT JOIN hosts h ON h.id = b.host_id
@@ -377,19 +423,19 @@ export async function reconcileFastAck(opts: { now?: number } = {}): Promise<{ d
   `) as Array<{ volume_id: string; org_id: string; host_id: string; l2_node: string | null; n: number }>;
   let dispatched = 0;
   for (const g of groups) {
-    const [busy] = await db.execute(sql`
+    const [busy] = await bg.execute(sql`
       SELECT 1 FROM host_commands WHERE op = 'volume.flush_l2' AND status IN ('pending', 'in_progress') AND finished_at IS NULL
          AND payload->>'volumeId' = ${g.volume_id} AND payload->>'fromHostId' = ${g.host_id}
          AND payload->>'l2Node' IS NOT DISTINCT FROM ${g.l2_node} LIMIT 1
     `) as any[];
     if (busy) continue;
-    const [vol] = await db.select({ fp: volumes.storageConfigFingerprint }).from(volumes).where(eq(volumes.id, g.volume_id)).limit(1);
+    const [vol] = await bg.select({ fp: volumes.storageConfigFingerprint }).from(volumes).where(eq(volumes.id, g.volume_id)).limit(1);
     if (!vol) continue;
     // The copy must come from the writer's own L2 ring: a host with the
     // regional cache on, in the writer's region (the host's own node list is
     // checked on the host, which fails the command retryably if the node is
     // not in it).
-    const [target] = await db.execute(sql`
+    const [target] = await bg.execute(sql`
       SELECT id FROM hosts WHERE state = 'ready' AND vol_v >= ${VOL_V_INLINE_META} AND id <> ${g.host_id}
          AND last_heartbeat > now() - interval '30 seconds'
          AND regional_cache_enabled
@@ -398,7 +444,7 @@ export async function reconcileFastAck(opts: { now?: number } = {}): Promise<{ d
        ORDER BY random() LIMIT 1
     `) as Array<{ id: string }>;
     if (!target) continue; // vol_fast_ack_pending_age pages if this lasts
-    const rows = await db.selectDistinct({ sha: volumePendingBlocks.sha }).from(volumePendingBlocks)
+    const rows = await bg.selectDistinct({ sha: volumePendingBlocks.sha }).from(volumePendingBlocks)
       .where(and(eq(volumePendingBlocks.volumeId, g.volume_id), eq(volumePendingBlocks.hostId, g.host_id), isNull(volumePendingBlocks.lostAt),
         g.l2_node === null ? isNull(volumePendingBlocks.l2Node) : eq(volumePendingBlocks.l2Node, g.l2_node)))
       .limit(FLUSH_L2_BATCH);
@@ -587,7 +633,7 @@ async function claimAndRewind(tx: Tx, volumeId: string, fromHostId: string, aske
 }
 
 /** A pending row this old is checked against S3 directly (see healStalePending). */
-export const FAST_ACK_HEAL_AFTER_MS = 120_000;
+const FAST_ACK_HEAL_AFTER_MS = 120_000;
 
 /**
  * Pending rows whose block is in S3 already: the writer's flushed report was
