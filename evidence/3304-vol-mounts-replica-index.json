@@ -79,9 +79,10 @@
     {
       "id": "verify/giga/checks_deep_volumes.py::volume.deep.node_share_attachments_come_and_go",
       "kind": "giga",
-      "command": "GIGA_TARGETS=targets.json python3 verify/giga/giga.py run --target rig --check volume.deep.node_share_attachments_come_and_go --parallel 1 (needs node share on for the org: flags.vol_node_share_enabled or org override volNodeShare)",
-      "result": "not_run",
-      "fails_without_change": false
+      "command": "python3 verify/giga/giga.py run --target lane --check volume.deep.node_share_attachments_come_and_go (the bench load lane, Benchmaxxer / dynamic on ba403e114)",
+      "result": "pass",
+      "fails_without_change": false,
+      "without_change": "Not run without the change on the lane. On ba403e114: A and B node-shared on one replica read the seed, each detach left the other reading, and after the last detach a third node mount ran node 7.1 s later (one replica_closing fallback while the replica closed)."
     }
   ],
   "eval": [
@@ -91,13 +92,16 @@
       "result": "pass",
       "detail": "Tests workflow on the PR head bab49897 (contains c0bf5540): api-int (every *.int.test.ts against a database migrated through both lanes, including the new hand migration and replicaMountsIndex.int.test.ts), api-unit, api-typecheck, shadow-db, drift, immutability and lint pass.",
       "source": "gh pr checks 3304; https://github.com/kortix-ai/platinum/actions/runs/43354857062"
+    },
+    {
+      "kind": "giga",
+      "commit": "ba403e114597710b79540fb7032235a522c7b24a",
+      "result": "pass",
+      "detail": "Load lane run of ba403e114: volume.deep.node_share_attachments_come_and_go passed (node mount after the last detach 7,085 ms, 1 fallback); light 184/184, heavy and destructive 119 pass, 0 fail.",
+      "source": "commit status Benchmaxxer / dynamic on ba403e114597710b79540fb7032235a522c7b24a and the PR report comment's pr-dynamic block (checks.volume.deep.node_share_attachments_come_and_go)"
     }
   ],
   "not_measured": [
-    {
-      "what": "dynamic test run of volume.deep.node_share_attachments_come_and_go on the lane or rig",
-      "why": "The test rig does not run this branch, and node share is off unless enabled for the org; the check is registered for the release's own giga run."
-    },
     {
       "what": "production effect on replica placement and release reads",
       "why": "Not deployed: the owner merges and deploys, and the hand migration is applied with psql at deploy."
