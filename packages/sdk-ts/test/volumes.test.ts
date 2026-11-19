@@ -476,3 +476,18 @@ describe('a connected bucket', () => {
     expect(seen.at(-1)).toMatchObject({ method: 'POST', path: `/v1/volumes/${VOL.id}/source/sync`, body: { direction: 'export' } });
   });
 });
+
+describe('volume type', () => {
+  test('create sends type only when given; type reads back, block when the API names none', async () => {
+    const seen: any[] = [];
+    const pt = new Platinum({ token: 't', apiUrl: 'http://t', fetch: (async (_url: any, init?: any) => {
+      const body = init?.body ? JSON.parse(init.body) : {};
+      seen.push(body);
+      return json(201, { ...VOL, ...(body.type ? { type: body.type } : {}) });
+    }) as typeof fetch });
+    expect((await pt.volumes.create('data')).type).toBe('block');
+    expect((await pt.volumes.create('data', { type: 'sharedfs' })).type).toBe('sharedfs');
+    expect((await pt.volumes.create('data', { type: 'block', syncMode: 'git' })).type).toBe('block');
+    expect(seen).toEqual([{ name: 'data' }, { name: 'data', type: 'sharedfs' }, { name: 'data', type: 'block', sync_mode: 'git' }]);
+  });
+});
