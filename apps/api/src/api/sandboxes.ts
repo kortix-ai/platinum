@@ -162,7 +162,7 @@ import { VOLUME_ID_RE, VolPathError } from '../vol/paths';
 import { writeCreateMounts, type CreateMounts } from '../vol/createMounts';
 import { terminalCreateMountPlan, writeTerminalCreateMounts } from '../vol/terminalCreateMounts';
 import { platformOffShareColumns } from '../vol/nodeShare';
-import { settleBootImages, hostMeetsVol, privateMountRefusal, mayWriteVolumes, mountScopeAllowed, mountsBlockingMemoryClone, mountPlacement, mountsHomeElsewhere, resolveMountVolumes, openingVolumeAffinity, type ResolvedVolumes, parseSandboxVolumes, sandboxMountPlacement, prepareMountSet, sandboxMounts, sandboxMountsQuery, sandboxMountsFromEvent, serializeNamedMountRows, templateVolumeSupport, volumeSupportFromCaps, volumeAffinityHosts, holdFor, isOptionalSpec, serializeUnresolvedHold, type HeldMount, type MountSpec, type PreparedMount } from '../vol/mounts';
+import { settleBootImages, hostMeetsVol, mayWriteVolumes, mountScopeAllowed, mountsBlockingMemoryClone, mountPlacement, mountsHomeElsewhere, resolveMountVolumes, openingVolumeAffinity, type ResolvedVolumes, parseSandboxVolumes, sandboxMountPlacement, prepareMountSet, sandboxMounts, sandboxMountsQuery, sandboxMountsFromEvent, serializeNamedMountRows, templateVolumeSupport, volumeSupportFromCaps, volumeAffinityHosts, holdFor, isOptionalSpec, serializeUnresolvedHold, type HeldMount, type MountSpec, type PreparedMount } from '../vol/mounts';
 // proveBackupObject lives in s3.ts, not here: api/admin.ts's orphan-adopt path
 // needs the same three-valued proof, and importing a 5k-line route module to
 // reach one S3 helper drags the whole sandbox tree into that module's tests.
@@ -3915,13 +3915,8 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
         const required = `volumes:${graded.some((m) => !m.readOnly) ? 'write' : 'read'}`;
         return c.json({ error: `mounting volumes needs the ${required} scope`, code: 'insufficient_scope', required }, 403);
       }
-      // Only the mounts that will be disks count: share "node" ones do not.
-      // A node request that falls back to private is counted by insertMountRows.
-      const maxPrivate = volLimits(auth.orgId).volMaxMountsPerSandbox;
-      if (mountSpecs.filter((m) => m.share !== 'node').length > maxPrivate) {
-        const e = privateMountRefusal(maxPrivate);
-        return err(c, e.status, e.code, e.message, e.extra);
-      }
+      // The private cap is counted by insertMountRows, once each mount's share
+      // is decided: a shared volume is never a disk, whatever its spec says.
     }
 
     // Network policy: normalized here so an invalid one is a 400 with a human
@@ -5073,7 +5068,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     // Actual node placement, explicit refusal, ownership transfers and initial
     // holds retain concrete-host external gates. No command precedes success.
     const terminalPrivateMounts = preparedMounts.length > 0 && heldMounts.length === 0
-      && preparedMounts.every((p) => p.share === 'node' && p.optional && p.shareFallback !== 'refuse'
+      && preparedMounts.every((p) => p.share === 'node' && !p.sharedfs && p.optional && p.shareFallback !== 'refuse'
         && platformOffShareColumns(auth.orgId, p.share) !== null
         && !p.exclusive && p.mountPath !== '/' && p.vol.deleteWithSandbox === false);
     // Server-owned terminal gates: no external admission/reservation to release.

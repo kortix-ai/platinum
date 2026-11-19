@@ -27,7 +27,7 @@ import { objectStorageForFile } from '../test/objectStorage';
 objectStorageForFile();
 
 let pg: ReturnType<typeof postgres> | null = null;
-let ORG = '', HOST = '', TPL = '', VOL = '';
+let ORG = '', HOST = '', TPL = '', VOL = '', SFS = '';
 const FP = 'd'.repeat(64);
 const sha = (c: string) => c.repeat(64).slice(0, 64);
 const FLAGS = [K.VOL_NODE_SHARE] as const;
@@ -54,7 +54,7 @@ beforeAll(async () => {
   ORG = await makeOrg(pg);
   HOST = await makeHost(pg, { state: 'ready', region: 'fr-par' });
   await pg`UPDATE hosts SET cpu_total = 40, ram_total_mb = 32768, disk_total_gb = 500, vol_v = 1, vol_config_fingerprint = ${FP},
-                            metadata = ${pg.json({ cpu_used_pct: 5, mem_used_pct: 20, s3Configured: 'true' })}
+                            metadata = ${pg.json({ cpu_used_pct: 5, mem_used_pct: 20, s3Configured: 'true', sharedfsV: 1 })}
            WHERE id = ${HOST}`;
   TPL = await makeTemplate(pg, { state: 'ready', hostId: HOST });
   await pg`UPDATE templates SET org_id = ${ORG}, guest_caps = ${pg.json([GUEST_VOL_CAP])}, guest_caps_at = now() WHERE id = ${TPL}`;
@@ -66,6 +66,11 @@ beforeAll(async () => {
            VALUES (${head}, ${id}, ${ORG}, 1, true, 'init', 'system', ${sha('1')}, ${sha('e')}, 1073741824, true)`;
   await pg`UPDATE volumes SET head_commit_id = ${head} WHERE id = ${id}`;
   VOL = id.toLowerCase();
+  // A shared volume: always served over node share, never a disk.
+  const sfs = newVolumeId();
+  await pg`INSERT INTO volumes (id, org_id, name, type, driver, kind, state, size_gb, max_bytes, storage_config_fingerprint, gateway_host_id, fs_type)
+           VALUES (${sfs}, ${ORG}, ${sfs.toLowerCase()}, 'vol', 'vold', 'volume', 'available', 1, 1073741824, ${FP}, ${HOST}, 'sharedfs')`;
+  SFS = sfs.toLowerCase();
 });
 afterAll(async () => {
   if (!pg) return;
@@ -343,4 +348,15 @@ dbTest('a mounted create consumes its in-flight admission with exactly one DELET
     if (before.length) await setConfig(key, before[0]!.value, 'mounted-admission-once.int');
     else { await pg!`DELETE FROM app_config WHERE key = ${key}`; }
   }
+});
+
+// A shared volume is never a disk, so its mounts do not count against the
+// private cap even when the request leaves share out (sharedfs.ts).
+dbTest('shared-volume mounts sent without share do not count as private: 8 private + 12 shared → 201', async () => {
+  const res = await create({ ...mounts(8, 'p'), ...Object.fromEntries(Array.from({ length: 12 }, (_, i) => [`/s${i}`, { volume: SFS, read_only: true }])) });
+  expect(res.status, await res.clone().text()).toBe(201);
+  const sbx = (await res.json() as any).id as string;
+  const rows = await pg!`SELECT share_effective FROM volume_mounts WHERE sandbox_id = ${sbx} AND mount_path LIKE '/s%' AND unmounted_at IS NULL`;
+  expect(rows).toHaveLength(12);
+  expect(rows.every((r: any) => r.share_effective === 'node')).toBe(true);
 });

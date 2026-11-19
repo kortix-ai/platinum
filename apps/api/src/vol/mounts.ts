@@ -156,10 +156,10 @@ function shareOpt(e: { share?: unknown; share_fallback?: unknown }, field: strin
 /**
  * Both accepted shapes (contract 4.4): the map `{"/data": {"volume", "read_only",
  * "subdir"}}` and the legacy array `[{"volume_id","mount_path","subpath","mode"}]`.
- * Validates paths, overlap, the total ceiling and the private ceiling for the
- * entries that do not ask for share "node" (a node request that falls back to
- * private is counted where the share is decided: insertMountRows). One volume
- * may appear more than once.
+ * Validates paths, overlap and the total ceiling. The private ceiling needs
+ * the volumes: a shared volume never runs private whatever the spec says, and
+ * a node request may fall back to private. insertMountRows counts it once the
+ * share is decided. One volume may appear more than once.
  */
 export function parseSandboxVolumes(raw: unknown): MountSpec[] {
   const specs: MountSpec[] = [];
@@ -190,7 +190,6 @@ export function parseSandboxVolumes(raw: unknown): MountSpec[] {
   if (specs.length > MAX_MOUNTS_PER_SANDBOX) {
     throw new VolConflict(403, 'quota_exceeded', `a sandbox may have at most ${MAX_MOUNTS_PER_SANDBOX} volume mounts`, { limit: 'total_mounts', max: MAX_MOUNTS_PER_SANDBOX });
   }
-  if (specs.filter((s) => s.share !== 'node').length > MAX_PRIVATE_MOUNTS_PER_SANDBOX) throw privateMountRefusal(MAX_PRIVATE_MOUNTS_PER_SANDBOX);
   for (let i = 0; i < specs.length; i++) {
     const s = specs[i]!;
     s.mountPath = validateGuestMountPath(s.mountPath);
