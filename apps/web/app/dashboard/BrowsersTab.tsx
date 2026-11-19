@@ -21,7 +21,8 @@ import { BusyLabel } from '@/components/busy-label';
 
 const h = React.createElement as any;
 
-const TRANSITIONAL = new Set(['starting', 'pausing', 'resuming']);
+// unresponsive: Chromium restarts by itself within seconds, so it is polled like a transition.
+const TRANSITIONAL = new Set(['starting', 'unresponsive', 'pausing', 'resuming']);
 
 // running = run style, paused = stopped style, failed = error, in flight = muted.
 const badgeClass = (s) =>

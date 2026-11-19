@@ -107,10 +107,11 @@ test('a release returns the address slot exactly once, and a refused acquire tak
   expect(a.stats()).toMatchObject({ active: 0, clients: 0, sandboxes: 0 });
 });
 
-test('maxPerIp 0, or no client key, counts no address at all', () => {
+test('maxPerIp 0 counts addresses but refuses none (busiest_client is what a cap is chosen from); no client key counts none', () => {
+  // Before: with the cap off nothing was counted, so the gauge read 0 on prod and could not inform the cap.
   const off = createProxyAdmission({ maxActive: 8, maxPerSandbox: 8, maxPerIp: 0 });
   for (let i = 0; i < 8; i++) off.acquire(`sbx_${i}`, 'ip');
-  expect(off.stats()).toMatchObject({ active: 8, clients: 0 });
+  expect(off.stats()).toMatchObject({ active: 8, clients: 1, busiestClient: 8, refusedIpCap: 0 });
   const keyless = createProxyAdmission({ maxActive: 8, maxPerSandbox: 8, maxPerIp: 1 });
   for (let i = 0; i < 8; i++) keyless.acquire(`sbx_${i}`);
   expect(keyless.stats()).toMatchObject({ active: 8, clients: 0 });

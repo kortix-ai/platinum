@@ -1,0 +1,191 @@
+/* /blog and /blog/<slug> on the landing's tokens (landing.css: --pt-*, --pt-hair, .pt-band, .pt-label, .pt-metal,
+   .pt-btn-*). Square and flat: hairlines are the only borders, one frame per artifact, colour-only hover. Prose is
+   Inter on --pt-300; headings, dates, labels and code are JetBrains Mono. Both themes come from the tokens alone
+   (html[data-pt-theme='light'] inverts the scale); the code colours are the docs' Shiki pair, switched below.
+   Everything wide (code, tables, figures) scrolls or scales inside its own box: no page scrolls sideways at 320 px. */
+.landing-root.pt-blog { min-height: 100svh; display: flex; flex-direction: column; background: var(--pt-950); }
+
+.landing-root .pt-blog-top {
+  position: sticky; top: 0; z-index: 20; height: 60px; background: var(--pt-bar); border-bottom: var(--pt-hair);
+}
+.landing-root .pt-blog-top > div, .landing-root .pt-blog-wrap, .landing-root .pt-blog-foot > div {
+  width: 100%; max-width: 1168px; margin: 0 auto; padding-left: 24px; padding-right: 24px;
+}
+.landing-root .pt-blog-top > div { height: 100%; display: flex; align-items: center; justify-content: space-between; gap: 16px; }
+.landing-root .pt-blog-nav { display: flex; align-items: center; gap: 22px; }
+.landing-root .pt-blog-nav a, .landing-root .pt-blog-foot a, .landing-root .pt-blog-foot span {
+  font-family: var(--font-mono), 'JetBrains Mono', ui-monospace, Menlo, monospace;
+  font-size: 11px; letter-spacing: .18em; text-transform: uppercase; color: var(--pt-400); text-decoration: none;
+  transition: color .14s ease;
+}
+.landing-root .pt-blog-nav a:hover, .landing-root .pt-blog-foot a:hover { color: var(--pt-100); }
+
+.landing-root .pt-blog-wrap { flex: 1 0 auto; padding-top: 56px; padding-bottom: 96px; }
+
+/* ── index ── */
+.landing-root .pt-blog-lead { font-size: 15px; line-height: 1.65; color: var(--pt-300); max-width: 620px; margin: -24px 0 12px; }
+.landing-root .pt-blog-feed { display: inline-block; margin-bottom: 44px; }
+.landing-root .pt-blog-list { list-style: none; margin: 0; padding: 0; border-top: var(--pt-hair); }
+/* the title is the link; its ::after stretches over the row, so the whole row is one click target */
+.landing-root .pt-blog-item {
+  position: relative; border-bottom: var(--pt-hair);
+  display: grid; grid-template-columns: minmax(0, 1fr); gap: 10px; padding: 28px 0;
+}
+@media (min-width: 768px) {
+  .landing-root .pt-blog-item { grid-template-columns: 148px minmax(0, 1fr); column-gap: 32px; padding: 32px 0; }
+}
+.landing-root .pt-blog-date { font-size: 12px; letter-spacing: .04em; color: var(--pt-500); padding-top: 3px; }
+.landing-root .pt-blog-item h2 { margin: 0 0 8px; font-size: 19px; line-height: 1.35; font-weight: 500; text-wrap: balance; }
+.landing-root .pt-blog-item h2 a { color: var(--pt-100); text-decoration: none; transition: color .14s ease; }
+.landing-root .pt-blog-item h2 a::after { content: ''; position: absolute; inset: 0; }
+.landing-root .pt-blog-item:hover h2 a {
+  color: var(--pt-50); text-decoration: underline; text-underline-offset: 4px; text-decoration-color: var(--pt-700);
+}
+.landing-root .pt-blog-item h2 a:focus-visible { outline: none; }
+.landing-root .pt-blog-item:has(a:focus-visible) { outline: 1px solid var(--pt-accent); outline-offset: 4px; }
+.landing-root .pt-blog-item p { margin: 0; font-size: 15px; line-height: 1.6; color: var(--pt-300); max-width: 660px; }
+.landing-root .pt-blog-tags { display: flex; flex-wrap: wrap; gap: 6px 14px; margin: 12px 0 0; padding: 0; list-style: none; }
+.landing-root .pt-blog-tags li {
+  font-family: var(--font-mono), 'JetBrains Mono', ui-monospace, Menlo, monospace;
+  font-size: 10px; letter-spacing: .16em; text-transform: uppercase; color: var(--pt-500);
+}
+
+/* ── post ── */
+.landing-root .pt-blog-post { display: grid; grid-template-columns: minmax(0, 1fr); }
+.landing-root .pt-blog-toc { display: none; }
+@media (min-width: 1024px) {
+  .landing-root .pt-blog-post { grid-template-columns: 168px minmax(0, 720px); column-gap: 64px; }
+  .landing-root .pt-blog-toc {
+    display: flex; flex-direction: column; position: sticky; top: 60px; align-self: start; padding-top: 4px;
+    max-height: calc(100svh - 60px); overflow-y: auto;
+  }
+  .landing-root .pt-blog-post.no-toc { grid-template-columns: minmax(0, 720px); justify-content: center; }
+}
+.landing-root .pt-blog-toc .pt-label { margin-bottom: 12px; }
+.landing-root .pt-blog-toc a {
+  font-family: var(--font-mono), 'JetBrains Mono', ui-monospace, Menlo, monospace;
+  font-size: 11.5px; line-height: 1.45; text-decoration: none; color: var(--pt-500);
+  padding: 6px 0 6px 14px; border-left: 1px solid var(--pt-800); transition: color .14s ease, border-color .14s ease;
+}
+.landing-root .pt-blog-toc a[data-depth='3'] { padding-left: 26px; }
+.landing-root .pt-blog-toc a:hover { color: var(--pt-100); border-left-color: var(--pt-100); }
+
+.landing-root .pt-blog-article { min-width: 0; }
+.landing-root .pt-blog-band a { color: inherit; text-decoration: none; }
+.landing-root .pt-blog-band a:hover { color: var(--pt-100); }
+.landing-root .pt-blog-h1 {
+  margin: 0 0 18px; font-size: clamp(28px, 4.2vw, 44px); line-height: 1.14; font-weight: 500;
+  letter-spacing: -0.015em; text-wrap: balance;
+}
+.landing-root .pt-blog-meta {
+  display: flex; flex-wrap: wrap; gap: 4px 10px; margin: 0 0 22px; font-size: 12px; letter-spacing: .04em; color: var(--pt-500);
+}
+.landing-root .pt-blog-meta > span + span::before { content: '·'; margin-right: 10px; color: var(--pt-500); }
+.landing-root .pt-blog-desc { margin: 0; font-size: 18px; line-height: 1.6; color: var(--pt-300); }
+.landing-root .pt-blog-article > .pt-blog-tags { margin-top: 18px; }
+.landing-root .pt-blog-cover { margin: 36px 0 0; }
+
+/* ── long-form prose ── */
+.landing-root .pt-blog-prose { margin-top: 40px; font-size: 16.5px; line-height: 1.75; color: var(--pt-300); overflow-wrap: break-word; }
+.landing-root .pt-blog-prose > :first-child { margin-top: 0; }
+.landing-root .pt-blog-prose p { margin: 0 0 1.2em; }
+.landing-root .pt-blog-prose h2, .landing-root .pt-blog-prose h3, .landing-root .pt-blog-prose h4 {
+  font-weight: 500; letter-spacing: -0.01em; scroll-margin-top: 84px; text-wrap: balance;
+}
+.landing-root .pt-blog-prose h2 { margin: 2.3em 0 .75em; font-size: 22px; line-height: 1.3; color: var(--pt-100); }
+.landing-root .pt-blog-prose h3 { margin: 1.9em 0 .6em; font-size: 17px; line-height: 1.4; color: var(--pt-200); }
+.landing-root .pt-blog-prose h4 { margin: 1.6em 0 .5em; font-size: 15px; line-height: 1.4; color: var(--pt-200); }
+.landing-root .pt-blog-prose a {
+  color: var(--pt-100); text-decoration: underline; text-decoration-color: var(--pt-700); text-underline-offset: 3px;
+  transition: color .14s ease, text-decoration-color .14s ease;
+}
+.landing-root .pt-blog-prose a:hover { color: var(--pt-50); text-decoration-color: var(--pt-100); }
+.landing-root .pt-blog-prose strong { color: var(--pt-100); font-weight: 600; }
+.landing-root .pt-blog-prose ul, .landing-root .pt-blog-prose ol { margin: 0 0 1.2em; padding-left: 1.3em; }
+.landing-root .pt-blog-prose ul { list-style: square; }
+.landing-root .pt-blog-prose li { margin: .35em 0; padding-left: .2em; }
+.landing-root .pt-blog-prose ul > li::marker { color: var(--pt-700); }
+.landing-root .pt-blog-prose ol > li::marker {
+  color: var(--pt-500); font-family: var(--font-mono), 'JetBrains Mono', ui-monospace, Menlo, monospace; font-size: .85em;
+}
+.landing-root .pt-blog-prose blockquote {
+  margin: 1.6em 0; padding: 2px 0 2px 20px; border-left: 1px solid var(--pt-700); color: var(--pt-400);
+}
+.landing-root .pt-blog-prose blockquote p:last-child { margin-bottom: 0; }
+.landing-root .pt-blog-prose hr { border: 0; border-top: var(--pt-hair); margin: 2.6em 0; }
+.landing-root .pt-blog-prose :not(pre) > code {
+  font-size: .86em; padding: .12em .38em; background: var(--pt-900); border: var(--pt-hair); color: var(--pt-200);
+  overflow-wrap: anywhere;
+}
+
+/* code: the docs' Shiki pair (github-dark-default / github-light-default, source.config.ts). Shiki writes both
+   palettes into --shiki-dark / --shiki-light on each token; the site's theme picks one. Card = --pt-900, the
+   docs' own code card (#0e0e11 dark); test/blog.test.ts holds every token at 4.5:1 on it in both themes. */
+.landing-root .pt-blog-code { position: relative; margin: 1.6em 0; border: var(--pt-hair); background: var(--pt-900); }
+.landing-root .pt-blog-code-bar {
+  display: flex; align-items: center; justify-content: space-between; gap: 12px;
+  height: 34px; padding: 0 8px 0 16px; border-bottom: var(--pt-hair);
+}
+.landing-root .pt-blog-code-lang {
+  font-family: var(--font-mono), 'JetBrains Mono', ui-monospace, Menlo, monospace;
+  font-size: 10px; letter-spacing: .16em; text-transform: uppercase; color: var(--pt-500);
+}
+.landing-root .pt-blog-code .pt-copy-btn {
+  background: none; border: 0; padding: 6px 8px; font-size: 10px; letter-spacing: .16em; text-transform: uppercase;
+}
+.landing-root .pt-blog-code pre {
+  margin: 0; padding: 16px 18px; overflow-x: auto; background: transparent !important;
+  font-size: 13px; line-height: 1.7; tab-size: 2; color: var(--shiki-dark, var(--pt-200));
+}
+.landing-root .pt-blog-code pre code { display: block; width: max-content; min-width: 100%; font-size: inherit; background: none; border: 0; padding: 0; }
+.landing-root .pt-blog-code pre span { color: var(--shiki-dark); }
+[data-pt-theme='light'] .landing-root .pt-blog-code pre { color: var(--shiki-light, var(--pt-200)); }
+[data-pt-theme='light'] .landing-root .pt-blog-code pre span { color: var(--shiki-light); }
+
+/* tables scroll in their own frame on a phone */
+.landing-root .pt-blog-table { margin: 1.6em 0; overflow-x: auto; border: var(--pt-hair); }
+.landing-root .pt-blog-table table { width: 100%; border-collapse: collapse; font-size: 14px; line-height: 1.55; }
+.landing-root .pt-blog-table th {
+  font-family: var(--font-mono), 'JetBrains Mono', ui-monospace, Menlo, monospace;
+  font-size: 10.5px; letter-spacing: .14em; text-transform: uppercase; font-weight: 500;
+  text-align: left; color: var(--pt-500); padding: 11px 14px; border-bottom: var(--pt-hair); white-space: nowrap;
+}
+.landing-root .pt-blog-table td { padding: 11px 14px; border-top: 1px solid var(--pt-850); color: var(--pt-300); vertical-align: top; }
+/* an identifier in a cell stays whole (the prose rule breaks it anywhere); the table box scrolls instead */
+.landing-root .pt-blog-table :not(pre) > code { white-space: nowrap; overflow-wrap: normal; }
+.landing-root .pt-blog-table tr:first-child td { border-top: 0; }
+/* globals.css gives every th a grey header bar and every row a hover tint (the dashboard's tables): not here */
+.landing-root .pt-blog-table th { background: transparent; }
+.landing-root .pt-blog-table tbody tr:hover { background: none; }
+
+/* figures: a lone image in its paragraph (lib/remark-blog.ts) and the cover */
+.landing-root .pt-blog-prose figure, .landing-root .pt-blog-cover { margin: 2em 0; }
+.landing-root .pt-blog-prose img, .landing-root .pt-blog-cover img { display: block; max-width: 100%; height: auto; }
+.landing-root .pt-blog-prose figure img, .landing-root .pt-blog-cover img { width: 100%; border: var(--pt-hair); }
+.landing-root .pt-blog-prose figcaption { margin-top: 10px; font-size: 13px; line-height: 1.5; color: var(--pt-400); }
+
+/* end of a post */
+.landing-root .pt-blog-end { margin-top: 56px; padding-top: 28px; border-top: var(--pt-hair); }
+.landing-root .pt-blog-end p { margin: 0 0 18px; font-size: 15px; line-height: 1.6; color: var(--pt-300); }
+.landing-root .pt-blog-end-ctas { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; }
+.landing-root .pt-blog-end-ctas a { text-decoration: none; }
+.landing-root .pt-blog-back { display: flex; flex-wrap: wrap; gap: 12px 24px; margin-top: 28px; }
+
+.landing-root .pt-blog-foot { border-top: var(--pt-hair); }
+.landing-root .pt-blog-foot > div {
+  display: flex; flex-wrap: wrap; justify-content: space-between; gap: 10px 22px; padding-top: 22px; padding-bottom: 22px;
+}
+.landing-root .pt-blog-foot nav { display: flex; flex-wrap: wrap; gap: 10px 22px; }
+.landing-root .pt-blog-foot span { color: var(--pt-500); letter-spacing: .12em; }
+
+@media (max-width: 639px) {
+  .landing-root .pt-blog-top > div, .landing-root .pt-blog-wrap, .landing-root .pt-blog-foot > div { padding-left: 16px; padding-right: 16px; }
+  .landing-root .pt-blog-wrap { padding-top: 40px; padding-bottom: 72px; }
+  .landing-root .pt-blog-nav { gap: 14px; }
+  .landing-root .pt-blog-prose { font-size: 16px; }
+  .landing-root .pt-blog-desc { font-size: 16.5px; }
+  .landing-root .pt-blog-code pre { padding: 14px; }
+}
+@media (max-width: 400px) {
+  .landing-root .pt-blog-nav .pt-blog-nav-wide { display: none; }
+}

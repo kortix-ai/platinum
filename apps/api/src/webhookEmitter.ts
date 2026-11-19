@@ -436,14 +436,28 @@ export async function enabledSubscriptions(orgId: string): Promise<any[]> {
   return rows;
 }
 
+function subscribesTo(sub: any, event: WebhookEvent): boolean {
+  const ev = sub.events ?? [];
+  return ev.length === 0 || ev.includes('*') || ev.includes(event);
+}
+
+/**
+ * Whether any enabled webhook of the org would receive `event`, from the same
+ * cached read fireWebhook makes. For a fire site that has to read the database
+ * to build its payloads (snapshot.removed on a sandbox delete reads the
+ * sandbox's snapshots): it skips that read when nobody listens, which is
+ * almost every org. A failed lookup answers false, as fireWebhook then
+ * delivers nothing either.
+ */
+export async function webhookSubscribed(orgId: string, event: WebhookEvent): Promise<boolean> {
+  try { return (await enabledSubscriptions(orgId)).some((s) => subscribesTo(s, event)); } catch { return false; }
+}
+
 export function fireWebhook(orgId: string, event: WebhookEvent, payload: Record<string, unknown>): void {
   (async () => {
     let subs: any[];
     try { subs = await enabledSubscriptions(orgId); } catch { return; }
-    const matching = subs.filter(s => {
-      const ev = s.events ?? [];
-      return ev.length === 0 || ev.includes('*') || ev.includes(event);
-    });
+    const matching = subs.filter((s) => subscribesTo(s, event));
     if (!matching.length) return;
     // Deliver to all matching hooks concurrently — a slow/hung target no longer
     // delays the others' deliveries (bounded by the 20-hooks/org cap).

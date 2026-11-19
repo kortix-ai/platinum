@@ -95,7 +95,7 @@ export async function opLatencySeries(days: number): Promise<OpSeries[]> {
 }
 
 // Read from admin_op_latency_daily (adminRollups.ts): the region leader stores
-// every closed day once, exactly, and rebuilds today every 5 minutes. The live
+// every closed day once, exactly, and rebuilds today every 3 hours. The live
 // read above took 12.7 s for 7 days and 14.5 s for 30 on prod (2026-11-08); it
 // stays as the definition the rollup mirrors and for tests.
 async function storedOpLatencySeries(days: number, ex: { execute: (q: any) => Promise<any> } = db): Promise<OpSeries[]> {

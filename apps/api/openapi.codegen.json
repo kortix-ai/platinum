@@ -35,13 +35,14 @@
             "enum": [
               "starting",
               "running",
+              "unresponsive",
               "pausing",
               "paused",
               "resuming",
               "failed",
               "deleted"
             ],
-            "description": "Derived from the browser sandbox. `deleted` also when the sandbox was deleted through the sandbox API."
+            "description": "Derived from the browser sandbox. `deleted` also when the sandbox was deleted through the sandbox API. `unresponsive`: the sandbox runs but Chromium does not answer; the browser server restarts by itself. Only a get checks Chromium; a list shows `running`."
           },
           "sandbox_id": {
             "type": [
@@ -4009,7 +4010,7 @@
             "application/json": {
               "schema": {
                 "type": "object",
-                "description": "Fields that are absent are left unchanged. A body naming neither field clears the name.",
+                "description": "Fields that are absent are left unchanged, including a body that names neither field. Only an explicit name of null or blank clears the name.",
                 "properties": {
                   "name": {
                     "type": [
@@ -4159,7 +4160,8 @@
             "in": "query",
             "required": false,
             "schema": {
-              "type": "string"
+              "type": "string",
+              "description": "Octal permission bits (e.g. `0755`), applied to the file whether it is new or not. Without it a new file is 0644 and an existing file keeps its mode. The response `mode` is the mode the file has after the write. Not octal, or over 7777: 400 invalid_mode."
             }
           }
         ],
@@ -11349,7 +11351,8 @@
             "in": "query",
             "required": false,
             "schema": {
-              "type": "string"
+              "type": "string",
+              "description": "Octal permission bits (e.g. `0755`), applied to the file whether it is new or not. Without it a new file is 0644 and an existing file keeps its mode. The response `mode` is the mode the file has after the write. Not octal, or over 7777: 400 invalid_mode."
             }
           }
         ],

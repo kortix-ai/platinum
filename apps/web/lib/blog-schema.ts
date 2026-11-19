@@ -1,0 +1,40 @@
+// The front matter every post in apps/web/blog/<slug>.md carries. source.config.ts validates each post with it
+// at build (fumadocs-mdx), so a post with a missing field, a bad date or an image without alt text fails the
+// build with the file and the field named, instead of rendering half a page. The authoring guide is
+// apps/web/blog/README.md.
+import { z } from 'zod';
+
+/** A slug is the file name: lowercase words joined by single hyphens (`fork-a-sandbox.md` → /blog/fork-a-sandbox). */
+export const BLOG_SLUG = /^[a-z0-9]+(?:-[a-z0-9]+)*$/;
+
+// A real calendar day as YYYY-MM-DD. fumadocs-mdx parses front matter with js-yaml 5, which keeps an unquoted
+// 2026-11-18 a string; a YAML parser with the timestamp type would hand over a Date, so that is accepted too.
+const day = z
+  .union([z.string(), z.date()])
+  .transform((v) => (v instanceof Date ? v.toISOString().slice(0, 10) : v.trim()))
+  .refine((v) => /^\d{4}-\d{2}-\d{2}$/.test(v) && new Date(`${v}T00:00:00Z`).toISOString().startsWith(v), {
+    message: 'date must be a calendar day written YYYY-MM-DD',
+  });
+
+// A file under apps/web/public, by its site path: /blog/<slug>/cover.png. No scheme, no host, no "..".
+const publicImage = z
+  .string()
+  .regex(/^\/(?!\/)(?!.*\.\.)[A-Za-z0-9._/-]+\.(?:png|jpe?g|webp|avif|gif|svg)$/, {
+    message: 'image must be a path under apps/web/public, e.g. /blog/<slug>/cover.png',
+  });
+
+export const blogFrontmatterSchema = z
+  .object({
+    title: z.string().trim().min(1).max(120),
+    description: z.string().trim().min(1).max(300),
+    date: day,
+    author: z.string().trim().min(1),
+    tags: z.array(z.string().trim().min(1)),
+    image: publicImage.optional(),
+    imageAlt: z.string().trim().min(1).optional(),
+    draft: z.boolean().default(false),
+  })
+  .strict()
+  .refine((m) => !m.image || m.imageAlt, { message: 'image needs imageAlt: the text a screen reader says for it', path: ['imageAlt'] });
+
+export type BlogFrontmatter = z.output<typeof blogFrontmatterSchema>;

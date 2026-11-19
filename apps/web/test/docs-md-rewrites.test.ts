@@ -5,7 +5,8 @@
 // (2026-11-17): answer engines and the GEO judge, which reads the .md twin, got
 // nothing for exactly the compare pages written for them. These rules are run
 // through Next's own path-to-regexp, as next.config's rewrites are.
-import { test, expect } from 'bun:test';
+import test from 'node:test';
+import assert from 'node:assert/strict';
 // eslint-disable-next-line @typescript-eslint/no-require-imports
 const { match, compile } = require('next/dist/compiled/path-to-regexp');
 import { apiRewrites, isApiProxyPath } from '../lib/api-proxy';
@@ -28,22 +29,22 @@ function rewrite(pathname: string): string | null {
 }
 
 test('a top-level guide .md still comes from the control plane', () => {
-  expect(rewrite('/docs/quickstart.md')).toBe(`${API}/docs/quickstart.md`);
-  expect(isApiProxyPath('/docs/quickstart.md')).toBe(true);
+  assert.equal(rewrite('/docs/quickstart.md'), `${API}/docs/quickstart.md`);
+  assert.equal(isApiProxyPath('/docs/quickstart.md'), true);
 });
 
 test('a nested guide .md is the web /md route, at depth 2 and 3', () => {
-  expect(rewrite('/docs/sdk/daytona.md')).toBe('/md/sdk/daytona');
-  expect(rewrite('/docs/compare/daytona-alternative.md')).toBe('/md/compare/daytona-alternative');
-  expect(rewrite('/docs/self-hosting/ops/backups.md')).toBe('/md/self-hosting/ops/backups');
+  assert.equal(rewrite('/docs/sdk/daytona.md'), '/md/sdk/daytona');
+  assert.equal(rewrite('/docs/compare/daytona-alternative.md'), '/md/compare/daytona-alternative');
+  assert.equal(rewrite('/docs/self-hosting/ops/backups.md'), '/md/self-hosting/ops/backups');
   // The web serves these itself, so it observes them (the control plane never sees them).
-  expect(isApiProxyPath('/docs/sdk/daytona.md')).toBe(false);
+  assert.equal(isApiProxyPath('/docs/sdk/daytona.md'), false);
 });
 
 test('nothing else is rewritten: HTML pages, traversal, odd characters', () => {
-  expect(rewrite('/docs/sdk/daytona')).toBeNull();           // the HTML page route
-  expect(rewrite('/docs/../internal/x.md')).toBeNull();
-  expect(rewrite('/docs/sdk/%2e%2e/x.md')).toBeNull();
-  expect(rewrite('/docs/a/b/c/d.md')).toBeNull();           // deeper than any published page
-  expect(rewrite('/docs/sdk/day tona.md')).toBeNull();
+  assert.equal(rewrite('/docs/sdk/daytona'), null);           // the HTML page route
+  assert.equal(rewrite('/docs/../internal/x.md'), null);
+  assert.equal(rewrite('/docs/sdk/%2e%2e/x.md'), null);
+  assert.equal(rewrite('/docs/a/b/c/d.md'), null);           // deeper than any published page
+  assert.equal(rewrite('/docs/sdk/day tona.md'), null);
 });

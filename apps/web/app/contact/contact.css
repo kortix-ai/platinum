@@ -7,6 +7,7 @@
   font-size: 11px; letter-spacing: .18em; text-transform: uppercase; color: var(--pt-400); text-decoration: none;
 }
 .landing-root .pt-ct-nav:hover { color: var(--pt-100); }
+.landing-root .pt-ct-navs { display: flex; align-items: center; gap: 22px; }
 .landing-root .pt-ct-grid { display: grid; grid-template-columns: minmax(0, 720px); }
 .landing-root .pt-ct-or { margin: 40px 0 12px; }
 .landing-root .pt-ct-self .pt-cm-or { margin-top: 40px; }

@@ -7,7 +7,7 @@
 // the entire membership policy, and it is deliberately the narrowest one that
 // makes a cross-microVM celld ensemble possible:
 //
-//     same org  ·  same worker  ·  runtime = 'cell'  ·  state = 'running'  ·  same host
+//     same org  ·  same worker  ·  runtime = 'cell'  ·  state running or stopping  ·  same host
 //
 // Nothing else. There is no "same template", no opt-in flag, and no cross-host
 // case: a group only ever authorises traffic that stays on one bridge, because
@@ -39,7 +39,19 @@
 // 8 is headroom, and it also bounds the nft element count, which grows n^2:
 // 8 members = 56 ordered pairs per layer, 32 groups = 1792 elements worst case.
 export const PEER_GROUP_MAX_MEMBERS = 8;
-export const PEER_GROUP_MAX_GROUPS  = 32;
+// A host's groups are bounded by what they COST the agent, not by a count.
+// The agent drops whole groups past maxPeerElemsPerHost = 8192 elements, a
+// group of n costing 2·n·(n−1) (l2iso.go peerElemCost); the CP spends at most
+// half of that, so a stale or mis-resolved beat never reaches the agent's
+// ceiling. A flat 32 groups meant the 33rd multi-cell Worker on a host lost
+// its peering (bucket acks, ~5 → ~165 ms), and every Worker's first cell goes
+// to the roomiest cell host, so that host reached it first. With the budget:
+// 512 two-cell Workers (4 each), or 36 at the 8-member cap (112 each).
+export const PEER_GROUP_ELEMENT_BUDGET = 4096;
+// And a count, to bound the heartbeat answer that carries them.
+export const PEER_GROUP_MAX_GROUPS  = 512;
+/** What one group of n members costs the agent (l2iso.go peerElemCost). */
+export const peerElemCost = (n: number) => 2 * n * (n - 1);
 
 // How long one fleet-wide read is reused. Staleness here can only delay a
 // GRANT, never a revocation: the agent deletes a TAP's peer elements inline in
@@ -88,8 +100,40 @@ export function buildPeerGroups(rows: ReadonlyArray<PeerMemberRow>): PeerGroupWi
     if (members.length < 2) continue;
     out.push({ id: fleet, sandboxes: members.slice(0, PEER_GROUP_MAX_MEMBERS) });
   }
-  out.sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
-  return out.slice(0, PEER_GROUP_MAX_GROUPS);
+  const byId = (a: PeerGroupWire, b: PeerGroupWire) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0);
+  out.sort(byId);
+  const total = out.reduce((n, g) => n + peerElemCost(g.sandboxes.length), 0);
+  if (out.length <= PEER_GROUP_MAX_GROUPS && total <= PEER_GROUP_ELEMENT_BUDGET) return out;
+  // Over the cap, groups are taken ROUND-ROBIN ACROSS ORGS (each org's own in
+  // id order), not the first N by id. By id alone, an org whose id sorts early
+  // could fill a host's cap with two-cell Workers and push every later org's
+  // fleet off the wire, onto bucket acks (2026-11-15 abuse audit). Still a pure
+  // function of the input, so the same groups win every beat.
+  const byOrg = new Map<string, PeerGroupWire[]>();
+  for (const g of out) {
+    const org = g.id.split('/')[0];   // peerFleetKey: an org id never contains '/'
+    const cur = byOrg.get(org);
+    if (cur) cur.push(g);
+    else byOrg.set(org, [g]);
+  }
+  const lists = [...byOrg.values()];
+  const picked: PeerGroupWire[] = [];
+  let spent = 0;
+  for (let round = 0; picked.length < PEER_GROUP_MAX_GROUPS; round++) {
+    let any = false;
+    for (const l of lists) {
+      if (round >= l.length) continue;
+      any = true;
+      const g = l[round];
+      const cost = peerElemCost(g.sandboxes.length);
+      if (spent + cost > PEER_GROUP_ELEMENT_BUDGET) continue;   // too big for what is left; a smaller one may fit
+      picked.push(g);
+      spent += cost;
+      if (picked.length === PEER_GROUP_MAX_GROUPS) break;
+    }
+    if (!any) break;
+  }
+  return picked.sort(byId);
 }
 
 // One read for the WHOLE fleet, not one per host. The heartbeat runs every 5s
@@ -110,7 +154,15 @@ async function refresh(): Promise<Map<string, PeerGroupWire[]>> {
     SELECT id, host_id, org_id, worker
       FROM ${sandboxes}
      WHERE deleted_at IS NULL
-       AND state = 'running'
+       -- 'stopping' too: a stopping cell's celld is alive and HANDING OFF to
+       -- its peers until the host reports it stopped (which drops this cache,
+       -- api/hosts.ts). With 'running' alone, the heartbeat that delivered the
+       -- stop could carry a group without it, and the agent withdrew its
+       -- peering as the handoff began: celld then sat out its 15 s
+       -- no-progress window (Dev 2026-11-15: "+0/-4 pairs" in the same second
+       -- as op=sandbox.stop, "handoff stop finished in 15.503s", the Worker's
+       -- objects unwritable 11.5 s).
+       AND state IN ('running', 'stopping')
        AND runtime = 'cell'
        AND host_id IS NOT NULL
      LIMIT 5000

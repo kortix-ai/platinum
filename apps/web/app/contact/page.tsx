@@ -14,6 +14,7 @@ import { highlight } from '../_landing/highlight';
 import { SNIPPETS, type Tab } from '../_landing/snippets';
 import { CM_EMAIL, bookingUrl } from '@/lib/cm-links';
 import ContactForm from './contact-form';
+import { hasPosts } from '@/lib/blog-source';
 
 export const metadata = {
   title: 'Contact',   // layout.tsx template: "Contact — Platinum"
@@ -31,7 +32,10 @@ export default async function ContactPage() {
     <div className="landing-root pt-cm pt-ct">
       <header className="pt-cm-top pt-ct-top">
         <BrandMenu style={{ color: 'var(--pt-100)' }} />
-        <a href="/docs" className="pt-ct-nav">Docs</a>
+        <nav className="pt-ct-navs" aria-label="Site">
+          <a href="/docs" className="pt-ct-nav">Docs</a>
+          {hasPosts ? <a href="/blog" className="pt-ct-nav">Blog</a> : null}
+        </nav>
       </header>
       <main className="pt-cm-col">
         <div className="pt-band">
