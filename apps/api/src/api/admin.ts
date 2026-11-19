@@ -307,7 +307,7 @@ const HOST_COMMAND_LIST_COLS_C = HOST_COMMAND_COLS.map((n) => `c.${n}`).join(', 
 //
 // Kept a plain string and wrapped in sql.raw() at the call sites for the same
 // reason as SANDBOX_LIST_COLS.
-export const TEMPLATE_SPEC_SUMMARY = 'pg_column_size(build_spec) AS build_spec_bytes';
+const TEMPLATE_SPEC_SUMMARY = 'pg_column_size(build_spec) AS build_spec_bytes';
 
 /**
  * One page of rows, plus an EXACT `has_more`.
@@ -567,7 +567,7 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const limit  = Math.min(Math.max(parseInt(c.req.query('limit')  ?? '50'), 1), 500);
     const offset = Math.max(parseInt(c.req.query('offset') ?? '0'), 0);
     const q = (c.req.query('q') ?? '').trim().toLowerCase();
-    const filters = sql`true ${q ? sql`AND (lower(name) LIKE ${'%' + q + '%'} OR lower(coalesce(base_image,'')) LIKE ${'%' + q + '%'})` : sql``}`;
+    const filters = sql`true ${q ? sql`AND (lower(name) LIKE ${'%' + q + '%'} OR lower(coalesce(image,'')) LIKE ${'%' + q + '%'})` : sql``}`;
     // Excludes build_logs and build_spec (see TEMPLATE_SPEC_SUMMARY).
     const { rows, hasMore } = await pageRows(
       sql`SELECT id, org_id, name, version, region, kernel_path, rootfs_path,

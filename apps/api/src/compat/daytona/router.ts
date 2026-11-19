@@ -53,12 +53,6 @@ function listQuery(c: any, name: string): string[] {
   return (c.req.queries(name) ?? []).flatMap((value: string) => value.split(',')).filter(Boolean);
 }
 
-// The Daytona state vocabulary lives in adapters.ts and is only reachable
-// through the Sandbox mapper. Borrowed rather than re-tabulated here: a second
-// copy of the mapping drifts the first time a native state is added.
-function daytonaStateOf(c: any, nativeState: unknown): string {
-  return String(mapped(c, svc.rowToNeutral({ id: '', state: nativeState })).state ?? '');
-}
 
 const num = (v: unknown) => (typeof v === 'number' && Number.isFinite(v) ? v : null);
 

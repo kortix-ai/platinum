@@ -25,7 +25,7 @@ export class GatewayError extends Error {
   }
 }
 
-export type GatewayVolume = { id: string; orgId: string; gatewayHostId: string | null; storageConfigFingerprint: string | null; region: string | null; volFormat?: number | null };
+type GatewayVolume = { id: string; orgId: string; gatewayHostId: string | null; storageConfigFingerprint: string | null; region: string | null; volFormat?: number | null };
 
 /** A format 2 volume's gateway must read chunked blocks (heartbeat volChunkV, vol/mounts.ts VOL_CHUNK_READ_V). */
 const chunkNeed = (vol: { volFormat?: number | null }): number => (Number(vol.volFormat ?? 1) >= 2 ? 1 : 0);
@@ -112,7 +112,7 @@ export async function ensureGateway(vol: GatewayVolume, dial = true): Promise<Ga
   return { id: vol.gatewayHostId!, url: st.url };
 }
 
-export function volGrant(hostId: string, orgId: string, volumeId: string, write: boolean): string {
+function volGrant(hostId: string, orgId: string, volumeId: string, write: boolean): string {
   const iat = Math.floor(Date.now() / 1000);
   const token = signPurposeGrant(VOL_GRANT_PURPOSE, {
     v: 1, host_id: hostId, org_id: orgId, volume_id: volumeId,

@@ -30,6 +30,7 @@ import { CasTierTotalsBody, ingestHostCasTierTotals } from '../hostCasTierStats'
 import { getAdminOrgId } from '../auth';
 import { audit } from '../audit';
 import { recordHostEvent } from '../hostEvents';
+import { recordExt4Features } from '../vol/ext4Features';
 import { HOST_REPORTED_TRANSITIONS, effectiveHostState, stateOnHeartbeat, transitionHost } from '../hostState';
 import {
   LAST_START_KEY, LAST_STOP_KEY, lastStartRecord, lastStopRecord, startRestoreFromResult, stopMemorySavedFromResult,
@@ -956,7 +957,7 @@ type BoundedJsonBody =
  * the same global stream ceiling itself.  Content-Length is only an early
  * refusal; every streamed body is counted and cancelled at the cap.
  */
-export async function readBoundedJsonBody(c: any): Promise<BoundedJsonBody> {
+async function readBoundedJsonBody(c: any): Promise<BoundedJsonBody> {
   const declared = c.req.header('content-length');
   if (declared !== undefined) {
     const length = Number(declared);
@@ -1393,7 +1394,7 @@ export function _resetPhantomTrackingForTests(): void { ownedLastListedAt.clear(
 // refused new mounts with volume_flushing (rig 2026-11-01: 26 s, and 107 s
 // with a close timed out at 30 s).
 // Kept in step with the agent's own guard (vmLifecycleOps, vmTeardownOps, host-agent).
-export const STALE_DEFER_OPS = [
+const STALE_DEFER_OPS = [
   'sandbox.create', 'sandbox.start', 'sandbox.resume', 'sandbox.restore',
   'sandbox.restore_from_backup', 'sandbox.restore_clone', 'sandbox.resize_boot', 'sandbox.clone',
   'sandbox.delete', 'sandbox.stop', 'sandbox.archive',
@@ -3169,7 +3170,7 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
   .get('/:id/vol/mounts/:mountId/head', async (c) => {
     const id = c.req.param('id');
     const guard = hostSelfGuard(c, id); if (guard) return guard;
-    const r = await hostMountHead(id, c.req.param('mountId'), { afterJob: c.req.query('afterJob'), waitMs: c.req.query('waitMs'), settled: c.req.query('settled'), from: c.req.query('from') });
+    const r = await hostMountHead(id, c.req.param('mountId'), { afterJob: c.req.query('afterJob'), waitMs: c.req.query('waitMs'), settled: c.req.query('settled'), from: c.req.query('from'), fromLanded: c.req.query('fromLanded') });
     return c.json(r.body, r.status as any);
   })
   // The same long-poll as a POST, for an agent helper that only posts.
@@ -3204,6 +3205,18 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const guard = hostSelfGuard(c, id); if (guard) return guard;
     const r = await hostReportMount(id, c.req.param('mountId'), await c.req.json().catch(() => null));
     return c.json(r.body, r.status as any);
+  })
+  // A writer's image carries ext4 features the host does not read (vol/ext4Features.ts).
+  .post('/:id/vol/mounts/:mountId/ext4-features', async (c) => {
+    const id = c.req.param('id');
+    const guard = hostSelfGuard(c, id); if (guard) return guard;
+    const r = await recordExt4Features(id, c.req.param('mountId'), await c.req.json().catch(() => null));
+    if (r === 'bad') return c.json({ error: 'features must list ext4 feature names', code: 'bad_request' }, 400);
+    if (r === 'denied') return c.json({ error: 'this host does not serve that mount', code: 'forbidden' }, 403);
+    // Before the migration: answered as a route not here yet, so the host asks
+    // again after its backoff rather than taking it as kept.
+    if (r === 'not_stored') return c.json({ error: 'ext4 feature reports are not stored yet', code: 'not_found' }, 404);
+    return c.json({}, 200);
   })
   .post('/:id/vol/merges/complete', async (c) => {
     const id = c.req.param('id');
@@ -3780,6 +3793,9 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // lazily, and no lazy module load runs while the transaction holds the
     // command row.
     let snapshotRow: typeof snapshots.$inferInsert | null = null;
+    // Set inside the finalize transaction when its insert really wrote that
+    // row (RETURNING gave it back), read after the commit for snapshot.created.
+    let snapshotInserted = false;
     if (origCmd?.op === 'sandbox.snapshot' && origCmd.sandboxId && body.status === 'done') {
       const payload = (origCmd.payload ?? {}) as any;
       const snapId = payload.snapshotId as string | undefined;
@@ -3837,6 +3853,7 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       // out together — one round trip instead of two on every completion. A
       // duplicate completion locks the row for a moment and returns; the
       // transaction ends and releases it.
+      snapshotInserted = false;   // a re-run transaction reports its own insert
       const lockSandboxId = body.sandboxStateUpdate?.sandboxId ?? null;
       const [finalized, lockedRows] = await Promise.all([
         finalize(tx),
@@ -3942,7 +3959,15 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       // so this is one statement on `tx`. Its foreign key takes the sandbox
       // row after the command row, the order the backup above uses. A losing
       // duplicate completion returned above and writes nothing.
-      if (snapshotRow) await tx.insert(snapshots).values(snapshotRow).onConflictDoNothing();
+      //
+      // RETURNING says whether this statement wrote the row: snapshot.created
+      // fires after the commit only then. POST's and fork's fallback inserts
+      // of the same id fire on the same condition, so one snapshot fires once.
+      if (snapshotRow) {
+        const inserted = await tx.insert(snapshots).values(snapshotRow).onConflictDoNothing()
+          .returning({ id: snapshots.id });
+        snapshotInserted = inserted.length > 0;
+      }
 
       // Lifecycle routes take the sandbox lock before touching attachment
       // rows. Preserve that global order here too: completion used to update
@@ -4686,6 +4711,18 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // the notes there: the 2026-08-29 duplicate-claim window and the
     // 2026-11-12 deleted snapshot that came back, both opened by writing a
     // command's result in a second commit after its done.
+    //
+    // Only the webhook for that row fires here, after the commit, and only
+    // when the transaction's insert wrote it. A losing duplicate completion
+    // returned before the insert, so a replay fires nothing.
+    if (snapshotInserted && snapshotRow && origCmd) {
+      const created = {
+        snapshotId: snapshotRow.id, sandboxId: snapshotRow.sandboxId, sizeBytes: snapshotRow.sizeBytes,
+      };
+      const payload = origCmd.payload;
+      import('../snapshotWebhooks').then(({ fireSnapshotCreated, snapshotViaFromPayload }) =>
+        fireSnapshotCreated({ ...created, via: snapshotViaFromPayload(payload) })).catch(() => {});
+    }
     if (origCmd?.op === 'sandbox.grow_disk' && origCmd.sandboxId) {
       const { settleDiskGrow } = await import('../diskGrow');
       await settleDiskGrow(origCmd as any, body.status, body.errorMessage, body.result)
@@ -6267,7 +6304,7 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
  * rootfs (host-agent recoverMissingStopMeta turns a jail with no stop-meta into
  * a disk-only stop).
  */
-export async function returnHostLossRows(hostId: string, dirs: string[]): Promise<string[]> {
+async function returnHostLossRows(hostId: string, dirs: string[]): Promise<string[]> {
   const marked = await db.execute(sql`
     SELECT id FROM ${sandboxes}
      WHERE host_id = ${hostId} AND state = 'failed-start' AND deleted_at IS NULL

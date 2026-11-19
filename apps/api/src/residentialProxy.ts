@@ -17,7 +17,7 @@
 // would load the real client first. The kill switch is read in residentialGrants.ts.
 import { createHash } from 'node:crypto';
 
-export interface ResidentialOptions {
+interface ResidentialOptions {
   /** ISO 3166-1 alpha-2, lowercase. null = the provider's pool, any country. */
   country: string | null;
 }

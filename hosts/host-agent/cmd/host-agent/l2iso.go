@@ -803,8 +803,9 @@ func peerGroupsEqual(a, b []peerGroupWire) bool {
 // the box, cell or not. That blast radius is the reason for a ceiling here
 // rather than trust in the sender.
 //
-// 8192 is ~4.5x the CP's worst case (32 groups x 112 = 3,584), so a legitimate
-// widening of the CP's policy does not trip it, while the pathological case
+// 8192 is 2x the CP's own element budget (peerGroups.ts
+// PEER_GROUP_ELEMENT_BUDGET = 4096, costed with the same 2·n·(n−1)), so a
+// stale or mis-resolved beat does not trip it, while the pathological case
 // stays bounded.
 //
 // Truncation drops WHOLE GROUPS, never part of one: half a group is an

@@ -32,9 +32,8 @@ import { VolPathError } from './paths';
 type Tx = any;
 
 export type ShareMode = 'node' | 'private';
-export const SHARE_MODES: readonly ShareMode[] = ['node', 'private'];
 
-export type ShareFallbackReason =
+type ShareFallbackReason =
   | 'flag_off' | 'draining' | 'root' | 'not_drive' | 'host_too_old' | 'guest_lacks_nodefs'
   /** Everything else allows node, but the runtime path has not shipped. */
   | 'not_implemented'
@@ -102,7 +101,7 @@ export function defaultShareFallback(volume: { nodeShared: boolean }, reason?: S
  * parked for lack of room (mounts.ts insertMountRows) has none and serves
  * nothing, so it does not count.
  */
-export async function volumeNodeShared(volumeId: string, ex: Tx = db): Promise<boolean> {
+async function volumeNodeShared(volumeId: string, ex: Tx = db): Promise<boolean> {
   const [r] = await ex.select({ one: sql<number>`1` }).from(volumeNodeReplicas)
     .where(and(eq(volumeNodeReplicas.volumeId, volumeId), isNull(volumeNodeReplicas.closedAt),
       notInArray(volumeNodeReplicas.state, ['closed', 'fenced', 'failed']))).limit(1);
@@ -153,7 +152,7 @@ export type ShareInputs = {
   mountPath: string;
 };
 
-export type ShareDecision = { effective: ShareMode; reason: ShareFallbackReason | null };
+type ShareDecision = { effective: ShareMode; reason: ShareFallbackReason | null };
 
 /**
  * The effective-mode rule, pure. A mount runs node-shared only when it asked

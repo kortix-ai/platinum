@@ -36,7 +36,8 @@ function mkHandle(via: string): any {
       };
       return chain;
     },
-    insert: () => ({ values: () => { const p: any = Promise.resolve(undefined); p.onConflictDoNothing = () => Promise.resolve(undefined); return p; } }),
+    // .returning(): the routes read whether their insert wrote the row (snapshot.created).
+    insert: () => ({ values: () => { const p: any = Promise.resolve(undefined); p.onConflictDoNothing = () => Object.assign(Promise.resolve(undefined), { returning: async () => [] }); return p; } }),
     update: () => ({ set: () => ({ where: async () => undefined }) }),
     delete: () => ({ where: async () => undefined }),
     execute: async (q: any) => {
@@ -62,7 +63,8 @@ mock.module('./_helpers', () => ({
 const actualGate = await import('../billingGate');
 mock.module('../billingGate', () => ({ ...actualGate, creditGateBlockReason: async () => null }));
 const actualRoot = await import('../vol/rootVolume');
-mock.module('../vol/rootVolume', () => ({ ...actualRoot, isRootSandbox: async () => false }));
+// No exclusive mount either: the fake DB answers every select with the sandbox row.
+mock.module('../vol/rootVolume', () => ({ ...actualRoot, isRootSandbox: async () => false, liveExclusiveMount: async () => null }));
 const actualAudit = await import('../audit');
 mock.module('../audit', () => ({ ...actualAudit, audit: async () => {} }));
 

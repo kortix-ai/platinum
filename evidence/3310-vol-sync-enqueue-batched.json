@@ -1,0 +1,79 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "vol-sync-enqueue-batched",
+  "pr": 3310,
+  "commit": "78cd9394cbc6eb70781a2926017707eaf6a6bf55",
+  "claim": "A drive head move queues every receiver's volume.sync in one INSERT: 200 receivers take 3 round trips, down from 202.",
+  "metrics": [
+    {
+      "name": "statements issued by scheduleDriveSync for 200 stale receivers",
+      "unit": "statements",
+      "before": 202,
+      "after": 3,
+      "n": 1,
+      "where": "local",
+      "source": "bun test src/vol/driveSyncBatched.int.test.ts on a throwaway DB migrated through both lanes: 100 hosts, one drive volume with a mount and an open node replica on each, head moved past both; roundTrips(() => scheduleDriveSync(VOL), 1) stmts.length"
+    },
+    {
+      "name": "sequential database round trips of the same call",
+      "unit": "round trips",
+      "before": 202,
+      "after": 3,
+      "n": 1,
+      "where": "local",
+      "source": "Same call: roundTrips(...).rt (test/roundTrips.ts, depth of the deepest awaited statement)"
+    }
+  ],
+  "tests": [
+    {
+      "id": "apps/api/src/vol/driveSyncBatched.int.test.ts: a head move behind 200 receivers queues their syncs in one INSERT, each row as enqueueHostCommand writes it",
+      "kind": "integration",
+      "command": "cd apps/api && DATABASE_URL=postgres://.../vol10k_fanout_NNNNN bun test src/vol/driveSyncBatched.int.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "driveSync.ts at origin/main: 0 pass, 1 fail, Expected: <= 3, Received: 202 (statements). With the change: 1 pass, and the 200 rows equal those enqueueHostCommand writes for the same receivers in every column but id and created_at."
+    },
+    {
+      "id": "apps/api: driveSync, staleMountMergeGaps, staleReplicaMergeGap, mergeRetention, driveSubimageFallback, nodeShareXnode, exclusiveMounts integration tests; commandWake unit tests",
+      "kind": "integration",
+      "command": "cd apps/api && bun test src/vol/driveSync.int.test.ts src/vol/staleMountMergeGaps.int.test.ts src/vol/staleReplicaMergeGap.int.test.ts src/vol/mergeRetention.int.test.ts src/vol/driveSubimageFallback.int.test.ts src/api/volumes.nodeShareXnode.int.test.ts src/vol/exclusiveMounts.int.test.ts src/commandWakeCoverage.test.ts src/commandWake.test.ts",
+      "result": "pass",
+      "fails_without_change": false
+    },
+    {
+      "id": "verify/giga/checks_deep_volumes.py::volume.deep.head_move_syncs_every_mount",
+      "kind": "giga",
+      "command": "bench load lane run of PR head c07fd54dfbea (lane 2d3ea01e2), commit status Benchmaxxer / dynamic 2026-11-17T14:41:18Z",
+      "result": "pass",
+      "fails_without_change": false,
+      "without_change": "Lane result on c07fd54dfbea: head_move_syncs_every_mount PASS (head_move_last_mount_s 1.6), light 179/179, heavy+destructive 109/109. Not run without the change."
+    }
+  ],
+  "eval": [
+    {
+      "kind": "ci",
+      "commit": "78cd9394cbc6eb70781a2926017707eaf6a6bf55",
+      "result": "pass",
+      "detail": "Local run of what CI runs for the touched file: the new and existing drive sync integration tests against a throwaway Postgres migrated through both lanes, and bunx tsc --noEmit with no error in driveSync.ts.",
+      "source": "bun test (files listed in tests[]); bunx tsc --noEmit -p apps/api"
+    },
+    {
+      "kind": "bench",
+      "commit": "c07fd54dfbeae8f12f18a480ddfbabcf96d11c49",
+      "result": "pass",
+      "detail": "Load lane run of this PR's head: head_move_syncs_every_mount PASS (head_move_last_mount_s 1.6), light 179/179, heavy+destructive 109/109, lane 2d3ea01e2.",
+      "source": "gh api repos/kortix-ai/platinum/commits/c07fd54dfbeae8f12f18a480ddfbabcf96d11c49/statuses (context Benchmaxxer / dynamic, 2026-11-17T14:41:18Z)"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "live-dev eval and pre-prod gate run",
+      "why": "Not deployed: the owner merges and deploys."
+    }
+  ],
+  "rollback": "Revert the PR; no schema change.",
+  "links": [
+    "apps/api/src/vol/driveSyncBatched.int.test.ts",
+    "verify/giga/checks_deep_volumes.py"
+  ]
+}

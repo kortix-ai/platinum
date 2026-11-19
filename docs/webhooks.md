@@ -57,6 +57,8 @@ Subscribe with exact event names or `["*"]`. The API rejects patterns like `"san
 | `sandbox.state_updated` | A sandbox changes lifecycle state | `sandbox_id, state, internal_ip`; a host-confirmed stop to `stopped` adds `memory_saved` (`true` \| `false` \| `null`, see [What a stop saved](sandboxes.md#what-a-stop-saved)) |
 | `sandbox.deleted` | A sandbox is deleted | `sandbox_id, host_id` |
 | `template.state_updated` | An async template build finishes | `template_id, state` (`ready` \| `failed`), `image` |
+| `snapshot.created` | A snapshot finishes on the host and is recorded: one from `POST /v1/sandboxes/:id/snapshot` (also when that call answered `202` `in_progress`), or the snapshot a `POST /v1/sandboxes/:id/fork` takes. Once per snapshot | `snapshot_id, sandbox_id, size_bytes, via` (`"api"` \| `"fork"`) |
+| `snapshot.removed` | `DELETE /v1/sandboxes/:id/snapshots/:snapshot_id` deletes a snapshot, or `DELETE /v1/sandboxes/:id` deletes its sandbox (one event per snapshot, sent with `sandbox.deleted`; a snapshot still running at the delete gets it when it finishes). Once per snapshot | `snapshot_id, sandbox_id, reason` (`"deleted"` \| `"sandbox_deleted"`) |
 | `org.usage_alert` | Org spend crosses a configured alert threshold | `spend_micros, alert_micros` |
 | `org.usage_limit_reached` | Org spend crosses 50 / 80 / 90 / 100 % of its hard limit, once per threshold per period | `pct, spend_micros, limit_micros, blocked` (`true` only at ≥100 %) |
 

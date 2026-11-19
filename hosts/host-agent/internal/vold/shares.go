@@ -11,9 +11,10 @@ package vold
 // restart without noticing it.
 //
 // Host-agent stays the authority. It keeps the share registry
-// (vol-shares.json), pushes the grants of every socket whenever the registry
-// changes (SetGrants replaces them all), and asks for each socket to listen,
-// stop, or end sessions. A daemon that starts (a build handoff, a crash)
+// (vol-shares.json), pushes one socket's grants when that sandbox's
+// attachments change (SetPeerGrants), the grants of every socket to repair
+// (SetGrants replaces them all), and asks for each socket to listen, stop,
+// or end sessions. A daemon that starts (a build handoff, a crash)
 // holds none of that: host-agent pushes it again and remounts the guests,
 // whose sessions went with the old daemon.
 
@@ -75,6 +76,13 @@ type Shares struct {
 	mu        sync.Mutex
 	grants    map[string][]ShareGrant
 	listeners map[string]net.Listener
+	// What the grants are as of, in the pushing agent's order (ShareOrder):
+	// epoch is the agent process the last whole push came from, floor its
+	// seq, and peerSeq the seq of a socket's grants set after it
+	// (SetPeerGrants). A push older than what a socket holds never replaces it.
+	epoch   string
+	floor   uint64
+	peerSeq map[string]uint64
 	// feed is where what guests change goes (Observe), nil while nothing
 	// listens.
 	feed *shareFeed
@@ -82,7 +90,7 @@ type Shares struct {
 
 // NewShares returns a Shares with nothing granted. cfg.Authorize is ignored.
 func NewShares(cfg nodefs.Config) *Shares {
-	s := &Shares{grants: map[string][]ShareGrant{}, listeners: map[string]net.Listener{}}
+	s := &Shares{grants: map[string][]ShareGrant{}, listeners: map[string]net.Listener{}, peerSeq: map[string]uint64{}}
 	cfg.Authorize = s.authorize
 	s.hub = nodefs.NewHub(cfg)
 	s.hub.SetObserver(shareObserver{s})
@@ -107,37 +115,126 @@ func validShareSocket(path string) error {
 	return nil
 }
 
+// ShareOrder places a grant push in the pushing agent's order. Epoch names
+// the agent process (a new one per start) and Seq counts its registry's
+// changes, so within an epoch a higher Seq is a newer registry. The zero
+// value is an agent that sends no order (one built before SetPeerGrants):
+// its whole push replaces everything, as it always did.
+type ShareOrder struct {
+	Epoch string `json:"epoch,omitempty"`
+	Seq   uint64 `json:"seq,omitempty"`
+}
+
+// ErrSharesOutOfOrder: a socket's grants came from an agent process the
+// daemon holds no whole push of (a new daemon, or a new agent): the agent
+// pushes every socket's grants instead.
+var ErrSharesOutOfOrder = &CodedError{Code: "share_grants_out_of_order", Msg: "no whole grant push from this agent yet"}
+
+func validShareGrants(peer string, gs []ShareGrant) error {
+	if err := validShareSocket(peer); err != nil {
+		return err
+	}
+	for _, g := range gs {
+		if g.ID == "" || !filepath.IsAbs(g.Root) {
+			return fmt.Errorf("vold shares: grant %q of %s needs an id and an absolute root", g.ID, peer)
+		}
+	}
+	return nil
+}
+
 // SetGrants replaces every socket's grants. A grant taken away ends no
 // session by itself (the caller ends them), but a session cannot resume
 // without it, and a socket left with no grant stops listening.
 func (s *Shares) SetGrants(all map[string][]ShareGrant) error {
+	return s.SetGrantsAt(ShareOrder{}, all)
+}
+
+// SetGrantsAt is SetGrants at a place in the agent's order. A push from
+// another epoch than the one held (or with none) replaces everything. One
+// of the epoch held that is older than its last whole push is dropped;
+// otherwise it replaces every socket's grants but those a newer
+// SetPeerGrants set, which stay.
+func (s *Shares) SetGrantsAt(o ShareOrder, all map[string][]ShareGrant) error {
 	next := make(map[string][]ShareGrant, len(all))
 	for peer, gs := range all {
-		if err := validShareSocket(peer); err != nil {
+		if err := validShareGrants(peer, gs); err != nil {
 			return err
-		}
-		for _, g := range gs {
-			if g.ID == "" || !filepath.IsAbs(g.Root) {
-				return fmt.Errorf("vold shares: grant %q of %s needs an id and an absolute root", g.ID, peer)
-			}
 		}
 		if len(gs) > 0 {
 			next[peer] = append([]ShareGrant(nil), gs...)
 		}
 	}
 	s.mu.Lock()
-	s.grants = next
-	var stop []string
-	for peer := range s.listeners {
-		if len(next[peer]) == 0 {
-			stop = append(stop, peer)
+	switch {
+	case o.Epoch == "" || o.Epoch != s.epoch:
+		s.peerSeq = map[string]uint64{}
+	case o.Seq < s.floor:
+		s.mu.Unlock()
+		return nil
+	default:
+		for peer, seq := range s.peerSeq {
+			if seq <= o.Seq {
+				delete(s.peerSeq, peer)
+				continue
+			}
+			if gs := s.grants[peer]; len(gs) > 0 {
+				next[peer] = gs
+			} else {
+				delete(next, peer)
+			}
 		}
 	}
+	s.epoch, s.floor, s.grants = o.Epoch, o.Seq, next
+	stop := s.unservedLocked()
 	s.mu.Unlock()
 	for _, peer := range stop {
 		s.Unlisten(peer)
 	}
 	return nil
+}
+
+// SetPeerGrants replaces one socket's grants with what they are at o in the
+// agent's order. A socket holding grants from later in that order (a whole
+// push or another SetPeerGrants) keeps them, so a push that arrives late
+// never gives back a grant taken away since. One from an epoch other than
+// the last whole push's is refused (ErrSharesOutOfOrder).
+func (s *Shares) SetPeerGrants(o ShareOrder, peer string, gs []ShareGrant) error {
+	if err := validShareGrants(peer, gs); err != nil {
+		return err
+	}
+	s.mu.Lock()
+	if o.Epoch == "" || o.Epoch != s.epoch {
+		s.mu.Unlock()
+		return ErrSharesOutOfOrder
+	}
+	if o.Seq <= s.floor || o.Seq <= s.peerSeq[peer] {
+		s.mu.Unlock()
+		return nil
+	}
+	s.peerSeq[peer] = o.Seq
+	stop := false
+	if len(gs) > 0 {
+		s.grants[peer] = append([]ShareGrant(nil), gs...)
+	} else {
+		delete(s.grants, peer)
+		stop = s.listeners[peer] != nil
+	}
+	s.mu.Unlock()
+	if stop {
+		s.Unlisten(peer)
+	}
+	return nil
+}
+
+// unservedLocked is the sockets served with no grant left.
+func (s *Shares) unservedLocked() []string {
+	var stop []string
+	for peer := range s.listeners {
+		if len(s.grants[peer]) == 0 {
+			stop = append(stop, peer)
+		}
+	}
+	return stop
 }
 
 // Listen makes sure the socket is served. A socket already served whose file
@@ -226,6 +323,13 @@ func (s *Shares) Changed(root string, rels []string) {
 	if len(rels) > 0 {
 		s.hub.Changed(root, rels)
 	}
+}
+
+// GrantsOf is the grants a guest arriving on the socket may mount.
+func (s *Shares) GrantsOf(peer string) []ShareGrant {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return append([]ShareGrant(nil), s.grants[peer]...)
 }
 
 // Status reports what is served.
@@ -401,6 +505,13 @@ type shareWritingReq struct {
 
 type shareGrantsReq struct {
 	Grants map[string][]ShareGrant `json:"grants"`
+	ShareOrder
+}
+
+type sharePeerGrantsReq struct {
+	Socket string       `json:"socket"`
+	Grants []ShareGrant `json:"grants"`
+	ShareOrder
 }
 
 type shareSocketReq struct {
@@ -425,11 +536,25 @@ func (s *Shares) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			writeErr(w, err)
 			return
 		}
-		if err := s.SetGrants(req.Grants); err != nil {
+		if err := s.SetGrantsAt(req.ShareOrder, req.Grants); err != nil {
 			writeJSON(w, 400, rpcError{Error: err.Error(), Code: "bad_request"})
 			return
 		}
 		writeJSON(w, 200, map[string]any{})
+	case p == "shares/peer-grants" && r.Method == http.MethodPost:
+		var req sharePeerGrantsReq
+		if err := decode(r, &req); err != nil {
+			writeErr(w, err)
+			return
+		}
+		switch err := s.SetPeerGrants(req.ShareOrder, req.Socket, req.Grants); {
+		case errors.Is(err, ErrSharesOutOfOrder):
+			writeJSON(w, 409, rpcError{Error: err.Error(), Code: ErrSharesOutOfOrder.Code})
+		case err != nil:
+			writeJSON(w, 400, rpcError{Error: err.Error(), Code: "bad_request"})
+		default:
+			writeJSON(w, 200, map[string]any{})
+		}
 	case p == "shares/listen" && r.Method == http.MethodPost:
 		var req shareSocketReq
 		if err := decode(r, &req); err != nil {
@@ -493,6 +618,24 @@ func (c *Client) ShareGrants(ctx context.Context, grants map[string][]ShareGrant
 		grants = map[string][]ShareGrant{}
 	}
 	return c.do(ctx, http.MethodPost, "shares/grants", shareGrantsReq{Grants: grants}, nil)
+}
+
+// ShareGrantsAt replaces every share socket's grants at o in this agent's
+// order (Shares.SetGrantsAt). A daemon built before the order ignores it and
+// replaces them all.
+func (c *Client) ShareGrantsAt(ctx context.Context, o ShareOrder, grants map[string][]ShareGrant) error {
+	if grants == nil {
+		grants = map[string][]ShareGrant{}
+	}
+	return c.do(ctx, http.MethodPost, "shares/grants", shareGrantsReq{Grants: grants, ShareOrder: o}, nil)
+}
+
+// SharePeerGrants replaces one share socket's grants (Shares.SetPeerGrants).
+// A daemon built before it answers ErrNotFound, and one that holds no whole
+// push of this epoch a CodedError with ErrSharesOutOfOrder's code: in both
+// cases the caller pushes every socket's grants instead.
+func (c *Client) SharePeerGrants(ctx context.Context, o ShareOrder, socket string, grants []ShareGrant) error {
+	return c.do(ctx, http.MethodPost, "shares/peer-grants", sharePeerGrantsReq{Socket: socket, Grants: grants, ShareOrder: o}, nil)
 }
 
 // ShareListen serves a share socket (Shares.Listen).

@@ -81,7 +81,22 @@ export const GUEST_CONTRACT = 5;
  *  socket the image left at a path the build writes, instead of opening it as
  *  host root. Such an image used to hang or write into a host device; every
  *  other image's rootfs is byte-identical. */
-export const GUEST_CONTRACT_SCRIPT_SHA256 = 'aeedbb6ed99a9fafa8143dc349a3cb0db0c335e6cef47285fec878a4b6c4b72d';
+/* 2026-11-16 (digest only, GUEST_CONTRACT bump to follow): pt-init exports
+ *  /etc/environment only when it wrote the create-time env there this boot.
+ *  With no create-time env it exported the image's own pam_env file, so on
+ *  Ubuntu images every command got a PATH with literal quotes that replaced
+ *  the image's ENV PATH (infra/test/pt-init-image-environment.test.sh). And
+ *  the build creates the image's WORKDIR in the rootfs, which a final
+ *  `WORKDIR /app` with no later step left out (pt-image-workdir.test.sh). And
+ *  what the image ships in /tmp, hidden by pt-init's fresh /tmp mount, is
+ *  kept at build and copied in at boot (pt-image-tmp.test.sh). pt-home and the
+ *  agent's HOME check no longer read the image's own /etc/environment, which
+ *  pt-init stopped exporting (guest-init-signals-home.test.sh).
+ *  Guest fixes, but the bump waits: prod hosts get this script by a manual
+ *  deploy-hosts dispatch, and a default template rebuilt for a new contract on
+ *  a host still running the old script would bake the old pt-init under the
+ *  new number, where nothing rebuilds it. Bump once prod hosts run it. */
+export const GUEST_CONTRACT_SCRIPT_SHA256 = 'f8fc719668ed90b9bf641ae45d5e320a39d930a738b30e1b665e40b8e10fd2e5';
 
 /** The cache-key component a contract adds to an inline template's spec hash. */
 export function contractedSpecHash(specHash: string, contract: number): string {

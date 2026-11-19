@@ -87,6 +87,32 @@ function indexOfCRLF(buf: Uint8Array): number {
 export const EDGE_CLIENT_STALL_MS = 300_000;
 /** Bun caps a per-request timeout at 255 s. */
 export const EDGE_DRAIN_IDLE_TIMEOUT_S = 255;
+/**
+ * How long a guest may take to start its response (the status line and
+ * headers) once the edge has handed it the request. Past it the edge answers
+ * 504 `response-header-timeout` itself.
+ *
+ * Before this existed nobody chose the number: the wait was bounded only by
+ * Bun's idle timer on the CP's connection (EDGE_IDLE_TIMEOUT_S, 35 s), which a
+ * request waiting on a guest's first byte does not reset. Every preview whose
+ * app took longer than about 34 s to answer (a non-streaming LLM call, a slow
+ * report, a Worker awaiting a slow upstream) came back as a 502 "this sandbox
+ * URL is not active", measured on Dev 2026-11-16. 100 s is Cloudflare's
+ * origin limit (its 524), the bound most HTTP apps are already written for.
+ * Once headers arrive the body has its own limits (EdgeIdleControl), so a
+ * streaming response is never cut by this.
+ */
+export const EDGE_RESPONSE_HEAD_TIMEOUT_MS = 100_000;
+/**
+ * How long a started response body may send nothing before the edge closes it
+ * (EdgeIdleControl.upstreamIdleMs in production). It was the server idle
+ * timer's 35 s. Measured on Dev 2026-11-16: a response that sent its headers
+ * and then nothing for 45, 70 or 110 s was cut at 35.06 s (curl exit 92). That
+ * is the shape of a reasoning model's stream before its first token, or of a
+ * job reporting only when done. 100 s, like the head: Cloudflare's limit
+ * between two reads from an origin.
+ */
+export const EDGE_RESPONSE_IDLE_MS = 100_000;
 export type EdgeIdleControl = {
   /** Returns the once-only restore: healthy drains stay long, failures are cut. */
   suspend: () => (failed: boolean) => void;
@@ -132,10 +158,12 @@ export const rawHttpForwardDiagnostics = () => ({ pausedForwards });
  * without a body, otherwise when the response body closes, errors or is
  * cancelled.
  *
- * No wall-clock dial or first-byte timeout: an app-level deadline only biases
- * against slow-but-legit guests under host CPU pressure. The client's own
- * AbortSignal, the kernel TCP retransmit budget (~75 s) and the guest closing
- * are what bound the wait.
+ * No wall-clock dial timeout: a short app-level deadline only biases against
+ * slow-but-legit guests under host CPU pressure. The client's own AbortSignal,
+ * the kernel TCP retransmit budget (~75 s) and the guest closing bound the
+ * connect. The guest's time to start its response is bounded only when
+ * `headTimeoutMs` is given (EDGE_RESPONSE_HEAD_TIMEOUT_MS, 100 s, in
+ * production), counted from the last request byte.
  */
 export function forwardViaRawSocketInner(opts: {
   method: string;
@@ -148,6 +176,12 @@ export function forwardViaRawSocketInner(opts: {
   onSettled?: () => void;
   /** Replace the server idle timeout with body-level limits while the body is open. */
   idle?: EdgeIdleControl;
+  /**
+   * Answer 504 `response-header-timeout` when the guest has not finished its
+   * response head this long after the forward began (EDGE_RESPONSE_HEAD_TIMEOUT_MS
+   * in production). Absent: no limit of its own.
+   */
+  headTimeoutMs?: number;
 }): Promise<Response> {
   let settled = false;
   const settle = () => {
@@ -228,8 +262,26 @@ export function forwardViaRawSocketInner(opts: {
     let idleTimer: ReturnType<typeof setTimeout> | undefined;
     let lastProgressAt = 0;
     let pausedAt = 0;
+    let headTimer: ReturnType<typeof setTimeout> | undefined;
+    const clearHeadTimer = () => { if (headTimer) { clearTimeout(headTimer); headTimer = undefined; } };
+    // The guest's time to start answering, counted from the moment the whole
+    // request has been written to it (Cloudflare counts its 524 the same way).
+    // Counting from the connect would cut a large upload that is still
+    // arriving: the guest cannot answer it before the last byte.
+    const armHeadTimer = () => {
+      const limitMs = opts.headTimeoutMs;
+      if (limitMs === undefined || !(limitMs > 0) || headTimer || headersDone || resolved || dead) return;
+      headTimer = setTimeout(() => {
+        headTimer = undefined;
+        if (headersDone || resolved || dead) return;
+        console.warn(`[edge] no response head from ${opts.hostname}:${opts.port} within ${limitMs} ms of the request; answering 504`);
+        fail('response-header-timeout', 504, new Error('response-header-timeout'),
+          `The app in this sandbox did not start its response within ${Math.round(limitMs / 1000)} s (response-header-timeout).`);
+      }, limitMs);
+    };
 
     const finish = (failed = false) => {
+      clearHeadTimer();
       if (socketPaused) { socketPaused = false; pausedForwards--; }
       if (idleTimer) { clearTimeout(idleTimer); idleTimer = undefined; }
       try { settle(); } finally { const restore = restoreIdle; restoreIdle = undefined; try { restore?.(failed); } catch {} }
@@ -258,12 +310,12 @@ export function forwardViaRawSocketInner(opts: {
     };
     // Every terminal failure: settle whatever exists, then drop the socket.
     // Resolve BEFORE ending the socket: Bun can deliver `close` synchronously.
-    const fail = (reason: string, status = 502, error: unknown = new Error(reason)) => {
+    const fail = (reason: string, status = 502, error: unknown = new Error(reason), message = reason) => {
       dead = true;
       cleanup();
       cancelUpload(error);
       errorBody(error);
-      if (!resolved) { resolved = true; resolve(edgeVerdict(reason, status, reason)); }
+      if (!resolved) { resolved = true; resolve(edgeVerdict(message, status, reason)); }
       finish(true);
       closeSocket(true);
     };
@@ -278,6 +330,7 @@ export function forwardViaRawSocketInner(opts: {
           }
           if (requestEndRead || !requestReader) {
             uploadFinished = true;
+            armHeadTimer();
             return;
           }
           let read;
@@ -444,6 +497,7 @@ export function forwardViaRawSocketInner(opts: {
       else if (upstreamLength >= 0) identityRemaining = upstreamLength;
       headersDone = true;
       resolved = true;
+      clearHeadTimer();
       headerBuf = new Uint8Array(0);
       headerLen = 0;
       cancelUpload(new Error('guest responded before upload completed'));
@@ -605,6 +659,7 @@ export async function forwardViaRawSocket(opts: {
   body: ReadableStream<Uint8Array> | null;
   signal?: AbortSignal;
   idle?: EdgeIdleControl;
+  headTimeoutMs?: number;
   /** Admission key: the sandbox this request is for. */
   sandboxKey?: string;
   /** The process-wide admission unless a test supplies its own. */

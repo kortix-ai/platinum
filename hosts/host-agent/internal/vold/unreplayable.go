@@ -16,6 +16,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/kortix-ai/platinum/hosts/host-agent/internal/monoclock"
 	"github.com/kortix-ai/platinum/hosts/host-agent/internal/volimg"
 )
 
@@ -225,7 +226,7 @@ const frozenWaitAlertAfter = 15 * time.Minute
 // did not freeze (err), alerted once per mount when the wait passes
 // frozenWaitAlertAfter.
 func (m *Mount) waitFrozen(err error) error {
-	now := time.Now().UnixNano()
+	now := monoclock.Now()
 	m.frozenWaitSince.CompareAndSwap(0, now)
 	waited := time.Duration(now - m.frozenWaitSince.Load())
 	werr := fmt.Errorf("%w: a frozen save must carry an earlier crash-consistent one, and the guest did not freeze (waiting %s): %w", ErrJournalUnreplayable, waited.Round(time.Second), err)

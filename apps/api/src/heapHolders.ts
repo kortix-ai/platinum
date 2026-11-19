@@ -8,7 +8,7 @@
 // 5 GB pile of Uint8Arrays comes back as "held by X via property y", which is
 // the one thing the [mem] line cannot say.
 
-export type Snapshot = {
+type Snapshot = {
   version: number;
   nodes: number[];
   nodeClassNames: string[];
@@ -22,7 +22,7 @@ const BYTE_CLASSES = new Set(['Uint8Array', 'ArrayBuffer', 'Buffer', 'Int8Array'
 // container, not "Array" or "Object".
 const CONTAINER_CLASSES = new Set(['Array', 'Object', 'Map', 'Set', 'WeakMap', 'MapBucket', 'JSMap', 'JSSet', 'Promise', 'JSPromise', 'ArrayBuffer', 'Uint8Array', 'Buffer']);
 
-export type HolderRow = { holder: string; bytes: number; count: number };
+type HolderRow = { holder: string; bytes: number; count: number };
 
 export function analyzeHolders(s: Snapshot, opts: { minBytes?: number; maxDepth?: number; top?: number } = {}): {
   totalBytes: number; byteNodes: number; byClass: HolderRow[]; byHolder: HolderRow[];

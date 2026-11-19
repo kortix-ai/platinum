@@ -30,7 +30,7 @@ import { prefetchSandboxStartOpening } from './sandboxStartOpening';
 import { prefetchSandboxListOpening } from './sandboxListOpening';
 import { prefetchSandboxGetOpening } from './sandboxGetOpening';
 import { prefetchSandboxCreateOpening } from './sandboxCreateOpening';
-import { cached, cachedPositive, evict, evictPrefix, authCacheKey, TTL_SESSION_MS, SESSION_CACHE_ENABLED } from './authCache';
+import { cached, cachedPositive, authCacheKey, TTL_SESSION_MS, SESSION_CACHE_ENABLED } from './authCache';
 import { ulid } from 'ulid';
 import { timingSafeEqual } from 'node:crypto';
 import { withAuthSlot, AuthUnavailableError, type AuthLane } from './authSemaphore';
@@ -307,7 +307,7 @@ function adminOrgIdIn(lane: AuthLane): Promise<string> {
  * Ordinary api keys are deliberately NOT described — those are guessable in a way
  * this is not, and they keep the generic 401.
  */
-export type BootstrapRejection = { reason: 'unknown' | 'used' | 'expired'; hint: string };
+type BootstrapRejection = { reason: 'unknown' | 'used' | 'expired'; hint: string };
 
 export async function classifyBootstrapToken(token: string): Promise<BootstrapRejection | null> {
   if (!token.startsWith('htok_')) return null;

@@ -1,8 +1,10 @@
 // /v1/browsers against real Postgres: the namespace's off switch, tenant
-// isolation, and that a failed start deletes its sandbox and leaves the browser
-// `failed`. The sandbox layer is faked at its one entry point (internalRequest)
-// and the in-guest CDP probe at execInvm; everything else (the browsers table,
-// status derivation, CDP URL minting off the sandbox's exposure) is real.
+// isolation, that a failed start deletes its sandbox and leaves the browser
+// `failed`, a Chromium that stops answering, and an upgrade to a new template
+// recipe. The sandbox layer is faked at its one entry point
+// (internalRequest), the in-guest CDP probe at execInvm and the template build
+// at the templates route; everything else (the browsers table, status
+// derivation, CDP URL minting off the sandbox's exposure) is real.
 //
 // Installs module mocks: run in its own process (scripts/test-isolated.sh does).
 
@@ -10,7 +12,7 @@ import { expect, beforeAll, afterAll, mock } from 'bun:test';
 import { Hono } from 'hono';
 import { dbTest, intPg, DB_READY } from '../test/integration';
 import { makeOrg, makeTemplate, makeSandbox, cleanupOrg } from '../test/factories';
-import { STEEL_TEMPLATE } from '../browsers/steel';
+import { STEEL_TEMPLATE, STEEL_TEMPLATE_BUILD } from '../browsers/steel';
 
 const pg = intPg();
 type Call = { orgId: string; method: string; path: string; body?: any };
@@ -21,6 +23,12 @@ let bootState = 'running';
 let duringCreate: ((browserId: string) => Promise<void>) | null = null;
 let lastSandbox = '';
 let templateId = '';
+// What the in-guest CDP probe answers, and how often it was asked.
+let cdpUp = true;
+let probes = 0;
+// The template builds the browsers module started: each lands a `building` row
+// of its name, as the real route does.
+const builds: { body: any; id: string }[] = [];
 
 // The sandbox layer as the browsers module sees it: create lands a row with the
 // private port-3000 exposure the real create writes; delete tombstones it.
@@ -48,8 +56,25 @@ mock.module('../compat/core/dispatch', () => ({
 const realInvm = await import('../invmAgent');
 mock.module('../invmAgent', () => ({
   ...realInvm,
-  execInvm: async () => ({ ok: true, exit_code: 0, stdout: '{"Browser":"Chrome/131","webSocketDebuggerUrl":"ws://127.0.0.1:9222/devtools/browser/x"}' }),
+  execInvm: async () => {
+    probes++;
+    return cdpUp
+      ? { ok: true, exit_code: 0, stdout: '{"Browser":"Chrome/131","webSocketDebuggerUrl":"ws://127.0.0.1:9222/devtools/browser/x"}' }
+      : { ok: true, exit_code: 7, stdout: '', stderr: 'curl: (7) Failed to connect to 127.0.0.1 port 9222' };
+  },
 }));
+mock.module('../api/templates', () => {
+  const { Hono: H } = require('hono');
+  return {
+    templatesRoute: new H().post('/from-image', async (c: any) => {
+      const body = await c.req.json();
+      const id = await makeTemplate(pg);
+      await pg`UPDATE templates SET name = ${body.name}, org_id = NULL, state = 'building' WHERE id = ${id}`;
+      builds.push({ body, id });
+      return c.json({ id, state: 'building' }, 202);
+    }),
+  };
+});
 
 const { browsersRoute, browsersGate } = await import('./browsers');
 const { K, loadConfig, setConfig } = await import('../config');
@@ -189,4 +214,61 @@ dbTest('deleting a deleted browser again still removes a sandbox left behind', a
   expect(calls.some((c) => c.method === 'DELETE' && c.path === `/${sid}`)).toBe(true);
   const [sbx] = await pg`SELECT deleted_at FROM sandboxes WHERE id = ${sid}`;
   expect(sbx.deleted_at).not.toBeNull();
+}, 20_000);
+
+dbTest('a browser whose Chromium stops answering reads unresponsive and refuses a CDP URL until it answers again', async () => {
+  await setFlag(true);
+  bootState = 'running';
+  cdpUp = true;
+  const made = await call(orgA, 'POST', '/v1/browsers', { name: 'oom' });
+  expect(made.status).toBe(201);
+  const id = made.body.id;
+  try {
+    cdpUp = false;
+    const down = await call(orgA, 'GET', `/v1/browsers/${id}`);
+    expect(down.body.status).toBe('unresponsive');
+    expect(down.body.last_error).toContain('Chromium is not answering');
+
+    const mint = await call(orgA, 'POST', `/v1/browsers/${id}/cdp-url`, {});
+    expect(mint.status).toBe(503);
+    expect(mint.body.code).toBe('browser_not_ready');
+    expect(Number(mint.headers.get('retry-after'))).toBeGreaterThanOrEqual(5);
+    // Cutting off earlier URLs does not wait on Chromium.
+    expect((await call(orgA, 'POST', `/v1/browsers/${id}/cdp-url`, { rotate: true })).status).toBe(200);
+
+    // A list never asks the guest.
+    probes = 0;
+    const listed = await call(orgA, 'GET', '/v1/browsers?limit=200');
+    expect(listed.body.rows.find((r: any) => r.id === id).status).toBe('running');
+    expect(probes).toBe(0);
+
+    cdpUp = true;
+    const back = await call(orgA, 'GET', `/v1/browsers/${id}`);
+    expect(back.body.status).toBe('running');
+    expect(back.body.last_error).toBeNull();
+    expect((await call(orgA, 'POST', `/v1/browsers/${id}/cdp-url`, {})).status).toBe(200);
+  } finally {
+    cdpUp = true;
+  }
+}, 20_000);
+
+dbTest('after an upgrade changes the recipe, creates use the previous template and build the current one once', async () => {
+  await setFlag(true);
+  bootState = 'running';
+  await pg`UPDATE templates SET name = 'steel-browser-9ba1a6d6-00000000' WHERE id = ${templateId}`;
+  try {
+    builds.length = 0;
+    calls.length = 0;
+    for (const n of [1, 2]) {
+      const r = await call(orgA, 'POST', '/v1/browsers', { name: `upgrade-${n}` });
+      expect(r.status).toBe(201);
+      await Bun.sleep(200); // the build starts in the background
+    }
+    expect(calls.filter((c) => c.method === 'POST' && c.path === '/').map((c) => c.body.template)).toEqual([templateId, templateId]);
+    // Once: the first build's row stops the second create from starting another.
+    expect(builds.map((b) => b.body)).toEqual([STEEL_TEMPLATE_BUILD]);
+  } finally {
+    for (const b of builds) await pg`DELETE FROM templates WHERE id = ${b.id}`;
+    await pg`UPDATE templates SET name = ${STEEL_TEMPLATE} WHERE id = ${templateId}`;
+  }
 }, 20_000);

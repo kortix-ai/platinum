@@ -8,6 +8,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/kortix-ai/platinum/hosts/host-agent/internal/monoclock"
 )
 
 // stallGuest freezes like fakeGuest; while stall is set a freeze hangs
@@ -156,7 +158,7 @@ func TestNoCutAheadUnderAHold(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
 	r := newUploadingRig(t, ctx, func(m *Mount, g *stallGuest) {
-		m.holdUntil.Store(time.Now().Add(time.Minute).UnixNano())
+		m.holdUntil.Store(monoclock.Now() + int64(time.Minute))
 		g.stall.Store(true)
 	})
 	select {

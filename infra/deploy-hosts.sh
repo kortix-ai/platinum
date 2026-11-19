@@ -230,6 +230,18 @@ for H in "${HOSTS[@]}"; do
       fi
       echo \"    host control-plane gate: \$actual_cp\"
     fi
+    # The host's inbound fence: :18048 (vsock-rpc) only from the control plane,
+    # new connections dropped. host-install.sh writes it once and nothing
+    # re-asserts it; a Development host had lost it on 2026-11-16 and served
+    # :18048 to the internet. Checked before anything changes, from staging, so a
+    # host that fails is left exactly as it was.
+    # Captured, not piped: this shell has no pipefail, so a pipe into sed would
+    # take sed's status and the gate could never fail.
+    if ! fw_out=\$(sudo bash /tmp/pt-staging/infra/scripts/verify-host-input-firewall.sh 2>&1); then
+      echo \"    \$fw_out\"
+      echo \"    GATE FAIL: host inbound firewall (re-apply infra/scripts/setup-vsock-rpc.sh)\"; exit 33
+    fi
+    echo \"    \$fw_out\"
     # Install the Bun the synced apps require BEFORE the synced source lands in
     # /opt/platinum. Every gate below can exit the roll; anything that restarts
     # the edge afterwards (reboot, restart-edge-proxy.sh, a crash) must find a

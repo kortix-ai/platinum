@@ -20,13 +20,12 @@ import { volS3, commitDir, putObject } from './s3';
 import { appliedKey, headKey, notifyVol, mountKey } from './events';
 import { markSubCurrent, scheduleDriveSync, scheduleDriveSyncSameTree, scheduleSideCommitsSync } from './driveSync';
 import { ensureGateway, GatewayError } from './gateway';
-import { classifyMergeFailure, planMergeFailure, selectMergeBatch, MERGE_BATCH_MAX, MERGE_MAX_ATTEMPTS } from './mergeQueue';
+import { classifyMergeFailure, planMergeFailure, selectMergeBatch, MERGE_BATCH_MAX } from './mergeQueue';
 import { captureMessage } from '../observability';
 import { commitMetaQueries, VOL_V_INLINE_META, type MetaEntry } from './meta';
 import { durableSeqOnAdvance, hostVolV, mergeWaitUntil, pendingBlockQueries, pendingBlockWaits } from './fastack';
 
-export { MERGE_BATCH_MAX, MERGE_MAX_ATTEMPTS };
-export const OVERWRITTEN_CAP = 1000;
+const OVERWRITTEN_CAP = 1000;
 
 type Tx = any;
 export type CommitRecord = typeof volumeCommits.$inferSelect;
@@ -56,7 +55,7 @@ export async function commitById(id: string, ex: Tx = db): Promise<CommitRecord 
 
 // ── intents ───────────────────────────────────────────────────────────────
 
-export function intentLeaseMs(): number {
+function intentLeaseMs(): number {
   return Math.max(300, cfgNumber(K.VOL_INTENT_LEASE_S) || 7200) * 1000;
 }
 
@@ -133,14 +132,14 @@ export async function finishIntent(intentId: string, state: 'done' | 'released',
 }
 
 /** The statement finishIntent runs, unsent, for a batch. */
-export function finishIntentQuery(ex: Tx, intentId: string, state: 'done' | 'released') {
+function finishIntentQuery(ex: Tx, intentId: string, state: 'done' | 'released') {
   return ex.update(volumeCommitIntents).set({ state, finishedAt: new Date() })
     .where(and(eq(volumeCommitIntents.id, intentId), eq(volumeCommitIntents.state, 'active')));
 }
 
 // ── the head compare-and-set ──────────────────────────────────────────────
 
-export type SubmitArgs = {
+type SubmitArgs = {
   volumeId: string;
   commitId: string;
   baseCommitId: string | null;
@@ -240,23 +239,9 @@ export type SubmitArgs = {
 };
 
 /** SubmitArgs.finish. */
-export type CommitFinish = { ids: string[]; result: Record<string, unknown> };
+type CommitFinish = { ids: string[]; result: Record<string, unknown> };
 type HostCommandRow = typeof hostCommands.$inferSelect;
 
-/**
- * A root volume (some sandbox boots from it: a mount at "/" that has not
- * ended) has exactly one writer: that mount, on the host it is placed on, in
- * its current generation. Anything else is refused, never merged: a host cut
- * off from the control plane while the sandbox was started elsewhere (the
- * start moved the mount to the next generation) would otherwise land its
- * late commits on a head another host booted, file by file. And the writer
- * itself only ever moves the head forward: a root filesystem is not merged.
- * Runs under the volume row lock, which the start's re-point takes too, so a
- * commit is either before the re-point (and the new boot sees it) or fenced.
- */
-export async function assertRootWriter(tx: Tx, vol: { id: string; headCommitId: string | null }, args: Pick<SubmitArgs, 'mountId' | 'hostId' | 'generation' | 'baseCommitId' | 'subPath'>): Promise<void> {
-  checkRootWriter(await rootMountOf(tx, vol.id), vol, args);
-}
 
 /**
  * The one mount allowed to write this volume, if any: the mount a sandbox
@@ -265,12 +250,8 @@ export async function assertRootWriter(tx: Tx, vol: { id: string; headCommitId: 
  * (assertRootWriter). The create and the attach make sure a volume never has
  * both, nor two of either (rootVolume.ts assertSingleWriter).
  */
-export type SoleWriter = { id: string; hostId: string; generation: number; mountPath: string; exclusive: boolean };
+type SoleWriter = { id: string; hostId: string; generation: number; mountPath: string; exclusive: boolean };
 
-async function rootMountOf(tx: Tx, volumeId: string): Promise<SoleWriter | null> {
-  const [root] = await rootMountQuery(tx, volumeId);
-  return root ?? null;
-}
 
 function rootMountQuery(tx: Tx, volumeId: string) {
   return tx.select({ id: volumeMounts.id, hostId: volumeMounts.hostId, generation: volumeMounts.generation, mountPath: volumeMounts.mountPath, exclusive: volumeMounts.exclusive })
@@ -333,7 +314,7 @@ const REMOVED_COPIES_MAX = 4096;
  * the merge, which removes the path from head only while head holds exactly
  * that version. Malformed entries are dropped.
  */
-export function removedCopiesOf(stats: unknown): Array<{ path: string; vid: string }> {
+function removedCopiesOf(stats: unknown): Array<{ path: string; vid: string }> {
   const list = (stats as Record<string, unknown> | null | undefined)?.removed_copies;
   if (!Array.isArray(list)) return [];
   const out: Array<{ path: string; vid: string }> = [];
@@ -346,7 +327,7 @@ export function removedCopiesOf(stats: unknown): Array<{ path: string; vid: stri
   return out;
 }
 
-export type SubmitResult = {
+type SubmitResult = {
   outcome: 'fast' | 'queued' | 'noop'; headCommitId: string; seq?: number; mergeJobId?: string; commitId: string;
   /** The commands of SubmitArgs.finish that are finished with this commit as their answer. */
   commandsFinished?: string[];
@@ -455,7 +436,7 @@ function stashDescribes(row: GivenRow, gen: number | null): boolean {
  * that names no generation (a host before generations) is trusted only once
  * a host confirmed the row (not pending).
  */
-export function givenNames(row: GivenRow, generation: number | null | undefined): string[] {
+function givenNames(row: GivenRow, generation: number | null | undefined): string[] {
   const gen = generation == null ? null : Number(generation);
   const trusted = rowDescribes(row, gen);
   // last_commit_id names no generation: it is the mount's newest commit (or,
@@ -474,7 +455,7 @@ export function givenNames(row: GivenRow, generation: number | null | undefined)
  * named base and removed copies are judged against (givenBase,
  * givenRemovedCopies).
  */
-export type Given = {
+type Given = {
   /** Commits it is known to hold: head commits, or its own side commits. */
   names: string[];
   /** Whether its own earlier commit made by `generation` is one it holds. */
@@ -613,7 +594,7 @@ async function newestGiven(tx: Tx, volumeId: string, mountId: string, names: str
  * Not judged: a commit without a mount (the gateway, the files API) and the
  * root disk (assertRootWriter).
  */
-export async function givenBase(tx: Tx, volumeId: string, mountId: string | null | undefined, base: CommitRecord | null,
+async function givenBase(tx: Tx, volumeId: string, mountId: string | null | undefined, base: CommitRecord | null,
   generation: number | null | undefined, given: Given | null): Promise<{ base: CommitRecord | null; clampedFrom?: string }> {
   if (!mountId || !base || !given) return { base };
   // The mount's own commit (an earlier side commit, a fast commit of its
@@ -715,7 +696,7 @@ export async function givenRemovedCopies(tx: Tx, volumeId: string, mountId: stri
  */
 type SoleWriterHint = { orgId: string; sandboxId: string };
 /** Hints remembered at most; past it the oldest go (their next submit takes the long way once). */
-export const SOLE_WRITERS_MAX = 20_000;
+const SOLE_WRITERS_MAX = 20_000;
 const soleWriters = new Map<string, SoleWriterHint>();
 function rememberSoleWriter(mountId: string, h: SoleWriterHint): void {
   soleWriters.delete(mountId);
@@ -773,7 +754,7 @@ function soleWriterGuard(a: SubmitArgs, h: SoleWriterHint): SQL {
     (SELECT index_sha FROM volume_commits WHERE id = ${a.baseCommitId}) AS base_index_sha`;
 }
 
-export type SaveAfter = { dirtyBytes: number; unsavedSince: string | null; seq: number };
+type SaveAfter = { dirtyBytes: number; unsavedSince: string | null; seq: number };
 
 /**
  * A mount row's dirty_seq for a host sample: the generation above the host's
@@ -1472,10 +1453,10 @@ export function mergeInputsLive(j: SQL): SQL {
 }
 
 /** Most commits one merge job names as its side's own (ownCommitsOf). */
-export const MAX_OWN_COMMITS = 5000;
+const MAX_OWN_COMMITS = 5000;
 
 /** What ownCommitsOf found for one resubmitted side commit. */
-export type OwnCommits = {
+type OwnCommits = {
   /** The side's own commits: its resubmit_of origin first, when not merged. */
   ids: string[];
   /** The origin, when it is in ids: the gateway fails the job without it. */
@@ -1674,7 +1655,7 @@ function scheduleRedispatch(volumeId: string, at: number): void {
   redispatchTimers.set(volumeId, { at, t });
 }
 
-export type MergeCompleteBody = {
+type MergeCompleteBody = {
   commandId: string; headCommitId: string; commitId: string;
   imageSha: string; indexSha: string; sizeBytes: number; logicalBytes: number; fileCount: number;
   jobs: Array<{ jobId: string; overwritten?: Array<{ path: string; reason: string }>; skipped?: Array<{ path: string; reason: string }>;
@@ -1835,7 +1816,7 @@ export function conflictCopyMetricsLines(): string[] {
 }
 
 /** Put the jobs of a merge command its hand-off did not name back in the FIFO. */
-export function requeueLeftOut(tx: Tx, commandId: string, named: string[]): PromiseLike<unknown> {
+function requeueLeftOut(tx: Tx, commandId: string, named: string[]): PromiseLike<unknown> {
   return tx.update(volumeMergeJobs).set({ state: 'pending', commandId: null, notBefore: null })
     .where(and(eq(volumeMergeJobs.commandId, commandId), eq(volumeMergeJobs.state, 'running'), notInArray(volumeMergeJobs.id, named)));
 }

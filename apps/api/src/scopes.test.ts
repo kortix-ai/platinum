@@ -10,6 +10,7 @@ import { Hono } from 'hono';
 import {
   requiredScope, scopeAllows, terminalScopeAllowed, pathToResource,
   normalizeScopes, suspiciousScopePath, SCOPE_RESOURCES, SCOPE_PRESETS,
+  regionListAllowed, REGION_PLACED_RESOURCES,
 } from './scopes';
 import { OAUTH_EXCLUDED_SCOPE_RESOURCES } from './oauth';
 
@@ -433,5 +434,33 @@ describe("an OAuth '*' does not reach secrets or inference", () => {
     // A real API-key * is unchanged: it fast-paths everywhere.
     expect(gatePasses(false, 'POST', '/v1/inference/chat/completions')).toBe(true);
     expect(gatePasses(false, 'POST', '/v1/secrets/bindings')).toBe(true);
+  });
+});
+
+// GET /v1/regions graded as account-level, so it needed '*' while a
+// `sandboxes:*` key could create in every region it lists (prod docs run,
+// 2026-11-17). Any key that can place something in a region may read it.
+describe('regionListAllowed', () => {
+  test('a key that can place something in a region may list regions', () => {
+    for (const scopes of [['sandboxes:*'], ['sandboxes:read'], ['sandboxes'], ['sandboxes:write'],
+      ['templates:read'], ['apps:write'], ['browsers:*'], ['sandbox:sbx_01KYCGYMSXSAMSCETWFMDD5A1X'],
+      ['volumes:*', 'sandboxes:read'], ['*']]) {
+      expect({ scopes, ok: regionListAllowed(scopes) }).toEqual({ scopes, ok: true });
+    }
+  });
+  test('a key that places nothing does not', () => {
+    for (const scopes of [['volumes:*'], ['inference:read'], ['secrets:*'], ['secrets:use'], []]) {
+      expect({ scopes, ok: regionListAllowed(scopes) }).toEqual({ scopes, ok: false });
+    }
+  });
+  test('the resources it names are real resources whose creates take a region', () => {
+    const keys = new Set<string>(SCOPE_RESOURCES.map((r) => r.key));
+    for (const r of REGION_PLACED_RESOURCES) expect({ r, real: keys.has(r) }).toEqual({ r, real: true });
+    expect([...REGION_PLACED_RESOURCES]).not.toContain('secrets');
+    expect([...REGION_PLACED_RESOURCES]).not.toContain('inference');
+  });
+  test('the route is still not a resource group: every other gate decision is unchanged', () => {
+    expect(pathToResource('/v1/regions')).toBeNull();
+    expect(requiredScope('GET', '/v1/regions')).toEqual({ resource: null, action: 'read' });
   });
 });

@@ -43,7 +43,7 @@ import { reconcilePeriod, orgsWithUsage, type ParityStatus, type PeriodParity, t
 const SAMPLE_MISMATCHES = 20;
 const SAMPLE_IDS = 10;
 
-export type MismatchSample = {
+type MismatchSample = {
   orgId: string; meter: UsageMeter; periodStart: string;
   nativeQuantity: number; capturedQuantity: number; remoteQuantity: number;
   missingIds: string[];
@@ -165,7 +165,7 @@ export async function reconcileSweepOnce(deps: ReconcileDeps, cfg: SweepConfig):
 // ── diagnostics ───────────────────────────────────────────────────────────
 // Module state, read by /metrics and by the admin surface. Fleet totals only.
 
-export type ReconcileDiagnostics = {
+type ReconcileDiagnostics = {
   enabled: boolean;
   running: boolean;
   runs: number;
@@ -245,4 +245,4 @@ export function __resetReconcileDiagnosticsForTest(): void {
 /** The meters a sweep may be asked about. Declaring a meter is not the same as
  *  measuring one; a sweep over an unwired meter would compare zero to zero and
  *  report a match nobody earned. */
-export const SWEEPABLE_METERS = WIRED_METERS;
+const SWEEPABLE_METERS = WIRED_METERS;
