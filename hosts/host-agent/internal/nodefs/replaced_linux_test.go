@@ -204,6 +204,15 @@ func TestOpensDuringSavesWhenTheHostOpenLosesTheRace(t *testing.T) {
 	backToBackSaves(t)
 }
 
+// The same when the host can never open the inode the name was resolved to
+// (every save on another host lands before the open): the open goes by name
+// in one step and gets the current file.
+func TestOpensWhenTheResolvedFileCanNeverBeOpenedOnTheHost(t *testing.T) {
+	hostOpen = func(p string, mode int, perm uint32) (int, error) { return -1, unix.ESTALE }
+	defer func() { hostOpen = unix.Open }()
+	backToBackSaves(t)
+}
+
 func backToBackSaves(t *testing.T) {
 	root, a, b := pair(t, Options{})
 	c := mountGuest(t, b.sess.hub, Options{Root: root})

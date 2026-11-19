@@ -377,11 +377,20 @@ func (n *node) Open(ctx context.Context, flags uint32) (fs.FileHandle, uint32, s
 			}
 			hfd, err := hostOpen(procFd(fd), hostOpenFlags(flags), 0)
 			if err == unix.ESTALE || err == unix.ENOENT {
-				// replaced again between the resolve and the open (the host
-				// mount cannot open an inode whose last name just went):
-				// resolve the name again
-				again = true
-				return syscall.ESTALE
+				// Replaced again between the resolve and the open: the host
+				// mount cannot open an inode whose last name just went (a
+				// peer on another host saving back to back). Open the name
+				// itself in one step instead, so what opens is the file the
+				// name holds now, as a local open by name would.
+				var nst syscall.Stat_t
+				hfd, err = n.openByName(flags, &nst)
+				if err == unix.ESTALE || err == unix.ENOENT {
+					again = true // gone or replaced inside the open too: resolve again
+					return syscall.ESTALE
+				}
+				if err == nil {
+					st, replaced = &nst, true
+				}
 			}
 			if err != nil {
 				return fs.ToErrno(err)
@@ -414,6 +423,34 @@ func (n *node) Open(ctx context.Context, flags uint32) (fs.FileHandle, uint32, s
 		n.s.changedInode(n.volPath(), nil)
 	}
 	return fh, openReplyFlags(flags, keep), 0
+}
+
+// openByName opens n's path on the host in one step (for when the inode it
+// resolved to could no longer be opened), filling st. Only a regular file
+// is kept: it opens O_NONBLOCK so a FIFO put under the name meanwhile
+// cannot block, checks the type, and then clears O_NONBLOCK if the guest
+// did not ask for it. Device nodes cannot be made in a share (Mknod).
+func (n *node) openByName(flags uint32, st *syscall.Stat_t) (int, error) {
+	fd, err := unix.Openat2(n.s.rootFd, n.rel(), &unix.OpenHow{
+		Flags:   uint64(hostOpenFlags(flags) | unix.O_NOFOLLOW | unix.O_NONBLOCK | unix.O_NOCTTY),
+		Resolve: resolveFlags,
+	})
+	if err != nil {
+		return -1, err
+	}
+	if err := syscall.Fstat(fd, st); err != nil || st.Mode&syscall.S_IFMT != syscall.S_IFREG {
+		unix.Close(fd)
+		if err != nil {
+			return -1, err
+		}
+		return -1, unix.EACCES
+	}
+	if flags&syscall.O_NONBLOCK == 0 {
+		if fl, err := unix.FcntlInt(uintptr(fd), unix.F_GETFL, 0); err == nil {
+			unix.FcntlInt(uintptr(fd), unix.F_SETFL, fl&^unix.O_NONBLOCK)
+		}
+	}
+	return fd, nil
 }
 
 // hostOpen opens the resolved file on the host (a test replaces it).
