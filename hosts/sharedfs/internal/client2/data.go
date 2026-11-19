@@ -9,6 +9,7 @@ import (
 	mrand "math/rand"
 	"os"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -53,7 +54,11 @@ type fileData struct {
 	dirty      map[int]bool
 	// holes: dirty chunks this mount never wrote, only zero-filled because
 	// a write landed past its EOF. Another mount's chunks there win a rebase.
-	holes     map[int]bool
+	holes map[int]bool
+	// spans: the byte ranges (in the chunk) this mount wrote of a dirty
+	// chunk it did not write whole. A rebase onto another writer's
+	// version of that chunk keeps its other bytes (mergeSpans).
+	spans     map[int][]span
 	sizeDirty bool
 	mtime     int64
 	lastEnd   int64
@@ -701,6 +706,7 @@ func (fd *fileData) writeLocked(data []byte, off int64) (int, error) {
 	for i := i0; i <= i1; i++ {
 		fd.dirty[i] = true
 		delete(fd.holes, i)
+		fd.addSpan(i, max(off, int64(i)*cs)-int64(i)*cs, min(end, int64(i+1)*cs)-int64(i)*cs)
 	}
 	if end > fd.size {
 		fd.size = end
@@ -742,6 +748,7 @@ func (fd *fileData) truncate(n int64) error {
 			if int64(i)*cs >= n {
 				delete(fd.dirty, i)
 				delete(fd.holes, i)
+				delete(fd.spans, i)
 			}
 		}
 		if n%cs != 0 {
@@ -1114,6 +1121,7 @@ func (fd *fileData) rebasePatch(in *wire2.Inode) error {
 		if i < in.NChunks {
 			delete(fd.dirty, i)
 			delete(fd.holes, i)
+			delete(fd.spans, i)
 			delete(fd.pre, i)
 		}
 	}
@@ -1132,6 +1140,7 @@ func (fd *fileData) rebasePatch(in *wire2.Inode) error {
 			fd.size = size
 		}
 	}
+	prev := fd.shas
 	fd.oldShas, fd.oldLeaves = fd.shas, fd.leaves
 	fd.nbase, fd.ver, fd.baseInline = in.NChunks, in.Ver, false
 	fd.shas, fd.leaves, fd.shasKnown = nil, nil, false
@@ -1144,9 +1153,72 @@ func (fd *fileData) rebasePatch(in *wire2.Inode) error {
 			fd.present[0] = false
 		}
 		fd.oldShas, fd.oldLeaves = nil, nil
+	} else if err := fd.ensureShas(); err != nil {
+		return err
+	}
+	if fd.sizeDirty { // a truncating rewrite replaces the file
 		return nil
 	}
-	return fd.ensureShas()
+	return fd.mergeSpans(prev)
+}
+
+// span is a byte range [a, b) inside one chunk.
+type span struct{ a, b int64 }
+
+// addSpan records that this mount wrote [a, b) of chunk i.
+func (fd *fileData) addSpan(i int, a, b int64) {
+	if a >= b {
+		return
+	}
+	if fd.spans == nil {
+		fd.spans = map[int][]span{}
+	}
+	ss := append(fd.spans[i], span{a, b})
+	sort.Slice(ss, func(x, y int) bool { return ss[x].a < ss[y].a })
+	out := ss[:1]
+	for _, s := range ss[1:] {
+		if l := &out[len(out)-1]; s.a <= l.b {
+			l.b = max(l.b, s.b)
+		} else {
+			out = append(out, s)
+		}
+	}
+	fd.spans[i] = out
+}
+
+// mergeSpans: after a rebase onto another writer's version, every chunk we
+// wrote only in part and that the other writer changed (its chunk differs
+// from the one our writes were made on, prev) becomes the other writer's
+// chunk with our written ranges laid over it, so writers of disjoint ranges
+// inside one chunk keep each other's bytes. fd.mu held.
+func (fd *fileData) mergeSpans(prev []string) error {
+	for i, ss := range fd.spans {
+		if !fd.dirty[i] || i >= len(fd.shas) || (len(ss) == 1 && ss[0].a == 0 && ss[0].b == cs) {
+			continue
+		}
+		if i < len(prev) && prev[i] == fd.shas[i] {
+			continue // the other writer left this chunk as it was
+		}
+		f := fd.fhFor(fd.size)
+		base := int64(i) * cs
+		ours := make([][]byte, len(ss))
+		for k, s := range ss {
+			ours[k] = make([]byte, s.b-s.a)
+			if _, err := f.ReadAt(ours[k], base+s.a); err != nil && err != io.EOF {
+				return err
+			}
+		}
+		if err := fd.fetch([]int{i}); err != nil {
+			return err
+		}
+		for k, s := range ss {
+			if _, err := f.WriteAt(ours[k], base+s.a); err != nil {
+				return err
+			}
+		}
+		delete(fd.pre, i) // its write-behind upload holds the bytes before the merge
+	}
+	return nil
 }
 
 // rebaseAppend: someone published since our base; re-apply our appended
@@ -1170,7 +1242,7 @@ func (fd *fileData) rebaseAppendTo(in *wire2.Inode) error {
 		}
 		in = r.Inode
 	}
-	fd.dirty, fd.holes = map[int]bool{}, nil
+	fd.dirty, fd.holes, fd.spans = map[int]bool{}, nil, nil
 	fd.sizeDirty = false
 	if err := fd.adopt(in); err != nil {
 		return err
@@ -1400,7 +1472,7 @@ func (fd *fileData) publishOnce() syscall.Errno {
 		np[i] = req.Data != nil || fd.dirty[i] || (i < len(fd.present) && fd.present[i])
 	}
 	fd.present = np
-	fd.dirty, fd.holes = map[int]bool{}, nil
+	fd.dirty, fd.holes, fd.spans = map[int]bool{}, nil, nil
 	fd.sizeDirty = false
 	fd.appendOnly, fd.appendBuf = false, nil
 	fd.mtime = 0
