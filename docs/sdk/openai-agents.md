@@ -36,6 +36,22 @@ Each run gets a sandbox, works in `/workspace`, and deletes the sandbox when the
 
 ![The Runner in your process makes the model calls. Its tool calls go through PlatinumSandboxClient to a Platinum microVM, where the shell, file and patch tools run. HTTPS from those tools passes the egress proxy, which writes org secrets into headers.](/docs-media/openai-agents/flow.svg)
 
+## Bring git, Node or other tools
+
+The default template, `pt-base`, has Python 3.12 but no git, curl or Node. Build a [template](../templates.md) from an image once:
+
+```python
+from platinum import Platinum, Template
+
+Template.from_image("python:3.12-slim").apt_install(["git", "curl", "nodejs", "npm"]).build(Platinum(), "agent-tools")
+```
+
+The build takes a minute or two. Pass the template's name, and every new sandbox starts with those tools:
+
+```python
+PlatinumSandboxClientOptions(template="agent-tools")
+```
+
 ## Keep API keys out of the sandbox
 
 Tools that call an API need a key. Attach an organization [secret](../secrets.md) instead of an environment variable. The egress proxy writes it into the allowed host's request headers, so code in the sandbox can use the key but never read it:

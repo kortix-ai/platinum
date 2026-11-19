@@ -42,6 +42,22 @@ To use a sandbox you already have, wrap it with `PlatinumSandbox(sandbox=sbx)` o
 | Files | `upload_files` and `download_files` move large files in parts |
 | A stopped sandbox | Started again on the next call |
 
+## Bring git, Node or other tools
+
+The default template, `pt-base`, has Python 3.12 but no git, curl or Node. Build a [template](../templates.md) from an image once:
+
+```python
+from platinum import Platinum, Template
+
+Template.from_image("python:3.12-slim").apt_install(["git", "curl", "nodejs", "npm"]).build(Platinum(), "agent-tools")
+```
+
+The build takes a minute or two. Pass the template's name, and every new sandbox starts with those tools:
+
+```python
+PlatinumSandbox.create(template="agent-tools")
+```
+
 ## Keep API keys out of the sandbox
 
 Pass org [secrets](../secrets.md) when you create the backend. The egress proxy writes each one into its allowed hosts' request headers, so tools the agent runs can call those APIs without ever holding the key:

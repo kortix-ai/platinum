@@ -45,6 +45,22 @@ The sandbox is created on the run's first workspace operation. A later run with 
 | Cancelling | A cancelled command is stopped in the sandbox |
 | Files | The builtin file errors (`FileNotFoundError`, `IsADirectoryError`, ...); large files move in parts |
 
+## Bring git, Node or other tools
+
+The default template, `pt-base`, has Python 3.12 but no git, curl or Node. Build a [template](../templates.md) from an image once:
+
+```python
+from platinum import Platinum, Template
+
+Template.from_image("python:3.12-slim").apt_install(["git", "curl", "nodejs", "npm"]).build(Platinum(), "agent-tools")
+```
+
+The build takes a minute or two. Pass the template's name, and every new sandbox starts with those tools:
+
+```python
+PlatinumSandbox(template="agent-tools")
+```
+
 ## Keep API keys out of the sandbox
 
 Pass org [secrets](../secrets.md) at creation. The egress proxy writes each one into its allowed hosts' request headers, so the agent's tools use the key without holding it:
