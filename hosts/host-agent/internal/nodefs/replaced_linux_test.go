@@ -2,6 +2,7 @@ package nodefs
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"fmt"
 	"os"
@@ -11,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/hanwen/go-fuse/v2/fuse"
 	"golang.org/x/sys/unix"
 )
 
@@ -275,5 +277,28 @@ func backToBackSaves(t *testing.T) {
 	t.Logf("%d opens during %v saves", opens, saves)
 	if staleOpen+staleStat != 0 || other != 0 {
 		t.Fatalf("of %d open+fstat+read: %d ESTALE from open, %d from fstat, %d other failures", opens, staleOpen, staleStat, other)
+	}
+}
+
+// The retry window is the path's as well as the thread's: a request of
+// another guest thread for a path that was just answered ESTALE is served,
+// so an open whose syscall already spent its one retry on an ESTALE that
+// could not be tied to its thread does not get a second one; the window
+// closes when an open of the path succeeds.
+func TestTheStaleWindowCoversThePathForAnyThread(t *testing.T) {
+	s := &Session{}
+	ctx := func(pid uint32) context.Context { return &fuse.Context{Caller: fuse.Caller{Pid: pid}} }
+	if retry, _, _ := s.secondStale(ctx(7), "d/f"); retry {
+		t.Fatal("the first mismatch was served")
+	}
+	if retry, _, _ := s.secondStale(ctx(8), "d/f"); !retry {
+		t.Fatal("another thread's mismatch of the same path inside the window was answered ESTALE")
+	}
+	if retry, _, _ := s.secondStale(ctx(8), "d/g"); retry {
+		t.Fatal("another path was served")
+	}
+	s.staleDone(ctx(7), "d/f")
+	if retry, _, _ := s.secondStale(ctx(9), "d/f"); retry {
+		t.Fatal("served after the path's open succeeded")
 	}
 }

@@ -174,6 +174,9 @@ type Session struct {
 	// staleArms: guest thread id -> staleArm, the last ESTALE it got for a
 	// replaced file (secondStale)
 	staleArms sync.Map
+	// stalePaths: path -> time of the last ESTALE for a replaced file there
+	// (secondStale)
+	stalePaths sync.Map
 	// staleLog*: noteStale's rate limit
 	staleLogSec     atomic.Int64
 	staleLogN       atomic.Int64

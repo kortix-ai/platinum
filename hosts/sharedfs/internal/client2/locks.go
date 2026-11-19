@@ -89,21 +89,30 @@ func (c *Client) setlk(ctx context.Context, ino, owner uint64, lk *fuse.FileLock
 	start, ln := lockRange(lk)
 	if lk.Typ == fUnlck {
 		// what was written under the lock is published before the lock is
-		// gone, so the next holder (on any mount) reads it (lockBarrier)
+		// gone, so the next holder (on any mount) reads it (lockBarrier).
+		// The lock goes even if that publish fails: a lock left in metad
+		// would outlive its owner (the mount's lease is renewed while it
+		// holds any lock), and every other holder would wait for it
+		// forever. The caller still gets the publish's error.
+		var pubErr syscall.Errno
 		if fd := c.fileIf(ino); fd != nil {
 			fd.mu.Lock()
 			dirty := fd.isDirty()
 			fd.mu.Unlock()
 			if dirty {
-				if errno := fd.publish(); errno != 0 {
-					return errno
+				if pubErr = fd.publish(); pubErr != 0 {
+					c.logf("unlock ino=%d: publish before the unlock: %v (unlocking anyway)", ino, pubErr)
 				}
 			}
 		}
-		_, errno := c.callL(wire2.ReqL{Req: wire2.Req{Op: wire2.OUnlock, Ino: ino}, LockKind: kind, LockStart: start, LockLen: ln, LockOwner: owner})
+		errno := c.unlockRetry(wire2.ReqL{Req: wire2.Req{Op: wire2.OUnlock, Ino: ino}, LockKind: kind, LockStart: start, LockLen: ln, LockOwner: owner})
 		if errno == 0 && start == 0 && ln == 0 {
 			c.noteLock(ino, owner, space, false)
 		}
+		if errno == 0 {
+			return pubErr
+		}
+		c.logf("unlock ino=%d owner=%d [%d,+%d): failed after %d tries: %v; the lock is still held", ino, owner, start, ln, unlockTries, errno)
 		return errno
 	}
 	typ := wire2.LockRead
@@ -218,10 +227,31 @@ func (c *Client) dropLocks(ino, owner uint64, spaces ...string) {
 		if sp == "f" {
 			kind = wire2.LockFlock
 		}
-		c.callL(wire2.ReqL{Req: wire2.Req{Op: wire2.OUnlock, Ino: ino}, LockKind: kind, LockOwner: owner})
+		if errno := c.unlockRetry(wire2.ReqL{Req: wire2.Req{Op: wire2.OUnlock, Ino: ino}, LockKind: kind, LockOwner: owner}); errno != 0 {
+			// still held in metad: keep it noted, so a later close or the
+			// mount's end tries again
+			c.logf("release ino=%d owner=%d: unlock failed: %v; the lock is still held", ino, owner, errno)
+			continue
+		}
 		c.noteLock(ino, owner, sp, false)
 	}
 }
+
+// unlockRetry sends an unlock until metad answers it: a failed unlock
+// leaves a lock no one will release while this mount holds any other.
+// Each try has its own request deadline; it gives up after unlockTries.
+func (c *Client) unlockRetry(q wire2.ReqL) syscall.Errno {
+	var errno syscall.Errno
+	for try := 0; try < unlockTries; try++ {
+		if _, errno = c.callL(q); errno == 0 || errno == syscall.ENOENT || errno == syscall.EINVAL {
+			return errno
+		}
+		time.Sleep(time.Duration(try+1) * 100 * time.Millisecond)
+	}
+	return errno
+}
+
+const unlockTries = 5
 
 func (h *handle) Getlk(ctx context.Context, owner uint64, lk *fuse.FileLock, flags uint32, out *fuse.FileLock) syscall.Errno {
 	h.fd.c.revalOther(ctx, "getlk", h.fd.ino)
