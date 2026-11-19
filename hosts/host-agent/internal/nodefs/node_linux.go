@@ -263,7 +263,7 @@ func (n *node) Getattr(ctx context.Context, f fs.FileHandle, out *fuse.AttrOut) 
 		// the name holds now (withNamed), as the open that follows will
 		// open it: an ESTALE here is retried by the guest once, and a
 		// second save inside that retry failed the open (atomic saves).
-		return n.withNamed(ctx, false, func(fd int, st *syscall.Stat_t, replaced bool) syscall.Errno {
+		return n.withNamed(ctx, func(fd int, st *syscall.Stat_t, replaced bool) syscall.Errno {
 			n.s.fillAttr(st, out)
 			return 0
 		})
@@ -363,7 +363,7 @@ func (n *node) Open(ctx context.Context, flags uint32) (fs.FileHandle, uint32, s
 	var errno syscall.Errno
 	for try := 0; ; try++ {
 		var again bool
-		errno = n.withNamed(ctx, true, func(fd int, st *syscall.Stat_t, replaced bool) syscall.Errno {
+		errno = n.withNamed(ctx, func(fd int, st *syscall.Stat_t, replaced bool) syscall.Errno {
 			// Only regular files are opened for I/O on the host. The guest
 			// kernel serves FIFOs and device nodes itself and never sends
 			// OPEN for them; a hostile guest that does must not get the host
@@ -375,7 +375,7 @@ func (n *node) Open(ctx context.Context, flags uint32) (fs.FileHandle, uint32, s
 			default:
 				return syscall.EACCES
 			}
-			hfd, err := unix.Open(procFd(fd), hostOpenFlags(flags), 0)
+			hfd, err := hostOpen(procFd(fd), hostOpenFlags(flags), 0)
 			if err == unix.ESTALE || err == unix.ENOENT {
 				// replaced again between the resolve and the open (the host
 				// mount cannot open an inode whose last name just went):
@@ -405,6 +405,7 @@ func (n *node) Open(ctx context.Context, flags uint32) (fs.FileHandle, uint32, s
 	if errno != 0 {
 		return nil, 0, errno
 	}
+	n.s.staleDone(ctx)
 	if !n.s.addFile(fh) {
 		fh.close()
 		return nil, 0, syscall.EIO
@@ -414,6 +415,9 @@ func (n *node) Open(ctx context.Context, flags uint32) (fs.FileHandle, uint32, s
 	}
 	return fh, openReplyFlags(flags, keep), 0
 }
+
+// hostOpen opens the resolved file on the host (a test replaces it).
+var hostOpen = unix.Open
 
 // openRetries bounds how often an open resolves its name again when the file
 // it found was replaced before it could be opened.
@@ -432,7 +436,7 @@ const openRetries = 16
 // holds when the open resolves it. The handle then serves that file under
 // n: reads, writes and fstat go to its host fd (Getattr answers from the
 // open handle once n's path no longer names n).
-func (n *node) withNamed(ctx context.Context, open bool, fn func(fd int, st *syscall.Stat_t, replaced bool) syscall.Errno) syscall.Errno {
+func (n *node) withNamed(ctx context.Context, fn func(fd int, st *syscall.Stat_t, replaced bool) syscall.Errno) syscall.Errno {
 	if n.IsRoot() {
 		return n.withFd(func(fd int, st *syscall.Stat_t) syscall.Errno { return fn(fd, st, false) })
 	}
@@ -455,18 +459,17 @@ func (n *node) withNamed(ctx context.Context, open bool, fn func(fd int, st *sys
 		return syscall.ESTALE
 	}
 	if replaced {
-		if retry, why, age := n.s.secondStale(ctx, n.rel(), open); !retry {
+		if retry, why, age := n.s.secondStale(ctx, n.rel()); !retry {
 			n.s.noteStale(n, why, age)
 			return syscall.ESTALE // the guest looks the name up again
 		}
 	}
-	if !replaced && open {
-		n.s.staleDone(ctx) // a retry that found the name unchanged ends here
-	}
 	return fn(fd, &st, replaced)
 }
 
-// staleDone ends the calling thread's retry window: its open went through.
+// staleDone ends the calling thread's retry window: its open went through
+// (Open calls it once the host file is open, so an open that resolves the
+// name again inside one request keeps the window).
 func (s *Session) staleDone(ctx context.Context) {
 	if c, ok := fuse.FromContext(ctx); ok && c.Pid != 0 {
 		s.staleArms.Delete(c.Pid)
@@ -489,7 +492,7 @@ type staleArm struct {
 // another ESTALE would fail its syscall. Otherwise it records this ESTALE
 // for the thread and the caller answers it. A request without a thread id
 // (0: not from a guest process) is never a retry.
-func (s *Session) secondStale(ctx context.Context, path string, open bool) (retry bool, why string, age time.Duration) {
+func (s *Session) secondStale(ctx context.Context, path string) (retry bool, why string, age time.Duration) {
 	c, ok := fuse.FromContext(ctx)
 	if !ok || c.Pid == 0 {
 		return false, "re-walk mismatch (no guest thread id)", 0
@@ -501,9 +504,9 @@ func (s *Session) secondStale(ctx context.Context, path string, open bool) (retr
 		age = now.Sub(a.at)
 		switch {
 		case a.path == path && age < staleRetryBound:
-			if open { // the retry ends with its OPEN; its GETATTR comes first
-				s.staleArms.Delete(c.Pid)
-			}
+			// every mismatch of the retry is served: its GETATTR, its
+			// OPEN, and the OPEN's own re-resolves; the window ends when
+			// the open succeeds (staleDone)
 			return true, "", age
 		case a.path == path:
 			why = "arm older than the retry window (a slow retry, or a new open)"

@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -184,6 +185,26 @@ func TestAReaderOfAFileTheHostKeepsReplacingNeverSeesESTALE(t *testing.T) {
 // several replaces inside one open's lookup-and-open, and every read is a
 // whole version.
 func TestOpensDuringBackToBackRenameSavesNeverSeeESTALE(t *testing.T) {
+	backToBackSaves(t)
+}
+
+// The same when the host file system cannot open the file the name was
+// resolved to because the name moved on again (client2 answers ESTALE for
+// an inode whose last name went): the open resolves again, still inside the
+// guest's retry, and must not answer the guest ESTALE for it.
+func TestOpensDuringSavesWhenTheHostOpenLosesTheRace(t *testing.T) {
+	var n atomic.Int64
+	hostOpen = func(p string, mode int, perm uint32) (int, error) {
+		if n.Add(1)%2 == 0 {
+			return -1, unix.ESTALE
+		}
+		return unix.Open(p, mode, perm)
+	}
+	defer func() { hostOpen = unix.Open }()
+	backToBackSaves(t)
+}
+
+func backToBackSaves(t *testing.T) {
 	root, a, b := pair(t, Options{})
 	c := mountGuest(t, b.sess.hub, Options{Root: root})
 	replaceOnHost(t, root, "f", []byte("version 0000"))
