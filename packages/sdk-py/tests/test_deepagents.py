@@ -46,6 +46,9 @@ class FakePlatinum:
         #: (method, path) -> a response to answer instead of touching the file.
         self.files_hook: Optional[Callable[[str, str], Optional[httpx.Response]]] = None
         self.max_read_bytes = 256 * 1024 * 1024
+        #: The guest's per-stream ring of a managed process: a stream longer than
+        #: this reaches the client as its last ring_bytes, the rest `dropped`.
+        self.ring_bytes: Optional[int] = None
         self.max_write_bytes = 128 * 1024 * 1024
         self.put_sizes: list[int] = []
         self.create_state = "running"
@@ -149,7 +152,9 @@ class FakePlatinum:
             data = (result.get(name) or "").encode()
             if data:
                 offsets[name] = len(data)
-                payload = {"data": base64.b64encode(data).decode(), "encoding": "base64", "offset": len(data)}
+                dropped = max(len(data) - self.ring_bytes, 0) if self.ring_bytes is not None else 0
+                payload = {"data": base64.b64encode(data[dropped:]).decode(), "encoding": "base64",
+                           "offset": len(data), "dropped": dropped}
                 frames.append(f"event: {name}\ndata: {json.dumps(payload)}\n\n")
         exit_payload = {"exit_code": 137 if result.get("timed_out") else result.get("exit_code"),
                         "timed_out": bool(result.get("timed_out")),
@@ -209,9 +214,15 @@ def ran_commands(fake: FakePlatinum) -> list[str]:
     for method, path, _q, body in fake.requests:
         if method == "POST" and (path.endswith("/exec") or path.endswith("/processes")):
             cmd = body["cmd"]
-            if cmd[:3] == ["sh", "-c", pda._RUN_SCRIPT]:
-                out.append(cmd[5])
+            if cmd[:3] in (["sh", "-c", pda._RUN_SCRIPT], ["sh", "-c", pda._MANAGED_SCRIPT]):
+                out.append(cmd[-1])
     return out
+
+
+def spools(fake: FakePlatinum) -> list[str]:
+    """Every output spool directory a managed process was given."""
+    return [body["cmd"][6] for method, path, _q, body in fake.requests
+            if method == "POST" and path.endswith("/processes") and body["cmd"][2] == pda._MANAGED_SCRIPT]
 
 
 # ── execute ──────────────────────────────────────────────────────────────
@@ -291,11 +302,87 @@ def test_output_the_guest_dropped_is_reported_first_and_survives_truncation() ->
     tail = base64.b64encode(b"z" * 1000).decode()
     dropped = (f'event: stdout\ndata: {{"data": "{tail}", "encoding": "base64", "offset": 263144, "dropped": 262144}}\n\n'
                'event: exit\ndata: {"exit_code": 0, "stdout_offset": 263144, "stderr_offset": 0}\n\n')
-    fake.exec_hook = lambda argv, ms: {"stream": dropped}
+    fake.exec_hook = lambda argv, ms: {"stream": dropped}  # nothing ran, so no spool: a template without python3
     r = backend.execute("cat big.log")
     assert r.exit_code == 0 and r.truncated is True
     assert r.output.startswith("[262144 bytes of output were lost before they could be read")
     assert r.output.endswith("... Output truncated at 200 bytes.")
+
+
+BURST = "python3 -c \"import sys; sys.stdout.write('x' * 500 * 1024); sys.stderr.write('e' * 2000)\""
+
+
+def test_output_the_stream_missed_is_read_back_from_the_spool() -> None:
+    # The standard suite's 500 KiB burst: printed before the stream attached, so
+    # the guest's ring kept only its end. The relay's spool has all of it.
+    fake = FakePlatinum()
+    fake.ring_bytes = 1024
+    backend = backend_on(fake)
+    r = backend.execute(BURST)
+    assert (r.exit_code, r.truncated) == (0, False)
+    assert r.output == "x" * 500 * 1024 + "\n" + "e" * 2000
+    [spool] = spools(fake)
+    assert spool.startswith("/tmp/.deepagents-run-") and not os.path.exists(spool)
+    assert [q["path"][0] for _m, _p, q, _b in fake.calls("GET", "/files")] == [f"{spool}/1", f"{spool}/2"]
+    assert fake.calls("POST", "/exec")[-1][3]["cmd"] == ["rm", "-rf", "--", spool]
+
+
+def test_a_spooled_stream_is_still_cut_at_the_limit() -> None:
+    fake = FakePlatinum()
+    fake.ring_bytes = 1024
+    backend = backend_on(fake, max_output_bytes=300 * 1024)
+    r = backend.execute(BURST)
+    assert r.truncated is True and "lost before" not in r.output
+    assert r.output == "x" * 300 * 1024 + f"\n\n... Output truncated at {300 * 1024} bytes."
+
+
+def test_a_large_output_the_stream_kept_needs_no_read_back() -> None:
+    fake = FakePlatinum()  # no ring loss: the stream had it all
+    backend = backend_on(fake)
+    r = backend.execute(BURST)
+    assert r.output == "x" * 500 * 1024 + "\n" + "e" * 2000 and r.truncated is False
+    assert not fake.calls("GET", "/files")
+    [spool] = spools(fake)
+    assert not os.path.exists(spool)  # the relay kept it (> 128 KiB); the backend removed it
+    assert fake.calls("POST", "/exec")[-1][3]["cmd"] == ["rm", "-rf", "--", spool]
+    # Through one exec request (a timeout up to 80 s) it was never at risk.
+    r = backend.execute(BURST, timeout=30)
+    assert r.output == "x" * 500 * 1024 + "\n" + "e" * 2000 and r.truncated is False
+
+
+def test_short_output_costs_no_extra_request() -> None:
+    fake = FakePlatinum()
+    backend = backend_on(fake)
+    assert backend.execute("echo hi").output == "hi\n"
+    [spool] = spools(fake)
+    assert not os.path.exists(spool)  # the relay removed its own spool
+    assert not fake.calls("GET", "/files") and not fake.calls("POST", "/exec")
+
+
+def test_the_relay_keeps_exit_codes_signals_and_background_children(tmp_path: Path) -> None:
+    import time
+
+    fake = FakePlatinum()
+    backend = backend_on(fake, workdir=str(tmp_path))
+    assert backend.execute("exit 7").exit_code == 7
+    assert backend.execute("kill -9 $$").exit_code == 137  # 128 + SIGKILL, as the guest reports it
+    assert backend.execute("pwd; [[ -n bash ]] && echo bash").output == f"{tmp_path}\nbash\n"
+    # A background child holding the output open does not hold the command.
+    started = time.monotonic()
+    r = backend.execute("sleep 4 & echo started")
+    assert r.output == "started\n" and r.exit_code == 0
+    assert time.monotonic() - started < 2
+
+
+def test_a_timed_out_process_has_its_spool_removed(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(pda, "_EXEC_MAX_S", 0)  # a 1 s timeout takes the managed path
+    fake = FakePlatinum()
+    backend = backend_on(fake)
+    r = backend.execute("echo early; sleep 5; echo late", timeout=1)
+    assert r.exit_code == 124 and "early" in r.output and "late" not in r.output
+    [spool] = spools(fake)
+    assert not os.path.exists(spool)  # the guest killed the relay before it could clean up
+    assert fake.calls("POST", "/exec")[-1][3]["cmd"] == ["rm", "-rf", "--", spool]
 
 
 def test_refusals_become_error_responses_and_oversized_output_is_not_rerun() -> None:

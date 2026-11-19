@@ -29,13 +29,16 @@ own API through :class:`platinum.Platinum`:
   kills the command's process group. A timed-out command returns exit code 124
   with the output it printed before the deadline.
 - The output is stdout followed by stderr. The output of commands you or the
-  agent run is cut at ``max_output_bytes`` (100,000 by default) and flagged
+  agent run is cut at ``max_output_bytes`` (1 MiB by default) and flagged
   ``truncated``. The file operations ``BaseSandbox`` builds on ``execute``
   bound their own output, so they are not cut, and they always take the
-  one-request path. On the managed-process path the guest buffers the last
-  256 KiB of each stream, so a command that prints faster than the stream
-  reads can lose the start of its output; the output then begins with a line
-  saying how many bytes were lost.
+  one-request path. On the managed-process path the guest keeps only the last
+  256 KiB of each output stream for the reader, so a command that prints
+  faster than the stream reads would lose the start of its output. The command
+  therefore runs under a small ``python3`` relay that also spools the first
+  ``max_output_bytes`` of each stream to ``/tmp``, and output the stream missed
+  is read back from there. On a template without ``python3`` the output then
+  begins with a line saying how many bytes were lost.
 - ``upload_files``/``download_files`` use the filesystem API
   (``PUT``/``GET /v1/sandboxes/:id/files``). Uploads create parent
   directories. Files past one request's limit move in parts (uploads, sized
@@ -57,7 +60,7 @@ import logging
 import time
 import uuid
 from collections.abc import Generator
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any, Callable, Optional, TypeVar, cast
 
 try:
@@ -100,8 +103,10 @@ T = TypeVar("T")
 
 #: Seconds a command may run when ``execute`` is called without a timeout.
 DEFAULT_TIMEOUT = 30 * 60
-#: Bytes of output ``execute`` returns before it cuts the rest.
-DEFAULT_MAX_OUTPUT_BYTES = 100_000
+#: Bytes of output ``execute`` returns before it cuts the rest. Deep Agents'
+#: middleware moves a large tool result to a file the agent can page through,
+#: so this only bounds memory and transfer.
+DEFAULT_MAX_OUTPUT_BYTES = 1024 * 1024
 #: Exit code of a command that hit its deadline (as ``timeout(1)`` reports it).
 TIMEOUT_EXIT_CODE = 124
 
@@ -136,6 +141,95 @@ _RUN_SCRIPT = (
 )
 _JOIN_PARTS_SCRIPT = 'mkdir -p -- "$(dirname -- "$1")" && cat "$2"/part-* > "$1"'
 
+# The managed-process path. The guest keeps the last 256 KiB of each output
+# stream of a managed process, so output printed faster than the stream reads
+# it is lost; a 500 KiB burst before the stream attaches loses half. The
+# command therefore runs under _RELAY_SCRIPT, which passes its output through
+# unchanged and also spools the first `cap` bytes of each stream to a file, so
+# what the stream missed can be read back. Without python3 the command runs as
+# before, unspooled. $1 is the relay, $2 _RUN_SCRIPT; then the spool directory,
+# the cap, the spool-keeping threshold, the working directory and the command.
+_MANAGED_SCRIPT = (
+    'relay=$1 run=$2; shift 2; '
+    'if command -v python3 >/dev/null 2>&1; then exec python3 -I -S -c "$relay" "$run" "$@"; fi; '
+    'exec sh -c "$run" sh "$4" "$5"'
+)
+# A stream no longer than this cannot have lost bytes to the guest's 256 KiB
+# ring, so the relay removes its spool when both streams stayed under it.
+_SPOOL_KEEP_BYTES = 128 * 1024
+_SPOOL_ROOT = "/tmp"
+# Plain Python 3 for any python3 a template has, on os primitives only (it
+# starts in ~15 ms; `subprocess` alone costs ~25 ms more). Once the command
+# exits, the relay reads what is left in the pipes and stops at the first
+# 50 ms of quiet, or after a second if background children keep writing.
+_RELAY_SCRIPT = """\
+import os, select, signal, sys, time
+run, spool, cap, keep, workdir, command = sys.argv[1:7]
+cap, keep = int(cap), int(keep)
+files = {}
+try:
+    os.mkdir(spool, 0o700)
+    for n in (1, 2):
+        files[n] = os.open(spool + "/" + str(n), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+except OSError:
+    files = {}
+out_r, out_w = os.pipe()
+err_r, err_w = os.pipe()
+pid = os.fork()
+if pid == 0:
+    try:
+        # Python ignores SIGPIPE and SIGXFSZ, and exec would pass that on.
+        for name in ("SIGPIPE", "SIGXFSZ"):
+            if hasattr(signal, name):
+                signal.signal(getattr(signal, name), signal.SIG_DFL)
+        os.dup2(os.open(os.devnull, os.O_RDONLY), 0)
+        os.dup2(out_w, 1)
+        os.dup2(err_w, 2)
+        os.execvp("sh", ["sh", "-c", run, "sh", workdir, command])
+    finally:
+        os._exit(127)
+os.close(out_w)
+os.close(err_w)
+pipes = {out_r: 1, err_r: 2}
+seen = {1: 0, 2: 0}
+status = None
+stop_at = 0.0
+while pipes:
+    if status is None:
+        done, st = os.waitpid(pid, os.WNOHANG)
+        if done:
+            status, stop_at = st, time.monotonic() + 1.0
+    wait = 0.1 if status is None else min(0.05, stop_at - time.monotonic())
+    if wait <= 0:
+        break
+    ready = select.select(list(pipes), [], [], wait)[0]
+    if not ready and status is not None:
+        break
+    for fd in ready:
+        data = os.read(fd, 65536)
+        n = pipes[fd]
+        if not data:
+            del pipes[fd]
+            continue
+        view = memoryview(data)
+        while view:
+            view = view[os.write(n, view):]
+        if n in files and seen[n] < cap:
+            view = memoryview(data)[:cap - seen[n]]
+            while view:
+                view = view[os.write(files[n], view):]
+        seen[n] += len(data)
+if status is None:
+    status = os.waitpid(pid, 0)[1]
+for fd in files.values():
+    os.close(fd)
+if files and max(seen.values()) <= keep:
+    for n in (1, 2):
+        os.unlink(spool + "/" + str(n))
+    os.rmdir(spool)
+sys.exit(128 + os.WTERMSIG(status) if os.WIFSIGNALED(status) else os.WEXITSTATUS(status))
+"""
+
 # Set while one of BaseSandbox's own file operations is running, so execute()
 # can tell those bounded scripts from commands the agent asked for.
 _FILE_OPERATION: contextvars.ContextVar[bool] = contextvars.ContextVar(
@@ -165,11 +259,14 @@ class _Capture:
         self._streams = {"stdout": bytearray(), "stderr": bytearray()}
         self.overflow = False
         self.dropped = 0
+        #: Bytes each stream produced, counting the ones the guest dropped.
+        self.seen = {"stdout": 0, "stderr": 0}
 
     def add(self, event: ProcessEvent) -> None:
         self.dropped += event.dropped
         buf = self._streams[event.type]
         data = event.data if isinstance(event.data, bytes) else event.data.encode("utf-8")
+        self.seen[event.type] += event.dropped + len(data)
         room = self._limit - len(buf)
         if len(data) > room:
             self.overflow = True
@@ -472,13 +569,14 @@ class PlatinumSandbox(BaseSandbox):
             budget = _FILE_OP_TIMEOUT_S if file_operation else self._default_timeout
         if budget < 0:
             raise ValueError(f"timeout must be non-negative, got {budget}")
-        argv = ["sh", "-c", _RUN_SCRIPT, "sh", self._workdir or "", command]
+        workdir = self._workdir or ""
         limit = None if file_operation else self._max_output_bytes
         try:
             if 0 < budget <= _EXEC_MAX_S:
+                argv = ["sh", "-c", _RUN_SCRIPT, "sh", workdir, command]
                 run = self._call(lambda: self._exec(argv, budget))
             else:
-                run = self._call(lambda: self._run_process(argv, budget, limit))
+                run = self._call(lambda: self._run_process(workdir, command, budget, limit))
         except PlatinumError as e:
             logger.debug("Platinum sandbox %s: execute failed: %s", self._sandbox.id, e)
             return ExecuteResponse(output=f"Error executing command ({type(e).__name__}): {e}", exit_code=1)
@@ -522,36 +620,94 @@ class PlatinumSandbox(BaseSandbox):
             stderr = error  # the guest could not start the command at all (exit 127)
         return _Run(stdout=stdout, stderr=stderr, exit_code=exit_code)
 
-    def _run_process(self, argv: list[str], timeout_s: int, limit: Optional[int]) -> _Run:
+    def _run_process(self, workdir: str, command: str, timeout_s: int, limit: Optional[int]) -> _Run:
         """A managed process, its output streamed until it exits. ``timeout_s``
         is armed in the guest (0: none), with a client deadline behind it."""
-        process = self._sandbox.process.start(argv, timeout_ms=timeout_s * 1000 if timeout_s else None)
         # One byte past the limit, so _response sees the overflow and cuts with its marker.
-        capture = _Capture(limit + 1 if limit is not None else _MAX_CAPTURE_BYTES)
+        cap = limit + 1 if limit is not None else _MAX_CAPTURE_BYTES
+        spool = f"{_SPOOL_ROOT}/.deepagents-run-{uuid.uuid4().hex}"
+        argv = ["sh", "-c", _MANAGED_SCRIPT, "sh", _RELAY_SCRIPT, _RUN_SCRIPT,
+                spool, str(cap), str(_SPOOL_KEEP_BYTES), workdir, command]
+        process = self._sandbox.process.start(argv, timeout_ms=timeout_s * 1000 if timeout_s else None)
+        capture = _Capture(cap)
         deadline = time.monotonic() + timeout_s + _PROCESS_GRACE_S if timeout_s else None
         # The server closes a stream connection after max_seconds, which hands
         # control back here (a `reconnect` event) to check the client deadline.
         max_seconds = min(_STREAM_MAX_SECONDS, int(timeout_s + _PROCESS_GRACE_S)) if timeout_s else _STREAM_MAX_SECONDS
         stream = cast("Generator[ProcessEvent, None, None]", process.stream(encoding="base64", max_seconds=max_seconds))
+        run: Optional[_Run] = None
         try:
             for event in stream:
                 if event.type in ("stdout", "stderr"):
                     capture.add(event)
                 elif event.type == "exit":
-                    if event.timed_out:
-                        return capture.run(None, timed_out=True)
-                    return capture.run(event.exit_code)
+                    run = capture.run(None, timed_out=True) if event.timed_out else capture.run(event.exit_code)
+                    break
                 elif deadline is not None and time.monotonic() >= deadline:
                     self._kill_quietly(process.kill)
-                    return capture.run(None, timed_out=True)
+                    run = capture.run(None, timed_out=True)
+                    break
         except BaseException:
             # The caller gave up or the stream failed: do not leave the command running.
             self._kill_quietly(process.kill)
             raise
         finally:
             stream.close()
-        self._kill_quietly(process.kill)
-        raise PlatinumError(0, None, f"process {process.handle}: output stream ended without an exit", "stream_ended")
+        if run is None:
+            self._kill_quietly(process.kill)
+            self._remove_spool(spool)
+            raise PlatinumError(0, None, f"process {process.handle}: output stream ended without an exit", "stream_ended")
+        return self._settle_spool(run, capture, spool, cap)
+
+    def _settle_spool(self, run: _Run, capture: _Capture, spool: str, cap: int) -> _Run:
+        """Read back from the relay's spool what the stream missed, and remove
+        the spool. Never raises: the command already ran, and an error here
+        must not make ``_call`` run it again."""
+        # The relay removes its own spool when both streams stayed short, unless
+        # it was killed first (a timeout).
+        if not run.timed_out and max(capture.seen.values()) <= _SPOOL_KEEP_BYTES:
+            return run
+        try:
+            if capture.dropped:
+                spooled = self._read_spool(spool, cap)
+                if spooled is not None:
+                    stdout, stderr = spooled
+                    run = replace(
+                        run,
+                        stdout=stdout.decode("utf-8", errors="replace"),
+                        stderr=stderr.decode("utf-8", errors="replace"),
+                        truncated=max(capture.seen.values()) > cap,
+                        note="",
+                    )
+        finally:
+            self._remove_spool(spool)
+        return run
+
+    def _read_spool(self, spool: str, cap: int) -> Optional[tuple[bytes, bytes]]:
+        """The relay's spooled (stdout, stderr), or None when there is none
+        (a template without python3) or it cannot be read."""
+        sid = _resource_id_segment(self._sandbox.id, "sandbox id")
+        streams: list[bytes] = []
+        for n in (1, 2):
+            try:
+                response = self._sandbox._c.request(
+                    "GET",
+                    f"/v1/sandboxes/{sid}/files",
+                    query={"path": f"{spool}/{n}", "offset": 0, "limit": cap},
+                    raw_response=True,
+                    timeout=self._file_transfer_timeout,
+                )
+            except PlatinumError as e:
+                logger.debug("Platinum sandbox %s: reading the output spool %s failed: %s", self._sandbox.id, spool, e)
+                return None
+            streams.append(bytes(response.content))
+        return streams[0], streams[1]
+
+    def _remove_spool(self, spool: str) -> None:
+        try:
+            self._exec(["rm", "-rf", "--", spool], 30)
+        except PlatinumError as e:
+            logger.debug("Platinum sandbox %s: removing %s failed: %s", self._sandbox.id, spool, e)
 
     @staticmethod
     def _kill_quietly(kill: Callable[[], None]) -> None:

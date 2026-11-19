@@ -21,9 +21,11 @@
   `deepagents` extra. `PlatinumSandbox` subclasses `BaseSandbox`, so a deep agent's `execute`, `ls`, `read_file`,
   `write_file`, `edit_file`, `glob` and `grep` tools run in a Platinum sandbox: `execute` (one `POST /exec` up to
   80 s, a managed process beyond that or with `timeout=0`; exit code 124 on a timeout; output cut at
-  `max_output_bytes`) and `upload_files`/`download_files` on the filesystem API. `PlatinumSandbox.create()` makes a
-  sandbox that `close()` (or leaving a `with` block) deletes; `PlatinumSandbox(sandbox=...)` and `.connect(id)` wrap
-  one that stays. A stopped sandbox is started again on the next call. `import platinum` does not import it.
+  `max_output_bytes`, 1 MiB by default) and `upload_files`/`download_files` on the filesystem API.
+  `PlatinumSandbox.create()` makes a sandbox that `close()` (or leaving a `with` block) deletes;
+  `PlatinumSandbox(sandbox=...)` and `.connect(id)` wrap one that stays. A stopped sandbox is started again on the
+  next call. It passes LangChain's sandbox standard suite (`langchain-tests` 1.1.9) against Platinum Dev, apart from
+  seven tests that assert contracts `deepagents` 0.7 changed. `import platinum` does not import it.
 - `platinum.pydantic_ai`: a workspace for Pydantic AI (`pydantic-ai` 2.71 or later 2.x), installed with the `pydantic-ai` extra.
   `PlatinumSandbox` is a capability whose `get_workspace` supplies a `PlatinumSandboxBackend`, which implements
   `WorkspaceBackend` with `SupportsCommands`, `SupportsFilesystem` and `SupportsRealpath`, so the harness's `Coder`,

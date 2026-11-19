@@ -229,7 +229,7 @@ working directory (`workdir=` sets another). Without a timeout a command may run
 `timeout` seconds (default 30 minutes); a timeout up to 80 s is one exec request,
 a longer one or `timeout=0` runs as a managed process. A timed-out command
 returns exit code 124 with the output it printed. Output is stdout then stderr,
-cut at `max_output_bytes` (default 100,000). Deep Agents' own file operations
+cut at `max_output_bytes` (default 1 MiB). Deep Agents' own file operations
 always take the one-request path and are not cut. `upload_files`/`download_files`
 use the filesystem API and move large files in parts. A stopped sandbox is
 started again on the next call. `import platinum` does not import `deepagents`.

@@ -38,7 +38,7 @@ To use a sandbox you already have, wrap it with `PlatinumSandbox(sandbox=sbx)` o
 | Shell | `bash -c` in the working directory (`workdir=` sets another) |
 | Timeout | Default 30 minutes; a timed-out command returns exit code 124 with the output printed so far |
 | Long commands | A timeout up to 80 s is one request; longer ones run as a [managed process](../processes.md) |
-| Output | stdout, then stderr, cut at `max_output_bytes` (default 100,000) |
+| Output | stdout, then stderr, cut at `max_output_bytes` (default 1 MiB) |
 | Files | `upload_files` and `download_files` move large files in parts |
 | A stopped sandbox | Started again on the next call |
 
