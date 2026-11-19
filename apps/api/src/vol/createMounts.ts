@@ -26,7 +26,7 @@ import { lockReplicaFor } from './nodeReplicas';
 
 type Tx = any;
 
-const MOUNT_LOCK_TIMEOUT_MS = 2_000;
+export const MOUNT_LOCK_TIMEOUT_MS = 2_000;
 /** After one pass timed out the stuck volume is known: the probe only needs to see it is still locked. */
 const PROBE_LOCK_TIMEOUT_MS = 200;
 const VOLUME_LOCKED = 'volume_locked';
@@ -36,7 +36,7 @@ const pgCode = (e: unknown): string | undefined => {
   return undefined;
 };
 /** lock_not_available: a lock_timeout expired. A deadlock (40P01) is not this: it is retried whole. */
-const isLockTimeout = (e: unknown): boolean => pgCode(e) === '55P03';
+export const isLockTimeout = (e: unknown): boolean => pgCode(e) === '55P03';
 
 /** The refusal for a volume whose lock could not be taken in time; no database message in it (it names backend pids). */
 const volumeLocked = (): VolConflict =>
