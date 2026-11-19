@@ -6291,6 +6291,16 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
   });
 
 /**
+ * The failed-start marks §1.5 (reconciler.ts, reconcileLostHostSandboxes)
+ * writes when it gives up on a lost host but leaves the disk on it. One list:
+ * a new keep-the-disk branch that is not added here is a slower deletion.
+ */
+export const HOST_LOSS_KEPT_DISK_SQL = sql`(
+     error_message LIKE 'host hardware unreachable%'
+  OR error_message LIKE 'backup too stale to restore%'
+)`;
+
+/**
  * The host-loss rows a returning host still holds the disk of, back to stopped.
  *
  * The reconciler's host-loss failover (§1.5) marks a sandbox with no backup
@@ -6303,12 +6313,22 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
  * there, so the row goes back to stopped: the next start cold-boots the kept
  * rootfs (host-agent recoverMissingStopMeta turns a jail with no stop-meta into
  * a disk-only stop).
+ *
+ * BOTH host-loss marks, not one. §1.5 has two branches that leave the disk on
+ * the lost host: no backup ("host hardware unreachable ...") and a backup too
+ * old to trust ("backup too stale to restore ... disk left INTACT on that
+ * host"). Matching only the first stranded the second (prod us-east 2026-11-19:
+ * the hypervisor maintenance took the CP down 95 min, it came back and failed
+ * over every running box on a healthy host; the 5 with hourly backups sat in
+ * failed-start for 3 h with their disks intact until an operator walked them
+ * back by hand). The stale-backup row is the one that most needs this: its kept
+ * rootfs is newer than anything in S3.
  */
 async function returnHostLossRows(hostId: string, dirs: string[]): Promise<string[]> {
   const marked = await db.execute(sql`
     SELECT id FROM ${sandboxes}
      WHERE host_id = ${hostId} AND state = 'failed-start' AND deleted_at IS NULL
-       AND error_message LIKE 'host hardware unreachable%'
+       AND ${HOST_LOSS_KEPT_DISK_SQL}
   `) as any[];
   if (!marked.length) return [];
   const onDisk = new Set(dirs);
@@ -6321,7 +6341,7 @@ async function returnHostLossRows(hostId: string, dirs: string[]): Promise<strin
                              THEN NOW() ELSE stopped_at END
      WHERE id = ANY(${`{${back.join(',')}}`}::text[])
        AND host_id = ${hostId} AND state = 'failed-start' AND deleted_at IS NULL
-       AND error_message LIKE 'host hardware unreachable%'
+       AND ${HOST_LOSS_KEPT_DISK_SQL}
     RETURNING id
   `) as any[];
   for (const r of rows) {
