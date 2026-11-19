@@ -1,90 +1,58 @@
 """MCP browser tools: an agent drives a Platinum browser through the MCP server, never seeing a CDP URL.
 
-One check runs this checkout's MCP server (packages/mcp/index.ts under bun, stdio) against the target
-with every tool group granted, and walks what an agent does: create a browser, open a page, read it,
-click, take a screenshot, evaluate, pause it, wake it by reading the page again (connecting wakes a
-paused browser), and delete it. Every tool result is searched for a CDP URL or token. Browsers are off
-by default: where the target gives an operator credential, browsers_on() switches them on for the
-check (so it is serial), and puts them back after.
-
-Needs bun on the runner. The first run installs packages/sdk-ts (and builds it) and packages/mcp from
-their lockfiles if their node_modules are missing.
+One check speaks JSON-RPC to the target's own MCP endpoint (POST /mcp, the control plane serving
+packages/mcp with its default tool groups read, exec and write), so the runner needs nothing but
+Python and the target runs the code under test. It walks what an agent does: open a page, read it,
+click, take a screenshot, evaluate, pause it, and wake it by reading its tabs (connecting wakes a
+paused browser). browser_create and browser_delete are manage tools, which the endpoint does not
+grant: tools/list must lack them, and the browser is made and deleted over the REST API. Every tool
+result is searched for a CDP URL or token. Browsers are off by default: where the target gives an
+operator credential, browsers_on() switches them on for the check (so it is serial), and puts them
+back after.
 """
 import json
 import os
 import re
-import shutil
-import subprocess
-import time
 
 from checks_browsers import browsers_on
-from core import Fail, Skip, check, clock
+from core import Fail, check, clock
 
-HERE = os.path.dirname(os.path.abspath(__file__))
-REPO = os.path.normpath(os.path.join(HERE, "..", ".."))
-MCP = os.path.join(REPO, "packages", "mcp")
-SDK = os.path.join(REPO, "packages", "sdk-ts")
-BROWSER_TOOLS = {
-    "browser_create", "browser_list", "browser_get", "browser_pause", "browser_resume", "browser_delete",
+# Registered by the endpoint (groups read, exec, write).
+TOOLS = {
+    "browser_list", "browser_get", "browser_pause", "browser_resume",
     "browser_navigate", "browser_read_page", "browser_screenshot", "browser_click", "browser_type",
     "browser_press_key", "browser_evaluate", "browser_wait_for", "browser_tab_list", "browser_tab_new",
     "browser_tab_switch", "browser_tab_close",
 }
+MANAGE = {"browser_create", "browser_delete"}
 LEAK = re.compile(r"wss?://|[?&]t=[A-Za-z0-9]")
 PAGE = ("data:text/html,<title>giga mcp</title><h1>hello from giga</h1>"
         "<button id=b onclick=\"document.getElementById('o').textContent='clicked'\">go</button><div id=o>idle</div>")
-
-
-def _prepare():
-    if not shutil.which("bun"):
-        raise Skip("needs bun on the runner")
-    steps = []
-    if not os.path.exists(os.path.join(SDK, "dist", "index.js")):
-        steps += [(SDK, ["bun", "install", "--frozen-lockfile"]), (SDK, ["bun", "run", "build"])]
-    if not os.path.isdir(os.path.join(MCP, "node_modules", "@modelcontextprotocol")):
-        steps += [(MCP, ["bun", "install", "--frozen-lockfile"])]
-    for cwd, cmd in steps:
-        r = subprocess.run(cmd, cwd=cwd, capture_output=True, text=True, timeout=600)
-        if r.returncode:
-            raise Fail(f"{' '.join(cmd)} in {os.path.relpath(cwd, REPO)} failed: {(r.stderr or r.stdout)[-300:]}")
+ACCEPT = {"Accept": "application/json, text/event-stream"}
 
 
 class _Mcp:
-    """JSON-RPC over the MCP server's stdio."""
+    """JSON-RPC over the target's stateless MCP endpoint: one POST per message."""
 
     def __init__(self, ctx):
-        env = {k: v for k, v in os.environ.items() if not k.startswith(("PT_", "PLATINUM_"))}
-        env.update({"PT_API_URL": ctx.t.api, "PT_TOKEN": ctx.t.key, "PT_MCP_PERMISSIONS": "read,exec,write,manage"})
-        self.p = subprocess.Popen(["bun", os.path.join(MCP, "index.ts")], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                                  stderr=subprocess.PIPE, text=True, env=env, cwd=MCP)
-        self.n = 0
+        self.ctx, self.n = ctx, 0
 
     def rpc(self, method, params, timeout=300):
         self.n += 1
-        self.p.stdin.write(json.dumps({"jsonrpc": "2.0", "id": self.n, "method": method, "params": params}) + "\n")
-        self.p.stdin.flush()
-        end = time.time() + timeout
-        while time.time() < end:
-            line = self.p.stdout.readline()
-            if not line:
-                break
-            try:
-                msg = json.loads(line)
-            except ValueError:
-                continue
-            if msg.get("id") == self.n:
-                return msg
-        raise Fail(f"no reply to {method} from the MCP server: {self.p.stderr.read()[-300:] if self.p.poll() is not None else ''}")
+        msg = {"jsonrpc": "2.0", "id": self.n, "method": method, "params": params}
+        # No 503 retry: a tools/call is not idempotent in general.
+        code, b, _ = self.ctx.req("POST", "/mcp", msg, timeout=timeout, retry_503=False, headers=ACCEPT)
+        if code != 200 or not isinstance(b, dict) or b.get("id") != self.n:
+            raise Fail(f"POST /mcp {method} -> {code}: {str(b)[:300]}")
+        if "error" in b:
+            raise Fail(f"POST /mcp {method} -> JSON-RPC error {str(b['error'])[:300]}")
+        return b.get("result") or {}
 
     def call(self, name, args, timeout=300):
-        res = self.rpc("tools/call", {"name": name, "arguments": args}, timeout=timeout).get("result") or {}
-        blob = json.dumps(res)
-        if LEAK.search(blob):
+        res = self.rpc("tools/call", {"name": name, "arguments": args}, timeout=timeout)
+        if LEAK.search(json.dumps(res)):
             raise Fail(f"{name}: a CDP URL or token reached the tool result")
         return res
-
-    def close(self):
-        self.p.kill()
 
 
 def _text(res):
@@ -99,35 +67,33 @@ def _ok(name, res):
 
 @check("mcp.browser_tools", "browsers", kind="correctness", cost="heavy", serial=True)
 def mcp_browser_tools(ctx):
-    """An agent drives a browser end to end through the MCP server's browser tools."""
-    _prepare()
+    """An agent drives a browser end to end through the target's MCP endpoint's browser tools."""
     with browsers_on(ctx):
         _drive(ctx)
 
 
 def _drive(ctx):
     m = _Mcp(ctx)
-    bid = None
+    m.rpc("initialize", {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "giga", "version": "1"}})
+    names = {t.get("name") for t in m.rpc("tools/list", {}).get("tools", [])}
+    if TOOLS - names:
+        raise Fail(f"tools/list lacks {sorted(TOOLS - names)}")
+    if MANAGE & names:
+        raise Fail(f"tools/list offers manage tools {sorted(MANAGE & names)} without the manage group")
+    ctx.metric("mcp_browser_tools", len(TOOLS & names))
+    listed = _ok("browser_list", m.call("browser_list", {}))
+    if not isinstance(listed.get("browsers"), list):
+        raise Fail(f"browser_list -> {str(listed)[:200]}")
+
+    ctx.reserve()
+    code, made, _ = ctx.req("POST", "/v1/browsers", {"name": f"giga-mcp-{os.urandom(3).hex()}"}, timeout=240,
+                            retry_503=False, headers={"Idempotency-Key": f"giga-{ctx.run_id}-{os.urandom(4).hex()}"})
+    if code != 201 or not isinstance(made, dict) or not str(made.get("id", "")).startswith("brw_"):
+        raise Fail(f"POST /v1/browsers -> {code}: {str(made)[:200]}")
+    bid = made["id"]
+    if made.get("sandbox_id"):
+        ctx.adopt(made["sandbox_id"])  # the safety net if this check dies before its own delete
     try:
-        m.rpc("initialize", {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "giga", "version": "1"}})
-        m.p.stdin.write(json.dumps({"jsonrpc": "2.0", "method": "notifications/initialized"}) + "\n")
-        m.p.stdin.flush()
-        names = {t.get("name") for t in m.rpc("tools/list", {}).get("result", {}).get("tools", [])}
-        missing = BROWSER_TOOLS - names
-        if missing:
-            raise Fail(f"tools/list lacks {sorted(missing)}")
-        listed = _ok("browser_list", m.call("browser_list", {}))
-        if not isinstance(listed.get("browsers"), list):
-            raise Fail(f"browser_list -> {str(listed)[:200]}")
-
-        ctx.reserve()
-        t0 = clock()
-        bid = _ok("browser_create", m.call("browser_create", {"name": f"giga-mcp-{os.urandom(3).hex()}"})).get("id")
-        ctx.time("mcp_browser_create", (clock() - t0) * 1000)
-        code, row, _ = ctx.req("GET", f"/v1/browsers/{bid}")
-        if code == 200 and isinstance(row, dict) and row.get("sandbox_id"):
-            ctx.adopt(row["sandbox_id"])
-
         t0 = clock()
         nav = _ok("browser_navigate", m.call("browser_navigate", {"browser_id": bid, "url": PAGE}))
         ctx.time("mcp_first_navigate", (clock() - t0) * 1000)
@@ -161,11 +127,7 @@ def _drive(ctx):
         if code != 200 or row.get("status") != "running":
             raise Fail(f"after a page tool on a paused browser, GET -> {code} {str(row)[:160]}")
     finally:
-        if bid:
-            res = m.call("browser_delete", {"browser_id": bid})
-            if not (res.get("structuredContent") or {}).get("deleted"):
-                ctx.req("DELETE", f"/v1/browsers/{bid}", timeout=120)
-        m.close()
+        ctx.req("DELETE", f"/v1/browsers/{bid}", timeout=120)
     code, row, _ = ctx.req("GET", f"/v1/browsers/{bid}")
     if code != 200 or row.get("status") != "deleted":
-        raise Fail(f"after browser_delete, GET -> {code} {str(row)[:160]}")
+        raise Fail(f"after DELETE, GET -> {code} {str(row)[:160]}")
