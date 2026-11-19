@@ -132,26 +132,31 @@ const emptySha = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b8
 // while others on fresh connections answer at once. A chunk request (PUT,
 // GET, HEAD) with no answer after s3Hedge gets one more attempt alongside
 // it, and the first answer wins (PUT is create-only, so both landing is
-// harmless). The slow attempt is never cut, so a healthy request on a
+// harmless). Reads (GET, HEAD) hedge sooner, after s3HedgeRead: a 1 MiB
+// GET answers in well under a second, and a reader streaming a file waits
+// on each one (a held GET cost a cold 512 MiB read 10-30 s). The slow attempt is never cut, so a healthy request on a
 // congested uplink just finishes; at most s3HedgeMax hedges run at once,
 // so real congestion is not doubled into a storm.
-var s3Hedge atomic.Int64 // ns
+var s3Hedge, s3HedgeRead atomic.Int64 // ns
 
 const s3HedgeMax = 16
 
 var s3HedgeSlots = make(chan struct{}, s3HedgeMax)
 
-func init() { s3Hedge.Store(int64(10 * time.Second)) }
+func init() {
+	s3Hedge.Store(int64(10 * time.Second))
+	s3HedgeRead.Store(int64(time.Second))
+}
 
 type s3Res struct {
 	b   []byte
 	err error
 }
 
-// hedged runs fn, and fn again after s3Hedge without an answer (if a hedge
+// hedged runs fn, and fn again after the delay in after without an answer (if a hedge
 // slot is free); it returns the first success, else the last error. The
 // loser's context is cancelled once a winner is known.
-func hedged(fn func(ctx context.Context) ([]byte, error)) ([]byte, error) {
+func hedged(after *atomic.Int64, fn func(ctx context.Context) ([]byte, error)) ([]byte, error) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	out := make(chan s3Res, 2)
@@ -161,7 +166,7 @@ func hedged(fn func(ctx context.Context) ([]byte, error)) ([]byte, error) {
 	}
 	go run()
 	n := 1
-	t := time.NewTimer(time.Duration(s3Hedge.Load()))
+	t := time.NewTimer(time.Duration(after.Load()))
 	defer t.Stop()
 	var last error
 	for n > 0 {
@@ -234,7 +239,7 @@ func drainErr(resp *http.Response) error {
 // sha256 of the raw bytes): those differ for every encoded chunk and S3
 // answers 400 XAmzContentSHA256Mismatch.
 func (s *S3) PutChunk(sha string, data []byte) error {
-	_, err := hedged(func(ctx context.Context) ([]byte, error) {
+	_, err := hedged(&s3Hedge, func(ctx context.Context) ([]byte, error) {
 		resp, err := s.doCtx(ctx, http.MethodPut, s.chunkKey(sha), data, "", map[string]string{"If-None-Match": "*"})
 		if err != nil {
 			return nil, err
@@ -250,7 +255,7 @@ func (s *S3) PutChunk(sha string, data []byte) error {
 }
 
 func (s *S3) GetChunk(sha string) ([]byte, error) {
-	return hedged(func(ctx context.Context) ([]byte, error) {
+	return hedged(&s3HedgeRead, func(ctx context.Context) ([]byte, error) {
 		resp, err := s.doCtx(ctx, http.MethodGet, s.chunkKey(sha), nil, "", nil)
 		if err != nil {
 			return nil, err
@@ -268,7 +273,7 @@ func (s *S3) GetChunk(sha string) ([]byte, error) {
 }
 
 func (s *S3) HasChunk(sha string) (bool, error) {
-	b, err := hedged(func(ctx context.Context) ([]byte, error) {
+	b, err := hedged(&s3HedgeRead, func(ctx context.Context) ([]byte, error) {
 		resp, err := s.doCtx(ctx, http.MethodHead, s.chunkKey(sha), nil, "", nil)
 		if err != nil {
 			return nil, err
