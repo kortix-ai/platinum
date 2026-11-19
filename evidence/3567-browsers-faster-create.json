@@ -29,6 +29,14 @@
       "kind": "giga",
       "command": "python3 verify/giga/giga.py run --target scratch --check browsers.lifecycle",
       "result": "pass",
+      "fails_without_change": false,
+      "without_change": "Not a regression test for the readiness change: it walks create, CDP, pause, resume, rotate and delete. Where browsers are off and the target gives an operator credential (the load lane), it now switches them on for the check the way browsers.survive does, so the lane exercises a real create and resume; without a credential it asserts the off contract."
+    },
+    {
+      "id": "verify/giga/test_browsers_on.py::BrowsersOn::test_lifecycle_off_without_operator_credential_asserts_off_contract",
+      "kind": "unit",
+      "command": "python3 -m unittest discover -s verify/giga -p 'test_browsers_on.py'",
+      "result": "pass",
       "fails_without_change": false
     }
   ],
@@ -43,8 +51,8 @@
   ],
   "not_measured": [
     {
-      "what": "the create path of browsers.lifecycle on the load lane",
-      "why": "The lane keeps flags.browsers_enabled off, so there the check asserts the off contract only. Its create, CDP and resume branch runs where the flag is on; it has not been run with this change on such a target."
+      "what": "browsers.lifecycle create, CDP and resume path on the load lane",
+      "why": "The check now switches browsers on with the lane's operator credential and runs a real create and resume, but that lane run has not happened yet. Locally it ran only on a scratch control plane with no hosts or credential (off contract)."
     },
     {
       "what": "resume latency",

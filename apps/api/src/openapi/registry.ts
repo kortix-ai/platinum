@@ -45,8 +45,9 @@ export const COMPONENTS: Record<string, JSON> = {
       id: { type: 'string', description: 'brw_<ulid>' },
       name: { type: ['string', 'null'] },
       status: {
-        type: 'string', enum: ['starting', 'running', 'pausing', 'paused', 'resuming', 'failed', 'deleted'],
-        description: 'Derived from the browser sandbox. `deleted` also when the sandbox was deleted through the sandbox API.',
+        type: 'string', enum: ['starting', 'running', 'unresponsive', 'pausing', 'paused', 'resuming', 'failed', 'deleted'],
+        description: 'Derived from the browser sandbox. `deleted` also when the sandbox was deleted through the sandbox API. '
+          + '`unresponsive`: the sandbox runs but Chromium does not answer; the browser server restarts by itself. Only a get checks Chromium; a list shows `running`.',
       },
       sandbox_id: { type: ['string', 'null'] },
       region: { type: ['string', 'null'] },

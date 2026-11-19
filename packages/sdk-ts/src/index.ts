@@ -889,7 +889,7 @@ export type WatchEvent =
   | { event: 'change'; data: { ts: number; type: 'file' | 'dir' | 'link' | 'other'; path: string } };
 
 /** Lifecycle state of a {@link Browser}. */
-export type BrowserStatus = 'starting' | 'running' | 'pausing' | 'paused' | 'resuming' | 'failed' | 'deleted';
+export type BrowserStatus = 'starting' | 'running' | 'unresponsive' | 'pausing' | 'paused' | 'resuming' | 'failed' | 'deleted';
 
 /** A browser: one headless Chromium with its own persistent profile, inside
  *  its own sandbox. Wire shape (snake_case). */
@@ -901,7 +901,7 @@ export interface Browser {
   region: string | null;
   /** 0 = never auto-pause. */
   idle_timeout_minutes: number;
-  /** Set when `status` is `failed`. */
+  /** Set when `status` is `failed` or `unresponsive`. */
   last_error: string | null;
   created_at: string;
   updated_at: string;

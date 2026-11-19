@@ -30,10 +30,14 @@ const bad = (c: any, e: z.ZodError) =>
   c.json({ error: e.issues.map((i) => `${i.path.join('.') || 'body'}: ${i.message}`).join('; '), code: 'bad_request' }, 400);
 
 // BrowserError is the module's answer; anything else is a real fault for apiOnError.
+function refusal(c: any, e: BrowserError) {
+  if (e.retryAfterS) c.header('Retry-After', String(spreadRetryAfterSeconds(e.retryAfterS)));
+  return c.json({ error: e.message, code: e.code }, e.status as any);
+}
 async function answer(c: any, fn: () => Promise<unknown>, okStatus = 200) {
   try { return c.json(await fn(), okStatus); }
   catch (e) {
-    if (e instanceof BrowserError) return c.json({ error: e.message, code: e.code }, e.status);
+    if (e instanceof BrowserError) return refusal(c, e);
     throw e;
   }
 }
@@ -70,10 +74,7 @@ export const browsersRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       return c.json(out.body, out.status);
     } catch (e) {
       await audit(c, 'browser.create', on(null, false));
-      if (e instanceof BrowserError) {
-        if (e.retryAfterS) c.header('Retry-After', String(spreadRetryAfterSeconds(e.retryAfterS)));
-        return c.json({ error: e.message, code: e.code }, e.status as any);
-      }
+      if (e instanceof BrowserError) return refusal(c, e);
       throw e;
     }
   })

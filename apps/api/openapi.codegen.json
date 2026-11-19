@@ -35,13 +35,14 @@
             "enum": [
               "starting",
               "running",
+              "unresponsive",
               "pausing",
               "paused",
               "resuming",
               "failed",
               "deleted"
             ],
-            "description": "Derived from the browser sandbox. `deleted` also when the sandbox was deleted through the sandbox API."
+            "description": "Derived from the browser sandbox. `deleted` also when the sandbox was deleted through the sandbox API. `unresponsive`: the sandbox runs but Chromium does not answer; the browser server restarts by itself. Only a get checks Chromium; a list shows `running`."
           },
           "sandbox_id": {
             "type": [

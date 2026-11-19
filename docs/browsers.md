@@ -48,6 +48,12 @@ curl -X POST "$PT_API_URL/v1/browsers" -H "Authorization: Bearer $PT_TOKEN" \
 
 A browser has a fixed size: 2 vCPU, 2048 MB of memory, and 10 GB of disk.
 
+### When the browser runs out of memory
+
+A browser short of memory stops its largest process to stay usable. That can be Chromium or the browser server. The browser server restarts by itself within a few seconds and starts a new Chromium. The open tabs are lost. The profile on disk stays.
+
+While Chromium is down, `get` shows the status `unresponsive` with a `last_error`. `cdp-url` fails with `503 browser_not_ready` and a `Retry-After` header. Reconnect when the status is `running` again.
+
 ## Connect with Playwright
 
 Pass the CDP URL to `connectOverCDP`. Playwright and Platinum do not need any other setup.
@@ -97,7 +103,9 @@ curl "$PT_API_URL/v1/browsers?limit=20" -H "Authorization: Bearer $PT_TOKEN"
 curl "$PT_API_URL/v1/browsers/$BROWSER_ID" -H "Authorization: Bearer $PT_TOKEN"
 ```
 
-A browser has one of these statuses: `starting`, `running`, `pausing`, `paused`, `resuming`, `failed`, or `deleted`. A `failed` browser carries `last_error`.
+A browser has one of these statuses: `starting`, `running`, `unresponsive`, `pausing`, `paused`, `resuming`, `failed`, or `deleted`. A `failed` or `unresponsive` browser carries `last_error`.
+
+`get` asks Chromium whether it answers. `list` does not ask, so a browser that `get` shows as `unresponsive` is `running` in `list`.
 
 ## Pause and resume
 
@@ -223,6 +231,7 @@ Errors use the standard `{ error, code }` shape.
 | `not_found` | 404 | No such browser, a browser in another organization, or browsers are off. |
 | `browser_not_running` | 409 | The call needs a `running` browser (for example `rotate`). |
 | `browser_not_paused` | 409 | The call needs a `paused` browser. |
+| `browser_not_ready` | 503 | Chromium does not answer. The browser server restarts by itself; retry after `Retry-After` seconds. |
 | `browser_init_failed` | 502 | Chromium did not become ready. Platinum cleaned up the browser. |
 | `browser_template_unavailable` | 503 | The browser image is not ready yet. While it builds the response carries `Retry-After`; retry then. |
 
