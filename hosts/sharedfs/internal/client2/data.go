@@ -51,18 +51,21 @@ type fileData struct {
 	fullNext   bool // the next publish sends the whole list (rebasePatch)
 	present    []bool
 	dirty      map[int]bool
-	sizeDirty  bool
-	mtime      int64
-	lastEnd    int64
-	inflight   map[int]*chunkFetch // base chunk fetches out (readahead.go)
-	streams    [raStreams]raStream
-	raTick     uint64
-	spec       map[int]uint8 // chunks landed by speculation, not read yet (kind)
-	writers    int
-	opens      int
-	gone       bool // unlinked (last link) locally: publishes are no-ops
-	lost       bool // acknowledged ops on it were lost (loss.go): EIO until closed
-	path       string
+	// holes: dirty chunks this mount never wrote, only zero-filled because
+	// a write landed past its EOF. Another mount's chunks there win a rebase.
+	holes     map[int]bool
+	sizeDirty bool
+	mtime     int64
+	lastEnd   int64
+	inflight  map[int]*chunkFetch // base chunk fetches out (readahead.go)
+	streams   [raStreams]raStream
+	raTick    uint64
+	spec      map[int]uint8 // chunks landed by speculation, not read yet (kind)
+	writers   int
+	opens     int
+	gone      bool // unlinked (last link) locally: publishes are no-ops
+	lost      bool // acknowledged ops on it were lost (loss.go): EIO until closed
+	path      string
 	// O_APPEND-only dirty data: published conditionally (BaseVer) and rebased
 	// onto the newer version on ESTALE, so concurrent appenders never lose lines.
 	appendOnly bool
@@ -686,11 +689,18 @@ func (fd *fileData) writeLocked(data []byte, off int64) (int, error) {
 	}
 	if off > fd.size {
 		for i := int(fd.size / cs); i < i0; i++ {
+			if !fd.dirty[i] && int64(i)*cs >= fd.size {
+				if fd.holes == nil {
+					fd.holes = map[int]bool{}
+				}
+				fd.holes[i] = true
+			}
 			fd.dirty[i] = true
 		}
 	}
 	for i := i0; i <= i1; i++ {
 		fd.dirty[i] = true
+		delete(fd.holes, i)
 	}
 	if end > fd.size {
 		fd.size = end
@@ -731,6 +741,7 @@ func (fd *fileData) truncate(n int64) error {
 		for i := range fd.dirty {
 			if int64(i)*cs >= n {
 				delete(fd.dirty, i)
+				delete(fd.holes, i)
 			}
 		}
 		if n%cs != 0 {
@@ -1089,12 +1100,22 @@ func (fd *fileData) rebasePatch(in *wire2.Inode) error {
 		}
 		in = r.Inode
 	}
-	if in.NChunks == 0 || fd.baseInline || !fd.shasKnown {
+	emptyBase := fd.baseInline && fd.last != nil && fd.last.Size == 0
+	if in.NChunks == 0 || (fd.baseInline && !emptyBase) || !fd.shasKnown {
 		// the file became inline: publish our whole list over it (as
 		// before patches: last publish wins)
 		fd.c.logf("publish ino=%d: base became inline; full publish", fd.ino)
 		fd.fullNext = true
 		return nil
+	}
+	// chunks we only zero-filled (a write past our EOF) are the other
+	// writer's where its version has them
+	for i := range fd.holes {
+		if i < in.NChunks {
+			delete(fd.dirty, i)
+			delete(fd.holes, i)
+			delete(fd.pre, i)
+		}
 	}
 	if !fd.sizeDirty {
 		// keep the other writer's size, but not below our own writes
@@ -1112,7 +1133,7 @@ func (fd *fileData) rebasePatch(in *wire2.Inode) error {
 		}
 	}
 	fd.oldShas, fd.oldLeaves = fd.shas, fd.leaves
-	fd.nbase, fd.ver = in.NChunks, in.Ver
+	fd.nbase, fd.ver, fd.baseInline = in.NChunks, in.Ver, false
 	fd.shas, fd.leaves, fd.shasKnown = nil, nil, false
 	cp := *in
 	fd.last = &cp
@@ -1149,7 +1170,7 @@ func (fd *fileData) rebaseAppendTo(in *wire2.Inode) error {
 		}
 		in = r.Inode
 	}
-	fd.dirty = map[int]bool{}
+	fd.dirty, fd.holes = map[int]bool{}, nil
 	fd.sizeDirty = false
 	if err := fd.adopt(in); err != nil {
 		return err
@@ -1192,6 +1213,7 @@ func (fd *fileData) publishOnce() syscall.Errno {
 	var shas []string
 	var newLeaves []clist.Hash
 	var upload chan error
+	var mergeFull bool
 	if fd.size <= wire2.InlineMax {
 		var need []int
 		for i := 0; i < n; i++ {
@@ -1274,6 +1296,14 @@ func (fd *fileData) publishOnce() syscall.Errno {
 			fd.last != nil && fd.last.Ver == fd.ver && fd.last.NChunks == fd.nbase {
 			newLeaves = fd.patchReq(&req, shas)
 		}
+		// A whole list that is not a patch (a new file, or a base too
+		// short to patch) from writes that did not truncate (pwrite into
+		// a file several mounts fill): only on the version it was built
+		// on. On ESTALE publishLocked rebases our chunks onto the other
+		// writer's version (rebasePatch) and sends a patch, so neither
+		// writer's chunks are lost. A truncating rewrite (O_TRUNC, a
+		// setattr size) still replaces the file: last publish wins.
+		mergeFull = req.BaseRoot == "" && !fd.appendOnly && !fd.fullNext && !fd.sizeDirty && fd.have && fd.ver > 0
 	}
 	var r *wire2.Resp
 	var errno syscall.Errno
@@ -1307,6 +1337,9 @@ func (fd *fileData) publishOnce() syscall.Errno {
 		if fd.appendOnly {
 			req.ID = c.k.nextID.Add(1)
 		}
+		if mergeFull {
+			req.BaseVer = fd.ver
+		}
 		r, errno = c.call(req)
 		done()
 		if (errno == syscall.EIO || errno == syscall.ETIMEDOUT) && r == nil && fd.appendOnly {
@@ -1316,7 +1349,7 @@ func (fd *fileData) publishOnce() syscall.Errno {
 			return errno
 		}
 	}
-	if errno == syscall.ESTALE && req.BaseRoot != "" {
+	if errno == syscall.ESTALE && (req.BaseRoot != "" || (mergeFull && req.BaseVer != 0)) {
 		// another writer's version since our base: nothing was done;
 		// publishLocked rebases our changed chunks onto it and resends
 		fd.staleIn, fd.patchStale = nil, true
@@ -1367,7 +1400,7 @@ func (fd *fileData) publishOnce() syscall.Errno {
 		np[i] = req.Data != nil || fd.dirty[i] || (i < len(fd.present) && fd.present[i])
 	}
 	fd.present = np
-	fd.dirty = map[int]bool{}
+	fd.dirty, fd.holes = map[int]bool{}, nil
 	fd.sizeDirty = false
 	fd.appendOnly, fd.appendBuf = false, nil
 	fd.mtime = 0
