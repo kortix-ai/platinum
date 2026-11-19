@@ -14,6 +14,7 @@ import { enqueueHostCommand, MERGE_VISIBILITY_MAX_S, VOL_CARRY_REPORT_OPS } from
 import { wakeHost } from '../commandWake';
 import { beginIntent, beginIntentGuarded, commitById, completeMerge, dirtySeqOf, finishIntent, mergeJobState, onMergeCommandFailed, refOf, submitCommit, VolConflict, writeCommitJson } from './commits';
 import { COMMIT_ID_RE } from './paths';
+import { isImageSize } from './format';
 import { capsEvidenceTemplate, endGhostUnflushed, ensureSubimage, HOST_LOST_ERROR, markUnflushedOnDelete, onSandboxState, recordGuestCaps, recordSandboxGuestCaps, recordSubimage, reportMount, retryFolderDerivation, syncSubimage, volAckPolicy } from './mounts';
 
 const TEMPLATE_LACKS_VOL = 'template_lacks_volume_support';
@@ -87,11 +88,18 @@ const IntentBody = z.object({
 });
 /** The largest command result a submit may carry (a fast commit's is ~200 bytes). */
 const COMMAND_RESULT_MAX = 16 * 1024;
+/**
+ * A commit's image size. Past 8 PiB (a 10 PiB size class) it is no safe
+ * integer, which zod's int() refuses; a whole number of blocks is still exact
+ * (format.ts isImageSize), so that is taken too.
+ */
+const CommitSizeBytes = z.number().refine((n) => (Number.isSafeInteger(n) && n >= 0) || isImageSize(n),
+  { message: 'sizeBytes must be a whole number of bytes, past 8 PiB a whole number of blocks' });
 const CommitBody = IntentBody.extend({
   intentId: z.string().max(64).nullish(), subPath: z.string().max(4096).optional(),
   // indexSha '' with indexPending: the commit comes without its file index
   // (ptxp-v2 P1, policy.asyncIndex); the host reports it later (hostCommitIndexed).
-  imageSha: sha, indexSha: sha.or(z.literal('')), sizeBytes: z.number().int().nonnegative(),
+  imageSha: sha, indexSha: sha.or(z.literal('')), sizeBytes: CommitSizeBytes,
   indexPending: z.boolean().optional(),
   logicalBytes: z.number().int().nonnegative().default(0), fileCount: z.number().int().nonnegative().default(0),
   stats: z.record(z.string(), z.unknown()).default({}),
@@ -157,7 +165,7 @@ const ReportBody = z.object({
 const Report = z.object({ path: z.string().max(4096), reason: z.string().max(64) });
 const MergeBody = z.object({
   commandId: z.string().min(1).max(64), headCommitId: z.string().min(1).max(64), commitId: z.string().regex(/^vc_[0-9A-HJKMNP-TV-Z]{26}$/),
-  imageSha: sha, indexSha: sha, sizeBytes: z.number().int().nonnegative(),
+  imageSha: sha, indexSha: sha, sizeBytes: CommitSizeBytes,
   logicalBytes: z.number().int().nonnegative().default(0), fileCount: z.number().int().nonnegative().default(0),
   jobs: z.array(z.object({ jobId: z.string().min(1).max(64), overwritten: z.array(Report).max(1000).default([]), skipped: z.array(Report).max(1000).default([]) })).min(1).max(64),
   stats: z.record(z.string(), z.unknown()).default({}),
