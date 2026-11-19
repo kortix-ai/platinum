@@ -16,7 +16,6 @@
 // A future refinement could source request bodies from a zod-only schema module.
 
 import { API_SANDBOX_STATES } from '../sandboxState';
-import { STEEL_RAM_MB, STEEL_SANDBOX } from '../browsers/steel';
 
 type JSON = Record<string, unknown>;
 const ref = (name: string): JSON => ({ $ref: `#/components/schemas/${name}` });
@@ -53,12 +52,11 @@ export const COMPONENTS: Record<string, JSON> = {
       sandbox_id: { type: ['string', 'null'] },
       region: { type: ['string', 'null'] },
       idle_timeout_minutes: { type: 'integer', minimum: 0, description: '0 = never paused for idleness. A CDP session does not count as activity.' },
-      ram_mb: { type: ['integer', 'null'], description: 'Memory of the browser sandbox in MB. Null until its sandbox exists.' },
       last_error: { type: ['string', 'null'] },
       created_at: { type: 'string' },
       updated_at: { type: 'string' },
     },
-    required: ['id', 'name', 'status', 'sandbox_id', 'region', 'idle_timeout_minutes', 'ram_mb', 'last_error', 'created_at', 'updated_at'],
+    required: ['id', 'name', 'status', 'sandbox_id', 'region', 'idle_timeout_minutes', 'last_error', 'created_at', 'updated_at'],
   },
   BrowserCdpUrl: {
     type: 'object',
@@ -1146,7 +1144,6 @@ export const REQUEST_BODIES: Record<string, JSON> = {
       name: { type: 'string', minLength: 1, maxLength: 64 },
       idle_timeout_minutes: { type: 'integer', minimum: 0, maximum: 43200, default: 0, description: 'Pause after this many idle minutes; 0 = never. Open CDP traffic is not counted as activity.' },
       region: { type: 'string', description: 'Public region, as GET /v1/regions lists them.' },
-      ram_mb: { type: 'integer', enum: [...STEEL_RAM_MB], default: STEEL_SANDBOX.ram_mb, description: `Memory in MB. Every size has ${STEEL_SANDBOX.cpu} vCPU and ${STEEL_SANDBOX.disk_gb} GB of disk.` },
     },
   },
   'POST /v1/browsers/{id}/cdp-url': {

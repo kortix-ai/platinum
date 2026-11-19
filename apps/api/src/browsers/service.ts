@@ -24,11 +24,11 @@ import {
   CDP_PROBE_CMD, cdpProbeOk, CDP_PROBE_EXEC_TIMEOUT_MS, CDP_PROBE_INTERVAL_MS,
   CDP_READY_TIMEOUT_MS, SANDBOX_RUNNING_TIMEOUT_MS,
 } from './steel';
-import { STEEL_TEMPLATE_PREFIX, oneCdpProbe, type SteelRamMb } from './steel';
+import { STEEL_TEMPLATE_PREFIX, oneCdpProbe } from './steel';
 
 type BrowserStatus = 'starting' | 'running' | 'unresponsive' | 'pausing' | 'paused' | 'resuming' | 'failed' | 'deleted';
 type Row = typeof browsers.$inferSelect;
-type Sbx = { state: string; deletedAt: Date | null; region: string | null; ramMb: number | null } | null;
+type Sbx = { state: string; deletedAt: Date | null; region: string | null } | null;
 
 /** Longer than any create can take, so a row still unready after it was left by a crashed create. */
 const STARTING_STALE_MS = 5 * 60_000;
@@ -76,13 +76,12 @@ function view(b: Row, sbx: Sbx, cdpAnswers = true) {
   return {
     id: b.id, name: b.name, status, sandbox_id: b.sandboxId,
     region: publicRegionForDatacenter(sbx?.region) ?? b.region, idle_timeout_minutes: b.idleTimeoutMinutes,
-    ram_mb: sbx?.ramMb ?? null,
     last_error: lastError, created_at: b.createdAt.toISOString(), updated_at: b.updatedAt.toISOString(),
   };
 }
 type BrowserView = ReturnType<typeof view>;
 
-const SBX_COLS = { state: sandboxes.state, deletedAt: sandboxes.deletedAt, region: sandboxes.region, ramMb: sandboxes.ramMb };
+const SBX_COLS = { state: sandboxes.state, deletedAt: sandboxes.deletedAt, region: sandboxes.region };
 
 /** One ask: does Chromium answer inside the guest? A guest that does not answer the exec counts as no. */
 async function cdpAnswering(sandboxId: string): Promise<boolean> {
@@ -270,7 +269,7 @@ async function failAndClean(auth: AuthCtx, id: string, why: string): Promise<voi
 
 // ── operations ──────────────────────────────────────────────────────────────
 
-type CreateInput = { name?: string; idle_timeout_minutes?: number; region?: string; ram_mb?: SteelRamMb };
+type CreateInput = { name?: string; idle_timeout_minutes?: number; region?: string };
 
 export async function createBrowser(auth: AuthCtx, input: CreateInput, idemKey: string | null): Promise<{ status: 200 | 201; body: any }> {
   const actorKey = auth.apiKeyId ?? auth.userId ?? 'org';
@@ -309,7 +308,6 @@ async function initialize(auth: AuthCtx, id: string, templateId: string, input: 
       auto_resume: true,
       wait: true,
       ...STEEL_SANDBOX,
-      ...(input.ram_mb ? { ram_mb: input.ram_mb } : {}),
       ...(input.region ? { region: input.region } : {}),
     });
     sandboxId = res.body?.id ?? res.body?.sandbox_id ?? null;

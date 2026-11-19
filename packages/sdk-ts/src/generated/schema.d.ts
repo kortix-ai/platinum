@@ -1365,8 +1365,6 @@ export interface components {
             region: string | null;
             /** @description 0 = never paused for idleness. A CDP session does not count as activity. */
             idle_timeout_minutes: number;
-            /** @description Memory of the browser sandbox in MB. Null until its sandbox exists. */
-            ram_mb: number | null;
             last_error: string | null;
             created_at: string;
             updated_at: string;
@@ -3654,12 +3652,6 @@ export interface operations {
                     idle_timeout_minutes?: number;
                     /** @description Public region, as GET /v1/regions lists them. */
                     region?: string;
-                    /**
-                     * @description Memory in MB. Every size has 2 vCPU and 10 GB of disk.
-                     * @default 2048
-                     * @enum {integer}
-                     */
-                    ram_mb?: 2048 | 4096 | 8192;
                 };
             };
         };

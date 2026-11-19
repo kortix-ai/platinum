@@ -30,7 +30,6 @@ class Browser(BaseModel):
     sandbox_id: str | None
     region: str | None
     idle_timeout_minutes: conint(ge=0) = Field(..., description='0 = never paused for idleness. A CDP session does not count as activity.')
-    ram_mb: int | None = Field(..., description='Memory of the browser sandbox in MB. Null until its sandbox exists.')
     last_error: str | None
     created_at: str
     updated_at: str

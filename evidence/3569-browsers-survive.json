@@ -3,7 +3,7 @@
   "feature": "browsers-survive",
   "pr": 3569,
   "commit": "5e5400ec54a05c4d8c2505e4197e6c30a46a4a35",
-  "claim": "A browser whose server is killed is serving again in 2.7 s instead of never; a dead Chromium reads unresponsive, and create takes ram_mb 2048, 4096 or 8192.",
+  "claim": "A browser whose server is killed is serving again in 2.7 s instead of never; a dead Chromium reads unresponsive until it answers again.",
   "metrics": [
     {
       "name": "Steel server processes running 60 s after kill -9 of the server",
@@ -31,14 +31,6 @@
       "source": "python3 verify/giga/giga.py run --target scratch --check browsers.survive, run 20261117T220813-5a8868 against the same scratch control plane (timing browser_server_back)."
     },
     {
-      "name": "MemTotal in the guest of a browser created with ram_mb 4096 and 8192",
-      "unit": "kB",
-      "after": 4010048,
-      "n": 1,
-      "where": "bench",
-      "source": "grep MemTotal /proc/meminfo over exec in the 4096 MB browser (8192 MB browser: 8132668 kB); sandbox rows cpu=2, ram_mb 4096/8192, billing size_class 2vcpu_4096mb_10gb / 2vcpu_8192mb_10gb."
-    },
-    {
       "name": "pt-app.log after 20 MB were appended to it",
       "unit": "bytes",
       "after": 0,
@@ -54,7 +46,7 @@
       "command": "cd apps/api && bun test src/api/browsers.int.test.ts",
       "result": "pass",
       "fails_without_change": true,
-      "without_change": "With apps/api/src/browsers, api/browsers.ts and openapi/registry.ts from the base commit: 6 pass, 3 fail (ram_mb 3000 is accepted, a GET of a browser whose probe fails says running, a create after a recipe change finds no template). With the change: 9 pass."
+      "without_change": "With apps/api/src/browsers, api/browsers.ts and openapi/registry.ts from the base commit: 6 pass, 2 fail (a GET of a browser whose probe fails says running, a create after a recipe change finds no template). With the change: 8 pass."
     },
     {
       "id": "apps/api/src/browsers/steel.test.ts::supervisor reaches the guest unchanged",
@@ -69,7 +61,7 @@
       "command": "python3 verify/giga/giga.py run --target scratch --check browsers.survive",
       "result": "pass",
       "fails_without_change": true,
-      "without_change": "On the base commit POST /v1/browsers accepts no ram_mb and the guest server does not come back after kill -9 (container run with the old entrypoint: no server after 60 s), so the check fails at its first assertions. With the change: 1 pass, guest_mem_mb 3916, unresponsive seen."
+      "without_change": "On the base commit the guest server does not come back after kill -9 (container run with the old entrypoint: no server after 60 s), so the check fails. With the change: 1 pass, unresponsive seen."
     }
   ],
   "eval": [
@@ -77,7 +69,7 @@
       "kind": "bench",
       "commit": "5e5400ec54a05c4d8c2505e4197e6c30a46a4a35",
       "result": "pass",
-      "detail": "Scratch control plane on this branch with allen-metal polling it: the new-recipe template builds and its /sbin/pt-app carries the supervisor intact; a browser answers Browser.getVersion over its CDP URL; after kill -9 of the server it is back in 2.7 s; a create with an older recipe's template ready used it while the current one built, then the next create used the new one; 4096 and 8192 MB guests see 3.9 and 7.9 GiB; pt-app.log past 16 MiB is rotated in the guest; giga browsers.survive passes.",
+      "detail": "Scratch control plane on this branch with allen-metal polling it: the new-recipe template builds and its /sbin/pt-app carries the supervisor intact; a browser answers Browser.getVersion over its CDP URL; after kill -9 of the server it is back in 2.7 s; a create with an older recipe's template ready used it while the current one built, then the next create used the new one; pt-app.log past 16 MiB is rotated in the guest; giga browsers.survive passes.",
       "source": "allen-metal, 2026-11-17 21:52-22:10 UTC, scratch database pt_brw_rig_1794952197 (dropped)"
     }
   ],

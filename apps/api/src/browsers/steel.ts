@@ -11,13 +11,8 @@ const STEEL_IMAGE = 'ghcr.io/steel-dev/steel-browser-api@sha256:9ba1a6d6aa30c658
 /** Steel's HTTP API and CDP WebSocket proxy. The only port ever exposed, and only privately. */
 export const STEEL_PORT = 3000;
 
-/** Memory a browser may ask for at create; the first is the default. vCPU stays 2:
- *  more memory keeps more tabs alive, and the bill grows only by the memory asked for. */
-export const STEEL_RAM_MB = [2048, 4096, 8192] as const;
-export type SteelRamMb = typeof STEEL_RAM_MB[number];
-
 /** Inside the default org caps. */
-export const STEEL_SANDBOX = { cpu: 2, ram_mb: STEEL_RAM_MB[0], disk_gb: 10 } as const;
+export const STEEL_SANDBOX = { cpu: 2, ram_mb: 2048, disk_gb: 10 } as const;
 
 /** Per sandbox, so a change here needs no new template. The profile lives on the
  *  sandbox root disk so a pause keeps it (Steel's default is /tmp). CHROME_ARGS is

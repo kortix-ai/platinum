@@ -14,14 +14,11 @@ import {
   BrowserError, DEFAULT_CDP_TTL_S, buildTemplate, cdpUrl, createBrowser, deleteBrowser,
   getBrowser, listBrowsers, pauseBrowser, resumeBrowser,
 } from '../browsers/service';
-import { STEEL_RAM_MB } from '../browsers/steel';
 
 const CreateBody = z.object({
   name: z.string().min(1).max(64).optional(),
   idle_timeout_minutes: z.number().int().min(0).max(43200).optional(),
   region: z.string().min(1).max(64).optional(),
-  ram_mb: z.number().int().refine((v): v is (typeof STEEL_RAM_MB)[number] => (STEEL_RAM_MB as readonly number[]).includes(v),
-    `must be one of ${STEEL_RAM_MB.join(', ')}`).optional(),
 }).strict();
 
 const CdpBody = z.object({

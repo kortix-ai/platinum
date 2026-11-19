@@ -5,8 +5,8 @@ URL, be refused without the token, pause, fail to wake it without the token, res
 URL, delete. Where browsers are switched off the check asserts the off contract instead: the
 routes answer 404 exactly like a route that does not exist.
 
-A second creates a 4096 MB browser, checks the guest has that memory, kills the browser server
-inside it and waits for it to come back by itself with CDP answering. Browsers are off by default:
+A second creates a browser, kills the browser server inside it and waits for it to come back
+by itself with CDP answering. Browsers are off by default:
 where the target gives an operator credential, browsers_on() switches them on for the check.
 """
 import base64
@@ -287,33 +287,21 @@ _SERVER_PID = ("for d in /proc/[0-9]*; do tr '\\0' ' ' <$d/cmdline 2>/dev/null |
 
 @check("browsers.survive", "browsers", kind="correctness", cost="heavy", serial=True)
 def browsers_survive(ctx):
-    """A browser created with 4096 MB has it, and comes back by itself after its browser server is killed."""
+    """A browser comes back by itself after its browser server is killed."""
     with browsers_on(ctx):
         _survive(ctx)
 
 
 def _survive(ctx):
-    code, b, _ = ctx.req("POST", "/v1/browsers", {"ram_mb": 3000})
-    if code != 400 or not isinstance(b, dict) or b.get("code") != "bad_request":
-        raise Fail(f"ram_mb 3000 -> {code}: {str(b)[:160]}, wanted 400 bad_request")
-
     ctx.reserve()
-    code, made, _ = ctx.req("POST", "/v1/browsers", {"name": f"giga-{os.urandom(4).hex()}", "ram_mb": 4096},
+    code, made, _ = ctx.req("POST", "/v1/browsers", {"name": f"giga-{os.urandom(4).hex()}"},
                             timeout=240, retry_503=False)
     if code != 201 or not isinstance(made, dict) or made.get("status") != "running":
-        raise Fail(f"create ram_mb 4096 -> {code}: {str(made)[:200]}")
+        raise Fail(f"create -> {code}: {str(made)[:200]}")
     bid, sid = made["id"], made.get("sandbox_id")
     if sid:
         ctx.adopt(sid)
     try:
-        if made.get("ram_mb") != 4096:
-            raise Fail(f"create answered ram_mb={made.get('ram_mb')!r}, wanted 4096")
-        out, _, _ = ctx.exec(sid, "awk '/^MemTotal:/{print $2}' /proc/meminfo")
-        mem_mb = int(out.strip() or 0) // 1024
-        ctx.metric("guest_mem_mb", mem_mb)
-        if mem_mb < 3500:
-            raise Fail(f"the guest sees {mem_mb} MB, wanted about 4096")
-
         before, _, _ = ctx.exec(sid, _SERVER_PID)
         if not before.strip():
             raise Fail("no Steel server process in the guest")

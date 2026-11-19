@@ -181,7 +181,7 @@ Inside a sandbox, `pt-vol commit|pull|status /data` does the same for a mount wi
 
 | Command | What it does |
 |---|---|
-| `pt browser create [--name n] [--idle-timeout minutes] [--region r] [--ram mb]` | Create a browser and print its CDP URL. `--ram` is 2048 (default), 4096 or 8192. |
+| `pt browser create [--name n] [--idle-timeout minutes] [--region r]` | Create a browser and print its CDP URL. |
 | `pt browser list` / `get <id>` | List browsers / show one. |
 | `pt browser pause <id>` / `resume <id>` | Pause (closes every CDP connection) / resume and print a fresh CDP URL. |
 | `pt browser cdp-url <id> [--ttl seconds] [--rotate]` | Mint a CDP URL. `--rotate` invalidates every earlier URL. |

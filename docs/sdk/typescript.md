@@ -257,7 +257,7 @@ const pw = await chromium.connectOverCDP(browser.cdp_url);
 
 | `client.browsers` | |
 |---|---|
-| `create({ name?, idle_timeout_minutes?, region?, ram_mb?, idempotencyKey? })` | Create a browser; returns it with `cdp_url` and `cdp_url_expires_at` |
+| `create({ name?, idle_timeout_minutes?, region?, idempotencyKey? })` | Create a browser; returns it with `cdp_url` and `cdp_url_expires_at` |
 | `list({ limit?, offset? })` / `get(id)` | One page `{ rows, total, has_more }` / one browser; neither returns a CDP URL |
 | `pause(id)` / `resume(id)` | Pause (closes every CDP connection) / resume with a fresh `cdp_url` |
 | `cdpUrl(id, { ttlSeconds?, rotate? })` | Mint `{ cdp_url, expires_at }`; `rotate` invalidates every earlier URL |

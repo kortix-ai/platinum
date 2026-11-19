@@ -1,7 +1,7 @@
 // /v1/browsers against real Postgres: the namespace's off switch, tenant
 // isolation, that a failed start deletes its sandbox and leaves the browser
-// `failed`, the memory size, a Chromium that stops answering, and an upgrade
-// to a new template recipe. The sandbox layer is faked at its one entry point
+// `failed`, a Chromium that stops answering, and an upgrade to a new template
+// recipe. The sandbox layer is faked at its one entry point
 // (internalRequest), the in-guest CDP probe at execInvm and the template build
 // at the templates route; everything else (the browsers table, status
 // derivation, CDP URL minting off the sandbox's exposure) is real.
@@ -39,7 +39,7 @@ mock.module('../compat/core/dispatch', () => ({
     if (method === 'POST' && path === '/') {
       if (duringCreate) { const f = duringCreate; duringCreate = null; await f(body.metadata.browser_id); }
       const id = await makeSandbox(pg, { orgId: auth.orgId, templateId: body.template }, { state: bootState });
-      await pg`UPDATE sandboxes SET exposed_ports = '[3000]'::jsonb, cpu = ${body.cpu}, ram_mb = ${body.ram_mb},
+      await pg`UPDATE sandboxes SET exposed_ports = '[3000]'::jsonb,
                  metadata = ${pg.json({ ...body.metadata, exposures: { 3000: { public: false, has_token: true, generation: 0 } } })}
                WHERE id = ${id}`;
       lastSandbox = id;
@@ -214,26 +214,6 @@ dbTest('deleting a deleted browser again still removes a sandbox left behind', a
   expect(calls.some((c) => c.method === 'DELETE' && c.path === `/${sid}`)).toBe(true);
   const [sbx] = await pg`SELECT deleted_at FROM sandboxes WHERE id = ${sid}`;
   expect(sbx.deleted_at).not.toBeNull();
-}, 20_000);
-
-dbTest('a browser is the memory size it was created with, and only the offered sizes are accepted', async () => {
-  await setFlag(true);
-  bootState = 'running';
-  calls.length = 0;
-  const bad = await call(orgA, 'POST', '/v1/browsers', { ram_mb: 3000 });
-  expect(bad.status).toBe(400);
-  expect(bad.body).toEqual({ error: 'ram_mb: must be one of 2048, 4096, 8192', code: 'bad_request' });
-  expect(calls).toEqual([]);
-
-  const plain = await call(orgA, 'POST', '/v1/browsers', {});
-  expect(plain.status).toBe(201);
-  expect(plain.body.ram_mb).toBe(2048);
-  const big = await call(orgA, 'POST', '/v1/browsers', { ram_mb: 8192 });
-  expect(big.status).toBe(201);
-  expect(big.body.ram_mb).toBe(8192);
-  const creates = calls.filter((c) => c.method === 'POST' && c.path === '/');
-  expect(creates.map((c) => [c.body.cpu, c.body.ram_mb])).toEqual([[2, 2048], [2, 8192]]);
-  expect((await call(orgA, 'GET', `/v1/browsers/${big.body.id}`)).body.ram_mb).toBe(8192);
 }, 20_000);
 
 dbTest('a browser whose Chromium stops answering reads unresponsive and refuses a CDP URL until it answers again', async () => {

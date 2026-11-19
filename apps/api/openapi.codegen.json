@@ -61,13 +61,6 @@
             "minimum": 0,
             "description": "0 = never paused for idleness. A CDP session does not count as activity."
           },
-          "ram_mb": {
-            "type": [
-              "integer",
-              "null"
-            ],
-            "description": "Memory of the browser sandbox in MB. Null until its sandbox exists."
-          },
           "last_error": {
             "type": [
               "string",
@@ -88,7 +81,6 @@
           "sandbox_id",
           "region",
           "idle_timeout_minutes",
-          "ram_mb",
           "last_error",
           "created_at",
           "updated_at"
@@ -5506,16 +5498,6 @@
                   "region": {
                     "type": "string",
                     "description": "Public region, as GET /v1/regions lists them."
-                  },
-                  "ram_mb": {
-                    "type": "integer",
-                    "enum": [
-                      2048,
-                      4096,
-                      8192
-                    ],
-                    "default": 2048,
-                    "description": "Memory in MB. Every size has 2 vCPU and 10 GB of disk."
                   }
                 }
               }
