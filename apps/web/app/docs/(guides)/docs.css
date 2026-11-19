@@ -376,6 +376,21 @@
 .pt-docs-root ::-webkit-scrollbar-thumb:hover { background: var(--color-fd-muted-foreground); }
 .pt-docs-root ::-webkit-scrollbar-track { background: transparent; }
 
+/* ── "Last updated <date>" under a guide's title (components/last-updated.tsx) ──
+   The engraved mono label of the docs index (.pt-index-label): JetBrains 11px, tracked uppercase, muted, in both
+   finishes (muted-foreground is 5.3:1 on showroom paper, 6.2:1 on night shift). Plain inline text that wraps,
+   so a 320 px screen never scrolls sideways. */
+.pt-updated {
+  font-family: var(--font-jetbrains, ui-monospace), monospace;
+  font-size: 0.6875rem;
+  line-height: 1.6;
+  letter-spacing: 0.22em;
+  text-transform: uppercase;
+  color: var(--color-fd-muted-foreground);
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+
 /* ── page actions (copy for LLM / open in Claude / edit) ── */
 .pt-actions {
   display: flex;

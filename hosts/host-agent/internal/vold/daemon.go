@@ -194,6 +194,9 @@ type Daemon struct {
 
 	// retiring: the retireUnrecovered goroutines.
 	retiring sync.WaitGroup
+	// behindRuns: the runBehind goroutines in flight (startBehind), so a caller done with the data directory
+	// can wait out one still writing (a map segment it fetched into maps/, its markers).
+	behindRuns sync.WaitGroup
 	// unreplay: the final journal replay verdicts of this host's volumes
 	// (unreplayable.go).
 	unreplay unreplayState

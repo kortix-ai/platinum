@@ -11,7 +11,9 @@ let pg: Sql;
 let orgId = '', templateId = '', hostId = '';
 const app = new Hono<{ Variables: { auth: AuthCtx } }>();
 app.use('*', async (c, next) => {
-  c.set('auth', { orgId, apiKeyId: null, role: 'org', scopes: [] });
+  // A key stored with no scopes authenticates as ['*'] (auth.ts); an empty list
+  // would be a key that reaches nothing, which no real credential is.
+  c.set('auth', { orgId, apiKeyId: null, role: 'org', scopes: ['*'] });
   await next();
 });
 app.route('/v1/sandboxes', sandboxesRoute);

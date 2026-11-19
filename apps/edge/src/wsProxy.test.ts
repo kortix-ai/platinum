@@ -67,7 +67,17 @@ test('a client that leaves while the upstream is still connecting leaves nothing
   const before = { ...seen };
   const ws = client('/ok'); h.open(ws); h.close(ws, 1001, 'gone early'); await settle();
   expect(seen.open - before.open).toBe(seen.closed - before.closed);
-  expect(ws.data.upstream!.readyState).toBeGreaterThanOrEqual(WebSocket.CLOSING);
+  // The guest leg that finished connecting after the client left was closed, never attached.
+  expect(ws.data.upstream).toBeUndefined();
+  expect(seen.closeCodes.at(-1)).toBe(1001);
+});
+
+test('every way a connection ends releases its admission slot exactly once', async () => {
+  let released = 0;
+  const ws = client('/ok'); ws.data.release = () => { released++; };
+  h.open(ws); await settle();
+  h.close(ws, 1000, 'done'); h.close(ws, 1000, 'again');
+  expect(released).toBe(1);
 });
 
 test("the guest's close code reaches the client — 4001 stays 4001, a normal close stays 1000", async () => {

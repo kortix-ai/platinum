@@ -1033,6 +1033,133 @@ export async function storedBytesEstimate(vol: VolumeRecord, ex: Tx = db): Promi
   return Number(r?.b ?? 0) + Number(r?.p ?? 0);
 }
 
+type SweepPlan = Array<{ id: string; base: string | null; slices: Array<{ bytes: number | string; from_at: string }> | string }>;
+
+/**
+ * CTE v: the volumes of `measured` still to record at `swept`. `bases`: only
+ * those still at the swept_at each was read at (a run that recorded one since
+ * has billed its growth).
+ */
+const sweepVolumes = (measured: Array<{ id: string; bytes: number; base?: string | null }>, swept: SQL, bases = false) => sql`v AS MATERIALIZED (
+      SELECT v.id, v.swept_bytes, v.swept_at, v.deleted_at, v.forked_from_volume_id, x.bytes
+        FROM volumes v JOIN jsonb_to_recordset(${JSON.stringify(measured.map((m) => ({ id: m.id, bytes: Math.max(0, Math.trunc(m.bytes)), base: m.base ?? null })))}::jsonb)
+                       AS x(id text, bytes bigint, base text) ON x.id = v.id
+       WHERE v.driver = 'vold' AND (v.swept_at IS NULL OR v.swept_at < ${swept})
+         ${bases ? sql`AND v.swept_at IS NOT DISTINCT FROM x.base::timestamptz` : sql``})`;
+
+/** Every commit of the volumes in v since their last sweep, up to `swept` (and their delete), landing in `within`. */
+const sweepCommits = (swept: SQL, within?: { from: string; to: string }) => sql`
+      SELECT c.volume_id, c.created_at, ${UPLOADED}::numeric AS u,
+             (SELECT max(e.effective_at) FROM volume_billing_config_epochs e WHERE e.effective_at <= c.created_at) AS epoch_at
+        FROM v JOIN volume_commits c ON c.volume_id = v.id
+       WHERE c.created_at > COALESCE(v.swept_at, '-infinity'::timestamptz) AND c.created_at <= ${swept}
+         AND c.created_at < COALESCE(v.deleted_at, 'infinity'::timestamptz)
+         ${within ? sql`AND c.created_at >= ${within.from}::timestamptz AND c.created_at < ${within.to}::timestamptz` : sql``}`;
+
+/**
+ * A fork's inherited bytes upload nothing, so the rise they make would bill
+ * only from the sweep on. They land when the fork starts paying for them:
+ * never while its parent is live (the sweep bills a shared block to the oldest
+ * live volume), from the parent's delete (its bill ends there), or from the
+ * fork itself when there is no parent row. Like an upload, only weight and a
+ * cap: what is billed back is still the measured rise.
+ *
+ * A fork's 'fork' commit is its first, made with the volume: read as the
+ * volume's first commit, not by scanning all of its commits for the kind (a
+ * busy volume has tens of thousands).
+ */
+const sweepForkLanding = (swept: SQL, within?: { from: string; to: string }) => sql`
+      SELECT v.id, l.at, c.size_bytes::numeric,
+             (SELECT max(e.effective_at) FROM volume_billing_config_epochs e WHERE e.effective_at <= l.at)
+        FROM v CROSS JOIN LATERAL (SELECT f.size_bytes, f.created_at, f.kind FROM volume_commits f
+                                    WHERE f.volume_id = v.id ORDER BY f.created_at, f.id LIMIT 1) c
+        LEFT JOIN volumes p ON p.id = v.forked_from_volume_id
+        CROSS JOIN LATERAL (SELECT CASE WHEN p.id IS NULL THEN c.created_at
+                                        ELSE greatest(p.deleted_at, c.created_at) END AS at) l
+       WHERE c.kind = 'fork'
+         AND (p.id IS NULL OR p.deleted_at IS NOT NULL)
+         AND l.at > COALESCE(v.swept_at, '-infinity'::timestamptz) AND l.at <= ${swept}
+         AND l.at < COALESCE(v.deleted_at, 'infinity'::timestamptz)
+         ${within ? sql`AND l.at >= ${within.from}::timestamptz AND l.at < ${within.to}::timestamptz` : sql``}`;
+
+/** Given CTEs v, tot (each volume's total upload weight) and grp (its day-and-price groups): each volume's base and slices. */
+const SWEEP_SLICES = sql`
+    s AS (
+      SELECT g.volume_id AS id,
+             -- Rounded down, and the start rounded up: never above the measurement.
+             floor(g.u * least(1, greatest(0, v.bytes - v.swept_bytes)::numeric / t.u))::bigint AS bytes,
+             date_trunc('milliseconds', to_timestamp((ceil(g.mean_s * 1000) / 1000)::float8) + interval '500 microseconds') AS from_at
+        FROM grp g JOIN tot t USING (volume_id) JOIN v ON v.id = g.volume_id)
+    SELECT v.id, v.swept_at::text AS base,
+           COALESCE(jsonb_agg(jsonb_build_object('bytes', s.bytes, 'from_at', s.from_at::text)) FILTER (WHERE s.bytes > 0), '[]'::jsonb) AS slices
+      FROM v LEFT JOIN s ON s.id = v.id
+     GROUP BY v.id, v.swept_at`;
+
+/** The commits a windowed catch-up reads a statement: six hours, aligned on UTC midnight, so none spans two days. */
+const CATCH_UP_WINDOW_MS = 6 * 3_600_000;
+
+/**
+ * Tests only: called before recordSweep reads a catch-up, whole or windowed,
+ * with the volumes it reads. A throw stands in for that read failing (a
+ * catch-up past statement_timeout cannot be made slow on demand in a test).
+ */
+let sweepPlanReadHook: ((mode: 'whole' | 'windowed', ids: string[]) => void) | null = null;
+export function setSweepPlanReadHookForTests(fn: typeof sweepPlanReadHook): void { sweepPlanReadHook = fn; }
+
+/**
+ * recordSweep's plan, reading the commits six hours a statement: for a volume
+ * whose catch-up is too long to read in one. Prod 2026-11-18: two forks of one
+ * org and one Kortix volume, last recorded 11-05, held 13 days of commits (up
+ * to ~17,000 a day, each a heap and TOAST read for its stats). The whole read
+ * ran past the 30 s statement_timeout on every try, so swept_at never moved,
+ * the backlog only grew, and the 10-minute pending-bill retry spent about 9 of
+ * every 10 minutes in 30 s statements on the request pool. One day of the
+ * biggest (16,962 commits) read in 7.2 s.
+ *
+ * The same bill as the whole read: each window returns its rows' exact sums
+ * (numeric, as text) by UTC day and price epoch, the last statement adds them
+ * up per volume, day and epoch (a slice group) and slices them with
+ * recordSweep's own arithmetic, for the volumes still at the swept_at the
+ * first statement read (one recorded meanwhile is left out, as the write
+ * would leave it).
+ */
+async function sweepPlanWindowed(measured: Array<{ id: string; bytes: number }>, sweptAt: Date, swept: SQL): Promise<SweepPlan> {
+  // Each volume's base, and the UTC day its catch-up starts on (its first commit's when never swept).
+  const start = await db.execute(sql`
+    WITH ${sweepVolumes(measured, swept)}
+    SELECT v.id, v.swept_at::text AS base,
+           to_char(COALESCE(v.swept_at, (SELECT min(c.created_at) FROM volume_commits c WHERE c.volume_id = v.id))
+                   AT TIME ZONE 'UTC', 'YYYY-MM-DD') AS day
+      FROM v`) as Array<{ id: string; base: string | null; day: string | null }>;
+  if (!start.length) return [];
+  const bytes = new Map(measured.map((m) => [m.id, m.bytes]));
+  type Part = { volume_id: string; day: string; epoch_at: string | null; u_all: string; u_pos: string | null; ut_pos: string | null };
+  const parts: Part[] = [];
+  for (const vol of start) {
+    if (!vol.day) continue;   // no commits: nothing to bill back
+    const one = [{ id: vol.id, bytes: bytes.get(vol.id) ?? 0 }];
+    for (let w = Date.parse(`${vol.day}T00:00:00Z`); w <= sweptAt.getTime(); w += CATCH_UP_WINDOW_MS) {
+      const within = { from: new Date(w).toISOString(), to: new Date(w + CATCH_UP_WINDOW_MS).toISOString() };
+      parts.push(...await db.execute(sql`
+        WITH ${sweepVolumes(one, swept)},
+        up AS (${sweepCommits(swept, within)} UNION ALL ${sweepForkLanding(swept, within)})
+        SELECT volume_id, to_char(created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD') AS day, epoch_at::text AS epoch_at,
+               sum(u)::text AS u_all, (sum(u) FILTER (WHERE u > 0))::text AS u_pos,
+               (sum(u * EXTRACT(EPOCH FROM created_at)) FILTER (WHERE u > 0))::text AS ut_pos
+          FROM up GROUP BY 1, 2, 3`) as Part[]);
+    }
+  }
+  const withBase = start.map((v) => ({ id: v.id, bytes: bytes.get(v.id) ?? 0, base: v.base }));
+  return await db.execute(sql`
+    WITH ${sweepVolumes(withBase, swept, true)},
+    g AS (SELECT * FROM jsonb_to_recordset(${JSON.stringify(parts)}::jsonb)
+                   AS g(volume_id text, day text, epoch_at text, u_all numeric, u_pos numeric, ut_pos numeric)),
+    tot AS (SELECT volume_id, sum(u_all) AS u FROM g GROUP BY volume_id HAVING sum(u_all) > 0),
+    grp AS (SELECT volume_id, sum(u_pos) AS u, sum(ut_pos) / sum(u_pos) AS mean_s
+              FROM g WHERE u_pos IS NOT NULL GROUP BY volume_id, day, epoch_at),
+    ${SWEEP_SLICES}`) as SweepPlan;
+}
+
 /**
  * Record what a completed block sweep measured, as of its run's clock
  * `sweptAt`, for a page of the org's volumes (live, and deleted within the
@@ -1070,61 +1197,28 @@ export async function storedBytesEstimate(vol: VolumeRecord, ex: Tx = db): Promi
  * (2026-10-29). The write claims the intervals first, SKIP LOCKED; a volume
  * whose interval is held is left as it was (swept_at included) and returned,
  * for the caller to record later at the same `sweptAt`.
+ *
+ * `windowed`: read the catch-up six hours of commits a statement
+ * (sweepPlanWindowed), for a volume whose whole catch-up the database will
+ * not read in one.
  */
-export async function recordSweep(measured: Array<{ id: string; bytes: number }>, sweptAt: Date): Promise<string[]> {
+export async function recordSweep(measured: Array<{ id: string; bytes: number }>, sweptAt: Date,
+                                  opts: { windowed?: boolean } = {}): Promise<string[]> {
   if (!measured.length) return [];
   const rows = sql`${JSON.stringify(measured.map((m) => ({ id: m.id, bytes: Math.max(0, Math.trunc(m.bytes)) })))}::jsonb`;
   const swept = sql`${sweptAt.toISOString()}::timestamptz`;
   // Each volume still to record, with the swept_at its catch-up is based on
   // (as text: exact to the microsecond) and its catch-up slices, if any.
-  const plan = await db.execute(sql`
-    WITH v AS MATERIALIZED (
-      SELECT v.id, v.swept_bytes, v.swept_at, v.deleted_at, v.forked_from_volume_id, x.bytes
-        FROM volumes v JOIN jsonb_to_recordset(${rows}) AS x(id text, bytes bigint) ON x.id = v.id
-       WHERE v.driver = 'vold' AND (v.swept_at IS NULL OR v.swept_at < ${swept})),
-    up AS (
-      SELECT c.volume_id, c.created_at, ${UPLOADED}::numeric AS u,
-             (SELECT max(e.effective_at) FROM volume_billing_config_epochs e WHERE e.effective_at <= c.created_at) AS epoch_at
-        FROM v JOIN volume_commits c ON c.volume_id = v.id
-       WHERE c.created_at > COALESCE(v.swept_at, '-infinity'::timestamptz) AND c.created_at <= ${swept}
-         AND c.created_at < COALESCE(v.deleted_at, 'infinity'::timestamptz)
-      -- A fork's inherited bytes upload nothing, so the rise they make would
-      -- bill only from the sweep on. They land when the fork starts paying
-      -- for them: never while its parent is live (the sweep bills a shared
-      -- block to the oldest live volume), from the parent's delete (its bill
-      -- ends there), or from the fork itself when there is no parent row.
-      -- Like an upload, only weight and a cap: what is billed back is still
-      -- the measured rise.
-      UNION ALL
-      -- A fork's 'fork' commit is its first, made with the volume: read as
-      -- the volume's first commit, not by scanning all of its commits for
-      -- the kind (a busy volume has tens of thousands).
-      SELECT v.id, l.at, c.size_bytes::numeric,
-             (SELECT max(e.effective_at) FROM volume_billing_config_epochs e WHERE e.effective_at <= l.at)
-        FROM v CROSS JOIN LATERAL (SELECT f.size_bytes, f.created_at, f.kind FROM volume_commits f
-                                    WHERE f.volume_id = v.id ORDER BY f.created_at, f.id LIMIT 1) c
-        LEFT JOIN volumes p ON p.id = v.forked_from_volume_id
-        CROSS JOIN LATERAL (SELECT CASE WHEN p.id IS NULL THEN c.created_at
-                                        ELSE greatest(p.deleted_at, c.created_at) END AS at) l
-       WHERE c.kind = 'fork'
-         AND (p.id IS NULL OR p.deleted_at IS NOT NULL)
-         AND l.at > COALESCE(v.swept_at, '-infinity'::timestamptz) AND l.at <= ${swept}
-         AND l.at < COALESCE(v.deleted_at, 'infinity'::timestamptz)),
+  sweepPlanReadHook?.(opts.windowed ? 'windowed' : 'whole', measured.map((m) => m.id));
+  const plan = opts.windowed ? await sweepPlanWindowed(measured, sweptAt, swept) : await db.execute(sql`
+    WITH ${sweepVolumes(measured, swept)},
+    up AS (${sweepCommits(swept)} UNION ALL ${sweepForkLanding(swept)}),
     tot AS (SELECT volume_id, sum(u) AS u FROM up GROUP BY volume_id HAVING sum(u) > 0),
     grp AS (
       SELECT volume_id, sum(u) AS u, sum(u * EXTRACT(EPOCH FROM created_at)) / sum(u) AS mean_s
         FROM up WHERE u > 0
        GROUP BY volume_id, date_trunc('day', created_at AT TIME ZONE 'UTC'), epoch_at),
-    s AS (
-      SELECT g.volume_id AS id,
-             -- Rounded down, and the start rounded up: never above the measurement.
-             floor(g.u * least(1, greatest(0, v.bytes - v.swept_bytes)::numeric / t.u))::bigint AS bytes,
-             date_trunc('milliseconds', to_timestamp((ceil(g.mean_s * 1000) / 1000)::float8) + interval '500 microseconds') AS from_at
-        FROM grp g JOIN tot t USING (volume_id) JOIN v ON v.id = g.volume_id)
-    SELECT v.id, v.swept_at::text AS base,
-           COALESCE(jsonb_agg(jsonb_build_object('bytes', s.bytes, 'from_at', s.from_at::text)) FILTER (WHERE s.bytes > 0), '[]'::jsonb) AS slices
-      FROM v LEFT JOIN s ON s.id = v.id
-     GROUP BY v.id, v.swept_at`) as Array<{ id: string; base: string | null; slices: Array<{ bytes: number | string; from_at: string }> | string }>;
+    ${SWEEP_SLICES}`) as SweepPlan;
   if (!plan.length) return [];
   const bases = sql`${JSON.stringify(plan.map((p) => ({ id: p.id, base: p.base })))}::jsonb`;
   const slices = sql`${JSON.stringify(plan.flatMap((p) => (typeof p.slices === 'string' ? JSON.parse(p.slices) : p.slices)

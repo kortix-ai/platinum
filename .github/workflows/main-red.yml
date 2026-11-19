@@ -1,0 +1,63 @@
+name: Main red
+# One open issue titled "main is red" while main's blocking suite or deploy is failing, and closed again when
+# a deploy of main succeeds. GitHub notifies the repo's watchers of each, so a red main cannot sit unseen.
+# 2026-11-18: main was red twice (00:00Z CH patch 0006's review date passed; 05:20Z #3395 + 5edd1b7d3 collided
+# on merge) for ~16 h in all; every Dev deploy, Dev host roll and PR test failed, the 03:00 Nightly failed too,
+# and nothing told anyone: a watchdog session found each by reading runs.
+# workflow_run takes this file from the default branch only; the job reads run metadata from the event
+# (through env, never inlined into the script) and runs no code from any branch. Skipped, with no runner,
+# for every other completion.
+on:
+  workflow_run:
+    workflows: ["Deploy Control Plane", "Nightly"]
+    types: [completed]
+
+permissions:
+  contents: read
+  issues: write
+
+concurrency:
+  group: main-red
+  cancel-in-progress: false
+
+jobs:
+  issue:
+    if: >-
+      github.event.workflow_run.head_branch == 'main' &&
+      (github.event.workflow_run.conclusion == 'failure' ||
+       (github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.name == 'Deploy Control Plane'))
+    runs-on: ${{ vars.CI_RUNNER_S || 'ubuntu-latest' }}
+    timeout-minutes: 5
+    steps:
+      - name: open, update or close the "main is red" issue
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          CONCLUSION: ${{ github.event.workflow_run.conclusion }}
+          RUN_NAME: ${{ github.event.workflow_run.name }}
+          RUN_URL: ${{ github.event.workflow_run.html_url }}
+          SHA: ${{ github.event.workflow_run.head_sha }}
+          EVENT: ${{ github.event.workflow_run.event }}
+        run: |
+          set -euo pipefail
+          title="main is red"
+          open=$(gh issue list -R "$REPO" --state open --search "in:title \"$title\"" --json number,title \
+                   -q "[.[] | select(.title == \"$title\")][0].number // empty")
+          short=${SHA:0:9}
+          if [ "$CONCLUSION" = failure ]; then
+            body="**$RUN_NAME** failed on main at \`$short\` ($EVENT): $RUN_URL
+
+          Until main is green again, every Dev deploy and host roll on main fails, and so does every PR test that merges with it. Read the run's \`##[error]\` lines, then fix main first: a PR whose only job is to unbreak main is worth the \`bench-priority\` label."
+            if [ -n "$open" ]; then
+              gh issue comment "$open" -R "$REPO" --body "$body"
+              echo "commented on #$open"
+            else
+              gh issue create -R "$REPO" --title "$title" --body "$body"
+            fi
+          elif [ -n "$open" ]; then
+            gh issue comment "$open" -R "$REPO" --body "Green again: **$RUN_NAME** succeeded on main at \`$short\`: $RUN_URL"
+            gh issue close "$open" -R "$REPO" --reason completed
+            echo "closed #$open"
+          else
+            echo "main is green and no issue is open: nothing to do"
+          fi
