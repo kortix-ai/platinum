@@ -3,7 +3,7 @@
  "feature": "sdk-openai-agents",
  "pr": 3612,
  "commit": "7312fb92e6b962f6ce046d63382bfbc8394e550a",
- "claim": "SandboxAgents (OpenAI Agents SDK) and Deep Agents (LangChain) run on Platinum: provider steps 5/5 and backend checks 4/4 on Dev, from 0 (no providers).",
+ "claim": "OpenAI Agents SDK, LangChain Deep Agents and Pydantic AI run their agent tools on Platinum: lane checks pass on Dev for all three (0 before: no providers).",
  "metrics": [
   {
    "name": "provider session steps passing on Dev (exec, 1 s timeout, write/read, persist, hydrate)",
@@ -60,6 +60,15 @@
    "n": 1,
    "where": "dev",
    "source": "oai-live/big_upload.py, 20 MiB random file: before 727b59503 the provider wrote fixed 64 MiB parts, which Dev's 16 MiB per-write cap refuses (413); after, sha256 in the guest matches and no part directory is left"
+  },
+  {
+   "name": "Pydantic AI WorkspaceBackendSuite rules passing live on Dev",
+   "unit": "rules",
+   "before": 0,
+   "after": 39,
+   "n": 40,
+   "where": "dev",
+   "source": "pydantic-ai's own conformance suite against PlatinumSandboxBackend on api-dev (logs scratchpad live/final_conformance.log); the 40th rule skips because pt-base runs as root"
   }
  ],
  "tests": [
@@ -102,6 +111,22 @@
    "result": "pass",
    "fails_without_change": true,
    "without_change": "with deepagents.py removed: 1 error during collection"
+  },
+  {
+   "id": "verify/giga/checks_compat_pydantic_ai.py::compat.pydantic_ai_backend",
+   "kind": "giga",
+   "command": "cd verify/giga && GIGA_PYDANTIC_AI_PY=/opt/giga-sdk/pydantic-ai/bin/python GIGA_TARGETS=targets.json python3 -I giga.py run --target dev --check compat.pydantic_ai_backend (venv from requirements-pydantic-ai.txt with --require-hashes)",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "run 20261119T152736-b339dc with pydantic_ai.py removed: FAIL, ImportError, no sandbox created"
+  },
+  {
+   "id": "packages/sdk-py/tests/test_pydantic_ai.py",
+   "kind": "unit",
+   "command": "cd packages/sdk-py && python -m pytest -q with all three extras: 325 passed, 1 skipped (33 in test_pydantic_ai.py)",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "with pydantic_ai.py removed: 1 error during collection"
   }
  ],
  "eval": [
@@ -125,6 +150,13 @@
    "result": "pass",
    "detail": "dev run 20261119T143432-d5658b: compat.deepagents_backend PASS, 5.6 s, execute 113 ms, 1 sandbox created and deleted",
    "source": "verify/giga/giga.py on the PTXP box, worktree feat/sdk-py-deepagents, venv built from requirements-deepagents.txt with --require-hashes"
+  },
+  {
+   "kind": "giga",
+   "commit": "a083874bfaa5590e4ed2a473f0a4b28dd9e1f755",
+   "result": "pass",
+   "detail": "dev run 20261119T153420-23772e: compat.pydantic_ai_backend PASS, 6.2 s, execute 69 ms, 1 sandbox created and deleted",
+   "source": "verify/giga/giga.py on the PTXP box, worktree feat/sdk-py-deepagents (the #3612 branch), venv built from requirements-pydantic-ai.txt with --require-hashes"
   }
  ],
  "not_measured": [
