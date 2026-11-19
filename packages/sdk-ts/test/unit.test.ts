@@ -1203,3 +1203,27 @@ test('browsers namespace sends method, path, body and the idempotency header', a
   expect(JSON.parse(calls[6].body as string)).toEqual({ ttl_seconds: 120, rotate: true });
   await expect(dn.browsers.get('../x')).rejects.toMatchObject({ code: 'invalid_resource_id' });
 });
+
+test('browser profiles: create, list, get, upload, download, delete, save and create from one', async () => {
+  const { dn, calls } = client(() => json(200, { id: 'bpf_1' }));
+  const state = { cookies: [{ name: 'a', value: 'b', domain: 'x.test' }], origins: [] };
+  await dn.browsers.profiles.create('work');
+  await dn.browsers.profiles.list({ limit: 3 });
+  await dn.browsers.profiles.get('bpf_1');
+  await dn.browsers.profiles.upload('bpf_1', state);
+  await dn.browsers.profiles.download('bpf_1');
+  await dn.browsers.saveProfile('brw_1', 'bpf_1');
+  await dn.browsers.create({ profile_id: 'bpf_1' });
+  await dn.browsers.profiles.delete('bpf_1');
+  expect(calls.map(c => `${c.method} ${c.url.pathname}`)).toEqual([
+    'POST /v1/browsers/profiles', 'GET /v1/browsers/profiles', 'GET /v1/browsers/profiles/bpf_1',
+    'PUT /v1/browsers/profiles/bpf_1/state', 'GET /v1/browsers/profiles/bpf_1/state',
+    'POST /v1/browsers/brw_1/save-profile', 'POST /v1/browsers', 'DELETE /v1/browsers/profiles/bpf_1',
+  ]);
+  expect(JSON.parse(calls[0].body as string)).toEqual({ name: 'work' });
+  expect(calls[1].url.search).toBe('?limit=3');
+  expect(JSON.parse(calls[3].body as string)).toEqual(state);
+  expect(JSON.parse(calls[5].body as string)).toEqual({ profile_id: 'bpf_1' });
+  expect(JSON.parse(calls[6].body as string)).toEqual({ profile_id: 'bpf_1' });
+  await expect(dn.browsers.profiles.get('../x')).rejects.toMatchObject({ code: 'invalid_resource_id' });
+});

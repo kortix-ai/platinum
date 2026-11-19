@@ -1282,6 +1282,13 @@
       "when": 1794725703921,
       "tag": "0191_vol_ext4_features",
       "breakpoints": true
+    },
+    {
+      "idx": 192,
+      "version": "7",
+      "when": 1795007956177,
+      "tag": "0192_browser_profiles",
+      "breakpoints": true
     }
   ]
 }

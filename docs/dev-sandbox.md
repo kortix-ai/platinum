@@ -187,3 +187,4 @@ A deleted sandbox is recoverable from its backup while the row survives. You los
 - [API keys](api-keys.md) — scoping a key to one sandbox
 - [CLI](cli.md) — the `pt` command reference
 - [AI agents](agents.md) — driving Platinum from an agent outside it
+- [Run Claude Code](claude-code.md) or [Codex](codex.md) in a cloud sandbox — a headless agent per task instead of one development machine

@@ -2,15 +2,21 @@
 
 One check walks what a user's agent does: create (retry-safe), speak CDP through the tokened
 URL, be refused without the token, pause, fail to wake it without the token, resume, rotate the
-URL, delete. Where browsers are switched off the check asserts the off contract instead: the
-routes answer 404 exactly like a route that does not exist.
+URL, delete. Where browsers are switched off and the target gives no operator credential, it
+asserts the off contract instead: the routes answer 404 exactly like a route that does not exist.
+
+A second creates a browser, kills the browser server inside it and waits for it to come back
+by itself with CDP answering. Browsers are off by default:
+where the target gives an operator credential, browsers_on() switches them on for both checks.
 """
 import base64
+import contextlib
 import json
 import os
 import socket
 import ssl
 import struct
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -109,17 +115,23 @@ def _want(code, b, status, what):
     return b
 
 
-@check("browsers.lifecycle", "browsers", kind="correctness", cost="heavy")
+@check("browsers.lifecycle", "browsers", kind="correctness", cost="heavy", serial=True)
 def browsers_lifecycle(ctx):
     code, b, _ = ctx.req("GET", "/v1/browsers?limit=1")
-    if code == 404:
-        # Switched off for this org: every browsers route must look like no route at all.
+    if code == 404 and not _operator_key(ctx):
+        # Switched off and no way to switch them on: every browsers route must look like no route at all.
         code, b, _ = ctx.req("POST", "/v1/browsers", {"name": "giga-off"})
         if code != 404 or not isinstance(b, dict) or b.get("code") != "not_found":
             raise Fail(f"browsers off, but POST /v1/browsers -> {code}: {str(b)[:160]}")
         ctx.metric("browsers_enabled", False)
         ctx.note("browsers are switched off on this target: asserted the off contract only")
         return
+    with browsers_on(ctx):
+        _lifecycle(ctx)
+
+
+def _lifecycle(ctx):
+    code, b, _ = ctx.req("GET", "/v1/browsers?limit=1")
     if code != 200 or not isinstance(b, dict) or not isinstance(b.get("rows"), list):
         raise Fail(f"GET /v1/browsers -> {code}: {str(b)[:200]}")
     ctx.metric("browsers_enabled", True)
@@ -199,3 +211,221 @@ def browsers_lifecycle(ctx):
         code, s, _ = ctx.req("GET", f"/v1/sandboxes/{sid}")
         if code == 200 and isinstance(s, dict) and s.get("state") not in ("deleted", "deleting", "destroyed", "destroying"):
             raise Fail(f"the browser's sandbox outlived it: state={s.get('state')!r}")
+
+
+FLAG = "flags.browsers_enabled"
+FLAG_OPEN_S = 90         # the config refresh is ~20 s on every control-plane instance
+TEMPLATE_READY_S = 600   # the first build of a recipe on a fresh target takes a couple of minutes
+
+
+def _operator_key(ctx):
+    """The target's operator credential (meta.admin_key_file), read, never printed; None without one."""
+    p = ctx.t.meta.get("admin_key_file")
+    if not p or not os.path.exists(os.path.expanduser(p)):
+        return None
+    return open(os.path.expanduser(p)).read().strip() or None
+
+
+def _set_flag(ctx, key, value):
+    code, b, _ = ctx.req("PUT", f"/internal/admin/config/{FLAG}", {"value": value}, retry_503=False,
+                         headers={"Authorization": f"Bearer {key}"})
+    if code != 200 or not isinstance(b, dict):
+        raise Fail(f"PUT /internal/admin/config/{FLAG} {value} -> {code}: {str(b)[:160]}")
+    return b.get("old")
+
+
+def _wait_template(ctx, deadline):
+    """Until a browser template is ready: a create answers 503 browser_template_unavailable before."""
+    seen = None
+    while True:
+        _, rows, _ = ctx.req("GET", "/v1/templates")
+        rows = rows.get("rows", []) if isinstance(rows, dict) else rows if isinstance(rows, list) else []
+        mine = [t for t in rows if isinstance(t, dict) and str(t.get("name", "")).startswith("steel-browser-")]
+        if any(t.get("state") == "ready" for t in mine):
+            return
+        seen = sorted({str(t.get("state")) for t in mine})
+        if time.monotonic() > deadline:
+            raise Fail(f"no browser template became ready within {TEMPLATE_READY_S} s (browser templates: {seen or 'none'})")
+        time.sleep(10)
+
+
+@contextlib.contextmanager
+def browsers_on(ctx):
+    """Browsers switched on for the length of a check, and back to how they were after.
+
+    Already on: nothing is changed. Off: the target's operator credential turns the flag on
+    (which also starts the browser template build), the namespace is waited for, and the flag is
+    put back in a finally. No credential: Skip. Either way it returns once a browser template is
+    ready. A template it caused to be built stays. The flag is global, so a check using this is
+    serial: an off-contract check must never run while it is on."""
+    code, _, _ = ctx.req("GET", "/v1/browsers?limit=1", retry_503=False)
+    restore = None
+    key = None
+    if code == 404:
+        key = _operator_key(ctx)
+        if not key:
+            raise Skip("browsers are switched off on this target and it gives no operator credential "
+                       "(meta.admin_key_file) to switch them on for the check")
+        old = _set_flag(ctx, key, True)
+        restore = bool(old) if isinstance(old, bool) else False
+        ctx.note(f"{FLAG} switched on for this check (was {old!r})")
+    try:
+        if restore is not None:
+            end = time.monotonic() + FLAG_OPEN_S
+            while ctx.req("GET", "/v1/browsers?limit=1", retry_503=False)[0] == 404:
+                if time.monotonic() > end:
+                    raise Fail(f"{FLAG} is on but /v1/browsers still answers 404 after {FLAG_OPEN_S} s")
+                time.sleep(2)
+        _wait_template(ctx, time.monotonic() + TEMPLATE_READY_S)
+        yield
+    finally:
+        if restore is False:
+            _set_flag(ctx, key, False)
+
+
+# The Steel server's own process, found by its command line. The bracket keeps the
+# pattern from matching the shell that carries it.
+_KILL_SERVER = ("for d in /proc/[0-9]*; do tr '\\0' ' ' <$d/cmdline 2>/dev/null | grep -q '[n]ode ./api/build/index.js' "
+                "&& { echo ${d#/proc/}; kill -9 ${d#/proc/}; }; done; true")
+_SERVER_PID = ("for d in /proc/[0-9]*; do tr '\\0' ' ' <$d/cmdline 2>/dev/null | grep -q '[n]ode ./api/build/index.js' "
+               "&& echo ${d#/proc/}; done; true")
+
+
+@check("browsers.survive", "browsers", kind="correctness", cost="heavy", serial=True)
+def browsers_survive(ctx):
+    """A browser comes back by itself after its browser server is killed."""
+    with browsers_on(ctx):
+        _survive(ctx)
+
+
+def _survive(ctx):
+    ctx.reserve()
+    code, made, _ = ctx.req("POST", "/v1/browsers", {"name": f"giga-{os.urandom(4).hex()}"},
+                            timeout=240, retry_503=False)
+    if code != 201 or not isinstance(made, dict) or made.get("status") != "running":
+        raise Fail(f"create -> {code}: {str(made)[:200]}")
+    bid, sid = made["id"], made.get("sandbox_id")
+    if sid:
+        ctx.adopt(sid)
+    try:
+        before, _, _ = ctx.exec(sid, _SERVER_PID)
+        if not before.strip():
+            raise Fail("no Steel server process in the guest")
+        ctx.exec(sid, _KILL_SERVER)
+        t0 = clock()
+        seen = set()
+        while True:
+            code, b, _ = ctx.req("GET", f"/v1/browsers/{bid}")
+            status = b.get("status") if isinstance(b, dict) else code
+            seen.add(status)
+            after, _, _ = ctx.exec(sid, _SERVER_PID, check_rc=False)
+            if status == "running" and after.strip() and after.split() != before.split():
+                break
+            if clock() - t0 > 90:
+                raise Fail(f"the browser did not come back within 90 s after its server was killed (seen {sorted(map(str, seen))})")
+            time.sleep(1)
+        ctx.time("browser_server_back", (clock() - t0) * 1000)
+        ctx.metric("unresponsive_seen", "unresponsive" in seen)
+
+        code, c, _ = ctx.req("POST", f"/v1/browsers/{bid}/cdp-url", {"ttl_seconds": 300})
+        url = isinstance(c, dict) and c.get("cdp_url") or ""
+        if code != 200 or not url:
+            raise Fail(f"cdp-url after the restart -> {code}: {str(c)[:160]}")
+        if _resolves(url) and "Chrome" not in _cdp_version(url):
+            raise Fail("CDP does not answer through the URL after the restart")
+    finally:
+        code, b, _ = ctx.req("DELETE", f"/v1/browsers/{bid}", timeout=120)
+    if code != 200:
+        raise Fail(f"delete -> {code}: {str(b)[:160]}")
+
+
+# A state in Playwright's storageState shape. Nothing here is fetched: loading and
+# capture answer every request inside the guest, so the sites need not exist.
+_PROFILE_STATE = {
+    "cookies": [
+        {"name": "giga_session", "value": "s-1", "domain": "profiles.giga.example", "path": "/",
+         "expires": -1, "httpOnly": True, "secure": True, "sameSite": "Lax"},
+        {"name": "giga_pref", "value": "dark", "domain": ".giga.example", "path": "/",
+         "expires": 4102444800, "httpOnly": False, "secure": False, "sameSite": "Lax"},
+    ],
+    "origins": [{"origin": "https://profiles.giga.example",
+                 "localStorage": [{"name": "giga_token", "value": "t-1"}, {"name": "giga_n", "value": "1"}]}],
+}
+
+
+@check("browsers.profiles", "browsers", kind="correctness", cost="heavy", serial=True)
+def browsers_profiles(ctx):
+    """A saved profile survives a full trip through a real browser: upload a state, start a
+    browser from it, save that browser into a second profile, and read back the same cookies
+    (httpOnly and session ones included) and localStorage. A missing profile refuses the
+    create before any sandbox exists."""
+    with browsers_on(ctx):
+        _profiles(ctx)
+
+
+def _profiles(ctx):
+    code, b, _ = ctx.req("GET", "/v1/browsers/profiles?limit=1")
+    if code != 200 or not isinstance(b, dict) or not isinstance(b.get("rows"), list):
+        raise Fail(f"GET /v1/browsers/profiles -> {code}: {str(b)[:200]}")
+
+    tag = os.urandom(4).hex()
+    made = []
+    bid = None
+    try:
+        for which in ("src", "dst"):
+            code, p, _ = ctx.req("POST", "/v1/browsers/profiles", {"name": f"giga-{tag}-{which}"})
+            if code != 201 or not str((p or {}).get("id", "")).startswith("bpf_"):
+                raise Fail(f"create profile -> {code}: {str(p)[:200]}")
+            made.append(p["id"])
+        src, dst = made
+
+        code, p, _ = ctx.req("PUT", f"/v1/browsers/profiles/{src}/state", _PROFILE_STATE)
+        if code != 200 or p.get("cookie_count") != 2 or p.get("origins") != ["https://profiles.giga.example"]:
+            raise Fail(f"upload -> {code}: {str(p)[:200]}")
+        if "s-1" in json.dumps(p) or "t-1" in json.dumps(p):
+            raise Fail("a profile read carries a stored value")
+        code, s, _ = ctx.req("GET", f"/v1/browsers/profiles/{src}/state")
+        if code != 200 or s != _PROFILE_STATE:
+            raise Fail(f"download -> {code}: the state is not what was uploaded")
+
+        code, b, _ = ctx.req("POST", "/v1/browsers", {"profile_id": "bpf_00000000000000000000000000"}, timeout=60)
+        if code != 404:
+            raise Fail(f"create with a missing profile -> {code}: {str(b)[:160]}")
+
+        ctx.reserve()
+        t0 = clock()
+        code, br, _ = ctx.req("POST", "/v1/browsers", {"name": f"giga-{tag}", "profile_id": src},
+                              timeout=240, retry_503=False)
+        if code != 201 or not isinstance(br, dict) or br.get("status") != "running":
+            raise Fail(f"create from profile -> {code}: {str(br)[:200]}")
+        ctx.time("browser_create_from_profile", (clock() - t0) * 1000)
+        bid = br["id"]
+        if br.get("sandbox_id"):
+            ctx.adopt(br["sandbox_id"])
+
+        t0 = clock()
+        code, p, _ = ctx.req("POST", f"/v1/browsers/{bid}/save-profile", {"profile_id": dst}, timeout=120)
+        if code != 200 or "https://profiles.giga.example" not in (p.get("origins") or []):
+            raise Fail(f"save-profile -> {code}: {str(p)[:200]}")
+        ctx.time("browser_save_profile", (clock() - t0) * 1000)
+        code, got, _ = ctx.req("GET", f"/v1/browsers/profiles/{dst}/state")
+        if code != 200:
+            raise Fail(f"download saved -> {code}")
+        for want in _PROFILE_STATE["cookies"]:
+            have = [c for c in got.get("cookies", []) if c.get("name") == want["name"] and c.get("domain") == want["domain"]]
+            if not have or any(have[0].get(k) != want[k] for k in ("value", "httpOnly", "secure", "sameSite")):
+                raise Fail(f"cookie {want['name']} did not survive the trip: {have[:1]}")
+            if (have[0].get("expires") == -1) != (want["expires"] == -1):
+                raise Fail(f"cookie {want['name']} changed between session and persistent")
+        ls = {o["origin"]: {i["name"]: i["value"] for i in o["localStorage"]} for o in got.get("origins", [])}
+        if ls.get("https://profiles.giga.example") != {"giga_token": "t-1", "giga_n": "1"}:
+            raise Fail(f"localStorage did not survive the trip: {ls.get('https://profiles.giga.example')}")
+    finally:
+        if bid:
+            ctx.req("DELETE", f"/v1/browsers/{bid}", timeout=120)
+        for pid in made:
+            ctx.req("DELETE", f"/v1/browsers/profiles/{pid}")
+    for pid in made:
+        code, _, _ = ctx.req("GET", f"/v1/browsers/profiles/{pid}")
+        if code != 404:
+            raise Fail(f"a deleted profile still reads ({code})")
