@@ -12,6 +12,7 @@ import { CAN_PIN_TEMPLATE_HOST } from '../templateHostPin';
 import { templateHotHours } from '../templateHot';
 import { hosts, hosts as hostsTable, hostCommands, sandboxes, snapshots, auditEvents, apiKeys, orgSuspensions, orgTombstones, orgSecrets, orgSecretVersions, sandboxSecretBindings } from '../db/schema';
 import { eq, and, or, sql, ne, isNull, inArray, gt, lt, getTableColumns } from 'drizzle-orm';
+import { hostLossKeptDiskSql } from '../hostLossMarks';
 import { ulid } from 'ulid';
 import { releaseCapacity } from '../scheduler';
 import { snapRefsFreshForCurrentStop } from '../migration';
@@ -6291,16 +6292,6 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
   });
 
 /**
- * The failed-start marks §1.5 (reconciler.ts, reconcileLostHostSandboxes)
- * writes when it gives up on a lost host but leaves the disk on it. One list:
- * a new keep-the-disk branch that is not added here is a slower deletion.
- */
-export const HOST_LOSS_KEPT_DISK_SQL = sql`(
-     error_message LIKE 'host hardware unreachable%'
-  OR error_message LIKE 'backup too stale to restore%'
-)`;
-
-/**
  * The host-loss rows a returning host still holds the disk of, back to stopped.
  *
  * The reconciler's host-loss failover (§1.5) marks a sandbox with no backup
@@ -6328,7 +6319,7 @@ async function returnHostLossRows(hostId: string, dirs: string[]): Promise<strin
   const marked = await db.execute(sql`
     SELECT id FROM ${sandboxes}
      WHERE host_id = ${hostId} AND state = 'failed-start' AND deleted_at IS NULL
-       AND ${HOST_LOSS_KEPT_DISK_SQL}
+       AND ${hostLossKeptDiskSql(sql`error_message`)}
   `) as any[];
   if (!marked.length) return [];
   const onDisk = new Set(dirs);
@@ -6341,7 +6332,7 @@ async function returnHostLossRows(hostId: string, dirs: string[]): Promise<strin
                              THEN NOW() ELSE stopped_at END
      WHERE id = ANY(${`{${back.join(',')}}`}::text[])
        AND host_id = ${hostId} AND state = 'failed-start' AND deleted_at IS NULL
-       AND ${HOST_LOSS_KEPT_DISK_SQL}
+       AND ${hostLossKeptDiskSql(sql`error_message`)}
     RETURNING id
   `) as any[];
   for (const r of rows) {

@@ -33,6 +33,11 @@ const STATUS_TIMEOUT_MS = 10_000;
 export function verdictFrom(healthOk: boolean, status: unknown): { verdict: PeerVerdict; detail: string } {
   if (!healthOk) return { verdict: 'unreachable', detail: '/health did not answer 2xx' };
   const comps = Array.isArray((status as any)?.components) ? (status as any).components : [];
+  // /status.json answers 503 {overall:'major_outage', error} when the peer cannot
+  // compute its own status (server.ts): the peer is saying it is in outage.
+  if (!comps.length && (status as any)?.overall === 'major_outage') {
+    return { verdict: 'cannot_place', detail: `status unavailable: ${String((status as any).error ?? '').slice(0, 160)}` };
+  }
   const prov = comps.find((c: any) => c?.key === 'provisioning');
   if (prov?.status === 'major_outage') {
     return { verdict: 'cannot_place', detail: `provisioning major_outage (${String(prov.detail ?? '').slice(0, 160)})` };
@@ -40,20 +45,29 @@ export function verdictFrom(healthOk: boolean, status: unknown): { verdict: Peer
   return { verdict: 'ok', detail: 'ok' };
 }
 
-export type PeerState = { bad: number; since: number | null; alertedAt: number | null };
-export const initialPeerState = (): PeerState => ({ bad: 0, since: null, alertedAt: null });
+export type PeerState = { verdict: PeerVerdict; bad: number; since: number | null; alertedAt: number | null };
+export const initialPeerState = (): PeerState => ({ verdict: 'ok', bad: 0, since: null, alertedAt: null });
 
-/** One check's effect on a peer's state, and whether it pages or clears. */
-export function stepPeer(
-  prev: PeerState, verdict: PeerVerdict, now: number,
-): { next: PeerState; action: 'none' | 'alert' | 'recovered' } {
-  if (verdict === 'ok') {
-    return { next: initialPeerState(), action: prev.alertedAt !== null ? 'recovered' : 'none' };
-  }
-  const bad = prev.bad + 1;
-  const since = prev.since ?? now;
-  const due = bad >= PEER_DOWN_AFTER && (prev.alertedAt === null || now - prev.alertedAt >= PEER_REALERT_MS);
-  return { next: { bad, since, alertedAt: due ? now : prev.alertedAt }, action: due ? 'alert' : 'none' };
+export type PeerAction = { kind: 'alert' | 'recovered'; verdict: Exclude<PeerVerdict, 'ok'> };
+
+/**
+ * One check's effect on a peer. State is per verdict: unreachable and
+ * cannot_place are different outages with different fingerprints, so a peer that
+ * comes back unable to place (the 11-19 shape: off 95 min, then up without its
+ * private network for 3 h) resolves the first page and pages the second on its
+ * own third check, rather than waiting out the first one's re-alert interval.
+ */
+export function stepPeer(prev: PeerState, verdict: PeerVerdict, now: number): { next: PeerState; actions: PeerAction[] } {
+  const actions: PeerAction[] = [];
+  const changed = verdict !== prev.verdict;
+  if (changed && prev.verdict !== 'ok' && prev.alertedAt !== null) actions.push({ kind: 'recovered', verdict: prev.verdict });
+  if (verdict === 'ok') return { next: initialPeerState(), actions };
+  const base = changed ? { bad: 0, since: now, alertedAt: null as number | null } : prev;
+  const bad = base.bad + 1;
+  const since = base.since ?? now;
+  const due = bad >= PEER_DOWN_AFTER && (base.alertedAt === null || now - base.alertedAt >= PEER_REALERT_MS);
+  if (due) actions.push({ kind: 'alert', verdict });
+  return { next: { verdict, bad, since, alertedAt: due ? now : base.alertedAt }, actions };
 }
 
 async function checkPeer(origin: string): Promise<{ verdict: PeerVerdict; detail: string }> {
@@ -66,7 +80,7 @@ async function checkPeer(origin: string): Promise<{ verdict: PeerVerdict; detail
   if (healthOk) {
     try {
       const r = await fetch(`${origin}/status.json`, { signal: AbortSignal.timeout(STATUS_TIMEOUT_MS) });
-      if (r.ok) status = await r.json();
+      status = await r.json().catch(() => null);
     } catch { /* a status page that cannot answer is not a placement outage on its own */ }
   }
   return verdictFrom(healthOk, status);
@@ -75,7 +89,10 @@ async function checkPeer(origin: string): Promise<{ verdict: PeerVerdict; detail
 /** The peers this CP can address: every other public region with a resolvable origin. */
 export function peerTargets(): Array<{ region: string; origin: string }> {
   const dc = process.env.PT_REGION?.trim() || null;
-  const own = dc ? (publicRegionForDatacenter(dc) ?? dc) : null;
+  // Without our own region we cannot tell a peer from ourselves; watching our own
+  // origin would page about ourselves through our own (possibly broken) path.
+  if (!dc) return [];
+  const own = publicRegionForDatacenter(dc) ?? dc;
   const out: Array<{ region: string; origin: string }> = [];
   for (const region of regionKeys()) {
     if (region === own) continue;
@@ -87,46 +104,51 @@ export function peerTargets(): Array<{ region: string; origin: string }> {
 
 let started = false;
 
+function alertDetail(region: string, origin: string, verdict: Exclude<PeerVerdict, 'ok'>): string {
+  // STABLE TEXT: Sentry groups by message, so counts and durations live in the
+  // event context, never here (observability.ts captureMessage).
+  return verdict === 'unreachable'
+    ? `the ${region} control plane (${origin}) is not answering /health from this region. Its own alerting runs on ` +
+      `that CP and cannot report this. New creates, starts, exec and API calls in ${region} fail; sandboxes already ` +
+      `running there may keep serving. Check the CP box and its provider (maintenance, power, network) first.`
+    : `the ${region} control plane (${origin}) answers but reports it cannot place new sandboxes (provisioning ` +
+      `major_outage). Check its hosts' heartbeats and the CP->host :18048 path.`;
+}
+
 /** Start watching peer regions. Region-leader only (server.ts), so one page per region pair. */
 export function startPeerRegionWatch(): void {
   if (started) return;
   started = true;
-  const peers = peerTargets();
-  if (!peers.length) {
-    console.log('[peer-watch] no addressable peer region (single-region, or no PT_REGIONAL_API/PT_CP_PEER_ORIGINS) — off');
-    return;
-  }
-  console.log(`[peer-watch] watching ${peers.map((p) => `${p.region}=${p.origin}`).join(', ')} every ${PEER_CHECK_MS / 1000}s`);
+  const initial = peerTargets();
+  console.log(initial.length
+    ? `[peer-watch] watching ${initial.map((p) => `${p.region}=${p.origin}`).join(', ')} every ${PEER_CHECK_MS / 1000}s`
+    : '[peer-watch] no addressable peer region (no PT_REGION, single-region, or no PT_REGIONAL_API/PT_CP_PEER_ORIGINS) — idle, re-checked each minute');
   const states = new Map<string, PeerState>();
   let running = false;
   setInterval(async () => {
     if (running) return;
     running = true;
     try {
-      for (const p of peers) {
+      // Re-resolved every tick: the region map and api_origin are editable live.
+      for (const p of peerTargets()) {
         const { verdict, detail } = await checkPeer(p.origin);
         const prev = states.get(p.region) ?? initialPeerState();
-        const { next, action } = stepPeer(prev, verdict, Date.now());
+        const { next, actions } = stepPeer(prev, verdict, Date.now());
         states.set(p.region, next);
-        if (action === 'alert') {
-          const mins = Math.round((Date.now() - (next.since ?? Date.now())) / 60_000);
-          capabilityLost(
-            `region.peer.${p.region}.${verdict}`,
-            verdict === 'unreachable'
-              ? `the ${p.region} control plane (${p.origin}) has not answered /health for ${next.bad} checks (~${mins} min). ` +
-                `Its own alerting runs on that CP and cannot report this. Customers in ${p.region} cannot create, start ` +
-                `or reach sandboxes. Check the CP box and its provider (maintenance, power, network) first.`
-              : `the ${p.region} control plane answers but reports it cannot place new sandboxes: ${detail}, for ` +
-                `${next.bad} checks (~${mins} min). Check its hosts' heartbeat and CP->host :18048 reachability.`,
-            { region: p.region, origin: p.origin, verdict, checks: next.bad, since: next.since },
-          );
-        } else if (action === 'recovered') {
-          console.log(`[peer-watch] ${p.region} recovered (${p.origin})`);
-          capabilityLost(`region.peer.${p.region}.recovered`, `the ${p.region} control plane is answering and placing again`,
-            { region: p.region, origin: p.origin }, 'warning');
-        } else if (verdict !== 'ok') {
-          console.warn(`[peer-watch] ${p.region} ${verdict} (${next.bad}/${PEER_DOWN_AFTER}): ${detail}`);
+        for (const a of actions) {
+          const key = `region.peer.${p.region}.${a.verdict}`;
+          if (a.kind === 'alert') {
+            capabilityLost(key, alertDetail(p.region, p.origin, a.verdict), {
+              alertKey: key, region: p.region, origin: p.origin, verdict: a.verdict, detail,
+              checks: next.bad, since: next.since ? new Date(next.since).toISOString() : null,
+            });
+          } else {
+            console.log(`[peer-watch] ${p.region} ${a.verdict} cleared (${p.origin})`);
+            capabilityLost(`${key}.recovered`, `the ${p.region} control plane is no longer ${a.verdict === 'unreachable' ? 'unreachable' : 'unable to place'}`,
+              { alertKey: `${key}.recovered`, region: p.region, origin: p.origin }, 'warning');
+          }
         }
+        if (verdict !== 'ok' && !actions.length) console.warn(`[peer-watch] ${p.region} ${verdict} (${next.bad}/${PEER_DOWN_AFTER}): ${detail}`);
       }
     } finally {
       running = false;
