@@ -3,8 +3,10 @@ package nodefs
 import (
 	"context"
 	"fmt"
+	"log"
 	"os"
 	"path"
+	"runtime"
 	"strings"
 	"syscall"
 	"time"
@@ -77,6 +79,12 @@ func (n *node) volPath() string { return path.Join(n.s.subdir, n.rel()) }
 
 // withFd runs fn on an O_PATH fd of n's host object.
 func (n *node) withFd(fn func(fd int, st *syscall.Stat_t) syscall.Errno) syscall.Errno {
+	return n.withFdNote(true, fn)
+}
+
+// withFdNote is withFd; note false leaves logging a mismatch to the caller
+// (Getattr, which may still answer from a handle or the name's new file).
+func (n *node) withFdNote(note bool, fn func(fd int, st *syscall.Stat_t) syscall.Errno) syscall.Errno {
 	var st syscall.Stat_t
 	if n.IsRoot() {
 		if err := syscall.Fstat(n.s.rootFd, &st); err != nil {
@@ -89,7 +97,7 @@ func (n *node) withFd(fn func(fd int, st *syscall.Stat_t) syscall.Errno) syscall
 		Resolve: resolveFlags,
 	})
 	if err != nil {
-		return stale(err)
+		return n.s.staleWalk(n, err)
 	}
 	defer unix.Close(fd)
 	if err := syscall.Fstat(fd, &st); err != nil {
@@ -99,6 +107,9 @@ func (n *node) withFd(fn func(fd int, st *syscall.Stat_t) syscall.Errno) syscall
 		// The path now names another inode (rename over it, delete and
 		// recreate, or a recycled inode number). The guest's node is
 		// stale, not missing.
+		if note {
+			n.s.noteStale(n, "re-walk mismatch", 0)
+		}
 		return syscall.ESTALE
 	}
 	return fn(fd, &st)
@@ -162,6 +173,9 @@ func (n *node) lookupAt(ctx context.Context, dfd int, name string, out *fuse.Ent
 		return nil, syscall.EACCES
 	}
 	if err != nil {
+		if err == unix.ESTALE {
+			n.s.noteStale(n, "passthrough from the host file system (lookup of "+name+")", 0)
+		}
 		return nil, fs.ToErrno(err)
 	}
 	defer unix.Close(fd)
@@ -217,7 +231,7 @@ func (n *node) Getattr(ctx context.Context, f fs.FileHandle, out *fuse.AttrOut) 
 	if fh != nil && !n.s.getattrByPath(ctx) {
 		return fh.Getattr(ctx, out) // the kernel named the handle
 	}
-	errno := n.withFd(func(fd int, st *syscall.Stat_t) syscall.Errno {
+	errno := n.withFdNote(false, func(fd int, st *syscall.Stat_t) syscall.Errno {
 		n.s.fillAttr(st, out)
 		return 0
 	})
@@ -380,6 +394,9 @@ func (n *node) Open(ctx context.Context, flags uint32) (fs.FileHandle, uint32, s
 			return 0
 		})
 		if !again || try >= openRetries {
+			if again {
+				n.s.noteStale(n, "host open of the resolved file failed every try", 0)
+			}
 			break
 		}
 	}
@@ -422,7 +439,7 @@ func (n *node) withNamed(ctx context.Context, open bool, fn func(fd int, st *sys
 		Resolve: resolveFlags,
 	})
 	if err != nil {
-		return stale(err)
+		return n.s.staleWalk(n, err)
 	}
 	defer unix.Close(fd)
 	var st syscall.Stat_t
@@ -431,8 +448,15 @@ func (n *node) withNamed(ctx context.Context, open bool, fn func(fd int, st *sys
 	}
 	id := n.StableAttr()
 	replaced := st.Ino != id.Ino || generation(fd) != id.Gen
-	if replaced && (id.Mode != syscall.S_IFREG || st.Mode&syscall.S_IFMT != syscall.S_IFREG || !n.s.secondStale(ctx, n.rel(), open)) {
-		return syscall.ESTALE // the guest looks the name up again
+	if replaced && (id.Mode != syscall.S_IFREG || st.Mode&syscall.S_IFMT != syscall.S_IFREG) {
+		n.s.noteStale(n, "re-walk mismatch (not a file)", 0)
+		return syscall.ESTALE
+	}
+	if replaced {
+		if retry, why, age := n.s.secondStale(ctx, n.rel(), open); !retry {
+			n.s.noteStale(n, why, age)
+			return syscall.ESTALE // the guest looks the name up again
+		}
 	}
 	if !replaced && open {
 		n.s.staleDone(ctx) // a retry that found the name unchanged ends here
@@ -463,22 +487,83 @@ type staleArm struct {
 // another ESTALE would fail its syscall. Otherwise it records this ESTALE
 // for the thread and the caller answers it. A request without a thread id
 // (0: not from a guest process) is never a retry.
-func (s *Session) secondStale(ctx context.Context, path string, open bool) bool {
+func (s *Session) secondStale(ctx context.Context, path string, open bool) (retry bool, why string, age time.Duration) {
 	c, ok := fuse.FromContext(ctx)
 	if !ok || c.Pid == 0 {
-		return false
+		return false, "re-walk mismatch (no guest thread id)", 0
 	}
 	now := time.Now()
+	why = "re-walk mismatch (first, armed)"
 	if v, ok := s.staleArms.Load(c.Pid); ok {
-		if a := v.(staleArm); a.path == path && now.Sub(a.at) < staleRetryBound {
+		a := v.(staleArm)
+		age = now.Sub(a.at)
+		switch {
+		case a.path == path && age < staleRetryBound:
 			if open { // the retry ends with its OPEN; its GETATTR comes first
 				s.staleArms.Delete(c.Pid)
 			}
-			return true
+			return true, "", age
+		case a.path == path:
+			why = "arm older than the retry window (a slow retry, or a new open)"
+		default:
+			why = "re-walk mismatch (thread armed for another path)"
 		}
 	}
 	s.staleArms.Store(c.Pid, staleArm{path: path, at: now})
-	return false
+	return false, why, age
+}
+
+// staleWalk maps a failed re-walk of n's path (stale) and logs an ESTALE
+// it answers: the path is gone, or the host file system answered ESTALE
+// itself (passed through).
+func (s *Session) staleWalk(n *node, err error) syscall.Errno {
+	e := stale(err)
+	if e == syscall.ESTALE {
+		why := "path gone (" + unix.ErrnoName(err.(syscall.Errno)) + ")"
+		if err == unix.ESTALE {
+			why = "passthrough from the host file system"
+		}
+		s.noteStale(n, why, 0)
+	}
+	return e
+}
+
+// noteStale logs an ESTALE answered to the guest: the op (the node method
+// that answers it), why, the path and, for a thread that was armed, the age
+// of its arm, to the agent's log (Options.Logger is unset in the agent).
+// At most staleLogPerSec lines a second per session; the count
+// of the rest is in the next line.
+func (s *Session) noteStale(n *node, why string, age time.Duration) {
+	sec := time.Now().Unix()
+	if s.staleLogSec.Swap(sec) != sec {
+		s.staleLogN.Store(0)
+	}
+	if s.staleLogN.Add(1) > staleLogPerSec {
+		s.staleLogDropped.Add(1)
+		return
+	}
+	log.Printf("[host-agent] nodefs %s: ESTALE to the guest: %s op=%s path=%q arm_age=%v (suppressed before: %d)",
+		s.attachID, why, staleOp(), n.rel(), age.Round(time.Microsecond), s.staleLogDropped.Swap(0))
+}
+
+const staleLogPerSec = 20
+
+// staleOp is the node op on the stack (Open, Getattr, ...).
+func staleOp() string {
+	pc := make([]uintptr, 16)
+	frames := runtime.CallersFrames(pc[:runtime.Callers(3, pc)])
+	op := "?"
+	for {
+		f, more := frames.Next()
+		if i := strings.LastIndex(f.Function, "(*node)."); i >= 0 {
+			if m := f.Function[i+len("(*node)."):]; m != "" && m[0] >= 'A' && m[0] <= 'Z' {
+				op = m
+			}
+		}
+		if !more {
+			return op
+		}
+	}
 }
 
 // hostOpenFlags is what a guest's open flags become on the host fd. O_APPEND
