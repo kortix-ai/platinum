@@ -76,9 +76,6 @@ type fileData struct {
 	appendOnly bool
 	appendBuf  []byte
 	dropped    bool // removed from c.files with its cache file: never use, look it up again
-	// the cache file is also a local-class file (dflink.go): copy before changing it
-	linked  bool
-	linkIno uint64
 	// an append publish whose response never came (timeout): it may have
 	// committed. It is resent with the SAME request id before anything else,
 	// so metad's idempotency record decides; unkLen = appendBuf bytes it held.

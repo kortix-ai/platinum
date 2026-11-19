@@ -5,15 +5,13 @@ package client2
 // switches only so each change's contribution can be measured on its own.
 //
 //	noflush    FOPEN_NOFLUSH on read-only opens, and on write opens whose
-//	           publish can wait for RELEASE (under a lease, or local class)
+//	           publish can wait for RELEASE (under a lease)
 //	killpriv   negotiate HANDLE_KILLPRIV_V2: the kernel asks
 //	           security.capability once per inode instead of once per write;
 //	           the daemon clears suid/sgid itself (killpriv.go)
 //	noxattr    answer getxattr ENOSYS: the kernel never asks again (drops
 //	           user.* xattrs: contract change, measured only)
 //	symlinks   FUSE_CACHE_SYMLINKS
-//	localttl   local-class (node_modules …) entries/attrs/listings cached by
-//	           the kernel for 24 h (only this mount changes them)
 //	leasettl   lease-long (24 h) kernel entry/attr TTLs for loaded leased dirs,
 //	           with exact invalidation when the lease ends
 //	memfile    small files live in memory, no local cache file per file
@@ -25,9 +23,6 @@ package client2
 //	           mapping of the file (same crash guarantee, no write(2) per op)
 //	wbehind    a 1 MiB chunk completed by a write is hashed and stored in the
 //	           background; the publish (close/fsync) only waits for those in flight
-//	dflink     link() / whole-file copy_file_range from a shared file into the
-//	           local class makes an independent copy without copying bytes
-//	           (the local name hard-links the cache file; copy on write)
 //	gc400      GOGC 400 for the daemon
 //	noopendir  FUSE_NO_OPENDIR_SUPPORT (go-fuse patch): no OPENDIR/RELEASEDIR
 //	           round trips; the kernel caches every listing, invalidated by
@@ -42,7 +37,7 @@ import (
 	"sync"
 )
 
-var expAll = []string{"noflush", "killpriv", "symlinks", "localttl", "leasettl", "memfile", "gc400", "cfr", "rmtree", "mmapjournal", "nodefperm", "noopendir", "dflink"}
+var expAll = []string{"noflush", "killpriv", "symlinks", "leasettl", "memfile", "gc400", "cfr", "rmtree", "mmapjournal", "nodefperm", "noopendir"}
 
 type expSet struct {
 	once sync.Once

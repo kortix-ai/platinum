@@ -70,8 +70,6 @@ type Config struct {
 	// change (conditional publish of the whole file, rebase on ESTALE,
 	// one publish per close under the file lock). A/B only.
 	AppendPublish bool
-	LocalGlobs    string // node/box class: "" = DefaultLocalGlobs, "none" = off
-	Stores        string // extra package store roots, always shared (stores.go); "none" = no defaults either
 
 	// Exp: kernel-interface experiments (fastfuse branch only), a comma list
 	// of names (see exps.go). MaxWrite/MaxBackground: FUSE init knobs.
@@ -196,10 +194,6 @@ type Client struct {
 	lostMu    sync.Mutex
 	lostNames map[nameKey]uint64
 
-	localGlobs      []string
-	localMatch      globSet
-	localGen        atomic.Uint64 // bumped on every change to this mount's local entries (local.go, dflink.go)
-	localDir        string
 	dl              *deleg
 	testNoRenew     bool // tests: simulate a holder that stops renewing
 	testNoFence     bool
@@ -228,10 +222,6 @@ type Client struct {
 	lockTTL atomic.Int64 // metad's lock lease (ns), from lock replies
 	locks   lockTable    // advisory locks held through metad (locks.go)
 	exps    expSet       // fastfuse experiments (exps.go)
-
-	stores    *storeSet // package stores: always shared (stores.go)
-	localDirs sync.Map  // shared dir ino -> its local backing dir exists (local.go)
-	cow       cowLinks  // local files that share their inode with a cache file (dflink.go)
 
 	reclaimOnce sync.Once
 	reclaimQ    chan deadFile // dead cache files deleted off the op path (memfile.go)
@@ -298,10 +288,6 @@ type stats struct {
 	listCacheHits  atomic.Int64
 	listCacheMiss  atomic.Int64
 	cfrClones      atomic.Int64
-	dflinks        atomic.Int64 // dflink.go: local names made as a link of a cache file
-	dflinkWrites   atomic.Int64 // ... made by writing the cached bytes once
-	dflinkBreaks   atomic.Int64 // local changes that moved the shared side away first
-	dflinkCopies   atomic.Int64 // cache files copied before a change (either side)
 	cacheDirOpens  atomic.Int64
 	coalesced      atomic.Int64
 	salvaged       atomic.Int64 // ops before a rejected one in a batch, committed again as their own batch
@@ -394,24 +380,6 @@ func New(cfg Config) (*Client, error) {
 	}
 	c.dl = newDeleg()
 	c.initBudgets()
-	c.localDir = filepath.Join(cfg.Cache, "local") // persists: this mount's node_modules etc.
-	c.scanLocalDirs()
-	switch cfg.Stores {
-	case "none":
-		c.stores = newStoreSet("")
-	case "":
-		c.stores = newStoreSet(DefaultStores)
-	default:
-		c.stores = newStoreSet(DefaultStores + "," + cfg.Stores)
-	}
-	switch cfg.LocalGlobs {
-	case "":
-		c.localGlobs = parseGlobs(DefaultLocalGlobs)
-	case "none":
-	default:
-		c.localGlobs = parseGlobs(cfg.LocalGlobs)
-	}
-	c.localMatch = newGlobSet(c.localGlobs)
 	c.k = newConn(c)
 	c.notif = newNotifier(c)
 	return c, nil

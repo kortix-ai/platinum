@@ -192,7 +192,7 @@ func runPermOp(base, op string, cuid, cgid int) syscall.Errno {
 }
 
 func TestFUSEFastPermDifferential(t *testing.T) {
-	m := fuseMountsX(t, 1, "nodefperm,noflush,localttl,leasettl,killpriv,memfile")[0]
+	m := fuseMountsX(t, 1, "nodefperm,noflush,leasettl,killpriv,memfile")[0]
 	ref := t.TempDir()
 	searchable(ref)
 	searchable(m)
@@ -235,7 +235,7 @@ func TestFUSEFastPermDifferential(t *testing.T) {
 // A dir that loses o+x must stop every non-owner walk through it at once,
 // even through dentries the kernel cached while it was searchable.
 func TestFUSEFastPermTraversal(t *testing.T) {
-	m := fuseMountsX(t, 1, "nodefperm,leasettl,localttl")[0]
+	m := fuseMountsX(t, 1, "nodefperm,leasettl")[0]
 	for _, base := range []string{t.TempDir(), m} {
 		searchable(base)
 		d := filepath.Join(base, "tv")
@@ -290,7 +290,7 @@ func dirNames(dir string) map[string]bool {
 // must answer with B's state (positive and negative entries, listings,
 // attrs, contents).
 func TestFUSEFastCrossClientRecall(t *testing.T) {
-	ms := fuseMountsX(t, 2, "leasettl,noopendir,noflush,localttl,memfile,nodefperm,killpriv,rmtree,mmapjournal,cfr")
+	ms := fuseMountsX(t, 2, "leasettl,noopendir,noflush,memfile,nodefperm,killpriv,rmtree,mmapjournal,cfr")
 	a, b := ms[0], ms[1]
 	d := filepath.Join(a, "d")
 	if err := os.Mkdir(d, 0o755); err != nil { // A leases d
@@ -399,12 +399,12 @@ func TestFUSEFastListingCacheAndClone(t *testing.T) {
 	delete(want, "f08")
 	want["g08"] = true
 	same("after rename")
-	os.Mkdir(filepath.Join(d, "node_modules"), 0o755) // local class
+	os.Mkdir(filepath.Join(d, "node_modules"), 0o755)
 	want["node_modules"] = true
-	same("after local mkdir")
+	same("after mkdir node_modules")
 	os.Remove(filepath.Join(d, "node_modules"))
 	delete(want, "node_modules")
-	same("after local rmdir")
+	same("after rmdir node_modules")
 
 	data := make([]byte, 3<<20+4321)
 	for i := range data {

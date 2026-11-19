@@ -32,8 +32,6 @@ func runMount(args []string) error {
 	fs.StringVar(&c.Replay, "replay", "", "at mount start, prefetch the chunks recorded in /.sfs-rec/NAME")
 	fs.BoolVar(&c.FuseDebug, "fuse-debug", false, "log every FUSE op")
 	fs.BoolVar(&c.Verbose, "v", false, "verbose")
-	fs.StringVar(&c.Stores, "stores", "", "package store roots (path suffixes, comma list) always wholly shared: the local-class globs never apply inside them (always on: "+client2.DefaultStores+"; \"none\" = none)")
-	fs.StringVar(&c.LocalGlobs, "local-globs", "", "node/box class: comma list of names kept local to this mount, never shared (default "+client2.DefaultLocalGlobs+"; \"none\" = off)")
 	fs.BoolVar(&c.NoLeases, "no-leases", false, "disable P3 delegations (pure shared mode)")
 	fs.Int64Var(&c.CacheBytes, "cache-mb", 0, "metadata cache budget in MiB across inodes, dentries and listings (0 = unbounded)")
 	fs.StringVar(&c.Exp, "x", "", "fastfuse experiments: comma list (client2/exps.go), \"all\" = the default set, -name removes one")

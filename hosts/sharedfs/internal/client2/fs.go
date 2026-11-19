@@ -2,7 +2,6 @@ package client2
 
 import (
 	"context"
-	"os"
 	"sync/atomic"
 	"syscall"
 	"time"
@@ -139,9 +138,6 @@ func (n *node) OnForget() {
 func (n *node) child(ctx context.Context, name string, in *wire2.Inode, out *fuse.EntryOut) *fs.Inode {
 	c := n.c
 	c.fillAttr(in, &out.Attr)
-	if in.Type == "d" {
-		c.noteDir(n.ino, name, in.Ino)
-	}
 	// Reuse the live node for this ino: a fresh Inode would be dropped by the
 	// bridge in favour of the known one, leaving knodes pointing at a node the
 	// kernel never references (and its invalidations silently lost).
@@ -177,12 +173,6 @@ func (n *node) Lookup(ctx context.Context, name string, out *fuse.EntryOut) (*fs
 	}
 	if errno := n.c.may(ctx, n, mayExec); errno != 0 {
 		return nil, errno
-	}
-	if n.c.isLocalIn(n.ino, name) {
-		n.c.revalOther(ctx, "lookup-local", n.ino)
-		ch, errno := n.localLookup(ctx, name, out)
-		n.traversal(out)
-		return ch, errno
 	}
 	var in *wire2.Inode
 	var errno syscall.Errno
@@ -363,12 +353,11 @@ func (n *node) Readdir(ctx context.Context) (fs.DirStream, syscall.Errno) {
 	}
 	out := make([]fuse.DirEntry, 0, len(ents))
 	for _, e := range ents {
-		if n.c.localClass(n.ino, e.Name) && n.c.hasLocalEntry(n.ino, e.Name) || isTrashName(e.Name) {
-			continue // shadowed by this mount's local entry (if any); trash is hidden
+		if isTrashName(e.Name) {
+			continue // trash is hidden
 		}
 		out = append(out, fuse.DirEntry{Name: e.Name, Ino: e.Ino, Mode: typeMode(e.Type)})
 	}
-	out = append(out, n.c.localEntries(n.ino)...)
 	return fs.NewListDirStream(out), 0
 }
 
@@ -478,9 +467,6 @@ func (n *node) Create(ctx context.Context, name string, flags uint32, mode uint3
 	if errno := n.mayCreate(ctx, name, flags); errno != 0 {
 		return nil, nil, 0, errno
 	}
-	if n.c.isLocalIn(n.ino, name) {
-		return n.localCreate(ctx, name, flags, mode, out)
-	}
 	c := n.c
 	uid, gid := caller(ctx)
 	excl := flags&syscall.O_EXCL != 0
@@ -523,9 +509,6 @@ func (n *node) Mkdir(ctx context.Context, name string, mode uint32, out *fuse.En
 	if errno := n.c.may(ctx, n, mayWrite|mayExec); errno != 0 {
 		return nil, errno
 	}
-	if n.c.isLocalIn(n.ino, name) {
-		return n.localMkdir(ctx, name, mode, out)
-	}
 	uid, gid := caller(ctx)
 	in, _, errno := n.c.createEntry(wire2.OMkdir, n.ino, name, mode, uid, gid, false, "", 0)
 	if errno != 0 {
@@ -542,9 +525,6 @@ func (n *node) Symlink(ctx context.Context, target, name string, out *fuse.Entry
 	defer track("symlink").done()
 	if errno := n.c.may(ctx, n, mayWrite|mayExec); errno != 0 {
 		return nil, errno
-	}
-	if n.c.isLocalIn(n.ino, name) {
-		return n.localSymlink(ctx, target, name, out)
 	}
 	uid, gid := caller(ctx)
 	in, _, errno := n.c.createEntry(wire2.OSymlink, n.ino, name, 0, uid, gid, false, target, 0)
@@ -578,12 +558,6 @@ func (n *node) Link(ctx context.Context, target fs.InodeEmbedder, name string, o
 	if !ok {
 		return nil, syscall.EXDEV
 	}
-	if c.isLocalIn(n.ino, name) { // never a shared entry: a local copy, or EXDEV
-		if !c.exp("dflink") {
-			return nil, syscall.EXDEV
-		}
-		return n.linkLocalName(ctx, tn, name, out)
-	}
 	in, errno := c.linkEntry(tn.ino, n.ino, name)
 	if errno != 0 {
 		return nil, errno
@@ -600,10 +574,6 @@ func (n *node) Unlink(ctx context.Context, name string) syscall.Errno {
 	if errno := n.c.mayRemove(ctx, n, name); errno != 0 {
 		return errno
 	}
-	if n.c.isLocalIn(n.ino, name) {
-		defer n.c.localGen.Add(1)
-		return fs.ToErrno(syscall.Unlink(n.c.localPath(n.ino, name)))
-	}
 	var hint uint64
 	if ch := n.GetChild(name); ch != nil {
 		if cn, ok := ch.Operations().(*node); ok {
@@ -619,10 +589,6 @@ func (n *node) Rmdir(ctx context.Context, name string) syscall.Errno {
 	if errno := n.c.mayRemove(ctx, n, name); errno != 0 {
 		return errno
 	}
-	if n.c.isLocalIn(n.ino, name) {
-		defer n.c.localGen.Add(1)
-		return fs.ToErrno(syscall.Rmdir(n.c.localPath(n.ino, name)))
-	}
 	if ch := n.c.childDir(n.ino, name); ch != 0 {
 		n.c.dl.lmu.Lock()
 		cl := n.c.dl.leases[ch]
@@ -632,10 +598,6 @@ func (n *node) Rmdir(ctx context.Context, name string) syscall.Errno {
 				return errno
 			}
 		}
-		if n.c.hasLocal(ch) {
-			return syscall.ENOTEMPTY // it still holds local-class entries
-		}
-		defer n.c.dropLocalDir(ch)
 	}
 	return n.c.rmdirEntry(n.ino, name)
 }
@@ -647,15 +609,6 @@ func (n *node) Rename(ctx context.Context, name string, newParent fs.InodeEmbedd
 		if errno := n.c.mayRename(ctx, n, name, np, newName, np.ino == n.ino); errno != 0 {
 			return errno
 		}
-	}
-	if l1, l2 := n.c.isLocalIn(n.ino, name), n.c.isLocalIn(newParentIno(newParent), newName); l1 || l2 {
-		np, ok := newParent.(*node)
-		if !l1 || !l2 || !ok || flags != 0 {
-			return syscall.EXDEV // across the local/shared boundary: tools copy instead
-		}
-		n.c.mkLocalParent(np.ino)
-		defer n.c.localGen.Add(1)
-		return fs.ToErrno(os.Rename(n.c.localPath(n.ino, name), n.c.localPath(np.ino, newName)))
 	}
 	c := n.c
 	np, ok := newParent.(*node)

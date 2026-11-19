@@ -22,7 +22,6 @@ import (
 	"context"
 	"fmt"
 	"os"
-	"path/filepath"
 	"strconv"
 	"strings"
 	"syscall"
@@ -219,36 +218,11 @@ func (n *node) pattr() (pattr, syscall.Errno) {
 
 // childPattr: attrs of parent/name, ok=false if it does not exist.
 func (n *node) childPattr(name string) (pattr, bool) {
-	if n.c.isLocalIn(n.ino, name) {
-		var st syscall.Stat_t
-		if syscall.Lstat(n.c.localPath(n.ino, name), &st) != nil {
-			return pattr{}, false
-		}
-		return pattr{uint32(st.Mode), st.Uid, st.Gid}, true
-	}
 	in, errno := n.c.lookup(n.ino, name)
 	if errno != 0 {
 		return pattr{}, false
 	}
 	return pattr{typeMode(in.Type) | in.Mode&0o7777, in.Uid, in.Gid}, true
-}
-
-func (n *localNode) backingPath() string { return n.BackingPath() }
-
-func (n *localNode) pattr() (pattr, syscall.Errno) {
-	var st syscall.Stat_t
-	if err := syscall.Lstat(n.backingPath(), &st); err != nil {
-		return pattr{}, fs.ToErrno(err)
-	}
-	return pattr{uint32(st.Mode), st.Uid, st.Gid}, 0
-}
-
-func (n *localNode) childPattr(name string) (pattr, bool) {
-	var st syscall.Stat_t
-	if syscall.Lstat(filepath.Join(n.backingPath(), name), &st) != nil {
-		return pattr{}, false
-	}
-	return pattr{uint32(st.Mode), st.Uid, st.Gid}, true
 }
 
 type permNode interface {
@@ -367,15 +341,6 @@ func (n *node) traversal(out *fuse.EntryOut) {
 	}
 }
 
-func (n *localNode) traversal(out *fuse.EntryOut) {
-	if !n.c.exp("nodefperm") {
-		return
-	}
-	if a, errno := n.pattr(); errno == 0 {
-		n.c.traversal(a, out)
-	}
-}
-
 // mayCreate: open(O_CREAT) of name in n: an existing name needs the open
 // permission on it, a new one W|X on the dir.
 func (n *node) mayCreate(ctx context.Context, name string, flags uint32) syscall.Errno {
@@ -416,11 +381,6 @@ func (n *node) Access(ctx context.Context, mask uint32) syscall.Errno {
 	return n.c.access(ctx, n, mask)
 }
 
-func (n *localNode) Access(ctx context.Context, mask uint32) syscall.Errno {
-	return n.c.access(ctx, n, mask)
-}
-
 var (
 	_ fs.NodeAccesser = (*node)(nil)
-	_ fs.NodeAccesser = (*localNode)(nil)
 )

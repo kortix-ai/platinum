@@ -57,7 +57,7 @@ func (a *API) acquire(vol string) (*client2.Client, func(), error) {
 		c, err := client2.New(client2.Config{
 			Metad: a.cfg.Metad, HTTP: a.cfg.MetadHTTP, Vol: vol, Cache: cache,
 			ID: "files-api/" + vol, Mountpoint: "/files-api",
-			NoLeases: true, LocalGlobs: "none", Stores: "none", CTO: "strict",
+			NoLeases: true, CTO: "strict",
 		})
 		if err != nil {
 			return nil, nil, err

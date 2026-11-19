@@ -138,8 +138,7 @@ func AckedChild(metad, http, vol, id, cache, logPath string, seed int64, reqTime
 	}
 	lg.put(aline{Ph: "start", Pid: os.Getpid()})
 	cfg := client2.Config{Metad: metad, HTTP: http, Vol: vol, Cache: cache, ID: id, Mountpoint: "/" + id,
-		ReqTimeout: reqTimeout, LocalGlobs: "none",
-		OnLoss: func(ls []client2.LostOp) { lg.put(aline{Ph: "lost", Lost: ls}) }}
+		ReqTimeout: reqTimeout, OnLoss: func(ls []client2.LostOp) { lg.put(aline{Ph: "lost", Lost: ls}) }}
 	c, err := client2.New(cfg)
 	if err != nil {
 		return err
@@ -901,7 +900,7 @@ func runPair(metad, http, vol, id, cache string, reqTimeout time.Duration, lg *a
 		dir := cache + "-" + role
 		os.RemoveAll(dir)
 		cfg := client2.Config{Metad: metad, HTTP: http, Vol: vol, Cache: dir, ID: id + "-" + role, Mountpoint: "/" + id + "-" + role,
-			ReqTimeout: reqTimeout, LocalGlobs: "none", NoLeases: role == "pr"}
+			ReqTimeout: reqTimeout, NoLeases: role == "pr"}
 		c, err := client2.New(cfg)
 		if err != nil {
 			return nil
@@ -1052,7 +1051,7 @@ func runProof(metad, http, vol, id, cache string, reqTimeout time.Duration, lg *
 		dir := cache + "-" + role
 		os.RemoveAll(dir)
 		cfg := client2.Config{Metad: metad, HTTP: http, Vol: vol, Cache: dir, ID: id + "-" + role, Mountpoint: "/" + id + "-" + role,
-			ReqTimeout: reqTimeout, LocalGlobs: "none", NoLeases: true}
+			ReqTimeout: reqTimeout, NoLeases: true}
 		c, err := client2.New(cfg)
 		if err != nil {
 			return nil
