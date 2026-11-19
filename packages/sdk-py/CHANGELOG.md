@@ -10,6 +10,13 @@
   managed processes, exposed ports, and `resume`, which starts a stopped sandbox again. `secrets=[...]` attaches org
   secrets, so tools call APIs with keys the sandbox never holds; `pause_on_exit=True` stops instead of deleting.
   `import platinum` does not import it. Guide: https://platinum.dev/docs/sdk/openai-agents
+- `platinum.deepagents`: a sandbox backend for LangChain Deep Agents (`deepagents` 0.7.x), installed with the
+  `deepagents` extra. `PlatinumSandbox` subclasses `BaseSandbox`, so a deep agent's `execute`, `ls`, `read_file`,
+  `write_file`, `edit_file`, `glob` and `grep` tools run in a Platinum sandbox: `execute` (one `POST /exec` up to
+  80 s, a managed process beyond that or with `timeout=0`; exit code 124 on a timeout; output cut at
+  `max_output_bytes`) and `upload_files`/`download_files` on the filesystem API. `PlatinumSandbox.create()` makes a
+  sandbox that `close()` (or leaving a `with` block) deletes; `PlatinumSandbox(sandbox=...)` and `.connect(id)` wrap
+  one that stays. A stopped sandbox is started again on the next call. `import platinum` does not import it.
 
 ## 0.7.1
 

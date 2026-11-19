@@ -26,6 +26,9 @@ test = ["pytest>=7"]
 # platinum.openai_agents — the OpenAI Agents SDK sandbox provider. Optional:
 # `import platinum` never imports it. openai-agents itself needs Python 3.10+.
 openai-agents = ["openai-agents>=0.25,<0.26"]  # the provider subclasses the SDK's sandbox base classes, which change between 0.x minors
+# platinum.deepagents — the LangChain Deep Agents sandbox backend. Optional:
+# `import platinum` never imports it. deepagents itself needs Python 3.11+.
+deepagents = ["deepagents>=0.7.40,<0.8"]  # the backend subclasses BaseSandbox, which changes between 0.x minors
 
 [project.urls]
 Homepage = "https://platinum.dev"

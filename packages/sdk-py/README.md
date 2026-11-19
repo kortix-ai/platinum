@@ -203,6 +203,37 @@ of a stopped sandbox (`pause_on_exit=True` stops instead of deleting, keeping
 memory and processes). Not supported: cloud bucket mounts, and native snapshot
 persistence. `import platinum` does not import `openai-agents`.
 
+## LangChain Deep Agents
+
+`platinum.deepagents` is a sandbox backend for LangChain Deep Agents
+(`deepagents` 0.7.x, Python 3.11+). The agent's `execute`, `ls`, `read_file`,
+`write_file`, `edit_file`, `glob` and `grep` tools then run in a Platinum microVM:
+
+```bash
+pip install 'platinum-sdk[deepagents]'
+```
+
+```python
+from deepagents import create_deep_agent
+from platinum.deepagents import PlatinumSandbox
+
+with PlatinumSandbox.create(cpu=2, ram_mb=2048) as backend:   # PT_TOKEN / PT_API_URL; deleted on exit
+    agent = create_deep_agent(model=model, backend=backend)
+    agent.invoke({"messages": [{"role": "user", "content": "Write hello.py and run it."}]})
+```
+
+`PlatinumSandbox(sandbox=sbx)` wraps a `Sandbox` you already have, and
+`PlatinumSandbox.connect(sandbox_id)` attaches to one by id; neither deletes it
+(`backend.delete_sandbox()` does). Commands run with `bash -c` in the template's
+working directory (`workdir=` sets another). Without a timeout a command may run
+`timeout` seconds (default 30 minutes); a timeout up to 80 s is one exec request,
+a longer one or `timeout=0` runs as a managed process. A timed-out command
+returns exit code 124 with the output it printed. Output is stdout then stderr,
+cut at `max_output_bytes` (default 100,000). Deep Agents' own file operations
+always take the one-request path and are not cut. `upload_files`/`download_files`
+use the filesystem API and move large files in parts. A stopped sandbox is
+started again on the next call. `import platinum` does not import `deepagents`.
+
 ## Limits worth knowing
 
 - **One `files.write` body is at most 128 MiB less 4 KiB** (134,213,632 bytes). A larger
@@ -231,7 +262,8 @@ teardown. This proves SDK transport parity, not guest execution or live-fleet
 behavior. The live e2e is opt-in:
 `PT_E2E=1 PT_API_URL=… PT_TOKEN=… pytest test_e2e.py`.
 `tests/test_openai_agents.py` runs only when `openai-agents` is installed
-(`pip install -e '.[test,openai-agents]'`) and is skipped otherwise.
+(`pip install -e '.[test,openai-agents]'`) and is skipped otherwise;
+`tests/test_deepagents.py` likewise needs the `deepagents` extra.
 
 ## Examples
 
