@@ -4221,12 +4221,13 @@ const CAP_FIELDS = [
   ['maxTotalCpu', 'total vCPU'], ['maxTotalRamMb', 'total RAM·MB'], ['maxTotalDiskGb', 'total disk·GB'],
 ];
 
-// ── one org's volume limits: tier value vs override, editable per field ──
-// A blank override uses the tier. 0 means unlimited where the field allows it.
+// ── one org's volume limits: default vs override, editable per field ──
+// Every org gets the same defaults (not per tier). A blank override uses the
+// default. 0 means unlimited where the field allows it.
 const VOL_LIMIT_ROWS = [
   { f: 'volMaxCount', label: 'volumes', unlimited: true, hint: '0 = unlimited' },
   { f: 'volMaxStoredGiB', label: 'stored GiB', unlimited: true, hint: 'all volumes, history included · 0 = unlimited' },
-  { f: 'volMaxGiB', label: 'GiB per volume', hint: 'the size volumes grow to: 10, 50, 100, 250, 500 or 1024; above the tier on free, set stored GiB too' },
+  { f: 'volMaxGiB', label: 'GiB per volume', hint: 'the size volumes grow to: 10, 50, 100, 250, 500 or 1024' },
   { f: 'volMaxMountsPerSandbox', label: 'mounts per sandbox', hint: 'at most 8' },
   { f: 'volCommitsPerMinute', label: 'commits per minute' },
 ];
@@ -4256,13 +4257,12 @@ const OrgVolumeLimits = ({ token, orgId, onSaved }) => {
   return html`
     <div class="space-y-1">
       <div class="flex flex-wrap items-baseline gap-x-3 gap-y-1 px-1 text-[11px] text-zinc-500">
-        <span>tier <span class="font-mono text-zinc-300">${data.tier}</span></span>
         <span>${data.used.volumes.toLocaleString()} volumes · ${fmtBytes(data.used.stored_bytes)} stored</span>
       </div>
       <div class="table-scroll">
       <table class="w-full text-xs data-table">
         <thead class="bg-zinc-950 text-zinc-500"><tr class="text-left">
-          <th>limit</th><th>tier</th><th>override</th><th>effective</th><th></th>
+          <th>limit</th><th>default</th><th>override</th><th>effective</th><th></th>
         </tr></thead>
         <tbody class="divide-y divide-zinc-900">
           ${VOL_LIMIT_ROWS.map(({ f, label, unlimited, hint }) => {
@@ -4273,10 +4273,10 @@ const OrgVolumeLimits = ({ token, orgId, onSaved }) => {
             return html`
               <tr key=${f} class="group">
                 <td class="text-zinc-300">${label}${hint && html`<div class="text-[10px] text-zinc-600">${hint}</div>`}</td>
-                <td class="tabular-nums text-zinc-500">${fmtVolLimit(data.tier_defaults[f])}</td>
+                <td class="tabular-nums text-zinc-500">${fmtVolLimit(data.defaults[f])}</td>
                 <td>
                   <${Input} type="number" min=${unlimited ? '0' : '1'} style=${{ width: '7rem' }}
-                    placeholder="tier"
+                    placeholder="default"
                     value=${value}
                     onInput=${(e) => setDraft((d) => ({ ...d, [f]: e.target.value }))} />
                 </td>

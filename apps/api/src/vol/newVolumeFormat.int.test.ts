@@ -50,7 +50,7 @@ beforeAll(async () => {
   // A fork keeps its source's size: no image to grow in a stubbed store.
   await setConfig(K.VOL_FORK_GROW, false, 'newVolumeFormat.int');
   const { recordEmptyImage } = await import('./service');
-  const gib = volLimits(orgId).volMaxGiB;
+  const gib = volLimits(orgId).volNewGiB;
   emptyKey = `vol.empty.${fp}.${gib}`;
   await recordEmptyImage(fp, gib, sha('3'), sha('4'), reader);
 });

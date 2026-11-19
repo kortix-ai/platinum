@@ -34,8 +34,8 @@ dbTest('a ready host on another namespace cannot authorize a CP empty-image copy
   const { volLimits } = await import('../config');
   const foreign = volStorageFingerprint({ ...volS3()!.cfg, prefix: 'prod' });
   await pg`UPDATE hosts SET vol_v=2, vol_config_fingerprint=${foreign}, metadata=COALESCE(metadata, '{}'::jsonb) || '{"volChunkV": 2}'::jsonb WHERE id=${host}`;
-  receiptKey = `vol.empty.${foreign}.${volLimits(org).volMaxGiB}`;
-  await recordEmptyImage(foreign, volLimits(org).volMaxGiB, 'a'.repeat(64), 'b'.repeat(64), host);
+  receiptKey = `vol.empty.${foreign}.${volLimits(org).volNewGiB}`;
+  await recordEmptyImage(foreign, volLimits(org).volNewGiB, 'a'.repeat(64), 'b'.repeat(64), host);
   await expect(createVolume(org, { name: 'mismatched', author: { kind: 'system', id: null } }))
     .rejects.toMatchObject({ status: 503, code: 'unavailable' });
   expect(copies).toHaveLength(0);
@@ -50,11 +50,11 @@ dbTest('a ready host on another namespace cannot authorize a CP empty-image copy
   expect(copies).toHaveLength(0);
   expect((await pg<{ op: string }[]>`SELECT op FROM host_commands WHERE host_id=${host}`).map(r => r.op)).toEqual(['volume.gateway.mkempty']);
 
-  await recordEmptyImage(fp, volLimits(org).volMaxGiB, 'a'.repeat(64), 'b'.repeat(64), host);
+  await recordEmptyImage(fp, volLimits(org).volNewGiB, 'a'.repeat(64), 'b'.repeat(64), host);
   await expect(createVolume(org, { name: 'ready', author: { kind: 'system', id: null } })).rejects.toThrow('copy reached');
   expect(copies).toHaveLength(2);
   expect(copies.map(([from]) => from).sort()).toEqual([
-    `dev/vol/_platform/empty/${volLimits(org).volMaxGiB}/image.json`,
-    `dev/vol/_platform/empty/${volLimits(org).volMaxGiB}/index.bin`,
+    `dev/vol/_platform/empty/${volLimits(org).volNewGiB}/image.json`,
+    `dev/vol/_platform/empty/${volLimits(org).volNewGiB}/index.bin`,
   ]);
 });

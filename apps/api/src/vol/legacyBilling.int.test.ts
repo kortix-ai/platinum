@@ -34,7 +34,7 @@ beforeAll(async () => {
              metadata = COALESCE(metadata, '{}'::jsonb) || '{"volChunkV": 2}'::jsonb WHERE id = ${hostId}`;
   // Every gateway candidate's object store has the empty image a create copies.
   const { volLimits } = await import('../config');
-  const size = volLimits(orgId).volMaxGiB;
+  const size = volLimits(orgId).volNewGiB;
   for (const h of await pg`SELECT DISTINCT vol_config_fingerprint AS fp FROM hosts WHERE vol_v >= 1 AND vol_config_fingerprint IS NOT NULL`) {
     const key = `vol.empty.${h.fp}.${size}`;
     const [have] = await pg`SELECT 1 FROM region_state WHERE key = ${key}`;

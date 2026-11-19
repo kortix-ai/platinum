@@ -2,9 +2,9 @@
 // upload and a transfer may be, and the one shape every refusal of them takes.
 //
 // Every limit has one source:
-//   - tier/org limits (count, size, stored bytes, mounts, commit rate, folder
-//     cap): config.ts volLimits(orgId), from limits.org_overrides, then the
-//     tier bundle, then VOL_TIER_DEFAULTS;
+//   - org limits (count, size, stored bytes, mounts, commit rate, folder
+//     cap): config.ts volLimits(orgId), from limits.org_overrides, then
+//     VOL_DEFAULTS (the same for every org, whatever its tier);
 //   - protocol constants (single PUT, block, plan size): here;
 //   - live operator levers (file rate, write slots, transfer in flight): the
 //     limits.vol_* settings, read live.

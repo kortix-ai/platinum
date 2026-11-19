@@ -74,13 +74,13 @@ afterAll(async () => {
   await pg.end();
 });
 
-/** An org whose volume-count limit is `max`, holding `used` volumes, with its tier's empty image built. */
+/** An org whose volume-count limit is `max`, holding `used` volumes, with the empty image a create copies (its new-volume class) built. */
 async function org(max: number, used: number) {
   const orgId = await makeOrg(pg);
   orgs.push(orgId);
   const { patchOrgOverride, volLimits } = await import('../config');
   await patchOrgOverride(orgId, { set: { volMaxCount: max } }, 'createRefusalOrder.int');
-  const gib = volLimits(orgId).volMaxGiB;
+  const gib = volLimits(orgId).volNewGiB;
   const key = `vol.empty.${fp}.${gib}`;
   if (!emptyKeys.has(key)) {
     const { recordEmptyImage } = await import('./service');

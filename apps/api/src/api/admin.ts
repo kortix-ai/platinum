@@ -2077,8 +2077,9 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     return c.json(camelizeAll(rows as any[]).map(o => ({ ...o, regionGrants: orgGrantedRegions(o.id), cellRuntime: cellRuntimeEnabled(o.id) })));
   })
 
-  // One org's volume limits: the tier's values, the org's own overrides, the
-  // effective result, and current usage. Writes go through PATCH /org-overrides.
+  // One org's volume limits: the defaults every org gets (volume limits are
+  // not per tier), the org's own overrides, the effective result, and current
+  // usage. Writes go through PATCH /org-overrides.
   .get('/orgs/:id/volume-limits', async (c) => {
     const id = c.req.param('id');
     if (!/^[A-Za-z0-9_-]+$/.test(id)) return c.json({ error: 'invalid organization id' }, 400);
@@ -2088,7 +2089,7 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         FROM volumes WHERE org_id = ${id} AND driver = 'vold' AND deleted_at IS NULL AND mount_path IS DISTINCT FROM '/'
     `) as any[];
     return c.json({
-      org_id: id, tier: d.tier, effective: d.effective, tier_defaults: d.tierDefaults, override: d.override,
+      org_id: id, effective: d.effective, defaults: d.defaults, override: d.override,
       used: { volumes: Number(u?.volumes ?? 0), stored_bytes: Number(u?.stored_bytes ?? 0) },
     });
   })
