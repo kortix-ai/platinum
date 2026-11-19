@@ -162,7 +162,16 @@ _SWITCH_USER = (
 )
 
 # Request-size limits of the filesystem API (docs/filesystem.md#limits).
-_MAX_UPLOAD_PART_BYTES = 64 * 1024 * 1024  # under the 100 MiB edge cap on PUT /files
+# One write's limit: 16 MiB less header room is the smallest cap deployed (the host's vsock proxy on Dev; prod allows
+# 128 MiB less 4 KiB). A deployment with another cap answers 413 with its `max_bytes`, and parts shrink to it.
+_MAX_UPLOAD_PART_BYTES = 16 * 1024 * 1024 - 4096
+
+
+def _write_limit(error: BaseException) -> Optional[int]:
+    """The per-write byte limit a ``413 payload_too_large`` states, if any."""
+    body = getattr(error, "body", None)
+    limit = body.get("max_bytes") if getattr(error, "status", None) == 413 and isinstance(body, dict) else None
+    return limit if isinstance(limit, int) and limit > 0 else None
 _MAX_RANGE_READ_BYTES = 50 * 1024 * 1024  # GET /files?offset&limit cap per range
 _MAX_EXPOSED_PORTS = 8
 
@@ -785,15 +794,32 @@ class PlatinumSandboxSession(BaseSandboxSession):
         """Write ``data`` to ``path``. A payload past one request's limit is
         uploaded in parts and joined in the guest."""
         timeout = self.state.timeouts.file_transfer_s
-        if len(data) <= _MAX_UPLOAD_PART_BYTES:
-            await self._sandbox.files.write(path, data, timeout=timeout)
-            return
+        part_size = _MAX_UPLOAD_PART_BYTES
+        if len(data) <= part_size:
+            try:
+                await self._sandbox.files.write(path, data, timeout=timeout)
+                return
+            except PlatinumError as e:
+                limit = _write_limit(e)
+                if limit is None or limit >= len(data):
+                    raise
+                part_size = limit
         parts_dir = f"/tmp/openai-agents-upload-{uuid.uuid4().hex}"
         try:
-            for index, start in enumerate(range(0, len(data), _MAX_UPLOAD_PART_BYTES)):
-                await self._sandbox.files.write(
-                    f"{parts_dir}/part-{index:06d}", data[start : start + _MAX_UPLOAD_PART_BYTES], timeout=timeout
-                )
+            offset = index = 0
+            while offset < len(data):
+                chunk = data[offset : offset + part_size]
+                try:
+                    await self._sandbox.files.write(f"{parts_dir}/part-{index:06d}", chunk, timeout=timeout)
+                except PlatinumError as e:
+                    # A deployment with a lower per-write cap says so: retry this part smaller.
+                    limit = _write_limit(e)
+                    if limit is None or limit >= len(chunk):
+                        raise
+                    part_size = limit
+                    continue
+                offset += len(chunk)
+                index += 1
             script = 'mkdir -p -- "$(dirname -- "$1")" && cat "$2"/part-* > "$1"'
             result = await self._run(["sh", "-c", script, "sh", path, parts_dir], timeout=timeout, cwd=None)
             if not result.ok():

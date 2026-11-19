@@ -752,6 +752,37 @@ def test_secrets_are_attached_at_create_and_kept_on_replacement() -> None:
     run(go())
 
 
+def test_uploads_shrink_their_parts_to_the_cap_a_413_states() -> None:
+    fake = FakePlatinum()
+
+    async def go() -> None:
+        client = make(fake)
+        session = await started(client)
+        inner = session._inner if hasattr(session, "_inner") else session
+        writes: list[tuple[str, int]] = []
+
+        async def capped_write(path: str, data: bytes, **_: Any) -> None:
+            if len(data) > 1000:
+                raise pao.PlatinumError(413, {"code": "payload_too_large", "max_bytes": 1000}, "too large", "payload_too_large")
+            writes.append((path, len(data)))
+
+        inner._sandbox.files.write = capped_write  # type: ignore[method-assign]
+        ran: list[list[str]] = []
+
+        async def fake_run(argv: list[str], *, timeout: Any, cwd: Any) -> Any:
+            ran.append(argv)
+            return pao.ExecResult(stdout=b"", stderr=b"", exit_code=0)
+
+        inner._run = fake_run  # type: ignore[method-assign]
+        await inner._upload("/workspace/big.bin", b"x" * 2500)
+        parts = [n for p, n in writes if "/part-" in p]
+        assert parts == [1000, 1000, 500], writes
+        assert any(a[:2] == ["sh", "-c"] and a[-2] == "/workspace/big.bin" for a in ran), "the parts are joined in the guest"
+        await client.close()
+
+    run(go())
+
+
 def test_failed_create_wait_deletes_the_orphan() -> None:
     fake = FakePlatinum()
     fake.create_status = 202
