@@ -3,10 +3,13 @@ package nodefs
 import (
 	"context"
 	"fmt"
+	"log"
 	"os"
 	"path"
+	"runtime"
 	"strings"
 	"syscall"
+	"time"
 
 	"github.com/hanwen/go-fuse/v2/fs"
 	"github.com/hanwen/go-fuse/v2/fuse"
@@ -35,6 +38,8 @@ type node struct {
 	// cache validates what this session's guest caches of the object
 	// across opens (cache_linux.go).
 	cache cacheState
+	// lock does the same at every lock the guest is granted (cache_linux.go).
+	lock lockCache
 }
 
 var (
@@ -76,6 +81,12 @@ func (n *node) volPath() string { return path.Join(n.s.subdir, n.rel()) }
 
 // withFd runs fn on an O_PATH fd of n's host object.
 func (n *node) withFd(fn func(fd int, st *syscall.Stat_t) syscall.Errno) syscall.Errno {
+	return n.withFdNote(true, fn)
+}
+
+// withFdNote is withFd; note false leaves logging a mismatch to the caller
+// (Getattr, which may still answer from a handle or the name's new file).
+func (n *node) withFdNote(note bool, fn func(fd int, st *syscall.Stat_t) syscall.Errno) syscall.Errno {
 	var st syscall.Stat_t
 	if n.IsRoot() {
 		if err := syscall.Fstat(n.s.rootFd, &st); err != nil {
@@ -88,7 +99,7 @@ func (n *node) withFd(fn func(fd int, st *syscall.Stat_t) syscall.Errno) syscall
 		Resolve: resolveFlags,
 	})
 	if err != nil {
-		return stale(err)
+		return n.s.staleWalk(n, err)
 	}
 	defer unix.Close(fd)
 	if err := syscall.Fstat(fd, &st); err != nil {
@@ -98,6 +109,9 @@ func (n *node) withFd(fn func(fd int, st *syscall.Stat_t) syscall.Errno) syscall
 		// The path now names another inode (rename over it, delete and
 		// recreate, or a recycled inode number). The guest's node is
 		// stale, not missing.
+		if note {
+			n.s.noteStale(n, "re-walk mismatch", 0)
+		}
 		return syscall.ESTALE
 	}
 	return fn(fd, &st)
@@ -161,6 +175,9 @@ func (n *node) lookupAt(ctx context.Context, dfd int, name string, out *fuse.Ent
 		return nil, syscall.EACCES
 	}
 	if err != nil {
+		if err == unix.ESTALE {
+			n.s.noteStale(n, "passthrough from the host file system (lookup of "+name+")", 0)
+		}
 		return nil, fs.ToErrno(err)
 	}
 	defer unix.Close(fd)
@@ -216,7 +233,7 @@ func (n *node) Getattr(ctx context.Context, f fs.FileHandle, out *fuse.AttrOut) 
 	if fh != nil && !n.s.getattrByPath(ctx) {
 		return fh.Getattr(ctx, out) // the kernel named the handle
 	}
-	errno := n.withFd(func(fd int, st *syscall.Stat_t) syscall.Errno {
+	errno := n.withFdNote(false, func(fd int, st *syscall.Stat_t) syscall.Errno {
 		n.s.fillAttr(st, out)
 		return 0
 	})
@@ -239,6 +256,17 @@ func (n *node) Getattr(ctx context.Context, f fs.FileHandle, out *fuse.AttrOut) 
 		if _, parent := n.Parent(); parent == nil || n.replaced() {
 			return fh.Getattr(ctx, out)
 		}
+	}
+	if errno == syscall.ESTALE && fh == nil {
+		// No handle: a stat(2) or the permission check of an open through
+		// the name, which another file was renamed over. Answer the file
+		// the name holds now (withNamed), as the open that follows will
+		// open it: an ESTALE here is retried by the guest once, and a
+		// second save inside that retry failed the open (atomic saves).
+		return n.withNamed(ctx, func(fd int, st *syscall.Stat_t, replaced bool) syscall.Errno {
+			n.s.fillAttr(st, out)
+			return 0
+		})
 	}
 	return errno
 }
@@ -332,33 +360,52 @@ func (n *node) Open(ctx context.Context, flags uint32) (fs.FileHandle, uint32, s
 	}
 	var fh *file
 	keep := false
-	errno := n.withFd(func(fd int, st *syscall.Stat_t) syscall.Errno {
-		// Only regular files are opened for I/O on the host. The guest
-		// kernel serves FIFOs and device nodes itself and never sends OPEN
-		// for them; a hostile guest that does must not get the host to
-		// open a device node (or block on a FIFO) on its behalf.
-		switch st.Mode & syscall.S_IFMT {
-		case syscall.S_IFREG:
-		case syscall.S_IFDIR:
-			return syscall.EISDIR
-		default:
-			return syscall.EACCES
+	var errno syscall.Errno
+	for try := 0; ; try++ {
+		var again bool
+		errno = n.withNamed(ctx, func(fd int, st *syscall.Stat_t, replaced bool) syscall.Errno {
+			// Only regular files are opened for I/O on the host. The guest
+			// kernel serves FIFOs and device nodes itself and never sends
+			// OPEN for them; a hostile guest that does must not get the host
+			// to open a device node (or block on a FIFO) on its behalf.
+			switch st.Mode & syscall.S_IFMT {
+			case syscall.S_IFREG:
+			case syscall.S_IFDIR:
+				return syscall.EISDIR
+			default:
+				return syscall.EACCES
+			}
+			hfd, err := hostOpen(procFd(fd), hostOpenFlags(flags), 0)
+			if err == unix.ESTALE || err == unix.ENOENT {
+				// replaced again between the resolve and the open (the host
+				// mount cannot open an inode whose last name just went):
+				// resolve the name again
+				again = true
+				return syscall.ESTALE
+			}
+			if err != nil {
+				return fs.ToErrno(err)
+			}
+			fh = newFile(n, hfd, flags)
+			if flags&syscall.O_APPEND == 0 {
+				// The stamp is the file's before an O_TRUNC: the truncation
+				// changes it, and the next open drops what this one cached.
+				// A replaced file's pages are never the guest's cached ones.
+				fh.hold, keep, _ = n.cache.opened(st, !replaced && flags&syscall.O_TRUNC == 0)
+			}
+			return 0
+		})
+		if !again || try >= openRetries {
+			if again {
+				n.s.noteStale(n, "host open of the resolved file failed every try", 0)
+			}
+			break
 		}
-		hfd, err := unix.Open(procFd(fd), hostOpenFlags(flags), 0)
-		if err != nil {
-			return fs.ToErrno(err)
-		}
-		fh = newFile(n, hfd, flags)
-		if flags&syscall.O_APPEND == 0 {
-			// The stamp is the file's before an O_TRUNC: the truncation
-			// changes it, and the next open drops what this one cached.
-			fh.hold, keep, _ = n.cache.opened(st, flags&syscall.O_TRUNC == 0)
-		}
-		return 0
-	})
+	}
 	if errno != 0 {
 		return nil, 0, errno
 	}
+	n.s.staleDone(ctx)
 	if !n.s.addFile(fh) {
 		fh.close()
 		return nil, 0, syscall.EIO
@@ -367,6 +414,161 @@ func (n *node) Open(ctx context.Context, flags uint32) (fs.FileHandle, uint32, s
 		n.s.changedInode(n.volPath(), nil)
 	}
 	return fh, openReplyFlags(flags, keep), 0
+}
+
+// hostOpen opens the resolved file on the host (a test replaces it).
+var hostOpen = unix.Open
+
+// openRetries bounds how often an open resolves its name again when the file
+// it found was replaced before it could be opened.
+const openRetries = 16
+
+// withNamed is withFd for an open (and the GETATTR of its permission check)
+// that may be the guest VFS's retry of an ESTALE. When n's path names
+// another regular file than n's (a peer's or the host's rename over it, an
+// atomic save), the first request answers ESTALE as before: the guest looks
+// the name up again and gets a node with the new file's attributes. The
+// guest retries once; a second save inside that retry (editors, git and
+// package managers saving a file other guests keep opening) used to fail
+// the open with ESTALE. So a request of the same guest thread for the same
+// path within staleRetryBound (secondStale) gets the file the name holds
+// now (replaced true) instead, as a local file system opens what the name
+// holds when the open resolves it. The handle then serves that file under
+// n: reads, writes and fstat go to its host fd (Getattr answers from the
+// open handle once n's path no longer names n).
+func (n *node) withNamed(ctx context.Context, fn func(fd int, st *syscall.Stat_t, replaced bool) syscall.Errno) syscall.Errno {
+	if n.IsRoot() {
+		return n.withFd(func(fd int, st *syscall.Stat_t) syscall.Errno { return fn(fd, st, false) })
+	}
+	fd, err := unix.Openat2(n.s.rootFd, n.rel(), &unix.OpenHow{
+		Flags:   unix.O_PATH | unix.O_NOFOLLOW | unix.O_CLOEXEC,
+		Resolve: resolveFlags,
+	})
+	if err != nil {
+		return n.s.staleWalk(n, err)
+	}
+	defer unix.Close(fd)
+	var st syscall.Stat_t
+	if err := syscall.Fstat(fd, &st); err != nil {
+		return fs.ToErrno(err)
+	}
+	id := n.StableAttr()
+	replaced := st.Ino != id.Ino || generation(fd) != id.Gen
+	if replaced && (id.Mode != syscall.S_IFREG || st.Mode&syscall.S_IFMT != syscall.S_IFREG) {
+		n.s.noteStale(n, "re-walk mismatch (not a file)", 0)
+		return syscall.ESTALE
+	}
+	if replaced {
+		if retry, why, age := n.s.secondStale(ctx, n.rel()); !retry {
+			n.s.noteStale(n, why, age)
+			return syscall.ESTALE // the guest looks the name up again
+		}
+	}
+	return fn(fd, &st, replaced)
+}
+
+// staleDone ends the calling thread's retry window: its open went through
+// (Open calls it once the host file is open, so an open that resolves the
+// name again inside one request keeps the window).
+func (s *Session) staleDone(ctx context.Context) {
+	if c, ok := fuse.FromContext(ctx); ok && c.Pid != 0 {
+		s.staleArms.Delete(c.Pid)
+	}
+}
+
+// staleRetryBound is how long after an ESTALE for a replaced file a request
+// of the same guest thread for the same path counts as the guest VFS's
+// retry of it (the retry follows at once: a LOOKUP per path component, then
+// the GETATTR or OPEN).
+const staleRetryBound = time.Second
+
+type staleArm struct {
+	path string
+	at   time.Time
+}
+
+// secondStale reports whether the calling guest thread got an ESTALE for
+// path within staleRetryBound: this request is the guest's one retry, and
+// another ESTALE would fail its syscall. Otherwise it records this ESTALE
+// for the thread and the caller answers it. A request without a thread id
+// (0: not from a guest process) is never a retry.
+func (s *Session) secondStale(ctx context.Context, path string) (retry bool, why string, age time.Duration) {
+	c, ok := fuse.FromContext(ctx)
+	if !ok || c.Pid == 0 {
+		return false, "re-walk mismatch (no guest thread id)", 0
+	}
+	now := time.Now()
+	why = "re-walk mismatch (first, armed)"
+	if v, ok := s.staleArms.Load(c.Pid); ok {
+		a := v.(staleArm)
+		age = now.Sub(a.at)
+		switch {
+		case a.path == path && age < staleRetryBound:
+			// every mismatch of the retry is served: its GETATTR, its
+			// OPEN, and the OPEN's own re-resolves; the window ends when
+			// the open succeeds (staleDone)
+			return true, "", age
+		case a.path == path:
+			why = "arm older than the retry window (a slow retry, or a new open)"
+		default:
+			why = "re-walk mismatch (thread armed for another path)"
+		}
+	}
+	s.staleArms.Store(c.Pid, staleArm{path: path, at: now})
+	return false, why, age
+}
+
+// staleWalk maps a failed re-walk of n's path (stale) and logs an ESTALE
+// it answers: the path is gone, or the host file system answered ESTALE
+// itself (passed through).
+func (s *Session) staleWalk(n *node, err error) syscall.Errno {
+	e := stale(err)
+	if e == syscall.ESTALE {
+		why := "path gone (" + unix.ErrnoName(err.(syscall.Errno)) + ")"
+		if err == unix.ESTALE {
+			why = "passthrough from the host file system"
+		}
+		s.noteStale(n, why, 0)
+	}
+	return e
+}
+
+// noteStale logs an ESTALE answered to the guest: the op (the node method
+// that answers it), why, the path and, for a thread that was armed, the age
+// of its arm, to the agent's log (Options.Logger is unset in the agent).
+// At most staleLogPerSec lines a second per session; the count
+// of the rest is in the next line.
+func (s *Session) noteStale(n *node, why string, age time.Duration) {
+	sec := time.Now().Unix()
+	if s.staleLogSec.Swap(sec) != sec {
+		s.staleLogN.Store(0)
+	}
+	if s.staleLogN.Add(1) > staleLogPerSec {
+		s.staleLogDropped.Add(1)
+		return
+	}
+	log.Printf("[host-agent] nodefs %s: ESTALE to the guest: %s op=%s path=%q arm_age=%v (suppressed before: %d)",
+		s.attachID, why, staleOp(), n.rel(), age.Round(time.Microsecond), s.staleLogDropped.Swap(0))
+}
+
+const staleLogPerSec = 20
+
+// staleOp is the node op on the stack (Open, Getattr, ...).
+func staleOp() string {
+	pc := make([]uintptr, 16)
+	frames := runtime.CallersFrames(pc[:runtime.Callers(3, pc)])
+	op := "?"
+	for {
+		f, more := frames.Next()
+		if i := strings.LastIndex(f.Function, "(*node)."); i >= 0 {
+			if m := f.Function[i+len("(*node)."):]; m != "" && m[0] >= 'A' && m[0] <= 'Z' {
+				op = m
+			}
+		}
+		if !more {
+			return op
+		}
+	}
 }
 
 // hostOpenFlags is what a guest's open flags become on the host fd. O_APPEND

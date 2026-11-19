@@ -411,6 +411,7 @@ func (c *Client) Start() error {
 	go c.notif.replay()
 	go c.renewer()
 	go c.k.health(c.stop)
+	go c.openPublisher()
 	c.startChanges()
 	// before anything else touches the volume: a new-epoch op inside a
 	// previous run's leased subtree would break that lease (lease.go)

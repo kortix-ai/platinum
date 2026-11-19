@@ -171,6 +171,13 @@ type Session struct {
 
 	byPath  sync.Map // cancel channel of a GETATTR sent without a handle
 	dirOpen sync.Map // cancel channel of an OPENDIR -> *uint32 open flags
+	// staleArms: guest thread id -> staleArm, the last ESTALE it got for a
+	// replaced file (secondStale)
+	staleArms sync.Map
+	// staleLog*: noteStale's rate limit
+	staleLogSec     atomic.Int64
+	staleLogN       atomic.Int64
+	staleLogDropped atomic.Int64
 
 	torn     sync.Once
 	done     chan struct{}

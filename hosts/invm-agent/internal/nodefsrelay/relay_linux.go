@@ -107,6 +107,10 @@ type Relay struct {
 	reconnects atomic.Uint64
 
 	notes chan []byte // notifications, written by one goroutine of their own
+	// notesQ / notesW count notifications queued and written to the kernel;
+	// lockReqs holds the unique ids of the lock requests out (lockReply).
+	notesQ, notesW atomic.Uint64
+	lockReqs       sync.Map
 
 	wg       sync.WaitGroup
 	failOnce sync.Once
@@ -446,6 +450,11 @@ func (r *Relay) toServer() {
 			return
 		}
 		msg := buf[:n]
+		if len(msg) >= nodefswire.FuseInHeaderLen {
+			if op := binary.LittleEndian.Uint32(msg[4:]); op == opSetlk || op == opSetlkw {
+				r.lockReqs.Store(binary.LittleEndian.Uint64(msg[8:]), struct{}{})
+			}
+		}
 		if r.answerLocally(msg) {
 			bufPool.Put(bp)
 			continue
@@ -536,6 +545,9 @@ func (r *Relay) readLoop(conn net.Conn) error {
 		if h.Seq != last+1 || len(p) < nodefswire.FuseOutHeaderLen {
 			return &RejectedError{Code: nodefswire.RejectMalformed, Msg: fmt.Sprintf("reply %d after %d", h.Seq, last)}
 		}
+		if _, ok := r.lockReqs.LoadAndDelete(binary.LittleEndian.Uint64(p[8:])); ok {
+			r.lockReply()
+		}
 		err = writeDev(r.dev, p)
 		switch err {
 		case nil, unix.ENOENT:
@@ -544,8 +556,12 @@ func (r *Relay) readLoop(conn net.Conn) error {
 		case unix.ENODEV:
 			return &RejectedError{Code: nodefswire.RejectClosed, Msg: "fuse connection ended"}
 		default:
-			// A malformed message from the server fails that one message
-			// in the kernel; the connection itself is still good.
+			// The kernel refused the reply. If it refused it before
+			// matching it to its request (a length or errno it does not
+			// take), that request would wait for an answer forever: answer
+			// it EIO. If the kernel had matched it (and failed it EIO
+			// itself), this write finds no request (ENOENT) and does nothing.
+			_ = writeDev(r.dev, eioReply(p))
 		}
 		r.recvSeq.Store(h.Seq)
 		r.kickAck() // the acker waits a moment for more to coalesce
@@ -563,7 +579,33 @@ func (r *Relay) notify(p []byte) {
 	}
 	select {
 	case r.notes <- append([]byte(nil), p...):
+		r.notesQ.Add(1)
 	default:
+	}
+}
+
+// FUSE_SETLK, FUSE_SETLKW (flock(2) too, with FUSE_LK_FLOCK).
+const (
+	opSetlk  = 32
+	opSetlkw = 33
+)
+
+// lockWait bounds how long a lock reply waits for the notifications before it.
+const lockWait = 500 * time.Millisecond
+
+// lockReply holds a lock reply until the notifications the server sent
+// before it are in the kernel. A granted lock is a cache barrier: the server
+// drops this guest's pages of a file another writer changed (an
+// FUSE_NOTIFY_INVAL_INODE) before it answers, and a reply that overtook
+// that notification would let the lock holder read the stale pages (an
+// SQLite commit then writes them back over the other writer's). The wait is
+// bounded: a notification waiting for a READ whose reply is behind this
+// one would otherwise deadlock the guest; past lockWait the reply goes as
+// before.
+func (r *Relay) lockReply() {
+	want := r.notesQ.Load()
+	for t := time.Now().Add(lockWait); r.notesW.Load() < want && time.Now().Before(t); {
+		time.Sleep(50 * time.Microsecond)
 	}
 }
 
@@ -604,6 +646,16 @@ func (r *Relay) acker() {
 	}
 }
 
+// eioReply is an error-only answer (EIO) to the request reply p answers.
+func eioReply(p []byte) []byte {
+	b := make([]byte, nodefswire.FuseOutHeaderLen)
+	binary.LittleEndian.PutUint32(b[0:], nodefswire.FuseOutHeaderLen)
+	errno := -int32(syscall.EIO)
+	binary.LittleEndian.PutUint32(b[4:], uint32(errno))
+	copy(b[8:16], p[8:16])
+	return b
+}
+
 func writeDev(dev int, msg []byte) error {
 	for {
 		_, err := unix.Write(dev, msg)
@@ -622,7 +674,9 @@ func (r *Relay) notifications() {
 		case <-r.done:
 			return
 		case msg := <-r.notes:
-			if writeDev(r.dev, msg) == unix.ENODEV {
+			err := writeDev(r.dev, msg)
+			r.notesW.Add(1)
+			if err == unix.ENODEV {
 				r.fail(errors.New("nodefsrelay: fuse connection ended"))
 				return
 			}
