@@ -191,3 +191,21 @@ dbTest('owned ids for rows that no longer exist are still named stale', async ()
   const ghost = `sbx_stalestart_${RUN}_ghost`;
   expect(await staleFor(H, [ghost])).toEqual([ghost]);
 });
+
+// Rig 2026-11-01 (bug 03): the beat that answered a delete's pick named the
+// same sandbox stale, and the agent ran its reap beside the delete. The reap's
+// final commits froze a guest the delete had just stopped, a mount's close
+// stalled behind it, and new mounts of the volume were refused
+// volume_flushing for 26 s (107 s in the bench) after the last commit landed.
+// A teardown in flight on this host already does everything the reap would.
+dbTest('a sandbox its own host is deleting, stopping or archiving is not reaped beside it', async () => {
+  const H = await seedHost('td');
+  for (const op of ['sandbox.delete', 'sandbox.stop', 'sandbox.archive']) {
+    const S = await seedSbx(`td_${op.split('.')[1]}`, H, 'stopping', true);
+    const cmd = await makeHostCommand(pg!, { hostId: H, sandboxId: S }, { op, status: 'in_progress' });
+    expect(await staleFor(H, [S]), op).not.toContain(S);
+    // Once it ends, the next beat names it (a teardown that left the VM behind).
+    await pg!`UPDATE host_commands SET status = 'done', finished_at = now() WHERE id = ${cmd}`;
+    expect(await staleFor(H, [S]), op).toContain(S);
+  }
+});

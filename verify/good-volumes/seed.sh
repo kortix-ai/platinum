@@ -60,8 +60,6 @@ setcfg() {
   if [ "$c" = 200 ]; then echo "config: $k = $v"; else echo "config: $k NOT set ($c: $(head -c 160 "$GV_STATE/cfg.json"))"; fi
   rm -f "$GV_STATE/cfg.json"
 }
-setcfg flags.volumes_enabled true
-setcfg flags.vol_v1_enabled true
 setcfg flags.vol_l2_enabled "${GV_L2:-false}"
 setcfg flags.vol_fast_commit_ack "${GV_FAST_ACK:-false}"
 

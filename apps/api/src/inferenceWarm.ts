@@ -9,7 +9,7 @@
 // connection in its pool for the next real request. An upstream in use is
 // never touched. PT_INFERENCE_WARM_MS overrides the period (0 turns it off).
 
-import { selfUpstreams, upstreamAccess, type UpstreamName } from './inferenceModels';
+import { selfUpstreams, upstreamAccess, upstreamAuth, type UpstreamName } from './inferenceModels';
 
 const lastUsed = new Map<string, number>();
 
@@ -19,16 +19,18 @@ export function noteUpstreamUse(upstream: string): void {
 }
 
 // The cheapest authenticated GET each upstream answers.
-const WARM_PATH: Record<UpstreamName, string> = { morph: '/models', zen: '/models', openrouter: '/key' };
+const WARM_PATH: Record<UpstreamName, string> = {
+  morph: '/models', zen: '/models', openrouter: '/key', groq: '/models', inworld: '/tts/v1/voices', google: '/models',
+};
 
-function targets(): Array<{ upstream: string; url: string; key: string }> {
-  const out: Array<{ upstream: string; url: string; key: string }> = [];
+function targets(): Array<{ upstream: string; url: string; auth: string }> {
+  const out: Array<{ upstream: string; url: string; auth: string }> = [];
   for (const name of Object.keys(WARM_PATH) as UpstreamName[]) {
     const access = upstreamAccess(name);
-    if (access) out.push({ upstream: name, url: `${access.url}${WARM_PATH[name]}`, key: access.key });
+    if (access) out.push({ upstream: name, url: `${access.url}${WARM_PATH[name]}`, auth: upstreamAuth(name, access.key) });
   }
   for (const box of selfUpstreams()) {
-    out.push({ upstream: `self:${box.name}`, url: `${box.url.replace(/\/+$/, '')}/models`, key: box.key ?? '' });
+    out.push({ upstream: `self:${box.name}`, url: `${box.url.replace(/\/+$/, '')}/models`, auth: box.key ? `Bearer ${box.key}` : '' });
   }
   return out;
 }
@@ -39,7 +41,7 @@ export async function warmUpstreams(periodMs: number, now = Date.now()): Promise
     if (now - (lastUsed.get(t.upstream) ?? 0) < periodMs) return;
     try {
       const res = await fetch(t.url, {
-        headers: t.key ? { authorization: `Bearer ${t.key}` } : {},
+        headers: t.auth ? { authorization: t.auth } : {},
         signal: AbortSignal.timeout(10_000),
       });
       await res.arrayBuffer();

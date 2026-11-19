@@ -283,6 +283,22 @@ what fails; re-run doctor until it is clean.
 
 A short report: what moved, what was installed, what was skipped and why,
 anything the user must do themselves (rare: a login that needs their browser
-on the box, a database dump they declined). Then tell them: open a new
-terminal window, it is on the box; `localhost` links work; `ptxp open` shows
-their boxes and files on the web; `ptxp hook off` gives a local shell.
+on the box, a database dump they declined). Then check the shell hook's
+folders:
+
+```bash
+ptxp hook status -o json    # {"hook": "on", "paths": ["~/code/app", ...], ...}
+```
+
+Onboarding and `ptxp move` add the local folder of each repository that
+moved: a new terminal window opened in one of them (or below it) opens on
+the box, every other window stays a local shell. Every moved repository must
+be in `paths`; add a missing one with `ptxp hook add <its local folder>`.
+Add only moved projects: never the home, `/` or a glob that covers the home,
+which sends every window to the box. A user who asks for a folder of
+projects gets that folder (`ptxp hook add ~/code`), or a glob (`'~/code/*'`).
+
+Then tell them: a new terminal window in one of those folders (name them) is
+on the box, any other is local; `ptxp hook add|rm|list` changes the folders,
+`ptxp hook off` keeps every window local, `PT_LOCAL=1` one window;
+`localhost` links work; `ptxp open` shows their boxes and files on the web.

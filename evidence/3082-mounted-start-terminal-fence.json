@@ -1,0 +1,56 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "mounted-start-terminal-fence",
+  "pr": 3082,
+  "commit": "901e368b570d19c9919a9a644d90eb110fa26ed4",
+  "claim": "Mounted START with all-held optional drives uses7 sequential database round trips instead of8; held repoints publish atomically with the fenced command.",
+  "metrics": [
+    {
+      "name": "bench: mounted START sequential database round trips",
+      "unit": "RT",
+      "before": 8,
+      "after": 7,
+      "n": 1,
+      "where": "bench",
+      "source": "bin/rt base20261108T105257-f4e7c60880ca-27826; candidate20261108T110728-901e368b570d-15659. Pre-enqueue8 to7; other12 scenarios unchanged, including mounted create run20261108T110146-901e368b570d-11079."
+    }
+  ],
+  "tests": [
+    {
+      "id": "apps/api/src/hostCommandPolicy.held-start.int.test.ts::all-held preparation performs no repoint; terminal statement atomically publishes due rows and one command",
+      "kind": "integration",
+      "command": "cd apps/api && DATABASE_URL=local-migrated-db bun test src/hostCommandPolicy.held-start.int.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "Removing deferHeldStart from volMountsForCommand call fails at108: parked row becomes pending during preparation, with retry_at and updated_at changed. Restoring passes12 integration tests."
+    },
+    {
+      "id": "verify/giga/checks_held_start.py::volume.deep.optional_pair_stop_start",
+      "kind": "giga",
+      "command": "PYTHONPATH=verify/giga python3 -m unittest verify/giga/test_held_start.py",
+      "result": "pass",
+      "fails_without_change": false,
+      "without_change": "Local oracle validation of registered dynamic check only:3 tests pass, covering registration/both payloads, lost mount identity and corrupt bytes. Candidate live check has not run."
+    }
+  ],
+  "eval": [
+    {
+      "kind": "bench",
+      "commit": "901e368b570d19c9919a9a644d90eb110fa26ed4",
+      "result": "pass",
+      "detail": "Official mounted START8 to7 RT, no other scenario increases. Rebase retains main volReportsInDone and adds deferred held writes. Local105 real-DB/unit focused tests,3 dynamic-check oracle tests and TypeScript noEmit pass.",
+      "source": "bin/rt base20261108T104633-f4e7c60880ca-15096 and20261108T105257-f4e7c60880ca-27826; candidate legacy log /tmp/3082-cand-legacy.err plus20261108T110146-901e368b570d-11079 and20261108T110728-901e368b570d-15659."
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "Live candidate dynamic check, preproduction gate and production latency",
+      "why": "Session lacks lane/Development API credentials. Registered check is validated by three local oracle tests, not a live run; official CP instrument and real-DB regression tests validate this candidate. Release lane must run the check before promotion."
+    },
+    {
+      "what": "CI blocking-suite root cause",
+      "why": "Operator supplied only the final blocking-suite summary, no failing job or assertion. Local focused tests pass; evidence was absent in prior CI and is now supplied. No claim that CI is green."
+    }
+  ],
+  "rollback": "Revert PR3082; no schema or host/guest changes. Held repoints return to their own statement before final fenced enqueue."
+}

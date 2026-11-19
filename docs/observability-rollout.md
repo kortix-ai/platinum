@@ -10,8 +10,8 @@ Everything ships **dark**: no env set → no-op, so this is opt-in per surface.
 |---|---|---|---|
 | **Error tracking** | panics + hand-picked error paths, tagged by service/host/region | CP, edge, every host-agent | Sentry-compatible DSN (Better Stack) |
 | **Domain alert-cron** | stuck spawns, silent hosts, queue backlog, failed-command bursts, disk-full, and Postgres being unreachable (`db_unreachable`, critical) | CP (systemd timer, every 2 min) | `PT_ALERT_WEBHOOK_URL` (Slack / Better Stack) |
-| **Crash-loop alert** | host-agent unit entering `failed` (crash-looped past the restart limit) | every host (systemd `OnFailure=`) | `PT_ONFAILURE_URL` (Slack / webhook) |
-| **Alert-cron failure alert** | the alert-cron run itself entering `failed` (bad `DATABASE_URL`, missing bun, timeout) | CP (systemd `OnFailure=`) | `PT_ONFAILURE_URL` (Slack / webhook) |
+| **Crash-loop alert** | host-agent unit entering `failed` (crash-looped past the restart limit) | every host (systemd `OnFailure=`) | Better Stack via `PT_SENTRY_DSN`, plus `PT_ONFAILURE_URL` if set |
+| **Alert-cron failure alert** | the alert-cron run itself entering `failed` (bad `DATABASE_URL`, missing bun, timeout) | CP (systemd `OnFailure=`) | Better Stack via `PT_SENTRY_DSN`, plus `PT_ONFAILURE_URL` if set |
 | **Uptime canary** *(optional)* | "polls are flowing" — coarse fleet-liveness ping | every host-agent, throttled | `PT_HEARTBEAT_URL` (Better Stack heartbeat) |
 
 Per-host *down* detection does **not** need a per-host monitor — the alert-cron
@@ -36,7 +36,7 @@ Host-only (`/etc/platinum/host.env`):
 |---|---|---|
 | `PT_HEARTBEAT_URL` | *(unset → off)* | Better Stack heartbeat URL; coarse fleet canary |
 | `PT_HEARTBEAT_INTERVAL_S` | `30` | throttle; the agent pings at most this often |
-| `PT_ONFAILURE_URL` | *(unset → off)* | Slack/webhook for host-agent crash-loop |
+| `PT_ONFAILURE_URL` | *(unset → off)* | Optional extra Slack/webhook for host-agent crash-loop. Better Stack gets it through `PT_SENTRY_DSN` either way |
 
 Alert-cron (CP `/etc/platinum/alert.env`, `0600`):
 
@@ -48,7 +48,12 @@ Alert-cron (CP `/etc/platinum/alert.env`, `0600`):
 | `PT_ALERT_QUEUE_BACKLOG_MIN` | `2` | pending command unpicked this long → warning |
 | `PT_ALERT_FAILED_WINDOW_MIN` / `PT_ALERT_FAILED_COUNT` | `5` / `5` | ≥N failed commands in the window → warning |
 | `PT_ALERT_DISK_FULL_PCT` | `90` | `ready` host at ≥N% disk allocation → warning |
-| `PT_ONFAILURE_URL` | lane profile (`/etc/platinum.env`); `alert.env` may override | Slack/webhook for the alert-cron or cas-gc unit entering `failed`. Never leave an empty line in `alert.env`: it loads later and blanks the profile's value |
+| `PT_ONFAILURE_URL` | lane profile (`/etc/platinum.env`); `alert.env` may override | Optional extra Slack/webhook for the alert-cron or cas-gc unit entering `failed`; Better Stack gets it through `PT_SENTRY_DSN` either way. Never leave an empty line in `alert.env`: it loads later and blanks the profile's value |
+| `PT_ALERT_CHECK_BUDGET_MS` | `40000` | every check must answer within this share of `TimeoutStartSec=60`; a check still running is cancelled |
+| `PT_ALERT_CHECK_CONCURRENCY` | `4` | checks run this many at a time, one connection each, so a slow check delays only itself (#3290) |
+| `PT_ALERT_LAST_GOOD_MAX_AGE_MS` | `900000` | a check that did not answer keeps its last good value this long, so its alert neither vanishes nor pages again |
+| `PT_ALERT_BLIND_RUNS` | `2` | runs in a row with a check that did not answer before `alert_checks_blind` (warning) fires |
+| `PT_ALERT_SLOW_CHECK_EVERY_SEC` | `300` | the 3 slow billing checks (`SLOW_CHECKS`) are sent when their last good value is this old: every 3rd run, ~6 min. Between, the last good value is used. `0` sends them every run |
 
 ### "Nothing is wrong" vs "nothing was measured"
 
@@ -64,6 +69,53 @@ external monitor (Better Stack) at `https://api.<domain>/health` on a short
 interval and page on non-200 or timeout. The two are complementary, not
 redundant. Do not point the monitor at `PT_HEALTH_PORT`: that endpoint binds
 `127.0.0.1` and is externally unreachable by design.
+
+### "Measured" vs "measured in time" (#3290)
+
+The checks share one 40 s budget. They used to run one at a time on one
+connection, so one slow query delayed every check after it, and the deadline
+cancelled the tail of the list: on prod 2026-11-12, 1 run in 10 lost up to 38 of
+68 checks. A cancelled check read 0, so its alert vanished for a run and paged
+again on the next. Nothing said the checks were blind.
+
+Now:
+- checks run `PT_ALERT_CHECK_CONCURRENCY` at a time;
+- a check that did not answer keeps its last good value for up to 15 min;
+- after 2 runs in a row with a check that did not answer, `alert_checks_blind`
+  (warning) names those checks and the run's slowest ones.
+
+Every run logs `[alert-cron] checks took N s of 40 s, 4 at a time, K slow check(s) reused; slowest: …`.
+A check that is slow every run needs its query fixed (`EXPLAIN ANALYZE` it on that
+database), not a bigger budget.
+
+Three checks are slow for a structural reason, so they are measured every
+`PT_ALERT_SLOW_CHECK_EVERY_SEC` (300 s, every 3rd run) and reused in between:
+- `billingUnsettledStorageSec`: the storage arm of `billingUnsettledSec`. It
+  joins every open watermark one at a time: 71,744 of them on prod 2026-11-12
+  (70,589 archived boxes), 15,129 pages from disk, 7.8 s.
+- `billingSampleCeilingPct`: 2–11 s.
+- `segmentInvariantBreaches`: 3–10 s.
+
+Together that was 10–25 s of disk reads every 2 min on the region's database,
+the database whose stall broke preview routing in #3249. `billingUnsettledSec`
+stays the alert's input: it is the max of `billingUnsettledComputeSec` (every
+run, about 20 ms) and `billingUnsettledStorageSec`. A reused value adds at most
+~6 min to an alert that warns at 15 min.
+
+A covering index was not added: `billed_through` in an index makes every
+settlement `UPDATE` of `sandbox_billing_watermark` non-HOT, on the busiest table
+in the database (see `apps/api/migrations/2026-09-09-watermark-hot-updates.sql`).
+
+A reused value keeps the time it was measured. Each reuse is logged:
+`[alert-cron] slow checks not sent, measured every 300 s: billingUnsettledStorageSec=104 (121 s old), …`.
+
+The load lane proves it on every release: giga `ops.alert_cron_reuses_slow_checks`
+(`verify/giga/checks_alert_cron.py`) runs the CP's deployed `alert-cron.ts` twice
+in a row, with the webhook, Sentry and inference probes off. It fails when any
+check does not answer on the release's schema (`failed` > 0), when run 2 sends a
+slow check again, or when a reused value changes its measured time. It restores
+the CP's `alert.*` rows in `region_state` afterwards, and it never runs against
+a `platinum.dev` CP.
 
 ## Multi-host: it auto-provisions
 
@@ -121,7 +173,9 @@ payload instead of posting. `systemctl start platinum-alert-cron.service` runs
 the real timer path once.
 
 **Crash-loop alert.** `sudo systemctl start platinum-host-agent-alert.service`
-posts a test payload to `PT_ONFAILURE_URL`. Confirm the unit parsed correctly
+raises a test event in Better Stack and posts to `PT_ONFAILURE_URL` if set. A failed
+POST only shows as a `curl:` line in that unit's journal, so read it after the test.
+Confirm the unit parsed correctly
 with `systemctl show -p ExecStart --value platinum-host-agent-alert.service` — it
 must call the helper script, **not** an inline `-d "{…}"`. (systemd C-unescapes
 `\"`→`"` in `ExecStart` before `/bin/sh`, which mangles inline JSON into an

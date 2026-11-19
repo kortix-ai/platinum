@@ -87,9 +87,13 @@ type l2Tier struct {
 
 	mu      sync.Mutex
 	pending map[string]struct{}
-	recent  map[string]struct{} // blocks this host wrote to the L2 lately
-	ring    []string
-	ringAt  int
+	// holds counts this host's holders of each pinned block (org/sha): the
+	// node keeps one pin per key, so it is released only when the last
+	// holder lets go (putPinnedHold, unpin).
+	holds  map[string]int
+	recent map[string]struct{} // blocks this host wrote to the L2 lately
+	ring   []string
+	ringAt int
 
 	queueB, peak                                           atomic.Int64
 	gets, hits, misses, errs, disabled, hedged, hedgeWins  atomic.Uint64
@@ -188,6 +192,19 @@ func (t *l2Tier) getAt(ctx context.Context, org, sha, node string) ([]byte, erro
 
 // get reads one block from the L2 and returns its verified raw bytes.
 func (t *l2Tier) get(ctx context.Context, org, sha string) ([]byte, error) {
+	raw, err := t.getObject(ctx, org, sha)
+	if err != nil {
+		return nil, err
+	}
+	if len(raw) != BlockSize {
+		return nil, fmt.Errorf("l2 block %s: %d bytes", sha, len(raw))
+	}
+	return raw, nil
+}
+
+// getObject reads one object of any size from the L2 (a peer flush's
+// manifest is smaller than a block) and returns its verified raw bytes.
+func (t *l2Tier) getObject(ctx context.Context, org, sha string) ([]byte, error) {
 	if t.c == nil {
 		return nil, ErrStoreDisabled
 	}
@@ -208,16 +225,50 @@ func (t *l2Tier) get(ctx context.Context, org, sha string) ([]byte, error) {
 		}
 	}
 	// The client's verifier proves the frame matches the key; the key already
-	// names org and sha, so the bytes are this org's block.
-	if len(raw) != BlockSize {
-		return nil, fmt.Errorf("l2 block %s: %d bytes", sha, len(raw))
-	}
+	// names org and sha, so the bytes are this org's object.
 	return raw, nil
 }
 
-// readThrough is a demand fault: L2 first, S3 hedged in behind it.
-func (t *l2Tier) readThrough(ctx context.Context, org, sha string, s3 func(context.Context) ([]byte, error)) ([]byte, error) {
+// holding is which of shas the regional cache holds, as far as it can say
+// quickly: an answer is a hint for the prefetch, and none costs an S3 read.
+func (t *l2Tier) holding(ctx context.Context, org string, shas []Sha) map[Sha]bool {
+	hc, ok := t.c.(interface {
+		HasAny(ctx context.Context, shas []string) ([]string, error)
+	})
+	if !ok || len(shas) == 0 {
+		return nil
+	}
+	keys := make([]string, len(shas))
+	byKey := make(map[string]Sha, len(shas))
+	for i, s := range shas {
+		keys[i] = regionalcache.VolKey(org, s.String())
+		byKey[keys[i]] = s
+	}
+	ctx, cancel := context.WithTimeout(ctx, l2HoldingTimeout)
+	defer cancel()
+	found, _ := hc.HasAny(ctx, keys)
+	held := make(map[Sha]bool, len(found))
+	for _, k := range found {
+		if s, ok := byKey[k]; ok {
+			held[s] = true
+		}
+	}
+	return held
+}
+
+// l2HoldingTimeout bounds asking the regional cache what it holds.
+const l2HoldingTimeout = 500 * time.Millisecond
+
+// readThrough is a demand fault: L2 first, S3 hedged in behind it. Once one
+// side returns a verified block the other is canceled: an L2 hit slower than
+// the hedge delay must not still run a whole S3 GET, with its retries, for a
+// block it already has. The bool says the L2 served the block.
+func (t *l2Tier) readThrough(ctx context.Context, org, sha string, s3 func(context.Context) ([]byte, error)) ([]byte, bool, error) {
 	t.gets.Add(1)
+	// The caller's ctx is often detached from the guest read (L1 fetches
+	// under WithoutCancel), so returning alone would leave the loser running.
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
 	type res struct {
 		raw  []byte
 		err  error
@@ -257,7 +308,7 @@ func (t *l2Tier) readThrough(ctx context.Context, org, sha string, s3 func(conte
 				case r.err == nil:
 					t.hits.Add(1)
 					t.bytesHit.Add(uint64(len(r.raw)))
-					return r.raw, nil
+					return r.raw, true, nil
 				case errors.Is(r.err, fs.ErrNotExist):
 					t.misses.Add(1)
 					l2Missed = true
@@ -284,7 +335,7 @@ func (t *l2Tier) readThrough(ctx context.Context, org, sha string, s3 func(conte
 			if l2Missed {
 				t.fill(org, sha, r.raw)
 			}
-			return r.raw, nil
+			return r.raw, false, nil
 		case <-timer.C:
 			if !s3Started {
 				hedged = true
@@ -292,13 +343,13 @@ func (t *l2Tier) readThrough(ctx context.Context, org, sha string, s3 func(conte
 				startS3()
 			}
 		case <-ctx.Done():
-			return nil, ctx.Err()
+			return nil, false, ctx.Err()
 		}
 	}
 	if lastErr == nil {
 		lastErr = fmt.Errorf("block %s: not found in the L2 or the store", sha)
 	}
-	return nil, lastErr
+	return nil, false, lastErr
 }
 
 // fill queues a background write of one block. It never blocks: when the
@@ -437,16 +488,151 @@ func (t *l2Tier) putPinned(ctx context.Context, org, sha string, raw []byte, unt
 	return node, nil
 }
 
-// unpin releases a putPinned block once its S3 copy exists. Best effort:
-// the pin runs out on its own.
-func (t *l2Tier) unpin(org, sha string) {
+// putPinnedHold is putPinned for a holder that lets go with unpin.
+func (t *l2Tier) putPinnedHold(ctx context.Context, org, sha string, raw []byte, until time.Time) (string, error) {
+	node, err := t.putPinned(ctx, org, sha, raw, until)
+	if err == nil {
+		t.mu.Lock()
+		if t.holds == nil {
+			t.holds = map[string]int{}
+		}
+		t.holds[org+"/"+sha]++
+		t.mu.Unlock()
+	}
+	return node, err
+}
+
+// hold counts one more holder of a block pinned by an earlier process
+// (recovered at start), released with unpin like any other.
+func (t *l2Tier) hold(org, sha string) {
+	t.mu.Lock()
+	if t.holds == nil {
+		t.holds = map[string]int{}
+	}
+	t.holds[org+"/"+sha]++
+	t.mu.Unlock()
+}
+
+// unpinResult is what unpin did to the node's pin.
+type unpinResult int
+
+const (
+	pinHeld     unpinResult = iota // another holder on this host still pins it
+	pinReleased                    // the node let go of this host's pin
+	pinLeft                        // left to run out on the node
+)
+
+// pinCaps reports what the pins of the node holding the block support:
+// holder (each host's pin is its own) and extend. Both false for a node
+// that has not said, or an L2 that cannot tell.
+func (t *l2Tier) pinCaps(org, sha string) (holder, extend bool) {
+	c, ok := t.c.(interface {
+		PinCapsFor(sha string) (bool, bool)
+	})
+	if !ok {
+		return false, false
+	}
+	return c.PinCapsFor(regionalcache.VolKey(org, sha))
+}
+
+// extendPin moves this host's pin of a block on the node to until without
+// writing it again. regionalcache.ErrMiss: the node does not have it.
+func (t *l2Tier) extendPin(ctx context.Context, org, sha string, until time.Time) error {
+	c, ok := t.c.(interface {
+		ExtendPin(ctx context.Context, sha string, until time.Time) error
+	})
+	if !ok {
+		return regionalcache.ErrUnsupported
+	}
+	return c.ExtendPin(ctx, regionalcache.VolKey(org, sha), until)
+}
+
+// extendPins is extendPin for many blocks of an org: the result holds the
+// blocks not extended, each with why (regionalcache.ErrMiss: the node does
+// not have it; regionalcache.ErrUnsupported: it cannot extend). A node that
+// takes batches gets one request per batch, an older one a request per
+// block (the client's choice, from what the node said).
+func (t *l2Tier) extendPins(ctx context.Context, org string, shas []string, until time.Time) map[string]error {
+	c, ok := t.c.(interface {
+		ExtendPins(ctx context.Context, keys []string, until time.Time) map[string]error
+	})
+	if !ok {
+		failed := map[string]error{}
+		for _, sha := range shas {
+			if err := t.extendPin(ctx, org, sha, until); err != nil {
+				failed[sha] = err
+			}
+		}
+		return failed
+	}
+	keys := make([]string, len(shas))
+	byKey := make(map[string]string, len(shas))
+	for i, sha := range shas {
+		keys[i] = regionalcache.VolKey(org, sha)
+		byKey[keys[i]] = sha
+	}
+	failed := map[string]error{}
+	for key, err := range c.ExtendPins(ctx, keys, until) {
+		failed[byKey[key]] = err
+	}
+	return failed
+}
+
+// unpin lets go of one hold of a pinned block: stored, its copy is in S3
+// (or stored as a recipe); else its holder gave up on it. The node is asked
+// to unpin only when no other holder on this host is left. A node without
+// holder pins keeps one pin per block, whoever took it, and another host's
+// acknowledged commit may lean on it: there a block not stored is never
+// unpinned, its pin runs out instead (pinLeft). Best effort: a failed unpin
+// is pinLeft as well.
+func (t *l2Tier) unpin(org, sha string, stored bool) unpinResult {
+	k := org + "/" + sha
+	t.mu.Lock()
+	if n := t.holds[k]; n > 1 {
+		t.holds[k] = n - 1
+		t.mu.Unlock()
+		return pinHeld
+	}
+	delete(t.holds, k)
+	t.mu.Unlock()
+	if holder, _ := t.pinCaps(org, sha); !stored && !holder {
+		if _, ok := t.c.(pinningL2); ok {
+			return pinLeft
+		}
+	}
+	if !t.unpinNode(org, sha) {
+		return pinLeft
+	}
+	return pinReleased
+}
+
+// unpinForeign releases a pin of a stored block another host took
+// (volume.flush_l2), unless a holder on this host pins the same block. On a
+// node with holder pins this releases only this host's own.
+func (t *l2Tier) unpinForeign(org, sha string) {
+	t.mu.Lock()
+	held := t.holds[org+"/"+sha] > 0
+	t.mu.Unlock()
+	if !held {
+		t.unpinNode(org, sha)
+	}
+}
+
+func (t *l2Tier) unpinNode(org, sha string) bool {
 	p, ok := t.c.(pinningL2)
 	if !ok {
-		return
+		return true
 	}
 	ctx, cancel := context.WithTimeout(t.ctx, 5*time.Second)
 	defer cancel()
-	_ = p.Unpin(ctx, regionalcache.VolKey(org, sha))
+	return p.Unpin(ctx, regionalcache.VolKey(org, sha)) == nil
+}
+
+// held reports how many holders on this host pin the block.
+func (t *l2Tier) held(org, sha string) int {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.holds[org+"/"+sha]
 }
 
 func (t *l2Tier) stats() L2Stats {
@@ -499,7 +685,13 @@ func (d *Daemon) fetch(ctx context.Context, org, sha string, useL2 bool) ([]byte
 	}
 	get := s3
 	if useL2 && d.l2.c != nil {
-		get = func(c context.Context) ([]byte, error) { return d.l2.readThrough(c, org, sha, s3) }
+		get = func(c context.Context) ([]byte, error) {
+			b, fromL2, err := d.l2.readThrough(c, org, sha, s3)
+			if fromL2 {
+				d.l1.markFromL2(org, sha)
+			}
+			return b, err
+		}
 	}
 	b, err := get(ctx)
 	if err == nil || !errors.Is(err, fs.ErrNotExist) || !useL2 {

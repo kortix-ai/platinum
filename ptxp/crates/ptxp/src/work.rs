@@ -173,7 +173,14 @@ elif [ "$__w" = scratch ]; then
   export UV_CACHE_DIR=/scratch/cache/uv PIP_CACHE_DIR=/scratch/cache/pip TURBO_CACHE_DIR=/scratch/cache/turbo MISE_CACHE_DIR=/scratch/cache/mise
   export GOMODCACHE=/scratch/cache/go/mod GOCACHE=/scratch/cache/go/build
   export PNPM_STORE_DIR=/scratch/pnpm-store npm_config_store_dir=/scratch/pnpm-store
-  export TMPDIR=/scratch/tmp
+  export TMPDIR=/scratch/tmp PYTHONPYCACHEPREFIX=/scratch/cache/pycache
+  # The deps filesystem (placement.rs: XFS with reflink, where placed
+  # node_modules, .venv and build output live): the stores that link into
+  # them on the same filesystem, so installs clone instead of copying.
+  if [ -d /scratch/deps/store ]; then
+    export PNPM_STORE_DIR=/scratch/deps/store npm_config_store_dir=/scratch/deps/store
+    export BUN_INSTALL_CACHE_DIR=/scratch/deps/bun UV_CACHE_DIR=/scratch/deps/uv UV_LINK_MODE=clone
+  fi
 else
   export PTXP_WORK=local
 fi
@@ -685,6 +692,15 @@ pub enum WorkCmd {
     Leases,
     /// (on a box) give up the lease on a worktree, whoever holds it.
     Release { path: Option<String> },
+    /// (on a box) what is on the scratch disk and why (`--plan`: what the next scan would do).
+    Placement {
+        #[arg(long)]
+        plan: bool,
+    },
+    /// (on a box) keep a folder on the saved disk: never placed on the scratch disk.
+    Keep { path: Option<String> },
+    /// (on a box) put one more ignored, untracked folder on the scratch disk.
+    Scratch { path: Option<String> },
     /// (on a box) a repo's build output (.next, .turbo, target) on this box's disk.
     Localize {
         path: Option<String>,
@@ -698,6 +714,9 @@ pub async fn run(g: &Global, cmd: Option<WorkCmd>) -> anyhow::Result<i32> {
         WorkCmd::Status => status(g).await,
         WorkCmd::Share { box_name, dry_run, yes, force } => share(g, box_name, dry_run, yes, force).await,
         WorkCmd::Leases => leases(g).await,
+        WorkCmd::Placement { plan } => crate::placement::show(g, plan).await,
+        WorkCmd::Keep { path } => crate::placement::rule_cmd(g, "keep", path).await,
+        WorkCmd::Scratch { path } => crate::placement::rule_cmd(g, "scratch", path).await,
         WorkCmd::Release { path } => {
             let work = on_shared_box()?;
             let p = here_or(path)?;
@@ -1278,9 +1297,19 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mode = dir.path().join("work");
         std::fs::write(&mode, "scratch\n").unwrap();
-        let s = format!("{}\necho \"$PTXP_WORK|$PNPM_STORE_DIR|$XDG_CACHE_HOME|$PT_POSTGRES_DATA|$TMPDIR|$GOMODCACHE\"", env_block().replace("/etc/pt-experience/work", &mode.to_string_lossy()));
-        let o = std::process::Command::new("sh").arg("-c").arg(s).output().unwrap();
-        assert_eq!(String::from_utf8_lossy(&o.stdout).trim(), "scratch|/scratch/pnpm-store|/scratch/cache||/scratch/tmp|/scratch/cache/go/mod");
+        let deps = dir.path().join("deps-store");
+        let block = |with_deps: bool| {
+            if with_deps {
+                std::fs::create_dir_all(&deps).unwrap();
+            }
+            let b = env_block().replace("/etc/pt-experience/work", &mode.to_string_lossy()).replace("[ -d /scratch/deps/store ]", &format!("[ -d {} ]", deps.display()));
+            let s = format!("{b}\necho \"$PTXP_WORK|$PNPM_STORE_DIR|$XDG_CACHE_HOME|$PT_POSTGRES_DATA|$TMPDIR|$GOMODCACHE|$PYTHONPYCACHEPREFIX|${{UV_LINK_MODE:-}}\"");
+            let o = std::process::Command::new("sh").arg("-c").arg(s).env_remove("PT_POSTGRES_DATA").env_remove("UV_LINK_MODE").output().unwrap();
+            String::from_utf8_lossy(&o.stdout).trim().to_string()
+        };
+        assert_eq!(block(false), "scratch|/scratch/pnpm-store|/scratch/cache||/scratch/tmp|/scratch/cache/go/mod|/scratch/cache/pycache|");
+        // With the deps filesystem (placement.rs): the stores next to what links from them.
+        assert_eq!(block(true), "scratch|/scratch/deps/store|/scratch/cache||/scratch/tmp|/scratch/cache/go/mod|/scratch/cache/pycache|clone");
     }
 
     #[test]

@@ -7,11 +7,14 @@
 //   - the token sets a new password; the old one stops working
 //   - every session row is revoked: a reset after a stolen password must end
 //     the thief's session too (after the 30 s session cookie cache at most)
+//   - the account was never verified, so its API keys are revoked with the
+//     sessions and every process is told (auth_invalidations)
 //   - an unknown address answers exactly like a known one, and mails nobody
 //
 // Run: `bun test src/auth.passwordreset.int.test.ts`
 import { afterAll, beforeAll, describe, expect, mock } from 'bun:test';
 import { DB_READY, dbTest, intPg } from './test/integration';
+import { lateServer } from './test/lateServer';
 import { cleanupOrg } from './test/factories';
 
 const sent: Array<{ to: string; subject: string; text: string; category?: string }> = [];
@@ -34,6 +37,9 @@ let server: ReturnType<typeof Bun.serve> | undefined;
 let userId = '';
 let orgId = '';
 let oldCookie = '';
+// An API key minted by whoever registered the (unverified) address first.
+const keyId = `key_reset_${crypto.randomUUID().slice(0, 8)}`;
+const keyPrefix = `pt_live_reset${crypto.randomUUID().slice(0, 8)}`;
 
 function cookieHeader(headers: Headers): string {
   return ((headers as any).getSetCookie?.() as string[] ?? [headers.get('set-cookie') ?? ''])
@@ -51,9 +57,8 @@ const signIn = (password: string) =>
 
 beforeAll(async () => {
   if (!DB_READY) return;
-  const reservation = Bun.serve({ port: 0, fetch: () => new Response('reserved') });
-  const port = reservation.port;
-  reservation.stop(true);
+  const late = lateServer();
+  const port = late.port;
   base = `http://127.0.0.1:${port}`;
   process.env.PT_AUTH_BASE_URL = base;
   process.env.PT_PUBLIC_API_URL = base;
@@ -62,7 +67,7 @@ beforeAll(async () => {
   process.env.PT_BAUTH_SECRET = 'passwordreset_integration_secret_that_is_long_enough_12345';
   process.env.PT_SIGNUP_MODE = 'open';
   const { auth } = await import('./auth/index');
-  server = Bun.serve({ port, fetch: (req) => auth.handler(req) });
+  server = late.serve((req) => auth.handler(req));
   const signup = await request('/sign-up/email', {
     method: 'POST', body: JSON.stringify({ email, password: oldPassword, name: 'Reset' }),
   });
@@ -72,11 +77,15 @@ beforeAll(async () => {
   userId = u.id;
   const [m] = await pg`SELECT organization_id FROM bauth_member WHERE user_id = ${userId} LIMIT 1`;
   orgId = m.organization_id;
+  await pg`INSERT INTO api_keys (id, org_id, user_id, prefix, hash, scopes, name)
+           VALUES (${keyId}, ${orgId}, ${userId}, ${keyPrefix}, ${'0'.repeat(64)}, ${pg.json(['*'])}, 'reset test')`;
 });
 
 afterAll(async () => {
   server?.stop(true);
   if (DB_READY) {
+    await pg`DELETE FROM auth_invalidations WHERE cache_key = ${`apikey:${keyPrefix}`}`;
+    await pg`DELETE FROM api_keys WHERE id = ${keyId}`;
     await pg`DELETE FROM audit_events WHERE org_id = ${orgId}`;
     if (orgId) await cleanupOrg(pg, orgId);
     await pg`DELETE FROM bauth_verification WHERE identifier LIKE 'reset-password:%' AND value = ${userId}`;
@@ -142,6 +151,16 @@ describe('password reset by emailed link', () => {
     expect(n).toBe(0);                                    // only the sign-in after the reset is left
     const r = await request('/get-session?disableCookieCache=true', { headers: { cookie: oldCookie } });
     expect(await r.json()).toBeNull();
+  });
+
+  dbTest('the account was unverified, so its API key is revoked and every process is told', async () => {
+    const [k] = await pg`SELECT revoked_at FROM api_keys WHERE id = ${keyId}`;
+    expect(k.revoked_at).toBeInstanceOf(Date);
+    const inv = await pg`SELECT 1 FROM auth_invalidations WHERE cache_key = ${`apikey:${keyPrefix}`}`;
+    expect(inv.length).toBe(1);
+    const [a] = await pg`SELECT metadata FROM audit_events
+                          WHERE org_id = ${orgId} AND action = 'apikey.revoked' AND resource_id = ${keyId}`;
+    expect(a?.metadata?.reason).toBe('password_reset_unverified_email');
   });
 
   dbTest('the token works once', async () => {

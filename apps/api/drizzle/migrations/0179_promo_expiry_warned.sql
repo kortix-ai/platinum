@@ -1,0 +1,1 @@
+ALTER TABLE "billing_promotion_redemptions" ADD COLUMN "expiry_warned_at" timestamp with time zone;

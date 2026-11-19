@@ -1,0 +1,74 @@
+{
+ "schema": "platinum.feature-evidence/v1",
+ "feature": "lifecycle-latest-index",
+ "pr": 2664,
+ "commit": "84e93b72932c80fd7e1a2341eb3ef69a4cc1f5d9",
+ "claim": "The reconciler's stuck-transition pass reads each sandbox's latest lifecycle command from a partial index in one probe instead of all its commands.",
+ "metrics": [
+  {
+   "name": "prod: stuck-transition statement with 6 boxes stopping",
+   "unit": "ms",
+   "before": 9572,
+   "n": 1,
+   "where": "prod",
+   "window": "2026-11-04T15:40Z",
+   "source": "read-only EXPLAIN (ANALYZE, BUFFERS) on pt-cp of the statement rendered from reconciler.ts, run by catch-lat3.sh the moment the reconciler's own run passed 5 s: Execution Time 9572.523 ms"
+  },
+  {
+   "name": "prod: host_commands rows read per box / removed by the op filter",
+   "unit": "rows",
+   "before": 2001,
+   "n": 6,
+   "where": "prod",
+   "window": "2026-11-04T15:40Z",
+   "source": "same EXPLAIN: Index Scan host_commands_sbx_idx rows=173 loops=6, Rows Removed by Filter: 1828"
+  },
+  {
+   "name": "prod: blocks read from disk by one run",
+   "unit": "blocks",
+   "before": 7761,
+   "n": 1,
+   "where": "prod",
+   "window": "2026-11-04T15:40Z",
+   "source": "same EXPLAIN: Buffers shared hit=3895 read=7761"
+  }
+ ],
+ "tests": [
+  {
+   "id": "stallReadIndexes.int.test.ts: the stuck-transition pass finds each box's latest lifecycle command in one probe",
+   "kind": "integration",
+   "command": "cd apps/api && bun test src/vol/stallReadIndexes.int.test.ts (Postgres 16, both migration lanes)",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "without the migration the plan reads host_commands_sbx_idx and sorts; the case fails, the other 6 pass"
+  },
+  {
+   "id": "lint-migrations.test.ts",
+   "kind": "unit",
+   "command": "cd apps/api && bun test src/db/lint-migrations.test.ts",
+   "result": "pass",
+   "fails_without_change": false,
+   "without_change": "passes either way: checks the migration's CONCURRENTLY / hand-lane shape"
+  }
+ ],
+ "eval": [
+  {
+   "kind": "ci",
+   "commit": "84e93b72932c80fd7e1a2341eb3ef69a4cc1f5d9",
+   "result": "pass",
+   "detail": "stallReadIndexes.int 7/7 with the migration (6/7 without), lint-migrations 17/17, pinned Bun 1.4.2",
+   "source": "local run-int.sh (postgres:16 tmpfs)"
+  }
+ ],
+ "not_measured": [
+  {
+   "what": "the pass's run time on prod after the index exists",
+   "why": "measured with the same catcher and EXPLAIN once the deploy applies the migration"
+  },
+  {
+   "what": "pre-prod gate on the PR head",
+   "why": "the lane is used by the queued release trains; the gate runs on the release SHA before prod"
+  }
+ ],
+ "rollback": "DROP INDEX CONCURRENTLY host_commands_sbx_lifecycle_latest_idx; the pass falls back to host_commands_sbx_idx."
+}

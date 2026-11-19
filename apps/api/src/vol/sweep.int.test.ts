@@ -155,3 +155,44 @@ dbTest('the sweep re-walks only volumes whose roots changed, and a recorded reac
   expect(store.has(ok('maps', sha('map-1-0')))).toBe(false);
   expect(store.has(ok('blocks', sha('base-1')))).toBe(true);
 }, 60_000);
+
+dbTest('a sub_path image derived again with other bytes at the same key is walked, not served from the recorded reach', async () => {
+  const { sweepOrg } = await import('./gc');
+  const v = 4;
+  const sub = '/data';
+  const dir = `${P()}${volId(v)}/sub/${commitId(v, 2)}/${sha(sub)}/`;
+  // A derived image: its own map (of the commit's blocks) and its own page.
+  const derive = async (gen: number) => {
+    const mapSha = sha(`submap-${gen}`);
+    const page = sha(`subpage-${gen}`);
+    const image = new TextEncoder().encode(JSON.stringify({ v: 1, blockSize: 1048576, sizeBytes: 1073741824, segmentBlocks: 4096, segments: [mapSha] }));
+    store.set(`${dir}image.json`, { body: image, mtime: OLD });
+    store.set(`${dir}index.bin`, { body: indexRoot(page), mtime: OLD });
+    store.set(ok('maps', mapSha), { body: mapSeg(blocksOf(v, 2)), mtime: OLD });
+    store.set(ok('idx', page), { body: new Uint8Array(10), mtime: OLD });
+    await pg`INSERT INTO volume_subimages (volume_id, commit_id, sub_path, image_sha, index_sha, size_bytes)
+             VALUES (${volId(v)}, ${commitId(v, 2)}, ${sub}, ${sha(`subimage-${gen}`)}, ${sha(`subindex-${gen}`)}, 1073741824)
+             ON CONFLICT (volume_id, commit_id, sub_path) DO UPDATE SET image_sha = EXCLUDED.image_sha, index_sha = EXCLUDED.index_sha`;
+    return { mapSha, page };
+  };
+  const first = await derive(1);
+  const r1 = await sweepOrg(org, { now: Date.now() + 3000 });
+  expect(r1.reason).toBeUndefined();
+  expect(store.has(ok('maps', first.mapSha))).toBe(true);
+
+  // Derived again (the first build's root objects replaced in place): the
+  // first build's map and page are garbage now, the second's are live.
+  const second = await derive(2);
+  gets.length = 0;
+  const r2 = await sweepOrg(org, { now: Date.now() + 4000 });
+  expect(r2.reason).toBeUndefined();
+  // Walked: its roots were read again, not taken from the record.
+  expect(gets).toContain(`${dir}image.json`);
+  // Past the trash window as well: nothing of the live build is in trash or gone.
+  const r3 = await sweepOrg(org, { now: Date.now() + 49 * 3_600_000 });
+  expect(r3.reason).toBeUndefined();
+  expect(store.has(ok('maps', second.mapSha))).toBe(true);
+  expect(store.has(ok('idx', second.page))).toBe(true);
+  expect(store.has(ok('maps', first.mapSha))).toBe(false);
+  await pg`DELETE FROM volume_subimages WHERE volume_id = ${volId(v)}`;
+}, 60_000);

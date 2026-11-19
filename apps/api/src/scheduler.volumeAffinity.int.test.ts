@@ -62,6 +62,18 @@ async function placements(req: Record<string, unknown>, reset: Array<[string, nu
   return out;
 }
 
+/**
+ * A placement the LOTTERY decides (no preference applies): the peer should win
+ * nearly every draw, but a draw is random() and the in-flight-depth key ranks
+ * above it, so one stray draw can land on the loser (CI, 2026-11-01: 1 of 6 on
+ * the dev host roll for db823491f). The bug these tests catch, a preference that
+ * still applies, wins all 6 draws deterministically, so "the peer wins at least
+ * 4 of 6" still fails it every time and no longer fails on one stray draw.
+ */
+function lotteryPicks(out: string[], winner: string): void {
+  expect(out.filter((h) => h === winner).length).toBeGreaterThanOrEqual(out.length - 2);
+}
+
 // Prod's overcommit (overcommit.ram_alloc_ratio 1.3 since 2026-10-11). At the
 // default 0.8 a host past raw RAM is not eligible at all, and every case below
 // would pass for that reason instead of the one it names.
@@ -99,7 +111,7 @@ describe('volume locality and the raw RAM line', () => {
     const home = await host({ allocatedMb: 60_000, loser: true });
     const peer = await host();
     const req = { ...BOX, minSecretPolicyV: policyV, preferHostIds: [home], preferYieldsAtRamLine: true };
-    expect(await placements(req, [[home, 60_000], [peer, 0]])).toEqual(Array(6).fill(peer));
+    lotteryPicks(await placements(req, [[home, 60_000], [peer, 0]]), peer);
   });
 
   dbTest('a preference that is a home, not locality (preferYieldsAtRamLine unset), still holds past raw RAM', async () => {
@@ -121,7 +133,7 @@ describe('volume locality and the raw RAM line', () => {
       expect(await placements(req, [[home, 60_000], [peer, 0]])).toEqual(Array(6).fill(home));
       await setConfig(K.VOLUME_AFFINITY_RAM_LINE_PCT, 0, 'scheduler.volumeAffinity.int.test');
       // 40,000 + 8,192 is under raw RAM, yet with the line at 0 locality never applies.
-      expect(await placements(req, [[home, 40_000], [peer, 0]])).toEqual(Array(6).fill(peer));
+      lotteryPicks(await placements(req, [[home, 40_000], [peer, 0]]), peer);
     } finally {
       await setConfig(K.VOLUME_AFFINITY_RAM_LINE_PCT, 100, 'scheduler.volumeAffinity.int.test');
     }

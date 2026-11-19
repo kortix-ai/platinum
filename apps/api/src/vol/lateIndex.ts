@@ -28,12 +28,12 @@ import type { CommitRef } from './format';
 import { VOL_V_ASYNC_INDEX } from './meta';
 import { volumeFormat } from './service';
 
-export const VOL_INDEX_OP = 'volume.index';
+const VOL_INDEX_OP = 'volume.index';
 /** A commit the writing host has not indexed after this long is the reconciler's. */
-export const ADOPT_AFTER_MS = 10 * 60_000;
+const ADOPT_AFTER_MS = 10 * 60_000;
 /** One kick per commit per this long (an on-demand read waits less). */
-export const KICK_EVERY_MS = 30 * 60_000;
-export const ON_DEMAND_EVERY_MS = 2 * 60_000;
+const KICK_EVERY_MS = 30 * 60_000;
+const ON_DEMAND_EVERY_MS = 2 * 60_000;
 const PER_PASS = 50;
 
 /** A host that can build the index: ready, vol_v >= 12, on the volume's object store. Its gateway first. */
@@ -103,8 +103,11 @@ export async function kickIndex(c: Pick<CommitRecord, 'id' | 'volumeId' | 'orgId
  * files-API read asks for it (on demand). Kicking every orphan re-ran a
  * full index per commit, forever for the ones a host folded away.
  */
-export async function reconcilePendingIndexes(): Promise<number> {
-  const rows = await db.execute(sql`
+export async function reconcilePendingIndexes(ex: Pick<typeof db, 'execute'> = db): Promise<number> {
+  // `ex`: the reaper passes the sweep's own client (gc.ts reconcileLateIndexes).
+  // This read is 1.7-2 s on prod and ran on the shared request pool, where
+  // requests were pipelined behind it.
+  const rows = await ex.execute(sql`
     SELECT DISTINCT ON (volume_id) id, volume_id AS "volumeId", org_id AS "orgId", image_sha AS "imageSha",
            index_sha AS "indexSha", size_bytes AS "sizeBytes", sub_path AS "subPath", stats, created_at
       FROM volume_commits

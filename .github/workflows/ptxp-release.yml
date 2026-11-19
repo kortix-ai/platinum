@@ -54,9 +54,14 @@ concurrency:
   group: ptxp-release-${{ github.event.inputs.tag || github.ref_name }}
   cancel-in-progress: false
 
+# Least privilege: the repo default token is write. Jobs that need more
+# (releases, PR comments, OIDC) declare it on the job itself.
+permissions:
+  contents: read
+
 jobs:
   release:
-    runs-on: ubuntu-latest
+    runs-on: ${{ vars.CI_RUNNER_M || 'ubuntu-latest' }}
     timeout-minutes: 60
     permissions:
       contents: write
@@ -68,7 +73,7 @@ jobs:
       TAG: ${{ github.event.inputs.tag || github.ref_name }}
       PUBLISH: ${{ github.event_name == 'push' || github.event.inputs.publish == 'true' }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           ref: ${{ github.event.inputs.tag || github.ref }}
           # The build number counts the commit's history.
@@ -87,6 +92,15 @@ jobs:
           cargo="$(sed -n '/^\[workspace.package\]/,/^\[/ s/^version = "\(.*\)"/\1/p' ptxp/Cargo.toml)"
           want="${cargo%.*}.$n"
           [ "$ver" = "$want" ] || { echo "::error::$TAG is not this commit's version: ${sha:0:12} is build $n, so ptxp-v$want (Cargo ${cargo%.*})"; exit 1; }
+          # Every signed-in computer installs the newest release within a day
+          # and pushes it into every box as root, so only a commit that is on
+          # prod (promote-prod.yml, reviewed and deployed) may be published. A
+          # tag pushed on a side branch, which a larger build number would make
+          # "newest", is refused here.
+          if [ "$PUBLISH" = true ]; then
+            git fetch --no-tags origin +refs/heads/prod:refs/remotes/origin/prod
+            git merge-base --is-ancestor "$sha" origin/prod || { echo "::error::${sha:0:12} is not on prod: a ptxp release is only ever cut from prod"; exit 1; }
+          fi
           {
             echo "version=$ver"
             echo "sha=$sha"
@@ -173,10 +187,10 @@ jobs:
     # The release as a new user gets it: from platinum.dev, in a clean HOME.
     needs: release
     if: needs.release.outputs.publish == 'true'
-    runs-on: ubuntu-latest
+    runs-on: ${{ vars.CI_RUNNER_S || 'ubuntu-latest' }}
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           ref: ${{ github.event.inputs.tag || github.ref }}
       - name: Install from platinum.dev, version, box builds (and a box on Development)

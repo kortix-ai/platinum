@@ -3,11 +3,18 @@ import { dbControl as db } from './db/client';
 import { hostCommands } from './db/schema';
 
 /** Re-queue an expired in-progress command while it has attempts left, and
- * fail it once it has none. */
+ * fail it once it has none.
+ *
+ * The re-queue clears acked_at, as releasePreviousAgentClaims below does. The
+ * claim hands a pending row out without looking at acked_at, but redelivers an
+ * in_progress one only while acked_at IS NULL. Left set, the PREVIOUS
+ * delivery's receipt stood in for this one: a re-claim whose poll response was
+ * lost was never redelivered after 3 s and sat out a whole visibility timeout
+ * (40 min for a create) before this reaper saw it again. */
 export async function reapExpiredHostCommands() {
   const retried = await db.execute(sql`
     UPDATE ${hostCommands}
-       SET status = 'pending', picked_at = NULL, attempts = attempts + 1
+       SET status = 'pending', picked_at = NULL, acked_at = NULL, attempts = attempts + 1
      WHERE status = 'in_progress'
        AND COALESCE(picked_at, created_at) < NOW() - (visibility_timeout_s || ' seconds')::INTERVAL
        AND attempts + 1 < max_attempts

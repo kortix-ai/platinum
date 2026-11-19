@@ -24,6 +24,24 @@ import { hostA_CERT, hostA_KEY } from './orgSecrets/testCerts';
 const err = (message: string, extra: Record<string, unknown> = {}) => Object.assign(new Error(message), extra);
 // Fast enough to run the REAL loop, not a mocked one.
 const fast = { budgetMs: 60, delayMs: 5 };
+// For "it never slept": a retry delay no scheduler hiccup reaches. With
+// delayMs 5 a 10 ms wall-clock bound failed on a loaded CI runner (24 ms,
+// Dev deploy 41959450645) without any sleep taken; a real sleep here is 2 s.
+const noSleep = { budgetMs: 60_000, delayMs: 2_000 };
+
+/** A virtual clock: sleep() advances time instantly and is recorded, so tests
+ *  assert on what the loop DID (sleeps taken, virtual time spent) and not on how
+ *  long a loaded runner took to execute it. */
+function fakeClock() {
+  let t = 1_000_000;
+  const sleeps: number[] = [];
+  return {
+    sleeps,
+    elapsed: () => t - 1_000_000,
+    now: () => t,
+    sleep: async (ms: number) => { sleeps.push(ms); t += ms; },
+  };
+}
 
 // ───────────────────────────────────────────────────────────────────────────
 // The runtime contract. These call bun's fetch for real, so an upgrade that
@@ -31,7 +49,6 @@ const fast = { budgetMs: 60, delayMs: 5 };
 // instead of on the next fleet roll.
 // ───────────────────────────────────────────────────────────────────────────
 describe('the error shape bun actually produces', () => {
-  let closedPort = 0;
   let rstServer: Server;
   let rstPort = 0;
   let silentServer: Server;
@@ -39,12 +56,6 @@ describe('the error shape bun actually produces', () => {
   const sockets = new Set<Socket>();
 
   beforeAll(async () => {
-    // Bind, read the port, close it — now nothing is listening there.
-    const tmp = createServer();
-    await new Promise<void>((r) => tmp.listen(0, '127.0.0.1', () => r()));
-    closedPort = (tmp.address() as { port: number }).port;
-    await new Promise<void>((r) => tmp.close(() => r()));
-
     // Accepts, reads the request, then RSTs: the connection carried our bytes.
     rstServer = createServer((sock) => {
       sockets.add(sock);
@@ -64,8 +75,24 @@ describe('the error shape bun actually produces', () => {
     await new Promise<void>((r) => silentServer.close(() => r()));
   });
 
+  // A port with nothing listening: bind, read the port, close it. Taken HERE,
+  // after every listener this file starts, and never one of theirs. Taken in
+  // beforeAll before rstServer's listen(0), the kernel handed the just-freed
+  // port to rstServer, and this "no listener" fetch reached its RST
+  // (Dev deploy 42015758319: Received "ECONNRESET").
+  async function closedPort(): Promise<number> {
+    const taken = new Set([rstPort, silentPort]);
+    for (;;) {
+      const tmp = createServer();
+      await new Promise<void>((r) => tmp.listen(0, '127.0.0.1', () => r()));
+      const port = (tmp.address() as { port: number }).port;
+      await new Promise<void>((r) => tmp.close(() => r()));
+      if (!taken.has(port)) return port;
+    }
+  }
+
   it('THE INCIDENT: no listener ⇒ code ConnectionRefused, and we retry it', async () => {
-    const caught = await fetch(`https://127.0.0.1:${closedPort}/v1/vsock-rpc/sbx_x`, {
+    const caught = await fetch(`https://127.0.0.1:${await closedPort()}/v1/vsock-rpc/sbx_x`, {
       method: 'POST', body: 'frame',
     }).then(() => null, (e) => e);
     expect(caught).not.toBeNull();
@@ -219,11 +246,11 @@ describe('riding out a restart', () => {
 
   it('a first-attempt success costs nothing extra', async () => {
     let n = 0;
-    const started = Date.now();
+    const clock = fakeClock();
     await retryWhileHostAgentRestarts(async () => { n++; return 'ok'; },
-      { what: 'stat_file sbx_x', hostHeartbeating: true, ...fast });
+      { what: 'stat_file sbx_x', hostHeartbeating: true, ...noSleep, ...clock });
     expect(n).toBe(1);
-    expect(Date.now() - started).toBeLessThan(fast.delayMs * 2);
+    expect(clock.sleeps).toEqual([]);
   });
 });
 
@@ -252,11 +279,11 @@ describe('what must pass straight through', () => {
 describe('a host that is gone for good', () => {
   it('fails on the FIRST refusal when the host stopped heartbeating', async () => {
     let n = 0;
-    const started = Date.now();
+    const clock = fakeClock();
     const caught = await retryWhileHostAgentRestarts(async () => { n++; throw refused(); },
-      { what: 'exec sbx_x', hostHeartbeating: false, ...fast }).then(() => null, (e) => e);
+      { what: 'exec sbx_x', hostHeartbeating: false, ...noSleep, ...clock }).then(() => null, (e) => e);
     expect(n).toBe(1);
-    expect(Date.now() - started).toBeLessThan(fast.delayMs * 2);
+    expect(clock.sleeps).toEqual([]);
     expect(caught.message).toContain('has not heartbeated');
     expect(caught.cause).toBeInstanceOf(Error);
   });
@@ -265,21 +292,18 @@ describe('a host that is gone for good', () => {
     let n = 0;
     // Coarse delay relative to the budget on purpose: it is the only way to see
     // whether the deadline accounts for the sleep it is about to take. With 80ms
-    // steps the honest loop gives up at ~160ms and one that checks the clock
-    // WITHOUT the pending sleep runs to ~240ms — i.e. past its own ceiling.
-    //
-    // 80/200 and not 25/60: the same shape at 25ms left ~10ms of headroom, and
-    // the TLS fixture above pushed real runs past it about half the time. The
-    // ceiling is unchanged and so is what it discriminates; only the margin on
-    // both sides of it grew, from ~10ms to ~40ms.
+    // steps the honest loop gives up at 160ms of virtual time (a third sleep would
+    // end at 240ms, past the 200ms ceiling); one that checks the clock WITHOUT the
+    // pending sleep would take that third sleep. The clock is virtual, so this is
+    // exact rather than a margin against scheduler jitter.
     const coarse = { budgetMs: 200, delayMs: 80 };
-    const started = Date.now();
+    const clock = fakeClock();
     const caught = await retryWhileHostAgentRestarts(async () => { n++; throw refused(); },
-      { what: 'exec sbx_x', hostHeartbeating: true, ...coarse }).then(() => null, (e) => e);
-    const elapsed = Date.now() - started;
-    expect(n).toBeGreaterThan(1);
+      { what: 'exec sbx_x', hostHeartbeating: true, ...coarse, ...clock }).then(() => null, (e) => e);
+    expect(n).toBe(3);
+    expect(clock.sleeps).toEqual([80, 80]);
     // The budget is a ceiling on the CALLER's wait, sleeps included.
-    expect(elapsed).toBeLessThanOrEqual(coarse.budgetMs);
+    expect(clock.elapsed()).toBeLessThanOrEqual(coarse.budgetMs);
     expect(caught.message).toContain('an ORDINARY restart is ruled out');
     expect(caught.message).toContain('systemctl status platinum-host-agent');
     // It must not overclaim: 58.7s restarts exist (ams-3, 2026-08-08), so the

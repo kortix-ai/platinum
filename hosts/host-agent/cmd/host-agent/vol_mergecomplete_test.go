@@ -61,3 +61,27 @@ func TestMergeCompleteStopsAtItsBudgetAndOnCancel(t *testing.T) {
 		t.Fatalf("calls=%d err=%v, want a cancelled merge to stop after one send", calls, err)
 	}
 }
+
+// A control plane without the extend route refuses it as unsupported, so the
+// merge keeps its deadline instead of asking (and logging) on every tick: 404,
+// or 403 host_credential_confined from an allowlist that predates the route.
+func TestMergeExtendRefusals(t *testing.T) {
+	for _, c := range []struct {
+		err  error
+		want error
+	}{
+		{&httpStatusError{status: 404, body: `{"error":"no such route","code":"not_found"}`}, volgw.ErrLeaseUnsupported},
+		{&httpStatusError{status: 403, body: `{"error":"forbidden","code":"host_credential_confined"}`}, volgw.ErrLeaseUnsupported},
+		{&httpStatusError{status: 409, body: `{"code":"not_running"}`}, volgw.ErrLeaseLost},
+	} {
+		if got := volExtendErr(c.err); !errors.Is(got, c.want) {
+			t.Fatalf("%v: got %v, want %v", c.err, got, c.want)
+		}
+	}
+	// Any other refusal or outage is neither: the run keeps its deadline and asks again.
+	for _, e := range []error{&httpStatusError{status: 403, body: `{"code":"forbidden"}`}, &httpStatusError{status: 503}, context.DeadlineExceeded} {
+		if got := volExtendErr(e); errors.Is(got, volgw.ErrLeaseUnsupported) || errors.Is(got, volgw.ErrLeaseLost) {
+			t.Fatalf("%v read as %v", e, got)
+		}
+	}
+}

@@ -1,0 +1,135 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "giga-lane-host-side",
+  "pr": 2481,
+  "commit": "bc64ed134c93ae391e22a555ef6619ea3cf9d625",
+  "claim": "Giga's host-side checks run on the sandbox's own host, so all 214 correctness checks run on the two-host load lane (3 had skipped on every target since 10-19).",
+  "metrics": [
+    {
+      "name": "lane correctness checks that pass, all tiers",
+      "unit": "checks",
+      "before": 208,
+      "after": 213,
+      "n": 214,
+      "where": "lane",
+      "source": "preprod-gate.sh on 77595069109c (before, /opt/giga 10-18 harness) and 813eb6c16 (after, giga 5b7701a43a24); giga-full.jsonl + giga.jsonl"
+    },
+    {
+      "name": "volume.deep.upload_protocol_100mib early 413 read as 413 (5 attempts, loopback server closing unread)",
+      "unit": "attempts",
+      "before": 0,
+      "after": 5,
+      "n": 5,
+      "where": "local",
+      "source": "python3 -m unittest verify/giga/test_host_access.py; the same 5 sends with gutil.early_answer patched out"
+    }
+  ],
+  "tests": [
+    {
+      "id": "verify/giga/test_host_access.py: EarlyAnswerTests.test_an_answer_sent_before_the_body_was_read_is_the_answer",
+      "kind": "unit",
+      "command": "python3 -m unittest discover -s verify/giga -p 'test_host_access.py'",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with early_answer disabled the raw request returned HTTP 0 in 5 of 5 attempts"
+    },
+    {
+      "id": "verify/giga/test_host_access.py: SandboxHostTests (two hosts, sudo probe, fail rather than guess)",
+      "kind": "unit",
+      "command": "python3 -m unittest discover -s verify/giga -p 'test_host_access.py'",
+      "result": "pass",
+      "fails_without_change": false
+    },
+    {
+      "id": "verify/giga test_*.py (686 tests, 5 skipped)",
+      "kind": "unit",
+      "command": "python3 -c 'unittest discover verify/giga test_*.py' (as tests.yml Giga benchmark evidence guards)",
+      "result": "pass",
+      "fails_without_change": false
+    },
+    {
+      "id": "giga lane: concurrency.capacity_returns_after_create_delete, integrity.resume_remote_after_eviction, lifecycle.cold_start_reports_ram_lost, network.exposure_mode_survives_remote_resume",
+      "kind": "giga",
+      "command": "giga.py run --target lane --cost destructive --parallel 1 (staged giga)",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "3 skipped (no TWIN_HOST/TWIN_KEY, no admin token) and 1 failed FileNotFoundError on the other lane host"
+    }
+  ],
+  "eval": [
+    {
+      "kind": "preprod-gate",
+      "commit": "813eb6c16093842911250a4d1d12de20ff2628fb",
+      "run_id": "813eb6c16093-20261102T142631Z",
+      "verdict": "PASS",
+      "reference": "77595069109c",
+      "giga": "5b7701a43a24",
+      "tests": {
+        "pass": 213,
+        "fail": 0,
+        "not_run": 0,
+        "skipped": 1,
+        "total": 214,
+        "tiers": {
+          "light": {
+            "checks": 142,
+            "pass": 142,
+            "fail": 0,
+            "skip": 0
+          },
+          "heavy": {
+            "checks": 68,
+            "pass": 67,
+            "fail": 0,
+            "skip": 1
+          },
+          "destructive": {
+            "checks": 4,
+            "pass": 4,
+            "fail": 0,
+            "skip": 0
+          }
+        }
+      },
+      "latency_p50_ms": {
+        "client.create": {
+          "candidate": 1182,
+          "reference": 1184,
+          "state": "steady"
+        },
+        "client.start": {
+          "candidate": 115,
+          "reference": 113,
+          "state": "steady"
+        },
+        "client.stop": {
+          "candidate": 384,
+          "reference": 386,
+          "state": "steady"
+        },
+        "host.create": {
+          "candidate": 1171,
+          "reference": 1171,
+          "state": "steady"
+        },
+        "host.start": {
+          "candidate": 99,
+          "reference": 98,
+          "state": "steady"
+        },
+        "boot.waitGuestReady": {
+          "candidate": 1111,
+          "reference": 1112,
+          "state": "steady"
+        }
+      },
+      "detail": "213/214 dynamic tests pass, 0 fail, 0 not run; 6/6 latency steps steady or better against 77595069109c",
+      "source": "research_notes/autoeng-loop/preprod/preprod-gate.sh gh/staging (bench CP: /var/lib/giga/preprod/813eb6c16093-20261102T142631Z/metrics.json)"
+    }
+  ],
+  "rollback": "git revert bc64ed134c93 (harness only, verify/giga; no product code)",
+  "links": [
+    "https://github.com/kortix-ai/platinum/pull/2481",
+    "verify/giga/FLAKES.md"
+  ]
+}

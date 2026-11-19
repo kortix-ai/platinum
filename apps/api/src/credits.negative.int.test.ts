@@ -75,3 +75,19 @@ dbTest('trial grant is exactly-once per org (second call is a no-op)', async () 
                           WHERE org_id = ${ORG} AND stripe_event_id = ${'trial:' + ORG}`;
   expect(rows[0].n).toBe(1);
 });
+
+dbTest('a disposable mailbox gets no trial; a real one still does', async () => {
+  const throwaway = await makeOrg(pg!);
+  const real = await makeOrg(pg!);
+  try {
+    await grantTrialCredits(throwaway, `farm${Date.now()}@mailinator.com`);
+    await grantTrialCredits(real, `person${Date.now()}@example.com`);
+    const n = async (org: string) => (await pg!`SELECT count(*)::int AS n FROM credit_ledger
+                                                WHERE org_id = ${org} AND stripe_event_id = ${'trial:' + org}`)[0].n;
+    expect(await n(throwaway)).toBe(0);
+    expect(await n(real)).toBe(1);
+  } finally {
+    await cleanupOrg(pg!, throwaway);
+    await cleanupOrg(pg!, real);
+  }
+});

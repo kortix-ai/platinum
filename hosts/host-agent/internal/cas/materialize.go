@@ -23,6 +23,7 @@ import (
 	"github.com/minio/minio-go/v7"
 
 	"github.com/kortix-ai/platinum/hosts/host-agent/internal/chunkclass"
+	pts3 "github.com/kortix-ai/platinum/hosts/host-agent/internal/s3"
 )
 
 // followerWaitTimeout bounds how long a second caller waits on the first
@@ -107,6 +108,15 @@ var ErrEncodedChunkCacheMiss = fs.ErrNotExist
 // a guarantee this sentinel upholds — it is attribution-only and practically
 // unreachable on a Linux TCP client in this path.
 var ErrEncodedChunkCacheDisabled = errors.ErrUnsupported
+
+// retryWait waits before retry attempt n: pts3.ServerWait when the last
+// error was the bucket refusing the request, else sleepBackoff.
+func retryWait(ctx context.Context, lastErr error, attempt int) error {
+	if pts3.ServerFailure(lastErr) {
+		return pts3.SleepCtx(ctx, pts3.ServerWait(lastErr, attempt))
+	}
+	return sleepBackoff(ctx, attempt)
+}
 
 // sleepBackoff waits before retry attempt n (n >= 1): ~100ms, ~300ms, with up
 // to 50% jitter subtracted so concurrent fetchers spread out instead of
@@ -323,6 +333,8 @@ type MaterializeOptions struct {
 // MaterializerOptions configures a Materializer. Zero values preserve the
 // pre-L2 local-cache -> S3/trash path exactly.
 type MaterializerOptions struct {
+	// SeedTemplateRoot limits optional restore seeds to the host template tree.
+	SeedTemplateRoot string
 	// Parallelism is the max number of in-flight chunk fetches. Zero keeps the
 	// existing defaultParallelism.
 	Parallelism int
@@ -373,12 +385,13 @@ type Materializer struct {
 	chunkMu       sync.Mutex
 	chunkInflight map[string]*chunkFetchJob
 
-	compactionMu   sync.Mutex
-	compacting     map[string]*compactionJob
-	compactionQ    chan *compactionJob
-	compactionOnce sync.Once
-	compactFile    compactFileFunc
-	fileExtents    func(string) (int, error)
+	compactionMu     sync.Mutex
+	compacting       map[string]*compactionJob
+	compactionQ      chan *compactionJob
+	compactionOnce   sync.Once
+	compactFile      compactFileFunc
+	fileExtents      func(string) (int, error)
+	seedTemplateRoot string
 
 	// statObject is the manifest HEAD, overridable so the freshness
 	// decision can be driven without an S3 endpoint. It has to be a seam:
@@ -443,6 +456,7 @@ func NewMaterializerWithOptions(mc *minio.Client, bucket, prefix string, opts Ma
 		chunkInflight:            make(map[string]*chunkFetchJob),
 		hedgeDelay:               hedgeDelayFromEnv(),
 		hedgeSlots:               make(chan struct{}, hedgeBudgetFromEnv()),
+		seedTemplateRoot:         opts.SeedTemplateRoot,
 		compacting:               make(map[string]*compactionJob),
 		compactionQ:              make(chan *compactionJob, compactionQueueSize),
 		compactFile:              compactTemplateFile,
@@ -468,9 +482,9 @@ func (m *Materializer) statManifest(ctx context.Context, bucket, key string) (mi
 // compared against a recorded one.
 func (m *Materializer) headManifestETag(ctx context.Context, bucket, key string) (string, error) {
 	var lastErr error
-	for attempt := 0; attempt < manifestHeadTries; attempt++ {
+	for attempt := 0; attempt < pts3.Rounds(lastErr, manifestHeadTries); attempt++ {
 		if attempt > 0 {
-			if err := sleepBackoff(ctx, attempt); err != nil {
+			if err := retryWait(ctx, lastErr, attempt); err != nil {
 				return "", fmt.Errorf("manifest HEAD (key=%s) cancelled during backoff: %w", key, err)
 			}
 		}
@@ -487,7 +501,7 @@ func (m *Materializer) headManifestETag(ctx context.Context, bucket, key string)
 		}
 		return info.ETag, nil
 	}
-	return "", fmt.Errorf("manifest HEAD (key=%s) after %d attempts: %w", key, manifestHeadTries, lastErr)
+	return "", fmt.Errorf("manifest HEAD (key=%s) after %d attempts: %w", key, pts3.Rounds(lastErr, manifestHeadTries), lastErr)
 }
 
 // Materialize ensures the rootfs at rootfsPath exists on local disk by
@@ -780,7 +794,7 @@ func (m *Materializer) materializeFrom(ctx context.Context, bucket, templateID, 
 		delete(m.inflight, flightKey)
 		m.mu.Unlock()
 		job.wg.Done()
-		if job.err == nil && chunkclass.From(ctx).Class == chunkclass.Template {
+		if job.err == nil && compactsAfterPublish(ctx) {
 			m.startTemplateCompaction(templateID, rootfsPath, lowerIO)
 		}
 	}()
@@ -892,43 +906,54 @@ var materializeManifestAttemptTimeout = 30 * time.Second
 // fetchManifest gets the manifest object, retrying transport failures with the
 // same backoff shape the GC sweep uses. Each attempt owns its own deadline and
 // closes its own object, and the caller's ctx always wins over the budget.
-func (m *Materializer) fetchManifest(ctx context.Context, bucket, manifestS3Key string) ([]byte, error) {
+// etag is the ETag of the GET that returned body ("" when it carried none):
+// the identity of exactly these bytes, which a later HEAD is not.
+func (m *Materializer) fetchManifest(ctx context.Context, bucket, manifestS3Key string) (body []byte, etag string, err error) {
 	var lastErr error
-	for attempt := 0; attempt < casMaterializeManifestTries; attempt++ {
+	// A GET the bucket refused gets pts3.ServerRounds with ServerWait between
+	// them (the patience the client's ten sends used to give each attempt).
+	for attempt := 0; attempt < pts3.Rounds(lastErr, casMaterializeManifestTries); attempt++ {
 		if ctx.Err() != nil {
-			return nil, ctx.Err()
+			return nil, "", ctx.Err()
 		}
 		if attempt > 0 {
 			// Backoff, but bail immediately if the start is already aborting.
-			select {
-			case <-ctx.Done():
-				return nil, ctx.Err()
-			case <-time.After(time.Duration(attempt) * 500 * time.Millisecond):
+			wait := time.Duration(attempt) * 500 * time.Millisecond
+			if pts3.ServerFailure(lastErr) {
+				wait = pts3.ServerWait(lastErr, attempt)
+			}
+			if pts3.SleepCtx(ctx, wait) != nil {
+				return nil, "", ctx.Err()
 			}
 		}
-		body, err := m.fetchManifestOnce(ctx, bucket, manifestS3Key)
+		body, etag, err := m.fetchManifestOnce(ctx, bucket, manifestS3Key)
 		if err == nil {
-			return body, nil
+			return body, etag, nil
 		}
 		lastErr = err
 	}
-	return nil, fmt.Errorf("cas.materialize manifest after %d attempts: %w", casMaterializeManifestTries, lastErr)
+	return nil, "", fmt.Errorf("cas.materialize manifest after %d attempts: %w", pts3.Rounds(lastErr, casMaterializeManifestTries), lastErr)
 }
 
 // fetchManifestOnce performs a single get+read under its own fresh deadline.
-func (m *Materializer) fetchManifestOnce(ctx context.Context, bucket, manifestS3Key string) ([]byte, error) {
+func (m *Materializer) fetchManifestOnce(ctx context.Context, bucket, manifestS3Key string) ([]byte, string, error) {
 	mctx, mcancel := context.WithTimeout(ctx, materializeManifestAttemptTimeout)
 	defer mcancel()
 	mObj, err := m.mc.GetObject(mctx, bucket, manifestS3Key, minio.GetObjectOptions{})
 	if err != nil {
-		return nil, fmt.Errorf("cas.materialize manifest GET: %w", err)
+		return nil, "", fmt.Errorf("cas.materialize manifest GET: %w", err)
 	}
 	defer mObj.Close()
 	body, err := io.ReadAll(io.LimitReader(mObj, maxManifestBytes+1))
 	if err != nil {
-		return nil, fmt.Errorf("cas.materialize manifest read: %w", err)
+		return nil, "", fmt.Errorf("cas.materialize manifest read: %w", err)
 	}
-	return body, nil
+	// The GET's own response headers, already read: no second request.
+	etag := ""
+	if info, serr := mObj.Stat(); serr == nil {
+		etag = info.ETag
+	}
+	return body, etag, nil
 }
 
 // bucket is already resolved by MaterializeFrom (empty => this host's own).
@@ -953,7 +978,7 @@ func (m *Materializer) doMaterialize(ctx context.Context, bucket, templateID, ma
 	// 1. Fetch + validate manifest. Transport failures retry with a fresh
 	//    deadline; a manifest that ARRIVES and is wrong does not — that stays
 	//    fail-closed below.
-	body, err := m.fetchManifest(ctx, bucket, manifestS3Key)
+	body, manifestETag, err := m.fetchManifest(ctx, bucket, manifestS3Key)
 	if err != nil {
 		return err
 	}
@@ -1005,7 +1030,14 @@ func (m *Materializer) doMaterialize(ctx context.Context, bucket, templateID, ma
 	// materialize is bounded by the follower timeout (10 min default), so
 	// anything older than twice that belongs to a process that is gone.
 	sweepStaleTmp(rootfsPath, 2*followerWaitTimeout())
-	out, err := os.Create(tmpPath)
+	var out *os.File
+	memoryTransferred := false
+	if labels.Class == chunkclass.SnapMem {
+		out, memoryTransferred = takeMemorySeed(ctx, tmpPath, manifestSHA, manifest.TotalSize)
+	}
+	if out == nil {
+		out, err = os.Create(tmpPath)
+	}
 	if err != nil {
 		return fmt.Errorf("cas.materialize create tmp: %w", err)
 	}
@@ -1017,6 +1049,27 @@ func (m *Materializer) doMaterialize(ctx context.Context, bucket, templateID, ma
 	}()
 	if err := out.Truncate(manifest.TotalSize); err != nil {
 		return fmt.Errorf("cas.materialize truncate tmp: %w", err)
+	}
+
+	var seed *Manifest
+	if labels.Class == chunkclass.SnapRootfs {
+		seed, err = seedTemplate(ctx, m.seedTemplateRoot, out, manifest)
+		if err != nil {
+			return err
+		}
+	}
+
+	if memoryTransferred {
+		seed = manifest
+	}
+	if labels.Class == chunkclass.SnapMem && !memoryTransferred {
+		ok, seedErr := cloneMemorySeed(ctx, out, manifestSHA, manifest.TotalSize)
+		if seedErr != nil {
+			return seedErr
+		}
+		if ok {
+			seed = manifest
+		} // exact verified bytes, including every zero range
 	}
 
 	// 4. Ensure the local chunk dir exists. infra/01-bootstrap.sh creates
@@ -1093,6 +1146,9 @@ func (m *Materializer) doMaterialize(ctx context.Context, bucket, templateID, ma
 	for i := 0; i < manifest.ChunkCount; i++ {
 		if e := firstErr.Load(); e != nil {
 			break
+		}
+		if seed != nil && seed.Chunks[i] == manifest.Chunks[i] {
+			continue // exact bytes already supplied by the immutable seed
 		}
 		wg.Add(1)
 		sem <- struct{}{}
@@ -1268,9 +1324,21 @@ func (m *Materializer) doMaterialize(ctx context.Context, bucket, templateID, ma
 	if err := out.Sync(); err != nil {
 		return fmt.Errorf("cas.materialize fsync: %w", err)
 	}
+	if labels.Class == chunkclass.Template && m.seedTemplateRoot != "" &&
+		filepath.Dir(filepath.Dir(rootfsPath)) == filepath.Clean(m.seedTemplateRoot) {
+		if info, err := out.Stat(); err == nil {
+			rememberTemplateSeed(out, info, rootfsPath, manifest)
+		}
+	}
 	if err := out.Close(); err != nil {
 		return fmt.Errorf("cas.materialize close: %w", err)
 	}
+	// The old generation's identity goes before the new bytes are visible:
+	// between the rename and the new sidecars, a reader must find none (a
+	// re-verification) rather than the old ones beside new bytes.
+	sidecarPath := rootfsPath + ".manifest-etag"
+	_ = os.Remove(rootfsPath + ".manifest-sha256")
+	_ = os.Remove(sidecarPath)
 	if err := os.Rename(tmpPath, rootfsPath); err != nil {
 		return fmt.Errorf("cas.materialize rename: %w", err)
 	}
@@ -1288,24 +1356,31 @@ func (m *Materializer) doMaterialize(ctx context.Context, bucket, templateID, ma
 	// detect when the manifest behind manifestS3Key has been replaced
 	// (e.g. operator re-chunkifies after a build-script bugfix) and re-
 	// materialize instead of using a now-stale cached rootfs.
-	{
-		sidecarPath := rootfsPath + ".manifest-etag"
-		if curEtag, herr := m.headManifestETag(ctx, bucket, manifestS3Key); herr == nil {
-			if err := writeIdentitySidecar(sidecarPath, []byte(curEtag)); err != nil {
-				log.Printf("[cas] template=%s could not persist manifest ETag sidecar: %v", templateID, err)
-			}
-		} else {
-			// No ETag to record. Drop any sidecar left by an earlier
-			// generation instead of leaving it next to bytes it no longer
-			// describes — the fast path reads that file as "these bytes are
-			// the manifest with this ETag", and pairing an old ETag with
-			// freshly fetched bytes is the one way this sidecar could hand
-			// back a false "fresh". Costs a re-materialize next time; that
-			// is the direction we want to be wrong in.
-			_ = os.Remove(sidecarPath)
-			log.Printf("[cas] template=%s materialized but ETag unavailable (%v) — dropped the freshness sidecar at %s",
-				templateID, herr, sidecarPath)
+	//
+	// The ETag of the GET that produced these bytes, not a HEAD after the
+	// rename: a manifest overwritten while this ran would give the HEAD the
+	// NEW ETag, labelling the old bytes fresh for good on unpinned paths.
+	if manifestETag != "" {
+		if err := writeIdentitySidecar(sidecarPath, []byte(manifestETag)); err != nil {
+			log.Printf("[cas] template=%s could not persist manifest ETag sidecar: %v", templateID, err)
 		}
+	} else {
+		// No ETag to record, and the old sidecar is already gone: the fast
+		// path reads that file as "these bytes are the manifest with this
+		// ETag", and pairing an old ETag with freshly fetched bytes is the
+		// one way it could hand back a false "fresh". Costs a re-materialize
+		// next time; that is the direction we want to be wrong in.
+		log.Printf("[cas] template=%s materialized but its manifest GET carried no ETag — no freshness sidecar at %s",
+			templateID, sidecarPath)
+	}
+	// The rename and both sidecars survive a crash together: without this
+	// a power loss could keep the new rootfs entry and lose its sidecars, or
+	// the reverse.
+	if d, err := os.Open(filepath.Dir(rootfsPath)); err == nil {
+		if err := d.Sync(); err != nil {
+			log.Printf("[cas] template=%s fsync of %s after publishing: %v", templateID, filepath.Dir(rootfsPath), err)
+		}
+		_ = d.Close()
 	}
 
 	dur := time.Since(tStart)
@@ -1534,16 +1609,23 @@ func (m *Materializer) fetchChunkLeader(ctx context.Context, bucket, sha string,
 	// started together stay in lockstep and retry in a single burst, which is
 	// the same thundering herd one layer down.
 	key := path.Join(chunkPrefix, ChunkKeyPrefix, sha[:2], sha)
+	//
+	// A GET the bucket refused (a 5xx, SlowDown, a dropped connection) gets
+	// ServerRounds with ServerWait between them: the S3 client sends each
+	// request at most twice, so the patience its ten sends used to give
+	// every attempt comes from here. A stalled or corrupt fetch keeps
+	// chunkFetchTries.
 	var lastErr error
-	for attempt := 0; attempt < chunkFetchTries; attempt++ {
+	for attempt := 0; attempt < pts3.Rounds(lastErr, chunkFetchTries); attempt++ {
 		if attempt > 0 {
-			if err := sleepBackoff(ctx, attempt); err != nil {
+			if err := retryWait(ctx, lastErr, attempt); err != nil {
 				return nil, ChunkSourceS3, tr, fmt.Errorf("chunk fetch (key=%s) cancelled during backoff: %w", key, err)
 			}
 		}
 		attemptStart := time.Now()
-		blob, err := m.s3GetChunkBlobHedged(ctx, bucket, key, chunkGetTimeout(attempt), &tr)
-		tr.s3Wait[attempt] = time.Since(attemptStart)
+		slot := min(attempt, chunkFetchTries-1)
+		blob, err := m.s3GetChunkBlobHedged(ctx, bucket, key, chunkGetTimeout(slot), &tr)
+		tr.s3Wait[slot] += time.Since(attemptStart)
 		tr.s3Attempts++
 		if err != nil {
 			lastErr = err
@@ -1583,49 +1665,104 @@ func (m *Materializer) fetchChunkLeader(ctx context.Context, bucket, sha string,
 	// is merely slow to fetch must not be served from quarantine while the live
 	// object is fine. Logged loudly because reaching here means the sweep took
 	// something that was still referenced, which an operator wants to know.
-	trashKey := TrashChunkKey(chunkPrefix, sha)
-	if blob, terr := m.s3GetChunkBlob(ctx, bucket, trashKey, chunkGetTimeout(chunkFetchTries-1)); terr == nil {
-		if data, derr := m.decodeVerifyCache(blob, sha, expectedLen, localPath); derr == nil {
-			log.Printf("[cas] chunk %s served from quarantine (%s) — it was swept while still referenced", sha, trashKey)
-			// Put it back. Every precondition for doing so is already proven at
-			// this line and nowhere else: the chunk is REFERENCED (a live manifest
-			// is being materialized from it right now), and the bytes are VERIFIED
-			// (decodeVerifyCache just checked them against sha). The restored
-			// object lands with a fresh LastModified, so the sweep's 48 h window
-			// covers it from here on.
-			//
-			// Without this, a chunk that lost its live copy stays dependent on the
-			// trash FOREVER — every future spawn takes the same slow path, and the
-			// day anything reclaims chunks-trash/ they all become unbootable at
-			// once. With it, each residual race is a one-time event, and the
-			// existing 27,866-chunk backlog drains lazily as those templates get
-			// used.
-			restoreFromQuarantine(m.mc, bucket, trashKey, key, sha)
-			// Reported, not just logged. Reaching here proves the sweep's live
-			// set was wrong about a chunk somebody still needs, and the only
-			// reason this was survivable is that this host happens to run a
-			// binary that knows to look here. On the fleet that does not, the
-			// same event is a failed materialize with no explanation. It is
-			// also the one signal that tells an operator a sweep is
-			// misclassifying BEFORE the trash is ever reclaimed.
-			//
-			// KEPT despite the restore above, deliberately. The restore repairs the
-			// damage; it does not make the sweep stop misclassifying. This alert's
-			// rate is the only measurement of whether the writer-side fix worked,
-			// and it must fall to zero on its own rather than be silenced.
-			reportQuarantineHit(sha, trashKey)
-			tr.trash = true
-			noteRefetch(sha, ChunkSourceTrash)
-			return data, ChunkSourceTrash, tr, nil
-		} else {
-			log.Printf("[cas] quarantined chunk %s failed verification: %v", sha, derr)
-			// Worse than the branch above: the chunk was found and is not
-			// usable, so this materialize fails with the bytes in hand.
-			Report(fmt.Errorf("quarantined cas chunk %s failed verification: %w", sha, derr),
-				"cas-quarantine-corrupt", map[string]string{"sha": sha, "key": trashKey})
-		}
+	//
+	// Either way the live copy just failed every fetch (a 404 or not: forgetting
+	// costs one HEAD), so this host stops
+	// believing it is there: its next upload of this chunk HEADs it (and PUTs or
+	// refreshes it) instead of skipping on a knownChunks entry.
+	if kid, ok := knownChunkID(m.mc, bucket, key, sha); ok {
+		knownChunks.forget(kid)
 	}
-	return nil, ChunkSourceS3, tr, fmt.Errorf("chunk fetch (key=%s) after retry: %w", key, lastErr)
+	trashKey := TrashChunkKey(chunkPrefix, sha)
+	data, outcome := m.fetchFromQuarantine(ctx, bucket, trashKey, sha, expectedLen, localPath)
+	if outcome == "" {
+		log.Printf("[cas] chunk %s served from quarantine (%s) — it was swept while still referenced", sha, trashKey)
+		// Put it back. Every precondition for doing so is already proven at
+		// this line and nowhere else: the chunk is REFERENCED (a live manifest
+		// is being materialized from it right now), and the bytes are VERIFIED
+		// (decodeVerifyCache just checked them against sha). The restored
+		// object lands with a fresh LastModified, so the sweep's 48 h window
+		// covers it from here on.
+		//
+		// Without this, a chunk that lost its live copy stays dependent on the
+		// trash FOREVER — every future spawn takes the same slow path, and the
+		// day anything reclaims chunks-trash/ they all become unbootable at
+		// once. With it, each residual race is a one-time event, and the
+		// existing 27,866-chunk backlog drains lazily as those templates get
+		// used.
+		restoreFromQuarantine(m.mc, bucket, trashKey, key, sha)
+		// Reported, not just logged. Reaching here proves the sweep's live
+		// set was wrong about a chunk somebody still needs, and the only
+		// reason this was survivable is that this host happens to run a
+		// binary that knows to look here. On the fleet that does not, the
+		// same event is a failed materialize with no explanation. It is
+		// also the one signal that tells an operator a sweep is
+		// misclassifying BEFORE the trash is ever reclaimed.
+		//
+		// KEPT despite the restore above, deliberately. The restore repairs the
+		// damage; it does not make the sweep stop misclassifying. This alert's
+		// rate is the only measurement of whether the writer-side fix worked,
+		// and it must fall to zero on its own rather than be silenced.
+		reportQuarantineHit(sha, trashKey)
+		tr.trash = true
+		noteRefetch(sha, ChunkSourceTrash)
+		return data, ChunkSourceTrash, tr, nil
+	}
+	// The live key's error alone reads "does not exist" whatever happened in
+	// the quarantine, so an alert could not tell a chunk that is gone from one
+	// whose quarantined copy was merely unreadable for a moment. Say both.
+	return nil, ChunkSourceS3, tr, fmt.Errorf("chunk fetch (key=%s) after retry: %w; %s", key, lastErr, outcome)
+}
+
+// fetchFromQuarantine reads a chunk's quarantined copy with the same rounds,
+// backoff and per-attempt timeouts as the live read above. It returns the
+// verified bytes and "", or nil and what the quarantine said, for the final
+// error: not there either, found but corrupt, or a read that kept failing.
+func (m *Materializer) fetchFromQuarantine(ctx context.Context, bucket, trashKey, sha string, expectedLen int, localPath string) ([]byte, string) {
+	var lastErr error
+	corrupt := false
+	attempts := 0
+	for attempt := 0; attempt < pts3.Rounds(lastErr, chunkFetchTries); attempt++ {
+		if attempt > 0 {
+			if err := retryWait(ctx, lastErr, attempt); err != nil {
+				return nil, quarantineOutcome(trashKey, attempts, lastErr, corrupt, err)
+			}
+		}
+		attempts++
+		blob, err := m.s3GetChunkBlob(ctx, bucket, trashKey, chunkGetTimeout(min(attempt, chunkFetchTries-1)))
+		if err != nil {
+			lastErr, corrupt = err, false
+			continue
+		}
+		data, derr := m.decodeVerifyCache(blob, sha, expectedLen, localPath)
+		if derr != nil {
+			lastErr, corrupt = derr, true
+			continue
+		}
+		return data, ""
+	}
+	if corrupt {
+		log.Printf("[cas] quarantined chunk %s failed verification: %v", sha, lastErr)
+		// Worse than a miss: the chunk was found and is not usable, so this
+		// materialize fails with the bytes in hand.
+		Report(fmt.Errorf("quarantined cas chunk %s failed verification: %w", sha, lastErr),
+			"cas-quarantine-corrupt", map[string]string{"sha": sha, "key": trashKey})
+	}
+	return nil, quarantineOutcome(trashKey, attempts, lastErr, corrupt, nil)
+}
+
+// quarantineOutcome is the quarantine half of a failed chunk fetch's error.
+func quarantineOutcome(trashKey string, attempts int, lastErr error, corrupt bool, cancelled error) string {
+	switch {
+	case cancelled != nil:
+		return fmt.Sprintf("quarantine (key=%s): cancelled after %d attempt(s): %v (last: %v)", trashKey, attempts, cancelled, lastErr)
+	case corrupt:
+		return fmt.Sprintf("quarantine (key=%s): found but failed verification after %d attempt(s): %v", trashKey, attempts, lastErr)
+	case isNoSuchKey(lastErr):
+		return fmt.Sprintf("quarantine (key=%s): not there either (%d attempt(s))", trashKey, attempts)
+	default:
+		return fmt.Sprintf("quarantine (key=%s): read failed after %d attempt(s): %v", trashKey, attempts, lastErr)
+	}
 }
 
 // quarantineRestoreTimeout bounds one restore copy. Server-side, 1 MiB, no
@@ -1680,12 +1817,6 @@ func restoreFromQuarantine(mc *minio.Client, bucket, trashKey, liveKey, sha stri
 		}
 		log.Printf("[cas] chunk %s restored from quarantine to %s — the live copy is back", sha, liveKey)
 	}()
-}
-
-// acceptVerifiedCache completes the manifest-specific checks after the cache
-// client has already decoded and SHA-verified the immutable object.
-func (m *Materializer) acceptVerifiedCache(data []byte, expectedLen int, localPath string) ([]byte, error) {
-	return m.acceptVerifiedCacheTraced(data, expectedLen, localPath, nil)
 }
 
 func (m *Materializer) acceptVerifiedCacheTraced(data []byte, expectedLen int, localPath string, tr *fetchTrace) ([]byte, error) {

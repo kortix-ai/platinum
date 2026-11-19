@@ -3,9 +3,10 @@
 // imports so metadata and claim mapping remain cheap to unit test.
 
 import { normalizeScopes } from './scopes';
+import { HOSTED_API_URL, publicApiUrl, selfHostedApiOrigin } from './publicUrl';
 import { isSandboxPreviewHost } from './auth/sandboxOrigins';
 
-export const OAUTH_IDENTITY_SCOPES = ['openid', 'profile', 'email', 'offline_access'] as const;
+const OAUTH_IDENTITY_SCOPES = ['openid', 'profile', 'email', 'offline_access'] as const;
 
 // Scopeable resources deliberately NOT grantable over OAuth.
 //
@@ -47,17 +48,21 @@ export const OAUTH_RESOURCE_SCOPES = [
   'templates:read', 'templates:write',
   'volumes:read', 'volumes:write',
   'apps:read', 'apps:write',
+  'browsers:read', 'browsers:write',
 ] as const;
 export const OAUTH_SUPPORTED_SCOPES = [...OAUTH_IDENTITY_SCOPES, ...OAUTH_RESOURCE_SCOPES] as const;
 
 export function oauthIssuer(): string {
   const isProd = process.env.PT_PRODUCTION === '1';
+  // A self-hosted control plane's issuer is its own public API URL unless
+  // PT_AUTH_BASE_URL says otherwise; the platinum.dev fleet is unchanged.
   return (process.env.PT_AUTH_BASE_URL
-    ?? (isProd ? 'https://api.platinum.dev' : 'http://localhost:3000')).replace(/\/+$/, '');
+    ?? selfHostedApiOrigin()
+    ?? (isProd ? HOSTED_API_URL : 'http://localhost:3000')).replace(/\/+$/, '');
 }
 
 export function oauthResource(): string {
-  return (process.env.PT_PUBLIC_API_URL ?? oauthIssuer()).replace(/\/+$/, '');
+  return publicApiUrl(oauthIssuer()).replace(/\/+$/, '');
 }
 
 export function oauthAgentAuthMetadata(issuer = oauthIssuer()) {
@@ -98,7 +103,7 @@ export function platinumScopesFromOAuth(scope: string): string[] {
   return resource.length ? normalizeScopes(resource) : [];
 }
 
-export function escapeHtml(value: unknown): string {
+function escapeHtml(value: unknown): string {
   return String(value ?? '')
     .replaceAll('&', '&amp;')
     .replaceAll('<', '&lt;')
@@ -135,7 +140,7 @@ ${error ? `<p class="error">${escapeHtml(error)}</p>` : ''}
 // shown here is where the code really lands (a query edited after signing fails
 // the signature check on POST). Hosts are shown as WHATWG URL serialises them,
 // lowercased and with IDNs in punycode, so a look-alike domain stays visible.
-export function describeOAuthRedirect(
+function describeOAuthRedirect(
   uri: string | null | undefined, env: NodeJS.ProcessEnv = process.env,
 ): { host: string; note: string; uri: string } | null {
   if (!uri) return null;

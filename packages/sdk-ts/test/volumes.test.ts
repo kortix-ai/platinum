@@ -6,7 +6,7 @@ import { mkdirSync, mkdtempSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
-  Platinum, Sandbox, VolumeBusyError, VolumeExistsError, QuotaExceededError, CommitFailedError, ConflictError,
+  Platinum, Sandbox, VolumeBusyError, VolumeExistsError, QuotaExceededError, CommitFailedError, ConflictError, PlatinumTimeoutError,
 } from '../src/index.js';
 
 const MIB = 1_048_576;
@@ -180,6 +180,31 @@ test('share is sent only when asked for, survives subdir/readOnly, and attach ta
   expect(bodies.at(-1)).not.toHaveProperty('share');
 });
 
+test('optional() sends required: false, survives subdir/share/readOnly, and attach takes required as an option', async () => {
+  const bodies: any[] = [];
+  const dn = new Platinum({ token: 't', apiUrl: 'http://t', fetch: (async (u: any, init?: any) => {
+    if (init?.method === 'POST') bodies.push(JSON.parse(init.body));
+    if (String(u).includes('/sandboxes/sbx_1/volumes/')) {
+      return json(202, { id: 'vm_1', mount_path: '/drives/company', state: 'pending', required: false, code: 'sub_path_derive_failed',
+        error: 'deriving the sub_path image failed: volimg: scratch image over budget', retry_at: '2026-11-01T10:30:02.000Z', attempts: 0, bytes: null, max_bytes: null });
+    }
+    return json(200, init?.method === 'POST' ? { id: 'sbx_1', state: 'pending', host_id: null } : VOL);
+  }) as typeof fetch });
+  const vol = await dn.volumes.get('data');
+  expect(vol.optional().subdir('/Company').share('node').readOnly().toJSON())
+    .toEqual({ volume: VOL.id, read_only: true, subdir: '/Company', share: 'node', required: false });
+  expect(vol.subdir('/u').toJSON()).not.toHaveProperty('required');
+  await dn.sandboxes.create({ template: 't', volumes: { '/drives/company': vol.subdir('/Company').share('node').optional(), '/data': vol } });
+  expect(bodies[0].volumes).toEqual({
+    '/drives/company': { volume: VOL.id, read_only: false, subdir: '/Company', share: 'node', required: false },
+    '/data': { volume: VOL.id, read_only: false, subdir: '' },
+  });
+  const { SandboxVolumes } = await import('../src/volumes');
+  const m = await new SandboxVolumes(dn, 'sbx_1').attach('/drives/company', vol.subdir('/Company'), { required: false });
+  expect(bodies.at(-1)).toEqual({ volume: VOL.id, read_only: false, subdir: '/Company', required: false, mount_path: '/drives/company' });
+  expect([m.state, m.required, m.code]).toEqual(['pending', false, 'sub_path_derive_failed']);
+});
+
 test('share_fallback is sent only when asked for, survives subdir/readOnly, and a refusal surfaces as a 409', async () => {
   const bodies: any[] = [];
   let refuse = false;
@@ -233,6 +258,92 @@ describe('volume errors are typed', () => {
     expect(urls.length).toBe(4);
     expect(urls[0]).toBe('http://t/v1/sandboxes/sbx_1/volumes/%2Fdata/commit');
   }, 20_000);
+});
+
+describe('mount commit still running', () => {
+  const RESULT = { commit_id: 'vc_2', outcome: 'fast', head_commit_id: 'vc_2', overwritten: [], skipped: [], overwritten_count: 0, duration_ms: 1 };
+  function fake(running: number) {
+    const reqs: Array<{ body: any; prefer: string | null }> = [];
+    const fetch = (async (_u: any, init?: any) => {
+      reqs.push({ body: JSON.parse(init.body), prefer: new Headers(init.headers).get('prefer') });
+      return reqs.length <= running ? json(202, { command_id: 'cmd_1', state: 'running' }) : json(200, RESULT);
+    }) as typeof fetch;
+    return { dn: new Platinum({ token: 't', apiUrl: 'http://t', fetch }), reqs };
+  }
+
+  test('a 202 is polled by its command id until the commit lands', async () => {
+    const { dn, reqs } = fake(2);
+    const r = await new Sandbox(dn, 'sbx_1').volumes.get('/data').commit();
+    expect(r).toEqual(RESULT as any);
+    expect(reqs.map((q) => q.body)).toEqual([{ wait: true }, { wait: true, command_id: 'cmd_1' }, { wait: true, command_id: 'cmd_1' }]);
+    expect(reqs[0].prefer).toBe('respond-async, wait=20');
+  });
+
+  test("the caller's timeout ends the wait with the command id", async () => {
+    const { dn, reqs } = fake(Infinity);
+    const e: any = await new Sandbox(dn, 'sbx_1').volumes.get('/data').commit({ timeoutMs: 1_500 }).catch((x) => x);
+    expect(e).toBeInstanceOf(PlatinumTimeoutError);
+    expect(e.body.command_id).toBe('cmd_1');
+    expect(reqs[0].prefer).toBe('respond-async, wait=1');
+  });
+});
+
+describe('pull still running', () => {
+  const RESULT = { commit: null, head_commit_id: 'vc_3', mounted_commit_id: 'vc_3', generation: 2 };
+  function fake(running: number) {
+    const reqs: Array<{ url: string; body: any; prefer: string | null }> = [];
+    const fetch = (async (u: any, init?: any) => {
+      reqs.push({ url: String(u), body: JSON.parse(init.body), prefer: new Headers(init.headers).get('prefer') });
+      return reqs.length <= running ? json(202, { command_id: 'cmd_9', state: 'running' }) : json(200, RESULT);
+    }) as typeof fetch;
+    return { dn: new Platinum({ token: 't', apiUrl: 'http://t', fetch }), reqs };
+  }
+
+  test('a 202 is polled by its command id until the pull lands', async () => {
+    const { dn, reqs } = fake(2);
+    const r = await new Sandbox(dn, 'sbx_1').volumes.get('/data').pull();
+    expect(r).toEqual(RESULT);
+    expect(reqs[0].url).toBe('http://t/v1/sandboxes/sbx_1/volumes/%2Fdata/pull');
+    expect(reqs.map((q) => q.body)).toEqual([{}, { command_id: 'cmd_9' }, { command_id: 'cmd_9' }]);
+    expect(reqs[0].prefer).toBe('respond-async, wait=20');
+  });
+
+  test("the caller's timeout ends the wait with the command id", async () => {
+    const { dn, reqs } = fake(Infinity);
+    const e: any = await new Sandbox(dn, 'sbx_1').volumes.get('/data').pull({ timeoutMs: 1_500 }).catch((x) => x);
+    expect(e).toBeInstanceOf(PlatinumTimeoutError);
+    expect(e.body.command_id).toBe('cmd_9');
+    expect(reqs[0].prefer).toBe('respond-async, wait=1');
+  });
+});
+
+describe('publish still running', () => {
+  const VOLD = { id: 'vol_01J0000000000000000000000A', name: 'data', temporary: false, head_commit_id: 'vc_1' };
+  const RESULT = { commit_id: 'vc_3', head_commit_id: 'vc_3', commits: [{ mount_id: 'vm_1', sandbox_id: 'sbx_1', commit_id: 'vc_3', outcome: 'fast' }] };
+  function fake(running: number) {
+    const reqs: Array<{ body: any; prefer: string | null }> = [];
+    const fetch = (async (_u: any, init?: any) => {
+      if ((init?.method ?? 'GET') === 'GET') return json(200, VOLD);
+      reqs.push({ body: JSON.parse(init.body), prefer: new Headers(init.headers).get('prefer') });
+      return reqs.length <= running ? json(202, { state: 'running', command_ids: ['cmd_1', 'cmd_2'] }) : json(200, RESULT);
+    }) as typeof fetch;
+    return { dn: new Platinum({ token: 't', apiUrl: 'http://t', fetch }), reqs };
+  }
+
+  test('a 202 is polled by its command ids until every commit lands', async () => {
+    const { dn, reqs } = fake(2);
+    const r = await (await dn.volumes.get('data')).commit({ mountId: 'vm_1' });
+    expect(r).toEqual(RESULT as any);
+    expect(reqs.map((q) => q.body)).toEqual([{ mount_id: 'vm_1' }, { command_ids: ['cmd_1', 'cmd_2'] }, { command_ids: ['cmd_1', 'cmd_2'] }]);
+    expect(reqs[0].prefer).toBe('respond-async, wait=20');
+  });
+
+  test("the caller's timeout ends the wait with the command ids", async () => {
+    const { dn } = fake(Infinity);
+    const e: any = await (await dn.volumes.get('data')).commit({ timeoutMs: 1_500 }).catch((x) => x);
+    expect(e).toBeInstanceOf(PlatinumTimeoutError);
+    expect(e.body.command_ids).toEqual(['cmd_1', 'cmd_2']);
+  });
 });
 
 describe('volume handle', () => {

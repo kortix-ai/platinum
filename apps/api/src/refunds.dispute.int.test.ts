@@ -736,6 +736,36 @@ dbTest('a chargeback that overtakes its purchase grant is retried, not dropped',
   expect(await balance(org)).toBe(0);
 });
 
+dbTest('a grant that can no longer arrive does not hold a chargeback in a retry loop forever', async () => {
+  const org = await newOrg();
+  const order = await createOrder({ orgId: org, packId: 'test-pack', quotedChargeCents: 500, quotedCreditMicros: 5_000_000 });
+  const sessionId = uid('cs'); const piId = uid('pi'); const du = uid('du');
+  await attachSession(order.id, sessionId);
+  // Paid, never granted, and past Stripe's ~72h redelivery ladder: the grant
+  // event is never coming back.
+  await pg!`UPDATE billing_orders SET state = 'paid', updated_at = now() - interval '5 days' WHERE id = ${order.id}`;
+  stripeSees({ piId, sessionId, chargeCents: 500 });
+  await expect(handleDisputeFundsWithdrawn(withdrawn(piId, 500, du))).resolves.toBeUndefined();
+  expect(await balance(org)).toBe(0);                       // nothing was granted, nothing clawed
+});
+
+dbTest('a mismatched order is HELD for an operator, and the operator refund closes it out', async () => {
+  const org = await newOrg();
+  const order = await createOrder({ orgId: org, packId: 'test-pack', quotedChargeCents: 500, quotedCreditMicros: 5_000_000 });
+  const sessionId = uid('cs'); const piId = uid('pi');
+  await attachSession(order.id, sessionId);
+  await grantFromCheckoutSession({ id: uid('evt'), type: 'checkout.session.completed', data: { object: {
+    id: sessionId, mode: 'payment', payment_status: 'paid', amount_total: 999, currency: 'usd',
+    payment_intent: piId, metadata: { org_id: org, order_id: order.id } } } });
+  const state = async () => ((await pg!`SELECT state FROM billing_orders WHERE id = ${order.id}`) as any[])[0].state;
+  expect(await state()).toBe('held');
+  stripeSees({ piId, sessionId, chargeCents: 999 });
+  stripeState.refund = (id) => ({ id, status: 'succeeded' });
+  await handleRefund(refund(piId, 999, uid('re')));
+  expect(await state()).toBe('refunded');
+  stripeState.refund = (id) => ({ id });
+});
+
 dbTest('a won dispute reported before its withdrawal still nets to zero', async () => {
   const org = await newOrg();
   const { piId, sessionId } = await purchase(org, { chargeCents: 500, creditMicros: 5_000_000 });

@@ -179,3 +179,31 @@ describe('drive log append fence (P2)', () => {
     expect(replicaLogApplyPayload({ id: 'vnr_1', epoch: 2, appliedSeq: null }, 41)).toEqual({ replicaId: 'vnr_1', mountId: 'vnr_1', epoch: 2, from: 41 });
   });
 });
+
+describe('queueLogApplies', () => {
+  test('a host is woken after each of its commands, so one queued after its re-poll is not left for the next long poll', async () => {
+    const { queueLogApplies } = await import('./driveLog');
+    const events: string[] = [];
+    await queueLogApplies([
+      { hostId: 'h1', sandboxId: 's1', payload: { mountId: 'm1' } },
+      { hostId: 'h1', sandboxId: 's2', payload: { mountId: 'm2' } },
+    ], {
+      enqueue: async (c) => { if (c.payload.mountId === 'm2') await Bun.sleep(30); events.push(`in ${c.payload.mountId}`); },
+      wake: (h) => events.push(`wake ${h}`),
+    });
+    expect(events).toEqual(['in m1', 'wake h1', 'in m2', 'wake h1']);
+  });
+
+  test('at most LOG_APPLY_ENQUEUE_PARALLEL commands are queued at once, and every one is', async () => {
+    const { queueLogApplies, LOG_APPLY_ENQUEUE_PARALLEL } = await import('./driveLog');
+    let live = 0, peak = 0;
+    const done: string[] = [];
+    const cmds = Array.from({ length: 20 }, (_, i) => ({ hostId: `h${i % 3}`, sandboxId: null, payload: { mountId: `m${i}` } }));
+    await queueLogApplies(cmds, {
+      enqueue: async (c) => { live++; peak = Math.max(peak, live); await Bun.sleep(5); live--; done.push(c.payload.mountId as string); },
+      wake: () => {},
+    });
+    expect(peak).toBe(LOG_APPLY_ENQUEUE_PARALLEL);
+    expect(done.sort()).toEqual(cmds.map((c) => c.payload.mountId).sort());
+  });
+});

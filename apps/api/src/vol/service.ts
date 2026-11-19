@@ -6,15 +6,18 @@
 // storage_config_fingerprint. size_gb carries the tier cap in GiB so the legacy
 // NOT NULL holds; max_bytes is the real cap.
 
+import { readFileSync } from 'node:fs';
+import { rename, writeFile } from 'node:fs/promises';
 import { and, desc, eq, inArray, isNull, lt, or, sql, type SQL } from 'drizzle-orm';
 import { db } from '../db/client';
+import { retentionDb } from '../retentionDb';
 import { regionState, volumes, volumeCommits, volumeMergeJobs, volumeMounts, volumeTags } from '../db/schema';
-import { cfgBool, cfgNumber, K, volChunkedEnabled, volLimits } from '../config';
+import { cfgBool, cfgNumber, K, volLimits } from '../config';
 import { publicRegionForDatacenter } from '../regions';
 import { enqueueHostCommand } from '../hostCommandPolicy';
 import { COMMIT_ID_RE, VOLUME_ID_RE, TAG_NAME_RULE, newCommitId, newVolumeId, tempVolumeName, volumeNameProblem, validTagName } from './paths';
 import { tagsJson, type CommitRef } from './format';
-import { volS3, volStorageFingerprint, commitDir, objKey, platformEmptyDir, tagsKey, copyObject, putObject, withS3Retry, type VolS3 } from './s3';
+import { volS3, volStorageFingerprint, commitDir, objKey, platformObjKey, trashKey, platformEmptyDir, tagsKey, copyObject, deleteObject, getObject, putObject, withS3Retry, isNotFound, type VolS3 } from './s3';
 import { pickGatewayHost } from './gateway';
 import { ensureMetaFlushed, readWithMetaFallback } from './meta';
 import { growImage } from './grow';
@@ -26,10 +29,9 @@ import { publishVolume, unpublishVolume } from './directory';
 type Tx = any;
 const GIB = 1024 ** 3;
 
-/** Mount states that pin a volume: delete refuses while any row is in one of them. */
-export const BUSY_MOUNT_STATES = ['pending', 'mounted', 'pulling', 'unmounting', 'unflushed', 'parked'] as const;
-/** States in which a mount is attached to a running guest (or about to be). */
-export const LIVE_MOUNT_STATES = ['pending', 'mounted', 'pulling', 'unmounting', 'unflushed'] as const;
+// The mount state sets live with the mount state machine (volumeMountState.ts).
+import { BUSY_MOUNT_STATES, LIVE_MOUNT_STATES } from './volumeMountState';
+export { BUSY_MOUNT_STATES, LIVE_MOUNT_STATES };
 
 // ── lookup ────────────────────────────────────────────────────────────────
 
@@ -72,6 +74,7 @@ export function serializeVolume(v: VolumeRecord, liveMounts = 0) {
     size_limit_bytes: Number(v.maxBytes ?? v.sizeGb * GIB), logical_bytes: Number(v.logicalBytes),
     unique_bytes: Number(v.uniqueBytes), file_count: Number(v.fileCount), region: publicRegionForDatacenter(v.region) ?? v.region,
     sync_mode: (v.syncMode ?? 'git') as SyncMode,
+    durability: (v.durability ?? 'async') as 'async' | 'fsync',
     forked_from: v.forkedFromVolumeId ? { volume_id: v.forkedFromVolumeId, commit_id: v.forkedFromCommitId } : null,
     created_at: iso(v.createdAt), updated_at: iso(v.updatedAt ?? v.createdAt), last_commit_at: iso(v.lastCommitAt),
     live_mounts: liveMounts,
@@ -122,7 +125,8 @@ export async function liveMountCounts(volumeIds: string[]): Promise<Map<string, 
   const out = new Map<string, number>();
   if (!volumeIds.length) return out;
   const rows = await db.select({ volumeId: volumeMounts.volumeId, n: sql<number>`count(*)::int` }).from(volumeMounts)
-    .where(and(inArray(volumeMounts.volumeId, volumeIds), isNull(volumeMounts.unmountedAt), inArray(volumeMounts.state, [...LIVE_MOUNT_STATES])))
+    // A held optional mount (retry_at set) is a request with no device.
+    .where(and(inArray(volumeMounts.volumeId, volumeIds), isNull(volumeMounts.unmountedAt), isNull(volumeMounts.retryAt), inArray(volumeMounts.state, [...LIVE_MOUNT_STATES])))
     .groupBy(volumeMounts.volumeId);
   for (const r of rows) out.set(r.volumeId, Number(r.n));
   return out;
@@ -174,23 +178,38 @@ function requireS3(): VolS3 {
  * P1, index_sha NULL); the copy is the image alone and its own index is
  * built by the next commit of whoever mounts it (a full one).
  */
-export async function copyCommitFiles(s3: VolS3, srcDir: string, dstDir: string, withIndex = true): Promise<void> {
+export async function copyCommitFiles(s3: VolS3, srcDir: string, dstDir: string, withIndex = true, withTrace = false): Promise<void> {
   await Promise.all([
     copyObject(s3, `${srcDir}image.json`, `${dstDir}image.json`),
     withIndex ? copyObject(s3, `${srcDir}index.bin`, `${dstDir}index.bin`) : Promise.resolve(),
+    withTrace ? copyBootTrace(s3, srcDir, dstDir) : Promise.resolve(),
   ]);
 }
 
-/** The volume-count limit, under the per-org advisory lock (contract section 12). */
-export async function assertCountQuota(tx: Tx, orgId: string): Promise<void> {
-  await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtext(${`volcount:${orgId}`}))`);
+/** The host's boot trace of a commit (vold/boottrace.go): the blocks a mount of it read first, which the
+ *  next mount prefetches. Only a hint: most commits have none, and a copy that fails costs a cold start. */
+export const BOOT_TRACE_FILE = 'boottrace.bin';
+async function copyBootTrace(s3: VolS3, srcDir: string, dstDir: string): Promise<void> {
+  await copyObject(s3, `${srcDir}${BOOT_TRACE_FILE}`, `${dstDir}${BOOT_TRACE_FILE}`).catch((e) => {
+    if (!isNotFound(e)) console.warn(`[vol] boot trace copy ${srcDir} -> ${dstDir}: ${e?.message ?? e}`);
+  });
+}
+
+/**
+ * The volume-count limit, under the per-org advisory lock (contract section 12).
+ * `lock` false: the same check without the lock, outside any transaction, so
+ * a create that is going to be refused is refused before it copies anything;
+ * the locked check in the insert's transaction stays the authority.
+ */
+export async function assertCountQuota(tx: Tx, orgId: string, opts: { lock?: boolean } = {}): Promise<void> {
   const max = volLimits(orgId).volMaxCount;
+  if (opts.lock !== false) await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtext(${`volcount:${orgId}`}))`);
   if (max === null) return;
   const [{ n }] = await tx.execute(sql`
     SELECT count(*)::int AS n FROM volumes WHERE org_id = ${orgId} AND driver = 'vold' AND deleted_at IS NULL
        AND mount_path IS DISTINCT FROM '/'
   `) as any[];
-  if (Number(n) >= max) throw new VolConflict(403, 'quota_exceeded', `organization has reached its ${max} volume limit`, { limit: 'volumes', max });
+  if (Number(n) >= max) throw new VolConflict(403, 'quota_exceeded', `organization has reached its ${max} volume limit`, { limit: 'volumes', max, used: Number(n), requested: 1 });
 }
 
 function uniqueViolation(e: any): boolean {
@@ -211,15 +230,25 @@ export type SyncMode = 'drive' | 'git';
 
 /** Volume format 1 stores each block whole; format 2 as a recipe of chunks (vol/chunks.ts). */
 export const VOL_FORMAT_CHUNKED = 2;
-
 /** A volume's storage format (a NULL vol_format predates the column: 1). */
 export function volumeFormat(v: { volFormat?: number | null }): number {
   return Number(v.volFormat ?? 1) >= VOL_FORMAT_CHUNKED ? VOL_FORMAT_CHUNKED : 1;
 }
 
-/** The format of an org's new volume: 2 behind flags.vol_chunked_format (or the org's volChunked), else 1. */
-export function newVolumeFormat(orgId: string): number {
-  return volChunkedEnabled(orgId) ? VOL_FORMAT_CHUNKED : 1;
+/**
+ * The format of every new volume: a data volume, a temporary one, a root disk
+ * and a fork, whatever its source's format. Format 1 is still read and
+ * written where it exists (vol/convert.ts turns a format 1 volume into format
+ * 2), but no volume is made in it any more.
+ */
+export const NEW_VOLUME_FORMAT = VOL_FORMAT_CHUNKED;
+
+/** Refuses to make a volume in a retired format (anything but NEW_VOLUME_FORMAT). */
+export function assertNewVolumeFormat(format: number): number {
+  if (format !== NEW_VOLUME_FORMAT) {
+    throw new VolConflict(409, 'volume_format_retired', `volume format ${format} is retired: new volumes are format ${NEW_VOLUME_FORMAT}`, { format });
+  }
+  return format;
 }
 
 /** A sync_mode from a request: absent is drive, the default for new volumes. */
@@ -242,14 +271,11 @@ export async function createVolume(orgId: string, opts: {
   // The empty-image receipt belongs to the host's object store, but the CP
   // performs the copy. Both must name the SAME store and namespace; accepting
   // any healthy host turned namespace drift into a CopyObject 500.
-  // A format 2 volume's gateway must read chunked blocks; with none, the
-  // volume is made format 1 rather than not at all.
-  let format = newVolumeFormat(orgId);
-  let gw = await pickGatewayHost(volStorageFingerprint(s3.cfg), null, undefined, format >= VOL_FORMAT_CHUNKED ? 1 : 0);
-  if (!gw && format >= VOL_FORMAT_CHUNKED) {
-    format = 1;
-    gw = await pickGatewayHost(volStorageFingerprint(s3.cfg));
-  }
+  // A format 2 volume's gateway must read chunked blocks: with none, the
+  // create waits for one (503) rather than make a format 1 volume.
+  const format = assertNewVolumeFormat(NEW_VOLUME_FORMAT);
+  // Only commands go to this host here (the empty image); a file call later moves the gateway if it cannot be dialled.
+  const gw = await pickGatewayHost(volStorageFingerprint(s3.cfg), null, undefined, 1, false);
   if (!gw) throw new VolConflict(503, 'unavailable', 'no volume-capable host matches this control plane\'s object storage configuration; retry shortly', { retry_after: 5 });
   const sizeGiB = volLimits(orgId).volMaxGiB;
   const empty = await emptyImage(gw.fingerprint, sizeGiB);
@@ -257,6 +283,11 @@ export async function createVolume(orgId: string, opts: {
     await ensureEmptyImage(gw.fingerprint, sizeGiB, gw.id).catch((e) => console.warn(`[vol] mkempty enqueue: ${e?.message ?? e}`));
     throw new VolConflict(503, 'unavailable', 'volume storage is being initialized; retry shortly', { retry_after: 5 });
   }
+  // Refusals that need no object storage come before any of it: a create
+  // over the count limit or onto a taken name copied the empty image under a
+  // volume id no row ever named, and nothing collects those.
+  await assertCountQuota(db, orgId, { lock: false });
+  if (!temporary) await assertNameFree(orgId, name!);
   const id = newVolumeId();
   const commitId = newCommitId();
   await copyCommitFiles(s3, platformEmptyDir(s3.cfg, sizeGiB), commitDir(s3.cfg, orgId, id, commitId));
@@ -284,6 +315,10 @@ export async function createVolume(orgId: string, opts: {
       return fresh;
     });
   } catch (e) {
+    // Refused inside the transaction, past the early checks (a concurrent
+    // create took the last slot or the name), so it rolled back: the copied
+    // files are this create's alone and nothing else would remove them.
+    if (e instanceof VolConflict || uniqueViolation(e)) await discardPreparedRestore({ id, orgId }, commitId);
     if (uniqueViolation(e)) throw new VolConflict(409, 'volume_exists', `a volume named ${name} already exists`, { name });
     throw e;
   }
@@ -292,12 +327,24 @@ export async function createVolume(orgId: string, opts: {
   return row;
 }
 
+/** 409 volume_exists when a live volume of the org already has this name (case-insensitive, as the unique index). */
+async function assertNameFree(orgId: string, name: string): Promise<void> {
+  const [taken] = await db.select({ id: volumes.id }).from(volumes)
+    .where(and(eq(volumes.orgId, orgId), sql`lower(${volumes.name}) = lower(${name})`, isNull(volumes.deletedAt), eq(volumes.driver, 'vold'))).limit(1);
+  if (taken) throw new VolConflict(409, 'volume_exists', `a volume named ${name} already exists`, { name });
+}
+
 /** A new volume whose head is a byte copy of `at` in `src`: blocks are shared, nothing is uploaded. */
 export async function forkVolume(src: VolumeRecord, at: CommitRecord, name: string, author: Author, opts: { root?: boolean } = {}): Promise<VolumeRecord> {
   const t0 = Date.now();
   const nameProblem = volumeNameProblem(name);
   if (nameProblem) throw new VolConflict(400, 'bad_request', nameProblem);
   const s3 = requireS3();
+  // Refusals that need no object storage come before any of it: a fork over
+  // the count limit or onto a taken name copied the source's files under a
+  // volume id no row ever named, and nothing collects those.
+  if (!opts.root) await assertCountQuota(db, src.orgId, { lock: false });
+  await assertNameFree(src.orgId, name);
   const id = newVolumeId();
   const commitId = newCommitId();
   // A just-made commit's image.json and index.bin may still be held in
@@ -310,12 +357,18 @@ export async function forkVolume(src: VolumeRecord, at: CommitRecord, name: stri
   const growTo = opts.root || !cfgBool(K.VOL_FORK_GROW) ? 0 : volLimits(src.orgId).volMaxGiB * GIB;
   const grown = growTo > Number(at.sizeBytes) ? await growImage({
     image: () => readWithMetaFallback(s3, `${srcDir}image.json`, src.orgId, 'image', at.imageSha, at.id),
-    segment: (sha) => readWithMetaFallback(s3, objKey(s3.cfg, src.orgId, 'maps', sha), src.orgId, 'maps', sha),
+    // Where a mount reads it (volimg getObject): the org, its trash, then
+    // _platform. A root volume's or an empty image's segments a commit never
+    // rewrote are the seed's, under _platform only.
+    segment: async (sha) => await readWithMetaFallback(s3, objKey(s3.cfg, src.orgId, 'maps', sha), src.orgId, 'maps', sha)
+      ?? await getObject(s3, trashKey(s3.cfg, src.orgId, 'maps', sha))
+      ?? await getObject(s3, platformObjKey(s3.cfg, 'maps', sha)),
     putSegment: (sha, body) => withS3Retry(() => putObject(s3, objKey(s3.cfg, src.orgId, 'maps', sha), body)),
     putImage: (body) => withS3Retry(() => putObject(s3, `${dstDir}image.json`, body)),
   }, at.imageSha, growTo) : null;
-  if (grown) { if (!indexPending(at)) await copyObject(s3, `${srcDir}index.bin`, `${dstDir}index.bin`); }
-  else await copyCommitFiles(s3, srcDir, dstDir, !indexPending(at));
+  // Growing only appends blocks, so the source's boot trace still names the same ones.
+  if (grown) await Promise.all([indexPending(at) ? Promise.resolve() : copyObject(s3, `${srcDir}index.bin`, `${dstDir}index.bin`), copyBootTrace(s3, srcDir, dstDir)]);
+  else await copyCommitFiles(s3, srcDir, dstDir, !indexPending(at), true);
   const ref = { ...refOf(at), ...(grown ?? {}) };
   let head: CommitRecord | null = null;
   let row: VolumeRecord;
@@ -329,19 +382,31 @@ export async function forkVolume(src: VolumeRecord, at: CommitRecord, name: stri
         id, orgId: src.orgId, name, type: 'vol', driver: 'vold', kind: 'volume', state: 'available',
         sizeGb: gib, maxBytes: ref.sizeBytes, backingType: 'local_nvme', mountPath: opts.root ? '/' : null, syncMode: src.syncMode ?? 'git',
         storageConfigFingerprint: src.storageConfigFingerprint, region: src.region, gatewayHostId: src.gatewayHostId,
-        // A fork shares its source's blocks, recipes included: it is read,
-        // and swept, as its source is (vol/sweep.ts SweepVolume.chunked).
-        forkedFromVolumeId: src.id, forkedFromCommitId: at.id, volFormat: volumeFormat(src), createdBy: author.userId ?? null, updatedAt: now,
+        // Format 2 whatever the source's format. The head shares the
+        // source's blocks: recipes, or a format 1 source's whole blocks,
+        // which have no recipe. A format 2 read looks for the recipe first
+        // and, finding none, reads blocks/<sha> (volimg/store.go S3Store.Get),
+        // so a cold read of such a block costs one extra request; what the
+        // fork writes from then on is chunked. The sweep keeps a chunked
+        // volume's whole blocks live (vol/sweep.ts). Inheriting the
+        // source's format kept every fork of a format 1 volume, and every
+        // fork of that fork, in format 1.
+        forkedFromVolumeId: src.id, forkedFromCommitId: at.id, volFormat: assertNewVolumeFormat(NEW_VOLUME_FORMAT), createdBy: author.userId ?? null, updatedAt: now,
         createMs: Date.now() - t0,
       }).returning();
       head = await appendHead(tx, v, {
         id: commitId, kind: 'fork', ref: { ...ref, commitId }, logicalBytes: Number(at.logicalBytes), fileCount: Number(at.fileCount),
         authorKind: author.kind, authorId: author.id, baseId: at.id,
       });
+      await (await import('./fastack')).copyPendingToFork(tx, src.id, at, { volumeId: id, commitId });
       const [fresh] = await tx.select().from(volumes).where(eq(volumes.id, id)).limit(1);
       return fresh;
     });
   } catch (e) {
+    // Refused inside the transaction, past the early checks (a concurrent
+    // create took the last slot or the name), so it rolled back: the copied
+    // files are this fork's alone and nothing else would remove them.
+    if (e instanceof VolConflict || uniqueViolation(e)) await discardPreparedRestore({ id, orgId: src.orgId }, commitId);
     if (uniqueViolation(e)) throw new VolConflict(409, 'volume_exists', `a volume named ${name} already exists`, { name });
     throw e;
   }
@@ -352,23 +417,66 @@ export async function forkVolume(src: VolumeRecord, at: CommitRecord, name: stri
 
 /** A new head (kind `restore`) whose image is a byte copy of `to`. Pending merges land on top of it. */
 export async function restoreVolume(vol: VolumeRecord, to: CommitRecord, author: Author): Promise<CommitRecord> {
-  const s3 = requireS3();
-  const commitId = newCommitId();
-  await ensureMetaFlushed(to);
-  await copyCommitFiles(s3, commitDir(s3.cfg, vol.orgId, vol.id, to.id), commitDir(s3.cfg, vol.orgId, vol.id, commitId), !indexPending(to));
+  const commitId = await prepareRestore(vol, to);
   const row = await db.transaction(async (tx: Tx) => {
     const [locked] = await tx.select().from(volumes).where(eq(volumes.id, vol.id)).limit(1).for('update');
     if (!locked || locked.deletedAt) throw new VolConflict(404, 'volume_not_found', 'volume not found');
-    await (await import('./rootVolume')).assertRootRestorable(tx, vol.id);
-    return appendHead(tx, locked, {
-      id: commitId, kind: 'restore', ref: { ...refOf(to), commitId }, logicalBytes: Number(to.logicalBytes), fileCount: Number(to.fileCount),
-      authorKind: author.kind, authorId: author.id, baseId: to.id,
-    });
+    return appendRestore(tx, locked, to, commitId, author);
   });
-  void writeCommitJson(row);
-  notifyVol(headKey(vol.id));
-  void scheduleDriveSync(vol.id);
+  restored(row);
   return row;
+}
+
+/**
+ * A restore's S3 half: the restore commit's files, copied from `to` under a
+ * new commit id, before any lock is taken (S3 is slow and can be down). The
+ * id is the restore's until appendRestore lands it; one never appended
+ * leaves unreferenced files only.
+ */
+export async function prepareRestore(vol: VolumeRecord, to: CommitRecord): Promise<string> {
+  const s3 = requireS3();
+  const commitId = newCommitId();
+  await ensureMetaFlushed(to);
+  await copyCommitFiles(s3, commitDir(s3.cfg, vol.orgId, vol.id, to.id), commitDir(s3.cfg, vol.orgId, vol.id, commitId), !indexPending(to), true);
+  return commitId;
+}
+
+/**
+ * The files of a prepared restore (or a fork) whose transaction is known to
+ * have rolled back (its own work threw, so no COMMIT was sent), removed best
+ * effort. The
+ * caller never calls it for an error that may have hit the COMMIT itself; the
+ * row check is a second guard only.
+ */
+export async function discardPreparedRestore(vol: Pick<VolumeRecord, 'id' | 'orgId'>, commitId: string): Promise<void> {
+  try {
+    const [row] = await db.select({ id: volumeCommits.id }).from(volumeCommits).where(eq(volumeCommits.id, commitId)).limit(1);
+    if (row) return;
+    const s3 = requireS3();
+    const dir = commitDir(s3.cfg, vol.orgId, vol.id, commitId);
+    await Promise.all(['image.json', 'index.bin', BOOT_TRACE_FILE].map((f) => deleteObject(s3, `${dir}${f}`).catch(() => {})));
+  } catch (e: any) {
+    console.warn(`[vol] discard prepared restore ${vol.id}/${commitId}: ${e?.message ?? e}`);
+  }
+}
+
+/** A restore's head move, in the caller's transaction, on the volume row it locked FOR UPDATE. */
+export async function appendRestore(tx: Tx, locked: VolumeRecord, to: CommitRecord, commitId: string, author: Author, opts: { rewind?: boolean } = {}): Promise<CommitRecord> {
+  // A fast-ack loss's rewind (fastack.ts claimAndRewind) is not refused by a
+  // live writer: the head it would keep names a block in no store, and the
+  // same transaction marks that writer's mounts lost.
+  if (!opts.rewind) await (await import('./rootVolume')).assertRootRestorable(tx, locked.id);
+  return appendHead(tx, locked, {
+    id: commitId, kind: 'restore', ref: { ...refOf(to), commitId }, logicalBytes: Number(to.logicalBytes), fileCount: Number(to.fileCount),
+    authorKind: author.kind, authorId: author.id, baseId: to.id,
+  });
+}
+
+/** What follows a restore once its transaction committed. */
+export function restored(row: CommitRecord): void {
+  void writeCommitJson(row);
+  notifyVol(headKey(row.volumeId));
+  void scheduleDriveSync(row.volumeId);
 }
 
 /**
@@ -376,7 +484,15 @@ export async function restoreVolume(vol: VolumeRecord, to: CommitRecord, author:
  * validated before anything is written, so a request that is refused (a bad
  * or taken name, a temporary volume) changes nothing, not half of itself.
  */
-export async function updateVolume(vol: VolumeRecord, patch: { name?: unknown; syncMode?: unknown }): Promise<{ row: VolumeRecord; renamed: boolean; syncModeChanged: boolean }> {
+export async function updateVolume(vol: VolumeRecord, patch: { name?: unknown; syncMode?: unknown; durability?: unknown }): Promise<{ row: VolumeRecord; renamed: boolean; syncModeChanged: boolean; durabilityChanged?: boolean }> {
+  // What an acknowledged fsync survives (milestone A). It applies from each
+  // mount's next start: a running mount keeps the level it opened with.
+  let durability: 'async' | 'fsync' | undefined;
+  if (patch.durability !== undefined) {
+    if (patch.durability !== 'async' && patch.durability !== 'fsync') throw new VolConflict(400, 'bad_request', 'durability must be "async" or "fsync"');
+    durability = patch.durability;
+  }
+  const durabilityChanged = durability !== undefined && durability !== (vol.durability ?? 'async');
   let syncMode: SyncMode | undefined;
   if (patch.syncMode !== undefined) {
     if (patch.syncMode !== 'drive' && patch.syncMode !== 'git') throw new VolConflict(400, 'bad_request', 'sync_mode must be "drive" or "git"');
@@ -390,14 +506,14 @@ export async function updateVolume(vol: VolumeRecord, patch: { name?: unknown; s
     name = patch.name as string;
   }
   const syncModeChanged = syncMode !== undefined && syncMode !== vol.syncMode;
-  if (name === undefined && !syncModeChanged) return { row: vol, renamed: false, syncModeChanged: false };
+  if (name === undefined && !syncModeChanged && !durabilityChanged) return { row: vol, renamed: false, syncModeChanged: false, durabilityChanged: false };
   try {
     const [row] = await db.update(volumes).set({
-      ...(name !== undefined ? { name } : {}), ...(syncModeChanged ? { syncMode } : {}), updatedAt: new Date(),
+      ...(name !== undefined ? { name } : {}), ...(syncModeChanged ? { syncMode } : {}), ...(durabilityChanged ? { durability } : {}), updatedAt: new Date(),
     }).where(and(eq(volumes.id, vol.id), isNull(volumes.deletedAt))).returning();
     if (!row) throw new VolConflict(404, 'volume_not_found', 'volume not found');
     if (name !== undefined) void publishVolume(row);
-    return { row, renamed: name !== undefined, syncModeChanged };
+    return { row, renamed: name !== undefined, syncModeChanged, durabilityChanged };
   } catch (e) {
     if (uniqueViolation(e)) throw new VolConflict(409, 'volume_exists', `a volume named ${name} already exists`, { name });
     throw e;
@@ -480,8 +596,10 @@ async function deleteVolumeRow(vol: VolumeRecord, opts: { ownerReap?: boolean })
     // (markHostMountsLost) may come back with the VM still writing into it.
     // Deleted under it, that VM's commits were refused for good. Detaching
     // it, or deleting its sandbox, ends the row.
+    // A held optional mount (retry_at set) holds no data: it never keeps a
+    // volume from being deleted; its retry then ends it volume_not_found.
     const busy = await tx.select().from(volumeMounts)
-      .where(and(eq(volumeMounts.volumeId, vol.id), or(
+      .where(and(eq(volumeMounts.volumeId, vol.id), isNull(volumeMounts.retryAt), or(
         inArray(volumeMounts.state, [...BUSY_MOUNT_STATES]),
         and(eq(volumeMounts.state, 'lost'), isNull(volumeMounts.unmountedAt)),
       )));
@@ -568,7 +686,7 @@ export async function putTag(vol: VolumeRecord, name: string, commit: CommitReco
     const [{ n }] = await tx.execute(sql`
       SELECT count(*)::int AS n FROM volume_tags WHERE volume_id = ${vol.id} AND name <> ${name}
     `) as any[];
-    if (Number(n) >= max) throw new VolConflict(403, 'quota_exceeded', `a volume may have at most ${max} tags`, { limit: 'tags', max });
+    if (Number(n) >= max) throw new VolConflict(403, 'quota_exceeded', `a volume may have at most ${max} tags`, { limit: 'tags', max, used: Number(n), requested: 1 });
     const now = new Date();
     const [r] = await tx.insert(volumeTags).values({ volumeId: vol.id, name, commitId: commit.id, createdAt: now })
       .onConflictDoUpdate({ target: [volumeTags.volumeId, volumeTags.name], set: { commitId: commit.id, createdAt: now } })
@@ -650,20 +768,396 @@ function pendingReserved(scope: SQL) {
 const UPLOADED = sql`COALESCE((c.stats->>'uploadedBytes')::bigint, (c.stats->>'uploaded_bytes')::bigint, 0)`;
 
 /**
- * What a volume holds in object storage, as far as the control plane can
- * tell without listing it: the unique bytes the last sweep measured, plus
- * every byte commits uploaded since (dedup and compression ignored, so this
- * over-counts, never under-counts), plus what writes and uploads have
- * reserved. An estimate for budgets and display: it is never billed.
+ * THE STORED-BYTES MEASURE: the one the bill uses, for every limit.
+ *
+ * The bill charges a volume's unique_bytes (what the daily block sweep
+ * measured: compressed, deduplicated) and bills the growth since that sweep
+ * back to when its commits landed, capped at what those commits uploaded
+ * (recordSweep). So what a volume will be billed for, as of now, is at most
+ * unique_bytes plus every byte its commits uploaded since the sweep: mount
+ * commits, file-API writes and upload plans alike. The budgets count exactly
+ * that, plus what open writes and uploads have reserved. Between sweeps the
+ * growth is the bill's own cap (raw uploads, before dedup and compression),
+ * so a limit can only be stricter than the bill, never looser; the next sweep
+ * brings both to the same measured number.
+ *
+ * `growthSinceSweep` is the uploaded-since-sweep sum for the volumes `where`
+ * selects. It reads volume_commit_uploads, the same per-commit number (UPLOADED)
+ * kept by triggers on volume_commits (0166), so the sum is an index-only range
+ * per volume; read from volume_commits it was one wide heap page per commit
+ * (prod 2026-11-01: ~11.6k pages for one org, 7-30 s, 503 at the 30 s timeout).
+ */
+const growthSinceSweep = (where: SQL) => sql`(SELECT COALESCE(sum(g.u), 0)::bigint FROM volumes v
+  CROSS JOIN LATERAL (SELECT COALESCE(sum(cu.uploaded_bytes), 0) AS u FROM volume_commit_uploads cu
+                       WHERE cu.volume_id = v.id AND cu.created_at > COALESCE(v.swept_at, '-infinity'::timestamptz)) g
+  WHERE ${where})`;
+/** The volumes the org budget counts: live v1 volumes that are not a root disk (volume_org_usage's rows). */
+const orgCounted = (orgId: string) => sql`v.org_id = ${orgId} AND v.driver = 'vold' AND v.deleted_at IS NULL AND v.mount_path IS DISTINCT FROM '/'`;
+
+/**
+ * THE ORG'S GROWTH SINCE ITS SWEEPS, WITHOUT PROBING EVERY VOLUME.
+ *
+ * growthSinceSweep over an org probes the uploads index once per counted
+ * volume. Prod 2026-11-04: Kortix had 2,326 counted volumes and ~87k uploads
+ * since its sweep; the read was 80 ms warm and ~1 s cold (1,998 disk reads),
+ * and it ran in every one of the org's volume writes (a create's new folder
+ * spent ~1 s of `prep` in it) and in every GET /v1/volumes/limits (1-9 s).
+ *
+ * A snapshot reads that sum exactly, once, for the uploads made at or before
+ * its cutoff (GROWTH_SLACK_S before the read). An upload after the cutoff is
+ * read live through volume_commit_uploads_created_idx: a few thousand recent
+ * rows fleet-wide. The two parts never overlap.
+ *
+ * The result is never below the exact sum:
+ * - A commit's created_at is its submit's own clock (vol/commits.ts `now`), and
+ *   the transaction that writes it ends seconds later, never 5 minutes. So no
+ *   upload at or before the cutoff can commit after the snapshot was read.
+ * - swept_at only moves forward, and a volume only leaves the counted set
+ *   (deleted, or made a sandbox's root disk; nothing undeletes a volume or
+ *   turns a root disk back into one). Both shrink the exact sum and leave the
+ *   snapshot as it was, which can only count more.
+ * - A volume created after the snapshot has every upload after its cutoff.
+ * - A snapshot is used only while the org's swept bytes (volume_org_usage)
+ *   are what they were when it was read. A sweep or a delete changes them, and
+ *   the next ask reads exactly again.
+ *
+ * A bound can only PASS a budget check (vol/service.ts assertStoredBudget):
+ * a write the bound does not fit goes to the exact read, as before, so no
+ * write is ever refused on the bound.
+ */
+const GROWTH_SLACK_S = 300;
+/** A snapshot this old is read again in the background; one older than GROWTH_MAX_AGE_MS is not used. */
+const GROWTH_RETAKE_MS = 10 * 60_000;
+/**
+ * An org's own retake age: GROWTH_RETAKE_MS within ±20%, fixed by its id. Snapshots taken together
+ * (a process start, a swap's file load) aged together, and every org's retake then fell in the same
+ * minute: prod 2026-11-08 14:53, five of these reads ran at once on the request pool, 6.3-17.6 s each
+ * on cold data pages, with 41 new connections opened behind them and 10 user GETs over 1 s.
+ */
+export function growthRetakeMs(orgId: string): number {
+  let h = 2166136261;
+  for (let i = 0; i < orgId.length; i++) h = Math.imul(h ^ orgId.charCodeAt(i), 16777619) >>> 0;
+  return Math.round(GROWTH_RETAKE_MS * (0.8 + 0.4 * ((h % 1000) / 1000)));
+}
+/** With the slack, 35 minutes: inside uploadsAfterCutoff's 45-minute window. */
+const GROWTH_MAX_AGE_MS = 30 * 60_000;
+type GrowthSnap = { cutoff: string; swept: number; total: number; byVolume: Map<string, number>; at: number };
+const growthSnaps = new Map<string, GrowthSnap>();
+const growthReads = new Map<string, Promise<GrowthSnap | null>>();
+// A snapshot read that failed (statement timeout: prod 2026-11-13, Kortix's sweep frozen since 11-10, the read
+// failed 14 times 14:11-19:01, re-run on the next volume call each time) is not asked again for this long.
+const GROWTH_FAIL_BACKOFF_MS = 10 * 60_000;
+const growthFailedAt = new Map<string, number>();
+const growthBackingOff = (orgId: string) => {
+  const f = growthFailedAt.get(orgId);
+  return f !== undefined && Date.now() - f < GROWTH_FAIL_BACKOFF_MS;
+};
+/**
+ * The reads run one at a time, process-wide. Each holds a request-pool connection for as long as it
+ * reads (seconds for an org with thousands of volumes), and nobody waits on one: orgStoredBound
+ * never awaits it and answers exactly until it lands. Five at once took five connections from the
+ * users' requests; one at a time takes one.
+ */
+let growthChain: Promise<unknown> = Promise.resolve();
+
+/**
+ * The snapshots are kept on disk, so a blue-green swap does not throw them away.
+ * The new colour started with none, so every budget check and GET
+ * /v1/volumes/limits took the exact read until its own snapshots landed, the
+ * writes among them holding the org's budget lock meanwhile. Prod 2026-11-06:
+ * limits took 13-22 s at 09:15:31-09:16:03 and up to 20 s at 07:44, right after
+ * the swaps of those minutes, with the statements behind them waiting for the
+ * 5 s hedge.
+ *
+ * Nothing about a snapshot depends on the process that read it: its cutoff and
+ * its `at` are absolute, its age limit still applies, and orgStoredBound still
+ * checks its swept bytes and cutoff against the database before using it.
+ */
+const GROWTH_SAVE_MS = 5_000;
+let growthLoaded = false;
+let growthSaveTimer: ReturnType<typeof setTimeout> | null = null;
+
+/** $STATE_DIRECTORY/vol-growth.json, else nowhere: blue and green share that directory. */
+export function growthSnapshotPath(env: Record<string, string | undefined> = process.env): string | null {
+  const dir = env.STATE_DIRECTORY?.split(':')[0]?.trim();
+  return dir ? `${dir.replace(/\/+$/, '')}/vol-growth.json` : null;
+}
+
+/** Once per process, before the first ask. A file that is missing or damaged is a cold start. */
+function loadGrowthSnaps(): void {
+  if (growthLoaded) return;
+  growthLoaded = true;
+  const path = growthSnapshotPath();
+  if (!path) return;
+  try {
+    const saved = JSON.parse(readFileSync(path, 'utf8')) as Record<string, any>;
+    for (const [orgId, s] of Object.entries(saved)) {
+      const age = Date.now() - Number(s?.at);
+      if (!(age >= 0 && age <= GROWTH_MAX_AGE_MS) || typeof s.cutoff !== 'string' || !Array.isArray(s.byVolume)) continue;
+      if (growthSnaps.has(orgId)) continue;
+      growthSnaps.set(orgId, {
+        cutoff: s.cutoff, swept: Number(s.swept), total: Number(s.total), byVolume: new Map(s.byVolume), at: Number(s.at),
+      });
+    }
+  } catch { /* cold start */ }
+}
+
+/** Write the usable snapshots, atomically. Blue and green can both write: the last one wins, and either is valid. */
+export async function saveOrgGrowth(): Promise<void> {
+  const path = growthSnapshotPath();
+  if (!path) return;
+  const now = Date.now();
+  const out: Record<string, unknown> = {};
+  for (const [orgId, s] of growthSnaps) {
+    if (now - s.at <= GROWTH_MAX_AGE_MS) out[orgId] = { ...s, byVolume: [...s.byVolume] };
+  }
+  const tmp = `${path}.${process.pid}.tmp`;
+  try {
+    await writeFile(tmp, JSON.stringify(out), { mode: 0o600 });
+    await rename(tmp, path);
+  } catch (e: any) { console.warn(`[vol] stored-bytes snapshots not saved: ${e?.message ?? e}`); }
+}
+
+function saveOrgGrowthSoon(): void {
+  if (growthSaveTimer || !growthSnapshotPath()) return;
+  growthSaveTimer = setTimeout(() => { growthSaveTimer = null; void saveOrgGrowth(); }, GROWTH_SAVE_MS);
+  growthSaveTimer.unref?.();
+}
+
+/**
+ * The org's counted uploads after a snapshot's cutoff, less `except`'s: a
+ * range of volume_commit_uploads_created_idx (the recent end), each row's
+ * volume checked by its key. Never one probe per volume of the org.
+ *
+ * `> now() - GROWTH_WINDOW` is redundant with the cutoff while the cutoff is
+ * younger than the window (orgStoredBound checks that, `fresh`), and it is what
+ * lets Postgres see the range is small: as a prepared statement's generic plan
+ * the cutoff is a parameter it estimates at a third of the table, and it read
+ * the whole table instead (orgStoredBound.int).
+ */
+const GROWTH_WINDOW = sql`interval '45 minutes'`;
+export const uploadsAfterCutoff = (orgId: string, cutoff: string, except: string | null) => sql`(SELECT COALESCE(sum(cu.uploaded_bytes), 0)::bigint
+    FROM volume_commit_uploads cu JOIN volumes v ON v.id = cu.volume_id
+   WHERE cu.created_at > ${cutoff}::timestamptz AND cu.created_at > now() - ${GROWTH_WINDOW}
+     AND cu.created_at > COALESCE(v.swept_at, '-infinity'::timestamptz)
+     AND ${orgCounted(orgId)} ${except ? sql`AND v.id <> ${except}` : sql``})`;
+
+/** Tests only: forget every snapshot. */
+export function resetOrgGrowthForTests(): void {
+  growthSnaps.clear(); growthReads.clear(); growthFailedAt.clear(); growthLoaded = false; growthChain = Promise.resolve();
+  if (growthSaveTimer) { clearTimeout(growthSaveTimer); growthSaveTimer = null; }
+}
+/** Tests only: wait for the snapshot reads in flight. */
+export async function settleOrgGrowthForTests(): Promise<void> { await Promise.all([...growthReads.values()]); }
+
+const orgSwept = (orgId: string) => sql`(SELECT COALESCE(max(unique_bytes), 0)::bigint FROM volume_org_usage WHERE org_id = ${orgId})`;
+
+/** Read the org's snapshot again; concurrent asks share one read. Null when the read failed. */
+function readGrowthSnap(orgId: string): Promise<GrowthSnap | null> {
+  const running = growthReads.get(orgId);
+  if (running) return running;
+  const read = growthChain.then(async () => {
+    // On the background client (retentionDb.ts: one connection, never hedged), not the request pool: for an
+    // org with many volumes this sums every volume's uploads, 5-6 s of IO/DataFileRead, and on a request
+    // connection the statements queued behind it waited for the 5 s hedge (prod 2026-11-09 10:31, 10:35,
+    // 10:47: 16 GET /v1/sandboxes/:id at ~5.04 s, the read 'active, IO/DataFileRead, 6.4 s into' each time).
+    // Never awaited by a request (orgStoredBound), so a wait behind the hourly audit scan costs nothing.
+    const [r] = await retentionDb().execute(sql`
+      WITH c AS (SELECT now() - make_interval(secs => ${GROWTH_SLACK_S}) AS cutoff)
+      SELECT (SELECT cutoff FROM c)::text AS cutoff, ${orgSwept(orgId)} AS swept,
+             COALESCE((SELECT json_object_agg(g.id, g.u) FROM (
+               SELECT v.id, x.u FROM volumes v
+                CROSS JOIN LATERAL (SELECT COALESCE(sum(cu.uploaded_bytes), 0) AS u FROM volume_commit_uploads cu
+                                     WHERE cu.volume_id = v.id AND cu.created_at > COALESCE(v.swept_at, '-infinity'::timestamptz)
+                                       AND cu.created_at <= (SELECT cutoff FROM c)) x
+               WHERE ${orgCounted(orgId)} AND x.u > 0) g), '{}'::json) AS by_volume
+    `) as any[];
+    const raw = typeof r.by_volume === 'string' ? JSON.parse(r.by_volume) : (r.by_volume ?? {});
+    const byVolume = new Map<string, number>(Object.entries(raw).map(([k, v]) => [k, Number(v)]));
+    let total = 0;
+    for (const u of byVolume.values()) total += u;
+    const snap: GrowthSnap = { cutoff: String(r.cutoff), swept: Number(r.swept ?? 0), total, byVolume, at: Date.now() };
+    if (growthSnaps.size >= 10_000 && !growthSnaps.has(orgId)) growthSnaps.clear();
+    growthSnaps.set(orgId, snap);
+    growthFailedAt.delete(orgId);
+    saveOrgGrowthSoon();
+    return snap;
+  }).catch((e) => { growthFailedAt.set(orgId, Date.now()); console.warn(`[vol] stored-bytes snapshot of ${orgId} failed: ${e?.message ?? e}`); return null; })
+    .finally(() => growthReads.delete(orgId));
+  growthChain = read;   // never rejects (caught above): the next read starts when this one ends
+  growthReads.set(orgId, read);
+  return read;
+}
+
+/**
+ * An upper bound of the org's stored bytes by the bill's measure, less
+ * `except`'s growth and reservations (its unique bytes too when it is
+ * counted), from the snapshot plus the uploads since its cutoff. Null when no
+ * usable snapshot exists: the caller reads exactly.
+ */
+async function orgStoredBound(orgId: string, except: string | null, ex: Tx): Promise<number | null> {
+  loadGrowthSnaps();
+  const snap = growthSnaps.get(orgId) ?? null;
+  const age = snap ? Date.now() - snap.at : Infinity;
+  if (age > growthRetakeMs(orgId) && !growthBackingOff(orgId)) void readGrowthSnap(orgId);
+  // Never awaited: assertStoredBudget holds the org's budget lock in a
+  // transaction, and a read on another pooled connection could queue behind
+  // the org's other writes, each holding a connection while it waits on that
+  // lock. Without a snapshot the caller reads exactly, in its own transaction.
+  if (!snap || age > GROWTH_MAX_AGE_MS) return null;
+  const [o] = await ex.execute(sql`
+    SELECT ${orgSwept(orgId)} AS swept, ${snap.cutoff}::timestamptz > now() - ${GROWTH_WINDOW} AS fresh,
+           ${except ? sql`COALESCE((SELECT v.unique_bytes FROM volumes v WHERE v.id = ${except} AND ${orgCounted(orgId)}), 0)` : sql`0`}::bigint AS own,
+           ${uploadsAfterCutoff(orgId, snap.cutoff, except)} AS since,
+           ${pendingReserved(except ? sql`org_id = ${orgId} AND volume_id <> ${except}` : sql`org_id = ${orgId}`)} AS p
+  `) as any[];
+  // A sweep or a delete since the snapshot: its numbers no longer add up. A
+  // cutoff older than the window (a CP clock far behind the DB's): the window
+  // would drop uploads the snapshot does not hold.
+  if (Number(o?.swept ?? 0) !== snap.swept || o?.fresh !== true) { if (!growthBackingOff(orgId)) void readGrowthSnap(orgId); return null; }
+  const growth = snap.total - (except ? snap.byVolume.get(except) ?? 0 : 0) + Number(o?.since ?? 0);
+  return snap.swept - Number(o?.own ?? 0) + growth + Number(o?.p ?? 0);
+}
+
+/**
+ * What a volume holds in object storage by the bill's measure (see above):
+ * unique_bytes, plus every byte its commits (a mount's included) uploaded
+ * since the last sweep, plus what writes and uploads have reserved.
  */
 export async function storedBytesEstimate(vol: VolumeRecord, ex: Tx = db): Promise<number> {
   const [r] = await ex.execute(sql`
-    SELECT (SELECT (v.swept_bytes + COALESCE((SELECT sum(${UPLOADED}) FROM volume_commits c
-                     WHERE c.volume_id = v.id AND c.created_at > COALESCE(v.swept_at, '-infinity'::timestamptz)), 0))::bigint
-              FROM volumes v WHERE v.id = ${vol.id}) AS b,
+    SELECT (SELECT v.unique_bytes FROM volumes v WHERE v.id = ${vol.id})::bigint
+             + ${growthSinceSweep(sql`v.id = ${vol.id}`)} AS b,
            ${pendingReserved(sql`org_id = ${vol.orgId} AND volume_id = ${vol.id}`)} AS p
   `) as any[];
   return Number(r?.b ?? 0) + Number(r?.p ?? 0);
+}
+
+type SweepPlan = Array<{ id: string; base: string | null; slices: Array<{ bytes: number | string; from_at: string }> | string }>;
+
+/**
+ * CTE v: the volumes of `measured` still to record at `swept`. `bases`: only
+ * those still at the swept_at each was read at (a run that recorded one since
+ * has billed its growth).
+ */
+const sweepVolumes = (measured: Array<{ id: string; bytes: number; base?: string | null }>, swept: SQL, bases = false) => sql`v AS MATERIALIZED (
+      SELECT v.id, v.swept_bytes, v.swept_at, v.deleted_at, v.forked_from_volume_id, x.bytes
+        FROM volumes v JOIN jsonb_to_recordset(${JSON.stringify(measured.map((m) => ({ id: m.id, bytes: Math.max(0, Math.trunc(m.bytes)), base: m.base ?? null })))}::jsonb)
+                       AS x(id text, bytes bigint, base text) ON x.id = v.id
+       WHERE v.driver = 'vold' AND (v.swept_at IS NULL OR v.swept_at < ${swept})
+         ${bases ? sql`AND v.swept_at IS NOT DISTINCT FROM x.base::timestamptz` : sql``})`;
+
+/** Every commit of the volumes in v since their last sweep, up to `swept` (and their delete), landing in `within`. */
+const sweepCommits = (swept: SQL, within?: { from: string; to: string }) => sql`
+      SELECT c.volume_id, c.created_at, ${UPLOADED}::numeric AS u,
+             (SELECT max(e.effective_at) FROM volume_billing_config_epochs e WHERE e.effective_at <= c.created_at) AS epoch_at
+        FROM v JOIN volume_commits c ON c.volume_id = v.id
+       WHERE c.created_at > COALESCE(v.swept_at, '-infinity'::timestamptz) AND c.created_at <= ${swept}
+         AND c.created_at < COALESCE(v.deleted_at, 'infinity'::timestamptz)
+         ${within ? sql`AND c.created_at >= ${within.from}::timestamptz AND c.created_at < ${within.to}::timestamptz` : sql``}`;
+
+/**
+ * A fork's inherited bytes upload nothing, so the rise they make would bill
+ * only from the sweep on. They land when the fork starts paying for them:
+ * never while its parent is live (the sweep bills a shared block to the oldest
+ * live volume), from the parent's delete (its bill ends there), or from the
+ * fork itself when there is no parent row. Like an upload, only weight and a
+ * cap: what is billed back is still the measured rise.
+ *
+ * A fork's 'fork' commit is its first, made with the volume: read as the
+ * volume's first commit, not by scanning all of its commits for the kind (a
+ * busy volume has tens of thousands).
+ */
+const sweepForkLanding = (swept: SQL, within?: { from: string; to: string }) => sql`
+      SELECT v.id, l.at, c.size_bytes::numeric,
+             (SELECT max(e.effective_at) FROM volume_billing_config_epochs e WHERE e.effective_at <= l.at)
+        FROM v CROSS JOIN LATERAL (SELECT f.size_bytes, f.created_at, f.kind FROM volume_commits f
+                                    WHERE f.volume_id = v.id ORDER BY f.created_at, f.id LIMIT 1) c
+        LEFT JOIN volumes p ON p.id = v.forked_from_volume_id
+        CROSS JOIN LATERAL (SELECT CASE WHEN p.id IS NULL THEN c.created_at
+                                        ELSE greatest(p.deleted_at, c.created_at) END AS at) l
+       WHERE c.kind = 'fork'
+         AND (p.id IS NULL OR p.deleted_at IS NOT NULL)
+         AND l.at > COALESCE(v.swept_at, '-infinity'::timestamptz) AND l.at <= ${swept}
+         AND l.at < COALESCE(v.deleted_at, 'infinity'::timestamptz)
+         ${within ? sql`AND l.at >= ${within.from}::timestamptz AND l.at < ${within.to}::timestamptz` : sql``}`;
+
+/** Given CTEs v, tot (each volume's total upload weight) and grp (its day-and-price groups): each volume's base and slices. */
+const SWEEP_SLICES = sql`
+    s AS (
+      SELECT g.volume_id AS id,
+             -- Rounded down, and the start rounded up: never above the measurement.
+             floor(g.u * least(1, greatest(0, v.bytes - v.swept_bytes)::numeric / t.u))::bigint AS bytes,
+             date_trunc('milliseconds', to_timestamp((ceil(g.mean_s * 1000) / 1000)::float8) + interval '500 microseconds') AS from_at
+        FROM grp g JOIN tot t USING (volume_id) JOIN v ON v.id = g.volume_id)
+    SELECT v.id, v.swept_at::text AS base,
+           COALESCE(jsonb_agg(jsonb_build_object('bytes', s.bytes, 'from_at', s.from_at::text)) FILTER (WHERE s.bytes > 0), '[]'::jsonb) AS slices
+      FROM v LEFT JOIN s ON s.id = v.id
+     GROUP BY v.id, v.swept_at`;
+
+/** The commits a windowed catch-up reads a statement: six hours, aligned on UTC midnight, so none spans two days. */
+const CATCH_UP_WINDOW_MS = 6 * 3_600_000;
+
+/**
+ * Tests only: called before recordSweep reads a catch-up, whole or windowed,
+ * with the volumes it reads. A throw stands in for that read failing (a
+ * catch-up past statement_timeout cannot be made slow on demand in a test).
+ */
+let sweepPlanReadHook: ((mode: 'whole' | 'windowed', ids: string[]) => void) | null = null;
+export function setSweepPlanReadHookForTests(fn: typeof sweepPlanReadHook): void { sweepPlanReadHook = fn; }
+
+/**
+ * recordSweep's plan, reading the commits six hours a statement: for a volume
+ * whose catch-up is too long to read in one. Prod 2026-11-18: two forks of one
+ * org and one Kortix volume, last recorded 11-05, held 13 days of commits (up
+ * to ~17,000 a day, each a heap and TOAST read for its stats). The whole read
+ * ran past the 30 s statement_timeout on every try, so swept_at never moved,
+ * the backlog only grew, and the 10-minute pending-bill retry spent about 9 of
+ * every 10 minutes in 30 s statements on the request pool. One day of the
+ * biggest (16,962 commits) read in 7.2 s.
+ *
+ * The same bill as the whole read: each window returns its rows' exact sums
+ * (numeric, as text) by UTC day and price epoch, the last statement adds them
+ * up per volume, day and epoch (a slice group) and slices them with
+ * recordSweep's own arithmetic, for the volumes still at the swept_at the
+ * first statement read (one recorded meanwhile is left out, as the write
+ * would leave it).
+ */
+async function sweepPlanWindowed(measured: Array<{ id: string; bytes: number }>, sweptAt: Date, swept: SQL): Promise<SweepPlan> {
+  // Each volume's base, and the UTC day its catch-up starts on (its first commit's when never swept).
+  const start = await db.execute(sql`
+    WITH ${sweepVolumes(measured, swept)}
+    SELECT v.id, v.swept_at::text AS base,
+           to_char(COALESCE(v.swept_at, (SELECT min(c.created_at) FROM volume_commits c WHERE c.volume_id = v.id))
+                   AT TIME ZONE 'UTC', 'YYYY-MM-DD') AS day
+      FROM v`) as Array<{ id: string; base: string | null; day: string | null }>;
+  if (!start.length) return [];
+  const bytes = new Map(measured.map((m) => [m.id, m.bytes]));
+  type Part = { volume_id: string; day: string; epoch_at: string | null; u_all: string; u_pos: string | null; ut_pos: string | null };
+  const parts: Part[] = [];
+  for (const vol of start) {
+    if (!vol.day) continue;   // no commits: nothing to bill back
+    const one = [{ id: vol.id, bytes: bytes.get(vol.id) ?? 0 }];
+    for (let w = Date.parse(`${vol.day}T00:00:00Z`); w <= sweptAt.getTime(); w += CATCH_UP_WINDOW_MS) {
+      const within = { from: new Date(w).toISOString(), to: new Date(w + CATCH_UP_WINDOW_MS).toISOString() };
+      parts.push(...await db.execute(sql`
+        WITH ${sweepVolumes(one, swept)},
+        up AS (${sweepCommits(swept, within)} UNION ALL ${sweepForkLanding(swept, within)})
+        SELECT volume_id, to_char(created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD') AS day, epoch_at::text AS epoch_at,
+               sum(u)::text AS u_all, (sum(u) FILTER (WHERE u > 0))::text AS u_pos,
+               (sum(u * EXTRACT(EPOCH FROM created_at)) FILTER (WHERE u > 0))::text AS ut_pos
+          FROM up GROUP BY 1, 2, 3`) as Part[]);
+    }
+  }
+  const withBase = start.map((v) => ({ id: v.id, bytes: bytes.get(v.id) ?? 0, base: v.base }));
+  return await db.execute(sql`
+    WITH ${sweepVolumes(withBase, swept, true)},
+    g AS (SELECT * FROM jsonb_to_recordset(${JSON.stringify(parts)}::jsonb)
+                   AS g(volume_id text, day text, epoch_at text, u_all numeric, u_pos numeric, ut_pos numeric)),
+    tot AS (SELECT volume_id, sum(u_all) AS u FROM g GROUP BY volume_id HAVING sum(u_all) > 0),
+    grp AS (SELECT volume_id, sum(u_pos) AS u, sum(ut_pos) / sum(u_pos) AS mean_s
+              FROM g WHERE u_pos IS NOT NULL GROUP BY volume_id, day, epoch_at),
+    ${SWEEP_SLICES}`) as SweepPlan;
 }
 
 /**
@@ -703,61 +1197,28 @@ export async function storedBytesEstimate(vol: VolumeRecord, ex: Tx = db): Promi
  * (2026-10-29). The write claims the intervals first, SKIP LOCKED; a volume
  * whose interval is held is left as it was (swept_at included) and returned,
  * for the caller to record later at the same `sweptAt`.
+ *
+ * `windowed`: read the catch-up six hours of commits a statement
+ * (sweepPlanWindowed), for a volume whose whole catch-up the database will
+ * not read in one.
  */
-export async function recordSweep(measured: Array<{ id: string; bytes: number }>, sweptAt: Date): Promise<string[]> {
+export async function recordSweep(measured: Array<{ id: string; bytes: number }>, sweptAt: Date,
+                                  opts: { windowed?: boolean } = {}): Promise<string[]> {
   if (!measured.length) return [];
   const rows = sql`${JSON.stringify(measured.map((m) => ({ id: m.id, bytes: Math.max(0, Math.trunc(m.bytes)) })))}::jsonb`;
   const swept = sql`${sweptAt.toISOString()}::timestamptz`;
   // Each volume still to record, with the swept_at its catch-up is based on
   // (as text: exact to the microsecond) and its catch-up slices, if any.
-  const plan = await db.execute(sql`
-    WITH v AS MATERIALIZED (
-      SELECT v.id, v.swept_bytes, v.swept_at, v.deleted_at, v.forked_from_volume_id, x.bytes
-        FROM volumes v JOIN jsonb_to_recordset(${rows}) AS x(id text, bytes bigint) ON x.id = v.id
-       WHERE v.driver = 'vold' AND (v.swept_at IS NULL OR v.swept_at < ${swept})),
-    up AS (
-      SELECT c.volume_id, c.created_at, ${UPLOADED}::numeric AS u,
-             (SELECT max(e.effective_at) FROM volume_billing_config_epochs e WHERE e.effective_at <= c.created_at) AS epoch_at
-        FROM v JOIN volume_commits c ON c.volume_id = v.id
-       WHERE c.created_at > COALESCE(v.swept_at, '-infinity'::timestamptz) AND c.created_at <= ${swept}
-         AND c.created_at < COALESCE(v.deleted_at, 'infinity'::timestamptz)
-      -- A fork's inherited bytes upload nothing, so the rise they make would
-      -- bill only from the sweep on. They land when the fork starts paying
-      -- for them: never while its parent is live (the sweep bills a shared
-      -- block to the oldest live volume), from the parent's delete (its bill
-      -- ends there), or from the fork itself when there is no parent row.
-      -- Like an upload, only weight and a cap: what is billed back is still
-      -- the measured rise.
-      UNION ALL
-      -- A fork's 'fork' commit is its first, made with the volume: read as
-      -- the volume's first commit, not by scanning all of its commits for
-      -- the kind (a busy volume has tens of thousands).
-      SELECT v.id, l.at, c.size_bytes::numeric,
-             (SELECT max(e.effective_at) FROM volume_billing_config_epochs e WHERE e.effective_at <= l.at)
-        FROM v CROSS JOIN LATERAL (SELECT f.size_bytes, f.created_at, f.kind FROM volume_commits f
-                                    WHERE f.volume_id = v.id ORDER BY f.created_at, f.id LIMIT 1) c
-        LEFT JOIN volumes p ON p.id = v.forked_from_volume_id
-        CROSS JOIN LATERAL (SELECT CASE WHEN p.id IS NULL THEN c.created_at
-                                        ELSE greatest(p.deleted_at, c.created_at) END AS at) l
-       WHERE c.kind = 'fork'
-         AND (p.id IS NULL OR p.deleted_at IS NOT NULL)
-         AND l.at > COALESCE(v.swept_at, '-infinity'::timestamptz) AND l.at <= ${swept}
-         AND l.at < COALESCE(v.deleted_at, 'infinity'::timestamptz)),
+  sweepPlanReadHook?.(opts.windowed ? 'windowed' : 'whole', measured.map((m) => m.id));
+  const plan = opts.windowed ? await sweepPlanWindowed(measured, sweptAt, swept) : await db.execute(sql`
+    WITH ${sweepVolumes(measured, swept)},
+    up AS (${sweepCommits(swept)} UNION ALL ${sweepForkLanding(swept)}),
     tot AS (SELECT volume_id, sum(u) AS u FROM up GROUP BY volume_id HAVING sum(u) > 0),
     grp AS (
       SELECT volume_id, sum(u) AS u, sum(u * EXTRACT(EPOCH FROM created_at)) / sum(u) AS mean_s
         FROM up WHERE u > 0
        GROUP BY volume_id, date_trunc('day', created_at AT TIME ZONE 'UTC'), epoch_at),
-    s AS (
-      SELECT g.volume_id AS id,
-             -- Rounded down, and the start rounded up: never above the measurement.
-             floor(g.u * least(1, greatest(0, v.bytes - v.swept_bytes)::numeric / t.u))::bigint AS bytes,
-             date_trunc('milliseconds', to_timestamp((ceil(g.mean_s * 1000) / 1000)::float8) + interval '500 microseconds') AS from_at
-        FROM grp g JOIN tot t USING (volume_id) JOIN v ON v.id = g.volume_id)
-    SELECT v.id, v.swept_at::text AS base,
-           COALESCE(jsonb_agg(jsonb_build_object('bytes', s.bytes, 'from_at', s.from_at::text)) FILTER (WHERE s.bytes > 0), '[]'::jsonb) AS slices
-      FROM v LEFT JOIN s ON s.id = v.id
-     GROUP BY v.id, v.swept_at`) as Array<{ id: string; base: string | null; slices: Array<{ bytes: number | string; from_at: string }> | string }>;
+    ${SWEEP_SLICES}`) as SweepPlan;
   if (!plan.length) return [];
   const bases = sql`${JSON.stringify(plan.map((p) => ({ id: p.id, base: p.base })))}::jsonb`;
   const slices = sql`${JSON.stringify(plan.flatMap((p) => (typeof p.slices === 'string' ? JSON.parse(p.slices) : p.slices)
@@ -825,9 +1286,16 @@ export async function recordSweep(measured: Array<{ id: string; bytes: number }>
 /**
  * Refuse a file-API write or upload plan that would take a volume past its
  * stored-bytes budget (vol.stored_bytes_factor x its size cap), or its org
- * past its stored-bytes budget (volLimits().volMaxStoredGiB). History, tags and pending uploads all
- * count, which is what keeps a small volume from holding terabytes of
- * history. Mount commits are never refused here: they carry a guest's writes.
+ * past its stored-bytes budget (volLimits().volMaxStoredGiB). Both count by
+ * the bill's measure (storedBytesEstimate): history, tags, pending uploads and
+ * every commit since the sweep, a mount's included, which is what keeps a
+ * small volume from holding terabytes of history.
+ *
+ * A mount commit counts against both budgets from the moment it is accepted,
+ * so it blocks the next write or upload plan of the volume and of the org.
+ * It is never refused itself: its bytes are a guest's writes the host has
+ * already made, and vold treats a refused intent as a final answer, so a
+ * refusal would drop them rather than defer them.
  */
 export async function assertStoredBudget(vol: VolumeRecord, adding: number, ex: Tx = db): Promise<void> {
   const factor = Math.max(1, cfgNumber(K.VOL_STORED_BYTES_FACTOR) || 4);
@@ -836,21 +1304,53 @@ export async function assertStoredBudget(vol: VolumeRecord, adding: number, ex: 
   if (est + Math.max(0, adding) > cap) {
     throw new VolConflict(403, 'quota_exceeded',
       `volume ${vol.name} stores about ${est} bytes including history and pending uploads; its budget is ${cap}. Delete tags or wait for retention to expire old commits`,
-      { limit: 'stored_bytes', max: cap, bytes: est });
+      { limit: 'stored_bytes', scope: 'volume', max: cap, bytes: est, used: est, requested: Math.max(0, adding) });
   }
   const storedGiB = volLimits(vol.orgId).volMaxStoredGiB;
   if (storedGiB === null) return;
   const orgCap = storedGiB * GIB;
+  // The bound is never below the exact sum, so a write that fits under it fits.
+  // One that does not is judged on the exact read below, as it always was.
+  const bound = await orgStoredBound(vol.orgId, vol.id, ex);
+  if (bound !== null && bound + est + Math.max(0, adding) <= orgCap) return;
   const [o] = await ex.execute(sql`
-    -- b: the org's live volumes' unique_bytes, kept by triggers (volume_org_usage).
-    SELECT (SELECT COALESCE(max(unique_bytes), 0)::bigint FROM volume_org_usage WHERE org_id = ${vol.orgId}) AS b,
+    -- b: the org's counted volumes' unique_bytes, kept by triggers (volume_org_usage),
+    -- less this volume's when it is one of them; g: their growth since their sweeps.
+    SELECT (SELECT COALESCE(max(unique_bytes), 0)::bigint FROM volume_org_usage WHERE org_id = ${vol.orgId})
+             - COALESCE((SELECT v.unique_bytes FROM volumes v WHERE v.id = ${vol.id} AND ${orgCounted(vol.orgId)}), 0) AS b,
+           ${growthSinceSweep(sql`${orgCounted(vol.orgId)} AND v.id <> ${vol.id}`)} AS g,
            ${pendingReserved(sql`org_id = ${vol.orgId} AND volume_id <> ${vol.id}`)} AS p
   `) as any[];
-  const orgEst = Number(o?.b ?? 0) + Number(o?.p ?? 0) - Number(vol.uniqueBytes ?? 0) + est;
+  const orgEst = Number(o?.b ?? 0) + Number(o?.g ?? 0) + Number(o?.p ?? 0) + est;
   if (orgEst + Math.max(0, adding) > orgCap) {
     throw new VolConflict(403, 'quota_exceeded', `the organization stores about ${orgEst} bytes in volumes; its budget is ${orgCap}`,
-      { limit: 'stored_bytes', max: orgCap, bytes: orgEst });
+      { limit: 'stored_bytes', scope: 'org', max: orgCap, bytes: orgEst, used: orgEst, requested: Math.max(0, adding) });
   }
+}
+
+/**
+ * What the org stores in volumes, as its stored-bytes budget counts it, by the
+ * bill's measure: its live volumes' unique bytes (the last sweep's, kept by
+ * triggers), their growth since that sweep (mount commits included), and
+ * every open reservation of writes and upload plans (GET /v1/volumes/limits
+ * used_stored_bytes, against max_stored_bytes).
+ *
+ * `bounded`: answer from the org's growth snapshot (orgStoredBound) when one
+ * is usable. Never below the exact number; above it by at most what the
+ * volumes the snapshot still counts were swept or deleted out of since (until
+ * it is read again, within GROWTH_RETAKE_MS of an ask).
+ */
+export async function orgStoredBytes(orgId: string, ex: Tx = db, opts: { bounded?: boolean } = {}): Promise<number> {
+  if (opts.bounded) {
+    const bound = await orgStoredBound(orgId, null, ex);
+    if (bound !== null) return bound;
+  }
+  const [o] = await ex.execute(sql`
+    SELECT (SELECT COALESCE(max(unique_bytes), 0)::bigint FROM volume_org_usage WHERE org_id = ${orgId}) AS b,
+           ${growthSinceSweep(orgCounted(orgId))} AS g,
+           ${pendingReserved(sql`org_id = ${orgId}`)} AS p
+  `) as any[];
+  return Number(o?.b ?? 0) + Number(o?.g ?? 0) + Number(o?.p ?? 0);
 }
 
 /**

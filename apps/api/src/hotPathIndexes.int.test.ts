@@ -8,6 +8,8 @@
 //                                     onMergeCommandFailed)
 //   sandboxes_billable_cover_idx      the billing sampler's candidate walk, as
 //                                     an index-only scan
+//   sandboxes_created_org_idx,        orgs · activity (topOrgsQuery.ts)
+//   sandboxes_live_template_idx
 //
 // PROD 2026-10-28: each host_commands sweep was a parallel seq scan of 237k
 // rows (99.5% finished) to find a handful; every merge completion seq-scanned
@@ -35,7 +37,9 @@ import { makeHost, makeOrg, makeTemplate, cleanupOrg } from './test/factories';
 import { LIVE_BACKUP_CMDS } from './hostCommandPolicy';
 import { db } from './db/client';
 import { sampleUptime } from './billing';
+import { billingReadDb } from './billingReadDb';
 import { K, loadConfig, setConfig } from './config';
+import { topOrgsQuery } from './topOrgsQuery';
 
 const src = (f: string) => readFileSync(join(import.meta.dir, f), 'utf8');
 
@@ -230,9 +234,42 @@ describe('volume_merge_jobs: a command\'s jobs are found by index', () => {
   });
 });
 
+describe('orgs · activity reads only indexes of sandboxes', () => {
+  // The planner may prefer a scan of this small fixture, so enable_seqscan = off
+  // asks which index it would use. Prod's plans took the heap on every read
+  // without these: topOrgsQuery.ts has the numbers.
+  const planned = async () => {
+    const q = render(topOrgsQuery());
+    await pg!.unsafe('VACUUM ANALYZE sandboxes');
+    return on(await plan(q.sql, q.params as unknown[], ['enable_seqscan = off', 'enable_bitmapscan = off']), 'sandboxes');
+  };
+
+  dbTest('no read of sandboxes is a table scan', async () => {
+    const reads = await planned();
+    expect(reads.length).toBeGreaterThanOrEqual(5);
+    expect(reads.map((r) => r['Node Type'])).not.toContain('Seq Scan');
+  });
+
+  dbTest('archived rows come from the billing cover, index-only', async () => {
+    const reads = (await planned()).filter((r) => r['Index Name'] === 'sandboxes_billable_cover_idx');
+    expect(reads.map((r) => r['Node Type'])).toEqual(['Index Only Scan']);
+  });
+
+  dbTest('created counts come from sandboxes_created_org_idx, index-only', async () => {
+    const reads = (await planned()).filter((r) => r['Index Name'] === 'sandboxes_created_org_idx');
+    expect(reads.map((r) => r['Node Type'])).toEqual(['Index Only Scan']);
+  });
+
+  dbTest('a live child of a template comes from sandboxes_live_template_idx', async () => {
+    const refs = (await planned()).filter((r) => r['Alias'] === 'ref' || String(r['Alias'] ?? '').startsWith('ref_'));
+    expect(refs.length).toBe(2);
+    for (const r of refs) expect(r['Index Name']).toBe('sandboxes_live_template_idx');
+  });
+});
+
 describe('billing sampler: the candidate walk is an index-only scan of sandboxes_billable_cover_idx', () => {
   // The statement under test is the one sampleUptime renders, captured at
-  // db.execute and never run: the capture throws, so the cycle stops before it
+  // billingReadDb().execute and never run: the capture throws, so the cycle stops before it
   // settles anything. Every billing.ts change to the candidate query is planned
   // here as written. The write mode decides whether the segments LATERAL is in
   // it, so both shapes are captured.
@@ -240,9 +277,11 @@ describe('billing sampler: the candidate walk is an index-only scan of sandboxes
   async function capture(billStorage: boolean, mode: 'events' | 'dual') {
     const saved = await pg!`SELECT key, value, updated_by, updated_at::text AS updated_at
                               FROM app_config WHERE key IN ${pg!(CFG as unknown as string[])}` as any[];
-    const orig = db.execute.bind(db);
+    // The candidate scan reads on the billing loops' own client (billingReadDb.ts).
+    const readDb = billingReadDb();
+    const orig = readDb.execute.bind(readDb);
     let captured: { sql: string; params: unknown[] } | null = null;
-    const spy = spyOn(db, 'execute').mockImplementation(((q: any) => {
+    const spy = spyOn(readDb, 'execute').mockImplementation(((q: any) => {
       const r = render(q);
       if (r.sql.includes('JOIN sandbox_billing_watermark w') && /ORDER BY s\.id\s+LIMIT \$\d+/.test(r.sql)) {
         captured = { sql: r.sql, params: [...r.params] };

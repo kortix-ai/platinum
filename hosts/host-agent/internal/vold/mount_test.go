@@ -63,6 +63,13 @@ func newTestMount(t testing.TB, size int64) *Mount {
 		t.Fatal(err)
 	}
 	m := d.newMount(mdir)
+	// A write to an RPO mount persists its epoch's first write from a goroutine
+	// (goPersistFirstWrite, counted in m.persists) that saves state into mdir.
+	// Registered after t.TempDir, so it runs before the dir is removed: one still
+	// saving failed TestUnsavedSinceIgnoresThawNoise with "TempDir RemoveAll
+	// cleanup: ... m: directory not empty" on two Dev deploy attempts in a row
+	// (2026-11-18, run 44228809174).
+	t.Cleanup(m.persists.Wait)
 	m.st = mountState{MountID: "vm_test", OrgID: "org", Generation: 1, NextEpoch: 2, DevID: -1, Epochs: []epochRec{{E: 1, State: epActive}}}
 	e, err := openEpoch(mdir, 1, size)
 	if err != nil {
@@ -447,5 +454,55 @@ func TestPlacedAdoptionRecordIsNotReplacedByAnUnplacedOne(t *testing.T) {
 			}()
 		}
 		wg.Wait()
+	})
+}
+
+// The folders a sync or the change log made stay known until a commit
+// indexes them, however old their log records get: the drive log's rmdir
+// tells by them whether the guest's folder is the writer's.
+func TestAdoptedFoldersLastUntilACommitSettlesThem(t *testing.T) {
+	const vid = "01J0000000000000000000000A"
+	m := newTestMount(t, 4*BlockSize)
+	m.Adopt([]AdoptEntry{
+		{Path: "d", Vid: vid, Dir: true, Ino: 12, LogAt: time.Now().Add(-time.Hour).UnixMilli()},
+		{Path: "gone", Vid: vid, Dir: true, Gone: true},
+		{Path: "f", Vid: vid, Size: 1, MtimeMs: 1, Ino: 13},
+	})
+	got := m.AdoptedFolders()
+	if len(got) != 1 || got[0].Path != "d" || got[0].Ino != 12 {
+		t.Fatalf("folders %+v, want d alone", got)
+	}
+	m.adoptSettled(m.adoptSnapshot(), []string{"d"})
+	if got := m.AdoptedFolders(); len(got) != 0 {
+		t.Fatalf("settled folder still listed: %+v", got)
+	}
+}
+
+// goLoop runs one of the daemon's background loops (flushedLoop, fastAckLoop) for a test and stops it before
+// the test's temp dir goes: the cleanup cancels the daemon, waits for the loop to return, then for every
+// behind run still writing (d.behindRuns). Left running, they wrote into the data directory while
+// t.TempDir removed it: TestBehindIndexPagesUploadBesideThePins failed the Dev host roll for 50f4cae9c
+// (2026-11-18 18:57, run 44374396931) with "TempDir RemoveAll cleanup: ... maps: directory not empty".
+// Call it after the mount is made, so this cleanup runs before the temp dir's.
+func goLoop(t testing.TB, d *Daemon, loop func()) {
+	t.Helper()
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		loop()
+	}()
+	t.Cleanup(func() {
+		d.cancel()
+		wg.Wait()
+		// A run a test holds on purpose (a gated chunker) may never return: bounded, it logs instead of
+		// hanging the package to its 18-minute timeout.
+		done := make(chan struct{})
+		go func() { d.behindRuns.Wait(); close(done) }()
+		select {
+		case <-done:
+		case <-time.After(10 * time.Second):
+			t.Logf("goLoop cleanup: a behind run still running 10 s after the daemon stopped")
+		}
 	})
 }

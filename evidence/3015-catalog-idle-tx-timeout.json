@@ -1,0 +1,70 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "catalog-idle-tx-timeout",
+  "pr": 3015,
+  "commit": "4a33d5dd91734524694e3736156682f64aa62b0b",
+  "claim": "A catalog transaction whose client goes quiet is ended by the server after 30 s, so it no longer holds one of the six catalog connections until a swap.",
+  "metrics": [
+    {
+      "name": "prod: stuck catalog backend, age when this was written",
+      "unit": "s",
+      "before": 843,
+      "n": 1,
+      "where": "prod",
+      "window": "2026-11-07T04:30:32Z/2026-11-07T04:44:35Z",
+      "source": "read-only pg_stat_activity via pt-cp, backend 1023367, idle in transaction / ClientRead, transaction and connection the same age"
+    },
+    {
+      "name": "prod: catalog calls that hung until the connection dropped",
+      "unit": "calls",
+      "before": 1,
+      "n": 107,
+      "where": "prod",
+      "window": "2026-11-06T14:40Z/2026-11-07T04:44Z",
+      "source": "[vol.chunks] a call that ran out failed lines via pt-cp: 106 were 57014, 1 CONNECTION_CLOSED after 70,604 ms"
+    },
+    {
+      "name": "local: open backends after a catalog client goes quiet",
+      "unit": "backends",
+      "before": 1,
+      "after": 0,
+      "n": 1,
+      "where": "local",
+      "source": "chunks.int.test.ts on Postgres 16; before = the setting forced to 0"
+    }
+  ],
+  "tests": [
+    {
+      "id": "chunks.int.test.ts::a catalog transaction left waiting for its client is ended by the server, and the connection comes back",
+      "kind": "integration",
+      "command": "cd apps/api && bun test --timeout 60000 src/vol/chunks.int.test.ts (bun 1.4.2, Postgres 16, migrated as in CI)",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with idle_in_transaction_session_timeout forced to 0: Expected 0, Received 1 open backend"
+    }
+  ],
+  "eval": [
+    {
+      "kind": "ci",
+      "commit": "4a33d5dd91734524694e3736156682f64aa62b0b",
+      "result": "pass",
+      "detail": "chunks.int 15/15 and the 9 test files that touch the catalog 75/75, on Postgres 16 with bun 1.4.2; prod accepted the setting inside a rolled-back read-only transaction",
+      "source": "local run; PR checks on this commit"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "dynamic test: no giga check is possible for this",
+      "why": "It needs a client that stops sending inside a transaction, which the API cannot force. The integration test does it through the production call path."
+    },
+    {
+      "what": "the cause of the original stall",
+      "why": "One event in 14 h. The client stopped sending on a fresh connection, and this change does not explain why."
+    },
+    {
+      "what": "prod after-number",
+      "why": "It needs this on prod and another such stall to measure against."
+    }
+  ],
+  "rollback": "Revert the PR: a stuck catalog transaction again holds its connection until a swap. No schema or config change."
+}

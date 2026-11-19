@@ -162,6 +162,11 @@ type handoffProc struct {
 	Signal   int   `json:"signal,omitempty"`
 	ExitedAt int64 `json:"exited_at"`
 	TimedOut bool  `json:"timed_out"`
+	// GroupDone: the record's group cleanup (finishProcessGroup) finished
+	// before the handover, so the new image must not run it again: the pid
+	// may by now lead an unrelated group. Added without a version bump, like
+	// Signal: an older image's state reads false, the old behaviour.
+	GroupDone bool `json:"group_done,omitempty"`
 	// Fd numbers, -1 when we no longer hold that end. In PTY mode only PTYFD
 	// is set: the master is stdin AND the output source, and handing the same
 	// number over twice would give the new image two *os.File values owning one
@@ -221,6 +226,7 @@ func captureHandoffState(listenerFD int) *handoffState {
 			ExitCode:  p.exitCode,
 			Signal:    int(p.exitSignal),
 			TimedOut:  p.timedOut,
+			GroupDone: p.doneClosed,
 			StdinFD:   -1,
 			StdoutFD:  -1,
 			StderrFD:  -1,
@@ -772,10 +778,11 @@ func prepareAgentUpgrade(r req) (out resp, commit func(), abort func()) {
 		}
 	}()
 
-	// A volume freeze's watchdog is a goroutine of this image. Re-exec would
-	// drop it and leave a filesystem frozen with nothing to thaw it.
-	if volAnyFrozen() {
-		return resp{OK: false, Error: "a volume is frozen; retry the upgrade after it thaws"}, nil, nil
+	// A freeze's watchdog is a goroutine of this image. Re-exec would drop it
+	// and leave a filesystem frozen with nothing to thaw it. Checked again,
+	// under the freeze lock, right before the exec (upgradeFreezeBlock).
+	if why := upgradeFreezeBlock(); why != "" {
+		return resp{OK: false, Error: why + "; retry the upgrade after it thaws"}, nil, nil
 	}
 	newVersion, err := verifyStagedAgent(r.Path, r.SHA256)
 	if err != nil {
@@ -803,7 +810,7 @@ func prepareAgentUpgrade(r req) (out resp, commit func(), abort func()) {
 	statePath := handoffStatePath()
 	var finalState *handoffState
 	var resumeOutputs func()
-	gateHeld := false
+	gateHeld, freezeHeld := false, false
 	var undoOnce sync.Once
 	undo := func() {
 		undoOnce.Do(func() {
@@ -812,6 +819,10 @@ func prepareAgentUpgrade(r req) (out resp, commit func(), abort func()) {
 			}
 			if resumeOutputs != nil {
 				resumeOutputs()
+			}
+			if freezeHeld {
+				freezeMu.Unlock()
+				freezeHeld = false
 			}
 			if gateHeld {
 				procHandoffGate.Unlock()
@@ -882,6 +893,16 @@ func prepareAgentUpgrade(r req) (out resp, commit func(), abort func()) {
 		// then remains in the duplicated kernel fds for the incoming pumps.
 		procHandoffGate.Lock()
 		gateHeld = true
+		// A freeze that landed during the reply grace (another connection)
+		// would lose its watchdog to the exec just the same. The root's lock
+		// is held from here to the exec, so none can land after this check.
+		freezeMu.Lock()
+		freezeHeld = true
+		if rootFreezeHeld || volAnyFrozen() {
+			log.Printf("[invm-agent] upgrade: a filesystem froze during the reply grace — continuing on the old image")
+			undo()
+			return
+		}
 		var rotateErr error
 		resumeOutputs, rotateErr = rotateOutputPumpsForHandoff()
 		if rotateErr != nil {
@@ -918,6 +939,18 @@ func prepareAgentUpgrade(r req) (out resp, commit func(), abort func()) {
 		}
 	}
 	return resp{OK: true, AgentVersion: newVersion}, commit, undo
+}
+
+// upgradeFreezeBlock names a freeze that must thaw before an upgrade, or
+// returns "" when there is none.
+func upgradeFreezeBlock() string {
+	if rootFrozen() {
+		return "the root filesystem is frozen"
+	}
+	if volAnyFrozen() {
+		return "a volume is frozen"
+	}
+	return ""
 }
 
 // envWithout returns the environment with one key removed. Used so a chain of
@@ -1095,6 +1128,11 @@ func adoptProc(hp handoffProc) {
 	procReg.add(p)
 	p.startPumps()
 
+	if !hp.Running && hp.GroupDone {
+		// Finished, cleanup included, before the handover.
+		p.completeExit()
+		return
+	}
 	if !hp.Running {
 		// The direct child already finished, but an inherited output fd may still
 		// need its bounded drain. proc_wait completes after that final cleanup.

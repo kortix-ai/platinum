@@ -6,6 +6,7 @@ import (
 	"encoding/binary"
 	"encoding/json"
 	"errors"
+	"io"
 	"log"
 	"os"
 	"path/filepath"
@@ -448,4 +449,23 @@ func isClosed(ch <-chan struct{}) bool {
 	default:
 		return false
 	}
+}
+
+// fetchedHotPlan reports whether a freshly fetched stop-snap can take the
+// hot-only warm: the flag is on and its sidecar brought a memory-hot whose
+// header is sound (the warm itself re-validates it against the memory table).
+func fetchedHotPlan(snapDir string) bool {
+	if !stopSnapHotWarmOn() {
+		return false
+	}
+	f, err := os.Open(filepath.Join(snapDir, "memory-hot"))
+	if err != nil {
+		return false
+	}
+	defer f.Close()
+	var hdr [16]byte
+	if _, err := io.ReadFull(f, hdr[:]); err != nil || string(hdr[:8]) != "PTHOT001" {
+		return false
+	}
+	return binary.LittleEndian.Uint64(hdr[8:]) > 0
 }

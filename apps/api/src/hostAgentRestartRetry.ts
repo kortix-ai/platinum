@@ -104,6 +104,14 @@ export function isConnectionRefused(e: unknown): boolean {
   return (e as { code?: unknown } | null | undefined)?.code === 'ConnectionRefused';
 }
 
+/** A connection the host agent cut mid-request ("The socket connection was
+ *  closed unexpectedly"): during a restart, the in-flight requests. NOT safe
+ *  to retry in general (the op may have run); a caller whose op is idempotent
+ *  opts in with `alsoRetry`. */
+export function isConnectionReset(e: unknown): boolean {
+  return (e as { code?: unknown } | null | undefined)?.code === 'ECONNRESET';
+}
+
 /** 12s covers all 72 measured restarts (max 11.492s). */
 export const RESTART_RETRY_BUDGET_MS = 12_000;
 /** A refused connect returns in ~1ms, so the wait is the entire cost of an
@@ -170,9 +178,20 @@ function hostSilent(last: unknown, what: string, budgetMs: number): Error {
  */
 export async function retryWhileHostAgentRestarts<T>(
   attempt: () => Promise<T>,
-  opts: { what: string; hostHeartbeating: boolean; budgetMs: number; delayMs: number },
+  opts: {
+    what: string; hostHeartbeating: boolean; budgetMs: number; delayMs: number;
+    /** Also ride out these errors. Only for an op that is safe to send again
+     *  whole (a file write from a complete spool), never for exec. */
+    alsoRetry?: (e: unknown) => boolean;
+    /** Clock and sleep, injectable so a test can assert on the retry schedule
+     *  without measuring wall time. Production passes neither. */
+    now?: () => number;
+    sleep?: (ms: number) => Promise<void>;
+  },
 ): Promise<T> {
-  const started = Date.now();
+  const now = opts.now ?? Date.now;
+  const sleep = opts.sleep ?? ((ms: number) => new Promise<void>((r) => setTimeout(r, ms)));
+  const started = now();
   const deadline = started + opts.budgetMs;
   for (let n = 1; ; n++) {
     try {
@@ -183,23 +202,23 @@ export async function retryWhileHostAgentRestarts<T>(
         // customer request was one 500 among thousands and invisible as a class.
         console.warn(
           `[vsock-rpc] rode out a host-agent restart: ${opts.what} succeeded on attempt ${n} ` +
-          `after ${Date.now() - started}ms of refused connections ` +
+          `after ${now() - started}ms of refused connections ` +
           `(total retries=${restartRetryStats.retries}, recovered=${restartRetryStats.recovered})`,
         );
       }
       return out;
     } catch (e) {
-      if (!isConnectionRefused(e)) throw e;
+      if (!isConnectionRefused(e) && !opts.alsoRetry?.(e)) throw e;
       if (!opts.hostHeartbeating) throw hostSilent(e, opts.what, opts.budgetMs);
       // Check the deadline INCLUDING the sleep we are about to take, so the
       // budget is a ceiling on the caller's wait and not merely on when we stop
       // starting attempts.
-      if (Date.now() + opts.delayMs >= deadline) {
+      if (now() + opts.delayMs >= deadline) {
         restartRetryStats.exhausted++;
-        throw exhausted(e, opts.what, n, Date.now() - started);
+        throw exhausted(e, opts.what, n, now() - started);
       }
       restartRetryStats.retries++;
-      await new Promise((r) => setTimeout(r, opts.delayMs));
+      await sleep(opts.delayMs);
     }
   }
 }

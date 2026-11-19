@@ -67,6 +67,52 @@ test('HOST_IP reaches the cert SAN, registration and host.env — and nothing ch
   expect(envAppend).toBeLessThan(INSTALL.indexOf('chmod 0600 /etc/platinum/host.env'));
 });
 
+test('an operator-exported PT_INTERNAL_IP lands in host.env, so registration matches the cert SAN', () => {
+  const start = INSTALL.indexOf(String.raw`if [ -n "\$PT_HOST_IP" ]; then
+  printf 'PUBLIC_IP=`);
+  const end = INSTALL.indexOf('chmod 0600 /etc/platinum/host.env');
+  expect(start).toBeGreaterThan(-1);
+  // Render the block as bash sees it, then run it against a temp host.env.
+  const block = INSTALL.slice(start, end).replace(/\\\$/g, '$').replace(/\\\\n/g, '\\n');
+  const run = (env: Record<string, string>) => {
+    const dir = mkdtempSync(join(tmpdir(), 'hostenv-'));
+    const file = join(dir, 'host.env');
+    writeFileSync(file, '');
+    Bun.spawnSync(['bash', '-c', block.replaceAll('/etc/platinum/host.env', file)], { env: { PATH: process.env.PATH ?? '', ...env } });
+    const out = readFileSync(file, 'utf8');
+    rmSync(dir, { recursive: true, force: true });
+    return out;
+  };
+  expect(run({ PT_HOST_IP: '', PT_INTERNAL_IP: '172.16.4.14' })).toBe('PT_INTERNAL_IP=172.16.4.14\n');
+  expect(run({ PT_HOST_IP: '100.64.0.7', PT_INTERNAL_IP: '172.16.4.14' })).toBe('PUBLIC_IP=100.64.0.7\nPT_INTERNAL_IP=100.64.0.7\n');
+  expect(run({ PT_HOST_IP: '' })).toBe('');
+});
+
+test('without a bundled vmlinux the installer stages the GRUB-pinned kernel, not uname -r', () => {
+  const start = INSTALL.indexOf('  PINNED_KVER=');
+  const end = INSTALL.indexOf('\nfi\n', INSTALL.indexOf('  if [ -n "\\$PINNED_KVER" ]')) + '\n  fi'.length;
+  expect(start).toBeGreaterThan(-1);
+  // Render the block as bash sees it, against a temp root with a stub get-vmlinux.sh.
+  const block = INSTALL.slice(start, end).replace(/\\\$/g, '$').replace(/\\\\/g, '\\');
+  const run = (grubDefault: string | null, bootKver: string | null) => {
+    const dir = mkdtempSync(join(tmpdir(), 'guestk-'));
+    mkdirSync(join(dir, 'infra', 'scripts'), { recursive: true });
+    mkdirSync(join(dir, 'boot'));
+    writeFileSync(join(dir, 'infra', 'scripts', 'get-vmlinux.sh'), 'printf "%s" "${PT_GUEST_KVER:-uname}"\n');
+    writeFileSync(join(dir, 'grub'), grubDefault === null ? '' : `GRUB_DEFAULT="${grubDefault}"\n`);
+    if (bootKver) writeFileSync(join(dir, 'boot', `vmlinuz-${bootKver}`), '');
+    const script = block.replaceAll('/etc/default/grub', join(dir, 'grub')).replaceAll('"/boot/', `"${dir}/boot/`);
+    const out = Bun.spawnSync(['bash', '-c', script], { cwd: dir }).stdout.toString();
+    rmSync(dir, { recursive: true, force: true });
+    return out;
+  };
+  const pinned = 'Advanced options for Ubuntu>Ubuntu, with Linux 6.8.0-88-generic';
+  expect(run(pinned, '6.8.0-88-generic')).toBe('6.8.0-88-generic');
+  // Pinned in GRUB but not installed (pin fell back) → the old behavior.
+  expect(run(pinned, null)).toBe('uname');
+  expect(run(null, null)).toBe('uname');
+});
+
 test('the /boot preflight runs before the first apt-get of the one-command installer', () => {
   const body = INSTALL.slice(INSTALL.indexOf('const body = `'));
   const stageAt = body.indexOf('stage "0b/10 /boot space preflight"');
@@ -178,6 +224,78 @@ test('setup-vsock-rpc.sh regenerates the :18048 cert when its SAN lacks a wanted
   }
 });
 
+test('install.sh replaces the bundle tree instead of extracting over a previous install', () => {
+  const i = SRC.indexOf('tar xzf "$BUNDLE_FILE" -C "$INSTALL_DIR"');
+  expect(i).toBeGreaterThan(0);
+  const before = SRC.slice(Math.max(0, i - 800), i);
+  expect(before).toContain(`case "$INSTALL_DIR" in /|"")`);
+  const rm = before.slice(before.indexOf('rm -rf "$INSTALL_DIR/')).replace(/\\\\\n\s*/g, ' ');
+  const removed = [...rm.matchAll(/"\$INSTALL_DIR\/([^"]+)"/g)].map((m) => m[1]).sort();
+  // Exactly what the bundle ships (the tar call that builds it), nothing else:
+  // host.env, data dirs and apps/edge/node_modules are not in the bundle.
+  const tarAt = SRC.indexOf("'tar', '-czf', bundlePath,");
+  const tarCall = SRC.slice(tarAt, SRC.indexOf(']);', tarAt));
+  const shipped = [...tarCall.replace(/\/\/[^\n]*/g, '').matchAll(/'\.\/([^']+)'/g)].map((m) => m[1]).sort();
+  expect(shipped).toContain('infra');
+  expect(removed).toEqual(shipped);
+});
+
+test('setup-vsock-rpc.sh also allows the CP private IPs that are on-link on the host private interface', () => {
+  const T = mkdtempSync(join(tmpdir(), 'vsock-cppriv-'));
+  try {
+    const bin = join(T, 'bin'); mkdirSync(bin);
+    const stub = (name: string, body: string) => { writeFileSync(join(bin, name), `#!/bin/sh\n${body}\n`); chmodSync(join(bin, name), 0o755); };
+    const calls = join(T, 'nft.calls');
+    stub('id', 'echo 0');
+    stub('curl', 'exit 7');
+    stub('nft', [`echo "$*" >> '${calls}'`, 'case "$*" in *"list chain inet platinum_filter input"*) echo "jump vsock_rpc";; esac', 'exit 0'].join('\n'));
+    // pn0 holds 172.16.4.14/22: 172.16.4.2 is on-link there, 172.17.0.1 leaves via the
+    // default gateway, 10.42.0.1 is the sandbox bridge.
+    stub('ip', [
+      'case "$*" in',
+      '  "-o -4 addr show") echo "3: pn0    inet 172.16.4.14/22 brd 172.16.7.255 scope global pn0";;',
+      '  "-o -4 route get 172.16.4.2") echo "172.16.4.2 dev pn0 src 172.16.4.14 uid 0 \\\\    cache ";;',
+      '  "-o -4 route get 172.17.0.1") echo "172.17.0.1 via 51.158.248.1 dev eth0 src 51.158.248.138 uid 0 \\\\    cache ";;',
+      '  "-o -4 route get 10.42.0.1") echo "10.42.0.1 dev pt-br0 src 10.42.0.254 uid 0 \\\\    cache ";;',
+      'esac',
+    ].join('\n'));
+    const conf = join(T, 'nftables.conf');
+    const run = (extra: Record<string, string>) => {
+      writeFileSync(calls, '');
+      writeFileSync(conf, '');
+      const r = Bun.spawnSync(['bash', join(REPO, 'infra', 'scripts', 'setup-vsock-rpc.sh')], {
+        env: { PATH: `${bin}:${process.env.PATH ?? '/usr/bin:/bin'}`, PT_VSOCK_RPC_TOKEN: 't', PT_CP_IP: '51.158.243.127',
+          PT_VSOCK_TLS_DIR: join(T, 'tls'), PT_NFTABLES_CONF: conf, PUBLIC_IP: '51.158.248.138', ...extra },
+      });
+      expect(r.exitCode, r.stdout.toString() + r.stderr.toString()).toBe(0);
+      return { live: readFileSync(calls, 'utf8'), file: readFileSync(conf, 'utf8') };
+    };
+
+    const on = run({ PT_INTERNAL_IP: '172.16.4.14', PT_CP_PRIVATE_IPS: '172.16.4.2 172.17.0.1 10.42.0.1' });
+    for (const out of [on.live, on.file]) {
+      expect(out).toContain('ip saddr 51.158.243.127 accept');
+      expect(out).toContain('ip saddr 172.16.4.2 accept');
+      expect(out).not.toContain('172.17.0.1 accept');
+      expect(out).not.toContain('10.42.0.1 accept');
+    }
+    // The accepts come before the chain's drop, live and persisted.
+    expect(on.live.indexOf('172.16.4.2 accept')).toBeLessThan(on.live.indexOf('vsock_rpc drop'));
+    expect(on.file.indexOf('172.16.4.2 accept')).toBeLessThan(on.file.indexOf('        drop'));
+
+    // No private network on this host: only the CP public IP, as before.
+    const off = run({ PT_CP_PRIVATE_IPS: '172.16.4.2' });
+    expect(off.live).toContain('ip saddr 51.158.243.127 accept');
+    expect(off.live).not.toContain('172.16.4.2 accept');
+    expect(off.file).not.toContain('172.16.4.2 accept');
+  } finally {
+    rmSync(T, { recursive: true, force: true });
+  }
+});
+
+test('the installer passes the CP private IPs to setup-vsock-rpc.sh', () => {
+  expect(INSTALL).toContain(`PT_CP_PRIVATE_IPS='\${cpPrivateIps}'`);
+});
+
 test('setup-vsock-rpc.sh persists only its own block on top of the base ruleset, never a ruleset dump', () => {
   const T = mkdtempSync(join(tmpdir(), 'vsock-nft-'));
   try {
@@ -273,5 +391,68 @@ test('no host script persists `flush ruleset` or a dump of the live ruleset', ()
       expect(src, f).not.toMatch(/nft list ruleset[^\n]*>|printf[^\n]*flush ruleset/);
       expect(src, f).not.toMatch(/^\s*flush ruleset/m);
     }
+  }
+});
+
+// A host on the machine that also runs the Compose control plane: Caddy holds :80,
+// so the edge listens on PT_EDGE_PORT. That port is the control plane's alone, like
+// :18048, and the base ruleset accepts 8080 from anyone, so its jump goes FIRST in the
+// chain, live and at boot. Loopback is exempt (the installer probes the edge there).
+// :80, unset or explicit, is left exactly as before.
+test('setup-vsock-rpc.sh firewalls a non-80 edge port to the control plane and leaves :80 alone', () => {
+  const T = mkdtempSync(join(tmpdir(), 'vsock-edge-'));
+  try {
+    const bin = join(T, 'bin'); mkdirSync(bin);
+    const stub = (name: string, body: string) => { writeFileSync(join(bin, name), `#!/bin/sh\n${body}\n`); chmodSync(join(bin, name), 0o755); };
+    const calls = join(T, 'nft.calls');
+    stub('id', 'echo 0');
+    stub('curl', 'exit 7');
+    stub('nft', [`echo "$*" >> '${calls}'`,
+      'case "$*" in *"list chain inet platinum_filter input"*) echo "tcp dport {22, 80, 443, 3000, 8080} accept # handle 7"; echo "ct state new drop # handle 9" ;; esac',
+      'exit 0'].join('\n'));
+    const conf = join(T, 'nftables.conf');
+    const base = readFileSync(join(REPO, 'infra', 'scripts', 'nftables-base.nft'), 'utf8');
+    const run = (env: Record<string, string>) => {
+      writeFileSync(calls, '');
+      writeFileSync(conf, base);
+      const r = Bun.spawnSync(['bash', join(REPO, 'infra', 'scripts', 'setup-vsock-rpc.sh')], {
+        env: { PATH: `${bin}:${process.env.PATH ?? '/usr/bin:/bin'}`, PT_VSOCK_RPC_TOKEN: 't', PT_CP_IP: '172.31.250.10',
+          PT_VSOCK_TLS_DIR: join(T, 'tls'), PT_NFTABLES_CONF: conf, PUBLIC_IP: '203.0.113.5', ...env },
+      });
+      return { code: r.exitCode, out: r.stdout.toString() + r.stderr.toString(),
+        live: readFileSync(calls, 'utf8'), file: readFileSync(conf, 'utf8') };
+    };
+
+    const edge = run({ PT_EDGE_PORT: '8080' });
+    expect(edge.code, edge.out).toBe(0);
+    // Live: inserted at the top of the chain (no handle), above the base accept of 8080.
+    expect(edge.live).toContain('insert rule inet platinum_filter input iifname != "lo" tcp dport 8080 jump vsock_rpc\n');
+    expect(edge.live).toContain('insert rule inet platinum_filter input handle 9 tcp dport 18048 jump vsock_rpc');
+    expect(edge.live).toContain('ip saddr 172.31.250.10 accept');
+    // At boot: the block's input chain jumps for 8080 before the base ruleset's accept.
+    const jump = edge.file.indexOf('iifname != "lo" tcp dport 8080 jump vsock_rpc comment "pt-vsock-rpc-edge"');
+    expect(jump).toBeGreaterThan(-1);
+    expect(jump).toBeLessThan(edge.file.indexOf('tcp dport {22, 80, 443, 3000, 8080} accept'));
+    expect(edge.file).toContain('ip saddr 172.31.250.10 accept');
+    expect(edge.out).toContain('firewalled :18048 and :8080 to 172.31.250.10');
+
+    // :80, unset or explicit: no edge rule, and the same commands and file either way.
+    const unset = run({});
+    const eighty = run({ PT_EDGE_PORT: '80' });
+    for (const r of [unset, eighty]) {
+      expect(r.code, r.out).toBe(0);
+      expect(r.live).not.toContain('iifname');
+      expect(r.file).not.toContain('pt-vsock-rpc-edge');
+      expect(r.out).toContain('firewalled :18048 to 172.31.250.10 +');
+    }
+    expect(eighty.live).toBe(unset.live);
+    expect(eighty.file).toBe(unset.file);
+
+    // A port that is not one fails before any rule is written.
+    const bad = run({ PT_EDGE_PORT: '80; reboot' });
+    expect(bad.code).not.toBe(0);
+    expect(bad.live).toBe('');
+  } finally {
+    rmSync(T, { recursive: true, force: true });
   }
 });

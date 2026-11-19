@@ -17,8 +17,8 @@ Inline declarative image — build + boot in one call (cache-hit on repeat):
     sbx = dn.sandboxes.create(image=image, env={"PORT": "8080"},
                               wait_for_running=True, wait_timeout_ms=600_000)
 
-The client is synchronous (httpx.Client). It performs no automatic retries —
-a 429 or a failed create is surfaced to the caller, never silently retried.
+The client is synchronous (httpx.Client). A request the server refused before
+doing any work, or asked to be retried, is retried (``retries``, default 3).
 """
 
 from __future__ import annotations
@@ -30,10 +30,12 @@ import json as _json
 import os
 import re
 import time
+import warnings
 from dataclasses import dataclass, field
 from typing import Any, Dict, Iterator, List, Optional, Tuple, Union, cast
 
 import httpx
+from ._retry import budget as retry_budget, delay as retry_delay, note_response, resendable, retries_option, runtime, should_retry
 
 __all__ = [
     "Platinum", "Sandbox", "Template", "ExecResult",
@@ -44,7 +46,7 @@ __all__ = [
     "NotFoundError", "ConflictError", "RateLimitError", "ServerError",
     "PlatinumTimeoutError", "PlatinumConnectionError",
     "AtomicReplaceUnsupportedError",
-    "VolumeNotFoundError", "VolumeExistsError", "VolumeBusyError", "QuotaExceededError",
+    "VolumeNotFoundError", "VolumeExistsError", "VolumeBusyError", "VolumeLockedError", "QuotaExceededError",
     "ReadOnlyMountError", "CommitFailedError",
     # volumes
     "Volume", "VolumeMountSpec", "VolumeUploader", "SandboxVolume",
@@ -135,8 +137,8 @@ class ConflictError(PlatinumError):
 
 
 class RateLimitError(PlatinumError):
-    """429 — rate limited. The SDK never auto-retries (by contract); back off
-    using ``retry_after_seconds`` when the server provided it."""
+    """429 — rate limited, still, after the client's retries (``retries``,
+    default 3); back off using ``retry_after_seconds`` when the server provided it."""
 
     def __init__(self, status: int, body: Any, message: str, code: Optional[str] = None,
                  retry_after_seconds: Optional[int] = None):
@@ -245,6 +247,17 @@ class CommitFailedError(ServerError):
         self.retry_after_seconds = retry_after_seconds
 
 
+class VolumeLockedError(ServerError):
+    """503 ``volume_locked``. A volume the create mounts was locked by another
+    operation past the lock timeout; nothing was created. Retry shortly."""
+
+    def __init__(self, status: int, body: Any, message: str, code: Optional[str] = "volume_locked",
+                 retry_after_seconds: Optional[int] = None):
+        super().__init__(status, body, message, code)
+        self.retryable: bool = True
+        self.retry_after_seconds = retry_after_seconds
+
+
 _VOLUME_ERRORS: Dict[str, Any] = {
     "volume_not_found": VolumeNotFoundError,
     "volume_exists": VolumeExistsError,
@@ -269,6 +282,8 @@ def _error_from_response(method: str, path: str, status: int, body: Any,
         message += f" [{code}]"
     if detail and isinstance(detail, str):
         message += f": {detail}"
+    if code == "volume_locked":
+        return VolumeLockedError(status, body, message, code, retry_after_seconds)
     if code == "commit_failed":
         return CommitFailedError(status, body, message, code, retry_after_seconds)
     if code in _VOLUME_ERRORS:
@@ -379,19 +394,38 @@ def _pinnable_origin(configured: str, candidate: Any) -> Optional[str]:
     return o if host == parent or host.endswith("." + parent) else None
 
 
+# Browser create and resume wait server-side for the sandbox (up to 120 s) and
+# then for CDP (up to 90 s), inside the API's 255 s request cap. The client waits
+# past that cap, or longer when its own timeout is longer.
+_BROWSER_WAIT_S = 260.0
+
+
+def _browser_wait(client: Any) -> float:
+    return max(_BROWSER_WAIT_S, float(getattr(client, "_timeout", 0) or 0))
+
+
 class Platinum:
     def __init__(self, token: Optional[str] = None, api_url: Optional[str] = None,
                  timeout: float = _DEFAULT_TIMEOUT,
-                 transport: Optional[httpx.BaseTransport] = None):
+                 transport: Optional[httpx.BaseTransport] = None,
+                 retries: int = 3):
         """``transport`` injects an httpx transport (e.g. ``httpx.MockTransport``
-        in tests) — the counterpart of the TS SDK's ``fetch`` option."""
+        in tests) — the counterpart of the TS SDK's ``fetch`` option.
+
+        ``retries`` (default 3, 0 disables) resends a request the server
+        refused or asked to be retried (its ``Should-Retry`` / ``retryable``
+        signal; else a 429 or 503, a 502/504 or a dropped connection on
+        GET/HEAD/OPTIONS/DELETE, or a connection that never opened), with
+        exponential backoff and jitter within the request's timeout. A
+        streamed body is sent once."""
+        self._retries = retries_option(retries)
+        self._timeout = timeout
         self.token = token or os.environ.get("PT_TOKEN")
         if not self.token:
             raise ValueError("Platinum(token=...) or PT_TOKEN env required")
         self.api_url = (api_url or os.environ.get("PLATINUM_API_URL") or os.environ.get("PT_API_URL")
                         or DEFAULT_API_URL).rstrip("/")
-        # No retries: httpx.Client does not retry by default, and we never wrap
-        # it in a retrying transport — the no-auto-retry / no-429-retry contract.
+        # Retries live in request() (_retry.py), never in the transport.
         # follow_redirects matches fetch() in the TS SDK, so a 307/308 from the
         # API is transparent instead of surfacing as an exception.
         self._http = httpx.Client(timeout=timeout, follow_redirects=True,
@@ -436,6 +470,7 @@ class Platinum:
         self.regions = _Regions(self)
         self.health = _Health(self)
         self.webhooks = _Webhooks(self)
+        self.browsers = _Browsers(self)
         self.secrets = _Secrets(self)
         #: Volumes: named, versioned filesystems you mount into sandboxes or
         #: reach directly with ``vol.files``. See :class:`Volume`.
@@ -466,6 +501,26 @@ class Platinum:
         (like fetch in the TS SDK); any status >= 400 raises the matching
         PlatinumError subclass, and transport failures raise
         PlatinumTimeoutError / PlatinumConnectionError."""
+        return self._call(self._retries, method, path, json=json, query=query, content=content, files=files, data=data,
+                          headers=headers, raw=raw, raw_response=raw_response, timeout=timeout)
+
+    def _request_once(self, method: str, path: str, **kw: Any) -> Any:
+        """One attempt, never retried: for the SDK's own loops that already
+        retry (volume uploads and commits), where the client's retries on
+        top would multiply the waits."""
+        return self._call(0, method, path, **kw)
+
+    def _call(self, tries: int, method: str, path: str, *,
+                    json: Optional[dict[str, Any]] = None,
+                    query: Optional[Dict[str, Any]] = None,
+                    content: Optional[Any] = None,
+                    files: Optional[Dict[str, Any]] = None,
+                    data: Optional[Dict[str, Any]] = None,
+                    headers: Optional[Dict[str, str]] = None,
+                    raw: bool = False,
+                    raw_response: bool = False,
+                    timeout: Optional[float] = None) -> Any:
+
         kwargs: dict[str, Any] = {}
         if json is not None:
             kwargs["json"] = json
@@ -483,25 +538,38 @@ class Platinum:
                 kwargs["params"] = params
         if timeout is not None:
             kwargs["timeout"] = timeout
-        try:
+        # Retries (_retry.py): their waits stay inside the request's timeout.
+        if not resendable(content, files):
+            tries = 0
+        deadline = runtime.now() + retry_budget(timeout, self._timeout)
+        attempt = 0
+        while True:
             try:
-                r = self._http.request(method, self.api_url + path, **kwargs)
-            except httpx.TimeoutException as e:
-                raise PlatinumTimeoutError(
-                    None, f"{method} {path} timed out client-side ({e.__class__.__name__})") from e
-            except httpx.HTTPError as e:
-                raise PlatinumConnectionError(None, f"{method} {path} failed: {e}") from e
-            if r.status_code >= 400:
                 try:
-                    body: Any = r.json()
-                except Exception:
-                    body = r.text
-                ra = r.headers.get("retry-after")
-                retry_after = int(ra) if ra and ra.isdigit() else None
-                raise _error_from_response(method, path, r.status_code, body, retry_after)
-        except PlatinumError as e:
-            _attach_idempotency_key(e, headers)
-            raise
+                    r = self._http.request(method, self.api_url + path, **kwargs)
+                except httpx.TimeoutException as e:
+                    raise PlatinumTimeoutError(
+                        None, f"{method} {path} timed out client-side ({e.__class__.__name__})") from e
+                except httpx.HTTPError as e:
+                    raise PlatinumConnectionError(None, f"{method} {path} failed: {e}") from e
+                if r.status_code >= 400:
+                    try:
+                        body: Any = r.json()
+                    except Exception:
+                        body = r.text
+                    ra = r.headers.get("retry-after")
+                    retry_after = int(ra) if ra and ra.isdigit() else None
+                    raise note_response(_error_from_response(method, path, r.status_code, body, retry_after), r.headers)
+                break
+            except PlatinumError as e:
+                if attempt < tries and should_retry(e, method):
+                    wait = retry_delay(e, attempt)
+                    if runtime.now() + wait <= deadline:
+                        runtime.sleep(wait)
+                        attempt += 1
+                        continue
+                _attach_idempotency_key(e, headers)
+                raise
         if raw_response:
             return r
         if raw:
@@ -518,6 +586,18 @@ class Platinum:
     def me(self) -> dict[str, Any]:
         """Identity + role of the current bearer token."""
         return cast("dict[str, Any]", self.request("GET", "/v1/me"))
+
+
+def _warn_deprecated(message: str) -> None:
+    """Emit a DeprecationWarning attributed to the SDK caller's line."""
+    warnings.warn(message, DeprecationWarning, stacklevel=3)
+
+
+_TYPE_DEPRECATED = ("sandboxes.create(type=...) is ignored by the API and is no longer sent; "
+                    "set auto_stop_minutes / auto_archive_days / auto_delete_days instead. "
+                    "The parameter will be removed in the next minor release.")
+_SNAPSHOT_NAME_DEPRECATED = ("snapshot(name=...) is ignored by the API and is no longer sent. "
+                             "The parameter will be removed in the next minor release.")
 
 
 class _Sandboxes:
@@ -602,14 +682,19 @@ class _Sandboxes:
         ``vol.subdir("/users/42").read_only()`` spec, or a volume name or id::
 
             volumes={"/data": vol, "/ref": other.read_only()}
+
+        ``type`` is deprecated: the API ignores it, so it is no longer sent and
+        passing it emits a DeprecationWarning.
         """
+        if type is not None:
+            _warn_deprecated(_TYPE_DEPRECATED)
         body: Dict[str, Any] = {}
         if template is not None:
             body["template"] = template
         if image is not None:
             body["image"] = image.to_image_spec() if isinstance(image, Template) else image
         for k, v in (
-            ("type", type), ("region", region), ("runtime", runtime), ("worker", worker), ("name", name), ("cpu", cpu),
+            ("region", region), ("runtime", runtime), ("worker", worker), ("name", name), ("cpu", cpu),
             ("pool", pool), ("pool_fallback", pool_fallback),
             ("ram_mb", ram_mb), ("disk_gb", disk_gb), ("gpus", gpus),
             ("env", env), ("envVars", env_vars),
@@ -655,7 +740,7 @@ class _Sandboxes:
         # The handle talks to the control plane that OWNS the sandbox (its
         # region); the client object keeps talking to the global endpoint.
         sbx = Sandbox(self._c._for_origin(r.get("api_url")), r["id"], state=r.get("state"), name=r.get("name"),
-                      host_id=r.get("host_id"), warm=r.get("warm"), exposed=r.get("exposed") or [])
+                      host_id=r.get("host_id"), exposed=r.get("exposed") or [])
         if query is not None and r.get("state") != "running":
             sbx._wait_until("running", started + effective_wait / 1000.0, _WAIT_CONTINUE_INTERVAL,
                             poll_past_deadline=False, last=r)
@@ -1168,6 +1253,49 @@ class _Secrets:
             "DELETE", f"/v1/secrets/bindings/{_secret_path(binding_id)}"))
 
 
+class _Browsers:
+    """Headless Chromium with a persistent profile, driven over CDP. Off until
+    the operator enables it; every call 404s while it is off."""
+    def __init__(self, client: "Platinum"):
+        self._c = client
+
+    def create(self, name: Optional[str] = None, idle_timeout_minutes: Optional[int] = None,
+               region: Optional[str] = None, idempotency_key: Optional[str] = None) -> dict[str, Any]:
+        """Returns once CDP is ready, with ``cdp_url`` and ``cdp_url_expires_at``."""
+        return cast("dict[str, Any]", self._c.request(
+            "POST", "/v1/browsers",
+            json=_compact({"name": name, "idle_timeout_minutes": idle_timeout_minutes, "region": region}),
+            headers={"idempotency-key": idempotency_key} if idempotency_key else None,
+            timeout=_browser_wait(self._c)))
+
+    def list(self, limit: Optional[int] = None, offset: Optional[int] = None) -> dict[str, Any]:
+        return cast("dict[str, Any]", self._c.request("GET", "/v1/browsers", query={"limit": limit, "offset": offset}))
+
+    def get(self, browser_id: str) -> dict[str, Any]:
+        return cast("dict[str, Any]", self._c.request("GET", f"/v1/browsers/{_resource_id_segment(browser_id, 'browser id')}"))
+
+    def pause(self, browser_id: str) -> dict[str, Any]:
+        """Closes every CDP WebSocket."""
+        return cast("dict[str, Any]", self._c.request(
+            "POST", f"/v1/browsers/{_resource_id_segment(browser_id, 'browser id')}/pause", json={}, timeout=_browser_wait(self._c)))
+
+    def resume(self, browser_id: str) -> dict[str, Any]:
+        """Returns once CDP is ready again, with a fresh ``cdp_url``."""
+        return cast("dict[str, Any]", self._c.request(
+            "POST", f"/v1/browsers/{_resource_id_segment(browser_id, 'browser id')}/resume", json={}, timeout=_browser_wait(self._c)))
+
+    def delete(self, browser_id: str) -> dict[str, Any]:
+        """Deletes the profile permanently."""
+        return cast("dict[str, Any]", self._c.request("DELETE", f"/v1/browsers/{_resource_id_segment(browser_id, 'browser id')}"))
+
+    def cdp_url(self, browser_id: str, ttl_seconds: Optional[int] = None,
+                rotate: Optional[bool] = None) -> dict[str, Any]:
+        """Mint a CDP URL (a credential). Works while paused; connecting then wakes the browser."""
+        return cast("dict[str, Any]", self._c.request(
+            "POST", f"/v1/browsers/{_resource_id_segment(browser_id, 'browser id')}/cdp-url",
+            json=_compact({"ttl_seconds": ttl_seconds, "rotate": rotate})))
+
+
 class _Regions:
     def __init__(self, client: "Platinum"):
         self._c = client
@@ -1227,12 +1355,10 @@ def _settled(r: Any, s: dict[str, Any], sandbox_id: str) -> dict[str, Any]:
 class Sandbox:
     def __init__(self, client: Platinum, sandbox_id: str, *,
                  state: Optional[str] = None, name: Optional[str] = None,
-                 host_id: Optional[str] = None, warm: Optional[bool] = None,
+                 host_id: Optional[str] = None,
                  exposed: Optional[list[dict[str, Any]]] = None):
         self._c = client
         self.id = sandbox_id
-        # True if create() returned a warm-pool VM (claim, not fresh spawn).
-        self.warm = bool(warm)
         self.name = name
         self.host_id = host_id
         # Ports pre-exposed via the inline `expose:` field on create — list of
@@ -1268,14 +1394,16 @@ class Sandbox:
 
     def wait_state(self, target: str, timeout: float = 30.0, interval: float = 0.25) -> dict[str, Any]:
         """Block until the sandbox reaches ``target`` (e.g. 'stopped' after
-        .stop()/.pause()). Raises PlatinumError on a terminal failure state and
-        PlatinumTimeoutError on deadline. Each poll's request timeout is the
+        .stop()/.pause()). Raises PlatinumError on a terminal failure state (or, when
+        waiting for 'running', a sandbox settled as stopped or archived: call
+        start() first) and PlatinumTimeoutError on deadline. Each poll's request timeout is the
         time left, so a slow poll cannot stretch the wait past ``timeout``.
         Always polls at least once."""
-        return self._wait_until(target, time.time() + timeout, interval)
+        return self._wait_until(target, time.time() + timeout, interval, fail_fast_settled=True)
 
     def _wait_until(self, target: str, deadline: float, interval: float, *,
                     poll_past_deadline: bool = True,
+                    fail_fast_settled: bool = False,
                     last: Optional[dict[str, Any]] = None) -> dict[str, Any]:
         """The poll loop behind wait_state and the waited lifecycle calls.
         ``poll_past_deadline=False`` (lifecycle continuations: the server
@@ -1304,6 +1432,10 @@ class Sandbox:
                 return s
             if (st or "").startswith("failed") or st in ("lost", "deleted"):
                 raise PlatinumError(0, s, _terminal_message(self.id, s), "terminal_state")
+            # A stopped or archived sandbox never becomes running by itself,
+            # so polling on would only spin to the deadline.
+            if fail_fast_settled and target == "running" and st in ("stopped", "archived"):
+                raise PlatinumError(0, s, f"sandbox {self.id} is {st}, not starting: call start() before waiting for running", "not_running")
             if time.time() + interval >= deadline:
                 break
             time.sleep(interval)
@@ -1332,9 +1464,10 @@ class Sandbox:
 
     def snapshot(self, name: Optional[str] = None, scrub_env: Optional[List[str]] = None,
                  clear_tmp: Optional[bool] = None, clear_ssh_keys: Optional[bool] = None) -> dict[str, Any]:
-        """Take a DISK snapshot. ``name`` is accepted for compatibility but
-        currently ignored by the API. The scrub flags wipe secrets before the
-        disk image is taken (useful for snapshots that will be shared).
+        """Take a DISK snapshot. The scrub flags wipe secrets before the disk
+        image is taken (useful for snapshots that will be shared). ``name`` is
+        deprecated: the API ignores it, so it is no longer sent and passing it
+        emits a DeprecationWarning.
 
         Snapshots capture disk state only. RAM and running processes are NOT
         captured, so clone()/restore() cold-boot the snapshot disk and tmpfs
@@ -1348,8 +1481,10 @@ class Sandbox:
 
         A slow snapshot returns 202 with state='in_progress' — poll
         list_snapshots() for the row."""
+        if name is not None:
+            _warn_deprecated(_SNAPSHOT_NAME_DEPRECATED)
         return cast("dict[str, Any]", self._c.request("POST", f"/v1/sandboxes/{_resource_id_segment(self.id, 'sandbox id')}/snapshot",
-                               json=_compact({"name": name, "scrub_env": scrub_env,
+                               json=_compact({"scrub_env": scrub_env,
                                               "clear_tmp": clear_tmp,
                                               "clear_ssh_keys": clear_ssh_keys})))
 
@@ -1367,6 +1502,21 @@ class Sandbox:
         """Whether an inbound request to an exposed port may wake this sandbox
         while it is stopped. Off = only ``start()``/``resume()`` bring it back."""
         return self._c.sandboxes.update(self.id, auto_resume=enabled)
+
+    def set_env(self, env: Dict[str, Optional[str]]) -> dict[str, Any]:
+        """Merge environment variables into this sandbox. A ``None`` value
+        REMOVES that key; keys you do not mention are left untouched.
+
+        New commands and processes (exec, processes, run_code) see the change
+        at once, removals included. Processes already running, and anything
+        started from the guest's boot environment (services started at boot,
+        terminal shells), keep the old environment until the sandbox's next
+        cold boot. The new values also persist across cold boots.
+
+        Values are never echoed back: the response carries key names only
+        (``env_var_keys``)."""
+        return cast("dict[str, Any]", self._c.request(
+            "PATCH", f"/v1/sandboxes/{_resource_id_segment(self.id, 'sandbox id')}/env", json={"env": env}))
 
     def backup(self) -> dict[str, Any]:
         return cast("dict[str, Any]", self._c.request("POST", f"/v1/sandboxes/{_resource_id_segment(self.id, 'sandbox id')}/backup", json={}))
@@ -1566,6 +1716,14 @@ class Sandbox:
         utilisation (live values are None until the first heartbeat sample,
         ~30s after start)."""
         return cast("dict[str, Any]", self._c.request("GET", f"/v1/sandboxes/{_resource_id_segment(self.id, 'sandbox id')}/metrics"))
+
+    def events(self, limit: Optional[int] = None, before: Optional[str] = None) -> dict[str, Any]:
+        """GET /:id/events — what happened to this sandbox (failed starts,
+        retries, disk pressure, ...), newest first, as ``{"events": [...],
+        "next_cursor": ...}``. ``limit`` defaults to 50 (max 200); ``before`` is
+        the previous page's ``next_cursor``."""
+        return cast("dict[str, Any]", self._c.request("GET", f"/v1/sandboxes/{_resource_id_segment(self.id, 'sandbox id')}/events",
+                               query={"limit": limit, "before": before}))
 
     def usage(self, since_ms: Optional[int] = None) -> dict[str, Any]:
         """GET /:id/usage — cumulative billed usage (cpu-hours, ram-gb-hours,
@@ -2052,11 +2210,8 @@ def _to_process_event(event: str, data: str) -> Optional[ProcessEvent]:
     """Turn one SSE frame into a ProcessEvent, or None for a frame with nothing
     for the caller in it (a keepalive, a malformed payload).
 
-    ``error`` is deliberately NOT mapped here: the stream loops treat it as a
-    broken connection and reconnect from the last offset, which is the whole
-    point of an offset-addressed protocol — the control plane emits it when it
-    loses contact with the guest, and a guest that comes back mid-build should
-    not cost the caller the rest of the log."""
+    ``error`` is deliberately NOT mapped here: it is not an event for the
+    caller's loop but a failure, raised by _ProcStreamer.on_frame."""
     if event not in ("stdout", "stderr", "exit", "end"):
         return None
     try:
@@ -2085,8 +2240,8 @@ def _to_process_event(event: str, data: str) -> Optional[ProcessEvent]:
 
 def _sse_error_frame(event: str, data: str) -> Optional[str]:
     """The control plane's ``error`` frame, as a message — None for every other
-    frame. Split out from _to_process_event because the two stream loops need to
-    act on it (reconnect) rather than hand it to the caller."""
+    frame. Split out from _to_process_event because the stream loops raise it
+    rather than hand it to the caller."""
     if event != "error":
         return None
     try:
@@ -2150,7 +2305,8 @@ def _normalize_proc_cmd(cmd: Union[str, List[str]]) -> List[str]:
     return ["sh", "-c", cmd] if isinstance(cmd, str) else list(cmd)
 
 
-# Client-side reconnect budget for stream(). Five is enough to ride out a
+# Client-side reconnect budget for stream(), the same as the TS SDK's
+# (STREAM_RECONNECTS, with the same reset rule). Five is enough to ride out a
 # resume rebinding the guest's vsock listener or a proxy dropping an idle
 # connection, and small enough that a genuinely dead guest surfaces in seconds
 # instead of retrying forever. The budget RESETS whenever a connection produced
@@ -2213,13 +2369,16 @@ class _ProcStreamer:
         ``skip``   nothing for the caller (a keepalive, a malformed payload);
         ``yield``  hand this event over and keep reading;
         ``final``  hand this event over and RETURN — the process exited;
-        ``break``  this connection is finished (capped, or the control plane
-                   reported it lost contact); the loop resumes from the offsets.
+        ``break``  this connection is finished (capped); the loop resumes from
+                   the offsets.
+
+        A server ``error`` frame raises PlatinumError ``process_stream_error``,
+        as in the TS SDK: the control plane already retried its guest before
+        saying so, and the caller's tail is now incomplete.
         """
         err = _sse_error_frame(*frame)
         if err is not None:
-            self._error = err
-            return ("break", None)
+            raise PlatinumError(0, {"error": err}, f"process stream failed: {err}", "process_stream_error")
         ev = _to_process_event(*frame)
         if ev is None:
             return ("skip", None)

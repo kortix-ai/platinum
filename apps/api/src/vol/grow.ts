@@ -52,7 +52,7 @@ export function padMapSegment(raw: Uint8Array, n: number): Uint8Array {
 export type GrowIO = {
   /** The source commit's image.json. */
   image(): Promise<Uint8Array | null>;
-  /** A map segment of the org by sha. */
+  /** A map segment by sha, wherever a reader of the source finds it (org, trash, _platform). */
   segment(sha: string): Promise<Uint8Array | null>;
   putSegment(sha: string, body: Uint8Array): Promise<void>;
   putImage(body: Uint8Array): Promise<void>;

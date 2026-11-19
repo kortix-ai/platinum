@@ -56,14 +56,18 @@ test('a lost host with NO heartbeat at all is still probed', () => {
 });
 
 test('SAFETY: a dead host returns via /heartbeat, not via this probe', () => {
-  // This is the load-bearing assumption. api/hosts.ts POST /:id/heartbeat does
-  //   state: CASE WHEN state = 'lost' THEN 'ready' ELSE state END
-  // so a machine that comes back re-registers itself and lands in the probe
-  // query again on the next cycle. If that ever changes, skipping dead hosts
-  // strands them permanently — so assert the revival exists in the source.
-  const src = require('fs').readFileSync(`${import.meta.dir}/api/hosts.ts`, 'utf8');
-  const revives = /CASE WHEN state = 'lost' THEN 'ready'/.test(src);
-  expect(revives).toBe(true);
+  // This is the load-bearing assumption. api/hosts.ts POST /:id/heartbeat sets
+  //   state: stateOnHeartbeat()
+  // which takes 'lost' back to 'ready' (or to the operator state the demotion
+  // displaced; hostState.int.test.ts drives both), so a machine that comes back
+  // re-registers itself and lands in the probe query again on the next cycle.
+  // If that ever changes, skipping dead hosts strands them permanently — so
+  // assert the revival exists in the source.
+  const fs = require('fs');
+  const route = fs.readFileSync(`${import.meta.dir}/api/hosts.ts`, 'utf8');
+  const helper = fs.readFileSync(`${import.meta.dir}/hostState.ts`, 'utf8');
+  expect(/state: stateOnHeartbeat\(\)/.test(route)).toBe(true);
+  expect(/CASE WHEN \$\{state\} = 'lost' THEN[\s\S]*ELSE 'ready' END/.test(helper)).toBe(true);
 });
 
 test('the give-up window is far longer than the demotion threshold', () => {

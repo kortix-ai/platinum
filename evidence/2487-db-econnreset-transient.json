@@ -1,0 +1,150 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "db-econnreset-transient",
+  "pr": 2487,
+  "commit": "0f44927d765db577452ad1f76859d63dfb6ee88e",
+  "claim": "A DB socket reset (read ECONNRESET, write EPIPE) answers a retryable 503 and a pure read re-runs; prod answered 500 on 2 such requests in 24 h.",
+  "metrics": [
+    {
+      "name": "unhandled 500s from read ECONNRESET / write EPIPE in the CP",
+      "unit": "requests",
+      "before": 2,
+      "after": null,
+      "n": 2,
+      "where": "prod",
+      "window": "2026-11-01T16:00Z/2026-11-02T16:05Z",
+      "source": "journalctl -u platinum-control-plane@* --since 2026-11-01T16:00 | grep 'unhandled: Error: (read|write) (ECONNRESET|EPIPE)' (pt-cp): GET /v1/volumes/:id and POST .../vol/commits/:id/meta-flushed, both 15:59:24"
+    },
+    {
+      "name": "requests that waited on one silently dead DB connection, 15:59:24 event",
+      "unit": "requests",
+      "before": 5,
+      "after": null,
+      "n": 5,
+      "where": "prod",
+      "window": "2026-11-02T15:58:30Z/2026-11-02T15:59:24Z",
+      "source": "journalctl grep for [req] lines >20000ms completing at 15:59:24 (GET sandbox 54.5 s, 50.9 s, 25.5 s; volume GET 32.7 s; meta-flushed)"
+    }
+  ],
+  "tests": [
+    {
+      "id": "apps/api/src/apiOnError.socketreset.test.ts: read ECONNRESET and write EPIPE are a 503; a bug that quotes them is still a 500",
+      "kind": "unit",
+      "command": "cd apps/api && bun test src/apiOnError.socketreset.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "on the old apiOnError the reset route answered 500 instead of 503"
+    },
+    {
+      "id": "apps/api/src/db/readOnlyRetry.test.ts: a pure read on a socket reset by the peer is answered by the next connection; a write is not re-run",
+      "kind": "unit",
+      "command": "cd apps/api && bun test src/db/readOnlyRetry.test.ts (33/33)",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "failed on the old dbErrors: the pure read on a reset socket was not re-run"
+    },
+    {
+      "id": "apps/api/src/dbErrors.test.ts: a socket reset is transient and a dropped connection; a quoted phrase is not",
+      "kind": "unit",
+      "command": "cd apps/api && bun test src/dbErrors.test.ts (13/13)",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "isTransientDbConnectionError returned false for code ECONNRESET"
+    },
+    {
+      "id": "observability, auth.dbstumble, auth.dbwrapped, compat dispatch.onError, apiOnError.deadlock",
+      "kind": "unit",
+      "command": "cd apps/api && bun test each file (29, 7, 8, 3, 1 pass)",
+      "result": "pass",
+      "fails_without_change": false
+    }
+  ],
+  "eval": [
+    {
+      "kind": "ci",
+      "commit": "0775decbc391c7de8e823121af3d167cab3afdc7",
+      "result": "pass",
+      "detail": "api-unit, api-int, test-guards and 27 other checks passed on the PR head (30 pass; feature-evidence failed only for this missing file)",
+      "source": "https://github.com/kortix-ai/platinum/pull/2487/checks"
+    },
+    {
+      "kind": "preprod-gate",
+      "commit": "e5419d1af5aa0a97deca062bd60d18a395dcd15c",
+      "run_id": "e5419d1af5aa-20261102T165835Z",
+      "verdict": "PASS",
+      "reference": "6431fcb890f4-20261102T163141Z",
+      "giga": "026b7a0ce366",
+      "tests": {
+        "pass": 213,
+        "fail": 0,
+        "not_run": 0,
+        "skipped": 1,
+        "total": 214,
+        "tiers": {
+          "light": {
+            "checks": 142,
+            "pass": 142,
+            "fail": 0,
+            "skip": 0
+          },
+          "heavy": {
+            "checks": 68,
+            "pass": 67,
+            "fail": 0,
+            "skip": 1
+          },
+          "destructive": {
+            "checks": 4,
+            "pass": 4,
+            "fail": 0,
+            "skip": 0
+          }
+        }
+      },
+      "latency_p50_ms": {
+        "client.create": {
+          "candidate": 1173,
+          "reference": 1177,
+          "state": "steady"
+        },
+        "client.start": {
+          "candidate": 114,
+          "reference": 115,
+          "state": "steady"
+        },
+        "client.stop": {
+          "candidate": 384,
+          "reference": 368,
+          "state": "steady"
+        },
+        "host.create": {
+          "candidate": 1164,
+          "reference": 1166,
+          "state": "steady"
+        },
+        "host.start": {
+          "candidate": 99,
+          "reference": 100,
+          "state": "steady"
+        },
+        "boot.waitGuestReady": {
+          "candidate": 1110,
+          "reference": 1106,
+          "state": "steady"
+        }
+      },
+      "detail": "213/214 dynamic tests pass, 0 fail, 0 not run; 6/6 latency steps steady or better against 6431fcb890f4-20261102T163141Z",
+      "source": "research_notes/autoeng-loop/preprod/preprod-gate.sh e5419d1af5aa0a97deca062bd60d18a395dcd15c (bench CP: /var/lib/giga/preprod/e5419d1af5aa-20261102T165835Z/metrics.json)"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "prod 500s from socket resets after deploy",
+      "why": "not merged yet; after promotion grep 'unhandled: Error: read ECONNRESET' per day (expect 0) and count '[server] ... transient DB connection drop (ECONNRESET)'"
+    }
+  ],
+  "rollback": "git revert this PR's commit (no migration, no config): resets answer 500 again and reads are not re-run",
+  "links": [
+    "https://github.com/kortix-ai/platinum/pull/2487"
+  ]
+}

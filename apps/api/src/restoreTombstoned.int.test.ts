@@ -260,12 +260,13 @@ dbTest('a tombstone with NO backup at all stays 404', async () => {
   expect(await cmds(id)).toEqual([]);
 });
 
-dbTest('a backup that never finished uploading stays 404', async () => {
-  // backup_s3_key is written when the backup is ENQUEUED. Only 'completed'
-  // means the object landed — restoring a half-written key fails on the host.
+dbTest('a newer backup attempt still pending does not hide the completed one', async () => {
+  // backup_s3_key is written only when a backup completes. backup_state is the
+  // LATEST attempt's status: 'pending' here means the next backup was claimed,
+  // not that the object under the key is unfinished.
   const id = await seed('pending', { backup: 'pending' });
-  expect((await restore(id)).status).toBe(404);
-  expect((await row(id)).deleted_at).not.toBeNull();
+  expect((await restore(id)).status).toBe(200);
+  expect((await row(id)).deleted_at).toBeNull();
 });
 
 dbTest("a 'completed' backup with no key is not recoverable — GET and POST must agree", async () => {

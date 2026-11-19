@@ -28,3 +28,6 @@ func warmStopSnapMemorySyncUntil(sandboxID, snapDir string, budget time.Duration
 
 // stopSnapSyncWarmBudget mirrors the Linux knob so callers build everywhere.
 func stopSnapSyncWarmBudget() time.Duration { return 0 }
+
+// fetchedHotPlan mirrors the Linux helper; there is no hot-only warm off Linux.
+func fetchedHotPlan(snapDir string) bool { return false }

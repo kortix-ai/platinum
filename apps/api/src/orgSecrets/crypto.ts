@@ -85,7 +85,7 @@ export type SecretEnvelopeV2 = { v: 2; kid: string; n: string; c: string };
 
 // One constant per logical column. Adding a column means adding a member here,
 // never reusing an existing one — that is what closes cross-column paste.
-export type SecretPurpose = 'org_secret.value';
+type SecretPurpose = 'org_secret.value';
 
 export type SecretOnEcho = 'block' | 'redact';
 
@@ -104,8 +104,8 @@ export type SecretCtx = {
 
 export const SECRET_AAD_DOMAIN = 'pt.secret.v2';
 export const SECRET_ALG = 'AES-256-GCM';
-export const SECRET_NONCE_BYTES = 12;
-export const SECRET_TAG_BYTES = 16;
+const SECRET_NONCE_BYTES = 12;
+const SECRET_TAG_BYTES = 16;
 
 /**
  * Hard cap on a stored value. Bounds the response scrubber's carry window and
@@ -127,7 +127,7 @@ export const MAX_SECRET_BYTES = 4096;
 // is how a host api-key once resolved to super-admin in this codebase, and the
 // same shape of bug here would let a `k1` envelope open under the `K1` key.
 
-export type Keyring = { activeKid: string; keys: Map<string, Buffer> };
+type Keyring = { activeKid: string; keys: Map<string, Buffer> };
 
 const KID_RE = /^[A-Z0-9_]{1,32}$/;
 const KEY_ENV_PREFIX = 'PT_SECRETS_KEY_';
@@ -135,7 +135,7 @@ const KEY_ENV_PREFIX = 'PT_SECRETS_KEY_';
 // of this ring under any spelling.
 const RESERVED_KIDS = new Set(['LEGACY']);
 
-export class SecretKeyringError extends Error {
+class SecretKeyringError extends Error {
   constructor(message: string) { super(message); this.name = 'SecretKeyringError'; }
 }
 export class SecretCryptoError extends Error {
@@ -346,13 +346,13 @@ function canonList(items: readonly string[], normalize: (s: string) => string): 
 }
 
 /** Hostname normalization: lowercase + strip one trailing dot. Mirrors MatchDomain. */
-export function normalizeAllowHost(h: string): string {
+function normalizeAllowHost(h: string): string {
   const s = h.trim().toLowerCase();
   return s.endsWith('.') ? s.slice(0, -1) : s;
 }
 
 /** Header-name normalization: HTTP field names are case-insensitive. */
-export function normalizeHeaderName(h: string): string {
+function normalizeHeaderName(h: string): string {
   return h.trim().toLowerCase();
 }
 

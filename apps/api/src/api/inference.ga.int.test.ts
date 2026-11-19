@@ -15,7 +15,7 @@ let pg: ReturnType<typeof postgres> | null = null;
 let upstream: ReturnType<typeof Bun.serve> | null = null;
 let hits = 0;
 let snapshot: any[] = [];
-const orgs: Record<'paid' | 'broke' | 'internal' | 'off', string> = { paid: '', broke: '', internal: '', off: '' };
+const orgs: Record<'paid' | 'broke' | 'internal' | 'off' | 'free', string> = { paid: '', broke: '', internal: '', off: '', free: '' };
 // deepseek-v4.1-flash: round(600×0.3) + round(400×0.006) + round(200×1.2) µ$.
 const MICROS = 422;
 const usage = { prompt_tokens: 1000, completion_tokens: 200, prompt_tokens_details: { cached_tokens: 400 } };
@@ -39,6 +39,14 @@ beforeAll(async () => {
   snapshot = await pg`SELECT key, value, updated_by, updated_at::text AS updated_at FROM app_config WHERE key = ${K.ORG_OVERRIDES}`;
   orgs.paid = await makeOrg(pg); await makeCreditAccount(pg, orgs.paid, 1_000_000);
   orgs.broke = await makeOrg(pg); await makeCreditAccount(pg, orgs.broke, 0);
+  // Inference is for orgs that have paid real money (inferencePaid.ts). paid and
+  // broke both did once ($5 by card; the balance above is what is left); free
+  // holds only promotion credit, which buys compute and never tokens.
+  for (const o of [orgs.paid, orgs.broke]) {
+    await pg`INSERT INTO credit_ledger (id, org_id, amount_micros, balance_after_micros, type, idempotency_key, cash_delta_cents, created_at)
+             VALUES (${'cl_test_cash_' + o}, ${o}, 5000000, 0, 'purchase', ${'test-cash:' + o}, 500, now() - interval '1 day')`;
+  }
+  orgs.free = await makeOrg(pg); await makeCreditAccount(pg, orgs.free, 100_000_000);
   orgs.internal = await makeOrg(pg); await makeCreditAccount(pg, orgs.internal, 0);
   await pg`UPDATE bauth_organization SET metadata = ${pg.json({ internal: 'true' } as any)} WHERE id = ${orgs.internal}`;
   orgs.off = await makeOrg(pg); await makeCreditAccount(pg, orgs.off, 1_000_000);
@@ -99,6 +107,20 @@ dbTest('enforcement on: debited the exact µ$ once; zero balance gets 402 before
     expect(broke.status).toBe(402);
     expect(((await broke.json()) as any).code).toBe('insufficient_credits');
     expect(hits).toBe(hitsBefore);
+  } finally {
+    await setConfig(K.BILLING_ENFORCED, false, 'inference.ga');
+  }
+});
+
+dbTest('enforcement on: a free org with $100 of promotion credit is refused 402 payment_required before any upstream call', async () => {
+  await setConfig(K.BILLING_ENFORCED, true, 'inference.ga');
+  try {
+    const hitsBefore = hits;
+    const res = await chat(orgs.free);
+    expect(res.status).toBe(402);
+    expect(((await res.json()) as any).code).toBe('payment_required');
+    expect(hits).toBe(hitsBefore);
+    expect(await balance(orgs.free)).toBe(100_000_000);
   } finally {
     await setConfig(K.BILLING_ENFORCED, false, 'inference.ga');
   }

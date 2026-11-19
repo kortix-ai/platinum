@@ -1,0 +1,85 @@
+{
+ "schema": "platinum.feature-evidence/v1",
+ "feature": "chunk-filter-snapshot",
+ "pr": 2580,
+ "commit": "442e98e25db30f95db8b55e95dd0d8ba20eba8d4",
+ "claim": "A control-plane restart loads the chunk filters from a snapshot and reads only the pages the catalog grew by, instead of two full passes over the ~510k-page volume_chunks heap (64-109 s each on prod).",
+ "metrics": [
+  {
+   "name": "prod: full-heap chunk filter passes",
+   "unit": "passes",
+   "before": 11,
+   "after": null,
+   "n": 11,
+   "where": "prod",
+   "window": "2026-11-03T11:11Z/2026-11-03T15:31Z",
+   "source": "ssh pt-cp journalctl -u 'platinum-control-plane@*' --since -6h | grep '[vol] chunk filter pass': 11 passes from 6 CP pids, two per pid after 11:12 (1 org then 2 orgs, 10 min apart)"
+  },
+  {
+   "name": "prod: one full pass",
+   "unit": "pages",
+   "before": 514218,
+   "after": null,
+   "n": 11,
+   "where": "prod",
+   "window": "2026-11-03T11:11Z/2026-11-03T15:31Z",
+   "source": "same lines: 500,488-514,218 pages, 64,217-109,192 ms per pass"
+  },
+  {
+   "name": "prod: steady disk reads with no pass running",
+   "unit": "MiB/s",
+   "before": 28.6,
+   "after": null,
+   "n": 458,
+   "where": "prod",
+   "window": "2026-11-03T15:41Z/2026-11-03T15:49Z",
+   "source": "two read-only snapshots of pg_statio_user_tables 458 s apart ($CLAUDE_JOB_DIR/tmp/sql/snap.sql, iodelta.py): 1,678,799 blocks read; a pass adds ~514k blocks in 64-109 s on top"
+  }
+ ],
+ "tests": [
+  {
+   "id": "src/vol/chunkFilter.test.ts: ChunkFilters snapshots (6 tests)",
+   "kind": "unit",
+   "command": "cd apps/api && ~/.bun-142/bin/bun test src/vol/chunkFilter.test.ts src/vol/chunkFilterStore.test.ts",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "with chunkFilter.ts from gh/main 0bb9d1439: 0 pass, 6 fail (restart test: passes Expected 0, Received 1; save test: saves Expected 1, Received 0)"
+  },
+  {
+   "id": "src/vol/chunkFilterStore.test.ts: round trip, per-database file, damaged file, unaligned buffer (4 tests)",
+   "kind": "unit",
+   "command": "cd apps/api && ~/.bun-142/bin/bun test src/vol/chunkFilterStore.test.ts",
+   "result": "pass",
+   "fails_without_change": false,
+   "without_change": "the module is new: without the change the file does not exist"
+  },
+  {
+   "id": "src/vol/chunkFilter.test.ts: the 20 existing PrefixSet and ChunkFilters tests",
+   "kind": "unit",
+   "command": "cd apps/api && ~/.bun-142/bin/bun test src/vol/chunkFilter.test.ts",
+   "result": "pass",
+   "fails_without_change": false,
+   "without_change": "pass either way: without a store the filters behave as before"
+  }
+ ],
+ "eval": [
+  {
+   "kind": "ci",
+   "commit": "442e98e25db30f95db8b55e95dd0d8ba20eba8d4",
+   "result": "pass",
+   "detail": "local: 26/26 in the two filter files and 7/7 chunksPlacement on bun 1.4.2; tsc --noEmit reports nothing in src/vol/chunk*; chunks.int.test.ts left to CI api-int (the store is null there: no STATE_DIRECTORY)",
+   "source": "cd apps/api && ~/.bun-142/bin/bun test src/vol/chunkFilter.test.ts src/vol/chunkFilterStore.test.ts src/vol/chunksPlacement.test.ts; node_modules/.bin/tsc --noEmit -p . | grep src/vol/chunk"
+  }
+ ],
+ "not_measured": [
+  {
+   "what": "pre-prod gate",
+   "why": "the gate's lane has no format 2 volume traffic big enough to make a pass cost anything; the effect is per restart on prod's 4 GB catalog"
+  },
+  {
+   "what": "prod effect",
+   "why": "needs merge and promotion; the first deploy writes the first snapshot, the next one should log 'chunk filter: N orgs, M chunks from the snapshot' and no 'chunk filter pass' line until 6 h after the snapshot's pass"
+  }
+ ],
+ "rollback": "Revert the commit on main. The snapshot file is then ignored; delete /var/lib/platinum/chunk-filter.v1.*.bin by hand if wanted."
+}

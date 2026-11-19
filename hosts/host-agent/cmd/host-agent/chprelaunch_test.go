@@ -174,7 +174,7 @@ func TestResumePrelaunchesBeforeTheNetworkAndReleasesAtTheSpawn(t *testing.T) {
 		return i
 	}
 	pre, abort, net := at("pre := prelaunchCH(sandboxID, meta.Cpu, meta.RamMb, args, chLog)"), at("defer pre.abort()"), at("prepareTapNetwork(sandboxID,")
-	cfg, consume, warm, rel := at("rewriteSnapConfigForRestore("), at("consumeStopSnapMemoryImage(snapDir)"), at("<-syncWarmDone"), at("cmd, err = pre.release(args)")
+	cfg, consume, warm, rel := at("rewriteSnapConfigForRestore("), at("pendingConsume.publish()"), at("<-syncWarmDone"), at("cmd, err = pre.release(args)")
 	if !(pre < abort && abort < net && net < cfg && cfg < consume && consume < warm && warm < rel) {
 		t.Fatalf("order: prelaunch %d, abort %d, network %d, config %d, consume %d, warm %d, release %d", pre, abort, net, cfg, consume, warm, rel)
 	}

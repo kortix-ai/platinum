@@ -18,10 +18,15 @@
 // invitation made by either path is the same row and can be accepted through
 // either path.
 //
+// Both paths refuse an inviter whose own address is unverified (invites.ts
+// INVITE_EMAIL_UNVERIFIED), so the owner here verifies first, and a second,
+// unverified account is refused on each path.
+//
 // Run: `bun test src/auth.invitemember.int.test.ts`
 import { afterAll, beforeAll, describe, expect } from 'bun:test';
 import { Hono } from 'hono';
 import { DB_READY, dbTest, intPg } from './test/integration';
+import { lateServer } from './test/lateServer';
 import { cleanupOrg } from './test/factories';
 import type { AuthCtx } from './auth';
 
@@ -77,7 +82,7 @@ async function signUp(email: string, name: string): Promise<{ id: string; org: s
 function v1As(auth: Partial<AuthCtx>) {
   const app = new Hono();
   app.use('*', async (c: any, next: any) => {
-    c.set('auth', { orgId: '', apiKeyId: null, role: 'org', ...auth } as AuthCtx);
+    c.set('auth', { orgId: '', apiKeyId: null, sessionId: 'sess_test', role: 'org', ...auth } as AuthCtx);
     await next();
   });
   app.route('/v1/auth', authRoute);
@@ -96,9 +101,8 @@ const invitationRow = async (id: string) => {
 
 beforeAll(async () => {
   if (!DB_READY) return;
-  const reservation = Bun.serve({ port: 0, fetch: () => new Response('reserved') });
-  const port = reservation.port;
-  reservation.stop(true);
+  const late = lateServer();
+  const port = late.port;
   base = `http://127.0.0.1:${port}`;
   process.env.PT_AUTH_BASE_URL = base;
   process.env.PT_PUBLIC_API_URL = base;
@@ -108,12 +112,14 @@ beforeAll(async () => {
   const { auth } = await import('./auth/index');
   ({ authRoute } = await import('./api/auth'));
   ({ INVITE_TTL_MS } = await import('./invites'));
-  server = Bun.serve({ port, fetch: (req) => auth.handler(req) });
+  server = late.serve((req) => auth.handler(req));
 
   const owner = await signUp(ownerEmail, 'Invite Owner');
   ownerId = owner.id;
   ownerOrg = owner.org;
   ownerCookie = owner.cookie;
+  // The verification link, clicked: only a verified inviter may invite.
+  await pg`UPDATE bauth_user SET email_verified = true WHERE id = ${ownerId}`;
 });
 
 afterAll(async () => {
@@ -223,5 +229,24 @@ describe('an invitation from either path is accepted through either path', () =>
     const [m] = await pg`SELECT role FROM bauth_member WHERE organization_id = ${ownerOrg} AND user_id = ${invitee.id}`;
     expect(m?.role).toBe('member');
     expect((await invitationRow(invV1)).status).toBe('accepted');
+  });
+});
+
+describe('an inviter whose address is unverified is refused on both paths', () => {
+  dbTest('403 email_unverified, and no invitation row', async () => {
+    const fresh = await signUp(`invite-unverified-${P}@example.com`, 'Unverified Owner');
+    const target = `invitee-unverified-${P}@example.com`;
+    const viaBA = await request('/organization/invite-member', {
+      method: 'POST',
+      headers: { cookie: fresh.cookie },
+      body: JSON.stringify({ email: target, role: 'member', organizationId: fresh.org }),
+    });
+    expect(viaBA.status).toBe(403);
+    expect(((await viaBA.json()) as any).code).toBe('email_unverified');
+    const viaV1 = await v1Post({ orgId: fresh.org, userId: fresh.id, orgRole: 'owner' },
+      '/orgs/members/invite', { email: target, role: 'member' });
+    expect(viaV1.status).toBe(403);
+    expect(await viaV1.json()).toEqual({ error: 'verify your email address before inviting members', code: 'email_unverified' });
+    expect((await pg`SELECT 1 FROM bauth_invitation WHERE organization_id = ${fresh.org}`).length).toBe(0);
   });
 });

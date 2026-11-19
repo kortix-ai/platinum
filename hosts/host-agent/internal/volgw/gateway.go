@@ -31,11 +31,15 @@ type Config struct {
 	ScratchLimit   int64  // copied-up bytes per mutation; default 2 GiB
 	SubdirMaxBytes int64  // default 10 GiB
 	CP             CPClient
+	// Catalog is the control plane's chunk catalog for one volume's writes
+	// (a conversion's); nil: chunks are deduplicated within the write only.
+	Catalog func(volumeID string) volimg.ChunkCatalog
 	// IndexCheckEvery: one drive merge in this many checks its indexes
 	// against full walks of their images (indexcheck.go); 0 is 32, below 0
 	// never. IndexCheckMaxEntries skips heads with more entries (0: 200k).
-	// The check reports (log line, merge stats) and never fails a merge
-	// unless IndexCheckEnforce is set.
+	// The check is an audit run after the merge, outside the volume's lock,
+	// that only logs; IndexCheckEnforce runs it inside the merge instead
+	// and fails a merge whose index differs.
 	IndexCheckEvery      int
 	IndexCheckMaxEntries int64
 	IndexCheckEnforce    bool
@@ -62,6 +66,14 @@ type Gateway struct {
 	// subs serializes the builds of one derived sub_path image and bounds a
 	// volume's concurrent builds, apart from the volume lock (subimage.go).
 	subs subLocks
+	// subNoReadAhead turns a sub_path build's read-ahead off (tests compare
+	// the two).
+	subNoReadAhead bool
+	// subDeltaCheckEvery overrides subDeltaCheckEvery (tests: 1 checks
+	// every delta derivation).
+	subDeltaCheckEvery int
+	// audits runs the sampled index checks of published merges.
+	audits indexAudits
 }
 
 // New builds a gateway.
@@ -123,15 +135,32 @@ type Error struct {
 	Code   string
 	Msg    string
 	Extra  map[string]any
+	cause  error
 }
 
 func (e *Error) Error() string { return e.Code + ": " + e.Msg }
+
+// Unwrap is the error the answer was made from, if any.
+func (e *Error) Unwrap() error { return e.cause }
 
 func apiErr(status int, code, msg string, extra map[string]any) *Error {
 	return &Error{Status: status, Code: code, Msg: msg, Extra: extra}
 }
 
 func badRequest(msg string) *Error { return apiErr(400, "bad_request", msg, nil) }
+
+// ext4Refused is the answer to a files call on an image whose ext4 the host
+// cannot handle (volimg.FilesRefusal): final until the guest turns the
+// feature off, so never retryable; extra adds to it (a merge's job).
+func ext4Refused(err error, extra map[string]any) *Error {
+	x := map[string]any{"retryable": false}
+	for k, v := range extra {
+		x[k] = v
+	}
+	ae := apiErr(http.StatusConflict, "ext4_feature_unsupported", err.Error(), x)
+	ae.cause = err
+	return ae
+}
 
 func pathNotFound(p string) *Error {
 	return apiErr(404, "path_not_found", "path not found", map[string]any{"path": "/" + p})
@@ -225,12 +254,17 @@ type session struct {
 	// image (a sampled drive merge, indexcheck.go).
 	checkIndex bool
 	diverged   int // indexes the check found diverged (not inherited)
+	// verify, when set, checks the built index before the result's root
+	// objects are published (a sampled delta derivation, subimage.go).
+	verify func(idx *volimg.Index) error
 	// Paths an overwrite removed (a write, copy, move or upload), reported
 	// with the commit; the list is capped, the count is not.
 	overwritten      []volimg.Report
 	overwrittenCount int
 	started          time.Time
 	steps            stepTimer
+	// planned and applied count a merge's plan actions, for its [perf] line.
+	planned, applied int
 }
 
 // stepTimer times the steps of one gateway operation for its [perf] line.
@@ -274,6 +308,9 @@ func (g *Gateway) openOn(ctx context.Context, org, vol string, base volimg.Commi
 	s.steps.mark("")
 	s.img = volimg.NewLayered(ctx, g.cfg.Store, org, img, g.cfg.ScratchLimit)
 	fs, err := volimg.StartVolfs(ctx, volimg.VolfsOptions{Helper: g.cfg.Helper, RW: true}, s.img)
+	if errors.Is(err, volimg.ErrUnsupportedExt4) {
+		return nil, ext4Refused(err, nil)
+	}
 	if err != nil {
 		return nil, fmt.Errorf("volgw: pt-volfs: %w", err)
 	}
@@ -422,6 +459,9 @@ func (s *session) finish(dir string, fsck bool) (CommitOut, error) {
 			}
 		}
 		ops = append(ops, volimg.EntryOp{Entry: e})
+		if len(ops)%1024 == 0 {
+			volimg.Progressed(s.ctx) // a merge's lease (lease.go) sees the re-read move
+		}
 	}
 	s.steps.mark("entries")
 	if err := s.fs.Flush(); err != nil {
@@ -475,6 +515,26 @@ func (s *session) finish(dir string, fsck bool) (CommitOut, error) {
 	}
 	ups = append(ups, iups...)
 	ups = append(ups, volimg.Upload{File: dir + "/index.bin", Raw: idx.Raw})
+	if s.verify != nil {
+		// Everything but the two root objects first, then the check, then
+		// the roots: a result the check refuses is never at dir, where a
+		// later request would find it cached.
+		var roots, rest []volimg.Upload
+		for _, u := range ups {
+			if u.File == dir+"/image.json" || u.File == dir+"/index.bin" {
+				roots = append(roots, u)
+			} else {
+				rest = append(rest, u)
+			}
+		}
+		if _, err := volimg.UploadAll(s.ctx, s.g.cfg.Store, s.org, rest, s.g.cfg.Parallelism); err != nil {
+			return out, fmt.Errorf("volgw: upload: %w", err)
+		}
+		if err := s.verify(idx); err != nil {
+			return out, err
+		}
+		ups = roots
+	}
 	res, err := volimg.UploadAll(s.ctx, s.g.cfg.Store, s.org, ups, s.g.cfg.Parallelism)
 	if err != nil {
 		return out, fmt.Errorf("volgw: upload: %w", err)

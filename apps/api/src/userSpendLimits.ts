@@ -22,6 +22,7 @@ import { volumeUserPeriodSpend, volumeUserPeriodSql } from './volumeMeteringUsag
 import { usagePeriod, usageMicros } from './usageSource';
 import type { Executor } from './billingFinalize';
 import { monthStartMs } from './spendLimits';
+import { CLAIM_CHECK_UNJOINED } from './settlementClaimCheck';
 import { GATE_MAX_AGE_MS, staleGatePolicy, warnStaleGate, verdictWithoutRead, type GateVerdict } from './spendGatePolicy';
 import { cachedLocal, localIsGuardOnly } from './spendLocalCache';
 import { sendEmail, appBaseUrl } from './email/client';
@@ -56,8 +57,6 @@ export function userSpendGateDiagnostics(now = Date.now()) {
 
 const gateCounters = { staleAge: 0, stalePeriod: 0 };
 
-/** Test seam: a member's gate entry as it is. */
-export function __userGateEntry(orgId: string, userId: string): GateEntry | undefined { return userOverLimitCache.get(ck(orgId, userId)); }
 
 /** Test seam. Nothing in production may clear the gate. */
 export function __resetUserSpendGate(): void {
@@ -66,7 +65,7 @@ export function __resetUserSpendGate(): void {
   gateCounters.stalePeriod = 0;
 }
 
-export interface UserLimit {
+interface UserLimit {
   usageLimitMicros: number | null;
   periodSpendMicros: number;
   periodStart: string;
@@ -154,7 +153,7 @@ export async function userPeriodSpendMicros(
  * month-long local aggregate off the request path where it is only a guard
  * (spendLocalCache.ts, and spendLimits.orgPeriodSpendFast for the reasoning).
  */
-export async function userPeriodSpendFast(
+async function userPeriodSpendFast(
   orgId: string, userId: string, periodStartMs: number, opts: { budgetMs?: number; ex?: Executor } = {},
 ): Promise<number> {
   const ex = opts.ex ?? db;
@@ -194,7 +193,7 @@ function pendingUserAccrualSql(orgId: string, periodStartMs: number, userId?: st
      WHERE o.shipped_at IS NULL AND o.target = 'user' AND o.org_id = ${orgId} AND o.user_id IS NOT NULL
        ${userId === undefined ? sql`` : sql`AND o.user_id = ${userId}`}
        AND o.period_start = ${new Date(periodStartMs).toISOString()}::timestamptz
-       AND NOT EXISTS (SELECT 1 FROM billing_settlement_claims c WHERE c.key = o.key)
+       AND ${CLAIM_CHECK_UNJOINED}
      GROUP BY o.user_id`;
 }
 
@@ -297,11 +296,11 @@ export async function refreshUserOverLimit(
  * attributed spend; the caller supplies the member list (and its names/roles), so
  * a capped user who has since left the org still appears here and can be spotted.
  */
-export interface BulkUserLimit {
+interface BulkUserLimit {
   usageLimitMicros: number | null;
   periodSpendMicros: number;
 }
-export interface UserLimitsBulk {
+interface UserLimitsBulk {
   periodStart: string;
   byUser: Map<string, BulkUserLimit>;
 }

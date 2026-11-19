@@ -125,16 +125,13 @@ func shortRecoveryWaits(t *testing.T, wait time.Duration) {
 // in time is the guest's disk all the same: recovery must neither delete it
 // nor hand the mount a new one (Cloud Hypervisor keeps the old one open, so
 // the guest's I/O would fail for good). The mount is reported lost (its row
-// stays, for the sandbox's next start to remount at head), its VM is failed,
-// and it is marked so no later recovery revives it.
+// stays, for the sandbox's next start to remount at head) and marked so no
+// later recovery revives it. Its VM is left running.
 func TestRecoveryNeverReplacesTheDeviceItsVMHolds(t *testing.T) {
 	m0, _, _ := newFastMount(t, 4*BlockSize, false)
 	d := m0.d
 	cp := &reportCP{fastCP: newFastCP()}
 	d.cfg.CP = cp
-	var failed []string
-	var fmu sync.Mutex
-	d.cfg.DeviceLost = func(sbx string) { fmu.Lock(); failed = append(failed, sbx); fmu.Unlock() }
 	d.bootID = "boot"
 	dir := openMountOnDisk(t, d, "vm_held", 3, 9)
 
@@ -158,11 +155,6 @@ func TestRecoveryNeverReplacesTheDeviceItsVMHolds(t *testing.T) {
 	if got := cp.reports(t, 1); len(got) != 1 || got[0] != "vm_held g3 lost" {
 		t.Fatalf("reports = %v, want the mount reported lost", got)
 	}
-	fmu.Lock()
-	if len(failed) != 1 || failed[0] != "sbx" {
-		t.Fatalf("VMs failed = %v, want the mount's sandbox", failed)
-	}
-	fmu.Unlock()
 	if _, err := os.Stat(filepath.Join(dir, unrecoveredMarker)); err != nil {
 		t.Fatalf("the mount is not marked unrecovered: %v", err)
 	}
@@ -174,6 +166,192 @@ func TestRecoveryNeverReplacesTheDeviceItsVMHolds(t *testing.T) {
 	}
 	if _, ok := d.GetGen("vm_held", 3); ok {
 		t.Fatal("a mount without its device was registered")
+	}
+	// Still LIVE under its previous server: stopping it now would loop in
+	// the kernel, so nothing is sent to it.
+	if n := f.deleted.Load(); n != 0 {
+		t.Fatalf("a device still LIVE under its previous server was stopped %d times", n)
+	}
+}
+
+// A device not recovered in time is failed, not its VM: once the kernel has
+// quiesced it (its previous server is dead), it is stopped, so the guest's
+// queued and later I/O fails with EIO and the sandbox keeps running. The stop
+// is never sent while the device is LIVE, and sent once: the kernel removes
+// the device when the VM lets go of it, and the mount's directory goes.
+func TestUnrecoveredDeviceIsStoppedNotItsVM(t *testing.T) {
+	m0, _, _ := newFastMount(t, 4*BlockSize, false)
+	d := m0.d
+	cp := &reportCP{fastCP: newFastCP()}
+	d.cfg.CP = cp
+	var rootLost atomic.Int32
+	d.cfg.RootLost = func(string) { rootLost.Add(1) }
+	d.bootID = "boot"
+	dir := openMountOnDisk(t, d, "vm_stuck", 4, 9)
+
+	// Recovery fails: START_USER_RECOVERY stays EBUSY while an fd on the old
+	// char device survives.
+	f := &fakeUblk{recoverErr: fmt.Errorf("START_USER_RECOVERY: device or resource busy: %w", ublk.ErrNotQuiesced)}
+	useFakeUblk(t, f)
+	shortRecoveryWaits(t, 50*time.Millisecond)
+	const (
+		live = iota
+		quiesced
+		dead
+		gone
+	)
+	var state atomic.Int32 // the device as the kernel reports it
+	var liveDeletes atomic.Int32
+	ublkGetInfo = func(int) (ublk.DevInfo, error) {
+		switch state.Load() {
+		case live:
+			return ublk.DevInfo{State: ublk.StateLive, SrvPid: 4242, Flags: ublk.FUserRecovery}, nil
+		case quiesced:
+			return ublk.DevInfo{State: ublk.StateQuiesced, SrvPid: 4242, Flags: ublk.FUserRecovery}, nil
+		case dead:
+			return ublk.DevInfo{State: ublk.StateDead, Flags: ublk.FUserRecovery}, nil
+		}
+		return ublk.DevInfo{}, ublk.ErrNoDevice
+	}
+	ublkDeleteWithin = func(int, time.Duration) error {
+		f.deleted.Add(1)
+		if state.Load() == live {
+			liveDeletes.Add(1)
+		}
+		// STOP_DEV went through; DEL_DEV waits for the VM to close the disk.
+		state.Store(dead)
+		return ublk.ErrDeleteTimeout
+	}
+	stopRetiring(t, d)
+
+	if m, err := d.recoverOne(dir); m != nil || !errors.Is(err, errDeviceNotRecovered) {
+		t.Fatalf("recoverOne = %v, %v; want errDeviceNotRecovered", m, err)
+	}
+	if got := cp.reports(t, 1); len(got) != 1 || got[0] != "vm_stuck g4 lost" {
+		t.Fatalf("reports = %v, want the mount reported lost while its device is still held", got)
+	}
+	time.Sleep(50 * time.Millisecond)
+	if n := f.deleted.Load(); n != 0 {
+		t.Fatalf("stopped %d times while its previous server holds it", n)
+	}
+
+	// The previous server dies; the kernel quiesces the device.
+	state.Store(quiesced)
+	waitFor(t, "the quiesced device to be stopped", func() bool { return f.deleted.Load() == 1 })
+	waitFor(t, "the unrecovered mount to be retired", func() bool { _, err := os.Stat(dir); return os.IsNotExist(err) })
+	time.Sleep(50 * time.Millisecond)
+	if n, l := f.deleted.Load(), liveDeletes.Load(); n != 1 || l != 0 {
+		t.Fatalf("stops = %d (%d while LIVE); want one, once quiesced", n, l)
+	}
+	if f.created.Load() != 0 {
+		t.Fatal("a new device was created for the held one")
+	}
+	if n := rootLost.Load(); n != 0 {
+		t.Fatalf("the VM of a sandbox that lost a non-root volume was failed %d times", n)
+	}
+}
+
+// A root disk's device that does not come back fails its VM (RootLost): with
+// "/" failing its I/O the sandbox would run on as a shell, while failed it
+// reads as a crash its next start recovers from.
+func TestUnrecoveredRootDiskFailsItsVM(t *testing.T) {
+	m0, _, _ := newFastMount(t, 4*BlockSize, false)
+	d := m0.d
+	d.cfg.CP = &reportCP{fastCP: newFastCP()}
+	var lost []string
+	var mu sync.Mutex
+	d.cfg.RootLost = func(sbx string) { mu.Lock(); lost = append(lost, sbx); mu.Unlock() }
+	d.bootID = "boot"
+	dir := openMountOnDisk(t, d, "vm_rootdisk", 1, 9)
+	b, _ := os.ReadFile(filepath.Join(dir, "state.json"))
+	var st mountState
+	_ = json.Unmarshal(b, &st)
+	st.MountPath = "/"
+	b, _ = json.Marshal(&st)
+	if err := os.WriteFile(filepath.Join(dir, "state.json"), b, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	useFakeUblk(t, &fakeUblk{recoverErr: ublk.ErrNotQuiesced})
+	shortRecoveryWaits(t, 30*time.Millisecond)
+	stopRetiring(t, d)
+	if _, err := d.recoverOne(dir); !errors.Is(err, errDeviceNotRecovered) {
+		t.Fatalf("err = %v, want errDeviceNotRecovered", err)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(lost) != 1 || lost[0] != "sbx" {
+		t.Fatalf("root lost for %v; want the mount's sandbox", lost)
+	}
+}
+
+// failingCP fails every mount report until up.
+type failingCP struct {
+	*reportCP
+	up atomic.Bool
+}
+
+func (c *failingCP) ReportMount(ctx context.Context, id string, r MountReport) error {
+	if !c.up.Load() {
+		return errors.New("dial tcp: connection refused")
+	}
+	return c.reportCP.ReportMount(ctx, id, r)
+}
+
+// A device failed while the lost report could not get through: the mount's
+// directory stays for the next daemon to report it, and must no longer name
+// the device. The kernel hands a deleted device's id to the next one it
+// creates (another mount's), and a later daemon failed that one.
+func TestUnrecoveredMountForgetsTheDeviceItFailed(t *testing.T) {
+	m0, _, _ := newFastMount(t, 4*BlockSize, false)
+	d := m0.d
+	cp := &failingCP{reportCP: &reportCP{fastCP: newFastCP()}}
+	d.cfg.CP = cp
+	d.bootID = "boot"
+	dir := openMountOnDisk(t, d, "vm_lost", 5, 9)
+	f := &fakeUblk{recoverErr: fmt.Errorf("START_USER_RECOVERY: busy: %w", ublk.ErrNotQuiesced)}
+	useFakeUblk(t, f)
+	shortRecoveryWaits(t, 30*time.Millisecond)
+	var reused atomic.Bool // id 9 now belongs to another mount's device
+	var deletedOther atomic.Int32
+	ublkGetInfo = func(int) (ublk.DevInfo, error) {
+		return ublk.DevInfo{State: ublk.StateQuiesced, SrvPid: 4242, Flags: ublk.FUserRecovery}, nil
+	}
+	ublkDeleteWithin = func(int, time.Duration) error {
+		if reused.Load() {
+			deletedOther.Add(1)
+		}
+		f.deleted.Add(1)
+		return nil
+	}
+
+	// Daemon 1 fails the device, but stops before its report gets through.
+	if m, err := d.recoverOne(dir); m != nil || !errors.Is(err, errDeviceNotRecovered) {
+		t.Fatalf("recoverOne = %v, %v", m, err)
+	}
+	waitFor(t, "the device to be failed", func() bool { return f.deleted.Load() == 1 })
+	waitFor(t, "the failed device to be forgotten", func() bool {
+		b, err := os.ReadFile(filepath.Join(dir, "state.json"))
+		var st mountState
+		return err == nil && json.Unmarshal(b, &st) == nil && st.DevID == -1
+	})
+	d.cancel()
+	d.retiring.Wait()
+
+	// The kernel reuses id 9; daemon 2 reports the mount and retires it,
+	// leaving the device alone.
+	reused.Store(true)
+	cp.up.Store(true)
+	d.ctx, d.cancel = context.WithCancel(context.Background())
+	stopRetiring(t, d)
+	if _, err := d.Recover(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, "the unrecovered mount to be retired", func() bool { _, err := os.Stat(dir); return os.IsNotExist(err) })
+	if n := deletedOther.Load(); n != 0 {
+		t.Fatalf("daemon 2 failed device id 9, now another mount's, %d times", n)
+	}
+	if got := cp.reports(t, 1); len(got) != 1 || got[0] != "vm_lost g5 lost" {
+		t.Fatalf("reports = %v; want the mount reported lost once the CP answers", got)
 	}
 }
 

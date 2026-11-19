@@ -6,6 +6,7 @@ import { dbTest, intPg, DB_READY } from './test/integration';
 import { makeOrg, makeTemplate, cleanupOrg } from './test/factories';
 import { sandboxesRoute } from './api/sandboxes';
 import { K, setConfig, loadConfig } from './config';
+import { egressMeter } from './db/egressMeter';
 
 // A CELL'S ENV IS REFUSED WHERE ITS celld WOULD REFUSE IT — and only there.
 //
@@ -16,7 +17,7 @@ import { K, setConfig, loadConfig } from './config';
 // integration on the day the control plane deploys. The template's own pin
 // (`V=vX.Y.Z` in its build spec) decides.
 let pg: ReturnType<typeof postgres> | null = null;
-let oldOrg = '', newOrg = '', oldTpl = '', newTpl = '';
+let oldOrg = '', newOrg = '', oldTpl = '', newTpl = '', bigOrg = '', bigTpl = '';
 let wasEnabled: unknown = false;
 const appFor = (org: () => string) => {
   const app = new Hono();
@@ -25,7 +26,8 @@ const appFor = (org: () => string) => {
   app.route('/', sandboxesRoute);
   return app;
 };
-const oldApp = appFor(() => oldOrg), newApp = appFor(() => newOrg);
+const oldApp = appFor(() => oldOrg), newApp = appFor(() => newOrg), bigApp = appFor(() => bigOrg);
+const SPEC_PAD = 200_000;
 const spec = (v: string) => ({ steps: [{ op: 'run', cmd: `set -eu; V=v${v}; SHA=x; curl -fsSL …; celld --version | grep -qx "celld ${v}"` }] });
 const create = (app: Hono, envVars: Record<string, string>) => app.request('/', {
   method: 'POST', headers: { 'content-type': 'application/json' },
@@ -39,6 +41,8 @@ beforeAll(async () => {
   oldTpl = await makeTemplate(pg); newTpl = await makeTemplate(pg);
   await pg`UPDATE templates SET name = 'pt-celld', org_id = ${oldOrg}, build_spec = ${pg.json(spec('0.3.0'))} WHERE id = ${oldTpl}`;
   await pg`UPDATE templates SET name = 'pt-celld', org_id = ${newOrg}, build_spec = ${pg.json(spec('0.6.2'))} WHERE id = ${newTpl}`;
+  bigOrg = await makeOrg(pg); bigTpl = await makeTemplate(pg);
+  await pg`UPDATE templates SET name = 'pt-celld', org_id = ${bigOrg}, build_spec = ${pg.json({ ...spec('0.6.2'), pad: 'x'.repeat(SPEC_PAD) })} WHERE id = ${bigTpl}`;
   await loadConfig();
   const [row] = await pg`SELECT value FROM app_config WHERE key = ${K.CELL_RUNTIME}`;
   wasEnabled = row?.value ?? false;
@@ -47,6 +51,10 @@ beforeAll(async () => {
 afterAll(async () => {
   if (!pg) return;
   await setConfig(K.CELL_RUNTIME, wasEnabled, 'cellEnvRefusal.int.test');
+  await pg`DELETE FROM host_commands WHERE sandbox_id IN (SELECT id FROM sandboxes WHERE org_id IN (${bigOrg}))`;
+  await pg`DELETE FROM sandboxes WHERE org_id = ${bigOrg}`;
+  await pg`DELETE FROM templates WHERE id = ${bigTpl}`;
+  await cleanupOrg(pg, bigOrg);
   await pg`DELETE FROM host_commands WHERE sandbox_id IN (SELECT id FROM sandboxes WHERE org_id IN (${oldOrg}, ${newOrg}))`;
   await pg`DELETE FROM sandboxes WHERE org_id IN (${oldOrg}, ${newOrg})`;
   await pg`DELETE FROM templates WHERE id IN (${oldTpl}, ${newTpl})`;
@@ -78,4 +86,26 @@ dbTest('a 0.6.2 template with no removed name is not refused by this rule', asyn
   const res = await create(newApp, { PLAIN: 'ok' });
   const body = await res.json().catch(() => ({})) as any;
   expect(body.code).not.toBe('runtime_env_removed');
+});
+
+// A VULCAN runner template carries a 119 KB build spec, and every create that
+// missed the 5 s template cache read all of it: 75 ms at p50 against 17-29 ms for
+// a template with no spec (prod 2026-11-06). The order below matters: the plain
+// create runs first, so this org's lookup is a real cache miss and goes to the
+// database, and the refusal after it proves the spec is still read when needed.
+dbTest('a create names no removed env: the template read does not carry the build spec, and a removed name still reads it', async () => {
+  egressMeter.roll(1_000); // start a clean window
+  const res = await create(bigApp, { PLAIN: 'ok' });
+  const window = egressMeter.roll(1_000);
+  const body = await res.json().catch(() => ({})) as any;
+  for (const earlier of ['worker_required', 'runtime_not_enabled', 'runtime_manages_storage', 'runtime_template_mismatch', 'runtime_env_removed']) {
+    expect(body.code, JSON.stringify(body)).not.toBe(earlier);
+  }
+  const tplReads = window.top.filter((s) => s.text.includes('"templates"'));
+  expect(tplReads.length, 'the lookup missed the cache and reached the database').toBeGreaterThan(0);
+  for (const s of tplReads) expect(s.bytes, s.text).toBeLessThan(SPEC_PAD / 2);
+
+  const refused = await create(bigApp, { CELLD_VAR_X: '1' });
+  expect(refused.status).toBe(400);
+  expect((await refused.json() as any).code).toBe('runtime_env_removed');
 });

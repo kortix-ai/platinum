@@ -87,11 +87,22 @@ test('the create handler marks its phases in order and logs before it waits', ()
 // around it (before the enqueue, after the wake) are what the line is for.
 test('the start handler marks its phases in order around its wait', () => {
   const src = readFileSync(join(import.meta.dir, 'api/sandboxes.ts'), 'utf8');
-  const start = src.indexOf("  .post('/:id/start', async (c) => {");
+  const start = src.indexOf("  .post('/:id/start', startClaimGuard(async (c) => {");
   const end = src.indexOf("  .post('/:id/resize', async (c) => {", start);
   expect(start).toBeGreaterThan(-1);
   expect(end).toBeGreaterThan(start);
-  const handler = src.slice(start, end);
+  const route = src.slice(start, end);
+  const helperAt = route.indexOf('const finishStart = async (hostId: string) => {');
+  const helperEnd = route.indexOf('const terminal = is(db, PgDatabase)', helperAt);
+  expect(helperAt).toBeGreaterThan(-1);
+  expect(helperEnd).toBeGreaterThan(helperAt);
+  // The successful handoff tail is now a helper shared with atomic booking.
+  // Read it at its call site, not its declaration, to pin execution order.
+  const helper = route.slice(helperAt, helperEnd);
+  const handler = route.slice(0, helperAt) + route.slice(helperEnd) + helper;
+  expect(route).toContain('if (queued) return finishStart(sbx.hostId)');
+  expect(route).toContain('wakeHost(sbx.hostId!);\n      return finishStart(sbx.hostId!);');
+  expect(route).toContain('return finishStart(fresh!.hostId!);');
   const at = (needle: string) => {
     const i = handler.indexOf(needle);
     expect(i).toBeGreaterThan(-1);
@@ -128,7 +139,7 @@ test('prepareMounts charges its steps in order, on the create clock', () => {
   const src = readFileSync(join(import.meta.dir, 'api/sandboxes.ts'), 'utf8');
   expect(src).toContain('charge: (phase, ms) => timing.charge(phase, ms)');
   const mounts = readFileSync(join(import.meta.dir, 'vol/mounts.ts'), 'utf8');
-  const prep = mounts.slice(mounts.indexOf('export async function prepareMounts('));
+  const prep = mounts.slice(mounts.indexOf('export async function prepareMountSet('));
   expect(prep.slice(0, prep.indexOf('\n}\n'))).toContain('opts.charge(name, ms)');
   const start = mounts.indexOf('async function prepareOne(');
   expect(start).toBeGreaterThan(-1);

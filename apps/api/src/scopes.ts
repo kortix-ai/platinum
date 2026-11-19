@@ -16,7 +16,7 @@
 // scope-gated; account-level routes (auth, billing, org, admin, audit) require
 // full access ('*'). Enforcement lives in server.ts via scopeAllows()/requiredScope().
 
-export type ScopeAction = 'read' | 'write' | 'use';
+type ScopeAction = 'read' | 'write' | 'use';
 
 // Which scope-action TOKENS satisfy a required action. This is the whole
 // implication lattice and the only place it exists.
@@ -52,6 +52,7 @@ export const SCOPE_RESOURCES = [
   { key: 'volumes',   label: 'Volumes',   blurb: 'Persistent disks to mount.',   actions: ['read', 'write'],        presetable: true },
   { key: 'apps',      label: 'Apps',      blurb: 'Long-running deployments.',    actions: ['read', 'write'],        presetable: true },
   { key: 'inference', label: 'Inference', blurb: 'Run model inference.',          actions: ['read', 'write'],        presetable: true },
+  { key: 'browsers',  label: 'Browsers',  blurb: 'Headless browsers over CDP.',   actions: ['read', 'write'],        presetable: true },
   // Organization secrets. `use` = bind a secret to a sandbox, i.e. authorize the
   // egress proxy to write the plaintext onto that sandbox's outbound requests.
   // It is deliberately NOT reachable from `secrets:write`, and deliberately not
@@ -60,7 +61,7 @@ export const SCOPE_RESOURCES = [
   { key: 'secrets',   label: 'Secrets',   blurb: 'Org credentials the proxy injects.', actions: ['read', 'write', 'use'], presetable: false },
 ] as const;
 
-export type ResourceKey = (typeof SCOPE_RESOURCES)[number]['key'];
+type ResourceKey = (typeof SCOPE_RESOURCES)[number]['key'];
 const RESOURCE_KEYS = new Set<string>(SCOPE_RESOURCES.map((r) => r.key));
 const RESOURCE_ACTIONS = new Map<string, readonly string[]>(
   SCOPE_RESOURCES.map((r) => [r.key, r.actions as readonly string[]]),
@@ -187,7 +188,7 @@ export function pathToResource(path: string): ResourceKey | null {
 // `%` (validateGuestMountPath), so a second decoding layer is refused.
 const MOUNT_BY_PATH = /^\/v1\/sandboxes\/[A-Za-z0-9_-]+\/volumes\/(%2[Ff][A-Za-z0-9._~!*'()%-]*)(?:\/(?:commit|pull))?$/;
 
-export function encodedMountPathOk(path: string): boolean {
+function encodedMountPathOk(path: string): boolean {
   const m = MOUNT_BY_PATH.exec(path);
   if (!m) return false;
   let decoded: string;
@@ -231,6 +232,18 @@ export function requiredScope(method: string, path: string): { resource: Resourc
   return { resource, action };
 }
 
+// GET /v1/regions lists the regions this organization may place things in. It
+// is no resource group, so pathToResource gave null and it required '*', while
+// a `sandboxes:*` key could create in every region it lists (docs run on prod,
+// 2026-11-17). Any key that can place something in a region may read the list:
+// read on a resource whose create takes `region`. A key confined to one
+// sandbox passes through `sandboxes`, and its creates take `region` too.
+export const REGION_PLACED_RESOURCES: readonly ResourceKey[] = ['sandboxes', 'templates', 'apps', 'browsers'];
+
+export function regionListAllowed(scopes: string[], starExcept: readonly string[] = []): boolean {
+  return REGION_PLACED_RESOURCES.some((r) => scopeAllows(scopes, r, 'read', starExcept));
+}
+
 // Decide whether an authenticated credential may open an interactive terminal
 // (PTY) WebSocket. Mirrors the /v1/* scope gate: unscoped credentials (cookie
 // sessions, ADMIN_TOKEN, host/system keys — auth.scopes undefined/null) and
@@ -246,6 +259,36 @@ export function terminalScopeAllowed(auth: { role?: string | null; scopes?: stri
   if (auth.role === 'admin') return true;
   if (!Array.isArray(auth.scopes)) return true;              // unscoped = full access
   return scopeAllows(auth.scopes, 'sandboxes', 'write');     // handles '*' and write⊇read
+}
+
+// REACHING A WORKER NEEDS WHAT /v1/workers NEEDS: FULL ACCESS ('*').
+//
+// /v1/workers is account-level, so a scoped key cannot mint a Worker's storage
+// credential. But a CELL of Worker W holds the gateway identity for W's whole
+// folder (its code, every Durable Object's state, fleet/peer-auth.json), and a
+// cell came from POST /v1/sandboxes — graded `sandboxes:write`. So did the
+// runner every cell of the org boots (`pt-celld`, an org row first where no
+// global runner exists): a `templates:write` key could plant one that the
+// org's next cell create, recreate or host-loss recreate boots with W's
+// identity (2026-11-15 abuse audit). Creating a cell, recreating one, and creating or editing a runner
+// template are Worker access, whichever route they come through, and ask the
+// same thing /v1/workers asks. Unscoped credentials (cookie sessions,
+// ADMIN_TOKEN) and admins pass, as at the /v1/* gate; host keys never do.
+// Every cell on prod and Dev to 2026-11-15 was created with a '*' key.
+export function workerAccessAllowed(auth: { role?: string | null; scopes?: string[] | null }): boolean {
+  if (auth.role === 'host' || auth.role === 'cache') return false;
+  if (auth.role === 'admin') return true;
+  if (!Array.isArray(auth.scopes)) return true;            // unscoped = full access
+  return scopeAllows(auth.scopes, null, 'write');          // account-level: '*' only
+}
+
+/** The 403 the /v1/* gate gives an account-level route, for Worker access through another route. */
+export function workerScopeRefusal(auth: { scopes?: string[] | null }, what: string) {
+  return {
+    error: `${what} reaches a Worker's storage, which needs a full-access key ('*') — this key's scopes are [${(auth.scopes ?? []).join(', ')}]`,
+    code: 'insufficient_scope',
+    required: '*',
+  };
 }
 
 // Does this scope set permit <resource>:<action>? '*' allows all; the rest of

@@ -3,8 +3,11 @@ package vold
 import (
 	"bytes"
 	"context"
+	"errors"
+	"strings"
 	"sync"
 	"testing"
+	"time"
 )
 
 // Inside the data-disk reserve the block cache stops storing, but a read must
@@ -50,5 +53,47 @@ func TestL1RefusedAdmitStillServesReads(t *testing.T) {
 	}
 	if err := l.Insert("org", "bb22", block); err != nil {
 		t.Fatalf("a refused commit insert must not be an error: %v", err)
+	}
+}
+
+// Waiting counts a read only while it waits on its fetch: it is back to zero
+// after a fetch that failed and after one that panicked.
+func TestL1WaitingCountsAReadOnlyWhileItWaits(t *testing.T) {
+	l1, err := NewL1(t.TempDir(), 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := make([]byte, 16)
+	release := make(chan struct{})
+	done := make(chan error, 1)
+	go func() {
+		_, err := l1.ReadAt(context.Background(), "org", strings.Repeat("a1", 32), p, 0, func(context.Context) ([]byte, error) {
+			<-release
+			return make([]byte, BlockSize), nil
+		})
+		done <- err
+	}()
+	for deadline := time.Now().Add(5 * time.Second); l1.Waiting.Load() != 1; time.Sleep(time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatalf("a read waiting on its fetch: Waiting %d, want 1", l1.Waiting.Load())
+		}
+	}
+	close(release)
+	if err := <-done; err != nil || l1.Waiting.Load() != 0 {
+		t.Fatalf("after the fetch: %v, Waiting %d", err, l1.Waiting.Load())
+	}
+	if _, err := l1.ReadAt(context.Background(), "org", strings.Repeat("b2", 32), p, 0, func(context.Context) ([]byte, error) {
+		return nil, errors.New("boom")
+	}); err == nil || l1.Waiting.Load() != 0 {
+		t.Fatalf("after a failed fetch: %v, Waiting %d", err, l1.Waiting.Load())
+	}
+	func() {
+		defer func() { _ = recover() }()
+		_, _ = l1.ReadAt(context.Background(), "org", strings.Repeat("c3", 32), p, 0, func(context.Context) ([]byte, error) {
+			panic("fault")
+		})
+	}()
+	if n := l1.Waiting.Load(); n != 0 {
+		t.Fatalf("after a fetch that panicked: Waiting %d, want 0", n)
 	}
 }

@@ -150,6 +150,7 @@ want='apps/api/**
 packages/**
 infra/deploy-bundle.sh
 infra/cp-swap.sh
+infra/cp-tree.sh
 infra/caddy/**
 infra/env.sh
 infra/scripts/select-cp-targets.py
@@ -167,6 +168,8 @@ infra/systemd/platinum-control-plane@.service
 # protocol, and a host roll waiting on it is harmless.
 # apply-hand-migrations.sh (2026-10-28): the deploy's hand-migration runner;
 # schema, not host protocol, and a host roll waiting on it is harmless.
+# cp-tree.sh (2026-11-06): the deploy's snapshot/restore of the control-plane
+# tree around cp-swap; not host protocol, and a host roll waiting on it is harmless.
 [ "$got" = "$want" ] || {
   echo 'deploy-cp.yml trigger paths changed — confirm the host gate should treat the new path as protocol-relevant, then update this list' >&2
   diff <(printf '%s\n' "$want") <(printf '%s\n' "$got") >&2 || true
@@ -177,7 +180,7 @@ infra/systemd/platinum-control-plane@.service
 # plane too, or a host roll could carry it while the control plane stays stale.
 while IFS= read -r hp; do
   case "$hp" in
-    apps/api/*) printf '%s\n' "$got" | grep -q '^apps/api/\*\*$' || {
+    apps/api/*) grep -q '^apps/api/\*\*$' <<<"$got" || {
       echo "deploy-hosts.yml rolls on $hp but deploy-cp.yml would not redeploy" >&2; exit 1; } ;;
   esac
 done < <(real_cp_paths /dev/null; awk '

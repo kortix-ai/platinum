@@ -212,6 +212,122 @@ _userns_slot() {
   echo "ERROR: all $_PT_USERNS_SLOTS build user-namespace slots are in use" >&2
   exit 1
 }
+# --- rootfs paths, resolved the way the guest will see them ----------------
+# Everything below that writes into the extracted rootfs runs as HOST root, outside
+# any chroot. The rootfs is tenant-controlled: an image (or the package install
+# that runs tenant code inside it) can make `/sbin -> /etc/cron.hourly` or
+# `/etc/hosts -> /root/.ssh/authorized_keys`, and a plain `cat > "$WORK/rfs/sbin/x"`
+# then writes onto the host. So every write goes through rfs_w / rfs_d, which
+# resolve the path component by component with chroot semantics: an absolute
+# symlink target restarts at the rootfs root, `..` never climbs above it, 40 links
+# at most. The result is always a real path under $WORK/rfs whose directories are
+# real directories. Relative merged-usr links (`lib -> usr/lib`) resolve exactly as
+# before, so normal images build the same rootfs.
+_rfs_resolve() { # <path in rootfs> <follow the last component: 0|1>
+  local root="$WORK/rfs" follow="$2" cur c link n=0
+  local -a todo lt
+  IFS=/ read -r -a todo <<< "$1"
+  cur="$root"
+  while [ "${#todo[@]}" -gt 0 ]; do
+    c="${todo[0]}"; todo=("${todo[@]:1}")
+    case "$c" in
+      ''|.) continue ;;
+      ..) [ "$cur" = "$root" ] || cur="${cur%/*}"; continue ;;
+    esac
+    if [ -L "$cur/$c" ] && { [ "${#todo[@]}" -gt 0 ] || [ "$follow" = 1 ]; }; then
+      n=$((n + 1))
+      [ "$n" -le 40 ] || { echo "ERROR: rootfs path $1: too many levels of symbolic links" >&2; return 1; }
+      link=$(readlink -- "$cur/$c") || return 1
+      case "$link" in /*) cur="$root" ;; esac
+      lt=()
+      IFS=/ read -r -a lt <<< "$link"
+      todo=("${lt[@]}" "${todo[@]}")
+      continue
+    fi
+    cur="$cur/$c"
+  done
+  printf '%s\n' "$cur"
+}
+# rfs_w <path>: the host path to (over)write <path> in the rootfs as a regular
+# file, its directory created. A symlink at <path> itself is followed IN-ROOT,
+# the way the guest will see it: `etc/resolv.conf -> ../run/…` keeps writing
+# where it did before, and `etc/hosts -> /root/.ssh/authorized_keys` lands on
+# the rootfs's own /root, never the host's. A result that is still a link
+# (the 40-link cap) is refused.
+rfs_w() {
+  local p
+  p=$(_rfs_resolve "$1" 1) || return 1
+  mkdir -p -- "${p%/*}" || return 1
+  if [ -L "$p" ]; then echo "ERROR: rootfs path $1 does not resolve to a file" >&2; return 1; fi
+  # A device node, FIFO or socket the image left at this path: host root's `>`
+  # would write INTO the device (a rootful pull keeps an image's block/char
+  # nodes, so /etc/resolv.conf could be the host's own disk) or block forever
+  # opening the FIFO (rootless pulls keep those). Replace it with the regular
+  # file the caller is about to write, as `install` already does.
+  if [ -b "$p" ] || [ -c "$p" ] || [ -p "$p" ] || [ -S "$p" ]; then rm -f -- "$p" || return 1; fi
+  printf '%s\n' "$p"
+}
+# rfs_d <path>: the host path of directory <path> in the rootfs (symlinks inside
+# the rootfs followed), created.
+rfs_d() {
+  local p
+  p=$(_rfs_resolve "$1" 1) || return 1
+  mkdir -p -- "$p" || return 1
+  printf '%s\n' "$p"
+}
+# The mount points every chroot run uses: real directories, never links. An image
+# whose /proc, /sys or /dev is a symlink would otherwise have the host-root mkdir,
+# mount and mknod (and the fallback's cleanup `rm -f /dev/null …`) land wherever
+# it points.
+_rfs_kfs_dirs() {
+  local rfs="$1" d
+  for d in proc sys dev; do
+    if [ -L "$rfs/$d" ] || { [ -e "$rfs/$d" ] && [ ! -d "$rfs/$d" ]; }; then rm -f -- "$rfs/$d"; fi
+  done
+  mkdir -p "$rfs/proc" "$rfs/sys" "$rfs/dev"
+}
+# Anything the package install left running in the rootfs (a postinst daemon, or
+# a tenant's background loop racing the host-side writes below): killed once the
+# last chroot run is over. Best effort; the namespaced userns path already kills
+# its whole PID namespace.
+#
+# One find per pass reads every /proc/<pid>/root link itself (a readlink fork per
+# host process was seconds on a busy host). A process that exits between the
+# read and the kill is not an error: under `set -e` a failed kill at the end of
+# an && list used to abort the whole build.
+_kill_rfs_procs() {
+  local r pids i
+  r=$(readlink -f -- "$WORK/rfs") || return 0
+  for i in 1 2 3; do
+    pids=$(find /proc -mindepth 2 -maxdepth 2 -name root -lname "$r" -printf '%h\n' 2>/dev/null | sed 's|^/proc/||') || true
+    [ -n "$pids" ] || return 0
+    # shellcheck disable=SC2086 # one pid per word
+    kill -9 $pids 2>/dev/null || true
+    sleep 0.2
+  done
+  return 0
+}
+# _rfs_modtree_unlink <module dir of the guest kernel version>: drop the links an
+# image planted where the module copy writes, so `cp -a`, the .ko.zst
+# decompression and the modules.* indexes write real files in real directories
+# (as host root, a planted `kernel/net -> /etc` would land on the host). Only
+# kernel/ and the top-level modules.* indexes are touched: no distro ships a link
+# there. The image's own modules (updates/, extra/, a DKMS or NVIDIA build) and
+# its build/ and source/ header links stay, exactly as before.
+_rfs_modtree_unlink() {
+  local base="$1"
+  [ -n "$base" ] && [ -d "$base" ] && [ ! -L "$base" ] || return 0
+  find "$base/kernel" -type l -delete 2>/dev/null || true
+  find "$base" -mindepth 1 -maxdepth 1 -name 'modules.*' -type l -delete 2>/dev/null || true
+  return 0
+}
+# The environment a chroot run gets: nothing of the build host's (the agent's
+# credentials must never reach an image's /bin/sh or package manager). The
+# host binary that enters the chroot (chroot, unshare) is looked up first, in
+# the build's own PATH, then run under `env -i` with only these.
+_PT_CHROOT_ENV="PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin HOME=/root TERM=dumb LANG=${LANG:-C.UTF-8}"
+export _PT_CHROOT_ENV
+
 # Lay the synthetic /dev into rootfs dir $1 WITHOUT mounting anything: just the
 # char nodes (mknod needs only CAP_MKNOD, which root has even where no mount can
 # be made) + the std* symlinks. Used by the no-namespace fallback; the namespaced
@@ -233,7 +349,7 @@ _mk_dev_nodes() {
 }
 mount_chroot_kfs() {
   local rfs="$1"
-  mkdir -p "$rfs/proc" "$rfs/sys" "$rfs/dev"
+  _rfs_kfs_dirs "$rfs"
   if [ "${USERNS:-0}" = 1 ]; then _userns_slot; fi
   # Namespace mode: _chroot_sh mounts /proc + /sys and lays the synthetic /dev
   # per run, inside its own namespace.
@@ -260,10 +376,14 @@ umount_chroot_kfs() {
   # the rootfs tree). Guarded on _kfs_devrfs so the namespaced path is a no-op.
   if [ -n "$_kfs_devrfs" ]; then
     d="$_kfs_devrfs/dev"
-    set -- $_PT_DEV_NODES
-    while [ $# -ge 5 ]; do rm -f "$d/$1" 2>/dev/null || true; shift 5; done
-    rm -f "$d/fd" "$d/stdin" "$d/stdout" "$d/stderr" 2>/dev/null || true
-    rmdir "$d/pts" "$d/shm" 2>/dev/null || true
+    # Never through a link: tenant code inside the chroot can swap /dev for
+    # `dev -> /dev`, and this cleanup runs as host root.
+    if [ ! -L "$d" ]; then
+      set -- $_PT_DEV_NODES
+      while [ $# -ge 5 ]; do rm -f "$d/$1" 2>/dev/null || true; shift 5; done
+      rm -f "$d/fd" "$d/stdin" "$d/stdout" "$d/stderr" 2>/dev/null || true
+      rmdir "$d/pts" "$d/shm" 2>/dev/null || true
+    fi
     _kfs_devrfs=""
   fi
 }
@@ -271,6 +391,8 @@ umount_chroot_kfs() {
 # /proc, /sys and a synthetic /dev mounted for that run. Every chroot of the
 # build goes through here.
 _chroot_sh() {
+  # A previous run's tenant code may have swapped a mount point for a link.
+  _rfs_kfs_dirs "$WORK/rfs"
   if [ -n "$_PT_USERNS" ]; then
     # --userns (see _userns_slot). The same synthetic /dev as the branch below,
     # laid by host root before the user namespace exists (mknod is not allowed
@@ -297,7 +419,7 @@ _chroot_sh() {
       ln -sf /proc/self/fd/1 "$rfs/dev/stdout" 2>/dev/null
       ln -sf /proc/self/fd/2 "$rfs/dev/stderr" 2>/dev/null
       cd "$rfs" || exit 125
-      exec unshare --user --map-users="$map" --map-groups="$map" --setuid 0 --setgid 0 \
+      exec env -i $_PT_CHROOT_ENV "$(command -v unshare)" --user --map-users="$map" --map-groups="$map" --setuid 0 --setgid 0 \
         --pid --fork --kill-child --root=. --mount-proc=/proc -- /bin/sh -c "$cmd"' pt-chroot "$WORK/rfs" "$1" "$_PT_USERNS" 9>&-
   elif [ "$_kfs_ns" = 1 ]; then
     # /proc + /sys, then a synthetic /dev on a PRIVATE TMPFS (never a bind of the
@@ -322,9 +444,10 @@ _chroot_sh() {
       ln -sf /proc/self/fd/0 "$rfs/dev/stdin"  2>/dev/null
       ln -sf /proc/self/fd/1 "$rfs/dev/stdout" 2>/dev/null
       ln -sf /proc/self/fd/2 "$rfs/dev/stderr" 2>/dev/null
-      exec chroot "$rfs" /bin/sh -c "$cmd"' pt-chroot "$WORK/rfs" "$1"
+      exec env -i $_PT_CHROOT_ENV "$(command -v chroot)" "$rfs" /bin/sh -c "$cmd"' pt-chroot "$WORK/rfs" "$1"
   else
-    chroot "$WORK/rfs" /bin/sh -c "$1"
+    # shellcheck disable=SC2086 # word-split on purpose: K=V pairs for env
+    env -i $_PT_CHROOT_ENV "$(command -v chroot)" "$WORK/rfs" /bin/sh -c "$1"
   fi
 }
 # <<< chroot-kfs
@@ -422,17 +545,17 @@ log "  → $FAMILY"
 # below needs DNS to reach archive.ubuntu.com; without resolv.conf the install
 # silently fails and we end up with no `ip` / no `kmod` in the rootfs (that's
 # how the kortix/computer build kept landing without iproute2).
-cat > "$WORK/rfs/etc/resolv.conf" << 'EOF'
+cat > "$(rfs_w /etc/resolv.conf)" << 'EOF'
 nameserver 1.1.1.1
 nameserver 8.8.8.8
 EOF
-echo "aec-sandbox" > "$WORK/rfs/etc/hostname"
+echo "aec-sandbox" > "$(rfs_w /etc/hostname)"
 # /etc/hosts: many slim base images ship this empty. Without `localhost` →
 # 127.0.0.1, every in-VM service that calls `fetch("http://localhost:...")`
 # (Bun, Node, Python requests with happy-eyeballs disabled) falls into the
 # IPv6 ::1 path first and stalls on connect — that's exactly what kept
 # kortix-master stuck at runtimeReady=false even after OpenCode was up.
-cat > "$WORK/rfs/etc/hosts" << 'EOF'
+cat > "$(rfs_w /etc/hosts)" << 'EOF'
 127.0.0.1   localhost
 ::1         localhost ip6-localhost ip6-loopback
 ff02::1     ip6-allnodes
@@ -490,6 +613,9 @@ case "$FAMILY" in
     ;;
 esac
 umount_chroot_kfs
+# The last tenant code of the build has run: nothing of it may keep running
+# while host root writes into the rootfs below.
+_kill_rfs_procs
 
 # Hard gate: Step 3 contractually leaves `ip`, `insmod` and `mount` in the
 # rootfs. The kortix/computer incident shipped templates without iproute2 for
@@ -535,8 +661,11 @@ fi
 # debian:12-slim template). mkdir -p follows an existing symlink-to-dir, so
 # parents land where the image intends them.
 sinstall() { # <mode> <src> <dst>
-  mkdir -p "$(dirname "$3")"
-  install -m "$1" "$2" "$3"
+  local dst="$3"
+  # Into the rootfs: resolved in-root (rfs_w), never through an image's link.
+  case "$dst" in "$WORK/rfs"/*) dst=$(rfs_w "${dst#"$WORK/rfs"}") || return 1 ;; esac
+  mkdir -p "$(dirname "$dst")"
+  install -m "$1" "$2" "$dst"
 }
 
 # Belt-and-braces: copy host's `ip` as /sbin/pt-ip so pt-init has a
@@ -550,7 +679,8 @@ fi
 # And a 60-line Python fallback that uses raw ioctl(SIOCSIFADDR/...) to
 # configure lo + eth0 when neither `ip` nor `pt-ip` runs (libc / libbpf
 # version mismatch). Python ships in nearly every modern image.
-cat > "$WORK/rfs/sbin/pt-netconf" << 'NETEOF'
+_pt_netconf=$(rfs_w /sbin/pt-netconf)
+cat > "$_pt_netconf" << 'NETEOF'
 #!/usr/bin/env python3
 """Fallback network bring-up: configure lo + eth0 via raw ioctl + netlink.
 Used by pt-init when neither /sbin/ip nor /sbin/pt-ip is runnable.
@@ -667,7 +797,7 @@ if __name__ == "__main__":
         setaddr(iface, ip, prefix)
         setflags(iface, IFF_UP | IFF_RUNNING)
 NETEOF
-chmod +x "$WORK/rfs/sbin/pt-netconf"
+chmod +x "$_pt_netconf"
 
 # Embed kernel modules (vsock + virtio chain) for the GUEST kernel so
 # invm-agent can load them at boot.
@@ -714,7 +844,15 @@ fi
 GUEST_MODROOT="${GUEST_MODROOT%/}"
 log "Embedding kernel modules for GUEST kernel $GUEST_KVER (from $GUEST_MODROOT; build host runs $(uname -r))"
 HOST_MOD_DIR="$GUEST_MODROOT/kernel"
-GUEST_MOD_DIR="$WORK/rfs/lib/modules/$GUEST_KVER/kernel"
+# In-root: an image's `lib -> /lib` (absolute) must not point the module copy,
+# the .ko.zst decompression and its `rm -f` at the HOST's module tree. The tree
+# the image ships for this guest kernel version is KEPT (a DKMS or NVIDIA module
+# for the guest kernel lives there, and modprobe.go loads it); only the links in
+# the places written below are dropped, so every write lands in real directories.
+[ -n "$GUEST_KVER" ] || { echo "ERROR: no guest kernel version" >&2; exit 1; }
+_pt_guest_modbase=$(rfs_d "/lib/modules/$GUEST_KVER")
+_rfs_modtree_unlink "$_pt_guest_modbase"
+GUEST_MOD_DIR=$(rfs_d "/lib/modules/$GUEST_KVER/kernel")
 # Hard guard: without a vsock module for the guest kernel the template is DOA
 # (agent never binds). Fail the build loudly instead of shipping a brick.
 if ! find "$HOST_MOD_DIR" -name 'vsock.ko*' 2>/dev/null | grep -q .; then
@@ -771,12 +909,13 @@ if [ "$KERNEL_MODULES" = "container" ]; then
   log "Embedding complete guest kernel module tree for nested containers"
   cp -a "$HOST_MOD_DIR/." "$GUEST_MOD_DIR/"
   find "$GUEST_MODROOT" -maxdepth 1 -type f -name 'modules.*' -exec \
-    cp -a '{}' "$WORK/rfs/lib/modules/$GUEST_KVER/" ';'
+    cp -a '{}' "$_pt_guest_modbase/" ';'
 fi
 
 # Inject our PID-1 init (works for any distro — replaces image's CMD/ENTRYPOINT)
 log "Installing /sbin/pt-init + /usr/local/bin/invm-agent"
-cat > "$WORK/rfs/sbin/pt-init" << 'EOF'
+_pt_init=$(rfs_w /sbin/pt-init)
+cat > "$_pt_init" << 'EOF'
 #!/bin/sh
 # pt-init bootstraps the VM: kernel mounts, vsock modules, network, cgroups
 # v2, env vars — then forks invm-agent in the background and execs the image's
@@ -787,6 +926,12 @@ mount -t proc proc /proc 2>/dev/null
 mount -t sysfs sysfs /sys 2>/dev/null
 mount -t devtmpfs devtmpfs /dev 2>/dev/null
 mkdir -p /tmp /run /var/log
+# Read the agent image beside the mandatory guest preparation, not after it.
+# Best-effort only: a read failure must not prevent the normal exec attempt.
+# The worker never runs the agent, so /tmp and all boot env are still ready
+# before anything can reach the sandbox. Joined before the agent starts.
+cat /usr/local/bin/invm-agent >/dev/null 2>&1 &
+PT_AGENT_READ_PID=$!
 # >>> pt-tmp — keep byte-identical in build-guest-rootfs.sh and
 # template-from-docker.sh (infra/test/guest-tmp-on-disk.test.sh enforces it).
 #
@@ -837,13 +982,19 @@ pt_tmp_on_disk() {
   mkdir -p "${pt_tmp_img%/*}" && rm -f "$pt_tmp_img" \
     && truncate -s "$(( pt_tmp_cap * 1024 ))" "$pt_tmp_img" \
     && mkfs.ext4 -q -F -m 0 -O ^has_journal -E lazy_itable_init=1,nodiscard "$pt_tmp_img" \
-    && mount -t ext4 -o loop,discard,relatime,nosuid,nodev "$pt_tmp_img" /tmp \
+    && mount -t ext4 -o loop,relatime,nosuid,nodev "$pt_tmp_img" /tmp \
     && chmod 1777 /tmp && return 0
   rm -f "$pt_tmp_img"
   return 1
 }
 pt_tmp_used() { df -Pk "$1" 2>/dev/null | awk 'NR==2 && $2 > 0 {print int($3 * 100 / $2)}'; }
 pt_tmp_sweep() {
+  # /tmp is mounted without discard: online discard on the loop device becomes
+  # fallocate(PUNCH_HOLE) on its image in /, issued without freeze protection,
+  # so it wrote into / while vold held it frozen for a commit (prod 2026-11-04,
+  # ext4_journal_check_start warning). The space of deleted files goes back to
+  # / here instead, once an hour.
+  command -v fstrim >/dev/null 2>&1 && fstrim "$1" >/dev/null 2>&1
   find --version 2>/dev/null | grep -q 'GNU findutils' || return 0
   command -v flock >/dev/null 2>&1 || return 0
   find "$1" -xdev -mindepth 1 -atime +10 -mtime +10 -ctime +10 \
@@ -863,8 +1014,20 @@ pt_tmp_sweep() {
 # mkfs 81 ms, loop mount 21 ms on a 10 GiB root, more on a larger one), so it
 # runs while the rest of boot does and is waited for just before invm-agent
 # starts -- the moment the sandbox can be reached at all (wait "$PT_TMP_PID").
-( pt_tmp_on_disk >/dev/null 2>&1 \
-  || mount -t tmpfs -o size=50%,mode=1777,nosuid,nodev tmpfs /tmp 2>/dev/null ) &
+#
+# What the image itself shipped in /tmp is hidden by that mount, so
+# template-from-docker.sh moves it to /var/lib/pt-image-tmp at build time and it
+# is copied into the fresh /tmp here, as Docker would show it. Only onto a fresh
+# mount, never into the rootfs's own /tmp directory.
+pt_tmp_seed=${PT_TMP_SEED:-/var/lib/pt-image-tmp}
+pt_tmp_seed() {
+  [ -d "$pt_tmp_seed" ] || return 0
+  awk '$2 == "/tmp" {f = 1} END {exit !f}' "${PT_TMP_MOUNTS:-/proc/mounts}" 2>/dev/null || return 0
+  cp -a "$pt_tmp_seed/." /tmp/ 2>/dev/null
+  chmod 1777 /tmp
+}
+( { pt_tmp_on_disk >/dev/null 2>&1 \
+  || mount -t tmpfs -o size=50%,mode=1777,nosuid,nodev tmpfs /tmp 2>/dev/null; }; pt_tmp_seed ) &
 PT_TMP_PID=$!
 ( while sleep 3600; do pt_tmp_sweep /tmp; done ) >/dev/null 2>&1 &
 # <<< pt-tmp
@@ -993,10 +1156,12 @@ ln -sf /dev/pts/ptmx /dev/ptmx 2>/dev/null
 # Either way the result is appended to /etc/environment so PAM-style
 # loaders see it, and exported into pt-init's own env below so the
 # entrypoint inherits it on exec.
+_pt_env_seeded=
 if [ -f /etc/pt-env ]; then
   # Already KEY=VALUE per line — copy as-is.
   : > /etc/environment
   cat /etc/pt-env > /etc/environment
+  _pt_env_seeded=1
 else
   for tok in $CMDLINE; do
     case "$tok" in
@@ -1008,6 +1173,7 @@ else
           IFS='&'
           for pair in $decoded; do echo "$pair" >> /etc/environment; done
           unset IFS
+          _pt_env_seeded=1
         fi
         ;;
     esac
@@ -1032,11 +1198,29 @@ fi
 # (isolated on prod 2026-07-08: KORTIX_COMPILED_AGENT_CONFIG alone reproduced it).
 #
 # Instead parse KEY=VALUE line-by-line with NO shell evaluation: split on the
-# FIRST '=' and export the value verbatim. read -r keeps backslashes literal; the
-# value is only ever assigned, never expanded, so no metacharacter can execute.
+# FIRST '=' and export the value verbatim. The value is only ever assigned,
+# never expanded or globbed, so no metacharacter can execute.
+#
+# The file is read ONCE and split into lines by the shell. A `while read` loop
+# costs dash one read(2) per byte (read must not consume past the newline), and
+# Kortix's 6 vCPU sandboxes carry ~196 KB of env: on prod 2026-11-10 their
+# guests answered 600 ms after boot against 386 ms for the same org's small-env
+# boxes, about +0.75 ms per KB, all of it before invm-agent could start.
+# IFS is a newline only, so spaces and tabs stay in a value; set -f, so no
+# value is globbed; blank lines vanish in the split, as they were skipped
+# before. IFS (which may be unset here) and noglob are put back as found.
+# infra/test/pt-init-env-export.test.sh holds it to the old loop's output.
 _pt_export_env_file() {   # $1 = KEY=VALUE file; export each, no shell eval
   [ -f "$1" ] || return 0
-  while IFS= read -r _line || [ -n "$_line" ]; do
+  if [ -n "${IFS+x}" ]; then _pt_ifs=$IFS; _pt_ifs_set=1; else _pt_ifs_set=; fi
+  case $- in *f*) _pt_noglob=1 ;; *) _pt_noglob= ;; esac
+  set -f
+  IFS='
+'
+  set -- $(cat "$1" 2>/dev/null)
+  if [ -n "$_pt_ifs_set" ]; then IFS=$_pt_ifs; else unset IFS; fi
+  [ -n "$_pt_noglob" ] || set +f
+  for _line in "$@"; do
     case "$_line" in
       ''|'#'*) continue ;;   # skip blanks / comments
       *=*)
@@ -1057,7 +1241,7 @@ _pt_export_env_file() {   # $1 = KEY=VALUE file; export each, no shell eval
         export "$_k=$_v"
         ;;
     esac
-  done < "$1"
+  done
 }
 # Docker env precedence: the image's own Config.Env (baked to /etc/pt-image-env
 # at build time) is the BASE, then the create-time /etc/pt-env vars (landed in
@@ -1065,7 +1249,14 @@ _pt_export_env_file() {   # $1 = KEY=VALUE file; export each, no shell eval
 # the same key wins. This is why the entrypoint sees the image's declared PATH
 # (e.g. /home/kortix/.local/share/pnpm/bin) unless a create-time -e PATH was set.
 _pt_export_env_file /etc/pt-image-env
-_pt_export_env_file /etc/environment
+# /etc/environment holds create-time env only when one of the two sources above
+# wrote it this boot. Otherwise it is the image's own file, in pam_env syntax,
+# which Docker never applies to a container's env. Exported raw, Ubuntu's
+#     PATH="/usr/local/sbin:/usr/local/bin:...:/snap/bin"
+# put literal quotes into PATH (its first and last entries stopped resolving)
+# and replaced the image's own ENV PATH (an image's /opt/venv/bin vanished).
+# Seen 2026-11-16 by the Harbor integration build on Terminal-Bench images.
+[ -z "$_pt_env_seeded" ] || _pt_export_env_file /etc/environment
 
 # >>> pt-home
 # HOME: the kernel starts init with HOME=/, and an image rarely declares it;
@@ -1073,7 +1264,11 @@ _pt_export_env_file /etc/environment
 # user the agent and the entrypoint start as, unless the image or the
 # create-time env set HOME. Without it `~`, `git config --global` and
 # `pip install --user` wrote to / (giga exec.deep.home_is_users_home).
-if [ "${HOME:-/}" = / ] && ! grep -qs '^HOME=' "${PT_VM_ROOT:-}/etc/pt-image-env" "${PT_VM_ROOT:-}/etc/environment"; then
+# /etc/environment counts only when this boot seeded it with the create-time env
+# (_pt_env_seeded): otherwise it is the image's own file, which pt-init no longer
+# exports, so a HOME line there must not stop the fix.
+if [ "${HOME:-/}" = / ] && ! grep -qs '^HOME=' "${PT_VM_ROOT:-}/etc/pt-image-env" \
+   && { [ -z "${_pt_env_seeded:-}" ] || ! grep -qs '^HOME=' "${PT_VM_ROOT:-}/etc/environment"; }; then
   while IFS=: read -r _pu _px _puid _pgid _pg _ph _ps; do
     [ "$_puid" = 0 ] || continue
     [ -n "$_ph" ] && export HOME="$_ph"
@@ -1121,6 +1316,7 @@ grep -qi "[[:space:]]$_hn\(\$\|[[:space:]]\)" /etc/hosts 2>/dev/null || echo "12
 # before it is up; it then handles both itself, which gives every command it
 # runs the default dispositions back (invm-agent childenv.go).
 # /tmp is ready before anything can reach the sandbox (pt-tmp block).
+wait "$PT_AGENT_READ_PID" 2>/dev/null || :
 wait "$PT_TMP_PID" 2>/dev/null
 nohup /usr/local/bin/invm-agent >/var/log/invm-agent.log 2>&1 &
 AGENT_PID=$!
@@ -1212,18 +1408,22 @@ while :; do
   sleep 2
 done
 EOF
-chmod +x "$WORK/rfs/sbin/pt-init"
+chmod +x "$_pt_init"
 # Back-compat alias so BOTH entrypoint names always resolve. The guest is booted
 # with `init=/sbin/pt-init` (host-agent main.go). A half-applied dnah→pt rename
 # once shipped templates whose init was named `dnah-init` while boot asked for
 # `pt-init` → kernel "Requested init /sbin/pt-init failed (error -2)" panic loop,
 # surfacing only as the cryptic "in-VM agent didn't respond". Keeping the legacy
 # name a symlink means a rename in EITHER direction can never strand an init.
-ln -sf pt-init "$WORK/rfs/sbin/dnah-init"
+# Beside pt-init, in the directory it was written to (already resolved in-root):
+# never through the link itself, or an image that already carries
+# `dnah-init -> pt-init` (a re-imported Platinum rootfs) would resolve it to
+# pt-init and replace the init with a link to itself.
+ln -sfn pt-init "${_pt_init%/*}/dnah-init"
 # Never ship a rootfs the kernel will panic on at PID 1: the init we just wrote
 # MUST exist and be executable. Fail the build loudly instead (mirrors the
 # invm-agent + kmod hard guards above).
-[ -x "$WORK/rfs/sbin/pt-init" ] || { echo "[!] FATAL: /sbin/pt-init missing or not executable — refusing to ship a DOA rootfs"; exit 3; }
+[ -x "$_pt_init" ] && [ ! -L "$_pt_init" ] || { echo "[!] FATAL: /sbin/pt-init missing or not executable — refusing to ship a DOA rootfs"; exit 3; }
 
 # /sbin/pt-apply-env — runtime env propagator. Called by the control plane
 # AFTER a warm-pool sandbox is claimed (the VM is already booted with the
@@ -1236,7 +1436,8 @@ ln -sf pt-init "$WORK/rfs/sbin/dnah-init"
 #   3. running s6 services — bounced so they re-exec with the new envdir
 # Idempotent: re-running with the same /etc/pt-env is a no-op for s6 envdir
 # entries that already match.
-cat > "$WORK/rfs/sbin/pt-apply-env" <<'EOF'
+_pt_apply_env=$(rfs_w /sbin/pt-apply-env)
+cat > "$_pt_apply_env" <<'EOF'
 #!/bin/sh
 set -e
 ENVFILE=/etc/pt-env
@@ -1271,7 +1472,7 @@ if [ -d /run/service ]; then
   done
 fi
 EOF
-chmod +x "$WORK/rfs/sbin/pt-apply-env"
+chmod +x "$_pt_apply_env"
 
 # in-VM agent (must be statically linked — guest rootfs may be alpine/musl
 # OR debian/glibc and we can't predict which dynamic linker exists. A
@@ -1327,6 +1528,7 @@ if [ "$ENTRYPOINT_MODE" != "none" ]; then
   # evaluation ever touches these values (pt-init parses line-by-line, split on
   # first '='), so a value full of spaces / $() / backticks is safe. Skip lines
   # with no '=' or a non-identifier key so junk can't poison the export loop.
+  _pt_imgenv=$(rfs_w /etc/pt-image-env)
   echo "$INSPECT_JSON" | python3 -c '
 import json,sys,re
 try:
@@ -1344,7 +1546,7 @@ for e in env:
     # rather than split a value across lines.
     if "\n" in e or "\r" in e: continue
     sys.stdout.write(e+"\n")
-' > "$WORK/rfs/etc/pt-image-env" 2>/dev/null || : > "$WORK/rfs/etc/pt-image-env"
+' > "$_pt_imgenv" 2>/dev/null || : > "$_pt_imgenv"
   # Config.User: "kortix", "1000", "kortix:kortix", "1000:1000". Emit verbatim;
   # pt-app resolves it via setpriv/runuser/su at boot. Empty ⇒ root (unchanged).
   IMG_USER=$(echo "$INSPECT_JSON" | python3 -c 'import json,sys
@@ -1356,16 +1558,26 @@ print(u.strip())' 2>/dev/null || echo "")
 try: d=json.load(sys.stdin)[0]
 except Exception: sys.exit(0)
 print(((d.get("Config",{}) or {}).get("WorkingDir","") or "").strip())' 2>/dev/null || echo "")
-  if [ -s "$WORK/rfs/etc/pt-image-env" ]; then
-    log "  image ENV: $(wc -l < "$WORK/rfs/etc/pt-image-env" | tr -d ' ') var(s) baked (create-time -e vars override)"
+  if [ -s "$_pt_imgenv" ]; then
+    log "  image ENV: $(wc -l < "$_pt_imgenv" | tr -d ' ') var(s) baked (create-time -e vars override)"
   else
-    rm -f "$WORK/rfs/etc/pt-image-env"   # nothing to layer; keep pt-init's read a clean no-op
+    rm -f "$_pt_imgenv"   # nothing to layer; keep pt-init's read a clean no-op
   fi
   [ -n "$IMG_USER" ]    && log "  image USER: $IMG_USER (entrypoint drops privilege to it)"
   [ -n "$IMG_WORKDIR" ] && log "  image WORKDIR: $IMG_WORKDIR"
+  # >>> pt-image-workdir
+  # Docker gives a container its WORKDIR even when no layer created it, and a
+  # build host's buildah leaves a final `WORKDIR /app` with no later step out of
+  # the image: the sandbox had no /app (Harbor integration build, Terminal-Bench
+  # images built from their Dockerfiles, 2026-11-16). Create it in-root, so an
+  # image symlink cannot send it outside the rootfs.
+  if [ -n "$IMG_WORKDIR" ] && [ "$IMG_WORKDIR" != / ]; then
+    rfs_d "$IMG_WORKDIR" >/dev/null || log "  WARN: could not create the image WORKDIR $IMG_WORKDIR in the rootfs"
+  fi
+  # <<< pt-image-workdir
   # Bake the runtime user for pt-app to drop to. Absent file ⇒ run as root.
   if [ -n "$IMG_USER" ]; then
-    printf '%s\n' "$IMG_USER" > "$WORK/rfs/etc/pt-app-user"
+    printf '%s\n' "$IMG_USER" > "$(rfs_w /etc/pt-app-user)"
   fi
 fi
 
@@ -1396,7 +1608,8 @@ print(" ".join(shlex.quote(x) for x in a) if a else "")')
     WORKDIR="${IMG_WORKDIR:-/}"; [ -n "$WORKDIR" ] || WORKDIR="/"
     if [ -n "$EP" ]; then
       log "Entrypoint: $EP   (workdir: $WORKDIR)"
-      cat > "$WORK/rfs/sbin/pt-app" << EOF
+      _pt_app=$(rfs_w /sbin/pt-app)
+      cat > "$_pt_app" << EOF
 #!/bin/sh
 # Auto-generated from the OCI image's ENTRYPOINT + CMD. pt-init runs us as a
 # supervised child (not PID 1). exec here so signals reach the real app and so
@@ -1445,20 +1658,40 @@ else
   _pt_run $EP
 fi
 EOF
-      chmod +x "$WORK/rfs/sbin/pt-app"
+      chmod +x "$_pt_app"
     else
       log "Entrypoint: image has no CMD/ENTRYPOINT — skipping"
     fi
     ;;
   *)
     log "Entrypoint: explicit — '$ENTRYPOINT_MODE'"
-    cat > "$WORK/rfs/sbin/pt-app" << EOF
+    _pt_app=$(rfs_w /sbin/pt-app)
+    cat > "$_pt_app" << EOF
 #!/bin/sh
 exec sh -c "$ENTRYPOINT_MODE"
 EOF
-    chmod +x "$WORK/rfs/sbin/pt-app"
+    chmod +x "$_pt_app"
     ;;
 esac
+
+# >>> pt-image-tmp
+# pt-init mounts a fresh /tmp at every boot (pt-tmp block), which hides whatever
+# the image itself put in /tmp. Docker shows it, and images rely on that (a
+# Terminal-Bench task copies its documents to /tmp at build; Harbor build,
+# 2026-11-16). Move it aside, in-root, so the mountpoint is empty and nothing is
+# stored twice; pt-init copies it into the fresh /tmp at boot. An image whose
+# /tmp is a symlink or empty is left alone.
+_pt_tmp_dir=$(_rfs_resolve /tmp 0) || _pt_tmp_dir=""
+if [ -n "$_pt_tmp_dir" ] && [ -d "$_pt_tmp_dir" ] && [ ! -L "$_pt_tmp_dir" ] \
+   && [ -n "$(ls -A "$_pt_tmp_dir" 2>/dev/null)" ]; then
+  if _pt_seed=$(rfs_d /var/lib/pt-image-tmp) && chmod 0700 "$_pt_seed" \
+     && find "$_pt_tmp_dir" -mindepth 1 -maxdepth 1 -exec mv -- {} "$_pt_seed"/ \; ; then
+    log "  image /tmp: $(ls -A "$_pt_seed" | wc -l) entries kept for every boot"
+  else
+    log "  WARN: could not keep the image's /tmp contents; the sandbox's /tmp starts empty"
+  fi
+fi
+# <<< pt-image-tmp
 
 # Build ext4.
 #

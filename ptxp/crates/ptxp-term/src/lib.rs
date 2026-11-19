@@ -102,9 +102,23 @@ pub async fn attach_gated(ctx: &Ctx, b: DevBox, opts: AttachOpts, gate: Option<G
     let session = session_name(opts.tab.as_deref());
     let mut b = b;
     if b.state != BoxState::Running {
-        let note = !opts.quiet && raw::is_tty(2);
+        // A hooked window says so too: a wake is a wait the user sees and
+        // Ctrl-C ends (the local shell), never a blank window.
+        let note = (!opts.quiet || opts.from_hook) && raw::is_tty(2);
         if note {
-            eprint!("{}", ptxp_ui::paint(ptxp_ui::Tone::Dim, format!("waking {}…", ptxp_api::primary::label(&b.name))));
+            let tail = if opts.from_hook {
+                " · Ctrl-C stays local"
+            } else {
+                ""
+            };
+            eprint!(
+                "{}",
+                ptxp_ui::paint(
+                    ptxp_ui::Tone::Dim,
+                    format!("waking {}…{tail}", ptxp_api::primary::label(&b.name))
+                )
+            );
+            ptxp_ui::guard::watchdog::disarm();
         }
         let woke = boxes::wake(ctx, b).await;
         if note {
@@ -179,7 +193,10 @@ pub fn init_line(session: &str, cols: u16, rows: u16) -> String {
 /// link, the agent's shell that already runs as dev. `dir`: where a new
 /// session starts; `from`: the stream offset a reconnect resumes at.
 pub fn init_line_via(session: &str, cols: u16, rows: u16, link: bool, dir: Option<&str>, from: Option<u64>) -> String {
-    let mut hold = format!("env {HOLD_PROTO} {}={} {BOX_PTXP} hold {session} --cols {cols} --rows {rows}", hold::CLIENT_ENV, window_id());
+    // Each connection of this window numbered: the holder keeps the latest.
+    static CONN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let conn = CONN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let mut hold = format!("env {HOLD_PROTO} {}={}.{conn} {BOX_PTXP} hold {session} --cols {cols} --rows {rows}", hold::CLIENT_ENV, window_id());
     if let Some(d) = dir.filter(|d| safe_dir(d)) {
         hold.push_str(&format!(" --dir '{d}'"));
     }
@@ -238,10 +255,35 @@ pub fn parse_tabs(stdout: &str) -> Vec<String> {
     stdout.lines().map(|l| l.split('\t').next().unwrap_or("").trim()).filter(|s| s.starts_with("tab-")).map(String::from).collect()
 }
 
-/// The `tab-*` sessions running on the box.
-pub async fn list_tabs(ctx: &Ctx, b: &DevBox) -> anyhow::Result<Vec<String>> {
+/// A `tab-*` session on the box a window can attach to.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+pub struct Tab {
+    pub tab: String,
+    /// Saved and its holder ended (no window for a week): attaching starts
+    /// it again from there.
+    pub saved: bool,
+}
+
+/// The `tab-*` sessions in `--list` output, running ones first; a name
+/// both running and saved is running.
+pub fn parse_tab_list(stdout: &str) -> Vec<Tab> {
+    let mut out: Vec<Tab> = Vec::new();
+    for l in stdout.lines() {
+        let mut f = l.split('\t');
+        let name = f.next().unwrap_or("").trim();
+        let saved = f.nth(1).map(str::trim) == Some("saved");
+        if name.starts_with("tab-") && !out.iter().any(|t| t.tab == name) {
+            out.push(Tab { tab: name.to_string(), saved });
+        }
+    }
+    out.sort_by_key(|t| t.saved);
+    out
+}
+
+/// The `tab-*` sessions on the box: running, and saved.
+pub async fn list_tabs(ctx: &Ctx, b: &DevBox) -> anyhow::Result<Vec<Tab>> {
     let r = exec::exec(ctx, b, &list_script(), Duration::from_secs(15)).await?;
-    Ok(parse_tabs(&r.stdout))
+    Ok(parse_tab_list(&r.stdout))
 }
 
 /// Ends `session` (closing the window ends its session).
@@ -393,7 +435,7 @@ mod tests {
         let l = init_line("tab-abc", 120, 40);
         assert!(l.ends_with('\n') && l.matches('\n').count() == 1);
         assert!(l.contains("stty cols 120 rows 40 -echo -icanon -isig -ixon"));
-        assert!(l.contains(&format!("exec su - dev -c \"exec env PTXP_HOLD_PROTO=2 PTXP_HOLD_CLIENT={} /usr/local/bin/ptxp hold tab-abc --cols 120 --rows 40\"", window_id())), "{l}");
+        assert!(l.contains(&format!("exec su - dev -c \"exec env PTXP_HOLD_PROTO=2 PTXP_HOLD_CLIENT={}.", window_id())) && l.contains(" /usr/local/bin/ptxp hold tab-abc --cols 120 --rows 40\""), "{l}");
         // The echo of the line never contains the marker's bytes.
         assert!(!l.as_bytes().windows(READY.len()).any(|w| w == READY));
         assert!(!l.contains('\x1b'));
@@ -410,20 +452,21 @@ mod tests {
         let stubbed = format!("stty() {{ :; }}; su() {{ echo \"su:$*\"; }}; {}", l.replacen("exec su", "su", 1));
         let Ok(out) = std::process::Command::new("bash").arg("--norc").arg("-c").arg(&stubbed).output() else { return };
         assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
-        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), format!("su:- dev -c exec env PTXP_HOLD_PROTO=2 PTXP_HOLD_CLIENT={} /usr/local/bin/ptxp hold tab-x --cols 80 --rows 24", window_id()));
+        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), format!("su:- dev -c exec env PTXP_HOLD_PROTO=2 PTXP_HOLD_CLIENT={}.{} /usr/local/bin/ptxp hold tab-x --cols 80 --rows 24", window_id(), String::from_utf8_lossy(&out.stdout).split(&format!("{}.", window_id())).nth(1).and_then(|r| r.split(' ').next()).unwrap_or("")));
     }
 
     /// Over the link the shell is dev's already: no su.
     #[test]
     fn the_link_init_line_runs_the_holder_directly() {
         let l = init_line_via("tab-x", 80, 24, true, None, Some(7));
-        assert!(l.contains(&format!("; exec env PTXP_HOLD_PROTO=2 PTXP_HOLD_CLIENT={} /usr/local/bin/ptxp hold tab-x --cols 80 --rows 24 --from 7\n", window_id())) && !l.contains("su -"), "{l}");
+        assert!(l.contains(&format!("; exec env PTXP_HOLD_PROTO=2 PTXP_HOLD_CLIENT={}.", window_id())) && l.contains(" /usr/local/bin/ptxp hold tab-x --cols 80 --rows 24 --from 7\n") && !l.contains("su -"), "{l}");
     }
 
     #[test]
     fn the_cwd_maps_to_its_box_path() {
         let h = std::path::Path::new("/Users/me");
         assert_eq!(box_dir(&h.join("Projects/kortix/suna"), h).as_deref(), Some("/work/Projects/kortix/suna"));
+        assert_eq!(box_dir(&h.join("Projects/kortix"), h).as_deref(), Some("/work/Projects/kortix"), "ptxp in ~/Projects/kortix opens in /work/Projects/kortix");
         assert_eq!(box_dir(h, h), None);
         assert_eq!(box_dir(std::path::Path::new("/tmp/x"), h), None);
     }
@@ -452,5 +495,12 @@ mod tests {
     fn tabs_parse() {
         assert_eq!(parse_tabs("tab-a\t/work\nmain\t/\n tab-b \n\n"), vec!["tab-a", "tab-b"]);
         assert!(parse_tabs("").is_empty());
+    }
+
+    /// `ptxp tabs` tells a saved session from a running one.
+    #[test]
+    fn saved_sessions_are_listed_as_resumable_and_marked() {
+        let t = parse_tab_list("tab-a\t/work\ntab-b\t/work/x\tsaved\nmain\t/\ntab-a\t/work\tsaved\n");
+        assert_eq!(t, vec![Tab { tab: "tab-a".into(), saved: false }, Tab { tab: "tab-b".into(), saved: true }]);
     }
 }

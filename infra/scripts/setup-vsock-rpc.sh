@@ -19,22 +19,39 @@
 # Env:
 #   PT_VSOCK_RPC_TOKEN  (required) shared secret, equals the CP's PT_VSOCK_PROXY_TOKEN
 #   PT_CP_IP            (required) control-plane IP allowed to reach :18048
-#   PT_API_URL          (for auto-trust) control-plane base URL for the cert POST
+#   PT_API_URL          (for auto-trust) control-plane base URL for the cert POST; also
+#                       recorded beside the cert, so enrolling with ANOTHER control
+#                       plane later makes a fresh cert that one can pin
 #   HOST_ID             (for auto-trust) this host's id (host_…)
 #   PT_BOOTSTRAP_TOKEN  (for auto-trust) bootstrap token authenticating the POST
 #   PUBLIC_IP           (optional) this host's public IP for the cert SAN; auto-detected if unset
 #   PT_INTERNAL_IP      (optional) private-net IP, added to the SAN when set (CP may dial it)
+#   PT_CP_PRIVATE_IPS   (optional) space-separated CP private IPv4s; each one on-link on
+#                       PT_INTERNAL_IP's interface is allowed to :18048 too
+#   PT_EDGE_PORT        (optional) the edge proxy's port, default 80. :80 stays open to
+#                       everyone (base ruleset). Any other port, used when :80 is taken
+#                       on this machine, is the control plane's alone: it is firewalled
+#                       to the same addresses as :18048, loopback excepted.
 set -euo pipefail
 [ "$(id -u)" = 0 ] || { echo "setup-vsock-rpc: must run as root"; exit 1; }
 : "${PT_VSOCK_RPC_TOKEN:?need PT_VSOCK_RPC_TOKEN = the CP PT_VSOCK_PROXY_TOKEN}"
 : "${PT_CP_IP:?need PT_CP_IP = control-plane IP allowed to reach :18048}"
+EDGE_PORT="${PT_EDGE_PORT:-80}"
+case "$EDGE_PORT" in ''|*[!0-9]*) echo "setup-vsock-rpc: PT_EDGE_PORT must be a port number, got '$EDGE_PORT'"; exit 1 ;; esac
+[ "$EDGE_PORT" -ge 1 ] && [ "$EDGE_PORT" -le 65535 ] || { echo "setup-vsock-rpc: PT_EDGE_PORT out of range: $EDGE_PORT"; exit 1; }
+EDGE_PORT=$((10#$EDGE_PORT))
+EDGE_FW=""   # set: the edge port is firewalled like :18048
+[ "$EDGE_PORT" = 80 ] || [ "$EDGE_PORT" = 18048 ] || EDGE_FW=1
 
 # PT_VSOCK_TLS_DIR / PT_NFTABLES_CONF: test seams only (host.env hard-codes the paths).
 TLS_DIR="${PT_VSOCK_TLS_DIR:-/etc/platinum/tls}"
 NFT_CONF="${PT_NFTABLES_CONF:-/etc/nftables.conf}"
 VSOCK_CERT="$TLS_DIR/host-vsock.crt"
 VSOCK_KEY="$TLS_DIR/host-vsock.key"
+# The control plane this cert was set up for (PT_API_URL, no trailing slash).
+VSOCK_CP="$TLS_DIR/host-vsock.control-plane"
 mkdir -p "$TLS_DIR"
+CUR_CP="${PT_API_URL:-}"; CUR_CP="${CUR_CP%/}"
 
 # 1. Cert — idempotent: keep an existing one so re-runs don't churn the CP trust
 # bundle, but ONLY while its SAN still covers every IP the CP might dial :18048 on
@@ -60,22 +77,35 @@ else
   for ip in "${WANT_IPS[@]}"; do
     case "$HAVE_IPS" in *" $ip "*) ;; *) REGEN="${REGEN:+$REGEN, }SAN lacks $ip" ;; esac
   done
+  # Set up for another control plane: that one pinned it, this one never did,
+  # and it may name addresses this one has not registered for the host. A cert
+  # with no record predates it and is kept: a missing file is not a re-home.
+  PREV_CP=$(cat "$VSOCK_CP" 2>/dev/null || true); PREV_CP="${PREV_CP%/}"
+  if [ -n "$PREV_CP" ] && [ -n "$CUR_CP" ] && [ "$PREV_CP" != "$CUR_CP" ]; then
+    REGEN="${REGEN:+$REGEN, }set up for $PREV_CP, now $CUR_CP"
+  fi
 fi
-if [ -n "$REGEN" ]; then
+gen_cert() {
   [ -n "$PUBIP" ] || { echo "setup-vsock-rpc: could not determine public IP for the cert SAN — set PUBLIC_IP"; exit 1; }
-  SAN=""
-  for ip in "${WANT_IPS[@]}"; do SAN="${SAN:+$SAN,}IP:$ip"; done
+  local san="" ip
+  for ip in "${WANT_IPS[@]}"; do san="${san:+$san,}IP:$ip"; done
   openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes \
     -keyout "$VSOCK_KEY" -out "$VSOCK_CERT" \
     -subj '/CN=platinum-host-vsock-proxy' \
     -addext 'basicConstraints=critical,CA:TRUE' \
-    -addext "subjectAltName=$SAN" \
+    -addext "subjectAltName=$san" \
     -days 825
   chmod 600 "$VSOCK_KEY"; chmod 644 "$VSOCK_CERT"
-  echo "setup-vsock-rpc: generated $VSOCK_CERT (CA:TRUE, SAN $SAN; reason: $REGEN)"
+  echo "setup-vsock-rpc: generated $VSOCK_CERT (CA:TRUE, SAN $san; reason: $1)"
+}
+if [ -n "$REGEN" ]; then
+  gen_cert "$REGEN"
 else
   echo "setup-vsock-rpc: keeping existing $VSOCK_CERT (SAN already covers ${WANT_IPS[*]})"
 fi
+# Record the control plane now: from here on this cert is the one for it, and
+# its own host agent republishes it there on every start.
+[ -z "$CUR_CP" ] || { printf '%s\n' "$CUR_CP" > "$VSOCK_CP"; chmod 644 "$VSOCK_CP"; }
 
 # 2. Firewall :18048 to the CP IP only. platinum_filter is built by 01-bootstrap;
 # put the rules in a dedicated chain we flush each run (idempotent even if PT_CP_IP
@@ -96,8 +126,40 @@ if ! nft list chain inet platinum_filter input | grep 'jump vsock_rpc' >/dev/nul
     nft add rule inet platinum_filter input tcp dport 18048 jump vsock_rpc
   fi
 fi
-nft add rule inet platinum_filter vsock_rpc ip saddr "$PT_CP_IP" accept
+# A non-80 edge port goes first in the chain: the base ruleset accepts some ports
+# (8080 among them) from anyone further down. Loopback is left to the base
+# ruleset, so the installer's own probe of the edge still answers.
+if [ -n "$EDGE_FW" ] && ! nft list chain inet platinum_filter input | grep "tcp dport $EDGE_PORT jump vsock_rpc" >/dev/null; then
+  nft insert rule inet platinum_filter input iifname != '"lo"' tcp dport "$EDGE_PORT" jump vsock_rpc
+fi
+# The CP dials a host with an internal_ip on THAT address (probeHostProxy in
+# invmAgent.ts), so the SYN comes from the CP's own address on the private
+# network, not from PT_CP_IP. Allow each CP private address the installer passes
+# (PT_CP_PRIVATE_IPS) that this host reaches directly on the interface holding
+# PT_INTERNAL_IP: on-link there, no gateway. Anything else (the sandbox bridge,
+# a Docker bridge, a routed address) stays dropped. Without this a host on the
+# private network registered ready and was never schedulable
+# (proxy_reachable=false) until an operator added the rule by hand (node-7, 2026-11-04).
+CP_ALLOW=("$PT_CP_IP")
+INT_DEV=""
+if [ -n "${PT_INTERNAL_IP:-}" ] && [ "${PT_INTERNAL_IP:-}" != "${PUBIP:-}" ]; then
+  INT_DEV=$(ip -o -4 addr show 2>/dev/null | awk -v ip="$PT_INTERNAL_IP" '{ split($4, a, "/"); if (a[1] == ip) { print $2; exit } }')
+fi
+for cp_priv in ${PT_CP_PRIVATE_IPS:-}; do
+  [[ "$cp_priv" =~ ^[0-9]{1,3}(\.[0-9]{1,3}){3}$ ]] || continue
+  [ "$cp_priv" != "$PT_CP_IP" ] && [ -n "$INT_DEV" ] || continue
+  route=$(ip -o -4 route get "$cp_priv" 2>/dev/null || true)
+  if [[ "$route" == *" dev $INT_DEV "* && "$route" != *" via "* ]]; then
+    CP_ALLOW+=("$cp_priv")
+  else
+    echo "setup-vsock-rpc: not allowing CP private address $cp_priv (not on-link on ${INT_DEV})"
+  fi
+done
+for cp_ip in "${CP_ALLOW[@]}"; do
+  nft add rule inet platinum_filter vsock_rpc ip saddr "$cp_ip" accept
+done
 nft add rule inet platinum_filter vsock_rpc drop
+CP_ALLOW_RULES=$(printf '        ip saddr %s accept\n' "${CP_ALLOW[@]}")
 
 # Persist the same rules for boot as a marked block at the top of $NFT_CONF,
 # rewritten on each run. Only Platinum's own table goes in the file: never
@@ -137,6 +199,9 @@ fi
 # Another file's `flush ruleset` (the distro default has one) would wipe the
 # block above it and other software's rules; keep it as a comment.
 rest=$(sed -E 's/^([[:space:]]*)flush ruleset/\1# flush ruleset  (disabled by setup-vsock-rpc.sh: keeps other tables)/' <<<"$rest")
+# The edge port's jump, first in the persisted input chain (empty for :80).
+EDGE_RULE=""
+[ -z "$EDGE_FW" ] || EDGE_RULE="        iifname != \"lo\" tcp dport $EDGE_PORT jump vsock_rpc comment \"pt-vsock-rpc-edge\""$'\n'
 tmp="$NFT_CONF.pt-new"
 {
   printf '#!/usr/sbin/nft -f\n%s\n' "$BEGIN_MARK"
@@ -146,7 +211,7 @@ table inet platinum_filter {
     }
     chain input {
         type filter hook input priority 0; policy accept;
-        tcp dport 18048 jump vsock_rpc comment "pt-vsock-rpc"
+${EDGE_RULE}        tcp dport 18048 jump vsock_rpc comment "pt-vsock-rpc"
     }
     chain forward {
         type filter hook forward priority 0; policy accept;
@@ -155,7 +220,7 @@ table inet platinum_filter {
 flush chain inet platinum_filter vsock_rpc
 table inet platinum_filter {
     chain vsock_rpc {
-        ip saddr $PT_CP_IP accept
+$CP_ALLOW_RULES
         drop
     }
 }
@@ -166,23 +231,41 @@ NFT
 chmod 600 "$tmp"
 mv "$tmp" "$NFT_CONF"
 nft -c -f "$NFT_CONF" >/dev/null 2>&1 \
-  && echo "setup-vsock-rpc: firewalled :18048 to $PT_CP_IP + persisted $NFT_CONF" \
+  && echo "setup-vsock-rpc: firewalled :18048${EDGE_FW:+ and :$EDGE_PORT} to ${CP_ALLOW[*]} + persisted $NFT_CONF" \
   || echo "setup-vsock-rpc: WARN $NFT_CONF failed validation — check before reboot"
 
 # 3. Auto-trust: hand the cert to the CP so it trusts this host LIVE — no manual
 # PEM append, no CP restart (the CP's /vsock-cert endpoint appends it + reloads the
 # in-memory CA). The host serves :18048 only after its post-reboot host-agent start,
 # so the trust lands first and the next probe (≤30 s after boot) flips it schedulable.
+#
+# A 400 is the CP refusing THIS cert, typically a kept cert from an earlier
+# enrollment whose SAN names an address this CP has not registered for the host.
+# Keeping it would leave the host unschedulable for good (its agent republishes
+# the same refused cert on every start), so make a fresh one and post that. Any
+# other refusal is about the request, not the cert: 409 is the same CP declining
+# a bootstrap token for an established host, which then keeps its pinned cert
+# and republishes with its own key.
+post_cert() {
+  curl -sS --retry 3 --retry-delay 2 --max-time 15 -o /dev/null -w '%{http_code}' -X POST \
+    -H "Authorization: Bearer $PT_BOOTSTRAP_TOKEN" \
+    -H "Content-Type: application/x-pem-file" \
+    --data-binary @"$VSOCK_CERT" \
+    "$PT_API_URL/internal/hosts/$HOST_ID/vsock-cert" 2>/dev/null || true
+}
 if [ -n "${PT_API_URL:-}" ] && [ -n "${HOST_ID:-}" ] && [ -n "${PT_BOOTSTRAP_TOKEN:-}" ]; then
-  if curl -fsS --retry 3 --retry-delay 2 --max-time 15 -X POST \
-       -H "Authorization: Bearer $PT_BOOTSTRAP_TOKEN" \
-       -H "Content-Type: application/x-pem-file" \
-       --data-binary @"$VSOCK_CERT" \
-       "$PT_API_URL/internal/hosts/$HOST_ID/vsock-cert" >/dev/null 2>&1; then
-    echo "setup-vsock-rpc: cert registered with CP (auto-trust) — schedulable ~30 s after :18048 is up"
-  else
-    echo "setup-vsock-rpc: WARN cert POST to CP failed — host stays unschedulable until a re-run; check $PT_API_URL reachability"
+  code=$(post_cert)
+  if [ "$code" = 400 ] && [ -z "$REGEN" ]; then
+    echo "setup-vsock-rpc: CP refused the existing cert (400) — generating a fresh one for $CUR_CP"
+    REGEN="refused by $CUR_CP"
+    gen_cert "$REGEN"
+    code=$(post_cert)
   fi
+  case "$code" in
+    2??) echo "setup-vsock-rpc: cert registered with CP (auto-trust) — schedulable ~30 s after :18048 is up" ;;
+    409) echo "setup-vsock-rpc: CP already knows host $HOST_ID (409) — its agent republishes the cert with its own key on start" ;;
+    *)   echo "setup-vsock-rpc: WARN cert POST to CP failed (HTTP ${code:-none}) — host stays unschedulable until a re-run; check $PT_API_URL reachability" ;;
+  esac
 else
   echo "setup-vsock-rpc: PT_API_URL/HOST_ID/PT_BOOTSTRAP_TOKEN unset — skipping CP auto-trust (a manual cert append would be needed)"
 fi

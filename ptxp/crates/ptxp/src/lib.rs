@@ -19,9 +19,12 @@ pub mod machine;
 pub mod newwin;
 pub mod onboard;
 pub mod output;
+pub mod placement;
 pub mod ports_cmd;
 pub mod recover;
+pub mod restart;
 pub mod secrets;
+pub mod selfheal;
 pub mod setup;
 pub mod skill;
 pub mod skill_box;
@@ -41,10 +44,42 @@ pub fn main() -> i32 {
     // The git wrapper's guard, before every git command that may destroy
     // work: no command tree, no threads, no update check (gitnet.rs).
     let mut args = std::env::args();
-    if args.nth(1).as_deref() == Some("git-guard") {
-        return gitnet::guard(&args.collect::<Vec<_>>());
+    match args.nth(1).as_deref() {
+        Some("git-guard") => return gitnet::guard(&args.collect::<Vec<_>>()),
+        // After a `git clone` / `git worktree add`: its rebuildable folders
+        // on the scratch disk before anything installs into them (placement.rs).
+        Some("git-placed") => return placement::after_git(&args.collect::<Vec<_>>()),
+        // The box setup script this build writes (what a computer on this
+        // release runs on a box): for live tests that bring one box current.
+        Some("box-bootstrap") => {
+            print!("{}", image::bootstrap_script());
+            return 0;
+        }
+        _ => {}
+    }
+    // The link daemon runs under its keeper, which starts it again after a
+    // crash (ptxp-link daemon::supervise).
+    if ptxp_link::daemon::wants_supervisor() {
+        return ptxp_link::daemon::supervise();
     }
     ptxp_term::raw::install_panic_restore();
+    // A new terminal window from the shell hook: whatever happens below (a
+    // wedged task, DNS stuck in the OS, a lock), the local shell has it back
+    // by this deadline; the session disarms it once the box's shell is on
+    // screen or the user sees a wait Ctrl-C ends (ptxp-ui guard::watchdog).
+    if std::env::args().any(|a| a == "--from-hook") {
+        ptxp_ui::guard::watchdog::arm(
+            HOOK_WATCHDOG,
+            "ptxp: your computer did not answer in time · ptxp status",
+        );
+        // Tests only: a ptxp that wedges after this point (the chaos tests
+        // prove the watchdog gives the shell back anyway).
+        if std::env::var_os("PTXP_CHAOS_WEDGE").is_some() {
+            loop {
+                std::thread::sleep(Duration::from_secs(3600));
+            }
+        }
+    }
     let cli = match parse() {
         Ok(c) => c,
         Err(e) => {
@@ -69,6 +104,9 @@ pub fn main() -> i32 {
     // Once per computer: an older `ptxp use` pin becomes the primary record
     // (docs/internal/ptxp-v2.md §11), so a later rescue moves it by itself.
     if !autopilot::on_box() {
+        // This computer's files, before anything reads them: a damaged one
+        // is kept aside and the defaults used (said once, below).
+        ptxp_api::state::check();
         let _ = ptxp_api::primary::migrate();
     }
     if g.plain || g.output == output::Output::Json {
@@ -107,8 +145,24 @@ pub fn main() -> i32 {
     };
     ptxp_metrics::flush(Duration::from_secs(1));
     ptxp_ui::restore_terminal();
+    say_notices();
     code
 }
+
+/// What this run did to this computer's files (a damaged one kept aside),
+/// one line each, after the command's own output.
+fn say_notices() {
+    for n in ptxp_api::state::take_notices() {
+        let _ = ptxp_ui::eprintln_above(
+            &ptxp_ui::paint(ptxp_ui::Tone::Dim, format!("! ptxp: {n}")).to_string(),
+        );
+    }
+}
+
+/// The longest the shell hook ever holds a new window before the local
+/// shell gets it (the hook's own steps fall back in 3–6 s; this is the
+/// backstop for anything that does not).
+pub const HOOK_WATCHDOG: Duration = Duration::from_secs(12);
 
 /// The command line. On a box, the sign-in flags (`--profile`, `--api-url`,
 /// `--lane`) are left out of help: the box has its own key, and they mean
@@ -171,11 +225,10 @@ pub fn report_error(e: &anyhow::Error) -> i32 {
     }
     let (msg, hint, code) = match e.chain().find_map(|c| c.downcast_ref::<ptxp_api::CliError>()) {
         Some(c) => (c.message.clone(), c.hint.clone(), c.code),
-        None => {
-            let api = e.chain().find_map(|c| c.downcast_ref::<ptxp_api::ApiError>());
-            let hint = api.and_then(api_hint);
-            (api.map(|a| a.human()).unwrap_or_else(|| format!("{e:#}")), hint, 1)
-        }
+        None => match diagnose(e) {
+            Some((line, fix)) => (line, fix, 1),
+            None => (format!("{e:#}"), None, 1),
+        },
     };
     let caps = ptxp_ui::caps();
     // Errors wrap under their label; they are never cut at the terminal's width.
@@ -187,12 +240,75 @@ pub fn report_error(e: &anyhow::Error) -> i32 {
 
 /// The command that fixes an API failure, when there is one.
 pub fn api_hint(a: &ptxp_api::ApiError) -> Option<String> {
-    match a.status() {
-        Some(401) => Some("ptxp login".to_string()),
-        Some(403) => Some("ptxp whoami   (the key may lack a scope)".to_string()),
-        _ if a.is_transient() => Some("try again in a moment".to_string()),
-        _ => None,
+    a.problem().fix().map(String::from)
+}
+
+/// Any failure that is not a command's own [`ptxp_api::CliError`], as one
+/// line and its fix: an API call ([`ptxp_api::Problem`]), a download
+/// (reqwest outside the API client), this computer's disk (full, read-only,
+/// no permission). None: print the error as it is.
+pub fn diagnose(e: &anyhow::Error) -> Option<(String, Option<String>)> {
+    if let Some(a) = e
+        .chain()
+        .find_map(|c| c.downcast_ref::<ptxp_api::ApiError>())
+    {
+        return Some((a.human(), api_hint(a)));
     }
+    if let Some(r) = e.chain().find_map(|c| c.downcast_ref::<reqwest::Error>()) {
+        let p = if r.is_timeout() {
+            ptxp_api::Problem::Slow
+        } else if let Some(s) = r.status() {
+            match s.as_u16() {
+                401 => ptxp_api::Problem::KeyRejected,
+                404 => ptxp_api::Problem::NotFound,
+                s if s >= 500 => ptxp_api::Problem::ServerError,
+                _ => ptxp_api::Problem::Refused,
+            }
+        } else {
+            let mut why = r.to_string();
+            let mut src = std::error::Error::source(r);
+            while let Some(s) = src {
+                why.push_str(": ");
+                why.push_str(&s.to_string());
+                src = s.source();
+            }
+            ptxp_api::error::classify_transport(&why)
+        };
+        let ctx = e
+            .chain()
+            .next()
+            .map(|c| c.to_string())
+            .filter(|c| !c.contains("http"))
+            .unwrap_or_default();
+        let line = if ctx.is_empty() || ctx == r.to_string() {
+            p.line().to_string()
+        } else {
+            format!("{ctx}: {}", p.line())
+        };
+        return Some((line, p.fix().map(String::from)));
+    }
+    if let Some(io) = e.chain().find_map(|c| c.downcast_ref::<std::io::Error>()) {
+        let what = e.chain().next().map(|c| c.to_string()).unwrap_or_default();
+        let (why, fix) = match io.raw_os_error() {
+            Some(libc::ENOSPC) | Some(libc::EDQUOT) => (
+                "this computer's disk is full",
+                "free some space (df -h ~), then run it again",
+            ),
+            Some(libc::EROFS) => ("that folder is read-only", "ptxp doctor --fix"),
+            Some(libc::EACCES) | Some(libc::EPERM) => (
+                "permission denied",
+                "ptxp doctor --fix   (it says which file and how to fix it)",
+            ),
+            _ => return None,
+        };
+        let line = if what.is_empty() || what == io.to_string() {
+            why.to_string()
+        } else {
+            format!("{what}: {why}")
+        };
+        return Some((line, Some(fix.to_string())));
+    }
+    None
 }
 
 /// With consent, the log's new lines go to the org's ptxp-metrics volume

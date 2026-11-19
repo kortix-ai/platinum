@@ -307,3 +307,21 @@ func TestRehydrationPostsTheAgreedShape(t *testing.T) {
 		t.Fatalf("request body = %+v, want {sandboxIds:[sbx_1 sbx_2]}", body)
 	}
 }
+
+// Boot rehydration only covers vms[] at boot. A VM tracked later (a held VM
+// adopted by the retry loop, or one rebuilt from disk on demand) must fail
+// closed from the moment it is tracked and get its policy re-applied.
+func TestLateAdoptionFailsClosedAndRehydrates(t *testing.T) {
+	for _, c := range []struct{ file, fn string }{
+		{"recovery_pending.go", "func adoptPending(id string, v *vmEntry) bool {"},
+		{"main.go", "func recoverOneFromDisk(sandboxID string) (*vmEntry, error) {"},
+	} {
+		body := funcBody(t, srcOf(t, c.file), c.fn)
+		mark := strings.Index(body, "markAdoptedUnhydrated(")
+		track := strings.Index(body, "trackVM(")
+		rehydrate := strings.Index(body, "rehydrateAdoptedVM(")
+		if mark < 0 || track < 0 || rehydrate < 0 || mark > track || rehydrate < track {
+			t.Errorf("%s: a late-adopted VM must be marked unhydrated before trackVM and rehydrated after it", c.fn)
+		}
+	}
+}

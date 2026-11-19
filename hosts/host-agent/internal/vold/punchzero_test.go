@@ -174,7 +174,7 @@ func TestPunchUnderPendingReplay(t *testing.T) {
 	for _, u := range sc.Units() {
 		crash.bm.touch(u / unitsPerBlock)
 	}
-	crash.replay = sc
+	crash.replay.Store(sc)
 
 	buf := make([]byte, BlockSize)
 	if err := m.readAt(ctx, buf, BlockSize); err != nil || !bytes.Equal(buf, make([]byte, BlockSize)) {

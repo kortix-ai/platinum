@@ -27,6 +27,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/kortix-ai/platinum/hosts/host-agent/internal/egresspolicy"
@@ -50,8 +51,9 @@ import (
 // The rules are deliberately not qualified by iifname either: at the IP forward
 // hook the iif is the bridge (pt-br0), never the TAP.
 //
-// Ships in counter-only mode by default. PT_EGRESS_GUARD_MODE=drop enforces;
-// PT_EGRESS_GUARD=off is the kill switch.
+// Blocks by default (reject: ICMP port unreachable, so a guest SDK probing
+// metadata fails fast). PT_EGRESS_GUARD_MODE=drop discards instead, =counter
+// only counts; PT_EGRESS_GUARD=off is the kill switch.
 // ---------------------------------------------------------------------------
 
 const guardChain = netguard.ChainName
@@ -79,9 +81,16 @@ func guardMode() string {
 	mode, ok := netguard.NormalizeMode(raw)
 	if !ok && !guardBadModeLog {
 		guardBadModeLog = true
-		log.Printf("[host-agent] WARN PT_EGRESS_GUARD_MODE=%q not understood, using counter", raw)
+		log.Printf("[host-agent] WARN PT_EGRESS_GUARD_MODE=%q not understood, using reject", raw)
 	}
 	return mode
+}
+
+// guestSMTPBlocked reports whether the guard refuses guest connections to
+// :25 (netguard.SMTPPort). On by default; PT_GUEST_SMTP=allow on a host is the
+// operator's opt-out, for a host whose tenants are vetted to run a mail relay.
+func guestSMTPBlocked() bool {
+	return !strings.EqualFold(strings.TrimSpace(os.Getenv("PT_GUEST_SMTP")), "allow")
 }
 
 // guardListRules returns the guard chain's current rules, normalised so they
@@ -178,7 +187,7 @@ func ensureEgressGuard() error {
 	}
 
 	mode := guardMode()
-	want, skipped := netguard.Rules(mode, bridgeSubnet, netguard.ParseCIDRList(os.Getenv("PT_EGRESS_BLOCK_CIDRS")))
+	want, skipped := netguard.Rules(mode, bridgeSubnet, netguard.ParseCIDRList(os.Getenv("PT_EGRESS_BLOCK_CIDRS")), guestSMTPBlocked())
 	for _, s := range skipped {
 		// Skip, never abort: one bad operator entry must not take the whole
 		// guard down.
@@ -979,8 +988,61 @@ func recoverEgressPolicies() {
 	markHydrationPending(ids)
 	rehydrateEgressFor(ids, targets)
 	if len(pendingHydrationIDs()) > 0 {
-		go func() { defer guard("egressRehydrateRetry"); retryEgressRehydration() }()
+		startEgressRehydrateRetry()
 	}
+}
+
+// egressRehydrateRetrying is set while a retryEgressRehydration loop runs, so a
+// late adoption joins the running loop (it re-reads the pending set each pass)
+// instead of starting a second one.
+var egressRehydrateRetrying atomic.Bool
+
+func startEgressRehydrateRetry() {
+	if !egressRehydrateRetrying.CompareAndSwap(false, true) {
+		return
+	}
+	go func() {
+		defer guard("egressRehydrateRetry")
+		for {
+			retryEgressRehydration()
+			egressRehydrateRetrying.Store(false)
+			// An id marked pending as the loop decided to exit would otherwise
+			// wait for the next adoption to be retried.
+			if len(pendingHydrationIDs()) == 0 || !egressRehydrateRetrying.CompareAndSwap(false, true) {
+				return
+			}
+		}
+	}()
+}
+
+// markAdoptedUnhydrated is called BEFORE a VM recovered after boot (a held VM
+// adopted by the retry loop, or one rebuilt from disk on demand) enters vms[].
+// From the moment it is tracked, the lease loop may arm credentials for it; it
+// must fail closed until its policy is re-applied and its lease answered, as a
+// VM recovered at boot does. Only this VM: every other sandbox is untouched.
+func markAdoptedUnhydrated(sandboxID string) { markHydrationPending([]string{sandboxID}) }
+
+// rehydrateAdoptedVM is recoverEgressPolicies for one VM tracked after boot.
+// Boot recovery only ever covered what was in vms[] at the time, so a VM held
+// for recovery and adopted later kept its kernel redirect into a proxy with no
+// registry entry for it: its proxied traffic blackholed, silently, for the
+// rest of the agent's life. Off the caller's path; the retry loop takes over
+// when the control plane does not answer.
+func rehydrateAdoptedVM(sandboxID string) {
+	go func() {
+		defer guard("egressRehydrateAdopted")
+		t, ok := recoveredTapTargets()[sandboxID]
+		if !ok {
+			// Gone already (a stop that adopted it to tear it down), or tracked
+			// without an address: the retry loop resolves either.
+			startEgressRehydrateRetry()
+			return
+		}
+		rehydrateEgressFor([]string{sandboxID}, map[string]tapTarget{sandboxID: t})
+		if pending, _ := hydrationPending(sandboxID); pending {
+			startEgressRehydrateRetry()
+		}
+	}()
 }
 
 // recoveredTapTargets snapshots the interface + address of every VM currently
@@ -1017,10 +1079,17 @@ func rehydrateEgressFor(ids []string, targets map[string]tapTarget) {
 			failed += end - start
 			continue
 		}
+		current := recoveredTapTargets()
 		for _, it := range resp.Policies {
 			t, ok := targets[it.SandboxID]
 			if !ok {
 				continue // the CP answered for something this host is not running
+			}
+			// The targets were read before the round trip. A VM stopped since
+			// must not get a chain and a proxy entry for an interface and an
+			// address that are no longer its own.
+			if now, still := current[it.SandboxID]; !still || now != t {
+				continue
 			}
 			var err error
 			if it.Egress == nil {

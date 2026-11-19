@@ -31,7 +31,7 @@ func (m *MemStore) set(key string, b []byte) {
 }
 
 func (m *MemStore) getObj(kind Kind, org, sha string) ([]byte, error) {
-	for _, k := range []string{ObjectKey(org, kind, sha), TrashKey(org, kind, sha), ObjectKey(PlatformOrg, kind, sha)} {
+	for _, k := range []string{ObjectKey(org, kind, sha), TrashKey(org, kind, sha), ObjectKey(PlatformOrg, kind, sha), TrashKey(PlatformOrg, kind, sha)} {
 		if b, ok := m.get(k); ok {
 			return b, nil
 		}

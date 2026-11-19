@@ -9,6 +9,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/kortix-ai/platinum/hosts/host-agent/internal/vold"
 	"github.com/kortix-ai/platinum/hosts/host-agent/internal/volimg"
@@ -58,6 +59,81 @@ func TestVolChunkerWritesRecipes(t *testing.T) {
 		if err != nil || !bytes.Equal(got, img[b*volimg.BlockSize:(b+1)*volimg.BlockSize]) {
 			t.Fatalf("block %d: %v", b, err)
 		}
+	}
+}
+
+// claimCounter counts the packs a write claims.
+type claimCounter struct {
+	*volimg.MemStore
+	mu     sync.Mutex
+	claims map[volimg.SHA]int
+}
+
+func (c *claimCounter) ClaimPack(ctx context.Context, org string, p volimg.SHA) error {
+	c.mu.Lock()
+	c.claims[p]++
+	c.mu.Unlock()
+	return c.MemStore.ClaimPack(ctx, org, p)
+}
+
+// A write that runs behind a commit's ack (ClaimBase) claims every pack of a
+// base recipe it inherits chunks from, the sweep fence a synchronous commit
+// gets from the base commit still being head. A base pack that is gone is not
+// inherited: the unchanged units are stored again, and the recipe names only
+// packs that exist.
+func TestVolChunkerClaimsInheritedBasePacks(t *testing.T) {
+	ctx := context.Background()
+	ms := volimg.NewMemStore()
+	st := &claimCounter{MemStore: ms, claims: map[volimg.SHA]int{}}
+	var text bytes.Buffer
+	for text.Len() < volimg.BlockSize {
+		text.WriteString("a block of text that chunks ")
+	}
+	base := append([]byte(nil), text.Bytes()[:volimg.BlockSize]...)
+	c := volChunker{st: st}
+	baseSha := vold.Sha(volimg.Sum(base))
+	if _, err := c.WriteChunked(ctx, vold.ChunkedReq{Org: "org", VolumeID: "vol", CommitID: "vc_1", Image: bytesView(base),
+		Dirty: func(int64) bool { return true }, Blocks: map[int64]vold.Sha{0: baseSha}, Base: map[int64]vold.Sha{}}); err != nil {
+		t.Fatal(err)
+	}
+	rec, err := ms.GetRecipe(ctx, "org", baseSha.String())
+	if err != nil || len(rec.Packs()) == 0 {
+		t.Fatalf("base recipe: %v", err)
+	}
+	next := append([]byte(nil), base...)
+	copy(next[40*4096:], bytes.Repeat([]byte("changed unit "), 300))
+	nextSha := vold.Sha(volimg.Sum(next))
+	edit := func(claimBase bool) volimg.ChunkRef {
+		_, err := c.WriteChunked(ctx, vold.ChunkedReq{Org: "org", VolumeID: "vol", CommitID: "vc_2", Image: bytesView(next),
+			Dirty:  func(u int64) bool { return u == 40 },
+			Blocks: map[int64]vold.Sha{0: nextSha}, Base: map[int64]vold.Sha{0: baseSha}, ClaimBase: claimBase})
+		if err != nil {
+			t.Fatal(err)
+		}
+		r, err := ms.GetRecipe(ctx, "org", nextSha.String())
+		if err != nil {
+			t.Fatal(err)
+		}
+		return r.Chunks[0]
+	}
+	edit(false)
+	if len(st.claims) != 0 {
+		t.Fatalf("a write that is not behind an ack claimed %v", st.claims)
+	}
+	edit(true)
+	for _, p := range rec.Packs() {
+		if st.claims[p] == 0 {
+			t.Fatalf("base pack %s inherited from without a claim", p)
+		}
+	}
+	// The base's pack is gone (the sweep took it): nothing inherits from it.
+	for _, p := range rec.Packs() {
+		ms.Delete(volimg.ObjectKey("org", volimg.KindPacks, p.String()))
+	}
+	edit(true)
+	got, err := st.Get(ctx, "org", nextSha.String())
+	if err != nil || !bytes.Equal(got, next) {
+		t.Fatalf("the block does not assemble without the gone pack: %v", err)
 	}
 }
 
@@ -134,5 +210,68 @@ func TestVolCatalogWire(t *testing.T) {
 		if !strings.HasPrefix(p, "/internal/hosts/host_test_cat/vol/chunks/") {
 			t.Fatalf("posted to %s", p)
 		}
+	}
+}
+
+// A claim slower than its bound gives up (the commit stores its chunks) and is
+// counted; a report as slow is still within its longer bound and recorded. A
+// claim the caller cancelled is not a control-plane timeout.
+func TestVolCatalogTimeoutsAreBoundedAndCounted(t *testing.T) {
+	slow := volCatalogClaimTimeout + 500*time.Millisecond
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case <-time.After(slow):
+		case <-r.Context().Done():
+			return
+		}
+		if strings.HasSuffix(r.URL.Path, "/vol/chunks/claim") {
+			_, _ = w.Write([]byte(`{"chunks":[]}`))
+			return
+		}
+		_, _ = w.Write([]byte(`{"recorded":1}`))
+	}))
+	defer srv.Close()
+	origURL, origHost := cpURL, hostID
+	cpURL, hostID = srv.URL, "host_test_cat"
+	defer func() { cpURL, hostID = origURL, origHost }()
+
+	cat := volCatalog{volumeID: "vol_1"}
+	chunk := volimg.Sum([]byte("c"))
+	claims, reports := volCatalogClaimTimeouts.Load(), volCatalogReportTimeouts.Load()
+	t0 := time.Now()
+	if _, err := cat.Claim(context.Background(), "org", "vol_1", "vc_up", []volimg.CatalogChunk{{Sha: chunk, Raw: 1}}, nil); err == nil {
+		t.Fatal("a claim slower than its bound answered")
+	}
+	if d := time.Since(t0); d > volCatalogClaimTimeout+time.Second {
+		t.Fatalf("claim took %s, bound %s", d, volCatalogClaimTimeout)
+	}
+	if got := volCatalogClaimTimeouts.Load() - claims; got != 1 {
+		t.Fatalf("claim timeouts counted %d, want 1", got)
+	}
+	ref := volimg.ChunkRef{Sha: chunk, Pack: chunk, Stored: 1, FrameRaw: 1, Raw: 1}
+	if err := cat.Stored(context.Background(), "org", "vol_1", "vc_up", []volimg.ChunkRef{ref}); err != nil {
+		t.Fatalf("report within its bound failed: %v", err)
+	}
+	if got := volCatalogReportTimeouts.Load() - reports; got != 0 {
+		t.Fatalf("report timeouts counted %d, want 0", got)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+	defer cancel()
+	if _, err := cat.Claim(ctx, "org", "vol_1", "vc_up", []volimg.CatalogChunk{{Sha: chunk, Raw: 1}}, nil); err == nil {
+		t.Fatal("a cancelled claim answered")
+	}
+	if got := volCatalogClaimTimeouts.Load() - claims; got != 1 {
+		t.Fatalf("a caller's own deadline was counted as a catalog timeout (%d)", got)
+	}
+}
+
+// A commit cuts git packs into recipes above 4096 spans only when the control
+// plane said every host reads them; otherwise the planner's pack splitting is off.
+func TestSplitSpansFollowsTheControlPlane(t *testing.T) {
+	if got := splitSpans(false); got >= 0 {
+		t.Fatalf("splitSpans(false) = %d, want negative (no pack splitting)", got)
+	}
+	if got := splitSpans(true); got != 0 {
+		t.Fatalf("splitSpans(true) = %d, want 0 (the planner default budget)", got)
 	}
 }

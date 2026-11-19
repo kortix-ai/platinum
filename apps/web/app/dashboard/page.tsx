@@ -10,6 +10,9 @@
 /* eslint-disable @typescript-eslint/no-explicit-any, @typescript-eslint/no-unused-vars, react-hooks/exhaustive-deps, react/no-unescaped-entities, @next/next/no-html-link-for-pages */
 
 import { PlatinumSelect } from '@/components/platinum-select';
+import { InlineError } from '@/components/inline-error';
+import { BusyLabel } from '@/components/busy-label';
+import { useAnchoredDialog } from '@/components/use-anchored-dialog';
 import React, { useEffect, useState, useRef, useCallback, useMemo } from 'react';
 import { createPortal } from 'react-dom';
 import { SpawnSandboxModal } from '@/components/spawn-sandbox-modal';
@@ -19,19 +22,30 @@ import { toast } from '@/lib/toast';
 import PtLogo from '@/components/pt-logo';
 import { PaneTabs } from '@/components/pane-tabs';
 import { useIsMobile } from '@/lib/use-is-mobile';
+import { stateBadgeClass, stateDotColour } from '@/lib/sandbox-state';
 import { browserWebSocketOrigin } from '@/lib/runtime-origin';
 import { OrganizationTab } from './OrganizationTab';
 import { AppsTab } from './AppsTab';
-import { WorkersTab, CellLogs, detailTabs, defaultDetailTab } from './WorkersTab';
-import { SandboxVolumes, VolumesTab } from './VolumesTab';   // persistent volumes — gated on me.features.volV1Enabled   // the folder a cell boots from — active version and the cells to restart   // EXPERIMENTAL apps — gated on me.features.appsEnabled (removable with the feature)
+import { BrowsersTab } from './BrowsersTab';   // EXPERIMENTAL browsers — gated on me.features.browsersEnabled
+import { WorkersTab, CellLogs, detailTabs, resolveDetailTab } from './WorkersTab';
+import { activePromoCredit } from '@/lib/promo-credit';
+import { fullName } from '@/lib/person-name';
+import { SandboxVolumes, VolumesTab } from './VolumesTab';   // persistent volumes — gated on me.features.volumes   // the folder a cell boots from — active version and the cells to restart   // EXPERIMENTAL apps — gated on me.features.appsEnabled (removable with the feature)
 import { Avatar } from './Avatar';
 import LaunchPane from './_launch/launch-pane';
 import { ResponsiveContainer, BarChart, Bar, XAxis, YAxis, Tooltip, CartesianGrid } from 'recharts';
 
 const h = React.createElement as any;
 // Where an email-verification link returns: absolute and fragment-free (the
-// relative-callback allowlist has no '#'; see sendVerification below).
-const verifyReturnUrl = () => `${location.origin}/dashboard?verified=1&tab=billing`;
+// relative-callback allowlist has no '#'; see useVerificationMail below).
+// Sent here from another page (?next=, e.g. a promo claim page at /<code>): the
+// verification link returns THERE, flagged ?verified=1, so the visitor lands on
+// the step they were on instead of the dashboard tab that sent the mail.
+const verifyReturnUrl = (tab = 'billing') => {
+  const next = safeNext();
+  if (next) return `${location.origin}${next}${next.includes('?') ? '&' : '?'}verified=1`;
+  return `${location.origin}/dashboard?verified=1&tab=${tab}`;
+};
 // Fired on window when the org's balance changes in this tab (a redeemed promo),
 // so the out-of-credits banner re-reads it instead of waiting for its poll.
 const BALANCE_CHANGED = 'pt:balance-changed';
@@ -93,12 +107,12 @@ const clearToken = () => { try { localStorage.removeItem('pt_org_token'); } catc
 
 const API = ''; // same-origin
 // Closed-beta access requests from the sign-in screen.
-const ACCESS_MAILTO = `mailto:marko@kortix.ai?subject=${encodeURIComponent('Platinum access request')}`;
-const stateColour = (s) => ({
-  running: 'b-run', creating: 'b-stop', starting: 'b-stop', stopping: 'b-stop',
-  stopped: 'b-mut', archived: 'b-arch', archiving: 'b-arch', unarchiving: 'b-arch',
-  'failed-start': 'b-err', failed: 'b-err', error: 'b-err',
-}[s] || 'b-mut');
+const stateColour = stateBadgeClass;
+
+// Volumes are on when the control plane has object storage and the org is not
+// switched off. volV1Enabled is the same value under the name a control plane
+// served before `volumes`.
+const volumesOn = (me) => !!(me?.features?.volumes ?? me?.features?.volV1Enabled);
 
 function fmtBytes(n) {
   if (!n && n !== 0) return '';
@@ -107,6 +121,7 @@ function fmtBytes(n) {
   if (n < 1024 ** 3) return (n / 1024 / 1024).toFixed(1) + ' MiB';
   return (n / 1024 / 1024 / 1024).toFixed(2) + ' GiB';
 }
+// "How long ago". A date still ahead reads 0s ago: use fmtLedgerWhen for those.
 function fmtDate(d) {
   if (!d) return '';
   const t = new Date(d);
@@ -282,6 +297,8 @@ function Modal({ title, subtitle, onClose, children, footer, wide = false }) {
   // Portalling makes that impossible for every caller, not just this one — the
   // next modal opened from inside any transformed subtree cannot regress it.
   const body = typeof document !== 'undefined' ? document.body : null;
+  const shellRef = useRef(null);
+  useAnchoredDialog(shellRef);
   const overlay = h('div', {
     // z-[70] sits ABOVE the drawer (.drawer-backdrop z-60 / .drawer-panel z-61 in
     // globals.css). A confirm() opened from INSIDE the drawer (Snapshots delete/
@@ -296,6 +313,7 @@ function Modal({ title, subtitle, onClose, children, footer, wide = false }) {
     onClick: e => { if (e.target === e.currentTarget) onClose?.(); },
   },
     h('div', {
+      ref: shellRef,
       onClick: e => e.stopPropagation(),
       className: 'modal-shell',
       style: wide ? { maxWidth: '900px' } : {},
@@ -318,7 +336,7 @@ function Modal({ title, subtitle, onClose, children, footer, wide = false }) {
 // is entirely CSS's; this handles the exit (slide out, THEN unmount) so the parent
 // just mounts/unmounts <Drawer> on an `open` flag; `onClose` fires after the
 // slide-out finishes. Esc + backdrop-click close; body scroll locked while open.
-function Drawer({ title, subtitle, onClose, children, footer, width, flush }) {
+function Drawer({ title, subtitle, onClose, children, footer, width, flush, actions }) {
   // Only the EXIT is state-driven. A mounted panel is already in its open
   // position (see .drawer-panel in globals.css) and animates itself in, so
   // nothing about reaching the drawer depends on a frame being scheduled.
@@ -351,7 +369,10 @@ function Drawer({ title, subtitle, onClose, children, footer, width, flush }) {
           h('div', { className: 'text-zinc-100 text-[16px] font-medium' }, title),
           subtitle && h('div', { className: 'text-zinc-500 text-[12px] mt-0.5' }, subtitle),
         ),
-        h('button', { onClick: close, className: 'drawer-x', 'aria-label': 'close' }, '×'),
+        // actions: optional icon buttons that sit left of the close button
+        actions ? h('div', { className: 'flex items-center gap-1' }, actions,
+          h('button', { onClick: close, className: 'drawer-x', 'aria-label': 'close' }, '×'))
+          : h('button', { onClick: close, className: 'drawer-x', 'aria-label': 'close' }, '×'),
       ),
       h('div', { className: flush ? 'drawer-body-flush' : 'drawer-body' }, children),
       footer && h('div', { className: 'drawer-foot' }, footer),
@@ -480,7 +501,7 @@ function ConfirmHost() {
         className: danger ? 'btn-danger' : 'btn-primary',
         disabled: !wordOk || !inputOk || busy,
         onClick: onConfirm,
-      }, busy ? '…' : (opts.confirmLabel || (danger ? 'Delete' : 'Confirm'))),
+      }, h(BusyLabel, { busy: busy, idle: opts.confirmLabel || (danger ? 'Delete' : 'Confirm'), working: '…' })),
     ),
   },
     opts.body && h('div', { className: 'text-[13px] text-zinc-300 whitespace-pre-line' }, opts.body),
@@ -526,8 +547,7 @@ function ConfirmHost() {
         className: 'input',
       }),
     ),
-    actionErr && h('div', { className: 'mt-4 frame border-red-900/60 bg-red-950/20 text-red-300 text-[13px] px-3 py-2 whitespace-pre-line' },
-      actionErr),
+    h(InlineError, { msg: actionErr, busy, className: 'mt-4 frame border-red-900/60 bg-red-950/20 text-red-300 text-[13px] px-3 py-2 whitespace-pre-line' }),
   );
 }
 
@@ -857,7 +877,7 @@ function InferencePlayground({ models, model, onModel, onRan }) {
       busy
         ? h('button', { className: 'btn-ghost text-[12px]', onClick: () => ctl.current?.abort() }, 'Stop')
         : h('button', { className: 'btn-primary', disabled: !prompt.trim(), onClick: run }, 'Send')),
-    err && h('div', { className: 'mt-3 frame border-red-900/60 bg-red-950/20 text-red-300 text-[13px] px-3 py-2' }, err,
+    h(InlineError, { msg: err, busy, className: 'mt-3 frame border-red-900/60 bg-red-950/20 text-red-300 text-[13px] px-3 py-2' },
       err === INFERENCE_402 && h('a', { href: '#billing', className: 'ml-2 underline' }, 'Add credits')),
     reasoning && h('details', { className: 'mt-3' },
       h('summary', { className: 'text-[11px] uppercase tracking-wider text-zinc-500 cursor-pointer' }, 'Reasoning'),
@@ -1054,6 +1074,12 @@ const Ico = {
     h('ellipse', { cx: 12, cy: 5, rx: 9, ry: 3 }),
     h('path',    { d: 'M3 5v14a9 3 0 0 0 18 0V5' }),
     h('path',    { d: 'M3 12a9 3 0 0 0 18 0' }),
+  ]),
+  // globe (Lucide "Globe") — Browsers
+  globe: () => _icoSvg([
+    h('circle', { cx: 12, cy: 12, r: 10 }),
+    h('path',   { d: 'M12 2a14.5 14.5 0 0 0 0 20 14.5 14.5 0 0 0 0-20' }),
+    h('path',   { d: 'M2 12h20' }),
   ]),
   // history (Lucide "History") — Webhook deliveries
   history: () => _icoSvg([
@@ -1324,6 +1350,18 @@ const EaArt = {
     );
     return eaVoxelSvg(cells, 118, [face], 6);
   },
+  // browsers — a globe in the cube's line style: the sphere, its equator and
+  // two parallels, one meridian, and a second meridian edged purple with the
+  // accent dot where it crosses the equator.
+  browser: () => h('svg', { width: 140, height: 96, viewBox: '0 0 140 96', fill: 'none' },
+    h('circle', { cx: 70, cy: 46, r: 38, style: _eaStyle('--ea-left', '--ea-line', 1.5) }),
+    h('path', { d: 'M38 26 Q70 37 102 26', strokeLinecap: 'round', style: _eaStyle(null, '--ea-line-dim', 1.5) }),
+    h('path', { d: 'M32 46 Q70 59 108 46', strokeLinecap: 'round', style: _eaStyle(null, '--ea-line', 1.5) }),
+    h('path', { d: 'M38 66 Q70 77 102 66', strokeLinecap: 'round', style: _eaStyle(null, '--ea-line-dim', 1.5) }),
+    h('ellipse', { cx: 70, cy: 46, rx: 32, ry: 38, style: _eaStyle(null, '--ea-line-dim', 1.5) }),
+    h('ellipse', { cx: 70, cy: 46, rx: 15, ry: 38, style: _eaStyle(null, '--ea-p-line', 1.5) }),
+    h('circle', { cx: 85, cy: 51, r: 3, style: _eaStyle('--ea-accent') }),
+  ),
   // invoices — a receipt slip from the card's half-height slab: line items,
   // a tear line, the total and the accent dot engraved on its top face.
   receipt: () => {
@@ -1422,6 +1460,11 @@ function EmptyState({ art, delay = 0, title, hint, action }) {
     action && h('div', { className: 'mt-5' }, action),
   );
 }
+
+// States a sandbox stays in until something acts on it. Anything else
+// (provisioning, starting, stopping, archiving, a state this list does not
+// know yet) is in motion, and the sandbox list polls fast while one is shown.
+const SETTLED_SANDBOX_STATES = new Set(['running', 'stopped', 'archived', 'failed', 'failed-start', 'error', 'deleted', 'paused']);
 
 // Polls `fn` every `intervalMs` while the document is visible and the deps
 // haven't changed. Hidden tabs make no request and a visibility return fires
@@ -1595,13 +1638,21 @@ const takeLiftoff = () => {
 // `launching`: signed in, the dashboard is mounting underneath and this
 // screen is the overlay flying the liftoff (`cold`: back from OAuth, no form).
 // `?next=/ptxp/app`: where a page that sent the user here to sign in wants
-// them back. Same-origin paths only (`/x`, never `//host` or a URL).
+// them back. Same-origin paths only (`/x`, never `//host` or a URL), decided
+// by the URL parser the redirect itself uses: `/<TAB>/evil.example` passed a
+// prefix check, and location.replace strips tabs and newlines into
+// `//evil.example` (security review 2026-11-16).
 function safeNext() {
   try {
     const n = new URLSearchParams(window.location.search).get('next');
-    return n && n.startsWith('/') && !n.startsWith('//') && !n.startsWith('/\\') ? n : null;
+    if (!n || !n.startsWith('/')) return null;
+    const u = new URL(n, window.location.origin);
+    return u.origin === window.location.origin ? u.pathname + u.search + u.hash : null;
   } catch { return null; }
 }
+
+// One id per sign-in field, from its label: 'Confirm password' -> 'pt-login-confirm-password'. The labels are unique on the screen.
+const fieldId = (label) => 'pt-login-' + label.toLowerCase().replace(/[^a-z0-9]+/g, '-');
 
 function Login({ onAuthed, launching = false, cold = false, onLaunchDone }) {
   const initialMode = (() => {
@@ -1616,7 +1667,8 @@ function Login({ onAuthed, launching = false, cold = false, onLaunchDone }) {
   const [password, setPassword] = useState('');
   const [confirmPw, setConfirmPw] = useState('');
   const [showPw, setShowPw] = useState(false);
-  const [name, setName] = useState('');
+  const [firstName, setFirstName] = useState('');
+  const [lastName, setLastName] = useState('');
   const [err, setErr] = useState('');
   const [busy, setBusy] = useState(false);
   // The launch scene reports whether it is up; with it, a sign-in flies the
@@ -1658,10 +1710,11 @@ function Login({ onAuthed, launching = false, cold = false, onLaunchDone }) {
   // we hide the Sign-up tab + the "Create an account" link so users don't
   // waste time typing into a dead end.
   const [signupsOpen, setSignupsOpen] = useState(true);
+  const [accessEmail, setAccessEmail] = useState('');
   const [passwordResetEnabled, setPasswordResetEnabled] = useState(false);
   useEffect(() => {
     fetch(API + '/v1/auth/config').then(r => r.ok ? r.json() : null).then(j => {
-      if (j) { setSignupsOpen(!!j.signupsOpen); setPasswordResetEnabled(!!j.passwordResetEnabled); }
+      if (j) { setSignupsOpen(!!j.signupsOpen); setAccessEmail(j.accessEmail || ''); setPasswordResetEnabled(!!j.passwordResetEnabled); }
       // If we landed on /dashboard#signup but signups are closed, fall back
       // to the sign-in form so the user isn't stranded on a hidden tab.
       if (j && !j.signupsOpen && initialMode === 'signup' && !inviteCode) setMode('login');
@@ -1675,12 +1728,12 @@ function Login({ onAuthed, launching = false, cold = false, onLaunchDone }) {
   const submitCreds = async (path) => {
     setBusy(true); setErr('');
     try {
-      // Name is optional in the form but required by the sign-up endpoint (a
+      // The name is optional in the form but required by the sign-up endpoint (a
       // missing one is a 400), so a blank one falls back to the email's local part.
       // The API mails the verification link with the sign-up; callbackURL is
       // where that link returns, the same place the Billing strip's resend uses.
       const body = mode === 'signup'
-        ? { email, password, name: name.trim() || email.split('@')[0], callbackURL: verifyReturnUrl() }
+        ? { email, password, name: fullName(firstName, lastName) || email.split('@')[0], callbackURL: verifyReturnUrl() }
         : { email, password };
       const r = await fetch(API + '/api/auth/' + path, {
         method: 'POST',
@@ -1738,13 +1791,16 @@ function Login({ onAuthed, launching = false, cold = false, onLaunchDone }) {
   const tab = (id, label) => h('button', {
     onClick: () => { setMode(id); setErr(''); window.location.hash = id; },
     className: 'px-3 py-1.5 text-[12px] uppercase tracking-wider transition ' +
-      (mode === id ? 'text-zinc-100 border-b border-brand-500' : 'text-zinc-500 hover:text-zinc-300'),
+      (mode === id ? 'text-zinc-100 border-b border-brand-500' : 'text-zinc-400 hover:text-zinc-300'),
   }, label);
 
+  // The label names its input (htmlFor/id): without it the password box, which has no placeholder on sign-in, reached a
+  // screen reader as an unnamed "secure edit text", and the email box was named only by its placeholder.
   const fld = (label, type, val, setter, opts = {}) => h('div', { className: 'mb-3' },
-    h('label', { className: 'block text-[12px] uppercase tracking-wider text-zinc-500 mb-1' }, label),
+    h('label', { htmlFor: fieldId(label), className: 'block text-[12px] uppercase tracking-wider text-zinc-400 mb-1' }, label),
     h('div', { className: 'relative' },
       h('input', {
+        id: fieldId(label),
         // `reveal` flips a password field to plain text via opts.revealed.
         type: opts.reveal ? (opts.revealed ? 'text' : 'password') : type,
         value: val, onChange: e => setter(e.target.value),
@@ -1786,7 +1842,7 @@ function Login({ onAuthed, launching = false, cold = false, onLaunchDone }) {
       h('div', { className: 'pt-login-mark flex items-center mb-1 text-zinc-100' },
         h(PtLogo),
       ),
-      h('div', { className: 'pt-login-lede text-[13px] text-zinc-500 mb-5' },
+      h('div', { className: 'pt-login-lede text-[13px] text-zinc-400 mb-5' },
         invitePreview
           ? h('span', null,
               'You were invited to ',
@@ -1813,9 +1869,10 @@ function Login({ onAuthed, launching = false, cold = false, onLaunchDone }) {
         // already filled (browser autofill case). Otherwise just acts like Tab.
         onSubmit: () => canCreds && submitCreds(mode === 'signup' ? 'sign-up/email' : 'sign-in/email'),
       }),
-      mode === 'signup' && fld('Name', 'text', name, setName, {
-        placeholder: 'optional', autoComplete: 'name',
-      }),
+      mode === 'signup' && h('div', { className: 'grid grid-cols-2 gap-3' },
+        fld('First name', 'text', firstName, setFirstName, { autoComplete: 'given-name' }),
+        fld('Last name', 'text', lastName, setLastName, { autoComplete: 'family-name' }),
+      ),
       mode !== 'forgot' && fld('Password', 'password', password, setPassword, {
         placeholder: mode === 'signup' ? '≥ 8 characters' : '',
         onSubmit: () => canCreds && submitCreds(mode === 'signup' ? 'sign-up/email' : 'sign-in/email'),
@@ -1833,11 +1890,11 @@ function Login({ onAuthed, launching = false, cold = false, onLaunchDone }) {
         h('a', {
           href: '#forgot',
           onClick: (e) => { e.preventDefault(); setMode('forgot'); setErr(''); },
-          className: 'text-[12px] text-zinc-500 hover:text-zinc-300',
+          className: 'text-[12px] text-zinc-400 hover:text-zinc-300',
         }, 'Forgot password?'),
       ),
 
-      err && h('div', { className: 'text-[13px] text-red-400 mb-3' }, err),
+      h(InlineError, { msg: err, busy, className: 'text-[13px] text-red-400 mb-3' }),
 
       mode !== 'forgot' && h('button', {
         disabled: !canCreds || busy,
@@ -1852,7 +1909,7 @@ function Login({ onAuthed, launching = false, cold = false, onLaunchDone }) {
       // GOOGLE_CLIENT_ID / GITHUB_CLIENT_ID env vars set. Better Auth's
       // social plugin handles the full redirect flow; we just kick it off.
       mode !== 'forgot' && oauthProviders.length > 0 && h(React.Fragment, null,
-        h('div', { className: 'flex items-center gap-3 my-4 text-[11px] uppercase tracking-wider text-zinc-600' },
+        h('div', { className: 'flex items-center gap-3 my-4 text-[11px] uppercase tracking-wider text-zinc-400' },
           h('div', { className: 'flex-1 border-t border-zinc-900' }), 'or',
           h('div', { className: 'flex-1 border-t border-zinc-900' }),
         ),
@@ -1870,7 +1927,7 @@ function Login({ onAuthed, launching = false, cold = false, onLaunchDone }) {
 
       mode === 'forgot' && h(ForgotPassword, { email, onBack: () => setMode('login') }),
 
-      mode === 'login' && (signupsOpen || invitePreview) && h('div', { className: 'text-center text-[12px] text-zinc-500 mt-4' },
+      mode === 'login' && (signupsOpen || invitePreview) && h('div', { className: 'text-center text-[12px] text-zinc-400 mt-4' },
         'New here? ',
         h('a', {
           href: '#signup',
@@ -1880,12 +1937,12 @@ function Login({ onAuthed, launching = false, cold = false, onLaunchDone }) {
       ),
       mode === 'login' && !signupsOpen && !invitePreview && h('div', { className: 'mt-5 pt-4 border-t border-zinc-900 text-[12px]' },
         h('div', { className: 'text-zinc-300' }, 'Signups are closed.'),
-        h('div', { className: 'text-zinc-500 mt-1 leading-relaxed' },
-          'Platinum runs internally at Kortix, for white-label self-hosting customers, and for friends & family. To request access, email ',
-          h('a', { href: ACCESS_MAILTO, className: 'text-zinc-300 hover:text-zinc-100 underline underline-offset-2' }, 'marko@kortix.ai'),
+        accessEmail && h('div', { className: 'text-zinc-400 mt-1 leading-relaxed' },
+          'To request access, email ',
+          h('a', { href: `mailto:${accessEmail}?subject=${encodeURIComponent('Platinum access request')}`, className: 'text-zinc-300 hover:text-zinc-100 underline underline-offset-2' }, accessEmail),
           '.'),
       ),
-      mode === 'signup' && h('div', { className: 'text-center text-[12px] text-zinc-500 mt-4' },
+      mode === 'signup' && h('div', { className: 'text-center text-[12px] text-zinc-400 mt-4' },
         'Have one? ',
         h('a', {
           href: '#login',
@@ -1961,7 +2018,7 @@ function ForgotPassword({ email: initialEmail, onBack }) {
       h('input', {
         type: 'email', value: email, onChange: e => setEmail(e.target.value),
         onKeyDown: e => { if (e.key === 'Enter') requestLink(); },
-        placeholder: 'you@example.com', autoFocus: true,
+        placeholder: 'you@example.com', autoFocus: true, 'aria-label': 'Email',
         className: 'w-full frame bg-black px-3 py-2 text-[14px] mb-3',
       }),
       msg && h('div', { className: 'text-[12px] text-amber-400 mb-2' }, msg),
@@ -1977,8 +2034,9 @@ function ForgotPassword({ email: initialEmail, onBack }) {
     step === 'reset' && h('div', null,
       h('div', { className: 'text-[13px] text-zinc-400 mb-3' }, 'Choose a new password. Every session of this account signs out.'),
       msg && h('div', { className: 'text-[12px] text-amber-400 mb-2' }, msg),
-      h('label', { className: 'block text-[11px] uppercase tracking-wider text-zinc-500 mb-1' }, 'New password'),
+      h('label', { htmlFor: 'pt-reset-new-password', className: 'block text-[11px] uppercase tracking-wider text-zinc-400 mb-1' }, 'New password'),
       h('input', {
+        id: 'pt-reset-new-password',
         type: 'password', value: newPw, onChange: e => setNewPw(e.target.value),
         onKeyDown: e => { if (e.key === 'Enter') submitReset(); },
         placeholder: '≥ 8 characters', autoFocus: true, autoComplete: 'new-password',
@@ -2019,9 +2077,10 @@ function Sidebar({ tab, onTab, onLogout, me, onSwitchOrg, onCreateOrg, theme, on
     ['Compute', [
       ['sandboxes', 'Sandboxes', 'box'],
       ['templates', 'Templates',     'layers'],
-      // Volumes only when this org has them (me.features.volV1Enabled, the same
-      // resolution every /v1/volumes route answers 404 behind).
-      ...(me?.features?.volV1Enabled ? [['volumes', 'Volumes', 'disk']] : []),
+      // Volumes only when this org has them (me.features.volumes: object storage
+      // on the control plane, the same check every /v1/volumes route answers behind).
+      ...(volumesOn(me) ? [['volumes', 'Volumes', 'disk']] : []),
+      ...(me?.features?.browsersEnabled ? [['browsers', 'Browsers', 'globe']] : []),
     ]],
     // EXPERIMENTAL apps — its OWN section directly below Compute so it reads as a
     // distinct thing from sandboxes. (At the arch level an app IS just a persistent
@@ -2029,11 +2088,9 @@ function Sidebar({ tab, onTab, onLogout, me, onSwitchOrg, onCreateOrg, theme, on
     // is purely presentational.) The whole section only renders when
     // flags.apps_enabled is on (me.features.appsEnabled); removable with the feature.
     ...(me?.features?.appsEnabled ? [['Apps', [['apps', 'Apps', 'rocket']]]] : []),
-    // Workers: what a cell boots from. Gated on flags.cell_runtime_enabled
-    // (me.features.cellRuntimeEnabled) — the same flag POST /v1/sandboxes
-    // refuses a runtime:cell create with. It used to render unconditionally, so
-    // a deployment with the runtime off still advertised the tab and every
-    // create behind it answered 501 runtime_not_enabled.
+    // Workers: what a cell boots from. Granted per org
+    // (me.features.cellRuntimeEnabled) — the same predicate POST /v1/sandboxes
+    // refuses a runtime:cell create with and /v1/workers answers 404 behind.
     ...(me?.features?.cellRuntimeEnabled ? [['Workers', [['workers', 'Workers', 'worker']]]] : []),
     // LLM inference. Its own section so it reads as a distinct capability.
     // On for every org; an org switched off (override false) sees why.
@@ -2315,7 +2372,7 @@ function SelectionBar({ count, onClear, children }) {
   );
 }
 
-function Sandboxes({ api, me, onTerminal, authedAt }) {
+function Sandboxes({ api, me, authedAt }) {
   // Pagination + filter state lives here. Refetched whenever any of these
   // change (debounced for the search box so each keystroke doesn't fire).
   const [data, setData]       = useState({ rows: [], total: 0, has_more: false });
@@ -2332,7 +2389,7 @@ function Sandboxes({ api, me, onTerminal, authedAt }) {
   const [secrets,  setSecrets]    = useState([]);
   const [volumes,  setVolumes]    = useState([]);
   const gpuEnabled = !!me?.features?.gpuEnabled;
-  const volumesEnabled = !!me?.features?.volV1Enabled;
+  const volumesEnabled = volumesOn(me);
   const residentialProxyEnabled = !!me?.features?.residentialProxyEnabled;
 
   const [query, setQuery]     = useState('');
@@ -2371,7 +2428,12 @@ function Sandboxes({ api, me, onTerminal, authedAt }) {
   useEffect(() => { setOffset(0); }, [debouncedQuery, stateFilter, runtimeFilter, limit]);
   useEffect(() => { api.get('/v1/runtimes').then(r => setRuntimes(r?.runtimes || [])).catch(() => {}); }, [api, authedAt]);
 
+  // When the list last asked, and whether every row it got back had settled
+  // (refs: a change must not restart the poll, see below).
+  const listAskedAt = useRef(0);
+  const listSettled = useRef(false);
   const refresh = useCallback(async () => {
+    listAskedAt.current = Date.now();
     const params = new URLSearchParams({ paginated: 'true', limit: String(limit), offset: String(offset) });
     if (stateFilter !== 'all') params.set('state', stateFilter);
     if (runtimeFilter !== 'all') params.set('runtime', runtimeFilter);
@@ -2385,6 +2447,7 @@ function Sandboxes({ api, me, onTerminal, authedAt }) {
       // microVM with a strange name (2026-09-05: "shop-cell"). Pick the cell
       // runtime explicitly in the filter to see them here anyway.
       const rows = runtimeFilter === 'all' ? r.rows.filter(s => s.runtime !== 'cell') : r.rows;
+      listSettled.current = rows.every((s) => SETTLED_SANDBOX_STATES.has(s?.state));
       const q = (debouncedQuery || '').trim().toLowerCase();
       const visible = q ? rows.filter(s =>
         (s.id || '').toLowerCase().includes(q) ||
@@ -2402,9 +2465,23 @@ function Sandboxes({ api, me, onTerminal, authedAt }) {
     // closure would keep the previous org's view alive until next poll tick.
   }, [api, limit, offset, stateFilter, runtimeFilter, debouncedQuery, authedAt]);
 
-  // Initial load + filter change + 4 s poll for the current page only.
+  // Initial load + filter change + a poll for the current page only.
   // Pauses while tab is hidden (no wasted fetches; re-fires on focus).
-  usePolling(refresh, 4000, [refresh]);
+  // A 4 s tick that asks every tick while any row on the page is between
+  // states (so a start or stop shows up promptly), and at most every 15 s once
+  // every row has settled. Each ask re-reads up to `limit` full sandbox rows
+  // from the database (~2.9 KB each), billed as PlanetScale egress; a dashboard
+  // left open on a settled page was ~36 KB/s of it (prod 2026-11-05). The
+  // interval itself never changes: a poll restarted on every settled/moving
+  // flip would ask again at once on each one. Actions refresh immediately.
+  // A new filter, page or org (a new `refresh`) asks at once; the tick then
+  // skips until its own spacing is due, so that is one ask, not two.
+  useEffect(() => { if (document.visibilityState === 'visible') refresh(); }, [refresh]);
+  const listTick = useCallback(() => {
+    if (Date.now() - listAskedAt.current < (listSettled.current ? 15_000 : 3_500)) return;
+    refresh();
+  }, [refresh]);
+  usePolling(listTick, 4000, [listTick]);
 
   // Wired into the shared modal. The modal owns the form's submitting state +
   // error rendering; our job is to refresh the list + toast on success.
@@ -2417,14 +2494,14 @@ function Sandboxes({ api, me, onTerminal, authedAt }) {
     // state transition (running → stopping → stopped) is host-driven and
     // takes 1-3s. The previous "pause ok" toast confused users into thinking
     // it had already paused while the row still showed "running".
-    const transitionVerb = { pause: 'pausing', resume: 'resuming', fork: 'forking', archive: 'archiving' }[op] ?? op;
+    const transitionVerb = { pause: 'pausing', resume: 'resuming', start: 'starting', fork: 'forking', archive: 'archiving' }[op] ?? op;
     try {
       await api.post(`/v1/sandboxes/${id}/${op}`, body);
       toast.success(`${transitionVerb} ${id.slice(0, 18)}…`);
       // Optimistically mark the row in a transition state so the badge updates
       // before the next 4 s poll tick. refresh() right after picks up reality.
       setData(d => ({ ...d, rows: d.rows.map(s => s.id === id
-        ? { ...s, state: op === 'pause' ? 'stopping' : op === 'resume' ? 'starting' : s.state }
+        ? { ...s, state: op === 'pause' ? 'stopping' : (op === 'resume' || op === 'start') ? 'starting' : s.state }
         : s) }));
       await refresh();
     } catch { /* toasted */ }
@@ -2509,13 +2586,13 @@ function Sandboxes({ api, me, onTerminal, authedAt }) {
   };
 
   // State filter dropdown — common states; "all" first.
-  const STATES = ['all', 'running', 'stopped', 'starting', 'provisioning', 'failed-start', 'archived', 'archiving'];
+  const STATES = ['all', 'running', 'stopped', 'starting', 'provisioning', 'resuming', 'restoring', 'stopping', 'migrating', 'archiving', 'archived', 'unarchiving', 'failed-start', 'lost'];
 
-  // Per-sandbox modals
-  const [portsFor, setPortsFor] = useState(null);
-  const [snapsFor, setSnapsFor] = useState(null);
-  const [filesFor, setFilesFor] = useState(null);
-  const [detailFor, setDetailFor] = useState(null);   // row-click → detail drawer
+  // The sandbox drawer. A row click opens it on its default tab; a quick action
+  // (terminal, logs, the ⋯ menu's Files/Snapshots/Network) opens it on that tab.
+  const [detailFor, setDetailFor] = useState(null);
+  const [detailTab, setDetailTab] = useState(null);
+  const openDetail = (s, tab = null) => { setDetailTab(tab); setDetailFor(s); };
 
   const failedCount = data.rows.filter(s => s.state === 'failed-start').length;
   // Maintenance notices: a host being drained for an update stamps each running
@@ -2663,7 +2740,7 @@ function Sandboxes({ api, me, onTerminal, authedAt }) {
                 const stopped = s.state === 'stopped';
                 return h('tr', {
                   key: s.id,
-                  onClick: () => setDetailFor(s),
+                  onClick: () => openDetail(s),
                   className: 'cursor-pointer ' + (sel.isSel(s.id) ? 'bg-zinc-900/70' : 'hover:bg-zinc-900/40'),
                 },
                   // Per-row select — stopPropagation so it doesn't open the drawer.
@@ -2710,18 +2787,18 @@ function Sandboxes({ api, me, onTerminal, authedAt }) {
                   // the ⋯ menu. stopPropagation so clicks don't also open the drawer.
                   h('td', { className: 'text-right whitespace-nowrap', onClick: (e) => e.stopPropagation() },
                     // Start/stop toggle + terminal on EVERY row so the action column
-                    // never shifts; terminal is disabled until the box is running.
+                    // never shifts. A box that is not running opens on the tab's Start.
                     running
                       ? h(IconBtn, { icon: 'pause',  label: 'stop',  onClick: () => act(s.id, 'pause') })
-                      : h(IconBtn, { icon: 'resume', label: 'start', onClick: () => act(s.id, 'resume') }),
+                      : h(IconBtn, { icon: 'resume', label: 'start', onClick: () => act(s.id, s.state === 'archived' ? 'start' : 'resume') }),
                     // A cell has no terminal (501 by the runtime gate): its action is the log
                     // read, which opens the drawer on Logs — readable stopped or running.
                     (s.runtime === 'cell')
-                      ? h(IconBtn, { icon: 'scroll', label: 'logs', onClick: () => setDetailFor(s) })
-                      : h(IconBtn, { icon: 'shell', label: running ? 'terminal' : 'start the sandbox to open a terminal', onClick: () => onTerminal(s), disabled: !running }),
+                      ? h(IconBtn, { icon: 'scroll', label: 'logs', onClick: () => openDetail(s, 'logs') })
+                      : h(IconBtn, { icon: 'shell', label: 'terminal', onClick: () => openDetail(s, 'terminal') }),
                     h(RowMenu, {
                       s, running,
-                      onFiles: setFilesFor, onSnaps: setSnapsFor, onPorts: setPortsFor,
+                      onOpen: openDetail,
                       onFork: fork, onRename: rename,
                       onArchive: async (x) => {
                         if (await confirm({ title: `Archive ${x.name || x.id}?`, body: 'Frees its host footprint (offloaded to storage). Data is kept and it can be unarchived.', confirmLabel: 'Archive' }))
@@ -2751,16 +2828,13 @@ function Sandboxes({ api, me, onTerminal, authedAt }) {
       );
     })(),
 
-    portsFor && h(PortsModal, { api, sandbox: portsFor, onClose: () => setPortsFor(null), onChange: refresh }),
-    snapsFor && h(SnapshotsModal, { api, sandbox: snapsFor, onClose: () => setSnapsFor(null) }),
-    filesFor && h(FilesModal, { api, sandbox: filesFor, onClose: () => setFilesFor(null) }),
     detailFor && h(SandboxDetail, {
       // Re-derive from the live list (4 s poll) so the open panel reflects
       // state changes — e.g. Start flips stopped→running and the terminal mounts.
       s: (data.rows || []).find(x => x.id === detailFor.id) || detailFor,
       api,
+      initialTab: detailTab,
       onClose: () => setDetailFor(null),
-      onFiles: setFilesFor, onSnaps: setSnapsFor, onPorts: setPortsFor,
       onFork: fork, onRename: rename, onDelete: del, act, volumesEnabled,
     }),
   );
@@ -2776,9 +2850,10 @@ function Sandboxes({ api, me, onTerminal, authedAt }) {
 // `absolute` menu got clipped by that wrapper on the bottom rows (Rename/Delete
 // lost). Portalling escapes the wrapper; it also flips above the trigger when
 // there isn't room below the viewport.
-function RowMenu({ s, running, onFiles, onSnaps, onPorts, onFork, onRename, onArchive, onDelete }) {
+function RowMenu({ s, running, onOpen, onFork, onRename, onArchive, onDelete }) {
   const [open, setOpen] = useState(false);
   const [pos, setPos] = useState(null);   // fixed-viewport {top,left}; null until measured
+  const isCell = s.runtime === 'cell';
   const btnRef = useRef(null);
   const menuRef = useRef(null);
 
@@ -2831,10 +2906,11 @@ function RowMenu({ s, running, onFiles, onSnaps, onPorts, onFork, onRename, onAr
           // hidden until measured so the first (unpositioned) paint doesn't flash
           style: pos ? { top: pos.top, left: pos.left } : { top: 0, left: 0, visibility: 'hidden' },
         },
-          running && item('Files',     () => onFiles(s)),
-          running && item('Snapshots', () => onSnaps(s)),
-          running && item('Network',   () => onPorts(s)),
-          running && item('Fork',      () => onFork(s)),
+          // A cell has no files, snapshots or fork (501 by the runtime gate).
+          running && !isCell && item('Files',     () => onOpen(s, 'files')),
+          running && !isCell && item('Snapshots', () => onOpen(s, 'snapshots')),
+          running && item('Network',   () => onOpen(s, 'ports')),
+          running && !isCell && item('Fork',      () => onFork(s)),
           item('Rename', () => onRename(s)),
           // Archive frees the box's host footprint (offloaded to S3), keeping
           // its data recoverable. The API requires a STOPPED box, so only offer
@@ -2903,17 +2979,18 @@ function ResizeRow({ api, s, running }) {
   );
 }
 
-function SandboxDetail({ s, api, onClose, onFiles, onSnaps, onPorts, onFork, onRename, onDelete, act, volumesEnabled }) {
+function SandboxDetail({ s, api, initialTab, onClose, onFork, onRename, onDelete, act, volumesEnabled }) {
   // Right-pane view. On mobile the panel is ONE column and the details column
   // joins the same tab set as 'overview' — so `null` means "whatever this
   // viewport's default is", resolved below without a layout-flashing effect.
-  const [tabState, setTab] = useState(null);
+  // A quick action names the tab to open on.
+  const [tabState, setTab] = useState(initialTab ?? null);
   const mobile = useIsMobile();
   // A cell (runtime 'cell') has no terminal, files or snapshots — those routes
   // answer 501 by the runtime gate — so its workspace opens on its logs, the one
   // thing an operator opens a cell for (the Workers tab's log panel, reused).
   const isCell = (s.runtime || 'microvm') === 'cell';
-  const tab = tabState ?? defaultDetailTab({ isCell, mobile });
+  const tab = resolveDetailTab(tabState, { isCell, mobile });
   const running = s.state === 'running';
   const stopped = s.state === 'stopped';
   const res = s.metadata && s.metadata.res;
@@ -2956,10 +3033,11 @@ function SandboxDetail({ s, api, onClose, onFiles, onSnaps, onPorts, onFork, onR
     // competing with Stop. Delete lives in the Settings tab's Danger zone.
     h('div', { className: 'flex items-center justify-between gap-2 mt-3' },
       h('span', { className: 'flex items-center gap-2 text-[13px]' },
-        h('span', { className: 'w-2 h-2 rounded-full ' + ({ running: 'bg-emerald-500', stopped: 'bg-zinc-500', starting: 'bg-amber-500', stopping: 'bg-amber-500', restoring: 'bg-amber-500', archived: 'bg-zinc-600', error: 'bg-red-500', failed_start: 'bg-red-500' }[s.state] || 'bg-zinc-500') }),
+        h('span', { className: 'w-2 h-2 rounded-full ' + stateDotColour(s.state) }),
         h('span', { className: 'text-zinc-200 capitalize' }, (s.state || 'unknown').replace(/_/g, ' ')),
       ),
       stopped && h('button', { className: 'btn-secondary text-[12px]', onClick: () => act(s.id, 'resume') }, 'Start'),
+      s.state === 'archived' && h('button', { className: 'btn-secondary text-[12px]', onClick: () => act(s.id, 'start') }, 'Start'),
       running && h('button', { className: 'btn-secondary text-[12px]', onClick: () => act(s.id, 'pause') }, 'Stop'),
     ),
     // Placement
@@ -3038,6 +3116,7 @@ function SandboxDetail({ s, api, onClose, onFiles, onSnaps, onPorts, onFork, onR
     h('div', { className: 'text-zinc-300 text-[13px]' }, isCell ? 'Cell is not running' : 'Sandbox is not running'),
     h('div', { className: 'text-zinc-600 text-[12px]' }, isCell ? 'Start it to see its network. Its logs are readable from the Logs tab.' : 'Start it to open a terminal or browse files.'),
     stopped ? h('button', { className: 'btn-primary text-[12px] mt-3', onClick: () => act(s.id, 'resume') }, 'Start sandbox') : null,
+    s.state === 'archived' ? h('button', { className: 'btn-primary text-[12px] mt-3', onClick: () => act(s.id, 'start') }, 'Start sandbox') : null,
   );
   // Settings tab — management + danger zone. Renders regardless of run state.
   const settingsRow = (title, desc, btn) => h('div', { className: 'flex items-center justify-between gap-4 py-3 border-t border-zinc-900' },
@@ -3075,12 +3154,12 @@ function SandboxDetail({ s, api, onClose, onFiles, onSnaps, onPorts, onFork, onR
         : !running
           ? notRunning
           : tab === 'files'
-            ? h('div', { className: 'flex-1 min-h-0', key: 'files-' + s.id }, h(FilesModal, { api, sandbox: s, embedded: true }))
+            ? h('div', { className: 'flex-1 min-h-0', key: 'files-' + s.id }, h(FilesModal, { api, sandbox: s }))
             : tab === 'ports'
-              ? h('div', { className: 'flex-1 min-h-0', key: 'ports-' + s.id }, h(PortsModal, { api, sandbox: s, embedded: true, onChange: () => {} }))
+              ? h('div', { className: 'flex-1 min-h-0', key: 'ports-' + s.id }, h(PortsModal, { api, sandbox: s }))
               : tab === 'snapshots'
-                ? h('div', { className: 'flex-1 min-h-0', key: 'snaps-' + s.id }, h(SnapshotsModal, { api, sandbox: s, embedded: true }))
-                : h(TerminalPane, { sandbox: s, bare: true, key: 'term-' + s.id }),
+                ? h('div', { className: 'flex-1 min-h-0', key: 'snaps-' + s.id }, h(SnapshotsModal, { api, sandbox: s }))
+                : h(TerminalPane, { sandbox: s, key: 'term-' + s.id }),
   );
 
   // Desktop = details column + workspace side by side. Mobile = workspace only,
@@ -3094,7 +3173,7 @@ function SandboxDetail({ s, api, onClose, onFiles, onSnaps, onPorts, onFork, onR
 // FilesModal — browses the whole guest filesystem via /v1/sandboxes/:id/files
 // (vsock RPC, absolute paths anywhere: /workspace, /etc, /root, ...). Opens on
 // /workspace and falls back to / when the template has no /workspace.
-function FilesModal({ api, sandbox, onClose, embedded }) {
+function FilesModal({ api, sandbox }) {
   const [cwd, setCwd]   = useState('/workspace');
   const [rows, setRows] = useState(null);
   const [err, setErr]   = useState('');
@@ -3186,9 +3265,7 @@ function FilesModal({ api, sandbox, onClose, embedded }) {
     return (n / 1024 / 1024 / 1024).toFixed(2) + ' GiB';
   };
 
-  // Toolbar actions (folder/upload/refresh) shared by the Drawer footer and the
-  // embedded (tab-pane) header. The hidden file input lives here so it renders in
-  // whichever mode is active.
+  // Toolbar actions (folder/upload/refresh). The hidden file input lives here.
   const toolbar = h(React.Fragment, null,
     h('input', { type: 'file', multiple: true, ref: fileInputRef, style: { display: 'none' },
       onChange: e => { upload(e.target.files); e.target.value = ''; } }),
@@ -3196,7 +3273,7 @@ function FilesModal({ api, sandbox, onClose, embedded }) {
     h('button', { className: 'btn-ghost text-[12px]', onClick: () => fileInputRef.current?.click(), disabled: busy }, busy ? 'working…' : '↑ upload'),
     h('button', { className: 'btn-ghost text-[12px]', onClick: refresh, disabled: busy }, '↻ refresh'),
   );
-  const body = h('div', { onDrop, onDragOver, className: 'flex flex-col gap-2', style: embedded ? undefined : { minHeight: 360 } },
+  const body = h('div', { onDrop, onDragOver, className: 'flex flex-col gap-2' },
       // Clickable breadcrumb. Each segment jumps to that level — no .. button.
       h('nav', { className: 'flex items-center gap-1 text-[12px] font-mono flex-wrap', 'aria-label': 'path' },
         (() => {
@@ -3251,21 +3328,14 @@ function FilesModal({ api, sandbox, onClose, embedded }) {
                 )),
       ),
     );
-  // Embedded (sandbox-detail "Files" tab): render the browser + a compact
-  // toolbar, no Drawer chrome. Otherwise the standalone Drawer modal.
-  if (embedded) return h('div', { className: 'flex flex-col h-full min-h-0 p-3 gap-2 overflow-y-auto' },
+  // The sandbox drawer's Files tab: the browser + a compact toolbar.
+  return h('div', { className: 'flex flex-col h-full min-h-0 p-3 gap-2 overflow-y-auto' },
     h('div', { className: 'flex items-center gap-2 shrink-0' }, toolbar),
     body,
   );
-  return h(Drawer, {
-    title: `Files · ${sandbox.id}`,
-    subtitle: 'Browse and manage files inside the sandbox.',
-    onClose, width: '720px',
-    footer: h(React.Fragment, null, toolbar, h('button', { className: 'btn-primary', onClick: onClose }, 'Close')),
-  }, body);
 }
 
-function SnapshotsModal({ api, sandbox, onClose, embedded }) {
+function SnapshotsModal({ api, sandbox }) {
   const [rows, setRows] = useState(null);
   const [busy, setBusy] = useState(false);
   const [err, setErr]   = useState('');
@@ -3295,7 +3365,7 @@ function SnapshotsModal({ api, sandbox, onClose, embedded }) {
       body: `Sandbox ${sandbox.id}\nfrom snapshot ${sid}\n\nThe sandbox's live state (memory, running processes, scratch files) is replaced with the snapshot.`,
       confirmLabel: 'Restore', danger: true,
     })) return;
-    try { await api.post(`/v1/sandboxes/${sandbox.id}/restore`, { snapshot_id: sid }); toast.success('restoring'); onClose(); }
+    try { await api.post(`/v1/sandboxes/${sandbox.id}/restore`, { snapshot_id: sid }); toast.success('restoring'); }
     catch { /* toasted */ }
   };
   // Clone = a brand-new, separately-billed sandbox from this snapshot; the
@@ -3337,8 +3407,7 @@ function SnapshotsModal({ api, sandbox, onClose, embedded }) {
           )),
         ),
   );
-  if (embedded) return h('div', { className: 'flex flex-col h-full min-h-0 p-4 overflow-y-auto' }, body);
-  return h(Drawer, { title: `Snapshots · ${sandbox.id}`, onClose, width: '680px' }, body);
+  return h('div', { className: 'flex flex-col h-full min-h-0 p-4 overflow-y-auto' }, body);
 }
 
 // ── network policy ────────────────────────────────────────────────
@@ -3799,7 +3868,7 @@ function NetworkSection({ api, sandboxId, onApplied }) {
 // with their public URL + copy button. Form to add a new port (number,
 // public toggle, optional TTL when private). Reads sandbox metadata
 // for current state, posts/deletes through /v1/sandboxes/:id/expose.
-function PortsModal({ api, sandbox, onClose, onChange, embedded }) {
+function PortsModal({ api, sandbox }) {
   const [sbx, setSbx]     = useState(sandbox);
   const [port, setPort]   = useState('8000');   // sensible default so Expose is ready
   const [pub,  setPub]    = useState(true);
@@ -3868,7 +3937,6 @@ function PortsModal({ api, sandbox, onClose, onChange, embedded }) {
       setLast({ port: portNum, url: r.url, token: r.token, public: r.public });
       setPort('');
       await refresh();
-      onChange?.();
     } catch (e) {
       setErr(String(e?.message || e));
     } finally { setBusy(false); }
@@ -3880,13 +3948,12 @@ function PortsModal({ api, sandbox, onClose, onChange, embedded }) {
     try {
       await api.del(`/v1/sandboxes/${sandbox.id}/expose/${p}`);
       await refresh();
-      onChange?.();
     } catch (e) { setErr(String(e?.message || e)); }
     finally { setBusy(false); }
   };
 
   const body = h(React.Fragment, null,
-    err && h('div', { className: 'frame border-red-900/60 bg-red-950/20 text-red-300 text-[12px] px-3 py-2 mb-4' }, err),
+    h(InlineError, { msg: err, busy, className: 'frame border-red-900/60 bg-red-950/20 text-red-300 text-[12px] px-3 py-2 mb-4' }),
 
     // ─ list of currently exposed ports ─
     h('div', { className: 'mb-5' },
@@ -3929,7 +3996,7 @@ function PortsModal({ api, sandbox, onClose, onChange, embedded }) {
           tall: true,
         }),
         !pub && h('input', { type: 'number', min: 60, max: 31536000, value: ttl, onChange: e => setTtl(e.target.value), title: 'token TTL (seconds)', placeholder: 'TTL (s)', 'aria-label': 'token TTL seconds', className: 'input', style: { width: 104 } }),
-        h('button', { type: 'submit', disabled: busy || !port, className: 'btn-primary ml-auto' }, busy ? 'exposing…' : '+ Expose'),
+        h('button', { type: 'submit', disabled: busy || !port, className: 'btn-primary ml-auto' }, h(BusyLabel, { busy: busy, idle: '+ Expose', working: 'exposing…' })),
       ),
       // Common-port suggestions — framed chips, click to fill the port field.
       h('div', { className: 'flex items-center flex-wrap gap-1.5 mt-3 text-[11px]' },
@@ -3963,20 +4030,12 @@ function PortsModal({ api, sandbox, onClose, onChange, embedded }) {
     // ─ per-sandbox outbound network policy ─
     h(NetworkSection, { api, sandboxId: sandbox.id, onApplied: refresh }),
   );
-  if (embedded) return h('div', { className: 'flex flex-col h-full min-h-0 p-4 overflow-y-auto' }, body);
-  return h(Drawer, {
-    title: 'Network',
-    subtitle: h('span', null, sandbox.id, ' · ', h('code', { className: 'text-zinc-300' }, sbx.internalIp || '?')),
-    onClose,
-    width: '560px',
-    // No footer: Drawer already renders a close control in its header, and a
-    // second one at the bottom is the same action twice with no second meaning.
-  }, body);
+  return h('div', { className: 'flex flex-col h-full min-h-0 p-4 overflow-y-auto' }, body);
 }
 
 // ── terminal pane (xterm via WebSocket → in-VM PTY) ──────────────
 // Embeddable: renders a thin status bar + the xterm surface, fills its parent.
-// Used both standalone (TerminalModal) and inside the sandbox detail panel.
+// Used inside the sandbox detail panel.
 const XTERM_DARK = {
   background: '#0a0a0c', foreground: '#e8e8ec',
   cursor: '#e8e8ec', selectionBackground: '#e8e8ec44',
@@ -4052,13 +4111,13 @@ function fitFixedGrid(term, host) {
   try { term.options.fontSize = next; term.resize(PTY_COLS, PTY_ROWS); } catch {}
 }
 
-function TerminalPane({ sandbox, bare }) {
+function TerminalPane({ sandbox }) {
   const theme = React.useContext(ChartThemeCtx);
   const containerRef = React.useRef(null);
   const termRef = React.useRef(null);
   const cleanupRef = React.useRef(null);
   const resizeCleanupRef = React.useRef(null);
-  const [status, setStatus] = useState('connecting');
+  const [failed, setFailed] = useState('');   // the terminal could not start
 
   // Live theme swap — recolours the OPEN terminal on theme toggle, no reconnect.
   useEffect(() => {
@@ -4116,7 +4175,6 @@ function TerminalPane({ sandbox, bare }) {
         ws = new WebSocket(wsUrl);
         ws.binaryType = 'arraybuffer';
         ws.onopen    = () => {
-          setStatus('connected');
           // Second fit pass, for the panes that mount before they have a size —
           // the first ran the instant term.open() returned. Cheap and idempotent:
           // it no-ops once the measured font size stops changing.
@@ -4124,8 +4182,7 @@ function TerminalPane({ sandbox, bare }) {
           term.write('\x1b[36m✓ connected — ' + sandbox.id + '\x1b[0m\r\n');
           term.focus();
         };
-        ws.onclose   = () => { setStatus('disconnected'); term.write('\r\n\x1b[33m✗ disconnected\x1b[0m\r\n'); };
-        ws.onerror   = () => { setStatus('error'); };
+        ws.onclose   = () => { term.write('\r\n\x1b[33m✗ disconnected\x1b[0m\r\n'); };
         ws.onmessage = (e) => {
           const data = typeof e.data === 'string' ? e.data : new Uint8Array(e.data);
           term.write(data);
@@ -4149,7 +4206,7 @@ function TerminalPane({ sandbox, bare }) {
         cleanupRef.current = onContainerClick;
         resizeCleanupRef.current = onResize;
       } catch (e) {
-        setStatus('error: ' + (e?.message || e));
+        setFailed(String(e?.message || e));
       }
     })();
 
@@ -4171,38 +4228,12 @@ function TerminalPane({ sandbox, bare }) {
   }, [sandbox.id]);
 
   return h('div', { className: 'flex flex-col h-full min-h-0 ' + (theme === 'light' ? 'bg-white' : 'bg-[#0a0a0c]') },
-    // `bare` (inside the detail-panel tab bar) drops this status header so there's
-    // no double bar above the terminal — the xterm prints its own connected line.
-    bare ? null : h('div', { className: 'h-9 flex items-center gap-2 px-3 border-b border-zinc-900 text-[11px] shrink-0' },
-      h('span', { className: 'w-2 h-2 rounded-full ' + (status === 'connected' ? 'bg-emerald-500' : status === 'connecting' ? 'bg-amber-500' : 'bg-red-500') }),
-      h('span', { className: 'text-zinc-300' }, 'Terminal'),
-      h('span', { className: 'ml-auto text-zinc-600 tracking-wide' }, status),
-    ),
+    failed ? h('div', { role: 'alert', className: 'px-3 py-2 text-[12px] text-red-400 border-b border-zinc-900 shrink-0' }, 'Terminal failed: ' + failed) : null,
     h('div', { ref: containerRef, className: 'flex-1 p-2 overflow-hidden min-h-0' }),
   );
 }
 
 // ── terminal modal — quick full-view terminal (row shortcut) ─────
-function TerminalModal({ sandbox, onClose }) {
-  useEffect(() => {
-    const onKey = (e) => { if (e.key === 'Escape') onClose(); };
-    document.addEventListener('keydown', onKey);
-    return () => document.removeEventListener('keydown', onKey);
-  }, [onClose]);
-  return h('div', {
-    className: 'fixed inset-0 z-50 bg-black/80 backdrop-blur-sm flex items-center justify-center p-6',
-    onClick: e => { if (e.target === e.currentTarget) onClose(); },
-  },
-    h('div', { className: 'w-full max-w-5xl h-[78vh] frame bg-zinc-950 flex flex-col overflow-hidden' },
-      h('div', { className: 'h-10 flex items-center justify-between px-4 border-b border-zinc-900 text-[12px] shrink-0' },
-        h('span', { className: 'text-zinc-300 font-mono truncate' }, sandbox.name || sandbox.id),
-        h('button', { onClick: onClose, className: 'text-zinc-500 hover:text-zinc-100 px-2' }, '✕ close'),
-      ),
-      h('div', { className: 'flex-1 min-h-0' }, h(TerminalPane, { sandbox })),
-    ),
-  );
-}
-
 // ── templates tab ──────────────────────────────────────────────────
 function Templates({ api, me, authedAt }) {
   const [data, setData]   = useState({ rows: [], total: 0, has_more: false });
@@ -4715,7 +4746,7 @@ function EditTemplateModal({ api, template, onClose, onSaved }) {
     onClose,
     footer: h(React.Fragment, null,
       h('button', { type: 'button', onClick: onClose, disabled: busy, className: 'btn-secondary' }, 'cancel'),
-      h('button', { type: 'submit', form: 'edit-tpl-form', disabled: busy, className: 'btn-primary' }, busy ? 'saving…' : 'save'),
+      h('button', { type: 'submit', form: 'edit-tpl-form', disabled: busy, className: 'btn-primary' }, h(BusyLabel, { busy: busy, idle: 'save', working: 'saving…' })),
     ),
   },
     h('form', { id: 'edit-tpl-form', onSubmit: save, className: 'space-y-4' },
@@ -4743,7 +4774,7 @@ function EditTemplateModal({ api, template, onClose, onSaved }) {
         h('div', { className: 'label' }, 'ready command (optional — must exit 0 before the sandbox is marked ready)'),
         h('input', { value: readyCmd, onChange: e => setReadyCmd(e.target.value), placeholder: 'curl -fsS http://localhost:8000/health', className: 'input font-mono' }),
       ),
-      err && h('div', { className: 'frame border-red-900/60 bg-red-950/20 text-red-300 text-[12px] px-3 py-2' }, err),
+      h(InlineError, { msg: err, busy, className: 'frame border-red-900/60 bg-red-950/20 text-red-300 text-[12px] px-3 py-2' }),
     ),
   );
 }
@@ -4860,7 +4891,7 @@ function NewTemplateModal({ api, onClose, onCreated, appsEnabled }) {
     onClose, width: 'min(1000px, 94vw)', flush: true,
     footer: h(React.Fragment, null,
       h('button', { type: 'button', onClick: onClose, disabled: busy, className: 'btn-secondary' }, 'cancel'),
-      h('button', { type: 'submit', form: 'new-tpl-form', disabled: busy || !name || (gitMode ? !repo : !image), className: 'btn-primary' }, busy ? 'queueing…' : 'Build template'),
+      h('button', { type: 'submit', form: 'new-tpl-form', disabled: busy || !name || (gitMode ? !repo : !image), className: 'btn-primary' }, h(BusyLabel, { busy, working: 'queueing…', idle: 'Build template' })),
     ),
   },
     h('form', { id: 'new-tpl-form', onSubmit: submit, className: 'flex flex-col md:flex-row w-full min-h-0 md:h-full' + (mobile ? ' flex-1' : '') },
@@ -4869,7 +4900,7 @@ function NewTemplateModal({ api, onClose, onCreated, appsEnabled }) {
       mobile && h(PaneTabs, { tabs: mobileTabs, active: mtab, onSelect: pickMobileTab }),
       // ── LEFT pane: core config (source · name · image/repo · resources) ──
       (!mobile || mtab === 'basics') && h('div', { className: (mobile ? 'flex-1 min-h-0' : 'w-full md:w-[400px] md:shrink-0 md:border-r border-zinc-900') + ' overflow-y-auto p-5 space-y-5' },
-        err && h('div', { className: 'text-[12px] text-red-400 frame border-red-900/60 bg-red-950/20 px-3 py-2' }, err),
+        h(InlineError, { msg: err, busy, className: 'text-[12px] text-red-400 frame border-red-900/60 bg-red-950/20 px-3 py-2' }),
 
         regions.length > 1 && h('label', { className: 'block' },
           h('span', { className: 'label' }, 'Region'),
@@ -5529,6 +5560,15 @@ function CreditsPanel({ api, authedAt, canManage, orgId, onCardsChanged, spend }
       .finally(() => { setAddCardBusy(false); setCardPage(0); loadAccount(); loadCards(0); onCardsChanged?.(); });
   }, [api, canManage]);
 
+  // Claimed promo credit that has an end date still ahead.
+  const [promoEnds, setPromoEnds] = useState([]);
+  const loadPromoEnds = useCallback(() => {
+    api.get('/v1/billing/promotions/redemptions', { quiet: true })
+      .then(r => setPromoEnds(activePromoCredit(r?.redemptions)))
+      .catch(() => {});
+  }, [api]);
+  useEffect(() => { loadPromoEnds(); }, [loadPromoEnds]);
+
   // Redeem a promo code for one-time account credit. Uppercase + trim before
   // sending (the server's codes are case-insensitive-by-convention but stored
   // uppercase) — { quiet: true } suppresses useApi's generic toast so the
@@ -5542,6 +5582,7 @@ function CreditsPanel({ api, authedAt, canManage, orgId, onCardsChanged, spend }
       toast.success(`$${fmtUsd(res?.credit_usd)} in credits added.`);
       setPromoCode('');
       refresh();   // pulls the new balance
+      loadPromoEnds();
       window.dispatchEvent(new Event(BALANCE_CHANGED));   // and clears the out-of-credits banner now
       setLedgerKey(k => k + 1);   // and the new row into Activity
     } catch (e) {
@@ -6034,6 +6075,9 @@ function CreditsPanel({ api, authedAt, canManage, orgId, onCardsChanged, spend }
             h('span', { className: 'text-[11px] text-zinc-600' }, 'Checkout by Stripe'),
           ),
         )),
+    // Promo credit ends on a date, and nothing else in the product says so.
+    promoEnds.map(r => h('div', { key: r.id, className: 'text-[12px] text-zinc-400 mt-3' },
+      '$' + fmtUsd(r.amount_usd) + ' promo credit ends ' + fmtLedgerWhen(r.expires_at) + '. Whatever is left then is removed.')),
     // ── promotional code (owner/admin only, like add-credits).
     canManage && account?.promotions_available !== false && h('div', { className: 'mt-4 pt-3 border-t border-zinc-900' },
       !promoOpen && !promoErr
@@ -6048,9 +6092,9 @@ function CreditsPanel({ api, authedAt, canManage, orgId, onCardsChanged, spend }
               })),
             h('button', {
               type: 'button', onClick: redeemPromo, disabled: promoBusy || !promoCode.trim(), className: 'btn-secondary shrink-0',
-            }, promoBusy ? 'redeeming…' : 'Redeem'),
+            }, h(BusyLabel, { busy: promoBusy, idle: 'Redeem', working: 'redeeming…' })),
           ),
-      promoErr && h('div', { className: 'text-[12px] text-amber-400 mt-2' }, promoErr),
+      h(InlineError, { msg: promoErr, busy: promoBusy, className: 'text-[12px] text-amber-400 mt-2' }),
     ),
   );
 
@@ -6581,6 +6625,100 @@ const bannerForce = () => {
 // real message under ten identical ones.
 const VERIFY_COOLDOWN_MS = 30_000;
 
+// The credit verifying still unlocks for THIS viewer, or 0. The server's
+// trial_on_verify_usd does not know whether the address is verified: an org
+// that predates the trial reads as owed even after its owner verified, and
+// verifying again grants nothing. So the promise needs an unverified address too.
+function verifyPitchUsd(acct, me) {
+  const usd = Number(acct?.trial_on_verify_usd);
+  return me?.user?.emailVerified === false && usd > 0 ? usd : 0;
+}
+
+// "Send verification email": one flow for the Billing strip and the first-run
+// banner. `enabled` gates the one config read, so a verified viewer costs no
+// request. `returnTab` is where the emailed link lands.
+function useVerificationMail({ api, me, enabled = true, returnTab = 'billing' }) {
+  // Whether this deployment can actually DELIVER mail. A 200 from
+  // send-verification-email does not mean sent: with no provider configured the
+  // server logs a skip and still returns 200, so "check your inbox" would be a
+  // promise the deployment cannot keep. Same signal the Organization tab reads
+  // for invites. null = unknown (config read failed), and unknown never promises.
+  // Deployment-wide and unauthenticated, so it is read once, not per org switch.
+  const [emailEnabled, setEmailEnabled] = useState(null);
+  const [busy, setBusy] = useState(false);
+  const [sentAt, setSentAt] = useState(0);
+  const [, setCooldownTick] = useState(0);
+  useEffect(() => {
+    if (!enabled) return;
+    let dead = false;
+    api.get('/v1/auth/config', { quiet: true })
+      .then((c) => { if (!dead) setEmailEnabled(!!c?.emailEnabled); })
+      .catch(() => {});
+    return () => { dead = true; };
+  }, [api, enabled]);
+
+  // Tick the cooldown label down, then stop: clearing sentAt tears the interval
+  // down through this effect's own cleanup.
+  useEffect(() => {
+    if (!sentAt) return;
+    const iv = setInterval(() => {
+      if (Date.now() >= sentAt + VERIFY_COOLDOWN_MS) setSentAt(0);
+      setCooldownTick((t) => t + 1);
+    }, 1000);
+    return () => clearInterval(iv);
+  }, [sentAt]);
+  const cooldown = sentAt ? Math.max(0, Math.ceil((sentAt + VERIFY_COOLDOWN_MS - Date.now()) / 1000)) : 0;
+
+  const send = async () => {
+    const email = me?.user?.email;
+    if (!email || busy || cooldown > 0) return;
+    setBusy(true);
+    try {
+      // Better Auth's own endpoint. `callbackURL` is where it drops the user
+      // after the link is clicked, and it has three hard constraints:
+      //   - ABSOLUTE. Better Auth's redirect is a literal Location header, so a
+      //     relative path resolves against the API origin and lands on a host
+      //     that serves no dashboard. location.origin is the dashboard the user
+      //     is already on, so dev and prod are both right with no hardcoded host
+      //     (it must be a trusted origin: prod is baked in, local dev comes from
+      //     PT_AUTH_TRUSTED_ORIGINS).
+      //   - NO fragment. The relative-callback allowlist regex has no '#' in
+      //     either character class, so a '#' 403s the POST outright before any
+      //     mail is rendered.
+      //   - the tab travels as a QUERY param for the same reason, and because
+      //     the failure leg appends `error=<CODE>` blindly: anything after a '#'
+      //     would swallow it and the return leg would read `error` as null.
+      const r = await fetch(API + '/api/auth/send-verification-email', {
+        method: 'POST', credentials: 'include',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ email, callbackURL: verifyReturnUrl(returnTab) }),
+      });
+      if (r.ok) {
+        // 200 means accepted, not delivered. Only promise an inbox when the
+        // deployment is positively known to send mail.
+        toast.success(emailEnabled === true
+          ? 'Verification email sent. Check your inbox.'
+          : 'Verification email requested.');
+        setSentAt(Date.now());
+      } else {
+        let msg = '';
+        try { const b = await r.json(); msg = String(b?.message || b?.error || ''); } catch {}
+        toast.error(msg || 'Could not send the verification email.');
+      }
+    } catch {
+      toast.error('Could not send the verification email.');
+    } finally { setBusy(false); }
+  };
+  return { emailEnabled, busy, cooldown, send };
+}
+
+function verifyMailButton(mail) {
+  return h('button', {
+    type: 'button', onClick: mail.send, disabled: mail.busy || mail.cooldown > 0,
+    className: 'text-[12px] px-2.5 py-1 frame frame-hover text-amber-200 hover:text-amber-100 whitespace-nowrap disabled:opacity-40 disabled:cursor-not-allowed',
+  }, mail.busy ? 'sending…' : mail.cooldown > 0 ? `Sent, resend in ${mail.cooldown}s` : 'Send verification email');
+}
+
 // Two quiet, actionable strips above the Billing tab. Both are nudges, not
 // alarms, so they use the neutral frame idiom rather than the red/amber ones
 // that are reserved for money actually going wrong.
@@ -6600,16 +6738,9 @@ const VERIFY_COOLDOWN_MS = 30_000;
 function BillingBanners({ api, me, canManage, authedAt, reloadKey }) {
   const [acct, setAcct] = useState(null);          // null = not answered yet
   const [cardsEmpty, setCardsEmpty] = useState(null);   // null = unknown, never "no"
-  // Whether this deployment can actually DELIVER mail. A 200 from
-  // send-verification-email does not mean sent: with no provider configured the
-  // server logs a skip and still returns 200, so "check your inbox" would be a
-  // promise the deployment cannot keep. Same signal the Organization tab reads
-  // for invites. null = unknown (config read failed), and unknown never promises.
-  const [emailEnabled, setEmailEnabled] = useState(null);
+  const mail = useVerificationMail({ api, me });
+  const emailEnabled = mail.emailEnabled;
   const [addBusy, setAddBusy] = useState(false);
-  const [sendBusy, setSendBusy] = useState(false);
-  const [sentAt, setSentAt] = useState(0);
-  const [, setCooldownTick] = useState(0);
   // Read once, on mount: the harness is a review aid, not live state.
   const [forced] = useState(bannerForce);
 
@@ -6634,28 +6765,6 @@ function BillingBanners({ api, me, canManage, authedAt, reloadKey }) {
     return () => { dead = true; };
   }, [api, canManage, authedAt, reloadKey]);
 
-  // Deployment-wide and unauthenticated, so it is read once and not re-read per
-  // org switch.
-  useEffect(() => {
-    let dead = false;
-    api.get('/v1/auth/config', { quiet: true })
-      .then((c) => { if (!dead) setEmailEnabled(!!c?.emailEnabled); })
-      .catch(() => {});
-    return () => { dead = true; };
-  }, [api]);
-
-  // Tick the cooldown label down, then stop: clearing sentAt tears the interval
-  // down through this effect's own cleanup.
-  useEffect(() => {
-    if (!sentAt) return;
-    const iv = setInterval(() => {
-      if (Date.now() >= sentAt + VERIFY_COOLDOWN_MS) setSentAt(0);
-      setCooldownTick((t) => t + 1);
-    }, 1000);
-    return () => clearInterval(iv);
-  }, [sentAt]);
-  const cooldown = sentAt ? Math.max(0, Math.ceil((sentAt + VERIFY_COOLDOWN_MS - Date.now()) / 1000)) : 0;
-
   // Same flow the panel below uses: Stripe's hosted page collects the card
   // against a SetupIntent, nothing is charged. Busy stays true through the
   // redirect on success, so the button cannot be double-fired mid-navigation.
@@ -6667,50 +6776,6 @@ function BillingBanners({ api, me, canManage, authedAt, reloadKey }) {
       if (url) window.location.assign(url);
       else setAddBusy(false);
     } catch { setAddBusy(false); /* useApi toasted */ }
-  };
-
-  const sendVerification = async () => {
-    const email = me?.user?.email;
-    if (!email || sendBusy || cooldown > 0) return;
-    setSendBusy(true);
-    try {
-      // Better Auth's own endpoint. `callbackURL` is where it drops the user
-      // after the link is clicked, and it has three hard constraints:
-      //   - ABSOLUTE. Better Auth's redirect is a literal Location header, so a
-      //     relative path resolves against the API origin and lands on a host
-      //     that serves no dashboard. location.origin is the dashboard the user
-      //     is already on, so dev and prod are both right with no hardcoded host
-      //     (it must be a trusted origin: prod is baked in, local dev comes from
-      //     PT_AUTH_TRUSTED_ORIGINS).
-      //   - NO fragment. The relative-callback allowlist regex has no '#' in
-      //     either character class, so a '#' 403s the POST outright before any
-      //     mail is rendered.
-      //   - the tab travels as a QUERY param for the same reason, and because
-      //     the failure leg appends `error=<CODE>` blindly: anything after a '#'
-      //     would swallow it and the return leg would read `error` as null.
-      const r = await fetch(API + '/api/auth/send-verification-email', {
-        method: 'POST', credentials: 'include',
-        headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({
-          email,
-          callbackURL: verifyReturnUrl(),
-        }),
-      });
-      if (r.ok) {
-        // 200 means accepted, not delivered. Only promise an inbox when the
-        // deployment is positively known to send mail.
-        toast.success(emailEnabled === true
-          ? 'Verification email sent. Check your inbox.'
-          : 'Verification email requested.');
-        setSentAt(Date.now());
-      } else {
-        let msg = '';
-        try { const b = await r.json(); msg = String(b?.message || b?.error || ''); } catch {}
-        toast.error(msg || 'Could not send the verification email.');
-      }
-    } catch {
-      toast.error('Could not send the verification email.');
-    } finally { setSendBusy(false); }
   };
 
   const muted = forced === 'none';
@@ -6752,7 +6817,7 @@ function BillingBanners({ api, me, canManage, authedAt, reloadKey }) {
         className: 'text-[12px] px-2.5 py-1 frame frame-hover text-amber-200 hover:text-amber-100 whitespace-nowrap disabled:opacity-40 disabled:cursor-not-allowed',
       }, addBusy ? 'opening Stripe…' : 'Add card')),
     showEmail && strip('email',
-      acct?.trial_on_verify_usd > 0 ? `Verify your email to get $${acct.trial_on_verify_usd} of free credit.` : 'Verify your email address.',
+      verifyPitchUsd(acct, me) > 0 ? `Verify your email to get $${verifyPitchUsd(acct, me)} of free credit.` : 'Verify your email address.',
       // Kept short on purpose: the strip is one flex row that wraps, and a longer
       // sentence pushes the button onto its own line at ordinary widths.
       // Sign-up mails the first link; accounts older than that have none yet,
@@ -6761,12 +6826,7 @@ function BillingBanners({ api, me, canManage, authedAt, reloadKey }) {
       // No mail provider on this deployment means the button would return 200 and
       // deliver nothing, which is exactly the CTA-you-cannot-complete this
       // component refuses to render. State the reason instead of offering it.
-      emailEnabled === false
-        ? null
-        : h('button', {
-            type: 'button', onClick: sendVerification, disabled: sendBusy || cooldown > 0,
-            className: 'text-[12px] px-2.5 py-1 frame frame-hover text-amber-200 hover:text-amber-100 whitespace-nowrap disabled:opacity-40 disabled:cursor-not-allowed',
-          }, sendBusy ? 'sending…' : cooldown > 0 ? `Sent, resend in ${cooldown}s` : 'Send verification email')),
+      emailEnabled === false ? null : verifyMailButton(mail)),
   );
 }
 
@@ -7471,7 +7531,7 @@ function WebhookDrawer({ api, webhook, onClose, onCreated, onSaved }) {
     title: editing ? 'Edit webhook' : 'New webhook', onClose,
     footer: h(React.Fragment, null,
       h('button', { className: 'btn-secondary', onClick: onClose, disabled: busy }, 'Cancel'),
-      h('button', { className: 'btn-primary', onClick: submit, disabled: !url.trim() || busy }, busy ? (editing ? 'Saving…' : 'Adding…') : (editing ? 'Save' : 'Add webhook'))),
+      h('button', { className: 'btn-primary', onClick: submit, disabled: !url.trim() || busy }, h(BusyLabel, { busy, working: editing ? 'Saving…' : 'Adding…', idle: editing ? 'Save' : 'Add webhook' }))),
   },
     h(Field, { label: 'Endpoint URL', hint: 'We POST signed events here. Must be publicly reachable over https.' },
       h('input', { className: 'input w-full', value: url, autoFocus: true, placeholder: 'https://your.app/webhooks/platinum',
@@ -7501,7 +7561,7 @@ function WebhookDrawer({ api, webhook, onClose, onCreated, onSaved }) {
         h('div', { className: 'text-[11px] text-zinc-600 mt-1' }, 'The HMAC key for the x-pt-signature header. Blank → we generate a strong one, shown once.')),
     ),
 
-    err && h('div', { className: 'text-[12px] text-red-400 mt-4' }, err),
+    h(InlineError, { msg: err, busy, className: 'text-[12px] text-red-400 mt-4' }),
   );
 }
 
@@ -7880,7 +7940,7 @@ function Cluster({ api, me, authedAt }) {
                 h('td', { className: 'text-zinc-400 text-[12px] font-mono' }, t.id),
                 h('td', { className: 'text-zinc-300 text-[12px]' }, t.label ?? '—'),
                 h('td', { className: 'text-zinc-500 text-[12px]' }, t.region ?? '—'),
-                h('td', { className: 'text-zinc-500 text-[12px] whitespace-nowrap' }, fmtDate(t.expiresAt)),
+                h('td', { className: 'text-zinc-500 text-[12px] whitespace-nowrap' }, fmtLedgerWhen(t.expiresAt)),
                 h('td', null,
                   used     ? h('span', { className: 'badge border-emerald-700 text-emerald-400' }, 'used → ' + (t.usedByHostId ?? '?').slice(0,16)) :
                   expired  ? h('span', { className: 'badge border-zinc-700 text-zinc-500' }, 'expired') :
@@ -7943,7 +8003,7 @@ function AddHostModal({ api, onClose, onMinted }) {
       ),
       h('div', { className: 'text-[12px] text-zinc-500 mb-3' },
         'Bootstrap token: ', h('code', { className: 'font-mono text-zinc-300' }, minted.token_returned_once), ' · ',
-        'expires ', fmtDate(minted.expires_at), '. ',
+        'expires ', fmtLedgerWhen(minted.expires_at), '. ',
         'The installer clones the repo, runs ', h('code', null, 'infra/01-bootstrap.sh'), ' + ', h('code', null, '03-network.sh'), ' + ', h('code', null, 'ch/install.sh'), ', builds the host-agent, writes ', h('code', null, '/etc/platinum/host.env'), ', and starts systemd.'),
       h('div', { className: 'flex justify-end gap-2' },
         h('button', { onClick: onMinted, className: 'btn-primary' }, 'done'),
@@ -8311,7 +8371,7 @@ function CreateKeyDrawer({ api, resources, onClose, onCreated, preset }) {
     title: 'Create API Key', onClose,
     footer: h(React.Fragment, null,
       h('button', { className: 'btn-secondary', onClick: onClose, disabled: busy }, 'Cancel'),
-      h('button', { className: 'btn-primary', onClick: submit, disabled: !valid || busy }, busy ? 'Creating…' : 'Create key'),
+      h('button', { className: 'btn-primary', onClick: submit, disabled: !valid || busy }, h(BusyLabel, { busy: busy, idle: 'Create key', working: 'Creating…' })),
     ),
   },
     h(Field, { label: 'Name' },
@@ -8363,7 +8423,7 @@ function CreateKeyDrawer({ api, resources, onClose, onCreated, preset }) {
         )),
       ),
     ),
-    err && h('div', { className: 'text-[12px] text-red-400 mt-4' }, err),
+    h(InlineError, { msg: err, busy, className: 'text-[12px] text-red-400 mt-4' }),
   );
 }
 
@@ -8448,7 +8508,7 @@ function ApiKeys({ api, me, authedAt }) {
             { key: 'revoked', label: 'Revoked' + (revoked.length ? ' · ' + revoked.length : '') },
           ],
         }),
-        h('a', { href: '/docs/auth', target: '_blank', rel: 'noopener', className: 'text-[11px] text-zinc-500 hover:text-zinc-300 transition-colors' }, 'API key docs ↗'),
+        h('a', { href: '/docs/api-keys', target: '_blank', rel: 'noopener', className: 'text-[11px] text-zinc-500 hover:text-zinc-300 transition-colors' }, 'API key docs ↗'),
       ),
       keys === null
         // Still fetching — quiet placeholder, never the empty-state animation
@@ -8797,7 +8857,7 @@ function SecretCreateDrawer({ api, onClose, onDone }) {
     onClose: () => !busy && onClose(),
     footer: h(React.Fragment, null,
       h('button', { className: 'btn-secondary', onClick: onClose, disabled: busy }, 'Cancel'),
-      h('button', { className: 'btn-primary', onClick: submit, disabled: !ready || busy }, busy ? 'Storing…' : 'Store secret'),
+      h('button', { className: 'btn-primary', onClick: submit, disabled: !ready || busy }, h(BusyLabel, { busy: busy, idle: 'Store secret', working: 'Storing…' })),
     ),
   },
     h(Field, { label: 'Name', hint: 'Lowercase, unique in your org.' },
@@ -8861,7 +8921,7 @@ function SecretCreateDrawer({ api, onClose, onDone }) {
         onChange: e => setDescription(e.target.value),
       })),
 
-    err && h('div', { className: 'frame border-red-900/60 bg-red-950/20 text-red-300 text-[12px] px-3 py-2 mt-4 leading-relaxed' }, err),
+    h(InlineError, { msg: err, busy, className: 'frame border-red-900/60 bg-red-950/20 text-red-300 text-[12px] px-3 py-2 mt-4 leading-relaxed' }),
   );
 }
 
@@ -8922,7 +8982,7 @@ function SecretEditDrawer({ api, secret, onClose, onDone }) {
     footer: h(React.Fragment, null,
       h('button', { className: 'btn-secondary', onClick: onClose, disabled: busy }, 'Cancel'),
       h('button', { className: 'btn-primary', onClick: submit, disabled: !ready || busy },
-        busy ? 'Saving…' : (routingEdit ? 'Save — this discloses the value' : 'Save')),
+        h(BusyLabel, { busy: busy, idle: routingEdit ? 'Save — this discloses the value' : 'Save', working: 'Saving…' })),
     ),
   },
     // One line, at the top, every time. The scope mechanics are not here: a 403
@@ -8964,7 +9024,7 @@ function SecretEditDrawer({ api, secret, onClose, onDone }) {
         onChange: e => setDescription(e.target.value), placeholder: 'Optional',
       })),
 
-    err && h('div', { className: 'frame border-red-900/60 bg-red-950/20 text-red-300 text-[12px] px-3 py-2 mt-4 leading-relaxed' }, err),
+    h(InlineError, { msg: err, busy, className: 'frame border-red-900/60 bg-red-950/20 text-red-300 text-[12px] px-3 py-2 mt-4 leading-relaxed' }),
   );
 }
 
@@ -9008,7 +9068,7 @@ function SecretRotateDrawer({ api, secret, onClose, onDone }) {
     footer: h(React.Fragment, null,
       h('button', { className: 'btn-secondary', onClick: onClose, disabled: busy }, 'Cancel'),
       h('button', { className: 'btn-primary', onClick: submit, disabled: !!secretValueProblem(value) || busy },
-        busy ? 'Rotating…' : 'Store new value'),
+        h(BusyLabel, { busy: busy, idle: 'Store new value', working: 'Rotating…' })),
     ),
   },
     // The subtitle already carries gen N → gen N+1; this answers the only
@@ -9028,7 +9088,7 @@ function SecretRotateDrawer({ api, secret, onClose, onDone }) {
       valueProblem && h('div', { className: 'text-[12px] text-red-400 mt-1.5' }, valueProblem),
     ),
 
-    err && h('div', { className: 'frame border-red-900/60 bg-red-950/20 text-red-300 text-[12px] px-3 py-2 mt-4 leading-relaxed' }, err),
+    h(InlineError, { msg: err, busy, className: 'frame border-red-900/60 bg-red-950/20 text-red-300 text-[12px] px-3 py-2 mt-4 leading-relaxed' }),
   );
 }
 
@@ -9194,7 +9254,7 @@ function SecretBindingsDrawer({ api, secret, canManage, onClose }) {
     canManage && h('div', { className: 'mt-6 pt-5 border-t border-zinc-900' },
       h('div', { className: 'label mb-3' }, 'bind to a sandbox'),
 
-      bindErr && h('div', { className: 'frame border-red-900/60 bg-red-950/20 text-red-300 text-[12px] px-3 py-2 mb-3 leading-relaxed' }, bindErr),
+      h(InlineError, { msg: bindErr, busy, className: 'frame border-red-900/60 bg-red-950/20 text-red-300 text-[12px] px-3 py-2 mb-3 leading-relaxed' }),
 
       h(Field, {
         label: 'Sandbox',
@@ -9223,7 +9283,7 @@ function SecretBindingsDrawer({ api, secret, canManage, onClose }) {
         aliasProblem && h('div', { className: 'text-[12px] text-red-400 mt-1.5' }, aliasProblem),
       ),
 
-      h('button', { onClick: bind, disabled: !canBind, className: 'btn-primary' }, busy ? 'binding…' : 'Bind'),
+      h('button', { onClick: bind, disabled: !canBind, className: 'btn-primary' }, h(BusyLabel, { busy: busy, idle: 'Bind', working: 'binding…' })),
     ),
   );
 }
@@ -9418,11 +9478,11 @@ function DangerZone({ api, me, onLogout }) {
         placeholder: `Type your email (${userEmail}) to confirm`,
         className: 'w-full frame bg-black px-3 py-2 text-[13px] mb-2',
       }),
-      err && h('div', { className: 'text-[12px] text-red-400 mb-2' }, err),
+      h(InlineError, { msg: err, busy, className: 'text-[12px] text-red-400 mb-2' }),
       h('button', {
         onClick: submit, disabled: busy || !canSubmit,
         className: 'frame px-4 py-1.5 text-[13px] border-red-700 text-red-300 hover:bg-red-900/30 disabled:opacity-40',
-      }, busy ? 'deleting…' : 'Delete account permanently'),
+      }, h(BusyLabel, { busy: busy, idle: 'Delete account permanently', working: 'deleting…' })),
     ),
   );
 }
@@ -9462,6 +9522,7 @@ const ThemeToggle = ({ theme, onSet }) => h('div',
 const TAB_META = {
   sandboxes:    ['Sandboxes',    'View and manage all sandboxes in this organization.'],
   templates:    ['Templates',    'Reusable environments your sandboxes start from.'],
+  browsers:     ['Browsers',     'Headless Chromium you drive over CDP, with a profile that persists.'],
   apps:         ['Apps',         'Long-running services on a stable URL, deployed from an image or build.'],
   volumes:      ['Volumes',      'Files that persist across sandboxes. Mount them anywhere, browse them without one.'],
   inference:    ['Inference',    'Open models over an OpenAI-compatible API, zero data retention.'],
@@ -9695,8 +9756,11 @@ function PendingPurchaseWatcher({ api, me, canManage, onGranted, visible }) {
 // and once that deadline has passed this is the ONLY place in the product that
 // explains why running sandboxes were stopped. The 60s refetch also ticks the
 // countdown down.
-function LowCreditBanner({ api, authedAt, onGoBilling, canManage }) {
+function LowCreditBanner({ api, authedAt, onGoBilling, canManage, me, onBilling }) {
   const [acct, setAcct] = useState(null);
+  // Above every early return (hook order). Reads the mail config only for an
+  // unverified viewer; the emailed link lands back on Sandboxes.
+  const mail = useVerificationMail({ api, me, enabled: me?.user?.emailVerified === false, returnTab: 'sandboxes' });
   useEffect(() => {
     let dead = false;
     const load = () => api.get('/v1/billing/account', { quiet: true })
@@ -9731,9 +9795,26 @@ function LowCreditBanner({ api, authedAt, onGoBilling, canManage }) {
   // $0 that never went negative is a new org: users pay, nothing is free, and
   // its first screen should say how to start, not warn about stopped sandboxes.
   const fresh = out && !negative && !acct.negative_since;
+  // A new org whose owner has not verified, while verifying still grants credit:
+  // the first step is the email, not a purchase. "Add credits to start." hid the
+  // free credit from everyone who never opened Billing (prod, 2026-11-08). On
+  // Billing the strip there carries the same line, so this one steps aside.
+  const pitch = fresh && mail.emailEnabled !== false ? verifyPitchUsd(acct, me) : 0;
+  if (pitch > 0) {
+    if (onBilling) return null;
+    return h('div', { className: 'frame border-amber-900/60 bg-amber-950/15 px-3 py-2 mb-5 flex flex-wrap items-center justify-between gap-3' },
+      h('span', { className: 'text-[12px] text-amber-300' },
+        h('strong', { className: 'font-medium' }, `Verify your email to get $${pitch} of free credit.`),
+        h('span', { className: 'text-amber-400/90 ml-2' },
+          'One click on the emailed link confirms ' + (me?.user?.email || 'your address') + '.'),
+      ),
+      verifyMailButton(mail),
+    );
+  }
 
   const headline = fired ? 'Sandboxes stopped: out of credits.'
-    : negative ? `Out of credits: $${fmtUsd(Math.abs(bal))} overdrawn.`
+    // Under half a cent rounds to "$0.00 overdrawn", which reads as nonsense.
+    : negative && Math.abs(bal) >= 0.005 ? `Out of credits: $${fmtUsd(Math.abs(bal))} overdrawn.`
     : fresh ? 'Add credits to start.'
     : out ? 'Out of credits.'
     : `Low credits: $${fmtUsd(bal)} left.`;
@@ -9789,7 +9870,6 @@ function App() {
   const [authedAt, setAuthedAt] = useState(0);
   const [bootMe, setBootMe] = useState(null);   // { at: authedAt, me } from the session probe, reused by useMe
   const [navOpen, setNavOpen] = useState(false);  // mobile sidebar drawer
-  const [terminalFor, setTerminalFor] = useState(null);
   const [inviteHandled, setInviteHandled] = useState(false);
   // Theme: 'light' | 'dark'. Dark-first — SSR-stable default 'dark' so the
   // server pass and first client render agree (reading localStorage in the
@@ -9820,8 +9900,14 @@ function App() {
   // card → unreadable grey-on-grey. false ⇒ the Login gate is showing ⇒ dark body.
   useEffect(() => {
     const bootLight = resolvedTheme === 'light' && sessionAuthed !== false;
-    try { document.documentElement.classList.toggle('pt-boot-light', bootLight); } catch {}
-    return () => { try { document.documentElement.classList.remove('pt-boot-light'); } catch {} };
+    // The signed-in app in dark: globals.css lifts the two muted greys to AA (html.pt-dash-dark). The sign-in gate
+    // (sessionAuthed false) is styled on its own.
+    const dashDark = resolvedTheme !== 'light' && sessionAuthed === true;
+    try {
+      document.documentElement.classList.toggle('pt-boot-light', bootLight);
+      document.documentElement.classList.toggle('pt-dash-dark', dashDark);
+    } catch {}
+    return () => { try { document.documentElement.classList.remove('pt-boot-light', 'pt-dash-dark'); } catch {} };
   }, [resolvedTheme, sessionAuthed]);
 
   // Probe cookie auth on mount + every authedAt bump (post-login / post-org-switch).
@@ -10038,8 +10124,20 @@ function App() {
   if (!sessionAuthed) return h(React.Fragment, null, null, loginEl);
 
   let body;
-  if      (tab === 'sandboxes') body = h(Sandboxes, { api, me, onTerminal: setTerminalFor, authedAt });
+  if      (tab === 'sandboxes') body = h(Sandboxes, { api, me, authedAt });
   else if (tab === 'templates') body = h(Templates, { api, me, authedAt });
+  else if (tab === 'browsers')  {
+    // Flag-gated like apps: decide only once `me` has loaded, then bounce a
+    // deep-link #browsers to sandboxes when Browsers are off.
+    if (!me) {
+      body = null;
+    } else if (!me.features?.browsersEnabled) {
+      if (typeof window !== 'undefined') window.location.hash = 'sandboxes';
+      body = h('div', { className: 'text-zinc-500 text-[13px]' }, 'Browsers are not enabled for this organization.');
+    } else {
+      body = h(BrowsersTab, { api, me, ui: { Modal, Drawer, Field, Ico, confirm, toast, fmtDate, CopyButton, SkelRows, EmptyState, EaArt, IconBtn } });
+    }
+  }
   else if (tab === 'apps')      {
     // EXPERIMENTAL, flag-gated. If the flag is off, a deep-link #apps bounces
     // to sandboxes (mirrors the #cluster fall-through). When on, the tab drives
@@ -10057,15 +10155,15 @@ function App() {
     }
   }
   else if (tab === 'workers') {
-    // Flag-gated (flags.cell_runtime_enabled). A deep-link #workers while the
-    // runtime is off bounces to sandboxes, mirroring the apps
+    // Granted per org. A deep-link #workers while the runtime is off for this
+    // org bounces to sandboxes, mirroring the apps
     // guards — and the same pre-probe `!me` guard, so a refresh on #workers
     // does not bounce just because the flag reads false while `me` is null.
     if (!me) {
       body = null;
     } else if (!me.features?.cellRuntimeEnabled) {
       if (typeof window !== 'undefined') window.location.hash = 'sandboxes';
-      body = h('div', { className: 'text-zinc-500 text-[13px]' }, 'The cell runtime is not enabled for this deployment.');
+      body = h('div', { className: 'text-zinc-500 text-[13px]' }, 'Workers are not enabled for this org.');
     } else {
       // The Sandboxes list's own primitives, handed over so the two lists cannot
       // drift apart: search box, skeleton rows + remembered row count, the badge
@@ -10078,9 +10176,9 @@ function App() {
     // a refresh on #volumes does not bounce while the features are loading.
     if (!me) {
       body = null;
-    } else if (!me.features?.volV1Enabled) {
+    } else if (!volumesOn(me)) {
       if (typeof window !== 'undefined') window.location.hash = 'sandboxes';
-      body = h('div', { className: 'text-zinc-500 text-[13px]' }, 'Volumes are not enabled for this organization.');
+      body = h('div', { className: 'text-zinc-500 text-[13px]' }, 'Volumes need object storage on the control plane.');
     } else {
       body = h(VolumesTab, { api, ui: { Ico, confirm, toast, fmtDate, SortTh, useSorted, usePaged, TablePager, SearchInput, SkelRows, rowMemo, remRows, EmptyState, IconBtn, Drawer, Modal } });
     }
@@ -10153,14 +10251,15 @@ function App() {
           canManage: me?.role === 'admin' || me?.orgRole === 'owner' || me?.orgRole === 'admin',
           onGranted: () => setAuthedAt(Date.now()) }),
         h(LowCreditBanner, { api, authedAt, onGoBilling: () => setTab('billing'),
-          canManage: me?.role === 'admin' || me?.orgRole === 'owner' || me?.orgRole === 'admin' }),
+          canManage: me?.role === 'admin' || me?.orgRole === 'owner' || me?.orgRole === 'admin',
+          // These three tabs mount Billing, whose own strip carries the verify line.
+          me, onBilling: tab === 'billing' || tab === 'limits' || tab === 'invoices' }),
         // Page-top description strips removed (user feedback: the one-liner
         // under every heading read as clutter and mis-aligned pages like Audit
         // log). TAB_META keeps titles; descriptions stay for tooltips later.
         body,
       ),
     ),
-    terminalFor && h(TerminalModal, { sandbox: terminalFor, onClose: () => setTerminalFor(null) }),
     h(ToastHost, null),
     h(ConfirmHost, null),
   )), loginEl);

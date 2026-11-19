@@ -128,7 +128,7 @@ export const chaosScenarios: Scenario[] = [
       await s.sh(`cp ${D}/seed.bin ${D}/copy.bin && sync ${D}/copy.bin`);
       const commit = s.commit(D);
       await uploading;
-      const gc = await ctx.admin.http.json('POST', '/internal/admin/vol/gc/run', { body: { org_id: ctx.rig.orgId }, timeoutMs: 600_000 });
+      const gc = await ctx.admin.http.json('POST', '/internal/admin/vol/gc/run', { body: { wait: true, org_id: ctx.rig.orgId }, timeoutMs: 600_000 });
       ctx.log(`   gc during the commit: ${JSON.stringify(gc).slice(0, 300)}`);
       await commit;
       const back = await ctx.api.read(v.id, '/copy.bin');

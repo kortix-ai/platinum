@@ -4,7 +4,8 @@ Description=Platinum edge proxy env sync (adopt the per-host control-plane key)
 # its single-use bootstrap token as ADMIN_TOKEN. That token is spent by the
 # host-agent's first /register (post-reboot), which mints a per-host key the
 # agent persists to /var/lib/platinum/host-api-key — a file the edge never
-# reads. This oneshot waits for that key, re-renders edge-proxy.env from it
+# reads. This oneshot waits for the agent's register this boot (it writes
+# /run/platinum/host-registered), re-renders edge-proxy.env from the key
 # (render-edge-env.sh prefers the key file) and restarts the edge, so a fresh
 # host can wake stopped sandboxes without waiting for its first fleet roll.
 After=platinum-host-agent.service

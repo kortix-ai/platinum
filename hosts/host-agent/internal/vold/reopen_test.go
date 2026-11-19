@@ -7,9 +7,12 @@ import (
 	"context"
 	"errors"
 	"os"
+	"path/filepath"
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/kortix-ai/platinum/hosts/host-agent/internal/volimg"
 )
 
 // gateCP holds SubmitCommit of one commit id until released.
@@ -75,7 +78,7 @@ func newReopenRig(t *testing.T) *reopenRig {
 		t.Fatal(err)
 	}
 	m.ls.Store(&layerSet{active: e1, base: EmptyImage(size)})
-	t.Cleanup(m.baseWG.Wait)
+	t.Cleanup(func() { stopLoopForCleanup(t, m) })
 	ctx := context.Background()
 
 	// Commit 1 lands: the head the control plane hands out as the fallback.
@@ -101,6 +104,22 @@ func newReopenRig(t *testing.T) *reopenRig {
 	d.mounts[m.key()] = m
 	d.mu.Unlock()
 	m.startLoop()
+	// Cleanups run last-registered first: the gate opens, then the closed
+	// generation's loop is stopped and any retire it started has removed its
+	// directories, and only then do the temp dirs go. Left running, the loop
+	// kept committing and retiring into a directory being removed (CI
+	// 2026-11-04: "TempDir RemoveAll cleanup: ... mounts/vm_rt: directory not
+	// empty" in TestReopenedUnflushedGenerationKeepsItsWritesThroughAClose).
+	t.Cleanup(func() {
+		m.stopLoop()
+		deadline := time.Now().Add(5 * time.Second)
+		for time.Now().Before(deadline) {
+			if left, _ := filepath.Glob(dir + ".retired.*"); len(left) == 0 {
+				break
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+	})
 	t.Cleanup(func() {
 		select {
 		case <-r.cp.release:
@@ -153,7 +172,10 @@ func await(t *testing.T, ch chan openOut) openOut {
 	select {
 	case o := <-ch:
 		if o.m != nil {
-			t.Cleanup(o.m.baseWG.Wait)
+			// An Open starts the commit loop: stop it before waiting on baseWG, or
+			// its persistBase Adds while this Waits (go test -race, staging deploy
+			// 41969049393, 2026-11-05).
+			t.Cleanup(func() { stopLoopForCleanup(t, o.m) })
 		}
 		return o
 	case <-time.After(20 * time.Second):
@@ -463,4 +485,34 @@ func TestGivenUpReopenClearsItsDeviceID(t *testing.T) {
 		t.Fatalf("device starts saw ids %v, want the retry to see none", seen)
 	}
 	r.checkReopened(t, o.m)
+}
+
+// A generation a stop kept open, reattached by a start whose policy says
+// format 2 (its volume was converted while it was stopped), commits format 2
+// from its next commit boundary. The start does not wait for it.
+func TestReattachTakesTheConvertedFormat(t *testing.T) {
+	r := newReopenRig(t)
+	close(r.cp.release)
+	r.d.cfg.Chunks = &testChunker{st: volimg.NewMemStore()}
+	spec := r.freshSpec()
+	m, err := r.d.Open(context.Background(), spec)
+	if err != nil || m == nil {
+		t.Fatalf("open = %v, %v", m, err)
+	}
+	t.Cleanup(func() { m.stopLoop(); m.closeFiles(); m.baseWG.Wait() })
+	if f := m.snapshotState().Policy.Format; f != 0 {
+		t.Fatalf("opened format %d", f)
+	}
+	spec.Policy.Format = FormatChunked
+	again, err := r.d.Open(context.Background(), spec)
+	if err != nil || again != m {
+		t.Fatalf("reattach = %p, %v; want %p", again, err, m)
+	}
+	deadline := time.Now().Add(10 * time.Second)
+	for m.snapshotState().Policy.Format != FormatChunked {
+		if time.Now().After(deadline) {
+			t.Fatal("the reattached generation never moved to format 2")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
 }

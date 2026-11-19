@@ -117,16 +117,16 @@ def survives_remote_resume(ctx):
     host's local copy, start (the box comes back from S3, the closest the single-host twin
     gets to a relocation). Both exposure modes must survive it (twin only)."""
     sid, urls, marker = _arm(ctx)
-    since = g.host_ssh("date '+%Y-%m-%d %H:%M:%S'").strip()
+    since = g.host_ssh("date '+%Y-%m-%d %H:%M:%S'", ctx=ctx, sid=sid).strip()
     g.stop(ctx, sid)
 
     def published():
         out = g.host_ssh(f"sudo -n journalctl -u platinum-host-agent --since '{since}' --no-pager | "
-                         f"grep -E 'sandbox {sid} (snap → S3 elapsed=|snap→S3 failed|snap→S3 partial)' | tail -1")
+                         f"grep -E 'sandbox {sid} (snap → S3 elapsed=|snap→S3 failed|snap→S3 partial)' | tail -1", ctx=ctx, sid=sid)
         return "elapsed" if ("snap → S3 elapsed=" in out and " mem=0B" not in out) else ("failed" if "failed" in out else None)
     if g.until(published, 300, 3, "the stop snapshot's publication") != "elapsed":
         raise Fail("the stop snapshot failed to publish to S3 (sidecar/upload path)")
-    g.host_ssh(f"sudo -n rm -rf /var/platinum/data/vms/{sid}/stop-snap /var/platinum/data/snap-upload/{sid}")
+    g.host_ssh(f"sudo -n rm -rf /var/platinum/data/vms/{sid}/stop-snap /var/platinum/data/snap-upload/{sid}", ctx=ctx, sid=sid)
     t0 = clock()
     g.start(ctx, sid)
     _expect(ctx, sid, urls, marker, "after remote resume")

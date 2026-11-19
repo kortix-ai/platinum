@@ -117,7 +117,8 @@ mock.module('./credits', () => ({
   },
   getAccount: async (orgId: string) => state.account ?? { orgId, balanceMicros: 0, autoTopupEnabled: false, autoTopupThresholdMicros: null, autoTopupAmountMicros: null, autoTopupPaymentMethodId: null, autoTopupSuspendedAt: null, autoTopupSuspendedReason: null, negativeSince: null },
   suspendAutoTopup: async (orgId: string, reason: string) => { state.suspendCalls.push([orgId, reason]); },
-  clearAutoTopupSuspension: async (orgId: string) => { state.clearSuspendCalls.push(orgId); },
+  clearAutoTopupSuspension: async (orgId: string) => { state.clearSuspendCalls.push(orgId); return true; },
+  isAutoTopupHold: (r: any) => typeof r === 'string' && (r.startsWith('admin:') || r.startsWith('dispute:')),
 }));
 
 // autoTopup now fires the tier evaluator after a successful settle; stub it so this
@@ -800,14 +801,22 @@ test('payment_failed with authentication_required routes to requires_action + su
 // ── recovery ──────────────────────────────────────────────────────────────
 
 test('recoverAutoTopup clears the suspension AND releases the stuck attempt holding the slot', async () => {
-  state.handlers = [{ match: 'UPDATE topup_attempts', rows: [{ id: 'tua_stuck' }] }];
+  state.handlers = [
+    { match: 'SELECT id, state, stripe_payment_intent_id', rows: [{
+      id: 'tua_stuck', state: 'requires_action', stripe_payment_intent_id: null,
+      charge_mode: 'payment_intent', charge_cents: 5900, credit_micros: 59_000_000,
+    }] },
+    { match: 'UPDATE topup_attempts', rows: [{ id: 'tua_stuck', prev_state: 'requires_action' }] },
+  ];
   const r = await recoverAutoTopup('org_a');
   expect(r.cleared).toBe(true);
   expect(r.canceled).toBe(1);
   expect(state.clearSuspendCalls).toEqual(['org_a']);
+  const sel = state.queries.find((x: any) => x.sql.includes('SELECT id, state, stripe_payment_intent_id'))!;
+  expect(sel.sql).toContain('granted_at IS NULL');        // never cancel a granted attempt
   const q = state.queries.find((x: any) => x.sql.includes('UPDATE topup_attempts'))!;
   expect(q.sql).toContain("state = 'canceled'");
-  expect(q.sql).toContain('granted_at IS NULL');          // never cancel a granted attempt
+  expect(q.sql).toContain('granted_at IS NULL');
 });
 
 test('lastAttempt surfaces the real failure text for the UI', async () => {

@@ -18,6 +18,7 @@ import { sampleUptime } from './billing';
 import { finalizeInterval } from './billingFinalize';
 import { billingSamplerCounters } from './billingSamplerCounters';
 import { K, loadConfig, setConfig, __setPolicyForTest, __resetPolicyForTest } from './config';
+import { ARCHIVED_SETTLE_SECS } from './billingMeter';
 
 const ACTOR = 'billingCatchUp.int';
 let pg: ReturnType<typeof postgres> | null = null;
@@ -189,21 +190,26 @@ async function rewind(id: string, secs: number): Promise<void> {
              WHERE sandbox_id = ${id}`;
 }
 
-dbTest('an archived box 960 s behind extends its open storage segment instead of isolating a cap', async () => {
-  const id = await seed('archived', 700);
+// An archived box is a candidate once per ARCHIVED_SETTLE_SECS (hourly), so
+// every archived settlement is longer than MAX_SAMPLE_SECS: it must extend the
+// open segment like any complete settlement, never isolate a cap.
+const ARCHIVED_BEHIND = ARCHIVED_SETTLE_SECS + 360;
+
+dbTest('an archived box a full cadence behind (past MAX_SAMPLE_SECS) extends its open storage segment instead of isolating a cap', async () => {
+  const id = await seed('archived', ARCHIVED_SETTLE_SECS + 100);
   await sampleUptime(undefined, { sandboxId: id });
   const first = await segments(id);
   expect(first).toHaveLength(1);
   expect(first[0].ended_at).toBeNull();
 
-  await rewind(id, 960);
+  await rewind(id, ARCHIVED_BEHIND);
   await sampleUptime(undefined, { sandboxId: id });
 
   const after = await segments(id);
-  expect(after, 'a complete 960 s settlement must not write a new segment').toHaveLength(1);
+  expect(after, `a complete ${ARCHIVED_BEHIND} s settlement must not write a new segment`).toHaveLength(1);
   expect(after[0].ended_at).toBeNull();
   expect(after[0].settle_count).toBe(2);
-  expect(after[0].billed_secs).toBeGreaterThanOrEqual(first[0].billed_secs + 960);
+  expect(after[0].billed_secs).toBeGreaterThanOrEqual(first[0].billed_secs + ARCHIVED_BEHIND);
   expect(await breaches(id)).toEqual(CLEAN);
   expect((await billed(id)).storage).toBe(after[0].billed_secs);
 });

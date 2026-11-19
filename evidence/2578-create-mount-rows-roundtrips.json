@@ -1,0 +1,92 @@
+{
+ "schema": "platinum.feature-evidence/v1",
+ "feature": "create-mount-rows-roundtrips",
+ "pr": 2578,
+ "commit": "b051ca1590400e7b0b3555fbc2362da13c7be1e8",
+ "claim": "Kortix's create shape (two optional node-share mounts, Idempotency-Key) waits 21 DB round trips, not 27; two plain mounts 18, not 21; create and start unchanged.",
+ "metrics": [
+  {
+   "name": "cp-roundtrips create_mounts_opt (Kortix's shape): sequential DB round trips before the 201",
+   "unit": "round trips",
+   "before": 27,
+   "after": 21,
+   "n": 3,
+   "where": "local",
+   "source": "cd apps/api && bash scripts/cp-roundtrips.sh (CPRT_LATENCY_MS 25, 3 iterations agree): main c91eb9cf3's sources with this branch's harness vs this commit; create_mounts_opt_db_rt. Phases: p_template 1 -> 0, p_mounts 4 -> 3 (departing check + volume row in one statement), w_mount_rows 6 -> 3, writes 3 -> 2"
+  },
+  {
+   "name": "cp-roundtrips create_mounts (two plain mounts): sequential DB round trips before the 201",
+   "unit": "round trips",
+   "before": 21,
+   "after": 18,
+   "n": 3,
+   "where": "local",
+   "source": "same runs: create_mounts_db_rt (p_mounts 4 -> 3, w_mount_rows 3 -> 2, writes 3 -> 2); main's runs had one iteration at 22 (a background statement in the window), two at 21"
+  },
+  {
+   "name": "cp-roundtrips create (no mounts) and start: sequential DB round trips",
+   "unit": "round trips",
+   "before": 8,
+   "after": 8,
+   "n": 3,
+   "where": "local",
+   "source": "same runs: create_db_rt 8 -> 8, start_db_rt 7 -> 7"
+  },
+  {
+   "name": "prod: Kortix create time in the control plane (create-timing total, median)",
+   "unit": "ms",
+   "before": 1048,
+   "after": null,
+   "n": 39,
+   "where": "prod",
+   "window": "2026-11-03T14:12Z/2026-11-03T15:32Z",
+   "source": "journalctl -u 'platinum-control-plane@*' (read-only) | grep '[create-timing]' for org ...ETZ3FV: total p50 1,048 ms; pm_departing 53, w_mount_rows 167, writes 185, p_body 41, p_template 41, w_idem_snap 36. Mount shape from volume_mounts (read-only): share_requested node, share_effective private, flag_off, required false"
+  }
+ ],
+ "tests": [
+  {
+   "id": "scripts/cp-roundtrips.ts create_mounts_opt scenario",
+   "kind": "integration",
+   "command": "cd apps/api && bash scripts/cp-roundtrips.sh (Postgres 16 in docker, real routes in process, a fake host)",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "on main's sources create_mounts_opt_db_rt=27 (this change: 21); the scenario checks 201, both rows required=false with share_requested node / share_effective private / flag_off, one sandbox.create with both mounts, and the host's report"
+  },
+  {
+   "id": "sandboxes.create-node-fallback.int: share_fallback refuse on an optional node mount while node share is off",
+   "kind": "integration",
+   "command": "cd apps/api && bun test src/api/sandboxes.create-node-fallback.int.test.ts (Postgres 16)",
+   "result": "pass",
+   "fails_without_change": false,
+   "without_change": "guards the path the skipped savepoint changes: 201, that mount held share_unavailable, the other mount booted, the transaction whole; passes before and after"
+  },
+  {
+   "id": "112 src/api + src/vol integration files on create mounts, node share, departing writers, scratch disks, the enqueue, idempotency and templates",
+   "kind": "integration",
+   "command": "cd apps/api && bun test, one process per file, throwaway Postgres 16 with both migration lanes",
+   "result": "pass",
+   "fails_without_change": false,
+   "without_change": "685 pass; sweepInfraRetry and sweepShutdown count orgs database-wide and fail only when files share one database (pass alone 4/4, 3/3). optionalMounts.int 'a locked volume' caught a hand-sent SAVEPOINT on this branch (500 instead of a held mount); fixed before this commit"
+  }
+ ],
+ "eval": [
+  {
+   "kind": "ci",
+   "commit": "b051ca1590400e7b0b3555fbc2362da13c7be1e8",
+   "result": "pass",
+   "detail": "cp-roundtrips 3 iterations agree; integration 685 pass (112 files); 61 guarding unit files 948/948; tsc clean on the changed files",
+   "source": "cd apps/api && bash scripts/cp-roundtrips.sh; bun test per file; bunx tsc --noEmit -p ."
+  }
+ ],
+ "not_measured": [
+  {
+   "what": "the pre-prod gate on this head",
+   "why": "runs on the staging candidate that carries it, before prod"
+  },
+  {
+   "what": "prod effect",
+   "why": "needs merge and promotion; then Kortix [create-timing] total, w_mount_rows, writes and p_template medians against 1,048 / 167 / 185 / 41 ms"
+  }
+ ],
+ "rollback": "Revert the squash commit on main and promote it: the change is control-plane code only (no migration, no host or config change)."
+}

@@ -1,0 +1,8 @@
+{
+  "name": "@platinum/compute-market",
+  "private": true,
+  "type": "module",
+  "description": "Search and score bare-metal offers (Hetzner auction + standard, OVHcloud EU/US, Scaleway Elastic Metal) for Platinum hosts; build test orders.",
+  "bin": { "compute-market": "./cm.ts" },
+  "scripts": { "test": "bun test test" }
+}

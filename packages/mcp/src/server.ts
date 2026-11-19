@@ -279,8 +279,19 @@ function idlePhrase(minutes: number, approx = false): string {
     : 'auto-stop disabled (stopped only by the platform idle cap, ~7d fully idle)';
 }
 
+/** How many array elements and object keys the SDK walks in ONE tool call
+ *  before it refuses the call (GHSA-46jr-4wx8-v453). Field schemas bound each
+ *  value, but a schema such as the env map's "≤ 64 keys" refine only runs after
+ *  zod has walked every key, so a request inside the body cap could still make
+ *  the server validate millions of entries. The largest legitimate input is a
+ *  few hundred (≤ 100 delete ids, ≤ 64 cidrs, ≤ 64 env vars, small maps). */
+export const MAX_TOOL_INPUT_ELEMENTS = 10_000;
+
 export function buildServer(client: Platinum, opts: BuildServerOpts = {}): McpServer {
-  const server = new McpServer({ name: 'platinum-mcp', version: VERSION });
+  const server = new McpServer(
+    { name: 'platinum-mcp', version: VERSION },
+    { maxToolInputElements: MAX_TOOL_INPUT_ELEMENTS },
+  );
   const defaults = new DefaultSandboxManager(client, {
     template: opts.defaultTemplate,
     autoStopMinutes: opts.autoStopMinutes,
@@ -393,13 +404,20 @@ export function buildServer(client: Platinum, opts: BuildServerOpts = {}): McpSe
           + `create a fresh sandbox with sandbox_create and continue there.`);
         let st;
         try { st = await sbx.refresh(); } catch (refreshErr) { throw resumeFailed(refreshErr); }
-        const down = st.state === 'stopped' || st.state === 'archived';
+        // stopping/archiving are on their way down: let them settle, then start.
+        const settling = st.state === 'stopping' || st.state === 'archiving';
+        const down = settling || st.state === 'stopped' || st.state === 'archived';
         if (down && !allowStart) {
           throw new Error(`Sandbox ${id} is stopped. Read tools do not start sandboxes `
             + `(read-only). Start it by running a command (run_command/run_code), then retry the read.`);
         }
         try {
           if (down) {
+            if (settling) {
+              // Waiting for running would never succeed: the box is heading to
+              // stopped/archived. Wait for that, then bring it back up.
+              await sbx.waitState(st.state === 'stopping' ? 'stopped' : 'archived', { timeoutMs: 60_000 });
+            }
             // Genuinely down — start it (unarchives if needed).
             await sbx.start({ waitForRunning: true, waitTimeoutMs: 60_000 });
           } else if (st.state !== 'running') {
@@ -1019,6 +1037,7 @@ export function buildServer(client: Platinum, opts: BuildServerOpts = {}): McpSe
           volume: z.string().min(1).max(63).describe('Volume name or id, from volume_list.'),
           read_only: z.boolean().default(false),
           subdir: z.string().max(1024).optional().describe('Mount only this subdirectory (created if missing).'),
+          required: z.boolean().default(true).describe('false: the create never fails for this mount. When it cannot be mounted the sandbox starts without it and the mount is held (state "pending" or "failed" with a code); the platform attaches it once it can.'),
         }),
       ).refine((o) => Object.keys(o).length <= 8, 'at most 8 mounts').optional().describe(
         'Volumes to mount before boot, keyed by guest mount path, e.g. {"/data": {"volume": "data"}}. '
@@ -1031,6 +1050,7 @@ export function buildServer(client: Platinum, opts: BuildServerOpts = {}): McpSe
         .describe('Only when secrets were attached: what landed, and whether the datapath carries it yet.'),
       mounts: z.array(z.object({
         mount_path: z.string(), volume: z.string(), read_only: z.boolean(), subdir: z.string(), state: z.string(),
+        code: z.string().nullable().optional().describe('Why an optional mount is not mounted yet (held "pending" or "failed"); null otherwise.'),
       })).optional().describe('Only when volumes were requested: each mount and its state.'),
     },
     // Not destructive (creates, doesn't mutate/destroy) but spends money and
@@ -1052,6 +1072,7 @@ export function buildServer(client: Platinum, opts: BuildServerOpts = {}): McpSe
           ? Object.fromEntries(Object.entries(a.volumes).map(([p, m]) => {
               let spec = new VolumeMountSpec(m.volume);
               if (m.subdir) spec = spec.subdir(m.subdir);
+              if (m.required === false) spec = spec.optional();
               return [p, m.read_only ? spec.readOnly() : spec];
             }))
           : undefined,
@@ -1074,16 +1095,16 @@ export function buildServer(client: Platinum, opts: BuildServerOpts = {}): McpSe
           .catch(() => undefined);
       }
       // Mounts are read back the same way: best effort, the box exists either way.
-      let mounts: Array<{ mount_path: string; volume: string; read_only: boolean; subdir: string; state: string }> | undefined;
+      let mounts: Array<{ mount_path: string; volume: string; read_only: boolean; subdir: string; state: string; code?: string | null }> | undefined;
       if (a.volumes && Object.keys(a.volumes).length) {
         mounts = await new Sandbox(client, sbx.id).volumes.list()
-          .then((ms) => ms.map((m) => ({ mount_path: m.mount_path, volume: m.volume_name || m.volume_id, read_only: !!m.read_only, subdir: m.subdir || '/', state: m.state })))
+          .then((ms) => ms.map((m) => ({ mount_path: m.mount_path, volume: m.volume_name || m.volume_id, read_only: !!m.read_only, subdir: m.subdir || '/', state: m.state, ...(m.code ? { code: m.code } : {}) })))
           .catch(() => undefined);
       }
       const lines = [`created sandbox ${sbx.id} (${st.state}) from template ${a.template}${region ? ` in ${region}` : ''}`,
         `[${lifecycle}]`];
       if (mounts?.length) {
-        lines.push(`[volumes: ${mounts.map((m) => `${m.volume}${m.subdir !== '/' ? `:${m.subdir}` : ''} at ${m.mount_path}${m.read_only ? ' (ro)' : ''} ${m.state}`).join(', ')}]`);
+        lines.push(`[volumes: ${mounts.map((m) => `${m.volume}${m.subdir !== '/' ? `:${m.subdir}` : ''} at ${m.mount_path}${m.read_only ? ' (ro)' : ''} ${m.state}${m.code ? ` (${m.code})` : ''}`).join(', ')}]`);
       }
       if (attached?.length) {
         lines.push(`[secrets: ${attached.map((x) => `${x.alias}=${x.state}`).join(', ')} — the guest holds none of them; `

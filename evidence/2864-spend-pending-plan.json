@@ -1,0 +1,86 @@
+{
+ "schema": "platinum.feature-evidence/v1",
+ "feature": "spend-pending-plan",
+ "pr": 2864,
+ "commit": "b27b093a7e806ee024212c4c499da65b8bd951ed",
+ "claim": "The spend caps' pending-accrual reads plan their claim check as a SubPlan, not an anti-join whose estimate walks dead index keys (prod: 1.3 s planning, 0.25 ms execution).",
+ "metrics": [
+  {
+   "name": "prod: pendingOrgAccruals planning time on a new backend (literal values, read-only EXPLAIN SUMMARY)",
+   "unit": "ms",
+   "before": 1288,
+   "after": 0.14,
+   "n": 1,
+   "where": "prod",
+   "window": "2026-11-05T19:48Z/2026-11-05T19:50Z",
+   "source": "pt-cp psql BEGIN READ ONLY: original 1287.9 ms (2,915 buffers read), same text with OFFSET 0 in the sublink 0.140 ms; execution of the original 0.25 ms (2 unshipped rows)"
+  },
+  {
+   "name": "prod: planning buffers of the same statement on a warm backend (second planning)",
+   "unit": "buffers",
+   "before": 3034,
+   "after": 0,
+   "n": 1,
+   "where": "prod",
+   "window": "2026-11-05T19:49Z/2026-11-05T19:50Z",
+   "source": "EXPLAIN (BUFFERS, SUMMARY): A2 shared hit=2940 read=94, 44.7 ms; OFFSET 0 variant no planning buffers listed, 0.140 ms"
+  },
+  {
+   "name": "prod: spend sweep time per org (before only; [spend-limits] sweep line)",
+   "unit": "ms",
+   "before": 1240,
+   "n": 11,
+   "where": "prod",
+   "window": "2026-11-05T19:33Z/2026-11-05T19:41Z",
+   "source": "journalctl platinum-control-plane@*: sweep orgs=1 total=1204-2340 ms (two 63 ms when the plan was cached); [db.background.slow] logged the pending read at 1.1-1.3 s send->answer 17 times 19:00-19:40"
+  },
+  {
+   "name": "local: second-planning buffers with 60k dead keys at the low end of billing_settlement_claims_pkey",
+   "unit": "buffers",
+   "before": 222,
+   "after": 1,
+   "n": 2,
+   "where": "local",
+   "window": "2026-11-05T19:58Z/2026-11-05T20:00Z",
+   "source": "Postgres 16 container, psql EXPLAIN (BUFFERS, SUMMARY) twice per variant: join form 222 then 327 (more entries marked dead), OFFSET 0 form 1 and 1"
+  }
+ ],
+ "tests": [
+  {
+   "id": "spendPendingPlan.int.test.ts::the org pending read plans the claim check as a SubPlan, without reading the claims index",
+   "kind": "integration",
+   "command": "cd apps/api && bun test src/spendPendingPlan.int.test.ts (Postgres 16, migrated)",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "with main's spendLimits.ts: 'pendingOrgAccruals: the claim check was planned as a join' (Join Type Anti)"
+  },
+  {
+   "id": "spendPendingPlan.int.test.ts::the member pending read plans the claim check as a SubPlan, without reading the claims index",
+   "kind": "integration",
+   "command": "cd apps/api && bun test src/spendPendingPlan.int.test.ts (Postgres 16, migrated)",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "with main's userSpendLimits.ts: 'the member pending read: the claim check was planned as a join'"
+  }
+ ],
+ "eval": [
+  {
+   "kind": "ci",
+   "commit": "b27b093a7e806ee024212c4c499da65b8bd951ed",
+   "result": "pass",
+   "detail": "spendPendingPlan.int 2/2 (both fail on main: planned as a join); spend suites pass file by file; api-unit runner 517 files: billing.access 21, billing.hardening 72, billing.limits 8 pass (they failed CI on the first push: partial spendLimits mock, fixed by settlementClaimCheck.ts); 4 unrelated files fail on unmodified main locally too (filesWatch, installAddressAndBoot.guards, invmAgent.session, vol/files); tsc clean",
+   "source": "local bun 1.3.14 + postgres:16 (freshly migrated)"
+  }
+ ],
+ "not_measured": [
+  {
+   "what": "dynamic test: none is possible as a pass/fail giga check of the cost",
+   "why": "The walk needs prod's index state (dead keys the prune leaves at the low end). The routes that run both reads are driven by verify/giga/checks_deep_account.py::billing.limits_roundtrip in the pre-prod gate; the plan shape is pinned by spendPendingPlan.int.test.ts."
+  },
+  {
+   "what": "prod after-number",
+   "why": "needs the deploy: then a read-only EXPLAIN (SUMMARY) of the deployed statement on a new backend and the [spend-limits] sweep total= per org"
+  }
+ ],
+ "rollback": "Revert the PR: both reads plan the anti-join again (about 1.3 s of planning per new connection on prod). No schema or data change."
+}

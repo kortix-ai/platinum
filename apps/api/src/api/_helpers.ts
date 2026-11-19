@@ -14,7 +14,7 @@
 //   3. lets us change the policy in one diff if it shifts
 
 import { eq, sql as sqlExpr } from 'drizzle-orm';
-import { commandNotifiedSince, waitForCommandEvent, COMMAND_BACKSTOP_MS } from '../sandboxEvents';
+import { commandNotifiedSince, waitForCommandRow, COMMAND_BACKSTOP_MS } from '../sandboxEvents';
 import type { SQL } from 'drizzle-orm';
 import { db } from '../db/client';
 import { isTransientDbConnectionError } from '../dbErrors';
@@ -133,8 +133,27 @@ export async function waitForCommand(
     if (cmd?.status === 'done' || cmd?.status === 'failed') return cmd;
     // Completed while the read was in flight: look again now, not a backstop later.
     if (commandNotifiedSince(cmdId, readAt)) continue;
-    await waitForCommandEvent(cmdId, Math.min(backstop, Math.max(1, deadline - Date.now())));
+    // The completion hands over the row it committed: no read back.
+    const woke = await waitForCommandRow<typeof hostCommands.$inferSelect>(cmdId, Math.min(backstop, Math.max(1, deadline - Date.now())));
+    const row = woke.payload;
+    if (row?.id === cmdId && (row.status === 'done' || row.status === 'failed')) return row;
   }
   return null;
 }
 
+
+/**
+ * A 403 for an OAuth-app credential on an account-control route, else null.
+ *
+ * An OAuth `*` grant is "full account access" through a consent screen any
+ * anonymously registered client can show (oauth.ts). It must not turn into a
+ * credential that outlives the grant or changes who controls the org: a minted
+ * `pt_live_` key survives OAuth and session revocation and carries the
+ * `secrets`/`inference` reach OAuth never grants; an invite or role change
+ * plants a permanent admin; a repointed webhook hands over the event stream.
+ */
+export function refuseOAuth(c: { get(k: 'auth'): AuthCtx | undefined; json(b: unknown, s: 403): Response }, what: string): Response | null {
+  const auth = c.get('auth');
+  if (!auth?.oauth) return null;
+  return c.json({ error: `${what} needs an API key or a dashboard session, not an OAuth app's token`, code: 'oauth_forbidden' }, 403);
+}

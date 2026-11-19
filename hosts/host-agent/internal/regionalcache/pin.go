@@ -92,6 +92,8 @@ func pinnedHTTPClient(base *http.Client, pins []SPKIPin) *http.Client {
 		transport = http.DefaultTransport.(*http.Transport).Clone()
 	}
 	transport.TLSClientConfig = pinnedTLSConfig(pins)
+	// The base may be a bare client (DefaultTransport, HTTP/2 on): see http1Only.
+	http1Only(transport)
 	client := &http.Client{Transport: transport, CheckRedirect: rejectRedirect}
 	if base != nil {
 		client.Timeout = base.Timeout

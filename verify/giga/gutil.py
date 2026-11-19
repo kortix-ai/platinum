@@ -7,6 +7,7 @@ make the check Skip when absent.
 from __future__ import annotations
 
 import concurrent.futures as cf
+import http.client
 import json
 import os
 import socket
@@ -55,7 +56,42 @@ def _raw_once(ctx, method, path, data, headers, timeout, auth, absolute):
         with e:
             return e.code, e.read()
     except Exception as e:  # noqa: BLE001
+        if data and reset_while_sending(e):
+            got = early_answer(url, method, data, h, timeout)
+            if got:
+                return got[0], got[1]
         return 0, str(e).encode()[:300]
+
+
+def reset_while_sending(e):
+    r = getattr(e, "reason", e)
+    return isinstance(r, (BrokenPipeError, ConnectionResetError)) or isinstance(e, (BrokenPipeError, ConnectionResetError))
+
+
+def early_answer(url, method, data, h, timeout):
+    """A server may answer a body it refuses (an oversized block's 413) from its headers alone,
+    then close without reading the body. Straight to a CP over a real network (the load lane;
+    prod has Cloudflare in front) the client is still writing when the close lands, and urllib
+    reports the reset, not the answer. Send once more and read what the server already said:
+    (status, body, headers), or None when there is still no answer."""
+    u = urllib.parse.urlparse(url)
+    conn = (http.client.HTTPSConnection if u.scheme == "https" else http.client.HTTPConnection)(u.hostname, u.port, timeout=timeout)
+    try:
+        conn.putrequest(method, u.path + ("?" + u.query if u.query else ""), skip_accept_encoding=True)
+        for k, v in h.items():
+            conn.putheader(k, v)
+        conn.putheader("Content-Length", str(len(data)))
+        conn.endheaders()
+        try:
+            conn.send(data)
+        except (BrokenPipeError, ConnectionResetError):
+            pass  # the answer, if any, is already in the receive buffer
+        r = conn.getresponse()
+        return r.status, r.read(), dict(r.getheaders())
+    except Exception:  # noqa: BLE001
+        return None
+    finally:
+        conn.close()
 
 
 def jbody(b):
@@ -330,8 +366,12 @@ def parallel(n, fn):
         return list(ex.map(lambda i: fn(i), range(n)))
 
 
-def admin_token():
-    """The bench's admin token for read-only capacity checks (twin only)."""
+def admin_token(ctx=None):
+    """An admin token for read-only capacity checks: the target's own meta.admin_key_file (the
+    load lane, dev), else the bench's from the environment."""
+    f = ctx.t.meta.get("admin_key_file") if ctx is not None else None
+    if f and os.path.exists(f):
+        return open(f).read().strip()
     tok = os.environ.get("BENCH_ADMIN_TOKEN") or os.environ.get("GIGA_ADMIN_TOKEN")
     path = os.environ.get("GIGA_ADMIN_TOKEN_FILE")
     if not tok and path and os.path.exists(path):
@@ -341,11 +381,44 @@ def admin_token():
     return tok
 
 
-def host_ssh(cmd, timeout=120):
-    """Run on the twin host (TWIN_HOST/TWIN_KEY from /etc/bench-suite.env). Destructive checks only."""
-    host, key = os.environ.get("TWIN_HOST"), os.environ.get("TWIN_KEY")
-    if not host or not key:
-        raise Skip("no TWIN_HOST/TWIN_KEY: host-side check runs on the bench only")
-    r = subprocess.run(["ssh", "-i", key, "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", host, cmd],
-                       capture_output=True, text=True, timeout=timeout)
-    return r.stdout
+def target_hosts(ctx=None):
+    """[(user@host, key)] a check may run host-side commands on: the target's meta.hosts_ssh or
+    meta.host_ssh (the lane's two hosts, the twin), else TWIN_HOST/TWIN_KEY from the environment."""
+    m = ctx.t.meta if ctx is not None else {}
+    hs = m.get("hosts_ssh") or ([m["host_ssh"]] if isinstance(m.get("host_ssh"), dict) else [])
+    out = [(h["host"], h.get("key", "")) for h in hs if isinstance(h, dict) and h.get("host")]
+    if not out and os.environ.get("TWIN_HOST") and os.environ.get("TWIN_KEY"):
+        out = [(os.environ["TWIN_HOST"], os.environ["TWIN_KEY"])]
+    return out
+
+
+def _ssh(host, key, cmd, timeout):
+    return subprocess.run(["ssh", "-i", key, "-o", "BatchMode=yes", "-o", "IdentitiesOnly=yes", "-o", "ConnectTimeout=10",
+                           host, cmd], capture_output=True, text=True, timeout=timeout)
+
+
+def sandbox_host(ctx, sid):
+    """(user@host, key) of the host holding sid's VM directory. On a multi-host target (the lane)
+    a box lands on either host, and a command run on the other one finds nothing."""
+    hosts = target_hosts(ctx)
+    if not hosts:
+        raise Skip("no host access (meta.hosts_ssh / meta.host_ssh / TWIN_HOST): host-side check")
+    if len(hosts) == 1:
+        return hosts[0]
+    for host, key in hosts:
+        if _ssh(host, key, f"sudo -n test -d /var/platinum/data/vms/{sid}", 20).returncode == 0:
+            return host, key
+    raise Fail(f"{sid}: none of {len(hosts)} hosts holds /var/platinum/data/vms/{sid}")
+
+
+def host_ssh(cmd, timeout=120, ctx=None, sid=None):
+    """Run a host-side command (destructive checks only): on sid's host when given, else on the
+    target's first host (the single-host twin)."""
+    if ctx is not None and sid is not None:
+        host, key = sandbox_host(ctx, sid)
+    else:
+        hosts = target_hosts(ctx)
+        if not hosts:
+            raise Skip("no host access (meta.hosts_ssh / meta.host_ssh / TWIN_HOST): host-side check")
+        host, key = hosts[0]
+    return _ssh(host, key, cmd, timeout).stdout

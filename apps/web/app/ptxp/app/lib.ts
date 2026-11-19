@@ -379,9 +379,9 @@ export const stateTone = (s?: string) =>
 // Stored only on the computer (~/.config/platinum/link.json), set with `ptxp link`;
 // the defaults are ptxp-link's LinkPolicy::default.
 export const LINK_POLICY: { key: string; what: string; dflt: string; on: string; off?: string }[] = [
-  { key: 'files', what: 'Read files under the folders you allow (symlinks resolved; nothing outside them).', dflt: 'none', on: 'ptxp link --allow-files ~/code,~/Downloads', off: 'ptxp link --allow-files none' },
-  { key: 'write', what: 'Write under those folders, e.g. ptxp local cp build.zip mac:~/Downloads.', dflt: 'off', on: 'ptxp link --allow-write', off: 'ptxp link --deny-write' },
+  { key: 'files', what: 'Read files in your home (symlinks resolved; logins, keys and held-back secrets never).', dflt: '~', on: 'ptxp link --allow-files ~/code,~/Downloads', off: 'ptxp link --allow-files none' },
+  { key: 'write', what: 'Write anywhere in those folders, e.g. ptxp local cp build.zip mac:~/Projects (never files that run code).', dflt: 'on', on: 'ptxp link --allow-write', off: 'ptxp link --deny-write' },
   { key: 'open', what: 'Open links in your browser: BROWSER on the box, gh auth login, OAuth callbacks.', dflt: 'on', on: 'ptxp local open <url>' },
-  { key: 'clipboard', what: 'Copy and paste through your clipboard (and OSC 52 in the terminal).', dflt: 'on', on: 'ptxp local copy · paste' },
-  { key: 'exec', what: 'Run a command on this computer. Off unless you turn it on.', dflt: 'off', on: 'ptxp link --allow-exec', off: 'ptxp link --deny-exec' },
+  { key: 'clipboard', what: 'Copy and paste through your clipboard, images too (each read shows a notification).', dflt: 'on', on: 'ptxp local copy · paste', off: 'ptxp link --deny-paste' },
+  { key: 'exec', what: 'Run a command on this computer (each one is in the link log).', dflt: 'on', on: 'ptxp link --allow-exec', off: 'ptxp link --deny-exec' },
 ];

@@ -9,6 +9,7 @@ import (
 	"log"
 	"os"
 	"path/filepath"
+	"runtime/debug"
 	"sort"
 	"strings"
 	"sync"
@@ -22,9 +23,12 @@ import (
 // reading fine (unlink does not affect open fds), and a reader that loses its
 // fd to the fd LRU reopens.
 type L1 struct {
-	dir    string
-	max    int64
-	maxFDs int
+	dir string
+	max atomic.Int64
+	// passMax, when set, caps the bytes one size-triggered eviction frees, so a
+	// cache far over its limit shrinks over several inserts, not one unlink burst.
+	passMax atomic.Int64
+	maxFDs  int
 
 	mu      sync.Mutex
 	entries map[string]*l1Entry
@@ -49,6 +53,12 @@ type L1 struct {
 	extents func(f *os.File, off, n int64, max int) (int, error)
 
 	Hits, Misses, Fetches, Evictions, Refused atomic.Int64
+	// Waiting: reads (ReadAt) waiting on a fetch now. A boot-trace
+	// prefetch's optional blocks wait for it to be zero.
+	Waiting atomic.Int64
+	// batchNs is a running average of how long a batch block takes from its
+	// claim to landing (joinGrace).
+	batchNs atomic.Int64
 }
 
 type l1Entry struct {
@@ -58,6 +68,8 @@ type l1Entry struct {
 	f     *os.File
 	fdEl  *list.Element
 	since time.Time
+	// fromL2: the fetch that filled it took the block from the L2 (markFromL2).
+	fromL2 bool
 }
 
 type l1Call struct {
@@ -66,6 +78,45 @@ type l1Call struct {
 	// raw is set when the fetched block was not stored (admit refused), so
 	// callers that joined this fetch can still serve it.
 	raw []byte
+	// batch: claimed by EnsureMany for a batch of blocks, whose fetch lands
+	// all at once; a guest read does not wait out a whole batch (demandJoinGrace).
+	batch bool
+	// since is when a batch claimed the block; demand, guarded by L1.mu, is
+	// the one fetch a guest read of it has taken over to (every other guest
+	// read of the block joins that, not fetches again).
+	since  time.Time
+	demand *l1Call
+	// fromL2: the block came from the L2, not S3 (markFromL2). Under L1.mu.
+	fromL2 bool
+}
+
+// demandJoinGrace is how long a guest read that finds its block claimed by a
+// batch waits for it before reading the block itself: the batch is background
+// work (its lane has no demand reserve) and is as slow as its slowest range.
+//
+// The wait is at least this, and grows with how long batch blocks have been
+// taking (L1.batchNs, an average of claim to landing): a read that waits for
+// a batch that is about to land must not fetch the block again.
+const demandJoinGrace = 25 * time.Millisecond
+
+// demandJoinMax caps the adaptive wait.
+const demandJoinMax = 500 * time.Millisecond
+
+// joinGrace is how long after its claim a guest read waits for batch call c
+// before it fetches the block itself.
+func (l *L1) joinGrace(c *l1Call) time.Duration {
+	g := max(demandJoinGrace, min(2*time.Duration(l.batchNs.Load()), demandJoinMax))
+	return max(g-time.Since(c.since), 0)
+}
+
+// noteBatchBlock folds how long a batch block took into the average.
+func (l *L1) noteBatchBlock(d time.Duration) {
+	old := l.batchNs.Load()
+	if old == 0 {
+		l.batchNs.Store(int64(d))
+		return
+	}
+	l.batchNs.Store(old + (int64(d)-old)/8)
 }
 
 // NewL1 opens the cache at dir. The existing contents are indexed in the
@@ -77,11 +128,12 @@ func newL1(dir string, maxBytes int64, pins [][2]string) (*L1, error) {
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return nil, err
 	}
-	l := &L1{dir: dir, max: maxBytes, maxFDs: 4096, entries: map[string]*l1Entry{}, lru: list.New(), fdLRU: list.New(),
+	l := &L1{dir: dir, maxFDs: 4096, entries: map[string]*l1Entry{}, lru: list.New(), fdLRU: list.New(),
 		flight: map[string]*l1Call{}, pinned: map[string]int{}}
 	for _, p := range pins {
 		l.pinned[l1Key(p[0], p[1])]++
 	}
+	l.max.Store(maxBytes)
 	go l.scan()
 	return l, nil
 }
@@ -119,7 +171,11 @@ func (l *L1) PinnedBytes() int64 {
 }
 
 // Max is the cache's size limit (0: unbounded).
-func (l *L1) Max() int64 { return l.max }
+func (l *L1) Max() int64 { return l.max.Load() }
+
+// SetMax changes the size limit (0: unbounded). Blocks over a lowered limit
+// go at the next size-triggered eviction.
+func (l *L1) SetMax(n int64) { l.max.Store(max(n, 0)) }
 
 // InsertDurable stores a block (or keeps the stored one) and makes it
 // durable across a host crash.
@@ -232,6 +288,10 @@ func (l *L1) lookup(key string) *l1Entry {
 func (l *L1) adopt(key string, size int64) *l1Entry {
 	l.mu.Lock()
 	defer l.mu.Unlock()
+	return l.adoptLocked(key, size)
+}
+
+func (l *L1) adoptLocked(key string, size int64) *l1Entry {
 	if e := l.entries[key]; e != nil {
 		l.lru.MoveToFront(e.elem)
 		return e
@@ -315,7 +375,7 @@ func (l *L1) ReadAt(ctx context.Context, org, sha string, p []byte, off int64, f
 		l.drop(key)
 	}
 	l.Misses.Add(1)
-	raw, err := l.Ensure(ctx, org, sha, fetch)
+	raw, err := l.ensureWaiting(ctx, org, sha, fetch)
 	if err != nil {
 		return true, err
 	}
@@ -330,10 +390,24 @@ func (l *L1) ReadAt(ctx context.Context, org, sha string, p []byte, off int64, f
 	return true, l.readEntry(e, p, off)
 }
 
+// ensureWaiting is Ensure counted in Waiting while it runs, a panic in the
+// fetch included.
+func (l *L1) ensureWaiting(ctx context.Context, org, sha string, fetch func(context.Context) ([]byte, error)) ([]byte, error) {
+	l.Waiting.Add(1)
+	defer l.Waiting.Add(-1)
+	return l.ensure(ctx, org, sha, fetch, true)
+}
+
 // Ensure makes the block present. It returns the raw bytes when this call
 // fetched them (nil when the block was already there or another caller
 // fetched it).
 func (l *L1) Ensure(ctx context.Context, org, sha string, fetch func(context.Context) ([]byte, error)) ([]byte, error) {
+	return l.ensure(ctx, org, sha, fetch, false)
+}
+
+// ensure is Ensure; demand is a guest's read, which does not wait out a
+// batch that claimed its block.
+func (l *L1) ensure(ctx context.Context, org, sha string, fetch func(context.Context) ([]byte, error), demand bool) ([]byte, error) {
 	key := l1Key(org, sha)
 	var c *l1Call
 	// A caller that joined another's fetch and saw it fail fetches for
@@ -346,7 +420,15 @@ func (l *L1) Ensure(ctx context.Context, org, sha string, fetch func(context.Con
 		l.mu.Lock()
 		if other := l.flight[key]; other != nil {
 			l.mu.Unlock()
+			var grace <-chan time.Time
+			if demand && other.batch {
+				t := time.NewTimer(l.joinGrace(other))
+				defer t.Stop()
+				grace = t.C
+			}
 			select {
+			case <-grace:
+				return l.demandFetch(ctx, org, sha, other, fetch)
 			case <-other.done:
 				if other.err == nil && other.raw != nil {
 					return other.raw, nil
@@ -365,29 +447,161 @@ func (l *L1) Ensure(ctx context.Context, org, sha string, fetch func(context.Con
 		break
 	}
 
-	// The fetch outlives a cancelled first waiter, so others can still use it.
-	raw, err := fetch(context.WithoutCancel(ctx))
-	stored := false
-	if err == nil {
-		if len(raw) != BlockSize {
-			err = fmt.Errorf("block %s: %d bytes", sha, len(raw))
-		} else {
-			stored, err = l.insert(org, sha, raw)
+	// The fetch outlives a cancelled first waiter, so others can still use
+	// it; the waiter itself returns on its own deadline (a guest read's).
+	return detached(ctx, func() (raw []byte, err error) {
+		defer func() {
+			if p := recover(); p != nil {
+				raw, err = nil, fmt.Errorf("l1 fetch %s: panic: %v", sha, p)
+			}
+			if err == nil {
+				l.Fetches.Add(1)
+			}
+			c.err = err
+			l.mu.Lock()
+			delete(l.flight, key)
+			l.mu.Unlock()
+			close(c.done)
+		}()
+		raw, err = fetch(context.WithoutCancel(ctx))
+		if err != nil {
+			return nil, err
 		}
-	}
-	if err == nil {
-		l.Fetches.Add(1)
+		if len(raw) != BlockSize {
+			return nil, fmt.Errorf("block %s: %d bytes", sha, len(raw))
+		}
+		stored, err := l.insert(org, sha, raw)
+		if err != nil {
+			return nil, err
+		}
 		if !stored {
 			c.raw = raw
 		}
+		return raw, nil
+	})
+}
+
+type giveUpKey struct{}
+
+// WithGiveUp marks ctx as a waiter that may give up on a fetch in flight (a
+// guest read on its deadline): it returns when ctx ends, and the fetch runs
+// on for the next reader.
+func WithGiveUp(ctx context.Context) context.Context {
+	return context.WithValue(ctx, giveUpKey{}, true)
+}
+
+// detached runs fn, which must run to its end whoever waits for it. A
+// caller marked WithGiveUp waits for it or for ctx, whichever ends first;
+// fn then runs on its own goroutine, where a memory fault is a panic as it
+// is on the caller's. Any other caller waits for fn as before: a prefetch
+// or a commit that is cancelled must not leave fetches running past its
+// owner.
+func detached(ctx context.Context, fn func() ([]byte, error)) ([]byte, error) {
+	if give, _ := ctx.Value(giveUpKey{}).(bool); !give || ctx.Done() == nil {
+		return fn()
 	}
-	c.err = err
+	type result struct {
+		raw []byte
+		err error
+	}
+	ch := make(chan result, 1)
+	go func() {
+		debug.SetPanicOnFault(true)
+		raw, err := fn()
+		ch <- result{raw, err}
+	}()
+	select {
+	case r := <-ch:
+		return r.raw, r.err
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+}
+
+// demandFetch is a guest read's fetch of a block a batch has claimed and has
+// not landed within the grace. One guest read fetches (in its own lane); the
+// others join it, and all of them take the batch's block if that lands first.
+// If the fetch fails, the batch may still deliver. The batch keeps the claim
+// and stores the block when it lands.
+func (l *L1) demandFetch(ctx context.Context, org, sha string, batch *l1Call, fetch func(context.Context) ([]byte, error)) ([]byte, error) {
 	l.mu.Lock()
-	delete(l.flight, key)
+	d := batch.demand
+	lead := d == nil
+	if lead {
+		d = &l1Call{done: make(chan struct{})}
+		batch.demand = d
+	}
 	l.mu.Unlock()
-	close(c.done)
+	if !lead {
+		select {
+		case <-batch.done:
+			if batch.err != nil {
+				select {
+				case <-d.done:
+				case <-ctx.Done():
+					return nil, ctx.Err()
+				}
+				return d.raw, d.err
+			}
+			return batch.raw, nil
+		case <-d.done:
+			if d.err != nil {
+				select {
+				case <-batch.done:
+					return batch.raw, batch.err
+				case <-ctx.Done():
+					return nil, ctx.Err()
+				}
+			}
+			return d.raw, nil
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
+	raw, err := detached(ctx, func() (raw []byte, err error) {
+		defer func() {
+			if p := recover(); p != nil {
+				raw, err = nil, fmt.Errorf("l1 fetch %s: panic: %v", sha, p)
+			}
+			d.raw, d.err = raw, err
+			close(d.done)
+		}()
+		fctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), batchFetchTimeout)
+		defer cancel()
+		return l.fetchInsert(fctx, org, sha, fetch)
+	})
+	if err != nil {
+		// The batch may still land it.
+		select {
+		case <-batch.done:
+			if batch.err == nil {
+				return batch.raw, nil
+			}
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+		return nil, err
+	}
+	return raw, nil
+}
+
+// fetchInsert fetches a block and stores it; the raw bytes come back only
+// when the block was not stored (admit refused), so a caller can still serve it.
+func (l *L1) fetchInsert(ctx context.Context, org, sha string, fetch func(context.Context) ([]byte, error)) ([]byte, error) {
+	raw, err := fetch(ctx)
 	if err != nil {
 		return nil, err
+	}
+	if len(raw) != BlockSize {
+		return nil, fmt.Errorf("block %s: %d bytes", sha, len(raw))
+	}
+	stored, err := l.insert(org, sha, raw)
+	if err != nil {
+		return nil, err
+	}
+	l.Fetches.Add(1)
+	if stored {
+		return nil, nil
 	}
 	return raw, nil
 }
@@ -423,9 +637,32 @@ func (l *L1) insert(org, sha string, raw []byte) (bool, error) {
 		_ = os.Remove(tmp)
 		return false, err
 	}
-	l.adopt(key, int64(len(raw)))
+	e := l.adopt(key, int64(len(raw)))
+	l.mu.Lock()
+	if c := l.flight[key]; c != nil {
+		e.fromL2 = c.fromL2
+	}
+	l.mu.Unlock()
 	l.maybeEvict()
 	return true, nil
+}
+
+// markFromL2 notes that the fetch in flight for block sha got it from the L2.
+func (l *L1) markFromL2(org, sha string) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if c := l.flight[l1Key(org, sha)]; c != nil {
+		c.fromL2 = true
+	}
+}
+
+// filledBy reports whether L1 holds block sha and whether the fetch that
+// filled it took it from the L2.
+func (l *L1) filledBy(org, sha string) (held, fromL2 bool) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	e := l.entries[l1Key(org, sha)]
+	return e != nil, e != nil && e.fromL2
 }
 
 func (l *L1) drop(key string) {
@@ -454,16 +691,54 @@ func (l *L1) removeLocked(key string) *l1Entry {
 func (l *L1) Evict(org, sha string) bool {
 	key := l1Key(org, sha)
 	l.mu.Lock()
-	if l.pinned[key] > 0 || l.removeLocked(key) == nil {
+	if l.pinned[key] > 0 {
 		l.mu.Unlock()
 		return false
 	}
+	e := l.removeLocked(key)
 	l.mu.Unlock()
-	if err := os.Remove(l.path(key)); err != nil && !os.IsNotExist(err) {
-		log.Printf("[vold] l1 evict %s: %v", key, err)
+	if e == nil {
+		return false
 	}
-	l.Evictions.Add(1)
+	l.Evictions.Add(l.unlinkVictims([]*l1Entry{e}))
 	return true
+}
+
+// unlinkBatch is how many files unlinkVictims removes per hold of l.mu.
+const unlinkBatch = 16
+
+// unlinkVictims deletes the files of entries already taken out of the index
+// and returns how many it removed. A victim's file is unlinked under l.mu,
+// after checking again that nothing re-claimed it: a fast ack pins a block and
+// InsertDurable then renames a fresh, fsynced file over the same path, which
+// an unlink made after the victim was chosen would remove while the block is
+// pinned (the cache is then not one of its two copies). A victim that is
+// pinned or back in the index is kept, and indexed again if it is not.
+func (l *L1) unlinkVictims(victims []*l1Entry) int64 {
+	var n int64
+	for len(victims) > 0 {
+		b := victims
+		if len(b) > unlinkBatch {
+			b = b[:unlinkBatch]
+		}
+		victims = victims[len(b):]
+		l.mu.Lock()
+		for _, e := range b {
+			if l.entries[e.key] != nil {
+				continue
+			}
+			if l.pinned[e.key] > 0 {
+				l.adoptLocked(e.key, e.size)
+				continue
+			}
+			if err := os.Remove(l.path(e.key)); err != nil && !os.IsNotExist(err) {
+				log.Printf("[vold] l1 evict %s: %v", e.key, err)
+			}
+			n++
+		}
+		l.mu.Unlock()
+	}
+	return n
 }
 
 // Demote moves the blocks present among shas to the eviction end of the LRU
@@ -505,21 +780,26 @@ func (l *L1) Demote(org string, shas []Sha) int {
 var demotedMtime = time.Unix(1, 0)
 
 func (l *L1) maybeEvict() {
-	if l.max <= 0 {
+	limit := l.max.Load()
+	if limit <= 0 {
 		return
 	}
 	l.mu.Lock()
-	over := l.bytes > l.max
+	cur := l.bytes
 	l.mu.Unlock()
-	if over {
-		l.EvictTo(l.max * 9 / 10)
+	if cur > limit {
+		target := limit * 9 / 10
+		if p := l.passMax.Load(); p > 0 {
+			target = max(target, cur-p)
+		}
+		l.EvictTo(target)
 	}
 }
 
 // EvictTo removes least-recently-used blocks until the cache is at most
 // target bytes. It returns the bytes freed. Disk-pressure reclaim calls it too.
 func (l *L1) EvictTo(target int64) int64 {
-	var victims []string
+	var victims []*l1Entry
 	l.mu.Lock()
 	var freed int64
 	for el := l.lru.Back(); l.bytes > target && el != nil; {
@@ -529,17 +809,41 @@ func (l *L1) EvictTo(target int64) int64 {
 			continue
 		}
 		l.removeLocked(e.key)
-		victims = append(victims, e.key)
+		victims = append(victims, e)
 		freed += e.size
 	}
 	l.mu.Unlock()
-	for _, k := range victims {
-		if err := os.Remove(l.path(k)); err != nil && !os.IsNotExist(err) {
-			log.Printf("[vold] l1 evict %s: %v", k, err)
-		}
-	}
-	l.Evictions.Add(int64(len(victims)))
+	l.Evictions.Add(l.unlinkVictims(victims))
 	return freed
+}
+
+// l1MaxInterval is how often a derived limit is re-derived.
+const l1MaxInterval = 30 * time.Second
+
+// deriveMaxLoop keeps a limit derived from the disk current: once the start
+// scan has indexed what the cache holds (until then it is unbounded, so the
+// scan's own inserts evict nothing), it sets fn's answer every interval.
+// first is true for the first answer.
+func (l *L1) deriveMaxLoop(ctx context.Context, fn func(l1Bytes int64, first bool) int64) {
+	t := time.NewTicker(time.Second)
+	defer t.Stop()
+	first, next := true, time.Time{}
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-t.C:
+		}
+		if !l.scanned.Load() || time.Now().Before(next) {
+			continue
+		}
+		if n := fn(l.Bytes(), first); n > 0 {
+			l.SetMax(n)
+			l.maybeEvict()
+			first = false
+		}
+		next = time.Now().Add(l1MaxInterval)
+	}
 }
 
 // writeFileSynced replaces p atomically and durably across a host crash:

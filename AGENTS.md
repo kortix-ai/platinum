@@ -3,6 +3,14 @@
 These instructions apply to the entire repository. A more specific `AGENTS.md`
 may add rules for its subtree.
 
+## North star
+
+Storage is the product and compute is disposable. Platinum separates compute
+from a distributed, versioned (copy-on-write) storage layer whose source of
+truth is object storage. Compute is elastic both ways and always safe. Read
+[`docs/internal/north-star.md`](docs/internal/north-star.md) before designing
+anything in storage, volumes, scheduling, hosts, PTXP or the agent sandbox.
+
 ## Read before changing environments or releases
 
 - Read [`docs/development-release-runbook.md`](docs/development-release-runbook.md).
@@ -27,6 +35,11 @@ feature branch -> pull request -> main -> staging -> prod
 - Promotions are fast-forward only. Do not force-push or rewrite release lines.
 - Roll back with a new revert on `main`, then promote that revert through both
   downstream lanes.
+- A commit reaches `prod` only with its release proof, on that exact commit:
+  the pre-prod gate's commit status `preprod-gate` is `success` (the dynamic
+  tests and latency on the load lane) and its staging `deploy-cp` run succeeded
+  (the blocking test suite). `promote-prod.yml` refuses anything else. Do not
+  try to get around a refusal; gate the commit.
 - A green promotion means its exact downstream deployment passed. Do not claim
   an environment is live from branch state alone.
 
@@ -73,11 +86,18 @@ The GitHub Environment owns its lane-specific:
 Do not hardcode control-plane hosts or private keys in workflows. Inspect the
 GitHub Environment when infrastructure changes.
 
-The web deployment is branch-bound in Vercel:
+`.github/workflows/deploy-web.yml` is the web deployment source of truth. It
+builds `apps/web` on a CI runner and uploads it to Vercel with
+`vercel deploy --prebuilt`; Vercel only hosts it. `main` deploys on push, and
+the promotions dispatch `staging` and `prod` after their API deploy:
 
-- `main` -> `dev.platinum.dev`
+- `main` -> `dev.platinum.dev`, `preview.platinum.dev`
 - `staging` -> `staging.platinum.dev`
-- `prod` -> `platinum.dev`
+- `prod` -> `platinum.dev`, `www.platinum.dev`
+
+Each GitHub Environment holds a `VERCEL_TOKEN` secret. Keep the Vercel git
+builds on until CI has deployed all three lanes (see the runbook's Web, DNS, and
+TLS section).
 
 Cloudflare owns API and sandbox DNS. The current staging wildcard is
 `*.sbx-staging.platinum.dev`. Keep sandbox wildcards DNS-only because Caddy on
@@ -91,8 +111,45 @@ For a release or infrastructure change, report these states separately:
 2. branch promotion state;
 3. deployment workflow result for the exact SHA;
 4. live public API health, manifest, auth-gate, and authenticated smoke;
-5. web deployment readiness when the web app changed;
+5. web deployment readiness when the web app changed:
+   `bash infra/scripts/web-deploy-status.sh <main|staging|prod>` exits 0;
 6. DNS and TLS proof when routing changed.
 
 Preserve unrelated local edits. Use a clean worktree from current `origin/main`
 for broad release, security, or infrastructure work.
+
+## Feature evidence (required for every new feature)
+
+A feature PR is not done until it carries `evidence/<pr>-<feature>.json` and
+`python3 evidence/check.py --pr <pr> --git` passes. The spec is
+[`evidence/README.md`](evidence/README.md). Label the PR `feature`; CI then
+refuses it without valid evidence.
+
+- Metrics are measured numbers with a unit, a sample size, a place (`prod`,
+  `dev`, `lane`, …) and the exact command or query that produced them. Measure
+  the problem before the change and the effect after it.
+- At least one test must fail with the change reverted. Run it that way and
+  write down what it saw. A test that passes either way proves nothing.
+- Every new feature ships a **dynamic test**: a registered giga check,
+  `@check("<area>.<what>", "<category>", kind="correctness", cost="light"|"heavy"|"destructive")`
+  in a `verify/giga/checks_<area>.py` module, that drives the feature end to
+  end against a live API and asserts what a user would see. Name it in
+  `tests` with `kind: "giga"` and `id: "verify/giga/checks_<area>.py::<check id>"`. The pre-prod
+  gate runs the release's own `verify/giga` on the load lane
+  (`GIGA_FROM=candidate`), and the release-gate comment on staging reports it
+  on every PR in the release. A feature that cannot run on the lane says why
+  in `not_measured` (`what` starting with `dynamic test`). `check.py` refuses
+  a new feature with neither (PRs from #2685 on).
+- A feature that changes a latency or throughput path also states the metric
+  it moves, measured on the lane by the gate (`latency_p50_ms`) or on prod, so
+  the release report can show it beside the reference.
+- Evals name the commit. For runtime changes (`apps/api/src`, `hosts/`, edge,
+  guest), run the pre-prod gate on the PR head and paste
+  `python3 evidence/gate_eval.py <run>/metrics.json` into `eval`. Until the gate
+  is mandatory, a `live-dev` eval is the minimum, and the missing gate run goes
+  in `not_measured` with its reason.
+- No placeholders, no hedges ("should work", "probably"), and no "faster" or
+  "improved" without the number. `check.py` rejects them.
+- Report the evidence file in the PR body. A claim not in the file is not made.
+- Read the PR report comment (posted by `tests.yml`'s `gate` job, `evidence/pr_report.py`) before calling a
+  PR done: every CI job, the tests each really ran, the evidence and the gate, in one table.

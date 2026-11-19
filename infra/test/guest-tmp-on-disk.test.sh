@@ -68,7 +68,7 @@ refuse() {
 c=$(run disk 20598272 9829376)
 expect disk "$c" "^truncate -s $(( 20598272 / 4 * 1024 )) " "sized at 25% of the rootfs (5029 MiB)"
 expect disk "$c" "^mkfs\.ext4 .*-O \^has_journal" "formats the image without a journal"
-expect disk "$c" "^mount -t ext4 -o loop,discard,relatime,nosuid,nodev .* /tmp$" "loop-mounts it on /tmp with discard, relatime, nosuid, nodev"
+expect disk "$c" "^mount -t ext4 -o loop,relatime,nosuid,nodev .* /tmp$" "loop-mounts it on /tmp with relatime, nosuid, nodev and no discard (fstrim hourly instead)"
 expect disk "$c" "^chmod 1777 /tmp$" "makes /tmp world-writable and sticky"
 refuse disk "$c" "tmpfs" "does not mount a tmpfs"
 

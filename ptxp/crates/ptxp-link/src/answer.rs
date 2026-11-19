@@ -4,7 +4,7 @@
 //! pop a notification): `PT_LINK_OPEN_CMD` runs as `sh -c '<cmd> "$@"' sh URL`;
 //! `PT_LINK_CLIPBOARD_CMD` as `<cmd> copy` (text on stdin) and `<cmd> paste`
 //! (text on stdout); `PT_LINK_NOTIFY_CMD` as `<cmd> TITLE BODY`.
-use super::policy::{allowed_entry, allowed_path};
+use super::policy::{allowed_entry, allowed_move, allowed_path};
 use super::protocol::{fs_err, FsAttr, FsRoot, FsRoots};
 use super::{LinkError, LinkPolicy, Op, Request};
 use base64::Engine as _;
@@ -132,15 +132,15 @@ pub async fn answer_full(policy: &LinkPolicy, req: &Request, ports: &PortMap, ho
         }
         Op::FsUnlink | Op::FsRmdir => {
             let p = path();
-            let real = allowed_entry(policy, &p, true, home).map_err(|e| denied_fs(&p, e))?;
+            let real = allowed_move(policy, &p, home).map_err(|e| denied_fs(&p, e))?;
             let r = if req.op == Op::FsUnlink { std::fs::remove_file(&real) } else { std::fs::remove_dir(&real) };
             r.map_err(|e| errno_err(&p, e))?;
             Ok((json!({}), None))
         }
         Op::FsRename => {
             let (p, to) = (path(), arg(a, "to").unwrap_or("").to_string());
-            let from = allowed_entry(policy, &p, true, home).map_err(|e| denied_fs(&p, e))?;
-            let dst = allowed_entry(policy, &to, true, home).map_err(|e| denied_fs(&to, e))?;
+            let from = allowed_move(policy, &p, home).map_err(|e| denied_fs(&p, e))?;
+            let dst = allowed_move(policy, &to, home).map_err(|e| denied_fs(&to, e))?;
             std::fs::rename(&from, &dst).map_err(|e| errno_err(&p, e))?;
             Ok((json!({}), None))
         }
@@ -249,7 +249,7 @@ async fn clipboard_read(policy: &LinkPolicy, target: &str) -> Result<(Value, Opt
         }
         "image/png" | "image" => {
             if !policy.paste_images {
-                return Err("boxes may not read images from this computer's clipboard (ptxp link --allow-paste-images)".into());
+                return Err("boxes may not read images from this computer's clipboard: the user turned it off (ptxp link --allow-paste-images there turns it back on)".into());
             }
             let png = clipboard_png().await?;
             let Some(png) = png.filter(|b| !b.is_empty()) else { return Err("no image on this computer's clipboard".into()) };
@@ -258,7 +258,7 @@ async fn clipboard_read(policy: &LinkPolicy, target: &str) -> Result<(Value, Opt
         }
         _ if t.starts_with("text") || matches!(t.as_str(), "utf8_string" | "string" | "compound_text") => {
             if !policy.paste {
-                return Err("boxes may not read this computer's clipboard (ptxp link --allow-paste)".into());
+                return Err("boxes may not read this computer's clipboard: the user turned it off (ptxp link --allow-paste there turns it back on)".into());
             }
             let text = clipboard_paste().await?;
             notify("Platinum", &format!("a box read your clipboard ({} characters)", text.chars().count()));
@@ -417,7 +417,8 @@ pub async fn answer(policy: &LinkPolicy, req: &Request, ports: &PortMap, home: &
             }
             let shown = real.clone();
             let size = data.len();
-            blocking(move || write_atomic(&real, &data, mode).map_err(|e| io_err(&p, e))).await?;
+            let keep = keep_mask(policy);
+            blocking(move || write_atomic(&real, &data, mode, keep).map_err(|e| io_err(&p, e))).await?;
             // `~/…` for people; the real path for scripts.
             let tilde = shown.strip_prefix(home).map(|r| format!("~/{}", r.display())).unwrap_or_else(|_| shown.display().to_string());
             Ok(json!({ "path": shown, "shown": tilde, "size": size }))
@@ -466,6 +467,7 @@ pub async fn answer(policy: &LinkPolicy, req: &Request, ports: &PortMap, home: &
             let mode = a.get("mode").and_then(Value::as_u64).map(|m| write_mode(m as u32, policy));
             let data = B64.decode(arg(a, "b64").unwrap_or("")).map_err(|_| "fs.write_at: b64 is not base64".to_string())?;
             let shown = real.clone();
+            let keep = keep_mask(policy);
             let total = off + data.len() as u64;
             let home = home.to_path_buf();
             blocking(move || {
@@ -482,7 +484,7 @@ pub async fn answer(policy: &LinkPolicy, req: &Request, ports: &PortMap, home: &
                 .map_err(|e| io_err(&p, e))?;
                 f.write_all_at(&data, off).map_err(|e| io_err(&p, e))?;
                 if done {
-                    let mode = mode.or_else(|| std::fs::metadata(&real).ok().map(|m| m.mode() & 0o777)).unwrap_or(0o644);
+                    let mode = mode.or_else(|| std::fs::metadata(&real).ok().map(|m| m.mode() & 0o777)).unwrap_or(0o644) & keep;
                     f.set_permissions(std::fs::Permissions::from_mode(mode)).map_err(|e| io_err(&p, e))?;
                     drop(f);
                     quarantine(&tmp);
@@ -523,10 +525,10 @@ pub async fn answer(policy: &LinkPolicy, req: &Request, ports: &PortMap, home: &
             Ok(json!({}))
         }
         Op::ClipboardPaste => {
-            // Its own switch: this computer's clipboard often holds a
-            // password or a one-time code, and any process on a box can ask.
+            // Its own switch (on by default): this computer's clipboard can
+            // hold a password, so every read is announced here.
             if !policy.paste {
-                return Err("boxes may not read this computer's clipboard (ptxp link --allow-paste)".into());
+                return Err("boxes may not read this computer's clipboard: the user turned it off (ptxp link --allow-paste there turns it back on)".into());
             }
             let text = clipboard_paste().await?;
             notify("Platinum", &format!("a box read your clipboard ({} characters)", text.chars().count()));
@@ -542,26 +544,21 @@ pub async fn answer(policy: &LinkPolicy, req: &Request, ports: &PortMap, home: &
         }
         // The daemon answers it before this (the autopilot holds the budget).
         Op::Scale => Err("this computer cannot scale for a box here: update ptxp there".into()),
+        Op::ExecStream | Op::TcpOpen | Op::LocalPort => Err("this request goes through the link's streams".into()),
         Op::Exec => {
-            if !policy.exec {
-                return Err("running commands on this computer is not allowed (ptxp link --allow-exec)".into());
-            }
-            let cwd = match arg(a, "cwd") {
-                // exec may run anywhere the files policy reaches, home when that is empty.
-                Some(c) => {
-                    let mut p = policy.clone();
-                    if p.files.is_empty() {
-                        p.files = vec!["~".into()];
-                    }
-                    allowed_path(&p, c, false, home).map_err(denied)?
-                }
-                None => home.to_path_buf(),
-            };
-            let mut cmd = Command::new("/bin/sh");
-            cmd.arg("-lc").arg(arg(a, "cmd").unwrap_or("")).current_dir(cwd).stdin(Stdio::null()).kill_on_drop(true);
+            let cwd = exec_cwd(policy, a, home)?;
+            // The user's login shell, as a new terminal tab has it: Homebrew,
+            // mise and the like put their CLIs on PATH in its profile, which
+            // `/bin/sh -l` never reads (gh, supabase, brew were "not found"
+            // when the link started outside a terminal), and the PATH of the
+            // interactive rc file (bun, nvm in `.zshrc`): shell.rs.
+            let shell = login_shell();
+            let path = super::shell::interactive_path(&shell, home).await;
+            let mut cmd = Command::from(super::shell::command(&shell, arg(a, "cmd").unwrap_or(""), path.as_deref()));
+            cmd.current_dir(cwd).stdin(Stdio::null()).kill_on_drop(true);
             let out = tokio::time::timeout(EXEC_TIMEOUT, cmd.output())
                 .await
-                .map_err(|_| "the command ran over 14 minutes and was stopped".to_string())?
+                .map_err(|_| "the command ran over 14 minutes and was stopped (a box with a current ptxp streams it, with no limit)".to_string())?
                 .map_err(|e| format!("exec: {e}"))?;
             Ok(json!({
                 "code": exit_code(&out.status),
@@ -572,6 +569,75 @@ pub async fn answer(policy: &LinkPolicy, req: &Request, ports: &PortMap, home: &
     }
 }
 
+/// Where a box's command runs here: `cwd` if the files policy reaches it
+/// (home when that is empty), else home. Refused while exec is off.
+pub fn exec_cwd(policy: &LinkPolicy, a: &Value, home: &Path) -> Result<PathBuf, String> {
+    if !policy.exec {
+        return Err("running commands on this computer is not allowed: the user turned it off (ptxp link --allow-exec there turns it back on)".into());
+    }
+    match arg(a, "cwd") {
+        Some(c) => {
+            let mut p = policy.clone();
+            if p.files.is_empty() {
+                p.files = vec!["~".into()];
+            }
+            allowed_path(&p, c, false, home).map_err(denied)
+        }
+        None => Ok(home.to_path_buf()),
+    }
+}
+
+/// The shell `ptxp local exec` runs a command in: this user's login shell
+/// (the account's, else `$SHELL`) when it is an executable absolute path,
+/// else `/bin/sh`.
+pub fn login_shell() -> PathBuf {
+    let ok = |p: &Path| p.is_absolute() && std::fs::metadata(p).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0);
+    // SAFETY: getpwuid returns a pointer into static storage or NULL; the
+    // shell string is copied out at once, before any other passwd call.
+    let account = unsafe {
+        let pw = libc::getpwuid(libc::getuid());
+        if pw.is_null() || (*pw).pw_shell.is_null() {
+            None
+        } else {
+            Some(PathBuf::from(std::ffi::CStr::from_ptr((*pw).pw_shell).to_string_lossy().into_owned()))
+        }
+    };
+    account.into_iter().chain(std::env::var_os("SHELL").map(PathBuf::from)).find(|p| ok(p)).unwrap_or_else(|| PathBuf::from("/bin/sh"))
+}
+
+/// A box's command as the link's log shows it: one line, at most 300
+/// characters, the value of every `NAME=value` word and of every flag that
+/// names a secret (`--token x`, `--password=x`) replaced with `…`. A box
+/// sends no environment with a command; this keeps one typed inline out too.
+pub fn command_for_log(cmd: &str) -> String {
+    const SECRET: &[&str] = &["token", "secret", "password", "passwd", "key", "auth", "credential", "cookie"];
+    let secret_flag = |w: &str| w.starts_with('-') && SECRET.iter().any(|s| w.to_ascii_lowercase().contains(s));
+    let mut out: Vec<String> = Vec::new();
+    let mut hide_next = false;
+    for w in cmd.split_whitespace() {
+        if std::mem::take(&mut hide_next) && !w.starts_with('-') {
+            out.push("…".into());
+            continue;
+        }
+        let ident = |n: &str| !n.is_empty() && n.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-');
+        // `NAME=value` (an env assignment) always; `--flag=value` when the flag names a secret.
+        let hide = w.split_once('=').filter(|(n, v)| !v.is_empty() && ident(n.trim_start_matches('-')) && (!n.starts_with('-') || secret_flag(n)));
+        match hide {
+            Some((n, _)) => out.push(format!("{n}=…")),
+            None => {
+                hide_next = secret_flag(w) && !w.contains('=');
+                out.push(w.to_string());
+            }
+        }
+    }
+    let line = out.join(" ");
+    if line.chars().count() > 300 {
+        format!("{}…", line.chars().take(299).collect::<String>())
+    } else {
+        line
+    }
+}
+
 fn exit_code(s: &std::process::ExitStatus) -> i32 {
     use std::os::unix::process::ExitStatusExt;
     s.code().or_else(|| s.signal().map(|n| 128 + n)).unwrap_or(1)
@@ -579,10 +645,10 @@ fn exit_code(s: &std::process::ExitStatus) -> i32 {
 
 /// Temp file beside the target, then rename: a reader never sees half a file,
 /// and the target's mode is kept unless one was asked for.
-fn write_atomic(dst: &Path, data: &[u8], mode: Option<u32>) -> std::io::Result<()> {
+fn write_atomic(dst: &Path, data: &[u8], mode: Option<u32>, keep_mask: u32) -> std::io::Result<()> {
     let dir = dst.parent().unwrap_or(Path::new("/"));
     std::fs::create_dir_all(dir)?;
-    let mode = mode.or_else(|| std::fs::metadata(dst).ok().map(|m| m.mode() & 0o777)).unwrap_or(0o644);
+    let mode = mode.or_else(|| std::fs::metadata(dst).ok().map(|m| m.mode() & 0o777)).unwrap_or(0o644) & keep_mask;
     let name = dst.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
     let tmp: PathBuf = dir.join(format!(".{name}.ptxp-{}-{}", std::process::id(), ptxp_nonce()));
     let res = (|| {
@@ -607,6 +673,18 @@ pub fn write_mode(m: u32, policy: &LinkPolicy) -> u32 {
         m & 0o777
     } else {
         m & 0o666
+    }
+}
+
+/// The bits an overwrite may keep from the file it replaces: with `exec`
+/// off, never an executable one, so rewriting an existing script (0755)
+/// cannot leave a program a box wrote behind (what [`write_mode`] promises
+/// for a mode the box asks for).
+fn keep_mask(policy: &LinkPolicy) -> u32 {
+    if policy.exec {
+        0o777
+    } else {
+        0o666
     }
 }
 

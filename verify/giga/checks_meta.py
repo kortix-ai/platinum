@@ -4,10 +4,11 @@ endpoint, the host-install bundle's bootstrap-token gate, and the OAuth login/co
 an agent's browser lands on. Each check asserts the contract its handler documents
 (apps/api/src/server.ts, status.ts, hostBootstrapAuth.ts, oauth.ts), never just a 200.
 
-Prod: every check here is a pure read of a public endpoint with no key, the target's own key
-or a junk credential, EXCEPT the two marked mutating(): minting a host bootstrap token (admin,
-Dev only) and POSTing the OAuth forms. Those Skip on prod. No check prints a credential, a
-minted token or the body of /metrics (it names hosts and their IPs).
+Prod checks read endpoints with no key, the target's key, an operator key, or a junk
+credential. The automation-policy and raw-header checks also record bounded, owned
+synthetic User-Agents. The two checks marked mutating() (minting a host bootstrap token
+and POSTing OAuth forms) Skip on prod. No check prints a credential, a minted token,
+unrelated clients' raw headers, or the body of /metrics (it names hosts and their IPs).
 
 Every request goes through _http(), which records it in ctx.calls so `giga.py coverage`
 sees it, and never follows a redirect: where an answer sends the browser is part of it.
@@ -154,6 +155,90 @@ def root_manifest(ctx):
             bad.append(f"{path} -> {c} (wanted {ok[0]})")
     if bad:
         raise Fail("routes GET / advertises, called with no key: " + "; ".join(bad))
+
+
+@check("meta.automation_policy", "meta", kind="correctness", cost="light")
+def automation_policy(ctx):
+    """Public guidance is discoverable without identifying a private user. Full UA observations
+    are accepted without a credential and never reflected back. Database persistence is proved
+    separately by the PostgreSQL integration suite, not by a 204 acknowledgement."""
+    marker = f"platinum-qa/{uuid.uuid4().hex}"
+    for path, expected in (("/", (200,)), ("/v1/sandboxes", (401, 403))):
+        code, headers, body = _http(ctx, "GET", path, key=False,
+                                   headers={"User-Agent": marker})
+        if code not in expected:
+            raise Fail(f"contact-free GET {path} -> {code}, wanted {expected}")
+        if "/automation.md" not in headers.get("x-automation-policy", ""):
+            raise Fail(f"GET {path} does not advertise the automation policy")
+        if marker.encode() in body:
+            raise Fail(f"GET {path} reflects the caller's raw User-Agent")
+    code, headers, body = _http(ctx, "GET", "/automation.md", key=False)
+    if code != 200 or headers.get("content-type", "").split(";")[0] not in (
+            "text/markdown", "text/plain"):
+        raise Fail(f"GET /automation.md -> {code}, not a public readable policy")
+    _no_secret(body, "GET /automation.md")
+    ua = f"{marker} (contact: operator@example.com; {'x' * 4096})"
+    code, _, body = _http(ctx, "POST", "/telemetry/user-agent", key=False,
+                          data=b"", headers={"User-Agent": ua})
+    if code != 204 or body:
+        raise Fail(f"raw User-Agent observation -> HTTP {code}, body bytes {len(body)}; wanted empty 204")
+    ctx.metric("accepted_user_agent_bytes", len(ua.encode()))
+
+
+@check("meta.admin_user_agents", "meta", kind="correctness", cost="light")
+def admin_user_agents(ctx):
+    """Observe two owned synthetic headers, then read their exact stored values through the
+    real admin API. The email-only toggle is a text filter, never account identity discovery."""
+    admin = _admin_key(ctx)
+    if not admin:
+        raise Skip("no operator credential for this target's raw-header admin check")
+    path = "/internal/admin/user-agents.json"
+    code, _, _ = _http(ctx, "GET", path, key=False)
+    if code not in (401, 403):
+        raise Fail(f"anonymous User-Agent list -> {code}, wanted refusal")
+    marker = f"AdminUserAgentGiga-{uuid.uuid4().hex}"
+    ordinary = f"{marker} Browser/1.0 (opaque client)"
+    contact = f"{marker} Bot/1.0 (contact: operator@example.com; {'Ab09+/=;' * 400})"
+    for raw in (ordinary, contact):
+        code, _, _ = _http(ctx, "POST", "/telemetry/user-agent", key=False,
+                          data=b"", headers={"User-Agent": raw})
+        if code != 204:
+            raise Fail(f"synthetic header observation -> {code}, wanted 204")
+    query = urllib.parse.urlencode({"q": marker, "limit": "100"})
+    deadline = time.monotonic() + 15
+    while True:
+        code, _, body = _http(ctx, "GET", path + "?" + query, key=admin)
+        page = _json(body)
+        if code != 200 or not isinstance(page, dict) or not isinstance(page.get("rows"), list):
+            raise Fail(f"admin User-Agent list -> {code}, wanted a paged JSON list")
+        rows = page["rows"]
+        if any(not isinstance(row, dict) for row in rows):
+            raise Fail("admin User-Agent list contains a non-object row")
+        if len(rows) == 2 and {row.get("rawUserAgent") for row in rows} == {ordinary, contact}:
+            break
+        if time.monotonic() >= deadline:
+            raise Fail("admin list did not retain both complete synthetic headers")
+        time.sleep(0.25)
+    for row in rows:
+        count = row.get("observationCount")
+        if not isinstance(count, str) or not count.isdigit() or int(count) < 1:
+            raise Fail("admin observation count is not a precise positive decimal string")
+    code, _, body = _http(ctx, "GET", path + "?" + query + "&email=1", key=admin)
+    email_page = _json(body)
+    if code != 200 or not isinstance(email_page, dict):
+        raise Fail(f"email-containing list -> {code}, wanted JSON")
+    email_rows = email_page.get("rows")
+    if (not isinstance(email_rows, list) or len(email_rows) != 1
+            or not isinstance(email_rows[0], dict) or email_rows[0].get("rawUserAgent") != contact):
+        raise Fail("email filter did not preserve only the complete contact-bearing header")
+    code, _, body = _http(ctx, "GET", path + "?" + urllib.parse.urlencode(
+        {"q": marker, "limit": "1"}), key=admin)
+    one = _json(body)
+    if (code != 200 or not isinstance(one, dict) or not isinstance(one.get("rows"), list)
+            or len(one["rows"]) != 1 or one.get("has_more") is not True):
+        raise Fail("bounded admin page did not report its remaining synthetic observation")
+    ctx.metric("raw_user_agent_bytes", len(contact.encode()))
+    ctx.metric("matched_header_variants", len(rows))
 
 
 @check("meta.health_liveness", "meta")
@@ -378,6 +463,45 @@ def metrics_admin_only(ctx):
         raise Fail("GET /metrics (admin): " + "; ".join(probs))
 
 
+@check("meta.db_egress_counters", "meta")
+def db_egress_counters(ctx):
+    """The control plane counts the bytes every database statement returns (the provider bills
+    them as egress) and /metrics carries the totals: platinum_cp_db_egress_bytes_total and
+    platinum_cp_db_egress_statements_total for the request pool, the rolling rate (-1 until one
+    budget span has closed) and the budget it is held to (app_config limits.db_egress_budget_mbps).
+    After a few API reads the request pool has answered statements, and every answered statement
+    returned at least its 6-byte ReadyForQuery, so bytes >= 6 x statements on every pool."""
+    admin = _admin_key(ctx)
+    if not admin:
+        raise Skip("needs meta.admin_key_file (/metrics is admin-only)")
+    for _ in range(3):
+        code, _h, body = _http(ctx, "GET", "/v1/sandboxes?limit=1", timeout=30)
+        if code != 200:
+            raise Fail(f"GET /v1/sandboxes?limit=1 -> HTTP {code}: {_text(body, 80)!r}")
+    code, _h, body = _http(ctx, "GET", "/metrics", key=admin, timeout=60)
+    if code != 200:
+        raise Fail(f"GET /metrics with the admin credential -> HTTP {code}")
+    text = body.decode("utf-8", "replace")
+    by = {}
+    for name, pool, v in re.findall(r'^(platinum_cp_db_egress_(?:bytes|statements)_total)\{pool="([^"]+)"\} (\d+)$', text, re.M):
+        by.setdefault(pool, {})[name.split("_")[-2]] = int(v)
+    req = by.get("req") or {}
+    if not req.get("statements") or not req.get("bytes"):
+        raise Fail(f"no request-pool egress counters after three API reads: {by or 'no platinum_cp_db_egress_* series'}")
+    ctx.metric("req_egress_bytes", req["bytes"])
+    ctx.metric("req_egress_statements", req["statements"])
+    bad = [f"{p}: {c.get('bytes', 0)} bytes < 6 x {c.get('statements', 0)} statements"
+           for p, c in by.items() if c.get("bytes", 0) < 6 * c.get("statements", 0)]
+    rate = re.search(r"^platinum_cp_db_egress_rate_bytes_per_second (-?\d+)$", text, re.M)
+    budget = re.search(r"^platinum_cp_db_egress_budget_bytes_per_second (\d+)$", text, re.M)
+    if not rate or int(rate.group(1)) < -1:
+        bad.append(f"rate gauge missing or below -1: {rate.group(0) if rate else None}")
+    if not budget:
+        bad.append("budget gauge missing")
+    if bad:
+        raise Fail("db egress counters: " + "; ".join(bad))
+
+
 @check("meta.install_bundle_gated", "meta")
 def install_bundle_gated(ctx):
     """GET /install/source.tar.gz hands a new host what it needs to join the fleet, so it is gated
@@ -398,6 +522,51 @@ def install_bundle_gated(ctx):
             bad.append(f"{who}: 403 says {_text(body, 80)!r}, wanted the single documented denial")
     if bad:
         raise Fail("GET /install/source.tar.gz: " + "; ".join(bad))
+
+
+@check("meta.install_script_edge_port", "meta", kind="correctness", cost="light")
+def install_script_edge_port(ctx):
+    """The served /install.sh (minted token, admin, Dev; 60 s, deleted afterwards) configures the
+    host's edge proxy on ONE port: the EDGE_PORT it writes into edge-proxy.env is the port its
+    start gate waits for with ss and the port its loopback probe dials, and setup-vsock-rpc.sh is
+    told PT_EDGE_PORT only when that port is not 80. A control plane on the default port serves
+    exactly the :80 script the fleet always ran; one on PT_EDGE_PORT (a host beside the Compose
+    control plane, whose Caddy holds :80) gets that port everywhere and its firewall."""
+    mutating(ctx)
+    admin = _admin_key(ctx)
+    if not admin:
+        raise Skip("needs meta.admin_key_file (an operator mints host bootstrap tokens)")
+    code, _, body = _http(ctx, "POST", "/v1/admin/hosts/bootstrap-tokens", key=admin, timeout=30,
+                          data=json.dumps({"label": f"giga-tmp-edge-port-{ctx.run_id}", "ttl_seconds": 60}).encode(),
+                          headers={"Content-Type": "application/json"})
+    minted = _json(body) if code == 201 else None
+    if not isinstance(minted, dict) or not minted.get("id") or not str(minted.get("token_returned_once", "")).startswith("htok_"):
+        raise Fail(f"mint a host bootstrap token (admin) -> HTTP {code}: no id/token in the answer")
+    try:
+        code, _, body = _http(ctx, "GET", "/install.sh", key=minted["token_returned_once"], timeout=60)
+        if code != 200:
+            raise Fail(f"/install.sh with a live token -> HTTP {code}")
+        script = body.decode("utf-8", "replace")
+        if "edge-proxy.env" not in script:
+            raise Skip("this control plane ships no edge proxy in /install.sh (EDGE_HMAC_SECRET or the database URL unset)")
+        written = re.findall(r"^EDGE_PORT=(\d+)$", script, re.M)
+        gated = set(re.findall(r"ss -ltn \| grep -qE ':(\d+)\[\[:space:\]\]'", script))
+        probed = re.findall(r"--connect-timeout 2 http://127\.0\.0\.1(?::(\d+))?/", script)
+        vsock = re.findall(r" PT_EDGE_PORT='(\d+)' ", script)
+        if len(written) != 1:
+            raise Fail(f"/install.sh writes EDGE_PORT {len(written)} times, wanted once")
+        port = written[0]
+        ctx.metric("edge_port", int(port))
+        if gated != {port}:
+            raise Fail(f"/install.sh writes EDGE_PORT={port} but its start gate waits for {sorted(gated)}: "
+                       "a host whose edge listens elsewhere would fail the install, or pass it with a dead edge")
+        if [p or "80" for p in probed] != [port]:
+            raise Fail(f"/install.sh probes the edge on {[p or '80' for p in probed]}, wanted [{port}]")
+        if "bash infra/scripts/setup-vsock-rpc.sh" in script and vsock != ([] if port == "80" else [port]):
+            raise Fail(f"setup-vsock-rpc.sh is told PT_EDGE_PORT {vsock} for edge port {port}: "
+                       + ("the fleet's :80 script changed" if port == "80" else "the edge port is left unfirewalled"))
+    finally:
+        _http(ctx, "DELETE", f"/v1/admin/hosts/bootstrap-tokens/{minted['id']}", key=admin, timeout=30)
 
 
 @check("meta.install_bundle_with_bootstrap_token", "meta")
@@ -513,6 +682,63 @@ def _read_bundle(resp):
     if err:
         stats["error"] = err
     return stats, names, version
+
+
+# infra/compose/install.sh: what the one-command control-plane installer reads from the API.
+INSTALL_CMD = re.compile(r"^curl -fsSL -H 'Authorization: Bearer (htok_[A-Za-z0-9]+)' (\S+)/install\.sh "
+                         r"\| sudo bash -s -- (htok_[A-Za-z0-9]+) (\S+) (\S+) (\S+)$")
+
+
+@check("meta.compose_installer_contract", "meta", kind="correctness", cost="light")
+def compose_installer_contract(ctx):
+    """The answers infra/compose/install.sh acts on, from the live API: a kept API key is kept
+    only while GET /v1/sandboxes?limit=1 answers it 200, and a junk key gets 401 there (else the
+    installer keeps a dead key or mints a new one on every run); a sign-in carrying the API's own
+    origin, as the installer sends it, is judged on the password (401), never refused for its
+    origin; and the host command it prints is the bootstrap-tokens mint's install_command for
+    the region it names, with expires_at (Dev; the token lives 60 s and is deleted)."""
+    code, _, _ = _http(ctx, "GET", "/v1/sandboxes?limit=1")
+    if code != 200:
+        raise Fail(f"GET /v1/sandboxes?limit=1 with a working key -> HTTP {code}, wanted 200")
+    code, _, _ = _http(ctx, "GET", "/v1/sandboxes?limit=1", key="pt_live_" + uuid.uuid4().hex[:8] + "_" + uuid.uuid4().hex)
+    if code != 401:
+        raise Fail(f"GET /v1/sandboxes?limit=1 with a junk key -> HTTP {code}, wanted 401")
+    origin = ctx.t.api.rstrip("/")
+    code, _, body = _http(ctx, "POST", "/api/auth/sign-in/email", key=False, timeout=30,
+                          data=json.dumps({"email": f"giga-install-{uuid.uuid4().hex[:12]}@example.com",
+                                           "password": uuid.uuid4().hex}).encode(),
+                          headers={"Content-Type": "application/json", "Origin": origin})
+    if code != 401:
+        raise Fail(f"sign-in with a wrong password and Origin {origin} -> HTTP {code} ({_text(body, 120)!r}), wanted 401")
+    _no_secret(body, "a refused sign-in")
+    mutating(ctx)
+    admin = _admin_key(ctx)
+    if not admin:
+        raise Skip("needs meta.admin_key_file (the installer mints the host command with ADMIN_TOKEN)")
+    code, _, body = _http(ctx, "POST", "/v1/admin/hosts/bootstrap-tokens", key=admin, timeout=30,
+                          data=json.dumps({"label": f"giga-tmp-compose-install-{ctx.run_id}", "region": "eu-west",
+                                           "ttl_seconds": 60}).encode(),
+                          headers={"Content-Type": "application/json"})
+    minted = _json(body) if code == 201 else None
+    if not isinstance(minted, dict) or not minted.get("id"):
+        raise Fail(f"mint a host bootstrap token with a region -> HTTP {code}, wanted 201 with an id")
+    try:
+        m = INSTALL_CMD.match(str(minted.get("install_command") or ""))
+        if not m:
+            raise Fail("install_command is not `curl … /install.sh | sudo bash -s -- <token> <api> <region> <zone>`")
+        tok_h, api_h, tok_a, api_a, region, zone = m.groups()
+        if not (tok_h == tok_a == minted.get("token_returned_once")) or api_h != api_a:
+            raise Fail("install_command names two different tokens or API URLs, or not the minted token")
+        if (region, zone) != ("eu-west", "eu-west"):
+            raise Fail(f"install_command joins region {region!r} zone {zone!r}, wanted the requested eu-west eu-west")
+        try:
+            exp = time.mktime(time.strptime(str(minted.get("expires_at", ""))[:19], "%Y-%m-%dT%H:%M:%S"))
+        except ValueError:
+            raise Fail(f"expires_at {minted.get('expires_at')!r} is not an ISO timestamp")
+        if exp <= time.mktime(time.gmtime()) - 5:
+            raise Fail(f"expires_at {minted.get('expires_at')} is already past")
+    finally:
+        _http(ctx, "DELETE", f"/v1/admin/hosts/bootstrap-tokens/{minted['id']}", key=admin, timeout=30)
 
 
 # ---------------------------------------------------------------- OAuth screens

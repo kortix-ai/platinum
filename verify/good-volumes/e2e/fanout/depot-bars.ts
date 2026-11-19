@@ -163,7 +163,7 @@ try {
   } }));
   // Raw is every session's latest workspace in full. What is stored is measured
   // by the block sweep (it bills each shared block once, to the oldest live
-  // volume): run it (POST /internal/admin/vol/gc/run) and sum unique_bytes over
+  // volume): run it (POST /internal/admin/vol/gc/run with wait:true, or poll the 202's run id) and sum unique_bytes over
   // out.space.volumes. KEEP=1 leaves the volumes for that.
   const vols = await Promise.all(forks.map((n) => call('GET', `/v1/volumes/${n}`)));
   out.space = { sessions: SESSIONS, raw_latest_bytes: vols.reduce((a, v) => a + Number(v.logical_bytes), 0), volumes: [run, ...forks] };

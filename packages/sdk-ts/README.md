@@ -1,8 +1,8 @@
 # @platinum-dev/sdk
 
-Typed TypeScript client for [Platinum](https://github.com/kortix-ai/platinum) —
+Typed TypeScript client for [Platinum](https://platinum.dev) —
 hardware-isolated sandbox microVMs (one Cloud Hypervisor VM per sandbox, sub-second
-boots via a warm pool).
+boots via a warm pool). Docs: [platinum.dev/docs/sdk/typescript](https://platinum.dev/docs/sdk/typescript).
 
 ```sh
 npm install @platinum-dev/sdk     # or: bun add @platinum-dev/sdk
@@ -18,7 +18,6 @@ import { Platinum } from '@platinum-dev/sdk';
 
 const dn = new Platinum({
   token: process.env.PT_TOKEN,           // API key (pt_live_…) — mint in the dashboard
-  url:   process.env.PT_API_URL,         // e.g. https://api.platinum.dev
 });
 
 // Pick a template that exists on YOUR deployment first:
@@ -61,7 +60,7 @@ const sbx = await dn.sandboxes.create({ image }, { waitForRunning: true, waitTim
 | Option / env | Default | Meaning |
 |---|---|---|
 | `token` / `PT_TOKEN` | — (required) | API key `pt_live_…`, org-scoped bearer token |
-| `url` / `PT_API_URL` | `http://127.0.0.1:3000` | Control-plane URL |
+| `url` / `PT_API_URL` | `https://api.platinum.dev` | Control-plane URL (`PLATINUM_API_URL` also works) |
 | `timeoutMs` | `60000` | Per-request timeout (file transfer calls override per call) |
 | `fetch` | global fetch | Transport override (mocked tests) |
 
@@ -77,14 +76,14 @@ try { await sbx.exec('true'); }
 catch (e) {
   if (e instanceof NotFoundError)  { /* sandbox gone */ }
   if (e instanceof ConflictError)  { /* e.g. e.code === 'sandbox_not_running' */ }
-  if (e instanceof RateLimitError) { /* back off e.retryAfterSeconds — the SDK never retries */ }
+  if (e instanceof RateLimitError) { /* still limited after the client's retries: back off e.retryAfterSeconds */ }
 }
 ```
 
 Subclasses: `ValidationError` (400) · `AuthenticationError` (401) · `ForbiddenError` (403)
 · `NotFoundError` (404) · `ConflictError` (409) · `RateLimitError` (429) · `ServerError`
 (5xx) · `PlatinumTimeoutError` / `PlatinumConnectionError` (client-side, `status === 0`).
-**No automatic retries, ever** — a 429 or a failed create is surfaced, never silently retried.
+**Retries:** a request the server refused before doing any work (429, 503, or an answer marked retryable) is retried up to `retries` times (default 3, `0` disables) with exponential backoff, within the request's timeout. 502/504 and dropped connections are retried only for GET, HEAD, OPTIONS and DELETE; a streamed body is sent once.
 
 ## Surface
 
@@ -96,7 +95,10 @@ Subclasses: `ValidationError` (400) · `AuthenticationError` (401) · `Forbidden
 | Processes | `process.start({cmd, cwd, env, pty, timeoutMs})` · `process.list()` · `process.get(handle)` (reconnect) — then per handle: `logs({stdoutOffset})` · `stream()` (async iterator, resumes on drop) · `stdin` / `closeStdin` · `signal` · `kill` · `resize` · `wait` · `info` |
 | Files (vsock) | `files.read/write/delete/list/stat/mkdir/exists` · `find` (glob) · `grep` (content) · `replace` (bulk sed) · `watch` (async iterator of change events) |
 | Networking | `expose(port, {public, ttlSeconds})` · `unexpose` · `exposedUrl` · `revokeExposeToken` · `setEgressPolicy` · `addSshKeys` |
-| Observability | `metrics()` (live cpu/mem/disk) · `usage()` (billed usage) |
+| Observability | `metrics()` (live cpu/mem/disk) · `usage()` (billed usage) · `events({limit, before})` (failed starts, retries, disk pressure) |
+| Browsers | `browsers.create/list/get/pause/resume/delete` · `cdpUrl(id, {ttlSeconds, rotate})` — connect Playwright or Puppeteer to the `cdp_url` (a credential) |
+| Volumes | `volumes.create/get/list/open/delete` · per volume: `fork` · `tag`/`tags`/`untag` · `history` · `restore` · `diff` · `share` · `rename` |
+| Secrets | `secrets.create/list/get/update/rotate/delete/bind` — the egress proxy spends them for a sandbox; the sandbox never sees the value |
 | Platform | `templates.list/get/delete` · `Template` builder · `webhooks.*` (create/list/update/delete/test/deliveries/retryDelivery) · `regions.list` · `me()` · `health.check` |
 
 Watch for file changes:
@@ -128,16 +130,17 @@ run of your program. Reads are byte-exact (`ev.data` / `logs().stdout` are `Uint
 agent predates this feature answers 409 — `isManagedProcessesUnsupported(err)` tells you
 to rebuild the template or fall back to `exec()`.
 
-Runnable process example: [`examples/04-managed-process.ts`](./examples/04-managed-process.ts).
+Guide: [Managed processes](https://platinum.dev/docs/processes).
 
 Not wrapped yet: interactive terminal (WebSocket), cross-host `migrate` (admin-only),
 API-key management, audit-log queries, billing.
 
 ## Limits worth knowing (honest edition)
 
-- **`files.write` bodies must stay ≤ 16 MiB** — larger writes currently truncate and
-  fail through the vsock path. Split anything bigger into ≤ 16 MiB chunks: write
-  sequential parts, then concatenate them in-guest with `exec` (`cat part.* > out`).
+- **One `files.write` body is at most 128 MiB less 4 KiB** (134,213,632 bytes). A larger
+  body is refused whole with `413 payload_too_large`, and its `max_bytes` field holds the
+  limit; nothing is written. Split anything bigger into parts under the limit, then
+  concatenate them in-guest with `exec` (`cat part.* > out`).
 - **`exec`/`runCode` are buffered**, not streaming: output arrives after the command
   exits. Default timeout 30 s — pass `timeoutMs` for longer runs. `runCode` source is
   capped at 1 MiB.
@@ -148,8 +151,7 @@ API-key management, audit-log queries, billing.
 - **Background processes are reaped when their `exec` call returns.** Use
   `sbx.process.start()` for anything that must outlive the call — it keeps the output
   and the exit code, which daemonizing does not. The `exec` workaround still works
-  (`setsid sh -c '<server loop>' >/dev/null 2>&1 < /dev/null &`, see
-  [`examples/03-expose-service.ts`](./examples/03-expose-service.ts)) and is the only
+  (`setsid sh -c '<server loop>' >/dev/null 2>&1 < /dev/null &`) and is the only
   option against a guest whose agent predates managed processes.
 - **Managed processes do not survive a stop/start.** Handles are unique per agent boot,
   so a handle from before a stop, a cold boot or a snapshot restore reads as
@@ -167,12 +169,9 @@ opt-in: `PT_E2E=1 PT_API_URL=… PT_TOKEN=… bun test test/sdk.test.ts`.
 
 ## Examples
 
-Runnable scripts in [`examples/`](./examples): create→exec→delete, expose + fetch a
-live service.
-
-```sh
-PT_API_URL=… PT_TOKEN=… bun examples/01-create-exec-delete.ts
-```
+Every operation has runnable code in the guides: [Quickstart](https://platinum.dev/docs/quickstart)
+(create → exec → delete), [Expose a port](https://platinum.dev/docs/networking#expose-a-port-after-create),
+[Managed processes](https://platinum.dev/docs/processes).
 
 ## License
 

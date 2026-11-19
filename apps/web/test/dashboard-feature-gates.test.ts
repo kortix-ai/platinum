@@ -90,12 +90,12 @@ describe('an ungated tab stays unconditional', () => {
 });
 
 describe('the gate and the refusal read the same flag', () => {
-  test('cellRuntimeEnabled is served from cfgBool(K.CELL_RUNTIME)', () => {
+  test('cellRuntimeEnabled is served from the per-org predicate', () => {
     const auth = readFileSync(resolve(here, '../../api/src/api/auth.ts'), 'utf8');
-    // Not a re-derivation: the create path refuses on cfgBool(K.CELL_RUNTIME)
-    // (api/sandboxes.ts). One flag through one helper is what stops the tab and
-    // the 501 from drifting apart.
-    assert.ok(auth.includes('cellRuntimeEnabled: cfgBool(K.CELL_RUNTIME)'),
-      'auth.ts must serve cellRuntimeEnabled from the same flag the refusal reads');
+    // Not a re-derivation: the create path refuses on cellRuntimeEnabled
+    // (api/sandboxes.ts). One predicate is what stops the tab and the 501 from
+    // drifting apart.
+    assert.ok(auth.includes('cellRuntimeEnabled: cellRuntimeEnabled(auth.orgId)'),
+      'auth.ts must serve cellRuntimeEnabled from the same predicate the refusal reads');
   });
 });

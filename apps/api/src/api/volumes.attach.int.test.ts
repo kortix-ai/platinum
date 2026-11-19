@@ -11,17 +11,17 @@ import { afterAll, beforeAll, expect } from 'bun:test';
 import { Hono } from 'hono';
 import { dbTest, DB_READY, intPg } from '../test/integration';
 import { cleanupOrg, makeHost, makeOrg, makeSandbox, makeTemplate } from '../test/factories';
-import { K, setConfig } from '../config';
 import { newCommitId, newVolumeId } from '../vol/paths';
 import { sandboxVolumesRoute } from './volumes';
+import { objectStorageForFile } from '../test/objectStorage';
+// Volumes follow object storage; a placeholder bucket turns them on.
+objectStorageForFile();
 
 const pg = intPg();
 const sha = (c: string) => c.repeat(64).slice(0, 64);
 const FP = 'a'.repeat(64);
 let ORG = '', hostId = '', tpl = '', volId = '', volName = '';
 const sbxIds: string[] = [];
-const FLAGS = [K.VOLUMES_ENABLED, K.VOL_V1_ENABLED] as const;
-let flagsBefore: Array<{ key: string; value: unknown }> = [];
 
 const app = new Hono<{ Variables: { auth: any } }>();
 app.use('*', async (c, next) => {
@@ -58,8 +58,6 @@ const liveMounts = (sbx: string) => pg`SELECT id FROM volume_mounts WHERE sandbo
 
 beforeAll(async () => {
   if (!DB_READY) return;
-  flagsBefore = await pg`SELECT key, value FROM app_config WHERE key IN ${pg(FLAGS as unknown as string[])}` as any;
-  for (const k of FLAGS) await setConfig(k, true, 'volumes.attach.int');
   ORG = await makeOrg(pg);
   hostId = await makeHost(pg, { state: 'ready' });
   await pg`UPDATE hosts SET vol_v = 5, vol_config_fingerprint = ${FP} WHERE id = ${hostId}`;
@@ -84,8 +82,6 @@ afterAll(async () => {
   await pg`DELETE FROM sandbox_billing_watermark WHERE sandbox_id IN ${pg(sbxIds)}`;
   await pg`DELETE FROM sandboxes WHERE id IN ${pg(sbxIds)}`;
   await cleanupOrg(pg, ORG);
-  await pg`DELETE FROM app_config WHERE key IN ${pg(FLAGS as unknown as string[])}`;
-  for (const r of flagsBefore) await pg`INSERT INTO app_config (key, value, updated_by) VALUES (${r.key}, ${pg.json(r.value as any)}, 'volumes.attach.int')`;
   await pg.end();
 });
 
@@ -133,4 +129,24 @@ dbTest('a mount that is leaving is not replayed: the attach is refused until it 
   const r = await attach(sbx, { mount_path: '/gone', volume: volName, read_only: true });
   expect(r.status).toBe(409);
   expect((await r.json() as any).code).toBe('path_exists');
+});
+
+// Rig 2026-11-02: a host agent restarted mid-detach. The stuck-command reaper put
+// the mount back to mounted ("the detach did not finish; detach again") and left
+// the failed volume.unmount on the row, so a later detach's late report still
+// ends it. A replay of the same attach then waited on THAT command and answered
+// 503 "could not be attached; retry" for a mount that was attached all along.
+dbTest('the same attach of a mount whose detach gave up answers 200 with it, not 503', async () => {
+  const sbx = await sandbox();
+  const first = await attach(sbx, { mount_path: '/kept', volume: volName });
+  expect(first.status).toBe(201);
+  const a = await first.json() as any;
+  const [{ id: detach }] = await pg`INSERT INTO host_commands (id, host_id, sandbox_id, op, payload, status, error_message, finished_at)
+    VALUES (${`cmd_detachgaveup_${a.id}`}, ${hostId}, ${sbx}, 'volume.unmount', ${pg.json({ sandboxId: sbx, mountId: a.id })}, 'failed',
+            'host agent restarted while this was running', now()) RETURNING id`;
+  await pg`UPDATE volume_mounts SET state = 'mounted', command_id = ${detach}, error = 'the detach did not finish; detach again' WHERE id = ${a.id}`;
+  const again = await attach(sbx, { mount_path: '/kept', volume: volName });
+  expect(again.status, await again.clone().text()).toBe(200);
+  expect((await again.json() as any).id).toBe(a.id);
+  expect(await mountCommands(sbx)).toBe(1);
 });

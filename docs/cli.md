@@ -52,7 +52,7 @@ Every command accepts these flags, before or after the subcommand.
 | `PLATINUM_API_URL` | API base URL (`PT_API_URL` also honored). |
 | `PLATINUM_OUTPUT` | Default output format. |
 | `PLATINUM_REGION` | Default region. |
-| `PLATINUM_WEB_URL` | Dashboard origin for `pt login` and `pt open`. |
+| `PLATINUM_WEB_URL` | Dashboard origin for `pt login` and `pt open`. Default: the API URL without its `api` label (`api.platinum.dev` → `platinum.dev`, `api-staging.platinum.dev` → `staging.platinum.dev`). |
 
 Precedence everywhere: **flag > env > profile > default**. Tables honor `NO_COLOR`.
 
@@ -86,6 +86,7 @@ See [Sandboxes](sandboxes.md), [Exec](exec.md), [Filesystem](filesystem.md), [Sn
 | `pt sandbox rename <id> <name>` | Rename a sandbox. `--clear` removes the name. |
 | `pt sandbox wait <id> [--state s] [--timeout sec]` | Block until a state (default `running`, 120 s). Stops early on failure states. |
 | `pt sandbox metrics <id>` | Live CPU / memory / disk. |
+| `pt sandbox events <id> [--limit N] [--before id]` | What happened to the sandbox (failed starts, retries, disk pressure), newest first. |
 | `pt sandbox resize <id> [--cpu N] [--ram MB] [--disk GB]` | Resize a stopped sandbox, or grow a running sandbox's disk in place. |
 | `pt sandbox stop\|start\|pause\|resume <id>` | Lifecycle transitions. |
 | `pt sandbox archive <id>` | Archive a stopped sandbox to cold storage. `start` restores it. |
@@ -169,10 +170,22 @@ pt vol log data                               # history, newest first
 | `pt vol restore <name> <ref>` | Make a commit or tag current again, as a new commit. |
 | `pt vol fork <name> <new> [--at ref]` | Create a new volume from a commit (head by default). |
 | `pt vol commit\|pull\|status <sbx_id>:/mount` | Commit a mount now, pull the latest version into it, or show its state. |
-| `pt sandbox create -v NAME:/mount[:ro][:subdir=/path]` | Mount volumes at create. Repeatable. |
+| `pt sandbox create -v NAME:/mount[:ro][:subdir=/path][:optional]` | Mount volumes at create. Repeatable. `:optional` sends `required: false`: the create never fails for that mount (see [Optional mounts](volumes.md#optional-mounts)). |
 | `pt shell -v NAME[:/mount][:ro]` | Open a shell in a throwaway sandbox with volumes mounted (at `/mnt/NAME` by default). On exit it commits every read/write mount and deletes the sandbox, unless `--keep`. |
 
 Inside a sandbox, `pt-vol commit|pull|status /data` does the same for a mount without naming the sandbox. `pt vol commit /data` works too when the CLI is installed in the sandbox.
+
+## Manage browsers
+
+`pt browser` manages headless Chromium browsers. Create, resume, and `cdp-url` print the CDP URL, which is a credential. See [Browsers](browsers.md).
+
+| Command | What it does |
+|---|---|
+| `pt browser create [--name n] [--idle-timeout minutes] [--region r]` | Create a browser and print its CDP URL. |
+| `pt browser list` / `get <id>` | List browsers / show one. |
+| `pt browser pause <id>` / `resume <id>` | Pause (closes every CDP connection) / resume and print a fresh CDP URL. |
+| `pt browser cdp-url <id> [--ttl seconds] [--rotate]` | Mint a CDP URL. `--rotate` invalidates every earlier URL. |
+| `pt browser rm <id>` | Delete the browser and its profile permanently. |
 
 ## Deploy apps
 
@@ -225,13 +238,16 @@ Store the finished header value, scheme prefix and all: the proxy writes it verb
 | `pt secret list [--limit n] [--cursor c]` | List secrets. Metadata only — no command returns a value. |
 | `pt secret get <name\|id>` | One secret and its live bindings. |
 | `pt secret rotate <name\|id>` | Store a new value. Bindings are unchanged, so no sandbox is recreated. |
+| `pt secret update <name\|id> [--name n] [--description d] [--allow h1,h2] [--header a,b] [--on-echo block\|redact]` | Edit metadata or routing. Never the value: that is `rotate`. |
 | `pt secret rm <name\|id>` | Delete: revokes every binding and erases the stored value. |
 | `pt secret bind <secret> --sandbox <id> --alias <name>` | Let one sandbox spend a secret. (`--env-name` is the same flag, still accepted.) |
 | `pt secret unbind <bindingId>` | Revoke one binding. |
 | `pt sandbox create --secret <name>` | Attach a secret at create. Repeatable; the egress it needs is applied before the VM boots. |
 | `pt sandbox secrets <id>` | What that sandbox carries, and whether each credential is `armed` / `arming` / `unavailable`. |
 
-Editing a secret's allowed hosts has no dedicated command, and needs the `secrets:use` scope as well as `secrets:write`: `pt api PATCH /v1/secrets/<id> -d '{"allow":["api.example.com"]}'`.
+A secret name matches `^[a-z][a-z0-9_-]{0,63}$`: lowercase, starting with a letter, up to 64 characters. `create` needs `--allow` and `--header`, and `bind` needs `--sandbox` and `--alias`. The value comes from a hidden prompt or stdin, never a flag.
+
+Editing `--allow`, `--header`, or `--on-echo` needs the `secrets:use` scope as well as `secrets:write`. Each list you pass replaces the stored list.
 
 ## View billing and audit
 
@@ -302,15 +318,3 @@ export PLATINUM_API_KEY=pt_live_…
 pt sandbox list --state running -o json | jq -r '.[].id'
 pt sandbox exec "$SBX" 'make test' || echo "tests failed with $?"
 ```
-
-## Workers
-
-```
-pt worker deploy [dir] [--name <worker>] [--dry-run]
-pt worker credentials <name> [--ttl <seconds>] [--env]
-pt worker list · pt worker get <name> · pt worker activate <name> <version>
-```
-
-`deploy` runs stock `celld deploy` on `dir` (its `wrangler.json[c]`, unmodified) against the Worker's storage endpoint, with a short-lived credential for that one Worker in celld's environment — every binding celld supports deploys as it would to a self-hosted fleet, and running cells adopt the version within 30 s. It needs `celld` (0.6.2) and `esbuild` on `PATH`, or `PT_CELLD`. Without celld it uploads one built module through the API (`--bundle`, `--no-activate`), which carries Durable Objects, services and string vars only, and refuses a config declaring anything else by name.
-
-`credentials --env` prints `export AWS_…` lines and the celld flags, for `celld r2 …`, `celld cell list` and friends.

@@ -28,10 +28,21 @@ export function render(data: unknown, format: string, columns?: Column[]): void 
   process.stdout.write(toTable(data, columns) + '\n');
 }
 
+/**
+ * Server text made safe for a terminal: control and format characters (ESC,
+ * newlines, bidi overrides) become '?'. An org name, an app or browser name is
+ * text another member chose, and printed raw an ANSI/OSC sequence in it acts
+ * in this user's terminal: fake links, the window title, the clipboard on
+ * some terminals (review 2026-11-16).
+ */
+export function termSafe(v: unknown): string {
+  return String(v).replace(/[\p{Cc}\p{Cf}]/gu, '?');
+}
+
 function cell(v: unknown): string {
   if (v === null || v === undefined) return c.dim('-');
-  if (typeof v === 'object') return JSON.stringify(v);
-  return String(v);
+  if (typeof v === 'object') return termSafe(JSON.stringify(v));
+  return termSafe(v);
 }
 
 function toTable(data: unknown, columns?: Column[]): string {

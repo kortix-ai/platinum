@@ -46,7 +46,6 @@ const RAW_ALLOWLIST = new Set<string>([
   // (scripts/regional-grants.ts).
   'api/admin.ts:bauth_organization', 'api/admin.ts:org_suspensions', 'api/admin.ts:templates',
   'api/billing.ts:audit_events', 'api/billing.ts:billing_customers',
-  'api/promotionsAdmin.ts:billing_promotions',
   // auth/index.ts:org_tombstones is GONE on purpose: Better Auth's
   // /organization/delete is served by every control plane, a regional one
   // included, so softDeleteOrganization writes the tombstone through dbGlobal
@@ -65,10 +64,11 @@ const RAW_ALLOWLIST = new Set<string>([
 const ALLOWLIST = new Set<string>([
   // settlement + money paths: regional and global writes in one transaction today (split in the billing PR)
   'api/hosts.ts:orgSecrets',
-  'api/apps.ts:apps', 'apps/rollout.ts:apps', 'api/providers.ts:cloudProviders',
+  'api/apps.ts:apps', 'api/providers.ts:cloudProviders',
   // Admin maintenance is home-region work (see RAW_ALLOWLIST): the admin
-  // invite flow creating an org + owner seat, and an admin invite revoke.
-  'api/admin.ts:bauthOrganization', 'api/admin.ts:bauthMember', 'api/admin.ts:bauthInvitation',
+  // invite flow creating an org + owner seat. (The admin invite revoke now
+  // writes through dbGlobal, inviteState.ts.)
+  'api/admin.ts:bauthOrganization', 'api/admin.ts:bauthMember',
   // config.ts:appConfig is GONE from this list on purpose: setConfig,
   // editConfigDoc and resetConfig now write through dbGlobal, so a regional
   // control plane can edit a flag, a limit or the region map. What is left on
@@ -173,12 +173,10 @@ const TX_ALLOWLIST = new Set<string>([
   // ACCOUNT AND BILLING WORK IS HOME-REGION WORK — same policy as RAW_ALLOWLIST
   // above: ledger, balances, promotions, tiers, top-ups and the billing paired
   // config keys, each committed with its claim/lock row in one transaction.
-  'api/promotionsAdmin.ts:billing_promotions',
   'autoTopup.ts:topup_attempts',
   'billingCutover.ts:app_config',
   'config.ts:appConfig', 'config.ts:app_config', 'config.ts:credit_accounts',
   'credits.ts:credit_accounts', 'credits.ts:credit_ledger',
-  'promotions.ts:billing_promotion_redemptions', 'promotions.ts:billing_promotions',
   'tierUpgrade.ts:billing_milestone_claims', 'tierUpgrade.ts:billing_tier_grants', 'tierUpgrade.ts:org_auto_tier',
 ]);
 

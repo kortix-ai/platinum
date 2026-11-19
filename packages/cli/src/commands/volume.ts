@@ -60,8 +60,9 @@ function volumeArg(s: unknown): string {
 }
 
 /** A volume flag on `pt sandbox create -v` / `pt shell -v`:
- *  `NAME[:/mount][:ro][:subdir=/x]`. Without a mount path it lands at `defaultRoot/NAME`. */
-export function parseVolumeFlag(spec: string, defaultRoot?: string): { path: string; mount: { volume: string; read_only: boolean; subdir: string; share?: 'node' | 'private'; share_fallback?: 'refuse' | 'private' } } {
+ *  `NAME[:/mount][:ro][:subdir=/x][:optional]`. Without a mount path it lands at `defaultRoot/NAME`.
+ *  `:optional` sends `required: false`: the create never fails for that mount. */
+export function parseVolumeFlag(spec: string, defaultRoot?: string): { path: string; mount: { volume: string; read_only: boolean; subdir: string; share?: 'node' | 'private'; share_fallback?: 'refuse' | 'private'; required?: false } } {
   const parts = String(spec).split(':');
   const volume = volumeArg(parts.shift());
   let path = '';
@@ -72,6 +73,7 @@ export function parseVolumeFlag(spec: string, defaultRoot?: string): { path: str
   // sent when given.
   let share: 'node' | 'private' | undefined;
   let fallback: 'refuse' | 'private' | undefined;
+  let optional = false;
   for (const p of parts) {
     if (p.startsWith('/') && !path) path = p;
     else if (p === 'ro') readOnly = true;
@@ -79,14 +81,15 @@ export function parseVolumeFlag(spec: string, defaultRoot?: string): { path: str
     else if (p.startsWith('subdir=')) subdir = p.slice('subdir='.length);
     else if (p === 'share=node' || p === 'share=private') share = p.slice('share='.length) as 'node' | 'private';
     else if (p === 'fallback=refuse' || p === 'fallback=private') fallback = p.slice('fallback='.length) as 'refuse' | 'private';
-    else throw new CliError(`invalid volume flag ${JSON.stringify(spec)}`, 'use NAME:/mount[:ro][:subdir=/path]');
+    else if (p === 'optional') optional = true;
+    else throw new CliError(`invalid volume flag ${JSON.stringify(spec)}`, 'use NAME:/mount[:ro][:subdir=/path][:optional]');
   }
   if (!path) {
     if (!defaultRoot) throw new CliError(`volume flag ${JSON.stringify(spec)} needs a mount path`, 'use NAME:/mount[:ro][:subdir=/path]');
     path = `${defaultRoot}/${volume}`;
   }
   if (subdir && !subdir.startsWith('/')) throw new CliError(`subdir must be absolute, got ${JSON.stringify(subdir)}`);
-  return { path, mount: { volume, read_only: readOnly, subdir, ...(share ? { share } : {}), ...(fallback ? { share_fallback: fallback } : {}) } };
+  return { path, mount: { volume, read_only: readOnly, subdir, ...(share ? { share } : {}), ...(fallback ? { share_fallback: fallback } : {}), ...(optional ? { required: false as const } : {}) } };
 }
 
 /** citty gives a string for one repeated flag and an array for several. */
@@ -388,6 +391,20 @@ const stat = defineCommand({
     const st = await call(() => v.files.stat(r.path, { at: args.at }));
     if (ctx.output !== 'table') return render(st, ctx.output);
     render({ ...st, mode: '0' + (st.mode & 0o7777).toString(8), mtime: when(st.mtime) }, ctx.output);
+  }, { resourceIds: false }),
+});
+
+const du = defineCommand({
+  meta: { name: 'du', description: 'Show a folder\'s size and whether a sub_path mount of it fits the folder-mount cap: `pt vol du NAME:/folder`.' },
+  args: {
+    ...GLOBAL_ARGS,
+    target: { type: 'positional', required: true, description: 'NAME or NAME:/folder' },
+    at: { type: 'string', description: 'Read at a commit id or tag instead of head' },
+  },
+  run: handler(async (ctx, args) => {
+    const r = remoteArg(String(args.target).includes(':') ? args.target : `${args.target}:/`);
+    const v = await vol(ctx, r.volume);
+    render(await call(() => v.files.usage(r.path, { at: args.at })), ctx.output);
   }, { resourceIds: false }),
 });
 
@@ -886,7 +903,7 @@ export const volumeCommand = defineCommand({
   meta: { name: 'vol', description: 'Volumes: named, versioned filesystems you mount into sandboxes or reach directly.' },
   subCommands: {
     create, list, info, mounts, delete: del, rename, mode, limits,
-    ls, cat, stat, cp, mv, rm,
+    ls, cat, stat, du, cp, mv, rm,
     attach, detach, publish, wait,
     log, diff, tag, restore, fork,
     commit: mountOp('commit', 'Commit a mount now and wait until durable (inside a sandbox).'),

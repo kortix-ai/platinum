@@ -1,0 +1,74 @@
+{
+ "schema": "platinum.feature-evidence/v1",
+ "feature": "create-enqueue-phases",
+ "pr": 2671,
+ "commit": "3494b0737e5f0a0b3f98dc174da96b3452b360d1",
+ "claim": "The [create-timing] line breaks a create's enqueue into enq_replay, enq_vol, enq_scratch and enq_insert, carved out of 'writes'.",
+ "metrics": [
+  {
+   "name": "prod: Kortix create 'writes' residual (the unlabelled enqueue wait)",
+   "unit": "ms",
+   "before": 241,
+   "n": 25,
+   "where": "prod",
+   "window": "2026-11-04T15:28Z/15:48Z",
+   "source": "pt-cp journal (read-only) [create-timing] org \u2026ETZ3FV: writes p50 241 / p90 259; creates without mounts writes ~1 ms"
+  },
+  {
+   "name": "prod: host_commands INSERTs over 30 ms in 150 s of samples",
+   "unit": "count",
+   "before": 0,
+   "n": 1,
+   "where": "prod",
+   "window": "2026-11-04T15:52Z/15:55Z",
+   "source": "read-only pg_stat_activity sampler every 50 ms (sample-ins.sh), query ILIKE 'insert into \"host_commands\"%' running > 30 ms: none, so the enqueue's time is in its reads"
+  },
+  {
+   "name": "local: enqueue phases named in the create's [create-timing] line",
+   "unit": "count",
+   "before": 0,
+   "after": 3,
+   "n": 1,
+   "where": "local",
+   "source": "bun test src/vol/optionalMounts.int.test.ts: enq_replay, enq_vol, enq_insert present before writes (before = without the create-path wiring)"
+  }
+ ],
+ "tests": [
+  {
+   "id": "optionalMounts.int.test.ts: the create times its enqueue in [create-timing]",
+   "kind": "integration",
+   "command": "cd apps/api && bun test src/vol/optionalMounts.int.test.ts (Postgres 16)",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "without passing phase to enqueueHostCommand the line has no enq_* parts and the case fails (24/25)"
+  },
+  {
+   "id": "hostCommandPolicy.* + bootMountRoundTrips.int + sandboxes.create-*.int + createPhaseClock",
+   "kind": "integration",
+   "command": "cd apps/api && run-int.sh over 17 files",
+   "result": "pass",
+   "fails_without_change": false,
+   "without_change": "pass either way: no behaviour change, 168 tests"
+  }
+ ],
+ "eval": [
+  {
+   "kind": "ci",
+   "commit": "3494b0737e5f0a0b3f98dc174da96b3452b360d1",
+   "result": "pass",
+   "detail": "optionalMounts.int 25/25, 17 neighbouring files 168/168, tsc clean, pinned Bun 1.4.2",
+   "source": "local run-int.sh (postgres:16 tmpfs)"
+  }
+ ],
+ "not_measured": [
+  {
+   "what": "which enqueue step holds the 241 ms on prod",
+   "why": "that is what this line will show once deployed; the fix follows from it"
+  },
+  {
+   "what": "pre-prod gate on the PR head",
+   "why": "the lane is used by the queued release trains; the gate runs on the release SHA before prod"
+  }
+ ],
+ "rollback": "Revert the PR: the enqueue is one 'writes' number again."
+}

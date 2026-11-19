@@ -24,7 +24,7 @@ import {
   type PaymentState,
 } from '../payments';
 import { reclaimOrgTier, previewOrgTier } from '../tierUpgrade';
-import { suspendAutoTopup, clearAutoTopupSuspension, getAccount } from '../credits';
+import { suspendAutoTopup, liftAutoTopupHold, getAccount } from '../credits';
 import { billingConfigured } from '../stripe';
 
 function adminOnly(auth: AuthCtx): boolean { return auth?.role === 'admin'; }
@@ -305,7 +305,7 @@ export const paymentsAdminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const auth = c.get('auth');
     if (!adminOnly(auth)) return c.json({ error: 'admin only' }, 403);
     const orgId = c.req.param('id');
-    await clearAutoTopupSuspension(orgId);
+    await liftAutoTopupHold(orgId);
     (c as any).set('audited', true);
     await auditRaw({
       orgId, apiKeyId: auth.apiKeyId ?? null, actorUserId: auth.userId ?? null,

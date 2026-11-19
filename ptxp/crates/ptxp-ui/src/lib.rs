@@ -17,6 +17,7 @@ use std::time::Duration;
 
 pub mod brand;
 mod demo;
+pub mod guard;
 pub mod prompt;
 mod screen;
 mod step;

@@ -32,9 +32,8 @@ import { VolPathError } from './paths';
 type Tx = any;
 
 export type ShareMode = 'node' | 'private';
-export const SHARE_MODES: readonly ShareMode[] = ['node', 'private'];
 
-export type ShareFallbackReason =
+type ShareFallbackReason =
   | 'flag_off' | 'draining' | 'root' | 'not_drive' | 'host_too_old' | 'guest_lacks_nodefs'
   /** Everything else allows node, but the runtime path has not shipped. */
   | 'not_implemented'
@@ -102,7 +101,7 @@ export function defaultShareFallback(volume: { nodeShared: boolean }, reason?: S
  * parked for lack of room (mounts.ts insertMountRows) has none and serves
  * nothing, so it does not count.
  */
-export async function volumeNodeShared(volumeId: string, ex: Tx = db): Promise<boolean> {
+async function volumeNodeShared(volumeId: string, ex: Tx = db): Promise<boolean> {
   const [r] = await ex.select({ one: sql<number>`1` }).from(volumeNodeReplicas)
     .where(and(eq(volumeNodeReplicas.volumeId, volumeId), isNull(volumeNodeReplicas.closedAt),
       notInArray(volumeNodeReplicas.state, ['closed', 'fenced', 'failed']))).limit(1);
@@ -153,7 +152,7 @@ export type ShareInputs = {
   mountPath: string;
 };
 
-export type ShareDecision = { effective: ShareMode; reason: ShareFallbackReason | null };
+type ShareDecision = { effective: ShareMode; reason: ShareFallbackReason | null };
 
 /**
  * The effective-mode rule, pure. A mount runs node-shared only when it asked
@@ -191,6 +190,24 @@ export type ShareColumns = {
   /** A node attachment's volume_node_replicas row (vol/nodeReplicas.ts nodeShareColumns). */
   replicaId?: string | null;
 };
+
+/**
+ * A node request's share columns while node share is off for the org (the
+ * flag, or a platform drain): what shareColumns decides then, from config
+ * alone, with no statement. null while node share is on: the host and the
+ * template decide (shareColumns). enforceShareFallback on these columns runs
+ * no statement either (PLATFORM_OFF), so a caller can skip the savepoint it
+ * keeps for a node placement: one round trip inside every create per
+ * optional node mount (prod 2026-11-03, Kortix's two drive mounts).
+ */
+export function platformOffShareColumns(orgId: string, requested: ShareMode | undefined): ShareColumns | null {
+  if (requested !== 'node') return null;
+  const enabled = volNodeShareEnabled(orgId);
+  const draining = volNodeShareDraining();
+  if (enabled && !draining) return null;
+  const d = decideShare({ requested, enabled, draining, hostVolV: 0, guestNodefs: null, syncMode: null, mountPath: '' });
+  return { shareRequested: 'node', shareEffective: d.effective, shareFallbackReason: d.reason };
+}
 
 /**
  * The volume_mounts share columns for a new mount. A mount that did not ask

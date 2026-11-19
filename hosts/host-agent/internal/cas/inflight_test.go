@@ -164,7 +164,7 @@ func TestInflight_PutPathTakesAndReleasesExactlyOneSlot(t *testing.T) {
 	}
 	// The acquire must come after the backoff, not before it.
 	acq := indexOf(fn, "hostInflight <- struct{}{}")
-	backoff := indexOf(fn, "time.After(time.Duration(a)")
+	backoff := indexOf(fn, "pts3.SleepCtx(ctx, wait)")
 	if acq < backoff {
 		t.Fatal("slot is acquired before the backoff sleep — it would sit idle while waiting")
 	}

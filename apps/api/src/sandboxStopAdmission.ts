@@ -21,6 +21,11 @@ export async function claimAndEnqueueSandboxStop(
     hostId: string;
     fromStates?: StopState[];
     extraWhere?: SQL;
+    /** Hints for the host, merged into the payload. `guestHung`: the guest is
+     *  not answering, so the host skips the guest sync and every freeze, kills
+     *  the VM first and saves the disk crash-consistently (a bounded stop
+     *  instead of ~1 min of RPCs to a guest that will not answer). */
+    hints?: { guestHung?: boolean };
   },
 ): Promise<string | null> {
   // ONE STATEMENT. This used to be a transaction of five round trips — BEGIN,
@@ -50,7 +55,8 @@ export async function claimAndEnqueueSandboxStop(
     INSERT INTO ${hostCommands} (id, host_id, sandbox_id, op, payload, status, visibility_timeout_s, max_attempts)
     SELECT ${commandId}, ${args.hostId}, c.id, 'sandbox.stop',
            jsonb_build_object('sandboxId', c.id)
-             || CASE WHEN c.runtime IS NULL THEN '{}'::jsonb ELSE jsonb_build_object('runtime', c.runtime) END,
+             || CASE WHEN c.runtime IS NULL THEN '{}'::jsonb ELSE jsonb_build_object('runtime', c.runtime) END
+             || ${args.hints?.guestHung ? sql`jsonb_build_object('guestHung', true)` : sql`'{}'::jsonb`},
            'pending',
            ${stopVisibilityTimeoutSql(sql`c.ram_mb`)},
            ${policy.maxAttempts}

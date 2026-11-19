@@ -230,6 +230,22 @@ func (c *panicCatalog) Claim(ctx context.Context, org, vol, upload string, chunk
 	return c.memCatalog.Claim(ctx, org, vol, upload, chunks, gone)
 }
 
+// panicPackStore keeps a real pack upload active until the writer cancels it.
+type panicPackStore struct {
+	*MemStore
+	started chan struct{}
+	once    sync.Once
+	active  atomic.Int64
+}
+
+func (s *panicPackStore) PutPack(ctx context.Context, org string, sha SHA, body []byte) error {
+	s.active.Add(1)
+	defer s.active.Add(-1)
+	s.once.Do(func() { close(s.started) })
+	<-ctx.Done()
+	return ctx.Err()
+}
+
 // A panic out of the write, with packs still uploading, leaves no
 // reporter (nor anything else) behind once those uploads end: vold
 // recovers it and retries the commit, each try on a fresh writer.
@@ -252,6 +268,40 @@ func TestChunkedPanicLeavesNoGoroutine(t *testing.T) {
 		}()
 		goroutinesSettle(t, before)
 	}
+	t.Run("join uploads before unwind", func(t *testing.T) {
+		before := runtime.NumGoroutine()
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer func() { cancel(); goroutinesSettle(t, before) }()
+		st := &panicPackStore{MemStore: NewMemStore(), started: make(chan struct{})}
+		var callbacks atomic.Int64
+		func() {
+			defer func() {
+				if p := recover(); p != "known lookup" {
+					t.Fatalf("recovered %v", p)
+				}
+			}()
+			_, _ = WriteChunked(ctx, ChunkedWrite{Org: "org", VolumeID: "vol", Upload: "vc_panic_join", Store: st, Catalog: newMemCatalog(), Shas: f.shas,
+				Known: func(SHA) (ChunkRef, bool) {
+					select {
+					case <-st.started:
+						panic("known lookup")
+					default:
+						return ChunkRef{}, false
+					}
+				},
+				OnStored: func([]ChunkRef) error { callbacks.Add(1); return nil },
+				Plan: ChunkPlanIn{Blocks: f.blocks, Files: f.files,
+					Read:  func(off int64, p []byte) error { copy(p, f.img[off:]); return nil },
+					Dirty: func(int64) bool { return true }}})
+			t.Fatal("WriteChunked returned")
+		}()
+		if n := st.active.Load(); n != 0 {
+			t.Errorf("%d pack uploads outlived the panic; journal/hold can already be unloaded", n)
+		}
+		if n := callbacks.Load(); n != 0 {
+			t.Errorf("%d callbacks from cancelled pack uploads", n)
+		}
+	})
 }
 
 // heldStoredCatalog answers claims at once and holds every report until

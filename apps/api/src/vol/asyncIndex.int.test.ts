@@ -78,6 +78,8 @@ async function hostCommit(v: { id: string; mount: string }, base: string, pendin
 dbTest('a root disk commit without its index lands on the head, with index_sha NULL', async () => {
   const v = await volume('/');
   const { id, r } = await hostCommit(v, v.b, true);
+  // The mount follows the operator's flags from its next commit.
+  expect((r.body as { ackPolicy?: unknown }).ackPolicy).toEqual({ l2: expect.any(Boolean), fastAck: expect.any(Boolean) });
   expect(r.status).toBe(200);
   expect((r.body as any).outcome).toBe('fast');
   const [c] = await pg`SELECT index_sha, on_head FROM volume_commits WHERE id = ${id}`;
@@ -211,9 +213,10 @@ dbTest('mountPolicy: asyncIndex and the RPO only for a single writer on a vol_v 
   expect(singleWriterMount({ mountPath: '/', readOnly: false, subPath: '' }, 'git')).toBe(true);
   expect(singleWriterMount({ mountPath: '/work', readOnly: false, subPath: '' }, 'git')).toBe(false);
   expect(singleWriterMount({ mountPath: '/', readOnly: false, subPath: '' }, 'drive')).toBe(false);
-  // Flags off (the defaults): nothing changes.
+  // asyncIndex off (its default): no async index. The RPO is on by default
+  // since M0; its policy is covered by vol/rpoPolicy.test.ts.
   const off = mountPolicy(orgId, 12, true, 1);
-  expect([off.asyncIndex, off.reportSave, off.rpoAlertS]).toEqual([undefined, undefined, undefined]);
+  expect(off.asyncIndex).toBe(undefined);
   void overrides;
 });
 

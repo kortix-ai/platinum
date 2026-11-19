@@ -47,6 +47,24 @@ pub fn git(cwd: &Path, args: &[&str]) -> Out {
     }
 }
 
+/// [`git`] that is killed after `limit` (its ssh too: its own process
+/// group). For the calls that reach a remote: a blackholed host, or an ssh
+/// that would ask for a passphrase or a host key, never holds a move.
+pub fn git_within(cwd: &Path, args: &[&str], limit: std::time::Duration) -> Out {
+    match ptxp_api::util::output_within(command(cwd).args(args), limit, true) {
+        Ok(o) => Out {
+            ok: o.status.success(),
+            out: o.stdout,
+            err: String::from_utf8_lossy(&o.stderr).trim().to_string(),
+        },
+        Err(e) => Out {
+            ok: false,
+            out: vec![],
+            err: format!("git: {e}"),
+        },
+    }
+}
+
 /// [`git`] with `input` on stdin.
 pub fn git_in(cwd: &Path, args: &[&str], input: &[u8]) -> Out {
     use std::io::Write;

@@ -607,16 +607,17 @@ dbTest('a commit carrying removed copies is merged even with the base\'s image, 
   const { submitCommit } = await import('./commits');
   const v = await volume();
   await pg`UPDATE volumes SET sync_mode = 'drive' WHERE id = ${v.id}`;
-  // Its row at '/': dispatch reads the given through it, and a root mount
-  // is given nothing removed copies are checked against.
+  // Its row, ended: dispatch reads the given through it. The removed copy is
+  // of the mount's own commit, which givenRemovedCopies keeps. (A single
+  // writer's ended row would not do: its save is never merged.)
   const mount = newMountId();
   await pg`INSERT INTO volume_mounts (id, volume_id, org_id, sandbox_id, mount_path, generation, base_commit_id, mounted_commit_id, state, unmounted_at)
-           VALUES (${mount}, ${v.id}, ${orgId}, ${'sbx_' + mount.slice(3)}, '/', 1, ${v.head}, NULL, 'unmounted', now())`;
+           VALUES (${mount}, ${v.id}, ${orgId}, ${'sbx_' + mount.slice(3)}, '/data', 1, ${v.head}, NULL, 'unmounted', now())`;
   const base = newCommitId();
   await commit(v.id, { id: base, baseId: v.head, mountId: mount });
   await pg`INSERT INTO volume_merge_jobs (id, volume_id, side_commit_id, sub_path, state) VALUES (${newMergeJobId()}, ${v.id}, ${base}, '', 'done')`;
   const [b] = await pg`SELECT image_sha, index_sha FROM volume_commits WHERE id = ${base}`;
-  const removed = [{ path: 'docs/a.txt', vid: '01J00000000000000000000000' }];
+  const removed = [{ path: 'docs/a.txt', vid: base.slice(3) }];
   const same = { volumeId: v.id, baseCommitId: base, mountId: mount, imageSha: b!.image_sha, indexSha: b!.index_sha,
     sizeBytes: 1073741824, logicalBytes: 0, fileCount: 0, authorKind: 'sandbox' as const };
 
@@ -771,4 +772,77 @@ dbTest('a partial merge hand-off requeues the jobs it left out', async () => {
     expect(row.command_id === null || row.command_id !== running[0]!.command_id).toBe(true);
     expect([Number(row.failures), Number(row.attempts)]).toEqual([0, 0]);
   }
+});
+
+dbTest('the merge reaper goes past a volume whose dispatch throws, and backs it off', async () => {
+  const { reapMergeJobs, reaperBackoff } = await import('./gc');
+  const bad = await volume(), good = await volume();
+  const [sb, sg] = [newCommitId(), newCommitId()];
+  await commit(bad.id, { id: sb, baseId: bad.head });
+  await commit(good.id, { id: sg, baseId: good.head });
+  const [jb, jg] = [newMergeJobId(), newMergeJobId()];
+  // The bad volume's job is the older one, so it is dispatched first.
+  await pg`INSERT INTO volume_merge_jobs (id, volume_id, side_commit_id, state) VALUES (${jb}, ${bad.id}, ${sb}, 'pending')`;
+  await pg`INSERT INTO volume_merge_jobs (id, volume_id, side_commit_id, state) VALUES (${jg}, ${good.id}, ${sg}, 'pending')`;
+  // A head with no commit row throws in dispatch, under the volume lock.
+  await pg`UPDATE volumes SET head_commit_id = ${newCommitId()} WHERE id = ${bad.id}`;
+  await reapMergeJobs();
+  const state = async (j: string) => (await pg`SELECT state FROM volume_merge_jobs WHERE id = ${j}`)[0]!.state;
+  expect(await state(jg)).toBe('running');
+  expect(await state(jb)).toBe('pending');
+  expect(reaperBackoff.get(bad.id)?.fails).toBe(1);
+  // Backing off: the next tick does not try it again.
+  await reapMergeJobs();
+  expect(reaperBackoff.get(bad.id)?.fails).toBe(1);
+  // Fixed and due again: dispatched, and its backoff forgotten.
+  await pg`UPDATE volumes SET head_commit_id = ${bad.head} WHERE id = ${bad.id}`;
+  reaperBackoff.get(bad.id)!.until = 0;
+  await reapMergeJobs();
+  expect(await state(jb)).toBe('running');
+  expect(reaperBackoff.has(bad.id)).toBe(false);
+});
+
+dbTest('ownCommitsOf answers every resubmitted side of a batch in one statement, as it did one by one', async () => {
+  const { ownCommitsOf } = await import('./commits');
+  const { db } = await import('../db/client');
+  const v = await volume();
+  const [ma, mb] = [newMountId(), newMountId()];
+  const at = (ms: number) => new Date(Date.now() - 60_000 + ms);
+  const mk = async (id: string, mountId: string, ms: number, stats: Record<string, unknown> = {}) => {
+    await commit(v.id, { id, baseId: v.head, mountId, stats });
+    await pg`UPDATE volume_commits SET created_at = ${at(ms)} WHERE id = ${id}`;
+  };
+  // Mount a: origin, one more unmerged commit, one merged, then the resubmission.
+  const [oa, a1, a2, ra] = [newCommitId(), newCommitId(), newCommitId(), newCommitId()];
+  await mk(oa, ma, 0, { dirty_blocks: 1 });
+  await mk(a1, ma, 10, { dirty_blocks: 2, changed_paths: 3 });
+  await mk(a2, ma, 20);
+  await pg`INSERT INTO volume_merge_jobs (id, volume_id, side_commit_id, state, finished_at) VALUES (${newMergeJobId()}, ${v.id}, ${a2}, 'done', now())`;
+  await mk(ra, ma, 30, { resubmit_of: oa, dirty_blocks: 4 });
+  // Mount b: its resubmission names an origin of mount a (names nothing).
+  const rb = newCommitId();
+  await mk(rb, mb, 40, { resubmit_of: oa, dirty_blocks: 5 });
+  // A plain side is not looked at.
+  const plain = newCommitId();
+  await mk(plain, mb, 50);
+  const rows = await pg`SELECT * FROM volume_commits WHERE id IN (${ra}, ${rb}, ${plain})`;
+  const rec = (id: string) => { const r = rows.find((x: any) => x.id === id)!; return { ...r, id, mountId: r.mount_id, stats: r.stats, createdAt: r.created_at } as any; };
+  const own = await ownCommitsOf(db as any, v.id, [rec(ra), rec(rb), rec(plain)]);
+  expect(own.get(ra)).toEqual({ ids: [oa, a1], resubmitOf: oa, dirtyBlocks: 7, changedPaths: 3 });
+  expect(own.get(rb)).toEqual({ ids: [], dirtyBlocks: 5, changedPaths: 0 });
+  expect(own.has(plain)).toBe(false);
+  // The same answer asked one side at a time.
+  expect((await ownCommitsOf(db as any, v.id, [rec(ra)])).get(ra)).toEqual(own.get(ra)!);
+});
+
+dbTest('mountMergePending is scoped to the volume', async () => {
+  const { mountMergePending } = await import('./hostApi');
+  const v = await volume(), other = await volume();
+  const mount = newMountId(), side = newCommitId(), job = newMergeJobId();
+  await commit(v.id, { id: side, baseId: v.head, mountId: mount });
+  await pg`INSERT INTO volume_merge_jobs (id, volume_id, side_commit_id, state) VALUES (${job}, ${v.id}, ${side}, 'running')`;
+  expect(await mountMergePending(v.id, mount)).toBe(true);
+  expect(await mountMergePending(other.id, mount)).toBe(false);
+  await pg`UPDATE volume_merge_jobs SET state = 'done', finished_at = now() WHERE id = ${job}`;
+  expect(await mountMergePending(v.id, mount)).toBe(false);
 });

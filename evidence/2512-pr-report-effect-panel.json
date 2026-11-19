@@ -1,0 +1,62 @@
+{
+ "schema": "platinum.feature-evidence/v1",
+ "feature": "pr-report-effect-panel",
+ "pr": 2512,
+ "commit": "76f84c33c1b651b6576cfd910e65d7a2a5f3b566",
+ "claim": "The PR report draws the feature's own before and after numbers as a chart; 5 of the 7 evidence files on main now get one, 0 did before.",
+ "metrics": [
+  {
+   "name": "evidence files on main whose PR report draws an effect panel",
+   "unit": "files",
+   "before": 0,
+   "after": 5,
+   "n": 7,
+   "where": "local",
+   "source": "python3: pr_report.effect_chart(json.load(f)) over evidence/[0-9]*.json at this commit; before = the b4ab612aa78c renderer, which has no effect panel"
+  },
+  {
+   "name": "charts in a report whose evidence has 2 before/after pairs in one unit and a gate eval",
+   "unit": "charts",
+   "before": 2,
+   "after": 3,
+   "n": 1,
+   "where": "local",
+   "source": "python3 -m unittest discover -s evidence -p '*_test.py' (RenderTests.test_the_effect_panel_draws_before_and_after_in_the_most_common_unit), on the b4ab612aa78c renderer and on this commit"
+  }
+ ],
+ "tests": [
+  {
+   "id": "evidence/pr_report_test.py: RenderTests.test_the_effect_panel_draws_before_and_after_in_the_most_common_unit",
+   "kind": "unit",
+   "command": "python3 -m unittest discover -s evidence -p '*_test.py'",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "on the b4ab612aa78c renderer: AssertionError 2 != 3 (two mermaid charts, no effect panel)"
+  },
+  {
+   "id": "evidence/pr_report_test.py: RenderTests.test_no_before_and_after_pair_no_effect_panel",
+   "kind": "unit",
+   "command": "python3 -m unittest discover -s evidence -p '*_test.py'",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "on the b4ab612aa78c renderer: AttributeError, module 'pr_report' has no attribute 'effect_chart'"
+  },
+  {
+   "id": "evidence suite (check, gate_eval, pr_report): 35 tests",
+   "kind": "unit",
+   "command": "python3 -m unittest discover -s evidence -p '*_test.py'",
+   "result": "pass",
+   "fails_without_change": false
+  }
+ ],
+ "eval": [
+  {
+   "kind": "ci",
+   "commit": "76f84c33c1b651b6576cfd910e65d7a2a5f3b566",
+   "result": "pass",
+   "detail": "rendered the live data of PR 2482 locally: its PR head carries no evidence file (added after the merge), so no effect panel; the 5 files on main that pair before and after draw one each",
+   "source": "python3 evidence/pr_report.py --repo kortix-ai/platinum --pr 2482 --out r2482.md (printed, not posted) and the effect_chart loop above"
+  }
+ ],
+ "rollback": "git revert this PR's commit: the report goes back to the CI and gate charts only"
+}

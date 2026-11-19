@@ -129,6 +129,13 @@ class Skip(Exception):
     """This check does not apply to this target (feature off, no GPU, ...)."""
 
 
+# What a check can need from its target (Check.needs). Target.lacks() decides each one from the
+# target's own configuration, never from an answer the check got, so a refusal on a target that
+# has the capability is still a failure.
+NEEDS = ("fleet", "compat", "user_token")
+USER_TOKEN_SKIP = "needs a user-scoped owner token; this target's key is org-scoped"
+
+
 @dataclass
 class Check:
     id: str
@@ -138,14 +145,20 @@ class Check:
     cost: str              # light | heavy | destructive
     doc: str = ""
     serial: bool = False   # runs alone after the parallel pass (it loads the host), whatever its cost
+    needs: tuple = ()      # target capabilities (NEEDS); the check Skips on a target that lacks one
 
 
-def check(id, category, kind="correctness", cost="light", serial=False):
+def check(id, category, kind="correctness", cost="light", serial=False, needs=()):
+    needs = tuple(needs)
+    unknown = [n for n in needs if n not in NEEDS]
+    if unknown:
+        raise ValueError(f"check {id}: unknown needs {unknown} (known: {list(NEEDS)})")
+
     def deco(fn):
         if id in REGISTRY:
             raise ValueError(f"duplicate check id {id}")
         REGISTRY[id] = Check(id=id, fn=fn, category=category, kind=kind, cost=cost, doc=(fn.__doc__ or "").strip(),
-                             serial=serial)
+                             serial=serial, needs=needs)
         return fn
     return deco
 
@@ -160,7 +173,7 @@ class Target:
     template: str = "pt-base"                 # the template light checks create from
     shape: tuple = (1, 1024, 10)              # cpu, ram_mb, disk_gb for light checks
     budget_sandboxes: int = 40                # hard cap per check
-    meta: dict = field(default_factory=dict)  # free-form: region, notes, host ssh for host-side timings
+    meta: dict = field(default_factory=dict)  # free-form: region, notes, host ssh; capability flags compat/token_scope (lacks())
     run_budget: int | None = None             # hard cap per RUN (giga.py run --max-sandboxes); None = none
     run_created: int = 0
     version: str = ""                         # what GET / said at the start of the run (the run header's sha)
@@ -181,6 +194,26 @@ class Target:
         if pinned and pinned != self.version:
             return None
         return str(ent.get("reason") or "not applicable on this target") + (f" [while {pinned}]" if pinned else "")
+
+    def lacks(self, needs):
+        """Why this target cannot serve a check that needs these capabilities (Check.needs), or None.
+          fleet       hosts. budget_sandboxes 0 is how a target says it has none (staging is a control
+                      plane with no hosts): every create there already Skips in reserve(), and a
+                      volume (a volume-capable host) or a template (built and kept on hosts) needs the
+                      same hosts. On a target with a fleet, a 503 "no volume-capable host" still fails.
+          compat      the Daytona/E2B compat routes; meta.compat false says they are off here.
+          user_token  a user-scoped key of an org owner/admin (/v1/me names its userId). meta.token_scope
+                      "org" says the target's key is an org-scoped API key: no user, refused by the
+                      user-only and owner/admin routes. Without it a missing userId is a failure."""
+        for need in needs:
+            if need == "fleet" and (self.budget_sandboxes or 0) <= 0:
+                fleet = self.meta.get("fleet")
+                return f"needs a fleet; {self.name} has no hosts (budget_sandboxes 0" + (f"; {fleet}" if fleet else "") + ")"
+            if need == "compat" and self.meta.get("compat") is False:
+                return f"needs the compat layer; {self.name} declares it off (meta.compat false)"
+            if need == "user_token" and self.meta.get("token_scope") == "org":
+                return USER_TOKEN_SKIP
+        return None
 
     def reserve(self, n=1):
         """Count n sandboxes against the run's budget, or refuse (Skip) without creating anything."""
@@ -357,8 +390,8 @@ class Ctx:
         return code, {"error": "retries exhausted"}, ms
 
     # ---- sandboxes: always cleaned up, always within budget ----
-    def create(self, template=None, shape=None, metadata=None, wait=True, **extra):
-        self.reserve()
+    def create_body(self, template=None, shape=None, metadata=None, wait=True, **extra):
+        """The body create() posts, for a check that sends the create itself."""
         cpu, ram, disk = shape or self.t.shape
         lo = self.t.meta.get("min_shape")  # the target template's own minimum (kortix-twin: 4 vCPU)
         if lo and (template or self.t.template) == self.t.template:
@@ -367,9 +400,14 @@ class Ctx:
                 "metadata": {"giga_run": self.run_id, **(metadata or {})}, **extra}
         if wait:
             body["wait"] = True
+        return body
+
+    def create(self, template=None, shape=None, metadata=None, wait=True, **extra):
+        self.reserve()
+        body = self.create_body(template, shape, metadata, wait, **extra)
         code, b, ms = self.req("POST", "/v1/sandboxes", body, timeout=180)
         if code not in (200, 201, 202) or not isinstance(b, dict) or not b.get("id"):
-            raise Fail(f"create {template or self.t.template} {cpu}c/{ram}MB -> HTTP {code}: {str(b)[:200]}")
+            raise Fail(f"create {body['template']} {body['cpu']}c/{body['ram_mb']}MB -> HTTP {code}: {str(b)[:200]}")
         self.adopt(b["id"])
         if wait and (code == 202 or b.get("wait_timed_out")):
             # The create's wait ran out before the box ran (#1650: 202 + wait_timed_out). A
@@ -480,6 +518,9 @@ def run_check(chk: Check, target: Target, run_id: str, *, deadline=None, stop=No
     try:
         if na:  # recorded like a Skip, so reports never count it as a failure or a pass
             raise Skip(f"n/a on {target.name}: {na}")
+        lacking = target.lacks(chk.needs) if getattr(chk, "needs", ()) else None
+        if lacking:
+            raise Skip(lacking)
         chk.fn(ctx)
     except Skip as e:
         status, detail = "skip", str(e)

@@ -122,18 +122,67 @@ func findVolDisk(serial string) (volDisk, bool) {
 	return volDisk{}, false
 }
 
-// waitVolDisk polls for a disk that may still be arriving through hotplug.
+// volDiskRescan is the longest waitVolDisk goes without looking again: the
+// backstop for a uevent it did not get (no socket, a full receive buffer).
+const volDiskRescan = 10 * time.Millisecond
+
+// waitVolDisk finds the disk carrying serial, waiting up to wait for one still
+// arriving through hotplug. It looks again on each kernel uevent rather than
+// on a timer: a hot-added disk appears a few ms after the host's add-disk
+// returns, and a fixed 10 ms poll then cost most of an interval per attach.
 func waitVolDisk(serial string, wait time.Duration) (volDisk, bool) {
 	deadline := time.Now().Add(wait)
+	// Subscribed before the first scan, so a disk added in between still
+	// wakes the wait.
+	ue := openUevents()
+	if ue >= 0 {
+		defer unix.Close(ue)
+	}
+	var buf []byte
 	for {
 		if d, ok := findVolDisk(serial); ok {
 			return d, true
 		}
-		if time.Now().After(deadline) {
+		left := time.Until(deadline)
+		if left <= 0 {
 			return volDisk{}, false
 		}
-		time.Sleep(10 * time.Millisecond)
+		step := min(left, volDiskRescan)
+		if ue < 0 {
+			time.Sleep(step)
+			continue
+		}
+		fds := []unix.PollFd{{Fd: int32(ue), Events: unix.POLLIN}}
+		n, err := unix.Poll(fds, int((step+time.Millisecond-1)/time.Millisecond))
+		if err != nil && !errors.Is(err, unix.EINTR) {
+			time.Sleep(step)
+			continue
+		}
+		if n > 0 {
+			if buf == nil {
+				buf = make([]byte, 16<<10)
+			}
+			for { // one rescan for the whole burst (pci, virtio, block)
+				if _, _, err := unix.Recvfrom(ue, buf, unix.MSG_DONTWAIT); err != nil {
+					break
+				}
+			}
+		}
 	}
+}
+
+// openUevents subscribes to the kernel's uevent broadcast; -1 when it cannot,
+// and waitVolDisk then polls.
+func openUevents() int {
+	fd, err := unix.Socket(unix.AF_NETLINK, unix.SOCK_DGRAM|unix.SOCK_CLOEXEC, unix.NETLINK_KOBJECT_UEVENT)
+	if err != nil {
+		return -1
+	}
+	if err := unix.Bind(fd, &unix.SockaddrNetlink{Family: unix.AF_NETLINK, Groups: 1}); err != nil {
+		unix.Close(fd)
+		return -1
+	}
+	return fd
 }
 
 // readDevT parses a sysfs "MAJ:MIN" dev attribute.
@@ -182,6 +231,7 @@ type mountEntry struct {
 	dev        uint64
 	mountPoint string
 	fsType     string
+	source     string
 }
 
 // readMountinfo parses a mountinfo file. Only the fields the vol verbs need.
@@ -216,6 +266,9 @@ func parseMountinfoLine(line string) (mountEntry, bool) {
 	for i := 6; i < len(fs)-1; i++ {
 		if fs[i] == "-" {
 			e.fsType = fs[i+1]
+			if i+2 < len(fs) {
+				e.source = unescapeMountPath(fs[i+2])
+			}
 			break
 		}
 	}
@@ -300,7 +353,15 @@ func validVolMountPath(p string) error {
 	return nil
 }
 
+// doVolMount mounts a volume disk, and ends the wait of file-API requests
+// held at its mount path by a pull (volhold.go).
 func doVolMount(r req) resp {
+	out := doVolMountDisk(r)
+	volMountDone(r.MountPath, out.OK)
+	return out
+}
+
+func doVolMountDisk(r req) resp {
 	if !isVolSerial(r.Serial) {
 		return volFail(volErrBadRequest, "invalid serial")
 	}
@@ -364,18 +425,17 @@ func doVolMount(r req) resp {
 			return volFail(volErrMountFailed, fmt.Sprintf("%s overlaps volume %s mounted at %s", r.MountPath, s, mp))
 		}
 	}
-	for _, m := range mounts {
-		if m.mountPoint == r.MountPath {
-			// Mounting over another filesystem would hide it and leave two
-			// things answering to one path. The customer's mount wins.
-			return volFail(volErrMountFailed, fmt.Sprintf("%s is already a mount point (%s)", r.MountPath, m.fsType))
-		}
+	if m, taken := volMountPathTaken(mounts, r.MountPath); taken {
+		// Mounting over another filesystem would hide it and leave two
+		// things answering to one path. The customer's mount wins.
+		return volFail(volErrMountFailed, fmt.Sprintf("%s is already a mount point (%s)", r.MountPath, m.fsType))
 	}
 
 	if st, err := os.Lstat(r.MountPath); err == nil && !st.IsDir() {
 		return volFail(volErrMountFailed, r.MountPath+" exists and is not a directory")
 	}
-	if err := os.MkdirAll(r.MountPath, 0o755); err != nil {
+	undo, err := volMkdirMountPoint(r.MountPath)
+	if err != nil {
 		return volFail(volErrMountFailed, "mkdir: "+err.Error())
 	}
 	if view != "" {
@@ -403,12 +463,41 @@ func doVolMount(r req) resp {
 		data = "noload"
 	}
 	if err := unix.Mount(d.node(), r.MountPath, "ext4", flags, data); err != nil {
+		undo()
 		return volFail(volErrMountFailed, fmt.Sprintf("mount %s on %s: %v", d.node(), r.MountPath, err))
 	}
 	if !r.ReadOnly {
 		growMountedVolume(r.Serial, r.MountPath)
 	}
 	return resp{OK: true, Device: d.node()}
+}
+
+// volMkdirMountPoint makes a mount point and the parents it lacks. Its undo
+// removes exactly the directories it made, deepest first, and only while they
+// are still empty. A mount that fails after it (the mount itself, a node
+// share relay) calls undo, so nothing is left at the path. An empty directory
+// where a volume should be reads as an empty volume, and the guest's writes
+// into it land on its root disk and never reach the volume. A host that boots
+// on without an optional mount (host-agent volOptional) relies on this. A
+// directory that was there before (the template's own) is never removed.
+func volMkdirMountPoint(path string) (undo func(), err error) {
+	var made []string
+	for p := filepath.Clean(path); p != "/" && p != "."; p = filepath.Dir(p) {
+		if _, err := os.Lstat(p); !os.IsNotExist(err) {
+			break
+		}
+		made = append(made, p)
+	}
+	if err := os.MkdirAll(path, 0o755); err != nil {
+		return func() {}, err
+	}
+	return func() {
+		for _, p := range made {
+			if err := os.Remove(p); err != nil && !os.IsNotExist(err) {
+				return // not empty: a parent of it is not either
+			}
+		}
+	}, nil
 }
 
 // growMountedVolume grows a writable volume's ext4 to fill its disk. A fork
@@ -797,6 +886,35 @@ func doVolUnmount(r req) resp {
 	if !isVolSerial(r.Serial) {
 		return volFail(volErrBadRequest, "invalid serial")
 	}
+	if r.Hold && validVolMountPath(r.MountPath) == nil {
+		// From here until the volume is back, the mount point must not take
+		// writes: file-API requests under it wait for the remount, and the
+		// hold covers the directory as soon as the volume is off it.
+		volBeginHold(r.MountPath)
+		out := doVolUnmountDisk(r)
+		if !out.OK {
+			volMountDone(r.MountPath, true) // still mounted: nothing to hold
+			return out
+		}
+		if err := volPlaceHold(r.MountPath); err != nil {
+			// The unmount stands (the host commits what it unmounted). The
+			// file API keeps refusing the path until the volume is mounted
+			// again or detached; guest processes are not covered.
+			log.Printf("[invm-agent] vol_unmount: %v", err)
+			return out
+		}
+		volEndHold(r.MountPath) // the hold covers it now
+		return out
+	}
+	out := doVolUnmountDisk(r)
+	if out.OK && r.MountPath != "" {
+		volDropHolds(r.MountPath)
+		volDetached(r.MountPath)
+	}
+	return out
+}
+
+func doVolUnmountDisk(r req) resp {
 	d, ok := findVolDisk(r.Serial)
 	if !ok {
 		// The disk is gone, so nothing can be mounted from it.
@@ -1023,18 +1141,74 @@ type volFreezeState struct {
 	id string // the host's freeze_id, if it sent one (see doVolFreeze)
 }
 
+// volFreezeMu guards volFrozen, volFreezing and volSerialMu, and is never
+// held across a syscall that can wait on a disk. The freeze, thaw and
+// watchdog of one volume run under that volume's own lock (volLockSerial): a
+// syncfs or FIFREEZE stuck behind a disk that stopped answering holds up
+// that volume only, never the thaw (or the watchdog thaw) of another one.
 var (
 	volFreezeMu sync.Mutex
 	volFrozen   = map[string]*volFreezeState{}
+	// volFreezing counts the vol_freeze calls under way: one may be in its
+	// syncfs or FIFREEZE, about to leave a filesystem frozen that volFrozen
+	// does not list yet.
+	volFreezing int
+	volSerialMu = map[string]*volSerialLock{}
 )
+
+// volSerialLock is one volume's lock. refs counts its holders and waiters;
+// the entry goes once there are none, so the table holds only volumes with
+// a freeze, thaw or watchdog thaw under way, and everyone contending for a
+// volume always shares one lock.
+type volSerialLock struct {
+	mu   sync.Mutex
+	refs int
+}
+
+// volLockSerial takes serial's own lock and returns its unlock.
+func volLockSerial(serial string) func() {
+	volFreezeMu.Lock()
+	l := volSerialMu[serial]
+	if l == nil {
+		l = &volSerialLock{}
+		volSerialMu[serial] = l
+	}
+	l.refs++
+	volFreezeMu.Unlock()
+	l.mu.Lock()
+	return func() {
+		l.mu.Unlock()
+		volFreezeMu.Lock()
+		if l.refs--; l.refs == 0 {
+			delete(volSerialMu, serial)
+		}
+		volFreezeMu.Unlock()
+	}
+}
+
+// volFrozenState is serial's freeze record, nil when it has none.
+func volFrozenState(serial string) *volFreezeState {
+	volFreezeMu.Lock()
+	defer volFreezeMu.Unlock()
+	return volFrozen[serial]
+}
+
+// volSetFrozen records st as serial's freeze.
+func volSetFrozen(serial string, st *volFreezeState) {
+	volFreezeMu.Lock()
+	volFrozen[serial] = st
+	volFreezeMu.Unlock()
+}
 
 // volAnyFrozen is checked before an agent_upgrade: the re-exec would drop the
 // watchdogs, and a freeze without a watchdog is the one state that must not
-// exist.
+// exist. A freeze still under way counts: it may freeze its filesystem after
+// the check, with no record in the new image, and an exec while its syncfs
+// sits in uninterruptible sleep waits for that thread for good.
 func volAnyFrozen() bool {
 	volFreezeMu.Lock()
 	defer volFreezeMu.Unlock()
-	return len(volFrozen) > 0
+	return len(volFrozen) > 0 || volFreezing > 0
 }
 
 func volMountPointForSerial(serial string) (string, resp, bool) {
@@ -1085,6 +1259,10 @@ var (
 		_, _, errno := syscall.Syscall(syscall.SYS_IOCTL, f.Fd(), uintptr(fiFreeze), uintptr(unsafe.Pointer(new(int))))
 		return errno
 	}
+	volFIThaw = func(f *os.File) syscall.Errno {
+		_, _, errno := syscall.Syscall(syscall.SYS_IOCTL, f.Fd(), uintptr(fiThaw), uintptr(unsafe.Pointer(new(int))))
+		return errno
+	}
 )
 
 // doVolFreeze freezes one volume. A volume this agent holds frozen already
@@ -1097,9 +1275,9 @@ var (
 // left from a pause, or from another host process), is refused as before:
 // a thaw the host sent to end it may still be queued here, and keeping it
 // would let that thaw end it in the middle of the host's switch. Freezes
-// of a volume run one at a time (volFreezeMu), so a refreeze sent while
+// of a volume run one at a time (volLockSerial), so a refreeze sent while
 // that freeze still writes back waits for it here and answers once the
-// volume is frozen.
+// volume is frozen. Freezes of different volumes do not wait on each other.
 func doVolFreeze(r req) resp {
 	if !isVolSerial(r.Serial) {
 		return volFail(volErrBadRequest, "invalid serial")
@@ -1114,8 +1292,15 @@ func doVolFreeze(r req) resp {
 	}
 
 	volFreezeMu.Lock()
-	defer volFreezeMu.Unlock()
-	if held := volFrozen[r.Serial]; held != nil {
+	volFreezing++
+	volFreezeMu.Unlock()
+	defer func() {
+		volFreezeMu.Lock()
+		volFreezing--
+		volFreezeMu.Unlock()
+	}()
+	defer volLockSerial(r.Serial)()
+	if held := volFrozenState(r.Serial); held != nil {
 		if !r.Refreeze || r.FreezeID == "" || held.id != r.FreezeID {
 			return volFail(volErrFreezeFailed, "already frozen")
 		}
@@ -1127,7 +1312,7 @@ func doVolFreeze(r req) resp {
 		}
 		// A new state: the old freeze's watchdog no longer matches it.
 		st := &volFreezeState{f: held.f, id: held.id}
-		volFrozen[r.Serial] = st
+		volSetFrozen(r.Serial, st)
 		volFreezeWatchdog(r.Serial, mp, st, hold)
 		return resp{OK: true}
 	}
@@ -1147,7 +1332,7 @@ func doVolFreeze(r req) resp {
 		return volFail(volErrFreezeFailed, fmt.Sprintf("FIFREEZE %s: %v", mp, errno))
 	}
 	st := &volFreezeState{f: f, id: r.FreezeID}
-	volFrozen[r.Serial] = st
+	volSetFrozen(r.Serial, st)
 	volFreezeWatchdog(r.Serial, mp, st, hold)
 	return resp{OK: true}
 }
@@ -1157,9 +1342,8 @@ func doVolFreeze(r req) resp {
 func volFreezeWatchdog(serial, mp string, st *volFreezeState, hold time.Duration) {
 	go func() {
 		time.Sleep(hold)
-		volFreezeMu.Lock()
-		defer volFreezeMu.Unlock()
-		if volFrozen[serial] != st {
+		defer volLockSerial(serial)()
+		if volFrozenState(serial) != st {
 			return // thawed already, or a later freeze owns the slot
 		}
 		if err := volThawLocked(serial); err != nil {
@@ -1176,16 +1360,16 @@ func doVolThaw(r req) resp {
 		return volFail(volErrBadRequest, "invalid serial")
 	}
 	volLegacyDisarm(r.Serial)
-	volFreezeMu.Lock()
-	if volFrozen[r.Serial] != nil {
+	unlock := volLockSerial(r.Serial)
+	if volFrozenState(r.Serial) != nil {
 		err := volThawLocked(r.Serial)
-		volFreezeMu.Unlock()
+		unlock()
 		if err != nil {
 			return volFail(volErrFreezeFailed, err.Error())
 		}
 		return resp{OK: true}
 	}
-	volFreezeMu.Unlock()
+	unlock()
 	// No record of a freeze. It may still be frozen by an agent image that
 	// was replaced since, so thaw the mount anyway; EINVAL means it was not.
 	d, ok := findVolDisk(r.Serial)
@@ -1208,20 +1392,25 @@ func doVolThaw(r req) resp {
 // best-effort FITHAW on mp. Used before an unmount.
 func volThawSerial(serial, mp string) {
 	volLegacyDisarm(serial)
-	volFreezeMu.Lock()
-	defer volFreezeMu.Unlock()
-	if volFrozen[serial] != nil {
+	defer volLockSerial(serial)()
+	if volFrozenState(serial) != nil {
 		_ = volThawLocked(serial)
 		return
 	}
 	_ = thawPath(mp)
 }
 
-// volThawLocked issues FITHAW for serial and drops its state. Caller holds volFreezeMu.
+// volThawLocked issues FITHAW for serial and drops its state. Caller holds
+// serial's lock (volLockSerial).
 func volThawLocked(serial string) error {
+	volFreezeMu.Lock()
 	st := volFrozen[serial]
 	delete(volFrozen, serial)
-	_, _, errno := syscall.Syscall(syscall.SYS_IOCTL, st.f.Fd(), uintptr(fiThaw), uintptr(unsafe.Pointer(new(int))))
+	volFreezeMu.Unlock()
+	if st == nil {
+		return nil
+	}
+	errno := volFIThaw(st.f)
 	st.f.Close()
 	if errno != 0 && errno != syscall.EINVAL {
 		return fmt.Errorf("FITHAW %s: %v", serial, errno)

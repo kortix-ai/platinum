@@ -45,12 +45,13 @@ async function org(): Promise<string> {
 /**
  * A failed-start sandbox, as the phantom reaper leaves one.
  *   backup: 'completed' — a finished S3 object (restorable)
- *           'pending'   — enqueued but never finished (NOT restorable)
+ *           'pending' / 'error' — an older backup is in S3 and the latest
+ *                         attempt is in flight / failed (still restorable)
  *           null        — never backed up
  */
 async function failed(
   orgId: string,
-  o: { backup?: 'completed' | 'pending' | null; state?: string } = {},
+  o: { backup?: 'completed' | 'pending' | 'error' | null; state?: string } = {},
 ): Promise<string> {
   const id = await makeSandbox(pg!, { orgId, templateId: tplId, hostId }, { state: o.state ?? 'failed-start' });
   sbxIds.push(id);
@@ -147,15 +148,31 @@ describe('restorability: a sandbox that can come back is never swept', () => {
     expect(await isDeleted(restorable)).toBe(false);
   });
 
-  dbTest('a half-written backup is NOT restorable and is swept', async () => {
-    // backup_s3_key is written when the backup is enqueued; only
-    // backup_state='completed' means the object finished uploading. Keeping
-    // pending rows would make "Clear failed" stop clearing anything.
+  dbTest('a newer backup attempt in flight or failed does not void the older backup', async () => {
+    // backup_s3_key is written only when a backup completes; backup_state is the
+    // LATEST attempt's status. A row with a key and backup_state 'pending' or
+    // 'error' still holds the earlier, complete object, and is kept.
     const o = await org();
     const pending = await failed(o, { backup: 'pending' });
+    const errored = await failed(o, { backup: 'error' });
     const { swept, kept } = await sweepFailedSandboxes({ orgId: o, allOrgs: false });
-    expect(swept).toContain(pending);
-    expect(kept.map((k) => k.id)).not.toContain(pending);
+    expect(swept).not.toContain(pending);
+    expect(swept).not.toContain(errored);
+    expect(kept.map((k) => k.id)).toEqual(expect.arrayContaining([pending, errored]));
+    expect(await isDeleted(pending)).toBe(false);
+  });
+
+  dbTest('a failed-start row holding only an archive tarball is kept: /start unarchives it', async () => {
+    // /start keys its unarchive on archive_s3_key for a failed-start row, and
+    // storageLeakReap.ts deletes the backup of an archived box that holds a
+    // tarball, so for a legacy-ref box the tarball can be the only copy.
+    const o = await org();
+    const tarballOnly = await failed(o, { backup: null });
+    await pg!`UPDATE sandboxes SET archive_s3_key = ${`prod/archives/${tarballOnly}.tar.zst`} WHERE id = ${tarballOnly}`;
+    const { swept, kept } = await sweepFailedSandboxes({ orgId: o, allOrgs: false });
+    expect(swept).not.toContain(tarballOnly);
+    expect(await isDeleted(tarballOnly)).toBe(false);
+    expect(kept.map((k) => k.id)).toContain(tarballOnly);
   });
 
   dbTest('kept rows carry a reason pointing at the restore route', async () => {
@@ -206,5 +223,5 @@ dbTest('the admin branch that dropped the org filter cannot return', () => {
   expect(src).toContain("from './destruction'");         // the ONE predicate...
   expect(src).toContain('NOT ${RESTORABLE}');            // ...actually applied
   const shared = readFileSync(join(import.meta.dir, 'destruction.ts'), 'utf8');
-  expect(shared).toContain("backup_state = 'completed'"); // ...and still real
+  expect(shared).toContain('backup_s3_key IS NOT NULL'); // ...and still real
 });

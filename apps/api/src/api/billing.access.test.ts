@@ -166,3 +166,62 @@ for (const [label, auth] of [['owner', orgOwner], ['admin', orgAdmin], ['platfor
     expect((await get('/charges')).status).toBe(200);
   });
 }
+
+// ── an OAuth app's token never changes billing, even with the owner's `*` ────
+// canManageBilling() reads the org role, and an OAuth token consented by the
+// owner carries orgRole 'owner'. A `*` grant comes off a consent screen any
+// anonymously registered client can show, so every mutating method on this
+// router answers refuseOAuth's 403 for it; reads stay open.
+const oauthOwner = { orgId: ORG, userId: 'u_owner', role: 'org', orgRole: 'owner', oauth: true, apiKeyId: 'oauth:client_x', scopes: ['*'] };
+const del = (path: string) => app.request(path, { method: 'DELETE' });
+
+const MUTATIONS: Array<[string, string, any]> = [
+  ['POST', '/checkout', { pack_id: 'p10' }],
+  ['POST', '/auto-topup', { enabled: true, threshold_usd: 5, amount_usd: 20 }],
+  ['PUT', '/limits', { usage_limit_usd: 100000 }],
+  ['PUT', '/user-limits/u_member', { limit_usd: 1 }],
+  ['POST', '/payment-methods/setup', {}],
+  ['POST', '/payment-methods/claim', {}],
+  ['POST', '/payment-methods/sync', {}],
+  ['POST', '/payment-methods/pm_1/default', {}],
+  ['DELETE', '/payment-methods/pm_1', undefined],
+  ['POST', '/promotions/redeem', { code: 'G4J42' }],
+];
+
+for (const [method, path, body] of MUTATIONS) {
+  test(`OAuth token with the owner's * cannot ${method} ${path} (403 oauth_forbidden)`, async () => {
+    as(oauthOwner);
+    const beforeTopup = setAutoTopupCalls, beforeLimits = setUsageLimitsCalls;
+    const r = method === 'DELETE' ? await del(path) : method === 'PUT' ? await put(path, body) : await post(path, body);
+    expect(r.status).toBe(403);
+    expect(((await r.json()) as any).code).toBe('oauth_forbidden');
+    expect(setAutoTopupCalls).toBe(beforeTopup);
+    expect(setUsageLimitsCalls).toBe(beforeLimits);
+  });
+}
+
+test('every mutating route on the router is in the list above', () => {
+  const { billingRoute } = require('./billing');
+  const mutating = new Set<string>((billingRoute.routes as any[])
+    .filter((r) => r.method !== 'GET' && r.method !== 'ALL')
+    .map((r) => `${r.method} ${r.path.replace(/:id/g, 'pm_1').replace(/:userId/g, 'u_member')}`));
+  const listed = new Set(MUTATIONS.map(([m, p]) => `${m} ${p}`));
+  expect(mutating.size).toBe(MUTATIONS.length);
+  expect([...mutating].filter((k) => !listed.has(k))).toEqual([]);
+});
+
+test('an OAuth token can still READ billing', async () => {
+  as(oauthOwner);
+  expect((await get('/account')).status).toBe(200);
+  expect((await get('/limits')).status).toBe(200);
+  expect((await get('/ledger')).status).toBe(200);
+  expect((await get('/usage')).status).toBe(200);
+});
+
+test('the same owner with a session or API key is not refused', async () => {
+  as(orgOwner);
+  const before = setUsageLimitsCalls;
+  const r = await put('/limits', { usage_limit_usd: 250 });
+  expect(r.status).toBe(200);
+  expect(setUsageLimitsCalls).toBe(before + 1);
+});

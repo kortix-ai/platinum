@@ -113,6 +113,11 @@ def host_phases(ctx, sid, since, op):
         ph[pre + "mode"] = d.get("mode")
         for k, v in (d.get("phase_ms") or {}).items():
             ph[pre + k] = v
+        tiers = [t for t in ((d.get("tiers") or {}).get(part) or {} for part in ("memory", "rootfs"))]
+        decoded = sum((t.get("decode") or {}).get("samples", 0) for t in tiers)
+        if decoded:
+            ph["fetch_decoded_chunks"] = decoded
+            ph["fetch_decode_ms"] = round(sum((t.get("decode") or {}).get("worker_ms", 0) for t in tiers) / decoded, 1)
     return ph
 
 
@@ -290,15 +295,19 @@ def evict_local_stopsnap(ctx, sid, since, timeout=300):
 
     The upload completion line alone cannot authorize removal of the local copy.
     """
+    run = host
+    if ctx.t.meta.get("hosts_ssh"):   # the load lane: the box can be on either host
+        import loadkit
+        run = loadkit.host_run_all
     end = time.time() + timeout
     while time.time() < end:
-        out = host(ctx, f"sudo -n journalctl -u platinum-host-agent --since '{since}' --no-pager -o cat | "
-                        f"grep -E 'sandbox {sid} (snap → S3 elapsed=|snap→S3 failed|snap→S3 partial)' | tail -1")
+        out = run(ctx, f"sudo -n journalctl -u platinum-host-agent --since '{since}' --no-pager -o cat | "
+                       f"grep -E 'sandbox {sid} (snap → S3 elapsed=|snap→S3 failed|snap→S3 partial)' | tail -1")
         if ("snap → S3 elapsed=" in out and " mem=0B" not in out):
             import loadmix
             if loadmix.refs_acked(ctx, [sid]) != "ok":   # uploaded, but the CP never got the refs
                 return False
-            host(ctx, f"sudo -n rm -rf {VMS}/{sid}/stop-snap /var/platinum/data/snap-upload/{sid}")
+            run(ctx, f"sudo -n rm -rf {VMS}/{sid}/stop-snap /var/platinum/data/snap-upload/{sid}")
             time.sleep(1.0)
             return True
         if "snap→S3 failed" in out:
@@ -491,6 +500,46 @@ def resume_remote(ctx):
     if not has_host(ctx):
         raise Skip("needs host access to evict the local stop snapshot")
     resume_cycles(ctx, "resume_remote", samples(ctx), evict=True, mb=512, shape=fit(ctx, (2, 4096, 20)))
+
+
+# A chunk fetched on its own decodes and verifies in about 3 ms on a lane host (1.3 ms zstd plus
+# two sha256 passes). Above this the fetches are queueing, and a queue here holds a fetch slot.
+DECODE_QUEUE_MS = 10
+CHUNK_CACHE = "/var/platinum/data/cas-chunks"
+
+
+@check("startkind.resume.remote_decode", "startkind", cost="destructive")
+def resume_remote_decode(ctx):
+    """A resume assembled through CAS decompresses its fetched chunks in parallel. With one
+    decoder for the host every chunk queued for it holding a fetch slot: prod averaged 45 ms a
+    chunk on 2026-11-07, and restores ran at half the rate S3 could serve (#3048)."""
+    if not has_host(ctx):
+        raise Skip("needs host access to evict the local stop snapshot")
+    first = {}
+
+    def fill(sid, i):
+        # Compressible, like a real guest: random bytes store raw and cost the decoder nothing.
+        ctx.exec(sid, "tar cf - /usr 2>/dev/null | head -c 1024M > /dev/shm/giga-text; true", timeout_ms=180000)
+
+    def mark(sid, i, since):
+        first.setdefault("since", since)
+
+    def cold(sid, i):
+        # The stop published these chunks through the local cache, so without this the start
+        # clones them and fetches nothing. Only chunks newer than this check's first stop go.
+        import loadkit
+        run = loadkit.host_run_all if ctx.t.meta.get("hosts_ssh") else host
+        run(ctx, f"sudo -n find {CHUNK_CACHE} -type f -newermt '{first['since']}' -delete")
+
+    resume_cycles(ctx, "resume_decode", 2, evict=True, mb=128, shape=fit(ctx, (2, 4096, 20)),
+                  before_stop=fill, after_stop=mark, before_start=cold)
+    p50 = ctx.metrics.get("resume_decode_host_p50") or {}
+    chunks, decode = p50.get("fetch_decoded_chunks"), p50.get("fetch_decode_ms")
+    if not chunks or chunks < 200:
+        raise Skip(f"{chunks} chunks decoded: the restore did not fetch, {str(p50)[:200]}")
+    if decode > DECODE_QUEUE_MS:
+        raise Fail(f"{decode} ms per decoded chunk over {chunks} chunks (over {DECODE_QUEUE_MS} ms): "
+                   "fetches are queueing for a decoder")
 
 
 @check("startkind.resume.disk_only", "startkind", kind="perf", cost="heavy")

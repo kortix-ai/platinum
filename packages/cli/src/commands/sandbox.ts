@@ -1,8 +1,8 @@
 import { defineCommand } from 'citty';
 import { readFileSync, writeFileSync, statSync } from 'node:fs';
-import { basename, join } from 'node:path';
+import { basename, join, posix } from 'node:path';
 import { Sandbox } from '@platinum-dev/sdk';
-import { GLOBAL_ARGS, handler, spinner, note, portSegment, resourceIdSegment, sdk, viaSdk } from '../util';
+import { GLOBAL_ARGS, handler, spinner, note, noFlag, portSegment, resourceIdSegment, sdk, viaSdk } from '../util';
 import { render, paint, type Column } from '../output';
 import { openUrl } from '../browser';
 import { CliError, type Ctx } from '../context';
@@ -35,6 +35,20 @@ async function readyTemplates(ctx: Ctx): Promise<any[]> {
   return rows.filter((t: any) => t.state === 'ready');
 }
 
+// The template a create names when -t is absent: pt-base or another ready one,
+// else none (undefined), and the API builds its default image on that create.
+async function defaultTemplate(ctx: Ctx, given: string | undefined): Promise<string | undefined> {
+  if (given) return given;
+  const ready = await readyTemplates(ctx);
+  if (!ready.length) {
+    note(ctx, paint.dim('no ready template yet: this first create builds the default one (a few minutes)'));
+    return undefined;
+  }
+  const template = String((ready.find((t) => t.name === 'pt-base') ?? ready[0]).name);
+  note(ctx, paint.dim(`using template ${paint.cyan(template)}  (no -t given; ${ready.length} ready)`));
+  return template;
+}
+
 const COLS: Column[] = [
   { key: 'id' },
   { key: 'name', get: (r) => r.name || paint.dim('-') },
@@ -55,9 +69,10 @@ const secretRefs = (v: unknown): string[] =>
     .map((s) => s.trim())
     .filter(Boolean);
 
-// Any *fail*/*error* state (failed, failed-start, error, boot-error…) or a
-// delete is terminal — bail immediately instead of polling until the timeout.
-const isDoomed = (s: string) => s === 'deleted' || /fail|error/i.test(String(s || ''));
+// Any *fail*/*error* state (failed, failed-start, error, boot-error…), a lost
+// host, or a delete is terminal — bail immediately instead of polling until the
+// timeout. Same set as the SDKs.
+const isDoomed = (s: string) => s === 'deleted' || s === 'lost' || /fail|error/i.test(String(s || ''));
 
 // Poll a sandbox until it reaches `state` (or a terminal-failure state), or the
 // deadline elapses. The killer feature for a sandbox CLI.
@@ -69,8 +84,19 @@ const isDoomed = (s: string) => s === 'deleted' || /fail|error/i.test(String(s |
 export const WAIT_POLL_START_MS = 150;
 export const WAIT_POLL_MAX_MS = 1500;
 export const nextWaitPoll = (ms: number) => Math.min(WAIT_POLL_MAX_MS, Math.round(ms * 1.6));
-export async function waitFor(ctx: Ctx, id: string, state: string, timeoutMs: number,
-  sleep: (ms: number) => Promise<unknown> = (ms) => new Promise((r) => setTimeout(r, ms))): Promise<any> {
+//
+// As in the SDK's waitState: `paused` is the `stopped` the API reports, and with
+// `failFastSettled` (`pt sandbox wait`) a wait for running on a box settled
+// stopped or archived fails at once — it will not start by itself.
+export const SANDBOX_STATES = [
+  'pending', 'provisioning', 'starting', 'running', 'stopping', 'stopped', 'resuming', 'restoring', 'migrating',
+  'archiving', 'archived', 'unarchiving', 'failed-provision', 'failed-start', 'lost', 'deleted',
+] as const;
+export const waitTarget = (s: string) => (s === 'paused' ? 'stopped' : s);
+export async function waitFor(ctx: Ctx, id: string, wanted: string, timeoutMs: number,
+  sleep: (ms: number) => Promise<unknown> = (ms) => new Promise((r) => setTimeout(r, ms)),
+  opts: { failFastSettled?: boolean } = {}): Promise<any> {
+  const state = waitTarget(wanted);
   const deadline = Date.now() + timeoutMs;
   const sp = spinner(`waiting for ${id} → ${state}`);
   let step = WAIT_POLL_START_MS;
@@ -79,6 +105,9 @@ export async function waitFor(ctx: Ctx, id: string, state: string, timeoutMs: nu
       const sb = await ctx.client.get(`/v1/sandboxes/${id}`);
       if (sb.state === state) return sb;
       if (isDoomed(sb.state)) throw new CliError(`sandbox ${id} → ${sb.state}${sb.errorMessage ? `: ${sb.errorMessage}` : ''} (waiting for ${state})`, 'check `pt sandbox get` — the host may be unhealthy');
+      if (opts.failFastSettled && state === 'running' && (sb.state === 'stopped' || sb.state === 'archived')) {
+        throw new CliError(`sandbox ${id} is ${sb.state}, not starting`, `start it first: \`pt sandbox start ${id}\``);
+      }
       if (Date.now() > deadline) throw new CliError(`timed out waiting for ${id} → ${state} (last: ${sb.state})`, 'raise --timeout, or check `pt sandbox get`');
       sp.update(`waiting for ${id} → ${state}  (now ${sb.state})`);
       await sleep(step);
@@ -116,18 +145,20 @@ const list = defineCommand({
     if (args.roots) q.parent_id = 'none';
     else if (args.parent) q.parent_id = args.parent;
     const r = await ctx.client.get('/v1/sandboxes', q);
-    render(r.rows ?? r, ctx.output, COLS);
+    renderSandboxes(ctx, r.rows ?? r);
   }),
 });
 
 // The tree view. Separate from `list --parent` because this goes through the
 // server's /children route, which 404s on a sandbox you don't own instead of
 // returning an empty list — so a wrong id reads as "not yours", not "no kids".
+// A child is a sandbox created with parent_id. A fork is not a child: it names
+// its source in forked_from_id instead.
 const children = defineCommand({
-  meta: { name: 'children', description: 'List the child sandboxes of a sandbox.' },
+  meta: { name: 'children', description: 'List the child sandboxes (created with parent_id) of a sandbox. Forks are not children; they carry forked_from_id.' },
   args: { ...GLOBAL_ARGS, id: { type: 'positional', required: true, description: 'Parent sandbox id' } },
   run: handler(async (ctx, args) => {
-    render(await ctx.client.get(`/v1/sandboxes/${args.id}/children`), ctx.output, COLS);
+    renderSandboxes(ctx, await ctx.client.get(`/v1/sandboxes/${args.id}/children`));
   }),
 });
 
@@ -144,6 +175,7 @@ export function publicSandbox(s: any): Record<string, unknown> {
     template: pick('templateName', 'template_name'),
     template_id: pick('templateId', 'template_id'),
     region: pick('region'),
+    runtime: pick('runtime'),
     cpu: pick('cpu'),
     ram_mb: pick('ramMb', 'ram_mb'),
     disk_gb: pick('diskGb', 'disk_gb'),
@@ -175,6 +207,13 @@ export function publicSandbox(s: any): Record<string, unknown> {
   const memorySaved = pick('memory_saved', 'memorySaved');
   if (typeof memorySaved === 'boolean') out.memory_saved = memorySaved;
   return out;
+}
+
+/** Sandbox rows as a table, or, for -o json/yaml, the same user-facing view
+ *  (and snake_case field names) that `get` prints. */
+function renderSandboxes(ctx: Ctx, rows: unknown): void {
+  if ((ctx.output !== 'json' && ctx.output !== 'yaml') || !Array.isArray(rows)) return render(rows, ctx.output, COLS);
+  render(rows.map(publicSandbox), ctx.output);
 }
 
 const get = defineCommand({
@@ -212,15 +251,11 @@ const create = defineCommand({
   run: handler(async (ctx, args) => {
     // Resolve the template. No --template? Pick a real ready one from the org
     // (prefer pt-base if present, else the first) rather than assuming pt-base
-    // exists — it's org-scoped and often doesn't.
-    let template = args.template as string | undefined;
-    if (!template) {
-      const ready = await readyTemplates(ctx);
-      if (!ready.length) throw new CliError('no ready templates in this org', 'build one with `pt template build <name> --image <image>`, or pass -t <template>');
-      template = String((ready.find((t) => t.name === 'pt-base') ?? ready[0]).name);
-      note(ctx, paint.dim(`using template ${paint.cyan(template)}  (no -t given; ${ready.length} ready)`));
-    }
-    const body: Record<string, unknown> = { template };
+    // exists — it's org-scoped and often doesn't. With none at all, name none:
+    // the API builds its default image into a template on that first create.
+    const template = await defaultTemplate(ctx, args.template as string | undefined);
+    const body: Record<string, unknown> = {};
+    if (template) body.template = template;
     if (args.name) body.name = args.name;
     if (args.cpu) body.cpu = Number(args.cpu);
     if (args.ram) body.ram_mb = Number(args.ram);
@@ -252,15 +287,16 @@ const create = defineCommand({
     const residential = residentialFlag(args);
     if (residential !== undefined) body.network = { residential_proxy: residential };
     const sp = spinner('creating sandbox');
-    let sb;
+    let sb: any;
     try {
       sb = await ctx.client.post('/v1/sandboxes', body, createWaitQuery(args));
     } catch (e: any) {
       sp.stop();
-      // If the template was the problem, show what actually exists in this org.
-      if (/template/i.test(String(e?.message ?? e))) {
+      // If the template the caller named was the problem, show what exists in
+      // this org. With no template named the server chose, so its error stands.
+      if (template && /template/i.test(String(e?.message ?? e))) {
         const names = (await readyTemplates(ctx).catch(() => [])).map((t) => t.name);
-        throw new CliError(`template "${template}" not usable: ${e?.message ?? e}`,
+        throw new CliError(`template "${template ?? 'default'}" not usable: ${e?.message ?? e}`,
           names.length ? `available in this org: ${names.join(', ')}` : 'no ready templates — build one with `pt template build`');
       }
       throw e;
@@ -271,6 +307,11 @@ const create = defineCommand({
     }
     note(ctx, paint.green('✓') + ` ${sb.id} ${stateColor(sb.state)}`);
     if (ctx.output === 'table' && ctx.quiet) return void process.stdout.write(sb.id + '\n');
+    // The create answer leaves out size and template (only GET carries them),
+    // so the table printed `-` for cpu, ram_mb and template.
+    if (sb.cpu === undefined && sb.ramMb === undefined && sb.ram_mb === undefined) {
+      sb = await ctx.client.get(`/v1/sandboxes/${sb.id}`).catch(() => sb);
+    }
     render(publicSandbox(sb), ctx.output);
   }),
 });
@@ -413,7 +454,11 @@ const waitCmd = defineCommand({
   meta: { name: 'wait', description: 'Block until a sandbox reaches a state.' },
   args: { ...GLOBAL_ARGS, id: { type: 'positional', required: true }, state: { type: 'string', description: 'Target state (default running)' }, timeout: { type: 'string', description: 'Seconds (default 120)' } },
   run: handler(async (ctx, args) => {
-    const sb = await waitFor(ctx, String(args.id), (args.state as string) || 'running', Number(args.timeout || 120) * 1000);
+    const wanted = (args.state as string) || 'running';
+    if (!(SANDBOX_STATES as readonly string[]).includes(waitTarget(wanted))) {
+      throw new CliError(`unknown state: ${wanted}`, `one of: ${SANDBOX_STATES.join(', ')} (or paused)`);
+    }
+    const sb = await waitFor(ctx, String(args.id), wanted, Number(args.timeout || 120) * 1000, undefined, { failFastSettled: true });
     note(ctx, paint.green('✓') + ` ${sb.id} is ${sb.state}`);
   }),
 });
@@ -500,17 +545,29 @@ const cp = defineCommand({
     if (s && d) throw new CliError('both paths are remote', 'one side must be local');
     if (!s && !d) throw new CliError('neither path is remote', 'use id:/path for the sandbox side');
     if (d) { // upload local → sandbox
-      const [, rawId, path] = d;
+      const [, rawId, target] = d;
       const id = resourceIdSegment(rawId, 'sandbox id');
       const bytes = new Uint8Array(readFileSync(src));
-      await ctx.client.put(`/v1/sandboxes/${id}/files`, bytes, { path });
+      // Like cp(1): a target that names a directory (a trailing slash, or an
+      // existing directory the API refuses to overwrite) receives the file
+      // under its own name.
+      const into = (dir: string) => posix.join(dir, basename(src));
+      let path = target.endsWith('/') ? into(target) : target;
+      try {
+        await ctx.client.put(`/v1/sandboxes/${id}/files`, bytes, { path });
+      } catch (e) {
+        if (!(e instanceof ApiError && e.code === 'not_a_file') || path !== target) throw e;
+        path = into(target);
+        await ctx.client.put(`/v1/sandboxes/${id}/files`, bytes, { path });
+      }
       note(ctx, paint.green('✓') + ` ${src} → ${id}:${path} (${bytes.byteLength} B)`);
     } else { // download sandbox → local
       const [, rawId, path] = s!;
       const id = resourceIdSegment(rawId, 'sandbox id');
       const buf = await ctx.client.getBuffer(`/v1/sandboxes/${id}/files`, { path });
       let out = dst;
-      try { if (statSync(dst).isDirectory()) out = join(dst, basename(path)); } catch {}
+      if (/[\\/]$/.test(dst)) out = join(dst, posix.basename(path));
+      else try { if (statSync(dst).isDirectory()) out = join(dst, posix.basename(path)); } catch {}
       writeFileSync(out, buf);
       note(ctx, paint.green('✓') + ` ${id}:${path} → ${out} (${buf.byteLength} B)`);
     }
@@ -576,7 +633,7 @@ const fsRm = defineCommand({
   }),
 });
 const fsMkdir = defineCommand({
-  meta: { name: 'mkdir', description: 'Create a directory (-p) in a sandbox.' },
+  meta: { name: 'mkdir', description: 'Create a directory in a sandbox, with any missing parents.' },
   args: { ...GLOBAL_ARGS, id: { type: 'positional', required: true }, path: { type: 'positional', required: true } },
   run: handler(async (ctx, args) => {
     await ctx.client.post(`/v1/sandboxes/${args.id}/files/mkdir`, {}, { path: args.path });
@@ -685,11 +742,11 @@ const fsCmd = defineCommand({
 
 // ── snapshot / fork / clone ────────────────────────────────────────────────
 const snapshot = defineCommand({
-  meta: { name: 'snapshot', description: 'Snapshot a running sandbox (disk + memory).' },
-  args: { ...GLOBAL_ARGS, id: { type: 'positional', required: true }, name: { type: 'string', description: 'Snapshot name' } },
+  meta: { name: 'snapshot', description: 'Snapshot a running sandbox\'s disk (memory and processes are not captured).' },
+  args: { ...GLOBAL_ARGS, id: { type: 'positional', required: true } },
   run: handler(async (ctx, args) => {
     const sp = spinner('snapshotting');
-    const r = await ctx.client.post(`/v1/sandboxes/${args.id}/snapshot`, args.name ? { name: args.name } : {}).finally(() => sp.stop());
+    const r = await ctx.client.post(`/v1/sandboxes/${args.id}/snapshot`, {}).finally(() => sp.stop());
     note(ctx, paint.green('✓') + ` snapshot ${r.snapshot_id || r.id || ''}`);
     render(r, ctx.output);
   }),
@@ -767,10 +824,18 @@ const fork = defineCommand({
   args: { ...GLOBAL_ARGS, id: { type: 'positional', required: true }, name: { type: 'string', description: 'Name for the fork' } },
   run: handler(async (ctx, args) => {
     const sp = spinner('forking');
-    const body: Record<string, unknown> = {};
-    if (args.name) body.name = args.name;
-    const r = await ctx.client.post(`/v1/sandboxes/${args.id}/fork`, body).finally(() => sp.stop());
+    const r = await ctx.client.post(`/v1/sandboxes/${args.id}/fork`, {}).finally(() => sp.stop());
     note(ctx, paint.green('✓') + ` forked → ${r.id || ''} ${r.state ? stateColor(r.state) : ''}`);
+    // The fork endpoint takes no body, so the name is set on the new sandbox
+    // afterwards. A failure here leaves the fork in place, unnamed.
+    if (args.name && r.id) {
+      try {
+        const named = await ctx.client.patch(`/v1/sandboxes/${resourceIdSegment(String(r.id), 'sandbox id')}`, { name: String(args.name) });
+        r.name = named?.name ?? String(args.name);
+      } catch (e: any) {
+        throw new CliError(`forked ${r.id} but could not name it: ${e?.message ?? e}`, `pt sandbox rename ${r.id} <name>`);
+      }
+    }
     render(r, ctx.output);
   }),
 });
@@ -807,13 +872,49 @@ const metrics = defineCommand({
   run: handler(async (ctx, args) => render(await ctx.client.get(`/v1/sandboxes/${args.id}/metrics`), ctx.output)),
 });
 
+const events = defineCommand({
+  meta: { name: 'events', description: 'Show what happened to a sandbox (failed starts, retries, disk pressure), newest first.' },
+  args: {
+    ...GLOBAL_ARGS,
+    id: { type: 'positional', required: true },
+    limit: { type: 'string', description: 'Events per page (default 50, max 200)' },
+    before: { type: 'string', description: 'Only events older than this event id (the previous next_cursor)' },
+  },
+  run: handler(async (ctx, args) => {
+    const q: Record<string, unknown> = {};
+    if (args.limit) q.limit = args.limit;
+    if (args.before) q.before = args.before;
+    render(await ctx.client.get(`/v1/sandboxes/${args.id}/events`, q), ctx.output);
+  }),
+});
+
+// The state each lifecycle verb settles in. The API waits for it server-side
+// (`wait_for_state`, as create does for running); archive has no wait.
+const LIFECYCLE_TARGET: Record<string, string> = { stop: 'stopped', pause: 'stopped', start: 'running', resume: 'running' };
+
 function lifecycle(name: string, verb: string, doneVerb = verb) {
+  const target = LIFECYCLE_TARGET[verb];
   return defineCommand({
     meta: { name, description: `${name[0].toUpperCase() + name.slice(1)} a sandbox.` },
-    args: { ...GLOBAL_ARGS, id: { type: 'positional', required: true } },
+    args: {
+      ...GLOBAL_ARGS,
+      id: { type: 'positional', required: true },
+      ...(target ? {
+        'no-wait': { type: 'boolean', description: `Return as soon as the ${verb} is accepted, without waiting for ${target}` },
+        timeout: { type: 'string', description: `Seconds to wait for ${target} (default 120)` },
+      } : {}),
+    },
     run: handler(async (ctx, args) => {
-      await ctx.client.post(`/v1/sandboxes/${args.id}/${verb}`, {});
-      note(ctx, paint.green('✓') + ` ${doneVerb} ${args.id}`);
+      const query = target && !noWait(args)
+        ? { wait_for_state: target, wait_timeout_ms: Math.min(Number(args.timeout || 120) * 1000, 180_000) }
+        : undefined;
+      const r: any = await ctx.client.post(`/v1/sandboxes/${args.id}/${verb}`, {}, query);
+      // Say what the sandbox actually is. `✓ stopped` used to print while it was
+      // still `stopping` (docs verification on prod, 2026-11-16).
+      const state = r?.state ?? r?.sandbox?.state;
+      if (target && state === target) note(ctx, paint.green('✓') + ` ${doneVerb} ${args.id}`);
+      else if (state) note(ctx, paint.green('✓') + ` ${verb} accepted: ${args.id} is ${stateColor(String(state))}`);
+      else note(ctx, paint.green('✓') + ` ${verb} accepted: ${args.id}`);
     }),
   });
 }
@@ -918,7 +1019,7 @@ const network = defineCommand({
     if (allowOut) body.allow_out = allowOut;
     if (denyOut) body.deny_out = denyOut;
     if (Object.keys(rules).length) body.rules = rules;
-    if (args['no-internet']) body.allow_internet_access = false;
+    if (noFlag(args, 'internet')) body.allow_internet_access = false;
     const residential = residentialFlag(args);
     if (residential !== undefined) body.residential_proxy = residential;
     render(await ctx.client.post(`/v1/sandboxes/${args.id}/network`, body), ctx.output);
@@ -995,9 +1096,11 @@ const ssh = defineCommand({
     if (sb.state !== 'running') {
       throw new CliError(
         `sandbox ${id} is ${sb.state}, not running`,
-        sb.state === 'stopped' || sb.state === 'paused'
-          ? `start it first:  pt sandbox ${sb.state === 'paused' ? 'resume' : 'start'} ${id}`
-          : 'wait for it to reach "running", then retry',
+        sb.state === 'stopped' || sb.state === 'archived'
+          ? `start it first:  pt sandbox start ${id}`
+          : isDoomed(sb.state)
+            ? 'check `pt sandbox get` — this sandbox will not come back'
+            : 'wait for it to reach "running", then retry',
       );
     }
     await openTerminal(ctx, id, sb);
@@ -1098,14 +1201,10 @@ export const shellCommand = defineCommand({
     timeout: { type: 'string', description: 'Seconds to wait for the sandbox to boot (default 120)' },
   },
   run: handler(async (ctx, args) => {
-    let template = args.template as string | undefined;
-    if (!template) {
-      const ready = await readyTemplates(ctx);
-      if (!ready.length) throw new CliError('no ready templates in this org', 'pass -t <template>');
-      template = String((ready.find((t) => t.name === 'pt-base') ?? ready[0]).name);
-    }
+    const template = await defaultTemplate(ctx, args.template as string | undefined);
     const volumes = volumeFlagsToMap(repeated(args.volume), '/mnt');
-    const body: Record<string, unknown> = { template, type: 'ephemeral' };
+    const body: Record<string, unknown> = {};
+    if (template) body.template = template;
     if (volumes) body.volumes = volumes;
     if (args.region || ctx.region) body.region = args.region || ctx.region;
     const waitMs = Number(args.timeout || 120) * 1000;
@@ -1137,7 +1236,7 @@ export const sandboxCommand = defineCommand({
     expose, unexpose, revoke, open,
     cp, fs: fsCmd,
     snapshot, snapshots, 'snapshot-rm': snapshotRm, restore, backup, 'restore-from-backup': restoreFromBackup,
-    fork, clone, resize, metrics, egress, 'egress-clear': egressClear, network, secrets: secretsCmd,
+    fork, clone, resize, metrics, events, egress, 'egress-clear': egressClear, network, secrets: secretsCmd,
     stop: lifecycle('stop', 'stop', 'stopped'), start: lifecycle('start', 'start', 'started'),
     pause: lifecycle('pause', 'pause', 'paused'), resume: lifecycle('resume', 'resume', 'resumed'),
     archive: lifecycle('archive', 'archive', 'archived'),

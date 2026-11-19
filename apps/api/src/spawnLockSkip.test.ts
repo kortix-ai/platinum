@@ -1,18 +1,18 @@
-// Spawn-lock skip predicate (create-pickup perf lever, 2026-10).
+// No org has an unlimited pool, and the spawn-lock skip follows the flag alone.
 //
-// The sandbox-create tx takes pg_advisory_xact_lock('sbx-spawn:<org>:<region>')
-// (api/sandboxes.ts), which SERIALIZES same-org same-region creates and is the
-// measured source of create-pickup p90 for one high-volume unlimited-pool org.
-// shouldSkipSpawnLock() decides whether a given org skips that lock. It MUST be:
-//   - OFF by default (flag absent) for EVERY org — fail-safe, current behaviour;
-//   - ON only when the flag is set AND the org's pool is unlimited on EVERY
-//     dimension (the same predicate poolViolation() keys its no-op on);
-//   - never ON for a finite-pool org, even with the flag set (the lock still
-//     backstops that org's aggregate pool count).
+// Prod 2026-11-02: three orgs resolved to an aggregate pool of 0 = "unlimited"
+// (tiers enterprise and ultra, and one explicit override). One of them spilled
+// 1.3 TB of CI runners onto the shared fleet, and every 12 GB create of another
+// org was refused for four hours. orgPoolLimits() now resolves every field to a
+// positive number: override, stored tier, registry tier, global default — the
+// first POSITIVE value wins. The write paths refuse a 0.
 //
-// This drives the REAL resolver against seeded config so the numbers the create
-// path reads are locked in. Same stubbed-db harness as orgLimits.caps.test.ts.
-// No Postgres.
+// The create tx's per-org spawn lock used to be skipped only for an unlimited
+// org, because the pool count inside the tx needs the lock. The pool is now
+// admitted atomically before the tx (sandbox_spawn_admit_pool), so the lock is
+// skipped for every org when limits.spawn_skip_lock_unlimited_orgs is on.
+//
+// Drives the REAL resolver against seeded config. No Postgres.
 
 import { test, expect, mock, beforeAll } from 'bun:test';
 
@@ -22,74 +22,83 @@ mock.module('./db/client', () => {
   return { db: { select: () => chain, execute: async () => [] }, sql: (s: any) => s, url: '' };
 });
 
-const { shouldSkipSpawnLock, orgPoolUnlimited, poolIsUnlimited, loadConfig } = await import('./config');
+const { shouldSkipSpawnLock, orgPoolLimits, tierPoolCap, unlimitedPoolWriteError, orgMaxSandboxes, loadConfig } = await import('./config');
+const { limitsForTier } = await import('./tierUpgrade');
 
 const FLAG = 'limits.spawn_skip_lock_unlimited_orgs';
-const ORG = 'org_spawn_lock_test';
+const ORG = 'org_pool_finite_test';
 
 async function seed(rows: Array<{ key: string; value: unknown }>) {
   cfgRows = rows;
   await loadConfig();
 }
 
-// Pool shapes resolved via limits.org_overrides. enterprise → 0/0/0 (unlimited);
-// an explicit per-field 0 is also "unlimited" on that dimension; the free default
-// (no override) is a FINITE 32/65536/320 pool.
-const UNLIMITED_ENTERPRISE = { [ORG]: { tier: 'enterprise' } };
-const UNLIMITED_EXPLICIT   = { [ORG]: { maxTotalCpu: 0, maxTotalRamMb: 0, maxTotalDiskGb: 0 } };
-const FINITE_PRO           = { [ORG]: { tier: 'pro' } };
-const FINITE_PARTIAL       = { [ORG]: { maxTotalCpu: 0, maxTotalRamMb: 0, maxTotalDiskGb: 320 } }; // disk still capped
+const finite = (p: { maxTotalCpu: number; maxTotalRamMb: number; maxTotalDiskGb: number }) =>
+  p.maxTotalCpu > 0 && p.maxTotalRamMb > 0 && p.maxTotalDiskGb > 0
+  && Number.isFinite(p.maxTotalCpu) && Number.isFinite(p.maxTotalRamMb) && Number.isFinite(p.maxTotalDiskGb);
 
 beforeAll(async () => { await seed([]); });
 
-test('poolIsUnlimited: true only when ALL three dimensions are <= 0', () => {
-  expect(poolIsUnlimited({ maxTotalCpu: 0, maxTotalRamMb: 0, maxTotalDiskGb: 0 })).toBe(true);
-  expect(poolIsUnlimited({ maxTotalCpu: 32, maxTotalRamMb: 65536, maxTotalDiskGb: 320 })).toBe(false);
-  // A single finite dimension keeps the pool finite — the lock must stay.
-  expect(poolIsUnlimited({ maxTotalCpu: 0, maxTotalRamMb: 0, maxTotalDiskGb: 320 })).toBe(false);
-  expect(poolIsUnlimited({ maxTotalCpu: 0, maxTotalRamMb: 65536, maxTotalDiskGb: 0 })).toBe(false);
+test('enterprise and ultra resolve to their FINITE registry pools, not unlimited', async () => {
+  await seed([{ key: 'limits.org_overrides', value: { [ORG]: { tier: 'enterprise' } } }]);
+  expect(orgPoolLimits(ORG)).toEqual({ maxTotalCpu: 512, maxTotalRamMb: 1048576, maxTotalDiskGb: 16000 });
+  await seed([{ key: 'limits.org_overrides', value: { [ORG]: { tier: 'ultra' } } }]);
+  expect(orgPoolLimits(ORG)).toEqual({ maxTotalCpu: 1024, maxTotalRamMb: 2097152, maxTotalDiskGb: 32000 });
 });
 
-test('FLAG OFF (default): the lock is ALWAYS taken, even for an unlimited-pool org', async () => {
-  await seed([{ key: 'limits.org_overrides', value: UNLIMITED_ENTERPRISE }]);
-  expect(orgPoolUnlimited(ORG)).toBe(true);          // org IS unlimited
-  expect(shouldSkipSpawnLock(ORG)).toBe(false);      // …but flag is off → still locks
+test('a STORED 0 never means unlimited: tier 0 falls to the registry tier, override 0 to the tier', async () => {
+  // The prod shape before migration 0168: enterprise stored with 0/0/0.
+  await seed([
+    { key: 'limits.tiers', value: { enterprise: { inflight: 50, maxTotalCpu: 0, maxTotalRamMb: 0, maxTotalDiskGb: 0 } } },
+    { key: 'limits.org_overrides', value: { [ORG]: { tier: 'enterprise' } } },
+  ]);
+  expect(orgPoolLimits(ORG)).toEqual({ maxTotalCpu: 512, maxTotalRamMb: 1048576, maxTotalDiskGb: 16000 });
 
-  await seed([{ key: 'limits.org_overrides', value: FINITE_PRO }]);
-  expect(shouldSkipSpawnLock(ORG)).toBe(false);
+  // An explicit per-org 0 (VULCAN's shape) inherits its tier, field by field.
+  await seed([{ key: 'limits.org_overrides', value: { [ORG]: { tier: 'pro', maxTotalCpu: 0, maxTotalRamMb: 0, maxTotalDiskGb: 500 } } }]);
+  expect(orgPoolLimits(ORG)).toEqual({ maxTotalCpu: 128, maxTotalRamMb: 262144, maxTotalDiskGb: 500 });
 
-  // Absent org (free default, finite pool), flag absent → locks.
-  await seed([]);
-  expect(orgPoolUnlimited(ORG)).toBe(false);
-  expect(shouldSkipSpawnLock(ORG)).toBe(false);
+  // A custom tier that names no pool, and one with a 0: the global default.
+  await seed([
+    { key: 'limits.tiers', value: { 'ci-runners': { inflight: 200 }, zeroed: { maxTotalCpu: 0 } } },
+    { key: 'limits.org_overrides', value: { [ORG]: { tier: 'ci-runners' }, other: { tier: 'zeroed' } } },
+  ]);
+  expect(finite(orgPoolLimits(ORG))).toBe(true);
+  expect(finite(orgPoolLimits('other'))).toBe(true);
 });
 
-test('FLAG ON + UNLIMITED pool → skip (enterprise tier OR explicit 0/0/0)', async () => {
-  await seed([{ key: FLAG, value: true }, { key: 'limits.org_overrides', value: UNLIMITED_ENTERPRISE }]);
-  expect(orgPoolUnlimited(ORG)).toBe(true);
+test('a custom tier with positive numbers is used as written', async () => {
+  await seed([
+    { key: 'limits.tiers', value: { 'ci-runners': { maxTotalCpu: 384, maxTotalRamMb: 1048576, maxTotalDiskGb: 8000 } } },
+    { key: 'limits.org_overrides', value: { [ORG]: { tier: 'ci-runners' } } },
+  ]);
+  expect(orgPoolLimits(ORG)).toEqual({ maxTotalCpu: 384, maxTotalRamMb: 1048576, maxTotalDiskGb: 8000 });
+  expect(tierPoolCap('ci-runners', 'maxTotalRamMb')).toBe(1048576);
+});
+
+test('every resolver that reports a pool reports a finite one', async () => {
+  await seed([{ key: 'limits.org_overrides', value: { [ORG]: { tier: 'enterprise', maxTotalCpu: 0 } } }]);
+  expect(finite(orgPoolLimits(ORG))).toBe(true);
+  expect(orgMaxSandboxes(ORG)).toBeGreaterThan(0);
+  for (const t of ['free', 't1', 't4', 'pro', 'enterprise', 'ultra', 'no-such-tier']) {
+    const l = limitsForTier(t);
+    expect(l.poolCpu > 0 && l.poolRamMb > 0 && l.poolDiskGb > 0).toBe(true);
+  }
+});
+
+test('writes refuse an unlimited pool: 0, negative, or non-numeric', () => {
+  expect(unlimitedPoolWriteError('set', { maxTotalCpu: 0 })).toMatch(/positive integer/);
+  expect(unlimitedPoolWriteError('set', { maxTotalRamMb: -1 })).toMatch(/positive integer/);
+  expect(unlimitedPoolWriteError('set', { maxTotalDiskGb: 'unlimited' })).toMatch(/positive integer/);
+  expect(unlimitedPoolWriteError('tiers["x"]', { maxTotalCpu: 64, maxTotalRamMb: 131072 })).toBeNull();
+  // A field that is not set is not a write of "unlimited": it inherits.
+  expect(unlimitedPoolWriteError('set', { tier: 'pro' })).toBeNull();
+});
+
+test('the spawn-lock skip follows the flag alone, for every org', async () => {
+  await seed([{ key: 'limits.org_overrides', value: { [ORG]: { tier: 'pro' } } }]);
+  expect(shouldSkipSpawnLock(ORG)).toBe(false);
+  await seed([{ key: FLAG, value: true }, { key: 'limits.org_overrides', value: { [ORG]: { tier: 'pro' } } }]);
   expect(shouldSkipSpawnLock(ORG)).toBe(true);
-
-  await seed([{ key: FLAG, value: true }, { key: 'limits.org_overrides', value: UNLIMITED_EXPLICIT }]);
-  expect(shouldSkipSpawnLock(ORG)).toBe(true);
-});
-
-test('FLAG ON + FINITE pool → STILL locks (pro tier, free default, or a partially-capped pool)', async () => {
-  await seed([{ key: FLAG, value: true }, { key: 'limits.org_overrides', value: FINITE_PRO }]);
-  expect(orgPoolUnlimited(ORG)).toBe(false);
-  expect(shouldSkipSpawnLock(ORG)).toBe(false);
-
-  // Free default (no override) — a FINITE 32/65536/320 pool.
-  await seed([{ key: FLAG, value: true }]);
-  expect(orgPoolUnlimited(ORG)).toBe(false);
-  expect(shouldSkipSpawnLock(ORG)).toBe(false);
-
-  // Unlimited on cpu+ram but NOT disk → finite → lock stays.
-  await seed([{ key: FLAG, value: true }, { key: 'limits.org_overrides', value: FINITE_PARTIAL }]);
-  expect(orgPoolUnlimited(ORG)).toBe(false);
-  expect(shouldSkipSpawnLock(ORG)).toBe(false);
-});
-
-test('FLAG ON but org UNLISTED (free default) never skips — the fix is scoped to unlimited orgs only', async () => {
-  await seed([{ key: FLAG, value: true }, { key: 'limits.org_overrides', value: { some_other_org: { tier: 'enterprise' } } }]);
-  expect(shouldSkipSpawnLock(ORG)).toBe(false);
+  expect(shouldSkipSpawnLock('org_unlisted')).toBe(true);
 });

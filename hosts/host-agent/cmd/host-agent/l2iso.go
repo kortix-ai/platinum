@@ -296,23 +296,25 @@ func ignoreGuestRouterAdverts() {
 // 60s. Called BEFORE the TAP joins the bridge so no unprotected frame ever
 // reaches the segment.
 func addTapBindings(tap string, binds ...l2iso.Binding) {
-	type add struct{ set, val string }
-	var adds []add
+	var adds []tapBindingAdd
 	for _, b := range binds {
 		if b.IP != "" {
-			adds = append(adds, add{l2iso.SetTapIP, b.IP})
+			adds = append(adds, tapBindingAdd{l2iso.SetTapIP, b.IP})
 		}
 		if b.MAC != "" {
-			adds = append(adds, add{l2iso.SetTapMAC, b.MAC})
+			adds = append(adds, tapBindingAdd{l2iso.SetTapMAC, b.MAC})
 		}
 		// The IPv6 address is derived, never allocated, so it is bound for every
 		// TAP whether or not this guest was given IPv6: an unused binding permits
 		// nothing the guest could not already do with its IPv4 one.
 		if v6, ok := l2iso.GuestIP6(b.IP); ok {
-			adds = append(adds, add{l2iso.SetTapIP6, v6})
+			adds = append(adds, tapBindingAdd{l2iso.SetTapIP6, v6})
 		}
 	}
 	if len(adds) == 0 {
+		return
+	}
+	if err := tryNativeTapBindings(tap, adds); err == nil {
 		return
 	}
 	// ONE nft transaction, as teardown does (applyNftDeletes). Every create and
@@ -472,15 +474,27 @@ func applyNftDeletes(dels []nftDelete) {
 // desiredBindings snapshots the running VMs. This is the truth the sets are
 // reconciled against.
 func desiredBindings() []l2iso.Binding {
+	// VMs held for recovery adoption are alive on the bridge too (see
+	// pendingBindings). Read BEFORE vms[] and never nested with it: adoption
+	// tracks the VM before it drops it from the pending set, so a VM adopted
+	// between the two reads is in vms[] by the second, and one cannot fall
+	// through both (an unaccounted port disarms the whole host).
+	held := pendingBindings()
 	vmsMu.Lock()
-	defer vmsMu.Unlock()
-	out := make([]l2iso.Binding, 0, len(vms))
+	out := make([]l2iso.Binding, 0, len(vms)+len(held))
 	for _, v := range vms {
 		if v == nil || v.tapName == "" {
 			continue
 		}
 		out = append(out, l2iso.Binding{Tap: v.tapName, IP: v.ip, MAC: v.mac})
 	}
+	for _, p := range held {
+		if _, tracked := vms[p.id]; tracked {
+			continue // adopted meanwhile: its entry above is the truth
+		}
+		out = append(out, l2iso.Binding{Tap: p.tap, IP: p.ip, MAC: p.mac})
+	}
+	vmsMu.Unlock()
 	return out
 }
 
@@ -625,7 +639,10 @@ func ensureAntispoof() {
 
 	mode := l2Mode()
 	doc := listTable("bridge", l2iso.BridgeTable)
-	if antispoofInstalled && doc.RuleCount(l2iso.AntispoofChain) == len(l2iso.AntispoofRules(mode)) {
+	// Verified by content, not by rule count: a count passed a chain an older
+	// agent armed without the EtherType allowlist (l2iso.AntispoofRules), so
+	// an upgraded host would have kept letting VLAN-tagged frames past.
+	if antispoofInstalled && l2iso.VerifyAntispoof(doc, mode) == nil {
 		return // steady state: no transaction
 	}
 	if out, err := runNftScript(l2iso.AntispoofScript(mode)); err != nil {
@@ -633,8 +650,8 @@ func ensureAntispoof() {
 		antispoofInstalled = false
 		return
 	}
-	if n := listTable("bridge", l2iso.BridgeTable).RuleCount(l2iso.AntispoofChain); n != len(l2iso.AntispoofRules(mode)) {
-		log.Printf("[host-agent] WARN l2iso: anti-spoof read-back shows %d rules, expected %d", n, len(l2iso.AntispoofRules(mode)))
+	if err := l2iso.VerifyAntispoof(listTable("bridge", l2iso.BridgeTable), mode); err != nil {
+		log.Printf("[host-agent] WARN l2iso: anti-spoof read-back: %v", err)
 		antispoofInstalled = false
 		return
 	}
@@ -786,8 +803,9 @@ func peerGroupsEqual(a, b []peerGroupWire) bool {
 // the box, cell or not. That blast radius is the reason for a ceiling here
 // rather than trust in the sender.
 //
-// 8192 is ~4.5x the CP's worst case (32 groups x 112 = 3,584), so a legitimate
-// widening of the CP's policy does not trip it, while the pathological case
+// 8192 is 2x the CP's own element budget (peerGroups.ts
+// PEER_GROUP_ELEMENT_BUDGET = 4096, costed with the same 2·n·(n−1)), so a
+// stale or mis-resolved beat does not trip it, while the pathological case
 // stays bounded.
 //
 // Truncation drops WHOLE GROUPS, never part of one: half a group is an

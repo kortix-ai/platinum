@@ -18,12 +18,12 @@ import { sql } from 'drizzle-orm';
 import { billingAudit } from './billingOrders';
 
 export type InvoiceStatus = 'draft' | 'open' | 'paid' | 'void' | 'uncollectible';
-export type InvoiceSource = 'purchase' | 'topup' | 'other';
+type InvoiceSource = 'purchase' | 'topup' | 'other';
 
 const STATUSES = new Set<InvoiceStatus>(['draft', 'open', 'paid', 'void', 'uncollectible']);
 const SOURCES = new Set<InvoiceSource>(['purchase', 'topup', 'other']);
 
-export interface InvoiceRow {
+interface InvoiceRow {
   id: string;
   org_id: string;
   number: string | null;
@@ -259,6 +259,11 @@ export async function upsertInvoice(
       status            = CASE
                             WHEN billing_invoices.status IN ('paid', 'void') THEN billing_invoices.status
                             WHEN billing_invoices.status = 'uncollectible' AND EXCLUDED.status <> 'paid'
+                              THEN billing_invoices.status
+                            -- A finalized invoice never goes back to draft: a late
+                            -- invoice.created landing after invoice.finalized
+                            -- used to turn an open invoice into a draft.
+                            WHEN billing_invoices.status = 'open' AND EXCLUDED.status = 'draft'
                               THEN billing_invoices.status
                             ELSE EXCLUDED.status
                           END,

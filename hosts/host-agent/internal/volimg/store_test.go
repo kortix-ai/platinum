@@ -3,6 +3,7 @@ package volimg
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"math/rand"
@@ -27,11 +28,16 @@ type fakeS3 struct {
 	objs   map[string][]byte
 	mod    map[string]time.Time
 	copies atomic.Int64
+	// recipeGets counts GETs of recipe objects, bundleGets of recipe bundles.
+	recipeGets atomic.Int64
+	bundleGets atomic.Int64
 	// stallGets holds this many GETs open without a byte, like a bucket
 	// stall, until the client gives up.
 	stallGets atomic.Int64
 	// stallCopies holds every self-copy open until the client gives up.
 	stallCopies atomic.Bool
+	// gets: every GET's key, in order.
+	gets []string
 }
 
 func (f *fakeS3) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -41,6 +47,12 @@ func (f *fakeS3) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	key := parts[1]
+	if r.Method == http.MethodGet && strings.Contains(key, "/recipes/") {
+		f.recipeGets.Add(1)
+	}
+	if r.Method == http.MethodGet && strings.Contains(key, "/rbundles/") {
+		f.bundleGets.Add(1)
+	}
 	if r.Method == http.MethodGet && f.stallGets.Add(-1) >= 0 {
 		<-r.Context().Done()
 		return
@@ -52,6 +64,9 @@ func (f *fakeS3) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	if r.Method == http.MethodGet {
+		f.gets = append(f.gets, key)
+	}
 	switch r.Method {
 	case http.MethodPut:
 		if src := r.Header.Get("X-Amz-Copy-Source"); src != "" {
@@ -68,9 +83,17 @@ func (f *fakeS3) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			fmt.Fprintf(w, `<CopyObjectResult><LastModified>%s</LastModified><ETag>"x"</ETag></CopyObjectResult>`, time.Now().UTC().Format(time.RFC3339))
 			return
 		}
-		b, _ := io.ReadAll(r.Body)
+		b, err := io.ReadAll(r.Body)
+		if err != nil {
+			http.Error(w, "incomplete PUT body", http.StatusBadRequest)
+			return
+		}
 		if strings.HasPrefix(r.Header.Get("X-Amz-Content-Sha256"), "STREAMING-") {
-			b = unchunk(b)
+			b, err = unchunk(b)
+			if err != nil {
+				http.Error(w, "incomplete streaming PUT", http.StatusBadRequest)
+				return
+			}
 		}
 		f.objs[key] = b
 		f.mod[key] = time.Now()
@@ -106,23 +129,40 @@ func (f *fakeS3) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 // unchunk strips the aws-chunked framing of a streaming-signed PUT body:
 // "<hex size>;chunk-signature=...\r\n<data>\r\n", ending with size 0.
-func unchunk(b []byte) []byte {
+func unchunk(b []byte) ([]byte, error) {
 	var out []byte
 	for len(b) > 0 {
 		i := bytes.Index(b, []byte("\r\n"))
 		if i < 0 {
-			break
+			return nil, io.ErrUnexpectedEOF
 		}
 		hdr, _, _ := strings.Cut(string(b[:i]), ";")
 		n, err := strconv.ParseInt(hdr, 16, 64)
-		if err != nil || n == 0 {
-			break
+		if err != nil || n < 0 {
+			return nil, fmt.Errorf("invalid streaming chunk length %q", hdr)
+		}
+		if n == 0 {
+			return out, nil
 		}
 		b = b[i+2:]
+		if len(b) < 2 || n > int64(len(b)-2) || string(b[n:n+2]) != "\r\n" {
+			return nil, io.ErrUnexpectedEOF
+		}
 		out = append(out, b[:n]...)
 		b = b[n+2:]
 	}
-	return out
+	return nil, io.ErrUnexpectedEOF
+}
+
+func TestFakeS3RejectsIncompleteStreamingPut(t *testing.T) {
+	f := &fakeS3{objs: map[string][]byte{}, mod: map[string]time.Time{}}
+	r := httptest.NewRequest(http.MethodPut, "/bkt/incomplete", strings.NewReader("8;chunk-signature=x\r\nabc"))
+	r.Header.Set("X-Amz-Content-Sha256", "STREAMING-AWS4-HMAC-SHA256-PAYLOAD")
+	w := httptest.NewRecorder()
+	f.ServeHTTP(w, r)
+	if w.Code != http.StatusBadRequest || len(f.objs) != 0 {
+		t.Fatalf("incomplete PUT: status=%d objects=%d", w.Code, len(f.objs))
+	}
 }
 
 func notFound(w http.ResponseWriter) {
@@ -307,7 +347,7 @@ func TestHedgedPutOwnsBodyUntilEveryRequestFinishes(t *testing.T) {
 		body, err := io.ReadAll(r.Body)
 		r.Body.Close()
 		if err == nil && strings.HasPrefix(r.Header.Get("X-Amz-Content-Sha256"), "STREAMING-") {
-			body = unchunk(body)
+			body, err = unchunk(body)
 		}
 		if err == nil {
 			body, err = Decode(body)
@@ -364,4 +404,166 @@ func TestHedgedPutOwnsBodyUntilEveryRequestFinishes(t *testing.T) {
 		}
 	}
 	roundTrips.Wait()
+}
+
+// The HTTP transport can time out awaiting headers while the final GET round
+// still has a budget. Such a timeout must not prematurely end that round.
+func TestFinalGetRoundRetriesHeaderTimeout(t *testing.T) {
+	for _, mode := range []string{"recover", "exhaust", "cancel", "round", "missing", "partial", "hedge", "range"} {
+		t.Run(mode, func(t *testing.T) {
+			raw := bytes.Repeat([]byte{42}, BlockSize)
+			var requests atomic.Int32
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				n := requests.Add(1)
+				if mode == "missing" {
+					notFound(w)
+					return
+				}
+				if mode == "exhaust" || mode == "cancel" || mode == "round" || ((mode == "recover" || mode == "hedge" || mode == "range") && n == 1) {
+					<-r.Context().Done()
+					return
+				}
+				w.Header().Set("Last-Modified", time.Now().UTC().Format(http.TimeFormat))
+				w.Header().Set("ETag", `"fixture"`)
+				if mode == "range" {
+					w.Header().Set("Content-Length", "16")
+					w.Header().Set("Content-Range", "bytes 10-25/1048576")
+					w.WriteHeader(http.StatusPartialContent)
+					_, _ = w.Write(raw[10:26])
+					return
+				}
+				w.Header().Set("Content-Length", strconv.Itoa(len(raw)))
+				if mode == "partial" {
+					_, _ = w.Write(raw[:5])
+					return
+				}
+				_, _ = w.Write(raw)
+			}))
+			defer server.Close()
+			u, _ := url.Parse(server.URL)
+			tr := http.DefaultTransport.(*http.Transport).Clone()
+			defer tr.CloseIdleConnections()
+			tr.ResponseHeaderTimeout = 30 * time.Millisecond
+			if mode == "hedge" {
+				tr.ResponseHeaderTimeout = 500 * time.Millisecond
+			}
+			mc, err := minio.New(u.Host, &minio.Options{Creds: credentials.NewStaticV4("fixture", "fixture-only", ""), Region: "us-east-1", BucketLookup: minio.BucketLookupPath, Transport: tr})
+			if err != nil {
+				t.Fatal(err)
+			}
+			st := NewS3Store(S3Config{Client: mc, Bucket: "bkt", Root: "vol", Parallelism: 4})
+			// This test exercises a single worker's cap deterministically.
+			if mode != "hedge" {
+				st.hedges.Store(int64(maxHedges(st.sem.size)))
+			}
+			timeout := time.Second
+			caller := context.Background()
+			cancel := func() {}
+			if mode == "cancel" {
+				caller, cancel = context.WithTimeout(caller, 55*time.Millisecond)
+			}
+			defer cancel()
+			if mode == "round" {
+				timeout = 90 * time.Millisecond
+			}
+			start := time.Now()
+			off, length := int64(0), int64(-1)
+			want := raw
+			if mode == "range" {
+				off, length, want = 10, 16, raw[10:26]
+			}
+			got, err := st.getHedgedRange(caller, "vol/org/blocks/key", timeout, BlockSize+1, false, off, length)
+			count := requests.Load()
+			switch mode {
+			case "recover", "hedge", "range":
+				if err != nil || !bytes.Equal(got, want) || count != 2 {
+					t.Fatalf("recovery: len=%d err=%v requests=%d", len(got), err, count)
+				}
+			case "exhaust":
+				if err == nil || len(got) != 0 || count != 5 {
+					t.Fatalf("cap: len=%d err=%v requests=%d", len(got), err, count)
+				}
+			case "cancel", "round":
+				if !errors.Is(err, context.DeadlineExceeded) || len(got) != 0 || count > 2 || time.Since(start) > 500*time.Millisecond {
+					t.Fatalf("deadline: len=%d err=%v requests=%d elapsed=%s", len(got), err, count, time.Since(start))
+				}
+			case "missing":
+				if !errors.Is(err, ErrNotFound) || count != 1 {
+					t.Fatalf("missing: err=%v requests=%d", err, count)
+				}
+			case "partial":
+				if err == nil || len(got) != 0 || count != 1 {
+					t.Fatalf("partial: len=%d err=%v requests=%d", len(got), err, count)
+				}
+			}
+			// The losing hedge exits asynchronously after the winner cancels it.
+			deadline := time.Now().Add(time.Second)
+			for {
+				st.sem.mu.Lock()
+				inflight := st.sem.inflight
+				st.sem.mu.Unlock()
+				if inflight == 0 {
+					break
+				}
+				if time.Now().After(deadline) {
+					t.Fatalf("leaked %d request slots", inflight)
+				}
+				time.Sleep(time.Millisecond)
+			}
+			if mode == "hedge" && st.hedges.Load() != 0 {
+				t.Fatalf("leaked hedge: %d", st.hedges.Load())
+			}
+		})
+	}
+}
+
+// Verify the actual block-read path keeps checksum enforcement after the
+// final round recovers from a response-header timeout.
+func TestGetVerifiedAfterHeaderTimeout(t *testing.T) {
+	for _, corrupt := range []bool{false, true} {
+		t.Run(strconv.FormatBool(corrupt), func(t *testing.T) {
+			raw := bytes.Repeat([]byte{42}, BlockSize)
+			wrong := bytes.Repeat([]byte{43}, BlockSize)
+			var requests atomic.Int32
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				n := requests.Add(1)
+				if n <= 3 {
+					<-r.Context().Done()
+					return
+				}
+				w.Header().Set("Last-Modified", time.Now().UTC().Format(http.TimeFormat))
+				w.Header().Set("ETag", `"fixture"`)
+				w.Header().Set("Content-Length", strconv.Itoa(len(raw)))
+				if corrupt {
+					_, _ = w.Write(wrong)
+					return
+				}
+				_, _ = w.Write(raw)
+			}))
+			defer server.Close()
+			u, _ := url.Parse(server.URL)
+			tr := http.DefaultTransport.(*http.Transport).Clone()
+			defer tr.CloseIdleConnections()
+			tr.ResponseHeaderTimeout = 30 * time.Millisecond
+			mc, err := minio.New(u.Host, &minio.Options{Creds: credentials.NewStaticV4("fixture", "fixture-only", ""), Region: "us-east-1", BucketLookup: minio.BucketLookupPath, Transport: tr})
+			if err != nil {
+				t.Fatal(err)
+			}
+			st := NewS3Store(S3Config{Client: mc, Bucket: "bkt", Root: "vol", Parallelism: 4})
+			st.hedges.Store(int64(maxHedges(st.sem.size)))
+			ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
+			defer cancel()
+			got, err := st.getVerified(ctx, "vol/org/blocks/key", Sum(raw))
+			if corrupt {
+				if err == nil || len(got) != 0 {
+					t.Fatalf("corrupt object accepted: len=%d err=%v", len(got), err)
+				}
+			} else if err != nil || !bytes.Equal(got, raw) {
+				t.Fatalf("verified read failed: len=%d err=%v", len(got), err)
+			}
+			if requests.Load() != 4 {
+				t.Fatalf("requests=%d want 4", requests.Load())
+			}
+		})
+	}
 }

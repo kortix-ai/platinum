@@ -247,6 +247,15 @@ func (m *blockMap) metadata() blockRanges {
 	return r
 }
 
+// vouched reports whether the bitmaps say for certain whether block b is in
+// use (see blockMap: what it cannot vouch for counts as in use).
+func (m *blockMap) vouched(b uint64) bool {
+	if !m.ok || b < m.firstData || b >= m.blocks {
+		return false
+	}
+	return m.bitmap((b-m.firstData)/m.perGroup) != nil
+}
+
 // used reports whether block b is in use (see blockMap for when it guesses).
 func (m *blockMap) used(b uint64) bool {
 	if !m.ok || b < m.firstData || b >= m.blocks {

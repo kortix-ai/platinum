@@ -221,8 +221,19 @@ function makeHandle() {
     select, insert, update,
     delete: () => ({ where: async () => undefined }),
     execute: async (q: any) => {
-      const { text } = render(q);
+      const { text, params } = render(q);
       if (/pg_advisory|lock_timeout/.test(text)) return [];
+      // A user DELETE revokes and bumps inside its tombstone statement, a CTE this
+      // fake cannot run. Do what that statement asks of Postgres and no more, only
+      // if the statement really carries the revoke: the epoch moves once, and only
+      // when a binding was live. The real SQL is proved in sandboxes.delete-commit.int.
+      if (/WITH revoked AS\s*\(\s*UPDATE[\s\S]*SET revoked_at = now\(\)/.test(text)) {
+        const id = params.find((p) => typeof p === 'string' && p.startsWith('sbx_'));
+        const live = store.sandbox_secret_bindings.filter((b) => b.sandboxId === id && b.revokedAt == null);
+        for (const b of live) b.revokedAt = new Date();
+        const row = store.sandboxes.find((r) => r.id === id);
+        if (row && live.length && /secrets_epoch = secrets_epoch \+ CASE WHEN EXISTS/.test(text)) row.secretsEpoch += 1;
+      }
       return execQueue.shift() ?? [];
     },
   };
@@ -262,6 +273,27 @@ const actualPolicy = await import('../hostCommandPolicy');
 mock.module('../hostCommandPolicy', () => ({
   ...actualPolicy,
   enqueueHostCommand: async (a: any) => { enqueued.push(a); return `cmd_${enqueued.length}`; },
+  // This fake transaction snapshots the store; real INSERT+COMMIT atomicity
+  // is covered against Postgres by sandboxes.delete-commit.int.test.ts.
+  enqueueSpawnAndCommit: async (a: any, _tx: any, dispatched: () => void) => { dispatched(); enqueued.push(a); return `cmd_${enqueued.length}`; },
+  enqueueDeleteWithTombstone: async (a: any, tx: any, tombstone: any) => {
+    // This collaborator fake models the optional late-admission result too.
+    // Production sends admission, tombstone and command as ordered statements;
+    // the real-DB late-admission suite proves their fences and rollback.
+    let admission: any;
+    if (a.admission) {
+      const { params } = render(a.admission);
+      const id = params.find((p) => typeof p === 'string' && p.startsWith('sbx_'));
+      const row = store.sandboxes.find((r) => r.id === id);
+      admission = {
+        sandbox: row ? { ...row } : null,
+        children: store.sandboxes.filter((r) => r.parentId === id && r.deletedAt == null).map((r) => r.id),
+      };
+    }
+    const previous = await tx.execute(tombstone);
+    if (previous[0]?.host_id) enqueued.push({ ...a, hostId: previous[0].host_id });
+    return a.admission ? [{ ...previous[0], ...admission }] : previous;
+  },
 }));
 const actualHelpers = await import('./_helpers');
 mock.module('./_helpers', () => ({
@@ -280,6 +312,7 @@ mock.module('./_helpers', () => ({
   },
 }));
 mock.module('../billingGate', () => ({
+  liveFlags: () => ({ enforced: false, allowlist: [] }),
   creditGateBlockReason: async () => null, creditGateBlocked: async () => false, billingEnforcedFor: async () => false,
   orgIsPostpaid: async () => false,
 }));
@@ -287,6 +320,8 @@ const actualBilling = await import('../billing');
 mock.module('../billing', () => ({ ...actualBilling, emitCreate: async () => undefined }));
 mock.module('../webhookEmitter', () => ({ fireWebhook: async () => undefined }));
 mock.module('../billingFinalize', () => ({
+  livePrices: () => ({ cpu: 0, ram: 0, storage: 0, requests: 0 }),
+  prepareDeleteInterval: () => ({ cancel: async () => {}, finish: async () => ({ billed: false }) }),
   ensureWatermark: async () => undefined, finalizeInterval: async () => undefined, isComputeState: () => true,
 }));
 const audits: Array<{ action: string; metadata?: Row }> = [];
@@ -294,6 +329,17 @@ const actualAudit = await import('../audit');
 mock.module('../audit', () => ({
   ...actualAudit,
   audit: async (_c: any, action: string, opts: any = {}) => { audits.push({ action, ...opts }); },
+  // The create route's audit now rides the driver's terminal COMMIT (#3202, createAuditTail). This file's fake
+  // database never drains setCommitTail's replies, so the real tail's finish() waited forever and every create
+  // timed out at 5 s. Model it as sandboxes.idempotency.test.ts does; durability and fallback are exercised
+  // against PostgreSQL in createAuditTail.int.test.ts and db/commitTail.int.test.ts.
+  deleteAuditTail: () => ({
+    token: 'delete-audit-test', query: {} as any, finish: async () => {},
+  }),
+  createAuditTail: () => ({
+    token: 'test-audit-tail', query: {},
+    finish: async () => { audits.push({ action: 'sandbox.create' }); },
+  }),
 }));
 
 const { sandboxesRoute } = await import('./sandboxes');

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -21,7 +22,7 @@ import (
 // way S3Store's caches behave. It counts the cold reads.
 type slowStore struct {
 	*volimg.MemStore
-	lat      time.Duration
+	lat      atomic.Int64 // a time.Duration; read-ahead reads race a test setting it
 	mu       sync.Mutex
 	warm     map[string]bool
 	cold     atomic.Int64
@@ -30,7 +31,9 @@ type slowStore struct {
 }
 
 func newSlowStore(lat time.Duration) *slowStore {
-	return &slowStore{MemStore: volimg.NewMemStore(), lat: lat, warm: map[string]bool{}}
+	s := &slowStore{MemStore: volimg.NewMemStore(), warm: map[string]bool{}}
+	s.lat.Store(int64(lat))
+	return s
 }
 
 func (s *slowStore) touch(k string) {
@@ -38,7 +41,8 @@ func (s *slowStore) touch(k string) {
 	hit := s.warm[k]
 	s.warm[k] = true
 	s.mu.Unlock()
-	if hit || s.lat == 0 {
+	lat := time.Duration(s.lat.Load())
+	if hit || lat == 0 {
 		return
 	}
 	s.cold.Add(1)
@@ -49,7 +53,7 @@ func (s *slowStore) touch(k string) {
 			break
 		}
 	}
-	time.Sleep(s.lat)
+	time.Sleep(lat)
 	s.inflight.Add(-1)
 }
 
@@ -139,11 +143,25 @@ func (r *mergeRig) genesis(size int64, fill func(fs *volimg.Volfs, img *volimg.L
 	if out, err := exec.Command(r.helper, "mkfs", "--size", fmt.Sprint(size), "--out", raw).CombinedOutput(); err != nil {
 		r.t.Fatalf("mkfs: %v %s", err, out)
 	}
-	b, err := os.ReadFile(raw)
-	r.must(err)
 	img := volimg.NewLayered(r.ctx, r.st, r.org, volimg.NewEmptyMap(size, volimg.FSInfo{Type: "ext4", BlockSize: 4096}), 4<<30)
-	_, err = img.WriteAt(b, 0)
+	// Only the blocks mkfs wrote: a fresh fs is mostly zeros, and a GiB read
+	// whole and written block by block costs several GiB under -race.
+	f, err := os.Open(raw)
 	r.must(err)
+	buf := make([]byte, volimg.BlockSize)
+	zero := make([]byte, volimg.BlockSize)
+	for off := int64(0); off < size; off += volimg.BlockSize {
+		n, err := f.ReadAt(buf, off)
+		if err != nil && err != io.EOF {
+			r.t.Fatal(err)
+		}
+		if bytes.Equal(buf[:n], zero[:n]) {
+			continue
+		}
+		_, err = img.WriteAt(buf[:n], off)
+		r.must(err)
+	}
+	r.must(f.Close())
 	fs, err := volimg.StartVolfs(r.ctx, volimg.VolfsOptions{Helper: r.helper, RW: true}, img)
 	r.must(err)
 	fill(fs, img)
@@ -310,9 +328,9 @@ func TestMergeBatchIsDeterministicAndTimed(t *testing.T) {
 	var refs []string
 	for run := 0; run < 2; run++ {
 		r.st.forget()
-		r.st.lat = lat
+		r.st.lat.Store(int64(lat))
 		out := runMerge(r, g, b)
-		r.st.lat = 0
+		r.st.lat.Store(int64(0))
 		mu.Lock()
 		line := perf
 		mu.Unlock()

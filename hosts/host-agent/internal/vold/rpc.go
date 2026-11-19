@@ -18,6 +18,8 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"github.com/kortix-ai/platinum/hosts/host-agent/internal/monoclock"
 )
 
 // The daemon runs in its own process so a host-agent restart never stalls a
@@ -73,7 +75,7 @@ func (m *Mount) InfoNow() MountInfo {
 		mi.StaleMs = now.Sub(v.At).Milliseconds()
 	}
 	if t := m.logSeen.Load(); logStale && t > 0 {
-		if age := (now.UnixNano() - t) / int64(time.Millisecond); age > mi.StaleMs {
+		if age := (monoclock.FromTime(now) - t) / int64(time.Millisecond); age > mi.StaleMs {
 			mi.StaleMs = age
 		}
 	}
@@ -91,7 +93,9 @@ func infoOf(s MountStats, v *stView, logs []AdoptEntry) MountInfo {
 type ServerHooks struct {
 	Version   string
 	Configure func(raw json.RawMessage) error
-	Handoff   func() // called after the handoff reply is written
+	// Handoff is called after the handoff reply is written, with how long
+	// the commits in flight get to finish on their own (Daemon.Handoff).
+	Handoff func(drain time.Duration)
 }
 
 // Server serves the daemon's RPC.
@@ -199,6 +203,9 @@ type genReq struct {
 	Adopt []AdoptEntry `json:"adopt,omitempty"`
 	// Placed (POST mounts/<id>/placed): adopted copies now in place.
 	Placed []AdoptEntry `json:"placed,omitempty"`
+	// FromHead (POST mounts/<id>/fromhead): shas of head's blocks a sync is
+	// about to copy in (Mount.FromHead).
+	FromHead []string `json:"fromHead,omitempty"`
 	// HoldMs (POST mounts/<id>/hold): hold commits this long, 0 releases.
 	HoldMs int64 `json:"holdMs,omitempty"`
 	// KeepView (close): keep a read-only view's overlay for a memory resume.
@@ -209,8 +216,16 @@ type genReq struct {
 	Toward bool       `json:"toward,omitempty"`
 	// Holder names whose hold HoldMs sets or releases ("" is the unnamed one).
 	Holder string `json:"holder,omitempty"`
+	// RpoTargetS (POST mounts/<id>/rpo): the mount's bounded RPO from now on
+	// (Mount.SetRpoTarget): seconds, -1 off, 0 the host's default.
+	RpoTargetS *int64 `json:"rpoTargetS,omitempty"`
+	// Format (POST mounts/<id>/format): the format the mount commits in from
+	// its next commit boundary (Mount.SetFormat).
+	Format int `json:"format,omitempty"`
 	// ReleaseAll (POST mounts/<id>/hold) ends every holder's hold.
 	ReleaseAll bool `json:"releaseAll,omitempty"`
+	// Reason (POST mounts/<id>/wedge): why the host agent fences the mount.
+	Reason string `json:"reason,omitempty"`
 }
 
 func (s *Server) mount(id string, gen int) (*Mount, error) {
@@ -234,16 +249,28 @@ func (s *Server) mount(id string, gen int) (*Mount, error) {
 
 // ServeHTTP implements the RPC.
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	// A call that reads a mount's epoch files (stats, a commit run inline)
+	// and faults panics: net/http recovers it and drops the connection, and
+	// the daemon keeps serving every other mount.
+	defer faultsAsPanics()()
 	p := strings.TrimPrefix(r.URL.Path, "/v1/")
-	recovering := s.recovering.Load()
-	if recovering && p != "version" && p != "config" && p != "handoff" {
-		writeErr(w, ErrRecovering)
+	recovering, handingOff := s.recovering.Load(), s.d.handoff.Load()
+	// A pause's thaw is still served while handing off: it only ends a
+	// freeze, and the handoff waits for every freeze to end (Shutdown).
+	thaw := handingOff && strings.HasPrefix(p, "mounts/") && strings.HasSuffix(p, "/thaw") && r.Method == http.MethodPost
+	if (recovering || handingOff) && !thaw && p != "version" && p != "config" && p != "handoff" {
+		if handingOff {
+			writeErr(w, ErrHandingOff)
+		} else {
+			writeErr(w, ErrRecovering)
+		}
 		return
 	}
 	switch {
 	case p == "version":
 		// Takes no lock: the supervisor's liveness check.
-		writeJSON(w, 200, map[string]any{"version": s.hooks.Version, "pid": os.Getpid(), "bootId": s.d.bootID, "recovering": recovering})
+		writeJSON(w, 200, map[string]any{"version": s.hooks.Version, "pid": os.Getpid(), "bootId": s.d.bootID, "recovering": recovering,
+			"handingOff": handingOff})
 	case p == "config" && r.Method == http.MethodPost:
 		var raw json.RawMessage
 		if err := decode(r, &raw); err != nil {
@@ -258,19 +285,31 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		writeJSON(w, 200, map[string]any{})
 	case p == "handoff" && r.Method == http.MethodPost:
+		var req handoffReq
+		if err := decode(r, &req); err != nil {
+			writeErr(w, err)
+			return
+		}
+		drain := HandoffDrain
+		if req.Quick {
+			drain = 0
+		}
+		// Set before the reply: a version probe after it says so, and no
+		// mount call is served from here on.
+		s.d.handoff.Store(true)
 		writeJSON(w, 200, map[string]any{})
 		if f, ok := w.(http.Flusher); ok {
 			f.Flush()
 		}
 		if s.hooks.Handoff != nil {
-			go s.hooks.Handoff()
+			go s.hooks.Handoff(drain)
 		}
 	case p == "stats":
 		var ms []MountInfo
 		var overlay int64
 		for _, m := range s.d.All() {
 			mi := m.InfoNow() // never waits on a mount's lock
-			overlay += mi.DirtyBytes
+			overlay += mi.DirtyBytes + mi.NoiseBytes
 			ms = append(ms, mi)
 		}
 		writeJSON(w, 200, map[string]any{"l1Bytes": s.d.l1.Bytes(), "l1MaxBytes": s.d.l1.Max(), "l1PinnedBytes": s.d.l1.PinnedBytes(),
@@ -469,12 +508,45 @@ func (s *Server) serveMount(w http.ResponseWriter, r *http.Request, rest string)
 	case "thaw":
 		s.thaw(m.key(), !req.NoGuest)
 		writeJSON(w, 200, map[string]any{})
+	case "wedge":
+		// Takes none of the mount's locks: it is sent for a mount whose
+		// state lock is held for good. A root disk is never fenced
+		// (Wedge): fenced false.
+		writeJSON(w, 200, map[string]any{"fenced": m.Wedge(req.Reason) || m.wedged.Load()})
+	case "folders":
+		writeJSON(w, 200, m.AdoptedFolders())
 	case "adopt":
 		m.Adopt(req.Adopt)
 		writeJSON(w, 200, map[string]any{})
 	case "placed":
 		m.Placed(req.Placed)
 		writeJSON(w, 200, map[string]any{})
+	case "fromhead":
+		shas := make([]Sha, 0, len(req.FromHead))
+		for _, h := range req.FromHead {
+			if s, err := ParseSha(h); err == nil {
+				shas = append(shas, s)
+			}
+		}
+		m.FromHead(shas)
+		writeJSON(w, 200, map[string]any{})
+	case "rpo":
+		if req.RpoTargetS == nil {
+			writeErr(w, fmt.Errorf("vold: rpo needs rpoTargetS"))
+			return
+		}
+		if err := m.SetRpoTarget(*req.RpoTargetS); err != nil {
+			writeErr(w, err)
+			return
+		}
+		writeJSON(w, 200, map[string]any{"rpoTargetS": m.RpoTarget()})
+	case "format":
+		f, err := m.SetFormat(r.Context(), req.Format)
+		if err != nil {
+			writeErr(w, err)
+			return
+		}
+		writeJSON(w, 200, map[string]any{"format": f})
 	case "hold":
 		if req.ReleaseAll {
 			m.ReleaseHolds()
@@ -565,7 +637,39 @@ func NewClient(path string) *Client {
 // restarted (killed, crashed, or handing off to a new build).
 const daemonRestartWait = 15 * time.Second
 
+// callTimeout bounds a call whose context carries no deadline, so a daemon
+// that accepts the connection and never answers (one mount's lock held for
+// good under a call that waits on it) cannot hold its caller forever. The
+// calls that move a volume's data (a commit, a close that commits, a flush,
+// a prewarm, a replica's open or close, an L2 flush, a block fetch) run as
+// long as that data takes and are bounded by their callers; they get none.
+var callTimeout = 2 * time.Minute
+
+// callBound is the default deadline of a call to path (0: none).
+func callBound(path string) time.Duration {
+	p, _, _ := strings.Cut(path, "?")
+	switch p {
+	case "prewarm", "index", "replicas/open", "replicas/close", "l2/flush", "block":
+		return 0
+	}
+	if rest, ok := strings.CutPrefix(p, "mounts/"); ok {
+		_, action, _ := strings.Cut(rest, "/")
+		switch action {
+		case "commit", "close", "flush":
+			return 0
+		}
+	}
+	return callTimeout
+}
+
 func (c *Client) do(ctx context.Context, method, path string, body, out any) error {
+	if _, ok := ctx.Deadline(); !ok {
+		if d := callBound(path); d > 0 {
+			var cancel context.CancelFunc
+			ctx, cancel = context.WithTimeout(ctx, d)
+			defer cancel()
+		}
+	}
 	var raw []byte
 	if body != nil {
 		b, err := json.Marshal(body)
@@ -657,6 +761,10 @@ type DaemonStatus struct {
 	// Recovering: alive, but still bringing back its mounts; it serves no
 	// mount call yet.
 	Recovering bool `json:"recovering"`
+	// HandingOff: asked to hand off, it is settling its commits in flight
+	// and exits within vold.HandoffWait. It must be neither adopted nor
+	// joined by another daemon.
+	HandingOff bool `json:"handingOff"`
 }
 
 // Status probes the daemon: its build, pid, and whether it is still
@@ -672,9 +780,23 @@ func (c *Client) Configure(ctx context.Context, v any) error {
 	return c.do(ctx, http.MethodPost, "config", v, nil)
 }
 
-// Handoff asks the daemon to exit, leaving its devices to be recovered.
+// handoffReq is the handoff call's body. Quick: the commits in flight get
+// no drain (only the submitting ones are waited for): a handoff that every
+// volume call of the host waits on (a faulted mount's).
+type handoffReq struct {
+	Quick bool `json:"quick,omitempty"`
+}
+
+// Handoff asks the daemon to settle its commits in flight and exit, leaving
+// its devices to be recovered (Daemon.Handoff).
 func (c *Client) Handoff(ctx context.Context) error {
 	return c.do(ctx, http.MethodPost, "handoff", nil, nil)
+}
+
+// HandoffQuick is Handoff without the drain: tries not yet submitting are
+// cut at once.
+func (c *Client) HandoffQuick(ctx context.Context) error {
+	return c.do(ctx, http.MethodPost, "handoff", handoffReq{Quick: true}, nil)
 }
 
 // Open opens a mount.
@@ -698,6 +820,14 @@ func (c *Client) Mount(ctx context.Context, id string, gen int) (MountInfo, erro
 	return mi, err
 }
 
+// AdoptedFolders returns a mount's unsettled folder adoption records
+// (Mount.AdoptedFolders). A daemon that predates it answers an error.
+func (c *Client) AdoptedFolders(ctx context.Context, id string, gen int) ([]AdoptEntry, error) {
+	var out []AdoptEntry
+	err := c.do(ctx, http.MethodGet, fmt.Sprintf("mounts/%s/folders?gen=%d", id, gen), nil, &out)
+	return out, err
+}
+
 // Commit runs a commit.
 func (c *Client) Commit(ctx context.Context, id string, gen int, o CommitOpts) (CommitResult, error) {
 	var res CommitResult
@@ -718,9 +848,22 @@ func (c *Client) Freeze(ctx context.Context, id string, gen int) (frozen bool, e
 	return out.Frozen == nil || *out.Frozen, nil
 }
 
-// Hold keeps the mount's commits from starting for d (0 releases).
-func (c *Client) Hold(ctx context.Context, id string, gen int, d time.Duration) error {
-	return c.HoldAs(ctx, id, gen, "", d)
+// SetRpoTarget changes the mount's bounded RPO live (Mount.SetRpoTarget).
+func (c *Client) SetRpoTarget(ctx context.Context, id string, gen int, targetS int64) (int64, error) {
+	var out struct {
+		RpoTargetS int64 `json:"rpoTargetS"`
+	}
+	err := c.do(ctx, http.MethodPost, "mounts/"+id+"/rpo", genReq{Gen: gen, RpoTargetS: &targetS}, &out)
+	return out.RpoTargetS, err
+}
+
+// SetFormat moves the mount to a format live (Mount.SetFormat).
+func (c *Client) SetFormat(ctx context.Context, id string, gen int, format int) (int, error) {
+	var out struct {
+		Format int `json:"format"`
+	}
+	err := c.do(ctx, http.MethodPost, "mounts/"+id+"/format", genReq{Gen: gen, Format: format}, &out)
+	return out.Format, err
 }
 
 // HoldAs is Hold on behalf of holder: releasing it ends that holder's hold
@@ -767,6 +910,19 @@ func (c *Client) adoptBatches(ctx context.Context, id string, gen int, entries [
 	return nil
 }
 
+// FromHead names blocks of head a sync is about to copy into the guest
+// (Mount.FromHead), in batches under the daemon's body limit.
+func (c *Client) FromHead(ctx context.Context, id string, gen int, shas []string) error {
+	for len(shas) > 0 {
+		n := min(len(shas), adoptBatchBytes/68)
+		if err := c.do(ctx, http.MethodPost, "mounts/"+id+"/fromhead", genReq{Gen: gen, FromHead: shas[:n]}, nil); err != nil {
+			return err
+		}
+		shas = shas[n:]
+	}
+	return nil
+}
+
 // adoptBatchBytes bounds one adopt request (the daemon reads up to
 // maxRequestBytes).
 const adoptBatchBytes = 256 << 10
@@ -774,6 +930,12 @@ const adoptBatchBytes = 256 << 10
 // Thaw ends a pause freeze.
 func (c *Client) Thaw(ctx context.Context, id string, gen int) error {
 	return c.do(ctx, http.MethodPost, "mounts/"+id+"/thaw", genReq{Gen: gen}, nil)
+}
+
+// Wedge fences a mount whose state lock stays held: its I/O fails from here
+// on (Mount.Wedge). A daemon that predates the call answers ErrNotFound.
+func (c *Client) Wedge(ctx context.Context, id string, gen int, why string) error {
+	return c.do(ctx, http.MethodPost, "mounts/"+id+"/wedge", genReq{Gen: gen, Reason: why}, nil)
 }
 
 // ThawStopped ends a pause freeze without calling the guest: its VM is down.

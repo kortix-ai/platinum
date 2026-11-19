@@ -1,0 +1,70 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "delete-flush-claim-plan",
+  "pr": 3218,
+  "commit": "b09a2451ace7df6f48427ea4fd8c462c17143191",
+  "claim": "Standalone accumulator settlement overlaps locked watermark claim and segment writes, reducing DELETE sequential DB round trips from six to five with no scenario or pre-enqueue regression.",
+  "metrics": [
+    {
+      "name": "delete_db_rt",
+      "unit": "round trips",
+      "before": 6,
+      "after": 5,
+      "n_before": 1,
+      "n_after": 1,
+      "where": "bench",
+      "source": "bash /workspace/bin/rt: base 145004dfbc8a run 20261110T143112-145004dfbc8a-22656; candidate b09a2451ace7 run 20261110T155814-b09a2451ace7-28649. All other default scenario and pre-enqueue counts held."
+    }
+  ],
+  "tests": [
+    {
+      "id": "apps/api/src/billingFlushClaimPlan.int.test.ts: owned accumulator sends plan before claim answer and drains both before COMMIT",
+      "kind": "integration",
+      "command": "cd apps/api && bun test src/billingFlushClaimPlan.int.test.ts (local migrated PostgreSQL 15; prepared ON and PT_DB_PREPARE=0)",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "Restoring billingFinalize.ts to base made the overlap regression fail Expected true / Received false (segment plan waited for claim answer); zero-row claim rejection also failed Received undefined. Five remaining tests passed. Restoring candidate passes all seven."
+    },
+    {
+      "id": "verify/giga/checks_delete_settlement.py::sandbox.delete_settlement_burst",
+      "kind": "giga",
+      "command": "bench giga-request sandbox.delete_settlement_burst b09a2451ace7df6f48427ea4fd8c462c17143191; bench giga-status sandbox.delete_settlement_burst b09a2451ace7",
+      "result": "pass",
+      "fails_without_change": false
+    },
+    {
+      "id": "apps/api: package typecheck and existing billing settlement integration suites",
+      "kind": "integration",
+      "command": "cd apps/api && bunx tsc --noEmit; bun test each of billingFinalize, billingFinalizeCloseOutbox, billingFinalizeTailCommit, billingFlushClampStamp, billingFlushReadPipeline, billingSettlementShip, billingSegments .int.test.ts (50 pass individually)",
+      "result": "pass",
+      "fails_without_change": false
+    }
+  ],
+  "eval": [
+    {
+      "kind": "bench",
+      "commit": "b09a2451ace7df6f48427ea4fd8c462c17143191",
+      "result": "pass",
+      "detail": "DELETE 6 -> 5; START 4, mounted START 5, GET 3, LIST 2 and all create/pre-enqueue counts unchanged. Five source-guard failures match base.",
+      "source": "bench result 20261110T143112-145004dfbc8a-22656; bench result 20261110T155814-b09a2451ace7-28649"
+    },
+    {
+      "kind": "giga",
+      "commit": "b09a2451ace7df6f48427ea4fd8c462c17143191",
+      "result": "pass",
+      "detail": "PASS sandbox.delete_settlement_burst 2.6s against Development main; committed test verified, not a candidate deployment.",
+      "source": "bench giga-status sandbox.delete_settlement_burst b09a2451ace7: giga run 20261110T160751-94d989"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "Candidate-deployed live latency and full pre-production gate",
+      "why": "Development runner tests committed checks against main. Candidate effect is established by deterministic bench round-trip counts; no production measurement performed."
+    },
+    {
+      "what": "Incremental performance after merging main 12ff816dfaae (PR #3230)",
+      "why": "Main now batches guarded segment plans with settlement COMMIT. This merge preserves main billingFinalize.ts byte-for-byte. Counts and fails-without-change evidence above describe b09a2451ace7 only; no incremental gain over main is claimed. Retained tests cover claim fencing, rollback and retry."
+    }
+  ],
+  "rollback": "Revert b09a2451ace7df6f48427ea4fd8c462c17143191 then 8e4738d7170c20cb093f1f8938e2b24f85d9c592; no migrations or configuration changes."
+}

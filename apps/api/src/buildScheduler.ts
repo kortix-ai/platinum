@@ -22,7 +22,7 @@
 import { sql } from 'drizzle-orm';
 import { db } from './db/client';
 import { dbGlobal } from './db/global';
-import { BUILD_GATED_OPS_SQL, HOST_BUILD_SLOTS_SQL, safeIntEnv } from './buildOps';
+import { BUILD_GATED_OPS_LITERAL_SQL, BUILD_GATED_OPS_SQL, HOST_BUILD_SLOTS_SQL, safeIntEnv } from './buildOps';
 import { regionScope } from './regionSql';
 import { wakeHost } from './commandWake';
 import { isDeterministicInputFailure } from './buildRetry';
@@ -75,16 +75,26 @@ export async function lineageAvoidHosts(orgId: string | null | undefined, name: 
   }
 }
 
-async function readLineageAvoidHosts(orgId: string | null | undefined, name: string): Promise<string[]> {
-  if (!orgId || typeof name !== 'string' || !name) return [];
-  const lineage = buildLineage(name);
-  // Only failures that can be the host's count against it. A roll kill or a
-  // reaped visibility timeout ends whatever the host was running, and an input
-  // that cannot build (their Dockerfile, their image ref, their context) fails
-  // on every host; either would push a lineage off a healthy host because a
-  // later revision built elsewhere. A RUN step exiting non-zero still counts:
-  // a host with broken egress or DNS fails exactly that way (2026-10-24).
-  const rows = await db.execute(sql`
+/**
+ * A lineage's build outcomes of the last LINEAGE_WINDOW_H hours: the read behind
+ * lineageAvoidHosts, exported for its plan test (buildLineageIndex.int.test.ts).
+ *
+ * Only failures that can be the host's count against it. A roll kill or a
+ * reaped visibility timeout ends whatever the host was running, and an input
+ * that cannot build (their Dockerfile, their image ref, their context) fails
+ * on every host; either would push a lineage off a healthy host because a
+ * later revision built elsewhere. A RUN step exiting non-zero still counts:
+ * a host with broken egress or DNS fails exactly that way (2026-10-24).
+ *
+ * The window is found through host_commands_build_created_idx, which holds the
+ * build commands only, so the op list is literal (BUILD_GATED_OPS_LITERAL_SQL).
+ * Through host_cmd_created_idx the read walked every command of the six hours
+ * to find the builds: PROD 2026-11-03, 33,381 rows for 27 builds, 13,932 pages
+ * from disk, 8.7 s (read-only EXPLAIN ANALYZE), and one placement at 13:54 UTC
+ * hit the 30 s statement timeout.
+ */
+export function lineageOutcomesQuery(orgId: string, lineage: string) {
+  return sql`
     SELECT hc.host_id AS "hostId", hc.status = 'done' AS ok, t.name,
            hc.error_message AS err,
            CASE WHEN hc.status = 'failed' THEN right(hc.result->>'buildLogs', 8192) END AS logs,
@@ -93,13 +103,19 @@ async function readLineageAvoidHosts(orgId: string | null | undefined, name: str
       FROM host_commands hc
       JOIN templates t ON t.id = hc.payload->>'templateId'
      WHERE hc.created_at > now() - (${LINEAGE_WINDOW_H} || ' hours')::interval
-       AND hc.op IN ${BUILD_GATED_OPS_SQL}
+       AND hc.op IN ${BUILD_GATED_OPS_LITERAL_SQL}
        AND hc.status IN ('done', 'failed')
        ${sql.join(NOT_THE_HOSTS_FAULT.map((m) => sql`AND COALESCE(hc.error_message, '') NOT LIKE ${'%' + m + '%'}`), sql` `)}
        AND t.org_id = ${orgId}
        AND left(t.name, ${lineage.length}) = ${lineage}
      LIMIT 500
-  `);
+  `;
+}
+
+async function readLineageAvoidHosts(orgId: string | null | undefined, name: string): Promise<string[]> {
+  if (!orgId || typeof name !== 'string' || !name) return [];
+  const lineage = buildLineage(name);
+  const rows = await db.execute(lineageOutcomesQuery(orgId, lineage));
   const mine = (rows as any[])
     .filter((r) => typeof r?.name === 'string' && typeof r?.hostId === 'string' && buildLineage(r.name) === lineage);
   const outcomes = mine

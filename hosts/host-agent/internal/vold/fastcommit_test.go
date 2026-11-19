@@ -11,6 +11,7 @@ import (
 	"math/rand"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -26,7 +27,8 @@ type fastCP struct {
 	flushed []string          // commit ids reported meta-flushed
 	blocks  map[string][]string
 	head    string
-	early   []string // blocks reported flushed before their commit was submitted
+	early   []string   // blocks reported flushed before their commit was submitted
+	ack     *AckPolicy // sent with each commit's answer
 }
 
 func newFastCP() *fastCP {
@@ -51,7 +53,7 @@ func (c *fastCP) SubmitCommit(_ context.Context, r CommitReq) (CommitResp, error
 	}
 	c.reqs = append(c.reqs, r)
 	c.head = r.CommitID
-	return CommitResp{Outcome: "fast", HeadCommitID: r.CommitID}, nil
+	return CommitResp{Outcome: "fast", HeadCommitID: r.CommitID, AckPolicy: c.ack}, nil
 }
 
 func (c *fastCP) AwaitHead(context.Context, string, string, time.Duration) (HeadResp, error) {
@@ -100,7 +102,9 @@ func (o *memObjects) put(k string, b []byte) {
 	o.mu.Lock()
 	defer o.mu.Unlock()
 	o.m[k] = append([]byte(nil), b...)
-	o.puts++
+	if !strings.HasSuffix(k, "/"+traceFile) { // puts counts metadata; a boot trace is a hint
+		o.puts++
+	}
 }
 
 func (o *memObjects) get(k string) ([]byte, error) {
@@ -170,8 +174,28 @@ func newFastMount(t *testing.T, size int64, inline bool) (*Mount, *fastCP, *memO
 	}
 	m.st.VolumeID = "vol_fast"
 	m.st.Policy.InlineMeta = inline
-	t.Cleanup(m.baseWG.Wait) // before the temp dir goes
+	m.st.Policy.ZstdBody = inline
+	t.Cleanup(func() { stopLoopForCleanup(t, m) }) // before the temp dir goes
 	return m, cp, objs
+}
+
+// stopLoopForCleanup ends a test's mount: its commit loop first, when the test
+// started one, then the base.bin writes the loop queued. A closed mount's loop
+// keeps retrying its commit after the test returns. Left running, it calls
+// persistBase while this cleanup waits on baseWG (`go test -race` reports Add
+// during Wait: the f119824f7 prod deploy, 2026-11-02) or after it returned, and
+// writes base.bin into a temp dir being removed ("directory not empty").
+func stopLoopForCleanup(t *testing.T, m *Mount) {
+	if m.stopOnce != nil {
+		m.closeStop()
+		select {
+		case <-m.loopDone:
+		case <-time.After(30 * time.Second):
+			t.Errorf("%s: the commit loop did not stop within 30 s of the test's end", m.key())
+			return
+		}
+	}
+	m.baseWG.Wait()
 }
 
 func takeEpoch(t *testing.T, m *Mount) *epoch {
@@ -210,6 +234,9 @@ func TestInlineCommitMetadataRoundTrip(t *testing.T) {
 	}
 	if kinds[MetaImage] != 1 || kinds[MetaIndex] != 1 || kinds[MetaMaps] != 1 || kinds[MetaIdx] != 1 {
 		t.Fatalf("inline metadata kinds: %v", kinds)
+	}
+	if !req.Zstd {
+		t.Fatal("the commit request does not carry the policy's zstdBody")
 	}
 	if req.IntentID != "" || cp.intents != 0 {
 		t.Fatalf("a small inline commit opened an intent (%q, %d)", req.IntentID, cp.intents)
@@ -413,8 +440,8 @@ func TestFastAckMarkerRestart(t *testing.T) {
 	}
 	d.s3Queue = make(chan fastAckPut, 16)
 	d.requeueFastAck()
-	go d.fastAckLoop()
-	go d.flushedLoop()
+	goLoop(t, d, d.fastAckLoop)
+	goLoop(t, d, d.flushedLoop)
 	deadline := time.Now().Add(10 * time.Second)
 	for {
 		cp.mu.Lock()
@@ -694,8 +721,8 @@ func TestFastAckFlushedAfterSubmit(t *testing.T) {
 	m.d.cfg.L2 = l2
 	m.d.l2 = newL2Tier(m.d.ctx, l2)
 	m.st.Policy.L2, m.st.Policy.FastAck = true, true
-	go m.d.fastAckLoop()
-	go m.d.flushedLoop()
+	goLoop(t, m.d, m.d.fastAckLoop)
+	goLoop(t, m.d, m.d.flushedLoop)
 	ctx := context.Background()
 	raw := bytes.Repeat([]byte{9}, BlockSize)
 	sha := sum(raw).String()

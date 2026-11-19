@@ -11,12 +11,14 @@ let pg: Sql;
 let orgId = '', templateId = '', hostId = '';
 const app = new Hono<{ Variables: { auth: AuthCtx } }>();
 app.use('*', async (c, next) => {
-  c.set('auth', { orgId, apiKeyId: null, role: 'org', scopes: [] });
+  // A key stored with no scopes authenticates as ['*'] (auth.ts); an empty list
+  // would be a key that reaches nothing, which no real credential is.
+  c.set('auth', { orgId, apiKeyId: null, role: 'org', scopes: ['*'] });
   await next();
 });
 app.route('/v1/sandboxes', sandboxesRoute);
 const storedSchema = z.object({
-  env_vars: z.record(z.string()), auto_resume: z.boolean(),
+  env_vars: z.record(z.string(), z.string()), auto_resume: z.boolean(),
   metadata: z.object({ envUnset: z.array(z.string()).optional() }).passthrough(),
 });
 const responseSchema = z.object({ id: z.string(), env_var_keys: z.array(z.string()), applies: z.enum(['next_exec', 'next_start']) });

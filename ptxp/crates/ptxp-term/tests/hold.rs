@@ -377,10 +377,38 @@ fn a_program_that_dies_with_the_mouse_on_leaves_the_shell_untyped() {
     frame(&mut c, KILL, &[]).unwrap();
 }
 
-/// The shell's own modes (a shell that asked for reports) are its own:
-/// left on, and its reports reach it.
+/// The same under a shell started from the session's shell (`bash`, a
+/// `nix develop`): the TUI dies, that shell is in front, its prompt never
+/// gets a report and the mode is turned off in the stream.
+#[cfg(target_os = "linux")]
 #[test]
-fn a_shell_that_asks_for_the_mouse_keeps_it() {
+fn a_program_that_dies_under_a_nested_shell_leaves_it_untyped() {
+    let d = tempfile::Builder::new().prefix("ptxp-hold-").tempdir_in("/tmp").unwrap();
+    let o = HoldOpts { session: "tab-n".into(), cols: 80, rows: 24, dir: Some("/".into()), from: None, records: None };
+    std::env::set_var("SHELL", "/bin/sh");
+    let mut c = ensure(d.path(), &o).unwrap();
+    frame(&mut c, HELLO, &[0, 80, 0, 24, 0]).unwrap();
+    // An interactive shell inside the session's shell, then the TUI in it.
+    frame(&mut c, DATA, b"stty -echo; exec 3>&1; sh -i\n").unwrap();
+    std::thread::sleep(Duration::from_millis(300));
+    frame(&mut c, DATA, b"sh -c 'printf \"\\033[?1003h\\033[?1006h\\033[?1004hTUI\"; kill -9 $$'; echo NESTED$((1+1))\n").unwrap();
+    let (_, got) = frames_until(&mut c, |g| has(g, b"NESTED2") && has(g, b"\x1b[?1003l"));
+    let on = got.windows(8).position(|w| w == b"\x1b[?1003h").unwrap();
+    let off = got.windows(8).rposition(|w| w == b"\x1b[?1003l").expect("turned off under the nested shell");
+    assert!(off > on && has(&got[on..], b"\x1b[?1004l"), "{:?}", String::from_utf8_lossy(&got));
+    frame(&mut c, DATA, b"\x1b[<35;43;22M\x1b[<64;43;17M\x1b[Iecho Q$((2+1))\n").unwrap();
+    let (_, more) = frames_until(&mut c, |g| has(g, b"Q3"));
+    let text = String::from_utf8_lossy(&more);
+    assert!(text.contains("Q3") && !text.contains("43;22M") && !text.contains("43;17M"), "{text:?}");
+    frame(&mut c, KILL, &[]).unwrap();
+}
+
+/// Reports never stay on under a shell at its prompt, even when the shell
+/// itself asked (a program can turn them on and die before its output is
+/// read, and then who asked looks like the shell): turned off in the
+/// stream, and a report never typed into it.
+#[test]
+fn a_shell_at_its_prompt_never_keeps_mouse_reports() {
     let d = tempfile::Builder::new().prefix("ptxp-hold-").tempdir_in("/tmp").unwrap();
     let o = HoldOpts { session: "tab-s".into(), cols: 80, rows: 24, dir: Some("/".into()), from: None, records: None };
     std::env::set_var("SHELL", "/bin/sh");
@@ -388,11 +416,11 @@ fn a_shell_that_asks_for_the_mouse_keeps_it() {
     frame(&mut c, HELLO, &[0, 80, 0, 24, 0]).unwrap();
     // A builtin: the shell itself prints it.
     frame(&mut c, DATA, b"stty -echo; printf '\\033[?1000hON\\n'; echo R$((0+1))\n").unwrap();
-    let (_, got) = frames_until(&mut c, |g| has(g, b"R1"));
-    std::thread::sleep(Duration::from_millis(600));
-    frame(&mut c, DATA, b"echo R$((1+1))\n").unwrap();
+    let (_, got) = frames_until(&mut c, |g| has(g, b"R1") && has(g, b"\x1b[?1000l"));
+    assert!(has(&got, b"\x1b[?1000hON"), "{:?}", String::from_utf8_lossy(&got));
+    frame(&mut c, DATA, b"\x1b[<0;5;5Mecho R$((1+1))\n").unwrap();
     let (_, more) = frames_until(&mut c, |g| has(g, b"R2"));
-    assert!(has(&got, b"\x1b[?1000hON") && !has(&more, b"\x1b[?1000l"), "{:?}", String::from_utf8_lossy(&more));
+    assert!(!String::from_utf8_lossy(&more).contains("0;5;5M"), "{:?}", String::from_utf8_lossy(&more));
     frame(&mut c, KILL, &[]).unwrap();
 }
 

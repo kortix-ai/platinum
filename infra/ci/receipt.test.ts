@@ -47,7 +47,8 @@ test('deploy-cp skips only its tests on a receipt, and still refuses red tests',
   expect(squash(doc.jobs.smoke.if)).toBe("${{ !cancelled() && needs.deploy.result == 'success' }}");
   const guard = doc.jobs.deploy.steps.find((s: any) => s.name === 'Blocking suite for this SHA');
   expect(doc.jobs.deploy.steps.indexOf(guard)).toBe(1); // right after checkout, before anything touches a host
-  expect(guard.run).toContain('^[0-9a-f]{32}$');
+  expect(guard.run).toContain('infra/scripts/verify-tests-receipt.sh');
+  expect(guard.env).toMatchObject({ RECEIPT: '${{ vars.PT_TESTS_RECEIPT }}', RECEIPT_SHA: '${{ vars.PT_TESTS_RECEIPT_SHA }}', CI_URL: '${{ vars.PLATINUM_CI_URL }}' });
 });
 
 test('deploy-hosts honours the same receipt and refuses to roll on red or unproven tests', () => {
@@ -61,7 +62,12 @@ test('deploy-hosts honours the same receipt and refuses to roll on red or unprov
   expect(squash(doc.jobs.freshness.if)).toBe("${{ github.event_name == 'push' }}");
   const guard = doc.jobs.roll.steps.find((s: any) => s.name === 'Blocking suite for this SHA');
   expect(doc.jobs.roll.steps.indexOf(guard)).toBe(1); // right after checkout, before SSH or any host
-  expect(guard.run).toContain('^[0-9a-f]{32}$');
+  // A dispatch's environment input is bound to its branch before any host.
+  const lane = doc.jobs.roll.steps.find((s: any) => s.name === 'The environment matches the branch');
+  expect(doc.jobs.roll.steps.indexOf(lane)).toBe(2);
+  expect(lane.run).toContain('Development:main|Staging:staging|Production:prod)');
+  expect(guard.run).toContain('infra/scripts/verify-tests-receipt.sh');
+  expect(guard.env).toMatchObject({ RECEIPT: '${{ vars.PT_TESTS_RECEIPT }}', RECEIPT_SHA: '${{ vars.PT_TESTS_RECEIPT_SHA }}', CI_URL: '${{ vars.PLATINUM_CI_URL }}' });
 });
 
 // ─── the controller end to end ─────────────────────────────────────────────
@@ -74,7 +80,7 @@ async function promotion(mode: 'green' | 'red' | 'partial' | 'configured') {
   const dir = mkdtempSync(join(tmpdir(), 'ci-receipt-'));
   const config = mkdtempSync(join(tmpdir(), 'ci-receipt-config-'));
   writeFileSync(join(dir, 'state.json'), JSON.stringify({ branches: { main: 'a'.repeat(40), staging: 'a'.repeat(40) }, before: {}, pulls: {} }));
-  if (mode === 'configured') writeFileSync(join(config, 'vars.env'), `PT_TESTS_RECEIPT="${'f'.repeat(32)}"\nOTHER="kept"\n`);
+  if (mode === 'configured') writeFileSync(join(config, 'vars.env'), `PT_TESTS_RECEIPT="${'f'.repeat(32)}"\nPT_TESTS_RECEIPT_SHA="${SHA}"\nOTHER="kept"\n`);
   const github = new URL('./github.ts', import.meta.url).pathname;
   const runner = new URL('./run.ts', import.meta.url).pathname;
   const controller = new URL('./controller.ts', import.meta.url).pathname;
@@ -104,7 +110,7 @@ mock.module(${JSON.stringify(github)},()=>({GitHub:class{
 const real=await import(${JSON.stringify(runner)});
 mock.module(${JSON.stringify(runner)},()=>({...real,runUnit:async(pt,input)=>{
  const receipt=input.vars.PT_TESTS_RECEIPT;
- console.log(JSON.stringify({test:'start',ref:input.ref,receipt:receipt??null,other:input.vars.OTHER??null}));
+ console.log(JSON.stringify({test:'start',ref:input.ref,receipt:receipt??null,receiptSha:input.vars.PT_TESTS_RECEIPT_SHA??null,other:input.vars.OTHER??null}));
  const legs=[{job:'api-unit',name:'tests/Tests/api-unit',matrix:{},result:mode==='red'?'failure':'success'},
   {job:'go',name:'tests/Tests/go (hosts/host-agent)-1',matrix:{module:'hosts/host-agent'},result:'success'},
   ...(mode==='partial'?[]:[{job:'go',name:'tests/Tests/go (hosts/invm-agent)-2',matrix:{module:'hosts/invm-agent'},result:'success'}])];
@@ -132,7 +138,7 @@ await import(${JSON.stringify(controller)});
 
 test('a promotion deploys on the receipt of the run that tested its exact SHA', async () => {
   const r = await promotion('green');
-  expect(r.starts.map(s => [s.ref, s.receipt])).toEqual([['refs/heads/main', null], ['refs/heads/staging', r.main.id]]);
+  expect(r.starts.map(s => [s.ref, s.receipt, s.receiptSha])).toEqual([['refs/heads/main', null, null], ['refs/heads/staging', r.main.id, SHA]]);
   expect(r.main).toMatchObject({ conclusion: 'success', testsPassed: true });
   expect(r.main.testsReceipt).toBeUndefined();
   // The reused run can never vouch for a later one.
@@ -151,5 +157,5 @@ test.each(['red', 'partial'] as const)('after a %s suite the promotion runs the 
 
 test('a receipt typed into the controller config is ignored; other variables still flow', async () => {
   const r = await promotion('configured');
-  expect(r.starts[0]).toMatchObject({ ref: 'refs/heads/main', receipt: null, other: 'kept' });
+  expect(r.starts[0]).toMatchObject({ ref: 'refs/heads/main', receipt: null, receiptSha: null, other: 'kept' });
 });

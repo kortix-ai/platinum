@@ -105,7 +105,8 @@ mock.module('./credits', () => ({
   applyCreditAdjustment: async (a: any) => { state.adjustCalls.push(a); return { applied: true, balanceMicros: 0, ledgerId: 'cl_1' }; },
   getAccount: async (orgId: string) => state.account ?? { orgId, balanceMicros: 0 },
   suspendAutoTopup: async (orgId: string, reason: string) => { state.suspendCalls.push([orgId, reason]); },
-  clearAutoTopupSuspension: async () => {},
+  clearAutoTopupSuspension: async () => true,
+  isAutoTopupHold: (r: any) => typeof r === 'string' && (r.startsWith('admin:') || r.startsWith('dispute:')),
 }));
 
 mock.module('./tierUpgrade', () => ({ maybeEvaluateOrg: async () => {} }));

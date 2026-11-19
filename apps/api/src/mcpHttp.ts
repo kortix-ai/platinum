@@ -5,12 +5,13 @@
 // published @platinum-dev/mcp package and all control-plane calls still travel
 // through @platinum-dev/sdk, so stdio and HTTP expose one tool contract.
 
-import { WebStandardStreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/webStandardStreamableHttp.js';
+import { discoveryApiUrl, HOSTED_API_URL, publicApiUrl } from './publicUrl';
 import { buildServer, mcpFetch, Platinum } from '../../../packages/mcp/src/server.ts';
 import { authenticateRequest } from './auth';
 import { isDashboardOrigin } from './dashboardOrigins';
+import { newMcpTransport } from './mcpTransport';
 
-const RESOURCE_METADATA = 'https://api.platinum.dev/.well-known/oauth-protected-resource';
+const resourceMetadata = () => `${discoveryApiUrl()}/.well-known/oauth-protected-resource`;
 
 function unauthorized(): Response {
   return Response.json(
@@ -18,7 +19,7 @@ function unauthorized(): Response {
     {
       status: 401,
       headers: {
-        'www-authenticate': `Bearer resource_metadata="${RESOURCE_METADATA}"`,
+        'www-authenticate': `Bearer resource_metadata="${resourceMetadata()}"`,
       },
     },
   );
@@ -42,15 +43,25 @@ export async function handleMcpHttp(request: Request): Promise<Response> {
   const token = authorization?.replace(/^Bearer\s+/i, '').trim();
   if (!token) return unauthorized();
 
+  // Stateless: every message is a POST. A GET used to open the transport's
+  // standalone SSE stream, which nothing here ever writes to or closes (a 15 s
+  // keepalive outlives the idle timeout), each one holding a whole server,
+  // transport and client (~733 KB): one key could open thousands. The MCP spec
+  // lets a server with no standalone stream answer 405, and SDK clients read it
+  // as "no stream". After auth, so an unauthenticated probe still gets the 401
+  // that points it at the OAuth metadata.
+  if (request.method !== 'POST') {
+    return Response.json(
+      { error: 'this MCP endpoint is stateless: send JSON-RPC messages with POST', code: 'method_not_allowed' },
+      { status: 405, headers: { allow: 'POST' } },
+    );
+  }
+
   const requestOrigin = new URL(request.url).origin;
-  const apiUrl = process.env.PT_PUBLIC_API_URL
-    ?? (process.env.PT_PRODUCTION === '1' ? 'https://api.platinum.dev' : requestOrigin);
+  const apiUrl = publicApiUrl(process.env.PT_PRODUCTION === '1' ? HOSTED_API_URL : requestOrigin);
   const client = new Platinum({ apiUrl, token, fetch: mcpFetch() });
   const server = buildServer(client);
-  const transport = new WebStandardStreamableHTTPServerTransport({
-    sessionIdGenerator: undefined,
-    enableJsonResponse: true,
-  });
+  const transport = newMcpTransport();
 
   await server.connect(transport);
   return transport.handleRequest(request);

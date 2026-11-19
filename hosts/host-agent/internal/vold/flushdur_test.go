@@ -18,6 +18,7 @@ import (
 
 	"github.com/kortix-ai/platinum/hosts/host-agent/internal/regionalcache"
 	"github.com/kortix-ai/platinum/hosts/host-agent/internal/vold/ublk"
+	"github.com/kortix-ai/platinum/hosts/host-agent/internal/volimg"
 )
 
 // flakyL2 is a memL2 that can fail its writes and add a round trip.
@@ -76,11 +77,12 @@ func (s *flushingStore) count() int {
 	return len(s.m)
 }
 
-// newDurMount is a test mount at the given flush level with an in-memory L2.
+// newDurMount is a test mount at the given flush level with an in-memory L2
+// and a store that keeps flush chains, as S3Store does.
 func newDurMount(t testing.TB, size int64, level string) (*Mount, *flakyL2, *flushingStore) {
 	m := newTestMount(t, size)
 	st := &flushingStore{memStore: memStore{m: map[string][]byte{}}}
-	m.d.cfg.Store = st
+	m.d.cfg.Store = chainedStore{flushingStore: st, chain: volimg.NewMemStore()}
 	l2 := newFlakyL2()
 	m.d.cfg.L2 = l2
 	m.d.l2 = newL2Tier(m.d.ctx, l2)

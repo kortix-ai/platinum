@@ -1,0 +1,124 @@
+{
+ "schema": "platinum.feature-evidence/v1",
+ "feature": "ptfs-readonly-mount",
+ "pr": 2699,
+ "commit": "a2716d06879c54fcb0aef7e45481ac6c8632906b",
+ "claim": "A volume mounts read-only on Linux and macOS with ptfs: 6,082 of 6,082 files byte-identical on prod, and a re-mount reads them from disk cache with 0 requests.",
+ "metrics": [
+  {
+   "name": "files whose sha256 on the mount equals the source tree",
+   "unit": "files",
+   "after": 6082,
+   "n": 2,
+   "where": "prod",
+   "source": "verify/shvol/b1-linux.sh (Linux FUSE) and shasum -a 256 over find(1) of the macOS NFS mount vs the uploaded tree, volume e2e-shvol-a5f476dd at vc_01M6KV7HJDCJ1H77RJH3D93BB4"
+  },
+  {
+   "name": "time to mount (list the whole tree once)",
+   "unit": "s",
+   "after": 0.33,
+   "n": 6,
+   "where": "prod",
+   "source": "ptfs mount log line 'listed ... in Ns', 3 macOS and 3 Linux mounts; the largest is 0.53 s, from the Linux container"
+  },
+  {
+   "name": "read every file after a re-mount, macOS NFS loopback (local APFS: 2.27 s)",
+   "unit": "s",
+   "after": 3.54,
+   "n": 1,
+   "where": "prod",
+   "source": "tar cf /dev/null -C mnt . (bsdtar reads contents) after an unmount and re-mount with the same --cache; ptfs reported 0 fetches"
+  },
+  {
+   "name": "requests to the API for that re-mounted full read",
+   "unit": "requests",
+   "before": 6089,
+   "after": 0,
+   "n": 2,
+   "where": "prod",
+   "source": "ptfs 'unmounted; N fetches' line: first mount (before) vs re-mount with the same cache (after), macOS and Linux"
+  },
+  {
+   "name": "warm git status on the mounted repo, Linux FUSE (local ext4 in the same container: 0.07 s)",
+   "unit": "s",
+   "after": 0.22,
+   "n": 2,
+   "where": "prod",
+   "source": "verify/shvol/b1-linux.sh 'git status warm' line, two warm runs"
+  },
+  {
+   "name": "first read of every file, request-bound at 20 requests/s, macOS",
+   "unit": "s",
+   "after": 560.2,
+   "n": 1,
+   "where": "prod",
+   "source": "tar cf /dev/null -C mnt . on a fresh cache; 6,089 content requests"
+  }
+ ],
+ "tests": [
+  {
+   "id": "verify/giga/checks_deep_volumes.py::volume.deep.listing_carries_mode_owner",
+   "kind": "giga",
+   "command": "python3 verify/giga/giga.py run --target dev --check volume.deep.listing_carries_mode_owner",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "on prod hosts without this change (run 20261104T184628-7b4280): every listing entry had mode=None uid=None gid=None while stat of /bin/run.sh said 493 (0755)"
+  },
+  {
+   "id": "hosts/host-agent/internal/volgw/fileentry_test.go: TestListEntryCarriesModeOwnerAndTarget",
+   "kind": "unit",
+   "command": "cd hosts/host-agent && go test ./internal/volgw/ -run TestListEntry",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "with origin/main's volgw/read.go: build failed, FileEntry has no field SymlinkTarget (listings carried no mode, owner or target)"
+  },
+  {
+   "id": "apps/api/src/vol/listEntry.test.ts",
+   "kind": "unit",
+   "command": "cd apps/api && bun test src/vol/listEntry.test.ts",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "origin/main has no listEntry module; its entryOut dropped mode, uid, gid and symlinkTarget from every listing row"
+  },
+  {
+   "id": "clients/ptfs/ptfs_test.go (paged listing, whole-file and block reads, single flight, 429 retry)",
+   "kind": "unit",
+   "command": "cd clients/ptfs && go test -race ./...",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "the package does not exist on origin/main"
+  },
+  {
+   "id": "verify/shvol/b1-linux.sh",
+   "kind": "e2e",
+   "command": "verify/shvol/b1-linux.sh scratchpad/ptfs-linux scratchpad/b1/src e2e-shvol-a5f476dd",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "origin/main has no client that mounts a volume outside a sandbox"
+  }
+ ],
+ "eval": [
+  {
+   "kind": "live-prod",
+   "commit": "a2716d06879c54fcb0aef7e45481ac6c8632906b",
+   "detail": "ptfs built at this commit mounted e2e-shvol-a5f476dd from macOS 26.2 (NFS loopback, no root) and from a debian:trixie container (FUSE); checksums identical, writes refused with EROFS, clean unmount on SIGTERM",
+   "source": "verify/shvol/b1-linux.sh and the macOS run recorded in PR #2699's description",
+   "result": "pass"
+  }
+ ],
+ "not_measured": [
+  {
+   "what": "executable bits and symlink targets in listings on prod",
+   "why": "the gateway half of this PR is not on prod hosts yet; on the measured hosts 84 of 84 executables showed as 0644"
+  },
+  {
+   "what": "the pre-prod gate",
+   "why": "the server change is two additive JSON fields; the gate runs on promotion with the batched host roll"
+  }
+ ],
+ "rollback": "Revert this PR. Old clients ignore the new listing fields and old hosts omit them; ptfs is a standalone binary with nothing deployed.",
+ "links": [
+  "docs/internal/shared-volumes.md",
+  "https://github.com/kortix-ai/platinum/pull/2688"
+ ]
+}

@@ -1,0 +1,95 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "head-job-outcome-too-large",
+  "pr": 3019,
+  "commit": "c569c9e3a090933df9d4a87407b104fb0fe2b18f",
+  "claim": "A merge-job wait on a sub_path mount gets the job's outcome even when the head's folder cannot be derived, so a host stops polling for jobs that are long done.",
+  "metrics": [
+    {
+      "name": "prod: head reads of one parked mount, all 422",
+      "unit": "reads/min",
+      "before": 41,
+      "n": 123,
+      "where": "prod",
+      "window": "2026-11-07T06:31Z/2026-11-07T06:34Z",
+      "source": "[req] lines via pt-cp: 123 reads in 180 s for vm_01M6ETSR63N8FQVRQPA2M7R4DW on host D7PXEF"
+    },
+    {
+      "name": "prod: jobs the host still waits on that the control plane has finished",
+      "unit": "jobs",
+      "before": 35,
+      "n": 35,
+      "where": "prod",
+      "window": "2026-11-07T06:35Z",
+      "source": "pendingJobs in the mount's state.json on the host, joined read-only to volume_merge_jobs: 35 of 35 done, the last at 2026-11-04T14:33:00Z"
+    },
+    {
+      "name": "prod: derivations a poll started and that failed sub_path_too_large",
+      "unit": "commands",
+      "before": 3,
+      "n": 3,
+      "where": "prod",
+      "window": "last 3 hours to 2026-11-07T06:34Z",
+      "source": "read-only host_commands, op volume.gateway.subimage, this volume: bytes 10738115704, max_bytes 10737418240"
+    },
+    {
+      "name": "local: merge-job waits answered 200 when the folder cannot be derived",
+      "unit": "of 2 cases",
+      "before": 0,
+      "after": 2,
+      "n": 2,
+      "where": "local",
+      "source": "headJobOutcome.int.test.ts on Postgres 16; before = hostApi.ts from main"
+    }
+  ],
+  "tests": [
+    {
+      "id": "headJobOutcome.int.test.ts::a finished job is answered when the head of its folder is over the cap",
+      "kind": "integration",
+      "command": "cd apps/api && bun test src/vol/headJobOutcome.int.test.ts (bun 1.4.2, Postgres 16, migrated as in CI)",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "Expected: 200, Received: 422"
+    },
+    {
+      "id": "headJobOutcome.int.test.ts::a parked job is answered too: the host still has to resubmit it",
+      "kind": "integration",
+      "command": "cd apps/api && bun test src/vol/headJobOutcome.int.test.ts (bun 1.4.2, Postgres 16, migrated as in CI)",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "Expected: 200, Received: 422"
+    },
+    {
+      "id": "headJobOutcome.int.test.ts::a read of the files still gets the refusal: there is no image to give it",
+      "kind": "integration",
+      "command": "cd apps/api && bun test src/vol/headJobOutcome.int.test.ts (bun 1.4.2, Postgres 16, migrated as in CI)",
+      "result": "pass",
+      "fails_without_change": false,
+      "without_change": "guards the existing behaviour: passes with and without the change"
+    }
+  ],
+  "eval": [
+    {
+      "kind": "ci",
+      "commit": "c569c9e3a090933df9d4a87407b104fb0fe2b18f",
+      "result": "pass",
+      "detail": "headJobOutcome.int 4/4 and hostMountHeadJobWait 1/1 on Postgres 16 with bun 1.4.2",
+      "source": "local run; PR checks on this commit"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "dynamic test: no giga check is possible for this",
+      "why": "It needs a folder over the cap and a mount that kept a finished job past its box. The integration test reads a real refused derivation row through the production call path."
+    },
+    {
+      "what": "prod after-number",
+      "why": "It needs this on prod. Expected: reads of this mount fall from 41 a minute to 0."
+    },
+    {
+      "what": "the host's retry loop",
+      "why": "settleJobs still retries any answer other than 404 or 403 every second. This PR removes the case that never ends and leaves that loop as it is."
+    }
+  ],
+  "rollback": "Revert the PR: a finished job on an over-cap folder again answers 422 and its host keeps polling. No schema or config change."
+}

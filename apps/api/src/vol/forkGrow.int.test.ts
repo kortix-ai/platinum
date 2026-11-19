@@ -98,6 +98,8 @@ const author = { kind: 'system' as const, id: null };
 s3Test('a fork of a 10 GiB volume is made at the org\'s 100 GiB, sharing every block', async () => {
   const { forkVolume } = await import('./service');
   const src = await source();
+  const trace = new TextEncoder().encode('PTBT boot trace');
+  await putObject(volS3()!, `${commitDir(volS3()!.cfg, orgId, src.vol.id, src.at.id)}boottrace.bin`, trace);
   const fork = await forkVolume(src.vol, src.at, `big-${Date.now()}`, author);
   vols.push(fork.id);
   expect(Number(fork.sizeGb)).toBe(100);
@@ -121,6 +123,8 @@ s3Test('a fork of a 10 GiB volume is made at the org\'s 100 GiB, sharing every b
   expect(parseMapSegment(last)).toEqual(parseMapSegment((await getObject(s3, objKey(s3.cfg, orgId, 'maps', src.segments[2]!)))!));
   expect(Buffer.from(last).readUInt32LE(8)).toBe(SEGMENT_BLOCKS);
   expect(await getObject(s3, `${dir}index.bin`)).toEqual(src.index);
+  // Growing only appends blocks: the boot trace goes with the fork.
+  expect(await getObject(s3, `${dir}boottrace.bin`)).toEqual(trace);
   // The source is untouched.
   expect(await getObject(s3, `${commitDir(s3.cfg, orgId, src.vol.id, src.at.id)}image.json`)).toEqual(src.image);
 });

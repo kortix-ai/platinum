@@ -1,4 +1,4 @@
-import { test, expect, beforeAll, afterAll } from 'bun:test';
+import { test, expect, beforeAll, afterAll, spyOn } from 'bun:test';
 import type postgres from 'postgres';
 import { AwsClient } from 'aws4fetch';
 import { Hono } from 'hono';
@@ -23,11 +23,12 @@ if (S3) {
   process.env.PT_S3_SECRET_KEY = process.env.PT_INT_S3_SECRET_KEY ?? '';
   process.env.PT_S3_REGION = process.env.PT_INT_S3_REGION ?? 'us-east-1';
 }
-const { handleWorkerStorage, _setKeyStatusForTests, _setSpoolHoldForTests, OBJECT_BUFFER_MAX, workerStorageServeOptions } = await import('./api/workerStorage');
+const { handleWorkerStorage, _setKeyStatusForTests, _clearMemberCacheForTests, _setSpoolHoldForTests, OBJECT_BUFFER_MAX, workerStorageServeOptions } = await import('./api/workerStorage');
 const { MAX_REQUEST_BODY_BYTES } = await import('./limits');
 const { _setFileUploadSpoolDirForTests, _setFileUploadSpoolLimitsForTests, _resetFileUploadSpoolForTests, FILE_UPLOAD_SPOOL_DIR } = await import('./fileUploadSpool');
 const { mintWorkerStorageCredential, WORKER_STORAGE_REGION } = await import('./workerStorage');
 const { s3Cfg, makeClient } = await import('./s3');
+const { patchOrgOverride } = await import('./config');
 const s3Test = S3 ? dbTest : ((name: string, _fn: any) => test.skip(`SKIP: PT_INT_S3_ENDPOINT not set — ${name}`, () => {}));
 
 let pg: ReturnType<typeof postgres> | null = null;
@@ -52,12 +53,48 @@ beforeAll(async () => {
   pg = intPg();
   orgId = await makeOrg(pg);
   _setKeyStatusForTests(async (id) => id === 'key_live');
+  await patchOrgOverride(orgId, { set: { cell: true } }, 'workerStorage.int');
 });
 afterAll(async () => {
   if (!pg) return;
   if (S3) { const c = makeClient(s3Cfg()!); const l = await c.list({ prefix: `orgs/${orgId}/` }); for (const o of (l.contents ?? []) as { key: string }[]) await c.delete(o.key).catch(() => {}); }
+  await patchOrgOverride(orgId, { unset: ['cell'] }, 'workerStorage.int');
   await cleanupOrg(pg, orgId);
   await pg.end();
+});
+
+dbTest('a credential stops working the moment its org loses Workers', async () => {
+  const c = cred('shop');
+  await patchOrgOverride(orgId, { set: { cell: false } }, 'workerStorage.int');
+  try {
+    const r = await call(c, 'GET', '/shop/deploy/current.json');
+    expect(r.status).toBe(403);
+    expect(await r.text()).toContain('AccessDenied');
+  } finally {
+    await patchOrgOverride(orgId, { set: { cell: true } }, 'workerStorage.int');
+  }
+});
+
+s3Test('a credential minted from a dashboard session dies with the membership, not at its expiry', async () => {
+  // A session mint carries the user and no API key. It used to be accepted
+  // outright, so a member removed from the org kept read, write and delete on
+  // the Worker folder until expiry (up to 12 h).
+  const userId = `u_wsmember_${Date.now()}`;
+  const memberId = `mem_${userId}`;
+  await pg!`INSERT INTO bauth_user (id, email) VALUES (${userId}, ${`${userId}@test.invalid`})`;
+  await pg!`INSERT INTO bauth_member (id, organization_id, user_id, role) VALUES (${memberId}, ${orgId}, ${userId}, 'member')`;
+  try {
+    const c = mintWorkerStorageCredential({ orgId, worker: 'shop', expiresAt: exp(), apiKeyId: null, userId });
+    expect((await call(c, 'GET', '/shop?list-type=2')).status).toBe(200);
+    await pg!`DELETE FROM bauth_member WHERE id = ${memberId}`;
+    _clearMemberCacheForTests();   // drop the 30 s cache, as waiting it out would
+    const r = await call(c, 'GET', '/shop?list-type=2');
+    expect(r.status).toBe(403);
+    expect(await r.text()).toContain('AccessDenied');
+  } finally {
+    await pg!`DELETE FROM bauth_member WHERE id = ${memberId}`.catch(() => {});
+    await pg!`DELETE FROM bauth_user WHERE id = ${userId}`.catch(() => {});
+  }
 });
 
 s3Test('a PUT lands under orgs/<org>/workers/<worker>/ and reads back through the endpoint', async () => {
@@ -70,6 +107,37 @@ s3Test('a PUT lands under orgs/<org>/workers/<worker>/ and reads back through th
   const h = await call(c, 'HEAD', '/shop/deploy-blobs/assets/sha256/aa/abc');
   expect(h.status).toBe(200);
   expect(h.headers.get('etag')).toBeTruthy();                       // celld treats a write without one as ambiguous
+});
+
+s3Test('an S3 sub-resource (?tagging, ?acl, ?retention, ?policy) never reaches the shared bucket', async () => {
+  // 2026-11-18 review: the method was checked, the query was not, so `PUT k?acl`
+  // could make an object of the platform's bucket public and `?retention` lock
+  // it past deletion. MinIO answers PutObjectTagging with 200, which is what a
+  // forwarded request looks like here.
+  const c = cred('shop');
+  expect((await call(c, 'PUT', '/shop/subres/k', { body: 'v' })).status).toBe(200);
+  const tagging = '<Tagging><TagSet><Tag><Key>a</Key><Value>b</Value></Tag></TagSet></Tagging>';
+  for (const [method, path, body] of [
+    ['PUT', '/shop/subres/k?tagging', tagging],
+    ['PUT', '/shop/subres/k?acl', '<AccessControlPolicy/>'],
+    ['PUT', '/shop/subres/k?retention', '<Retention><Mode>COMPLIANCE</Mode></Retention>'],
+    ['GET', '/shop/subres/k?tagging', undefined],
+    ['GET', '/shop?policy', undefined],
+    ['GET', '/shop?acl', undefined],
+  ] as const) {
+    const r = await call(c, method, path, body === undefined ? {} : { body });
+    expect(r.status, `${method} ${path}`).toBe(403);
+    expect(await r.text(), `${method} ${path}`).toContain('AccessDenied');
+  }
+  // The object-lock headers, on an otherwise ordinary PUT.
+  const locked = await call(c, 'PUT', '/shop/subres/k2', { body: 'v', headers: { 'x-amz-object-lock-mode': 'COMPLIANCE', 'x-amz-object-lock-retain-until-date': '2099-01-01T00:00:00Z' } });
+  expect(locked.status).toBe(501);
+  expect(await makeClient(s3Cfg()!).file(raw('subres/k2')).exists()).toBe(false);
+  // What celld sends still goes through.
+  const g = await call(c, 'GET', '/shop/subres/k?x-id=GetObject&response-content-type=text%2Fplain');
+  expect(g.status).toBe(200);
+  expect(await g.text()).toBe('v');
+  expect((await call(c, 'GET', '/shop?list-type=2&prefix=subres%2F&max-keys=10')).status).toBe(200);
 });
 
 s3Test('a GET ON THE WIRE carries Content-Length — celld refuses an object without one', async () => {
@@ -199,6 +267,35 @@ s3Test('through Cloudflare, a gzip-encoded object is decoded HERE and sent with 
     expect(res.headers.get('content-length')).toBe(String(plain.byteLength));
     expect(new Uint8Array(await res.arrayBuffer())).toEqual(plain);
   } finally { srv.stop(true); }
+});
+
+s3Test('a decoded GET reserves the body budget for what it may hold, not its compressed length', async () => {
+  // A small gzip inflates to up to OBJECT_BUFFER_MAX when decoded here. Reserving
+  // the compressed length let one org's concurrent GETs of a gzip bomb hold GiBs
+  // against a budget that saw MBs. The decode path keys on cf-ray, which any
+  // client can send.
+  const budget = await import('./bodyBudget');
+  const real = budget.acquireBodyBudget;
+  const asked: number[] = [];
+  const spy = spyOn(budget, 'acquireBodyBudget').mockImplementation(((n: number, ...rest: any[]) => { asked.push(n); return (real as any)(n, ...rest); }) as any);
+  try {
+    const c = cred('shop');
+    const plain = new Uint8Array(1 << 20);   // 1 MiB of zeros: about 1 KB of gzip
+    const gz = Bun.gzipSync(plain);
+    expect(gz.byteLength).toBeLessThan(16 * 1024);
+    await call(c, 'PUT', '/shop/r2/b/bomb.gz', { body: gz, headers: { 'content-encoding': 'gzip' } });
+    asked.length = 0;
+    const res = await call(c, 'GET', '/shop/r2/b/bomb.gz', { headers: { 'cf-ray': 'a4d982b96a9bdfc0-BEG' } });
+    expect(res.status).toBe(200);
+    expect((await res.arrayBuffer()).byteLength).toBe(plain.byteLength);
+    expect(asked.length, 'the GET took a budget lease').toBeGreaterThan(0);
+    expect(Math.max(...asked), `reserved ${asked.join(',')} B for a ${gz.byteLength} B gzip of ${plain.byteLength} B`).toBeGreaterThanOrEqual(plain.byteLength);
+    // A plain (not decoded) GET still reserves its exact length.
+    await call(c, 'PUT', '/shop/r2/b/plain', { body: 'abc' });
+    asked.length = 0;
+    expect((await call(c, 'GET', '/shop/r2/b/plain')).status).toBe(200);
+    expect(asked).toEqual([3]);
+  } finally { spy.mockRestore(); }
 });
 
 s3Test('through Cloudflare every answer is no-transform; a direct answer keeps the Cache-Control it was stored with', async () => {
@@ -398,4 +495,36 @@ s3Test('every credential that should not work does not', async () => {
   }
   // A header that names a second key.
   expect((await call(cred('shop'), 'PUT', '/shop/x', { body: 'x', headers: { 'x-amz-copy-source': `/pt-int/orgs/${orgId}/workers/other/nodes/n2.json` } })).status).toBe(501);
+});
+
+// A credential minted from a session (no API key) is alive only while its user
+// is an unbanned member of the org: member removal and bans revoke keys and
+// sessions, and this stateless credential used to outlive both for its 12 h
+// TTL (review 2026-11-16). One user per case: the verdict is cached 30 s.
+dbTest('a session-minted credential dies with its user\'s membership or a ban', async () => {
+  const stamp = `${process.pid}_${Date.now().toString(36)}`;
+  const users: string[] = [];
+  const user = async (tag: string, member: boolean, banned = false) => {
+    const id = `user_ws_${tag}_${stamp}`;
+    users.push(id);
+    await pg!`INSERT INTO bauth_user (id, name, email, email_verified, banned, created_at, updated_at)
+              VALUES (${id}, 'ws', ${id + '@example.com'}, true, ${banned}, now(), now())`;
+    if (member) await pg!`INSERT INTO bauth_member (id, organization_id, user_id, role, created_at) VALUES (${'mem_' + id}, ${orgId}, ${id}, 'member', now())`;
+    return id;
+  };
+  const status = async (userId: string) => (await call(
+    mintWorkerStorageCredential({ orgId, worker: 'shop', expiresAt: exp(), apiKeyId: null, userId }), 'GET', '/shop/deploy/current.json')).status;
+  try {
+    const removed = await user('removed', false);
+    const banned = await user('banned', true, true);
+    const member = await user('member', true);
+    expect(await status(removed)).toBe(403);
+    expect(await status(banned)).toBe(403);
+    expect(await status(member)).not.toBe(403);
+  } finally {
+    for (const id of users) {
+      await pg!`DELETE FROM bauth_member WHERE user_id = ${id}`;
+      await pg!`DELETE FROM bauth_user WHERE id = ${id}`;
+    }
+  }
 });

@@ -26,17 +26,19 @@
 //     // the work RPO (ptxp-v2 P1, flags.vol_rpo_enabled for the org): absent otherwise
 //     unsaved_age_s,    // seconds since the oldest write not yet saved; 0 = all saved, null = its host does not report it
 //     backpressure,     // the host is slowing the disk's writes until a save lands
+//     rpo_target_s,     // M0: the bounded RPO, the most seconds of saved work a host loss may cost (vol.rpo_target_s)
 //   }
 // and `warning.code` "unsaved_age" when unsaved_age_s passes vol.rpo_warn_s.
 
-import { and, eq, inArray, isNull } from 'drizzle-orm';
+import { and, eq, inArray, isNull, like, sql, type SQL } from 'drizzle-orm';
 import { db } from '../db/client';
+import { ATTACHED_MOUNT_STATES } from './volumeMountState';
 import { hosts, sandboxes, volumeMounts } from '../db/schema';
 import { diskAutogrowMaxGb as autogrowMaxGb, rootDiskCapGb, volRpoEnabled, volRpoLimits } from '../config';
 import { VOL_V_ASYNC_INDEX } from './meta';
 
 /** The mount row fields root_disk is derived from. */
-export type RootMountLike = {
+type RootMountLike = {
   id: string;
   volumeId: string;
   state: string;
@@ -49,9 +51,9 @@ export type RootMountLike = {
   hostVolV?: number | null;
 };
 
-export type RootDiskWarning = { code: string; message: string; detail: string | null };
+type RootDiskWarning = { code: string; message: string; detail: string | null };
 
-export type RootDisk = {
+type RootDisk = {
   volume_id: string;
   mount_id: string;
   state: string;
@@ -65,16 +67,17 @@ export type RootDisk = {
   free_bytes?: number | null;
   unsaved_age_s?: number | null;
   backpressure?: boolean;
+  rpo_target_s?: number;
 };
 
 /** The RPO half's inputs (flags.vol_rpo_enabled for the org); null when off. */
-export type RpoView = { warnS: number; now?: number } | null;
+type RpoView = { warnS: number; targetS?: number; now?: number } | null;
 
 /** The sandbox fields the size half of root_disk is derived from. */
-export type RootSandboxLike = { orgId: string; diskGb: number; metadata: unknown };
+type RootSandboxLike = { orgId: string; diskGb: number; metadata: unknown };
 
 /** The size half of root_disk: how big the disk is, may become, and grows by itself to. */
-export function rootDiskSize(s: RootSandboxLike): Pick<RootDisk, 'size_gb' | 'max_gb' | 'autogrow_max_gb' | 'used_pct' | 'free_bytes'> {
+function rootDiskSize(s: RootSandboxLike): Pick<RootDisk, 'size_gb' | 'max_gb' | 'autogrow_max_gb' | 'used_pct' | 'free_bytes'> {
   const vm = (s.metadata as any)?.vmDisk;
   const num = (v: unknown) => (v == null || !Number.isFinite(Number(v)) ? null : Number(v));
   return {
@@ -87,7 +90,7 @@ export function rootDiskSize(s: RootSandboxLike): Pick<RootDisk, 'size_gb' | 'ma
 }
 
 /** States in which the disk is live or still being saved, so an error means changes are at risk now. */
-const LIVE_STATES = new Set(['mounted', 'unflushed', 'pending', 'pulling']);
+const LIVE_STATES = new Set<string>([...ATTACHED_MOUNT_STATES, 'unflushed']);
 
 const CODE_RE = /^([a-z_]+):/;
 
@@ -99,7 +102,30 @@ const REMEDY: Record<string, { reason: string; remedy: string }> = {
   },
 };
 
-const GENERIC_REMEDY = 'saving keeps retrying while the box runs; do not stop the box until this clears, or the unsaved changes may be lost';
+/**
+ * Every other failure. Saving retries by itself, and nothing unsaved is
+ * dropped when the box stops: the host keeps the writes and the box starts
+ * again only once its disk has saved (rootVolume.ts repointRootMount). The old
+ * "do not stop the box until this clears" left a user with no way out
+ * (2026-11-04, main2).
+ */
+const GENERIC_REMEDY = 'saving retries by itself; stopping or restarting the box is safe: it starts again only once its disk has saved';
+
+/**
+ * A guest that cannot be frozen for a save (vold commit.go: a freeze that
+ * timed out, a thaw that never answered): the box is not answering. A restart
+ * saves the disk from the host as it stands (crash-consistent) and boots again;
+ * PTXP boxes do it by themselves after a while (boxRestart.ts).
+ */
+const FREEZE_RE = /could not be frozen|freeze|thaw/i;
+/**
+ * The guest writes faster than its device takes them, so vold does not freeze
+ * it for a save (#2615: a freeze then stalled every writer for minutes,
+ * 2026-11-04). The box answers; saving catches up when the burst ends.
+ */
+const WRITING_HARD_RE = /writing[_ ]hard|writes faster than its device/i;
+const WRITING_HARD_REMEDY = 'the box is writing faster than its disk can be saved (an install or a build); saving catches up by itself once that burst ends, and stopping or restarting is safe';
+const FREEZE_REMEDY = 'the box is not answering, so it cannot be paused for a save; it heals by itself, or `ptxp restart` now saves the disk as it stands and starts it again (running programs restart)';
 
 function iso(v: Date | string | null): string | null {
   if (v == null) return null;
@@ -161,7 +187,7 @@ export function rootDiskWarning(m: Pick<RootMountLike, 'state' | 'lastCommitAt' 
   const code = error.match(CODE_RE)?.[1] ?? 'commit_failed';
   const known = REMEDY[code];
   const reason = known?.reason ?? reasonOf(error);
-  const remedy = known?.remedy ?? GENERIC_REMEDY;
+  const remedy = known?.remedy ?? (WRITING_HARD_RE.test(error) ? WRITING_HARD_REMEDY : FREEZE_RE.test(error) ? FREEZE_REMEDY : GENERIC_REMEDY);
   return {
     code,
     message: `This box's ${what} is not being saved: ${reason}; ${since}${size} are not saved — ${remedy}.`,
@@ -238,6 +264,7 @@ export function rootDiskView(m: RootMountLike, rpo: RpoView = null, what = 'disk
     const age = unsavedAgeS(m, rpo.now);
     view.unsaved_age_s = age;
     view.backpressure = m.backpressure === true;
+    if (rpo.targetS) view.rpo_target_s = rpo.targetS;
     view.warning ??= unsavedAgeWarning(age, rpo.warnS, view.backpressure, what);
   }
   return view;
@@ -261,18 +288,22 @@ const ROOT_COLUMNS = {
  * unique per sandbox: volume_mounts_live_sandbox_path_uq). Sandboxes without a
  * root volume are absent from the map; callers answer null for them.
  */
-export async function rootDisksFor(sandboxIds: readonly string[]): Promise<Map<string, RootDisk>> {
-  const out = new Map<string, RootDisk>();
+async function rootDisksFor(sandboxIds: readonly string[]): Promise<Map<string, RootDisk>> {
   const ids = [...new Set(sandboxIds.filter(Boolean))];
-  if (!ids.length) return out;
+  if (!ids.length) return new Map<string, RootDisk>();
   const rows = await db.select({ ...ROOT_COLUMNS, orgId: sandboxes.orgId, diskGb: sandboxes.diskGb, metadata: sandboxes.metadata })
     .from(volumeMounts)
     .innerJoin(sandboxes, eq(sandboxes.id, volumeMounts.sandboxId))
     .leftJoin(hosts, eq(hosts.id, volumeMounts.hostId))
     .where(and(inArray(volumeMounts.sandboxId, ids), eq(volumeMounts.mountPath, '/'), isNull(volumeMounts.unmountedAt)));
-  const warnS = volRpoLimits().warnS;
+  return rootDisksFromRows(rows);
+}
+
+export function rootDisksFromRows(rows: RootPageRow[]): Map<string, RootDisk> {
+  const out = new Map<string, RootDisk>();
+  const { warnS, targetS } = volRpoLimits();
   for (const r of rows) {
-    const rpo: RpoView = volRpoEnabled(r.orgId) ? { warnS } : null;
+    const rpo: RpoView = volRpoEnabled(r.orgId) ? { warnS, targetS } : null;
     out.set(r.sandboxId!, { ...rootDiskView(r, rpo), ...rootDiskSize(r as RootSandboxLike) });
   }
   return out;
@@ -288,14 +319,16 @@ export async function rootDiskFor(sandboxId: string): Promise<RootDisk | null> {
  * A failed lookup answers null rather than failing the listing: the field is
  * an annotation, and a list that 500s hides every box, not just the warning.
  */
-export async function withRootDisks<T extends { id: string }>(rows: T[]): Promise<Array<T & { root_disk: RootDisk | null; work_disk: WorkDisk | null }>> {
+export async function withRootDisks<T extends { id: string }>(rows: T[]): Promise<Array<T & { root_disk: RootDisk | null; work_disk: WorkDisk | null; home_disk: WorkDisk | null }>> {
   let disks = new Map<string, RootDisk>();
   let work = new Map<string, WorkDisk>();
+  let home = new Map<string, WorkDisk>();
   const ids = rows.map((r) => r.id);
-  const [d, w] = await Promise.allSettled([rootDisksFor(ids), workDisksFor(ids)]);
+  const [d, w, h] = await Promise.allSettled([rootDisksFor(ids), workDisksFor(ids), homeDisksFor(ids)]);
   if (d.status === 'fulfilled') disks = d.value; else console.warn('[root_disk] lookup failed', (d.reason as Error)?.message);
   if (w.status === 'fulfilled') work = w.value; else console.warn('[work_disk] lookup failed', (w.reason as Error)?.message);
-  return rows.map((r) => ({ ...r, root_disk: disks.get(r.id) ?? null, work_disk: work.get(r.id) ?? null }));
+  if (h.status === 'fulfilled') home = h.value; else console.warn('[home_disk] lookup failed', (h.reason as Error)?.message);
+  return rows.map((r) => ({ ...r, root_disk: disks.get(r.id) ?? null, work_disk: work.get(r.id) ?? null, home_disk: home.get(r.id) ?? null }));
 }
 
 // ── work_disk (ptxp-v2 P1) ────────────────────────────────────────────────
@@ -307,10 +340,10 @@ export async function withRootDisks<T extends { id: string }>(rows: T[]): Promis
 //   work_disk: null | { volume_id, mount_id, path, state, saved_at,
 //                       unsaved_bytes, warning, unsaved_age_s?, backpressure? }
 
-export type WorkDisk = Omit<RootDisk, 'size_gb' | 'max_gb' | 'autogrow_max_gb' | 'used_pct' | 'free_bytes'> & { path: string };
+type WorkDisk = Omit<RootDisk, 'size_gb' | 'max_gb' | 'autogrow_max_gb' | 'used_pct' | 'free_bytes'> & { path: string };
 
 /** `work_disk` for a page of sandboxes, in one query: each one's exclusive non-root mount (at most one per path; /work first). */
-export async function workDisksFor(sandboxIds: readonly string[]): Promise<Map<string, WorkDisk>> {
+async function workDisksFor(sandboxIds: readonly string[]): Promise<Map<string, WorkDisk>> {
   const out = new Map<string, WorkDisk>();
   const ids = [...new Set(sandboxIds.filter(Boolean))];
   if (!ids.length) return out;
@@ -319,11 +352,16 @@ export async function workDisksFor(sandboxIds: readonly string[]): Promise<Map<s
     .innerJoin(sandboxes, eq(sandboxes.id, volumeMounts.sandboxId))
     .leftJoin(hosts, eq(hosts.id, volumeMounts.hostId))
     .where(and(inArray(volumeMounts.sandboxId, ids), eq(volumeMounts.exclusive, true), isNull(volumeMounts.unmountedAt)));
+  return workDisksFromRows(rows);
+}
+
+export function workDisksFromRows(rows: WorkPageRow[]): Map<string, WorkDisk> {
+  const out = new Map<string, WorkDisk>();
   rows.sort((a: any, b: any) => (a.path === '/work' ? -1 : b.path === '/work' ? 1 : String(a.path).localeCompare(String(b.path))));
-  const warnS = volRpoLimits().warnS;
+  const { warnS, targetS } = volRpoLimits();
   for (const r of rows) {
     if (r.path === '/' || out.has(r.sandboxId!)) continue;
-    const rpo: RpoView = volRpoEnabled(r.orgId) ? { warnS } : null;
+    const rpo: RpoView = volRpoEnabled(r.orgId) ? { warnS, targetS } : null;
     out.set(r.sandboxId!, { ...rootDiskView(r, rpo, 'work volume'), path: r.path });
   }
   return out;
@@ -332,4 +370,64 @@ export async function workDisksFor(sandboxIds: readonly string[]): Promise<Map<s
 /** `work_disk` for one sandbox. */
 export async function workDiskFor(sandboxId: string): Promise<WorkDisk | null> {
   return (await workDisksFor([sandboxId])).get(sandboxId) ?? null;
+}
+
+// ── home_disk (M0) ────────────────────────────────────────────────────────
+//
+// The sandbox response's `home_disk`: the box's writable mount of a shared
+// volume under /home (PTXP's /home/dev: many writers, per-file merges), the
+// same shape as work_disk. It carries the same bounded RPO, so a home that is
+// behind on saving is as loud as a work volume.
+
+/** `home_disk` for a page of sandboxes, in one query: each one's writable whole-volume, non-exclusive mount under /home (/home/dev first). */
+async function homeDisksFor(sandboxIds: readonly string[]): Promise<Map<string, WorkDisk>> {
+  const out = new Map<string, WorkDisk>();
+  const ids = [...new Set(sandboxIds.filter(Boolean))];
+  if (!ids.length) return out;
+  const rows = await db.select({ ...ROOT_COLUMNS, path: volumeMounts.mountPath, orgId: sandboxes.orgId, exclusive: volumeMounts.exclusive })
+    .from(volumeMounts)
+    .innerJoin(sandboxes, eq(sandboxes.id, volumeMounts.sandboxId))
+    .leftJoin(hosts, eq(hosts.id, volumeMounts.hostId))
+    .where(and(inArray(volumeMounts.sandboxId, ids), eq(volumeMounts.readOnly, false), eq(volumeMounts.subPath, ''),
+      like(volumeMounts.mountPath, '/home%'), isNull(volumeMounts.unmountedAt)));
+  return homeDisksFromRows(rows);
+}
+
+export function homeDisksFromRows(rows: WorkPageRow[]): Map<string, WorkDisk> {
+  const out = new Map<string, WorkDisk>();
+  rows.sort((a: any, b: any) => (a.path === '/home/dev' ? -1 : b.path === '/home/dev' ? 1 : String(a.path).localeCompare(String(b.path))));
+  const { warnS, targetS } = volRpoLimits();
+  for (const r of rows) {
+    if (r.exclusive === true || out.has(r.sandboxId!)) continue;
+    const rpo: RpoView = volRpoEnabled(r.orgId) ? { warnS, targetS } : null;
+    out.set(r.sandboxId!, { ...rootDiskView(r, rpo, 'home volume'), path: r.path });
+  }
+  return out;
+}
+
+/** `home_disk` for one sandbox. */
+export async function homeDiskFor(sandboxId: string): Promise<WorkDisk | null> {
+  return (await homeDisksFor([sandboxId])).get(sandboxId) ?? null;
+}
+
+// LIST uses the same row inputs/renderers, correlated only to its bounded page.
+// Arrays retain every candidate so work/home selection stays in the same JS sort.
+type RootPageRow = RootMountLike & RootSandboxLike & { sandboxId: string | null };
+type WorkPageRow = RootMountLike & { sandboxId: string | null; orgId: string; path: string; exclusive?: boolean };
+export function pageDiskColumns() {
+  const inputs = { ...ROOT_COLUMNS, orgId: sql<string>`${sandboxes.orgId}` };
+  // SQL aliases are required: json_agg uses database column labels, not
+  // Drizzle's result mapper (which does not run inside JSON).
+  const aliasedRows = (predicate: SQL) => {
+    const columns = { ...inputs, path: volumeMounts.mountPath, exclusive: volumeMounts.exclusive };
+    const projection = Object.fromEntries(Object.entries(columns).map(([key, value]) => [key, sql`${value}`.as(key)]));
+    return db.select(projection).from(volumeMounts).leftJoin(hosts, eq(hosts.id, volumeMounts.hostId))
+      .where(and(eq(volumeMounts.sandboxId, sandboxes.id), isNull(volumeMounts.unmountedAt), predicate));
+  };
+  const json = <T>(query: ReturnType<typeof aliasedRows>) => sql<T[]>`(SELECT coalesce(json_agg(annotation), '[]'::json) FROM (${query}) annotation)`;
+  return {
+    __rootInputs: json<Omit<RootPageRow, 'diskGb' | 'metadata'>>(aliasedRows(eq(volumeMounts.mountPath, '/'))),
+    __workInputs: json<WorkPageRow>(aliasedRows(eq(volumeMounts.exclusive, true))),
+    __homeInputs: json<WorkPageRow>(aliasedRows(and(eq(volumeMounts.readOnly, false), eq(volumeMounts.subPath, ''), like(volumeMounts.mountPath, '/home%'))!)),
+  };
 }

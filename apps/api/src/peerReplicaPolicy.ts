@@ -5,8 +5,8 @@ import { createHash } from 'node:crypto';
 // below the host agent's 85% emergency-reclaim watermark, so admitting a full
 // rootfs + memory replica cannot immediately push the peer into emergency mode.
 export const PEER_REPLICA_MAX_PROJECTED_DISK_USED_PCT = 80;
-export const PEER_REPLICA_MAX_HEARTBEAT_AGE_MS = 2 * 60_000;
-export const PEER_REPLICA_MAX_DISK_SAMPLE_AGE_MS = 2 * 60_000;
+const PEER_REPLICA_MAX_HEARTBEAT_AGE_MS = 2 * 60_000;
+const PEER_REPLICA_MAX_DISK_SAMPLE_AGE_MS = 2 * 60_000;
 // Full replicas currently have no lifecycle-safe byte ledger or automatic
 // eviction. Keep both the default and the operator-visible maximum at zero
 // until fenced byte reservations and reclamation exist. The selector remains
@@ -21,14 +21,14 @@ export type PeerReplicaCandidate = {
   metadata: unknown;
 };
 
-export type EligiblePeerReplicaTarget = PeerReplicaCandidate & {
+type EligiblePeerReplicaTarget = PeerReplicaCandidate & {
   fsTotalBytes: number;
   fsAvailBytes: number;
   projectedAvailBytes: number;
   projectedUsedPct: number;
 };
 
-export type PeerReplicaRejectReason =
+type PeerReplicaRejectReason =
   | 'wrong_region'
   | 'cordoned'
   | 'stale_heartbeat'
@@ -36,7 +36,7 @@ export type PeerReplicaRejectReason =
   | 'stale_disk_metrics'
   | 'disk_pressure';
 
-export type PeerReplicaSelection = {
+type PeerReplicaSelection = {
   expectedBytes: number;
   targets: EligiblePeerReplicaTarget[];
   eligibleCount: number;

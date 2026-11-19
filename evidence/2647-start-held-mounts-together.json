@@ -1,0 +1,61 @@
+{
+ "schema": "platinum.feature-evidence/v1",
+ "feature": "start-held-mounts-together",
+ "pr": 2647,
+ "commit": "3493af7c0527ce2cb04cef6c58f5c3c3a81a6d21",
+ "claim": "A start makes every held (parked optional) drive due in the same round trip as the other re-points instead of one awaited UPDATE per drive.",
+ "metrics": [
+  {
+   "name": "volMountsForCommand sandbox.start, two held drives: sequential DB round trips",
+   "unit": "count",
+   "before": 3,
+   "after": 2,
+   "n": 1,
+   "where": "local",
+   "source": "src/vol/bootMountRoundTrips.int.test.ts with src/test/roundTrips.ts (cp-roundtrips clock), Postgres 16, host vol_v 14; 7 statements both ways"
+  },
+  {
+   "name": "prod Kortix [start-timing] enqueue p50 after #2638 (held drives not batched)",
+   "unit": "ms",
+   "before": 96,
+   "n": 21,
+   "where": "prod",
+   "window": "2026-11-04T13:42:51Z/13:56Z",
+   "source": "pt-cp journal [start-timing] org …ETZ3FV (read-only); 97 ms before #2638; boxes without mounts 32-33 ms"
+  }
+ ],
+ "tests": [
+  {
+   "id": "bootMountRoundTrips.int.test.ts: a start makes two held drives due in one round trip",
+   "kind": "integration",
+   "command": "cd apps/api && bun test src/vol/bootMountRoundTrips.int.test.ts",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "3 round trips (expected <= 2): the case fails; the other two cases pass on main"
+  },
+  {
+   "id": "77 mount-related int files",
+   "kind": "integration",
+   "command": "run-int.sh over src/vol/*.int, api/sandboxes.*.int, api/volumes*.int, rootDiskGrow.int",
+   "result": "pass",
+   "fails_without_change": false,
+   "without_change": "586 pass, 0 fail"
+  }
+ ],
+ "eval": [
+  {
+   "kind": "ci",
+   "commit": "3493af7c0527ce2cb04cef6c58f5c3c3a81a6d21",
+   "result": "pass",
+   "detail": "bootMountRoundTrips 3/3 (held case fails on main), mount int files 586/586, tsc clean",
+   "source": "local run-int.sh (postgres:16)"
+  }
+ ],
+ "not_measured": [
+  {
+   "what": "prod Kortix start enqueue after the deploy",
+   "why": "measured from [start-timing] once live; expected about one round trip (~15 ms) less per start with two held drives"
+  }
+ ],
+ "rollback": "Revert the PR: held drives are made due one awaited UPDATE at a time again."
+}

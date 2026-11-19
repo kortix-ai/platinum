@@ -1,11 +1,21 @@
 [Unit]
-Description=Run the Platinum CAS chunk GC nightly at 04:00 UTC
+Description=Fire the Platinum CAS chunk GC tick hourly; the 04:00 UTC firing is the daily run
 
 [Timer]
-# The hour the in-process scheduler used (PT_CAS_GC_HOUR_UTC default 4), with
-# the jitter it applied. Persistent=false: a missed night is simply the next
-# night — the sweep resumes from its cursor.
-OnCalendar=*-*-* 04:00:00 UTC
+# Hourly, and the tick decides (apps/api/scripts/cas-sweep-tick.ts). 04:00 is the
+# daily run, the hour the in-process scheduler used (PT_CAS_GC_HOUR_UTC default
+# 4), with the jitter it applied. Every other firing exits at once unless
+# storage.cas_sweep_catchup is on and a pass is part way.
+#
+# Unit=, not the sweep itself. By default systemd re-fires a timer the moment a
+# unit that outlived its interval ends, and DeferReactivation= needs systemd 258
+# where the control planes run 249 and 255. Firing the short tick instead keeps
+# this on the hour through a 12 h sweep.
+#
+# Persistent=false: a missed night is simply the next night — the sweep resumes
+# from its cursor.
+Unit=platinum-cas-gc-tick.service
+OnCalendar=*-*-* *:00:00 UTC
 RandomizedDelaySec=15min
 Persistent=false
 

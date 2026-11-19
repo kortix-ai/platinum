@@ -27,6 +27,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log"
@@ -63,7 +64,8 @@ type pendingVM struct {
 	jailDir   string
 	tap       string
 	ip        string
-	ipOct     int // (hi<<8)|lo, 0 when the address could not be recovered
+	mac       string // the guest NIC's MAC; "" when ip is unknown
+	ipOct     int    // (hi<<8)|lo, 0 when the address could not be recovered
 	firstSeen time.Time
 	attempts  int
 }
@@ -240,16 +242,76 @@ func newHeldVM(sandboxID string, pid int) *pendingVM {
 	if pid > 0 {
 		if b, err := procCmdline(strconv.Itoa(pid)); err == nil {
 			p.tap, p.ip = recovery.ParseCHArgvTapIP(string(b))
+			if p.tap == "" && p.ip == "" {
+				// A RESTORED hypervisor (stop-snap resume, restore, warm fork)
+				// has no --net or --cmdline in its argv: its NIC comes from the
+				// config.json it was restored from.
+				p.tap, p.ip = restoreConfigTapIP(strings.Split(strings.TrimRight(string(b), "\x00"), "\x00"))
+			}
 		}
 	}
 	if oct, ok := recovery.IPOct(p.ip); ok {
 		p.ipOct = oct
+		p.mac = guestMAC(oct)
 		ipMu.Lock()
 		usedIPs[oct] = true
 		ipMu.Unlock()
 	}
 	return p
 }
+
+// restoreConfigTapIP reads a restored hypervisor's TAP and guest address from
+// the config.json it was restored from (chRestoreSourceDir). The address is
+// decoded from the NIC's MAC, so only a NIC this host minted yields one
+// (guestMACToIP), the same rule ipFromRestoreConfig applies to reservations.
+func restoreConfigTapIP(fields []string) (tap, ip string) {
+	dir := chRestoreSourceDir(fields)
+	if dir == "" {
+		return "", ""
+	}
+	b, err := os.ReadFile(filepath.Join(dir, "config.json"))
+	if err != nil {
+		return "", ""
+	}
+	var cfg struct {
+		Net []struct {
+			Tap string `json:"tap"`
+			Mac string `json:"mac"`
+		} `json:"net"`
+	}
+	if json.Unmarshal(b, &cfg) != nil {
+		return "", ""
+	}
+	for _, n := range cfg.Net {
+		if a := guestMACToIP(n.Mac); a != "" && n.Tap != "" {
+			return n.Tap, a
+		}
+	}
+	return "", ""
+}
+
+// pendingBindings is the anti-spoof truth for VMs held for recovery: alive and
+// on the bridge, but not in vms[]. Left out, each one's TAP read as an
+// unaccounted bridge port and ensureAntispoof disarmed the whole host, which
+// in turn failed the secrets health gate for every armed sandbox on it. Their
+// TAP and address come from the hypervisor itself (newHeldVM), and the address
+// is reserved for them, so binding it cannot hand another guest's address to
+// this TAP. One held without a known address is left out and still reads as
+// uncovered: arming over its TAP would blackhole it.
+func pendingBindings() []pendingBinding {
+	pendingMu.Lock()
+	defer pendingMu.Unlock()
+	out := make([]pendingBinding, 0, len(pendingVMs))
+	for id, p := range pendingVMs {
+		if p == nil || p.tap == "" || p.ip == "" || p.mac == "" {
+			continue
+		}
+		out = append(out, pendingBinding{id: id, tap: p.tap, ip: p.ip, mac: p.mac})
+	}
+	return out
+}
+
+type pendingBinding struct{ id, tap, ip, mac string }
 
 // handleRecoveryFailure decides what to do with one sandbox whose startup
 // probe failed, and returns 1 if it was held for retry. sockIdx is the
@@ -354,8 +416,10 @@ func adoptPending(id string, v *vmEntry) bool {
 		dropPending(id)
 		return false
 	}
+	markAdoptedUnhydrated(id)
 	trackVM(id, v)
 	dropPending(id)
+	rehydrateAdoptedVM(id)
 	return true
 }
 
@@ -567,6 +631,20 @@ var vmLifecycleOps = map[string]bool{
 	"sandbox.clone":               true,
 }
 
+// vmTeardownOps take a sandbox's VM down and save its volumes on the way: the
+// final commit of every mount, the VM stopped, the devices closed. A stale
+// reap of the same sandbox does that work again in parallel, and its commits,
+// begun with the guest still up, then freeze a guest the teardown has already
+// stopped (vsock gone: seconds per mount) while that mount's close waits, so
+// the control plane keeps the volume closed to new mounts (volume_flushing).
+// The teardown holds the reap off like a boot does. Kept in step with
+// STALE_DEFER_OPS (apps/api, api/hosts.ts).
+var vmTeardownOps = map[string]bool{
+	"sandbox.delete":  true,
+	"sandbox.stop":    true,
+	"sandbox.archive": true,
+}
+
 // bootHoldFallback bounds a boot hold whose command carries no deadline (an
 // older control plane, or a command that did not arrive through the poll loop).
 const bootHoldFallback = 10 * time.Minute
@@ -664,7 +742,7 @@ func applyStaleList(ids []string) {
 	for _, sid := range ids {
 		switch held, expired := bootHold(sid, now); {
 		case held && !expired:
-			log.Printf("[host-agent] heartbeat: control plane says %s is stale — NOT reaping, a boot is in flight on it (re-checked next beat)", sid)
+			log.Printf("[host-agent] heartbeat: control plane says %s is stale — NOT reaping, a boot or teardown is in flight on it (re-checked next beat)", sid)
 			continue
 		case held:
 			log.Printf("[host-agent] heartbeat: control plane says %s is stale — reaping UNDER a boot still running past the control plane's deadline for it (wedged handler?)", sid)

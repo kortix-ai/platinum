@@ -200,3 +200,43 @@ dbTest('repeated shutdowns still converge to a recorded success', async () => {
   for (const b of LIVE) expect(store.has(ok('blocks', b))).toBe(true);
   expect(await progress()).toBeNull();
 }, 180_000);
+
+dbTest('a completed run records its success through failed writes, and keeps the heartbeat beside it', async () => {
+  const gc = await import('./gc');
+  gc.resetBlockSweepStopForTests();
+  gc.setSweepLeaseForTests({ leaseS: 900, tickMs: 60_000 });
+  for (const b of GARBAGE) store.set(ok('blocks', b), new Uint8Array(100));
+  // The heartbeat a running sweep writes, already there when the run ends.
+  await pg`INSERT INTO region_state (key, value, updated_by) VALUES ('vol.gc.block_sweep', ${pg.json({ progressAt: 12345 })}, 'test')
+           ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value`;
+  // The database refuses the first two writes of the run's success (a
+  // sequence: it counts across the failed statements' rollbacks).
+  await pg.unsafe(`DROP SEQUENCE IF EXISTS sweep_success_faults`);
+  await pg.unsafe(`CREATE SEQUENCE sweep_success_faults`);
+  await pg.unsafe(`
+    CREATE OR REPLACE FUNCTION sweep_success_fault() RETURNS trigger LANGUAGE plpgsql AS $$
+    BEGIN
+      IF NEW.key = 'vol.gc.block_sweep' AND NEW.value ? 'lastSuccessAt' AND nextval('sweep_success_faults') <= 2 THEN
+        RAISE EXCEPTION 'injected: the database refused the write';
+      END IF;
+      RETURN NEW;
+    END $$`);
+  await pg.unsafe(`CREATE OR REPLACE TRIGGER sweep_success_fault BEFORE INSERT OR UPDATE ON region_state FOR EACH ROW EXECUTE FUNCTION sweep_success_fault()`);
+  const warns: string[] = [];
+  const orig = console.warn;
+  console.warn = (...a: unknown[]) => { warns.push(a.map(String).join(' ')); };
+  try {
+    const out = await gc.runBlockSweep();
+    expect(out.find((r) => r.org === org)?.reason).toBeUndefined();
+  } finally {
+    console.warn = orig;
+    await pg.unsafe(`DROP TRIGGER IF EXISTS sweep_success_fault ON region_state`);
+    await pg.unsafe(`DROP FUNCTION IF EXISTS sweep_success_fault()`);
+    await pg.unsafe(`DROP SEQUENCE IF EXISTS sweep_success_faults`);
+  }
+  expect(warns.filter((l) => l.includes('sweep state (completed)') && l.includes('retrying')).length).toBe(2);
+  const st = await gc.readLoop(gc.SWEEP_STATE);
+  expect(st.lastSuccessAt).toBeGreaterThan(st.lastRunAt!);
+  expect(st.progressAt).toBe(12345);
+  expect(st.orgs).toBeGreaterThanOrEqual(1);
+}, 120_000);

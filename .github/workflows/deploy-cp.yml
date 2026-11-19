@@ -3,7 +3,7 @@ name: Deploy Control Plane
 # Auto-deploy the Platinum control plane on push:
 #   main    → DEVELOPMENT
 #   staging → STAGING
-#   prod    → PRODUCTION
+#   prod    → PRODUCTION, dispatched by promote-prod.yml (not on push)
 #
 # Reuses the proven infra/deploy-bundle.sh. It migrates EVERY region's database
 # before ANY region swaps (a region whose migration fails leaves the whole lane
@@ -31,6 +31,11 @@ name: Deploy Control Plane
 # `tests` job is skipped. Only the controller sets it, from its run ledger
 # (infra/ci/runs.ts); it is never a repository or environment variable. Unset —
 # a SHA never tested, or any GitHub-hosted run — the suite runs as always.
+# On GitHub the call itself is cheap when the suite already passed: tests.yml
+# skips every lane whose inputs carry a proof (a `tests-proof-<lane>-<digest>`
+# artifact from the pull request tested on the same tree, or from another run
+# of this commit), and `gate` is still the job that must pass. A lane without
+# a proof runs here exactly as before.
 # After the deploy, smoke.yml re-verifies from the outside (public edge for
 # prod, SSH-localhost for staging): health, TLS, auth gate, deployed version.
 #
@@ -46,12 +51,15 @@ name: Deploy Control Plane
 
 on:
   push:
-    branches: [main, staging, prod]
+    # Not prod: promote-prod.yml moves prod with a deploy key, whose push would
+    # fire this a second time; it dispatches the one Production deploy itself.
+    branches: [main, staging]
     paths:
       - 'apps/api/**'
       - 'packages/**'
       - 'infra/deploy-bundle.sh'
       - 'infra/cp-swap.sh'
+      - 'infra/cp-tree.sh'
       - 'infra/caddy/**'
       # env.sh renders /etc/platinum.env during the deploy, so a change to it
       # is a change to the deploy. (It wasn't here at first, and the fix for a
@@ -78,10 +86,24 @@ concurrency:
   group: deploy-cp-${{ github.ref_name }} # staging and prod never block each other
   cancel-in-progress: false # never interrupt an in-flight blue-green swap
 
+# Least privilege: the repo default token is write. Jobs that need more
+# (releases, PR comments, OIDC) declare it on the job itself.
+permissions:
+  contents: read
+
 jobs:
   tests:
     if: ${{ vars.PT_TESTS_RECEIPT == '' }}
     uses: ./.github/workflows/tests.yml
+    # tests.yml's changes/gate jobs read the proof artifacts and this run's jobs
+    # (actions: read) and post the PR report on pull requests (write, unused on
+    # a push); a called job cannot hold more than its caller grants.
+    permissions:
+      contents: read
+      actions: read
+      pull-requests: write
+      issues: write
+      statuses: read # tests.yml's gate reads a feature PR's head status (#3093); without it the call fails to start
 
   deploy:
     needs: tests
@@ -97,7 +119,7 @@ jobs:
     # INVALID copy and rebuilds) but should not be the normal case.
     timeout-minutes: 40
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           fetch-depth: 0 # deploy-bundle.sh stamps PT_SOURCE_VERSION from `git rev-parse`
 
@@ -105,15 +127,11 @@ jobs:
         env:
           TESTS: ${{ needs.tests.result }}
           RECEIPT: ${{ vars.PT_TESTS_RECEIPT }}
-        run: |
-          if [ "$TESTS" = success ]; then echo "tests.yml passed in this run"; exit 0; fi
-          # Skipped is only acceptable on a controller run id (32 hex).
-          if [ "$TESTS" = skipped ] && printf '%s' "$RECEIPT" | grep -Eq '^[0-9a-f]{32}$'; then
-            echo "tests.yml already passed on $(git rev-parse HEAD) in Platinum CI run $RECEIPT"
-            exit 0
-          fi
-          echo "::error::refusing to deploy: tests=$TESTS receipt='$RECEIPT'"
-          exit 1
+          RECEIPT_SHA: ${{ vars.PT_TESTS_RECEIPT_SHA }}
+          CI_URL: ${{ vars.PLATINUM_CI_URL }}
+        # Skipped is only acceptable on a controller receipt bound to this exact
+        # commit, under act (see the script).
+        run: bash infra/scripts/verify-tests-receipt.sh deploy
 
       - name: Select target environment
         id: target
@@ -197,7 +215,7 @@ jobs:
 
       # infra/env.sh (called by deploy-bundle.sh) needs a JS runtime for
       # dotenvx. Only exercised when a DOTENV_PRIVATE_KEY_* secret is set.
-      - uses: oven-sh/setup-bun@v2
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
         with: { bun-version: 1.4.2 }
 
       - name: Deploy (per-node blue-green, health-gated, auto-rollback)

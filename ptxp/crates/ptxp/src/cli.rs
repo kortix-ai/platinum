@@ -126,6 +126,19 @@ pub enum Command {
         #[arg(hide = true)]
         name: Option<String>,
     },
+    /// Restart your computer, also when it is not answering: its disk is
+    /// saved from the host as it stands, then it starts again. Running
+    /// programs stop; files are kept. An answering one asks first.
+    Restart {
+        #[arg(hide = true)]
+        name: Option<String>,
+        /// No question, even when it answers (and from inside the machine).
+        #[arg(long, short = 'f', visible_alias = "yes")]
+        force: bool,
+        /// Start it on another host (its volumes go with it).
+        #[arg(long)]
+        elsewhere: bool,
+    },
     /// (advanced) Pin the machine new terminals use; no name: show the
     /// primary; `auto` (or `main`'s old meaning) unpins.
     #[command(hide = true)]
@@ -241,7 +254,7 @@ pub enum Command {
     Ports(PortsArgs),
     /// A link to one of your computer's ports for someone else (private with a token by default).
     Share(ShareArgs),
-    /// On a machine: reach the local computer you are working from.
+    /// On a machine: use the local computer you work from: its commands, files, clipboard, browser and notifications (all on by default).
     Local {
         #[command(subcommand)]
         action: LocalCmd,
@@ -329,6 +342,9 @@ pub enum Command {
         /// The daily background check: quiet, and only when one is due.
         #[arg(long, hide = true)]
         auto: bool,
+        /// Put back the ptxp the last update replaced.
+        #[arg(long, conflicts_with_all = ["check", "auto"])]
+        rollback: bool,
     },
     /// The shared /work: status, moving a machine's /work in (`share`), worktree leases.
     Work {
@@ -461,6 +477,9 @@ pub struct HoldArgs {
     /// Start every recorded session that is not running (the machine started).
     #[arg(long)]
     pub restore: bool,
+    /// Save and end every session no window came to for a week (`ptxp agent` runs it).
+    #[arg(long)]
+    pub park: bool,
 }
 
 impl HoldArgs {
@@ -477,6 +496,9 @@ impl HoldArgs {
         }
         if self.restore {
             return Action::Restore;
+        }
+        if self.park {
+            return Action::Park;
         }
         let o = HoldOpts { session: self.session.clone().unwrap_or_default(), cols: self.cols, rows: self.rows, dir: self.dir.clone(), from: self.from, records: None };
         match (self.list, self.spawn) {
@@ -629,15 +651,35 @@ pub struct LoginArgs {
     pub org: Option<String>,
 }
 
-#[derive(Subcommand, Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Subcommand, Debug, Clone, PartialEq, Eq)]
 pub enum HookCmd {
+    /// Put the hook in your shell's rc files (the switch and folders kept).
     Install,
+    /// Take it out of your rc files.
     Uninstall,
-    /// New windows open on your computer on Platinum.
+    /// New windows in your hook folders open on your computer on Platinum.
     On,
-    /// New windows stay local.
+    /// Every new window stays local (the folders kept).
     Off,
+    /// The switch, the folders, and whether this folder opens there.
     Status,
+    /// Open new windows on Platinum in these folders (and everything under them), or globs: ~/work/app, '~/code/*'.
+    Add {
+        /// Folders or globs (`*` any characters, `/` too; `?`; `[a-z]`); none = this folder.
+        paths: Vec<String>,
+    },
+    /// Stop opening new windows on Platinum in these folders (as listed, or the same path).
+    #[command(visible_alias = "remove")]
+    Rm {
+        /// none = this folder.
+        paths: Vec<String>,
+        /// Every folder.
+        #[arg(long, conflicts_with = "paths")]
+        all: bool,
+    },
+    /// The folders where new windows open on Platinum.
+    #[command(visible_alias = "ls")]
+    List,
 }
 
 #[derive(Args, Debug, Clone)]
@@ -660,19 +702,21 @@ pub struct LinkArgs {
     /// Folders your computer on Platinum may read, comma separated (~ = home); "none" to stop.
     #[arg(long, value_delimiter = ',')]
     pub allow_files: Option<Vec<String>>,
-    /// It may write anywhere under the folders they read. Writing into a
-    /// repository is running code here (its scripts, hooks, package.json);
-    /// shell, agent and editor configs and `.git` stay refused.
+    /// It may write anywhere under the folders it reads (on by default).
+    /// Shell, agent and editor configs, `.git` and other files that run code
+    /// by themselves stay refused.
     #[arg(long)]
     pub allow_write: bool,
     #[arg(long)]
     pub deny_write: bool,
+    /// It may run commands on this computer (`ptxp local exec`). On by
+    /// default; each command is in this computer's link log.
     #[arg(long)]
     pub allow_exec: bool,
     #[arg(long)]
     pub deny_exec: bool,
     /// It may read this computer's clipboard (`ptxp local paste`); each
-    /// read shows a notification. Off by default.
+    /// read shows a notification. On by default.
     #[arg(long)]
     pub allow_paste: bool,
     #[arg(long)]
@@ -689,6 +733,13 @@ pub struct LinkArgs {
     pub allow_paste_images: bool,
     #[arg(long)]
     pub deny_paste_images: bool,
+    /// It may connect to this computer's localhost ports (`ptxp local port`,
+    /// a box reaching a database or dev server running here). On by
+    /// default; each port is in this computer's link log.
+    #[arg(long)]
+    pub allow_localhost: bool,
+    #[arg(long)]
+    pub deny_localhost: bool,
     /// Stop the background link.
     #[arg(long)]
     pub stop: bool,
@@ -782,7 +833,7 @@ pub enum LocalCmd {
     Open { url: String },
     /// Put stdin on the local computer's clipboard.
     Copy,
-    /// Print the local computer's clipboard.
+    /// Print the local computer's clipboard (on by default; each read is announced there).
     Paste,
     /// Show a notification on the local computer.
     Notify {
@@ -790,12 +841,41 @@ pub enum LocalCmd {
         #[arg(long)]
         title: Option<String>,
     },
-    /// Run a command on the local computer (only if you allowed it there).
+    /// Run a command on the local computer, as if it ran here: stdin streams to it, its
+    /// stdout and stderr stream back as they come, Ctrl-C and SIGTERM reach it, its exit
+    /// code is this one's, no time limit (a brief link drop resumes it). In your login
+    /// shell with your terminal's PATH (.zshrc tools included). On by default; logged
+    /// there, `ptxp link --deny-exec` there turns it off.
+    #[command(after_help = "Examples:\n  ptxp local exec -- git -C ~/code/app status\n  echo hi | ptxp local exec -- pbcopy\n  ptxp local exec -t -- htop\n  ptxp local exec --cwd ~/code/app -- bun test\n\nIt fails in one line with the fix when your computer is not linked, asleep or offline;\nthree Ctrl-C stop waiting at once. Closing this command stops the one on your computer.")]
     Exec {
+        /// The folder to run in on the local computer (~ is its home; default its home).
         #[arg(long)]
         cwd: Option<String>,
+        /// A terminal on the local computer for interactive programs (htop, vim, a REPL).
+        #[arg(short = 't', long)]
+        tty: bool,
+        /// No stdin: the command reads end-of-file (as `ssh -n`), for loops that read stdin themselves.
+        #[arg(short = 'n', long)]
+        no_stdin: bool,
+        /// Stop it after this long: 30s, 10m, 2h (exit 124). No limit by default.
+        #[arg(long, value_name = "DURATION")]
+        timeout: Option<String>,
         #[arg(trailing_var_arg = true, allow_hyphen_values = true, required = true)]
         command: Vec<String>,
+    },
+    /// Reach a port on the local computer's localhost from this machine: `ptxp local port 5432`
+    /// makes localhost:5432 here the local computer's localhost:5432 (another port here when
+    /// that one is taken; it says which). Until this machine restarts or `--stop`. No port: the list.
+    #[command(after_help = "Examples:\n  ptxp local port 5432          # the local computer's Postgres at localhost:5432 here\n  ptxp local port 11434 --box-port 8434\n  ptxp local port 5432 --stop\n  ptxp local port               # what is forwarded\n\nEvery port is in the local computer's link log; `ptxp link --deny-localhost` there turns it off.")]
+    Port {
+        /// The local computer's port.
+        port: Option<u16>,
+        /// The port on this machine (default: the same number when it is free).
+        #[arg(long, value_name = "PORT")]
+        box_port: Option<u16>,
+        /// Stop forwarding it.
+        #[arg(long)]
+        stop: bool,
     },
     /// Where this machine's ports are on the local computer (localhost:N there, shifted or 1:1).
     Ports,
@@ -828,6 +908,12 @@ pub enum LocalCmd {
     /// (box setup's wl-copy)
     #[command(hide = true, name = "wl-copy")]
     WlCopy {
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<String>,
+    },
+    /// (box setup's notify-send) a notification on the local computer
+    #[command(hide = true, name = "notify-send")]
+    NotifySend {
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         args: Vec<String>,
     },
@@ -1022,6 +1108,7 @@ impl Command {
             Command::Usage(_) => "cmd.usage",
             Command::Resize(_) => "cmd.resize",
             Command::Stop { .. } => "cmd.stop",
+            Command::Restart { .. } => "cmd.restart",
             Command::Rm { .. } => "cmd.rm",
             Command::Use { .. } => "cmd.use",
             Command::Rename { .. } => "cmd.rename",

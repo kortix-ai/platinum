@@ -17,7 +17,7 @@
 
 import { Hono } from 'hono';
 import { ulid } from 'ulid';
-import { eq, and, desc, isNull } from 'drizzle-orm';
+import { eq, and, desc, isNull, sql } from 'drizzle-orm';
 import { db } from '../db/client';
 import { apps, appDeployments, gitConnections } from './schema';
 import { templates, sandboxes } from '../db/schema';
@@ -25,6 +25,7 @@ import { decrypt } from '../secrets';
 import { connectionToken } from './github';
 import type { AuthCtx } from '../auth';
 import type { AppSource, AppEnvValue } from './schema';
+import { flipApp, IN_FLIGHT_DEPLOYMENT_STATES, markAppDeploying, moveDeployment, settleApp } from './state';
 
 // Drive a mounted route in-process AS a given auth principal. Mirrors the
 // authMiddleware contract (sets c.get('auth')) without going over the wire.
@@ -239,7 +240,8 @@ async function retireTemplate(auth: AuthCtx, tplId: string | null | undefined): 
 
 // The rollout. Creates a new deployment row, builds (unless reusing a prior
 // template_id for rollback), boots + health-gates, flips, retires the old VM.
-// Returns the final deployment row. NEVER touches current_* on failure.
+// Returns the final deployment row. NEVER touches current_* on failure. Every
+// state write goes through ./state, guarded on its from-state.
 export async function deploy(
   auth: AuthCtx, appId: string,
   opts: { source?: AppSource; reuseDeploymentId?: string } = {},
@@ -270,13 +272,17 @@ export async function deploy(
     templateId: reuseTpl ?? null, sandboxId: null, envSnapshot,
     status: 'building', createdBy: auth.userId ?? null,
   });
-  await db.update(apps).set({ state: 'deploying', updatedAt: new Date() }).where(eq(apps.id, appId));
 
-  const finish = async (patch: Partial<typeof appDeployments.$inferInsert>) => {
-    await db.update(appDeployments).set(patch as any).where(eq(appDeployments.id, dplId));
+  const readRow = async () => {
     const [row] = await db.select().from(appDeployments).where(eq(appDeployments.id, dplId)).limit(1);
     return row!;
   };
+  const fail = async (errorMessage: string) => {
+    await moveDeployment(dplId, 'failed', { errorMessage });
+    await settleApp(appId);
+    return readRow();
+  };
+  if (!await markAppDeploying(appId)) return fail('app was deleted');
 
   let builtTpl: string | undefined;   // template built THIS attempt — retire it if we fail before promoting
   try {
@@ -286,7 +292,11 @@ export async function deploy(
     //    unique index. seq distinguishes redeploys within one app.
     const tplId = reuseTpl ?? (builtTpl = await buildTemplate(
       auth, `app-${app.slug}-${app.id.slice(-10)}-${seq}`.toLowerCase(), source, app.buildEnv, dplId));
-    await db.update(appDeployments).set({ templateId: tplId, status: 'booting' }).where(eq(appDeployments.id, dplId));
+    // Lost only to the stale reaper (the deploy outlived DEPLOY_STALE_MS): stop.
+    if (!await moveDeployment(dplId, 'booting', { templateId: tplId })) {
+      await retireTemplate(auth, builtTpl);
+      return readRow();
+    }
 
     // 2) Boot the new (blue) VM + health-gate it. Old VM still serves.
     const env = decryptEnv(envSnapshot);
@@ -294,28 +304,81 @@ export async function deploy(
     if ('error' in boot) {
       // App never went down — leave current_* untouched, mark this failed.
       await retireTemplate(auth, builtTpl);   // don't leak the rootfs we just built
-      await db.update(apps).set({ state: app.currentSandboxId ? 'running' : 'failed', updatedAt: new Date() }).where(eq(apps.id, appId));
-      return finish({ status: 'failed', errorMessage: boot.error });
+      return fail(boot.error);
     }
 
-    // 3) FLIP — one UPDATE repoints the stable URL to the new VM.
-    const oldSandboxId = app.currentSandboxId;
-    const oldDeploymentId = app.currentDeploymentId;
-    await db.update(apps).set({
-      currentDeploymentId: dplId, currentSandboxId: boot.sbxId,
-      state: 'running', updatedAt: new Date(),
-    }).where(eq(apps.id, appId));
-    await db.update(appDeployments).set({ sandboxId: boot.sbxId, status: 'live' }).where(eq(appDeployments.id, dplId));
+    // 3) FLIP — one UPDATE repoints the stable URL to the new VM. Refused if the
+    //    app was deleted meanwhile; the VM we just booted is then retired rather
+    //    than left serving a deleted app.
+    const flip = await flipApp(appId, dplId, boot.sbxId);
+    if (!flip.ok) {
+      await retireVm(auth, boot.sbxId);
+      await retireTemplate(auth, builtTpl);
+      return fail('app was deleted during the deploy');
+    }
+    await moveDeployment(dplId, 'live', { sandboxId: boot.sbxId });
 
-    // 4) Retire the old VM + mark its deployment superseded (best-effort).
-    if (oldDeploymentId) await db.update(appDeployments).set({ status: 'superseded' }).where(eq(appDeployments.id, oldDeploymentId));
-    await retireVm(auth, oldSandboxId);
+    // 4) Retire the release the flip actually replaced (read under the flip's
+    //    row lock, not captured at start) + mark it superseded (best-effort).
+    if (flip.oldDeploymentId && flip.oldDeploymentId !== dplId) await moveDeployment(flip.oldDeploymentId, 'superseded');
+    if (flip.oldSandboxId !== boot.sbxId) await retireVm(auth, flip.oldSandboxId);
 
-    const [row] = await db.select().from(appDeployments).where(eq(appDeployments.id, dplId)).limit(1);
-    return row!;
+    return readRow();
   } catch (e: any) {
     await retireTemplate(auth, builtTpl);   // don't leak the rootfs we just built
-    await db.update(apps).set({ state: app.currentSandboxId ? 'running' : 'failed', updatedAt: new Date() }).where(eq(apps.id, appId));
-    return finish({ status: 'failed', errorMessage: String(e?.message ?? e).slice(0, 500) });
+    return fail(String(e?.message ?? e).slice(0, 500));
   }
+}
+
+// How long a rollout can legitimately take, end to end: the build's ready wait
+// (15 min, buildTemplate), the boot's create wait (60 s) and health gate
+// (120 s, bootVm), plus the loopback calls around them. A deployment still
+// in flight well past that is one whose control plane died or restarted (every
+// blue/green swap is a restart): deploy() runs in-process, so nothing else will
+// ever move it.
+export const DEPLOY_STALE_MS = 45 * 60_000;
+
+/**
+ * Fail rollouts abandoned by a restart, and settle the apps they left
+ * 'deploying'. Guarded both ways: only in-flight deployments older than the
+ * bound move, and an app only leaves 'deploying' (never a deleted one).
+ */
+export async function reapStaleAppDeployments(): Promise<{ deployments: number; apps: number }> {
+  const staleS = Math.floor(DEPLOY_STALE_MS / 1000);
+  const stale = await db.execute(sql`
+    SELECT id, app_id FROM app_deployments
+     WHERE status = ANY(${'{' + IN_FLIGHT_DEPLOYMENT_STATES.join(',') + '}'}::text[])
+       AND created_at < now() - ${`${staleS} seconds`}::interval
+     LIMIT 500`) as any[];
+  let deployments = 0;
+  const touched = new Set<string>();
+  for (const d of stale) {
+    if (await moveDeployment(d.id, 'failed', {
+      errorMessage: 'deploy abandoned: the control plane running it stopped before it finished',
+    })) deployments++;
+    touched.add(d.app_id);
+  }
+  // Apps left 'deploying' with no rollout behind them, e.g. a restart between a
+  // failed deployment's write and the app's.
+  const stuck = await db.execute(sql`
+    SELECT id FROM apps
+     WHERE state = 'deploying' AND deleted_at IS NULL
+       AND updated_at < now() - ${`${staleS} seconds`}::interval
+     LIMIT 500`) as any[];
+  for (const a of stuck) touched.add(a.id);
+  let settled = 0;
+  for (const appId of touched) if (await settleApp(appId)) settled++;
+  if (deployments || settled) console.log(`[apps] reaped ${deployments} abandoned deployment(s), settled ${settled} app(s)`);
+  return { deployments, apps: settled };
+}
+
+let reaperStarted = false;
+/** Region leader only: app_deployments is regional. Every 5 minutes. */
+export function startAppDeployReaper(isLeader: () => boolean): void {
+  if (reaperStarted) return;
+  reaperStarted = true;
+  setInterval(() => {
+    if (!isLeader()) return;
+    reapStaleAppDeployments().catch((e: any) => console.warn(`[apps] deploy reaper failed: ${e?.message ?? e}`));
+  }, 5 * 60_000).unref?.();
 }

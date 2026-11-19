@@ -1,0 +1,84 @@
+{
+ "schema": "platinum.feature-evidence/v1",
+ "feature": "create-mount-roundtrips",
+ "pr": 2572,
+ "commit": "37c33e05ee03999f82af1a4acf1fd21f0f163a47",
+ "claim": "A create with two drive mounts waits 21 sequential DB round trips instead of 25 (cp-roundtrips create_mounts); plain create and start unchanged.",
+ "metrics": [
+  {
+   "name": "cp-roundtrips create_mounts: sequential DB round trips before the 201",
+   "unit": "round trips",
+   "before": 25,
+   "after": 21,
+   "n": 3,
+   "where": "local",
+   "source": "cd apps/api && bash scripts/cp-roundtrips.sh (CPRT_LATENCY_MS 25, 3 iterations agree) on 63f2ae49d's base vs this commit: create_mounts_db_rt"
+  },
+  {
+   "name": "cp-roundtrips create_mounts: round trips until the host command is visible",
+   "unit": "round trips",
+   "before": 22,
+   "after": 18,
+   "n": 3,
+   "where": "local",
+   "source": "same runs: create_mounts_pre_enqueue_db_rt"
+  },
+  {
+   "name": "cp-roundtrips create_mounts: statements before the 201",
+   "unit": "statements",
+   "before": 49,
+   "after": 47,
+   "n": 3,
+   "where": "local",
+   "source": "same runs: create_mounts_db_stmts; p_volhome 2 -> 1 RT, pm_tplcaps 1 -> 0, p_mounts 6 -> 4"
+  },
+  {
+   "name": "prod: Kortix create time in the control plane (create-timing total, median)",
+   "unit": "ms",
+   "before": 1002,
+   "after": null,
+   "n": 27,
+   "where": "prod",
+   "window": "2026-11-03T12:55Z/2026-11-03T13:55Z",
+   "source": "journalctl -u 'platinum-control-plane@*' (read-only) | grep '[create-timing]' for org ...ETZ3FV: total p50 1,002 ms (other orgs 192-388); mount prep pm_* ~210 + p_mounts 73, w_mount_rows 112-179, writes 126-241"
+  }
+ ],
+ "tests": [
+  {
+   "id": "scripts/cp-roundtrips.ts create_mounts scenario",
+   "kind": "integration",
+   "command": "cd apps/api && bash scripts/cp-roundtrips.sh (Postgres 16 in docker, real routes in process, a fake host)",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "on main create_mounts_db_rt=25 (this change: 21); the scenario itself checks 201, one sandbox.create with both mounts in its payload, two mount rows and the host's report on both trees"
+  },
+  {
+   "id": "52 src/api + src/vol integration files that create with mounts",
+   "kind": "integration",
+   "command": "cd apps/api && bun test, one file at a time, for each of the 52 files (grep: volumes: { / [, mount_path, volume_in_other_region, template_lacks_volume_support, preferHostIds, replica_host_full), Postgres 16",
+   "result": "pass",
+   "fails_without_change": false,
+   "without_change": "pass either way: they guard the mount behaviour the change keeps (413 tests)"
+  }
+ ],
+ "eval": [
+  {
+   "kind": "ci",
+   "commit": "37c33e05ee03999f82af1a4acf1fd21f0f163a47",
+   "result": "pass",
+   "detail": "cp-roundtrips 3 iterations agree; the 52 mount/create integration files 413/413; tsc clean",
+   "source": "cd apps/api && bash scripts/cp-roundtrips.sh; bun test (52 files); bunx tsc --noEmit -p ."
+  }
+ ],
+ "not_measured": [
+  {
+   "what": "the pre-prod gate on this head",
+   "why": "the lane is gating the staging candidate first; the change rides the next staging gate before prod"
+  },
+  {
+   "what": "prod effect",
+   "why": "needs merge and promotion; then Kortix [create-timing] total and p_volhome/p_mounts medians against 1,002 ms"
+  }
+ ],
+ "rollback": "Revert the commit on main."
+}

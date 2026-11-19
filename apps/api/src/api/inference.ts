@@ -36,7 +36,10 @@ import { debitEnabledFor } from '../billingFinalize';
 import { ledgerDedupReady } from '../billingGuard';
 import { recordSettlementRows, shipKeys, type SettlementRow } from '../billingSettlementShip';
 import { creditGateBlockReason, liveFlags, type GateFlags } from '../billingGate';
-import { namedInferenceAllowed } from '../config';
+import { inferencePaidFor } from '../inferencePaid';
+import { discardUnreadBody } from '../drainBody';
+import { inferenceJsonMaxBytes, readBytesCapped } from '../jsonBodyCap';
+import { namedInferenceAllowed, orgMayUseInferenceModel } from '../config';
 import { noteUpstreamUse } from '../inferenceWarm';
 import { breakerAllows, breakerRecord, breakerRelease, breakerState } from '../inferenceBreaker';
 import { suspendedResponse } from '../orgSuspension';
@@ -48,16 +51,23 @@ import { recordInferenceRequest, type Attempt, type AttemptOutcome, type Inferen
 import {
   acquireSlot, routeOrder, selfSteps,
   costMicros, INFERENCE_MODELS, inferenceModel, tokenCounts, upstreamAccess, upstreamRequest, upstreamSession,
-  type InferenceModel, type TokenCounts, type UpstreamRequest,
+  AUDIO_MODELS, audioModel, upstreamAuth,
+  type AudioModel, type InferenceModel, type TokenCounts, type UpstreamRequest,
 } from '../inferenceModels';
 
 const upstreamBase = () => (process.env.PT_INFERENCE_UPSTREAM_URL ?? '').replace(/\/+$/, '');
 const upstreamToken = () => process.env.PT_INFERENCE_UPSTREAM_TOKEN ?? '';
 
 // Request headers we must not forward verbatim: hop-by-hop, the inbound host,
-// and the caller's own Authorization (replaced by the box's bearer below).
+// the caller's own Authorization (replaced by the box's bearer below) and
+// every other credential the caller's browser attaches. The playground calls
+// this route with credentials:'include', and the upstream is a GPU box we may
+// reach over plain http: forwarding `cookie` handed it the visitor's
+// pt.session_token. Origin/Referer/Sec-Fetch-* say nothing it needs.
 const STRIP_REQ = new Set(['host', 'authorization', 'content-length', 'connection',
-  'accept-encoding', 'cf-connecting-ip', 'x-forwarded-for', 'x-forwarded-proto', 'x-real-ip']);
+  'accept-encoding', 'cf-connecting-ip', 'x-forwarded-for', 'x-forwarded-proto', 'x-real-ip',
+  'cookie', 'proxy-authorization', 'origin', 'referer', 'x-api-key', 'x-pt-api-key',
+  'sec-fetch-site', 'sec-fetch-mode', 'sec-fetch-dest', 'sec-fetch-user']);
 // Response headers we re-derive rather than echo (fetch already decoded the body).
 const STRIP_RES = new Set(['content-encoding', 'content-length', 'transfer-encoding', 'connection']);
 
@@ -86,10 +96,12 @@ const price = (key: string): number => Math.max(0, Math.round(cfgNumber(key)));
 // and stops, rather than writing the tokens twice. Only after the last attempt
 // is the usage given up on, loudly.
 const METER_ATTEMPTS = 4;
+/** idle_in_transaction_session_timeout of a metering transaction (ms); PT_INFERENCE_IDLE_TX_MS for tests. */
+const inferenceIdleTxMs = () => Math.max(100, Number(process.env.PT_INFERENCE_IDLE_TX_MS) || 30_000);
 const METER_BACKOFF_MS = [250, 1_000, 4_000];
-export type MeterLine = { sizeClass: string; quantity: number; unitPriceMicros: number };
+type MeterLine = { sizeClass: string; quantity: number; unitPriceMicros: number };
 
-export async function meterTokens(orgId: string, userId: string | null, model: string | null, usage: unknown): Promise<void> {
+async function meterTokens(orgId: string, userId: string | null, model: string | null, usage: unknown): Promise<void> {
   const u = usage as { prompt_tokens?: unknown; completion_tokens?: unknown } | null | undefined;
   const inTok = Math.max(0, Math.floor(Number(u?.prompt_tokens ?? 0)) || 0);
   const outTok = Math.max(0, Math.floor(Number(u?.completion_tokens ?? 0)) || 0);
@@ -145,6 +157,16 @@ export async function meterLines(orgId: string, userId: string | null, model: st
           bumpDebited: sinks.accumulators, metadata: { model, ...metadata, period } });
       }
       keys = await db.transaction(async (tx) => {
+        // A transaction that stalls between its statements is ended by Postgres
+        // instead of sitting open: prod 2026-11-10, twice in 45 minutes, a
+        // backend sat `idle in transaction` for 10-27 minutes after this INSERT,
+        // the settlement rows and COMMIT behind it never sent. Its open xid
+        // pinned the vacuum horizon (the 7-row hosts table carried 2,271 dead
+        // versions after an autovacuum) and GET /v1/sandboxes/:id went to a
+        // 3-5 s median until it was terminated by hand. Nothing else bounds a
+        // transaction waiting on its own connection. When this fires the driver
+        // rejects the transaction and the retry loop below meters it again.
+        await tx.execute(sql`SELECT set_config('idle_in_transaction_session_timeout', ${String(inferenceIdleTxMs())}, true)`);
         await tx.insert(billingEvents).values(rows);
         return recordSettlementRows(tx, owed);
       });
@@ -184,14 +206,17 @@ function meterInBackground(orgId: string, userId: string | null, model: string |
 // org (billing.enforced + allowlist; internal orgs exempt). While enforcement
 // is off, inference is metered (billing_events, inference_requests) and not
 // debited, like sandboxes.
+//
+// Its paid half usually ran already, before the body was read
+// (inferencePaidGate); asked again here it is a cache hit, and it still holds
+// if billing coverage changed while the body was arriving.
 async function inferenceSpendGate(c: any, auth: AuthCtx, priced: boolean): Promise<Response | null> {
   if (auth.role === 'admin') return null;
-  if (!priced) return null;
-  // No database round trip when billing cannot refuse this org (enforcement
-  // off, or the org outside the enforcement allowlist): a deleted or suspended
-  // org was already refused by the /v1 write gate in server.ts.
   const flags: GateFlags = liveFlags();
-  if (!flags.enforced || (Array.isArray(flags.allowlist) && flags.allowlist.length > 0 && !flags.allowlist.includes(auth.orgId))) return null;
+  if (!billingCovers(flags, auth.orgId)) return null;
+  const unpaid = await paidGate(c, auth.orgId);
+  if (unpaid) return unpaid;
+  if (!priced) return null;
   const reason = await creditGateBlockReason(auth.orgId, undefined, flags);
   if (reason === 'org_deleted') return c.json({ error: 'this organization has been deleted', code: 'organization_deleted' }, 410);
   if (reason === 'org_suspended') return suspendedResponse(c, auth.orgId);
@@ -199,6 +224,54 @@ async function inferenceSpendGate(c: any, auth: AuthCtx, priced: boolean): Promi
     return c.json({ error: 'insufficient credits — add credits to use inference', code: 'insufficient_credits' }, 402);
   }
   return null;
+}
+
+// No database round trip when billing cannot refuse this org (enforcement
+// off, or the org outside the enforcement allowlist): a deleted or suspended
+// org was already refused by the /v1 write gate in server.ts.
+const billingCovers = (flags: GateFlags, orgId: string) =>
+  flags.enforced && !(Array.isArray(flags.allowlist) && flags.allowlist.length > 0 && !flags.allowlist.includes(orgId));
+
+// Free orgs (never paid cash) are compute-only: their trial and promotion
+// credit does not buy tokens, priced or not (inferencePaid.ts).
+async function paidGate(c: any, orgId: string): Promise<Response | null> {
+  let paid: boolean;
+  try { paid = await inferencePaidFor(orgId); }
+  catch { return c.json({ error: 'billing is temporarily unavailable — try again shortly', code: 'billing_unavailable' }, 503); }
+  if (paid) return null;
+  return c.json({
+    error: 'inference needs a paid account: trial and promotion credit cover sandboxes only. Add credits by card to use inference.',
+    code: 'payment_required',
+  }, 402);
+}
+
+/**
+ * The half of the spend gate that needs no request body, asked BEFORE a body
+ * byte is read: may this org buy tokens at all? It is the org-level answer
+ * (inferencePaid.ts, cached per org: 60 s paid, 15 s not), so the model the
+ * body names cannot change it. Every handler below used to parse the whole
+ * body first (up to Bun's 128 MiB cap, ~3x its size on the CP's one thread)
+ * and only then answer a free org 402. A refused body is read and thrown away
+ * so the answer reaches the client (drainBody.ts), never buffered.
+ *
+ * One consequence of the order: a free org on enforced billing naming a model
+ * it may not see gets the 402 rather than the 404 a paid org gets.
+ */
+async function inferencePaidGate(c: any, auth: AuthCtx): Promise<Response | null> {
+  if (auth.role === 'admin' || !billingCovers(liveFlags(), auth.orgId)) return null;
+  const refused = await paidGate(c, auth.orgId);
+  if (refused) await discardUnreadBody(c.req.raw);
+  return refused;
+}
+
+// The audio upload a transcription may carry. No audio limit existed: the
+// multipart body was parsed whole (up to Bun's 128 MiB) before any gate.
+export const INFERENCE_AUDIO_MAX_BYTES_DEFAULT = 64 * 1024 * 1024;
+
+/** PT_V1_INFERENCE_AUDIO_MAX_BYTES; anything non-numeric or under 1 MiB is the default. */
+export function inferenceAudioMaxBytes(env: NodeJS.ProcessEnv = process.env): number {
+  const n = Number(env.PT_V1_INFERENCE_AUDIO_MAX_BYTES);
+  return Number.isFinite(n) && n >= 1024 * 1024 ? Math.floor(n) : INFERENCE_AUDIO_MAX_BYTES_DEFAULT;
 }
 
 function passHeaders(h: Headers): Headers {
@@ -211,11 +284,13 @@ function passHeaders(h: Headers): Headers {
 // stream_options.include_usage an OpenAI-compatible server sends no token
 // counts at all, so a client that never set it was served unmetered. Returns
 // the body to forward and whether the client asked for usage itself (if not,
-// the usage-only chunk is removed from its stream again).
-function requestStreamUsage(raw: ArrayBuffer | undefined): { body: ArrayBuffer | string | undefined; stripUsage: boolean } {
+// the usage-only chunk is removed from its stream again). `parsed` is the body
+// already parsed by the caller (null: it was not JSON), so it is not parsed twice.
+function requestStreamUsage(raw: Uint8Array | undefined, parsed?: { value: unknown }): { body: Uint8Array | string | undefined; stripUsage: boolean } {
   if (!raw || raw.byteLength === 0) return { body: raw, stripUsage: false };
   let j: any;
-  try { j = JSON.parse(new TextDecoder().decode(raw)); } catch { return { body: raw, stripUsage: false }; }
+  if (parsed) j = parsed.value;
+  else try { j = JSON.parse(new TextDecoder().decode(raw)); } catch { return { body: raw, stripUsage: false }; }
   if (!j || typeof j !== 'object' || Array.isArray(j) || j.stream !== true) return { body: raw, stripUsage: false };
   const opts = j.stream_options;
   if (opts && typeof opts === 'object' && opts.include_usage === true) return { body: raw, stripUsage: false };
@@ -315,7 +390,7 @@ const FAILOVER_STATUS = (s: number) => s >= 500 || [401, 402, 403, 404, 408, 409
  * OpenRouter answers 200 at once and reports an endpoint's rejection as the
  * first `data:` frame; an error there served nothing, so it fails over.
  */
-export const STREAM_COMMIT_MS = 10_000;
+const STREAM_COMMIT_MS = 10_000;
 
 /**
  * How long a streamed request waits for an upstream's response headers before
@@ -324,6 +399,22 @@ export const STREAM_COMMIT_MS = 10_000;
  * own timeout governs it (the Kortix gateway waits 90 s for headers).
  */
 const streamHeaderTimeoutMs = () => Number(process.env.PT_INFERENCE_STREAM_HEADER_TIMEOUT_MS) || 30_000;
+
+/** A 400/422 whose message says the vendor does not accept a field of the request (its schema, not the caller's error). */
+export const unsupportedField = (status: number, text: string) => (status === 400 || status === 422)
+  && /extra inputs are not permitted|unrecognized request argument|unknown (field|parameter|argument)|unsupported (parameter|field)|additional properties are not allowed/i.test(text);
+
+/**
+ * How long a step that is not the last waits for response headers before the
+ * next step is tried: the stream limit for a streamed request, the model's own
+ * `failoverAfterMs` when it is shorter or the request is not streamed, else no
+ * limit (undefined).
+ */
+export function headerDeadlineMs(stream: boolean, failoverAfterMs?: number): number | undefined {
+  const own = failoverAfterMs && failoverAfterMs > 0 ? failoverAfterMs : undefined;
+  if (!stream) return own;
+  return own === undefined ? streamHeaderTimeoutMs() : Math.min(own, streamHeaderTimeoutMs());
+}
 const STREAM_PEEK_MAX_CHARS = 64 * 1024;
 
 // Bun's reader type, whatever the body's element type is declared as.
@@ -338,7 +429,7 @@ type Settled = { tokens: TokenCounts; chargeMicros: number; upstreamCostMicros: 
 // characters per token, input from the request, output from what was actually
 // delivered. Flagged `estimated` in the settlement metadata and the log.
 const CHARS_PER_TOKEN = 4;
-export const promptChars = (body: Record<string, any>) =>
+const promptChars = (body: Record<string, any>) =>
   JSON.stringify(body.messages ?? '').length + (body.tools ? JSON.stringify(body.tools).length : 0);
 /** Characters of model output in one choice delta or message. */
 function outputChars(part: any): number {
@@ -372,8 +463,8 @@ function settleUsage(usage: Record<string, any>, model: InferenceModel, req: Ups
 /** One response object as the caller sees it: public model id, Platinum price, no upstream identity. */
 // Upstream names that must never reach a caller. Platinum Inference is the
 // provider; which vendor served a request is internal (logged, never returned).
-const UPSTREAM_NAMES = /\b(open ?router|morph(?:llm)?|open ?code(?: zen)?|zen|deep ?infra|fireworks(?:\.ai)?|together(?:\.ai)?|parasail|modal|crusoe|novita|silicon ?flow|inference\.net|near ?ai|prime ?intellect|venice|makora|wafer|cloudflare|z\.ai|zhipu|deepseek platform)\b/gi;
-export const scrubUpstreamNames = (text: string) => text.replace(UPSTREAM_NAMES, 'the provider');
+const UPSTREAM_NAMES = /\b(open ?router|morph(?:llm)?|open ?code(?: zen)?|zen|deep ?infra|fireworks(?:\.ai)?|together(?:\.ai)?|parasail|modal|crusoe|novita|silicon ?flow|inference\.net|near ?ai|prime ?intellect|venice|makora|wafer|cloudflare|z\.ai|zhipu|deepseek platform|groq|inworld|google ?vertex|google ai studio|generativelanguage(?:\.googleapis\.com)?|gemini api)\b/gi;
+const scrubUpstreamNames = (text: string) => text.replace(UPSTREAM_NAMES, 'the provider');
 
 /**
  * One response object as the caller sees it: Platinum's response id, the
@@ -571,11 +662,29 @@ function errorBody(status: number, raw: string, requestError = false): string {
  * in ms from arrival (internal only: logged and stored on inference_requests,
  * never returned). `middleware` covers auth and every /v1 gate.
  */
-export type Phases = {
+type Phases = {
   middleware?: number; parse?: number; gate?: number; prep?: number;
   upstreamHeaders?: number; peek?: number; ttft?: number;
 };
 const round1 = (n: number) => Math.round(n * 10) / 10;
+
+const isObject = (v: unknown) => typeof v === 'object' && v !== null && !Array.isArray(v);
+
+/** Why `messages` is not a well-formed chat history, or null. Entries are never dropped: the caller fixes the request. */
+function malformedMessages(messages: unknown): string | null {
+  if (messages === undefined) return null;
+  if (!Array.isArray(messages)) return "'messages' must be an array of message objects";
+  for (let i = 0; i < messages.length; i++) {
+    const m = messages[i];
+    if (!isObject(m)) return `'messages[${i}]' must be an object`;
+    if (Array.isArray(m.content)) {
+      for (let j = 0; j < m.content.length; j++) {
+        if (!isObject(m.content[j])) return `'messages[${i}].content[${j}]' must be an object`;
+      }
+    }
+  }
+  return null;
+}
 
 async function routeModel(c: any, auth: AuthCtx, model: InferenceModel, body: Record<string, any>,
   phases: Phases = {}): Promise<Response> {
@@ -612,6 +721,12 @@ async function routeModel(c: any, auth: AuthCtx, model: InferenceModel, body: Re
       estimated: Boolean(s?.estimated), chargeMicros: s?.chargeMicros ?? 0, upstreamCostMicros: s?.upstreamCostMicros ?? 0,
     });
   };
+
+  const malformed = malformedMessages(body.messages);
+  if (malformed) {
+    record('request_error', 400, { errorClass: 'invalid_request' });
+    return c.json({ error: { message: malformed, type: 'invalid_request_error', code: 'invalid_messages' } }, 400);
+  }
 
   const requests = routeOrder(model, session).map((step) => upstreamRequest(step, payload, session, today))
     .filter((r): r is UpstreamRequest => r !== null);
@@ -650,8 +765,9 @@ async function routeModel(c: any, auth: AuthCtx, model: InferenceModel, body: Re
     };
     let res: Response;
     const lastStep = i === requests.length - 1;
-    const headerTimer = stream && !lastStep ? new AbortController() : null;
-    const timer = headerTimer ? setTimeout(() => headerTimer.abort(), streamHeaderTimeoutMs()) : undefined;
+    const waitMs = lastStep ? undefined : headerDeadlineMs(stream, model.failoverAfterMs);
+    const headerTimer = waitMs !== undefined ? new AbortController() : null;
+    const timer = headerTimer ? setTimeout(() => headerTimer.abort(), waitMs) : undefined;
     const tFetch = performance.now();
     try {
       res = await fetch(req.url, { method: 'POST', headers: req.headers, body: JSON.stringify(req.body),
@@ -666,7 +782,7 @@ async function routeModel(c: any, auth: AuthCtx, model: InferenceModel, body: Re
       }
       if (headerTimer?.signal.aborted) {
         fail('header_timeout');
-        last = { status: 504, body: `no response headers in ${streamHeaderTimeoutMs()} ms` };
+        last = { status: 504, body: `no response headers in ${waitMs} ms` };
         console.warn(`[inference] ${model.id} upstream=${req.upstream} header timeout, failing over`);
         continue;
       }
@@ -680,6 +796,15 @@ async function routeModel(c: any, auth: AuthCtx, model: InferenceModel, body: Re
     if (!res.ok) {
       const text = await res.text().catch(() => '');
       fail('status', res.status);
+      // A 400 that names a field the vendor does not take is that vendor's
+      // schema, not the caller's request: the next step may take it (Zen
+      // refused `reasoning_format` that Morph ignores, 2026-11-12). Only on a
+      // step that is not the last; the last step's answer is the caller's.
+      if (!lastStep && unsupportedField(res.status, text)) {
+        last = { status: res.status, body: text };
+        console.warn(`[inference] ${model.id} upstream=${req.upstream} refused a field (${text.replace(/\s+/g, ' ').slice(0, 160)}), failing over`);
+        continue;
+      }
       if (!FAILOVER_STATUS(res.status)) {
         record('request_error', res.status);
         return new Response(errorBody(res.status, text, true), { status: res.status, headers: { 'content-type': 'application/json' } });
@@ -804,7 +929,9 @@ export function __resetBoxModelsForTest(): void {
 /** OpenAI's model list: the named models, then whatever the GPU box serves. */
 async function listModels(c: any): Promise<Response> {
   const auth = c.get('auth') as AuthCtx;
-  const named = (auth.role === 'admin' || namedInferenceAllowed(auth.orgId) ? INFERENCE_MODELS : [])
+  const admin = auth.role === 'admin';
+  const named = (admin || namedInferenceAllowed(auth.orgId) ? INFERENCE_MODELS : [])
+    .filter((m) => admin || orgMayUseInferenceModel(auth.orgId, m))
     .filter((m) => selfSteps(m.id).length > 0 || m.chain.some((s) => s.upstream !== 'self' && upstreamAccess(s.upstream)))
     .map((m) => ({
       id: m.id, object: 'model', owned_by: 'platinum', name: m.name,
@@ -812,14 +939,30 @@ async function listModels(c: any): Promise<Response> {
       modalities: { input: m.vision ? ['text', 'image'] : ['text'], output: ['text'] },
       capabilities: { tools: true, reasoning: m.reasoningEfforts.length > 0 },
       reasoning_efforts: m.reasoningEfforts,
-      // Every upstream in every chain is zero-data-retention (inferenceModels.ts):
-      // Morph and Zen by contract, OpenRouter by its ZDR-only pool.
-      zdr: true,
-      data_collection: 'deny',
+      // Every upstream in every public chain is zero-data-retention
+      // (inferenceModels.ts): Morph and Zen by contract, OpenRouter by its
+      // ZDR-only pool. A private model may name its upstream's own (`zdr: false`).
+      zdr: m.zdr !== false,
+      ...(m.zdr !== false ? { data_collection: 'deny' } : {}),
       // USD per 1M tokens.
       pricing: { input: m.price.input / 1e6, cached_input: m.price.cachedInput / 1e6, output: m.price.output / 1e6 },
+      ...(m.private ? { private: true } : {}),
     }));
-  return c.json({ object: 'list', data: [...boxModels(), ...named] });
+  // Audio models carry no token price, so a token-priced lineup reader (Kortix's
+  // managed models) skips them; their own unit is in `pricing`.
+  const audio = (admin || namedInferenceAllowed(auth.orgId) ? AUDIO_MODELS : [])
+    .filter((m) => admin || orgMayUseInferenceModel(auth.orgId, m))
+    // Listed while either vendor has a key: the other serves it.
+    .filter((m) => upstreamAccess(m.upstream) || upstreamAccess(m.fallback.upstream))
+    .map((m) => ({
+      id: m.id, object: 'model', owned_by: 'platinum', name: m.name, private: true,
+      modalities: m.kind === 'transcription' ? { input: ['audio'], output: ['text'] } : { input: ['text'], output: ['audio'] },
+      // USD per hour of audio (at least min_seconds a request) or per 1M input characters.
+      pricing: m.kind === 'transcription'
+        ? { audio_hour: m.pricePerHour / 1e6, min_seconds: m.minSeconds }
+        : { characters_million: m.pricePerMillionChars / 1e6 },
+    }));
+  return c.json({ object: 'list', data: [...boxModels(), ...named, ...audio] });
 }
 
 type UsageTotals = { requests: number; input_tokens: number; cached_input_tokens: number; output_tokens: number; cost_usd: number };
@@ -851,6 +994,8 @@ export async function inferenceUsage(orgId: string, hours: number): Promise<{
     if (cls === 'input_tokens') { a.input_tokens += q; a.inRows += n; }
     else if (cls === 'cached_input_tokens') a.cached_input_tokens += q;
     else if (cls === 'output_tokens') { a.output_tokens += q; a.outRows += n; }
+    // An audio request writes one row (seconds or characters): it counts as one request.
+    else if (cls === 'audio_seconds' || cls === 'tts_mchars') { a.inRows += n; a.outRows += n; }
     a.cost_usd += micros / 1e6;
   };
   const done = ({ inRows, outRows, ...a }: Acc): UsageTotals => ({ ...a, requests: Math.max(inRows, outRows), cost_usd: Number(a.cost_usd.toFixed(9)) });
@@ -875,6 +1020,712 @@ export async function inferenceUsage(orgId: string, hours: number): Promise<{
   return { hours, days: Math.round(hours / 24), bucket, totals: done(total), models, series };
 }
 
+// ── Audio: /audio/transcriptions, /audio/speech, /audio/voices ──
+// OpenAI-shaped, private models only (inferenceModels.ts AUDIO_MODELS). One
+// upstream, Inworld (STT 1, TTS-2): no chain to fail over to, so an upstream
+// error is the caller's answer, scrubbed of the vendor's name like every other.
+
+const modelNotFound = (id: string) =>
+  ({ error: { message: `The model ${id.slice(0, 64)} does not exist`, type: 'invalid_request_error', code: 'model_not_found' } });
+const badAudioRequest = (message: string) => ({ error: { message, type: 'invalid_request_error', code: 'invalid_request' } });
+const AUDIO_TIMEOUT_MS = 60_000;
+
+/** The audio model a request names, if this org may use it; else the refusal to send. */
+type Access = { url: string; key: string };
+
+/**
+ * Admit an audio request: the model exists for this org, the org may use
+ * named inference, its spend allows it, and at least one of the model's two
+ * vendors has a key. `access` is the first vendor's, `fallback` the second's;
+ * either may be null.
+ */
+async function admitAudio<K extends AudioModel['kind']>(c: any, auth: AuthCtx, id: unknown, kind: K):
+  Promise<{ model: Extract<AudioModel, { kind: K }>; access: Access | null; fallback: Access | null } | Response> {
+  const model = audioModel(id, kind) as Extract<AudioModel, { kind: K }> | undefined;
+  if (!model || (auth.role !== 'admin' && !orgMayUseInferenceModel(auth.orgId, model))) {
+    return c.json(modelNotFound(typeof id === 'string' ? id : ''), 404);
+  }
+  if (auth.role !== 'admin' && !namedInferenceAllowed(auth.orgId)) {
+    return c.json({ error: { message: `${model.id} is not enabled for this organization`, type: 'permission_error', code: 'inference_not_enabled' } }, 403);
+  }
+  const blocked = await inferenceSpendGate(c, auth, true);
+  if (blocked) return blocked;
+  const access = upstreamAccess(model.upstream);
+  const fallback = upstreamAccess(model.fallback.upstream);
+  if (!access && !fallback) return c.json({ error: { message: `${model.id} is not configured`, type: 'upstream_error', code: 'not_configured' } }, 503);
+  if (access) noteUpstreamUse(model.upstream);
+  return { model, access, fallback };
+}
+
+function meterAudio(auth: AuthCtx, model: AudioModel, quantity: number, upstream: string = model.upstream): void {
+  const line: MeterLine = model.kind === 'transcription'
+    ? { sizeClass: 'audio_seconds', quantity, unitPriceMicros: model.pricePerHour }
+    : { sizeClass: 'tts_mchars', quantity, unitPriceMicros: model.pricePerMillionChars };
+  void meterLines(auth.orgId, auth.userId ?? null, model.id, () => [line], { upstream }).catch((e) =>
+    console.error(`[inference] audio metering failed org=${auth.orgId} model=${model.id}: ${(e as Error)?.message ?? e}`));
+}
+
+/** USD a line costs, as `usage.cost` and x-platinum-cost report it. */
+const audioCostUsd = (model: AudioModel, quantity: number) =>
+  chargeMicros(quantity, model.kind === 'transcription' ? model.pricePerHour : model.pricePerMillionChars,
+    model.kind === 'transcription' ? 'audio_seconds' : 'tts_mchars') / 1e6;
+
+/**
+ * An audio request that got no answer from its upstream. Logged with its cause:
+ * prod 2026-11-04, 25 transcription 502s in 40 minutes (14-85 ms) left no line
+ * saying why. A caller that went away is 499, as on the chat path, not a 502
+ * of ours; a timeout and a refused connection are named.
+ */
+function audioFailed(c: any, orgId: string, what: string, model: string, e: unknown): Response {
+  if (c.req.raw.signal?.aborted) {
+    console.warn(`[inference] ${what} org=${orgId} model=${model}: client closed request`);
+    return c.json({ error: { message: 'client closed request', code: 499 } }, 499);
+  }
+  const err = e as { name?: string; message?: string; code?: string; cause?: { code?: string; message?: string } } | null;
+  const why = err?.name === 'TimeoutError' ? `no answer in ${AUDIO_TIMEOUT_MS} ms`
+    : `${err?.name ?? 'Error'}: ${err?.message ?? String(e)}${err?.code ? ` code=${err.code}` : ''}${err?.cause ? ` cause=${err.cause.code ?? err.cause.message}` : ''}`;
+  console.warn(`[inference] ${what} failed org=${orgId} model=${model}: ${why}`.slice(0, 400));
+  return new Response(errorBody(502, ''), { status: 502, headers: { 'content-type': 'application/json' } });
+}
+
+/** An upstream that answered with an error: the status and the start of its body. */
+function noteAudioRefusal(orgId: string, what: string, model: string, status: number, raw: string): void {
+  console.warn(`[inference] ${what} upstream status=${status} org=${orgId} model=${model}: ${raw.replace(/\s+/g, ' ').slice(0, 200)}`);
+}
+
+// Inworld STT takes a transcribeConfig part, then the file: the form's
+// `prompt` (Whisper's comma-separated vocabulary) becomes `prompts`, its
+// `language` the language hint. Built by hand to match Inworld's documented
+// form exactly: a JSON part with no filename, then the audio.
+const INWORLD_PROMPT_REFUSED = /[^\p{L}\p{N} .,'():!?;-]/gu;
+const LANGUAGE_CODE = /^[a-z]{2,3}(-[A-Za-z0-9]{2,8})*$/;
+
+/** Whisper's `prompt` as Inworld `prompts`: one term per comma, only the characters Inworld accepts, at most 100. */
+export function inworldPrompts(prompt: unknown): string[] {
+  if (typeof prompt !== 'string') return [];
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const part of prompt.split(',')) {
+    const term = part.replace(INWORLD_PROMPT_REFUSED, ' ').replace(/\s+/g, ' ').trim().slice(0, 100);
+    if (!term || seen.has(term.toLowerCase())) continue;
+    seen.add(term.toLowerCase());
+    out.push(term);
+    if (out.length === 100) break;
+  }
+  return out;
+}
+
+function inworldTranscribeBody(form: FormData, modelId: string): { body: Blob; contentType: string } {
+  const language = String(form.get('language') ?? '').trim();
+  const prompts = inworldPrompts(form.get('prompt'));
+  const config = {
+    modelId, audioEncoding: 'AUTO_DETECT', includeWordTimestamps: true,
+    ...(LANGUAGE_CODE.test(language) ? { language } : {}),
+    ...(prompts.length ? { prompts } : {}),
+  };
+  const file = form.get('file') as Blob;
+  const name = (file instanceof File && file.name ? file.name : 'audio').replace(/["\r\n]/g, '');
+  const boundary = `----platinum${crypto.randomUUID().replace(/-/g, '')}`;
+  const body = new Blob([
+    `--${boundary}\r\nContent-Disposition: form-data; name="transcribeConfig"\r\nContent-Type: application/json\r\n\r\n${JSON.stringify(config)}\r\n`,
+    `--${boundary}\r\nContent-Disposition: form-data; name="file"; filename="${name}"\r\nContent-Type: ${file.type || 'application/octet-stream'}\r\n\r\n`,
+    file,
+    `\r\n--${boundary}--\r\n`,
+  ]);
+  return { body, contentType: `multipart/form-data; boundary=${boundary}` };
+}
+
+/** Seconds of audio in a RIFF/WAVE file (its data chunk over its byte rate); undefined for anything else. */
+export function wavSeconds(buf: Uint8Array): number | undefined {
+  const tag = (at: number) => String.fromCharCode(...buf.subarray(at, at + 4));
+  if (buf.length < 44 || tag(0) !== 'RIFF' || tag(8) !== 'WAVE') return undefined;
+  const view = new DataView(buf.buffer, buf.byteOffset, buf.byteLength);
+  const byteRate = view.getUint32(28, true);
+  if (!byteRate) return undefined;
+  for (let at = 12; at + 8 <= buf.length;) {
+    const size = view.getUint32(at + 4, true);
+    if (tag(at) === 'data') return Math.min(size, buf.length - at - 8) / byteRate;
+    at += 8 + size + (size & 1);
+  }
+  return undefined;
+}
+
+/**
+ * Inworld's answer as Whisper's verbose_json: one segment for the whole clip.
+ * Inworld reports no per-segment confidence, so the segment carries neutral
+ * values (no_speech_prob 0, avg_logprob 0, compression_ratio 1); no speech is
+ * an empty transcript and no segment. Duration: what Inworld says it
+ * transcribed, else the WAV header, else the last word's end.
+ */
+function inworldVerbose(j: Record<string, any>, language: string, audio: Uint8Array): Record<string, unknown> {
+  const text = String(j.transcription?.transcript ?? '').trim();
+  const words = Array.isArray(j.transcription?.wordTimestamps) ? j.transcription.wordTimestamps : [];
+  const lastEnd = Number(words[words.length - 1]?.endTimeMs) || 0;
+  const reported = Number(j.usage?.transcribedAudioMs);
+  const duration = reported > 0 ? reported / 1000 : (wavSeconds(audio) ?? lastEnd / 1000);
+  return {
+    task: 'transcribe',
+    ...(LANGUAGE_CODE.test(language) ? { language } : {}),
+    duration,
+    text,
+    segments: text ? [{ id: 0, seek: 0, start: 0, end: duration, text, tokens: [], temperature: 0,
+      avg_logprob: 0, compression_ratio: 1, no_speech_prob: 0 }] : [],
+    words: words.map((w: any) => ({ word: String(w.word ?? ''), start: (Number(w.startTimeMs) || 0) / 1000, end: (Number(w.endTimeMs) || 0) / 1000 })),
+  };
+}
+
+// ── Audio failover ───────────────────────────────────────────────────────────
+// Every audio model has two vendors (inferenceModels.ts AudioModel.fallback):
+// Inworld, then Google. The second is tried when the first fails before it
+// answered: unreachable, a timeout, a failover status (FAILOVER_STATUS), an
+// unreadable answer, or a speech stream that ends or errors before its first
+// audio. A request error (400/413/422) is the caller's and is answered as is; a
+// caller that went away is never failed over. Each request is recorded once in
+// inference_requests, like a chat request, so the admin panel and alert-cron
+// see audio failures (before 2026-11-11 they left only a log line).
+
+/** One vendor's try at an audio request: served, or the answer the caller would get and whether the next vendor may be tried. */
+type AudioTry<T> =
+  | { ok: true; value: T; attempt: Attempt }
+  | { ok: false; response: Response; failover: boolean; attempt: Attempt };
+
+const audioJsonError = (status: number, raw: string, requestError = false) =>
+  new Response(errorBody(status, raw, requestError), { status, headers: { 'content-type': 'application/json' } });
+
+/** A fetch to an audio upstream that threw: a closed caller (499, never failed over), else a timeout or a refused connection (502). */
+function audioThrew<T>(c: any, orgId: string, what: string, model: string, upstream: string, ta: number, e: unknown): AudioTry<T> {
+  const response = audioFailed(c, orgId, what, model, e);
+  const timeout = (e as { name?: string } | null)?.name === 'TimeoutError';
+  return { ok: false, response, failover: response.status !== 499,
+    attempt: { upstream, outcome: timeout ? 'header_timeout' : 'unreachable', ms: Date.now() - ta } };
+}
+
+/**
+ * An audio upstream that answered with an error status. A failover status is
+ * Platinum's own problem (a dead key, an empty balance, an outage): the caller
+ * gets 503, 429 or the 5xx, never the upstream's 401/402/403 as if it were
+ * theirs (the chat path's rule). Anything else is the caller's request error.
+ */
+function audioRefused<T>(orgId: string, what: string, model: string, upstream: string, ta: number, status: number, raw: string): AudioTry<T> {
+  noteAudioRefusal(orgId, what, model, status, raw || '(no body)');
+  const failover = FAILOVER_STATUS(status);
+  const answer = !failover ? status : status === 429 ? 429 : status >= 500 ? status : 503;
+  return { ok: false, response: audioJsonError(answer, raw, !failover), failover,
+    attempt: { upstream, outcome: 'status', status, ms: Date.now() - ta } };
+}
+
+/** An audio upstream that answered 200 with nothing usable. */
+function audioUnusable<T>(orgId: string, what: string, model: string, upstream: string, ta: number, why: string,
+  outcome: AttemptOutcome = 'bad_body'): AudioTry<T> {
+  noteAudioRefusal(orgId, what, model, 200, why);
+  return { ok: false, response: audioJsonError(502, ''), failover: true, attempt: { upstream, outcome, ms: Date.now() - ta } };
+}
+
+/** The request's one record (inferenceRequests.ts). Audio has no tokens; what the caller paid stands for the upstream cost too. */
+function recordAudio(auth: AuthCtx, model: AudioModel, t0: number, trail: Attempt[], status: RequestStatus, httpStatus: number,
+  extra: { upstream?: string | null; ttftMs?: number | null; chargeMicros?: number; errorClass?: string | null } = {}): void {
+  const charge = extra.chargeMicros ?? 0;
+  recordInferenceRequest({
+    orgId: auth.orgId, userId: auth.userId ?? null, apiKeyId: auth.apiKeyId ?? null, model: model.id, stream: model.kind === 'speech',
+    status, httpStatus, upstream: extra.upstream ?? null, trail, ttftMs: extra.ttftMs ?? null, totalMs: Date.now() - t0,
+    inputTokens: 0, cachedInputTokens: 0, outputTokens: 0, estimated: false, chargeMicros: charge, upstreamCostMicros: charge,
+    session: '', errorClass: extra.errorClass ?? null,
+  });
+}
+
+/**
+ * The answer when no vendor served: the first vendor's failure, so a caller
+ * sees what it saw before there was a fallback (the fallback's own failure is
+ * in the log and the trail); the fallback's when it was the only one tried.
+ */
+function audioGaveUp(tries: Array<AudioTry<unknown>>, model: AudioModel): Response {
+  const failed = tries.find((t): t is Extract<AudioTry<unknown>, { ok: false }> => !t.ok);
+  return failed?.response ?? audioJsonError(503, `${model.id} is not configured`);
+}
+
+const recordStatusOf = (r: Response): RequestStatus => (r.status === 499 ? 'aborted' : r.status >= 400 && r.status < 500 && ![401, 402, 403, 404, 408, 409, 425, 429].includes(r.status) ? 'request_error' : 'failed');
+
+// ── Transcription ──
+// Inworld STT 1 first, answered as Whisper's verbose_json (inworldVerbose).
+// Google second: gemini-3.5-flash-lite reads the audio and answers a
+// structured {speech, transcript, language} (geminiTranscribeBody), so a clip
+// with no speech comes back empty instead of invented. `duration` is what is
+// billed, whole seconds, at least the model's minimum, whichever vendor
+// served. The caller gets the format it asked for, with `usage` on the JSON ones.
+
+const GEMINI_STT_PROMPT = 'Transcribe this audio clip verbatim, in the language spoken. Silence, breathing, background noise, '
+  + 'music and unintelligible sound are not speech: answer speech=false and an empty transcript. Never guess words.';
+const GEMINI_STT_SCHEMA = {
+  type: 'json_schema',
+  json_schema: {
+    name: 'transcript', strict: true,
+    schema: {
+      type: 'object', additionalProperties: false, required: ['speech', 'transcript', 'language'],
+      properties: {
+        speech: { type: 'boolean', description: 'true only if a human voice says intelligible words' },
+        transcript: { type: 'string', description: 'the words spoken, verbatim; empty when speech is false' },
+        language: { type: 'string', description: 'ISO 639-1 code of the spoken language; empty when speech is false' },
+      },
+    },
+  },
+} as const;
+
+/** The container of an audio file, for Gemini's input_audio: wav or mp3 (by magic bytes, then by type), else null. */
+export function audioFormatOf(audio: Uint8Array, type = ''): 'wav' | 'mp3' | null {
+  const tag = String.fromCharCode(...audio.subarray(0, 4));
+  if (tag === 'RIFF' && String.fromCharCode(...audio.subarray(8, 12)) === 'WAVE') return 'wav';
+  if (tag.startsWith('ID3') || (audio[0] === 0xff && ((audio[1] ?? 0) & 0xe0) === 0xe0)) return 'mp3';
+  if (/wav/i.test(type)) return 'wav';
+  if (/mpeg|mp3/i.test(type)) return 'mp3';
+  return null;
+}
+
+/** The chat request that asks Gemini for a structured transcript: the Whisper form's language and vocabulary become hints. */
+export function geminiTranscribeBody(model: string, audio: Uint8Array, format: 'wav' | 'mp3', language: string, prompts: string[]): Record<string, unknown> {
+  // The vocabulary is a spelling aid only: given as "words that may occur",
+  // Gemini answered "Kortix" to silence, low noise and a 60 Hz hum (2/2 each,
+  // 2026-11-11); as a spelling aid, noise and hum came back empty (4/4).
+  const hints = [
+    LANGUAGE_CODE.test(language) ? `If there is speech, it is most likely in language "${language}".` : '',
+    prompts.length ? `Spelling aid, for words you actually hear and only then: ${prompts.join(', ')}. Never output a word from this aid that is not spoken.` : '',
+  ].filter(Boolean).join(' ');
+  return {
+    model, temperature: 0, max_tokens: 8_192, reasoning_effort: 'minimal', response_format: GEMINI_STT_SCHEMA,
+    messages: [{ role: 'user', content: [
+      { type: 'text', text: hints ? `${GEMINI_STT_PROMPT} ${hints}` : GEMINI_STT_PROMPT },
+      { type: 'input_audio', input_audio: { data: Buffer.from(audio).toString('base64'), format } },
+    ] }],
+  };
+}
+
+/**
+ * Gemini's structured transcript as Whisper's verbose_json, the shape
+ * inworldVerbose gives: one neutral segment, or none when there is no speech.
+ * Duration: the WAV header, else an MP3's size at 128 kbit/s. Null when the
+ * answer is not the structured transcript.
+ */
+export function geminiVerbose(content: unknown, language: string, audio: Uint8Array, format: 'wav' | 'mp3'): Record<string, unknown> | null {
+  let j: any;
+  try { j = typeof content === 'string' ? JSON.parse(content) : null; } catch { return null; }
+  if (!j || typeof j !== 'object' || typeof j.speech !== 'boolean') return null;
+  const text = j.speech && typeof j.transcript === 'string' ? j.transcript.trim() : '';
+  const lang = typeof j.language === 'string' && LANGUAGE_CODE.test(j.language) ? j.language : language;
+  const duration = wavSeconds(audio) ?? (format === 'mp3' ? (audio.length * 8) / 128_000 : 0);
+  return {
+    task: 'transcribe',
+    ...(LANGUAGE_CODE.test(lang) ? { language: lang } : {}),
+    duration,
+    text,
+    segments: text ? [{ id: 0, seek: 0, start: 0, end: duration, text, tokens: [], temperature: 0,
+      avg_logprob: 0, compression_ratio: 1, no_speech_prob: 0 }] : [],
+    words: [],
+  };
+}
+
+async function inworldTranscribe(c: any, auth: AuthCtx, model: Extract<AudioModel, { kind: 'transcription' }>,
+  access: { url: string; key: string }, form: FormData, audio: Uint8Array, language: string): Promise<AudioTry<Record<string, unknown>>> {
+  const ta = Date.now();
+  const { body, contentType } = inworldTranscribeBody(form, model.model);
+  let res: Response;
+  try {
+    res = await fetch(`${access.url}/stt/v1/transcribe`, {
+      method: 'POST', headers: { authorization: upstreamAuth(model.upstream, access.key), 'content-type': contentType }, body,
+      signal: AbortSignal.any([c.req.raw.signal, AbortSignal.timeout(AUDIO_TIMEOUT_MS)]),
+    });
+  } catch (e) {
+    return audioThrew(c, auth.orgId, 'transcription', model.id, model.upstream, ta, e);
+  }
+  let raw: string;
+  try { raw = await res.text(); } catch (e) { return audioThrew(c, auth.orgId, 'transcription', model.id, model.upstream, ta, e); }
+  if (!res.ok) return audioRefused(auth.orgId, 'transcription', model.id, model.upstream, ta, res.status, raw);
+  let j: Record<string, any>;
+  try { j = JSON.parse(raw); } catch {
+    return audioUnusable(auth.orgId, 'transcription', model.id, model.upstream, ta, `not JSON (${raw.length} bytes)`);
+  }
+  return { ok: true, value: inworldVerbose(j, language, audio), attempt: { upstream: model.upstream, outcome: 'served', ms: Date.now() - ta } };
+}
+
+/**
+ * Root mean square of a 16-bit PCM WAV's samples (0-32768), or undefined for
+ * anything else. Under SILENT_RMS a clip is silence: Gemini invented a word
+ * for digital silence even when asked for a structured answer (1 of 2 tries,
+ * 2026-11-11), so a silent clip is answered "no speech" without asking it.
+ */
+export function wavRms(buf: Uint8Array): number | undefined {
+  const tag = (at: number) => String.fromCharCode(...buf.subarray(at, at + 4));
+  if (buf.length < 44 || tag(0) !== 'RIFF' || tag(8) !== 'WAVE') return undefined;
+  const view = new DataView(buf.buffer, buf.byteOffset, buf.byteLength);
+  let pcm16 = false;
+  for (let at = 12; at + 8 <= buf.length;) {
+    const size = view.getUint32(at + 4, true);
+    if (tag(at) === 'fmt ') pcm16 = view.getUint16(at + 8, true) === 1 && view.getUint16(at + 22, true) === 16;
+    if (tag(at) === 'data') {
+      if (!pcm16) return undefined;
+      const end = Math.min(at + 8 + size, buf.length) & ~1;
+      let sum = 0;
+      let n = 0;
+      for (let i = at + 8; i + 1 < end; i += 2) { const v = view.getInt16(i, true); sum += v * v; n += 1; }
+      return n ? Math.sqrt(sum / n) : 0;
+    }
+    at += 8 + size + (size & 1);
+  }
+  return undefined;
+}
+/** ≈ -50 dBFS. Speech measured 3,114; a 10x quieter recording of it ~311. */
+export const SILENT_RMS = 100;
+
+async function geminiTranscribe(c: any, auth: AuthCtx, model: Extract<AudioModel, { kind: 'transcription' }>,
+  access: { url: string; key: string }, form: FormData, audio: Uint8Array, language: string, format: 'wav' | 'mp3'): Promise<AudioTry<Record<string, unknown>>> {
+  const ta = Date.now();
+  const upstream = model.fallback.upstream;
+  const rms = format === 'wav' ? wavRms(audio) : undefined;
+  if (rms !== undefined && rms < SILENT_RMS) {
+    // Served here, not by a vendor: the trail says so.
+    return { ok: true, value: geminiVerbose('{"speech":false,"transcript":"","language":""}', language, audio, format)!,
+      attempt: { upstream: 'platinum:silence', outcome: 'served', ms: Date.now() - ta } };
+  }
+  let res: Response;
+  try {
+    res = await fetch(`${access.url}/chat/completions`, {
+      method: 'POST', headers: { authorization: upstreamAuth(upstream, access.key), 'content-type': 'application/json' },
+      body: JSON.stringify(geminiTranscribeBody(model.fallback.model, audio, format, language, inworldPrompts(form.get('prompt')))),
+      signal: AbortSignal.any([c.req.raw.signal, AbortSignal.timeout(AUDIO_TIMEOUT_MS)]),
+    });
+  } catch (e) {
+    return audioThrew(c, auth.orgId, 'transcription', model.id, upstream, ta, e);
+  }
+  let raw: string;
+  try { raw = await res.text(); } catch (e) { return audioThrew(c, auth.orgId, 'transcription', model.id, upstream, ta, e); }
+  if (!res.ok) return audioRefused(auth.orgId, 'transcription', model.id, upstream, ta, res.status, raw);
+  let content: unknown;
+  try { content = JSON.parse(raw)?.choices?.[0]?.message?.content; } catch { content = undefined; }
+  const verbose = geminiVerbose(content, language, audio, format);
+  if (!verbose) return audioUnusable(auth.orgId, 'transcription', model.id, upstream, ta, `no structured transcript (${raw.length} bytes)`);
+  return { ok: true, value: verbose, attempt: { upstream, outcome: 'served', ms: Date.now() - ta } };
+}
+
+/**
+ * A transcription's multipart body, read capped (inferenceAudioMaxBytes) and
+ * only after the paid gate: a declared Content-Length over the cap is refused
+ * before a byte is buffered, a chunked one once it passes it (413
+ * payload_too_large, via apiOnError). Its own function so the raw bytes are
+ * garbage once the form is parsed.
+ */
+async function transcriptionForm(c: any, auth: AuthCtx): Promise<FormData | Response> {
+  const refused = await inferencePaidGate(c, auth);
+  if (refused) return refused;
+  const bytes = await readBytesCapped(c.req.raw, inferenceAudioMaxBytes());
+  // `any`: Bun's Response.formData() is typed with undici's FormData, not the global one.
+  const parsed: any = new Response(bytes, { headers: { 'content-type': c.req.header('content-type') ?? '' } });
+  try { return (await parsed.formData()) as FormData; }
+  catch { return c.json(badAudioRequest('expected a multipart/form-data body with `file` and `model`'), 400); }
+}
+
+async function transcription(c: any): Promise<Response> {
+  const auth = c.get('auth') as AuthCtx;
+  const form = await transcriptionForm(c, auth);
+  if (form instanceof Response) return form;
+  const admitted = await admitAudio(c, auth, form.get('model'), 'transcription');
+  if (admitted instanceof Response) return admitted;
+  const { model, access, fallback } = admitted;
+  const file = form.get('file');
+  if (!(file instanceof Blob)) return c.json(badAudioRequest('`file` is required'), 400);
+  const wanted = String(form.get('response_format') ?? 'json');
+  if (!['json', 'verbose_json', 'text'].includes(wanted)) return c.json(badAudioRequest('response_format must be json, verbose_json or text'), 400);
+  const t0 = Date.now();
+  const language = String(form.get('language') ?? '').trim();
+  const audio = new Uint8Array(await file.arrayBuffer());
+  const tries: Array<AudioTry<Record<string, unknown>>> = [];
+  if (access) tries.push(await inworldTranscribe(c, auth, model, access, form, audio, language));
+  const first = tries[0];
+  const format = audioFormatOf(audio, file.type);
+  if ((!first || (!first.ok && first.failover)) && fallback && format && !c.req.raw.signal?.aborted) {
+    noteUpstreamUse(model.fallback.upstream);
+    tries.push(await geminiTranscribe(c, auth, model, fallback, form, audio, language, format));
+  }
+  const trail = tries.map((t) => t.attempt);
+  const won = tries.find((t): t is Extract<AudioTry<Record<string, unknown>>, { ok: true }> => t.ok);
+  if (!won) {
+    const response = audioGaveUp(tries, model);
+    recordAudio(auth, model, t0, trail, recordStatusOf(response), response.status);
+    return response;
+  }
+  const j = won.value;
+  const seconds = Math.max(model.minSeconds, Math.ceil(Number(j.duration) || 0));
+  meterAudio(auth, model, seconds, won.attempt.upstream);
+  const cost = audioCostUsd(model, seconds);
+  recordAudio(auth, model, t0, trail, 'served', 200, { upstream: won.attempt.upstream, ttftMs: Date.now() - t0, chargeMicros: cost * 1e6 });
+  if (wanted === 'text') return new Response(String(j.text ?? ''), { headers: { 'content-type': 'text/plain; charset=utf-8' } });
+  const usage = { type: 'duration', seconds, cost };
+  if (wanted === 'json') return c.json({ text: j.text ?? '', usage });
+  return c.json({ ...j, usage });
+}
+
+// ── Speech ──
+// Inworld TTS first. Its stream is lines of JSON carrying base64 audio; the
+// caller gets the audio itself, streamed: raw 16-bit PCM (mono, `sample_rate`,
+// default 24000) or MP3. Google second: Gemini TTS streams 24 kHz 16-bit mono
+// PCM, so only a pcm request at 24000 Hz can fall back (the Kortix voice asks
+// exactly that); its voice is the nearest of two Gemini voices by the Inworld
+// voice's described gender (geminiVoiceFor). Nothing is answered until the
+// first audio has come, so a vendor that fails before it can still be replaced.
+// Billed per input character once the first audio has come.
+const SPEECH_FORMATS: Record<string, { encoding: string; type: string }> = {
+  pcm: { encoding: 'PCM', type: 'audio/pcm' },
+  mp3: { encoding: 'MP3', type: 'audio/mpeg' },
+};
+const SPEECH_MAX_CHARS = 4_096;
+const GEMINI_TTS_RATE = 24_000;
+
+/** Audio pulled from an upstream stream, one chunk at a time: undefined at the end; throws on an error frame. */
+type AudioChunks = { next: () => Promise<Uint8Array | undefined>; cancel: () => void };
+
+/** Chunks from a stream of text lines, each line parsed by `parse` (undefined: a line without audio). */
+function lineChunks(body: ReadableStream<Uint8Array>, parse: (line: string) => Uint8Array | undefined): AudioChunks {
+  const reader = body.getReader() as unknown as Reader;
+  const dec = new TextDecoder();
+  let buf = '';
+  let ended = false;
+  return {
+    async next() {
+      for (;;) {
+        const i = buf.indexOf('\n');
+        if (i >= 0 || ended) {
+          const line = (i >= 0 ? buf.slice(0, i) : buf).trim();
+          buf = i >= 0 ? buf.slice(i + 1) : '';
+          const bytes = line ? parse(line) : undefined;
+          if (bytes?.length) return bytes;
+          if (i < 0) return undefined;
+          continue;
+        }
+        const { value, done } = await reader.read();
+        if (done) { ended = true; continue; }
+        buf += dec.decode(value, { stream: true });
+      }
+    },
+    cancel: () => void reader.cancel().catch(() => {}),
+  };
+}
+
+/** Inworld's stream: lines of JSON, `result.audioContent` base64, or `error`. */
+const inworldChunks = (body: ReadableStream<Uint8Array>) => lineChunks(body, (line) => {
+  const m = JSON.parse(line) as { result?: { audioContent?: string }; error?: { message?: string } };
+  if (m.error) throw new Error(scrubUpstreamNames(m.error.message ?? 'speech failed'));
+  return m.result?.audioContent ? new Uint8Array(Buffer.from(m.result.audioContent, 'base64')) : undefined;
+});
+
+/** Gemini's stream (server-sent events): `data:` lines carrying candidates[0].content.parts[].inlineData, or `error`. */
+const geminiChunks = (body: ReadableStream<Uint8Array>) => lineChunks(body, (line) => {
+  if (!line.startsWith('data:')) return undefined;
+  const m = JSON.parse(line.slice(5)) as { error?: { message?: string }; candidates?: Array<{ content?: { parts?: Array<{ inlineData?: { data?: string } }> } }> };
+  if (m.error) throw new Error(scrubUpstreamNames(m.error.message ?? 'speech failed'));
+  const parts = (m.candidates?.[0]?.content?.parts ?? []).map((p) => p.inlineData?.data).filter((d): d is string => typeof d === 'string' && d.length > 0);
+  return parts.length ? new Uint8Array(Buffer.concat(parts.map((d) => Buffer.from(d, 'base64')))) : undefined;
+});
+
+// The Inworld catalog's described gender per voice id, learned from every
+// catalog read (GET /audio/voices, and a refresh at most every 6 h on speech).
+// It picks the fallback's Gemini voice; while unknown, the female one (the
+// Kortix voice's default, Ashley, is female).
+const voiceGender = new Map<string, 'male' | 'female'>();
+let voiceGenderAt = 0;
+const VOICE_GENDER_REFRESH_MS = 6 * 60 * 60_000;
+const GEMINI_VOICE = { female: 'Kore', male: 'Puck' } as const;
+
+export function rememberVoiceGenders(voices: Array<Record<string, any>> | undefined): void {
+  for (const v of voices ?? []) {
+    if (typeof v?.voiceId !== 'string') continue;
+    const about = `${v.description ?? ''}`.toLowerCase();
+    const gender = /\b(female|woman|girl)\b/.test(about) ? 'female' : /\b(male|man|boy)\b/.test(about) ? 'male' : null;
+    if (gender) voiceGender.set(v.voiceId.toLowerCase(), gender);
+  }
+  if (voices?.length) voiceGenderAt = Date.now();
+}
+
+/** The Gemini voice that stands in for an Inworld voice: Puck for a voice the catalog describes as male, else Kore. */
+export const geminiVoiceFor = (inworldVoice: string): string => GEMINI_VOICE[voiceGender.get(inworldVoice.trim().toLowerCase()) ?? 'female'];
+
+function refreshVoiceGenders(access: { url: string; key: string }): void {
+  if (Date.now() - voiceGenderAt < VOICE_GENDER_REFRESH_MS) return;
+  voiceGenderAt = Date.now();
+  void fetch(`${access.url}/tts/v1/voices`, { headers: { authorization: upstreamAuth('inworld', access.key) }, signal: AbortSignal.timeout(10_000) })
+    .then(async (r) => (r.ok ? rememberVoiceGenders(((await r.json()) as { voices?: Array<Record<string, any>> }).voices) : undefined))
+    .catch(() => { voiceGenderAt = 0; });
+}
+
+type SpeechAsk = { input: string; voice: string; format: { encoding: string; type: string }; rate: number; speed: number };
+
+/** First audio from a stream, or why there is none. */
+async function firstAudio(c: any, orgId: string, model: string, upstream: string, ta: number, chunks: AudioChunks):
+  Promise<AudioTry<{ first: Uint8Array; chunks: AudioChunks }>> {
+  try {
+    const first = await chunks.next();
+    if (first?.length) return { ok: true, value: { first, chunks }, attempt: { upstream, outcome: 'served', ms: Date.now() - ta } };
+    chunks.cancel();
+    return audioUnusable(orgId, 'speech', model, upstream, ta, 'stream ended before any audio');
+  } catch (e) {
+    chunks.cancel();
+    if (c.req.raw.signal?.aborted) return audioThrew(c, orgId, 'speech', model, upstream, ta, e);
+    return audioUnusable(orgId, 'speech', model, upstream, ta, `error before any audio: ${(e as Error)?.message ?? e}`, 'error_frame');
+  }
+}
+
+async function inworldSpeech(c: any, auth: AuthCtx, model: Extract<AudioModel, { kind: 'speech' }>, access: { url: string; key: string },
+  ask: SpeechAsk): Promise<AudioTry<{ first: Uint8Array; chunks: AudioChunks }>> {
+  const ta = Date.now();
+  let res: Response;
+  try {
+    res = await fetch(`${access.url}/tts/v1/voice:stream`, {
+      method: 'POST',
+      headers: { authorization: upstreamAuth(model.upstream, access.key), 'content-type': 'application/json' },
+      body: JSON.stringify({
+        text: ask.input, voiceId: ask.voice, modelId: model.model,
+        audioConfig: { audioEncoding: ask.format.encoding, sampleRateHertz: ask.rate, ...(ask.speed !== 1 ? { speakingRate: ask.speed } : {}) },
+      }),
+      signal: AbortSignal.any([c.req.raw.signal, AbortSignal.timeout(AUDIO_TIMEOUT_MS)]),
+    });
+  } catch (e) {
+    return audioThrew(c, auth.orgId, 'speech', model.id, model.upstream, ta, e);
+  }
+  if (!res.ok || !res.body) {
+    const raw = await res.text().catch(() => '');
+    if (res.ok) return audioUnusable(auth.orgId, 'speech', model.id, model.upstream, ta, 'no body');
+    return audioRefused(auth.orgId, 'speech', model.id, model.upstream, ta, res.status, raw);
+  }
+  return firstAudio(c, auth.orgId, model.id, model.upstream, ta, inworldChunks(res.body));
+}
+
+async function geminiSpeech(c: any, auth: AuthCtx, model: Extract<AudioModel, { kind: 'speech' }>, access: { url: string; key: string },
+  ask: SpeechAsk): Promise<AudioTry<{ first: Uint8Array; chunks: AudioChunks }>> {
+  const ta = Date.now();
+  const upstream = model.fallback.upstream;
+  // The native API (the OpenAI-compatible one has no speech): the configured base without its /openai suffix.
+  const base = access.url.replace(/\/openai$/, '');
+  let res: Response;
+  try {
+    res = await fetch(`${base}/models/${encodeURIComponent(model.fallback.model)}:streamGenerateContent?alt=sse`, {
+      method: 'POST',
+      headers: { 'x-goog-api-key': access.key, 'content-type': 'application/json' },
+      body: JSON.stringify({
+        contents: [{ role: 'user', parts: [{ text: ask.input }] }],
+        generationConfig: { responseModalities: ['AUDIO'], speechConfig: { voiceConfig: { prebuiltVoiceConfig: { voiceName: geminiVoiceFor(ask.voice) } } } },
+      }),
+      signal: AbortSignal.any([c.req.raw.signal, AbortSignal.timeout(AUDIO_TIMEOUT_MS)]),
+    });
+  } catch (e) {
+    return audioThrew(c, auth.orgId, 'speech', model.id, upstream, ta, e);
+  }
+  if (!res.ok || !res.body) {
+    const raw = await res.text().catch(() => '');
+    if (res.ok) return audioUnusable(auth.orgId, 'speech', model.id, upstream, ta, 'no body');
+    return audioRefused(auth.orgId, 'speech', model.id, upstream, ta, res.status, raw);
+  }
+  return firstAudio(c, auth.orgId, model.id, upstream, ta, geminiChunks(res.body));
+}
+
+async function speech(c: any): Promise<Response> {
+  const auth = c.get('auth') as AuthCtx;
+  const refused = await inferencePaidGate(c, auth);
+  if (refused) return refused;
+  const text = new TextDecoder().decode(await readBytesCapped(c.req.raw, inferenceJsonMaxBytes()));
+  let body: Record<string, any>;
+  try { body = JSON.parse(text); } catch { return c.json(badAudioRequest('expected a JSON body'), 400); }
+  const admitted = await admitAudio(c, auth, body?.model, 'speech');
+  if (admitted instanceof Response) return admitted;
+  const { model, access, fallback } = admitted;
+  const input = typeof body.input === 'string' ? body.input : '';
+  if (!input.trim() || input.length > SPEECH_MAX_CHARS) return c.json(badAudioRequest(`input must be 1-${SPEECH_MAX_CHARS} characters`), 400);
+  if (typeof body.voice !== 'string' || !body.voice.trim()) return c.json(badAudioRequest('voice is required'), 400);
+  const format = SPEECH_FORMATS[String(body.response_format ?? 'pcm')];
+  if (!format) return c.json(badAudioRequest('response_format must be pcm or mp3'), 400);
+  const rate = Number(body.sample_rate ?? 24_000);
+  if (!Number.isInteger(rate) || rate < 8_000 || rate > 48_000) return c.json(badAudioRequest('sample_rate must be 8000-48000'), 400);
+  const speed = body.speed === undefined ? 1 : Number(body.speed);
+  if (!(speed >= 0.5 && speed <= 1.5)) return c.json(badAudioRequest('speed must be 0.5-1.5'), 400);
+  const ask: SpeechAsk = { input, voice: body.voice.trim(), format, rate, speed };
+  const canFallBack = Boolean(fallback) && format.encoding === 'PCM' && rate === GEMINI_TTS_RATE;
+  if (!access && !canFallBack) return audioJsonError(503, `${model.id} is not configured for this format`);
+  const t0 = Date.now();
+  const tries: Array<AudioTry<{ first: Uint8Array; chunks: AudioChunks }>> = [];
+  if (access) {
+    refreshVoiceGenders(access);
+    tries.push(await inworldSpeech(c, auth, model, access, ask));
+  }
+  const first = tries[0];
+  if ((!first || (!first.ok && first.failover)) && canFallBack && fallback && !c.req.raw.signal?.aborted) {
+    noteUpstreamUse(model.fallback.upstream);
+    tries.push(await geminiSpeech(c, auth, model, fallback, ask));
+  }
+  const trail = tries.map((t) => t.attempt);
+  const won = tries.find((t): t is Extract<AudioTry<{ first: Uint8Array; chunks: AudioChunks }>, { ok: true }> => t.ok);
+  if (!won) {
+    const response = audioGaveUp(tries, model);
+    recordAudio(auth, model, t0, trail, recordStatusOf(response), response.status);
+    return response;
+  }
+  const upstream = won.attempt.upstream;
+  const ttftMs = Date.now() - t0;
+  meterAudio(auth, model, input.length, upstream);
+  const cost = audioCostUsd(model, input.length);
+  const { first: firstChunk, chunks } = won.value;
+  let finished = false;
+  const finish = (how: 'done' | 'error' | 'cancel') => {
+    if (finished) return;
+    finished = true;
+    recordAudio(auth, model, t0, trail, how === 'cancel' ? 'aborted' : 'served', 200,
+      { upstream, ttftMs, chargeMicros: cost * 1e6, errorClass: how === 'error' ? 'stream_error' : null });
+  };
+  const audio = new ReadableStream<Uint8Array>({
+    start(ctl) { ctl.enqueue(firstChunk); },
+    async pull(ctl) {
+      try {
+        const bytes = await chunks.next();
+        if (bytes?.length) return ctl.enqueue(bytes);
+        finish('done');
+        ctl.close();
+      } catch (e) {
+        finish('error');
+        ctl.error(e);
+      }
+    },
+    cancel: () => { finish('cancel'); chunks.cancel(); },
+  });
+  return new Response(audio, { headers: {
+    'content-type': format.type, 'x-platinum-cost': String(cost),
+    ...(format.encoding === 'PCM' ? { 'x-sample-rate': String(rate) } : {}),
+  } });
+}
+
+// The voices a speech model can take: id, name, a few words about it, languages.
+async function voices(c: any): Promise<Response> {
+  const auth = c.get('auth') as AuthCtx;
+  const model = AUDIO_MODELS.find((m) => m.kind === 'speech' && (auth.role === 'admin' || orgMayUseInferenceModel(auth.orgId, m)));
+  if (!model) return c.json(modelNotFound('speech'), 404);
+  const access = upstreamAccess(model.upstream);
+  if (!access) return c.json({ error: { message: 'speech is not configured', type: 'upstream_error', code: 'not_configured' } }, 503);
+  let res: Response;
+  try {
+    res = await fetch(`${access.url}/tts/v1/voices`, {
+      headers: { authorization: upstreamAuth(model.upstream, access.key) },
+      signal: AbortSignal.any([c.req.raw.signal, AbortSignal.timeout(10_000)]),
+    });
+  } catch (e) {
+    return audioFailed(c, auth.orgId, 'voices', model.id, e);
+  }
+  if (!res.ok) {
+    noteAudioRefusal(auth.orgId, 'voices', model.id, res.status, await res.text().catch(() => ''));
+    return new Response(errorBody(res.status, ''), { status: res.status, headers: { 'content-type': 'application/json' } });
+  }
+  const j = (await res.json().catch(() => ({}))) as { voices?: Array<Record<string, any>> };
+  rememberVoiceGenders(j.voices);
+  const data = (j.voices ?? []).filter((v) => typeof v?.voiceId === 'string').map((v) => ({
+    id: v.voiceId, name: typeof v.displayName === 'string' ? v.displayName : v.voiceId,
+    description: typeof v.description === 'string' ? v.description : '',
+    languages: Array.isArray(v.languages) ? v.languages : [], tags: Array.isArray(v.tags) ? v.tags : [],
+  }));
+  return c.json({ object: 'list', data });
+}
+
 export const inferenceRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
   .get('/models', (c) => listModels(c))
   .get('/usage', async (c) => {
@@ -882,16 +1733,39 @@ export const inferenceRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const hours = Number(c.req.query('hours')) || (Number(c.req.query('days')) || 30) * 24;
     return c.json(await inferenceUsage(c.get('auth').orgId, Math.min(2160, Math.max(1, Math.floor(hours)))));
   })
+  // Before the catch-all: an audio request never reaches the GPU-box proxy.
+  .post('/audio/transcriptions', (c) => transcription(c))
+  .post('/audio/speech', (c) => speech(c))
+  .get('/audio/voices', (c) => voices(c))
   .all('/*', async (c) => {
     const auth = c.get('auth');
-    if (c.req.method === 'POST' && c.req.path.endsWith('/chat/completions')) {
-      const tEntry = performance.now();
+    const method = c.req.method;
+    const tEntry = performance.now();
+    // The body, read ONCE: after the paid gate, capped (inferenceJsonMaxBytes:
+    // 413 payload_too_large past it, via apiOnError), and handed on as bytes to
+    // both the named-model parse and the passthrough. It used to be cloned,
+    // parsed whole and then read again for the passthrough, uncapped, before
+    // any gate: up to 128 MiB, three times over, from an org about to get a 402.
+    let raw: Uint8Array | undefined;
+    let parsedBody: { value: unknown } | undefined;
+    let paidMs = 0;
+    if (method !== 'GET' && method !== 'HEAD') {
+      const refused = await inferencePaidGate(c, auth);
+      if (refused) return refused;
+      paidMs = performance.now() - tEntry;
+      raw = await readBytesCapped(c.req.raw, inferenceJsonMaxBytes());
+    }
+    if (method === 'POST' && c.req.path.endsWith('/chat/completions')) {
       const phases: Phases = { middleware: round1(tEntry - ((c as any).get('reqStart') ?? tEntry)) };
       let parsed: any = null;
-      try { parsed = await c.req.raw.clone().json(); } catch { /* not JSON: the box answers it */ }
-      phases.parse = round1(performance.now() - tEntry);
-      const tGate = performance.now();
+      try { parsed = JSON.parse(new TextDecoder().decode(raw)); } catch { /* not JSON: the box answers it */ }
+      parsedBody = { value: parsed };
+      phases.parse = round1(performance.now() - tEntry - paidMs);
+      const tGate = performance.now() - paidMs;
       const model = inferenceModel(parsed?.model);
+      if (model && auth.role !== 'admin' && !orgMayUseInferenceModel(auth.orgId, model)) {
+        return c.json(modelNotFound(model.id), 404);
+      }
       if (model) {
         if (auth.role !== 'admin' && !namedInferenceAllowed(auth.orgId)) {
           return c.json({ error: { message: `${model.id} is not enabled for this organization`, type: 'permission_error', code: 'inference_not_enabled' } }, 403);
@@ -916,14 +1790,12 @@ export const inferenceRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     for (const [k, v] of c.req.raw.headers) if (!STRIP_REQ.has(k.toLowerCase())) headers.set(k, v);
     if (upstreamToken()) headers.set('authorization', `Bearer ${upstreamToken()}`);
 
-    const method = c.req.method;
     if (method !== 'GET' && method !== 'HEAD') {
       const blocked = await inferenceSpendGate(c, auth,
         price(K.INPUT_TOKENS_PRICE) > 0 || price(K.OUTPUT_TOKENS_PRICE) > 0);
       if (blocked) return blocked;
     }
-    const { body, stripUsage } = requestStreamUsage(
-      method === 'GET' || method === 'HEAD' ? undefined : await c.req.raw.arrayBuffer());
+    const { body, stripUsage } = requestStreamUsage(raw, parsedBody);
 
     // The box must answer with headers in 30 s; a dead box used to hold the
     // caller's request open forever. The timer stops once headers arrive.

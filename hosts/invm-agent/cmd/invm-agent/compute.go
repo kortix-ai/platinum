@@ -51,6 +51,11 @@ type computeStats struct {
 	// guest's memory past what it is using (plus a margin), or the guest's own
 	// kernel would OOM-kill its work to make room.
 	MemAvailableKB int64 `json:"mem_available_kb"`
+	// SwapTotalKB and SwapFreeKB: a swapped-out page (zram: compressed in
+	// RAM) comes back whole when touched, so the host counts what is swapped
+	// out as in use too before it shrinks the guest.
+	SwapTotalKB int64 `json:"swap_total_kb"`
+	SwapFreeKB  int64 `json:"swap_free_kb"`
 	// VirtioMem: a virtio-mem device exists AND a driver is bound to it. The
 	// host refuses a memory resize without it, because the request would be
 	// accepted by the hypervisor and never reach the guest.
@@ -106,6 +111,8 @@ func onlineCPUs() (*computeStats, error) {
 	}
 	st.MemTotalKB = meminfoKB(filepath.Join(procRoot, "meminfo"), "MemTotal:")
 	st.MemAvailableKB = meminfoKB(filepath.Join(procRoot, "meminfo"), "MemAvailable:")
+	st.SwapTotalKB = meminfoKB(filepath.Join(procRoot, "meminfo"), "SwapTotal:")
+	st.SwapFreeKB = meminfoKB(filepath.Join(procRoot, "meminfo"), "SwapFree:")
 	st.VirtioMem = virtioMemBound()
 	st.Errors = strings.Join(errs, "; ")
 	if len(st.Onlined) > 0 {

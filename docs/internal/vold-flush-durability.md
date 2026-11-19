@@ -66,10 +66,48 @@ The image the last flush acknowledged is the generation's newest commit (made
 from epoch E) plus the manifests with `epoch > E`, oldest first
 (`LoadFlushManifests`, `RebuildFromFlushes`).
 
+## The chain in object storage and the replay (milestone A)
+
+Hosts at vol_v 15 keep a `peer` mount's chain in object storage
+(`flushchain.go`), and a fresh open replays the previous generation
+(`replay.go`, `docs/internal/shared-volumes.md` §4.4):
+
+- Every durable flush creates a link, create-only, at
+  `vol/<org>/<volume>/flushchain/<mount>/g<gen>/<seq>`. The flush is
+  acknowledged only after it lands.
+- Before a commit is submitted, the mount records its epoch at
+  `…/g<gen>/c/<commitId>` (create-only). A replay then always knows which
+  epoch the head commit holds.
+- A start of an fsync-class mount (`volumes.durability = 'fsync'`, a single
+  writer, a host at 15) carries `replay`: the previous generation. That is
+  the `sandbox.create` boot of a root disk or exclusive mount
+  (`rootVolume.ts` re-points them first) and a memory resume's re-point
+  (`mounts.ts withReplay`).
+- The generation before a start is not always the one holding the flushes:
+  a start that failed before its host opened it leaves it empty. So `replay`
+  carries a `floor` (the generation that cut the head, when this mount cut
+  it; else 32 back), and vold seals each generation from the one before down
+  to the floor, and replays the newest whose chain holds a flush. A chain
+  with only a seal counts as empty: a replay that crashed before its own
+  durable flush left the one below it unconsumed. A chain a later generation
+  already committed is never laid again (the head is not one of its commits).
+  Tests: `TestReplayAfterHostLossAndFailedStartsKeepsEveryAckedFlush`,
+  `TestReplayWalkNeverReappliesACommittedChain`.
+- The new generation records the chains its replay sealed (`sealedChains` in
+  its state). Once one of its commits is head, it prunes them in the
+  background: an empty generation entirely, the chain it took over down to
+  its seal. That one object per host loss keeps the lost host refused; a
+  failed prune is retried after the next commit. The new
+  host seals that chain (a link at the next seq), loads its manifests, lays
+  every acknowledged block the head lacks into the new generation's first
+  epoch, and runs one durable flush at `peer` before the guest boots.
+- The old host's next flush cannot create its link, fails with EIO and
+  alerts `vold.flush_sealed`.
+- A retired generation's chain is deleted in the background.
+
 ## Not done yet
 
-- The control plane does not send `Policy.Durability`, record manifest heads,
-  or replay them after a host loss (S2).
+- The host-kill drill (zero acknowledged fsyncs lost) on Development.
 - Flush blocks are pinned on the L2 for one hour and never unpinned early.
   If commits stall longer, the copies can be evicted.
 - A flush that cannot reach the L2 or S3 within `PT_VOL_FLUSH_TIMEOUT_MS`

@@ -54,6 +54,9 @@ beforeAll(() => {
       if (p === '/v1/templates' && u.searchParams.get('name') === 'my-tpl') {
         return Response.json([{ id: TPL, name: 'my-tpl', orgId: 'org_1', state: 'ready' }]);
       }
+      if (p === '/v1/templates/tpl_failed') {
+        return Response.json({ id: 'tpl_failed', name: 'broken', state: 'failed', buildLogs: 'STEP 1/2\nERROR: exit 125' });
+      }
       if (p === `/v1/templates/${TPL}`) {
         if (req.method === 'DELETE') return Response.json({ ok: true });
         return Response.json({
@@ -129,6 +132,14 @@ describe('internals stay out of CLI output', () => {
       expect(r.out).toContain('python:3.12-slim');
       for (const s of INTERNAL) expect(r.out).not.toContain(s);
     }
+  });
+
+  test('template get prints the build logs from the API', async () => {
+    const table = await pt(['template', 'get', 'tpl_failed']);
+    expect(table.out).toContain('build logs');
+    expect(table.out).toContain('ERROR: exit 125');
+    const json = JSON.parse((await pt(['template', 'get', 'tpl_failed', '-o', 'json'])).out);
+    expect(json.build_logs).toBe('STEP 1/2\nERROR: exit 125');
   });
 
   test('template rm accepts a name', async () => {

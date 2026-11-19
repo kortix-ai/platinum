@@ -85,6 +85,7 @@ func TestTierTotals_NilStatsCountedFreshAddsNothing(t *testing.T) {
 	r := newRig(t, "tpl-tier-totals-nil")
 	content := bytes.Repeat([]byte("tier-totals-nil"), 128*1024)
 	r.publish(content)
+	r.stub.fn = alwaysETag(r.fake.etagOf(r.manifest)) // the manifest is unchanged
 
 	before := TierTotalsSnapshot()
 	if err := r.materialize(int64(len(content))); err != nil {

@@ -34,7 +34,7 @@ other. The binary is the only crate that knows about all of them.
 |---|---|---|---|
 | `ptxp-ui` | the visual language: caps detection, palette, glyphs, the brand mark and field, `Screen`/`Task`/`Step`, bars, tables, prompts, plain mode, formatting | `Caps`, `caps()`, `set_caps`, `Tone`, `paint`, `Glyphs`, `brand::{MARK, field, rows, wordmark, splash}`, `Step`, `Status`, `Sink`, `Quiet`, `Lines`, `Screen`, `ScreenOpts`, `Task`, `spinner`, `bar`, `Table`, `prompt::{confirm, ask, select, multi, Pick}`, `fmt_bytes`, `fmt_duration`, `width`, `truncate` | `packages/cli/src/output.ts`, prime-agent `install-rust.sh` banner, `crates/pa-tui/src/onboarding.rs` |
 | `ptxp-api` | the Platinum API: settings and token, the client, boxes, the box cache, exec and managed processes, sandbox files, mounts, previews, API keys, WebSockets, volumes and the upload protocol | `spec::*` (names), `paths::*`, `Secret`, `ApiError`, `CliError`, `config::{resolve, token, store_token}`, `Client`/`Call`, `pinnable_origin`, `Ctx`, `boxes::{DevBox, BoxState, list, find, must, get, create, wait_running, wake, stop, delete, fork, resize, ensure_template, ensure_home, Home}`, `cache::{cached, remember, forget}`, `exec::{exec, run_long, sh_quote, as_dev, ExecResult}`, `sandbox::{put_file, expose, mounts, attach_mount, detach_mount, terminal_ws_url, create_api_key, whoami}`, `ws::{connect, Ws, Message}`, `volumes::{Volume, Uploader, UploadOpts, UploadResult, Pacer, batches, hash_blocks, limits}`, `util::*` | `box/api.ts`, `packages/sdk-ts/src/volumes.ts`, `origin.ts`, `packages/cli/src/{config,auth}.ts` |
-| `ptxp-term` | attach: raw mode, the terminal WebSocket, init line, reveal, resize, reconnect, tabs; the shell hook; a new window's gate (same box or another: load probe, policy, thresholds) | `attach`, `attach_gated`, `Gate`, `Question`, `newwin::{Load, Policy, Thresholds, PROBE, parse_probe, decide, next_free}`, `AttachOpts`, `session_name`, `new_tab_id`, `init_line`, `list_tabs`, `resize`, `kill`, `Reveal`, `raw::{RawGuard, install_panic_restore, size}`, `hook::{block, strip, rc_files, install(_in), uninstall(_in), state(_in), set_enabled, HookState, Shell, BEGIN, END}` | `box/attach.ts`, `box/hook.ts`, `sandbox.ts` `terminalWsUrl` |
+| `ptxp-term` | attach: raw mode, the terminal WebSocket, init line, reveal, resize, reconnect, tabs; the shell hook; a new window's gate (same box or another: load probe, policy, thresholds) | `attach`, `attach_gated`, `Gate`, `Question`, `newwin::{Load, Policy, Thresholds, PROBE, parse_probe, decide, next_free}`, `AttachOpts`, `session_name`, `new_tab_id`, `init_line`, `list_tabs`, `resize`, `kill`, `Reveal`, `raw::{RawGuard, install_panic_restore, size}`, `hook::{block, strip, rc_files, install(_in), uninstall(_in), state(_in), set_enabled, migrate, HookState, Shell, BEGIN, END}`, `hook::scope::{normalize, compile, matching, add_at, rm_at}` | `box/attach.ts`, `box/hook.ts`, `sandbox.ts` `terminalWsUrl` |
 | `ptxp-link` | the link: protocol, policy, this computer's answers, port listing, the daemon, the box agent, `ptxp local` | `protocol::{Op, Request, Response, LinkPolicy, AGENT_PORT, SOCKET_PATH, SECRET_PATH, not_forwarded}`, `policy::{read, write, allowed_path}`, `answer::{answer, rewrite_local_url, notify, PortMap}`, `ports::{listening_ports, read_ports}`, `daemon::{running, ensure, stop, prepare, run, Transport}`, `agent::{run, run_full}`, `local::{call, ls, cat, cp, open, copy, paste, notify, exec, info, status, fs_status, mac_path}`, `macfs::{Core, Remote, Opts, Shared, run}` (`/mac`; `macfs::fuse`, `macfs::mount` on Linux), `shims::{xclip, wl_paste, wl_copy}` | `box/link/*.ts`, `test/link.test.ts` |
 | `ptxp-move` | the kind registry, scan, portable configs, value collection, local agents, home migration, the manifest, repo planning and moves, agent memory re-keying | `kinds::{KindId, Kind, registry, HistoryWindow, Found}`, `scan::{scan, keep_file, walk_kind}`, `portable::{gitconfig, aliases, gh_hosts, rewrite_home, is_text_config}`, `collect::read`, `agents::{AGENTS, local}`, `home::{migrate, HomeResult}`, `manifest::{Manifest, read, update}`, `repos::{RepoPlan, find_repos, find_worktrees, plan_folder, plan_repo, is_heavy, keeps_ignored, move_repo, restore_script, rekey, claude_project_key}`, `sessions::{claude, codex, send, rewrite}` (`ptxp move --sessions`: the agent conversation in progress) | `box/scan.ts`, `box/migrate.ts`, `test/box.test.ts` |
 | `ptxp` | the binary: the clap tree, dispatch, output, errors, onboarding, the box image and setup, doctor, login, the embedded skill, a new window's choice and `ptxp new`, the stale-mount guard, the autopilot | `main`, `newwin::{policy, gate, create}`, `fresh::{ensure_fresh, inspect, after_home_write, freshness, unseen, Report}`, `autopilot::{Config, tick, plan_scale, run_loop, install, scale_for_agents}`, `report_error`, `cli::{Cli, Command, …}`, `output::{Output, json}`, `image::{TEMPLATE_REV, template_spec, bootstrap_script, tmux_conf, zshrc, profile}`, `setup::{setup_box, linux_binary, target_for}`, `skill::{SKILL_MD, install_locally}`, `docs::{PAGES, MOVE_WORK_MD, topic}` (`ptxp docs`, ptxp/docs/*.md), `onboard::{run, interactive, print_result, launch_agent}`, `doctor::{checks, run}`, `login::login`, `commands::{run, run_local}`, `gitnet::{wrapper, guard, save}` (git's safety net), `recover::{list, restore, prune}` | `box/{index,onboard,spec,skill}.ts` |
@@ -66,6 +66,50 @@ command that fixes it). Messages are lowercase, one line, name the thing
 (`box main is failed-start: …`), and never contain a header, token or file
 content. `panic = "abort"` in release: `ptxp_term::raw::install_panic_restore`
 runs first in `main` so a panic never leaves the terminal raw.
+
+**Failures, structurally.** Five deep modules make robustness the default
+instead of each command's job (ptxp/CONTEXT.md, "Never bricked"):
+
+- `ptxp_api::Problem` (`error.rs`): every way a call can fail (offline, DNS,
+  TLS/captive portal, clock, not Platinum, slow, key rejected, busy, 5xx,
+  404) as one line and its fix. `ptxp::diagnose` maps any error (API,
+  reqwest, io: disk full, read-only, permission) to it; `report_error` and
+  the hook's line use it. A command's own `CliError` hint still wins.
+- `ptxp_ui::guard`: the one terminal guard. Raw mode is entered only through
+  it (the cooked termios copied first); its async-signal-safe handlers put
+  the terminal back on SIGTERM/SIGHUP/SIGQUIT/an outside SIGINT and crashes,
+  chain to whatever was there, and end the process `GRACE` later when a
+  graceful handler in front (tokio) does not. SIGCONT re-enters raw mode.
+  Its thread is also the hook's **watchdog** (`HOOK_WATCHDOG`, 12 s):
+  `attach --from-hook` is given back to the shell by then whatever the
+  async code does; the session disarms it once the box's shell is on screen
+  or the user sees a wait Ctrl-C ends. The rc block itself snapshots `stty -g`
+  and restores it after ptxp, so even `kill -9` leaves a cooked terminal.
+- `ptxp_api::state`: this computer's files. `check()` runs once per command
+  before anything reads them: a damaged file is kept aside
+  (`<name>.corrupt-<time>`), the defaults are used, the run says so once;
+  ptxp.toml's hook folders come back from `hook-paths`. Writers start from
+  `read_for_write`, which refuses a file it cannot read instead of writing
+  less over it. Every write is `config::write_atomic` (temp, fsync, rename).
+- `ptxp_api::util::output_within`: every child ptxp waits on (git ls-remote,
+  gh, tar, a login shell, a staged binary's `--version`) has a deadline and
+  is killed with its process group past it.
+- `boxes::poll_get`: a wait on a box counts a transient failure as a miss
+  (`POLL_MISSES` in a row end it), never as the end of a minutes-long wait.
+
+Self-repair: `ptxp doctor --fix` and `verify --fix` start with
+`ptxp::selfheal::local` (files, hook block, half-written installs, the link
+daemon, stale locks), which needs no network; a box that does not answer is
+one row with `ptxp restart`. The link daemon runs under
+`daemon::supervise` (restarts after a crash with backoff, at most 10 an
+hour), its redials are jittered and back off when an agent flaps, and a
+failed re-exec falls back to the build the last update kept.
+
+Chaos tests (`crates/ptxp/tests/chaos.rs`, `hook_pty.rs`,
+`crates/ptxp-ui/tests/guard.rs`) run the real binary against a stand-in
+control plane that fails on purpose, and real shells and signals on a pty,
+asserting the time to a usable state, the line and its fix, the exit code
+and the terminal's modes.
 
 **Async.** One multi-thread tokio runtime, built by the binary only for
 commands that need the network, after the first output is on screen. Libraries
@@ -320,10 +364,12 @@ ptxp scan [--history 30|all|none]
 ptxp repos <folder> [--no-worktrees]
 ptxp onboard [-y] [--only k,k] [--repos DIR] [--no-worktrees] [--history] [--box] [--hook]
              [--skip-prod] [--region R] [--link-files ~,…] [--link-write] [--link-exec] [--cpu --ram --disk]
+                             (write and exec are on by default; the two flags only re-allow)
 ptxp move-secret --keychain SVC [--account A] | --env NAME | --list | --rm NAME
-ptxp hook install | uninstall | on | off | status
+ptxp hook install | uninstall | on | off | status | add [path|glob…] | rm [path…|--all] | list
 ptxp link [name] [--allow-files ~,…|none] [--allow-write|--deny-write] [--allow-exec|--deny-exec]
-                 [--allow-temp|--deny-temp] [--allow-paste-images|--deny-paste-images]
+                 [--allow-paste|--deny-paste] [--allow-temp|--deny-temp] [--allow-paste-images|--deny-paste-images]
+                 (all on by default; each flag is recorded as the user's choice)
                  [--stop] [--status] (--daemon)
 ptxp local info | status | ls [path] | cat <path> | cp <src> <dst> | open <url>
            | copy | paste | notify <msg> [--title] | exec [--cwd] -- <cmd…> | fs status
@@ -391,7 +437,10 @@ the port (the owning crate in brackets).
     the PTY's bytes untouched, keeps 4 MiB with their offsets so a reconnect
     resumes at the byte it lost, and slows a burst (backpressure) instead of
     dropping it. A resize is `stty` on the client's tty (SIGWINCH), never
-    bytes in the stream. [term]
+    bytes in the stream. A client whose parent is gone (the terminal
+    service killed its `su` and kept the PTY open: no EOF ever comes)
+    leaves its session; the machine's restore ends any an older client left
+    (main2 2026-11-05: 31 dead connections, up to 6 on one tab). [term]
 16. Boxes sleep (auto-stop 60 min = a final commit of the root volume) and
     are never archived or deleted for it. [api]
 17. `localhost:N` in an opened URL is this computer's forwarded port for N;
@@ -401,8 +450,10 @@ the port (the owning crate in brackets).
     login and link files, `~/.ssh` and the Keychains are never reachable, and
     nothing that runs on its own (shell startup, login items, `~/.local/bin`,
     this binary, git config and hooks) is writable: a write there is code
-    execution with `exec` off. The default writes only to Desktop and
-    Downloads. [link]
+    execution with `exec` off. The default (rev 2, 2026-11-04) is everything
+    `ptxp local` offers: write anywhere under `~`, exec, paste; an older
+    link.json migrates on read for each setting the user did not choose
+    (`LinkPolicy::migrate`). [link]
 
 Fixed in the port (the prototype got these wrong):
 

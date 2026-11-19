@@ -372,9 +372,6 @@ func (r *Relay) Pending() int {
 // Reconnects is how many times the relay resumed its session.
 func (r *Relay) Reconnects() uint64 { return r.reconnects.Load() }
 
-// Epoch is the server's epoch of the current (or last) connection.
-func (r *Relay) Epoch() uint64 { return r.epoch.Load() }
-
 func writeFrame(conn net.Conn, typ uint8, seq, ack uint64, payload []byte) error {
 	var hb [nodefswire.HeaderLen]byte
 	nodefswire.PutHeader(hb[:], nodefswire.Header{Len: uint32(len(payload)), Type: typ, Seq: seq, Ack: ack})

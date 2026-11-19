@@ -54,7 +54,7 @@ apt-get update -q
 log "apt install"
 apt-get install -y -q \
   sudo locales tzdata less file tree procps psmisc lsof strace htop btop \
-  iproute2 iputils-ping dnsutils netcat-openbsd openssh-client rsync socat bubblewrap e2fsprogs \
+  iproute2 iputils-ping dnsutils netcat-openbsd openssh-client rsync socat bubblewrap e2fsprogs xfsprogs \
   zip unzip xz-utils zstd bzip2 \
   zsh zsh-autosuggestions zsh-syntax-highlighting tmux neovim vim nano \
   git git-lfs gh git-delta ripgrep fd-find fzf bat eza zoxide jq sqlite3 \
@@ -157,6 +157,11 @@ EOF
 # Docker: default bridge networking (the kmod disk supplies bridge/veth/nf_tables/overlay).
 install -d /etc/docker
 [ -f /etc/docker/daemon.json ] || echo '{ "log-driver": "local" }' > /etc/docker/daemon.json
+
+# Storage classes (docs/internal/storage-classes.md): a box made from this
+# image places its rebuildable data on the scratch disk from the start
+# (ptxp placement.rs; xfsprogs above makes its reflink deps filesystem).
+echo on > /etc/pt-experience/placement
 
 # --- 4. version manager + runtimes (as dev, into /opt/pt) --------------------
 log "mise + runtimes"

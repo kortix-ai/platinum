@@ -1,0 +1,96 @@
+"""The home page's images: what a visitor downloads before scrolling.
+
+Until 2026-11-15 platinum.dev transferred 1388 KB on a phone before the reader scrolled, and 566 KB of it was
+/team.png, a 1920x1080 PNG the page loaded eagerly although it sits about six screens down. The page now shows
+a 65 KB lazy WebP. This check reads the served home page: every <img> that is not loading="lazy" is fetched
+before the reader scrolls, so none of them may be heavy, and the team photo must stay lazy.
+
+Runs like the other web checks: against the target's public web origin, or (no public web on the target) a
+local next start of this checkout.
+"""
+from __future__ import annotations
+
+import re
+import time
+import urllib.parse
+
+import checks_web_brand as brand
+import checks_web_cm as web
+from core import Fail, Skip, check
+
+EAGER_IMAGE_MAX_BYTES = 150 * 1024
+TEAM_IMAGE = re.compile(r"/team\.[a-z]+$")
+
+
+def _attr(tag: str, name: str) -> str | None:
+    m = re.search(rf'\s{name}="([^"]*)"', tag)
+    return m.group(1) if m else None
+
+
+def images(body: str) -> list[tuple[str, bool]]:
+    """(src, lazy) for every <img> in the served HTML. React renders loading="lazy" as written."""
+    out = []
+    for tag in re.findall(r"<img\b[^>]*>", body):
+        src = _attr(tag, "src")
+        if src:
+            out.append((src, _attr(tag, "loading") == "lazy"))
+    return out
+
+
+def _size(url: str) -> int | None:
+    """Bytes the visitor downloads for one image: Content-Length by HEAD (one redirect followed), else the body."""
+    code, hdrs = brand._head(url)
+    if 300 <= code < 400 and hdrs.get("location"):
+        url = urllib.parse.urljoin(url, hdrs["location"])
+        code, hdrs = brand._head(url)
+    if code != 200:
+        return None
+    if hdrs.get("content-length", "").isdigit():
+        return int(hdrs["content-length"])
+    fcode, _, body, _ = web._fetch(url)
+    return len(body.encode("latin-1", "replace")) if fcode == 200 else None
+
+
+@check("web.home_images", "web", kind="correctness", cost="light")
+def web_home_images(ctx):
+    """The home page loads no image over 150 KB before the reader scrolls, and the team photo is lazy."""
+    origin = web.web_origin(ctx.t.api)
+    if not origin:
+        with web._local_origin() as local:
+            ctx.note("home page served by this checkout: local next start (no public web on this target)")
+            return _assert_home_images(ctx, local)
+    return _assert_home_images(ctx, origin)
+
+
+def _assert_home_images(ctx, origin: str):
+    t0 = time.perf_counter()
+    url, code, hdrs, body, _ = brand._follow(f"{origin}/")
+    if web._behind_sso(code, hdrs):
+        raise Skip(f"{origin} is behind Vercel SSO for anonymous visitors ({code})")
+    ctx.metric("home_page_ms", round((time.perf_counter() - t0) * 1000.0, 1))
+    if code != 200:
+        raise Fail(f"GET {origin}/ -> {code}, wanted 200")
+    imgs = images(body)
+    team = [(src, lazy) for src, lazy in imgs if TEAM_IMAGE.search(src)]
+    if not team:
+        raise Fail(f"the home page shows no team photo (/team.*); images: {[s for s, _ in imgs][:6]}")
+    eager_bytes, heavy, missing = 0, [], []
+    for src, lazy in imgs:
+        if lazy:
+            continue
+        n = _size(urllib.parse.urljoin(url, src))
+        if n is None:
+            missing.append(src)
+            continue
+        eager_bytes += n
+        if n > EAGER_IMAGE_MAX_BYTES:
+            heavy.append(f"{src} {n // 1024} KB")
+    ctx.metric("home_eager_image_kb", round(eager_bytes / 1024, 1))
+    ctx.metric("home_images", len(imgs))
+    if missing:
+        raise Fail(f"home page images that do not download: {missing[:4]}")
+    if heavy:
+        raise Fail(f"the home page loads these before the reader scrolls (over {EAGER_IMAGE_MAX_BYTES // 1024} KB, "
+                   f"not loading=lazy): {heavy[:4]}")
+    if not all(lazy for _, lazy in team):
+        raise Fail(f"the team photo {team[0][0]} is not loading=lazy: it sits about six screens down")

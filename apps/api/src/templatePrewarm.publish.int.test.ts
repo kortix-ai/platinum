@@ -95,6 +95,7 @@ beforeAll(async () => {
 beforeEach(async () => {
   if (!pg) return;
   await pg`DELETE FROM host_commands WHERE host_id IN ${pg(HOSTS)}`;
+  await pg`DELETE FROM sandboxes WHERE id LIKE ${`sbx_pubwarm_%_${SUFFIX}`}`;
   await pg`DELETE FROM templates WHERE id IN ${pg([TPL, IDLE_TPL])}`;
   for (const h of HOSTS) {
     await pg`UPDATE hosts SET state = 'ready', last_heartbeat = now(), metadata = ${pg.json(healthy())} WHERE id = ${h}`;
@@ -112,6 +113,7 @@ afterAll(async () => {
   await setConfig(K.TEMPLATE_PUBLISH_PREWARM, flagBefore ?? false, 'templatePrewarm.publish.int');
   await setConfig(K.ORG_OVERRIDES, overridesBefore, 'templatePrewarm.publish.int');
   await pg`DELETE FROM host_commands WHERE host_id IN ${pg(HOSTS)}`;
+  await pg`DELETE FROM sandboxes WHERE id LIKE ${`sbx_pubwarm_%_${SUFFIX}`}`;
   await pg`DELETE FROM templates WHERE id IN ${pg([TPL, USED_TPL, IDLE_TPL])}`;
   await pg`DELETE FROM hosts WHERE id IN ${pg(HOSTS)}`;
   await pg`DELETE FROM bauth_organization WHERE id IN ${pg([ORG, IDLE_ORG])}`;
@@ -158,6 +160,30 @@ dbTest('dedupe: a second pass queues nothing, while queued and after it ran', as
              WHERE op = 'template.materialize' AND payload->>'templateId' = ${TPL}`;
   await prewarmFreshTemplates();
   expect(await queued()).toHaveLength(2);
+});
+
+/** A sandbox of `tpl` created on `host` `ago` ago: what a create leaves behind. */
+async function sandboxOn(host: string, ago = '1 minute', tpl = TPL) {
+  await pg!`
+    INSERT INTO sandboxes (id, org_id, template_id, host_id, state, cpu, ram_mb, disk_gb, created_at)
+    VALUES (${`sbx_pubwarm_${Math.random().toString(36).slice(2, 10)}_${SUFFIX}`}, ${ORG}, ${tpl}, ${host},
+            'running', 1, 1024, 10, now() - ${ago}::interval)`;
+}
+
+// A create is read from its sandbox row, not its command: the command scan
+// detoasted every payload in the window (prod 2026-11-03: 12,450 buffers,
+// 4.1 s per 10 s pass, a create's payload 16 KB and a start's 103 KB).
+dbTest('a host that created a sandbox of the fresh template in the window is left alone', async () => {
+  await sandboxOn(HOST_B);
+  await prewarmFreshTemplates({ templateId: TPL });
+  expect((await queued()).map((r) => r.host_id)).toEqual([HOST_C]);
+});
+
+dbTest('a sandbox of the template made before the window, or of another template, does not count', async () => {
+  await sandboxOn(HOST_B, '3 hours');
+  await sandboxOn(HOST_C, '1 minute', USED_TPL);
+  await prewarmFreshTemplates({ templateId: TPL });
+  expect((await queued()).map((r) => r.host_id)).toEqual([HOST_B, HOST_C].sort());
 });
 
 dbTest('a host that already holds the rootfs, or is materializing anything, is skipped', async () => {

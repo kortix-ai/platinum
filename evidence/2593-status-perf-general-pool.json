@@ -1,0 +1,62 @@
+{
+ "schema": "platinum.feature-evidence/v1",
+ "feature": "status-perf-general-pool",
+ "pr": 2593,
+ "commit": "9c434776ab9374a8570833b6a15ed23d41d9266f",
+ "claim": "The public status page's create median measures the shared fleet: 0.558 s on prod 11-03 15-18 UTC, not the 1.294 s one tenant's dedicated pool pulled it to.",
+ "metrics": [
+  {
+   "name": "prod: status-page create median (sandbox.create created -> done), all hosts vs general fleet only",
+   "unit": "s",
+   "before": 1.294,
+   "after": 0.558,
+   "n": 3872,
+   "where": "prod",
+   "window": "2026-11-03T15:00Z/2026-11-03T18:00Z",
+   "source": "host_commands (read-only), op sandbox.create, status done: all hosts 1.294 s (1,593 general + 2,279 on dedicated host host_3JFN7...); general only 0.558 s. Day before 12-15 UTC: 0.542 / 0.531 (327 on dedicated)"
+  },
+  {
+   "name": "int: create median with a dedicated-pool host's two 800 s creates planted",
+   "unit": "s",
+   "before": 3.5,
+   "after": 2.5,
+   "n": 8,
+   "where": "local",
+   "source": "statusPerformance.int.test.ts: main's queryPerformance counts the dedicated host (3.5); this commit leaves it out (2.5)"
+  }
+ ],
+ "tests": [
+  {
+   "id": "statusPerformance.int.test.ts: create, resume and stop median per bucket, successful user commands only",
+   "kind": "integration",
+   "command": "cd apps/api && bun test src/statusPerformance.int.test.ts (Postgres 16, both migration lanes)",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "on main's status.ts: Expected 2.5, Received 3.5 (the dedicated host's creates counted)"
+  },
+  {
+   "id": "status suites: statusDrain, statusPlaceable, statusVolumes (integration) and status.test.ts (unit)",
+   "kind": "integration",
+   "command": "cd apps/api && bun test, one process per file",
+   "result": "pass",
+   "fails_without_change": false,
+   "without_change": "12/12 integration, 18/18 unit: the rest of the page is unchanged"
+  }
+ ],
+ "eval": [
+  {
+   "kind": "ci",
+   "commit": "9c434776ab9374a8570833b6a15ed23d41d9266f",
+   "result": "pass",
+   "detail": "statusPerformance fails on main (3.5) and passes here (2.5); status suites 12/12 + 18/18; tsc clean",
+   "source": "cd apps/api && bun test per file; bunx tsc --noEmit -p ."
+  }
+ ],
+ "not_measured": [
+  {
+   "what": "the pre-prod gate on this head",
+   "why": "runs on the staging candidate that carries it"
+  }
+ ],
+ "rollback": "Revert the squash commit on main and promote it: one query predicate."
+}

@@ -13,8 +13,7 @@ import {
   toPublicView, ALL_TRAFFIC, GUEST_RESOLVERS,
   storedPolicy, egressPayload, inheritedNetworkMetadata, toHostPayload,
   deriveRules, withDerivedRules, freeHeaderFor, unplacedBindings, PolicyCapError,
-  MAX_HEADERS_PER_HOST, MAX_RULE_HOSTS, MAX_DOMAINS, policyCapCode,
-  REDACTED_SECRET_HEADER, boundSecretHosts, effectivePolicyForApply,
+  MAX_HEADERS_PER_HOST, MAX_RULE_HOSTS, MAX_DOMAINS, REDACTED_SECRET_HEADER, boundSecretHosts, effectivePolicyForApply,
   isSecretBootstrapPolicy, SECRET_BOOTSTRAP_NETWORK_SOURCE, unrestrictedNetworkPolicy,
   secretTrustEnvConflicts,
 } from './network';

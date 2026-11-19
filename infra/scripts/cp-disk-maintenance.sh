@@ -21,8 +21,8 @@
 #   - the apt package cache
 #   - rotated logs (*.gz, *.1 .. *.9, *.old) under /var/log
 #   - pt-install-bundle-* / pt-version-* / pt-vol-sweep-* temp dirs in /tmp
-#     left by a control plane process that no longer exists (each live process
-#     builds its bundle at boot and a volume sweep spills gigabytes there; a
+#     (and pt-vol-sweep-* in /var/lib/platinum) left by a control plane
+#     process that no longer exists (each live process builds its bundle at boot and a volume sweep spills gigabytes there; a
 #     swapped-out, SIGKILLed or OOM-killed one never runs its cleanup). On
 #     2026-10-27 three leaked sweep spills were 7 GB of pt-cp's 17 GB disk.
 #   - upload spool files older than 48 h (the API's own orphan age is 24 h and
@@ -112,8 +112,23 @@ mapfile -t rotated < <(find /var/log -xdev -type f \( -name '*.gz' -o -regex '.*
 if act && [ "${#rotated[@]}" -gt 0 ]; then rm -f -- "${rotated[@]}"; fi
 
 say "-- orphaned install-bundle / sweep-spill temp dirs"
+# A sweep spill named for its owner's pid (/tmp/pt-vol-sweep-<pid>-*) is
+# removed only when that pid is dead: the block sweep runs in its own unit
+# (platinum-vol-sweep.service, scripts/vol-sweep.ts), not in server.ts, and a
+# big org's call holds its spill for days, longer than any control plane
+# between deploys. The same rule as reapDeadSpills (src/vol/sweep.ts). A spill
+# goes to /tmp or the state directory, whichever has more free space.
+for d in /tmp/pt-vol-sweep-* /var/lib/platinum/pt-vol-sweep-*; do
+  [ -d "$d" ] || continue
+  pid=$(basename "$d" | sed -nE 's/^pt-vol-sweep-([0-9]+)-.*/\1/p')
+  [ -n "$pid" ] || continue
+  [ -d "/proc/$pid" ] && continue
+  removed "$d ($(du -sh "$d" 2>/dev/null | cut -f1); owner pid $pid is dead)"
+  if act; then rm -rf -- "$d"; fi
+done
 # The oldest live control-plane process. Every live process built its bundle
 # dir after it started, so a dir older than the oldest start belongs to none.
+# Sweep spills here are only the legacy ones with no pid in the name.
 oldest=""
 for pid in $(pgrep -f 'src/server.ts' 2>/dev/null); do
   el=$(ps -o etimes= -p "$pid" 2>/dev/null | tr -d ' ') || continue
@@ -126,6 +141,7 @@ if [ -z "$oldest" ]; then
 else
   for d in /tmp/pt-install-bundle-* /tmp/pt-version-* /tmp/pt-vol-sweep-*; do
     [ -d "$d" ] || continue
+    [ -n "$(basename "$d" | sed -nE 's/^pt-vol-sweep-([0-9]+)-.*/\1/p')" ] && continue
     if [ "$(stat -c %Y "$d")" -lt "$((oldest - 60))" ]; then
       removed "$d ($(du -sh "$d" 2>/dev/null | cut -f1))"
       if act; then rm -rf -- "$d"; fi

@@ -68,13 +68,14 @@ import {
 } from './network';
 import {
   MAX_BINDINGS_PER_SANDBOX, SecretInputError, armWhenRunning, bumpSecretsEpoch,
-  canManageSecrets, confirmRestoredPolicy, denyUnlessManager, handle, hasSecretsUse,
+  confirmRestoredPolicy, denyUnlessManager, handle, hasSecretsUse,
   isSecretId, jsonBody, parseAlias, policyTarget, pushEffectivePolicy,
   POLICY_APPLY_WAIT_MS, readAlias, UNKNOWN_POLICY_STATE_MESSAGE,
 } from './secrets';
 import { orgScope } from './_helpers';
 import { audit } from '../audit';
 import type { AuthCtx } from '../auth';
+import { secretBindPaceWait, secretBindPacedResponse, spendSecretBindPace } from '../secretBindPace';
 
 // ---------------------------------------------------------------------------
 // The attach spec — ONE parser, shared with POST /v1/sandboxes
@@ -282,7 +283,7 @@ export async function resolveAttachSet(
 // ---------------------------------------------------------------------------
 
 /** Is this credential in force on the datapath, on its way, or not going to be? */
-export type BindingState = 'armed' | 'arming' | 'unavailable';
+type BindingState = 'armed' | 'arming' | 'unavailable';
 
 /** Sandbox states in which a credential can be armed at all. Anything else means
  *  there is no live TAP and no proxy, so nothing is or will shortly be carrying
@@ -344,7 +345,7 @@ function rollUp(states: readonly BindingState[]): BindingState {
  * understand why a request is or is not being intercepted, and which the
  * read-back of /:id/network already exposes.
  */
-export function describeSandboxSecrets(args: {
+function describeSandboxSecrets(args: {
   sandboxId: string;
   sandboxState: string;
   epoch: number;
@@ -564,6 +565,8 @@ export const sandboxSecretsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const auth = c.get('auth');
     const deny = denyMutation(c, auth);
     if (deny) return deny;
+    const paced = secretBindPaceWait(auth);
+    if (paced !== null) return secretBindPacedResponse(paced);
 
     const body = await jsonBody(c);
     const specs = parseAttachSpecs(Array.isArray(body.secrets) ? body.secrets : body.secrets ?? [], 'secrets');
@@ -703,6 +706,7 @@ export const sandboxSecretsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       };
     });
 
+    if (out.kind === 'ok' && out.insertedBindingIds.length) spendSecretBindPace(auth);
     if (out.kind === 'no_sandbox') return noSandbox(c);
     if (out.kind === 'host_unsupported') {
       // 409, not 503: unlike create, there is no other host to try — this
@@ -931,4 +935,4 @@ const readState = sandboxSecretsState;
 
 /** Re-exported so the create path can refuse a body carrying `secrets:` without
  *  the scope that authorizes it, using the same three checks. */
-export { denyMutation as denySecretsMutation, canManageSecrets };
+export { denyMutation as denySecretsMutation };

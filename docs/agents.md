@@ -58,14 +58,14 @@ The client starts `pt mcp start` from this entry. The server reads your keychain
 
 ### Tools and permissions
 
-Tools register in four groups. The server never registers a tool outside the granted set, so the model never sees it. A fresh setup grants `read,exec,write` (11 tools).
+Tools register in four groups. The server never registers a tool outside the granted set, so the model never sees it. A fresh setup grants `read,exec,write` (23 tools).
 
 | Group | Default grant | Tools |
 |---|---|---|
-| **read** | yes | list sandboxes and templates; read, list, search, and stat files |
+| **read** | yes | `sandbox_list`, `template_list`, `fs_read`, `fs_list`, `fs_search`, `fs_stat`, `secret_list`, `secret_get`, `sandbox_secrets_list`, `volume_list`, `volume_ls`, `volume_read`, `volume_history` |
 | **exec** | yes | `run_command` (shell) and `run_code` (python / node / bash / sh) |
-| **write** | yes | write files, make directories, delete paths |
-| **manage** | no | create and delete sandboxes, expose ports, set egress policy |
+| **write** | yes | `fs_write`, `fs_mkdir`, `fs_delete`, `volume_write`, `volume_remove`, `volume_move`, `sandbox_volume_commit`, `sandbox_volume_pull` |
+| **manage** | no | `sandbox_create`, `sandbox_delete`, `sandbox_expose`, `sandbox_unexpose`, `sandbox_revoke_exposure`, `sandbox_set_egress`, `secret_bind`, `secret_unbind`, `secret_delete`, `volume_create`, `volume_delete`, `volume_restore`, `volume_fork` |
 
 Tune the grant on the `pt mcp start` line:
 
@@ -94,8 +94,55 @@ cp <repo>/skills/platinum/SKILL.md .claude/skills/platinum/
 | `https://platinum.dev/llms-full.txt` | Full docs corpus in one file |
 | `https://api.platinum.dev/openapi.json` | OpenAPI 3.1 spec — every path, body, and auth scheme. Browsable as the [API reference](/docs/api) |
 
+## Automated HTTP clients
+
+Automated clients MUST include an operator contact email in `User-Agent` on every
+request. Platinum publishes this requirement through `X-Automation-Policy`, the
+docs, and model-readable discovery documents. The full policy is at `/automation.md`.
+
+```http
+User-Agent: ExampleBot/1.0 (contact: operator@example.com)
+```
+
+Requests without an operator contact email do not comply with this policy.
+Never include credentials, tokens, or private account data in the header.
+
+The control plane records complete header values from all client types before
+authentication, including rejected requests and proxy traffic. The website
+reports public requests in the background, including the Next-owned `/api/chat`
+and `/api/search` routes. Framework static bundles and image optimization are
+excluded; API rewrites are collected only by the control plane. Identical web
+values are coalesced for 60 seconds per warm runtime.
+
+Operators can read the global `user_agents` table: `raw_user_agent` is unparsed,
+case-preserving text; `fingerprint` is its SHA-256 key; `first_seen`, `last_seen`,
+and `observation_count` aggregate observations. There is no email extraction,
+bot classification, IP/account attribution, or public read endpoint. The count
+is not a total website request count.
+
+Platform admins can browse these observations at
+`/admin#observability/user-agents` under **Observability → User agents**.
+The default view includes every client type, with complete raw text, first/last
+seen, and precise observation counts. Search matches literal header text; the
+optional email-containing filter matches email-like text already in the header,
+not verified identities or account email addresses. Filters run only when this
+admin list is requested; ingestion does not parse emails or perform extra work.
+Pages and manual refresh use the admin-only
+`GET /internal/admin/user-agents.json` endpoint. No raw header list is public.
+
+The request path does not await database I/O or hash headers. Flushes batch
+upserts about every two seconds, and graceful shutdown attempts a final drain.
+Collection is best-effort, not lossless or zero-cost: each control-plane process
+retains at most 10,000 entries and 8 MiB of header/fingerprint string payload,
+including in-flight batches. Oversized/excess observations drop whole, never
+truncate. Failed batches retry within the same bounds. Crashes, prolonged
+outages, and shutdown deadlines can lose observations; uncertain write
+acknowledgements can overcount. Admin-only `/metrics` exposes collection,
+write-error, drop, and buffer counters without raw header values.
+
 ## See also
 
 - [Webhooks](webhooks.md) — `sandbox.created`, `sandbox.state_updated`, and `sandbox.deleted` drive your agent's state machine. Stops arrive as `sandbox.state_updated`; there is no `sandbox.stopped` event.
 - [Snapshots](snapshots.md) — fork is the agent primitive: snapshot plus clone in one call.
 - [Templates](templates.md) — build templates with runtimes for `run_code`.
+- [Run Claude Code in a cloud sandbox](claude-code.md) and [Run Codex in a cloud sandbox](codex.md) — one coding agent per task, each in its own microVM, with the API key held outside it.

@@ -59,6 +59,118 @@ pub struct DevBox {
     /// know (stopped, just booted, an older API).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub live: Option<LiveRange>,
+    /// Whether its guest answers, and a restart or heal (apps/api
+    /// boxRestart.ts). None from an API without the fields.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub health: Option<Health>,
+}
+
+/// A box's guest as the platform sees it: answering or not (the host probes
+/// it every ~30 s), since when, when Platinum heals it by itself, and the
+/// last restart (`restart`).
+#[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct Health {
+    /// `agent_ready`: None when unknown (stopped, no fresh sample).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub answering: Option<bool>,
+    /// `agent_unready_since` (ISO 8601).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub silent_since: Option<String>,
+    /// `heal_after_s` / `heal_after_storm_s`: the silence after which
+    /// Platinum restarts it (the longer one while its disk reports freeze
+    /// trouble). None: it is not healed by itself.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub heal_after_s: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub heal_after_storm_s: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub restart: Option<Restart>,
+}
+
+/// `restart`: a restart asked for by its user or by the heal, and how it went.
+#[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct Restart {
+    #[serde(default)]
+    pub id: String,
+    /// `user` or `heal`.
+    #[serde(default)]
+    pub reason: String,
+    /// `stopping`, `starting`, `done`, `failed`.
+    #[serde(default)]
+    pub phase: String,
+    #[serde(default)]
+    pub requested_at: String,
+    #[serde(default)]
+    pub finished_at: Option<String>,
+    /// The guest was not answering (the save is crash-consistent).
+    #[serde(default)]
+    pub hung: bool,
+    #[serde(default)]
+    pub hung_since: Option<String>,
+    #[serde(default, rename = "move")]
+    pub elsewhere: bool,
+    #[serde(default)]
+    pub host_from: Option<String>,
+    #[serde(default)]
+    pub host_to: Option<String>,
+    /// `saved`, `crash_consistent`, `lost`.
+    #[serde(default)]
+    pub data: Option<String>,
+    #[serde(default)]
+    pub saved_at: Option<String>,
+    /// One line for a person: what happened to the data.
+    #[serde(default)]
+    pub note: Option<String>,
+    #[serde(default)]
+    pub error: Option<String>,
+    /// It could not be stopped on its host (a hypervisor that would not
+    /// exit, a host that went silent): taken off it and started elsewhere.
+    #[serde(default)]
+    pub fenced: bool,
+    /// Mounts released without their last writes (`data` is then `lost`).
+    #[serde(default)]
+    pub losses: Vec<Loss>,
+    /// What the host said it saved: `saved` or `crash_consistent`.
+    #[serde(default)]
+    pub host_saved: Option<String>,
+}
+
+/// A mount a restart released without its last writes: kept up to `saved_at`.
+#[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct Loss {
+    #[serde(default)]
+    pub mount_path: String,
+    #[serde(default)]
+    pub saved_at: Option<String>,
+}
+
+impl Restart {
+    /// The earliest save a lost mount was kept at (what "changes after" means).
+    pub fn lost_after(&self) -> Option<&str> {
+        let from_losses = self.losses.iter().filter_map(|l| l.saved_at.as_deref()).min();
+        match (self.data.as_deref(), from_losses) {
+            (_, Some(t)) => Some(t),
+            (Some("lost"), None) => self.saved_at.as_deref(),
+            _ => None,
+        }
+    }
+    pub fn active(&self) -> bool {
+        matches!(self.phase.as_str(), "stopping" | "starting")
+    }
+}
+
+impl Health {
+    fn parse(v: &Value) -> Option<Health> {
+        let restart = v.get("restart").filter(|x| x.is_object()).and_then(|x| serde_json::from_value::<Restart>(x.clone()).ok());
+        let h = Health {
+            answering: v.get("agent_ready").and_then(|x| x.as_bool()),
+            silent_since: s(v, &["agent_unready_since"]),
+            heal_after_s: v.get("heal_after_s").and_then(|x| x.as_u64()),
+            heal_after_storm_s: v.get("heal_after_storm_s").and_then(|x| x.as_u64()),
+            restart,
+        };
+        (h != Health::default()).then_some(h)
+    }
 }
 
 /// A running box's live-resize range, as its host reported it.
@@ -167,6 +279,7 @@ impl DevBox {
             role: s(&md, &[spec::META_ROLE]),
             supersedes: s(&md, &[spec::META_SUPERSEDES]),
             live: LiveRange::parse(v),
+            health: Health::parse(v),
             id,
         })
     }
@@ -223,7 +336,17 @@ pub enum BoxState {
     Stopping,
     Stopped,
     Archived,
+    /// Its root disk is being moved to object storage; settles `archived`.
+    Archiving,
+    /// Coming back from an archive; settles `running` (or `failed-start`).
+    Unarchiving,
+    /// Moving to another host; settles where it was (running or stopped).
+    Migrating,
     FailedStart,
+    /// It never booted: waiting or starting will not make it run.
+    FailedProvision,
+    /// Its host is gone with its state: waiting will not bring it back.
+    Lost,
     Failed,
     Deleted,
     Other(String),
@@ -238,15 +361,33 @@ impl BoxState {
             BoxState::Stopping => "stopping",
             BoxState::Stopped => "stopped",
             BoxState::Archived => "archived",
+            BoxState::Archiving => "archiving",
+            BoxState::Unarchiving => "unarchiving",
+            BoxState::Migrating => "migrating",
             BoxState::FailedStart => "failed-start",
+            BoxState::FailedProvision => "failed-provision",
+            BoxState::Lost => "lost",
             BoxState::Failed => "failed",
             BoxState::Deleted => "deleted",
             BoxState::Other(s) => s,
         }
     }
-    /// Waiting on it will not make it run.
+    /// Waiting on it will not make it run, and neither will a start: a box
+    /// that never booted (`failed-provision`), whose host took it (`lost`), or
+    /// that is deleted. `failed-start` is not dead: a start may still run it.
     pub fn is_dead(&self) -> bool {
-        matches!(self, BoxState::Failed | BoxState::Deleted) || matches!(self, BoxState::Other(s) if s == "error")
+        matches!(self, BoxState::FailedProvision | BoxState::Lost | BoxState::Failed | BoxState::Deleted)
+            || matches!(self, BoxState::Other(s) if s == "error")
+    }
+    /// On its way to another state by itself (starting, stopping, archiving,
+    /// unarchiving, migrating): waiting settles it.
+    pub fn is_settling(&self) -> bool {
+        matches!(self, BoxState::Starting | BoxState::Stopping | BoxState::Archiving | BoxState::Unarchiving | BoxState::Migrating)
+    }
+    /// Going to sleep (stopping, archiving): it settles stopped or archived,
+    /// so a window on it is asleep, and a wake waits it out, then starts it.
+    pub fn is_falling_asleep(&self) -> bool {
+        matches!(self, BoxState::Stopping | BoxState::Archiving)
     }
     /// A start makes it run (stopped, archived, a failed start).
     pub fn is_startable(&self) -> bool {
@@ -263,7 +404,12 @@ impl From<String> for BoxState {
             "stopping" => BoxState::Stopping,
             "stopped" => BoxState::Stopped,
             "archived" => BoxState::Archived,
+            "archiving" => BoxState::Archiving,
+            "unarchiving" => BoxState::Unarchiving,
+            "migrating" => BoxState::Migrating,
             "failed-start" => BoxState::FailedStart,
+            "failed-provision" => BoxState::FailedProvision,
+            "lost" => BoxState::Lost,
             "failed" => BoxState::Failed,
             "deleted" => BoxState::Deleted,
             _ => BoxState::Other(s),
@@ -730,13 +876,49 @@ async fn create_within(ctx: &Ctx, name: &str, size: Size, kind: &Kind, refused: 
     r
 }
 
+/// How many looks in a row a wait may miss (a 502, a reset, a timeout)
+/// before it gives up: a blip of the API never ends a wait of minutes.
+pub const POLL_MISSES: u32 = 6;
+
+/// One look in a loop that waits on a box: Some(box), or None when the
+/// look failed in a way worth looking again (counted in `misses`; the
+/// [`POLL_MISSES`]-th in a row, or a failure that is not transient, is the
+/// error). A good look resets the count.
+pub async fn poll_get(ctx: &Ctx, id: &str, misses: &mut u32) -> anyhow::Result<Option<DevBox>> {
+    match get(ctx, id).await {
+        Ok(b) => {
+            *misses = 0;
+            Ok(Some(b))
+        }
+        Err(e) => {
+            *misses += 1;
+            if e.is_transient() && *misses < POLL_MISSES {
+                Ok(None)
+            } else {
+                Err(e.into())
+            }
+        }
+    }
+}
+
 /// Until running (the first look at once, then 250 ms rising to 1 s); a
 /// dead state fails with its error.
 pub async fn wait_running(ctx: &Ctx, id: &str, timeout: Duration) -> anyhow::Result<DevBox> {
     let t0 = Instant::now();
     let mut every = Duration::from_millis(250);
+    let mut misses = 0;
     loop {
-        let b = get(ctx, id).await?;
+        let Some(b) = poll_get(ctx, id, &mut misses).await? else {
+            if t0.elapsed() > timeout {
+                return Err(CliError::new(format!(
+                    "Platinum stopped answering while box {id} started"
+                ))
+                .hint("ptxp status")
+                .into());
+            }
+            tokio::time::sleep(super::error::backoff(misses).max(every)).await;
+            continue;
+        };
         match &b.state {
             BoxState::Running => return Ok(b),
             st if st.is_dead() || *st == BoxState::FailedStart => {
@@ -788,8 +970,12 @@ pub fn start_refusal(e: &super::ApiError, name: &str) -> Option<CliError> {
 /// How long the API holds a start or resume until the box runs (its cap).
 const WAKE_WAIT_MS: u64 = 60_000;
 
+/// How long a wake waits out a box that is stopping, archiving (its root
+/// disk going to object storage takes minutes) or migrating before it starts it.
+const SETTLE_WAIT: Duration = Duration::from_secs(600);
+
 /// Running: resumed when paused, started when stopped, archived or failed-start.
-/// A box still stopping is waited out first, then started.
+/// A box still stopping, archiving or migrating is waited out first, then started.
 pub async fn wake(ctx: &Ctx, b: DevBox) -> anyhow::Result<DevBox> {
     if b.is_running() {
         return Ok(b);
@@ -811,9 +997,12 @@ pub async fn wake(ctx: &Ctx, b: DevBox) -> anyhow::Result<DevBox> {
                 .timeout(Duration::from_millis(WAKE_WAIT_MS) + Duration::from_secs(30))
                 .send::<Value>()
         };
+        // Falling asleep (stopping, archiving) or migrating is started too:
+        // the API settles it first, or refuses `in_progress` and it is waited
+        // out below. Starting/unarchiving is already on its way: no POST.
         let verb = |st: &BoxState| match st {
             BoxState::Paused => Some("resume"),
-            BoxState::Stopping => Some("start"),
+            st if st.is_falling_asleep() || *st == BoxState::Migrating => Some("start"),
             st if st.is_startable() => Some("start"),
             _ => None,
         };
@@ -835,20 +1024,27 @@ pub async fn wake(ctx: &Ctx, b: DevBox) -> anyhow::Result<DevBox> {
         let answer = match verb(&cur.state) {
             Some(v) => match post_settled(cur.id.clone(), v).await {
                 Ok(a) => Some(a),
-                // An API that does not settle a stop yet: wait it out here, then once more.
+                // Refused while it settles (`in_progress`: stopping, archiving,
+                // migrating): wait it out here, then once more.
                 Err(e) if e.status() == Some(409) && start_refusal(&e, &b.name).is_none() => {
                     let t0 = Instant::now();
                     let mut every = Duration::from_millis(250);
+                    let settling = |st: &BoxState| st.is_falling_asleep() || *st == BoxState::Migrating;
                     loop {
                         cur = get(ctx, &cur.id).await?;
-                        if cur.state != BoxState::Stopping || t0.elapsed() > Duration::from_secs(120) {
+                        if !settling(&cur.state) || t0.elapsed() > SETTLE_WAIT {
                             break;
                         }
                         tokio::time::sleep(every).await;
-                        every = (every * 3 / 2).min(Duration::from_secs(1));
+                        every = (every * 3 / 2).min(Duration::from_secs(2));
+                    }
+                    if settling(&cur.state) {
+                        return Err(CliError::new(format!("box {} is still {} after {}s", b.name, cur.state, SETTLE_WAIT.as_secs()))
+                            .hint(format!("ptxp status   (then ptxp up {})", b.name))
+                            .into());
                     }
                     match verb(&cur.state) {
-                        Some(v) if cur.state != BoxState::Stopping => match post_settled(cur.id.clone(), v).await {
+                        Some(v) => match post_settled(cur.id.clone(), v).await {
                             Ok(a) => Some(a),
                             Err(e) => return Err(start_refusal(&e, &b.name).map(anyhow::Error::from).unwrap_or_else(|| e.into())),
                         },
@@ -892,6 +1088,26 @@ pub async fn stop(ctx: &Ctx, b: &DevBox) -> Result<()> {
     };
     ctx.client.record(span.end_with(&r.as_ref().map(|_| ()).map_err(|e| anyhow::anyhow!("{e}"))));
     r
+}
+
+/// Asks for a restart (`POST /v1/sandboxes/:id/restart`): one that works when
+/// the box does not answer. Answers at once; the box's `health.restart`
+/// follows it. None from an API without the route (the caller stops and
+/// starts it itself).
+pub async fn restart(ctx: &Ctx, b: &DevBox, elsewhere: bool) -> Result<Option<Restart>> {
+    let r = ctx
+        .client
+        .for_origin(b.api_url.as_deref())
+        .post(format!("/v1/sandboxes/{}/restart", seg(&b.id)?))
+        .json(&serde_json::json!({ "move": elsewhere }))
+        .timeout(Duration::from_secs(30))
+        .send::<Value>()
+        .await;
+    match r {
+        Ok(v) => Ok(v.get("restart").and_then(|x| serde_json::from_value::<Restart>(x.clone()).ok())),
+        Err(e) if matches!(e.status(), Some(404) | Some(405)) && e.code() != Some("sandbox_not_found") => Ok(None),
+        Err(e) => Err(e),
+    }
 }
 
 /// Renames a box (`PATCH /v1/sandboxes/:id {name: box-<to>}`): the handle
@@ -1490,6 +1706,31 @@ mod tests {
         assert_eq!(BoxState::from("weird".to_string()), BoxState::Other("weird".into()));
         assert!(BoxState::Other("error".into()).is_dead());
         assert!(BoxState::FailedStart.is_startable() && !BoxState::FailedStart.is_dead());
+    }
+
+    /// Every state the API sends (its OpenAPI set) has one meaning here: none
+    /// falls into Other, and each is exactly one of running, settling by
+    /// itself, startable, or dead.
+    #[test]
+    fn every_api_state_is_classified() {
+        let api = [
+            "pending", "provisioning", "starting", "running", "stopping", "stopped", "resuming", "restoring", "migrating", "archiving", "archived",
+            "unarchiving", "failed-provision", "failed-start", "lost", "deleted",
+        ];
+        for s in api {
+            let st = BoxState::from(s.to_string());
+            assert!(!matches!(st, BoxState::Other(_)), "{s} has no meaning");
+            let kinds = [st == BoxState::Running, st.is_settling(), st.is_startable(), st.is_dead()];
+            assert_eq!(kinds.iter().filter(|k| **k).count(), 1, "{s}: {kinds:?}");
+        }
+        for s in ["lost", "failed-provision", "deleted"] {
+            assert!(BoxState::from(s.to_string()).is_dead(), "{s} is dead");
+        }
+        for s in ["stopping", "archiving"] {
+            assert!(BoxState::from(s.to_string()).is_falling_asleep(), "{s} settles asleep");
+        }
+        assert_eq!(BoxState::from("failed-provision".to_string()).as_str(), "failed-provision");
+        assert_eq!(BoxState::from("archiving".to_string()).to_string(), "archiving");
         let j = serde_json::to_string(&BoxState::FailedStart).unwrap();
         assert_eq!(j, "\"failed-start\"");
         assert_eq!(serde_json::from_str::<BoxState>(&j).unwrap(), BoxState::FailedStart);

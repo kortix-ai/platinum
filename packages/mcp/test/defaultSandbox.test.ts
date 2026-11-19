@@ -43,6 +43,20 @@ describe('DefaultSandboxManager.find', () => {
     expect(found?.id).toBe('running'); // running wins even though stopped is newer
   });
 
+  it('reuses a default box in a state this build does not know, and never one that is dead', async () => {
+    const rows = [
+      row('future', 'hibernating', true, '2026-07-01T00:00:00Z'), // a state the API may add later
+      row('lost', 'lost', true, '2026-07-05T00:00:00Z'),
+      row('failed', 'failed-provision', true, '2026-07-06T00:00:00Z'),
+      row('failed-start', 'failed-start', true, '2026-07-07T00:00:00Z'),
+    ];
+    const m = routeMock([
+      { method: 'GET', path: LIST, respond: () => ({ json: { rows, total: rows.length, has_more: false } }) },
+    ]);
+    const mgr = new DefaultSandboxManager(client(m.fetch));
+    expect((await mgr.find())?.id).toBe('future');
+  });
+
   it('falls back to a stopped tagged box when no running one exists', async () => {
     const rows = [row('stopped', 'stopped', true, '2026-07-05T00:00:00Z')];
     const m = routeMock([

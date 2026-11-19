@@ -1,7 +1,7 @@
 // The two database-side invariants, against real rows written by the real
 // primitives — not by hand-built fixtures, where a check can agree with itself.
 import { expect, afterAll } from 'bun:test';
-import { dbTest, intPg, DB_READY } from './test/integration';
+import { dbTest, intPg } from './test/integration';
 import { makeOrg, makeCreditAccount, cleanupOrg } from './test/factories';
 import { reconcileWallets, reconcileAccruals, reconcileSummary, cashLedgerRows,
          reconcilePayments, COMPARED_KINDS, type ProviderCoverage } from './billingReconcile';

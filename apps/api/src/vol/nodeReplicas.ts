@@ -47,8 +47,8 @@ import { enforceShareFallback, shareColumns, type ShareColumns, type ShareFallba
 type Tx = any;
 export type ReplicaRow = typeof volumeNodeReplicas.$inferSelect;
 
-export const REPLICA_OPEN_OP = 'volume.replica.open';
-export const REPLICA_CLOSE_OP = 'volume.replica.close';
+const REPLICA_OPEN_OP = 'volume.replica.open';
+const REPLICA_CLOSE_OP = 'volume.replica.close';
 export const SHARE_ATTACH_OP = 'volume.share.attach';
 export const SHARE_DETACH_OP = 'volume.share.detach';
 export const NODE_SHARE_OPS = new Set([REPLICA_OPEN_OP, REPLICA_CLOSE_OP, SHARE_ATTACH_OP, SHARE_DETACH_OP]);
@@ -69,12 +69,6 @@ async function wake(hostId: string | null | undefined): Promise<void> {
   wakeHost(hostId);
 }
 
-/** The live replica of a volume (any host), if any. */
-export async function liveReplica(volumeId: string, ex: Tx = db): Promise<ReplicaRow | null> {
-  const [r] = await ex.select().from(volumeNodeReplicas)
-    .where(and(eq(volumeNodeReplicas.volumeId, volumeId), isNull(volumeNodeReplicas.closedAt))).limit(1);
-  return r ?? null;
-}
 
 export async function replicaById(id: string, ex: Tx = db): Promise<ReplicaRow | null> {
   const [r] = await ex.select().from(volumeNodeReplicas).where(eq(volumeNodeReplicas.id, id)).limit(1);
@@ -82,7 +76,7 @@ export async function replicaById(id: string, ex: Tx = db): Promise<ReplicaRow |
 }
 
 /** volume.replica.open's payload: the replica at the volume's head, with the commit policy of a whole-volume writer. */
-export async function replicaOpenPayload(r: ReplicaRow, ex: Tx = db): Promise<Record<string, unknown> | null> {
+async function replicaOpenPayload(r: ReplicaRow, ex: Tx = db): Promise<Record<string, unknown> | null> {
   const [vol] = await ex.select().from(volumes).where(eq(volumes.id, r.volumeId)).limit(1);
   if (!vol?.headCommitId) return null;
   const head = await commitById(vol.headCommitId, ex);
@@ -102,7 +96,7 @@ export async function replicaOpenPayload(r: ReplicaRow, ex: Tx = db): Promise<Re
   };
 }
 
-export type Placement = { replica: ReplicaRow } | { reason: 'replica_elsewhere' | 'replica_closing' | 'replica_host_full' };
+type Placement = { replica: ReplicaRow } | { reason: 'replica_elsewhere' | 'replica_closing' | 'replica_host_full' };
 
 /** Live node attachments a replica serves. */
 async function replicaAttachments(tx: Tx, r: ReplicaRow): Promise<number> {
@@ -207,6 +201,7 @@ export function shareAttachPayload(row: typeof volumeMounts.$inferSelect): Recor
   return {
     sandboxId: row.sandboxId, attachmentId: row.id, replicaId: row.replicaId, volumeId: row.volumeId,
     mountPath: row.mountPath, subPath: row.subPath, readOnly: row.readOnly,
+    ...(row.required === false ? { optional: true } : {}),
   };
 }
 
@@ -214,12 +209,15 @@ export function shareAttachPayload(row: typeof volumeMounts.$inferSelect): Recor
 export type VolShareMount = {
   share: 'node'; mountId: string; attachmentId: string; replicaId: string; volumeId: string; orgId: string;
   mountPath: string; subPath: string; readOnly: boolean; generation: number;
+  /** The caller marked it required: false: a host that cannot serve it boots without it (VolMount.optional). */
+  optional?: boolean;
 };
 
-export function volShareMount(row: typeof volumeMounts.$inferSelect): VolShareMount {
+function volShareMount(row: typeof volumeMounts.$inferSelect): VolShareMount {
   return {
     share: 'node', mountId: row.id, attachmentId: row.id, replicaId: row.replicaId!, volumeId: row.volumeId, orgId: row.orgId,
     mountPath: row.mountPath, subPath: row.subPath, readOnly: row.readOnly, generation: row.generation,
+    ...(row.required === false ? { optional: true } : {}),
   };
 }
 
@@ -335,10 +333,12 @@ export async function onNodeShareCommandComplete(cmd: Cmd, body: Completion): Pr
       const mountId = p.attachmentId as string | undefined;
       if (!mountId) return;
       if (body.status === 'done') {
-        await db.update(volumeMounts).set({ state: 'mounted', error: null, updatedAt: now })
-          .where(and(eq(volumeMounts.id, mountId), eq(volumeMounts.state, 'pending')));
+        const [got] = await db.update(volumeMounts).set({ state: 'mounted', error: null, errorCode: null, updatedAt: now })
+          .where(and(eq(volumeMounts.id, mountId), eq(volumeMounts.state, 'pending'))).returning();
         notifyVol(mountKey(mountId));
-      } else {
+        if (got && got.required === false) (await import('./optionalMounts')).emitMountState(got.orgId, got.sandboxId, got.id);
+      } else if (!(await (await import('./optionalMounts')).holdAfterHostFailure(mountId, { code: r.code, error: body.errorMessage }))) {
+        // An optional attachment is held instead (its replica let go there).
         await endAttachment(mountId, 'failed', (body.errorMessage ?? r.code ?? 'node share attach failed').slice(0, 1000));
       }
       return;
@@ -412,10 +412,10 @@ async function mountPrivateAfterDrain(mountId: string): Promise<void> {
       }
       const [updated] = await tx.update(volumeMounts).set({
         ...keepGivenOnRepoint(), state: 'pending', hostId: sbx.hostId, generation: sql`${volumeMounts.generation} + 1`, baseCommitId: head.id,
-        mountedCommitId: ref.commitId, deviceId: null, serial: null, error: null, updatedAt: new Date(),
+        mountedCommitId: ref.commitId, deviceId: null, serial: null, openedDurability: null, error: null, updatedAt: new Date(),
       }).where(and(eq(volumeMounts.id, m.id), eq(volumeMounts.state, 'parked'), isNull(volumeMounts.unmountedAt))).returning();
       if (!updated) return;
-      const cmd = await enqueue(tx, sbx.hostId, sbx.id, 'volume.mount', { sandboxId: sbx.id, mount: volMountPayload(updated, ref, await hostVolV(sbx.hostId, tx), fresh.syncMode, volumeFormat(fresh)) });
+      const cmd = await enqueue(tx, sbx.hostId, sbx.id, 'volume.mount', { sandboxId: sbx.id, mount: volMountPayload(updated, ref, await hostVolV(sbx.hostId, tx), fresh.syncMode, volumeFormat(fresh), undefined, fresh.forkedFromVolumeId != null) });
       await tx.update(volumeMounts).set({ commandId: cmd }).where(eq(volumeMounts.id, m.id));
       hostId = sbx.hostId;
     });
@@ -493,9 +493,13 @@ export async function reapIdleReplicas(): Promise<number> {
   `) as Array<{ id: string }>;
   let n = 0;
   for (const r of idle) if (await releaseReplica(r.id)) n++;
+  // Not to a lost host: it cannot answer, and the close was sent to it again
+  // every ten minutes for good (which also kept the replica reading as a
+  // departing writer). One that comes back is sent it again.
   const stuck = await db.execute(sql`
     SELECT r.id, r.host_id, r.epoch FROM volume_node_replicas r
      WHERE r.closed_at IS NULL AND r.state = 'closing' AND r.updated_at < now() - interval '10 minutes'
+       AND NOT EXISTS (SELECT 1 FROM hosts h WHERE h.id = r.host_id AND h.state = 'lost')
        AND NOT EXISTS (SELECT 1 FROM host_commands c WHERE c.host_id = r.host_id AND c.op = ${REPLICA_CLOSE_OP}
          AND c.status IN ('pending', 'in_progress') AND c.payload->>'replicaId' = r.id)
      LIMIT 50
@@ -508,6 +512,31 @@ export async function reapIdleReplicas(): Promise<number> {
     await wake(r.host_id);
   }
   return n;
+}
+
+/**
+ * The open (or opening) replicas of hosts declared lost are fenced: closed,
+ * in the state the replica table keeps for "its epoch may no longer commit".
+ * Their attachments were marked lost with the host's other mounts
+ * (markHostMountsLost): the uncommitted data went with the host, and a node
+ * attachment is never revived when it comes back (hostVolSave), so neither is
+ * its replica; anything it later sends under that epoch is mount_fenced.
+ * Left open, the replica held its (volume, host) slot and, once its
+ * attachments ended, was closed by the idle reaper with a close sent to the
+ * dead host every ten minutes for good. A closing one is left as it is: like
+ * an unflushed mount, its last writes may still be on that host's overlay,
+ * and a host that only reboots drains them.
+ */
+export async function fenceLostHostReplicas(): Promise<number> {
+  const rows = await db.execute(sql`
+    UPDATE volume_node_replicas r SET state = 'fenced', closed_at = now(), updated_at = now()
+      FROM hosts h
+     WHERE h.id = r.host_id AND h.state = 'lost' AND r.closed_at IS NULL AND r.state IN ('opening', 'open')
+    RETURNING r.id, r.volume_id, r.host_id
+  `) as unknown as Array<{ id: string; volume_id: string; host_id: string }>;
+  for (const r of rows) console.warn(`[vol] node replica ${r.id} (volume ${r.volume_id}) fenced: its host ${r.host_id} is lost`);
+  for (const v of new Set(rows.map((r) => r.volume_id))) notifyVol(headKey(v));
+  return rows.length;
 }
 
 /** Live replicas' commits, pinned against retention (vol/gc.ts pinnedCommitIds). */
@@ -527,7 +556,10 @@ export async function replicaPinnedCommits(volumeId: string): Promise<string[]> 
  * mounts it as any private mount (its old replica is closed by the idle reaper).
  */
 export async function nodeBootEntry(tx: Tx, row: typeof volumeMounts.$inferSelect, hostId: string, op: string): Promise<{ share: VolShareMount } | { row: typeof volumeMounts.$inferSelect }> {
-  if (op === 'sandbox.create' && row.replicaId) return { share: volShareMount(row) };
+  // A fresh create's row, written pending on this host with its replica. A
+  // parked row a stop left (a root-volume start's sandbox.create) is placed
+  // again below, like a start's: its replica may be on its last host.
+  if (op === 'sandbox.create' && row.replicaId && row.state === 'pending' && row.hostId === hostId) return { share: volShareMount(row) };
   const r = row.replicaId ? await replicaById(row.replicaId, tx) : null;
   let replicaId: string | null = null;
   let reason: string | null = null;

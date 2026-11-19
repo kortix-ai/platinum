@@ -4,6 +4,22 @@
  */
 
 export interface paths {
+    "/v1/browsers/{id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["getV1BrowsersId"];
+        put?: never;
+        post?: never;
+        delete: operations["deleteV1BrowsersId"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v1/sandboxes/{id}": {
         parameters: {
             query?: never;
@@ -212,6 +228,54 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/v1/billing/events": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["getV1BillingEvents"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/billing/volume-usage": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["getV1BillingVolumeusage"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/browsers": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["getV1Browsers"];
+        put?: never;
+        post: operations["postV1Browsers"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v1/inference/models": {
         parameters: {
             query?: never;
@@ -286,6 +350,22 @@ export interface paths {
         get: operations["getV1Sandboxes"];
         put?: never;
         post: operations["postV1Sandboxes"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/sandboxes/{id}/events": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["getV1SandboxesIdEvents"];
+        put?: never;
+        post?: never;
         delete?: never;
         options?: never;
         head?: never;
@@ -612,6 +692,22 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/v1/volumes/{v}/files/usage": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["getV1VolumesVFilesUsage"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v1/volumes/{v}/health": {
         parameters: {
             query?: never;
@@ -724,6 +820,54 @@ export interface paths {
         patch: operations["patchV1SandboxesIdEnv"];
         trace?: never;
     };
+    "/v1/browsers/{id}/cdp-url": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["postV1BrowsersIdCdpurl"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/browsers/{id}/pause": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["postV1BrowsersIdPause"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/browsers/{id}/resume": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["postV1BrowsersIdResume"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v1/inference/chat/completions": {
         parameters: {
             query?: never;
@@ -814,6 +958,22 @@ export interface paths {
         get?: never;
         put?: never;
         post: operations["postV1SandboxesIdFork"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/sandboxes/{id}/network": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["postV1SandboxesIdNetwork"];
         delete?: never;
         options?: never;
         head?: never;
@@ -1192,6 +1352,32 @@ export interface paths {
 export type webhooks = Record<string, never>;
 export interface components {
     schemas: {
+        Browser: {
+            /** @description brw_<ulid> */
+            id: string;
+            name: string | null;
+            /**
+             * @description Derived from the browser sandbox. `deleted` also when the sandbox was deleted through the sandbox API.
+             * @enum {string}
+             */
+            status: "starting" | "running" | "pausing" | "paused" | "resuming" | "failed" | "deleted";
+            sandbox_id: string | null;
+            region: string | null;
+            /** @description 0 = never paused for idleness. A CDP session does not count as activity. */
+            idle_timeout_minutes: number;
+            last_error: string | null;
+            created_at: string;
+            updated_at: string;
+        };
+        BrowserCdpUrl: {
+            /** @description wss://… with ?t=<token>. Pass to Playwright `chromium.connectOverCDP(cdp_url)`. Connecting to a paused browser resumes it. */
+            cdp_url: string;
+            expires_at: string;
+        };
+        BrowserWithCdpUrl: components["schemas"]["Browser"] & {
+            cdp_url: string;
+            cdp_url_expires_at: string;
+        };
         /** @description A model Inference serves. One fixed price per model at all hours; zero data retention. */
         InferenceModel: {
             /** @description Pass as `model` in chat completions. */
@@ -1331,6 +1517,115 @@ export interface components {
                 code?: number | string;
             };
         };
+        /**
+         * @description What the volume meter bills.
+         * @enum {string}
+         */
+        StoredResourceKind: "volume" | "volume_snapshot" | "scratch" | "worker_storage";
+        MountImagePinCommit: {
+            commit_id: string;
+            sub_paths: string[];
+            /** Format: date-time */
+            last_used_at: string;
+            /** Format: date-time */
+            pinned_until: string;
+            logical_bytes: number;
+            /** @description True when retention alone would have expired this commit. */
+            beyond_retention: boolean;
+        };
+        /** @description The stored resource a `volume.storage` event bills: one volume, scratch disk or Worker storage folder over one span inside one UTC day. */
+        BillingEventResource: {
+            kind: components["schemas"]["StoredResourceKind"];
+            /** @description The volume id; the sandbox id for a scratch disk; `<org>/<worker>` for Worker storage. */
+            id: string;
+            /** @description The volume or Worker name when the event was written. */
+            name: string | null;
+            /** @description The region whose meter settled the event. */
+            region: string | null;
+            /** @description The billed bytes over the span: compressed unique bytes for a volume, allocated bytes for a scratch disk, listed bytes for Worker storage. */
+            bytes: number;
+            /** Format: date-time */
+            started_at: string;
+            /** Format: date-time */
+            ended_at: string;
+            /** @description The part of amount_micros taken from the balance. 0 while the org is not enforced. */
+            debited_micros: number;
+        };
+        /** @description One settled charge. Immutable: use `id` as the idempotency key. */
+        BillingEvent: {
+            id: string;
+            /** @description Pass back as `?cursor=` to read the events after this one. */
+            cursor: string;
+            sandbox_id: string | null;
+            /** @description The meter, e.g. `sandbox.uptime`, `sandbox.egress`, `template.build`, `volume.storage`. */
+            event_type: string;
+            /** @description The priced unit (`cpu`, `ram_gib`, `storage`, ...). For `volume.storage`, the resource kind. */
+            size_class: string | null;
+            /** @description Units of size_class. GiB-hours for `volume.storage`. */
+            quantity: number;
+            /** @description µ$ per unit (per GiB-hour for `volume.storage`). */
+            unit_price_micros: number;
+            /** @description The metered charge in µ$. */
+            amount_micros: number;
+            /**
+             * Format: date-time
+             * @description When the charge settled.
+             */
+            ts: string;
+            /** @description Set on `volume.storage` events; null on the others. */
+            resource: components["schemas"]["BillingEventResource"] | null;
+        };
+        BillingEventPage: {
+            events: components["schemas"]["BillingEvent"][];
+            /** @description null when every available event has been read. Events appear 2 minutes after they settle. */
+            next_cursor: string | null;
+        };
+        /** @description What a volume's derived sub_path images keep retained and billed. Each image pins its source commit for 7 days after its last use. */
+        MountImagePins: {
+            mount_images: number;
+            /** @description The stored size of the images themselves. */
+            mount_image_bytes: number;
+            /** @description Commits retention would have expired, kept only by an image. */
+            retained_commits: number;
+            /** @description Logical size of those commits: an upper bound on the bytes they keep billed. */
+            retained_logical_bytes: number;
+            /** Format: date-time */
+            pinned_until: string | null;
+            commits: components["schemas"]["MountImagePinCommit"][];
+        };
+        VolumeUsageKindTotal: {
+            resource_kind: string;
+            gib_hours: number;
+            metered_micros: number;
+            debited_micros: number;
+        };
+        VolumeUsageResource: {
+            resource_kind: components["schemas"]["StoredResourceKind"];
+            resource_id: string;
+            gib_hours: number;
+            /** @description What the meter computed, whether or not anyone was charged. */
+            metered_micros: number;
+            /** @description What was charged. 0 while the org is not enforced. */
+            debited_micros: number;
+            /** @description False when a day was not one run at one size and one price. */
+            uniform: boolean;
+            days: number;
+            /** @description Volumes only. null when no mount image was used in 7 days. */
+            mount_image_pins?: components["schemas"]["MountImagePins"] | null;
+        };
+        /** @description Stored-resource metering (volumes, scratch disks, Worker storage) per UTC day receipts. Metered and debited are separate numbers. */
+        VolumeUsage: {
+            from_day: string | null;
+            to_day: string | null;
+            total_gib_hours: number;
+            total_metered_micros: number;
+            /** @description Taken from the balance. */
+            total_debited_micros: number;
+            /** @description Charged on the receipts, not yet taken from the balance. */
+            total_pending_micros: number;
+            by_kind: components["schemas"]["VolumeUsageKindTotal"][];
+            resources: components["schemas"]["VolumeUsageResource"][];
+        };
         /** @description A Worker: a folder under the org's storage prefix that cells created with `worker: <name>` boot from. */
         Worker: {
             name: string;
@@ -1462,6 +1757,29 @@ export interface components {
             /** @description The file has more lines than were returned. */
             truncated: boolean;
         };
+        /** @description One thing that happened to a sandbox. Fixed wording; nothing about the machines it ran on. */
+        SandboxEvent: {
+            /** @description Opaque event id; pass the last one as ?before= for the next page. */
+            id: string;
+            /** Format: date-time */
+            time: string;
+            /** @description start_failed | start_retried | restore_refused | vm_exited | vm_lost | agent_unreachable | resume_deferred | resume_retried | memory_not_restored | memory_not_saved | stop_not_saved | archived | disk_pressure | disk_space_freed | disk_resized | resized_live | unsaved_writes_lost. New types may be added; treat an unknown one as informational. */
+            type: string;
+            /** @enum {string} */
+            severity: "info" | "warn" | "error";
+            /** @description A short sentence for people. Do not parse it; use `type`. */
+            message: string;
+            /** @description Numeric facts for some types, e.g. used_pct and avail_bytes on disk_pressure, disk_gb and from_gb on disk_resized, freed_bytes on disk_space_freed. Empty otherwise. */
+            detail: {
+                [key: string]: number;
+            };
+        };
+        SandboxEvents: {
+            /** @description Newest first. */
+            events: components["schemas"]["SandboxEvent"][];
+            /** @description Pass as ?before= to read older events; null when there are none. */
+            next_cursor: string | null;
+        };
         SandboxState: {
             id: string;
             name: string | null;
@@ -1469,7 +1787,7 @@ export interface components {
             templateId?: string;
             hostId?: string | null;
             /** @enum {string} */
-            state: "pending" | "provisioning" | "starting" | "running" | "stopping" | "stopped" | "resuming" | "archived" | "failed-provision" | "failed-start" | "lost" | "deleted";
+            state: "pending" | "provisioning" | "starting" | "running" | "stopping" | "stopped" | "resuming" | "restoring" | "migrating" | "archiving" | "archived" | "unarchiving" | "failed-provision" | "failed-start" | "lost" | "deleted";
             /** @enum {string} */
             type?: "persistent" | "ephemeral";
             region?: string | null;
@@ -1515,6 +1833,8 @@ export interface components {
             scratch_disk?: components["schemas"]["ScratchDisk"] | null;
             /** @description The sandbox's exclusive (single-writer) work volume, usually at /work; null when it has none. Shaped like root_disk without its size fields. warning is non-null when it is not being saved. */
             work_disk?: components["schemas"]["WorkDisk"] | null;
+            /** @description The sandbox's writable mount of a shared volume under /home (for example /home/dev), shaped like work_disk; null when it has none. Carries the same bounded RPO. */
+            home_disk?: components["schemas"]["WorkDisk"] | null;
         };
         /** @description Whether a sandbox that boots from a volume is saving its disk. */
         RootDisk: {
@@ -1530,8 +1850,10 @@ export interface components {
             warning: components["schemas"]["RootDiskWarning"] | null;
             /** @description Seconds since the oldest change that is not saved yet; 0 when everything is saved, null when the host does not report it. Present only where the enforced save limit (RPO) is on for the org. */
             unsaved_age_s?: number | null;
-            /** @description The host is slowing the disk's writes until a save lands (the unsaved changes passed the RPO limit). Present only where the RPO is on for the org. */
+            /** @description The host is slowing the disk's writes until a save lands (the unsaved changes are close to the RPO). Present only where the RPO is on for the org. */
             backpressure?: boolean;
+            /** @description The bounded RPO: the most seconds of saved work a host loss may cost this disk while storage accepts saves. Past it unsaved_age_s means the bound is broken (an alert pages). Present only where the RPO is on for the org. */
+            rpo_target_s?: number;
         };
         /** @description A never-saved, never-replicated local disk at /scratch for rebuildable data: caches, package stores, node_modules, build output, Docker and dev databases. Lost when its host is lost or it is evicted; the sandbox rebuilds it. */
         ScratchDisk: {
@@ -1546,7 +1868,7 @@ export interface components {
             /** @description When a stopped sandbox's disk is evicted (7 days after the stop), ISO 8601; null while it runs. */
             expires_at: string | null;
         };
-        /** @description Whether a sandbox's exclusive work volume is saving (its single-writer data volume). */
+        /** @description Whether a sandbox's work volume (exclusive, single writer) or home volume (shared) is saving. */
         WorkDisk: {
             volume_id: string;
             mount_id: string;
@@ -1564,6 +1886,8 @@ export interface components {
             unsaved_age_s?: number | null;
             /** @description The host is slowing its writes until a save lands. Present only where the RPO is on for the org. */
             backpressure?: boolean;
+            /** @description The bounded RPO: the most seconds of saved work a host loss may cost this volume while storage accepts saves. Present only where the RPO is on for the org. */
+            rpo_target_s?: number;
         };
         RootDiskWarning: {
             /** @description Machine-readable: the host error's leading token (e.g. tree_too_large), commit_failed, unflushed, or unsaved_age (changes older than the RPO limit are not saved yet). */
@@ -1579,7 +1903,6 @@ export interface components {
             state: string;
             host_id?: string;
             via?: string;
-            warm?: boolean;
             /** @description Host pool requested; null = none. */
             pool?: string | null;
             /** @description 'any' | 'none'; null without a pool. */
@@ -1588,6 +1911,10 @@ export interface components {
             placed_pool?: string | null;
             exposed?: components["schemas"]["ExposedPort"][];
             volume_mounts?: components["schemas"]["VolumeMount"][];
+            /** @description Present (true) only when the volume mounts could not be read just now; the sandbox exists. Read GET /v1/sandboxes/{id} for them. */
+            mounts_unavailable?: boolean;
+            /** @description Present only when an optional mount (required: false) has no mount because its volume did not resolve. */
+            volume_mount_failures?: components["schemas"]["VolumeMountFailure"][];
         };
         ExecResponse: {
             result: components["schemas"]["ExecResult"];
@@ -1630,6 +1957,12 @@ export interface components {
             updated_at?: string;
             last_commit_at?: string | null;
             live_mounts?: number;
+            /** @description The volume's setting (PATCH): "async" (default) or "fsync". "fsync" makes an acknowledged fsync survive losing the host only on a sandbox's root disk or an exclusive mount, on a host that supports it, from the mount's next start; every other mount runs "commit". Each mount's durability says what it gets. */
+            durability?: string;
+            /** @description GET and PATCH /v1/volumes/{v} only: what the volume's live writable mounts run now. "fsync" when every one runs "peer"; "async" when any runs "commit" (see durability_fallback_reason); null when an "fsync" volume has none. A running mount keeps the level it was opened with until its next start, so after a change to durability this reads the old level until then. */
+            durability_effective?: string | null;
+            /** @description GET and PATCH /v1/volumes/{v} only: why durability_effective is not "fsync" for an "fsync" volume (read_only, sub_path, shared_mount, no_host, host_too_old, restart_pending: the first such mount's reason; not_mounted); null otherwise. */
+            durability_fallback_reason?: string | null;
         };
         /** @description A volume of a retired storage engine. Read-only and not billed; listed until an operator imports it into a v1 volume and retires it. */
         LegacyVolume: {
@@ -1769,13 +2102,42 @@ export interface components {
             /** @description The volume's head holds a commit after the one this mount shows that the mount did not write: it does not see that change until a pull. A commit from a stale private mount is merged. Always false for node-shared, pinned and ended mounts. */
             stale?: boolean;
             /**
-             * @description When a write through the mount is safe from the loss of its host. "commit" (every mount today): once a commit carrying it is stored, not when fsync returns.
+             * @description When a write through the mount is safe from the loss of its host. "commit": once a commit carrying it is stored, not when fsync returns. "peer": an acknowledged fsync is already off the host; only a root disk or exclusive mount of a volume with durability "fsync", on a host that supports it. The level the mount was opened with: a change to the volume's durability reaches a running mount at its next start.
              * @enum {string}
              */
             durability?: "commit" | "node" | "peer";
+            /** @description Why a mount of a volume with durability "fsync" runs "commit": read_only, sub_path, shared_mount (not the volume's single writer: only a root disk or exclusive mount can be), no_host, host_too_old, restart_pending (opened before the volume asked for "fsync"; its next start runs "peer"). null otherwise. */
+            durability_fallback_reason?: string | null;
             /** @description The volume's one writer (create option exclusive): no other mount of the volume exists while this one does, and its commits only move the head forward. */
             exclusive?: boolean;
+            /** @description false: the mount was asked for with required: false, and never fails its create or attach. While it cannot be mounted it is held by the platform: state "pending" or "failed" with a code. */
+            required?: boolean;
+            /** @description Machine code of the mount's last failure; null when it never failed or is mounted since. For an optional mount held "pending" (retried with backoff): sub_path_deriving, sub_path_derive_failed, volume_head_missing, gateway_unavailable, volume_flushing, volume_busy, volume_locked, volume_in_use, root_volume_in_use, quota_exceeded, host_cannot_mount, device_open_failed, guest_mount_failed, volume_daemon_unavailable, attach_failed, unavailable. Held "failed" (retried when the volume's head or the size cap changes): sub_path_too_large, sub_path_not_found, not_a_directory, ref_not_found, ref_expired, conflict, template_lacks_volume_support, volume_store_mismatch, mount_path_in_use, mount_path_not_directory, mount_path_invalid. An optional mount whose volume does not resolve (volume_not_found, volume_in_other_region) has no mount: see the create response's volume_mount_failures. */
+            code?: string | null;
+            /** @description When the platform next tries a held "pending" optional mount; null otherwise. */
+            retry_at?: string | null;
+            /** @description How many times the platform has tried a held optional mount again. */
+            attempts?: number;
+            /** @description Older mounts only (sub_path_too_large): the size of the folder. */
+            bytes?: number | null;
+            /** @description Older mounts only (sub_path_too_large): the folder cap they were judged by. */
+            max_bytes?: number | null;
             created_at?: string;
+        };
+        /** @description An optional mount (required: false) of a create that has no mount at all, because its volume did not resolve. Only in the create response; the sandbox boots without it. */
+        VolumeMountFailure: {
+            mount_path: string;
+            /** @description The volume as the request named it. */
+            volume: string;
+            subdir?: string;
+            read_only?: boolean;
+            /** @description Always false. */
+            required?: boolean;
+            /** @description Always "failed". */
+            state: string;
+            /** @description volume_not_found or volume_in_other_region. */
+            code: string;
+            error: string;
         };
         VolumeTag: {
             name: string;
@@ -1792,7 +2154,7 @@ export interface components {
             /** @description Read-only mounts only: a tag or commit id to serve instead of the head. The mount stays at that commit across stop, start and resume. */
             ref?: string;
             /**
-             * @description Preview, off unless enabled for the organization, and only with root_volume. Mount the volume as its one writer: the create is refused while the volume has any other mount (409 volume_in_use) and every later mount of it is refused while this one lives; its commits only move the head forward, never merge; a start waits for the last session's writes; a fork of the sandbox mounts a copy of it. Read/write, the whole volume (no subdir, no ref), share "private" only. Map form only.
+             * @description Preview, off unless enabled for the organization; with or without root_volume. Mount the volume as its one writer: the create is refused while the volume has any other mount (409 volume_in_use) and every later mount of it is refused while this one lives; its commits only move the head forward, never merge; a start waits for the last session's writes; a fork of a root_volume sandbox mounts a copy of it, and a sandbox without one is never snapshotted, cloned, forked, migrated or restored from a memory image (409 exclusive_volume). Read/write, the whole volume (no subdir, no ref), share "private" only. Map form only.
              * @default false
              */
             exclusive: boolean;
@@ -1801,6 +2163,11 @@ export interface components {
              * @default false
              */
             delete_with_sandbox: boolean;
+            /**
+             * @description false: the mount never fails the create (or attach). When it cannot be prepared or attached (a sub_path image still being derived or failing, the folder too large, the volume busy, flushing, missing or in another region, the host or guest refusing it), the sandbox boots without it and the mount is held: state "pending" (retried automatically with backoff, 2 s doubling to 5 min) or "failed" (retried when the volume's head or the size cap changes), with `code`, `error` and, for sub_path_too_large, `bytes` and `max_bytes`. Nothing is left at the mount path until it is mounted. true (the default): any failure fails the request, as always. An exclusive mount is always required.
+             * @default true
+             */
+            required: boolean;
             /**
              * @description Preview, off unless enabled for the organization. "node" asks for the mount to be served from one shared copy of the volume per compute node; it is a request: when node share cannot serve it, share_fallback decides between running "private" (its own disk) and refusing — see share_effective.
              * @default private
@@ -1816,6 +2183,91 @@ export interface components {
         ApiError: {
             error: string;
             code: string;
+            /** @description On a refusal of a limit: which one. Stable names: volumes, bytes, stored_bytes, mounts, total_mounts, tags, sub_path_bytes, file_bytes, transfer_bytes. */
+            limit?: string;
+            /** @description On a refusal of a limit: the limit. */
+            max?: number;
+            /** @description On a refusal of a limit: what is held now, when known. */
+            used?: number;
+            /** @description On a refusal of a limit: what the call would add, when known. */
+            requested?: number;
+            /** @description A finer reason under a code older clients already handle. With commit_failed: commit_pending (pull_pending) means nothing failed, the commit (pull) is still running; POST again with command_id or command_ids to keep waiting. */
+            reason?: string;
+        };
+        /** @description The limits of one volume. sub_path_max_bytes is the most the file API puts into a folder a sandbox mounts by sub_path: a write that would take a mounted folder past it is refused 422 sub_path_too_large. A folder past it still mounts. */
+        VolumeLimitsOfVolume: {
+            /** @description The filesystem size. A write past it: 403 quota_exceeded, limit "bytes". */
+            size_bytes: number;
+            /** @description Object-storage budget, history and pending uploads included (size_bytes x vol.stored_bytes_factor). Past it: 403 quota_exceeded, limit "stored_bytes". */
+            stored_bytes: number;
+            /** @description The folder cap: the sum of file sizes the file API puts into a folder a sandbox mounts by sub_path. A larger folder still mounts. */
+            sub_path_max_bytes: number;
+            /** @description One file, at most. Past it an upload plan answers 413 file_too_large. */
+            max_file_bytes: number;
+            /** @description One PUT files/content body, at most (413 payload_too_large); larger files use the upload protocol. */
+            single_put_max_bytes: number;
+        };
+        /** @description Request bytes on the /v1 file API in the control-plane process that answered (scope "process"; counters start at "since"). Writes are admitted against max_inflight_bytes before their body is read; past it 429 transfer_limit_exceeded with Retry-After: 1. */
+        VolumeTransfer: {
+            /** @enum {string} */
+            scope: "process";
+            since: string;
+            /** @description null = no cap. */
+            max_inflight_bytes: number | null;
+            inflight_bytes: number;
+            inflight_requests: number;
+            /** @description Body bytes of writes and upload blocks received. */
+            bytes_in: number;
+            /** @description Declared bytes of file reads sent. */
+            bytes_out: number;
+            requests: number;
+            refused: number;
+            /** @description Organization view only: the per-volume cap. */
+            max_inflight_bytes_per_volume?: number | null;
+        };
+        VolumeDetail: components["schemas"]["Volume"] & {
+            limits: components["schemas"]["VolumeLimitsOfVolume"];
+            usage: {
+                logical_bytes: number;
+                /** @description size_bytes - logical_bytes; the filesystem keeps some of it for metadata. */
+                free_bytes: number;
+                /** @description Estimate against limits.stored_bytes: the last sweep plus uploads since plus open reservations. A format conversion shows at the next block sweep, which measures its packs and drops the blocks they replace; until then this reads as before the conversion. */
+                stored_bytes: number;
+                file_count: number;
+            };
+            /** @description Folders sandboxes mount by sub_path (a live mount, or a derived image used within 7 days), with the size their newest derived image counted. bytes null: never derived yet. */
+            folders: {
+                path: string;
+                bytes: number | null;
+                commit_id?: string | null;
+                measured_at?: string | null;
+                max_bytes: number;
+                mountable: boolean | null;
+            }[];
+            transfer: components["schemas"]["VolumeTransfer"];
+        };
+        /** @description A folder's size at one commit, summed as a sub_path mount counts it (the sizes of its regular files), against the folder-mount cap. */
+        VolumeFolderUsage: {
+            path: string;
+            commit_id: string;
+            /**
+             * @description null: nothing at the path (a sub_path mount of it starts empty).
+             * @enum {string|null}
+             */
+            type: "dir" | "file" | null;
+            /** @description A lower bound when complete is false. */
+            bytes: number;
+            files: number;
+            dirs: number;
+            complete: boolean;
+            /**
+             * @description Why the walk ended early: past the cap, or past 200,000 entries.
+             * @enum {string|null}
+             */
+            stopped: "cap" | "entries" | null;
+            sub_path_max_bytes: number;
+            /** @description Whether a sub_path mount of this folder fits; null when the walk ended at the entry budget under the cap. */
+            mountable: boolean | null;
         };
         /** @description The exact CAS template is resident in the requested public region. No VM is started. */
         TemplatePreparationReady: {
@@ -1974,6 +2426,68 @@ export interface components {
 }
 export type $defs = Record<string, never>;
 export interface operations {
+    getV1BrowsersId: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Browser"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    deleteV1BrowsersId: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        id: string;
+                        /** @enum {string} */
+                        status: "deleted";
+                    };
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
     getV1SandboxesId: {
         parameters: {
             query?: never;
@@ -2309,6 +2823,11 @@ export interface operations {
                     volume: string;
                     read_only?: boolean;
                     subdir?: string;
+                    /**
+                     * @description false: the mount never fails the attach: one that cannot be prepared answers 202 with the mount held. When it cannot be prepared or attached (a sub_path image still being derived or failing, the folder too large, the volume busy, flushing, missing or in another region, the host or guest refusing it), the sandbox boots without it and the mount is held: state "pending" (retried automatically with backoff, 2 s doubling to 5 min) or "failed" (retried when the volume's head or the size cap changes), with `code`, `error` and, for sub_path_too_large, `bytes` and `max_bytes`. Nothing is left at the mount path until it is mounted. true (the default): any failure fails the request, as always. An exclusive mount is always required.
+                     * @default true
+                     */
+                    required?: boolean;
                     /** @description Read-only mounts only: a tag or commit id to serve instead of the head. */
                     ref?: string;
                     /** @description The mount path, when {mount} is not one. */
@@ -2562,7 +3081,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["Volume"];
+                    "application/json": components["schemas"]["VolumeDetail"];
                 };
             };
             /** @description Unauthorized */
@@ -2594,7 +3113,13 @@ export interface operations {
         };
         requestBody?: {
             content: {
-                "application/json": Record<string, never>;
+                "application/json": {
+                    /**
+                     * @description "drive" (the default for new volumes): live mounts take in each new commit file by file, on their own. "git": a mount takes others' commits only on pull, which swaps the whole disk.
+                     * @enum {string}
+                     */
+                    sync_mode?: "drive" | "git";
+                };
             };
         };
         responses: {
@@ -2686,7 +3211,17 @@ export interface operations {
         requestBody?: {
             content: {
                 "application/json": {
-                    name: string;
+                    name?: string;
+                    /**
+                     * @description "drive" (the default for new volumes): live mounts take in each new commit file by file, on their own. "git": a mount takes others' commits only on pull, which swaps the whole disk.
+                     * @enum {string}
+                     */
+                    sync_mode?: "drive" | "git";
+                    /**
+                     * @description "fsync": an acknowledged fsync survives losing the host, on a root disk or an exclusive mount only, from each mount's next start.
+                     * @enum {string}
+                     */
+                    durability?: "async" | "fsync";
                 };
             };
         };
@@ -2957,6 +3492,8 @@ export interface operations {
                     "application/json": {
                         name: string;
                         deleted_objects: number;
+                        /** @description Unfinished multipart uploads in the folder, aborted. */
+                        aborted_uploads: number;
                     };
                 };
             };
@@ -2995,6 +3532,154 @@ export interface operations {
                 content: {
                     "application/json": components["schemas"]["Health"];
                 };
+            };
+        };
+    };
+    getV1BillingEvents: {
+        parameters: {
+            query?: {
+                cursor?: string;
+                event_type?: string;
+                limit?: number;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["BillingEventPage"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    getV1BillingVolumeusage: {
+        parameters: {
+            query?: {
+                since_ms?: number;
+                until_ms?: number;
+                limit?: number;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["VolumeUsage"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    getV1Browsers: {
+        parameters: {
+            query?: {
+                limit?: number;
+                offset?: number;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        rows: components["schemas"]["Browser"][];
+                        total: number;
+                        has_more: boolean;
+                    };
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    postV1Browsers: {
+        parameters: {
+            query?: never;
+            header?: {
+                /** @description Replaying the same key returns the same browser (200) with a fresh CDP URL. */
+                "Idempotency-Key"?: string;
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: {
+            content: {
+                "application/json": {
+                    name?: string;
+                    /**
+                     * @description Pause after this many idle minutes; 0 = never. Open CDP traffic is not counted as activity.
+                     * @default 0
+                     */
+                    idle_timeout_minutes?: number;
+                    /** @description Public region, as GET /v1/regions lists them. */
+                    region?: string;
+                };
+            };
+        };
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["BrowserWithCdpUrl"];
+                };
+            };
+            /** @description OK */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["BrowserWithCdpUrl"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
         };
     };
@@ -3180,8 +3865,32 @@ export interface operations {
                         size_mb?: number;
                     };
                     name?: string;
-                    /** @enum {string} */
-                    type?: "persistent" | "ephemeral";
+                    /** @description A running sandbox of this organization to create this one under (404 if missing). Set once: a sandbox never moves to another parent. GET /v1/sandboxes/{id}/children lists them. */
+                    parent_id?: string;
+                    /** @description Outbound network policy, applied before the sandbox first boots. */
+                    network?: {
+                        /** @description IP addresses, CIDR blocks, hostnames and `*.` wildcards to allow. A hostname allow needs deny_out ["0.0.0.0/0"]. */
+                        allow_out?: string[];
+                        /** @description IP addresses and CIDR blocks to block. "0.0.0.0/0" blocks everything allow_out does not name. */
+                        deny_out?: string[];
+                        /** @description Headers injected into requests to one host, keyed by hostname: {"api.example.com": [{"transform": {"headers": {"X-Tenant": "acme"}}}]}. At most 8 rules per host. */
+                        rules?: {
+                            [key: string]: {
+                                transform?: {
+                                    headers?: {
+                                        [key: string]: string;
+                                    };
+                                };
+                            }[];
+                        };
+                        /** @description Send web traffic (ports 80 and 443) out through a residential IP: true, or {country, bypass}. Needs bought credits (402 residential_proxy_requires_payment otherwise). */
+                        residential_proxy?: boolean | {
+                            country?: string;
+                            bypass?: string[];
+                        };
+                    };
+                    /** @description false blocks every outbound connection: the same as network {"deny_out": ["0.0.0.0/0"]}. */
+                    allow_internet_access?: boolean;
                     region?: string;
                     /** @description Host pool to place on, e.g. 'fast'. Omitted or 'general' = the general fleet only; a dedicated pool is never used for a create that does not name it, and must be enabled for the organization (403 pool_not_enabled). Region still applies within the pool. */
                     pool?: string;
@@ -3260,6 +3969,47 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content?: never;
+            };
+        };
+    };
+    getV1SandboxesIdEvents: {
+        parameters: {
+            query?: {
+                limit?: number;
+                before?: string;
+            };
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SandboxEvents"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description OK */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
             };
         };
     };
@@ -3838,6 +4588,11 @@ export interface operations {
                 "application/json": {
                     name?: string;
                     temporary?: boolean;
+                    /**
+                     * @description "drive" (the default for new volumes): live mounts take in each new commit file by file, on their own. "git": a mount takes others' commits only on pull, which swaps the whole disk.
+                     * @enum {string}
+                     */
+                    sync_mode?: "drive" | "git";
                 };
             };
         };
@@ -3906,8 +4661,31 @@ export interface operations {
                         max_total_mounts_per_sandbox?: number;
                         /** @description True when a share "node" mount can run node-shared for this organization (node share on and not draining). False: such a mount runs private and counts toward max_mounts_per_sandbox. */
                         node_share?: boolean;
+                        /** @description The older name of sub_path_max_bytes; the same number. */
                         subdir_max_bytes?: number;
                         used_volumes: number;
+                        /** @description Against max_stored_bytes: the live volumes' unique bytes (last sweep) plus open write and upload reservations. */
+                        used_stored_bytes?: number;
+                        /** @description The folder cap: the sum of file sizes the file API puts into a folder a sandbox mounts by sub_path, at most max_bytes_per_volume. A file-API write that would take a mounted folder past it: 422 sub_path_too_large, limit "sub_path_bytes". A larger folder still mounts. */
+                        sub_path_max_bytes: number;
+                        /** @description One file, at most (the volume size). An upload plan naming a larger one: 413 file_too_large. */
+                        max_file_bytes: number;
+                        /** @description One PUT files/content body, at most (413 payload_too_large). Larger files use the upload protocol. */
+                        single_put_max_bytes: number;
+                        /** @description The API server's cap on any request body. */
+                        max_request_body_bytes?: number;
+                        upload: {
+                            max_files: number;
+                            max_blocks: number;
+                            block_bytes: number;
+                            /** @description Plans in progress per organization on one gateway; past it 429 rate_limited. */
+                            max_in_progress: number;
+                            /** @description A plan lapses this long after its last block. */
+                            lease_seconds: number;
+                        };
+                        /** @description The file API request rate this organization is held to (429 rate_limited past it). null = none. */
+                        file_requests_per_second?: number | null;
+                        transfer: components["schemas"]["VolumeTransfer"];
                     };
                 };
             };
@@ -4298,6 +5076,47 @@ export interface operations {
             };
         };
     };
+    getV1VolumesVFilesUsage: {
+        parameters: {
+            query?: {
+                path?: string;
+                at?: string;
+            };
+            header?: never;
+            path: {
+                v: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["VolumeFolderUsage"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description OK */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+        };
+    };
     getV1VolumesVHealth: {
         parameters: {
             query?: {
@@ -4324,7 +5143,7 @@ export interface operations {
                         /** @description The code of the worst reason; null when ok. */
                         reason: string | null;
                         reasons: {
-                            /** @description gateway_lock_held, upload_intent_stale, write_intent_stale, commit_intent_stale, merge_queue_stalled, merge_backing_off, merge_job_parked, mount_stuck_pending, mount_stuck_pulling, mount_stuck_unmounting, mount_unflushed, mount_lost, mount_failed, mount_stale, fast_ack_blocks_stuck, fast_ack_lost, gateway_unhealthy, gateway_probe_failed */
+                            /** @description gateway_lock_held, upload_intent_stale, write_intent_stale, commit_intent_stale, merge_queue_stalled, merge_backing_off, merge_job_parked, mount_stuck_pending, mount_stuck_pulling, mount_stuck_unmounting, mount_unflushed, mount_lost, mount_failed, mount_held, mount_stale, fast_ack_blocks_stuck, fast_ack_lost, mount_fenced_writes_dropped, mount_host_lost_writes_dropped, ext4_fast_commit_on, ext4_files_api_refused, gateway_unhealthy, gateway_probe_failed */
                             code: string;
                             /** @enum {string} */
                             severity: "stuck" | "degraded" | "notice";
@@ -4608,6 +5427,105 @@ export interface operations {
             };
         };
     };
+    postV1BrowsersIdCdpurl: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: {
+            content: {
+                "application/json": {
+                    /** @default 3600 */
+                    ttl_seconds?: number;
+                    /**
+                     * @description Invalidate every earlier CDP URL of this browser. Needs a running browser.
+                     * @default false
+                     */
+                    rotate?: boolean;
+                };
+            };
+        };
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["BrowserCdpUrl"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    postV1BrowsersIdPause: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Browser"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    postV1BrowsersIdResume: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["BrowserWithCdpUrl"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
     postV1InferenceChatCompletions: {
         parameters: {
             query?: never;
@@ -4871,6 +5789,59 @@ export interface operations {
             };
         };
     };
+    postV1SandboxesIdNetwork: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: {
+            content: {
+                "application/json": {
+                    /** @description IP addresses, CIDR blocks, hostnames and `*.` wildcards to allow. A hostname allow needs deny_out ["0.0.0.0/0"]. */
+                    allow_out?: string[];
+                    /** @description IP addresses and CIDR blocks to block. "0.0.0.0/0" blocks everything allow_out does not name. */
+                    deny_out?: string[];
+                    /** @description Headers injected into requests to one host, keyed by hostname: {"api.example.com": [{"transform": {"headers": {"X-Tenant": "acme"}}}]}. At most 8 rules per host. */
+                    rules?: {
+                        [key: string]: {
+                            transform?: {
+                                headers?: {
+                                    [key: string]: string;
+                                };
+                            };
+                        }[];
+                    };
+                    /** @description Send web traffic (ports 80 and 443) out through a residential IP: true, or {country, bypass}. Needs bought credits (402 residential_proxy_requires_payment otherwise). */
+                    residential_proxy?: boolean | {
+                        country?: string;
+                        bypass?: string[];
+                    };
+                    /** @description false blocks every outbound connection: the same as network {"deny_out": ["0.0.0.0/0"]}. */
+                    allow_internet_access?: boolean;
+                };
+            };
+        };
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
     postV1SandboxesIdProcessesHandleResize: {
         parameters: {
             query?: never;
@@ -5092,6 +6063,8 @@ export interface operations {
                 "application/json": {
                     /** @default true */
                     wait?: boolean;
+                    /** @description Poll a commit this mount already started (the command_id of its 202) instead of starting one. */
+                    command_id?: string;
                 };
             };
         };
@@ -5113,6 +6086,8 @@ export interface operations {
                 content: {
                     "application/json": {
                         command_id: string;
+                        /** @enum {string} */
+                        state?: "running";
                     };
                 };
             };
@@ -5155,7 +6130,10 @@ export interface operations {
         };
         requestBody?: {
             content: {
-                "application/json": Record<string, never>;
+                "application/json": {
+                    /** @description Poll a pull this mount already started (the command_id of its 202, or of a 503 commit_failed) instead of starting one. */
+                    command_id?: string;
+                };
             };
         };
         responses: {
@@ -5173,6 +6151,19 @@ export interface operations {
                     };
                 };
             };
+            /** @description OK */
+            202: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        command_id: string;
+                        /** @enum {string} */
+                        state?: "running";
+                    };
+                };
+            };
             /** @description Unauthorized */
             401: {
                 headers: {
@@ -5182,6 +6173,15 @@ export interface operations {
             };
             /** @description OK */
             409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+            /** @description OK */
+            503: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -5447,6 +6447,8 @@ export interface operations {
                 "application/json": {
                     /** @description Commit only this mount (default: every read/write mount in a running sandbox). */
                     mount_id?: string;
+                    /** @description Poll the commits a 202 of this volume named instead of starting new ones. */
+                    command_ids?: string[];
                 };
             };
         };
@@ -5470,12 +6472,39 @@ export interface operations {
                     };
                 };
             };
+            /** @description OK */
+            202: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        /** @enum {string} */
+                        state?: "running";
+                        command_ids: string[];
+                        commits?: {
+                            mount_id?: string;
+                            sandbox_id?: string;
+                            command_id?: string;
+                        }[];
+                    };
+                };
+            };
             /** @description Unauthorized */
             401: {
                 headers: {
                     [name: string]: unknown;
                 };
                 content?: never;
+            };
+            /** @description OK */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
             };
         };
     };

@@ -1,0 +1,74 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "start-archived-no-host",
+  "pr": 3045,
+  "commit": "09ae481df7a65ea8e30d9dd36844d2b6602dfa42",
+  "claim": "An archived box whose host is gone is placed on a live host by /start and /resume, and answers 503 relocation_unavailable when none fits, instead of a 500 on host_commands.host_id.",
+  "metrics": [
+    {
+      "name": "prod: archived boxes with no host, all with an S3 archive",
+      "unit": "boxes",
+      "before": 29,
+      "n": 29,
+      "where": "prod",
+      "window": "2026-11-07T15:33Z",
+      "source": "read-only sandboxes count via pt-cp: all org ETZ3FV, stopped 2026-07-08 to 2026-07-27"
+    },
+    {
+      "name": "prod: starts answered 500 on host_commands.host_id",
+      "unit": "requests",
+      "before": 1,
+      "n": 1,
+      "where": "prod",
+      "window": "2026-11-07T08:30Z/2026-11-07T15:33Z",
+      "source": "[server] unhandled lines via pt-cp, 23502"
+    },
+    {
+      "name": "local: starts of an orphaned archive that reach a host",
+      "unit": "of 2 routes",
+      "before": 0,
+      "after": 2,
+      "n": 2,
+      "where": "local",
+      "source": "sandboxes.archived-no-host.int.test.ts on Postgres 16; before = sandboxes.ts from main"
+    }
+  ],
+  "tests": [
+    {
+      "id": "sandboxes.archived-no-host.int.test.ts::/start places an archived box with no host on a live one",
+      "kind": "integration",
+      "command": "cd apps/api && bun test --timeout 70000 src/api/sandboxes.archived-no-host.int.test.ts (bun 1.4.2, Postgres 16, migrated as in CI)",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "PostgresError 23502, null value in column host_id"
+    },
+    {
+      "id": "sandboxes.archived-no-host.int.test.ts::/resume answers 503 and leaves the box archived when no host fits",
+      "kind": "integration",
+      "command": "cd apps/api && bun test --timeout 70000 src/api/sandboxes.archived-no-host.int.test.ts (bun 1.4.2, Postgres 16, migrated as in CI)",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "Expected: 503, Received: 500"
+    }
+  ],
+  "eval": [
+    {
+      "kind": "ci",
+      "commit": "09ae481df7a65ea8e30d9dd36844d2b6602dfa42",
+      "result": "pass",
+      "detail": "4 of 4 int tests on Postgres 16 with bun 1.4.2; 50 unit test files on this path",
+      "source": "local run; PR checks on this commit"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "dynamic test: no giga check is possible for this",
+      "why": "It needs a host deleted under an archived box, which the API cannot do. The integration test sets the row as the foreign key leaves it."
+    },
+    {
+      "what": "a real unarchive of one of the 29 boxes",
+      "why": "It needs this on prod, and their archives are from July."
+    }
+  ],
+  "rollback": "Revert the PR: these boxes answer 500 on every start again. No schema or config change."
+}

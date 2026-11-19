@@ -48,7 +48,7 @@ func TestVolHeadBusyCPDefersTheSync(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			calls := volBusyHeadCP(t, c.status, c.body)
-			_, err := (volCP{}).AwaitSettledHead(context.Background(), "vm_1", 0)
+			_, err := (volCP{}).AwaitSettledHead(context.Background(), "vm_1", "", 0)
 			if !errors.Is(err, errVolHeadBusy) {
 				t.Fatalf("err = %v, want errVolHeadBusy", err)
 			}
@@ -64,12 +64,12 @@ func TestVolHeadBusyCPDefersTheSync(t *testing.T) {
 	volBusyHeadCP(t, 0, "")
 	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
 	defer cancel()
-	if _, err := (volCP{}).AwaitSettledHead(ctx, "vm_1", 0); errors.Is(err, errVolHeadBusy) || !errors.Is(err, context.DeadlineExceeded) {
+	if _, err := (volCP{}).AwaitSettledHead(ctx, "vm_1", "", 0); errors.Is(err, errVolHeadBusy) || !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("err = %v, want the caller's context.DeadlineExceeded", err)
 	}
 	// Any other 503 of the route still fails.
 	volBusyHeadCP(t, 503, `{"error":"no such mount","code":"not_found"}`)
-	if _, err := (volCP{}).AwaitSettledHead(context.Background(), "vm_1", 0); errors.Is(err, errVolHeadBusy) || err == nil {
+	if _, err := (volCP{}).AwaitSettledHead(context.Background(), "vm_1", "", 0); errors.Is(err, errVolHeadBusy) || err == nil {
 		t.Fatalf("err = %v, want a plain failure", err)
 	}
 }

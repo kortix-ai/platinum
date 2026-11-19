@@ -2,7 +2,7 @@ import { test, expect } from 'bun:test';
 import { AwsClient } from 'aws4fetch';
 import {
   mintWorkerStorageCredential, parseWorkerStorageAccessKey, verifyWorkerStorageSignature,
-  scopeWorkerKey, scopeWorkerPrefix, unscopeWorkerXml, scopeDeleteBody, operationAllowed,
+  scopeWorkerKey, scopeWorkerPrefix, unscopeWorkerXml, scopeDeleteBody, operationAllowed, queryRefusal,
   parseWorkerStorageTarget, forwardRequestHeaders, forwardResponseHeaders, workerRoot,
   WORKER_STORAGE_REGION, isProtocolXml,
 } from './workerStorage';
@@ -106,9 +106,25 @@ test('only the operations celld uses are forwarded', () => {
   }
 });
 
+test('only the query parameters an object or multipart operation needs are forwarded', () => {
+  const q = (s: string) => new URLSearchParams(s);
+  for (const ok of ['', 'list-type=2&prefix=a/&delimiter=/&continuation-token=x&max-keys=10', 'uploads', 'uploadId=1&partNumber=2',
+    'delete', 'x-id=GetObject&response-content-type=text/plain', 'versionId=v']) {
+    expect(queryRefusal(q(ok)), ok).toBeNull();
+  }
+  // 2026-11-18: each was forwarded to the shared bucket.
+  for (const [s, name] of [['acl', 'acl'], ['retention', 'retention'], ['legal-hold', 'legal-hold'], ['tagging', 'tagging'],
+    ['policy', 'policy'], ['lifecycle', 'lifecycle'], ['cors', 'cors'], ['list-type=2&versions', 'versions'], ['ACL', 'ACL']]) {
+    expect(queryRefusal(q(s)), s).toBe(name);
+  }
+});
+
 test('headers that reach past the path fence are refused; the caller\'s signature is not forwarded', () => {
   expect(forwardRequestHeaders(new Headers({ 'x-amz-copy-source': '/bkt/orgs/x/secret' }))).toMatch(/x-amz-copy-source/);
   expect(forwardRequestHeaders(new Headers({ 'X-Amz-Acl': 'public-read' }))).toMatch(/x-amz-acl/);
+  for (const h of ['x-amz-object-lock-mode', 'x-amz-object-lock-retain-until-date', 'x-amz-object-lock-legal-hold', 'x-amz-bypass-governance-retention']) {
+    expect(forwardRequestHeaders(new Headers({ [h]: 'COMPLIANCE' })), h).toMatch(new RegExp(h));
+  }
   const h = forwardRequestHeaders(new Headers({ authorization: 'AWS4-HMAC-SHA256 Credential=x', 'x-amz-date': 'd', 'if-match': '"e"', 'if-none-match': '*', 'content-type': 'text/plain', 'x-amz-meta-celld-r2': '{}', range: 'bytes=0-1' })) as Headers;
   expect(h.get('authorization')).toBeNull();
   expect(h.get('x-amz-date')).toBeNull();

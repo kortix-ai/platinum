@@ -12,7 +12,7 @@ import { expect, beforeAll, afterAll } from 'bun:test';
 import type postgres from 'postgres';
 import { dbTest, intPg, DB_READY } from './test/integration';
 import { makeOrg, makeTemplate, makeSandbox, cleanupOrg } from './test/factories';
-import { sampleUptime, MAX_SAMPLE_SECS } from './billing';
+import { sampleUptime } from './billing';
 import { setConfig, cfgBool, K } from './config';
 
 let pg: ReturnType<typeof postgres> | null = null;

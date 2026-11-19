@@ -13,6 +13,7 @@
 // Run: `bun test src/auth.signupverifymail.int.test.ts`
 import { afterAll, beforeAll, describe, expect, mock } from 'bun:test';
 import { DB_READY, dbTest, intPg } from './test/integration';
+import { lateServer } from './test/lateServer';
 import { cleanupOrg } from './test/factories';
 
 const mails: Array<{ to: string; subject: string; text: string; category?: string }> = [];
@@ -34,9 +35,8 @@ let orgId = '';
 
 beforeAll(async () => {
   if (!DB_READY) return;
-  const reservation = Bun.serve({ port: 0, fetch: () => new Response('reserved') });
-  const port = reservation.port;
-  reservation.stop(true);
+  const late = lateServer();
+  const port = late.port;
   base = `http://127.0.0.1:${port}`;
   process.env.PT_AUTH_BASE_URL = base;
   process.env.PT_PUBLIC_API_URL = base;
@@ -46,7 +46,7 @@ beforeAll(async () => {
   process.env.PT_SIGNUP_MODE = 'open';
   process.env.PT_SIGNUP_DOMAIN_ALLOWLIST = '';
   const { auth } = await import('./auth/index');
-  server = Bun.serve({ port, fetch: (req) => auth.handler(req) });
+  server = late.serve((req) => auth.handler(req));
 });
 
 afterAll(async () => {

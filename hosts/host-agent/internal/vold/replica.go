@@ -182,10 +182,102 @@ type replicaSet struct {
 	fz    *hostFreezer
 	guest *hostGuest
 
-	opMu   sync.Mutex // one open or close at a time
+	// ready is closed once EnableReplicas has re-adopted what an earlier
+	// daemon left: no open or close runs before that.
+	ready chan struct{}
+
 	mu     sync.Mutex
 	byVol  map[string]*replica
 	owners map[string]*replica
+	// volOps serialises the opens and closes of one volume (lockVolume);
+	// those of other volumes run beside them, so one replica's final commit
+	// upload holds up only its own volume.
+	volOps map[string]*volOp
+	// opening maps the replica id of an OpenReplica holding its volume's
+	// lock to that volume, so a close of the replica finds the lock before
+	// the open registers it (lockReplica).
+	opening map[string]string
+}
+
+// volOp is one volume's open/close lock; refs counts its holders and
+// waiters, and the entry goes when the last of them is done.
+type volOp struct {
+	mu   sync.Mutex
+	refs int
+}
+
+// What the opens and closes of different volumes share, now that they run at
+// once, and what keeps each safe without a host-wide lock:
+//   - byVol, owners, volOps, opening and a replica's mounted/dev: rs.mu.
+//   - replica.json, fence.json (<Dir>/<volumeId>/), the mountpoint
+//     (<MntRoot>/<volumeId>/mnt) and its removal: per volume, so under that
+//     volume's lock. fenceFor reads other volumes' fences, which are only
+//     ever replaced whole (writeFileSynced renames).
+//   - the mount and its ublk device: Daemon.Open gates each generation
+//     itself and allocates devices for sandbox mounts opened at once already.
+//   - host mounts under MntRoot: different targets; PrepareRoot ran once in
+//     EnableReplicas. Freezes: hostFreezer.mu, per mountpoint.
+//   - share sessions ended by an unmount (Shares.CloseRoot): the hub's lock.
+//   - re-adoption after a restart: ready, which every open and close waits
+//     for. A close interrupted by a crash leaves its state file, and adopt
+//     finishes it (m.closed) exactly as before: a volume's close still runs
+//     its steps in the same order under its own lock.
+//   - shutdown and handoff never took the host-wide lock (Shutdown quiesces
+//     the mounts through their freezeMu), so nothing waits on it there.
+
+// lockVolume takes the volume's open/close lock and returns its release.
+func (rs *replicaSet) lockVolume(volumeID string) func() {
+	rs.mu.Lock()
+	o := rs.volOps[volumeID]
+	if o == nil {
+		o = &volOp{}
+		rs.volOps[volumeID] = o
+	}
+	o.refs++
+	rs.mu.Unlock()
+	o.mu.Lock()
+	return func() {
+		o.mu.Unlock()
+		rs.mu.Lock()
+		if o.refs--; o.refs == 0 {
+			delete(rs.volOps, volumeID)
+		}
+		rs.mu.Unlock()
+	}
+}
+
+// volumeOf is the volume of a replica registered here or being opened.
+func (rs *replicaSet) volumeOf(replicaID string) string {
+	rs.mu.Lock()
+	defer rs.mu.Unlock()
+	if v, ok := rs.opening[replicaID]; ok {
+		return v
+	}
+	for _, r := range rs.byVol {
+		if r.st.ReplicaID == replicaID {
+			return r.st.VolumeID
+		}
+	}
+	return ""
+}
+
+// lockReplica takes the lock of the volume a close's replica belongs to, as
+// the host-wide lock did for it: an open of the replica in progress (its
+// retire of an older epoch included) is waited for. An empty volume means
+// the replica is neither registered nor being opened; the release is then a
+// no-op.
+func (rs *replicaSet) lockReplica(replicaID string) (string, func()) {
+	for {
+		vol := rs.volumeOf(replicaID)
+		if vol == "" {
+			return "", func() {}
+		}
+		unlock := rs.lockVolume(vol)
+		if rs.volumeOf(replicaID) == vol {
+			return vol, unlock
+		}
+		unlock() // closed (or moved) while this waited: look again
+	}
 }
 
 // EnableReplicas sets node replicas up and re-adopts the replicas an earlier
@@ -215,13 +307,14 @@ func (d *Daemon) EnableReplicas(cfg ReplicaConfig) error {
 	if err := cfg.FS.PrepareRoot(cfg.MntRoot); err != nil {
 		return fmt.Errorf("vold replicas: %w", err)
 	}
-	rs := &replicaSet{d: d, cfg: cfg, fs: cfg.FS, byVol: map[string]*replica{}, owners: map[string]*replica{}}
+	rs := &replicaSet{d: d, cfg: cfg, fs: cfg.FS, ready: make(chan struct{}), byVol: map[string]*replica{}, owners: map[string]*replica{},
+		volOps: map[string]*volOp{}, opening: map[string]string{}}
 	rs.fz = newHostFreezer(cfg.FS, cfg.FreezeTimeout)
 	rs.guest = &hostGuest{rs: rs}
-	rs.opMu.Lock()
-	defer rs.opMu.Unlock()
+	defer close(rs.ready)
 	// Published before the re-adoption: a recovered replica's commit that
-	// runs meanwhile finds it unregistered and retries.
+	// runs meanwhile finds it unregistered and retries, and an open or close
+	// waits for ready.
 	d.replicas.Store(rs)
 	ents, _ := os.ReadDir(cfg.Dir)
 	n := 0
@@ -348,7 +441,8 @@ func (rs *replicaSet) setMounted(r *replica, v bool, dev uint64) {
 	rs.mu.Unlock()
 }
 
-// adopt takes back a replica an earlier daemon mounted. Callers hold opMu.
+// adopt takes back a replica an earlier daemon mounted. It runs before ready
+// is closed, so no open or close runs beside it.
 func (rs *replicaSet) adopt(st replicaState) bool {
 	m, ok := rs.d.GetGen(st.ReplicaID, st.Epoch)
 	if !ok {
@@ -496,8 +590,21 @@ func (d *Daemon) OpenReplica(ctx context.Context, spec ReplicaSpec) (ReplicaInfo
 	if err := validReplicaSpec(spec); err != nil {
 		return ReplicaInfo{}, err
 	}
-	rs.opMu.Lock()
-	defer rs.opMu.Unlock()
+	<-rs.ready
+	// One open or close of this volume at a time: two opens of it, or an open
+	// beside its own close, never interleave. Other volumes' run meanwhile.
+	unlock := rs.lockVolume(spec.VolumeID)
+	defer unlock()
+	rs.mu.Lock()
+	rs.opening[spec.ReplicaID] = spec.VolumeID
+	rs.mu.Unlock()
+	defer func() {
+		rs.mu.Lock()
+		if rs.opening[spec.ReplicaID] == spec.VolumeID {
+			delete(rs.opening, spec.ReplicaID)
+		}
+		rs.mu.Unlock()
+	}()
 	if f := rs.readFence(spec.VolumeID); f != nil && f.ReplicaID == spec.ReplicaID && spec.Epoch <= f.Epoch {
 		return ReplicaInfo{}, errReplicaFenced(spec.ReplicaID, spec.Epoch, f.Epoch)
 	}
@@ -598,7 +705,7 @@ func (rs *replicaSet) unmount(r *replica, m *Mount, detach bool) error {
 
 // retire replaces a replica epoch by a newer one: unmounted (detached when
 // busy) and closed without a commit of its own, its uncommitted writes keep
-// retrying as a closed mount's do. Callers hold opMu.
+// retrying as a closed mount's do. Callers hold the volume's lock.
 func (rs *replicaSet) retire(ctx context.Context, r *replica) {
 	m, ok := rs.d.GetGen(r.st.ReplicaID, r.st.Epoch)
 	if !ok {
@@ -644,9 +751,15 @@ func (d *Daemon) CloseReplica(ctx context.Context, req ReplicaCloseReq) (Replica
 	if err := validID(req.ReplicaID); err != nil || req.Epoch <= 0 {
 		return ReplicaCloseResult{}, errors.New("vold replica close: replicaId and a positive epoch are required")
 	}
-	rs.opMu.Lock()
-	defer rs.opMu.Unlock()
-	r := rs.byReplica(req.ReplicaID)
+	<-rs.ready
+	// The replica's volume lock, held to the end: the final commit upload
+	// below holds up an open of this volume only, never another volume's.
+	vol, unlock := rs.lockReplica(req.ReplicaID)
+	defer unlock()
+	var r *replica
+	if vol != "" {
+		r = rs.byReplica(req.ReplicaID)
+	}
 	if r == nil {
 		if f := rs.fenceFor(req.ReplicaID); f != nil && req.Epoch < f.Epoch {
 			return ReplicaCloseResult{}, errReplicaFenced(req.ReplicaID, req.Epoch, f.Epoch)

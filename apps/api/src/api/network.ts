@@ -115,7 +115,7 @@ const MAX_NETWORK_BYTES = 8 * 1024;
  * certificate. Refuse the combination up front rather than create a sandbox
  * whose credential works in some processes and mysteriously fails in others.
  */
-export const SECRET_TRUST_ENV_KEYS = Object.freeze([
+const SECRET_TRUST_ENV_KEYS = Object.freeze([
   'NODE_EXTRA_CA_CERTS',
   'REQUESTS_CA_BUNDLE',
   'SSL_CERT_FILE',
@@ -209,7 +209,7 @@ const ResidentialZ = z.union([
 
 // ── Request schema ──────────────────────────────────────────────────────────
 
-export const NetworkInputZ = z.object({
+const NetworkInputZ = z.object({
   // E2B `allowInternetAccess`. Falsy ≡ deny_out: ['0.0.0.0/0'] (their words).
   allow_internet_access: z.boolean().optional(),
   allowInternetAccess:   z.boolean().optional(),
@@ -611,10 +611,6 @@ export function toPublicView(p: NetworkPolicy, appliedAt?: string, owned?: Netwo
   };
 }
 
-/** True when the two policies enforce the same thing (skip a redundant apply). */
-export function samePolicy(a: NetworkPolicy | null, b: NetworkPolicy | null): boolean {
-  return JSON.stringify(a) === JSON.stringify(b);
-}
 
 /**
  * The network policy stored on a sandbox row, in canonical form.
@@ -717,7 +713,7 @@ function healStoredRules(p: NetworkPolicy): NetworkPolicy {
 //     per-host caps can be — and are — enforced.
 
 /** One host's request transforms. Same shape as `NetworkPolicy['rules'][n]`. */
-export type TransformRule = { host: string; headers: Record<string, string> };
+type TransformRule = { host: string; headers: Record<string, string> };
 
 /**
  * A merged policy the HOST would reject. Thrown rather than clamped: silently
@@ -725,7 +721,7 @@ export type TransformRule = { host: string; headers: Record<string, string> };
  * oversized policy makes egresspolicy.Parse fail wholesale, which takes the
  * sandbox's whole nft chain — and every later start — with it.
  */
-export type PolicyCap = 'headers_per_host' | 'rule_hosts' | 'domains';
+type PolicyCap = 'headers_per_host' | 'rule_hosts' | 'domains';
 
 export class PolicyCapError extends Error {
   cap: PolicyCap;
@@ -869,8 +865,8 @@ export function withDerivedRules(
 /** The two row shapes the derivation reads. Exactly the columns it needs.
  *  `headerName` is optional so the many literals in the tests (and any caller
  *  that predates the column) keep meaning "no explicit claim". */
-export type BindingRuleRow = { id: string; secretId: string; placeholder: string; headerName?: string | null };
-export type SecretRuleRow = { id: string; allow: string[] | null; headers: string[] | null };
+type BindingRuleRow = { id: string; secretId: string; placeholder: string; headerName?: string | null };
+type SecretRuleRow = { id: string; allow: string[] | null; headers: string[] | null };
 
 /**
  * Which header this binding lands in on `host`, or null when it has nowhere to

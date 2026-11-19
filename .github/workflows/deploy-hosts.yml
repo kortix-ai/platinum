@@ -61,6 +61,10 @@ on:
       - 'infra/env.sh'
       - 'infra/scripts/apply-host-cas-env.sh'
       - 'infra/scripts/render-edge-env.sh'   # the edge proxy's env is rendered on every host deploy
+      - 'infra/scripts/edge-watchdog.sh'     # restarts a hung edge (#3249); the roll installs and arms it
+      - 'infra/systemd/platinum-edge-watchdog.service'
+      - 'infra/systemd/platinum-edge-watchdog.timer'
+      - 'infra/test/edge-watchdog.test.sh'
       - 'infra/scripts/verify-control-plane-manifest.sh'
       - 'infra/scripts/verify-host-agent-readback.sh'
       - 'infra/scripts/select-cp-targets.py'
@@ -85,6 +89,8 @@ on:
       - 'infra/test/ensure-host-netfilter.test.sh'
       - 'infra/scripts/ensure-direct-tcp-firewall.sh'
       - 'infra/test/ensure-direct-tcp-firewall.test.sh'
+      - 'infra/scripts/verify-host-input-firewall.sh'
+      - 'infra/test/verify-host-input-firewall.test.sh'
       - 'infra/test/deploy-hosts-secret-carrier.test.sh'
       - 'infra/scripts/promote-host-secret-carrier.sh'
       - 'infra/test/promote-host-secret-carrier.test.sh'
@@ -140,6 +146,11 @@ concurrency:
   group: deploy-hosts-${{ github.event_name == 'push' && 'Development' || inputs.environment }}
   cancel-in-progress: false # never interrupt an in-flight health-gated roll
 
+# Least privilege: the repo default token is write. Jobs that need more
+# (releases, PR comments, OIDC) declare it on the job itself.
+permissions:
+  contents: read
+
 jobs:
   # THE SAME GATE deploy-cp.yml has, for the same reason, and it was missing.
   # deploy-cp runs tests.yml via workflow_call and `needs:` it before any node is
@@ -159,10 +170,22 @@ jobs:
   # Like deploy-cp, the suite passes ONCE PER EXACT SHA: the Platinum CI
   # controller sets vars.PT_TESTS_RECEIPT to the run that proved every leg of
   # tests.yml on this commit (a host roll of a promoted SHA, or the same push's
-  # own tests-first phase), and `tests` is skipped. Unset, the suite runs.
+  # own tests-first phase), and `tests` is skipped. Unset, the suite runs, and
+  # inside it every lane whose inputs already passed (the merged pull request on
+  # the same tree, deploy-cp's call for this commit) is skipped on its proof;
+  # see tests.yml's header.
   tests:
     if: ${{ vars.PT_TESTS_RECEIPT == '' }}
     uses: ./.github/workflows/tests.yml
+    # tests.yml's changes/gate jobs read the proof artifacts and this run's jobs
+    # (actions: read) and post the PR report on pull requests (write, unused on
+    # a push); a called job cannot hold more than its caller grants.
+    permissions:
+      contents: read
+      actions: read
+      pull-requests: write
+      issues: write
+      statuses: read # tests.yml's gate reads a feature PR's head status (#3093); without it the call fails to start
 
   # NEVER ROLL THE FLEET BACKWARDS. The group above never cancels an in-flight
   # roll, and a push run that queued behind one can start after a NEWER push run
@@ -177,7 +200,7 @@ jobs:
     outputs:
       superseded_by: ${{ steps.check.outputs.superseded_by }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           fetch-depth: 0
       - name: Is a newer host-path commit already on main?
@@ -208,7 +231,7 @@ jobs:
     # cancelled between a restart and its authoritative CP readback.
     timeout-minutes: 180
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           fetch-depth: 0 # build-host-binaries.sh stamps the version from `git rev-parse`
 
@@ -216,15 +239,26 @@ jobs:
         env:
           TESTS: ${{ needs.tests.result }}
           RECEIPT: ${{ vars.PT_TESTS_RECEIPT }}
+          RECEIPT_SHA: ${{ vars.PT_TESTS_RECEIPT_SHA }}
+          CI_URL: ${{ vars.PLATINUM_CI_URL }}
+        # Skipped is only acceptable on a controller receipt bound to this exact
+        # commit, under act (see the script).
+        run: bash infra/scripts/verify-tests-receipt.sh "roll hosts"
+
+      # A lane's hosts take only that lane's branch, as deploy-cp.yml maps it.
+      # The environment here comes from a dispatch INPUT, so without this a
+      # dispatch from main with environment=Production rolled main's code onto
+      # the production fleet, past staging and promote-prod. The control plane's
+      # host-roll buttons already dispatch on the lane's own ref (cluster.ts).
+      - name: The environment matches the branch
+        env:
+          ENVIRONMENT: ${{ github.event_name == 'push' && 'Development' || inputs.environment }}
+          REF: ${{ github.ref_name }}
         run: |
-          if [ "$TESTS" = success ]; then echo "tests.yml passed in this run"; exit 0; fi
-          # Skipped is only acceptable on a controller run id (32 hex).
-          if [ "$TESTS" = skipped ] && printf '%s' "$RECEIPT" | grep -Eq '^[0-9a-f]{32}$'; then
-            echo "tests.yml already passed on $(git rev-parse HEAD) in Platinum CI run $RECEIPT"
-            exit 0
-          fi
-          echo "::error::refusing to roll hosts: tests=$TESTS receipt='$RECEIPT'"
-          exit 1
+          case "$ENVIRONMENT:$REF" in
+            Development:main|Staging:staging|Production:prod) echo "$ENVIRONMENT hosts roll from $REF" ;;
+            *) echo "::error::refusing to roll $ENVIRONMENT hosts from '$REF': Development rolls from main, Staging from staging, Production from prod"; exit 1 ;;
+          esac
 
       - name: Configure SSH to the hosts
         id: target
@@ -455,7 +489,15 @@ jobs:
           # A control-plane blue/green rollout can take several minutes. Fail
           # closed before host mutation, but wait long enough for the matching
           # main deployment to finish rather than racing it on the same push.
-          PT_MANIFEST_VERIFY_ATTEMPTS: '180'
+          #
+          # 60 min, not 15: deploy-cp never cancels a running deploy, so the
+          # one for this push can queue behind one in flight (~25 min each with
+          # its test gate). 15 min gave up just before the control plane that
+          # would satisfy it landed, on push after push: Development hosts went
+          # hours without a roll on 2026-11-04 (41871773849, 41881865668:
+          # control-plane-behind-on-protocol-change). Any later control plane
+          # passes too (the candidate is its ancestor), so the wait converges.
+          PT_MANIFEST_VERIFY_ATTEMPTS: '720'
           PT_MANIFEST_VERIFY_SLEEP_SECONDS: '5'
         run: |
           set -euo pipefail
@@ -486,6 +528,9 @@ jobs:
           # Development enables the protected datapath automatically. Staging
           # and Production require an explicit watched dispatch.
           PT_PROMOTE_SECRET_CARRIER: ${{ (github.event_name == 'push' || inputs.promote_secret_carrier) && '1' || '0' }}
+          # A Production host without the fleet's host.env profile is refused before it is
+          # touched (deploy-hosts.sh fleet profile gate; node-7, 2026-11-04). Dev and staging warn.
+          PT_FLEET_PROFILE_GATE: ${{ (github.event_name == 'workflow_dispatch' && inputs.environment == 'Production') && 'enforce' || 'warn' }}
           PT_CAS_CODEC: ${{ vars.PT_CAS_CODEC }}
           # Live resize headroom for new cold boots: off | root | all, and its
           # ceilings (infra/scripts/apply-host-live-resize-env.sh). Per lane.

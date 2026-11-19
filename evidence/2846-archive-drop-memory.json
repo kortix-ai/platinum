@@ -1,0 +1,133 @@
+{
+ "schema": "platinum.feature-evidence/v1",
+ "feature": "archive-drop-memory",
+ "pr": 2846,
+ "commit": "559542a5a0dfefe5e035a7dc52bf5942f67acc41",
+ "claim": "Behind flags.archive_drop_memory (off), an archive older than 7 d leaves the CAS live set's memory manifests (1 to 0 per box) and unarchives by cold boot of its rootfs.",
+ "metrics": [
+  {
+   "name": "local: memory manifests of a 30-day-old archived row in the CAS live set",
+   "unit": "manifests",
+   "before": 1,
+   "after": 0,
+   "n": 1,
+   "where": "local",
+   "source": "cd apps/api && bun test src/archiveMemoryDrop.int.test.ts ('readLiveSet stops listing the memory manifest and keeps the rootfs') on Postgres 16: casGC liveManifestKeysClocked() lists memory.manifest + rootfs.manifest before dropArchivedMemory, rootfs.manifest alone after"
+  },
+  {
+   "name": "local: rootfs manifests of that row in the CAS live set",
+   "unit": "manifests",
+   "before": 1,
+   "after": 1,
+   "n": 1,
+   "where": "local",
+   "source": "same test and read as the metric above: the rootfs a disk-only unarchive materializes stays pinned"
+  },
+  {
+   "name": "local: buffers the drop pass's candidate read touches, first page of 50",
+   "unit": "buffers",
+   "before": 6564,
+   "after": 8,
+   "n": 66400,
+   "where": "local",
+   "source": "scratchpad memdrop-ab.sql on Postgres 16 (VACUUMed, one rolled-back transaction): 66,400 archived rows with refs, archive ages spread over 90 days, beside 183,600 other rows; EXPLAIN (ANALYZE, BUFFERS) of listArchiveMemoryDropCandidates' query: Index Scan using sandboxes_archived_mem_drop_idx 6 hit + 2 read; after DROP INDEX a Bitmap Heap Scan, 129 hit + 6,435 read"
+  },
+  {
+   "name": "local: candidate read execution time, same table",
+   "unit": "ms",
+   "before": 176.13,
+   "after": 0.182,
+   "n": 66400,
+   "where": "local",
+   "source": "same EXPLAIN (ANALYZE, BUFFERS) runs as the metric above: Execution Time 0.182 ms with the partial index, 176.130 ms without it"
+  },
+  {
+   "name": "local: disk-only unarchive commands the host completes 'done' with no tarball",
+   "unit": "commands",
+   "before": 0,
+   "after": 1,
+   "n": 1,
+   "where": "local",
+   "source": "docker run golang:1.26.10 go test ./cmd/host-agent/ -run TestUnarchiveDiskOnlyRefsMaterializesTheRootfsForAColdBoot, with hosts/host-agent/cmd/host-agent/main.go of 8ef6db58f (failed: archive not found locally and no s3 key) and of this commit (done, memory.manifest GETs 0)"
+  }
+ ],
+ "tests": [
+  {
+   "id": "apps/api/src/archiveMemoryDrop.int.test.ts: live set, disk-only shape, RESTORABLE, refusals, reapers, undo, index plan (17)",
+   "kind": "integration",
+   "command": "cd apps/api && bun test src/archiveMemoryDrop.int.test.ts",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "with destruction.ts of 8ef6db58f the disk-only row reads RESTORABLE false (Expected: true, Received: false), 1 of 17 failing; without archiveMemoryDrop.ts the file does not load"
+  },
+  {
+   "id": "apps/api/src/api/sandboxes.unarchive-disk-only.int.test.ts: /start and /resume of a disk-only archive with no tarball unarchive with diskOnly refs, start with no memory refs, reach running (3)",
+   "kind": "integration",
+   "command": "cd apps/api && bun test src/api/sandboxes.unarchive-disk-only.int.test.ts",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "with sandboxes.ts of 8ef6db58f, /start enqueued only sandbox.start (no sandbox.unarchive) and /resume's sandbox.unarchive carried no snapRefs: 2 of 3 failed"
+  },
+  {
+   "id": "hosts/host-agent/cmd/host-agent/unarchive_disk_only_linux_test.go: TestUnarchiveDiskOnlyRefsMaterializesTheRootfsForAColdBoot, TestUnarchiveDiskOnlyWithoutAShapeFallsBackInsteadOfBootingZeroVCPUs",
+   "kind": "unit",
+   "command": "cd hosts/host-agent && go test ./cmd/host-agent/ -run 'TestUnarchiveDiskOnly' (Linux)",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "with main.go of 8ef6db58f the real sandbox.unarchive handler fell through to the tarball and completed failed: archive not found locally and no s3 key"
+  },
+  {
+   "id": "hosts/host-agent/cmd/host-agent/unarchive_disk_only_test.go: envelope, descriptor, sidecar downgrade, wire version, refs mode",
+   "kind": "unit",
+   "command": "cd hosts/host-agent && go test ./cmd/host-agent/ -run 'DiskOnly|UnarchiveRefsMode|Downgrade|UnarchiveWireVersion'",
+   "result": "pass",
+   "fails_without_change": false
+  },
+  {
+   "id": "apps/api/src/unarchiveRefs.test.ts, src/archiveTarballReap.test.ts, src/sandbox-lifecycle-drift.test.ts: disk-only payload, wire-version pairing, the /start fence",
+   "kind": "unit",
+   "command": "cd apps/api && bun test src/unarchiveRefs.test.ts src/archiveTarballReap.test.ts src/sandbox-lifecycle-drift.test.ts",
+   "result": "pass",
+   "fails_without_change": false
+  }
+ ],
+ "eval": [
+  {
+   "kind": "ci",
+   "commit": "559542a5a0dfefe5e035a7dc52bf5942f67acc41",
+   "result": "pass",
+   "detail": "tsc --noEmit clean for apps/api/src; the 2 new int files 17/17 and 3/3 plus 106 archive-related api-int files pass on Postgres 16 with both migration lanes; 506 of 509 api-unit files (the 3 others fail on macOS only and import nothing changed); lint-migrations clean (242 files); db:gen reports no drift",
+   "source": "cd apps/api && bun x tsc --noEmit; per-file bun test (bun 1.4.2) of every src/**/*.test.ts and of the int files naming archive/unarchive/restorable/snap refs; bun src/db/lint-migrations.ts; bun run db:gen"
+  },
+  {
+   "kind": "ci",
+   "commit": "9de7d2750470ac96325f1cc81e001a8b6779032e",
+   "result": "pass",
+   "detail": "GitHub Actions Tests run 42062171989: api-unit, api-int (archiveMemoryDrop.int 17 pass, sandboxes.unarchive-disk-only.int 3 pass) and go test -race of hosts/host-agent/cmd/host-agent (420 s) pass; the Go code is unchanged in 559542a",
+   "source": "gh run view 42062171989 --repo kortix-ai/platinum; job logs 127366571314 (api-int) and 127366635935 (go hosts/host-agent, Package cmd/host-agent Action pass)"
+  }
+ ],
+ "not_measured": [
+  {
+   "what": "dynamic test of a disk-only unarchive on the lane",
+   "why": "the feature ships OFF; a lane run needs flags.archive_drop_memory on, dry run off and an archive older than storage.archive_drop_memory_after_days (minimum 1 day), so a giga check would assert nothing on every release until then"
+  },
+  {
+   "what": "the pre-prod gate and a live-dev eval",
+   "why": "nothing runs with the flag off; Dev deploys only from main and this PR must not merge before review"
+  },
+  {
+   "what": "prod reclaim at 7, 14 and 30 days",
+   "why": "no prod access in this PR; the PR body estimates it from the 2026-11-05 prod facts (35 TB attributed, 66.4 k rows, ~4.9 k archives a week); measure after the owner flips the flag, from the sweep's quarantined bytes"
+  },
+  {
+   "what": "cold-boot latency of a disk-only unarchive on a real host",
+   "why": "the host test fakes S3 and stops before Cloud Hypervisor; the cold boot itself is the existing disk-only start path (loadAndResumeLocked)"
+  }
+ ],
+ "rollback": "Set flags.archive_drop_memory off (no deploy). Undo drops: POST /internal/admin/archive-memory/restore within 7 days. Code: revert the PR; the columns and indexes are expand-only and unread then.",
+ "links": [
+  "apps/api/src/archiveMemoryDrop.ts",
+  "hosts/host-agent/cmd/host-agent/unarchive_disk_only.go"
+ ]
+}

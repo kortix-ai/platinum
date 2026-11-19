@@ -9,6 +9,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"unsafe"
 )
 
 // ErrIndexPageMissing identifies a missing path or inode page reached through
@@ -74,6 +75,8 @@ func LoadIndex(ctx context.Context, st BlockStore, org, volumeID string, ref Com
 type countLRU[V any] struct {
 	mu    sync.Mutex
 	max   int
+	used  int
+	weigh func(V) int // an item's share of max (nil: 1)
 	ll    *list.List
 	items map[string]*list.Element
 }
@@ -81,10 +84,19 @@ type countLRU[V any] struct {
 type countItem[V any] struct {
 	k string
 	v V
+	w int
 }
 
 func newCountLRU[V any](n int) *countLRU[V] {
 	return &countLRU[V]{max: n, ll: list.New(), items: map[string]*list.Element{}}
+}
+
+// newWeightedLRU is a countLRU whose items count weigh(v) (at least 1)
+// against n, for items whose sizes differ by orders of magnitude.
+func newWeightedLRU[V any](n int, weigh func(V) int) *countLRU[V] {
+	c := newCountLRU[V](n)
+	c.weigh = weigh
+	return c
 }
 
 func (c *countLRU[V]) get(k string) (V, bool) {
@@ -98,6 +110,16 @@ func (c *countLRU[V]) get(k string) (V, bool) {
 	return z, false
 }
 
+func (c *countLRU[V]) del(k string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if e, ok := c.items[k]; ok {
+		c.used -= e.Value.(countItem[V]).w
+		c.ll.Remove(e)
+		delete(c.items, k)
+	}
+}
+
 func (c *countLRU[V]) put(k string, v V) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -105,19 +127,83 @@ func (c *countLRU[V]) put(k string, v V) {
 		c.ll.MoveToFront(e)
 		return
 	}
-	c.items[k] = c.ll.PushFront(countItem[V]{k, v})
-	for c.ll.Len() > c.max {
+	w := 1
+	if c.weigh != nil {
+		w = max(c.weigh(v), 1)
+	}
+	c.items[k] = c.ll.PushFront(countItem[V]{k, v, w})
+	c.used += w
+	// The newest item stays, however heavy.
+	for c.used > c.max && c.ll.Len() > 1 {
 		e := c.ll.Back()
+		it := e.Value.(countItem[V])
+		c.used -= it.w
 		c.ll.Remove(e)
-		delete(c.items, e.Value.(countItem[V]).k)
+		delete(c.items, it.k)
 	}
 }
 
-var (
-	rootCache    = newCountLRU[*Index](512)
-	pageCache    = newCountLRU[[]Entry](384)
-	inoPageCache = newCountLRU[[]InoRow](128)
+// The decoded index caches are bounded by the bytes their items hold, not
+// by how many. A page is about 256 KiB encoded and 0.4-0.5 MiB decoded, but
+// a root grows with its volume (about 130 bytes per page it names, so 5 MiB
+// for a volume of 85 million files), and 512 roots of large volumes held
+// gigabytes. Every process that reads indexes (the agent
+// and the volume daemon) has one set. Together they get 160 MiB: on a 32 GiB
+// host, 0.5% of its memory, the rest being the sandboxes'. That holds the
+// pages a host's commits, syncs and change-log runs are working through
+// (the ones a commit just wrote, read back by the next sync of each mount,
+// a few per commit on a host with thousands of volumes), which is what the
+// hit rate comes from; a page older than that is read again from the meta
+// cache or the disk, as a page evicted by count always was.
+const (
+	pageCacheBytes    = 96 << 20
+	inoPageCacheBytes = 32 << 20
+	rootCacheBytes    = 32 << 20
 )
+
+var (
+	rootCache    = newWeightedLRU(rootCacheBytes, (*Index).heldBytes)
+	pageCache    = newWeightedLRU(pageCacheBytes, entriesBytes)
+	inoPageCache = newWeightedLRU(inoPageCacheBytes, inoRowsBytes)
+)
+
+// What a cached item keeps alive, in bytes: its arrays at their capacity and
+// the strings and slices each element points to.
+var (
+	entrySize   = int(unsafe.Sizeof(Entry{}))
+	extentSize  = int(unsafe.Sizeof(Extent{}))
+	inoRowSize  = int(unsafe.Sizeof(InoRow{}))
+	pageRefSize = int(unsafe.Sizeof(PageRef{}))
+	inoRefSize  = int(unsafe.Sizeof(InoPageRef{}))
+)
+
+func entriesBytes(es []Entry) int {
+	n := cap(es) * entrySize
+	for i := range es {
+		e := &es[i]
+		n += len(e.Path) + len(e.Target) + cap(e.Xattrs) + cap(e.Extents)*extentSize
+	}
+	return n
+}
+
+func inoRowsBytes(rs []InoRow) int {
+	n := cap(rs) * inoRowSize
+	for i := range rs {
+		n += len(rs[i].Path)
+	}
+	return n
+}
+
+func (x *Index) heldBytes() int {
+	n := int(unsafe.Sizeof(Index{})) + cap(x.Raw)
+	if x.Root != nil {
+		n += cap(x.Root.Pages)*pageRefSize + cap(x.Root.InoPages)*inoRefSize
+		for i := range x.Root.Pages {
+			n += len(x.Root.Pages[i].FirstKey)
+		}
+	}
+	return n
+}
 
 func (x *Index) loadPage(ctx context.Context, i int) ([]Entry, error) {
 	sha := x.Root.Pages[i].Sha.String()
@@ -263,7 +349,8 @@ func (it *Iter) AtPageStart() (SHA, bool) {
 	return SHA{}, false
 }
 
-// SkipPage skips the page AtPageStart reported.
+// SkipPage skips the page AtPageStart reported, without reading it: Next
+// goes on with the page after it.
 func (it *Iter) SkipPage() {
 	if it.page != nil && it.pos < len(it.page) && it.pos == 0 {
 		it.pos = len(it.page)
@@ -273,8 +360,6 @@ func (it *Iter) SkipPage() {
 		it.pi++
 		it.page = nil
 		it.pos = 0
-		it.page, it.err = it.x.loadPage(it.ctx, it.pi)
-		it.pos = len(it.page)
 	}
 }
 
@@ -328,6 +413,49 @@ func (x *Index) children(ctx context.Context, dir, after string, limit int, befo
 			return out, nil
 		}
 	}
+}
+
+// childPages lists the pages a listing of dir's children (children) is
+// likely to read, ascending. A listing seeks past each child's subtree, so it
+// reads the page the dir starts in, the pages direct children are in, and the
+// two pages around each subtree's end; a page that starts and ends inside one
+// child's subtree, with the pages on both sides in it too, is never read.
+// Page first keys are all it takes, so the plan costs no read. It is a hint
+// for a read-ahead: a page it misses the listing reads itself.
+func (x *Index) childPages(dir string) []int {
+	first := x.pageOf(childPrefix(dir))
+	if first < 0 {
+		return nil
+	}
+	prefix := childPrefix(dir)
+	pages := x.Root.Pages
+	// below names the child whose subtree key is in, "" for the dir's direct
+	// children and for keys outside the dir.
+	below := func(key string) string {
+		if !strings.HasPrefix(key, prefix) {
+			return ""
+		}
+		rest := key[len(prefix):]
+		if k := strings.IndexByte(rest, '/'); k >= 0 {
+			return rest[:k]
+		}
+		return ""
+	}
+	var out []int
+	for p := first; p < len(pages); p++ {
+		key := pages[p].FirstKey
+		if p > first && key > prefix && !strings.HasPrefix(key, prefix) {
+			// The page after the dir's last: the listing reads it to see
+			// where the dir ends.
+			out = append(out, p)
+			break
+		}
+		if c := below(key); c != "" && p > first && p+1 < len(pages) && below(pages[p-1].FirstKey) == c && below(pages[p+1].FirstKey) == c {
+			continue
+		}
+		out = append(out, p)
+	}
+	return out
 }
 
 // Walk visits dir itself (when present) and every descendant in path order.
@@ -641,7 +769,6 @@ func SaveIndex(ctx context.Context, st BlockStore, dir string, x *Index) error {
 
 type pendingPage struct {
 	raw []byte
-	ref PageRef
 }
 
 type inoOp struct {

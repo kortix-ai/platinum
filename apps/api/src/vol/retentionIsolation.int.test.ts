@@ -14,7 +14,6 @@ process.env.PT_S3_ACCESS_KEY ??= 'test';
 process.env.PT_S3_SECRET_KEY ??= 'test';
 
 const pg = intPg();
-const DAY = 86_400_000;
 const sha = (c: string) => c.repeat(64).slice(0, 64);
 let orgId = '';
 let badVol = '';
@@ -48,6 +47,7 @@ beforeAll(async () => {
 });
 
 afterAll(async () => {
+  await (await import('./gc')).settleCommitFilesCleanup();
   if (!DB_READY) return pg.end();
   await pg`UPDATE volumes SET head_commit_id = NULL WHERE id IN (${badVol}, ${goodVol})`;
   await pg`DELETE FROM volume_commits WHERE volume_id IN (${badVol}, ${goodVol})`;

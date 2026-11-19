@@ -217,11 +217,15 @@ func TestACacheIsUntrustedWhileAnOlderHandleIsOpen(t *testing.T) {
 	h5.release()
 	h6.release()
 
-	// A stamp whose ctime is now is not settled: another change in the
-	// same tick could leave it unchanged.
+	// A stamp the coarse clock has not moved past is not settled: another
+	// change in the same tick could leave it unchanged. Its ctime is one
+	// second ahead, not the clock's current value: the coarse clock ticks
+	// every 1-4 ms, and a tick between this read and settled()'s own
+	// (go test -race on a busy runner) settled a ctime of "now" (CI, PR
+	// 2495: "trusted an unsettled stamp"; 15 of 20,000 runs under load).
 	var now unix.Timespec
 	unix.ClockGettime(unix.CLOCK_REALTIME_COARSE, &now)
-	fresh := &syscall.Stat_t{Size: 3, Ctim: syscall.Timespec{Sec: now.Sec, Nsec: now.Nsec}}
+	fresh := &syscall.Stat_t{Size: 3, Ctim: syscall.Timespec{Sec: now.Sec + 1, Nsec: now.Nsec}}
 	var c2 cacheState
 	if _, _, cacheable := c2.opened(fresh, true); cacheable {
 		t.Fatal("trusted an unsettled stamp")

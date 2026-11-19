@@ -27,9 +27,13 @@ export type CapacityRelocationFacts = {
   /** ...and is bound to an immutable generation (hasCompleteImmutableResumeRefs). */
   immutableRefs: boolean;
   /**
-   * Live PRIVATE volume mounts (a disk per sandbox). Node attachments are not
-   * counted here: their data lives in a replica on the host, not in the
-   * sandbox, and they follow the sandbox (nodeAttachments below).
+   * Live PRIVATE volume mounts (a disk per sandbox) that may still hold data
+   * only the source host has: unflushed, not yet reported saved, or any mount
+   * at all when the host's report cannot prove it (privateMountsPinningSource).
+   * A mount parked clean after the stop's final commit is not counted: it
+   * remounts at head on the target. Node attachments are not counted either:
+   * their data lives in a replica on the host, and they follow the sandbox
+   * (nodeAttachments below).
    */
   volumeMounts: number;
   /** Live node attachments (share_effective 'node'); 0 when unknown. */
@@ -52,8 +56,8 @@ export type CapacityRelocationFacts = {
  *   the paths that already own those cases);
  * - the memory image in S3 is the current stop's, generation-bound;
  * - nothing the snapshot does not carry lives on the source: a private volume
- *   mount can hold an unflushed generation that only that host's vold can
- *   reattach (vol/mounts.ts VolMount.reopen), and a GPU box's device state is
+ *   mount that is not parked clean can hold an unflushed generation that only
+ *   that host's vold can reattach (vol/mounts.ts VolMount.reopen), and a GPU box's device state is
  *   host-bound. A node attachment does not pin (P7): the replica commits and
  *   the attachment comes back on the target's replica, when nodeMayFollow;
  * - the operator has not switched it off (placement.start_relocate_on_capacity).

@@ -58,6 +58,23 @@ before=$(cksum < "$WORK/pt-init")
 migrate >/dev/null
 [ "$(cksum < "$WORK/pt-init")" = "$before" ] && pass "an ambiguous pt-init is left alone" || bad "an ambiguous pt-init was changed"
 
+# A disk-backed /tmp from before 2026-11-04 is mounted with discard: its
+# discards reached / as punch holes while vold held / frozen. The migration
+# drops discard live (a remount keeps open files) and from pt-init.
+mkdir -p "$WORK/bin"
+printf '#!/bin/sh\necho "$*" >> "%s/mount.log"\n' "$WORK" > "$WORK/bin/mount"; chmod +x "$WORK/bin/mount"
+printf '#!/bin/sh\n# >>> pt-tmp\ntrue \\\n    && mount -t ext4 -o loop,discard,relatime,nosuid,nodev "$pt_tmp_img" /tmp \\\n    && chmod 1777 /tmp\n# <<< pt-tmp\n' > "$WORK/pt-init"
+printf '/dev/vda / ext4 rw 0 0\n/dev/loop0 /tmp ext4 rw,nosuid,nodev,relatime,discard 0 0\n' > "$WORK/mounts"
+out=$(PATH="$WORK/bin:$PATH" migrate)
+grep -qx -- '-o remount,nodiscard /tmp' "$WORK/mount.log" 2>/dev/null && grep -q 'discard dropped' <<<"$out" \
+  && pass "a /tmp mounted with discard is remounted without it, live" || bad "discard was not dropped: $out"
+grep -q 'loop,discard,relatime' "$WORK/pt-init" && bad "pt-init still mounts /tmp with discard" || pass "pt-init mounts /tmp without discard from the next boot"
+rm -f "$WORK/mount.log"
+printf '/dev/vda / ext4 rw 0 0\n/dev/loop0 /tmp ext4 rw,nosuid,nodev,relatime 0 0\n' > "$WORK/mounts"
+PATH="$WORK/bin:$PATH" migrate >/dev/null
+[ ! -e "$WORK/mount.log" ] && pass "a /tmp without discard is not remounted" || bad "a /tmp without discard was remounted"
+printf '/dev/vda / ext4 rw 0 0\n/dev/vda /tmp ext4 rw 0 0\n' > "$WORK/mounts"
+
 # The host agent runs this script after every restore and resume, from a copy
 # go:embed can reach (it cannot leave the host-agent module).
 if cmp -s scripts/pt-tmp-migrate.sh ../hosts/host-agent/cmd/host-agent/pt-tmp-migrate.sh; then pass "the host agent embeds this script byte for byte"

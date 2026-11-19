@@ -5,7 +5,7 @@
 // archived, and its stopped storage segment was left open for ever. Archived
 // boxes are now billed on their logical disk_gb at the archived storage price,
 // settled every ARCHIVED_SETTLE_SECS, from the instant they became archived.
-import { expect, beforeAll, afterAll } from 'bun:test';
+import { expect, beforeAll, afterAll, spyOn } from 'bun:test';
 import { Hono } from 'hono';
 import type postgres from 'postgres';
 import { dbTest, intPg, DB_READY } from './test/integration';
@@ -14,6 +14,8 @@ import { sampleUptime } from './billing';
 import { sandboxesRoute } from './api/sandboxes';
 import { ARCHIVED_SETTLE_SECS } from './billingMeter';
 import { K, loadConfig, setConfig, __setPolicyForTest, __resetPolicyForTest } from './config';
+import { PgDialect } from 'drizzle-orm/pg-core';
+import { dbControl } from './db/client';
 
 const ACTOR = 'billingArchivedStorage.int';
 let pg: ReturnType<typeof postgres> | null = null;
@@ -119,6 +121,32 @@ dbTest('an archived box is billed for its disk at the archived price, from when 
   // Settled: it is not picked up again until its cadence comes round.
   await sampleUptime(undefined, { sandboxId: id });
   expect((await rows(id)).length, `not re-settled inside ${ARCHIVED_SETTLE_SECS}s`).toBe(1);
+});
+
+dbTest('hourly cadence: 30 minutes after its last settlement an archived box is left alone; past the hour every second is settled at once', async () => {
+  // Archived 3 hours ago, last settled 30 minutes ago.
+  const id = await seed('archived', 1800);
+  await pg!`UPDATE sandboxes SET billable_since = now() - interval '3 hours' WHERE id = ${id}`;
+  await sampleUptime(undefined, { sandboxId: id });
+  // It was settled every 600 s; that would bill these 30 minutes now.
+  expect((await rows(id)).length, 'not a candidate inside the hour').toBe(0);
+
+  // 61 minutes since the last settlement: one settlement bills all of it, at the
+  // archived price, none of it forgiven and none of it left for later.
+  await pg!`UPDATE sandbox_billing_watermark
+               SET storage_billed_through = now() - interval '3660 seconds', billed_through = now() - interval '3660 seconds'
+             WHERE sandbox_id = ${id}`;
+  await sampleUptime(undefined, { sandboxId: id });
+  const r = await rows(id);
+  expect(r.length).toBe(1);
+  expect(r[0].storage_tier).toBe('archive');
+  expect(r[0].p).toBe(36);
+  const secs = Number(r[0].q) / 10;
+  expect(secs).toBeGreaterThanOrEqual(3655);
+  expect(secs).toBeLessThanOrEqual(3670);
+  const [wm] = await pg!`SELECT EXTRACT(EPOCH FROM (now() - storage_billed_through))::int AS behind
+                           FROM sandbox_billing_watermark WHERE sandbox_id = ${id}`;
+  expect(Number(wm.behind), 'the watermark is current after the one settlement').toBeLessThanOrEqual(10);
 });
 
 dbTest('archiving closes the stopped storage segment and opens one at the archived price', async () => {
@@ -342,4 +370,57 @@ dbTest('a storage segment parked in failed-start or archiving is closed, never b
     const [wm] = await pg!`SELECT finalized_at FROM sandbox_billing_watermark WHERE sandbox_id = ${id}`;
     expect(wm.finalized_at, 'still a live sandbox').toBeNull();
   }
+});
+
+/** A box with one open storage segment, settled `hoursBack` hours ago, now in `state`. */
+async function parkedAt(state: string, hoursBack: number): Promise<string> {
+  const id = await seed('stopped', 120);
+  await sampleUptime(undefined, { sandboxId: id });
+  await pg!`UPDATE sandboxes SET state = ${state} WHERE id = ${id}`;
+  await pg!`UPDATE billing_usage_segments
+               SET started_at = started_at - (${hoursBack} || ' hours')::interval,
+                   settled_through = settled_through - (${hoursBack} || ' hours')::interval
+             WHERE sandbox_id = ${id} AND ended_at IS NULL`;
+  return id;
+}
+
+dbTest('only a box parked past the close age loses its open segment: billed states and a fresh park keep theirs', async () => {
+  const parked = await parkedAt('failed-start', 2);
+  const fresh = await parkedAt('failed-start', 0);
+  const stopped = await parkedAt('stopped', 2);
+  const archived = await parkedAt('archived', 2);
+
+  const { closeParkedSegments } = await import('./reconciler');
+  expect(await closeParkedSegments([parked, fresh, stopped, archived])).toBe(1);
+
+  expect((await segments(parked))[0].close_reason).toBe('park');
+  for (const id of [fresh, stopped, archived]) {
+    expect((await segments(id))[0].ended_at, `${id} is not parked past the close age`).toBeNull();
+  }
+});
+
+dbTest('with no parked box in scope, the parked-segment pass reads no segment and opens no transaction', async () => {
+  // The prod shape: every live box in a billed state, each with an open segment.
+  // The one-statement version walked all of them (73,182 on prod, 3.7 s) to find
+  // nothing; with this change reverted the pass opens its transaction and sends
+  // the segment probe, and this test fails.
+  const ids = [await parkedAt('stopped', 2), await parkedAt('archived', 2)];
+  const dialect = new PgDialect(), texts: string[] = [];
+  const realExecute = dbControl.execute.bind(dbControl);
+  const realTx = dbControl.transaction.bind(dbControl);
+  let transactions = 0;
+  const ex = spyOn(dbControl, 'execute').mockImplementation(((q: any) => {
+    texts.push(dialect.sqlToQuery(q).sql); return realExecute(q);
+  }) as any);
+  const tx = spyOn(dbControl, 'transaction').mockImplementation(((fn: any, ...rest: any[]) => {
+    transactions++; return realTx(fn, ...rest);
+  }) as any);
+  try {
+    const { closeParkedSegments } = await import('./reconciler');
+    expect(await closeParkedSegments(ids)).toBe(0);
+  } finally { ex.mockRestore(); tx.mockRestore(); }
+
+  expect(transactions, 'no parked box: nothing to lock or close').toBe(0);
+  expect(texts.some((t) => t.includes('billing_usage_segments')), texts.join('\n')).toBe(false);
+  for (const id of ids) expect((await segments(id))[0].ended_at).toBeNull();
 });

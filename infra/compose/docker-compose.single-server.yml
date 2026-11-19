@@ -1,0 +1,51 @@
+# One machine runs the control plane AND its sandboxes: this stack, plus the host
+# installer the control plane mints, run on the same machine
+# (docs/self-hosting/single-server.md). Turn it on in .env (setup.sh keeps it):
+#
+#   COMPOSE_FILE=docker-compose.yml:docker-compose.single-server.yml
+#
+# What differs from a control plane with separate sandbox hosts:
+#
+# - Caddy holds :80 and :443, so the host's edge proxy listens on PT_EDGE_PORT
+#   (8080). The server dials previews and probes the edge there, and the install
+#   command it mints writes the same port into the host's edge-proxy.env.
+# - The server reaches the host's control channel (:18048) and edge proxy from its
+#   container address, not from the machine's address, and the host firewalls both
+#   ports to PT_CP_ADVERTISE_IP. So the server gets a fixed address on a fixed
+#   subnet. If 172.31.250.0/24 is in use on this machine, change the subnet and
+#   both addresses below.
+# - Nothing outside the machine needs Postgres or the bundled object store:
+#   Postgres is published on loopback only, where the host's edge proxy reads it,
+#   and the store is not published at all. The server and the host agent both reach
+#   it at its fixed container address.
+#
+# `ports: !override` needs Docker Compose 2.24.4 or newer.
+
+networks:
+  default:
+    ipam:
+      config:
+        - subnet: 172.31.250.0/24
+          # Containers without a fixed address take one from the upper half.
+          ip_range: 172.31.250.128/25
+
+services:
+  postgres:
+    ports: !override
+      - "127.0.0.1:${PT_POSTGRES_PORT:-5432}:5432"
+
+  server:
+    networks:
+      default:
+        ipv4_address: 172.31.250.10
+    environment:
+      PT_CP_ADVERTISE_IP: 172.31.250.10
+      PT_EDGE_PORT: ${PT_EDGE_PORT:-8080}
+      PT_EDGE_DATABASE_URL: postgres://${POSTGRES_USER:-platinum}:${POSTGRES_PASSWORD}@127.0.0.1:${PT_POSTGRES_PORT:-5432}/${POSTGRES_DB:-platinum}
+      PT_S3_ENDPOINT: ${PT_S3_ENDPOINT:-${PT_S3_BUCKET:+http://172.31.250.9:9000}}
+
+  s3:
+    networks:
+      default:
+        ipv4_address: 172.31.250.9
+    ports: !reset []

@@ -25,7 +25,8 @@ export function pickGlobalFrom(a: Record<string, unknown>): GlobalArgs {
     'api-url': a['api-url'] as string | undefined,
     output: a.output as string | undefined,
     quiet: a.quiet as boolean | undefined,
-    'no-input': a['no-input'] as boolean | undefined,
+    // citty reads --no-input as input: false and never sets 'no-input' (see util.ts noFlag).
+    'no-input': (a['no-input'] === true || a.input === false) || undefined,
     debug: a.debug as boolean | undefined,
   };
 }

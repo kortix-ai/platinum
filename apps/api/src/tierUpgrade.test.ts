@@ -74,12 +74,17 @@ describe('pickTier: the default ladder', () => {
     expect(pickTier(LADDER, sig())?.tier).toBe('free');
   });
 
-  test('email verified only → t1', () => {
-    expect(pickTier(LADDER, sig({ emailVerified: true }))?.tier).toBe('t1');
+  test('a verified email is not a tier: never deposited → free', () => {
+    expect(pickTier(LADDER, sig({ emailVerified: true }))?.tier).toBe('free');
   });
 
-  test('email + card but $0 paid → stays t1 (card alone is not enough)', () => {
-    expect(pickTier(LADDER, sig({ emailVerified: true, hasCard: true }))?.tier).toBe('t1');
+  test('email + card but $0 paid → free (a card is not a deposit)', () => {
+    expect(pickTier(LADDER, sig({ emailVerified: true, hasCard: true }))?.tier).toBe('free');
+  });
+
+  test('the smallest deposit there is ($5) → t1; $4.99 net of a refund → free', () => {
+    expect(pickTier(LADDER, sig({ emailVerified: true, cashCumCents: 500 }))?.tier).toBe('t1');
+    expect(pickTier(LADDER, sig({ emailVerified: true, cashCumCents: 499 }))?.tier).toBe('free');
   });
 
   test('email + card + $25 cumulative → t2', () => {
@@ -280,18 +285,18 @@ describe('limitsForTier', () => {
       value: { pro: { maxCpu: 8, maxRamMb: 16384, maxDiskGb: 50, maxTotalCpu: 128, maxTotalRamMb: 262144, inflight: 50, templates: 50 } },
     }]);
     expect(limitsForTier('pro')).toEqual({
-      poolCpu: 128, poolRamMb: 262144, poolDiskGb: 320,   // poolDiskGb unset on the tier → default
+      poolCpu: 128, poolRamMb: 262144, poolDiskGb: 2000,  // poolDiskGb unset on the stored tier → the registry's pro bundle
       maxCpu: 8, maxRamMb: 16384, maxDiskGb: 50,
       inflight: 50, templates: 50,
     });
   });
 
-  test('pool 0 survives as UNLIMITED — not replaced by the default (0 is authoritative for pool fields only)', async () => {
+  test('pool 0 is NOT unlimited — a stored 0 falls through to the registry tier (prod 2026-11-02)', async () => {
     await seed([{ key: K.TIERS, value: { enterprise: { maxTotalCpu: 0, maxTotalRamMb: 0, maxTotalDiskGb: 0 } } }]);
     const lim = limitsForTier('enterprise');
-    expect(lim.poolCpu).toBe(0);
-    expect(lim.poolRamMb).toBe(0);
-    expect(lim.poolDiskGb).toBe(0);
+    expect(lim.poolCpu).toBe(512);
+    expect(lim.poolRamMb).toBe(1048576);
+    expect(lim.poolDiskGb).toBe(16000);
     // the spec/count fields are untouched by the tier entry → still default
     expect(lim.maxCpu).toBe(2);
     expect(lim.inflight).toBe(10);

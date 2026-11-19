@@ -49,6 +49,11 @@ pub struct Record {
     pub rows: u16,
     /// Unix seconds.
     pub at: u64,
+    /// Saved, its holder ended (no window for [`super::PARK_AFTER`]): when,
+    /// in Unix seconds. The machine's restore leaves it be; a window that
+    /// comes back to it starts it from here.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parked: Option<u64>,
 }
 
 /// This machine's name: box setup's file (a rename rewrites it), else
@@ -163,8 +168,9 @@ pub fn tail_of(out: &[u8]) -> &[u8] {
 }
 
 enum Job {
-    /// `rec` as the server knows it; the shell `pid` to read the rest from.
-    Save(Box<Record>, Vec<u8>, u32),
+    /// `rec` as the server knows it; the shell `pid` to read the rest from;
+    /// told whether it was written ([`Writer::park`]).
+    Save(Box<Record>, Vec<u8>, u32, Option<mpsc::Sender<bool>>),
     Remove(String, mpsc::Sender<()>),
 }
 
@@ -183,15 +189,26 @@ impl Writer {
         std::thread::spawn(move || {
             for job in rx {
                 match job {
-                    Job::Save(mut r, t, pid) => {
+                    Job::Save(mut r, t, pid, done) => {
                         if let Some(p) = &proc_ {
                             let seen = agents::inspect(p, pid, &home, hz);
                             if let Some(c) = seen.cwd.filter(|c| !c.is_empty()) {
                                 r.cwd = c;
                             }
-                            (r.cmd, r.agent, r.env) = (seen.cmd, seen.agent, seen.env);
+                            // What the server still knows of a restored session's
+                            // agent (typed, not run yet) stays unless one runs now.
+                            r.cmd = seen.cmd;
+                            if seen.agent.is_some() || r.agent.is_none() {
+                                r.agent = seen.agent;
+                            }
+                            if !seen.env.is_empty() || r.env.is_empty() {
+                                r.env = seen.env;
+                            }
                         }
-                        let _ = save(&current(&d, machine().as_deref()), &r, &t);
+                        let ok = save(&current(&d, machine().as_deref()), &r, &t).is_ok();
+                        if let Some(done) = done {
+                            let _ = done.send(ok);
+                        }
                     }
                     Job::Remove(s, done) => {
                         remove(&d, &s);
@@ -206,7 +223,26 @@ impl Writer {
 
     /// Queue a save; false when one is still being written (try again later).
     pub fn save(&self, r: Record, t: Vec<u8>, shell: u32) -> bool {
-        self.tx.try_send(Job::Save(Box::new(r), t, shell)).is_ok()
+        self.tx.try_send(Job::Save(Box::new(r), t, shell, None)).is_ok()
+    }
+
+    /// Write `r` now, waiting up to `wait` for it to be on disk: true once
+    /// it is (the session may then end, nothing of it is lost).
+    pub fn park(&self, r: Record, t: Vec<u8>, shell: u32, wait: Duration) -> bool {
+        let (done, rx) = mpsc::channel();
+        let until = std::time::Instant::now() + wait;
+        let mut job = Some(Job::Save(Box::new(r), t, shell, Some(done)));
+        while let Some(j) = job.take() {
+            match self.tx.try_send(j) {
+                Ok(()) => break,
+                Err(mpsc::TrySendError::Full(j)) if std::time::Instant::now() < until => {
+                    job = Some(j);
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Err(_) => return false,
+            }
+        }
+        rx.recv_timeout(until.saturating_duration_since(std::time::Instant::now())).unwrap_or(false)
     }
 
     /// Remove the record, waiting up to `wait` for it to be gone (a session

@@ -184,6 +184,25 @@ func TestVolBootPullTargetsAreGitModeMounts(t *testing.T) {
 	}
 }
 
+// A memory resume pulls its mounts to head, but never an exclusive one: the
+// start's mount set names it (vol-meta.json does not).
+func TestVolResumePullTargetsLeaveExclusiveMountsAlone(t *testing.T) {
+	volStashStart("sbx_resume_pull", []vold.VolMount{{MountID: "vm_git"}, {MountID: "vm_work", Exclusive: true}})
+	defer volTakeStart("sbx_resume_pull")
+	got := volResumePullTargets("sbx_resume_pull", []volMeta{
+		{Mount: vold.VolMount{MountID: "vm_git"}},
+		{Mount: vold.VolMount{MountID: "vm_work"}},
+		{Mount: vold.VolMount{MountID: "vm_marked", Exclusive: true}},
+	})
+	if len(got) != 1 || got[0].Mount.MountID != "vm_git" {
+		t.Fatalf("resume pull targets %v, want only vm_git", got)
+	}
+	// No start set known (another kind of resume): only what the meta says.
+	if got := volResumePullTargets("sbx_unknown", []volMeta{{Mount: vold.VolMount{MountID: "vm_git"}}}); len(got) != 1 {
+		t.Fatalf("resume pull targets without a start set %v, want vm_git", got)
+	}
+}
+
 // The reports of a boot's mounts are independent, so they overlap: a boot with
 // three mounts whose reports each take 80 ms waits ~80 ms for them, not 240,
 // and still returns only after every report has landed.
@@ -217,10 +236,10 @@ func TestVolAfterBootReportsEveryMountAtOnce(t *testing.T) {
 	}
 }
 
-// A memory resume reports its mounts the same way: thawed then reported each,
-// the reports overlapping, and the resume returning only once every one has
-// landed. Read-only mounts, so no guest thaw is needed.
+// A memory resume's reports overlap the same way, and the resume returns only
+// once every one has landed. Read-only mounts, so no guest thaw is needed.
 func TestVolAfterRestoreReportsEveryMountAtOnce(t *testing.T) {
+	nativeGuest(t)
 	snap := t.TempDir()
 	metas := []volMeta{
 		{Mount: vold.VolMount{MountID: "vm_ra", Generation: 3}, ReadOnly: true, Serial: "s_a"},
@@ -250,7 +269,8 @@ func TestVolAfterRestoreReportsEveryMountAtOnce(t *testing.T) {
 	}
 	t.Cleanup(func() { volReportFn, volPullAfterResumeFn = oldReport, oldPull })
 	t0 := time.Now()
-	volAfterRestore("sbx_restore_par", snap)
+	volReportResumeWhileRestoring("sbx_restore_par", snap)
+	volAfterRestore("sbx_restore_par", snap, true)
 	took := time.Since(t0)
 	for range metas {
 		select {
@@ -272,5 +292,94 @@ func TestVolAfterRestoreReportsEveryMountAtOnce(t *testing.T) {
 	}
 	if took > 200*time.Millisecond {
 		t.Fatalf("three 80 ms reports took %v: they ran one after another", took)
+	}
+}
+
+// A resume's mounted reports leave while the image restores: the first is
+// under way before anything asks the guest, and the resume still waits for it.
+func TestVolResumeReportsGoOutBesideTheRestore(t *testing.T) {
+	nativeGuest(t)
+	const sbx = "sbx_resume_early"
+	snap := writeVolMetas(t, []volMeta{{Mount: vold.VolMount{MountID: "vm_early", Generation: 4}, ReadOnly: true, Serial: "s_e"}})
+	started, release := make(chan vold.MountReport, 1), make(chan struct{})
+	oldReport, oldPull := volReportFn, volPullAfterResumeFn
+	volReportFn = func(_ context.Context, _ string, r vold.MountReport) error {
+		started <- r
+		<-release
+		return nil
+	}
+	// The pull to head runs after the resume returns; the test waits for it so
+	// the seams are not restored under it.
+	pulled := make(chan struct{}, 1)
+	volPullAfterResumeFn = func(context.Context, string, string, *vold.CommitRef) (map[string]any, error) {
+		pulled <- struct{}{}
+		return map[string]any{}, nil
+	}
+	t.Cleanup(func() { volReportFn, volPullAfterResumeFn = oldReport, oldPull })
+
+	volReportResumeWhileRestoring(sbx, snap)
+	select {
+	case r := <-started:
+		if r.State != "mounted" || r.Generation != 4 || r.Serial != "s_e" {
+			t.Fatalf("report %+v, want mounted at the generation the image serves", r)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("no report while the image restored")
+	}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		volAfterRestore(sbx, snap, true)
+	}()
+	select {
+	case <-done:
+		t.Fatal("the resume returned before its report landed")
+	case <-time.After(50 * time.Millisecond):
+	}
+	close(release)
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the resume never returned")
+	}
+	select {
+	case <-pulled:
+	case <-time.After(5 * time.Second):
+		t.Fatal("pull after restore never ran")
+	}
+}
+
+// A mount whose report rides the completion is not sent on its own as well.
+func TestVolResumeCarriedReportIsNotSentEarly(t *testing.T) {
+	nativeGuest(t)
+	const sbx = "sbx_resume_carry"
+	snap := writeVolMetas(t, []volMeta{{Mount: vold.VolMount{MountID: "vm_c", Generation: 2}, ReadOnly: true, Serial: "s_c"}})
+	sent := make(chan string, 1)
+	oldReport, oldPull := volReportFn, volPullAfterResumeFn
+	volReportFn = func(_ context.Context, id string, _ vold.MountReport) error {
+		sent <- id
+		return nil
+	}
+	volPullAfterResumeFn = func(context.Context, string, string, *vold.CommitRef) (map[string]any, error) {
+		return map[string]any{}, nil
+	}
+	t.Cleanup(func() { volReportFn, volPullAfterResumeFn = oldReport, oldPull })
+	take := volCarryReports(sbx)
+	volStashStart(sbx, []vold.VolMount{{MountID: "vm_c", Generation: 2}})
+	defer volTakeStart(sbx)
+
+	volReportResumeWhileRestoring(sbx, snap)
+	volAfterRestore(sbx, snap, true)
+	select {
+	case id := <-sent:
+		t.Fatalf("%s was sent on its own", id)
+	default:
+	}
+	set := take()
+	if len(set.Reports) != 1 || set.Reports[0].MountID != "vm_c" || set.Reports[0].Generation != 2 {
+		t.Fatalf("carried %+v, want vm_c at generation 2", set.Reports)
+	}
+	for _, fn := range set.After {
+		fn()
 	}
 }

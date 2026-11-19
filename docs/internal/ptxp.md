@@ -181,7 +181,7 @@ mount (E2E R4: 24 uploads under an open shell, all 24 seen and kept).
 | R7 | **Preinstalled.** Claude Code, Codex, opencode, pi, gh, aws, node, bun, python, uv, git, tmux, zsh | `ptxp doctor` |
 | R8 | **Every terminal is on the box, and feels local.** The shell hook opens each new window on the box; native scrollback, no Esc delay, extended keys, truecolor, clipboard (OSC 52), titles, live resize, reconnect to the same session, instant open | keystroke echo p50 within ~1 RTT of the region; never locks the user out of a local shell |
 | R9 | **Ports like VS Code Remote.** Anything listening on the box is on the user's `localhost:<same port>` within a second, with a notification; `localhost` links are clickable; preview URLs as the web fallback | `curl localhost:3000` on the computer reaches the box's dev server with `Host: localhost:3000`, including WebSocket/HMR |
-| R10 | **The box reaches the computer.** Files (read; write and exec when allowed), open links in the local browser (`BROWSER`), clipboard, notifications; no extra setup | `ptxp local cp mac:~/x .`, `ptxp local open`, `gh auth login` opens the local browser |
+| R10 | **The box reaches the computer.** Files (read and write), commands (`exec`), open links in the local browser (`BROWSER`), clipboard both ways, notifications; all on by default, no extra setup | `ptxp local cp mac:~/x .`, `ptxp local open`, `gh auth login` opens the local browser |
 | R11 | **Web.** `platinum.dev/ptxp`: a public page that advertises PTXP; `platinum.dev/ptxp/app`: boxes, Desktop/files, terminals, ports, setup | phone and desktop, light/dark, no horizontal scroll |
 | R12 | **One skill** for agents, used locally for onboarding and on boxes for operations | the skill names only commands that exist |
 | R13 | **Proven.** A live end-to-end suite and a benchmark that moves the author's kortix repos | green suite, a benchmark report with numbers |
@@ -590,8 +590,8 @@ Decisions it makes, each overridable by a flag:
 | Box | `main`; your `[box]` default in `~/.config/platinum/ptxp.toml`, else the tier's largest box (`/v1/billing/tier` `maxCpu`/`maxRamMb`, for a member `/v1/auth/orgs/quota` `perSandbox`, disk `maxRootDiskGb`; up to 16c/64g: R28); when neither answers, 16c/64g; the disk starts at 100 GB (within the plan's root disk cap) and grows by itself, live, at 90% full up to that cap (500 GB on the largest plans); 4c/8g when the plan refuses that, and 8c/32g then 4c/8g when no host has room for the size right now (a capacity 503); idle stop after 60 min (`main`), 30 min (extra boxes) | `--box`, `--cpu`, `--ram` |
 | Region | nearest to this computer: the one region the org may use, else the region API that answers a TCP connect first; the plan shows `eu-west (nearest)` | `--region` |
 | Start | the repo `ptxp` runs in moves first, new windows open in its `/work` path (R26) | run it elsewhere |
-| Terminal | shell hook installed (`ptxp hook off` undoes it) | `--no-hook` |
-| Link | ports forwarded, links open here, clipboard shared, boxes read `~` and write to `~/Desktop` and `~/Downloads`; never this computer's Platinum login, ssh keys or anything that runs on its own (shell startup, login items, `~/.local/bin`, git hooks), whatever the policy says; exec off | `ptxp link --allow-write` (all of `~`), `--allow-exec` |
+| Terminal | shell hook installed, scoped to the moved repositories' folders (`ptxp hook rm\|off` undoes it) | `--no-hook` |
+| Link | everything `ptxp local` offers (2026-11-04): ports forwarded, links open here, clipboard both ways (text and images), boxes read and write `~`, read `$TMPDIR`, and run commands here (`exec`); never this computer's Platinum login, ssh keys, other logins and keys, held-back secrets, and never a write to anything that runs on its own (shell startup, login items, `~/.local/bin`, git hooks), whatever the policy says | `ptxp link --deny-exec`, `--deny-paste`, `--deny-write`, `--allow-files <roots>\|none` |
 | Metrics | recorded locally; shared to the org's store for the author's org | `PTXP_TELEMETRY=0` |
 | Agent-guided | on when an agent is installed (the migration prompt); off otherwise | `--no-agent`, `--agent claude\|codex\|opencode\|pi` |
 
@@ -1053,6 +1053,7 @@ moved but verify left items (`user_actions` in its JSON).
 | A running link daemon kept the build it started with (the author's predated the path denylist); the hook block and local skill copies of an older build were never updated | fixed: see "The link", Upgrades |
 | `~/.local/bin/ptxp` on the author's computer was a symlink into this worktree's `target/release` | fixed 2026-10-25: a real 0.1.0 binary (Mach-O, identical to `ptxp/dist/ptxp-aarch64-apple-darwin`) installed by `install.sh --force` from a local release (`PTXP_DOWNLOAD_BASE=file://…`, archive + `SHA256SUMS`, checksum verified); the author's running link daemon saw its build change and re-executed itself on it within 30 s; the hook block already names `~/.local/bin/ptxp` |
 | After a sleep or a network drop the windows took 12–80 s to come back, and a wall of `35;81;6M35;81;7M…` landed in a shell on main2 (2026-10-30): the link's timers do not run while a Mac sleeps, so dead sockets were kept for their heartbeat limit (15–45 s; one slow beat left it at 45 s for good) plus 10 s dial timeouts and up to 10 s of backoff; and attach held every byte typed during the outage, mouse moves included, and typed them all at once on reconnect, after the program that had asked for the mouse was gone | fixed: a sleep (either clock jumping) or a network change (this computer's IPv4 addresses) drops every link connection and terminal at once and redials with no backoff (`ptxp_api::wake`; the HTTP pool is renewed too); dials are hedged (a second try after 2.5 s), redials pause at most 2 s, the heartbeat cadence is the slowest of the last 8 gaps. A window never holds reports, holds keys only through a sub-second blip, turns its terminal's reports off while it reconnects, and is put back in the program's modes the holder names (`PTXP_HOLD_PROTO=2`: mouse, focus, paste, alternate screen, cursor, keypad, kitty keys); a replay's queries are never answered twice; a program back after a gap repaints (SIGWINCH); a shell in front never receives reports it did not ask for, and a dead program's reporting modes are turned off in the stream. Keys typed into a connection that went dead are never delivered later: abandoned sockets reset (nothing queued is retransmitted), a window's reconnect supersedes its old connection at the holder (`PTXP_HOLD_CLIENT`), dead terminals are noticed in 6 s, and what piled up while the process was stopped is dropped. A dial with no answer keeps the transport (no re-prepare whose backoff outlived the outage). Live e2e: `verify/experience/wake/run.py` |
+| After every long reconnect on a busy box, our bootstrap line (`export TERM=…; stty …; exec su - dev -c "… ptxp hold tab-…"`) was drawn into Claude Code's input box, and a color sequence's tail (`53;153;153m`) printed as text (main2, 2026-11-01): a reconnect whose login shell or holder took over 2 s hit attach's reveal timeout, which then showed that raw shell (the echo of the bootstrap typed before its `stty -echo`), sent keys to it, and lost the stream offset, so the next reconnect asked for no `--from` and replayed the whole ring from where it had been trimmed, inside a sequence | fixed: nothing before the holder's marker is ever shown; a connection without it waits (the title says reconnecting) and is dialled again after 20 s; keys wait for the holder; the holder's ring is trimmed only at a sequence and character boundary. Live e2e: `verify/experience/wake/run.py --slow-shell 5`, both paths, several long outages in a row |
 | tmux redrew its grid and dropped frames when output outran the client: a burst never reached the local scrollback (`seq 1 3000` left ~300 lines) | fixed: a window is a held shell (`ptxp hold`), every byte passed through, a reconnect resumes at the byte it lost |
 | A box could write `~/.config/platinum/link.json`, `~/.local/bin/ptxp` or `~/.zshrc` on the computer under the default policy (code execution with exec off), and read the computer's operator key | fixed: a hard denylist in `allowed_path`; the default writes only to Desktop and Downloads; preview hosts are never pinnable API origins |
 | `platinum.dev/ptxp/releases` needs `PTXP_RELEASES_GITHUB_TOKEN` (read-only contents of the private repository) on the web deployment | needs the author's go-ahead (production config); until then `PTXP_DOWNLOAD_BASE` points elsewhere |
@@ -1202,7 +1203,8 @@ are copied too: agent memory is part of the experience.
 | `ptxp work [status]` | the org's node share, the workspace volume, each box's `/work`, worktree leases |
 | `ptxp work share [--box b] [--dry-run]` | move a box's `/work` into the shared workspace once (needs node share) |
 | `ptxp work leases` / `release [path]` / `localize [path]` | who holds which worktree; free one (on a box); a repo's build output on each box's disk |
-| `ptxp hook install\|uninstall` | the shell hook: new terminal windows open on the box |
+| `ptxp hook install\|uninstall\|on\|off\|status` | the shell hook: new terminal windows in its folders open on the box |
+| `ptxp hook add\|rm [path\|glob…]` / `list` | the hook's folders (`[hook] paths` in ptxp.toml; none = this folder) |
 | `ptxp open` | the web surface |
 
 ## The shell hook
@@ -1220,7 +1222,22 @@ under any marker a build used; with `ZDOTDIR` set it goes to
 `$ZDOTDIR/.zshrc` and a stale one in `~/.zshrc` is removed; for bash, an
 existing `~/.bash_profile` / `~/.bash_login` gets it too (never created). It skips: non-interactive shells, `PT_LOCAL=1`, SSH
 sessions, VS Code / Cursor / JetBrains terminals, tmux already inside, and
-Claude Code / Codex subshells. A new window on a busy box asks first whether
+Claude Code / Codex subshells.
+
+**Folders, not every window** (2026-11-04). It fires only when the new
+shell's `$PWD` (zsh: also `${PWD:A}`) is under one of its folders, `[hook]
+paths` in `~/.config/platinum/ptxp.toml`. Every ptxp change to it also
+writes `~/.config/platinum/hook-paths` (`p <abs folder>` / `g <abs glob>`
+per line, each also under its real path when a symlink is in it), which the
+block reads with a `while read` loop: no fork, no process, no output for a
+shell outside every folder. A folder matches itself and everything under
+it; an entry with `*`, `?` or `[` is a shell `[[ == ]]` glob (`*` crosses
+`/`) and also matches everything under what it matches. No folders (a fresh
+install, which `install.sh` now runs `ptxp hook install` for): every shell
+stays local. Onboarding and `ptxp move` add each moved repository's local
+folder. `ptxp hook on|off` is the switch (`hook-off`); `install` keeps it.
+An install from before (a block, no `[hook]`) gets `paths = []` at its first
+ptxp command, with one line: never silently global. A new window on a busy box asks first whether
 to open on another box or a new one (`new-window` policy, see Autopilot);
 on a calm box it opens exactly as fast as without the question.
 
@@ -1361,15 +1378,53 @@ Mac: ptxp link (daemon) ══ wss://47000-<sbx>.sbx.platinum.dev/… (private p
 - **The box reaches this computer** through `ptxp local`: `ls`, `cat`, `cp`
   (`mac:` paths both ways; over 4 MiB in chunks, so `/link` keeps answering
   during a copy), `open <url>`, `copy` / `paste` (clipboard; `pbcopy` /
-  `pbpaste` on the box), `notify`, and `exec` only when allowed. What is
-  allowed is `~/.config/platinum/link.json`, by default:
-  `{ "files": ["~"], "write": true, "write_files": ["~/Desktop", "~/Downloads"], "read_only": ["$TMPDIR"], "open": true, "clipboard": true, "paste": false, "paste_images": true, "exec": false }`.
+  `pbpaste` on the box), `notify`, and `exec`, all on by default (founder,
+  2026-11-04: "make sure all of this is allowed by default … for whatever
+  computer is running the ptxp … out of box"). What is allowed is
+  `~/.config/platinum/link.json`; absent, it is the default:
+  `{ "files": ["~"], "write": true, "read_only": ["$TMPDIR"], "open": true, "clipboard": true, "paste": true, "paste_images": true, "exec": true, "localhost": true, "rev": 2 }` (a file without `localhost` has it on).
   `clipboard` is box → this computer (`copy`); `paste` (this computer's
-  clipboard text read by a box) is off by default, since people copy
-  passwords and one-time codes, and when on (`ptxp link --allow-paste`) every
-  read shows a notification here. `paste_images` (an image on this computer's
-  clipboard, as PNG) is on by default (`--deny-paste-images`), each read
-  announced. `read_only` roots are readable and never writable, whatever
+  clipboard text read by a box) and `paste_images` (an image, as PNG) show a
+  notification here on every read. `exec` runs `<login shell> -l -c <cmd>` (the
+  account's shell, so Homebrew's and mise's PATH from its profile apply;
+  `PT_LOCAL=1` keeps the window hook out) with the PATH of the user's
+  interactive shell restored after the profile (asked once with `-i -l -c`,
+  between markers so rc noise is ignored, cached and asked again when an rc
+  file changes or after 10 min: tools set up in `.zshrc`, like bun, are
+  found; `ptxp-link/src/shell.rs`) in the home (or `--cwd` under
+  `files`). A current box streams it (`exec.stream`, `ptxp-link/src/stream.rs`):
+  stdin in, stdout and stderr out as they come and apart, the exit code (128+n
+  for a signal), Ctrl-C/SIGTERM/SIGHUP forwarded to its process group, `-t` a
+  PTY here (raw keys, resizes), no time limit; at most 1 MiB unacknowledged
+  per direction (a slow reader slows the command, memory stays flat). A
+  `/link` that drops resumes every stream within 60 s (both sides resend what
+  the other did not acknowledge); past that the box's caller fails in one line
+  and this computer stops the command (2 min without its link, or 20 s after a
+  new link that did not resume it). Closing the box's caller hangs up the
+  command (SIGHUP, SIGKILL after 3 s); three Ctrl-C stop waiting at once. An
+  older computer answers "does not know that request" and the box falls back
+  to the buffered `exec` (14 min cap, no stdin). `ptxp local port <port>` puts
+  this computer's `localhost:<port>` on the box's loopback (the same number
+  when free, else another; kept in the agent until the box restarts): each
+  connection is a `tcp.open` stream, refused while `localhost` is off
+  (`ptxp link --deny-localhost`) or when the port is the box's own forwarded
+  one; the first connection to each port is a log line (once per 10 min) and
+  the first ever a notification. Each word of `ptxp local exec -- a 'b c'` is quoted as given; every command is one line in
+  `link-<box>.log` (`NAME=value` words and secret-named flags elided; a box
+  sends no environment), and the first one on a computer shows a
+  notification saying so. The user's opt-outs are `--deny-exec`,
+  `--deny-paste`, `--deny-paste-images`, `--deny-write`, `--deny-temp` and
+  `--allow-files`; each flag is recorded in `chosen`. **Migration:** a file
+  with `rev` below 2 (every file before 2026-11-04) is brought to the new
+  defaults on read, in memory, for each setting not in `chosen`: `exec` and
+  `paste` turn on (their `false` was the old default; a `--deny-exec` then
+  wrote the same bytes, so the two cannot be told apart, and the founder's
+  rule is new defaults for every computer), and a write list of exactly
+  `~/Desktop`, `~/Downloads` (the old default) widens to all of `files`.
+  What only a user could have written stays: fewer `files`, `write: false`,
+  no `$TMPDIR`, `paste_images: false`, a narrower write list, every held-back
+  file. The file is rewritten (at `rev` 2) only when the user next changes a
+  setting, and a later default change never overrides a `chosen` setting. `read_only` roots are readable and never writable, whatever
   `write` says: `$TMPDIR` is this user's temp folder (`$TMPDIR`, else macOS's
   per-user `confstr` folder, `/var/folders/<..>/<..>/T`), where a screenshot
   dragged into a terminal lives (`…/T/TemporaryItems/NSIRD_screencaptureui_…/`);
@@ -1464,8 +1519,9 @@ Mac: ptxp link (daemon) ══ wss://47000-<sbx>.sbx.platinum.dev/… (private p
     `p99_ms`); never a path or a name.
   - **Agents know.** `/run/pt/context.md` says "paths from the user's computer
     work here as-is (/Users/…, /var/folders/… screenshots); /mac is the
-    computer's filesystem; write only where the user allowed" while `/mac` is
-    mounted and linked, and the skill says how.
+    computer's filesystem" while `/mac` is mounted and linked, and while
+    linked that every `ptxp local` command is on by default, to use without
+    asking (a refusal means the user turned it off); the skill says how.
 - **Clipboard images on a box.** Coding agents on Linux read a pasted image
   with `xclip`/`wl-paste` (Claude Code 2.1.310 runs `xclip -selection
   clipboard -t TARGETS -o | grep -E "image/(png|…)"`, then `xclip -selection
@@ -1616,7 +1672,7 @@ three parts:
 | R7 | Preinstalled | v1 | met | E2E R7 (14), `ptxp doctor` |
 | R8 | Terminals on the box, feel local | v1 | met | E2E R8 (13): scrollback, resize, reconnect, hook for zsh/bash/ZDOTDIR + uninstall; echo p50 64 ms / p90 66 ms (RTT 105 ms) |
 | R9 | Ports like VS Code Remote | v1 | met | E2E R9 6/6 in both full runs after the lost-SYN redial fix (`[::1]` 260 ms) and in 10 of 10 R9-only runs: `Host: localhost:P`, `[::1]`, WebSocket/HMR, new port, notification. Port on `localhost` in 0.26–0.39 s. Ports you can see (table, 1:1 first, stable shifts, no ephemeral noise, the mux, share links): R9-only run `e2e-2026-10-26T14-12-42.md` 31/0 |
-| R10 | The box reaches the computer | v1 | met | E2E R10 (14): `local cp` both ways, `open`, `BROWSER`, clipboard (paste off by default), symlink-escape and denylist refusals |
+| R10 | The box reaches the computer | v1 | met | E2E R10 (14): `local cp` both ways, `open`, `BROWSER`, clipboard (paste on by default since 2026-11-04), symlink-escape and denylist refusals |
 | R11 | Web (without Metrics) | v1; Metrics v1.1 | partial | `apps/web/app/ptxp/` (public page, `/ptxp/app`, `/ptxp/releases`); Metrics behind `NEXT_PUBLIC_PTXP_METRICS`; typecheck, lint (0 errors, 33 warnings) and `next build` pass on `c66e080bc`. Not deployed; signed-in app screenshots predate the review fixes |
 | R12 | One skill | v1 | met | E2E R12 (34); `cargo test` `skill::the_skill_and_prompt_name_only_commands_that_exist` |
 | R13 | Proven | v1 | partial | E2E 237/0 on `2dc101fda`, 236/1 on `7c97d00e7` (R29 Docker repair); `benchmark.md` 42/42; parity round 6 115/0 |

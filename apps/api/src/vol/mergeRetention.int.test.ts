@@ -31,6 +31,7 @@ beforeAll(async () => {
 });
 
 afterAll(async () => {
+  await (await import('./gc')).settleCommitFilesCleanup();
   if (!DB_READY) return pg.end();
   if (vols.length) {
     await pg`DELETE FROM volume_merge_jobs WHERE volume_id IN ${pg(vols)}`;

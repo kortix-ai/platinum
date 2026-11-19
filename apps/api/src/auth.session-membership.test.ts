@@ -57,6 +57,9 @@ mock.module('./db/client', () => {
       let orgParam: string | undefined;
       const chain: any = {
         from(value: any) { table = value; return this; },
+        // The session read joins bauth_user for the platform role; the row
+        // below already carries that column, as the real join returns it.
+        innerJoin() { return this; },
         where(cond: any) {
           orgParam = boundValues(cond).find((v) => v.startsWith('org_'));
           return this;
@@ -92,13 +95,23 @@ const req = () => new Request('https://api.example/v1/sandboxes', {
 });
 const ctx = () => authenticateRequest(undefined, 'pt.session_token=whatever', req());
 
+// The bauth_session row joined to bauth_user, as the resolver selects it.
+const row = (over: Record<string, unknown> = {}) => ({
+  activeOrganizationId: 'org_evicted',
+  impersonatedBy: null,
+  userId: 'usr_1',
+  token: 'tok_1',
+  platformRole: 'user',
+  ...over,
+});
+
 beforeEach(() => {
   __resetAdminOrgCacheForTests();
   sessionPayload = {
     user: { id: 'usr_1', role: 'user' },
-    session: { id: 'ses_1', activeOrganizationId: 'org_evicted' },
+    session: { id: 'ses_1', token: 'tok_1', activeOrganizationId: 'org_evicted' },
   };
-  sessionRow = { activeOrganizationId: 'org_evicted', impersonatedBy: null };
+  sessionRow = row();
   memberships = [{ organizationId: 'org_evicted', role: 'member' }];
 });
 
@@ -131,6 +144,7 @@ describe('a session with no membership left', () => {
 describe('platform admins keep the dashboard', () => {
   test('an admin with zero memberships resolves to the admin org', async () => {
     sessionPayload.user.role = 'admin';
+    sessionRow = row({ platformRole: 'admin' });
     memberships = [];
     const a = await ctx();
     expect(a).not.toBeNull();
@@ -142,6 +156,7 @@ describe('platform admins keep the dashboard', () => {
 
   test('an admin WITH a membership is unchanged — their own org, their own role', async () => {
     sessionPayload.user.role = 'admin';
+    sessionRow = row({ platformRole: 'admin' });
     memberships = [{ organizationId: 'org_evicted', role: 'owner' }];
     const a = await ctx();
     expect(a!.orgId).toBe('org_evicted');
@@ -150,7 +165,7 @@ describe('platform admins keep the dashboard', () => {
   });
 
   test('impersonation of a member still resolves, and carries impersonatedBy', async () => {
-    sessionRow = { activeOrganizationId: 'org_evicted', impersonatedBy: 'usr_operator' };
+    sessionRow = row({ impersonatedBy: 'usr_operator' });
     const a = await ctx();
     expect(a).not.toBeNull();
     expect(a!.impersonatedBy).toBe('usr_operator');
@@ -160,9 +175,79 @@ describe('platform admins keep the dashboard', () => {
   test('impersonating a NON-admin with no memberships resolves to nobody, not the admin org', async () => {
     // The impersonator's privilege must not leak into the impersonated user's
     // scope: the target has no org, so there is nothing to act in.
-    sessionRow = { activeOrganizationId: 'org_evicted', impersonatedBy: 'usr_operator' };
+    sessionRow = row({ impersonatedBy: 'usr_operator' });
     memberships = [];
     expect(await ctx()).toBeNull();
+  });
+});
+
+// Whoever holds PT_BAUTH_SECRET can make getSession() return ANY payload: the
+// cookie cache is an HMAC over JSON with that one secret, served with no
+// database read. So the payload may name the session, but identity and
+// privilege must come from the bauth_session row and bauth_user. Each case
+// below is a payload such a holder could sign; each one authenticated (as the
+// victim, or as platform admin) before the resolver bound the cookie to its row.
+describe('a forged cookie-cache payload cannot choose who it is', () => {
+  test('no session id: refused, not waved past the row check', async () => {
+    // The worst shape: with no id the row check was skipped entirely, so the
+    // payload's own user id, role and active org were believed as written.
+    sessionPayload = {
+      user: { id: 'usr_victim', role: 'admin' },
+      session: { token: 'tok_any', activeOrganizationId: 'org_victim' },
+    };
+    memberships = [{ organizationId: 'org_victim', role: 'owner' }];
+    expect(await ctx()).toBeNull();
+  });
+
+  test('no token: refused', async () => {
+    delete sessionPayload.session.token;
+    expect(await ctx()).toBeNull();
+  });
+
+  test("a real session id with a token that is not that session's: refused", async () => {
+    // Session ids are not secrets; tokens are.
+    sessionPayload.session.token = 'tok_guessed';
+    expect(await ctx()).toBeNull();
+  });
+
+  test('a real session wearing another user id: refused', async () => {
+    sessionPayload.user.id = 'usr_victim';
+    memberships = [{ organizationId: 'org_evicted', role: 'owner' }];
+    expect(await ctx()).toBeNull();
+  });
+
+  test('payload says admin, the user row does not, no org: refused', async () => {
+    sessionPayload.user.role = 'admin';
+    memberships = [];
+    expect(await ctx()).toBeNull();
+  });
+
+  test('payload says admin, the user row does not, with an org: an org member, not an admin', async () => {
+    sessionPayload.user.role = 'admin';
+    const a = await ctx();
+    expect(a).not.toBeNull();
+    expect(a!.role).toBe('org');
+    expect(a!.orgRole).toBe('member');
+  });
+
+  test('the payload cannot pick the active org either: the row does', async () => {
+    sessionPayload.session.activeOrganizationId = 'org_victim';
+    memberships = [
+      { organizationId: 'org_evicted', role: 'member' },
+      { organizationId: 'org_victim', role: 'owner' },
+    ];
+    const a = await ctx();
+    expect(a!.orgId).toBe('org_evicted');
+    expect(a!.orgRole).toBe('member');
+  });
+
+  test('the role comes from the user row even when the payload is stale the other way', async () => {
+    // A promotion made inside the 30 s cookie window is honoured at once.
+    sessionRow = row({ platformRole: 'admin' });
+    memberships = [];
+    const a = await ctx();
+    expect(a!.role).toBe('admin');
+    expect(a!.orgId).toBe('org_admin');
   });
 });
 

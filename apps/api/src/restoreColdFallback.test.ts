@@ -7,6 +7,8 @@ test('only post-launch restore failures qualify for the cold-boot fallback', () 
   expect(isRestoreColdFallbackFailure('reconfigure_net: i/o timeout')).toBe(true);
   expect(isRestoreColdFallbackFailure('restoreClone IP verify: no ARP reply')).toBe(true);
   expect(isRestoreColdFallbackFailure('attach tap to bridge: exit status 1')).toBe(true);
+  expect(isRestoreColdFallbackFailure(
+    'clone hygiene: CRNG reseed refused, not serving a clone of a shared memory image: reseed through exec: stage agent: EOF')).toBe(true);
   expect(isRestoreColdFallbackFailure('snapshot-template x missing meta: open: no such file')).toBe(false);
   expect(isRestoreColdFallbackFailure('ch restore start: fork/exec: no such file')).toBe(false);
   expect(isRestoreColdFallbackFailure(undefined)).toBe(false);

@@ -28,20 +28,57 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  # The schedule exists to (1) publish results of jobs still queued/running on
+  # the benchmark host, (2) recover label events replaced in the concurrency
+  # queue, and (3) submit a labelled PR's merge commit after it merges. All
+  # three leave a labelled PR whose current candidate lacks a settled
+  # Benchmaxxer status, so this read-only check on a GitHub-hosted runner
+  # decides from the GitHub API alone whether `feedback` needs a CI runner.
+  # It fails open: if the check errors, `feedback` runs.
+  # Not named `gate`: tests.yml's `gate` is the main ruleset's required check, and this job's
+  # skipped run lands on every PR head under the same name, where a skip reads as a pass.
+  outstanding:
+    if: github.event_name == 'schedule'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      issues: read
+      pull-requests: read
+      statuses: read
+    outputs:
+      work: ${{ steps.check.outputs.work }}
+    steps:
+      - name: Check out trusted controller only
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          persist-credentials: false
+          sparse-checkout: verify/giga
+      - id: check
+        name: Is any labelled PR's feedback outstanding?
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: python3 verify/giga/pr_benchmark_github.py pending
+
   feedback:
+    needs: outstanding
     if: >-
-      github.event_name != 'pull_request_target' ||
+      !cancelled() &&
+      (github.event_name != 'schedule' ||
+       needs.outstanding.result != 'success' || needs.outstanding.outputs.work == 'true') &&
+      (github.event_name != 'pull_request_target' ||
       (github.event.pull_request.head.repo.full_name == github.repository &&
        !github.event.pull_request.draft &&
        (contains(github.event.pull_request.labels.*.name, 'test-live') ||
         contains(github.event.pull_request.labels.*.name, 'benchmark')) &&
        (github.event.action != 'labeled' ||
-        github.event.label.name == 'test-live' || github.event.label.name == 'benchmark'))
+        github.event.label.name == 'test-live' || github.event.label.name == 'benchmark')))
     runs-on: ${{ vars.CI_RUNNER_S || 'ubuntu-latest' }}
     timeout-minutes: 12
     steps:
       - name: Check out trusted controller only
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           # A manual preview uses the exact workflow revision, never a PR head.
           # PR target and schedule always use the repository's default branch.
@@ -49,7 +86,7 @@ jobs:
           persist-credentials: false
           sparse-checkout: verify/giga
       - name: Set up Python
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
         with:
           python-version: '3.12'
       - name: Submit or publish exact-source feedback
@@ -62,7 +99,7 @@ jobs:
         run: python3 verify/giga/pr_benchmark_github.py event
       - name: Retain credential-free exact results
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: pr-benchmark-results-${{ github.run_id }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}/pr-benchmark-artifacts/results.json

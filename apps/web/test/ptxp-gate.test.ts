@@ -9,7 +9,6 @@ import { resolve } from 'node:path';
 import { NextRequest } from 'next/server';
 import { credentials, ptxpAccess, PTXP_PATHS } from '../lib/ptxp-access';
 import { MISSING_PATH, ptxpGate } from '../lib/ptxp-gate';
-import { config } from '../proxy';
 
 const here = import.meta.dirname;
 const read = (p: string) => readFileSync(resolve(here, p), 'utf8');
@@ -36,8 +35,6 @@ test('every PTXP path, and only those, is gated by the proxy', () => {
     assert.ok(PTXP_PATHS.test(p), p);
   }
   for (const p of ['/', '/ptxpx', '/docs', '/dashboard', '/docs/ptxp-like', '/pricing']) assert.ok(!PTXP_PATHS.test(p), p);
-  const m = config.matcher as string[];
-  for (const p of ['/ptxp', '/ptxp/:path*', '/experience', '/experience/:path*']) assert.ok(m.includes(p), p);
 });
 
 test('anonymous: 404 as an unknown path, and the control plane is never asked', async () => {

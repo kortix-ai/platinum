@@ -1,0 +1,7 @@
+# Hosts allowed to run without some fleet-profile keys (host-install.sh fleet_default).
+# deploy-hosts.sh's fleet profile gate refuses to roll a Production host that lacks a
+# profile key unless this file names that key for that host. One line per host:
+#   <ip>  <KEY>[,<KEY>...]  # why, who decided, when
+# Keep the reason: an exception nobody can explain is drift with a permission slip.
+45.81.254.124 PT_CH_PRIVDROP,PT_CH_UID,PT_VM_NET_MBPS,PT_VM_DISK_MBPS,PT_VM_DISK_IOPS,PT_BUILD_USERNS,PT_BUILD_ROOTLESS,PT_RESUME_SYNC_WARM_HOT,PT_RESUME_READAHEAD_AFTER_READY  # fast pool (VULCAN CI): hardening not rolled, owner accepted the risk 2026-10-18; resume flags never rolled there
+23.29.127.142 PT_RESUME_READAHEAD_AFTER_READY  # US (ESSENTIA): the resume readahead flag was never rolled to it; drift found 2026-11-04, roll it with a US resume measurement

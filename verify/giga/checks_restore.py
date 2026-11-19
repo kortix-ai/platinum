@@ -111,11 +111,9 @@ def expired_wait_is_202(ctx):
     raise Skip("every start reached running within 1 ms; the expired-wait answer was not exercised")
 
 
-def _host(ctx, cmd, timeout=60):
-    hs = ctx.t.meta.get("host_ssh")
-    if not isinstance(hs, dict) or not hs.get("host"):
-        raise Skip("no meta.host_ssh: the forced cold start needs the sandbox's host")
-    r = subprocess.run(["ssh", "-i", hs.get("key", ""), "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", hs["host"], cmd],
+def _host(ctx, sid, cmd, timeout=60):
+    host, key = g.sandbox_host(ctx, sid)  # the lane has two hosts: run where the box lives
+    r = subprocess.run(["ssh", "-i", key, "-o", "BatchMode=yes", "-o", "IdentitiesOnly=yes", "-o", "ConnectTimeout=10", host, cmd],
                        capture_output=True, text=True, timeout=timeout)
     if r.returncode != 0:
         raise Fail(f"host command failed ({r.returncode}): {r.stderr.strip()[:200]}")
@@ -133,7 +131,7 @@ def cold_start_reports_ram_lost(ctx):
     meta = f"/var/platinum/data/vms/{sid}/stop-snap/stop-meta.json"
     flip = ("import json,sys; p=sys.argv[1]; m=json.load(open(p)); m['disk_only']=True; "
             "json.dump(m, open(p+'.tmp','w')); import os; os.replace(p+'.tmp', p); print('ok')")
-    out = _host(ctx, f"sudo -n python3 -c {json.dumps(flip)} {meta}")
+    out = _host(ctx, sid, f"sudo -n python3 -c {json.dumps(flip)} {meta}")
     if "ok" not in out:
         raise Fail(f"could not mark {sid}'s stop-meta disk_only: {out[:160]!r}")
     code, body = _start_waited(ctx, sid)

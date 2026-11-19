@@ -1,0 +1,44 @@
+{
+ "schema": "platinum.feature-evidence/v1",
+ "feature": "ghost-reaper-control-pool",
+ "pr": 2779,
+ "commit": "dd0bb660c3999f342ece9b40798374b3143fea3b",
+ "claim": "The ghost host_commands pass, including the full sweep a new process runs first, waits on the control pool instead of a request-pool connection.",
+ "metrics": [
+  {
+   "name": "prod: full ghost sweep on a request connection after the a2d31916e deploy",
+   "unit": "ms",
+   "before": 6413,
+   "n": 1,
+   "where": "prod",
+   "window": "2026-11-05T02:27:40Z/2026-11-05T02:27:48Z",
+   "source": "[db.silent] backend 652573: active, IO/AioIoCompletion, 6,413 ms into the full sweep DELETE; [db.hedge] fired=2/2/3 on templates, volumes and volume_mounts reads behind it"
+  }
+ ],
+ "tests": [
+  {
+   "id": "ghostCommands.int.test.ts",
+   "kind": "integration",
+   "command": "cd apps/api && bun test src/ghostCommands.int.test.ts (Postgres 16, both migration lanes)",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "the waiting DELETE comes from the request pool's platinum-cp-PID, not platinum-cp-ctl-PID (3/4)"
+  }
+ ],
+ "eval": [
+  {
+   "kind": "ci",
+   "commit": "dd0bb660c3999f342ece9b40798374b3143fea3b",
+   "result": "pass",
+   "detail": "ghostCommands.int 4/4 (3/4 on main), tsc --noEmit clean",
+   "source": "local bun 1.4.2 against a throwaway postgres:16 with both migration lanes"
+  }
+ ],
+ "not_measured": [
+  {
+   "what": "dynamic test (giga) for the ghost pass",
+   "why": "a background pass with no API surface; the int test reads its pool from pg_stat_activity"
+  }
+ ],
+ "rollback": "Revert the PR: the ghost pass runs on the request pool again."
+}

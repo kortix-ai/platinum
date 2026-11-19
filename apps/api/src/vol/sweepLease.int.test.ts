@@ -12,6 +12,7 @@ import { afterAll, beforeAll, expect } from 'bun:test';
 import { createHash } from 'node:crypto';
 import { dbTest, intPg, DB_READY } from '../test/integration';
 import { cleanupOrg, makeOrg } from '../test/factories';
+import { Hono } from 'hono';
 
 const store = new Map<string, Uint8Array>();
 const OLD = Math.floor(Date.now() / 1000) * 1000 - 100 * 3_600_000;
@@ -22,6 +23,8 @@ const SLOW_ROOT_MS = 3_000;
 let slowRoot = false;
 let stealOnList = false;
 let slowList = false;
+/** While set, a LIST of blocks waits on it: a request that never answers. */
+let hangList: Promise<void> | null = null;
 
 const server = Bun.serve({
   port: 0,
@@ -39,6 +42,7 @@ const server = Bun.serve({
       }
       if (slowList) await Bun.sleep(300);
       const prefix = u.searchParams.get('prefix') ?? '';
+      if (hangList && prefix.includes('/blocks/')) await hangList;
       const keys = [...store.keys()].filter((k) => k.startsWith(prefix)).sort();
       const items = keys.map((k) => `<Contents><Key>${k}</Key><LastModified>${new Date(OLD).toISOString()}</LastModified><ETag>"e"</ETag><Size>${store.get(k)!.length}</Size><StorageClass>STANDARD</StorageClass></Contents>`).join('');
       return new Response(`<?xml version="1.0" encoding="UTF-8"?><ListBucketResult><Name>b</Name><Prefix>${prefix}</Prefix><KeyCount>${keys.length}</KeyCount><MaxKeys>1000</MaxKeys><IsTruncated>false</IsTruncated>${items}</ListBucketResult>`);
@@ -149,6 +153,48 @@ dbTest('a run whose lease another control plane takes stops before deleting, and
   expect(errors.some((l) => /\[vol-gc\] ALERT sweep/.test(l) && /lease/.test(l))).toBe(true);
 }, 60_000);
 
+// A run hung in one await (an S3 request that never answers) reports no
+// progress. In process its lease lapsed; in the out-of-process unit nothing
+// ended the run, which held the unit for its whole TimeoutStartSec. Past
+// SWEEP_STALL_MS the run lets its lease go, is recorded interrupted, and the
+// unit's onStall exits so the next tick resumes it at once.
+dbTest('a run with no progress past the stall bound releases its lease, is recorded interrupted, and hands over to onStall', async () => {
+  const { runBlockSweep, readLoop, SWEEP_STATE, setSweepLeaseForTests, sweepRetryMs, resetBlockSweepStopForTests } = await import('./gc');
+  resetBlockSweepStopForTests();
+  setSweepLeaseForTests({ leaseS: 60, tickMs: 100, stallMs: 1_500 });
+  await pg`DELETE FROM leader_lease WHERE scope = 'vol-block-sweep'`;
+  let unhang: () => void = () => {};
+  hangList = new Promise<void>((r) => { unhang = r; });
+  let stalls = 0;
+  let stalled: () => void = () => {};
+  const stalledP = new Promise<void>((r) => { stalled = r; });
+  const errors: string[] = [];
+  const orig = console.error;
+  console.error = (...a: unknown[]) => { errors.push(a.map(String).join(' ')); };
+  store.set(ok('blocks', sha('garbage')), new Uint8Array(100));
+  const run = runBlockSweep({ onStall: () => { stalls++; stalled(); } });
+  try {
+    await Promise.race([stalledP, Bun.sleep(20_000).then(() => { throw new Error('onStall never fired'); })]);
+    expect(stalls).toBe(1);
+    expect((await pg`SELECT holder FROM leader_lease WHERE scope = 'vol-block-sweep'`).length).toBe(0);
+    const st = await readLoop(SWEEP_STATE);
+    expect(st.interruptedAt).toBeGreaterThanOrEqual(st.lastRunAt!);
+    expect(sweepRetryMs(st)).toBe(0);
+    expect(errors.some((l) => l.includes('ALERT sweep: no progress') && l.includes('releasing its lease'))).toBe(true);
+  } finally {
+    hangList = null;
+    unhang();
+    await run.catch(() => {});
+    console.error = orig;
+    setSweepLeaseForTests({ leaseS: LEASE_S, tickMs: 100, stallMs: 60 * 60_000 });
+    await pg`DELETE FROM leader_lease WHERE scope = 'vol-block-sweep'`;
+  }
+  // The hung run deleted nothing once it let go, not even garbage.
+  expect(store.has(ok('blocks', sha('garbage')))).toBe(true);
+  expect(store.has(ok('blocks', sha('b0')))).toBe(true);
+  expect(stalls).toBe(1);
+}, 60_000);
+
 // The renewal in flight when a run ends lands after the run's own DELETE. As
 // an upsert it re-created the lease for the finished run, so the next run found
 // it held and returned at once, doing nothing (CI 2026-10-31: the steal test
@@ -174,3 +220,110 @@ dbTest('a renewal that lands after its run released the lease cannot bring it ba
     await pg`DELETE FROM leader_lease WHERE scope = 'vol-block-sweep'`;
   }
 });
+
+// An operator's one-org run (POST /internal/admin/vol/gc/run with org_id)
+// ran beside the real run without its lease, and at a future clock (now_ms)
+// it saved a progress row over the real run's finished shards (prod: 96 of
+// 256) that every later real run refused to resume, and recorded swept_at in
+// the future. It now takes the lease, and a run at any clock of its own is detached.
+dbTest('an admin one-org run waits for the sweep lease, and one at its own clock leaves the real run\'s progress and bill alone', async () => {
+  const { adminRoute } = await import('../api/admin');
+  const { resetBlockSweepStopForTests, setSweepLeaseForTests } = await import('./gc');
+  resetBlockSweepStopForTests();
+  setSweepLeaseForTests({ leaseS: 900, tickMs: 60_000 });
+  const app = new Hono<{ Variables: { auth: any } }>();
+  app.use('*', async (c, next) => { c.set('auth', { role: 'admin', orgId: org, userId: 'usr_sweeplease', apiKeyId: 'key_sweeplease' }); await next(); });
+  app.route('/a', adminRoute);
+  const gcRun = (body: object) => app.request('/a/vol/gc/run', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) });
+  const key = `vol.gc.block_sweep.org.${org}`;
+  const row = async () => (await pg`SELECT value::text AS v, updated_at::text AS at FROM region_state WHERE key = ${key}`)[0] ?? null;
+  const swept = async () => (await pg`SELECT swept_at::text AS s, unique_bytes::text AS b FROM volumes WHERE id = ${vol}`)[0];
+
+  // The real run's progress for this org: 96 of 256 shards at its own clock.
+  const real = { now: Date.now() - 3_600_000, savedAt: Date.now() - 60_000, shards: 256, done: Array.from({ length: 96 }, (_, i) => i), bill: {}, counters: { live: 0, listed: 0, quarantined: 0, skippedRelive: 0, trashDeleted: 0, trashRestored: 0, deletedMissing: 0 } };
+  await pg`INSERT INTO region_state (key, value, updated_by) VALUES (${key}, ${pg.json(real)}, 'test')
+           ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value`;
+  try {
+    // While a run holds the lease: refused.
+    await pg`DELETE FROM leader_lease WHERE scope = 'vol-block-sweep'`;
+    await pg`INSERT INTO leader_lease (scope, holder, acquired_at, renewed_at, expires_at) VALUES ('vol-block-sweep', 'the-real-run', now(), now(), now() + interval '1 hour')`;
+    const busy = await gcRun({ org_id: org, retention: false, wait: true });
+    expect(busy.status).toBe(409);
+    expect((await pg`SELECT holder FROM leader_lease WHERE scope = 'vol-block-sweep'`)[0]?.holder).toBe('the-real-run');
+    await pg`DELETE FROM leader_lease WHERE scope = 'vol-block-sweep'`;
+
+    // Free, five days ahead: it sweeps, but the real run's row and the bill are untouched.
+    const before = await row();
+    const bill = await swept();
+    store.set(ok('blocks', sha('garbage')), new Uint8Array(100));
+    const res = await gcRun({ org_id: org, retention: false, wait: true, now_ms: Date.now() + 5 * 86_400_000 });
+    expect(res.status).toBe(200);
+    const out = await res.json() as { sweeps: Array<{ ran: boolean; reason?: string }> };
+    expect(out.sweeps[0]!.reason).toBeUndefined();
+    expect(out.sweeps[0]!.ran).toBe(true);
+    expect(await row()).toEqual(before);
+    expect(await swept()).toEqual(bill);
+    // A real sweep for all that (the rig's trash cycle still works).
+    expect(store.has(ok('blocks', sha('garbage')))).toBe(false);
+    expect(store.has(ok('blocks', sha('b0')))).toBe(true);
+    expect(await pg`SELECT holder FROM leader_lease WHERE scope = 'vol-block-sweep'`).toHaveLength(0);
+
+    // Before the real run's clock: the row would read as ahead of it and be
+    // discarded. Detached too, so the row and the bill stay.
+    const past = await gcRun({ org_id: org, retention: false, wait: true, now_ms: real.now - 86_400_000 });
+    expect(past.status).toBe(200);
+    expect(((await past.json()) as { sweeps: Array<{ reason?: string }> }).sweeps[0]!.reason).toBeUndefined();
+    expect(await row()).toEqual(before);
+    expect(await swept()).toEqual(bill);
+  } finally {
+    await pg`DELETE FROM region_state WHERE key = ${key}`;
+    await pg`DELETE FROM leader_lease WHERE scope = 'vol-block-sweep'`;
+  }
+}, 60_000);
+
+// The sweep takes minutes on a big org: the endpoint answers 202 with a run
+// id at once and the run is polled. It holds the same lease as the daily run
+// and the platinum-vol-sweep unit, so none of them runs beside it.
+dbTest('an admin gc run answers 202 with an id, is polled to done, and never runs beside another sweep', async () => {
+  const { adminRoute } = await import('../api/admin');
+  const { resetBlockSweepStopForTests, setSweepLeaseForTests } = await import('./gc');
+  resetBlockSweepStopForTests();
+  setSweepLeaseForTests({ leaseS: 900, tickMs: 60_000 });
+  const app = new Hono<{ Variables: { auth: any } }>();
+  app.use('*', async (c, next) => { c.set('auth', { role: 'admin', orgId: org, userId: 'usr_sweeplease', apiKeyId: 'key_sweeplease' }); await next(); });
+  app.route('/a', adminRoute);
+  const post = (body: object) => app.request('/a/vol/gc/run', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) });
+  try {
+    await pg`DELETE FROM leader_lease WHERE scope = 'vol-block-sweep'`;
+    let release!: () => void;
+    hangList = new Promise<void>((r) => { release = r; });
+    const res = await post({ org_id: org, retention: false });
+    expect(res.status).toBe(202);
+    const { run_id } = await res.json() as { run_id: string };
+    expect(run_id).toMatch(/^gcr_/);
+    // Running: the lease is held, so a second run and the daily run are refused.
+    expect((await post({ org_id: org, retention: false })).status).toBe(409);
+    expect((await post({ retention: false })).status).toBe(409);
+    const mid = await app.request(`/a/vol/gc/run/${run_id}`);
+    expect(mid.status).toBe(202);
+    expect(((await mid.json()) as { state: string }).state).toBe('running');
+    release();
+    hangList = null;
+    let st: any;
+    for (let i = 0; i < 400; i++) {
+      const r = await app.request(`/a/vol/gc/run/${run_id}`);
+      st = await r.json();
+      if (st.state !== 'running') break;
+      await Bun.sleep(100);
+    }
+    expect(st.state).toBe('done');
+    expect(st.sweeps[0].ran).toBe(true);
+    expect(await pg`SELECT holder FROM leader_lease WHERE scope = 'vol-block-sweep'`).toHaveLength(0);
+    expect((await app.request('/a/vol/gc/run/gcr_nope')).status).toBe(404);
+  } finally {
+    hangList = null;
+    await pg`DELETE FROM region_state WHERE key LIKE 'vol.gc.admin_run.%'`;
+    await pg`DELETE FROM region_state WHERE key = ${`vol.gc.block_sweep.org.${org}`}`;
+    await pg`DELETE FROM leader_lease WHERE scope = 'vol-block-sweep'`;
+  }
+}, 60_000);

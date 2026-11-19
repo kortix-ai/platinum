@@ -8,9 +8,11 @@
 // that ended ready, or failed on the tenant's own input (their RUN step, an
 // unusable image reference); from the cancel handler (api/templates.ts) when a
 // user SIGKILLs a build they started; and from the stall reaper (reconciler.ts)
-// when an in-flight build is terminalized past its visibility timeout. CPU the
-// build burned on the shared fleet is charged however it ended — otherwise a
-// start→cancel loop (or a hang-until-stall one) is unbounded free compute. Still
+// when an in-flight build is terminalized past its visibility timeout AND the
+// log its host streamed shows the tenant's own step failed (see
+// meterStalledBuildCommands). A start→cancel loop is billed; a hang is not free
+// either: the host kills it at its own deadline and reports that through
+// /commands/complete. Still
 // forgiven: platform faults, retried attempts (a retry reuses the command, and
 // only the last attempt's picked_at..finished window is billed), a build whose
 // command was never claimed (picked_at NULL → nothing ran → nothing to bill),
@@ -35,6 +37,7 @@ import { billingSinks, configLoaded, K } from './config';
 import { shipKeys } from './billingSettlementShip';
 import { debitScope, meterPrice, recordCharge } from './meterCharge';
 import { isBuildProducingOp } from './buildOps';
+import { isTenantBuildFault } from './buildRetry';
 
 const METER_ATTEMPTS = 4;
 const METER_BACKOFF_MS = [250, 1_000, 4_000];
@@ -89,13 +92,25 @@ export async function meterTemplateBuild(b: {
   if (keys.length) await shipKeys(keys);
 }
 
-// Bill every terminally-stalled template build among the commands the §3.1
-// reaper (hostCommandReaper.ts) just terminalized. A build that hangs until its
-// visibility timeout never reaches the /commands/complete ratify path (the
-// reaper set finished_at, so a late completion is a no-op there), so without
-// this a hang-until-stall loop is free compute on the shared build fleet — the
-// same hole the cancel path had. Each command must carry {id, op, picked_at,
-// payload.templateId}; a non-build command, or one never picked up, is skipped.
+// Bill the terminally-stalled template builds among the commands the §3.1
+// reaper (hostCommandReaper.ts) just terminalized — ONLY those whose failure is
+// the tenant's own.
+//
+// The host enforces the build deadlines itself (buildActiveCeiling 45 min,
+// buildWallCeiling 90 min, buildio.go) and reports every outcome, a timeout
+// included, through /commands/complete; the visibility timeout (6000 s,
+// hostCommandPolicy.ts) sits above them on purpose. So a build reaches the
+// reaper only when its host never reported: the agent crashed, the host died,
+// or the completion was lost. That is a platform fault, and platform faults do
+// not bill (docs/billing.md, "Template builds"). Before 2026-11-01 every such
+// build was billed. The one stall that is the tenant's is a build whose own
+// step had already failed when the result was lost: the log the host streamed
+// (templates.build_logs, POST /:id/build-logs) shows it, judged by the same
+// isTenantBuildFault the ratify path uses. Everything else is skipped, and the
+// host_commands rollup still counts it as absorbed work (internalCosts.ts).
+//
+// Each command must carry {id, op, picked_at, payload.templateId}; a non-build
+// command, or one never picked up, is skipped.
 // Wall-clock picked_at→now (no host-reported active window survives the stall).
 // `templates` is global (db/ownership.ts); its org/creator come from dbGlobal.
 // Idempotent on the command id (meterTemplateBuild), so a build the cancel path
@@ -111,9 +126,13 @@ export async function meterStalledBuildCommands(
     if (!templateId) continue;
     try {
       const rows = await dbGlobal.execute(sql`
-        SELECT org_id, created_by FROM templates WHERE id = ${templateId} LIMIT 1`) as any[];
+        SELECT org_id, created_by, build_logs FROM templates WHERE id = ${templateId} LIMIT 1`) as any[];
       const t = rows[0];
       if (!t?.org_id) continue;
+      if (!isTenantBuildFault(null, t.build_logs ?? null)) {
+        console.log(`[build-billing] stalled build ${cmd.id} not billed: its host never reported and its log shows no failure of the tenant's own step (platform fault)`);
+        continue;
+      }
       await meterTemplateBuild({
         commandId: cmd.id, op: cmd.op, templateId,
         orgId: t.org_id, userId: t.created_by ?? null,

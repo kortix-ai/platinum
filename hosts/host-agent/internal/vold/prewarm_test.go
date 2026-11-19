@@ -233,3 +233,8 @@ func TestPrewarmPinnedBlockSurvivesDrop(t *testing.T) {
 		t.Fatalf("drop %+v, %v: a pinned block must stay", r, err)
 	}
 }
+
+// A boot trace's blocks past its boot set are skipped, at once and all of
+// them, when a read on the host waits on a fetch: the prewarm returns as
+// soon as the boot set is in, and gives back its slot. With no read
+// waiting they are fetched.

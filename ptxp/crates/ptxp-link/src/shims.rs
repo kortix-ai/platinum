@@ -270,9 +270,56 @@ pub async fn wl_copy(args: &[String]) -> Out {
     }
 }
 
+/// `notify-send [options] SUMMARY [BODY]` (libnotify's): a notification on
+/// the computer this box is linked to, so a tool or agent that announces a
+/// finished job reaches the user. Options are accepted and ignored.
+pub fn parse_notify_send(args: &[String]) -> Result<(String, String), Out> {
+    const VALUED: &[&str] = &["-u", "--urgency", "-t", "--expire-time", "-a", "--app-name", "-i", "--icon", "-c", "--category", "-h", "--hint", "-r", "--replace-id", "-A", "--action"];
+    let mut words = Vec::new();
+    let mut it = args.iter();
+    while let Some(a) = it.next() {
+        match a.as_str() {
+            "-?" | "--help" | "-v" | "--version" => return Err(Out::ok(b"notify-send (ptxp): a notification on the computer this box is linked to\n".to_vec())),
+            s if VALUED.contains(&s) => {
+                it.next();
+            }
+            "--" => words.extend(it.by_ref().cloned()),
+            s if s.starts_with('-') && s.len() > 1 => {}
+            s => words.push(s.to_string()),
+        }
+    }
+    let mut w = words.into_iter();
+    match w.next() {
+        Some(summary) => Ok((summary, w.collect::<Vec<_>>().join(" "))),
+        None => Err(Out::fail("notify-send: no summary\n")),
+    }
+}
+
+pub async fn notify_send(args: &[String]) -> Out {
+    let (summary, body) = match parse_notify_send(args) {
+        Ok(x) => x,
+        Err(o) => return o,
+    };
+    let (title, msg) = if body.is_empty() { (None, summary) } else { (Some(summary), body) };
+    match super::local::notify(&msg, title.as_deref()).await {
+        Ok(()) => Out::default(),
+        Err(e) => Out::fail(format!("{e}\n")),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn notify_send_takes_the_summary_and_body_and_skips_options() {
+        let a = |s: &[&str]| s.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+        assert_eq!(parse_notify_send(&a(&["-u", "critical", "-t", "5000", "Build done", "all green"])).unwrap(), ("Build done".into(), "all green".into()));
+        assert_eq!(parse_notify_send(&a(&["--app-name=claude", "-e", "Done"])).unwrap(), ("Done".into(), String::new()));
+        assert_eq!(parse_notify_send(&a(&["--", "-x", "y"])).unwrap(), ("-x".into(), "y".into()));
+        assert_eq!(parse_notify_send(&a(&["-i", "dialog-information"])).unwrap_err().code, 1);
+        assert_eq!(parse_notify_send(&a(&["--help"])).unwrap_err().code, 0);
+    }
 
     fn v(s: &str) -> Vec<String> {
         s.split_whitespace().map(String::from).collect()

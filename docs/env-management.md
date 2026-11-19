@@ -168,13 +168,14 @@ unaffected. Keys that belong there, and only these:
 | `DATABASE_URL` | US regional application role | hosts, sandboxes and regional state live in the US database |
 | `PT_DATABASE_URL_GLOBAL` | home database writer role | global writes use the authoritative home database |
 | `PT_EDGE_DATABASE_URL` | US regional application role | a newly installed US edge must read the same regional sandbox index |
+| `EDGE_TRUSTED_PEERS` | the US CP's public address | a newly installed US edge must trust the CP that proxies to it, not the profile's EU address |
 | `PT_DB_POOL_MIN`, `PT_DB_POOL_MAX`, `PT_DB_POOL_GLOBAL_MAX` | regional connection budget | sized for that database and CP count |
 | `PT_S3_ENDPOINT` `PT_S3_REGION` `PT_S3_BUCKET` `PT_S3_ACCESS_KEY` `PT_S3_SECRET_KEY` | the US object store | templates and snapshots must not cross the Atlantic |
 | `PT_S3_PREFIX`, `PT_S3_PEER_*` | regional namespace and home object store | regional objects and explicit template replication |
 | `PT_PUBLIC_API_URL` | `https://us-east.api.platinum.dev` | the origin hosts in this region are told to poll |
 | `PT_CP_PEER_ORIGINS` | `eu-west=https://api.platinum.dev,us-east=https://us-east.api.platinum.dev` | where a wake for a foreign host is sent |
 | `PT_VSOCK_PROXY_CA`, `PT_VSOCK_PROXY_TOKEN` | regional host trust configuration | preserve the local trust bundle and host RPC identity |
-| `EDGE_HINT_SECRET` | matching CP/host regional hint secret | authenticate regional edge route hints |
+| `EDGE_HINT_SECRET` | matching CP/host regional hint secret, or unset (derived from `EDGE_HMAC_SECRET` on both ends) | authenticate regional edge route hints |
 | `PT_SIG_RETIRED_KEYS` | prior public verification keys | preserve old snapshot verification when adopting the canonical signing identity |
 
 Do not set `PT_SENTRY_ENV` per node. It names the lane (`production` in every
@@ -286,8 +287,10 @@ genuinely exposed, rotate the **values** too.
 - **Other per-host settings.** Enrollment identity, control-plane URL, region,
   zone, and machine-specific values still come from the bootstrap-token install
   flow.
-- **The web app.** `apps/web` has no secrets. Vercel sets public API and site
-  origins per branch. Add a separate encrypted profile if the web app gains secrets.
+- **The web app.** `apps/web` has no secrets. Vercel holds its public API and
+  site origins per branch, and `deploy-web.yml` pulls them into the CI build.
+  The only credential is the `VERCEL_TOKEN` secret in each GitHub Environment.
+  Add a separate encrypted profile if the web app gains secrets.
 
 ## If a secret leaks
 
@@ -330,3 +333,10 @@ bash infra/install-git-hooks.sh
 
 `infra/env.sh check` also refuses any tracked `.env*` outside the allow-list,
 and it needs no key, so CI enforces it on every PR.
+
+`infra/env.sh check` also fails when the Staging profile has a key the Production
+profile lacks, unless `infra/env-profile-exceptions` names the key with the reason
+Production is right without it. A listed key that Production now has, or Staging
+dropped, fails as stale. Why: Staging got `EDGE_HINT_SECRET` in July and Production
+never did; nothing compared the two, and the drift hung two hosts' previews on
+2026-11-11 (kortix-ai/platinum#3249). The check reads key names only, so it needs no key.

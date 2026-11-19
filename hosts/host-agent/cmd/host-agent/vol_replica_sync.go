@@ -53,9 +53,24 @@ type volApplyTarget struct {
 	Epoch     int    `json:"epoch,omitempty"`
 	From      int64  `json:"from,omitempty"`
 	Cursor    int64  `json:"cursor,omitempty"`
+	// The append's rows, when the control plane sent them with the command
+	// (VolCapability 13, sent from 14): every entry after Prev up to Last, as
+	// a log read would serve them (vol_logapply.go volLogRun.keep).
+	Prev    int64         `json:"prev,omitempty"`
+	Last    int64         `json:"last,omitempty"`
+	Entries []volLogEntry `json:"entries,omitempty"`
 }
 
 func (p volApplyTarget) replica() bool { return p.ReplicaID != "" }
+
+// plain is the payload of a run the host starts itself (a follow-up): the
+// same mount, replica and epoch, without the command's rows (the log has
+// them, and the cursor has usually moved past them).
+func (p volApplyTarget) plain() json.RawMessage {
+	p.Prev, p.Last, p.Entries = 0, 0, nil
+	b, _ := json.Marshal(p)
+	return b
+}
 
 // volParseApplyTarget reads the payload. A follow-up this host sends itself
 // names a replica by its owner id as the sandbox.

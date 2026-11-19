@@ -1,6 +1,7 @@
 package main
 
 import (
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -67,23 +68,60 @@ func withDeafKill(t *testing.T) {
 	t.Cleanup(func() { killPid = old })
 }
 
-func TestKillCHForJailVerifiedReportsSurvivors(t *testing.T) {
-	root := t.TempDir()
-	jailDir := filepath.Join(root, "vms", "sbx_wedged")
-	if err := os.MkdirAll(jailDir, 0o755); err != nil {
-		t.Fatal(err)
-	}
-	pid := startJailCH(t, jailDir)
-	withDeafKill(t)
+// decoyKilledByOthers reports whether the decoy died while killPid was a no-op,
+// which can only be someone else's SIGKILL. On a developer host that runs a live
+// host-agent, its sweepOrphanCH treats every cloud-hypervisor lookalike with an
+// untracked --api-socket as an orphan and kills it, once a minute. These tests
+// hold their decoy for the whole chKillVerifyTimeout (that is the point of them),
+// so a sweep that lands in the window removes the very process whose survival is
+// being asserted. A verdict taken from a decoy somebody else killed is void.
+func decoyKilledByOthers(pid int) bool {
+	return procExiting(strconv.Itoa(pid)) || !procExists(strconv.Itoa(pid))
+}
 
-	survivors := killCHForJailVerified(jailDir)
-	if len(survivors) == 0 {
-		t.Fatal("a hypervisor that outlived SIGKILL was reported as dead — this is the " +
-			"unverified kill that frees a live VM's address into the pool")
+// onSurvivingDecoy runs scenario against a fresh decoy hypervisor with a
+// no-op killer, and retries on a fresh decoy when the decoy was killed
+// externally (see decoyKilledByOthers). scenario returns what it found wrong,
+// "" when all held. The retry is bounded: an external sweeper fires at most
+// once a minute and an attempt is ~5s, so a second attempt is clean.
+func onSurvivingDecoy(t *testing.T, sandboxID string, scenario func(root, jailDir string, pid int) string) {
+	t.Helper()
+	var problem string
+	for attempt := 0; attempt < 4; attempt++ {
+		root := t.TempDir()
+		jailDir := filepath.Join(root, "vms", sandboxID)
+		if err := os.MkdirAll(jailDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		pid := startJailCH(t, jailDir)
+		withDeafKill(t)
+		problem = scenario(root, jailDir, pid)
+		if !decoyKilledByOthers(pid) {
+			break
+		}
+		t.Logf("attempt %d: the decoy hypervisor was killed by another process (a live host-agent's orphan sweep?); retrying on a fresh one", attempt+1)
+		problem = "the decoy hypervisor was killed by another process on every attempt"
 	}
-	if survivors[0] != pid {
-		t.Fatalf("survivors = %v, want the live pid %d", survivors, pid)
+	if problem != "" {
+		t.Fatal(problem)
 	}
+}
+
+func TestKillCHForJailVerifiedReportsSurvivors(t *testing.T) {
+	onSurvivingDecoy(t, "sbx_wedged", func(_, jailDir string, pid int) string {
+		survivors := killCHForJailVerified(jailDir)
+		if decoyKilledByOthers(pid) {
+			return ""
+		}
+		if len(survivors) == 0 {
+			return "a hypervisor that outlived SIGKILL was reported as dead — this is the " +
+				"unverified kill that frees a live VM's address into the pool"
+		}
+		if survivors[0] != pid {
+			return fmt.Sprintf("survivors = %v, want the live pid %d", survivors, pid)
+		}
+		return ""
+	})
 }
 
 // The ordinary case must stay ordinary: a hypervisor that does die is reported
@@ -104,55 +142,52 @@ func TestKillCHForJailVerifiedReportsNoSurvivorsWhenItDies(t *testing.T) {
 // THE BUG, end to end: force-killing a wedged VMM must not hand its address back
 // to the pool while the VMM is still running.
 func TestForceKillHoldsTheAddressWhenTheVMMSurvives(t *testing.T) {
-	root := t.TempDir()
-	withPool(t, root)
-
 	const sandboxID = "sbx_survives"
 	const ip = "10.42.1.101" // the prod address, sbx_01KZGZQ6WD…
-	jailDir := filepath.Join(root, "vms", sandboxID)
-	if err := os.MkdirAll(jailDir, 0o755); err != nil {
-		t.Fatal(err)
-	}
-	// A stop-meta is how forceKillWedgedCHFromDisk recovers tap/ip when the argv
-	// carries neither — the restored-VM case.
-	writeStopMeta(t, root, sandboxID, ip)
-	oct, ok := recovery.IPOct(ip)
-	if !ok {
-		t.Fatal("bad test ip")
-	}
-	ipMu.Lock()
-	usedIPs[oct] = true
-	// A stopped sandbox claiming this address is an EXEMPTION from the
-	// duplicate-IP refusal. While a live VM holds the address, nobody may be
-	// exempt — least of all this sandbox.
-	stoppedIPOwner[oct] = map[string]struct{}{sandboxID: {}}
-	ipMu.Unlock()
+	onSurvivingDecoy(t, sandboxID, func(root, _ string, pid int) string {
+		withPool(t, root)
+		// A stop-meta is how forceKillWedgedCHFromDisk recovers tap/ip when the argv
+		// carries neither — the restored-VM case.
+		writeStopMeta(t, root, sandboxID, ip)
+		oct, ok := recovery.IPOct(ip)
+		if !ok {
+			return "bad test ip"
+		}
+		ipMu.Lock()
+		usedIPs[oct] = true
+		// A stopped sandbox claiming this address is an EXEMPTION from the
+		// duplicate-IP refusal. While a live VM holds the address, nobody may be
+		// exempt — least of all this sandbox.
+		stoppedIPOwner[oct] = map[string]struct{}{sandboxID: {}}
+		ipMu.Unlock()
 
-	startJailCH(t, jailDir)
-	withDeafKill(t)
-
-	err := forceKillWedgedCHFromDisk(sandboxID)
-	if err == nil {
-		t.Fatal("force-kill reported success while the hypervisor was still running; " +
-			"pauseAndSave then returns nil and the control plane converges the row to " +
-			"'stopped' for a VM that is still up")
-	}
-	if !isReserved(ip) {
-		t.Fatalf("%s was released while a live hypervisor still held it — allocIP can now "+
-			"hand it to the next create (duplicate guest IP: DNS resolves, TCP dies)", ip)
-	}
-	ipMu.Lock()
-	_, live := liveHeldIP[oct]
-	_, stillOwned := stoppedIPOwner[oct]
-	ipMu.Unlock()
-	if !live {
-		t.Error("address held but not marked live-held: reserveIPsFromStoppedSnaps could " +
-			"still record a stopped owner for an address a live VM is on")
-	}
-	if stillOwned {
-		t.Error("a stopped-owner claim survived: reclaimGuestIP's \"held FOR me\" branch " +
-			"would let this sandbox's resume take an address a live VM is running on")
-	}
+		err := forceKillWedgedCHFromDisk(sandboxID)
+		if decoyKilledByOthers(pid) {
+			return ""
+		}
+		if err == nil {
+			return "force-kill reported success while the hypervisor was still running; " +
+				"pauseAndSave then returns nil and the control plane converges the row to " +
+				"'stopped' for a VM that is still up"
+		}
+		if !isReserved(ip) {
+			return fmt.Sprintf("%s was released while a live hypervisor still held it — allocIP can now "+
+				"hand it to the next create (duplicate guest IP: DNS resolves, TCP dies)", ip)
+		}
+		ipMu.Lock()
+		_, live := liveHeldIP[oct]
+		_, stillOwned := stoppedIPOwner[oct]
+		ipMu.Unlock()
+		if !live {
+			return "address held but not marked live-held: reserveIPsFromStoppedSnaps could " +
+				"still record a stopped owner for an address a live VM is on"
+		}
+		if stillOwned {
+			return "a stopped-owner claim survived: reclaimGuestIP's \"held FOR me\" branch " +
+				"would let this sandbox's resume take an address a live VM is running on"
+		}
+		return ""
+	})
 }
 
 // And the ordinary force-kill must still reclaim, or every wedged stop would

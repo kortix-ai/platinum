@@ -73,9 +73,26 @@ func TestGrowMountedVolumeFillsABiggerDisk(t *testing.T) {
 	}
 	before := size()
 
-	growMountedVolume("pv-test", mnt) // the disk is the filesystem's size: a no-op
+	// The disk is the filesystem's size: a no-op, and one that writes
+	// nothing. A resize ioctl with nothing to add rewrote the superblock and
+	// all its backups, so every writable mount of an unchanged volume
+	// committed them.
+	writes := func() string {
+		t.Helper()
+		unix.Sync()
+		b, err := os.ReadFile("/sys/block/" + filepath.Base(dev) + "/stat")
+		if err != nil {
+			t.Skipf("no write counters for %s: %v", dev, err)
+		}
+		return strings.Fields(string(b))[6] // sectors written
+	}
+	w0 := writes()
+	growMountedVolume("pv-test", mnt)
 	if got := size(); got != before {
 		t.Fatalf("a grow with no new space changed the size: %d -> %d", before, got)
+	}
+	if w1 := writes(); w1 != w0 {
+		t.Fatalf("a grow with no new space wrote to the disk: %s -> %s sectors", w0, w1)
 	}
 
 	if err := os.Truncate(img, 100*gib); err != nil {

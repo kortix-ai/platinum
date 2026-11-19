@@ -11,6 +11,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/kortix-ai/platinum/hosts/host-agent/internal/monoclock"
 )
 
 // idxCP is the fast control plane that also takes late indexes, and can
@@ -363,8 +365,8 @@ func TestUnsavedSinceFollowsTheOldestWrite(t *testing.T) {
 			rec = r.FirstWrite
 		}
 	}
-	if rec != first.UnixNano() {
-		t.Fatalf("epoch record firstWrite %d, want %d", rec, first.UnixNano())
+	if want := monoclock.WallOf(first); time.Duration(rec-want.UnixNano()).Abs() > time.Millisecond {
+		t.Fatalf("epoch record firstWrite %d, want its wall time %d", rec, want.UnixNano())
 	}
 	if _, err := m.commitEpoch(ctx, e); err != nil {
 		t.Fatal(err)
@@ -406,21 +408,30 @@ func TestRPOBackpressureAndAlert(t *testing.T) {
 		t.Fatalf("alerts %v, want one breach and one backpressure", alerts)
 	}
 	mu.Unlock()
+	// The older policy's rate, never under the usable floor (backpressure.go).
+	if want := max(int64(bpLegacyRate), bpUsable(0)); m.bpRate.Load() != want {
+		t.Fatalf("legacy backpressure rate %d, want %d", m.bpRate.Load(), want)
+	}
+	// 16 MiB at 64 MiB/s is 250 ms of the bucket, less its 50 ms of credit:
+	// the next request waits for the rest.
+	m.throttle(ctx, 16<<20)
 	t0 := time.Now()
-	m.throttle(ctx)
-	if d := time.Since(t0); d < bpDelay {
+	m.throttle(ctx, 4<<20)
+	if d := time.Since(t0); d < 100*time.Millisecond {
 		t.Fatalf("a write under backpressure waited %v", d)
 	}
 	m.freezing.Store(true)
 	t0 = time.Now()
-	m.throttle(ctx)
-	if d := time.Since(t0); d >= bpDelay {
+	m.throttle(ctx, 4<<20)
+	if d := time.Since(t0); d >= 20*time.Millisecond {
 		t.Fatalf("the freeze's write-back waited %v", d)
 	}
 	m.freezing.Store(false)
 	if _, err := m.commitEpoch(ctx, takeEpoch(t, m)); err != nil {
 		t.Fatal(err)
 	}
+	m.rpoCheck(time.Now())
+	m.bpZeroAt.Store(monoclock.Now() - int64(bpLiftAfter)) // past the flag's grace
 	m.rpoCheck(time.Now())
 	if m.bp.Load() {
 		t.Fatal("backpressure stayed after the commit")
@@ -611,7 +622,7 @@ func TestUnsavedSinceIgnoresThawNoise(t *testing.T) {
 	if !markThawNoise(t, m) {
 		t.Skip("this test image has no journal superblock to rewrite")
 	}
-	if !onlyThawNoise(m.ls.Load().active) {
+	if !m.onlyThawNoise() {
 		t.Skip("the write did not read as thaw noise here")
 	}
 	if !m.UnsavedSince().IsZero() {

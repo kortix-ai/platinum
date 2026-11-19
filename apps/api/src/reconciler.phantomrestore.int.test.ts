@@ -52,7 +52,7 @@ async function reaped(o: {
        SET error_message = ${o.err ?? REAPED},
            backup_state  = ${bk},
            backup_s3_key = ${bk ? `prod/backups/${id}.tar.zst` : null},
-           last_backup_at = ${bk === 'completed' ? pg!`now() - make_interval(mins => ${o.backupMin ?? 20})` : null},
+           last_backup_at = ${bk ? pg!`now() - make_interval(mins => ${o.backupMin ?? 20})` : null},
            backup_interval_min = ${o.intervalMin ?? 60},
            stopped_at = now() - make_interval(mins => ${o.stoppedMin ?? 5}),
            metadata = ${o.restoredAgo == null ? null
@@ -77,8 +77,11 @@ function eligibilitySql(): string {
   // a copy here would let the shipped list grow past what this file tests.
   const marks = src.slice(src.indexOf('const RECOVERABLE_MARKS_SQL'));
   const marksSql = marks.slice(marks.indexOf('sql`') + 4, marks.indexOf('`;'));
+  const exclusive = src.slice(src.indexOf('const LIVE_EXCLUSIVE_MOUNT_SQL'));
+  const exclusiveSql = exclusive.slice(exclusive.indexOf('sql`') + 4, exclusive.indexOf('`;'));
   return q
     .replace(/\$\{RECOVERABLE_MARKS_SQL\}/g, marksSql)
+    .replace(/\$\{LIVE_EXCLUSIVE_MOUNT_SQL\}/g, exclusiveSql)
     .replace(/\$\{sandboxes\}/g, 'sandboxes')
     .replace(/AND EXISTS \(SELECT 1 FROM \$\{hosts\}[\s\S]*?\)\n/, '')
     .replace(/\$\{PHANTOM_RESTORE_WINDOW_MS \/ 1000\}/, '3600');
@@ -121,16 +124,18 @@ describe('what gets auto-restored', () => {
     const id = await reaped({ intervalMin: 0, backupMin: 5000 });
     expect(await eligible()).toContain(id);
   });
+
+  dbTest('a newer backup attempt in flight does not hide the completed one', async () => {
+    // backup_s3_key and last_backup_at are written only by a completed backup;
+    // backup_state 'pending' is the NEXT attempt, claimed before the reap.
+    const id = await reaped({ backup: 'pending' });
+    expect(await eligible()).toContain(id);
+  });
 });
 
 describe('what must never be auto-restored', () => {
   dbTest('no backup at all — nothing to restore from', async () => {
     const id = await reaped({ backup: null });
-    expect(await eligible()).not.toContain(id);
-  });
-
-  dbTest('a half-written backup is not restorable', async () => {
-    const id = await reaped({ backup: 'pending' });
     expect(await eligible()).not.toContain(id);
   });
 
@@ -163,6 +168,21 @@ describe('what must never be auto-restored', () => {
   dbTest('a running sandbox is untouched', async () => {
     const id = await reaped({ state: 'running' });
     expect(await eligible()).not.toContain(id);
+  });
+
+  dbTest('a sandbox that mounts a volume exclusively: its backup holds the volume as it was then', async () => {
+    const id = await reaped();
+    const vol = `vol_excl_${id.slice(-12)}`;
+    await pg!`INSERT INTO volumes (id, org_id, name, type, driver, kind, state, size_gb, max_bytes, vol_format, commit_seq)
+              VALUES (${vol}, ${orgId}, ${vol}, 'vol', 'vold', 'volume', 'available', 1, 1073741824, 1, 0)`;
+    await pg!`INSERT INTO volume_mounts (id, volume_id, org_id, sandbox_id, host_id, mount_path, generation, state, exclusive)
+              VALUES (${`vm_${id.slice(-20)}`}, ${vol}, ${orgId}, ${id}, ${hostId}, '/workspace', 1, 'lost', true)`;
+    try {
+      expect(await eligible()).not.toContain(id);
+    } finally {
+      await pg!`DELETE FROM volume_mounts WHERE volume_id = ${vol}`;
+      await pg!`DELETE FROM volumes WHERE id = ${vol}`;
+    }
   });
 });
 

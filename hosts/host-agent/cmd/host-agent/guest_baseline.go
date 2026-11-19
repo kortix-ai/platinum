@@ -49,12 +49,15 @@ func guestSysctlArgs() string {
 	for _, f := range guestSysctlFloors {
 		fmt.Fprintf(&b, " sysctl.%s=%d", f.key, f.min)
 	}
+	// The writeback limits (guest_writeback.go), sized to this host's disk rate.
+	b.WriteString(guestWritebackFor(vmRateLimitsFromEnv()).cmdline())
 	return b.String()
 }
 
 // guestBaselineScript prints one line per change, nothing in the steady state.
 // Paths are under $R (empty in a guest) so a test can run it on a fake root.
 func guestBaselineScript() string {
+	lim := vmRateLimitsFromEnv()
 	var kv []string
 	for _, f := range guestSysctlFloors {
 		kv = append(kv, fmt.Sprintf("%s=%d", strings.ReplaceAll(f.key, ".", "/"), f.min))
@@ -71,11 +74,11 @@ if ! grep -q pt-vm-baseline "$R/sbin/pt-init" 2>/dev/null && [ -e "$R/dev/fuse" 
    && [ "$(stat -c %a "$R/dev/fuse" 2>/dev/null)" = 600 ] && chmod 0666 "$R/dev/fuse"; then
   echo "opened /dev/fuse"
 fi
-exit 0
+` + guestWritebackFor(lim).script() + guestGuardInstall(lim) + `exit 0
 `
 }
 
-const guestBaselineTimeout = 10 * time.Second
+const guestBaselineTimeout = 20 * time.Second
 
 // applyGuestBaseline is best-effort: a failure leaves the guest as it was.
 func applyGuestBaseline(sandboxID string) {

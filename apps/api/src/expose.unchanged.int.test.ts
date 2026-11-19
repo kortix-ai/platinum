@@ -11,6 +11,11 @@
 // "Wrote nothing" is measured with the row's xmin: any UPDATE, even one writing
 // identical values, gives the tuple a new xmin.
 //
+// Nor an audit row. Prod 2026-11-02: those no-ops were 84% of all audit rows
+// (16,749 of ~20k in 20 min), and per-org retention cut the busiest org's audit
+// log to its last hour. A real grant (first expose, public flip) is still
+// recorded; the skip leaves no unaudited_mutation in its place (#1712).
+//
 // Real Postgres, real route. Run: bun test src/expose.unchanged.int.test.ts
 
 import { expect, beforeAll, afterAll } from 'bun:test';
@@ -20,6 +25,7 @@ import { dbTest, intPg, DB_READY } from './test/integration';
 import { makeOrg, makeTemplate, makeHost, makeSandbox, cleanupOrg } from './test/factories';
 
 const { sandboxesRoute } = await import('./api/sandboxes');
+const { auditSafetyNet, flushAudit } = await import('./audit');
 
 let pg: ReturnType<typeof postgres> | null = null;
 let ORG = '', HOST = '', TPL = '', SBX = '';
@@ -29,6 +35,7 @@ app.use('*', async (c, next) => {
   c.set('auth', { role: 'admin', orgId: ORG, apiKeyId: null, userId: null, scopes: null });
   await next();
 });
+app.use('*', auditSafetyNet); // as server.ts mounts it: right after auth
 app.route('/v1/sandboxes', sandboxesRoute);
 
 async function expose(port: number, body: Record<string, unknown>): Promise<any> {
@@ -57,6 +64,14 @@ async function exposure(port: number): Promise<any> {
   return (r.metadata ?? {}).exposures?.[String(port)];
 }
 
+/** Every audit row this org has, oldest first, after draining the write buffer. */
+async function auditActions(): Promise<string[]> {
+  await new Promise((r) => setTimeout(r, 20)); // the route's fire-and-forget audit() reaches the buffer
+  await flushAudit();
+  const rows = (await pg!`SELECT action FROM audit_events WHERE org_id = ${ORG} ORDER BY created_at, id`) as any[];
+  return rows.map((r) => r.action);
+}
+
 function tokenGeneration(token: string): number {
   const payload = token.split('.')[0].replace(/-/g, '+').replace(/_/g, '/');
   return JSON.parse(atob(payload)).g;
@@ -73,6 +88,8 @@ beforeAll(async () => {
 
 afterAll(async () => {
   if (!pg) return;
+  await flushAudit().catch(() => {});
+  await pg`DELETE FROM audit_events WHERE org_id = ${ORG}`.catch(() => {});
   await pg`DELETE FROM host_commands WHERE sandbox_id = ${SBX}`.catch(() => {});
   await pg`DELETE FROM sandbox_billing_watermark WHERE sandbox_id = ${SBX}`.catch(() => {});
   await pg`DELETE FROM sandboxes WHERE id = ${SBX}`.catch(() => {});
@@ -196,4 +213,29 @@ dbTest('a record with fields the locked path would drop is rewritten, not skippe
   await expose(8787, { public: false });
   expect(await xmin()).not.toBe(v0);
   expect(await exposure(8787)).toEqual({ public: false, has_token: true, generation: 0 });
+});
+
+dbTest('a no-op re-expose writes no audit row, and the safety net writes none in its place', async () => {
+  await reset();
+  const n0 = (await auditActions()).length;
+  await expose(8787, { public: false }); // the grant: recorded
+  const a1 = await auditActions();
+  expect(a1.slice(n0)).toEqual(['sandbox.expose']);
+  for (let i = 0; i < 5; i++) await expose(8787, { public: false }); // the ~5 s client loop
+  await expose(8787, { public: false, ttl_seconds: 600 }); // a fresh token, same exposure
+  const a2 = await auditActions();
+  expect(a2.slice(a1.length)).toEqual([]); // neither sandbox.expose nor unaudited_mutation
+  await expose(8787, { public: true }); // a real change: recorded
+  const a3 = await auditActions();
+  expect(a3.slice(a2.length)).toEqual(['sandbox.expose']);
+});
+
+dbTest('a re-expose after a revoke is a new grant and is recorded', async () => {
+  await reset();
+  await expose(3000, { public: false });
+  const before = (await auditActions()).length;
+  await unexpose(3000);
+  await expose(3000, { public: false });
+  const after = await auditActions();
+  expect(after.slice(before)).toEqual(['sandbox.unexpose', 'sandbox.expose']);
 });

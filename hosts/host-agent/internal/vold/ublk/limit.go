@@ -67,6 +67,26 @@ func Count() (int, error) {
 	return n, nil
 }
 
+// List returns the ids of every device on the host, whoever made them
+// (one ublkc<id> entry each), in no particular order.
+func List() ([]int, error) {
+	es, err := os.ReadDir(charDir)
+	if err != nil {
+		return nil, err
+	}
+	var ids []int
+	for _, e := range es {
+		rest, ok := strings.CutPrefix(e.Name(), "ublkc")
+		if !ok {
+			continue
+		}
+		if id, err := strconv.Atoi(rest); err == nil && id >= 0 {
+			ids = append(ids, id)
+		}
+	}
+	return ids, nil
+}
+
 // NearLimit reports the device count and cap when the host has used
 // NearLimitPct of its devices.
 func NearLimit() (count, limit int, near bool) {

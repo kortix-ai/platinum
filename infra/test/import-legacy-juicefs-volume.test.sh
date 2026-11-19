@@ -60,7 +60,7 @@ before="$(cd "$SRC" && find . -type f -exec cat {} + | cksum)"
 
 # --- dry run: hashes the source, uploads nothing ------------------------------
 out="$(bash "$SCRIPT" "${args[@]}")"
-printf '%s\n' "$out" | grep -q 'DRY RUN: would copy 4 files' || { echo "dry run did not report 4 files: $out" >&2; exit 1; }
+grep -q 'DRY RUN: would copy 4 files' <<<"$out" || { echo "dry run did not report 4 files: $out" >&2; exit 1; }
 [ -z "$(ls -A "$REMOTE")" ] || { echo 'dry run uploaded something' >&2; exit 1; }
 [ ! -e "$TMP/curl-args" ] || { echo 'dry run called the import route' >&2; exit 1; }
 grep -q -- '--read-only' "$TMP/mount-args" || { echo 'the legacy volume was not mounted read-only' >&2; exit 1; }

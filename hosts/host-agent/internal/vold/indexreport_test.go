@@ -61,9 +61,9 @@ func newShedIndexMount(t *testing.T, budget time.Duration) (*Mount, *shedIndexCP
 		tags["err"] = err.Error()
 		alerts = append(alerts, tags)
 	}
-	pf, pm, pb := cpRetryFirst, cpRetryMax, indexReportBudget
-	cpRetryFirst, cpRetryMax, indexReportBudget = time.Millisecond, 200*time.Millisecond, budget
-	t.Cleanup(func() { cpRetryFirst, cpRetryMax, indexReportBudget = pf, pm, pb })
+	pf, pm, pb := cpRetryFirst, cpRetryMax, indexCPBudget
+	cpRetryFirst, cpRetryMax, indexCPBudget = time.Millisecond, 200*time.Millisecond, budget
+	t.Cleanup(func() { cpRetryFirst, cpRetryMax, indexCPBudget = pf, pm, pb })
 	return m, scp, idx, func() []map[string]string {
 		amu.Lock()
 		defer amu.Unlock()

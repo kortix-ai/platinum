@@ -1,0 +1,78 @@
+{
+ "schema": "platinum.feature-evidence/v1",
+ "feature": "billing-read-own-connection",
+ "pr": 2639,
+ "commit": "bd5b4a3439f2433ab1a184bfe65f55febbcd83a4",
+ "claim": "The billing loops' reads (the sampler's per-minute candidate scan and the post-cutover sentinel's checks) run on a client of their own, not on the request pool.",
+ "metrics": [
+  {
+   "name": "prod: GET /v1/sandboxes/:id over 5 s in the 27 min after #2632/#2633, all within the one billing scan",
+   "unit": "count",
+   "before": 4,
+   "n": 7572,
+   "where": "prod",
+   "window": "2026-11-04T12:24:40Z/12:51Z",
+   "source": "pt-cp journal (read-only) via tick-scan.py: 4 GETs > 5 s, all 12:34:08-12:34:19, the same seconds as 10 [db.silent] reports of the sampleUptime candidate scan (5,971 ms into it, IPC/MessageQueueReceive)"
+  },
+  {
+   "name": "prod: [db.silent] reports in the window, all one billing scan",
+   "unit": "count",
+   "before": 11,
+   "n": 1,
+   "where": "prod",
+   "window": "2026-11-04T12:24:40Z/12:51Z",
+   "source": "pt-cp journal (read-only): 11 db.silent lines 12:34:08-12:34:19, every one naming the billing candidate scan"
+  },
+  {
+   "name": "prod: post-cutover sentinel checks running side by side on request connections",
+   "unit": "ms",
+   "before": 7000,
+   "n": 3,
+   "where": "prod",
+   "window": "2026-11-04T13:13:49Z/13:13:54Z",
+   "source": "read-only pg_stat_activity sampler on pt-cp (statements > 3 s, application_name platinum-cp-1170807): three segmentInvariants/verifyCutover reads 3-7 s each, IO/DataFileRead"
+  }
+ ],
+ "tests": [
+  {
+   "id": "billingReadOwnConnection.int.test.ts",
+   "kind": "integration",
+   "command": "cd apps/api && bun test src/billingReadOwnConnection.int.test.ts (Postgres 16, both migration lanes)",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "the waiting scan is platinum-cp-68427 (the request pool), not platinum-cp-billing-68427"
+  },
+  {
+   "id": "billingResumeGeneration.int.test.ts (hook moved to the read client)",
+   "kind": "integration",
+   "command": "cd apps/api && bun test src/billingResumeGeneration.int.test.ts",
+   "result": "pass",
+   "fails_without_change": false,
+   "without_change": "passes on main with its hook on db; with the read moved and the hook not moved it fails 'the test must actually transition after the candidate snapshot', so the hook moved with the read"
+  },
+  {
+   "id": "billingReadOwnConnection.int.test.ts: the post-cutover sentinel checks wait on the billing read client",
+   "kind": "integration",
+   "command": "cd apps/api && bun test src/billingReadOwnConnection.int.test.ts",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "with the sentinel on db the waiting checks belong to the request pool: the case fails"
+  }
+ ],
+ "eval": [
+  {
+   "kind": "ci",
+   "commit": "bd5b4a3439f2433ab1a184bfe65f55febbcd83a4",
+   "result": "pass",
+   "detail": "billing/db/status int 368/368, billing unit 249/249 per file (CI runs one file per process), billingReadOwnConnection 2/2 (1 fails on main per case)",
+   "source": "local run-int.sh (postgres:16) + bun test"
+  }
+ ],
+ "not_measured": [
+  {
+   "what": "prod db.silent and GET > 5 s after the deploy",
+   "why": "measured from the pt-cp journal once live"
+  }
+ ],
+ "rollback": "Revert the PR: the scan reads on the request pool again."
+}

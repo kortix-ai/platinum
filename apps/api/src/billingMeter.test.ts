@@ -15,6 +15,7 @@ import {
   MAX_SAMPLE_REQUESTS, meterRequestDelta, meterRequestMicros,
   type SamplePrices, type MeterShape,
   parkedFloorMs,
+  archivedSettleSecs, ARCHIVED_SETTLE_SECS, ARCHIVED_SETTLE_SECS_UNBOUNDED, MAX_ARREARS_SECS_DEFAULT, catchUpCapSecs,
 } from './billingMeter';
 
 // ── the ORIGINAL expressions, copied verbatim from the pre-extraction code ──
@@ -234,5 +235,36 @@ describe('parkedFloorMs', () => {
     expect(parkedFloorMs(1_000, 2_000)).toBe(2_000);
     expect(parkedFloorMs(Number.NaN, 2_000)).toBe(2_000);
     expect(parkedFloorMs(1_000, Number.NaN)).toBe(1_000);
+  });
+});
+
+describe('archivedSettleSecs: the archived cadence never reaches a line a settlement is cut at', () => {
+  test('hourly at the default arrears bound (prod: billing.max_arrears_secs unset = 24 h)', () => {
+    expect(ARCHIVED_SETTLE_SECS).toBe(3600);
+    expect(archivedSettleSecs(MAX_ARREARS_SECS_DEFAULT)).toBe(3600);
+  });
+
+  test('an hourly settlement is one complete settlement: inside the catch-up cap and far from the write-off', () => {
+    const s = archivedSettleSecs(MAX_ARREARS_SECS_DEFAULT);
+    // A cycle can run 12 minutes late (prod 2026-10-28); the interval it settles is then cadence + 720 s.
+    expect(s + 720).toBeLessThanOrEqual(catchUpCapSecs(MAX_ARREARS_SECS_DEFAULT));
+    expect(s * 2).toBeLessThanOrEqual(MAX_ARREARS_SECS_DEFAULT);
+  });
+
+  test('held to half a lowered arrears bound, so a late cycle is never written off', () => {
+    expect(archivedSettleSecs(3600)).toBe(1800);
+    expect(archivedSettleSecs(1000)).toBe(500);
+    expect(archivedSettleSecs(30)).toBe(60);
+    for (const a of [120, 900, 1800, 7200, 86_400, 604_800]) {
+      expect(archivedSettleSecs(a) * 2).toBeLessThanOrEqual(Math.max(a, 120));
+    }
+  });
+
+  test('with the arrears bound disabled catch-up is capped at MAX_SAMPLE_SECS, so the old 600 s applies', () => {
+    expect(ARCHIVED_SETTLE_SECS_UNBOUNDED).toBe(600);
+    expect(archivedSettleSecs(0)).toBe(600);
+    expect(archivedSettleSecs(-1)).toBe(600);
+    expect(archivedSettleSecs(Number.NaN)).toBe(600);
+    expect(archivedSettleSecs(0)).toBeLessThan(MAX_SAMPLE_SECS);
   });
 });

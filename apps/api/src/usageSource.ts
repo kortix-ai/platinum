@@ -64,6 +64,10 @@ export const USAGE_DIVISORS: Readonly<Record<string, number>> = {
   input_mtok: 1_000_000,
   cached_input_mtok: 1_000_000,
   output_mtok: 1_000_000,
+  // Audio inference (inferenceModels.ts AUDIO_MODELS): seconds of transcribed
+  // audio against a per-HOUR price, and spoken characters against a per-1M price.
+  audio_seconds: 3600,
+  tts_mchars: 1_000_000,
 };
 
 /**

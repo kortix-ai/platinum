@@ -76,9 +76,11 @@ async function runAsRegional(ops: Op[]): Promise<{ separate: boolean; results: O
   const authTs = new URL('./auth.ts', import.meta.url).href;
   const global = new URL('./db/global.ts', import.meta.url).href;
   const child = Bun.spawn([process.execPath, '--eval', `
-    const reservation = Bun.serve({ port: 0, fetch: () => new Response('reserved') });
-    const port = reservation.port;
-    reservation.stop(true);
+    // Listening from the start (see test/lateServer.ts): a port released and bound
+    // again after the imports can be taken by another test file meanwhile.
+    let handler = null;
+    const early = Bun.serve({ port: 0, fetch: (req) => handler ? handler(req) : new Response('starting', { status: 503 }) });
+    const port = early.port;
     const base = 'http://127.0.0.1:' + port;
     process.env.PT_AUTH_BASE_URL = base;
     process.env.PT_PUBLIC_API_URL = base;
@@ -86,7 +88,7 @@ async function runAsRegional(ops: Op[]): Promise<{ separate: boolean; results: O
     const { auth } = await import(${JSON.stringify(authIndex)});
     const { authenticateRequest } = await import(${JSON.stringify(authTs)});
     const { GLOBAL_DB_IS_SEPARATE } = await import(${JSON.stringify(global)});
-    const server = Bun.serve({ port, fetch: async (req) => {
+    handler = async (req) => {
       if (new URL(req.url).pathname === '/whoami') {
         try {
           const a = await authenticateRequest(req.headers.get('authorization') ?? undefined, req.headers.get('cookie') ?? undefined, req);
@@ -96,7 +98,8 @@ async function runAsRegional(ops: Op[]): Promise<{ separate: boolean; results: O
         }
       }
       return auth.handler(req);
-    } });
+    };
+    const server = early;
     const cookieOf = (h) => (h.getSetCookie?.() ?? []).map((v) => v.split(';', 1)[0]).join('; ');
     const results = [];
     for (const op of JSON.parse(process.env.BAUTH_OPS)) {

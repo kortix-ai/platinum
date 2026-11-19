@@ -7,6 +7,8 @@ import (
 	"errors"
 	"fmt"
 	"sort"
+
+	"github.com/klauspost/compress/zstd"
 )
 
 // Volume format 2: chunked block storage.
@@ -66,10 +68,15 @@ const (
 	FrameTarget = 256 << 10
 	// maxFrameRaw bounds a decoded frame.
 	maxFrameRaw = FrameTarget + MaxChunkRaw
-	// maxRecipeChunks bounds a decoded recipe's packs, chunks and spans: one
+	// maxRecipeChunks bounds a decoded recipe's packs and chunks: one
 	// per 256 bytes of the block, far above what FileCDC cuts (a span ends
 	// at a chunk cut or a 4 KiB unit) and still small.
 	maxRecipeChunks = BlockSize / 256
+	// maxRecipeSpans bounds a decoded recipe's spans: one per 32 bytes of
+	// the block. A git pack's ofs-delta entries each take two (packentry.go),
+	// and a block of small ones holds a few thousand; a block of pieces or
+	// file data stays under maxRecipeChunks.
+	maxRecipeSpans = BlockSize / 32
 )
 
 // ChunkRef locates one chunk: its sha, the frame that holds it (Stored
@@ -103,11 +110,16 @@ type RecipeSpan struct {
 type Recipe struct {
 	Chunks []ChunkRef
 	Spans  []RecipeSpan
+	// fromBundle: this recipe was read out of a recipe bundle, which is a
+	// hint (the block's own object is the truth). A read of its block follows
+	// it without restoring packs and drops it if it does not assemble the
+	// block (assembleBlock). Never encoded.
+	fromBundle bool
 }
 
 // Validate checks a recipe's internal consistency.
 func (r *Recipe) Validate() error {
-	if len(r.Chunks) > maxRecipeChunks || len(r.Spans) > maxRecipeChunks {
+	if len(r.Chunks) > maxRecipeChunks || len(r.Spans) > maxRecipeSpans {
 		return errors.New("volimg: recipe too large")
 	}
 	for _, c := range r.Chunks {
@@ -228,7 +240,7 @@ func DecodeRecipe(raw []byte) (*Recipe, error) {
 		rec.Chunks[i] = c
 	}
 	ns := r.u32()
-	if ns > maxRecipeChunks || uint64(ns)*recipeSpanLen > uint64(len(r.b)) {
+	if ns > maxRecipeSpans || uint64(ns)*recipeSpanLen > uint64(len(r.b)) {
 		return nil, errors.New("volimg: bad recipe span count")
 	}
 	rec.Spans = make([]RecipeSpan, ns)
@@ -355,8 +367,11 @@ func (p *PackBuilder) Count() int { return len(p.entries) }
 // Finish compresses the frames, appends the footer and returns the pack
 // body, its sha and every chunk's ref in it.
 //
-//	frames · "PTPF" · u16 version=1 · u16 0 · u32 n · n × { sha · u64 off · u32 stored · u32 frameRaw · u32 at · u32 raw } · u32 footerLen · "PTPK"
-func (p *PackBuilder) Finish() ([]byte, SHA, []ChunkRef) {
+//	frames · "PTPF" · u16 version=1 · u16 flags · u32 n · n × { sha · u64 off · u32 stored · u32 frameRaw · u32 at · u32 raw } · u32 footerLen · "PTPK"
+func (p *PackBuilder) Finish() ([]byte, SHA, []ChunkRef) { return p.FinishAt(frameLevelTail) }
+
+// FinishAt is Finish compressing the frames at a zstd level (see packLevel).
+func (p *PackBuilder) FinishAt(level zstd.EncoderLevel) ([]byte, SHA, []ChunkRef) {
 	p.seal()
 	type sealed struct {
 		off      uint64
@@ -366,7 +381,7 @@ func (p *PackBuilder) Finish() ([]byte, SHA, []ChunkRef) {
 	var body []byte
 	fr := make([]sealed, len(p.frames))
 	for i, f := range p.frames {
-		enc := Encode(f)
+		enc := EncodeFrame(f, level)
 		fr[i] = sealed{off: uint64(len(body)), stored: uint32(len(enc)), frameRaw: uint32(len(f))}
 		body = append(body, enc...)
 	}
@@ -374,7 +389,7 @@ func (p *PackBuilder) Finish() ([]byte, SHA, []ChunkRef) {
 	start := len(body)
 	b := append(body, magicPackFooter[:]...)
 	b = le.AppendUint16(b, 1)
-	b = le.AppendUint16(b, 0)
+	b = le.AppendUint16(b, 0) // flags
 	b = le.AppendUint32(b, uint32(len(p.entries)))
 	for i := range p.entries {
 		e := &p.entries[i]
@@ -415,7 +430,7 @@ func DecodePackFooter(body []byte) ([]ChunkRef, error) {
 	if !bytes.Equal(r.take(4), magicPackFooter[:]) || r.u16() != 1 {
 		return nil, errors.New("volimg: bad pack footer")
 	}
-	r.u16()
+	r.u16() // flags
 	cnt := r.u32()
 	if uint64(cnt)*packEntryLen != uint64(len(r.b)) {
 		return nil, errors.New("volimg: bad pack footer count")
@@ -469,10 +484,18 @@ type packRange struct {
 }
 
 // Coalescing bounds for chunk reads: frames of one pack closer than
-// coalesceGap are read in one request, up to coalesceMax bytes.
-const (
-	coalesceGap = 64 << 10
-	coalesceMax = 4 << 20
+// coalesceGap are read in one request, up to coalesceMax bytes. A gap is
+// worth reading through when its bytes cost less than a request's first-byte
+// wait (about 8 ms, or roughly 1 MiB at one stream's rate), so the gap is
+// well under that, and a range is large enough that the request's wait is a
+// small part of its time yet small enough that a batch still spreads over
+// many streams. They are variables only so a benchmark can sweep them.
+var (
+	coalesceGap uint64 = 512 << 10
+	coalesceMax uint64 = 12 << 20
+	// readWidth bounds the ranged GETs one ReadChunks has in flight. The
+	// store's request budget (fairSem) still bounds the host as a whole.
+	readWidth = 32
 )
 
 // planReads groups refs into ranged reads, pack by pack.

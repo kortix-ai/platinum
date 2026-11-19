@@ -1,6 +1,6 @@
 [project]
 name = "platinum-sdk"
-version = "0.6.0"
+version = "0.7.1"
 description = "Platinum Python SDK — client for hardware-isolated sandbox microVMs."
 readme = "README.md"
 license = { text = "MIT" }
@@ -25,7 +25,8 @@ classifiers = [
 test = ["pytest>=7"]
 
 [project.urls]
-Homepage = "https://github.com/kortix-ai/platinum"
+Homepage = "https://platinum.dev"
+Documentation = "https://platinum.dev/docs/sdk/python"
 Repository = "https://github.com/kortix-ai/platinum"
 
 [build-system]
@@ -51,3 +52,10 @@ platinum = ["py.typed"]
 strict = true
 files = ["platinum/__init__.py", "platinum/aio.py"]
 exclude = "platinum/_generated"
+
+[tool.uv]
+# The lockfile resolves for Python 3.10+ only. The newest anyio that installs
+# on 3.9 (4.12.x) carries GHSA-82r6-8w77-94w6 and no fixed release supports
+# 3.9, so a 3.9 fork in the lock pins the vulnerable version. The published
+# package's requires-python is unchanged.
+environments = ["python_version >= '3.10'"]

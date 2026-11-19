@@ -112,6 +112,31 @@ def test_resource_ids_preserve_valid_routes_and_low_level_escape_hatch():
     assert paths == ["/v1/sandboxes/sbx_valid-1", "/v1/templates/by-name"]
 
 
+def test_events_sends_limit_and_before_and_omits_them_when_unset():
+    seen = []
+    page = {"events": [], "next_cursor": None}
+
+    def handler(request):
+        seen.append((request.url.path, dict(request.url.params)))
+        return httpx.Response(200, json=page)
+
+    with make_client(handler) as dn:
+        sbx = Sandbox(dn, "sbx_1")
+        assert sbx.events(limit=2, before="evt_9") == page
+        sbx.events()
+
+    async def scenario():
+        async with AsyncPlatinum(token="tok", api_url="http://t", transport=httpx.MockTransport(handler)) as adn:
+            assert await AsyncSandbox(adn, "sbx_1").events(limit=3) == page
+
+    run(scenario())
+    assert seen == [
+        ("/v1/sandboxes/sbx_1/events", {"limit": "2", "before": "evt_9"}),
+        ("/v1/sandboxes/sbx_1/events", {}),
+        ("/v1/sandboxes/sbx_1/events", {"limit": "3"}),
+    ]
+
+
 def test_async_resource_id_rejects_before_http():
     calls = []
 
@@ -1974,9 +1999,10 @@ def test_async_process_stream_stops_when_the_caller_stops():
     assert len(calls) == 1
 
 
-def test_process_stream_gives_up_after_the_reconnect_budget():
-    """The control plane's `error` frame is a lost-contact report, so it is
-    retried like a dropped socket — but not forever."""
+def test_process_stream_raises_the_servers_error_frame():
+    """The control plane's `error` frame comes after it retried the guest
+    itself: raised at once (`process_stream_error`), as in the TS SDK, never
+    retried and never a quiet end."""
     calls = []
 
     def handler(req):
@@ -1984,9 +2010,24 @@ def test_process_stream_gives_up_after_the_reconnect_budget():
         return httpx.Response(200, content=sse(
             ("error", {"type": "error", "error": "lost contact with the in-VM agent"})))
 
+    with pytest.raises(PlatinumError) as ei:
+        list(Process(make_client(handler), "sbx_1", RECORD).stream(max_reconnects=5))
+    assert ei.value.code == "process_stream_error"
+    assert "lost contact" in str(ei.value)
+    assert len(calls) == 1
+
+
+def test_process_stream_gives_up_after_the_reconnect_budget():
+    """A stream that keeps dropping empty raises once the budget is spent."""
+    calls = []
+
+    def handler(req):
+        calls.append(1)
+        return httpx.Response(200, content=sse())
+
     with pytest.raises(PlatinumConnectionError) as ei:
         list(Process(make_client(handler), "sbx_1", RECORD).stream(max_reconnects=0))
-    assert "lost contact" in str(ei.value)
+    assert "kept dropping" in str(ei.value)
     assert len(calls) == 1
 
 
@@ -2357,3 +2398,50 @@ def test_serialize_network_residential_proxy():
     assert serialize_network({"residential_proxy": True}) == {"residential_proxy": True}
     assert serialize_network({"residentialProxy": {"country": "us"}}) == {"residential_proxy": {"country": "us"}}
     assert "residential_proxy" not in serialize_network({"allow_out": ["1.1.1.1"]})
+
+
+def test_browser_create_pause_resume_wait_out_the_server():
+    # The server may take ~120 s for the sandbox plus ~90 s for CDP, inside its
+    # 255 s request cap; a client deadline under that turns a slow success into an error.
+    for client_s, want in ((60.0, 260.0), (600.0, 600.0)):
+        dn = Platinum(token="tok", api_url="http://t", timeout=client_s,
+                      transport=httpx.MockTransport(lambda req: httpx.Response(200, json={})))
+        seen = []
+        real = dn.request
+
+        def spy(method, path, *a, timeout=None, **kw):
+            seen.append(timeout)
+            return {}
+
+        dn.request = spy
+        dn.browsers.create()
+        dn.browsers.pause("brw_1")
+        dn.browsers.resume("brw_1")
+        dn.request = real
+        assert seen == [want, want, want]
+
+
+def test_browsers_namespace_routes_and_idempotency_header():
+    seen = []
+
+    def handler(req):
+        seen.append((req.method, req.url.path, req.url.query.decode(), req.content, req.headers.get("idempotency-key")))
+        return httpx.Response(200, json={"id": "brw_1"})
+
+    dn = make_client(handler)
+    dn.browsers.create(name="x", idle_timeout_minutes=5, idempotency_key="key-12345")
+    dn.browsers.list(limit=2, offset=4)
+    dn.browsers.get("brw_1")
+    dn.browsers.pause("brw_1")
+    dn.browsers.resume("brw_1")
+    dn.browsers.cdp_url("brw_1", ttl_seconds=120, rotate=True)
+    dn.browsers.delete("brw_1")
+    assert [(m, p) for m, p, *_ in seen] == [
+        ("POST", "/v1/browsers"), ("GET", "/v1/browsers"), ("GET", "/v1/browsers/brw_1"),
+        ("POST", "/v1/browsers/brw_1/pause"), ("POST", "/v1/browsers/brw_1/resume"),
+        ("POST", "/v1/browsers/brw_1/cdp-url"), ("DELETE", "/v1/browsers/brw_1"),
+    ]
+    assert json.loads(seen[0][3]) == {"name": "x", "idle_timeout_minutes": 5}
+    assert seen[0][4] == "key-12345"
+    assert seen[1][2] == "limit=2&offset=4"
+    assert json.loads(seen[5][3]) == {"ttl_seconds": 120, "rotate": True}

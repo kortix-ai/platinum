@@ -76,8 +76,11 @@ async function fleet(children: string[]): Promise<{ vol: string; head: string; p
   return { vol, head, parent, kids };
 }
 
+/** A distinct file index: every real merge changes head's. */
+const anyIndex = () => [...crypto.getRandomValues(new Uint8Array(32))].map((b) => b.toString(16).padStart(2, '0')).join('');
+
 /** One running merge batch of side commits (subPath per job), handed off by the gateway onto the current head. */
-async function merge(vol: string, jobs: Array<{ subPath: string; mountId: string }>): Promise<{ head: string; sides: string[] }> {
+async function merge(vol: string, jobs: Array<{ subPath: string; mountId: string }>, indexSha = anyIndex()): Promise<{ head: string; sides: string[] }> {
   const { completeMerge } = await import('./commits');
   const [{ head }] = await pg`SELECT head_commit_id AS head FROM volumes WHERE id = ${vol}`;
   const cmd = await makeHostCommand(pg, { hostId }, { op: 'volume.gateway.merge', status: 'in_progress' });
@@ -93,7 +96,7 @@ async function merge(vol: string, jobs: Array<{ subPath: string; mountId: string
     sides.push(side);
   }
   const next = newCommitId();
-  await completeMerge(hostId, { commandId: cmd, headCommitId: head, commitId: next, imageSha: sha('c'), indexSha: sha('d'),
+  await completeMerge(hostId, { commandId: cmd, headCommitId: head, commitId: next, imageSha: sha('c'), indexSha,
     sizeBytes: 1073741824, logicalBytes: 0, fileCount: 0, jobs: ids.map((jobId) => ({ jobId })) });
   await pg`UPDATE host_commands SET status = 'done' WHERE id = ${cmd}`;
   return { head: next, sides };
@@ -208,4 +211,118 @@ dbTest('a handoff wait ends for a mount left current, and still waits for one th
   const pending = waitApplied(f.vol, written, null, 5_000);
   await runSyncs(f.vol);
   expect((await pending).applied).toBe(true);
+});
+
+/** Another whole-volume mount of `vol` at `head`, in its own running sandbox. */
+async function wholeMount(vol: string, head: string): Promise<string> {
+  const sbx = await makeSandbox(pg, { orgId, templateId: tpl, hostId });
+  sandboxesMade.push(sbx);
+  const id = newMountId();
+  await pg`INSERT INTO volume_mounts (id, volume_id, org_id, sandbox_id, host_id, mount_path, sub_path, generation, base_commit_id, mounted_commit_id, state)
+           VALUES (${id}, ${vol}, ${orgId}, ${sbx}, ${hostId}, '/data', '', 1, ${head}, ${head}, 'mounted')`;
+  return id;
+}
+
+/** Until `fn` holds (the schedulers run after the head mover returns). */
+async function until(fn: () => Promise<boolean>, ms = 3_000): Promise<void> {
+  const end = Date.now() + ms;
+  while (!(await fn())) {
+    if (Date.now() > end) throw new Error('timed out');
+    await Bun.sleep(25);
+  }
+}
+
+const currentAt = async (vol: string, ids: string[], at: string) => {
+  const rows = await pg`SELECT id FROM volume_mounts WHERE volume_id = ${vol} AND sub_current_commit_id = ${at}`;
+  const got = new Set(rows.map((r: any) => r.id as string));
+  return ids.every((id) => got.has(id));
+};
+
+dbTest('a fast commit that leaves every file as head had it marks the other mounts current and syncs none', async () => {
+  const { submitCommit } = await import('./commits');
+  const f = await fleet(['children/a']);
+  const others = [await wholeMount(f.vol, f.head), await wholeMount(f.vol, f.head), f.kids['children/a']!];
+  // The parent at head commits an image whose index is head's (its mount and
+  // unmount moved ext4's own blocks, no file).
+  // The image must differ from head's or submitCommit rightly answers 'noop'.
+  // commit() names head's image sha(<last character of its id>), an uppercase
+  // letter or a digit, so a digit here matched one head in 32 (Dev deploy
+  // 41591538977: Expected "fast", Received "noop"). A lowercase letter cannot.
+  const same = newCommitId();
+  const r = await submitCommit({ volumeId: f.vol, commitId: same, baseCommitId: f.head, mountId: f.parent, hostId, imageSha: sha('b'), indexSha: sha('e'),
+    sizeBytes: 1073741824, logicalBytes: 0, fileCount: 0, authorKind: 'sandbox' });
+  expect(r.outcome).toBe('fast');
+  await until(() => currentAt(f.vol, others, same));
+  expect(await syncsFor(f.vol)).toEqual(new Set());
+  // The same with a rebuilt index the host reports unchanged (an empty delta).
+  const again = newCommitId();
+  expect((await submitCommit({ volumeId: f.vol, commitId: again, baseCommitId: same, mountId: f.parent, hostId, imageSha: sha('9'), indexSha: sha('4'),
+    sizeBytes: 1073741824, logicalBytes: 0, fileCount: 0, authorKind: 'sandbox', unchanged: true })).outcome).toBe('fast');
+  await until(() => currentAt(f.vol, others, again));
+  expect(await syncsFor(f.vol)).toEqual(new Set());
+  // A fast commit that changes a file syncs every other mount.
+  const real = newCommitId();
+  expect((await submitCommit({ volumeId: f.vol, commitId: real, baseCommitId: again, mountId: f.parent, hostId, imageSha: sha('a'), indexSha: sha('5'),
+    sizeBytes: 1073741824, logicalBytes: 0, fileCount: 0, authorKind: 'sandbox' })).outcome).toBe('fast');
+  expect(await syncsFor(f.vol)).toEqual(new Set(others));
+});
+
+dbTest('a merge whose index is head\'s syncs nobody; one that changes a file syncs all', async () => {
+  const f = await fleet([]);
+  const a = await wholeMount(f.vol, f.head);
+  const b = await wholeMount(f.vol, f.head);
+  const m = await merge(f.vol, [{ subPath: '', mountId: a }], sha('e'));
+  await until(() => currentAt(f.vol, [f.parent, b], m.head));
+  expect((await syncsFor(f.vol)).has(b)).toBe(false);
+  expect((await syncsFor(f.vol)).has(f.parent)).toBe(false);
+  await merge(f.vol, [{ subPath: '', mountId: a }]);
+  const s = await syncsFor(f.vol);
+  expect(s.has(b) && s.has(f.parent)).toBe(true);
+});
+
+dbTest('a mount whose own commit waits for its merge is sent its sync once that merge is done', async () => {
+  const { completeMerge } = await import('./commits');
+  const f = await fleet([]);
+  const a = await wholeMount(f.vol, f.head);
+  const b = await wholeMount(f.vol, f.head);
+  // a committed: its side commit's job is in flight, under a command the
+  // test holds. A pending job would be claimed by the dispatch every
+  // completeMerge fires (void dispatchMerge) at a moment the test does not
+  // control, and the job would no longer be the test's to run below.
+  const side = newCommitId();
+  await commit(f.vol, { id: side, baseId: f.head, mountId: a });
+  const job = newMergeJobId();
+  const cmd = await makeHostCommand(pg, { hostId }, { op: 'volume.gateway.merge', status: 'in_progress' });
+  await pg`INSERT INTO volume_merge_jobs (id, volume_id, side_commit_id, sub_path, state, command_id) VALUES (${job}, ${f.vol}, ${side}, '', 'running', ${cmd})`;
+  await pg`UPDATE volume_mounts SET last_commit_id = ${side}, base_commit_id = ${side} WHERE id = ${a}`;
+  // b's change lands first: everyone else is behind, but a's sync would only
+  // commit and wait for its own merge, so it is not sent yet.
+  const m = await merge(f.vol, [{ subPath: '', mountId: b }]);
+  let s = await syncsFor(f.vol);
+  expect(s.has(f.parent)).toBe(true);
+  expect(s.has(a)).toBe(false);
+  // a's job runs and changes nothing at head (its commit held only copies):
+  // head stays, and a is sent the sync it was held back from.
+  const [h] = await pg`SELECT image_sha, index_sha FROM volume_commits WHERE id = ${m.head}`;
+  await completeMerge(hostId, { commandId: cmd, headCommitId: m.head, commitId: newCommitId(), imageSha: h!.image_sha, indexSha: h!.index_sha,
+    sizeBytes: 1073741824, logicalBytes: 0, fileCount: 0, jobs: [{ jobId: job }], unchanged: true });
+  await until(async () => (await pg`SELECT 1 FROM host_commands WHERE op = 'volume.sync' AND status = 'pending' AND payload->>'mountId' = ${a}`).length > 0);
+  s = await syncsFor(f.vol);
+  expect(s.has(a)).toBe(true);
+});
+
+dbTest('a mount that keeps committing is still synced each time one of its merges lands', async () => {
+  const f = await fleet([]);
+  const a = await wholeMount(f.vol, f.head);
+  // a's next commit is always already queued when the last one merges.
+  const next = newCommitId();
+  await commit(f.vol, { id: next, baseId: f.head, mountId: a });
+  await pg`INSERT INTO volume_merge_jobs (id, volume_id, side_commit_id, sub_path, state) VALUES (${newMergeJobId()}, ${f.vol}, ${next}, '', 'pending')`;
+  // Another mount's change: a is held back, its own merge is not in yet.
+  await merge(f.vol, [{ subPath: '', mountId: f.parent }]);
+  expect((await syncsFor(f.vol)).has(a)).toBe(false);
+  // One of a's merges lands (with a change of the parent's in the batch):
+  // a is sent its sync though its next commit is still queued.
+  await merge(f.vol, [{ subPath: '', mountId: f.parent }, { subPath: '', mountId: a }]);
+  await until(async () => (await pg`SELECT 1 FROM host_commands WHERE op = 'volume.sync' AND status = 'pending' AND payload->>'mountId' = ${a}`).length > 0);
 });

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -218,10 +219,28 @@ type latentCatalog struct {
 	delay          time.Duration
 	claims, stored atomic.Int64
 	maxClaim       atomic.Int64
+	// busy: the time at least one claim was in flight.
+	bmu       sync.Mutex
+	in        int
+	busySince time.Time
+	busy      time.Duration
 }
 
 func (c *latentCatalog) Claim(ctx context.Context, org, vol, upload string, chunks []CatalogChunk, gone []SHA) ([]CatalogEntry, error) {
 	c.claims.Add(1)
+	c.bmu.Lock()
+	if c.in == 0 {
+		c.busySince = time.Now()
+	}
+	c.in++
+	c.bmu.Unlock()
+	defer func() {
+		c.bmu.Lock()
+		if c.in--; c.in == 0 {
+			c.busy += time.Since(c.busySince)
+		}
+		c.bmu.Unlock()
+	}()
 	for {
 		m := c.maxClaim.Load()
 		if int64(len(chunks)) <= m || c.maxClaim.CompareAndSwap(m, int64(len(chunks))) {
@@ -264,9 +283,17 @@ func TestChunkedBacklogBehindSlowCatalog(t *testing.T) {
 		t.Fatalf("a claim of %d chunks, max %d", m, catalogClaimMax)
 	}
 	unbounded := time.Duration((res.NewChunks+catalogClaimMax-1)/catalogClaimMax) * cat.delay
-	// The budget, plus the one claim and the (Parallel=1) report that cross it.
-	if n := cat.claims.Load(); time.Duration(n)*cat.delay > catalogBudget+cat.delay {
-		t.Fatalf("%d claims (%s) past a %s budget", n, time.Duration(n)*cat.delay, catalogBudget)
+	// The budget is the time a claim is in flight, per lane: the planner's and
+	// the registrar's each spend catalogBudget and run over by the claims in
+	// flight when it ran out (one delay), never by a multiple of the width.
+	cat.bmu.Lock()
+	busy := cat.busy
+	cat.bmu.Unlock()
+	if limit := 2*(catalogBudget+cat.delay) + 100*time.Millisecond; busy > limit {
+		t.Fatalf("claims were in flight %s, past two lanes' %s budget (limit %s)", busy, catalogBudget, limit)
+	}
+	if busy < catalogBudget/2 {
+		t.Fatalf("claims were in flight only %s: the budget was never reached", busy)
 	}
 	if n := cat.stored.Load(); time.Duration(n)*cat.delay > catalogBudget+cat.delay {
 		t.Fatalf("%d reports past a %s budget", n, catalogBudget)

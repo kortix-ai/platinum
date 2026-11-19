@@ -71,7 +71,19 @@ fn read_env_in(shell: &str, name: &str, home: Option<&std::path::Path>) -> anyho
         c.env_clear().env("HOME", h).env("ZDOTDIR", h);
     }
     // The shell hook stays out of it (no terminal either way).
-    let o = c.env("PT_LOCAL", "1").stdin(Stdio::null()).stderr(Stdio::null()).output()?;
+    // Bounded: an rc file that waits (a prompt, a network mount) never
+    // holds the command. Not its own process group: an interactive shell
+    // in the background group would stop on the terminal.
+    let o = ptxp_api::util::output_within(
+        c.env("PT_LOCAL", "1").stdin(Stdio::null()),
+        std::time::Duration::from_secs(20),
+        false,
+    )
+    .map_err(|e| {
+        CliError::new(format!("your login shell did not answer: {e}")).hint(format!(
+            "{shell} -lic true   (what in your rc files waits?)"
+        ))
+    })?;
     let out = o.stdout;
     let a = out.iter().position(|&b| b == 0x1e);
     let z = out.iter().rposition(|&b| b == 0x1e);

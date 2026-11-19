@@ -42,7 +42,7 @@ pub const SCRIPT: &str = include_str!("cleanup.sh");
 /// own default for a project on a filesystem other than the home's. The one
 /// pnpm is set to use stays; another goes when no `node_modules` was
 /// installed from it. (The script adds pnpm's XDG default under `$HOME`.)
-pub const STORES: [&str; 5] = ["/opt/pt/pnpm/store", "/var/cache/pt/pnpm-store", "/work/.cache/pnpm-store", "/work/.pnpm-store", "/.pnpm-store"];
+pub const STORES: [&str; 6] = ["/opt/pt/pnpm/store", "/var/cache/pt/pnpm-store", "/work/.cache/pnpm-store", "/work/.pnpm-store", "/.pnpm-store", "/scratch/pnpm-store"];
 
 /// A pass starts when the disk is this full (percent of space or inodes).
 pub const CLEAN_AT_PCT: u32 = 80;

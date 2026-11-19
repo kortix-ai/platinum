@@ -63,6 +63,11 @@ type req struct {
 	Size    int64  `json:"size,omitempty"`
 	Mode    uint32 `json:"mode,omitempty"`
 	Recurse bool   `json:"recurse,omitempty"`
+	// write_file / replace_file: SetMode applies Mode to the file exactly
+	// (fchmod, so no umask, and an existing file takes it too). Without it Mode
+	// is only the mode a NEW file is created with, as it always was: an
+	// overwrite keeps the file's mode. Absent from every older caller.
+	SetMode bool `json:"set_mode,omitempty"`
 	// ranged read_file (OPTIONAL). Both absent/0 → whole-file read, byte-for-byte
 	// unchanged. Offset = start byte; Limit = max bytes to stream (>0 to range).
 	Offset int64 `json:"offset,omitempty"`
@@ -88,6 +93,13 @@ type req struct {
 	// in-sync guest is left alone (0 = always set).
 	UnixNs     int64 `json:"unix_ns,omitempty"`
 	MinDriftNs int64 `json:"min_drift_ns,omitempty"`
+	// reseed (identity.go): host entropy for the CRNG, and the sandbox id the
+	// disk should carry; new_identity says this is a new sandbox.
+	Entropy     []byte `json:"entropy,omitempty"`
+	Identity    string `json:"identity,omitempty"`
+	NewIdentity bool   `json:"new_identity,omitempty"`
+	// Host keys the host generated for this guest, by type (identity.go).
+	SSHHostKeys map[string]providedKey `json:"ssh_host_keys,omitempty"`
 	// Group is a POINTER because its default is true: absent must mean "signal
 	// the whole process group", which is the only form that stops a shell's
 	// children, while an explicit false must still mean the direct child only.
@@ -112,6 +124,10 @@ type req struct {
 	// View (vol_mount, read_only): mount the disk writable at a private path
 	// and show it read-only at mount_path (cap vol1.roview, see vol.go).
 	View bool `json:"view,omitempty"`
+	// Hold (vol_unmount): leave a read-only placeholder on mount_path while
+	// the volume is away, for a pull (volhold.go). Without it an unmount also
+	// removes a placeholder left there.
+	Hold bool `json:"hold,omitempty"`
 	// vol_share_mount / vol_share_unmount (volshare.go): the node attachment.
 	AttachmentID string `json:"attachment_id,omitempty"`
 	// vol_apply: file changes applied under Root, a view path, in order.
@@ -153,6 +169,13 @@ type resp struct {
 	// saw a partial file. omitempty keeps every other reply byte-for-byte what
 	// it has always been — write_file must never grow this key.
 	Atomic bool `json:"atomic,omitempty"`
+	// write_file / replace_file: the permission bits (with setuid, setgid and
+	// sticky) the written file has, read back from it after the write. Mode
+	// above is what was ASKED for, which is not what an overwrite without
+	// set_mode leaves (prod 2026-11-16: PUT mode=0755 onto a 0644 file answered
+	// "755" and left 644). A pointer so 0000 is sent; absent from an agent that
+	// predates it, which is how the CP knows to read the mode back itself.
+	FileMode *uint32 `json:"file_mode,omitempty"`
 	// ranged read_file: Returned = bytes actually streamed after this ack (Size
 	// stays the FULL file size). Both omitted on a whole-file read, so that ack
 	// is byte-for-byte identical to before — the reader falls back to Size there.
@@ -226,6 +249,8 @@ type resp struct {
 	ClockBeforeNs int64 `json:"clock_before_ns,omitempty"`
 	ClockAfterNs  int64 `json:"clock_after_ns,omitempty"`
 	ClockStepped  *bool `json:"clock_stepped,omitempty"`
+	// reseed (identity.go): what the reseed and the identity step did.
+	Reseed *reseedResult `json:"reseed,omitempty"`
 	// run_env: the keys refused because they are not POSIX names.
 	Rejected []string `json:"rejected,omitempty"`
 }
@@ -272,6 +297,10 @@ func main() {
 	// Every child inherits these from the agent (childenv.go). Only the agent
 	// itself: the helpers above are short-lived commands a user may ^C.
 	handleJobControlSignals()
+	// A root freeze the agent this one replaced was holding (an execve, a
+	// respawn) gets its watchdog back before anything else runs.
+	adoptRootFreeze()
+	waitMemoryLock := startAgentMemoryLock(lockAgentMemory) // control.go
 	fixLoginEnv()
 	if os.Getenv("PATH") == "" {
 		os.Setenv("PATH", "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin")
@@ -305,6 +334,10 @@ func main() {
 		l = coldListen()
 	}
 	defer l.Close()
+	// Preparation may overlap faulting in the control pages, but no request
+	// can run until the same best-effort lock as before has finished. This
+	// also covers the inherited-listener path during an agent upgrade.
+	waitMemoryLock()
 	if !hashEarly {
 		go currentAgentImageSHA256()
 	}
@@ -610,6 +643,8 @@ func handle(c net.Conn) {
 			out = doAgentInfo()
 		case "clock_set":
 			out = doClockSet(r)
+		case "reseed":
+			out = doReseed(r)
 		// A volume root's env and egress CA, kept in a tmpfs. See runenv.go.
 		case "run_env":
 			out = doRunEnv(r)
@@ -657,6 +692,7 @@ func handlePTY(c net.Conn, r req) {
 		writeJSON(c, resp{OK: false, Error: err.Error()})
 		return
 	}
+	toWorkCgroup(cmd.Process.Pid) // control.go
 	defer func() { _ = ptmx.Close(); _ = cmd.Process.Kill(); _, _ = cmd.Process.Wait() }()
 	// Initial 80x24 — caller can resend later if desired (out of v1 scope).
 	_ = pty.Setsize(ptmx, &pty.Winsize{Rows: 24, Cols: 80})
@@ -704,6 +740,19 @@ func ptyShellCmd() *exec.Cmd {
 // elapses when a setsid(2)-detached process is still holding the write end,
 // where the alternative is blocking until that process exits. See finish().
 const outputDrainGrace = 1 * time.Second
+
+// detachGrace bounds how long finish() lets processes still in a finished
+// command's group leave it (setsid) before the group is killed.
+const detachGrace = 300 * time.Millisecond
+
+// waitGroupDrain returns once no live process but the leader is left in pgid,
+// or after max, polling every 5 ms.
+func waitGroupDrain(pgid int, max time.Duration) {
+	deadline := time.Now().Add(max)
+	for processGroupHasLiveMembers(pgid) && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
+}
 
 // execOut is one exec stream's capture. finish() seals it once the reply is
 // built. Bytes that arrive later come from a detached process still holding the
@@ -768,6 +817,7 @@ func doExec(args []string, timeoutMs int) resp {
 		errW.Close()
 		return resp{OK: false, Error: err.Error(), ExitCode: 127}
 	}
+	toWorkCgroup(cmd.Process.Pid) // control.go
 	// Parent drops its write ends; only the child tree holds them now, so the
 	// read ends EOF exactly when the group's last fd-holder is gone.
 	outW.Close()
@@ -788,6 +838,17 @@ func doExec(args []string, timeoutMs int) resp {
 	go func() { st, _ := cmd.Process.Wait(); done <- st }()
 
 	finish := func(st *os.ProcessState, timedOut bool) resp {
+		// A command that ended normally may have just forked the documented
+		// detach, `setsid nohup cmd … &`: its child is still in our group until
+		// it has exec'd setsid and called setsid(2), a millisecond or two after
+		// the shell exits. Killing the group at once killed it first most of the
+		// time (prod 2026-11-16: 4-6 of 20 such servers survived; the docs
+		// recommend this form for a server behind a preview URL). Give whatever
+		// is left in the group up to detachGrace to leave it; a plain `cmd &`
+		// stays and is killed as before, a command that left nothing pays nothing.
+		if !timedOut {
+			waitGroupDrain(pgid, detachGrace)
+		}
 		killGroup() // reap backgrounded grandchildren so they can't linger/leak the pipe
 		// kill(-pgid) canNOT reach a child that called setsid(2) — it left the
 		// process group, which is the entire point of setsid. Such a process
@@ -1063,6 +1124,10 @@ func handleReadFile(c net.Conn, r req) {
 		_ = writeJSON(c, resp{OK: false, Error: "path required"})
 		return
 	}
+	if busy := volAwaitPath(r.Path); busy != "" {
+		_ = writeJSON(c, resp{OK: false, Error: busy})
+		return
+	}
 	f, err := os.Open(r.Path)
 	if err != nil {
 		_ = writeJSON(c, resp{OK: false, Error: err.Error()})
@@ -1120,6 +1185,12 @@ func handleWriteFile(c net.Conn, r req) {
 		_ = writeJSON(c, resp{OK: false, Error: "path required"})
 		return
 	}
+	if r.Root == "" {
+		if busy := volAwaitPath(r.Path); busy != "" {
+			_ = writeJSON(c, resp{OK: false, Error: busy})
+			return
+		}
+	}
 	if r.Size < 0 {
 		_ = writeJSON(c, resp{OK: false, Error: "negative size"})
 		return
@@ -1155,11 +1226,50 @@ func handleWriteFile(c net.Conn, r req) {
 			return
 		}
 	}
+	// O_CREATE's mode only reaches a file this open created; an overwrite
+	// keeps the old mode. Applied after the bytes, so a refused chmod cannot
+	// leave a truncated file behind it.
+	got, err := writtenFileMode(f, r.Path, r.SetMode, r.Mode)
+	if err != nil {
+		f.Close()
+		_ = writeJSON(c, resp{OK: false, Error: err.Error()})
+		return
+	}
 	if err := f.Close(); err != nil {
 		_ = writeJSON(c, resp{OK: false, Error: err.Error()})
 		return
 	}
-	_ = writeJSON(c, resp{OK: true, Size: r.Size, Mode: uint32(mode)})
+	_ = writeJSON(c, resp{OK: true, Size: r.Size, Mode: uint32(mode), FileMode: &got})
+}
+
+// writtenFileMode applies `mode` to an open file when `set` (fchmod: the exact
+// bits, setuid/setgid/sticky included, with no umask) and returns the bits the
+// file then has. Called on the open descriptor, so it is the file just written
+// even when the name is a symlink or was renamed meanwhile.
+func writtenFileMode(f *os.File, path string, set bool, mode uint32) (uint32, error) {
+	rc, err := f.SyscallConn()
+	if err != nil {
+		return 0, err
+	}
+	var st syscall.Stat_t
+	var opErr error
+	if err := rc.Control(func(fd uintptr) {
+		if set {
+			if e := syscall.Fchmod(int(fd), mode&0o7777); e != nil {
+				opErr = &os.PathError{Op: "chmod", Path: path, Err: e}
+				return
+			}
+		}
+		if e := syscall.Fstat(int(fd), &st); e != nil {
+			opErr = &os.PathError{Op: "stat", Path: path, Err: e}
+		}
+	}); err != nil {
+		return 0, err
+	}
+	if opErr != nil {
+		return 0, opErr
+	}
+	return st.Mode & 0o7777, nil
 }
 
 // replaceTempName — the name replace_file writes into before the rename.
@@ -1218,8 +1328,8 @@ const replaceTempAttempts = 8
 //   - hard links to the old inode keep the OLD bytes; write_file updates every
 //     link, because it keeps writing the same inode.
 //   - ownership and permissions of the old file are NOT inherited: the new file
-//     is created fresh with the requested mode (0644 by default) and this
-//     agent's uid/gid.
+//     is created fresh with the requested mode (0644 by default, less the
+//     umask; exactly the requested mode with set_mode) and this agent's uid/gid.
 //   - anything holding an open fd on the old file keeps reading the old bytes
 //     forever, since it is now an unlinked inode rather than a truncated one.
 //   - a directory at `path` is an error (EISDIR) — write_file also fails there,
@@ -1244,6 +1354,12 @@ func handleReplaceFile(c net.Conn, r req) {
 	if r.Size < 0 {
 		_ = writeJSON(c, resp{OK: false, Error: "negative size"})
 		return
+	}
+	if r.Root == "" {
+		if busy := volAwaitPath(r.Path); busy != "" {
+			_ = writeJSON(c, resp{OK: false, Error: busy})
+			return
+		}
 	}
 	// A trailing slash and an existing directory are both "the target is a
 	// directory". Checked BEFORE MkdirAll so a refused request creates nothing:
@@ -1316,6 +1432,15 @@ func handleReplaceFile(c net.Conn, r req) {
 			return
 		}
 	}
+	// The mode, on the temp file before it is published: a refused chmod
+	// leaves the target untouched like every other failure here.
+	got, err := writtenFileMode(tmp, r.Path, r.SetMode, r.Mode)
+	if err != nil {
+		tmp.Close()
+		_ = at.remove(tmpPath)
+		fail(err)
+		return
+	}
 	// fsync BEFORE the rename, not after: the rename is what publishes the
 	// bytes, so the winner has to be durable before it becomes visible. The
 	// other order can leave a renamed file full of zeroes after a crash.
@@ -1335,12 +1460,15 @@ func handleReplaceFile(c net.Conn, r req) {
 		fail(err)
 		return
 	}
-	_ = writeJSON(c, resp{OK: true, Size: r.Size, Mode: uint32(mode), Atomic: true})
+	_ = writeJSON(c, resp{OK: true, Size: r.Size, Mode: uint32(mode), Atomic: true, FileMode: &got})
 }
 
 func doStatFile(path string) resp {
 	if path == "" {
 		return resp{OK: false, Error: "path required"}
+	}
+	if busy := volAwaitPath(path); busy != "" {
+		return resp{OK: false, Error: busy}
 	}
 	st, err := os.Stat(path)
 	if err != nil {
@@ -1352,6 +1480,9 @@ func doStatFile(path string) resp {
 func doListDir(path string) resp {
 	if path == "" {
 		return resp{OK: false, Error: "path required"}
+	}
+	if busy := volAwaitPath(path); busy != "" {
+		return resp{OK: false, Error: busy}
 	}
 	entries, err := os.ReadDir(path)
 	if err != nil {
@@ -1377,6 +1508,9 @@ func doDeletePath(path string, recurse bool) resp {
 	if path == "" || path == "/" {
 		return resp{OK: false, Error: "refusing"}
 	}
+	if busy := volAwaitPath(path); busy != "" {
+		return resp{OK: false, Error: busy}
+	}
 	var err error
 	if recurse {
 		err = os.RemoveAll(path)
@@ -1392,6 +1526,9 @@ func doDeletePath(path string, recurse bool) resp {
 func doMkdir(path string, mode uint32) resp {
 	if path == "" {
 		return resp{OK: false, Error: "path required"}
+	}
+	if busy := volAwaitPath(path); busy != "" {
+		return resp{OK: false, Error: busy}
 	}
 	m := os.FileMode(mode)
 	if m == 0 {

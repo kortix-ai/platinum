@@ -22,6 +22,7 @@
 
 use std::io::{self, Read, Write};
 use std::os::fd::{AsRawFd, RawFd};
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -63,6 +64,19 @@ pub const KILL: u8 = 4;
 pub const START: u8 = 5;
 #[doc(hidden)]
 pub const EXIT: u8 = 6;
+/// `ptxp hold --park` to a server: save the session and end its holder if
+/// no window came since the payload's Unix seconds (u64 BE) and none is
+/// connected. Answered with [`PARKED`] (`[1]`: saved, ending; `[0]`: not).
+#[doc(hidden)]
+pub const PARK: u8 = 7;
+#[doc(hidden)]
+pub const PARKED: u8 = 8;
+
+/// A session no window has been attached to for this long is saved (its
+/// record: directory, scrollback tail, agent and resume command) and its
+/// holder ended; a window that comes back starts it again from there
+/// (founder, 2026-11-05: housekeeping is automatic and nothing is lost).
+pub const PARK_AFTER: Duration = Duration::from_secs(7 * 24 * 3600);
 
 /// `/tmp/ptxp-hold-<uid>` (0700); `$PTXP_HOLD_DIR` in tests.
 pub fn dir() -> PathBuf {
@@ -71,6 +85,37 @@ pub fn dir() -> PathBuf {
     }
     // SAFETY: getuid cannot fail.
     PathBuf::from(format!("/tmp/ptxp-hold-{}", unsafe { libc::getuid() }))
+}
+
+/// Where a session's shell starts: where a restored one was, else the
+/// window's folder (`--dir`, the computer's cwd on the box), else its
+/// nearest existing parent (a folder not on the box yet opens in the one
+/// above it, never in an unrelated one), else `/work`, the home, `/`.
+pub fn start_cwd(was: Option<&str>, dir: Option<&str>, home: &str, is_dir: impl Fn(&str) -> bool) -> String {
+    if let Some(w) = was.filter(|w| is_dir(w)) {
+        return w.to_string();
+    }
+    if let Some(d) = dir.filter(|d| d.starts_with('/')) {
+        let mut p = Path::new(d);
+        loop {
+            let s = p.to_string_lossy();
+            if s == "/" || s.is_empty() {
+                break;
+            }
+            if is_dir(&s) {
+                return s.into_owned();
+            }
+            match p.parent() {
+                Some(up) => p = up,
+                None => break,
+            }
+        }
+    }
+    ["/work", home].into_iter().find(|p| is_dir(p)).unwrap_or("/").to_string()
+}
+
+fn d_pid(dir: &Path, session: &str) -> PathBuf {
+    dir.join(format!("{session}.pid"))
 }
 
 fn sock(dir: &Path, session: &str) -> PathBuf {
@@ -113,6 +158,9 @@ pub enum Action {
     /// Start every recorded session that is not running (the machine
     /// started: `ptxp agent` runs it).
     Restore,
+    /// Save and end every session no window came to for [`PARK_AFTER`]
+    /// (`ptxp agent` runs it every hour).
+    Park,
 }
 
 /// The exit code. Never prints anything a window would show except the
@@ -127,6 +175,7 @@ pub fn main(a: Action) -> i32 {
             // Started by `ptxp agent`, whose environment is not a login's: the
             // sessions get the user's own (their shell, home, a plain PATH).
             login_env();
+            reap_orphans(&d);
             let n = recs.map(|r| restore_settling(&d, &r)).unwrap_or(0);
             println!("{n} session(s) restored");
             Ok(0)
@@ -153,6 +202,16 @@ pub fn main(a: Action) -> i32 {
             for (name, cwd) in list(&d) {
                 println!("{name}\t{cwd}");
             }
+            // Saved ones a window can come back to (an older attach reads the name).
+            for (name, cwd) in recs.as_deref().map(|r| saved(&d, r)).unwrap_or_default() {
+                println!("{name}\t{cwd}\tsaved");
+            }
+            Ok(0)
+        }
+        Action::Park => {
+            login_env();
+            let n = recs.map(|r| park_idle(&d, &r, activity::now(), PARK_AFTER).len()).unwrap_or(0);
+            println!("{n} session(s) saved and ended");
             Ok(0)
         }
     };
@@ -237,7 +296,8 @@ pub fn restore_settling(d: &Path, recs: &Path) -> usize {
 pub fn restore_all(d: &Path, recs: &Path) -> usize {
     let mut n = 0;
     for r in record::list(recs) {
-        if connect(d, &r.session).is_some() {
+        // Saved on purpose: it comes back when its window does.
+        if r.parked.is_some() || connect(d, &r.session).is_some() {
             continue;
         }
         let o = HoldOpts { session: r.session.clone(), cols: r.cols.max(20), rows: r.rows.max(5), dir: None, from: None, records: Some(recs.to_path_buf()) };
@@ -246,6 +306,142 @@ pub fn restore_all(d: &Path, recs: &Path) -> usize {
         }
     }
     n
+}
+
+/// `<session>.seen`: the Unix second a window was last attached (or the
+/// server started), written by the server.
+fn seen_path(d: &Path, session: &str) -> PathBuf {
+    d.join(format!("{session}.seen"))
+}
+
+/// Sessions saved by [`park_idle`] and not running: `(name, cwd)`.
+pub fn saved(d: &Path, recs: &Path) -> Vec<(String, String)> {
+    record::list(recs).into_iter().filter(|r| r.parked.is_some() && connect(d, &r.session).is_none()).map(|r| (r.session, r.cwd)).collect()
+}
+
+/// Every running session no window has been attached to for `idle` by
+/// `now` (Unix seconds), saved and its holder ended: the ones that were.
+/// A server that does not say when it last had a window (an older one)
+/// is left alone; so is one a window reaches meanwhile: the server itself
+/// refuses while any connection but this one is there or came after the
+/// cutoff, and nothing new can start under its name while this holds its lock.
+pub fn park_idle(d: &Path, recs: &Path, now: u64, idle: Duration) -> Vec<String> {
+    let cutoff = now.saturating_sub(idle.as_secs());
+    let mut out = Vec::new();
+    // From the files, not by connecting: a connection of its own would be
+    // one more the server waits to see go.
+    let mut names: Vec<String> = std::fs::read_dir(d).into_iter().flatten().flatten().filter_map(|e| e.file_name().to_str()?.strip_suffix(".seen").filter(|s| valid(s)).map(String::from)).collect();
+    names.sort();
+    for name in names {
+        let Some(seen) = std::fs::read_to_string(seen_path(d, &name)).ok().and_then(|s| s.trim().parse::<u64>().ok()) else { continue };
+        let _ = recs; // where the server writes it: its own records dir
+        if seen > cutoff {
+            continue;
+        }
+        let Ok(lock) = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(d.join(format!("{name}.lock"))) else { continue };
+        // SAFETY: flock on an fd we own; released when `lock` closes.
+        if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+            continue; // a window is starting it right now
+        }
+        let Some(mut c) = connect(d, &name) else { continue };
+        if frame(&mut c, PARK, &cutoff.to_be_bytes()).is_err() {
+            continue;
+        }
+        // The answer, then the server's end (its connection closes).
+        let _ = c.set_read_timeout(Some(Duration::from_millis(200)));
+        let (mut inbuf, mut buf, t0) = (Vec::new(), [0u8; 4096], Instant::now());
+        let mut ok = None;
+        while t0.elapsed() < Duration::from_secs(20) {
+            match c.read(&mut buf) {
+                Ok(0) => break,
+                Ok(k) => {
+                    inbuf.extend_from_slice(&buf[..k]);
+                    for (kind, p) in frames(&mut inbuf) {
+                        if kind == PARKED {
+                            ok = Some(p.first() == Some(&1));
+                        }
+                    }
+                    if ok == Some(false) {
+                        break;
+                    }
+                }
+                Err(e) if matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut) => {
+                    if ok.is_none() && t0.elapsed() > Duration::from_secs(5) {
+                        break; // an older server: it does not know PARK
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+        if ok == Some(true) {
+            trace(d, &format!("{name}: no window since {seen}: saved, its holder ended (a window brings it back)"));
+            out.push(name);
+        }
+        drop(lock);
+    }
+    out
+}
+
+/// A client this old at least, reparented, is one an older ptxp left behind
+/// (a server is reparented at once, while it starts).
+const ORPHAN_AGE: Duration = Duration::from_secs(60);
+
+/// The connections an older client left on their sessions when their
+/// window died ([`orphaned`]: a current one leaves by itself), ended. The
+/// machine's restore runs it, so they go when the box's ptxp is updated.
+fn reap_orphans(d: &Path) {
+    // SAFETY: sysconf and getuid cannot fail.
+    let (hz, uid) = (unsafe { libc::sysconf(libc::_SC_CLK_TCK) }.max(1) as u64, unsafe { libc::getuid() });
+    let pids = orphans(Path::new("/proc"), uid, hz);
+    for p in &pids {
+        // SAFETY: a signal to a process of this user's.
+        unsafe { libc::kill(*p, libc::SIGTERM) };
+    }
+    if !pids.is_empty() {
+        trace(d, &format!("ended {} connection(s) whose window was gone", pids.len()));
+    }
+}
+
+/// `ptxp hold <session>` clients of `uid` under `proc_` whose parent is gone
+/// (reparented to init) for at least [`ORPHAN_AGE`]: a terminal on stdin,
+/// no PTY of their own (a server has /dev/null and its PTY's master).
+pub fn orphans(proc_: &Path, uid: u32, hz: u64) -> Vec<i32> {
+    let Some(up) = std::fs::read_to_string(proc_.join("uptime")).ok().and_then(|u| u.split_whitespace().next()?.parse::<f64>().ok()) else { return Vec::new() };
+    let mut out = Vec::new();
+    let Ok(rd) = std::fs::read_dir(proc_) else { return out };
+    for e in rd.flatten() {
+        let Some(pid) = e.file_name().to_str().and_then(|n| n.parse::<i32>().ok()) else { continue };
+        let p = e.path();
+        let Ok(cmd) = std::fs::read(p.join("cmdline")) else { continue };
+        let argv: Vec<&[u8]> = cmd.split(|b| *b == 0).collect();
+        let is_client = argv.len() >= 3
+            && Path::new(std::ffi::OsStr::from_bytes(argv[0])).file_name().is_some_and(|n| n == "ptxp")
+            && argv[1] == b"hold"
+            && std::str::from_utf8(argv[2]).is_ok_and(|a| !a.starts_with('-') && valid(a));
+        if !is_client {
+            continue;
+        }
+        let owned = std::fs::read_to_string(p.join("status")).ok().and_then(|st| st.lines().find_map(|l| l.strip_prefix("Uid:").and_then(|v| v.split_whitespace().next()?.parse::<u32>().ok())));
+        if owned != Some(uid) {
+            continue;
+        }
+        // `pid (comm) state ppid …`: the fields after the command name.
+        let Some(stat) = std::fs::read_to_string(p.join("stat")).ok() else { continue };
+        let f: Vec<&str> = stat.rsplit_once(')').map(|(_, r)| r.split_whitespace().collect()).unwrap_or_default();
+        let (ppid, start) = (f.get(1).and_then(|v| v.parse::<i32>().ok()), f.get(19).and_then(|v| v.parse::<u64>().ok()));
+        let old = start.is_some_and(|t| up - (t as f64 / hz as f64) >= ORPHAN_AGE.as_secs_f64());
+        if ppid != Some(1) || !old {
+            continue;
+        }
+        let fd = |n: &str| std::fs::read_link(p.join("fd").join(n)).ok();
+        let tty_in = fd("0").is_some_and(|t| t != Path::new("/dev/null"));
+        let has_pty = std::fs::read_dir(p.join("fd")).into_iter().flatten().flatten().any(|f| std::fs::read_link(f.path()).is_ok_and(|t| t.to_string_lossy().ends_with("ptmx")));
+        if tty_in && !has_pty {
+            out.push(pid);
+        }
+    }
+    out.sort();
+    out
 }
 
 /// Something real happened in the held sessions lately (input, output, or
@@ -387,13 +583,27 @@ fn ensure_one(d: &Path, o: &HoldOpts) -> io::Result<(UnixStream, bool)> {
                             unsafe { libc::close(fd) };
                         }
                     }
-                    let code = match Server::start(listener, d, o, rec) {
-                        Ok(mut s) => s.run(),
-                        Err(_) => 1,
+                    let gone = || {
+                        let _ = std::fs::remove_file(&path);
+                        let _ = std::fs::remove_file(d.join(format!("{}.pid", o.session)));
+                        let _ = std::fs::remove_file(activity::act_path(d, &o.session));
+                        let _ = std::fs::remove_file(seen_path(d, &o.session));
                     };
-                    let _ = std::fs::remove_file(&path);
-                    let _ = std::fs::remove_file(d.join(format!("{}.pid", o.session)));
-                    let _ = std::fs::remove_file(activity::act_path(d, &o.session));
+                    let code = match Server::start(listener, d, o, rec) {
+                        Ok(mut s) => {
+                            let code = s.run();
+                            // Parked: its files went before it said so, and
+                            // the name may already be a new server's.
+                            if s.parked.is_none() {
+                                gone();
+                            }
+                            code
+                        }
+                        Err(_) => {
+                            gone();
+                            1
+                        }
+                    };
                     unsafe { libc::_exit(code) }
                 }
                 _ => unsafe { libc::_exit(0) },
@@ -468,6 +678,8 @@ struct Client {
     /// what still arrives on it (keys typed into it before it died,
     /// delivered once the network came back) is not typed.
     superseded: bool,
+    /// Which of its window's connections this is (later ones win).
+    seq: u64,
 }
 
 struct Server {
@@ -490,14 +702,21 @@ struct Server {
     typeahead: Option<Typeahead>,
     /// The window was closed on purpose (KILL): nothing to bring back.
     killed: bool,
+    /// The hold dir and the session's name (empty in unit tests).
+    dir: PathBuf,
+    name: String,
+    /// When a window was last attached, Unix seconds (the start, before one).
+    last_window: u64,
+    /// Saved and ending ([`PARK`]): since when.
+    parked: Option<Instant>,
     /// The terminal modes at the ring's first byte, and at its last.
     ring_modes: crate::modes::Modes,
     cur: crate::modes::Modes,
-    /// Who turned the reports (mouse, focus, theme) and the key encodings
-    /// (kitty, modifyOtherKeys) on: the shell itself (left alone), or a
-    /// program in front of it (turned off once the shell is back in front).
-    reports_by_shell: bool,
-    keys_by_shell: bool,
+    /// The foreground process group that turned the key encodings (kitty,
+    /// modifyOtherKeys) on: its own while it is in front, turned off once a
+    /// shell other than it is. (Reports are off under any shell at its
+    /// prompt, see `guard_shell`.)
+    keys_pg: Option<libc::pid_t>,
     /// The shell's binary (a shell that `exec`ed a program is that program).
     shell_exe: Option<PathBuf>,
     /// When the foreground was last looked at.
@@ -525,6 +744,10 @@ struct Keep {
     dirty: bool,
     /// [`record::SAVE_EVERY`] (`$PTXP_HOLD_SAVE_MS` in tests).
     every: Duration,
+    /// A restored session's agent and environment, until a window types
+    /// into it: what a save keeps when the shell runs no agent yet (its
+    /// resume command is only typed), so parking it loses nothing.
+    prior: Option<(agents::Agent, std::collections::BTreeMap<String, String>)>,
 }
 
 /// A session restored from its record. Its stream starts at `base` (a
@@ -550,10 +773,35 @@ fn restored_base(old_total: u64) -> u64 {
     ((old_total >> 40) + 1) << 40
 }
 
+/// Process group leader `pg` has a child in its own group: something runs
+/// in front under it.
+fn runs_in_group(pg: libc::pid_t) -> bool {
+    let in_group = |pid: &str| {
+        std::fs::read_to_string(format!("/proc/{pid}/stat")).ok().and_then(|st| st.rsplit_once(')').map(|(_, r)| r.split_whitespace().nth(2).and_then(|g| g.parse::<libc::pid_t>().ok()) == Some(pg))).unwrap_or(false)
+    };
+    match std::fs::read_to_string(format!("/proc/{pg}/task/{pg}/children")) {
+        Ok(kids) => kids.split_whitespace().any(in_group),
+        Err(_) => std::fs::read_dir("/proc").into_iter().flatten().flatten().any(|e| {
+            let n = e.file_name();
+            let n = n.to_string_lossy();
+            n.bytes().all(|b| b.is_ascii_digit()) && n != pg.to_string().as_str() && in_group(&n)
+        }),
+    }
+}
+
+/// An interactive shell's binary name.
+fn is_shell(name: &str) -> bool {
+    matches!(name, "zsh" | "bash" | "sh" | "dash" | "fish" | "ksh" | "mksh" | "tcsh" | "csh" | "nu" | "xonsh" | "elvish")
+}
+
 /// The line between the old screen and the new shell.
 fn restart_note(r: &record::Record, machine: Option<&str>, same_boot: bool, cwd: &str) -> Vec<u8> {
     let who = machine.unwrap_or("this machine");
-    let what = if same_boot { "this session's holder stopped".to_string() } else { format!("{who} restarted") };
+    let what = match r.parked {
+        Some(_) => "saved after a week with no window".to_string(),
+        None if same_boot => "this session's holder stopped".to_string(),
+        None => format!("{who} restarted"),
+    };
     let mut was = String::new();
     if r.agent.is_none() {
         if let Some(c) = r.cmd.as_ref().filter(|c| !c.is_empty()) {
@@ -588,10 +836,13 @@ impl Server {
             restored: None,
             typeahead: None,
             killed: false,
+            dir: PathBuf::new(),
+            name: String::new(),
+            last_window: activity::now(),
+            parked: None,
             ring_modes: Default::default(),
             cur: Default::default(),
-            reports_by_shell: false,
-            keys_by_shell: false,
+            keys_pg: None,
             shell_exe: None,
             fg_checked: Instant::now(),
             in_filter: Default::default(),
@@ -602,22 +853,51 @@ impl Server {
         }
     }
 
-    /// The shell itself is in front on its terminal (no program it started
-    /// runs there now, and it did not `exec` one).
-    fn shell_in_front(&self) -> bool {
+    /// The terminal's foreground process group (0: none).
+    fn fg(&self) -> libc::pid_t {
         #[cfg(test)]
         if let Some(f) = self.front {
-            return f;
+            // Tests: 1 is a shell, 2 a program.
+            return if f { 1 } else { 2 };
         }
         // SAFETY: tcgetpgrp on our PTY master.
-        let pg = unsafe { libc::tcgetpgrp(self.master) };
-        if pg <= 0 || pg != self.pid {
+        unsafe { libc::tcgetpgrp(self.master) }.max(0)
+    }
+
+    /// Process group `pg` is a shell: the session's own (unless it `exec`ed
+    /// a program), or one started from it (`bash`, `zsh`, a `nix develop`)
+    /// at its own prompt.
+    fn fg_is_shell(&self, pg: libc::pid_t) -> bool {
+        #[cfg(test)]
+        if self.front.is_some() {
+            return pg == 1;
+        }
+        if pg <= 0 {
             return false;
         }
-        match (&self.shell_exe, std::fs::read_link(format!("/proc/{}/exe", self.pid))) {
-            (Some(want), Ok(is)) => *want == is,
-            _ => true,
-        }
+        let shell = if pg == self.pid {
+            match (&self.shell_exe, std::fs::read_link(format!("/proc/{}/exe", self.pid))) {
+                (Some(want), Ok(is)) => *want == is,
+                _ => true,
+            }
+        } else {
+            std::fs::read_link(format!("/proc/{pg}/exe")).ok().and_then(|e| e.file_name().map(|n| n.to_string_lossy().into_owned())).is_some_and(|n| is_shell(&n))
+        };
+        // At its prompt, not running something in its own group (a wrapper
+        // script, a shell without job control).
+        shell && !runs_in_group(pg)
+    }
+
+    /// A shell is in front.
+    fn shell_in_front(&self) -> bool {
+        self.fg_is_shell(self.fg())
+    }
+
+    /// A mode turned on by `pg`, with a shell other than `pg` in front now:
+    /// whoever asked for it is gone.
+    fn left_behind(&self, on: bool, pg: Option<libc::pid_t>) -> bool {
+        let fg = self.fg();
+        on && pg != Some(fg) && self.fg_is_shell(fg)
     }
 
     /// The program in front repaints (it was sent SIGWINCH): a window that
@@ -640,14 +920,19 @@ impl Server {
     /// from the input.
     fn guard_shell(&mut self) {
         let st = &self.cur.state;
-        let (reports, keys) = (st.reports() && !self.reports_by_shell, st.keys() && !self.keys_by_shell);
-        if !(reports || keys) || self.fg_checked.elapsed() < SHELL_CHECK {
+        if !(st.reports() || st.keys()) || self.fg_checked.elapsed() < SHELL_CHECK {
             return;
         }
         self.fg_checked = Instant::now();
-        if !self.shell_in_front() {
+        // Reports never stay on under a shell at its prompt, whoever asked
+        // (a program can turn them on and die before its output is read, so
+        // who asked is not always known); key encodings are the asker's (a
+        // shell may use kitty keys itself).
+        let (reports, keys) = (st.reports() && self.shell_in_front(), self.left_behind(st.keys(), self.keys_pg));
+        if !(reports || keys) {
             return;
         }
+        let st = self.cur.state.clone();
         let off = st.to(&st.without(reports, keys));
         self.broadcast(&off);
     }
@@ -660,15 +945,33 @@ impl Server {
                 if p.get(4) != Some(&1) {
                     self.act.input(activity::now());
                 }
-                let window = p.get(13).map(|n| *n as usize).and_then(|n| p.get(14..14 + n)).filter(|w| !w.is_empty()).map(<[u8]>::to_vec);
+                // `<window>.<connection>`: the window's later connection wins,
+                // whichever says hello first (a slow, abandoned one can start
+                // after its replacement and must not take the window over).
+                let id = p.get(13).map(|n| *n as usize).and_then(|n| p.get(14..14 + n)).filter(|w| !w.is_empty()).map(<[u8]>::to_vec);
+                let (window, seq) = match &id {
+                    Some(w) => match w.iter().rposition(|b| *b == b'.') {
+                        Some(k) => (Some(w[..k].to_vec()), std::str::from_utf8(&w[k + 1..]).ok().and_then(|s| s.parse::<u64>().ok()).unwrap_or(0)),
+                        None => (Some(w.clone()), 0),
+                    },
+                    None => (None, 0),
+                };
                 if window.is_some() {
+                    let mut newer_exists = false;
                     for (j, c) in self.clients.iter_mut().enumerate() {
                         if j != i && c.window == window {
-                            c.superseded = true;
+                            if c.seq <= seq {
+                                c.superseded = true;
+                            } else {
+                                newer_exists = true;
+                            }
                         }
                     }
+                    self.clients[i].superseded = newer_exists;
                 }
                 self.clients[i].window = window;
+                self.clients[i].seq = seq;
+                self.saw_window();
                 self.welcome(i, &p)
             }
             DATA if self.clients[i].superseded => {}
@@ -676,12 +979,14 @@ impl Server {
                 self.act.input(activity::now());
                 if let Some(k) = &mut self.keep {
                     k.dirty = true;
+                    k.prior = None;
                 }
                 let p = self.typed(p);
                 write_all_fd(self.master, &p)
             }
             RESIZE if p.len() >= 4 => self.sized(u16::from_be_bytes([p[0], p[1]]), u16::from_be_bytes([p[2], p[3]])),
             // SAFETY: signalling our child's process group.
+            PARK if p.len() >= 8 => self.park(i, u64::from_be_bytes(p[..8].try_into().unwrap_or_default())),
             KILL => unsafe {
                 self.killed = true;
                 libc::kill(-self.pid, libc::SIGHUP);
@@ -691,13 +996,12 @@ impl Server {
         }
     }
 
-    /// What goes to the PTY of what a window typed. A shell in front reads
-    /// mouse, focus and theme reports only when it asked for them itself:
-    /// any other (a terminal still in a dead program's mode, an older
-    /// attach) is dropped, a report cut across two frames included.
+    /// What goes to the PTY of what a window typed. A shell at its prompt
+    /// never reads a mouse, focus or theme report (a terminal still in a
+    /// dead program's mode, an older attach): dropped, a report cut across
+    /// two frames included.
     fn typed(&mut self, p: Vec<u8>) -> Vec<u8> {
-        let shell_asked = self.cur.state.reports() && self.reports_by_shell;
-        if !shell_asked && (p.contains(&0x1b) || self.in_filter.waiting()) && self.shell_in_front() {
+        if (p.contains(&0x1b) || self.in_filter.waiting()) && self.shell_in_front() {
             let keys = self.in_filter.keys(&crate::modes::State::default(), &p);
             self.in_filter_at = self.in_filter.waiting().then(|| Instant::now() + crate::modes::Filter::WAIT);
             return keys;
@@ -722,6 +1026,12 @@ impl Server {
         }
     }
 
+    /// The ring's first byte is where a terminal can start reading.
+    #[cfg(test)]
+    fn ring_starts_clean(&self) -> bool {
+        !self.ring_modes.mid_sequence() && self.ring.front().is_none_or(|b| !(0x80..0xc0).contains(b))
+    }
+
     /// The terminal modes at stream offset `at` (within the ring).
     fn modes_at(&self, at: u64) -> crate::modes::State {
         let mut m = self.ring_modes.clone();
@@ -743,7 +1053,7 @@ impl Server {
         let home = std::env::var("HOME").unwrap_or_else(|_| "/".into());
         // A restored session goes back where its shell was.
         let was = rec.as_ref().map(|r| r.0.cwd.clone()).filter(|c| !c.is_empty());
-        let cwd = [was, o.dir.clone(), Some("/work".into()), Some(home.clone())].into_iter().flatten().find(|p| Path::new(p).is_dir()).unwrap_or_else(|| "/".into());
+        let cwd = start_cwd(was.as_deref(), o.dir.as_deref(), &home, |p| Path::new(p).is_dir());
         // Its environment essentials (a listed few: agents::ENV_KEEP), and a
         // terminal type for a server the machine's restore started.
         let mut envs: Vec<std::ffi::CString> = Vec::new();
@@ -805,7 +1115,12 @@ impl Server {
         let act = activity::Recorder::new(activity::act_path(d, &o.session), activity::now());
         let mut sv = Server::new(listener, m, pid, count_file, act);
         sv.shell_exe = std::fs::canonicalize(&shell).ok();
+        (sv.dir, sv.name) = (d.to_path_buf(), o.session.clone());
+        sv.saw_window();
         let boot = record::boot_id();
+        // Back from being saved: written again at once, as a live session's.
+        let was_parked = rec.as_ref().is_some_and(|(r, _)| r.parked.is_some());
+        let prior = rec.as_ref().and_then(|(r, _)| r.agent.clone().map(|a| (a, r.env.clone())));
         if let Some((r, tail)) = rec {
             // The old screen's tail, the note, then the new shell: from a new block.
             let base = restored_base(r.total);
@@ -830,11 +1145,86 @@ impl Server {
                 rows: o.rows,
                 // The first output is written at once; nothing before it.
                 saved: Instant::now().checked_sub(record::SAVE_EVERY).unwrap_or_else(Instant::now),
-                dirty: false,
+                dirty: was_parked,
                 every: std::env::var("PTXP_HOLD_SAVE_MS").ok().and_then(|v| v.parse().ok()).map_or(record::SAVE_EVERY, Duration::from_millis),
+                prior,
             });
         }
         Ok(sv)
+    }
+
+    /// A window is (or was just) here: `<session>.seen` says when.
+    fn saw_window(&mut self) {
+        self.last_window = activity::now();
+        if !self.name.is_empty() {
+            let _ = std::fs::write(seen_path(&self.dir, &self.name), self.last_window.to_string());
+        }
+    }
+
+    /// [`PARK`] from client `i`: saved and ending, or refused (answered).
+    fn park(&mut self, i: usize, cutoff: u64) {
+        let ok = self.try_park(i, cutoff);
+        self.clients[i].out.extend(encode(PARKED, &[ok as u8]));
+        if ok {
+            self.parked = Some(Instant::now());
+            // SAFETY: signalling our child's process group.
+            unsafe {
+                libc::kill(-self.pid, libc::SIGHUP);
+                libc::kill(self.pid, libc::SIGHUP);
+            }
+        }
+    }
+
+    fn try_park(&mut self, i: usize, cutoff: u64) -> bool {
+        // A connection already closed (a `--has` that came and went) is no one.
+        let closed = |c: &Client| {
+            let mut b = 0u8;
+            // SAFETY: a one-byte peek into a valid buffer on our socket.
+            unsafe { libc::recv(c.s.as_raw_fd(), (&mut b as *mut u8).cast(), 1, libc::MSG_PEEK | libc::MSG_DONTWAIT) == 0 }
+        };
+        let others = self.clients.iter().enumerate().any(|(j, c)| j != i && !closed(c));
+        // Nothing to save to, already going, a window came after the cutoff,
+        // or anyone but the asker connected (a window on its way in).
+        if self.keep.is_none() || self.parked.is_some() || self.name.is_empty() || self.last_window > cutoff || others {
+            return false;
+        }
+        // No one can reach it from here on; one that connected before is
+        // still waiting to be accepted, and keeps it.
+        let path = sock(&self.dir, &self.name);
+        let _ = std::fs::remove_file(&path);
+        let mut late = false;
+        while let Ok((s, _)) = self.listener.accept() {
+            let _ = s.set_nonblocking(true);
+            self.clients.push(Client { s, inbuf: Vec::new(), out: Vec::new(), hello: false, at: Instant::now(), window: None, superseded: false, seq: 0 });
+            late = true;
+        }
+        if late || !self.save_parked() {
+            // Reachable again (the asker holds the name's lock: no one else binds it).
+            if let Ok(l) = UnixListener::bind(&path) {
+                let _ = l.set_nonblocking(true);
+                self.listener = l;
+            }
+            return false;
+        }
+        for f in [d_pid(&self.dir, &self.name), activity::act_path(&self.dir, &self.name), seen_path(&self.dir, &self.name)] {
+            let _ = std::fs::remove_file(f);
+        }
+        // Ended on purpose, but never forgotten: the record stays.
+        self.keep = None;
+        true
+    }
+
+    /// The session as it is now, written with `parked` set, on disk before
+    /// this returns true.
+    fn save_parked(&mut self) -> bool {
+        let Some(k) = &self.keep else { return false };
+        let n = self.ring.len().min(record::TAIL + 4096);
+        let out: Vec<u8> = self.ring.iter().skip(self.ring.len() - n).copied().collect();
+        let tail = record::tail_of(&out).to_vec();
+        let now = activity::now();
+        let (agent, env) = k.prior.clone().map(|(a, e)| (Some(a), e)).unwrap_or_default();
+        let r = record::Record { v: 1, session: k.session.clone(), boot: k.boot.clone(), cwd: k.cwd.clone(), agent, env, total: self.total, cols: k.cols, rows: k.rows, at: now, parked: Some(now), ..Default::default() };
+        k.writer.park(r, tail, self.pid as u32, Duration::from_secs(10))
     }
 
     /// Hand the session's state to the writer when it is due.
@@ -961,14 +1351,9 @@ impl Server {
     fn broadcast(&mut self, data: &[u8]) {
         let (had_reports, had_keys) = (self.cur.state.reports(), self.cur.state.keys());
         self.cur.observe(data);
-        if (!had_reports && self.cur.state.reports()) || (!had_keys && self.cur.state.keys()) {
-            let shell = self.shell_in_front();
-            if !had_reports && self.cur.state.reports() {
-                self.reports_by_shell = shell;
-            }
-            if !had_keys && self.cur.state.keys() {
-                self.keys_by_shell = shell;
-            }
+        let _ = had_reports;
+        if !had_keys && self.cur.state.keys() {
+            self.keys_pg = Some(self.fg());
         }
         self.ring.extend(data.iter().copied());
         self.total += data.len() as u64;
@@ -976,6 +1361,16 @@ impl Server {
         if over > 0 {
             let gone: Vec<u8> = self.ring.drain(..over).collect();
             self.ring_modes.observe(&gone);
+            // The ring starts where a replay can: never inside an escape
+            // sequence or a UTF-8 character. A replay from the middle of one
+            // printed its tail as text (`53;153;153m`, prod 2026-11-01).
+            while let Some(&b) = self.ring.front() {
+                if !self.ring_modes.mid_sequence() && !(0x80..0xc0).contains(&b) {
+                    break;
+                }
+                self.ring.pop_front();
+                self.ring_modes.observe(&[b]);
+            }
         }
         let f = encode(DATA, data);
         for c in self.clients.iter_mut().filter(|c| c.hello) {
@@ -998,7 +1393,7 @@ impl Server {
                 fds.push(libc::pollfd { fd: c.s.as_raw_fd(), events: ev, revents: 0 });
             }
             // SAFETY: fds is a valid array of pollfd.
-            let guarding = (self.cur.state.reports() && !self.reports_by_shell) || (self.cur.state.keys() && !self.keys_by_shell);
+            let guarding = self.cur.state.reports() || self.cur.state.keys();
             let wait = if self.in_filter_at.is_some() {
                 crate::modes::Filter::WAIT.as_millis() as i32
             } else if shell_done {
@@ -1018,7 +1413,7 @@ impl Server {
             if fds[0].revents & libc::POLLIN != 0 {
                 while let Ok((s, _)) = self.listener.accept() {
                     let _ = s.set_nonblocking(true);
-                    self.clients.push(Client { s, inbuf: Vec::new(), out: Vec::new(), hello: false, at: Instant::now(), window: None, superseded: false });
+                    self.clients.push(Client { s, inbuf: Vec::new(), out: Vec::new(), hello: false, at: Instant::now(), window: None, superseded: false, seq: 0 });
                 }
             }
             if !shell_done && fds[1].revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR) != 0 {
@@ -1101,6 +1496,14 @@ impl Server {
             for (i, c) in self.clients.iter().enumerate() {
                 gone[i] |= c.superseded;
             }
+            if self.clients.iter().zip(&gone).any(|(c, g)| *g && c.hello) {
+                self.saw_window();
+            }
+            // Parked: a program that outlives the hangup is ended.
+            if self.parked.is_some_and(|t| t.elapsed() > Duration::from_secs(10)) && !shell_done {
+                // SAFETY: signalling our child's process group.
+                unsafe { libc::kill(-self.pid, libc::SIGKILL) };
+            }
             let newest_at = self.clients.iter().map(|c| c.at).max();
             for (i, c) in self.clients.iter().enumerate() {
                 if c.out.len() > DROP_AT && Some(c.at) != newest_at {
@@ -1159,6 +1562,10 @@ fn tty_size(fd: RawFd) -> Option<(u16, u16)> {
 
 /// The client: this terminal raw, its bytes to the session, the session's to it.
 fn attach(d: &Path, o: &HoldOpts) -> io::Result<i32> {
+    // What started this client (the window's `su`, the terminal service):
+    // once it is gone, so is the window, even when its terminal stays open.
+    // SAFETY: getppid cannot fail.
+    let parent = unsafe { libc::getppid() };
     let mut s = ensure(d, o)?;
     // SAFETY: termios calls on fd 0; a failure leaves it as it was.
     let saved = unsafe {
@@ -1201,7 +1608,7 @@ fn attach(d: &Path, o: &HoldOpts) -> io::Result<i32> {
             unsafe { std::ffi::CStr::from_ptr(p) }.to_string_lossy().into_owned()
         }
     };
-    let code = pump(&mut s, &tty);
+    let code = pump(&mut s, &tty, parent);
     if let Some(t) = saved {
         // SAFETY: restoring what we read.
         unsafe { libc::tcsetattr(0, libc::TCSANOW, &t) };
@@ -1217,12 +1624,25 @@ fn start_extra(p: &[u8]) -> Option<String> {
     Some(format!(";{total};{modes}"))
 }
 
-fn pump(s: &mut UnixStream, tty: &str) -> i32 {
+/// The process that started a client is gone: it was reparented (main2,
+/// 2026-11-05: the terminal service killed a window's `su` and kept its
+/// PTY open, so no EOF ever came, and each reconnect left one more dead
+/// connection on its session, 6 on one tab).
+fn orphaned(parent: libc::pid_t) -> bool {
+    // SAFETY: getppid cannot fail.
+    unsafe { libc::getppid() != parent }
+}
+
+fn pump(s: &mut UnixStream, tty: &str, parent: libc::pid_t) -> i32 {
     let proto2 = std::env::var(PROTO_ENV).as_deref() == Ok("2");
     let mut inbuf = Vec::new();
     let mut buf = vec![0u8; 64 << 10];
     let out = |d: &[u8]| write_all_fd(1, d);
     loop {
+        if orphaned(parent) {
+            // Its window is gone: the session stays for the next connection.
+            return 0;
+        }
         if WINCH.swap(false, std::sync::atomic::Ordering::SeqCst) {
             if let Some((c, r)) = tty_size(0) {
                 let mut p = c.to_be_bytes().to_vec();
@@ -1285,6 +1705,23 @@ fn pump(s: &mut UnixStream, tty: &str) -> i32 {
 
 #[cfg(test)]
 mod tests {
+
+    /// `ptxp` in ~/Projects/kortix opens in /work/Projects/kortix; a folder
+    /// not on the box yet opens in its nearest existing parent.
+    #[test]
+    fn a_window_starts_in_its_folder_or_the_nearest_parent() {
+        let have = ["/work", "/work/Projects", "/work/Projects/kortix", "/home/dev", "/tmp/old"];
+        let is_dir = |p: &str| have.contains(&p);
+        assert_eq!(start_cwd(None, Some("/work/Projects/kortix"), "/home/dev", is_dir), "/work/Projects/kortix");
+        assert_eq!(start_cwd(None, Some("/work/Projects/kortix/apps/new"), "/home/dev", is_dir), "/work/Projects/kortix");
+        assert_eq!(start_cwd(None, Some("/work/Elsewhere/x"), "/home/dev", is_dir), "/work");
+        assert_eq!(start_cwd(None, None, "/home/dev", is_dir), "/work");
+        assert_eq!(start_cwd(Some("/tmp/old"), Some("/work/Projects"), "/home/dev", is_dir), "/tmp/old", "a restored shell goes back");
+        assert_eq!(start_cwd(Some("/gone"), Some("/work/Projects"), "/home/dev", is_dir), "/work/Projects");
+        assert_eq!(start_cwd(None, None, "/home/dev", |p| p == "/home/dev"), "/home/dev");
+        assert_eq!(start_cwd(None, Some("relative"), "/h", |_| false), "/");
+    }
+
     use super::*;
 
     #[test]
@@ -1321,6 +1758,41 @@ mod tests {
     }
 
     const T0: u64 = 1_800_000_000;
+
+    /// main2, 2026-11-05: what an older client left on the box. Only its
+    /// connections whose window died are ended; the servers (the window's,
+    /// the restore's), a live connection, one just reparented and another
+    /// user's are left alone.
+    #[test]
+    fn only_the_connections_an_older_client_left_behind_are_reaped() {
+        let p = tempfile::tempdir().unwrap();
+        let proc_ = p.path();
+        // Up 1000 s; 100 ticks a second.
+        std::fs::write(proc_.join("uptime"), "1000.00 5000.00\n").unwrap();
+        let ps = |pid: i32, argv: &[&str], uid: u32, ppid: i32, started_s: u64, fds: &[&str]| {
+            let d = proc_.join(pid.to_string());
+            std::fs::create_dir_all(d.join("fd")).unwrap();
+            std::fs::write(d.join("cmdline"), argv.iter().map(|a| format!("{a}\0")).collect::<String>()).unwrap();
+            std::fs::write(d.join("status"), format!("Name:\tptxp\nUid:\t{uid}\t{uid}\t{uid}\t{uid}\n")).unwrap();
+            std::fs::write(d.join("stat"), format!("{pid} (ptxp) S {ppid} {pid} {pid} 0 -1 0 0 0 0 0 0 0 0 0 20 0 1 0 {} 0 0\n", started_s * 100)).unwrap();
+            for (i, t) in fds.iter().enumerate() {
+                std::os::unix::fs::symlink(t, d.join("fd").join(i.to_string())).unwrap();
+            }
+        };
+        let client = ["/usr/local/bin/ptxp", "hold", "tab-300a18", "--cols", "143", "--from", "3298534885058"];
+        let tty = ["/dev/pts/57", "/dev/pts/57", "/dev/pts/57", "socket:[377353]"];
+        ps(111590, &client, 1000, 1, 100, &tty); // its su was killed hours ago: reaped
+        ps(3516218, &client, 1000, 1, 900, &tty); // a later one: reaped
+        ps(23142, &client, 1000, 23126, 100, &tty); // its su is alive: a window
+        ps(4000, &client, 1000, 1, 990, &tty); // reparented 10 s ago: may be a server starting
+        ps(4001, &client, 0, 1, 100, &tty); // root's
+        let server = ["/dev/null", "/dev/null", "/dev/null", "/dev/pts/ptmx", "socket:[1]"];
+        ps(72139, &["/usr/local/bin/ptxp", "hold", "tab-6f91b1", "--cols", "33"], 1000, 1, 100, &server);
+        ps(715, &["/usr/local/lib/ptxp/2c025d66153fb2c7/ptxp", "hold", "--restore"], 1000, 1, 2, &server);
+        ps(560013, &["/usr/local/bin/ptxp", "agent"], 1000, 1, 100, &["/dev/null"]);
+        ps(9000, &["/usr/bin/hold", "tab-x"], 1000, 1, 100, &tty);
+        assert_eq!(orphans(proc_, 1000, 100), vec![111590, 3516218]);
+    }
 
     #[test]
     fn an_idle_agent_at_its_prompt_does_not_keep_the_box_awake() {
@@ -1428,7 +1900,7 @@ mod tests {
         let (c, _) = UnixStream::pair().unwrap();
         let mut sv = Server::new(listener, -1, 0, d.path().join("c"), activity::Recorder::new(d.path().join("a"), activity::now()));
         sv.broadcast(total_out);
-        sv.clients.push(Client { s: c, inbuf: Vec::new(), out: Vec::new(), hello: false, at: Instant::now(), window: None, superseded: false });
+        sv.clients.push(Client { s: c, inbuf: Vec::new(), out: Vec::new(), hello: false, at: Instant::now(), window: None, superseded: false, seq: 0 });
         let mut hello = vec![0, 80, 0, 24];
         match from {
             Some(f) => {
@@ -1457,7 +1929,7 @@ mod tests {
         sv.broadcast(b"|note|");
         sv.restored = Some(Restored { base, old_total, tail: tail.len() as u64 });
         sv.broadcast(new);
-        sv.clients.push(Client { s: c, inbuf: Vec::new(), out: Vec::new(), hello: false, at: Instant::now(), window: None, superseded: false });
+        sv.clients.push(Client { s: c, inbuf: Vec::new(), out: Vec::new(), hello: false, at: Instant::now(), window: None, superseded: false, seq: 0 });
         let mut hello = vec![0, 80, 0, 24];
         match from {
             Some(f) => {
@@ -1540,10 +2012,29 @@ mod tests {
         // A program in front gets everything as typed.
         sv.front = Some(false);
         assert_eq!(sv.typed(b"\x1b[<35;1;1M".to_vec()), b"\x1b[<35;1;1M");
-        unsafe {
-            libc::close(fds[0]);
-            libc::close(fds[1]);
+        // Not closed here: the fds are left to the process (closing them while
+        // other tests run in parallel can close one of theirs).
+    }
+
+    /// A ring trimmed past its limit starts at the next sequence (or
+    /// character) boundary: a replay from its start never begins with the
+    /// tail of a color sequence printed as text.
+    #[test]
+    fn the_ring_never_starts_inside_a_sequence_or_a_character() {
+        let d = tempfile::tempdir().unwrap();
+        let listener = UnixListener::bind(d.path().join("s")).unwrap();
+        let mut sv = Server::new(listener, -1, 0, d.path().join("c"), activity::Recorder::new(d.path().join("a"), activity::now()));
+        sv.front = Some(false);
+        sv.ring_max = 16;
+        // Claude Code's dim grey: `ESC[38;2;153;153;153m`, then text, again and again.
+        for _ in 0..50 {
+            sv.broadcast("\x1b[38;2;153;153;153m·é·".as_bytes());
+            assert!(sv.ring_starts_clean(), "{:?}", String::from_utf8_lossy(&sv.ring.iter().copied().collect::<Vec<_>>()));
+            assert_eq!(sv.oldest() + sv.ring.len() as u64, sv.total);
         }
+        let ring: Vec<u8> = sv.ring.iter().copied().collect();
+        assert!(ring.first().is_none_or(|b| !(0x80..0xc0).contains(b)), "{ring:?}");
+        assert!(!String::from_utf8_lossy(&ring).contains("53;153"), "{:?}", String::from_utf8_lossy(&ring));
     }
 
     /// A window that connects again supersedes its older connection: what
@@ -1567,13 +2058,21 @@ mod tests {
         };
         for _ in 0..3 {
             let (c, _) = UnixStream::pair().unwrap();
-            sv.clients.push(Client { s: c, inbuf: Vec::new(), out: Vec::new(), hello: false, at: Instant::now(), window: None, superseded: false });
+            sv.clients.push(Client { s: c, inbuf: Vec::new(), out: Vec::new(), hello: false, at: Instant::now(), window: None, superseded: false, seq: 0 });
         }
         sv.on_frame(0, HELLO, hello(None, "w1"));
         sv.on_frame(2, HELLO, hello(None, "w2"));
         sv.on_frame(0, DATA, b"a".to_vec());
         sv.on_frame(1, HELLO, hello(Some(0), "w1"));
         assert!(sv.clients[0].superseded && !sv.clients[2].superseded, "only the same window's");
+        // An abandoned earlier connection that only now says hello (its shell
+        // was slow) never takes the window over from its replacement.
+        let (c, _) = UnixStream::pair().unwrap();
+        sv.clients.push(Client { s: c, inbuf: Vec::new(), out: Vec::new(), hello: false, at: Instant::now(), window: None, superseded: false, seq: 0 });
+        sv.on_frame(1, HELLO, hello(Some(0), "w1.7"));
+        sv.on_frame(3, HELLO, hello(Some(0), "w1.6"));
+        assert!(sv.clients[3].superseded && !sv.clients[1].superseded, "the later connection keeps the window");
+        sv.on_frame(3, DATA, b"stale".to_vec());
         sv.on_frame(0, DATA, b"late".to_vec());
         sv.on_frame(1, DATA, b"b".to_vec());
         sv.on_frame(2, DATA, b"c".to_vec());
@@ -1581,10 +2080,8 @@ mod tests {
         // SAFETY: a valid buffer.
         let n = unsafe { libc::read(fds[0], buf.as_mut_ptr().cast(), buf.len()) };
         assert_eq!(&buf[..n as usize], b"abc");
-        unsafe {
-            libc::close(fds[0]);
-            libc::close(fds[1]);
-        }
+        // Not closed here: the fds are left to the process (closing them while
+        // other tests run in parallel can close one of theirs).
     }
 
     /// START names the stream's end and the modes where the window resumes.
@@ -1600,7 +2097,7 @@ mod tests {
         sv.broadcast(b"\x1b[?1003l\x1b[?1049l$ ");
         let start = |sv: &mut Server, from: u64| {
             sv.clients.clear();
-            sv.clients.push(Client { s: c.try_clone().unwrap(), inbuf: Vec::new(), out: Vec::new(), hello: false, at: Instant::now(), window: None, superseded: false });
+            sv.clients.push(Client { s: c.try_clone().unwrap(), inbuf: Vec::new(), out: Vec::new(), hello: false, at: Instant::now(), window: None, superseded: false, seq: 0 });
             let mut hello = vec![0, 80, 0, 24, 1];
             hello.extend_from_slice(&from.to_be_bytes());
             sv.welcome(0, &hello);
