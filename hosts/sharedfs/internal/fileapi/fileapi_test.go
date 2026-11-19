@@ -371,3 +371,18 @@ func TestMkdirMoveRemove(t *testing.T) {
 		t.Fatalf("dot-dot path: %d", x.status)
 	}
 }
+
+func TestMoveMakesDestinationFolders(t *testing.T) {
+	r := newRig(t)
+	r.put("vm", "/a", []byte("a"), nil)
+	if x := r.do("POST", "vm", "move", url.Values{"src": {"/a"}, "dst": {"/n/m/a"}}, nil); x.status != 200 {
+		t.Fatalf("move into folders that do not exist: %d %s", x.status, x.body)
+	}
+	all := entries(t, r.do("GET", "vm", "list", url.Values{"recursive": {"1"}}, nil).json(t))
+	if all["/n/m/a"] == nil || all["/a"] != nil {
+		t.Fatalf("after the move: %v", all)
+	}
+	if x := r.do("POST", "vm", "move", url.Values{"src": {"/missing"}, "dst": {"/p/q"}}, nil); x.status != 404 {
+		t.Fatalf("move of a missing file: %d %s", x.status, x.body)
+	}
+}

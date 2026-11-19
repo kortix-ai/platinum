@@ -379,7 +379,8 @@ func removeTree(c *client2.Client, dir uint64, path string) error {
 	return nil
 }
 
-// move renames src to dst (RENAME_NOREPLACE unless overwrite).
+// move renames src to dst (RENAME_NOREPLACE unless overwrite), making dst's
+// missing parent folders.
 func (a *API) move(vol string, src, dst []string, overwrite bool) (Entry, error) {
 	if len(src) == 0 || len(dst) == 0 {
 		return Entry{}, aerr(400, "bad_request", "the volume root cannot be moved")
@@ -396,7 +397,9 @@ func (a *API) move(vol string, src, dst []string, overwrite bool) (Entry, error)
 	if err != nil {
 		return Entry{}, err
 	}
-	dp, err := dirOf(c, dst[:len(dst)-1], false)
+	// The destination's missing folders are made, as a block volume's move
+	// and a PUT here do.
+	dp, err := dirOf(c, dst[:len(dst)-1], true)
 	if err != nil {
 		return Entry{}, err
 	}
