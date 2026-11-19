@@ -510,8 +510,8 @@ export function buildServer(client: Platinum, opts: BuildServerOpts = {}): McpSe
       + 'Every result names the sandbox it ran on. Background processes are killed when the command '
       + 'returns — daemonize with setsid if something must keep running. On timeout you get PARTIAL '
       + 'output back. stdout and stderr share one ~50 KB output budget, with the cut clearly marked. '
-      + 'The default pt-base template is Debian with Python 3.12 and pip (no git, no node); '
-      + 'apt-get installs more, or use template_list + sandbox_create for richer images.',
+      + 'The default pt-base template is Debian with Python 3.12, pip and bash (no git, node, curl or wget: '
+      + 'apt-get installs them), or use template_list + sandbox_create for richer images.',
     inputSchema: {
       sandbox_id: stableIdSchema.optional().describe('Sandbox id, as returned by sandbox_create, sandbox_list, or echoed in every run_command result. Omit to reuse the tagged default sandbox (auto-created on first use).'),
       command: z.string().min(1).max(262_144).describe('Shell command line, run via sh -c (max 256 KiB — for a bigger script, write it with fs_write and run `sh /path`).'),

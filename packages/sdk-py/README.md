@@ -182,8 +182,8 @@ API-key management, audit-log queries, billing.
   directly inside the sandbox (`exec` with `wget`).
 - **`exec`/`run_code` are buffered**, not streaming — output arrives after the command
   exits (default timeout 30 s via `timeout_ms`). `run_code` source is capped at 1 MiB.
-- **Template names and minimums are per-deployment.** `pt-base` (busybox — no
-  git/pip/node/`httpd` inside; `nc`/`wget` available) exists on default installs; hosted
+- **Template names and minimums are per-deployment.** `pt-base` (Debian with Python 3.12, pip, bash
+  and apt-get; no git, node, curl, wget or nc until you `apt-get install` them) exists on default installs; hosted
   deployments may only offer other templates with higher cpu/ram minimums. Call
   `templates.list()` first; a below-minimum create fails with a clear 400.
 - **Background processes are reaped when their `exec` call returns.** Use
