@@ -1557,7 +1557,7 @@ func (fd *fileData) upload(shas []string, idx []int) error {
 			}
 			if err != nil {
 				emu.Lock()
-				if first == nil {
+				if first == nil || errors.Is(err, errNoSpace) { // out of space wins: the caller says ENOSPC
 					first = err
 				}
 				emu.Unlock()

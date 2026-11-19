@@ -40,6 +40,7 @@ func newFakeS3(t *testing.T) (*fakeS3, string) {
 			case <-r.Context().Done():
 			case <-time.After(3 * time.Second):
 			}
+			w.WriteHeader(503)
 			return
 		}
 		if f.down.Load() || f.fail.Add(-1) >= 0 {
@@ -323,31 +324,29 @@ func TestS3RefusedChunkStaysQueued(t *testing.T) {
 	}
 }
 
-// TestS3StalledPutIsRetried: a chunk PUT the store holds without answering
-// is abandoned after s3Stall without progress and retried; the durable ack does not
-// wait out the stall.
+// TestS3StalledPutIsRetried: a chunk request the store holds without
+// answering gets a hedge after s3Hedge; the first answer wins, so the
+// durable ack does not wait out the stall.
 func TestS3StalledPutIsRetried(t *testing.T) {
 	f, url := newFakeS3(t)
 	cs, quit := s3Store(t, t.TempDir(), url, "s3", 0)
 	defer close(quit)
-	saved := s3Stall.Load()
-	s3Stall.Store(int64(300 * time.Millisecond))
-	defer s3Stall.Store(saved)
+	saved := s3Hedge.Load()
+	s3Hedge.Store(int64(300 * time.Millisecond))
+	defer s3Hedge.Store(saved)
 	b := randChunk(1000)
-	f.hang.Store(2)
+	f.hang.Store(1)
 	t0 := time.Now()
 	if err := cs.putReplicated(shaHex(b), b); err != nil {
 		t.Fatal(err)
 	}
-	if d := time.Since(t0); d > 5*time.Second || f.count() != 1 {
+	if d := time.Since(t0); d > 2*time.Second || f.count() != 1 {
 		t.Fatalf("put took %v, %d objects", d, f.count())
 	}
 	f.hang.Store(1)
+	t0 = time.Now()
 	got, err := cs.s3.GetChunk(shaHex(b))
-	if err == nil {
-		t.Fatal("a held GET answered")
-	}
-	if got, err = cs.s3.GetChunk(shaHex(b)); err != nil || !bytes.Equal(got, b) {
-		t.Fatalf("GET after a stall: %v", err)
+	if err != nil || !bytes.Equal(got, b) || time.Since(t0) > 2*time.Second {
+		t.Fatalf("GET past a held request: %v in %v", err, time.Since(t0))
 	}
 }
