@@ -536,13 +536,44 @@ func errReply(unique uint64, errno syscall.Errno) []byte {
 	return b
 }
 
-// toFuse hands one request to go-fuse.
+// pumpWrite writes one message on the pump end of the pair (a test
+// replaces it).
+var pumpWrite = unix.Write
+
+// toFuse hands one request to go-fuse. The request is already acknowledged
+// (the relay has let go of it), so it must not be lost here: a write the
+// kernel refuses for want of buffer memory (a host under memory pressure)
+// is retried, and any other failure ends the session, so the guest's
+// request fails with ENOTCONN instead of waiting forever for a reply no one
+// will send.
 func (c *channel) toFuse(p []byte) {
+	backoff := time.Millisecond
 	for {
-		_, err := unix.Write(c.pumpFd, p)
-		if err != unix.EINTR {
-			return // an error means the session is ending
+		_, err := pumpWrite(c.pumpFd, p)
+		switch err {
+		case nil:
+			return
+		case unix.EINTR:
+			continue
+		case unix.ENOBUFS, unix.ENOMEM, unix.EAGAIN:
+			select {
+			case <-c.s.teardown:
+				return
+			case <-time.After(backoff):
+			}
+			if backoff < 100*time.Millisecond {
+				backoff *= 2
+			}
+			continue
 		}
+		select {
+		case <-c.s.teardown:
+			// ending already: the pair is shut down
+		default:
+			c.s.opts.Logger.Printf("nodefs: session %x: request lost handing it to go-fuse: %v; ending the session", c.s.id, err)
+			c.s.end(nodefswire.RejectClosed, "request lost")
+		}
+		return
 	}
 }
 
