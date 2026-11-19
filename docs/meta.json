@@ -18,6 +18,7 @@
     "processes",
     "filesystem",
     "terminal",
+    "code-interpreter",
     "---Platform---",
     "webhooks",
     "billing",
