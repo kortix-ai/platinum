@@ -259,11 +259,17 @@ var pgModeKey = []byte("\x01sfs-stamp-mode")
 // isolate differently (SERIALIZABLE vs the partition lock), so a switch
 // would order new log entries below old ones and let a group-mode and an
 // xid-mode metad commit conflicting writes side by side. A store with data
-// but no record predates the record and ran the default of that time, xid.
+// but no record predates the record; its mode is read from what each mode
+// leaves behind: group commits write sfs_heads, group and commit take
+// stamps from sfs_stamp_g, xid touches neither.
 func pgCheckMode(ctx context.Context, pool *pgxpool.Pool) error {
 	mode := pgStampMode
-	if mode == "" {
+	switch mode {
+	case "":
 		mode = "group"
+	case "group", "commit", "xid":
+	default:
+		return fmt.Errorf("pg: SFS_PG_STAMP=%q: want group, commit or xid", mode)
 	}
 	for {
 		var have []byte
@@ -283,7 +289,20 @@ func pgCheckMode(ctx context.Context, pool *pgxpool.Pool) error {
 		}
 		rec := mode
 		if used {
-			rec = "xid"
+			var heads, seq bool
+			err := pool.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM sfs_heads WHERE s <> 0),
+				(SELECT CASE WHEN is_called THEN last_value ELSE last_value - 1 END > 1000000000 FROM sfs_stamp_g)`).Scan(&heads, &seq)
+			if err != nil {
+				return err
+			}
+			switch {
+			case heads:
+				rec = "group"
+			case seq:
+				rec = "commit"
+			default:
+				rec = "xid"
+			}
 		}
 		if _, err := pool.Exec(ctx, `INSERT INTO kv(k, v) VALUES ($1, $2) ON CONFLICT (k) DO NOTHING`, pgModeKey, []byte(rec)); err != nil {
 			return err
@@ -1528,6 +1547,9 @@ func (k *pgKV) ReadAt(notBefore int64, fn func(Tx) (any, error)) (any, int64, er
 }
 
 // ReadVersion: xmin of a current snapshot (NOT a clock: xids, not ≈1e6/s).
+// StampAtAge treats versions as ≈1e6/s, so on Postgres an age-based GC
+// cutoff comes out 0 for any age past a few minutes: age GC keeps
+// everything (safe, not working).
 func (k *pgKV) ReadVersion() (int64, error) {
 	var x int64
 	q := sqlXmin

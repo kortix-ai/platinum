@@ -454,9 +454,10 @@ func (c *pgsTx) readRange(b, e []byte) {
 
 // groupWrites: the keys and ranges the accepted fns of a group wrote.
 type groupWrites struct {
-	keys   map[string]bool
-	sorted []string // keys, in order (range reads search it)
-	ranges [][2][]byte
+	keys     map[string]bool
+	sorted   []string // keys; sorted when a range read is checked
+	unsorted bool
+	ranges   [][2][]byte
 }
 
 func (w *groupWrites) addKey(k string) {
@@ -464,10 +465,8 @@ func (w *groupWrites) addKey(k string) {
 		return
 	}
 	w.keys[k] = true
-	i := sort.SearchStrings(w.sorted, k)
-	w.sorted = append(w.sorted, "")
-	copy(w.sorted[i+1:], w.sorted[i:])
-	w.sorted[i] = k
+	w.sorted = append(w.sorted, k)
+	w.unsorted = true
 }
 
 func (w *groupWrites) add(c *pgsTx, st []byte) {
@@ -504,6 +503,10 @@ func (w *groupWrites) stale(c *pgsTx) bool {
 			if bytes.Compare(x[0], r[1]) < 0 && bytes.Compare(x[1], r[0]) > 0 {
 				return true
 			}
+		}
+		if w.unsorted {
+			sort.Strings(w.sorted)
+			w.unsorted = false
 		}
 		if i := sort.SearchStrings(w.sorted, string(r[0])); i < len(w.sorted) && w.sorted[i] < string(r[1]) {
 			return true
