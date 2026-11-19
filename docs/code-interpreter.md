@@ -100,6 +100,8 @@ An error comes back as data, so the model can read it and try again.
 
 The next request to a stopped interpreter starts the sandbox, then reaches the server. When the stop saved memory, every variable is still there:
 
+![A running interpreter stops after it is idle and keeps its memory. The next request to its preview URL restores it in about a second with every variable still defined.](/docs-media/code-interpreter/sleep-wake.svg)
+
 | Request | Measured on `pt-base`, 1 vCPU, 1 GiB |
 |---|---|
 | To a running interpreter | 30–70 ms |
