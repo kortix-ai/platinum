@@ -680,11 +680,16 @@ jobs:
           # packages (2026-11-05: every PR's run timed out in volimg at 18m,
           # its tests about twice their 14:56 durations under -p 4).
           pkgs=./...
+          test_args=()
           if [ "${{ matrix.module }}" = hosts/host-agent ]; then
             pkgs=$(go list ./... | grep -v '/internal/volimg$')
+            # The decoder speedup assertion needs the runner's cores. It is
+            # still run in the full cas suite in the next step, after other
+            # packages stop competing for those cores (same -race flag).
+            test_args=(-skip '^TestDecodeChunkRunsInParallel$')
           fi
           # shellcheck disable=SC2086 # one package path per word
-          GOMAXPROCS=$p go test -json -race -timeout 18m -p "$p" $pkgs 2>&1 | tee -a "$RUNNER_TEMP/go-tests.log"
+          GOMAXPROCS=$p go test -json -race -timeout 18m -p "$p" "${test_args[@]}" $pkgs 2>&1 | tee -a "$RUNNER_TEMP/go-tests.log"
       # internal/cas assembles a template rootfs by cloning extents from the
       # chunk cache (FICLONERANGE) and only pwrites when the clone is refused.
       # Runner root disks are ext4, which always refuses — so the run above

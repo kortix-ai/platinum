@@ -11,9 +11,9 @@
 // since its mounted commit reached its subtree, so it is sent no sync, and it
 // already shows that head.
 
-import { and, eq, isNull, sql } from 'drizzle-orm';
+import { and, eq, sql } from 'drizzle-orm';
 import { db } from '../db/client';
-import { volumeCommits, volumeMounts } from '../db/schema';
+import { volumeCommits } from '../db/schema';
 import { VolConflict } from './commits';
 import { appliedKey, waitUntil } from './events';
 import { ATTACHED_MOUNT_STATES } from './volumeMountState';
@@ -24,8 +24,8 @@ const ATTACHED: readonly string[] = ATTACHED_MOUNT_STATES;
 /** The longest one wait request holds: under the server's idle timeout. Clients loop. */
 export const HANDOFF_MAX_WAIT_MS = 50_000;
 
-export type MountApplied = { mount_id: string; sandbox_id: string; mounted_commit_id: string | null; applied: boolean };
-export type WaitResult = { commit_id: string; head_commit_id: string | null; applied: boolean; mounts: MountApplied[] };
+type MountApplied = { mount_id: string; sandbox_id: string; mounted_commit_id: string | null; applied: boolean };
+type WaitResult = { commit_id: string; head_commit_id: string | null; applied: boolean; mounts: MountApplied[] };
 
 /**
  * The seq of the first head commit that contains `commitId`: its own when it
@@ -110,10 +110,3 @@ export async function waitApplied(volumeId: string, commitId: string, mountId: s
   return { commit_id: commitId, head_commit_id: r.t?.id ?? null, applied: r.done, mounts: r.mounts };
 }
 
-/** The live mount `mountId` of this volume, or a 404. */
-export async function liveMountOf(volumeId: string, mountId: string) {
-  const [m] = await db.select().from(volumeMounts)
-    .where(and(eq(volumeMounts.id, mountId), eq(volumeMounts.volumeId, volumeId), isNull(volumeMounts.unmountedAt))).limit(1);
-  if (!m) throw new VolConflict(404, 'mount_not_found', `volume has no live mount ${mountId}`);
-  return m;
-}

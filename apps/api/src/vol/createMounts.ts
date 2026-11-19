@@ -22,13 +22,14 @@ import { VolConflict } from './commits';
 import { bootReads, holdFor, insertMountRows, specOfPrepared, type CreateBootSnapshot, type HeldMount, type PreparedMount } from './mounts';
 import { scratchForCommand } from '../scratchDisk';
 import { assertSingleWriter } from './rootVolume';
+import { lockReplicaFor } from './nodeReplicas';
 
 type Tx = any;
 
 export const MOUNT_LOCK_TIMEOUT_MS = 2_000;
 /** After one pass timed out the stuck volume is known: the probe only needs to see it is still locked. */
 const PROBE_LOCK_TIMEOUT_MS = 200;
-export const VOLUME_LOCKED = 'volume_locked';
+const VOLUME_LOCKED = 'volume_locked';
 
 const pgCode = (e: unknown): string | undefined => {
   for (let x: any = e, i = 0; x && i < 4; x = x.cause, i++) if (typeof x.code === 'string' && /^[0-9A-Z]{5}$/.test(x.code)) return x.code;
@@ -38,7 +39,7 @@ const pgCode = (e: unknown): string | undefined => {
 export const isLockTimeout = (e: unknown): boolean => pgCode(e) === '55P03';
 
 /** The refusal for a volume whose lock could not be taken in time; no database message in it (it names backend pids). */
-export const volumeLocked = (): VolConflict =>
+const volumeLocked = (): VolConflict =>
   new VolConflict(503, VOLUME_LOCKED, 'a volume this sandbox mounts is locked by another operation; retry shortly', { retry_after: 2 });
 
 /** ms: insert is the combined INSERT/check pass; writer overlaps it (queue-to-check completion), not an additive phase. The rest is lock_timeout/savepoints. */
@@ -143,7 +144,8 @@ export async function writeCreateMounts(
       await t.execute(soleVols.has(id)
         ? sql`SELECT 1 FROM volumes WHERE id = ${id} FOR NO KEY UPDATE`
         : sql`SELECT 1 FROM volumes WHERE id = ${id} FOR KEY SHARE`);
-      if (shareVols.has(id)) await t.execute(sql`SELECT pg_advisory_xact_lock(hashtext(${`vol-replica:${id}`}))`);
+      // The replica lock in the mode the pass takes it (nodeReplicas.ts lockReplicaFor).
+      if (shareVols.has(id)) await lockReplicaFor(t, id, hostId);
     };
     try {
       if (requiredVols.has(id)) await take(tx); else await tx.transaction(take);

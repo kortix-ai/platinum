@@ -227,6 +227,13 @@
 .landing-root .pt-ds-range { display: grid; gap: 10px; width: 100%; max-width: 360px; font-size: 12px; color: var(--pt-400); }
 .landing-root .pt-ds-tabs { display: flex; width: 100%; border-top: var(--pt-hair); border-bottom: var(--pt-hair); border-left: var(--pt-hair); }
 .landing-root .pt-ds-tabs .pt-tab { height: 52px; padding: 0 8px; font-size: 10px; background: transparent; border-top: 0; border-left: 0; }
+/* The tabs may shrink below their label and wrap it: four uppercase tracked labels need ~310px, and at a 320px
+   viewport the stage is ~270px, so the row pushed the whole page 33px sideways (WCAG 1.4.10 reflow). */
+.landing-root .pt-ds-tabs .pt-tab { flex: 1 1 0; min-width: 0; white-space: normal; text-align: center; line-height: 1.35; }
+@media (max-width: 400px) {
+  .landing-root .pt-ds-spec > .stage:not(.flush) { padding-left: 12px; padding-right: 12px; }
+  .landing-root .pt-ds-tabs .pt-tab { padding: 0 4px; letter-spacing: 0.08em; }
+}
 .landing-root .pt-ds-hover { width: 100%; max-width: 280px; padding: 18px; font-size: 13px; color: var(--pt-300); transition: border-color .16s ease; }
 .landing-root .pt-ds-grain { position: relative; width: 100%; max-width: 280px; height: 96px; overflow: hidden; background: #0a0a0c; }
 .landing-root .pt-ds-grain::after { content: ''; position: absolute; inset: 0; }

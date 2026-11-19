@@ -46,7 +46,7 @@ import { sendEmail, appBaseUrl } from './email/client';
 import { renderBalanceEmail } from './email/templates/balance';
 import { fireWebhook } from './webhookEmitter';
 
-export type BalanceNotifyKind = 'balance_low' | 'credits_exhausted';
+type BalanceNotifyKind = 'balance_low' | 'credits_exhausted';
 
 /**
  * Webhook event names for the two kinds.
@@ -77,7 +77,7 @@ const SEND_CONCURRENCY = 5;
 // (5, 10, 20, 40 … minutes: about nine attempts). Notices retried per sweep:
 const MAX_RETRIES_PER_SWEEP = 50;
 
-export interface BalanceStateInput {
+interface BalanceStateInput {
   balanceMicros: number;
   /** billing.low_balance_warn_usd in µ$. 0 = warn only at exhaustion. */
   warnMicros: number;
@@ -87,7 +87,7 @@ export interface BalanceStateInput {
   exhaustedActive: boolean;
 }
 
-export interface BalanceActions {
+interface BalanceActions {
   /** The kind to notify on, or null when the org is in no notifiable state (or already notified). */
   notify: BalanceNotifyKind | null;
   /** Kinds whose condition has RECOVERED and whose row should be re-armed. */
@@ -134,7 +134,7 @@ export interface BalanceNotification {
   negativeSince: Date | null;
 }
 
-export interface SweepDeps {
+interface SweepDeps {
   /** Restrict the sweep to these org ids (tests; also usable for a targeted re-run). */
   only?: string[];
   /**
@@ -158,7 +158,7 @@ export interface SweepDeps {
   notify?: (n: BalanceNotification) => Promise<void>;
 }
 
-export interface SweepResult {
+interface SweepResult {
   /** Orgs examined this cycle. */
   candidates: number;
   /** Notifications claimed (and therefore dispatched). */

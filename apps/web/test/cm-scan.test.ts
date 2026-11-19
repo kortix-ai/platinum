@@ -84,3 +84,12 @@ test('the page pings after the response, only for a real open', () => {
   assert.match(page, /after\(async \(\) => \{/);
   assert.match(page, /href=\{`\/dashboard\?ref=cm_\$\{id\}`\}/);
 });
+
+test('our own release and GEO checks are never a card open', () => {
+  // A release check fetched /cm/r7yad9 with this agent and it logged as a Ploy open from Amsterdam (2026-11-17).
+  for (const ua of ['Mozilla/5.0 (pt-release-check)', 'Mozilla/5.0 (pt-geo-check)', 'Mozilla/5.0 (pt-web-qa-check) AppleWebKit']) {
+    assert.equal(isHuman(ua), false, ua);
+  }
+  // A real browser still counts.
+  assert.ok(isHuman('Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Safari/605.1.15'));
+});

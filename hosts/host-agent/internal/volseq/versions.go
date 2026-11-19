@@ -145,6 +145,27 @@ func (t *Versions) Set(p string, v Version) {
 	}
 }
 
+// Relabel records that the copy at p, which the table holds as from (a
+// stream version), is vid as well: a host-side writer recorded that copy
+// under vid without changing it (a commit row of the same bytes, linked to
+// the stream row). The record keeps the stream version as its alias, which
+// is what the stream's next change at p is based on. The record's
+// generation stays: the copy did not change, so a decision made against it
+// still holds. False when the table does not hold from at p (the copy the
+// writer recorded is not the one here any more); the record is left alone.
+func (t *Versions) Relabel(p, vid, from string) bool {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	r := t.m[p]
+	if r == nil || r.Unknown || r.Gone || r.Dir || vid == "" || !r.holds(from) {
+		return false
+	}
+	if r.Vid != vid {
+		r.Version = Version{Vid: vid, Alias: r.base(), At: r.At}
+	}
+	return true
+}
+
 // Forget drops what is known at p.
 func (t *Versions) Forget(p string) {
 	t.mu.Lock()

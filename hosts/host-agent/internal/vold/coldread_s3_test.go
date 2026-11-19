@@ -172,7 +172,6 @@ type coldFixture struct {
 	root   string
 	org    string
 	shas   []Sha
-	tr     *reqTrace
 }
 
 func newColdClient(t *testing.T) (*minio.Client, *reqTrace, string) {

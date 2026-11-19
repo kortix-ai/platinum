@@ -47,8 +47,8 @@ import { enforceShareFallback, shareColumns, type ShareColumns, type ShareFallba
 type Tx = any;
 export type ReplicaRow = typeof volumeNodeReplicas.$inferSelect;
 
-export const REPLICA_OPEN_OP = 'volume.replica.open';
-export const REPLICA_CLOSE_OP = 'volume.replica.close';
+const REPLICA_OPEN_OP = 'volume.replica.open';
+const REPLICA_CLOSE_OP = 'volume.replica.close';
 export const SHARE_ATTACH_OP = 'volume.share.attach';
 export const SHARE_DETACH_OP = 'volume.share.detach';
 export const NODE_SHARE_OPS = new Set([REPLICA_OPEN_OP, REPLICA_CLOSE_OP, SHARE_ATTACH_OP, SHARE_DETACH_OP]);
@@ -57,7 +57,56 @@ export const newReplicaId = () => `vnr_${ulid()}`;
 /** A mount id that names a node replica (the id vold commits and reports under). */
 export const isReplicaId = (id: string | null | undefined): id is string => typeof id === 'string' && id.startsWith('vnr_');
 
+// The replica lock, `vol-replica:<volume>`, in two modes.
+//
+// Exclusive: whatever opens, reopens or closes a replica of the volume
+// (placeReplica's open path, releaseReplica). Shared: an attachment joining
+// a replica already live on its host (placeReplica's attach path). Attaches
+// never wait for one another; each waits only for an open or close of the
+// volume in flight, and holds the shared lock to the end of its
+// transaction, so a close waits for every attachment row that is not yet
+// committed. What it keeps (the invariants the exclusive-only lock kept):
+//
+// 1. No attachment on a closing or closed replica. releaseReplica, under the
+//    exclusive lock, sees every attachment committed before it and closes
+//    only an unused replica; an attach that gets its shared lock after a
+//    close re-reads the replica under it and finds it closing (fallback
+//    replica_closing). The close's completion only moves closing -> closed.
+// 2. One live replica per (volume, host), and with P2 off one replica host
+//    per volume: only the exclusive open path creates or reopens a replica,
+//    and it reads the volume's live replicas again under the lock. The
+//    unique index volume_node_replicas_live_volume_host_uq backs it.
+// 3. Attach vs volume delete, and vs a fence of a lost host, never relied on
+//    this lock: delete is ordered by the volume's rootvol lock and row lock
+//    (service.ts deleteVolumeRow, rootVolume.ts), and the fence is one
+//    UPDATE whose epoch refuses the old replica's commits (commits.ts
+//    givenOf). Both are as they were.
 const lockVolume = (tx: Tx, volumeId: string) => tx.execute(sql`SELECT pg_advisory_xact_lock(hashtext(${`vol-replica:${volumeId}`}))`);
+const lockVolumeShared = (tx: Tx, volumeId: string) => tx.execute(sql`SELECT pg_advisory_xact_lock_shared(hashtext(${`vol-replica:${volumeId}`}))`);
+
+/** The live replica of a volume on one host, if any (the unique index's row). */
+async function liveReplicaOn(tx: Tx, volumeId: string, hostId: string): Promise<ReplicaRow | null> {
+  const [r] = await tx.select().from(volumeNodeReplicas)
+    .where(and(eq(volumeNodeReplicas.volumeId, volumeId), eq(volumeNodeReplicas.hostId, hostId), isNull(volumeNodeReplicas.closedAt))).limit(1);
+  return r ?? null;
+}
+const attachable = (r: ReplicaRow | null): r is ReplicaRow => !!r && r.state !== 'closing';
+
+/**
+ * Take the replica lock a node attachment on `hostId` needs, in the mode
+ * placeReplica will: shared when a replica it can join is live there (read
+ * without a lock), exclusive when one must be opened. Returns the mode.
+ * The two-step order matters: a transaction holding the shared lock cannot
+ * then take the exclusive one without deadlocking a second such transaction.
+ */
+export async function lockReplicaFor(tx: Tx, volumeId: string, hostId: string): Promise<'shared' | 'exclusive'> {
+  if (attachable(await liveReplicaOn(tx, volumeId, hostId))) {
+    await lockVolumeShared(tx, volumeId);
+    return 'shared';
+  }
+  await lockVolume(tx, volumeId);
+  return 'exclusive';
+}
 
 async function enqueue(tx: Tx, hostId: string, sandboxId: string | null, op: string, payload: unknown): Promise<string> {
   const { enqueueHostCommand } = await import('../hostCommandPolicy');
@@ -69,12 +118,6 @@ async function wake(hostId: string | null | undefined): Promise<void> {
   wakeHost(hostId);
 }
 
-/** The live replica of a volume (any host), if any. */
-export async function liveReplica(volumeId: string, ex: Tx = db): Promise<ReplicaRow | null> {
-  const [r] = await ex.select().from(volumeNodeReplicas)
-    .where(and(eq(volumeNodeReplicas.volumeId, volumeId), isNull(volumeNodeReplicas.closedAt))).limit(1);
-  return r ?? null;
-}
 
 export async function replicaById(id: string, ex: Tx = db): Promise<ReplicaRow | null> {
   const [r] = await ex.select().from(volumeNodeReplicas).where(eq(volumeNodeReplicas.id, id)).limit(1);
@@ -82,7 +125,7 @@ export async function replicaById(id: string, ex: Tx = db): Promise<ReplicaRow |
 }
 
 /** volume.replica.open's payload: the replica at the volume's head, with the commit policy of a whole-volume writer. */
-export async function replicaOpenPayload(r: ReplicaRow, ex: Tx = db): Promise<Record<string, unknown> | null> {
+async function replicaOpenPayload(r: ReplicaRow, ex: Tx = db): Promise<Record<string, unknown> | null> {
   const [vol] = await ex.select().from(volumes).where(eq(volumes.id, r.volumeId)).limit(1);
   if (!vol?.headCommitId) return null;
   const head = await commitById(vol.headCommitId, ex);
@@ -102,7 +145,7 @@ export async function replicaOpenPayload(r: ReplicaRow, ex: Tx = db): Promise<Re
   };
 }
 
-export type Placement = { replica: ReplicaRow } | { reason: 'replica_elsewhere' | 'replica_closing' | 'replica_host_full' };
+type Placement = { replica: ReplicaRow } | { reason: 'replica_elsewhere' | 'replica_closing' | 'replica_host_full' };
 
 /** Live node attachments a replica serves. */
 async function replicaAttachments(tx: Tx, r: ReplicaRow): Promise<number> {
@@ -141,7 +184,15 @@ export async function mayReplicateOn(tx: Tx, orgId: string, hostId: string, othe
  * (mayReplicateOn).
  */
 export async function placeReplica(tx: Tx, vol: { id: string; orgId: string }, hostId: string): Promise<Placement> {
-  await lockVolume(tx, vol.id);
+  if (await lockReplicaFor(tx, vol.id, hostId) === 'shared') {
+    // Read again under the lock: a close that held it before us has
+    // committed, and this is the state it left.
+    const here = await liveReplicaOn(tx, vol.id, hostId);
+    if (attachable(here)) return { replica: here };
+    // Closing, or closed since: this attach is ordered after that close, when
+    // the replica was closing. It cannot open one under a shared lock.
+    return { reason: 'replica_closing' };
+  }
   const live = await liveReplicas(vol.id, tx);
   const here = live.find((r) => r.hostId === hostId);
   if (here && here.state === 'closing') return { reason: 'replica_closing' };
@@ -219,7 +270,7 @@ export type VolShareMount = {
   optional?: boolean;
 };
 
-export function volShareMount(row: typeof volumeMounts.$inferSelect): VolShareMount {
+function volShareMount(row: typeof volumeMounts.$inferSelect): VolShareMount {
   return {
     share: 'node', mountId: row.id, attachmentId: row.id, replicaId: row.replicaId!, volumeId: row.volumeId, orgId: row.orgId,
     mountPath: row.mountPath, subPath: row.subPath, readOnly: row.readOnly, generation: row.generation,

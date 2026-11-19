@@ -41,6 +41,22 @@ export function hasFreshTemplateObservation(row: unknown): boolean {
   return asked !== undefined && performance.now() - asked < TEMPLATE_OBSERVATION_REUSE_MS;
 }
 
+/**
+ * The platform's own (org_id IS NULL) ready template of this name, or null.
+ * For a managed runner (a cell's pt-celld), where an org's same-named row must
+ * not win the way it does for an ordinary by-name lookup. Uncached: a cell
+ * create is rare and must see a runner swap at once.
+ */
+export async function lookupGlobalReadyTemplate(name: string) {
+  const n = (name ?? '').trim();
+  if (!n) return null;
+  const [row] = await db.select(TEMPLATE_LOOKUP_COLUMNS).from(templates)
+    .where(sqlExpr`LOWER(name) = LOWER(${n}) AND state = 'ready' AND org_id IS NULL`)
+    .orderBy(sqlExpr`created_at DESC`)
+    .limit(1);
+  return row ?? null;
+}
+
 export async function lookupTemplate(key: string, auth: AuthCtx) {
   return lookupTemplateRow(key, auth, false);
 }

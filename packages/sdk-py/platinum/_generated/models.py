@@ -11,10 +11,11 @@ from pydantic import AwareDatetime, BaseModel, Field, RootModel, conint
 
 class Status(Enum):
     """
-    Derived from the browser sandbox. `deleted` also when the sandbox was deleted through the sandbox API.
+    Derived from the browser sandbox. `deleted` also when the sandbox was deleted through the sandbox API. `unresponsive`: the sandbox runs but Chromium does not answer; the browser server restarts by itself. Only a get checks Chromium; a list shows `running`.
     """
     starting = 'starting'
     running = 'running'
+    unresponsive = 'unresponsive'
     pausing = 'pausing'
     paused = 'paused'
     resuming = 'resuming'
@@ -25,7 +26,7 @@ class Status(Enum):
 class Browser(BaseModel):
     id: str = Field(..., description='brw_<ulid>')
     name: str | None
-    status: Status = Field(..., description='Derived from the browser sandbox. `deleted` also when the sandbox was deleted through the sandbox API.')
+    status: Status = Field(..., description='Derived from the browser sandbox. `deleted` also when the sandbox was deleted through the sandbox API. `unresponsive`: the sandbox runs but Chromium does not answer; the browser server restarts by itself. Only a get checks Chromium; a list shows `running`.')
     sandbox_id: str | None
     region: str | None
     idle_timeout_minutes: conint(ge=0) = Field(..., description='0 = never paused for idleness. A CDP session does not count as activity.')
@@ -42,6 +43,55 @@ class BrowserCdpUrl(BaseModel):
 class BrowserWithCdpUrl(Browser):
     cdp_url: str
     cdp_url_expires_at: str
+
+
+class BrowserProfile(BaseModel):
+    """
+    A saved profile: a browser's cookies and localStorage under a name. Reads show counts and origins, never values.
+    """
+    id: str = Field(..., description='bpf_<ulid>')
+    name: str
+    cookie_count: int
+    origins: list[str] = Field(..., description='Origins whose localStorage the profile holds.')
+    state_bytes: int = Field(..., description='Size of the stored state JSON.')
+    saved_at: str | None = Field(..., description='Last save or upload; null until the first.')
+    created_at: str
+    updated_at: str
+
+
+class SameSite(Enum):
+    Strict = 'Strict'
+    Lax = 'Lax'
+    None_ = 'None'
+
+
+class Cookie(BaseModel):
+    name: str
+    value: str
+    domain: str
+    path: str | None = None
+    expires: float | None = Field(None, description='Unix seconds; -1 = a session cookie.')
+    httpOnly: bool | None = None
+    secure: bool | None = None
+    sameSite: SameSite | None = None
+
+
+class LocalStorageItem(BaseModel):
+    name: str
+    value: str
+
+
+class Origin(BaseModel):
+    origin: str = Field(..., description='e.g. https://example.com')
+    localStorage: list[LocalStorageItem]
+
+
+class BrowserStorageState(BaseModel):
+    """
+    Playwright's storageState JSON: what `context.storageState()` writes and `newContext({ storageState })` reads. Cookies and localStorage only.
+    """
+    cookies: list[Cookie] | None = None
+    origins: list[Origin] | None = None
 
 
 class Object(Enum):
@@ -543,6 +593,11 @@ class Type1(Enum):
 class ForkedFrom(BaseModel):
     volume_id: str | None = None
     commit_id: str | None = None
+
+
+class MountedByItem(BaseModel):
+    id: str
+    name: str | None
 
 
 class Direction(Enum):
@@ -1248,6 +1303,7 @@ class Volume(BaseModel):
     updated_at: str | None = None
     last_commit_at: str | None = None
     live_mounts: int | None = None
+    mounted_by: list[MountedByItem] | None = Field(None, description='GET /v1/volumes only: up to three of the sandboxes that have the volume mounted now, oldest mount first.')
     source: VolumeSource | None = Field(None, description='The connected bucket, when one is.')
     durability: str | None = Field(None, description='The volume\'s setting (PATCH): "async" (default) or "fsync". "fsync" makes an acknowledged fsync survive losing the host only on a sandbox\'s root disk or an exclusive mount, on a host that supports it, from the mount\'s next start; every other mount runs "commit". Each mount\'s durability says what it gets.')
     durability_effective: str | None = Field(None, description='GET and PATCH /v1/volumes/{v} only: what the volume\'s live writable mounts run now. "fsync" when every one runs "peer"; "async" when any runs "commit" (see durability_fallback_reason); null when an "fsync" volume has none. A running mount keeps the level it was opened with until its next start, so after a change to durability this reads the old level until then.')

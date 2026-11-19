@@ -55,6 +55,8 @@ mock.module('../invmAgent', () => ({
     await writeImpl(body);
     if (!body.locked) for await (const chunk of body) bytes += chunk.byteLength;
     call.bytes = bytes;
+    // A current agent's ack: file_mode is the mode the written file has.
+    return { ok: true, size: args[3], mode: args[4], file_mode: args[4] };
   },
 }));
 

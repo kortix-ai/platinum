@@ -54,8 +54,15 @@ func summarizeCelldState(raw []byte) (map[string]any, error) {
 		return nil, err
 	}
 	n := s.NodeLoad
+	// The guest's celld chose this string. The control plane takes 200
+	// characters, and before 2026-11-18 one longer value failed the whole host's
+	// report every tick; cut it here too.
+	version := s.Deployment.Version
+	if len(version) > 200 {
+		version = version[:200]
+	}
 	return map[string]any{
-		"version": s.Deployment.Version, "draining": len(s.Deployment.Draining),
+		"version": version, "draining": len(s.Deployment.Draining),
 		"owned": s.OwnedCells, "residents": len(s.Residents),
 		"activating": s.Activating, "restoring": s.Restoring, "waiting": s.CapacityWaiting + s.ActivationWaiting,
 		"rebalanced": s.Rebalanced, "rebalanceFailed": s.RebalanceFailed,
@@ -125,6 +132,18 @@ func reportCellStates(last int) int {
 		}
 	}
 	cellS3Mu.RUnlock()
+	// The token goes only to an address this sandbox's LIVE VM holds. An
+	// identity can outlive its VM (a death the agent did not order), and guest
+	// addresses are recycled: the next microVM given the address could listen on
+	// :8090 and read the cell's operator token, which never rotates
+	// (2026-11-18 review). A cell with no live VM here is not reported.
+	vmsMu.Lock()
+	for id, ip := range ips {
+		if v, ok := vms[id]; !ok || v == nil || v.ip != ip {
+			delete(ips, id)
+		}
+	}
+	vmsMu.Unlock()
 	if len(ips) == 0 && last == 0 {
 		return 0
 	}

@@ -87,13 +87,35 @@ export function pickTcpPublicPort(range: { min: number; max: number }, used: Set
   return null;
 }
 
+/** The row-level test "this sandbox has at least one tcp exposure". It is the
+ *  predicate of the partial index sandboxes_tcp_exposure_idx
+ *  (migrations/2026-10-28-sandboxes-sweep-indexes.sql) and MUST stay
+ *  byte-identical to it: the planner uses a partial index only when it can prove
+ *  the query implies the index predicate. Both readers of that index, the
+ *  allocator below and the listener scan (tcpIngress.listBindingsFromDb), write
+ *  it into their SQL as literal text, never a bind parameter, for the same
+ *  reason: a generic plan cannot prove a parameter implies a constant. */
+export const TCP_EXPOSURE_JSONPATH = `'$.* ? (@.protocol == "tcp")'`;
+
 /** Every public port a live sandbox holds, and how many each organization
- *  holds. Call under the allocator lock. */
+ *  holds. Call under the allocator lock.
+ *
+ *  Reads only the sandboxes that hold a tcp exposure, through the partial index
+ *  sandboxes_tcp_exposure_idx. Without the index predicate this read every live
+ *  sandbox row and de-TOASTed its whole metadata (the row every heartbeat
+ *  rewrites) to find a few dozen tcp entries, on every tcp expose in the
+ *  region, serialised behind one lock: prod 2026-11-16, 17-48 s per tcp expose
+ *  and some 503 database unavailable, while an http expose took 0.13 s. The
+ *  predicate only drops rows that hold no tcp exposure, which the
+ *  `e.value->>'protocol' = 'tcp'` filter dropped anyway, so the answer is
+ *  unchanged. Archived and stopped rows stay: their ports remain reserved. */
 export async function tcpAllocationState(tx: { execute: (q: any) => Promise<unknown> }): Promise<{ used: Set<number>; perOrg: Map<string, number> }> {
   const rows = await tx.execute(sql`
     SELECT s.org_id AS org_id, (e.value->>'public_port')::int AS public_port
       FROM sandboxes s, jsonb_each(coalesce(s.metadata->'exposures', '{}'::jsonb)) e
-     WHERE s.deleted_at IS NULL AND e.value->>'protocol' = 'tcp'`) as Array<{ org_id: string; public_port: number | null }>;
+     WHERE s.deleted_at IS NULL
+       AND (s.metadata -> 'exposures') @? ${sql.raw(TCP_EXPOSURE_JSONPATH)}
+       AND e.value->>'protocol' = 'tcp'`) as Array<{ org_id: string; public_port: number | null }>;
   const used = new Set<number>();
   const perOrg = new Map<string, number>();
   for (const r of rows) {

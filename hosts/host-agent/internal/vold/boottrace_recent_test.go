@@ -50,10 +50,14 @@ func TestDemandReadsWinOverRecentPrefetch(t *testing.T) {
 	objs.put("vc_base/"+traceFile, encodeTrace(bootTraceDoc{Recent: recentRange(200)}))
 	m.startBootTrace()
 	time.Sleep(3 * lat)
+	// Behind the prefetch a demand read would wait ~2 s (200 blocks, 4 wide, 40 ms each); ahead of it, one
+	// latency plus scheduling. The bound sits well between: 6x (240 ms) failed a busy CI runner at 298 ms
+	// (2026-11-16) with the prefetch still running, which is a pass of what this tests. Three reads at the
+	// bound (1.2 s) still end before the prefetch does, so the guard below keeps its meaning.
 	for _, b := range []int64{205, 210, 215} {
 		t0 := time.Now()
 		got := readBlockOf(t, m, b)
-		if el := time.Since(t0); el > 6*lat {
+		if el := time.Since(t0); el > 10*lat {
 			t.Fatalf("demand read of block %d took %s behind the recent prefetch", b, el)
 		}
 		if !bytes.Equal(got, data[b][8192:8192+4096]) {

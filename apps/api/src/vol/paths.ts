@@ -5,7 +5,6 @@ import { ulid } from 'ulid';
 
 export const VOLUME_ID_RE = /^vol_[0-9A-HJKMNP-TV-Z]{26}$/;
 export const COMMIT_ID_RE = /^vc_[0-9A-HJKMNP-TV-Z]{26}$/;
-export const MOUNT_ID_RE = /^vm_[0-9A-HJKMNP-TV-Z]{26}$/;
 const NAME_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,62}$/;
 const TAG_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,62}$/;
 

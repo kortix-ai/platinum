@@ -11,7 +11,7 @@ import { and, desc, eq, gte, inArray, isNull, sql } from 'drizzle-orm';
 import { db } from '../db/client';
 import { withRetry } from '../db/retry';
 import { isTransientDbConnectionError } from '../dbErrors';
-import { hostCommands, sandboxes, volumeCommits, volumes, volumeMounts } from '../db/schema';
+import { hostCommands, sandboxes, volumeCommits, volumeNodeReplicas, volumes, volumeMounts } from '../db/schema';
 import type { AuthCtx } from '../auth';
 import { err } from '../apiError';
 import { drainBeforeRefusal } from '../drainBody';
@@ -25,6 +25,7 @@ import { inOrder } from '../db/pipeline';
 import { wakeHost } from '../commandWake';
 import { createPhaseClock, type PhaseClock } from '../createPhaseClock';
 import { orgScope, waitForCommand } from './_helpers';
+import { runtimeRefusal } from '../runtimeGate';
 import { suspendServerIdleTimeout } from '../responseStream';
 import { COMMIT_ID_RE, TAG_NAME_RULE, VolPathError, normalizeSubdir, normalizeVolPath, validTagName, volumeNameProblem, newMountId, validateGuestMountPath, volumeMountPathsOverlap } from '../vol/paths';
 import { withVolumeWriteSlot } from '../vol/writeSlots';
@@ -97,7 +98,6 @@ const orgStoredBytesForLimits = storedBytesCache((orgId) => orgStoredBytes(orgId
 
 type Env = { Variables: { auth: AuthCtx } };
 
-export { SINGLE_PUT_MAX_BYTES };
 const BUFFERED_WRITE_MAX_BYTES = 4 * 1024 * 1024;
 /** Upload plans in progress per org on one gateway (volgw upload.go maxUploadsPerOrg). */
 const UPLOADS_PER_ORG = 4;
@@ -212,7 +212,7 @@ async function loadVolume(c: any) {
 }
 
 /** "<iso time>~<commit id>" (GET /:v/conflicts), null for none, undefined when malformed. */
-export function parseConflictCursor(raw: string | undefined): { at: string; id: string } | null | undefined {
+function parseConflictCursor(raw: string | undefined): { at: string; id: string } | null | undefined {
   if (!raw) return null;
   const i = raw.lastIndexOf('~');
   const at = raw.slice(0, i), id = raw.slice(i + 1);
@@ -718,11 +718,20 @@ export const volumesRoute = new Hono<Env>()
       if (!Array.isArray(ids) || !ids.length || ids.length > MAX_MOUNTS_PER_VOLUME_POLL || !ids.every((x: unknown) => typeof x === 'string')) {
         return err(c, 400, 'bad_request', 'command_ids must be the command ids a 202 of this volume named');
       }
-      const own = await db.select({ id: hostCommands.id, mountId: volumeMounts.id, sandboxId: volumeMounts.sandboxId, base: volumeMounts.baseCommitId })
-        .from(hostCommands).innerJoin(volumeMounts, sql`${volumeMounts.id} = ${hostCommands.payload}->>'mountId'`)
-        .where(and(inArray(hostCommands.id, ids as string[]), eq(hostCommands.op, 'volume.commit'), eq(volumeMounts.volumeId, vol.id)));
-      if (own.length !== new Set(ids).size) return err(c, 404, 'not_found', 'no such commit on this volume');
-      jobs = own.map((r: any) => ({ mount_id: r.mountId, sandbox_id: r.sandboxId, command_id: r.id, base: r.base ?? null }));
+      const [own, viaReplica] = await Promise.all([
+        db.select({ id: hostCommands.id, mountId: volumeMounts.id, sandboxId: volumeMounts.sandboxId, base: volumeMounts.baseCommitId })
+          .from(hostCommands).innerJoin(volumeMounts, sql`${volumeMounts.id} = ${hostCommands.payload}->>'mountId'`)
+          .where(and(inArray(hostCommands.id, ids as string[]), eq(hostCommands.op, 'volume.commit'), eq(volumeMounts.volumeId, vol.id))),
+        db.select({ id: hostCommands.id, replicaId: volumeNodeReplicas.id, hostId: hostCommands.hostId, sandboxId: hostCommands.sandboxId,
+          base: sql<string | null>`coalesce(${volumeNodeReplicas.lastCommitId}, ${volumeNodeReplicas.mountedCommitId})` })
+          .from(hostCommands).innerJoin(volumeNodeReplicas, sql`${volumeNodeReplicas.id} = ${hostCommands.payload}->>'mountId'`)
+          .where(and(inArray(hostCommands.id, ids as string[]), eq(hostCommands.op, 'volume.commit'), eq(volumeNodeReplicas.volumeId, vol.id))),
+      ]);
+      if (own.length + viaReplica.length !== new Set(ids).size) return err(c, 404, 'not_found', 'no such commit on this volume');
+      jobs = [
+        ...own.map((r: any) => ({ mount_id: r.mountId, sandbox_id: r.sandboxId, command_id: r.id, base: r.base ?? null })),
+        ...viaReplica.map((r: any) => ({ replica_id: r.replicaId, host_id: r.hostId, sandbox_id: r.sandboxId, command_id: r.id, base: r.base ?? null })),
+      ];
     } else {
       const only = body.mount_id == null ? null : String(body.mount_id);
       const rows = await db.select({ m: volumeMounts, s: sandboxes }).from(volumeMounts).innerJoin(sandboxes, eq(sandboxes.id, volumeMounts.sandboxId))
@@ -731,13 +740,29 @@ export const volumesRoute = new Hono<Env>()
       if (only && rows[0]!.m.readOnly) return err(c, 409, 'read_only_mount', 'a read-only mount has nothing to commit');
       const writers = rows.filter((r: any) => !r.m.readOnly && r.m.state === 'mounted' && r.s.state === 'running' && r.s.hostId);
       if (only && !writers.length) return err(c, 409, 'sandbox_not_running', 'the mount is not attached to a running sandbox');
-      await audit(c, 'volume.commit', { resourceType: 'volume', resourceId: vol.id, metadata: { mounts: writers.map((r: any) => r.m.id) } });
-      jobs = await Promise.all(writers.map(async (r: any) => ({
-        mount_id: r.m.id, sandbox_id: r.s.id, base: r.m.baseCommitId ?? null,
-        command_id: (await apiCommitCommand({ id: r.s.id, hostId: r.s.hostId }, r.m.id)).cmdId,
-      })));
+      // A node attachment has no writer of its own on the host: its replica
+      // is the one writer of every attachment there (vold's mount id is the
+      // replica id), so it is committed once per replica, through one of its
+      // sandboxes (the first by id, so a repeat joins the same command).
+      const own = writers.filter((r: any) => !(r.m.shareEffective === 'node' && r.m.replicaId));
+      const byReplica = new Map<string, any>();
+      for (const r of writers.filter((r: any) => r.m.shareEffective === 'node' && r.m.replicaId).sort((a: any, b: any) => (a.s.id < b.s.id ? -1 : 1))) {
+        if (!byReplica.has(r.m.replicaId!)) byReplica.set(r.m.replicaId!, r);
+      }
+      await audit(c, 'volume.commit', { resourceType: 'volume', resourceId: vol.id, metadata: { mounts: own.map((r: any) => r.m.id), replicas: [...byReplica.keys()] } });
+      jobs = await Promise.all([
+        ...own.map(async (r: any) => ({
+          mount_id: r.m.id, sandbox_id: r.s.id, base: r.m.baseCommitId ?? null,
+          command_id: (await apiCommitCommand({ id: r.s.id, hostId: r.s.hostId }, r.m.id)).cmdId,
+        })),
+        ...[...byReplica].map(async ([replicaId, r]: [string, any]) => ({
+          replica_id: replicaId, host_id: r.s.hostId, sandbox_id: r.s.id, base: r.m.baseCommitId ?? null,
+          command_id: (await apiCommitCommand({ id: r.s.id, hostId: r.s.hostId }, replicaId)).cmdId,
+        })),
+      ]);
     }
-    const pending = () => jobs.map((j) => ({ mount_id: j.mount_id, sandbox_id: j.sandbox_id, command_id: j.command_id }));
+    const who = (j: PublishJob) => (j.replica_id ? { replica_id: j.replica_id, host_id: j.host_id, sandbox_id: j.sandbox_id } : { mount_id: j.mount_id, sandbox_id: j.sandbox_id });
+    const pending = () => jobs.map((j) => ({ ...who(j), command_id: j.command_id }));
     const running = () => {
       c.header('Location', c.req.path);
       c.header('Preference-Applied', 'respond-async');
@@ -760,12 +785,23 @@ export const volumesRoute = new Hono<Env>()
         command_id: still[0]!.command_id, command_ids: jobs.map((j) => j.command_id),
       });
     }
-    for (const cmd of cmds) if (cmd!.status === 'failed') throw hostFailure(cmd!, 'commit_failed');
+    for (const [i, cmd] of cmds.entries()) {
+      if (cmd!.status !== 'failed') continue;
+      const j = jobs[i]!;
+      if (!j.replica_id) throw hostFailure(cmd!, 'commit_failed');
+      // A replica's commit names its host: the volume exists, and its other
+      // replicas may have committed.
+      const e = hostFailure(cmd!, 'commit_failed');
+      const gone = e.code === 'mount_not_found';
+      throw new VolConflict(gone ? 503 : e.status, gone ? 'commit_failed' : e.code,
+        `the node replica ${j.replica_id} on host ${j.host_id} did not commit: ${gone ? 'it closed while the commit waited' : e.message}`,
+        { ...e.extra, retryable: gone || e.extra.retryable === true, host_id: j.host_id, replica_id: j.replica_id });
+    }
     const commits = await Promise.all(jobs.map(async (j, i) => {
       const r = (cmds[i]!.result ?? {}) as any;
       const res = (await hostCommitToApi(vol.id, r, deadline))
         ?? toCommitResult({ commit_id: j.base ?? '', outcome: 'noop', head_commit_id: (await currentHead(vol.id)) ?? r.headCommitId ?? '' });
-      return { mount_id: j.mount_id, sandbox_id: j.sandbox_id, commit_id: res.commit_id, outcome: res.outcome };
+      return { ...who(j), commit_id: res.commit_id, outcome: res.outcome };
     }));
     // The barrier is the first head holding every one of them (head is one
     // chain, so the latest of their heads holds the rest).
@@ -1303,7 +1339,8 @@ export const COMMIT_HOLDS = {
 } as const;
 /** A publish poll names at most this many commands (one per mount). */
 const MAX_MOUNTS_PER_VOLUME_POLL = 256;
-type PublishJob = { mount_id: string; sandbox_id: string; command_id: string; base: string | null };
+/** One commit of a publish: a mount's own, or a node replica's for every attachment on its host. */
+type PublishJob = { mount_id?: string; replica_id?: string; host_id?: string; sandbox_id: string; command_id: string; base: string | null };
 
 /**
  * Run `wait` with the request's idle timeout lifted to COMMIT_HOLD_IDLE_S
@@ -1578,9 +1615,31 @@ async function enqueueTx(hostId: string, sandboxId: string, op: string, payload:
   return enqueueHostCommand({ hostId, sandboxId, op, payload } as any, tx);
 }
 
+/**
+ * A runtime that declares volumes:false (a cell) gets its 501 here. The gate in
+ * sandboxesRoute never sees these paths: this router is registered first
+ * (server.ts), so `volumes: false` was declared and enforced nowhere, and an
+ * attach to a cell enqueued a real mount. POST only (attach, commit, pull):
+ * a GET lists nothing for such a sandbox, and DELETE stays open so a mount made
+ * before this refusal can still be taken off.
+ */
+async function runtimeVolumeGate(c: any, next: () => Promise<void>) {
+  if (c.req.method !== 'POST') return next();
+  const auth = c.get('auth') as AuthCtx;
+  const id = c.req.param('id');
+  const [sbx] = await db.select({ runtime: sandboxes.runtime }).from(sandboxes)
+    .where(and(eq(sandboxes.id, id), orgScope(auth, sandboxes))).limit(1);
+  if (!sbx) return next(); // the route's own 404
+  const refusal = runtimeRefusal(`/${id}/volumes`, sbx.runtime);
+  if (refusal) return c.json(refusal.body, refusal.status);
+  return next();
+}
+
 export const sandboxVolumesRoute = new Hono<Env>()
   .use('/:id/volumes', volumeGate)
   .use('/:id/volumes/*', volumeGate)
+  .use('/:id/volumes', runtimeVolumeGate)
+  .use('/:id/volumes/*', runtimeVolumeGate)
 
   .get('/:id/volumes', wrap(async (c) => {
     const sbx = await loadSandbox(c);

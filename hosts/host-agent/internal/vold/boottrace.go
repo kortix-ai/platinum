@@ -174,17 +174,6 @@ func (d *bootTraceDoc) plan() []int64 {
 	return blks
 }
 
-// bootLen is how many of plan's blocks, its first, are the boot set.
-func (d *bootTraceDoc) bootLen() int {
-	n := 0
-	for _, e := range d.Entries {
-		if n < traceMaxBlocks && e.isBoot() {
-			n++
-		}
-	}
-	return n
-}
-
 // bootTraceDoc is a stored trace.
 type bootTraceDoc struct {
 	Entries []traceEntry

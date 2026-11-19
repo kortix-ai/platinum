@@ -58,14 +58,14 @@ The client starts `pt mcp start` from this entry. The server reads your keychain
 
 ### Tools and permissions
 
-Tools register in four groups. The server never registers a tool outside the granted set, so the model never sees it. A fresh setup grants `read,exec,write` (11 tools).
+Tools register in four groups. The server never registers a tool outside the granted set, so the model never sees it. A fresh setup grants `read,exec,write` (23 tools).
 
 | Group | Default grant | Tools |
 |---|---|---|
-| **read** | yes | list sandboxes and templates; read, list, search, and stat files |
+| **read** | yes | `sandbox_list`, `template_list`, `fs_read`, `fs_list`, `fs_search`, `fs_stat`, `secret_list`, `secret_get`, `sandbox_secrets_list`, `volume_list`, `volume_ls`, `volume_read`, `volume_history` |
 | **exec** | yes | `run_command` (shell) and `run_code` (python / node / bash / sh) |
-| **write** | yes | write files, make directories, delete paths |
-| **manage** | no | create and delete sandboxes, expose ports, set egress policy |
+| **write** | yes | `fs_write`, `fs_mkdir`, `fs_delete`, `volume_write`, `volume_remove`, `volume_move`, `sandbox_volume_commit`, `sandbox_volume_pull` |
+| **manage** | no | `sandbox_create`, `sandbox_delete`, `sandbox_expose`, `sandbox_unexpose`, `sandbox_revoke_exposure`, `sandbox_set_egress`, `secret_bind`, `secret_unbind`, `secret_delete`, `volume_create`, `volume_delete`, `volume_restore`, `volume_fork` |
 
 Tune the grant on the `pt mcp start` line:
 
@@ -75,7 +75,7 @@ Tune the grant on the `pt mcp start` line:
 
 `sandbox_id` is optional on every file and exec tool. Omit it, and the server reuses or creates a small default sandbox. A read never creates one. Every result names the sandbox it ran on.
 
-The default `pt-base` template contains only busybox: no Python, Node, or git. For `run_code`, use `template_list` and `sandbox_create` to select a template with a runtime. See [Sandboxes](sandboxes.md), [Exec](exec.md), [Filesystem](filesystem.md), and [Networking](networking.md) for what each tool does.
+The default `pt-base` template has Python 3.12, but no Node or git. For `run_code` in another language, use `template_list` and `sandbox_create` to select a template with that runtime. See [Sandboxes](sandboxes.md), [Exec](exec.md), [Filesystem](filesystem.md), and [Networking](networking.md) for what each tool does.
 
 ## Install the agent skill
 
@@ -145,3 +145,4 @@ write-error, drop, and buffer counters without raw header values.
 - [Webhooks](webhooks.md) — `sandbox.created`, `sandbox.state_updated`, and `sandbox.deleted` drive your agent's state machine. Stops arrive as `sandbox.state_updated`; there is no `sandbox.stopped` event.
 - [Snapshots](snapshots.md) — fork is the agent primitive: snapshot plus clone in one call.
 - [Templates](templates.md) — build templates with runtimes for `run_code`.
+- [Run Claude Code in a cloud sandbox](claude-code.md) and [Run Codex in a cloud sandbox](codex.md) — one coding agent per task, each in its own microVM, with the API key held outside it.

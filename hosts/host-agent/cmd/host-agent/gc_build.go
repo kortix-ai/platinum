@@ -376,13 +376,6 @@ func runPodmanPrune(args []string, aggressive bool, store string) {
 // template-from-docker.sh is the hard stop that fails a specific build cleanly).
 const buildDiskLowWaterPct = 10
 
-// dataDiskFreePct returns free space on the data disk as a percentage, or -1
-// when it cannot be determined (in which case callers must NOT act as if the
-// disk were full — an unreadable statfs is not evidence of pressure).
-func dataDiskFreePct() int64 {
-	return freePctOf(dataRoot)
-}
-
 // layerCacheFreePct measures the filesystem that actually holds podman's image
 // store, which is NOT necessarily the data root.
 //

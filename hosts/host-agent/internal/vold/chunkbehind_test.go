@@ -100,8 +100,8 @@ func newBehindRig(t *testing.T, size int64) *behindRig {
 	m.d.cfg.Store, m.d.cfg.Chunks, m.d.cfg.Index = chunkStore{ms}, ch, idx
 	m.st.Policy.Format = FormatChunked
 	m.st.Policy.L2, m.st.Policy.FastAck = true, true
-	go m.d.flushedLoop()
-	go m.d.fastAckLoop()
+	goLoop(t, m.d, m.d.flushedLoop)
+	goLoop(t, m.d, m.d.fastAckLoop)
 	return &behindRig{m: m, cp: cp, ms: ms, l2: l2, ch: ch, idx: idx}
 }
 
@@ -795,6 +795,10 @@ func TestBehindIndexPagesUploadBesideThePins(t *testing.T) {
 	if n := len(r.cp.reqs[0].PendingBlocks); n != 2 {
 		t.Fatalf("%d blocks behind the ack, want both: the pins waited for the pages' turn", n)
 	}
+	// The two blocks still upload behind the ack. Let them finish, or they
+	// write into the rig's maps dir while the test's TempDir is removed
+	// ("unlinkat .../maps: directory not empty", Dev deploy-hosts 11-18).
+	r.waitIdle(t)
 }
 
 // A mount opened before the operator turned fast ack on follows the flag from

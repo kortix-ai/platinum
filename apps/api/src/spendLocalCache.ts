@@ -30,7 +30,7 @@
 import { cfgString, K } from './config';
 
 /** A local sum this recent is used as is. */
-export const LOCAL_FRESH_MS = 5 * 60_000;
+const LOCAL_FRESH_MS = 5 * 60_000;
 /** Retry after a failed read: one minute, doubling, at most an hour. */
 const RETRY_MIN_MS = 60_000;
 const RETRY_MAX_MS = 60 * 60_000;
@@ -82,10 +82,6 @@ export async function cachedLocal<T>(key: string, compute: () => Promise<T>, bud
   return e.value;
 }
 
-/** For /metrics: how often the local guard was fresh, stale, absent or failing. */
-export function localSpendCacheStats() {
-  return { entries: cache.size, ...counters };
-}
 
 /** Test seam. */
 export function __resetLocalSpendCache(): void {
