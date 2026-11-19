@@ -1747,6 +1747,10 @@ def node_share_publish_commits_each_replica_once(ctx):
             vols.cleanup()
 
 
+# Placement reasons a node request gets while the volume's previous replica is still closing.
+_REPLICA_CLOSING = ("replica_closing", "replica_elsewhere")
+
+
 def _node_share_come_and_go(ctx, v):
     bad = []
     seed = os.urandom(MIB)
@@ -1773,14 +1777,26 @@ def _node_share_come_and_go(ctx, v):
         g.until(lambda: ctx.req("GET", f"/v1/sandboxes/{sid}/volumes/{mid}", retry_503=False)[0] == 404, 90, 2, f"{who}'s mount gone")
         if other and gsha(ctx, other, "/shared/seed.bin") != want:
             bad.append(f"A lost its node mount when {who} detached")
-    t0 = clock()
-    c, _ = ctx.create(volumes={"/shared": {"volume": v, "share": "node", "share_fallback": "private"}})
-    mc = mount_id(c)
-    wait_mounted(ctx, c, mc)
+    # The last detach closes the replica, with a final commit on its host. A node request while
+    # it closes runs private (replica_closing on that host, replica_elsewhere on another): the
+    # documented fallback. Once it has closed, a node mount opens a new replica.
+    t0, c, tries = clock(), None, []
+    while c is None:
+        sid, _ = ctx.create(volumes={"/shared": {"volume": v, "share": "node", "share_fallback": "private"}})
+        m = mount_of(ctx, sid, "/shared") or {}
+        why = m.get("share_fallback_reason")
+        if m.get("share_effective") == "node":
+            c = sid
+        elif why in _REPLICA_CLOSING and clock() - t0 < 120:
+            tries.append(why)
+            ctx.delete(sid)
+            time.sleep(5)
+        else:
+            bad.append(f"a node mount {clock() - t0:.0f} s after the last detach ran {m.get('share_effective')!r} ({why!r}; before: {tries})")
+            raise_bad(bad)
+    wait_mounted(ctx, c, mount_id(c))
     ctx.time("node_mount_after_last_detach", (clock() - t0) * 1000)
-    m = mount_of(ctx, c, "/shared") or {}
-    if m.get("share_effective") != "node":
-        bad.append(f"a node mount after the last detach ran {m.get('share_effective')!r} ({m.get('share_fallback_reason')!r})")
+    ctx.metric("node_mount_after_last_detach_fallbacks", len(tries))
     if gsha(ctx, c, "/shared/seed.bin") != want:
         bad.append("the third sandbox does not read the volume's file")
     raise_bad(bad)
