@@ -639,8 +639,10 @@ def _upload(ctx, v):
         bad.append(f"re-planning stored bytes is not deduped: {code} missing={len((p2 or {}).get('missing') or [])}")
     else:
         code, c, _ = ctx.req("POST", f"/v1/volumes/{v}/files/upload/{p2['upload_id']}/commit", {}, timeout=180)
-        if code != 200 or sha(get(ctx, v, "/big/copy.bin")[1]) != sha(data):
-            bad.append(f"deduped commit -> {code}")
+        rc, got, _ = get(ctx, v, "/big/copy.bin") if code == 200 else (None, b"", None)
+        if code != 200 or sha(got or b"") != sha(data):
+            bad.append(f"deduped commit -> {code} {str(c)[:120]}; /big/copy.bin reads HTTP {rc}, {len(got or b'')} bytes, "
+                       f"sha match={sha(got or b'') == sha(data)}")
     one = os.urandom(1000)
     code, p3, _ = ctx.req("POST", f"/v1/volumes/{v}/files/upload", {"files": [{"path": "/c.bin", "size": 1000, "blocks": [sha(one)]}]})
     u3 = (p3 or {}).get("upload_id")
@@ -902,8 +904,8 @@ def _rw_ro(ctx, v, tpl):
     if gsha(ctx, b, "/ro/a/w.bin") != want:
         bad.append(f"B does not see A's committed write after pull (mounted {pr.get('mounted_commit_id')})")
     code, body, _ = get(ctx, v, "/a/w.bin")
-    if sha(body) != want:
-        bad.append("the files API does not return A's committed bytes")
+    if sha(body or b"") != want:
+        bad.append(f"the files API does not return A's committed bytes: HTTP {code}, {len(body or b'')} bytes")
     out, rc, _ = ctx.exec(b, "echo nope > /ro/b.txt", check_rc=False)
     if rc == 0:
         bad.append("B wrote to a read-only mount")
@@ -1040,7 +1042,8 @@ def _persists(ctx, v, tpl):
     g.stop(ctx, a)
     code, body, _ = get(ctx, v, "/big.bin")
     if sha(body) != want:
-        bad.append(f"after stop the files API has {len(body)} bytes of big.bin, not A's (stop did not commit?)")
+        bad.append(f"after stop the files API answers HTTP {code} with {len(body)} bytes of big.bin, not A's "
+                   f"(stop did not commit?): {bytes(body[:120]) if code != 200 else b''!r}")
     code, r, _ = ctx.req("POST", f"/v1/sandboxes/{a}/volumes/_", {"volume": v, "mount_path": "/other"}, retry_503=False)
     err_ok(bad, "attach to a stopped sandbox", code, r, {409}, {"sandbox_not_running"})
     must_put(ctx, v, "/while-stopped.txt", b"api-write")
@@ -1989,7 +1992,7 @@ def override_size_class_1tib(ctx):
 def shared_volume_default(ctx):
     """A create with no type makes a shared volume where a host serves them (vol/sharedfs.ts
     parseFsType); "type": "sharedfs" with a sync_mode is refused. Its files API writes live (a
-    stamp, no commit): write, read, stat, list, If-Match, copy, move, delete. Two read/write mounts
+    stamp, no commit): write, read, stat, list, If-Match, move, delete (copy is block only). Two read/write mounts
     see each other's writes with no commit or pull. Commit and pull, on the volume or a mount, tag,
     restore and fork answer 422 sharedfs_unsupported, as does the upload protocol; an exclusive
     mount is refused."""
@@ -2030,13 +2033,20 @@ def _shared_volume(ctx, v, tpl, vols):
     names = {e.get("name") or (e.get("path") or "").rsplit("/", 1)[-1] for e in (ls or {}).get("entries") or (ls or {}).get("files") or []}
     if code != 200 or "bin.dat" not in names:
         bad.append(f"list /data -> {code} {str(ls)[:160]}")
-    code, r, _ = put(ctx, v, "/data/bin.dat", b"stale", if_match='"not-this-version"')
-    err_ok(bad, "PUT with a stale If-Match", code, r, {412}, {"precondition_failed"})
-    code, r, _ = ctx.req("POST", f"/v1/volumes/{v}/files/copy", {"src": "/data/bin.dat", "dst": "/copy/bin.dat"})
-    if code not in (200, 201) or get(ctx, v, "/copy/bin.dat")[1] != data:
-        bad.append(f"copy -> {code} {str(r)[:120]}, or the copy reads other bytes")
-    code, r, _ = ctx.req("POST", f"/v1/volumes/{v}/files/move", {"src": "/copy/bin.dat", "dst": "/moved/bin.dat"})
-    if code not in (200, 201) or get(ctx, v, "/moved/bin.dat")[1] != data or get(ctx, v, "/copy/bin.dat")[0] != 404:
+    # If-Match: the first write's ETag is stale once the file is written again.
+    first = next((x for k, x in (h or {}).items() if k.lower() == "etag"), None) or w.get("version")
+    code, w2, _ = put(ctx, v, "/data/bin.dat", data)
+    if code != 201 or not first or (w2 or {}).get("version") == first.strip('"'):
+        bad.append(f"a second write -> {code} {str(w2)[:120]}, version unchanged or no ETag on the first ({first!r})")
+    else:
+        code, r, _ = put(ctx, v, "/data/bin.dat", b"stale", if_match=first if first.startswith('"') else f'"{first}"')
+        err_ok(bad, "PUT with a stale If-Match", code, r, {412}, {"precondition_failed"})
+    # Copy is block only (api/volumes.ts SHAREDFS_BLOCK_ONLY); move and delete are not.
+    code, r, _ = ctx.req("POST", f"/v1/volumes/{v}/files/copy", {"src": "/data/bin.dat", "dst": "/copy/bin.dat"}, retry_503=False)
+    err_ok(bad, "a copy on a shared volume", code, r, {422}, {"sharedfs_unsupported"})
+    put(ctx, v, "/tmp/m.bin", data)
+    code, r, _ = ctx.req("POST", f"/v1/volumes/{v}/files/move", {"src": "/tmp/m.bin", "dst": "/moved/bin.dat"})
+    if code not in (200, 201) or get(ctx, v, "/moved/bin.dat")[1] != data or get(ctx, v, "/tmp/m.bin")[0] != 404:
         bad.append(f"move -> {code} {str(r)[:120]}, or the files are not where a move leaves them")
     code, r, _ = ctx.req("DELETE", f"/v1/volumes/{v}/files?path={g.q('/moved')}&recursive=true")
     if code not in (200, 204) or get(ctx, v, "/moved/bin.dat")[0] != 404:
