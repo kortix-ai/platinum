@@ -40,6 +40,7 @@ import (
 //     chunks are ever evicted.
 type ChunkStore struct {
 	dir    string
+	disk   diskState
 	fsync  bool
 	peer   string
 	client *http.Client
@@ -94,6 +95,20 @@ var ErrNotFound = errors.New("not found")
 func NewChunkStore(dir string, fsync bool, peer string) (*ChunkStore, error) {
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return nil, err
+	}
+	// the real path: the startup scan walks it, and a walk does not
+	// descend into a symlinked root (its chunks would be neither counted
+	// nor re-queued for upload)
+	real, err := filepath.EvalSymlinks(dir)
+	if err != nil {
+		return nil, err
+	}
+	if real != dir {
+		log.Printf("metad chunks: %s is %s", dir, real)
+	}
+	dir = real
+	if free, total, err := statfsDir(dir); err == nil {
+		log.Printf("metad chunks: dir %s, %s free of %s (new chunks refused below %s)", dir, gib(free), gib(total), gib(diskReserve(total)))
 	}
 	d := "node"
 	if peer != "" {
@@ -342,6 +357,7 @@ func (s *ChunkStore) housekeeper(quit <-chan struct{}) {
 		if s.cacheMax > 0 {
 			s.evict(s.cacheMax * 9 / 10)
 		}
+		s.relieveDisk()
 		if n%60 == 59 {
 			var redo []string
 			s.mu.Lock()
@@ -493,6 +509,9 @@ func (s *ChunkStore) putLocalC(sha string, data []byte, confirmed bool) error {
 	}
 	if _, err := os.Stat(p); err == nil {
 		return nil
+	}
+	if s.diskLow() {
+		return ErrDiskLow
 	}
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return err
