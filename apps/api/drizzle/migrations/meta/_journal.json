@@ -1289,6 +1289,13 @@
       "when": 1795007956177,
       "tag": "0192_browser_profiles",
       "breakpoints": true
+    },
+    {
+      "idx": 193,
+      "version": "7",
+      "when": 1795130018809,
+      "tag": "0193_stop_declaring_legacy_volume_system",
+      "breakpoints": true
     }
   ]
 }

@@ -1,0 +1,12 @@
+-- Stop declaring the retired volume engines (local disk images, object-FUSE
+-- shared volumes, JuiceFS, storage nodes) in db/schema.ts.
+--
+-- Expand-contract: this release only stops the code from naming 40 tables and
+-- 55 columns (the drizzle snapshot moves with it, so the next generated
+-- migration does not drop them by surprise). The tables and columns stay in the
+-- database until the contract migration in apps/api/migrations drops them, one
+-- release later, so a control plane still on the previous build keeps working.
+--
+-- The one statement here replaces the generation half of volumes_usage_inodes_ck,
+-- which goes away with usage_inodes.
+ALTER TABLE "volumes" ADD CONSTRAINT "volumes_generation_ck" CHECK ("volumes"."generation" > 0);

@@ -99,20 +99,7 @@ export const REGIONAL_TABLES: ReadonlySet<string> = new Set([
   // region's replicator, read by this region's placement; nothing else needs it
   'template_regions',
   // storage
-  'volumes', 'volume_attachments', 'volume_snapshots', 'volume_write_leases', 'volume_org_usage',
-  'local_volume_quota_reservations', 'local_volume_rate_events',
-  'shared_volume_quota_reservations', 'shared_volume_rate_events', 'shared_volume_rw_capabilities',
-  'shared_volume_rw_multipart_parts', 'shared_volume_rw_multipart_uploads', 'shared_volume_rw_operations',
-  'shared_volume_rw_targets', 'shared_volume_usage_reconciliation',
-  'juicefs_filesystem_bootstraps', 'juicefs_filesystem_recovery_epochs',
-  'juicefs_filesystem_recovery_evidence_attempts', 'juicefs_filesystem_recovery_evidence_submissions',
-  'juicefs_filesystem_recovery_maintenance_members', 'juicefs_filesystem_recovery_participants',
-  'juicefs_filesystem_recovery_resource_obligations', 'juicefs_filesystem_recovery_round_observations',
-  'juicefs_filesystem_recovery_rounds', 'juicefs_git_checkpoints', 'juicefs_git_merges', 'juicefs_git_projects',
-  'juicefs_git_usage_evidence_outbox', 'juicefs_git_usage_evidence_samples', 'juicefs_git_usage_evidence_watermarks',
-  'juicefs_git_workspaces', 'juicefs_host_enrollments', 'juicefs_recovery_handoffs', 'juicefs_transport_closures',
-  'juicefs_usage_evidence_outbox', 'juicefs_usage_evidence_samples', 'juicefs_usage_evidence_watermarks',
-  'juicefs_volume_operations', 'juicefs_volume_rate_events',
+  'volumes', 'volume_org_usage',
   // Volumes v1: commit chain, mounts, write intents, the merge FIFO and derived
   // sub_path images. All keyed to volumes, which is regional.
   'volume_commits', 'volume_tags', 'volume_mounts', 'volume_node_replicas', 'volume_commit_intents', 'volume_merge_jobs',
@@ -144,7 +131,7 @@ export const REGIONAL_TABLES: ReadonlySet<string> = new Set([
   // (migration 0108), which are regional, so a trigger cannot place them
   // anywhere else. The money they become reaches the global database the same
   // way every other regional meter does — through the settlement outbox.
-  'volume_billing_intervals', 'volume_billing_interval_closes', 'volume_billing_usage', 'volume_barriers',
+  'volume_billing_intervals', 'volume_billing_interval_closes', 'volume_billing_usage',
   // A sandbox's scratch disk: one host's local file, billed through the same
   // volume meter (migration 0159), so regional with its sandbox.
   'sandbox_scratch_disks',
@@ -152,8 +139,6 @@ export const REGIONAL_TABLES: ReadonlySet<string> = new Set([
   // receipts; a Worker folder's measured bytes, billed by the same meter; and
   // the per-org counters of work Platinum absorbs (migration 0165).
   'volume_billing_events', 'worker_storage_usage', 'org_internal_costs',
-  // Storage nodes are fleet hardware, like hosts and cache_nodes.
-  'storage_nodes', 'storage_node_bootstrap_tokens',
   // Per-host CAS tier counters: foreign-keyed to hosts, which is regional.
   'host_cas_tier_hourly', 'host_cas_tier_cursor',
   // Network egress metering: reported by this region's hosts for this region's
