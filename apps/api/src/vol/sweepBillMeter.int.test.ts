@@ -274,3 +274,49 @@ dbTest('a volume whose own bill statement never finishes: the org still complete
   expect(await bills(s)).toEqual(MEASURED);
   expect((await pg`SELECT 1 FROM region_state WHERE key LIKE ${'vol.gc.block_sweep.bill.%' + s.org}`).length).toBe(0);
 }, 120_000);
+
+/** What a catch-up read past statement_timeout throws (57014). */
+const statementTimeout = () => Object.assign(new Error('canceling statement due to statement timeout'), { code: '57014' });
+
+dbTest('a volume whose catch-up the database will not read whole: the sweep bills it in windows', async () => {
+  // Prod 2026-11-18: three volumes last recorded 11-05 held 13 days of commits.
+  // Their whole catch-up read passed statement_timeout on every try, so the
+  // sweep left them pending, swept_at never moved, and the backlog only grew.
+  const gc = await import('./gc');
+  const { setSweepPlanReadHookForTests } = await import('./service');
+  const s = await seed('day');
+  const long = s.vols[1]!;
+  // Every whole read that includes it fails; a windowed read does not.
+  setSweepPlanReadHookForTests((mode, ids) => { if (mode === 'whole' && ids.includes(long)) throw statementTimeout(); });
+  try {
+    const r = await gc.sweepOrg(s.org, { shards: 1, shardsPerPass: 1 });
+    expect(r.reason).toBeUndefined();
+    expect(r.billPending, 'nothing left pending').toBeUndefined();
+    expect(await bills(s)).toEqual(MEASURED);
+    expect((await pg`SELECT 1 FROM region_state WHERE key LIKE ${'vol.gc.block_sweep.bill.%' + s.org}`).length).toBe(0);
+  } finally {
+    setSweepPlanReadHookForTests(null);
+  }
+}, 90_000);
+
+dbTest('a bill left pending because its catch-up never finished is written in windows by the retry', async () => {
+  const gc = await import('./gc');
+  const { setSweepPlanReadHookForTests } = await import('./service');
+  const s = await seed('dpr');
+  const long = s.vols[2]!;
+  try {
+    // Neither read finishes (the 11-18 state on prod): left pending, the org completes.
+    setSweepPlanReadHookForTests((_mode, ids) => { if (ids.includes(long)) throw statementTimeout(); });
+    const r = await gc.sweepOrg(s.org, { shards: 1, shardsPerPass: 1 });
+    expect(r.reason).toBeUndefined();
+    expect(r.billPending).toBe(1);
+    expect(await bills(s)).toEqual([MEASURED[0]!, MEASURED[1]!, 1]);
+    // The whole read still fails, a windowed read finishes: the retry writes it, once.
+    setSweepPlanReadHookForTests((mode, ids) => { if (mode === 'whole' && ids.includes(long)) throw statementTimeout(); });
+    await gc.retryPendingSweepBills();
+    expect(await bills(s)).toEqual(MEASURED);
+    expect((await pg`SELECT 1 FROM region_state WHERE key LIKE ${'vol.gc.block_sweep.bill.%' + s.org}`).length).toBe(0);
+  } finally {
+    setSweepPlanReadHookForTests(null);
+  }
+}, 90_000);

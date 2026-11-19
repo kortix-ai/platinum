@@ -64,6 +64,20 @@ for (const [name, path, pick] of [
   });
 }
 
+// 2026-11-18: any ?q= answered 500 on every lane. The search read
+// coalesce(base_image,''), a column templates never had (it is `image`).
+dbTest('templates.json ?q= finds a template by name and by image', async () => {
+  const [{ name }] = await pg!`SELECT name FROM templates WHERE id = ${TPL}`;
+  for (const q of [name, 'KEEP-ME']) {
+    const res = await app.request(`/a/templates.json?q=${encodeURIComponent(q)}`);
+    expect(res.status).toBe(200);
+    const body: any = await res.json();
+    expect(rowOf(body.rows).image).toBe('keep-me:latest');
+  }
+  const miss: any = await (await app.request('/a/templates.json?q=no-template-is-named-like-this')).json();
+  expect(miss.rows.some((r: any) => r.id === TPL)).toBe(false);
+});
+
 dbTest('a template with no spec reports null size', async () => {
   await pg!`UPDATE templates SET build_spec = NULL WHERE id = ${TPL}`;
   try {

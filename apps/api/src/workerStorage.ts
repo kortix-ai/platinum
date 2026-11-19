@@ -217,11 +217,42 @@ export function scopeWorkerPrefix(root: string, raw: string): string {
 }
 
 
-/** Refused outright: each reaches something the path fence cannot see (see cell_s3_forward.go). */
+/**
+ * Refused outright: each reaches something the path fence cannot see (see cell_s3_forward.go).
+ * The object-lock headers would put a retention or legal hold on an object in a
+ * bucket every org shares, past the Worker's and the org's deletion.
+ */
 const FORBIDDEN_REQUEST_HEADERS = new Set([
   'x-amz-copy-source', 'x-amz-acl', 'x-amz-grant-read', 'x-amz-grant-write',
   'x-amz-grant-read-acp', 'x-amz-grant-write-acp', 'x-amz-grant-full-control',
+  'x-amz-object-lock-mode', 'x-amz-object-lock-retain-until-date', 'x-amz-object-lock-legal-hold',
+  'x-amz-bypass-governance-retention',
 ]);
+
+/**
+ * Every query parameter forwarded: the host gateway's list, rule for rule
+ * (cell_s3_forward.go cellS3AllowedQuery). An object get/put/list/delete and a
+ * multipart upload need nothing else. Every other name is an S3 sub-resource,
+ * and several are dangerous on a shared bucket: `PUT k?acl` makes an object
+ * public, `?retention` / `?legal-hold` lock it against deletion, `?tagging`
+ * writes tags, and a GET of the bucket's `?policy` / `?acl` / `?lifecycle` /
+ * `?cors` reads configuration that belongs to no tenant. 2026-11-18 review:
+ * this gateway checked the method only, and forwarded all of them.
+ */
+const ALLOWED_QUERY = new Set([
+  'list-type', 'prefix', 'delimiter', 'continuation-token', 'start-after', 'max-keys', 'encoding-type', 'fetch-owner',
+  'marker', 'key-marker', 'upload-id-marker', 'max-uploads',
+  'uploads', 'uploadId', 'partNumber', 'part-number-marker', 'max-parts',
+  'versionId', 'delete', 'x-id',
+  'response-content-type', 'response-content-disposition', 'response-content-encoding',
+  'response-content-language', 'response-cache-control', 'response-expires',
+]);
+
+/** The first query parameter this gateway does not forward, or null. */
+export function queryRefusal(q: URLSearchParams): string | null {
+  for (const k of q.keys()) if (!ALLOWED_QUERY.has(k)) return k;
+  return null;
+}
 /** Ours, not the provider's: the caller's signature, and hop-by-hop. */
 const STRIPPED_REQUEST_HEADERS = new Set([
   'authorization', 'x-amz-date', 'x-amz-content-sha256', 'host', 'connection',

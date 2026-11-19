@@ -341,3 +341,27 @@ describe('celldInternalPortRefusal', () => {
     expect(celldInternalPortRefusal(null, [8090])).toBeNull();
   });
 });
+
+// CELLD_TTL_MS: tunable, within bounds (cellStorage.ts celldEnvValueRefusal).
+test('CELLD_TTL_MS below the floor, above the ceiling or not a whole number is refused for a cell', () => {
+  const { celldEnvValueRefusal } = require('./cellStorage');
+  for (const v of ['1', '2999', '600001', '5s', '-5000', '3000.5', '']) {
+    expect(celldEnvValueRefusal('cell', { CELLD_TTL_MS: v }), `CELLD_TTL_MS=${v}`).not.toBeNull();
+  }
+  for (const v of ['3000', '5000', '10000', '600000']) {
+    expect(celldEnvValueRefusal('cell', { CELLD_TTL_MS: v }), `CELLD_TTL_MS=${v}`).toBeNull();
+  }
+  expect(celldEnvValueRefusal('cell', { CELLD_TTL_MS: null }), 'a PATCH removing it').toBeNull();
+  expect(celldEnvValueRefusal('cell', { OTHER: '1' })).toBeNull();
+  expect(celldEnvValueRefusal('microvm', { CELLD_TTL_MS: '1' }), 'not a cell: not celld').toBeNull();
+});
+
+test('every celld knob that ticks against the bucket has a floor', () => {
+  const { celldEnvValueRefusal } = require('./cellStorage');
+  for (const k of ['CELLD_WAKER_TICK_MS', 'CELLD_REBALANCE_INTERVAL_MS', 'CELLD_PRESENCE_HEARTBEAT_MS']) {
+    expect(celldEnvValueRefusal('cell', { [k]: '1' }), `${k}=1`).not.toBeNull();
+    expect(celldEnvValueRefusal('cell', { [k]: '60000' }), `${k}=60000`).toBeNull();
+  }
+  expect(celldEnvValueRefusal('cell', { CELLD_REBALANCE_INTERVAL_MS: '0' }), 'rebalancing off').toBeNull();
+  expect(celldEnvValueRefusal('cell', { CELLD_WAKER_TICK_MS: '0' }), 'the waker has no off switch').not.toBeNull();
+});

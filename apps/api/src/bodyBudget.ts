@@ -38,6 +38,7 @@ type BodyBudgetLimits = {
   maxWaiters: number;
   maxActiveTransfers: number;
   maxTransfersPerOrg: number;
+  reservedSmallOrgTransfers: number;
   transferEnvelopeBytes: number;
   undeclaredPrechargeBytes: number;
 };
@@ -52,6 +53,13 @@ export function bodyBudgetLimitsFromEnv(env: Record<string, string | undefined>)
     maxActiveTransfers,
     parsePositiveInt(env.PT_BODY_BUDGET_MAX_TRANSFERS_PER_ORG, Math.max(16, Math.floor(maxActiveTransfers / 4))),
   );
+  // The last slots are for orgs holding fewer than this many (see
+  // canGrantTransferTo): at most an eighth of the pool, and below the per-org cap.
+  const reservedSmallOrgTransfers = Math.min(
+    Math.floor(maxActiveTransfers / 8),
+    Math.max(0, maxTransfersPerOrg - 1),
+    parsePositiveInt(env.PT_BODY_BUDGET_RESERVED_SMALL_ORG_TRANSFERS, 32),
+  );
   // An envelope larger than the whole budget would admit no transfer, ever:
   // every download would wait out the queue and 503. Clamp instead.
   const transferEnvelopeBytes = Math.min(
@@ -64,6 +72,7 @@ export function bodyBudgetLimitsFromEnv(env: Record<string, string | undefined>)
     maxWaiters: parsePositiveInt(env.PT_BODY_BUDGET_MAX_WAITERS, 512),
     maxActiveTransfers,
     maxTransfersPerOrg,
+    reservedSmallOrgTransfers,
     transferEnvelopeBytes,
     undeclaredPrechargeBytes: Math.min(budgetBytes, parsePositiveInt(env.PT_BODY_BUDGET_UNDECLARED_PRECHARGE_BYTES, 1024 * 1024)),
   };
@@ -77,6 +86,8 @@ export const BODY_BUDGET_WAIT_MS = LIMITS.waitMs;
 export const BODY_BUDGET_MAX_WAITERS = LIMITS.maxWaiters;
 /** Concurrent streamed file transfers in this process. */
 export const BODY_BUDGET_MAX_ACTIVE_TRANSFERS = LIMITS.maxActiveTransfers;
+/** The pool's last slots, kept for orgs holding fewer than this many transfers. */
+export const BODY_BUDGET_RESERVED_SMALL_ORG_TRANSFERS = LIMITS.reservedSmallOrgTransfers;
 /** Concurrent (active + queued) streamed file transfers for one organization. */
 export const BODY_BUDGET_MAX_TRANSFERS_PER_ORG = LIMITS.maxTransfersPerOrg;
 /** Per streamed transfer: one queued chunk, Bun's native sink and the socket tail. */
@@ -335,6 +346,17 @@ function canGrantTransfer() {
   return activeTransfers < BODY_BUDGET_MAX_ACTIVE_TRANSFERS &&
     totalReserved() + BODY_BUDGET_TRANSFER_ENVELOPE_BYTES <= BODY_BUDGET_BYTES;
 }
+// The pool's last BODY_BUDGET_RESERVED_SMALL_ORG_TRANSFERS slots go only to an
+// org holding fewer than that many. The per-org cap (a quarter of the pool)
+// stops one org taking it, but four orgs at their cap held all 256 and every
+// other tenant's file transfer and worker-storage request was refused: four
+// signups could do it (2026-11-15 abuse audit). One busy org alone still
+// reaches its full cap; busy orgs together leave the reserve for everyone else.
+function canGrantTransferTo(org: string) {
+  if (!canGrantTransfer()) return false;
+  if (activeTransfers < BODY_BUDGET_MAX_ACTIVE_TRANSFERS - BODY_BUDGET_RESERVED_SMALL_ORG_TRANSFERS) return true;
+  return (orgTransfers.get(org)?.active ?? 0) < BODY_BUDGET_RESERVED_SMALL_ORG_TRANSFERS;
+}
 function removeTransferWaiter(w: TransferWaiter): boolean {
   const i = transferWaiters.indexOf(w);
   if (i < 0) return false;
@@ -346,8 +368,11 @@ function removeTransferWaiter(w: TransferWaiter): boolean {
   return true;
 }
 function drainTransfers() {
+  // In arrival order, skipping a waiter only the small-org reserve holds back,
+  // so it cannot block a small org behind it.
   while (transferWaiters.length && canGrantTransfer()) {
-    const next = transferWaiters[0];
+    const next = transferWaiters.find((w) => canGrantTransferTo(w.org));
+    if (!next) break;
     removeTransferWaiter(next);
     next.resolve(grantTransfer(next.org));
   }
@@ -378,7 +403,9 @@ export function acquireBodyTransfer(orgId: string | null | undefined, waitMs = B
     return Promise.reject(new BodyBudgetExhausted(0, 0, 'org-cap'));
   }
   drainTransfers();
-  if (!transferWaiters.length && canGrantTransfer()) return Promise.resolve(grantTransfer(org));
+  // At once when nothing eligible is queued ahead: a waiter held back only by
+  // the small-org reserve does not make a small org queue behind it.
+  if (canGrantTransferTo(org) && !transferWaiters.some((w) => canGrantTransferTo(w.org))) return Promise.resolve(grantTransfer(org));
   if (!(waitMs > 0)) {
     stats.transfersRefused++;
     return Promise.reject(new BodyBudgetExhausted(0, 0, 'no-wait'));

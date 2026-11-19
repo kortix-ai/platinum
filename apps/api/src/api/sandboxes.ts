@@ -4,7 +4,7 @@
 import { convertRootAtStart, heldWaitMs, ROOT_PRECONVERT_KEY, ROOT_PRECONVERT_MISSES_KEY } from '../vol/convert';
 import { PROC_IO_AUDIT_WINDOW_MS, procIoAuditRowFor } from '../procIoAuditFold';
 import { watchPollScript } from './filesWatch';
-import { guestDeleteErrorResponse, guestFileErrorResponse, guestUnreachableResponse, isGuestRoot, unreachableLogLine, type GuestFileErrorResponse } from './guestFileErrors';
+import { guestDeleteErrorResponse, guestFileErrorResponse, guestUnreachableResponse, isGuestRoot, isRpcReplyTooLarge, listTooLargeResponse, unreachableLogLine, type GuestFileErrorResponse } from './guestFileErrors';
 import { restoreFieldsFromRecord, LAST_START_KEY, LAST_STOP_KEY, memorySavedFromRow, stopFieldsFromRecord } from '../startRestore';
 import { sedSubstExpr } from './sedExpr';
 import { parsePortParam } from '../portParam';
@@ -41,7 +41,7 @@ import { desc, inArray, isNull, ne, or, is } from 'drizzle-orm';
 import { PgDatabase } from 'drizzle-orm/pg-core';
 import { mintHmacToken, previewTokenSecret } from '../hmac';
 import { previewTokenSignedFor } from '../../../edge/src/previewToken';
-import { execInvm, statFile, listDir, deletePath, mkdir, readFileStream, writeFile, writeFileStream, probeReadinessInvm, WriteTooLargeForTransport, maxWriteFilePayloadBytes, hostHeartbeating, primeReadinessProxy } from '../invmAgent';
+import { execInvm, statFile, listDir, deletePath, mkdir, readFileStream, writeFile, writeFileStream, probeReadinessInvm, WriteTooLargeForTransport, maxWriteFilePayloadBytes, hostHeartbeating, primeReadinessProxy, MAX_RPC_REPLY_BYTES, FileTooLargeToRead, type WriteFileAck } from '../invmAgent';
 import { retryWhileHostAgentRestarts, isConnectionRefused, isConnectionReset, RESTART_RETRY_BUDGET_MS, RESTART_RETRY_DELAY_MS } from '../hostAgentRestartRetry';
 import {
   procStart, procList, procLogs, procStdin, procSignal, procKill, procResize, procWait,
@@ -98,10 +98,11 @@ import type { SSEStreamingApi } from 'hono/streaming';
 import { cellRuntimeEnabled, cfgBool, cfgNumber, orgLimits, orgSpecLimits, rootDiskCapGb, orgPoolLimits, shouldSkipSpawnLock, sandboxSpecMin, K, billingSinks, orgMayUseRegion, orgMayUsePool, volLimits, volumesAvailable, orgVolumesEnabled, VOLUMES_UNAVAILABLE_MESSAGE, rootVolumeEnabled, exclusiveMountsEnabled, scratchDiskEnabled } from '../config';
 import { RUNTIMES, DEFAULT_RUNTIME, knownRuntime, runtimeAvailable } from '../runtimes';
 import { normalizePool, poolFallbackSchema, poolNameSchema, poolPlacementOf, poolTiers } from '../hostPools';
-import { rejectedCellEnvKeys, celldRefusedEnvKeys, cellTemplateRefusal, defaultCellTemplate, storageIsHostManaged, templateRefusesRemovedCelldEnv, celldInternalPortRefusal, CELLD_INTERNAL_PORTS } from '../cellStorage';
+import { rejectedCellEnvKeys, celldEnvValueRefusal, celldRefusedEnvKeys, cellTemplateRefusal, cellRunnerName, defaultCellTemplate, storageIsHostManaged, templateRefusesRemovedCelldEnv, celldInternalPortRefusal, CELLD_INTERNAL_PORTS } from '../cellStorage';
+import { workerAccessAllowed, workerScopeRefusal } from '../scopes';
 import { defaultImageSpec, defaultTemplateName, isDefaultTemplateRequest } from '../defaultTemplate';
 import { lookupTemplate } from '../templateLookup';
-import { lookupFreshTemplate, hasFreshTemplateObservation } from '../templateLookup';
+import { lookupFreshTemplate, hasFreshTemplateObservation, lookupGlobalReadyTemplate } from '../templateLookup';
 import { consumeSandboxCreateOpening } from '../sandboxCreateOpening';
 import { snapshotRefusal } from '../snapshotRefusal';
 import { JsonBodyTooLargeError, readTextCapped } from '../jsonBodyCap';
@@ -1031,6 +1032,27 @@ function clampEcho(clamped: boolean, timeoutMs: number) {
   return clamped ? { timeout_ms: timeoutMs, timeout_ms_clamped: true } : {};
 }
 
+/**
+ * /exec and /run-code when the command's reply is over the 16 MiB RPC frame cap
+ * (invmAgent.ts RpcReplyTooLarge): the command ran, and its stdout + stderr do
+ * not fit in one answer. docs/exec.md says that fails the call, and it still
+ * does, but with a typed 413 a client can act on. It used to be exec's 504
+ * exec_timeout ("timed out", which it had not) and run-code's 502 "exec
+ * failed", and the edge swaps a 502/504 body for its own page: prod 2026-11-16
+ * answered plain-text "error code: 502" and a bodiless 504, nothing an SDK
+ * could surface. Not retryable: asking again runs the command again.
+ */
+function execOutputTooLarge(): { error: string; code: 'output_too_large'; max_bytes: number } {
+  return {
+    error: `the command ran, but its output (stdout and stderr together) is larger than the ${MAX_RPC_REPLY_BYTES / (1024 * 1024)} MiB one call can return, `
+      + 'so it was not returned. Sending the call again runs the command again. Redirect the output to a file '
+      + '(`cmd > /tmp/out.log 2>&1`) and download it with GET /v1/sandboxes/:id/files, or start it as a managed '
+      + 'process (POST /v1/sandboxes/:id/processes) and page through its logs.',
+    code: 'output_too_large',
+    max_bytes: MAX_RPC_REPLY_BYTES,
+  };
+}
+
 // ── managed processes: request bodies ───────────────────────────────────────
 //
 // Same `cmd` union as ExecBody on purpose — a caller moving a command from
@@ -1445,6 +1467,8 @@ const EXEC_RETRY_TRANSPORT = /ECONNREFUSED|ECONNRESET|EPIPE|ENOENT|connection re
 
 /** Exported for tests: the classification is pure, the transport is not. */
 export function isRetryableExecFailure(err: unknown): boolean {
+  // The guest ran the command and answered; the answer was too big to carry.
+  if (isRpcReplyTooLarge(err)) return false;
   const e = err as any;
   const text = `${e?.name ?? ''} ${e?.code ?? ''} ${e?.message ?? (typeof err === 'string' ? err : '')}`;
   if (EXEC_RETRY_NEVER.test(text)) return false;
@@ -1452,9 +1476,10 @@ export function isRetryableExecFailure(err: unknown): boolean {
 }
 
 // Wrap execInvm with one retry, but ONLY for the never-delivered case above.
-// Still returns null (never throws) on failure — every caller turns null into a
-// structured 502, and throwing here would instead surface a 500 AND raise a
-// fresh alert for the very timeouts this change exists to stop duplicating.
+// Still returns null on failure — every caller turns null into a structured
+// 502, and throwing here would instead surface a 500 AND raise a fresh alert
+// for the very timeouts this change exists to stop duplicating. The one
+// exception is at the end of this comment.
 //
 // `deadlineAt` is the request's own deadline (execBudget). When it is given,
 // the retry is a SECOND stage sharing the request's one budget, not a fresh
@@ -1463,9 +1488,15 @@ export function isRetryableExecFailure(err: unknown): boolean {
 // failure plus a full second attempt puts /run-code past the edge on its own.
 // Callers whose deadline is nowhere near the budget (find, grep, touch) pass
 // nothing and keep the original behaviour.
+//
+// The one thing it does throw is a reply over the RPC frame cap
+// (RpcReplyTooLarge): the command ran and its output does not fit, which is
+// neither a lost dial nor a null "exec failed", so the caller says what it is
+// (run-code: execOutputTooLarge; find/grep/replace: apiOnError's 413).
 async function execInvmRetry(sandboxId: string, cmd: string[], timeoutMs: number, deadlineAt?: number): Promise<Awaited<ReturnType<typeof execInvm>> | null> {
   try { return await execInvm(sandboxId, cmd, timeoutMs); }
   catch (err) {
+    if (isRpcReplyTooLarge(err)) throw err;
     if (!isRetryableExecFailure(err)) return null;
     await new Promise(r => setTimeout(r, 250));
     let retryMs = timeoutMs;
@@ -1477,7 +1508,10 @@ async function execInvmRetry(sandboxId: string, cmd: string[], timeoutMs: number
       retryMs = clampExecTimeout(timeoutMs, remaining).timeoutMs;
     }
     try { return await execInvm(sandboxId, cmd, retryMs); }
-    catch { return null; }
+    catch (retryErr) {
+      if (isRpcReplyTooLarge(retryErr)) throw retryErr;
+      return null;
+    }
   }
 }
 
@@ -3484,6 +3518,36 @@ function fileErrorAnswer(c: any, m: GuestFileErrorResponse): Response {
   return c.json(m.body, m.status);
 }
 
+/**
+ * `mode` on PUT /files: octal permission bits up to 7777 (`0755`, `755`,
+ * `04755`). undefined when the caller sent none; null when what it sent is
+ * not that. Before set_mode a garbage value parsed to NaN and was ignored;
+ * now an explicit mode is applied, so it is refused instead (NaN would reach the
+ * guest as 0 and chmod the file to 0000).
+ */
+export function parsePutFileMode(raw: string | undefined): number | undefined | null {
+  if (raw === undefined || raw === '') return undefined;
+  return /^[0-7]{1,5}$/.test(raw) && parseInt(raw, 8) <= 0o7777 ? parseInt(raw, 8) : null;
+}
+
+/**
+ * The mode PUT /files reports: the bits the written file has, never the ones
+ * asked for. Prod 2026-11-16 (docs verification, published clients): PUT
+ * mode=0755 onto a 0644 file answered "755" and the file stayed 644; a PUT with
+ * no mode onto a 0755 file answered "644" and it stayed 755, because the reply
+ * echoed the request. A current agent reads the mode back from the file it
+ * wrote (`file_mode`). One that predates that, which also cannot apply a mode
+ * to an existing file, is asked with a stat. null when even that fails, and the
+ * reply then carries no mode rather than a guess.
+ */
+async function writtenFileMode(sandboxId: string, path: string, ack: WriteFileAck | undefined): Promise<number | null> {
+  if (typeof ack?.file_mode === 'number') return ack.file_mode;
+  try {
+    const st = await statFile(sandboxId, path);
+    return st.ok ? (st.mode ?? 0) : null;
+  } catch { return null; }
+}
+
 async function putSandboxFile(c: any, atomic: boolean): Promise<Response> {
   const sbx = await loadRunning(c);
   if (sbx instanceof Response) return sbx;
@@ -3512,7 +3576,15 @@ async function putSandboxFile(c: any, atomic: boolean): Promise<Response> {
   if (declaredLen !== null && declaredLen > maxWriteFilePayloadBytes()) {
     return c.json({ error: 'file too large for a single write through the host proxy', code: 'payload_too_large', max_bytes: maxWriteFilePayloadBytes() }, 413);
   }
-  const mode = parseInt(c.req.query('mode') ?? '0644', 8);
+  // An explicit mode is applied to the file whether it exists or not
+  // (set_mode). Without one, a new file is 0644 and an existing one keeps its
+  // mode: SDK writes, which never send a mode, must not strip a script's
+  // executable bit by rewriting it.
+  const requestedMode = parsePutFileMode(c.req.query('mode'));
+  if (requestedMode === null) {
+    return err(c, 400, 'invalid_mode', 'mode must be octal permission bits, at most 7777 (for example 0755 or 644)');
+  }
+  const mode = requestedMode ?? 0o644;
   const signal = c.req.raw.signal;
   let spool: FileUploadSpool | undefined;
   let upload: ReadableStream<Uint8Array> | undefined;
@@ -3523,6 +3595,7 @@ async function putSandboxFile(c: any, atomic: boolean): Promise<Response> {
     // would corrupt an existing file.
     spool = await spoolFileUpload(c.req.raw.body, declaredLen, signal, { orgId: c.get('auth')?.orgId });
     const whole = spool;
+    let ack: WriteFileAck | undefined;
     // A host-agent restart (every host roll) refuses new connections and cuts
     // the ones in flight: both answered 500 (prod 2026-11-05 03:51:45, nine
     // uploads in the second the fast host's agent restarted; lane: 25 of 853).
@@ -3531,12 +3604,13 @@ async function putSandboxFile(c: any, atomic: boolean): Promise<Response> {
     // while the host heartbeats, within the restart budget.
     await retryWhileHostAgentRestarts(async () => {
       upload = await whole.openReadable();
-      await writeFileStream(sbx.id, path, upload, whole.size, mode, 120000, signal, {}, { atomic });
+      ack = await writeFileStream(sbx.id, path, upload, whole.size, mode, 120000, signal, {}, { atomic, ...(requestedMode === undefined ? {} : { setMode: true }) });
     }, {
       what: `write_file ${sbx.id}`, hostHeartbeating: hostHeartbeating(sbx.id),
       budgetMs: RESTART_RETRY_BUDGET_MS, delayMs: RESTART_RETRY_DELAY_MS, alsoRetry: isConnectionReset,
     });
-    return c.json({ ok: true, size: spool.size, mode: mode.toString(8), ...(atomic ? { atomic: true } : {}) });
+    const fileMode = await writtenFileMode(sbx.id, path, ack);
+    return c.json({ ok: true, size: spool.size, ...(fileMode === null ? {} : { mode: fileMode.toString(8) }), ...(atomic ? { atomic: true } : {}) });
   } catch (e: any) {
     // A guest that predates replace_file answers `unknown op: replace_file`.
     // Nothing is broken — the request reached a healthy agent that does not
@@ -3805,6 +3879,14 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     const wantsVolumes = raw.volume_ids.length > 0
       || (Array.isArray(raw.volumes) ? raw.volumes.length > 0 : raw.volumes != null && Object.keys(raw.volumes).length > 0);
     let mountSpecs: MountSpec[] = [];
+    // Before any volume work: a runtime without volumes (a cell) is refused
+    // here, not told volumes are unavailable or have its mounts validated.
+    if (wantsVolumes || (raw.root_volume != null && raw.root_volume !== false)) {
+      const volRefusal = createCapabilityRefusal(raw.runtime ?? DEFAULT_RUNTIME, {
+        volumes: raw.volume_ids.length > 0 ? raw.volume_ids : raw.volumes, rootVolume: raw.root_volume,
+      });
+      if (volRefusal) return c.json(volRefusal.body, volRefusal.status);
+    }
     if (wantsVolumes) {
       if (!volumesAvailable()) return err(c, 503, 'unavailable', VOLUMES_UNAVAILABLE_MESSAGE);
       if (!orgVolumesEnabled(auth.orgId)) return err(c, 404, 'not_found', 'volumes are not enabled for this organization');
@@ -4107,6 +4189,12 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
         code: 'runtime_not_enabled',
       }, 501);
     }
+    // A cell joins its Worker's fleet and holds the gateway identity for the
+    // Worker's folder: what /v1/workers guards with full access (scopes.ts
+    // workerAccessAllowed). A key scoped to sandboxes cannot reach it here.
+    if (storageIsHostManaged(runtime) && !workerAccessAllowed(auth)) {
+      return c.json(workerScopeRefusal(auth, 'a cell'), 403);
+    }
     // A Worker is a folder under the org's storage prefix; only a runtime whose
     // storage the host manages has one. Refused by name for anything else.
     const worker: string | null = typeof raw.worker === 'string' ? raw.worker : null;
@@ -4135,6 +4223,9 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
         keys: rejectedEnv,
       }, 400);
     }
+    // celld's timing knobs, within the bounds cellStorage.ts explains.
+    const ttlRefusal = celldEnvValueRefusal(runtime, raw.envVars);
+    if (ttlRefusal) return c.json({ error: ttlRefusal, code: 'celld_env_value' }, 400);
     // Refused here, in milliseconds, rather than by the guest after ~4 minutes
     // of boots that cannot succeed on any host.
     const oversizedEnv = oversizedGuestEnv(raw.envVars);
@@ -4145,7 +4236,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     // of it — that was previously done and then thrown away by the template
     // allowlist, with an error about templates rather than about the image the
     // caller asked for.
-    const capRefusal = createCapabilityRefusal(runtime, { gpus: raw.gpus, image: raw.image });
+    const capRefusal = createCapabilityRefusal(runtime, { gpus: raw.gpus, image: raw.image, sshKeys: raw.ssh_keys });
     if (capRefusal) return c.json(capRefusal.body, capRefusal.status);
 
     // A cell's runner is managed: no template means the cell runner template,
@@ -4203,7 +4294,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
           return c.json({ error: 'insufficient credits — add credits to create sandboxes', code: 'insufficient_credits' }, 402);
         }
       }
-      const { resolveImageSpecToTemplate, InlineBuildFailedError } = await import('./templates');
+      const { resolveImageSpecToTemplate, InlineBuildFailedError, InlineSpecRejectedError } = await import('./templates');
       // A build that misses the cache (the first default create on a new
       // install, 66 s p50 / 146 s p90) sends nothing while it runs, and Bun's
       // 60 s idleTimeout closed the connection mid-build: the caller saw a
@@ -4229,6 +4320,13 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
           if (!defaultedImage && !e.hostLost) return c.json({ ...body, code: 'image_build_failed' }, 422);
           return c.json({ ...body, code: 'image_build_unavailable', retryable: e.hostLost }, 503);
         }
+        // The spec was refused before any build (400 floating_tag_rejected,
+        // template_size_cap_exceeded): the same status and body a template
+        // build route answers. The platform's default spec refused is ours.
+        if (e instanceof InlineSpecRejectedError) {
+          if (!defaultedImage) return c.json(e.body, e.status as any);
+          return c.json({ error, code: 'image_build_unavailable', retryable: false, detail: e.body.error ?? e.message }, 503);
+        }
         return c.json({ error, detail: (e as Error).message }, 502);
       } finally {
         // Re-arms the held timeout from now, for the create that follows.
@@ -4243,7 +4341,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     // Resolve template by name OR id (E2B SDK passes templateID, which may be either).
     // Org-scoped: by-name resolves to the CALLER's own-org row or a global one —
     // never a different org's same-named template (per-org names, #88).
-    const tpl = await (tplEarly && raw.template === tplEarlyKey ? tplEarly
+    let tpl = await (tplEarly && raw.template === tplEarlyKey ? tplEarly
       : createOpening && raw.template === createOpening.key ? createOpening.template() : lookupTemplate(raw.template, auth));
     if (!tpl) {
       // AUDIT IT. This 404 used to be silent: no audit row, no host event, no
@@ -4283,6 +4381,29 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     const tplRefusal = cellTemplateRefusal(runtime, tpl.name ?? raw.template);
     if (tplRefusal) {
       return c.json({ error: tplRefusal, code: 'runtime_template_mismatch', runtime }, 400);
+    }
+    // THE RUNNER IS PLATINUM'S. A by-name lookup ranks the org's own row first,
+    // so an org template named pt-celld made every new cell of the org, in any
+    // Worker, boot that image instead of celld: native code of the org's
+    // choosing where the runtime promises Platinum's runner (runtimes.ts
+    // tenantBoundary 'runner'), holding the Worker's storage grant and peered
+    // with its other nodes. Building one needs Worker access (#3417); this
+    // keeps the runner Platinum's even for a key that has it. Where the
+    // platform has its own (global) runner, a cell gets that one. An
+    // environment with no global runner (Dev builds its runners per org) keeps
+    // the org's row.
+    if (storageIsHostManaged(runtime) && tpl.orgId) {
+      const managed = await lookupGlobalReadyTemplate(cellRunnerName(tpl.name ?? ''));
+      if (managed) {
+        const asked = String(raw.template ?? '').trim();
+        if (asked && asked.toLowerCase() !== String(tpl.name ?? '').toLowerCase()) {
+          return c.json({
+            error: `a ${runtime} boots Platinum's managed runner (${managed.id}); this organization's template ${tpl.id} is not used for one`,
+            code: 'cell_runner_managed', runtime, template: managed.id,
+          }, 400);
+        }
+        tpl = managed;
+      }
     }
     // Names this template's celld refuses to START with. Without this the cell
     // boots, celld exits on every restart, and nothing answers on :8080 — see
@@ -6851,6 +6972,13 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
   .patch('/:id/env', async (c) => {
     const { sbx, auth, id } = await loadSbxLite(c);
     if (!sbx || sbx.deletedAt) return err(c, 404, 'sandbox_not_found', 'sandbox not found');
+    // A cell boots from its env on every start, so its env IS celld's
+    // configuration for the Worker: what creating the cell needs Worker access
+    // for (scopes.ts workerAccessAllowed). 2026-11-18 review: a sandboxes:write
+    // key could PATCH it and /stop + /start, a recreate with new config.
+    if (storageIsHostManaged(sbx.runtime ?? '') && !workerAccessAllowed(auth)) {
+      return c.json(workerScopeRefusal(auth, "a cell's env"), 403);
+    }
 
     let body: { env: Record<string, string | null> };
     try {
@@ -6904,6 +7032,8 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
           keys: rejectedEnv,
         }, 409);
       }
+      const ttlRefusal = celldEnvValueRefusal(current.runtime ?? DEFAULT_RUNTIME, body.env);
+      if (ttlRefusal) return c.json({ error: ttlRefusal, code: 'celld_env_value' }, 400);
       const added = Object.fromEntries(Object.entries(body.env).filter((entry): entry is [string, string] => entry[1] !== null));
       let refusesRemovedEnv = false;
       if (storageIsHostManaged(current.runtime ?? DEFAULT_RUNTIME) && current.templateId) {
@@ -6969,8 +7099,10 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
   //                again). 409 if another active sandbox in the org uses it.
   //   auto_resume  whether an inbound preview request may wake the sandbox
   //                while it is stopped or archived.
-  // A field that is absent is left alone. The one exception is a body that
-  // names neither field: that has always cleared the name, and still does.
+  // A field that is absent is left alone, whatever else the body carries: only
+  // an explicit `"name": null` (or "") clears the name. A body naming neither
+  // field used to clear it too, so `{"metadata": …}` (a field PATCH does not
+  // take) silently wiped the label (docs verification on prod, 2026-11-16).
   .patch('/:id', async (c) => {
     const { sbx, auth, id } = await loadSbx(c);
     if (!sbx || sbx.deletedAt) return err(c, 404, 'sandbox_not_found', 'sandbox not found');
@@ -6989,7 +7121,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       }
       autoResume = body.auto_resume;
     }
-    const renames = 'name' in body || autoResume === undefined;
+    const renames = 'name' in body;
     let newName: string | null = sbx.name ?? null;
     if (renames) {
       try {
@@ -7097,6 +7229,10 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
         fireForget('audit', audit(auth, 'sandbox.exec', id, c));
         return c.json({ result, error: result.ok ? undefined : result.error, ...clampEcho(clamped, timeoutMs) });
       } catch (e: any) {
+        // The command ran; its output is over the reply cap. Typed 413, never
+        // the 504 below (it did not time out) and never the queue (it would
+        // run the command a second time).
+        if (isRpcReplyTooLarge(e)) return c.json({ ...execOutputTooLarge(), ...clampEcho(clamped, timeoutMs) }, 413);
         // Fall through to the queued path ONLY on a real vsock failure (CH
         // crash, agent restart) — i.e. one where the request provably never
         // reached the guest. A TIMEOUT is the opposite: the command WAS
@@ -7210,6 +7346,13 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
   .get('/:id/logs', async (c) => {
     const { sbx, auth, id } = await loadSbxCached(c);
     if (!sbx || sbx.deletedAt) return err(c, 404, 'sandbox_not_found', 'sandbox not found');
+    // A cell's log is its Worker's console output: whatever the Worker's code
+    // printed, requests and secrets included. Reading it is Worker access, as
+    // /v1/workers is (scopes.ts workerAccessAllowed); a sandboxes:read key (the
+    // Read-only preset) read every Worker's this way.
+    if (storageIsHostManaged(sbx.runtime ?? '') && !workerAccessAllowed(auth)) {
+      return c.json(workerScopeRefusal(auth, "a cell's log"), 403);
+    }
     const resolved = resolveLogSource(sbx.runtime, c.req.query('source'));
     if (!resolved.ok) {
       if (resolved.reason === 'unsupported_runtime') {
@@ -7873,6 +8016,16 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       releaseAll();
       if (e?.name === 'AbortError') return fileClientGone('download aborted');
       if (e instanceof BodyBudgetExhausted) return bodyBudgetRefused(c, e);
+      // The guest found the file and it is bigger than one download returns:
+      // the caller's request is too large, not the path missing (this was a
+      // 404 not_found). Ranged reads take any file, a window at a time.
+      if (e instanceof FileTooLargeToRead) {
+        return err(c, 413, 'file_too_large',
+          `${path} is ${e.size} bytes, more than the ${e.maxBytes} bytes (${e.maxBytes / (1024 * 1024)} MiB) one download returns. `
+          + `Read it in windows with offset and limit (up to ${MAX_RANGE_READ_BYTES} bytes each; the SDKs' files.readRange), `
+          + 'or copy it out from inside the sandbox with exec.',
+          { size: e.size, max_bytes: e.maxBytes });
+      }
       const retry = fileOpRetryable(c, 'read', path, e);
       if (retry) return retry;
       // A missing FILE and a missing SANDBOX both 404 — clients (the MCP) must be
@@ -7918,6 +8071,8 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     catch (e: any) { return c.json({ error: e.message }, 400); }
     let r: Awaited<ReturnType<typeof listDir>>;
     try { r = await listDir(sbx.id, path); } catch (e) {
+      // The guest listed the directory and its answer is over the reply cap.
+      if (isRpcReplyTooLarge(e)) return fileErrorAnswer(c, listTooLargeResponse(path, MAX_RPC_REPLY_BYTES));
       const retry = fileOpRetryable(c, 'list', path, e);
       if (retry) return retry;
       throw e;
@@ -8587,6 +8742,11 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     const waitSince = Date.now(); // maybeWait: our own write starts here
     const { sbx } = await loadSbxWithEnv(c);
     if (!sbx || sbx.deletedAt) return err(c, 404, 'sandbox_not_found', 'sandbox not found');
+    // It boots the org's current runner with the Worker's identity: Worker
+    // access, as a create of a cell is (scopes.ts workerAccessAllowed).
+    if (storageIsHostManaged(sbx.runtime ?? '') && !workerAccessAllowed(auth)) {
+      return c.json(workerScopeRefusal(auth, 'recreating a cell'), 403);
+    }
     // It boots a cell, so it answers to the switch that lets an org run cells at
     // all, exactly as create does: an org switched off keeps what is running and
     // boots nothing new.
@@ -8819,6 +8979,13 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       // already starting falls through to the gate below via the null return.
       const joined = await joinOrRefuseStart(c, id, waitSince);
       if (joined) return joined;
+    }
+    // An org switched off Workers keeps what is running and boots nothing new
+    // (create, recreate): a stopped cell stays stopped. 2026-11-18 review: only
+    // create and recreate asked, so /start brought a cell back with a fresh host
+    // storage identity in an org whose Workers were off.
+    if (storageIsHostManaged(sbx.runtime ?? '') && !cellRuntimeEnabled(sbx.orgId)) {
+      return c.json({ error: `runtime '${sbx.runtime}' is not enabled in this environment`, code: 'runtime_not_enabled' }, 501);
     }
     // Prepaid-credit gate — /start begins new compute exactly like create does;
     // an org at $0 could otherwise restart existing boxes forever. Gate on the
@@ -10231,15 +10398,22 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
           })
         : null;
       // Upsert so we don't fight the hosts.ts complete handler if it
-      // wrote first (race-safe in either order).
-      await db.insert(snapshots).values({
+      // wrote first (race-safe in either order). It almost always did: it
+      // writes the row in the commit that makes the command done, which is
+      // what woke this wait. Whichever insert gets the row back fires
+      // snapshot.created, so the snapshot fires once (snapshotWebhooks.ts).
+      const inserted = await db.insert(snapshots).values({
         id: snapId,
         sandboxId: id,
         manifestKey: r.path ?? `local://${id}/${snapId}`,
         manifestSignature: envelope ? JSON.stringify(envelope) : 'unsigned-v1',
         sizeBytes,
         ...snapshotMeterFields(r, true),
-      }).onConflictDoNothing();
+      }).onConflictDoNothing().returning({ id: snapshots.id });
+      if (inserted.length) {
+        import('../snapshotWebhooks').then(({ fireSnapshotCreated }) =>
+          fireSnapshotCreated({ snapshotId: snapId, sandboxId: id, sizeBytes, via: 'api' })).catch(() => {});
+      }
       await audit(auth, 'sandbox.snapshot', id, c);
       return c.json({ id: snapId, sandbox_id: id, size_bytes: sizeBytes, took_ms: r.tookMs ?? 0, signed: !!envelope });
     }
@@ -10295,11 +10469,15 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     const { snapshotSettleCtx, settleSnapshotTx } = await import('../snapshotMetering');
     const { shipKeys } = await import('../billingSettlementShip');
     let keys: string[];
+    // Whether THIS request's DELETE removed the row (RETURNING gave it back).
+    // Two concurrent deletes both find the row above; only one removes it.
+    let removed = false;
     try {
       const meterCtx = snap.kind === 'user' ? await snapshotSettleCtx([sbx.orgId]) : null;
       keys = await db.transaction(async (tx) => {
         const owed = meterCtx ? await settleSnapshotTx(tx, snapId, Date.now(), meterCtx) : [];
-        await tx.delete(snapshots).where(eq(snapshots.id, snapId));
+        const gone = await tx.delete(snapshots).where(eq(snapshots.id, snapId)).returning({ id: snapshots.id });
+        removed = gone.length > 0;
         return owed;
       });
     } catch (e: any) {
@@ -10315,6 +10493,13 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       });
     }
     if (keys.length) await shipKeys(keys);
+    // snapshot.removed, once, by the request whose DELETE removed the row. Not
+    // for a snapshot of a deleted sandbox: DELETE /v1/sandboxes/:id announced
+    // it already, with reason sandbox_deleted (snapshotWebhooks.ts).
+    if (removed && !sbx.deletedAt) {
+      import('../snapshotWebhooks').then(({ fireSnapshotRemoved }) =>
+        fireSnapshotRemoved(sbx.orgId, snapId, id, 'deleted')).catch(() => {});
+    }
     await audit(auth, 'snapshot.delete', snapId, c);
     return c.json({ id: snapId, deleted: true });
   })
@@ -10678,14 +10863,20 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     // hosts.ts complete handler also inserts on sandbox.snapshot done — race
     // either way is safe with onConflictDoNothing. Without this, fork hits
     // "duplicate key value violates snapshots_pkey" when the host-agent's
-    // complete RPC lands first.
-    await db.insert(snapshots).values({
+    // complete RPC lands first. Whichever insert gets the row back fires
+    // snapshot.created (via 'fork'), so it fires once (snapshotWebhooks.ts).
+    const forkSnapInserted = await db.insert(snapshots).values({
       id: snapId, sandboxId: id,
       manifestKey: snapResult.path ?? `local://${id}/${snapId}`,
       manifestSignature: fenv ? JSON.stringify(fenv) : 'unsigned-v1',
       sizeBytes: snapResult.sizeBytes ?? 0,
       uniqueBytes: snapResult.sizeBytes ?? 0,
-    }).onConflictDoNothing();
+    }).onConflictDoNothing().returning({ id: snapshots.id });
+    if (forkSnapInserted.length) {
+      const sizeBytes = snapResult.sizeBytes ?? 0;
+      import('../snapshotWebhooks').then(({ fireSnapshotCreated }) =>
+        fireSnapshotCreated({ snapshotId: snapId, sandboxId: id, sizeBytes, via: 'fork' })).catch(() => {});
+    }
 
     // THE SOURCE MUST STILL EXIST. The transaction above verified
     // `!locked.deletedAt` and then this route WAITED up to 180 s for the
@@ -10824,7 +11015,12 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     // deadline, so a failed first attempt cannot buy a second full allowance.
     const { timeoutMs, clamped } = clampExecTimeout(body.timeout_ms, remainingMs());
     const t0 = Date.now();
-    const result = await execInvmRetry(sbx.id, cmd, timeoutMs, deadlineAt);
+    let result: Awaited<ReturnType<typeof execInvmRetry>>;
+    try { result = await execInvmRetry(sbx.id, cmd, timeoutMs, deadlineAt); }
+    catch (e) {
+      if (!isRpcReplyTooLarge(e)) throw e;
+      return c.json({ ...execOutputTooLarge(), duration_ms: Date.now() - t0, lang, ...clampEcho(clamped, timeoutMs) }, 413);
+    }
     if (!result) {
       const duration_ms = Date.now() - t0;
       return c.json({
@@ -10942,6 +11138,13 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
         ? 'sandbox is still pausing; retry shortly'
         : 'sandbox not paused/stopped/archived';
       return c.json({ error, code: sbx.state === 'stopping' ? 'in_progress' : 'sandbox_not_paused', state: sbx.state }, 409);
+    }
+    // As /start: a stopped cell of an org switched off Workers stays stopped. The
+    // edge's auto-resume gets 403, one of its REFUSED statuses, so it answers the
+    // preview request at once instead of polling for a start that never comes.
+    if (storageIsHostManaged(sbx.runtime ?? '') && !cellRuntimeEnabled(sbx.orgId)) {
+      return c.json({ error: `runtime '${sbx.runtime}' is not enabled in this environment`, code: 'runtime_not_enabled', state: sbx.state },
+        auth?.role === 'host' ? 403 : 501);
     }
     // Prepaid-credit gate — /resume starts compute exactly like /start. Gated
     // on the SANDBOX's org with no caller-role exemption: the edge proxy's
@@ -12091,6 +12294,11 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       import('../webhookEmitter').then(({ fireWebhook }) => fireWebhook(sbx.orgId, 'sandbox.deleted', {
         sandbox_id: id, host_id: sbx.hostId,
       })).catch(() => {});
+      // Its snapshots end with it (the host removes them; the meter stops at
+      // deleted_at): snapshot.removed, reason sandbox_deleted, for each. Reads
+      // them only when the org listens for it (snapshotWebhooks.ts).
+      import('../snapshotWebhooks').then(({ fireSandboxSnapshotsRemoved }) =>
+        fireSandboxSnapshotsRemoved(sbx.orgId, id)).catch(() => {});
       return c.json({ id, state: hostId ? 'stopping' : 'deleted' });
     } finally {
       // Every refusal, failed/ambiguous COMMIT, audit error or successful flush

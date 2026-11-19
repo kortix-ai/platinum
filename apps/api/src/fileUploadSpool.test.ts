@@ -573,3 +573,31 @@ test('transfer and memory refusals surface as a spool 503, never a raw budget er
   for (const release of slots) release();
   expectNothingHeld();
 });
+
+test('splitBodyChunks re-cuts a large upstream chunk into views of it, in order, and passes a cancel through', async () => {
+  const { splitBodyChunks } = await import('./fileUploadSpool');
+  const big = new Uint8Array(5 * 1024 * 1024 + 7);
+  for (let i = 0; i < big.length; i++) big[i] = i % 251;
+  const small = new Uint8Array([1, 2, 3]);
+  const source = new ReadableStream<Uint8Array>({
+    start(c) { c.enqueue(big); c.enqueue(new Uint8Array(0)); c.enqueue(small); c.close(); },
+  });
+  const out: Uint8Array[] = [];
+  for await (const chunk of splitBodyChunks(source, 1024 * 1024)) out.push(chunk);
+  expect(out.map((c) => c.byteLength)).toEqual([1048576, 1048576, 1048576, 1048576, 1048576, 7, 3]);
+  expect(out.slice(0, 6).every((c) => c.buffer === big.buffer)).toBe(true); // views, not copies
+  const joined = new Uint8Array(out.reduce((n, c) => n + c.byteLength, 0));
+  let at = 0; for (const c of out) { joined.set(c, at); at += c.byteLength; }
+  expect(joined.subarray(0, big.length)).toEqual(big);
+  expect([...joined.subarray(big.length)]).toEqual([1, 2, 3]);
+
+  let cancelled: unknown;
+  const endless = new ReadableStream<Uint8Array>({
+    pull(c) { c.enqueue(new Uint8Array(8)); },
+    cancel(reason) { cancelled = reason; },
+  });
+  const reader = splitBodyChunks(endless, 4).getReader();
+  expect((await reader.read()).value?.byteLength).toBe(4);
+  await reader.cancel('client went away');
+  expect(cancelled).toBe('client went away');
+});

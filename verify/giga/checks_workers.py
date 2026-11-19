@@ -11,12 +11,15 @@ import json
 import re
 import secrets
 import time
+import urllib.error
 import urllib.parse
+import urllib.request
 import xml.etree.ElementTree as ET
 from contextlib import nullcontext
 
+import gutil
 from checks_deep_account import multipart, mutating, require_workers
-from core import Fail, StateProbeIncomplete, check
+from core import Fail, Skip, StateProbeIncomplete, check
 
 NAME = re.compile(r"[a-z0-9][a-z0-9-]{0,62}\Z")
 
@@ -394,3 +397,146 @@ def unfinished_upload_deleted(ctx):
             if upload:
                 s3("DELETE", {"uploadId": upload})  # leave no part behind on a server without the fix
             ctx.req("DELETE", path, retry_429=True, retry_503=True)
+
+
+@check("workers.storage_subresource_refused", "workers")
+def storage_subresource_refused(ctx):
+    """The Worker storage gateway forwards an object get/put/list/delete and a multipart upload, and no
+    other S3 sub-resource. Before 2026-11-18 it checked the method only, so a Worker storage credential
+    could `PUT <key>?acl` (make an object of Platinum's shared bucket public), `?retention` (lock it past
+    the Worker's and the org's deletion), `?tagging`, or read the bucket's `?policy` / `?acl`. Through the
+    API-issued credential: PUT an object (200), then each sub-resource request -> 403 AccessDenied, and a
+    PUT with an object-lock header -> refused before it is stored; a plain GET still answers the bytes."""
+    mutating(ctx)
+    require_workers(ctx)
+    name = owned_name(ctx.run_id)
+    path = f"/v1/workers/{name}"
+    code, cred, _ = ctx.req("POST", path + "/storage-credentials", {"ttl_seconds": 600}, retry_503=False)
+    if code != 201 or not isinstance(cred, dict) or not isinstance(cred.get("endpoint"), str):
+        raise Fail(f"Worker storage credential: HTTP {code}")
+    base = f"{cred['endpoint'].rstrip('/')}/{name}"
+
+    def s3(method, key, query=None, data=None, extra=None):
+        url = f"{base}/{key}" if key else base
+        if query:
+            url += "?" + urllib.parse.urlencode(query)
+        u = urllib.parse.urlsplit(url)
+        headers = signed_headers(method, url, cred)
+        if extra:
+            headers.update(extra)
+        return ctx.req(method, u.path + (("?" + u.query) if u.query else ""), base_url=f"{u.scheme}://{u.netloc}",
+                       raw=True, headers=headers, data=data, retry_503=False)
+
+    def text(b):
+        return b.decode("utf-8", "replace") if isinstance(b, (bytes, bytearray)) else str(b)
+
+    try:
+        code, b, _ = s3("PUT", "giga/subres.txt", data=b"giga-subres")
+        if code != 200:
+            raise Fail(f"PUT through the Worker storage gateway: HTTP {code}: {text(b)[:200]}")
+        tagging = b"<Tagging><TagSet><Tag><Key>a</Key><Value>b</Value></Tag></TagSet></Tagging>"
+        for method, key, query, data in (
+            ("PUT", "giga/subres.txt", {"tagging": ""}, tagging),
+            ("PUT", "giga/subres.txt", {"acl": ""}, b"<AccessControlPolicy/>"),
+            ("PUT", "giga/subres.txt", {"retention": ""}, b"<Retention><Mode>COMPLIANCE</Mode></Retention>"),
+            ("GET", "giga/subres.txt", {"tagging": ""}, None),
+            ("GET", "", {"policy": ""}, None),
+            ("GET", "", {"acl": ""}, None),
+        ):
+            code, b, _ = s3(method, key, query, data)
+            what = f"{method} {key or '<bucket>'}?{next(iter(query))}"
+            if code != 403 or "AccessDenied" not in text(b):
+                raise Fail(f"{what} through the Worker storage gateway: HTTP {code}, expected 403 AccessDenied: {text(b)[:200]}")
+        code, b, _ = s3("PUT", "giga/locked.txt", data=b"x",
+                        extra={"x-amz-object-lock-mode": "COMPLIANCE", "x-amz-object-lock-retain-until-date": "2099-01-01T00:00:00Z"})
+        if code < 400:
+            raise Fail(f"PUT with an object-lock header: HTTP {code}, expected a refusal")
+        code, b, _ = s3("GET", "giga/subres.txt")
+        if code != 200 or text(b) != "giga-subres":
+            raise Fail(f"a plain GET after the refusals: HTTP {code}: {text(b)[:200]}")
+    finally:
+        ctx.req("DELETE", path, retry_429=True, retry_503=True)
+
+
+def _edge_get(url, timeout=20):
+    """(status, body) of an unauthenticated GET of a preview URL; a reset or timeout is (0, reason)."""
+    req = urllib.request.Request(url, headers={"User-Agent": "giga-eval/1"})
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            return r.status, r.read().decode("utf-8", "replace")
+    except urllib.error.HTTPError as e:
+        return e.code, e.read().decode("utf-8", "replace")[:200]
+    except Exception as e:  # noqa: BLE001
+        return 0, str(e)[:200]
+
+
+@check("workers.cell_serves_activated_version", "workers", cost="heavy", serial=True)
+def cell_serves_activated_version(ctx):
+    """A real cell serves the Worker version the API activated, and follows the next activation.
+    A cell's celld reads deploy/current.json, the manifest and the bundle, and takes its lease with
+    conditional writes, all through its host's storage gateway (cell_s3_forward.go): a cell that
+    answers with the activated bundle's text proves that path end to end, through the edge. Upload
+    and activate A, boot a cell for the Worker, expose :8080, GET -> "<name>:A"; upload and activate
+    B -> the same cell answers "<name>:B" within its pointer poll. Skipped where there is no
+    pt-celld runner (the load lane)."""
+    mutating(ctx)
+    require_workers(ctx)
+    name = owned_name(ctx.run_id)
+    path = f"/v1/workers/{name}"
+    sid = None
+
+    def deploy(variant):
+        data, man = bundle(name, variant), manifest(name, variant)
+        body, content_type = multipart([("bundle", "index.js", "application/javascript", data),
+                                        ("manifest", None, "application/json", json.dumps(man).encode())])
+        code, up, _ = ctx.req("POST", path + "/versions", data=body, headers={"Content-Type": content_type}, retry_503=False)
+        if code != 201 or not isinstance(up, dict) or not up.get("version"):
+            raise Fail(f"Worker upload {variant}: HTTP {code}: {str(up)[:200]}")
+        code, act, _ = ctx.req("POST", path + "/activate", {"version": up["version"]}, retry_503=False)
+        if code != 200:
+            raise Fail(f"Worker activate {variant}: HTTP {code}: {str(act)[:200]}")
+
+    def serves(url, want, within_s):
+        t0, last = time.time(), None
+        while time.time() - t0 < within_s:
+            last = _edge_get(url)
+            if last == (200, want):
+                return round((time.time() - t0) * 1000)
+            time.sleep(2)
+        raise Fail(f"the cell did not answer {want!r} within {within_s} s; last: HTTP {last[0]} {last[1][:120]!r}")
+
+    try:
+        deploy("A")
+        code, c, _ = ctx.req("POST", "/v1/sandboxes", {"runtime": "cell", "worker": name, "template": "pt-celld"}, retry_503=False)
+        if code == 404 and isinstance(c, dict) and c.get("code") == "template_not_found":
+            raise Skip("no pt-celld runner here")
+        if code == 503:
+            raise Skip(f"no room for a cell here: {str(c)[:160]}")
+        if code not in (200, 201) or not isinstance(c, dict) or not c.get("id"):
+            raise Fail(f"cell create: HTTP {code}: {str(c)[:200]}")
+        sid = c["id"]
+        t0, state = time.time(), None
+        while time.time() - t0 < 180:
+            code, row, _ = ctx.req("GET", f"/v1/sandboxes/{sid}")
+            state = (row or {}).get("state") if isinstance(row, dict) else None
+            if state == "running":
+                break
+            if state in ("failed-start", "error", "deleted"):
+                raise Fail(f"cell {sid} went {state}: {str((row or {}).get('error_message') or (row or {}).get('errorMessage'))[:200]}")
+            time.sleep(2)
+        if state != "running":
+            raise Fail(f"cell {sid} not running after 180 s (state {state})")
+        ctx.time("cell_create_to_running", (time.time() - t0) * 1000)
+        code, ex, _ = ctx.req("POST", f"/v1/sandboxes/{sid}/expose", {"port": 8080})
+        if code != 200 or not isinstance(ex, dict) or not ex.get("url"):
+            raise Fail(f"expose 8080 on the cell: HTTP {code}: {str(ex)[:200]}")
+        url = ex["url"]
+        if not gutil.resolvable(url):
+            raise Skip(f"preview host of {url.split('/')[2][:60]} does not resolve from this runner")
+        ctx.time("cell_first_answer", serves(url, f"{name}:A", 120))
+        deploy("B")
+        ctx.time("cell_adopts_activation", serves(url, f"{name}:B", 120))
+    finally:
+        if sid:
+            ctx.req("DELETE", f"/v1/sandboxes/{sid}", retry_429=True, retry_503=True)
+        ctx.req("DELETE", path, retry_429=True, retry_503=True)

@@ -89,12 +89,14 @@ export const GUEST_CONTRACT = 5;
  *  the build creates the image's WORKDIR in the rootfs, which a final
  *  `WORKDIR /app` with no later step left out (pt-image-workdir.test.sh). And
  *  what the image ships in /tmp, hidden by pt-init's fresh /tmp mount, is
- *  kept at build and copied in at boot (pt-image-tmp.test.sh).
+ *  kept at build and copied in at boot (pt-image-tmp.test.sh). pt-home and the
+ *  agent's HOME check no longer read the image's own /etc/environment, which
+ *  pt-init stopped exporting (guest-init-signals-home.test.sh).
  *  Guest fixes, but the bump waits: prod hosts get this script by a manual
  *  deploy-hosts dispatch, and a default template rebuilt for a new contract on
  *  a host still running the old script would bake the old pt-init under the
  *  new number, where nothing rebuilds it. Bump once prod hosts run it. */
-export const GUEST_CONTRACT_SCRIPT_SHA256 = 'c7b1f83b686bd6f976fcf8a7a9061749c610a636a82b994c775e7dabc44f5717';
+export const GUEST_CONTRACT_SCRIPT_SHA256 = 'f8fc719668ed90b9bf641ae45d5e320a39d930a738b30e1b665e40b8e10fd2e5';
 
 /** The cache-key component a contract adds to an inline template's spec hash. */
 export function contractedSpecHash(specHash: string, contract: number): string {

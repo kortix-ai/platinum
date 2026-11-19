@@ -63,7 +63,7 @@ Redirect all three streams. The call does not wait on a detached job's open pipe
 
 `POST /v1/sandboxes/:id/run-code` runs a code snippet in one call. `lang` is `python` (default), `node`, `bash`, or `sh`.
 
-The matching interpreter must be installed in the sandbox. A missing interpreter exits `127` with empty `stdout` and the reason in `stderr` and `error`, but the call itself succeeds, so check `exit_code`. Combined `stdout` + `stderr` over 16 MiB fails the call. Redirect large output to a file and [download it](filesystem.md).
+The matching interpreter must be installed in the sandbox. A missing interpreter exits `127` with empty `stdout` and the reason in `stderr` and `error`, but the call itself succeeds, so check `exit_code`. Combined `stdout` + `stderr` over 16 MiB fails the call, for `exec` and `run-code` alike, with `413 output_too_large` and the limit in `max_bytes`. The command has already run, so sending the call again runs it again. Redirect large output to a file and [download it](filesystem.md).
 
 ```ts
 const r = await sbx.runCode("print(2+2)", { lang: "python" });
