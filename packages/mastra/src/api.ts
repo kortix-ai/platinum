@@ -32,12 +32,6 @@ export function isClientTimeout(e: unknown): boolean {
   return (e as { name?: unknown } | null)?.name === 'PlatinumTimeoutError';
 }
 
-/** The caller's AbortSignal cut the request. */
-export function isCallerAbort(e: unknown): boolean {
-  const err = e as { name?: unknown; message?: unknown } | null;
-  return err?.name === 'PlatinumConnectionError' && typeof err.message === 'string' && err.message.includes('aborted by caller');
-}
-
 /** A sandbox in one of these states can never run again. */
 export function isGoneState(state: unknown): boolean {
   return typeof state === 'string' && (state === 'deleted' || state === 'lost' || state === 'failed-provision');

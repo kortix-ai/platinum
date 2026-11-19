@@ -6,10 +6,11 @@
  * - `start()` creates a sandbox named `mastra-<id>` (or reattaches to
  *   `sandboxId`, or to the active sandbox that already carries the name), and
  *   starts it again when it was stopped. `outcome` says which.
- * - `executeCommand()` with a timeout up to `timeouts.execSyncMaxMs` (80 s) is
- *   one `POST /exec`. Platinum's exec holds one HTTP request and cannot outlive
- *   ~85 s, so a longer timeout, or none, runs as a managed process followed
- *   through its output stream (and streams `onStdout`/`onStderr` as it runs).
+ * - `executeCommand()` with a timeout up to `timeouts.execSyncMaxMs` (80 s) and
+ *   no `onStdout`/`onStderr`/`abortSignal` is one `POST /exec`. Platinum's exec
+ *   holds one HTTP request, cannot outlive ~85 s, and can neither stream nor be
+ *   cancelled, so anything else runs as a managed process followed through its
+ *   output stream (streaming `onStdout`/`onStderr`; an abort kills it).
  * - `processes` are managed processes (`POST /processes`).
  * - `filesystem` is the files API (`/files`).
  * - `stop()` stops the sandbox: Platinum keeps its memory, processes and disk,
@@ -31,8 +32,10 @@ import type {
 } from '@mastra/core/workspace';
 import type { RequestContext } from '@mastra/core/request-context';
 import { Platinum } from '@platinum-dev/sdk';
-import type { NetworkConfig, Sandbox as PlatinumApiSandbox, SandboxSpec, SandboxState, SecretAttach, VolumeMountInput } from '@platinum-dev/sdk';
-import { apiError, isCallerAbort, isClientTimeout, isGoneState } from './api.js';
+import type {
+  NetworkConfig, Sandbox as PlatinumApiSandbox, SandboxImageSpec, SandboxSpec, SandboxState, SecretAttach, VolumeMountInput,
+} from '@platinum-dev/sdk';
+import { apiError, isClientTimeout, isGoneState } from './api.js';
 import { PlatinumSandboxFilesystem } from './filesystem.js';
 import { PlatinumProcessManager } from './process-manager.js';
 import { cleanEnv, joinCommand, runArgv } from './shell.js';
@@ -73,6 +76,12 @@ export interface PlatinumSandboxOptions extends Omit<MastraSandboxOptions, 'proc
   client?: Platinum;
   /** Template to boot (name or `tpl_…`). Default `pt-base`: Debian 13 with Python 3.12. */
   template?: string;
+  /**
+   * An image to boot instead of a template, e.g. `{ base_image: 'node:22-bookworm-slim' }`.
+   * Platinum builds it on first use and caches it by content, so identical specs share one
+   * build. Mutually exclusive with `template`.
+   */
+  image?: SandboxImageSpec;
   /** vCPUs. Default: the template's. */
   cpu?: number;
   /** Memory in MiB. Default: the template's. */
@@ -200,6 +209,9 @@ export class PlatinumSandbox extends MastraSandbox<PlatinumApiSandbox> {
 
   constructor(options: PlatinumSandboxOptions = {}) {
     const { env: _env, ...rest } = options;
+    if (options.template !== undefined && options.image !== undefined) {
+      throw new SandboxError('PlatinumSandbox: pass either `template` or `image`, not both', 'INVALID_ARGUMENT');
+    }
     super({
       ...rest,
       name: 'PlatinumSandbox',
@@ -404,7 +416,9 @@ export class PlatinumSandbox extends MastraSandbox<PlatinumApiSandbox> {
     const cwd = this.workingDirectory ?? '/';
     const template = this.options.template ?? DEFAULT_TEMPLATE;
     const parts = [`Platinum sandbox: an isolated microVM. Commands run as root in bash, starting in ${cwd}; relative paths resolve there.`];
-    if (template === DEFAULT_TEMPLATE) {
+    if (this.options.image) {
+      parts.push(`It boots from the "${this.options.image.base_image}" image.`);
+    } else if (template === DEFAULT_TEMPLATE) {
       parts.push(
         'The OS is Debian 13 (trixie) with Python 3.12 (python3, pip), bash and apt-get.',
         'git, Node.js and curl are not installed: install what you need first, e.g. `apt-get update && apt-get install -y git curl nodejs npm`.',
@@ -419,31 +433,40 @@ export class PlatinumSandbox extends MastraSandbox<PlatinumApiSandbox> {
   // ── commands ─────────────────────────────────────────────────────────────
 
   /**
-   * Run a shell command and wait for it. Timeouts up to `timeouts.execSyncMaxMs`
-   * use one `POST /exec` (output arrives when the command ends); longer ones run
-   * as a managed process whose output streams to `onStdout`/`onStderr`.
+   * Run a shell command and wait for it. A command with a timeout up to
+   * `timeouts.execSyncMaxMs` and nothing watching it (no `onStdout`/`onStderr`,
+   * no `abortSignal`) is one `POST /exec`, whose output arrives when it ends.
+   * Anything else runs as a managed process: output streams to the callbacks as
+   * it is produced, and an abort kills the process in the guest.
+   *
+   * An abort resolves with a failed result (as Mastra's built-in implementation
+   * does) carrying the output produced so far; a signal that is already aborted
+   * runs nothing.
    */
   async executeCommand(command: string, args?: string[], options: ExecuteCommandOptions = {}): Promise<CommandResult> {
     const full = joinCommand(command, args);
     const timeout = options.timeout ?? this.defaultCommandTimeout;
-    if (options.abortSignal?.aborted) throw new SandboxAbortError('executeCommand', options.abortSignal.reason);
-    if (timeout === undefined || timeout <= 0 || timeout > this._execSyncMaxMs) {
+    if (options.abortSignal?.aborted) {
+      return {
+        success: false,
+        exitCode: -1,
+        stdout: '',
+        stderr: 'Command aborted before it started',
+        executionTimeMs: 0,
+        command: full,
+        ...(args?.length ? { args: [...args] } : {}),
+      };
+    }
+    const watched = !!(options.onStdout || options.onStderr || options.abortSignal);
+    if (watched || timeout === undefined || timeout <= 0 || timeout > this._execSyncMaxMs) {
       return this.executeManaged(full, args, { ...options, timeout: timeout && timeout > 0 ? timeout : undefined });
     }
     const started = Date.now();
     const env = cleanEnv({ ...this.getEnv(), ...options.env });
     const cwd = options.cwd ?? this.workingDirectory;
-    let out: ExecOutcome;
-    try {
-      out = await this.exec(runArgv(full, { cwd, env, nullStdin: true }), timeout, options.abortSignal);
-    } catch (e) {
-      if (options.abortSignal?.aborted || isCallerAbort(e)) throw new SandboxAbortError('executeCommand', options.abortSignal?.reason);
-      throw e;
-    }
+    const out = await this.exec(runArgv(full, { cwd, env, nullStdin: true }), timeout);
     if (out.timedOut) out.stderr += `\nCommand timed out after ${timeout}ms`;
     const max = options.maxRetainedBytes ?? DEFAULT_MAX_RETAINED_BYTES;
-    if (out.stdout) options.onStdout?.(out.stdout);
-    if (out.stderr) options.onStderr?.(out.stderr);
     const stdout = retainTail(out.stdout, max);
     const stderr = retainTail(out.stderr, max);
     const exitCode = out.timedOut ? 124 : out.exitCode;
@@ -487,13 +510,13 @@ export class PlatinumSandbox extends MastraSandbox<PlatinumApiSandbox> {
     return this.exec(argv, Math.min(opts.timeoutMs ?? 30_000, this._execSyncMaxMs));
   }
 
-  private async exec(argv: string[], timeoutMs: number, signal?: AbortSignal): Promise<ExecOutcome> {
+  private async exec(argv: string[], timeoutMs: number): Promise<ExecOutcome> {
     const guestMs = Math.max(100, Math.round(timeoutMs));
     let wire: ExecWire;
     try {
       wire = await this.withRunning((sbx) => sbx.client.request<ExecWire>(
         'POST', `/v1/sandboxes/${sbx.id}/exec`, { cmd: argv, timeout_ms: guestMs },
-        { timeoutMs: guestMs + 15_000, ...(signal ? { signal } : {}) },
+        { timeoutMs: guestMs + 15_000 },
       ));
     } catch (e) {
       // The guest deadline fired and the API said so with a typed 504, or the
@@ -580,7 +603,7 @@ export class PlatinumSandbox extends MastraSandbox<PlatinumApiSandbox> {
     const env = cleanEnv(o.env);
     const spec: SandboxSpec = {
       name,
-      template: o.template ?? DEFAULT_TEMPLATE,
+      ...(o.image ? { image: o.image } : { template: o.template ?? DEFAULT_TEMPLATE }),
       ...(o.cpu !== undefined ? { cpu: o.cpu } : {}),
       ...(o.ramMb !== undefined ? { ram_mb: o.ramMb } : {}),
       ...(o.diskGb !== undefined ? { disk_gb: o.diskGb } : {}),

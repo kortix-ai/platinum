@@ -59,6 +59,7 @@ await sandbox._destroy();
 | `sandboxId` | | Platinum sandbox id (`sbx_…`) to reattach to. Read `sandboxId` after start to persist it. |
 | `reattach` | `'best-effort'` | `'required'` makes `start()` throw `SANDBOX_REATTACH_FAILED` instead of replacing a gone `sandboxId`. |
 | `template` | `pt-base` | Template name or id. `pt-base` is Debian 13 with Python 3.12, pip, bash and apt-get. |
+| `image` | | An image to boot instead of a template, e.g. `{ base_image: 'node:22-bookworm-slim' }`. Platinum builds it on first use and caches it by content. Mutually exclusive with `template`. |
 | `cpu`, `ramMb`, `diskGb` | template's | Shape of the sandbox. |
 | `region` | | Region to place the sandbox in, e.g. `eu-west`. |
 | `env` | | Environment variables set on the sandbox at create (every command, process and terminal sees them). Use `setEnv()` for values that change at runtime. |
@@ -80,7 +81,7 @@ await sandbox._destroy();
 | Mastra | Platinum |
 | --- | --- |
 | `start()` | Create (`POST /v1/sandboxes`, waits for `running`), or reattach and `POST /start`. Reports `created` / `connected`. |
-| `executeCommand()` | Timeout up to 80 s: one `POST /exec`. Longer, or none: a managed process followed through its output stream (`onStdout`/`onStderr` stream live). A timeout is exit code 124 with `timedOut: true`. |
+| `executeCommand()` | Timeout up to 80 s and no `onStdout`/`onStderr`/`abortSignal`: one `POST /exec`. Otherwise a managed process followed through its output stream: the callbacks stream live and an abort kills the process in the guest, resolving with a failed result and the output so far. A timeout is exit code 124 with `timedOut: true`. |
 | `processes` | Managed processes (`POST /processes`). `pid` is Platinum's process handle (`p_…`); `get(pid)` reattaches from another provider instance. |
 | `filesystem` | The files API (`/files`). Append, copy, move, no-clobber writes and recursive listings run as one short command in the guest. |
 | `writeFiles()` | `PUT /files` per file; an explicit `mode` is applied. |
@@ -101,8 +102,6 @@ one deleted behind the provider's back is replaced, as other providers do.
   name, so Mastra's `checkpointName` / `seedCheckpointName` are not supported.
 - No `computer` capability (`pt-base` has no desktop) and no FUSE `mount()`;
   mount Platinum volumes with the `volumes` option instead.
-- Exec output arrives when the command ends; stream long commands by giving them
-  a timeout over 80 s or running them through `processes`.
 - A stop detaches process handles; the processes keep running in the stopped
   VM and `processes.get(pid)` reattaches after `start()`.
 

@@ -370,6 +370,8 @@ export class FakePlatinumApi {
     }
     if (verb === '/stdin' && method === 'POST') {
       const b = body as { data: string; close?: boolean };
+      // The real control plane answers a write to an exited process with an untyped 502.
+      if (!proc.running && b.data) return err(502, 'guest_error', 'write |1: file already closed');
       proc.stdin += b.data;
       if (proc.cmd.at(-1) === 'cat') proc.stdout = Buffer.concat([proc.stdout, Buffer.from(b.data)]);
       if (b.close) proc.finish(0);

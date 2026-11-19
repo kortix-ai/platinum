@@ -80,7 +80,16 @@ export class PlatinumProcessHandle extends ProcessHandle {
   async sendStdin(data: string): Promise<void> {
     if (this._exitCode !== undefined) throw new Error(`Process ${this.pid} has already exited with code ${this._exitCode}`);
     if (this.stdinMode === 'ignore') throw new Error(`Process ${this.pid} was not started with stdin support`);
-    await this.process.stdin(data);
+    try {
+      await this.process.stdin(data);
+    } catch (e) {
+      // A write to a process that exited before its exit event reached this
+      // handle fails with an untyped 502 (the guest's broken pipe): report it
+      // as the exit it is.
+      const rec = await this.process.info().catch(() => undefined);
+      if (rec && !rec.running) throw new Error(`Process ${this.pid} has already exited with code ${rec.exit_code}`);
+      throw e;
+    }
   }
 
   async closeStdin(): Promise<void> {

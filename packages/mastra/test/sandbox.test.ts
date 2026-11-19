@@ -148,12 +148,33 @@ describe('executeCommand', () => {
     expect(r).toMatchObject({ stdout: 'TAIL', stdoutTruncated: true, stdoutDroppedBytes: 100 });
   });
 
-  test('an aborted signal throws before anything runs', async () => {
+  test('an already aborted signal runs nothing and resolves with a failed result', async () => {
     const { api, sandbox } = setup();
     const ctl = new AbortController();
     ctl.abort();
-    await expect(sandbox.executeCommand('echo hi', [], { timeout: 10_000, abortSignal: ctl.signal })).rejects.toThrow();
+    const r = await sandbox.executeCommand('echo hi', [], { timeout: 10_000, abortSignal: ctl.signal });
+    expect(r).toMatchObject({ success: false, exitCode: -1, command: 'echo hi' });
     expect(api.count('POST', /\/exec$/)).toBe(0);
+    expect(api.count('POST', /\/processes$/)).toBe(0);
+  });
+
+  test('a short timeout with streaming callbacks or an abort signal runs as a managed process', async () => {
+    const { api, sandbox } = setup();
+    const chunks: string[] = [];
+    const r = await sandbox.executeCommand('echo streamed', [], { timeout: 10_000, onStdout: (d) => chunks.push(d) });
+    expect(r).toMatchObject({ success: true, stdout: 'streamed\n' });
+    expect(chunks.join('')).toBe('streamed\n');
+    await sandbox.executeCommand('echo watched', [], { timeout: 10_000, abortSignal: new AbortController().signal });
+    expect(api.count('POST', /\/processes$/)).toBe(2);
+    expect(api.count('POST', /\/exec$/)).toBe(0);
+  });
+
+  test('an abort while the command runs kills it and resolves with the output so far', async () => {
+    const { api, sandbox } = setup();
+    const ctl = new AbortController();
+    const r = await sandbox.executeCommand('serve', [], { timeout: 10_000, abortSignal: ctl.signal, onStdout: () => ctl.abort() });
+    expect(r).toMatchObject({ success: false, killed: true, stdout: 'listening\n' });
+    expect(api.live()[0]!.procs.size === 0 || [...api.live()[0]!.procs.values()].every((p) => !p.running)).toBe(true);
   });
 });
 
@@ -255,6 +276,16 @@ describe('lifecycle', () => {
 });
 
 describe('instructions and networking', () => {
+  test('image boots an inline image instead of a template, and excludes template', async () => {
+    const { api, sandbox } = setup({ id: 'img', image: { base_image: 'node:22-bookworm-slim' } });
+    await sandbox._start();
+    const body = api.live()[0]!.createBody;
+    expect(body).toMatchObject({ image: { base_image: 'node:22-bookworm-slim' } });
+    expect(body).not.toHaveProperty('template');
+    expect(sandbox.getInstructions()).toContain('"node:22-bookworm-slim" image');
+    expect(() => new PlatinumSandbox({ template: 'pt-base', image: { base_image: 'node:22' } })).toThrow(/either `template` or `image`/);
+  });
+
   test('default instructions describe pt-base; overrides replace or extend them', () => {
     const text = setup().sandbox.getInstructions();
     expect(text).toContain('Debian 13');

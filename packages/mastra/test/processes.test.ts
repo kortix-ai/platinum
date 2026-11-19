@@ -54,6 +54,20 @@ describe('PlatinumProcessManager', () => {
     await expect(cat.sendStdin('late')).rejects.toThrow(/already exited/);
   });
 
+  test('stdin to a process that exited before this handle saw it fails as an exit, not a bare 502', async () => {
+    const { sandbox } = setup();
+    const done = await sandbox.processes.spawn('exit 3');
+    await done.wait();
+    // A second handle on the same process whose stream has not delivered the exit yet.
+    const proc = await sandbox.platinum.process.get(done.pid);
+    proc.stream = async function* (opts?: { signal?: AbortSignal }) {
+      await new Promise((resolve) => opts?.signal?.addEventListener('abort', resolve, { once: true }));
+    } as typeof proc.stream;
+    const late = new PlatinumProcessHandle(proc, {});
+    await expect(late.sendStdin('data')).rejects.toThrow(/has already exited with code 3/);
+    late.detach('test done');
+  });
+
   test("stdinMode 'ignore' closes stdin; a timeout is enforced by the guest", async () => {
     const { api, sandbox } = setup();
     const h = await sandbox.processes.spawn('sleep 5', { stdinMode: 'ignore', timeout: 100 });
