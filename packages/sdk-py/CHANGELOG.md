@@ -1,5 +1,15 @@
 # platinum-sdk changelog
 
+## Unreleased
+
+### Added
+- `platinum.openai_agents`: a sandbox provider for the OpenAI Agents SDK (`openai-agents` 0.25+), installed with
+  the `openai-agents` extra. `PlatinumSandboxClient`, `PlatinumSandboxClientOptions`, `PlatinumSandboxSession` and
+  `PlatinumSandboxSessionState` run `SandboxAgent`s on Platinum's own API: exec (one `POST /exec` up to 80 s, a
+  managed process beyond that or without a timeout), file read/write, tar workspace persist/hydrate, PTY sessions on
+  managed processes, exposed ports, and `resume`, which starts a stopped sandbox again. `import platinum` does not
+  import it.
+
 ## 0.7.1
 
 ### Fixed

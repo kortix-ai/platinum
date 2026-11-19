@@ -174,6 +174,35 @@ for ev in sbx.files.watch("/workspace", max_seconds=60):
 Not wrapped yet: interactive terminal (WebSocket), cross-host `migrate` (admin-only),
 API-key management, audit-log queries, billing.
 
+## OpenAI Agents SDK
+
+`platinum.openai_agents` is a sandbox provider for the OpenAI Agents SDK
+(`openai-agents` 0.25+, Python 3.10+). `SandboxAgent`s then run their shell,
+file and patch tools in a Platinum microVM:
+
+```bash
+pip install 'platinum-sdk[openai-agents]'
+```
+
+```python
+from agents import RunConfig, Runner
+from agents.sandbox import SandboxAgent, SandboxRunConfig
+from platinum.openai_agents import PlatinumSandboxClient, PlatinumSandboxClientOptions
+
+client = PlatinumSandboxClient()   # PT_TOKEN / PT_API_URL
+agent = SandboxAgent(name="dev", instructions="Work in the sandbox.")
+result = await Runner.run(agent, "Write hello.py and run it.", run_config=RunConfig(
+    sandbox=SandboxRunConfig(client=client, options=PlatinumSandboxClientOptions(cpu=2, ram_mb=2048)),
+))
+```
+
+Supported: exec (timeouts above 80 s, and no timeout, run as managed processes),
+file read/write, tar `persist_workspace`/`hydrate_workspace`, PTY sessions
+(`exec_command` + `write_stdin`), exposed ports (preview URLs), and `resume`
+of a stopped sandbox (`pause_on_exit=True` stops instead of deleting, keeping
+memory and processes). Not supported: cloud bucket mounts, and native snapshot
+persistence. `import platinum` does not import `openai-agents`.
+
 ## Limits worth knowing
 
 - **One `files.write` body is at most 128 MiB less 4 KiB** (134,213,632 bytes). A larger
@@ -201,6 +230,8 @@ byte-exact stdout/stderr and exit-code oracles, with bounded connections and
 teardown. This proves SDK transport parity, not guest execution or live-fleet
 behavior. The live e2e is opt-in:
 `PT_E2E=1 PT_API_URL=… PT_TOKEN=… pytest test_e2e.py`.
+`tests/test_openai_agents.py` runs only when `openai-agents` is installed
+(`pip install -e '.[test,openai-agents]'`) and is skipped otherwise.
 
 ## Examples
 
