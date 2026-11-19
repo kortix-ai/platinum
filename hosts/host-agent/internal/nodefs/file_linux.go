@@ -223,7 +223,7 @@ func (f *file) Setlk(ctx context.Context, owner uint64, lk *fuse.FileLock, flags
 	if errno != 0 {
 		return errno
 	}
-	return h.lf.Setlk(ctx, owner, lk, flags)
+	return f.locked(lk, func() syscall.Errno { return h.lf.Setlk(ctx, owner, lk, flags) }, h)
 }
 
 func (f *file) Setlkw(ctx context.Context, owner uint64, lk *fuse.FileLock, flags uint32) syscall.Errno {
@@ -231,7 +231,23 @@ func (f *file) Setlkw(ctx context.Context, owner uint64, lk *fuse.FileLock, flag
 	if errno != 0 {
 		return errno
 	}
-	return h.lf.Setlkw(ctx, owner, lk, flags)
+	return f.locked(lk, func() syscall.Errno { return h.lf.Setlkw(ctx, owner, lk, flags) }, h)
+}
+
+// locked runs a lock request on the host fd and makes a grant a cache
+// barrier for the guest (lockCache): its pages of a file another writer
+// changed since it last unlocked are dropped before the grant is answered.
+func (f *file) locked(lk *fuse.FileLock, op func() syscall.Errno, h *hostFile) syscall.Errno {
+	fd := int(h.f.Fd())
+	if lk.Typ == syscall.F_UNLCK {
+		f.n.lock.unlocking(fd)
+		return op()
+	}
+	errno := op()
+	if errno == 0 && f.n.lock.granted(fd) {
+		f.n.NotifyContent(0, 0)
+	}
+	return errno
 }
 
 func (f *file) Getattr(ctx context.Context, out *fuse.AttrOut) syscall.Errno {
