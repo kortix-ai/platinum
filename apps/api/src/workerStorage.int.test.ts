@@ -55,13 +55,20 @@ beforeAll(async () => {
   _setKeyStatusForTests(async (id) => id === 'key_live');
   await patchOrgOverride(orgId, { set: { cell: true } }, 'workerStorage.int');
 });
+// The objects go at once, and the hook has 30 s, not the 5 s default: one DELETE after another for every
+// object the tests wrote outlived the default on a loaded runner, and the timeout failed the Dev
+// deploy-hosts run of a9a8827f5 (2026-11-19) after all 19 tests had passed.
 afterAll(async () => {
   if (!pg) return;
-  if (S3) { const c = makeClient(s3Cfg()!); const l = await c.list({ prefix: `orgs/${orgId}/` }); for (const o of (l.contents ?? []) as { key: string }[]) await c.delete(o.key).catch(() => {}); }
+  if (S3) {
+    const c = makeClient(s3Cfg()!);
+    const l = await c.list({ prefix: `orgs/${orgId}/` });
+    await Promise.all(((l.contents ?? []) as { key: string }[]).map((o) => c.delete(o.key).catch(() => {})));
+  }
   await patchOrgOverride(orgId, { unset: ['cell'] }, 'workerStorage.int');
   await cleanupOrg(pg, orgId);
   await pg.end();
-});
+}, 30_000);
 
 dbTest('a credential stops working the moment its org loses Workers', async () => {
   const c = cred('shop');
