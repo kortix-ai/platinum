@@ -881,6 +881,7 @@ export const volumesRoute = new Hono<Env>()
 
   .put('/:v/tags/:tag', wrap(async (c) => {
     const vol = await loadVolume(c);
+    if (isSharedfs(vol)) return err(c, 422, 'sharedfs_unsupported', SHAREDFS_NO_COMMITS);
     const body = await jsonObjectBody(c.req);
     if (!validTagName(c.req.param('tag'))) return err(c, 400, 'bad_request', TAG_NAME_RULE, { tag: c.req.param('tag') });
     const found = await resolveOr404(vol, refField(body.commit, 'commit', 'head'));
@@ -901,6 +902,7 @@ export const volumesRoute = new Hono<Env>()
   .post('/:v/restore', wrap(async (c) => {
     const auth = c.get('auth');
     const vol = await loadVolume(c);
+    if (isSharedfs(vol)) return err(c, 422, 'sharedfs_unsupported', SHAREDFS_NO_COMMITS);
     const body = await jsonObjectBody(c.req);
     if (typeof body.to !== 'string' || !body.to) return err(c, 400, 'bad_request', 'to is required (a commit id, a tag or head)');
     const to = await pinnable(vol, await resolveOr404(vol, body.to), { auth, paced: true });
@@ -912,6 +914,7 @@ export const volumesRoute = new Hono<Env>()
   .post('/:v/fork', wrap(async (c) => {
     const auth = c.get('auth');
     let vol = await loadVolume(c);
+    if (isSharedfs(vol)) return err(c, 422, 'sharedfs_unsupported', SHAREDFS_NO_COMMITS);
     const blocked = await volumeSpendGate(c);
     if (blocked) return blocked;
     const body = await jsonObjectBody(c.req);
@@ -1320,11 +1323,12 @@ const SHAREDFS_PUT_MAX_BYTES = MAX_REQUEST_BODY_BYTES;
 const SHAREDFS_BLOCK_ONLY = 'this works on block volumes only; on a shared volume write files with PUT /files/content and create folders with POST /files/folder';
 
 /**
- * Commit and pull on a shared volume or its mount. The host's volume daemon
- * holds no writer for a shared mount, so a commit sent there would come back
- * as a detached mount (404); the answer is given here instead.
+ * Commit, pull, tag, restore and fork on a shared volume. The host's volume
+ * daemon holds no writer for a shared mount, so a commit sent there would
+ * come back as a detached mount (404), and the rest found no commit "head"
+ * (404); the answer is given here instead.
  */
-const SHAREDFS_NO_COMMITS = 'a shared volume has no commits: every write is live on every mount, so there is nothing to commit or pull';
+const SHAREDFS_NO_COMMITS = 'a shared volume has no commits: every write is live on every mount, so there is nothing to commit, pull, tag, restore or fork';
 
 /**
  * A mount of a shared volume. Such a mount is node-shared with no replica of

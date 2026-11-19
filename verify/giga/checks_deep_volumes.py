@@ -1990,8 +1990,9 @@ def shared_volume_default(ctx):
     """A create with no type makes a shared volume where a host serves them (vol/sharedfs.ts
     parseFsType); "type": "sharedfs" with a sync_mode is refused. Its files API writes live (a
     stamp, no commit): write, read, stat, list, If-Match, copy, move, delete. Two read/write mounts
-    see each other's writes with no commit or pull. Commit and pull, on the volume or a mount,
-    answer 422 sharedfs_unsupported, as does the upload protocol; an exclusive mount is refused."""
+    see each other's writes with no commit or pull. Commit and pull, on the volume or a mount, tag,
+    restore and fork answer 422 sharedfs_unsupported, as does the upload protocol; an exclusive
+    mount is refused."""
     tid, tpl = shared_template(ctx)
     with _VOL:
         vols = Vols(ctx)
@@ -1999,12 +2000,12 @@ def shared_volume_default(ctx):
             v, made = vols.make("shared", type=None)
             if made.get("type") != "sharedfs":
                 raise Skip(f"a create with no type made a {made.get('type')} volume: no host on {ctx.t.name} serves shared volumes")
-            _shared_volume(ctx, v, tpl)
+            _shared_volume(ctx, v, tpl, vols)
         finally:
             vols.cleanup()
 
 
-def _shared_volume(ctx, v, tpl):
+def _shared_volume(ctx, v, tpl, vols):
     bad = []
     code, b, _ = ctx.req("GET", f"/v1/volumes/{v}")
     if code != 200 or b.get("type") != "sharedfs":
@@ -2045,6 +2046,12 @@ def _shared_volume(ctx, v, tpl):
     err_ok(bad, "an upload plan on a shared volume", code, r, {422}, {"sharedfs_unsupported"})
     code, r, _ = ctx.req("POST", f"/v1/volumes/{v}/commit", {}, retry_503=False)
     err_ok(bad, "a volume commit on a shared volume", code, r, {422}, {"sharedfs_unsupported"})
+    for what, m, path, body in (("a tag", "PUT", "/tags/t1", {}), ("a restore", "POST", "/restore", {"to": "head"}),
+                                ("a fork", "POST", "/fork", {"name": f"giga-sfs-fork-{uuid.uuid4().hex[:8]}"})):
+        code, r, _ = ctx.req(m, f"/v1/volumes/{v}{path}", body, retry_503=False)
+        if code == 201 and m == "POST" and path == "/fork":
+            vols.names.append((r or {}).get("id") or body["name"])
+        err_ok(bad, f"{what} of a shared volume", code, r, {422}, {"sharedfs_unsupported"})
     # Two read/write mounts: each sees the other's writes, and the files API sees both, with no commit.
     a, _ = ctx.create(template=tpl, volumes={"/data": {"volume": v}})
     b, _ = ctx.create(template=tpl, volumes={"/data": {"volume": v}})
