@@ -23,7 +23,7 @@ type fakeBootGuest struct {
 	reports  map[string]vold.MountReport
 }
 
-func withFakeBootGuest(t *testing.T, fail map[string][]error) *fakeBootGuest {
+func withFakeBootGuest(t testing.TB, fail map[string][]error) *fakeBootGuest {
 	t.Helper()
 	g := &fakeBootGuest{fail: fail, attempts: map[string]int{}, reports: map[string]vold.MountReport{}}
 	oldMount, oldReport, oldSupport, oldDelays := volGuestMountFn, volReportFn, volGuestSupportFn, volMountRetryDelays
@@ -381,5 +381,63 @@ func TestVolResumeCarriedReportIsNotSentEarly(t *testing.T) {
 	}
 	for _, fn := range set.After {
 		fn()
+	}
+}
+
+// A guest without the volume verbs refuses the boot, and every mount's
+// failed report goes to the control plane at once: each report here waits
+// until all of them are in flight, which one at a time never are.
+func TestVolAfterBootRefusalReportsTogether(t *testing.T) {
+	g := withFakeBootGuest(t, nil)
+	volGuestSupportFn = func(context.Context, string, bool) (bool, []string, error) {
+		return false, []string{}, nil
+	}
+	paths := []string{"/a", "/b", "/c", "/d"}
+	var arrived sync.WaitGroup
+	arrived.Add(len(paths))
+	all := make(chan struct{})
+	go func() { arrived.Wait(); close(all) }()
+	inner := volReportFn
+	volReportFn = func(ctx context.Context, mountID string, r vold.MountReport) error {
+		arrived.Done()
+		select {
+		case <-all:
+		case <-time.After(2 * time.Second):
+			return errors.New("the other reports never arrived alongside this one")
+		}
+		return inner(ctx, mountID, r)
+	}
+	stageBootDisks("sbx_r", paths...)
+	t0 := time.Now()
+	refused := volAfterBoot(context.Background(), "sbx_r", volBootFailCreate)
+	t.Logf("%d refusal reports in %s", len(paths), time.Since(t0).Round(time.Millisecond))
+	if refused == nil || refused.Code != volTemplateLacksSupport {
+		t.Fatalf("refused = %+v, want %s", refused, volTemplateLacksSupport)
+	}
+	for _, p := range paths {
+		if r := g.reports["vm_"+p[1:]]; r.State != "failed" || r.Code != volTemplateLacksSupport {
+			t.Fatalf("report %s = %+v, want failed %s", p, r, volTemplateLacksSupport)
+		}
+	}
+}
+
+// A refused boot of 4 mounts with 50 ms per report, about what a prod
+// report took (vol_attach.go volReports): the time the boot waits for its
+// reports.
+func BenchmarkVolAfterBootRefusal4x50ms(b *testing.B) {
+	withFakeBootGuest(b, nil)
+	volGuestSupportFn = func(context.Context, string, bool) (bool, []string, error) {
+		return false, []string{}, nil
+	}
+	inner := volReportFn
+	volReportFn = func(ctx context.Context, mountID string, r vold.MountReport) error {
+		time.Sleep(50 * time.Millisecond)
+		return inner(ctx, mountID, r)
+	}
+	for range b.N {
+		stageBootDisks("sbx_bench", "/a", "/b", "/c", "/d")
+		if refused := volAfterBoot(context.Background(), "sbx_bench", volBootFailCreate); refused == nil {
+			b.Fatal("the boot was not refused")
+		}
 	}
 }
