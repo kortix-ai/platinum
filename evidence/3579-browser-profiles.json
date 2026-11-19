@@ -38,6 +38,22 @@
       "n": 5,
       "where": "local",
       "source": "Median of 5 timed docker exec runs (370, 470, 388, 323, 578 ms), including about 76 ms of docker exec overhead."
+    },
+    {
+      "name": "browsers.profiles create from profile, POST /v1/browsers with profile_id to running",
+      "unit": "ms",
+      "after": 5922,
+      "n": 1,
+      "where": "lane",
+      "source": "Benchmaxxer / dynamic lane run of head 72db05af2 (giga browsers.profiles timing browser_create_from_profile, 5922.2 ms), status 2026-11-19 18:59:56 UTC, reference run 4f024b6ee7e0-20261119T130024Z."
+    },
+    {
+      "name": "browsers.profiles save-profile, POST /v1/browsers/{id}/save-profile",
+      "unit": "ms",
+      "after": 1026,
+      "n": 1,
+      "where": "lane",
+      "source": "Same lane run of head 72db05af2 (giga browsers.profiles timing browser_save_profile, 1026.2 ms); check wall time 7728 ms."
     }
   ],
   "tests": [
@@ -85,16 +101,19 @@
       "result": "pass",
       "detail": "Local stand-in run, not a data plane: giga browsers.profiles against this commit's real /v1/browsers and profile routes served on a Mac with a scratch Postgres; the sandbox layer was faked, and every guest exec and file write ran by docker exec in a container of the pinned browser image. 1 pass, 0 fail: create from profile 4239 ms, save-profile 383 ms.",
       "source": "giga run 20261119T175133-5f2258, target standin (127.0.0.1:3797, harness outside the repo), bun 1.3.14, arm64 image 9ba1a6d6aa30, scratch database dropped after, 2026-11-19 17:51 UTC"
+    },
+    {
+      "kind": "giga",
+      "commit": "72db05af2ad928cd1f148e588a9682c125e29257",
+      "result": "pass",
+      "detail": "browsers.profiles passed on the load lane against a live API and data plane: a 2-cookie, 1-origin state uploaded, a browser created from it (5922 ms), saved into a second profile (1026 ms) and read back with the same cookies (httpOnly and session ones included) and localStorage; check wall time 7728 ms. The lane's full suite was 120 pass, 1 fail, 3 skip of 124; the one failure was volume.node_share_hot_file_crosses_hosts.",
+      "source": "Benchmaxxer / dynamic status on 72db05af2, 2026-11-19 18:59:56 UTC (PR report written 18:55:48 UTC), reference run 4f024b6ee7e0-20261119T130024Z; the status text truncates before the lane id."
     }
   ],
   "not_measured": [
     {
-      "what": "browsers.profiles on a real data plane",
-      "why": "Its only run so far is the local stand-in in eval[1]: no micro-VM, host agent or sandbox API was involved. The first run against a live API with a browser host is this PR's load-lane run (Benchmaxxer / dynamic)."
-    },
-    {
-      "what": "capture and load through a real micro-VM guest",
-      "why": "The guest path (writeFile and execInvm into a browser sandbox) is mocked in the integration test and was not run on a host; only the same argv in Docker was."
+      "what": "capture and load at the 12-cookie, 3-origin scale in a micro-VM guest",
+      "why": "The lane run in eval[2] took the guest path end to end with a 2-cookie, 1-origin state, and timed whole create and save calls only. The 12-cookie state and the per-step capture and load timings were measured in Docker only (eval[0])."
     }
   ],
   "rollback": "Revert the PR. Migration 0192 only adds the browser_profiles table, which an older build ignores. Setting flags.browsers_enabled off hides every profile route."
