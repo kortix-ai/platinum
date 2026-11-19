@@ -98,3 +98,4 @@ See [Clone or fork a sandbox](snapshots.md#clone-or-fork-a-sandbox).
 - [Run Codex in a cloud sandbox](codex.md)
 - [Develop inside a sandbox](dev-sandbox.md)
 - [Secrets](secrets.md) and [Networking](networking.md)
+- [Claude Code remote](/blog/claude-code-remote): SSH in from any device, a tmux session that survives a stop
