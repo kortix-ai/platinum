@@ -395,6 +395,10 @@ func (s *Server) httpHandler() http.Handler {
 			err = s.chunks.putReplicated(sha, b)
 			w.Header().Set("X-Sfs-Durability", s.chunks.Durability())
 		}
+		if errors.Is(err, ErrDiskLow) {
+			http.Error(w, err.Error(), http.StatusInsufficientStorage)
+			return
+		}
 		if err != nil {
 			http.Error(w, err.Error(), 503)
 			return

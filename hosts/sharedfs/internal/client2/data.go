@@ -1,6 +1,7 @@
 package client2
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
@@ -77,9 +78,6 @@ type fileData struct {
 	appendOnly bool
 	appendBuf  []byte
 	dropped    bool // removed from c.files with its cache file: never use, look it up again
-	// the cache file is also a local-class file (dflink.go): copy before changing it
-	linked  bool
-	linkIno uint64
 	// an append publish whose response never came (timeout): it may have
 	// committed. It is resent with the SAME request id before anything else,
 	// so metad's idempotency record decides; unkLen = appendBuf bytes it held.
@@ -1387,6 +1385,9 @@ func (fd *fileData) publishOnce() syscall.Errno {
 		} else if len(fresh) > 0 {
 			if err := fd.upload(shas, fresh); err != nil {
 				c.logf("publish ino=%d upload: %v", fd.ino, err)
+				if errors.Is(err, errNoSpace) {
+					return syscall.ENOSPC
+				}
 				return syscall.EIO
 			}
 		}
@@ -1524,11 +1525,17 @@ func detail(r *wire2.Resp) string {
 	return r.Detail
 }
 
+// putMax bounds one chunk PUT inside a progress-bounded upload.
+func putMax(c *Client) time.Duration { return 4 * c.cfg.ReqTimeout }
+
 // upload PUTs the chunks metad lacks (8-wide), re-reading them from the file.
 //
-// Every request has its own ReqTimeout (a missing-check per 4096 names, a
-// PUT per chunk), never one for the whole upload: a publish of many GiB
-// takes as long as its bytes take, and each step still times out.
+// Each missing-check (4096 names) has its own ReqTimeout; the PUTs share a
+// progress deadline (progressCtx), never one for the whole upload: a PUT
+// may queue behind the mount's other uploads for longer than ReqTimeout
+// while chunks keep landing, and a publish of many GiB takes as long as its
+// bytes take. One PUT alone is still bounded (putMax), so a connection
+// that went dark does not hold the publish while others keep landing.
 func (fd *fileData) upload(shas []string, idx []int) error {
 	list := make([]string, 0, len(idx))
 	for _, i := range idx {
@@ -1547,6 +1554,8 @@ func (fd *fileData) upload(shas []string, idx []int) error {
 		}
 	}
 	f := fd.fh()
+	ctx, stop := fd.c.progressCtx()
+	defer stop()
 	var wg sync.WaitGroup
 	var emu sync.Mutex
 	var first error
@@ -1570,13 +1579,13 @@ func (fd *fileData) upload(shas []string, idx []int) error {
 				err = nil
 			}
 			if err == nil {
-				ctx, cancel := fd.c.reqCtx()
-				err = fd.c.st.putChunk(ctx, shas[i], b)
+				pctx, cancel := context.WithTimeout(ctx, putMax(fd.c))
+				err = fd.c.st.putChunk(pctx, shas[i], b)
 				cancel()
 			}
 			if err != nil {
 				emu.Lock()
-				if first == nil {
+				if first == nil || errors.Is(err, errNoSpace) { // out of space wins: the caller says ENOSPC
 					first = err
 				}
 				emu.Unlock()

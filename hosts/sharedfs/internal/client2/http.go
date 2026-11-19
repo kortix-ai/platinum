@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -30,6 +31,7 @@ type store struct {
 	chunksFetched atomic.Int64
 	bytesSent     atomic.Int64
 	treesFetched  atomic.Int64
+	lastPut       atomic.Int64 // unix ns of the last chunk PUT that succeeded (progressCtx)
 }
 
 func newStore(addr, vol string) *store {
@@ -147,6 +149,9 @@ func (s *store) missingAt(ctx context.Context, base string, shas []string) ([]st
 	return out, err
 }
 
+// errNoSpace: the chunk store is below its free-space reserve (HTTP 507).
+var errNoSpace = errors.New("chunk store out of space")
+
 // putChunk stores raw chunk bytes under their sha (sent in the codec's
 // stored form: zstd in an envelope when it pays).
 func (s *store) putChunk(ctx context.Context, sha string, raw []byte) error {
@@ -174,7 +179,11 @@ func (s *store) putChunkAt(ctx context.Context, base, sha string, data []byte) e
 			resp.Body.Close()
 			if resp.StatusCode/100 == 2 {
 				s.bytesSent.Add(int64(len(data)))
+				s.lastPut.Store(time.Now().UnixNano())
 				return nil
+			}
+			if resp.StatusCode == http.StatusInsufficientStorage {
+				return fmt.Errorf("PUT chunk %s: %w", sha, errNoSpace)
 			}
 			err = fmt.Errorf("PUT chunk %s: HTTP %d", sha, resp.StatusCode)
 		}

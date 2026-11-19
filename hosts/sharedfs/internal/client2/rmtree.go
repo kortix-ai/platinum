@@ -208,7 +208,7 @@ func (c *Client) retireLeaseRoot(parent uint64, name string, dir uint64, l *leas
 		}
 	}
 	c.mu.Unlock()
-	if visible > 0 || c.hasLocal(dir) {
+	if visible > 0 {
 		return true, syscall.ENOTEMPTY
 	}
 	if errno := c.release(l, "rmdir of the lease root", c.deadline()); errno != 0 {

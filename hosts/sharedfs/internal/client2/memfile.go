@@ -95,16 +95,7 @@ func (fd *fileData) fh() cacheFile {
 
 // fhFor is fh, spilling an in-memory file to disk first when it would grow
 // past memFileMax.
-//
-// Every change to the cache file goes through fhFor: a cache file that is
-// also a local-class file (dflink.go) is copied away first.
 func (fd *fileData) fhFor(end int64) cacheFile {
-	if fd.linked {
-		if err := fd.unshare(); err != nil {
-			fd.c.logf("cache file ino=%d: copy before a change: %v", fd.ino, err)
-			return os.NewFile(^uintptr(0), fd.path) // this op fails (EIO); the local copy is untouched
-		}
-	}
 	f := fd.fh()
 	if m, ok := f.(*memFile); ok && end > memFileMax {
 		df := fd.diskFile()
@@ -137,17 +128,6 @@ func (fd *fileData) diskFile() *os.File {
 // dropCache closes the cache file and deletes it if it is on disk (fd.mu
 // held). With "memfile" the delete runs off the caller's path.
 func (fd *fileData) dropCache() {
-	if fd.linked { // the local name keeps the inode; drop the cache's name now
-		fd.linked = false
-		if fd.f != nil {
-			fd.f.Close()
-			fd.f = nil
-		}
-		fd.onDisk = false
-		os.Remove(fd.path)
-		fd.c.cowDel(fd.linkIno, fd)
-		return
-	}
 	if fd.f == nil {
 		if fd.onDisk { // closed by closeIdle: the file is still there
 			fd.onDisk = false

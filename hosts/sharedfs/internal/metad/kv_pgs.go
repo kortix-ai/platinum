@@ -32,7 +32,8 @@ import (
 	"github.com/jackc/pgx/v5"
 )
 
-var pgsGroupMax = pgEnvInt("SFS_PG_GROUP", 256)
+// at most 0xfffe: fn i's stamp is (S, i), and 0xffff marks a reader's head
+var pgsGroupMax = min(pgEnvInt("SFS_PG_GROUP", 256), 0xfffe)
 
 var pgsGroupSize tring // ops per group transaction
 
@@ -254,14 +255,47 @@ func (k *pgKV) runGroup(parts []int, items []*gItem) {
 	tLock := time.Now()
 	pgLockWait.add(tLock.Sub(t0))
 	g := &pgsGroup{parts: parts, prev: prev, S: S}
-	var ok []*gItem
-	for i, it := range items {
-		ch := &pgsTx{base: base, g: g, idx: i, w: map[string]*ovl{}, needPart: -1}
-		pgTrips.fns.Add(1)
-		res, ferr, pv := runChild(it.fn, ch)
+	// Every fn runs at once, each against the state before the group, so
+	// their reads share round trips (resolve flushes every fn's pending
+	// reads). Then, in group order, a fn whose reads did not touch a key an
+	// earlier accepted fn wrote has the result it would have had running
+	// after them, and is accepted as is; any other is run again, alone, on
+	// top of the accepted writes (the serial order the lock gives).
+	chs := make([]*pgsTx, len(items))
+	runs := make([]childRun, len(items))
+	if len(items) > 1 {
+		var wg sync.WaitGroup
+		for i, it := range items {
+			chs[i] = &pgsTx{base: base, g: g, idx: i, w: map[string]*ovl{}, needPart: -1, track: true}
+			wg.Add(1)
+			go func(i int, fn func(Tx) (any, error)) {
+				defer wg.Done()
+				pgTrips.fns.Add(1)
+				runs[i].res, runs[i].err, runs[i].pv = runChild(fn, chs[i])
+			}(i, it.fn)
+		}
+		wg.Wait()
 		if base.berr != nil { // the store failed: the whole group re-runs
 			failAll(base.berr)
 			return
+		}
+	}
+	var wr groupWrites
+	var ok []*gItem
+	for i, it := range items {
+		ch := chs[i]
+		res, ferr, pv := runs[i].res, runs[i].err, runs[i].pv
+		if ch == nil || wr.stale(ch) {
+			if ch != nil {
+				pgTrips.reruns.Add(1)
+			}
+			ch = &pgsTx{base: base, g: g, idx: i, w: map[string]*ovl{}, needPart: -1}
+			pgTrips.fns.Add(1)
+			res, ferr, pv = runChild(it.fn, ch)
+			if base.berr != nil { // the store failed: the whole group re-runs
+				failAll(base.berr)
+				return
+			}
 		}
 		switch {
 		case pv != nil:
@@ -283,6 +317,7 @@ func (k *pgKV) runGroup(parts []int, items []*gItem) {
 				binary.BigEndian.PutUint16(st[8:], uint16(i))
 			}
 			ch.mergeInto(base, st)
+			wr.add(ch, st)
 			it.res, it.stamp = res, st
 			ok = append(ok, it)
 		}
@@ -385,6 +420,99 @@ type pgsTx struct {
 	ops      []gop
 	usedVS   bool
 	needPart int
+
+	// track: the fn runs alongside the group's other fns (runGroup); what it
+	// read from outside its own layer is kept to check it against the
+	// writes of the fns accepted before it
+	track bool
+	rk    [][]byte    // keys read
+	rr    [][2][]byte // ranges read
+}
+
+type childRun struct {
+	res any
+	err error
+	pv  any
+}
+
+// read records a key this fn's answer depends on.
+func (c *pgsTx) read(key []byte) {
+	if c.track {
+		c.mu.Lock()
+		c.rk = append(c.rk, append([]byte(nil), key...))
+		c.mu.Unlock()
+	}
+}
+
+func (c *pgsTx) readRange(b, e []byte) {
+	if c.track {
+		c.mu.Lock()
+		c.rr = append(c.rr, [2][]byte{append([]byte(nil), b...), append([]byte(nil), e...)})
+		c.mu.Unlock()
+	}
+}
+
+// groupWrites: the keys and ranges the accepted fns of a group wrote.
+type groupWrites struct {
+	keys     map[string]bool
+	sorted   []string // keys; sorted when a range read is checked
+	unsorted bool
+	ranges   [][2][]byte
+}
+
+func (w *groupWrites) addKey(k string) {
+	if w.keys[k] {
+		return
+	}
+	w.keys[k] = true
+	w.sorted = append(w.sorted, k)
+	w.unsorted = true
+}
+
+func (w *groupWrites) add(c *pgsTx, st []byte) {
+	if w.keys == nil {
+		w.keys = map[string]bool{}
+	}
+	for _, o := range c.ops {
+		switch o.kind {
+		case 'r':
+			w.ranges = append(w.ranges, [2][]byte{o.key, o.end})
+		case 'k':
+			k := append([]byte(nil), o.key...)
+			copy(k[o.off:o.off+stampLen], st)
+			w.addKey(string(k))
+		default: // s c a v
+			w.addKey(string(o.key))
+		}
+	}
+}
+
+// stale: c read something an accepted fn wrote (its answer may differ
+// from the one it would give after them).
+func (w *groupWrites) stale(c *pgsTx) bool {
+	if w.keys == nil {
+		return false
+	}
+	for _, k := range c.rk {
+		if w.keys[string(k)] || inRanges(k, w.ranges) {
+			return true
+		}
+	}
+	for _, r := range c.rr {
+		for _, x := range w.ranges {
+			if bytes.Compare(x[0], r[1]) < 0 && bytes.Compare(x[1], r[0]) > 0 {
+				return true
+			}
+		}
+		if w.unsorted {
+			sort.Strings(w.sorted)
+			w.unsorted = false
+		}
+		if i := sort.SearchStrings(w.sorted, string(r[0])); i < len(w.sorted) && w.sorted[i] < string(r[1]) {
+			return true
+		}
+	}
+	return false
 }
 
 func (c *pgsTx) guard(key []byte) {
@@ -430,8 +558,13 @@ func (c *pgsTx) get(key []byte) Future {
 		return doneFut{c.g.head(partOf(key), c.idx)}
 	}
 	c.mu.Lock()
+	own := c.w[string(key)]
+	ownDecides := own != nil && own.base != 0
 	o, cl := c.lookup(key)
 	c.mu.Unlock()
+	if !ownDecides {
+		c.read(key) // not decided by this fn's own write
+	}
 	if o != nil {
 		switch o.base {
 		case 1:
@@ -460,6 +593,7 @@ func (c *pgsTx) SnapGet(k []byte) Future { return c.get(k) }
 
 func (c *pgsTx) rangeRead(b, e []byte, limit int, rev bool) RangeFuture {
 	c.guard(b)
+	c.readRange(b, e)
 	r := &pgRead{kind: 'r', key: append([]byte(nil), b...), end: append([]byte(nil), e...), limit: limit, rev: rev}
 	m := map[string]ovl{}
 	c.mu.Lock()
@@ -499,9 +633,10 @@ func (c *pgsTx) GetRange(b, e []byte, l int) RangeFuture     { return c.rangeRea
 func (c *pgsTx) GetRangeRev(b, e []byte, l int) RangeFuture  { return c.rangeRead(b, e, l, true) }
 func (c *pgsTx) SnapGetRange(b, e []byte, l int) RangeFuture { return c.rangeRead(b, e, l, false) }
 
-// conflicts: none to declare; the volume lock serializes writers
-func (c *pgsTx) AddReadConflictKey(k []byte)      { c.guard(k) }
-func (c *pgsTx) AddReadConflictRange(b, e []byte) { c.guard(b) }
+// conflicts: the volume lock serializes groups; inside a group they are
+// checked like reads
+func (c *pgsTx) AddReadConflictKey(k []byte)      { c.guard(k); c.read(k) }
+func (c *pgsTx) AddReadConflictRange(b, e []byte) { c.guard(b); c.readRange(b, e) }
 
 func (c *pgsTx) Set(k, v []byte) {
 	c.guard(k)

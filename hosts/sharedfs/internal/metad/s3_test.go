@@ -23,7 +23,8 @@ type fakeS3 struct {
 	puts    atomic.Int32
 	p412    atomic.Int32
 	authBad atomic.Int32
-	reject  atomic.Bool // answer every PUT with a non-transient 400
+	reject  atomic.Bool  // answer every PUT with a non-transient 400
+	hang    atomic.Int32 // hold the next N requests without answering (the store's 30 s stalls)
 }
 
 func newFakeS3(t *testing.T) (*fakeS3, string) {
@@ -32,6 +33,14 @@ func newFakeS3(t *testing.T) (*fakeS3, string) {
 		if !strings.HasPrefix(r.Header.Get("Authorization"), "AWS4-HMAC-SHA256 Credential=AK/") || r.Header.Get("x-amz-content-sha256") == "" {
 			f.authBad.Add(1)
 			w.WriteHeader(403)
+			return
+		}
+		if strings.Count(r.URL.Path, "/") > 1 && r.Method != http.MethodHead && f.hang.Add(-1) >= 0 {
+			select { // longer than any attempt the tests allow
+			case <-r.Context().Done():
+			case <-time.After(3 * time.Second):
+			}
+			w.WriteHeader(503)
 			return
 		}
 		if f.down.Load() || f.fail.Add(-1) >= 0 {
@@ -312,5 +321,33 @@ func TestS3RefusedChunkStaysQueued(t *testing.T) {
 		if fi, _ := os.Stat(cs.path(sh)); fi.Mode().Perm()&0o200 != 0 {
 			t.Fatal("stored chunk not confirmed")
 		}
+	}
+}
+
+// TestS3StalledPutIsRetried: a chunk request the store holds without
+// answering gets a hedge after s3Hedge; the first answer wins, so the
+// durable ack does not wait out the stall.
+func TestS3StalledPutIsRetried(t *testing.T) {
+	f, url := newFakeS3(t)
+	cs, quit := s3Store(t, t.TempDir(), url, "s3", 0)
+	defer close(quit)
+	saved, savedR := s3Hedge.Load(), s3HedgeRead.Load()
+	s3Hedge.Store(int64(300 * time.Millisecond))
+	s3HedgeRead.Store(int64(300 * time.Millisecond))
+	defer func() { s3Hedge.Store(saved); s3HedgeRead.Store(savedR) }()
+	b := randChunk(1000)
+	f.hang.Store(1)
+	t0 := time.Now()
+	if err := cs.putReplicated(shaHex(b), b); err != nil {
+		t.Fatal(err)
+	}
+	if d := time.Since(t0); d > 2*time.Second || f.count() != 1 {
+		t.Fatalf("put took %v, %d objects", d, f.count())
+	}
+	f.hang.Store(1)
+	t0 = time.Now()
+	got, err := cs.s3.GetChunk(shaHex(b))
+	if err != nil || !bytes.Equal(got, b) || time.Since(t0) > 2*time.Second {
+		t.Fatalf("GET past a held request: %v in %v", err, time.Since(t0))
 	}
 }

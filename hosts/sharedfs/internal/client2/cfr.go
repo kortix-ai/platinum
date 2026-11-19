@@ -4,8 +4,7 @@ package client2
 // ENOTSUP and the kernel falls back to a splice copy: every copied file is a
 // READ of the source and a WRITE of the destination through /dev/fuse (plus
 // the killpriv getxattr of the write). Here the bytes move inside the
-// daemon: one request per copy, whatever the classes of the two files
-// (shared fileData or local-class backing file).
+// daemon: one request per copy.
 
 import (
 	"context"
@@ -27,8 +26,7 @@ const (
 	cfrSmallFile = 1 << 20
 )
 
-// srcSize: the source's size if cheap to know (shared handle or a local
-// backing fd), else -1.
+// srcSize: the source's size if cheap to know, else -1.
 func srcSize(fh fs.FileHandle) int64 {
 	switch h := fh.(type) {
 	case *handle:
@@ -46,10 +44,7 @@ func srcSize(fh fs.FileHandle) int64 {
 
 var cfrBufs = sync.Pool{New: func() any { b := make([]byte, cs); return &b }}
 
-var (
-	_ fs.NodeCopyFileRanger = (*node)(nil)
-	_ fs.NodeCopyFileRanger = (*localNode)(nil)
-)
+var _ fs.NodeCopyFileRanger = (*node)(nil)
 
 // cfrCopy moves up to n bytes from rd at offIn to wr at offOut in 1 MiB
 // steps; it stops at the source's EOF.
@@ -119,13 +114,6 @@ func (n *node) CopyFileRange(ctx context.Context, fhIn fs.FileHandle, offIn uint
 			}
 		}
 	}
-	if hi, ok := fhIn.(*handle); ok && offIn == 0 && offOut == 0 && n.c.exp("dflink") {
-		if dn, ok := out.Operations().(*localNode); ok {
-			if done, ok := n.c.cfrLink(hi, fhOut, dn.backingPath(), ln); ok {
-				return done, 0
-			}
-		}
-	}
 	rd, wr, ok := cfrHandles(fhIn, fhOut)
 	if sz := srcSize(fhIn); !ok || sz < 0 || sz > cfrSmallFile {
 		return 0, syscall.EOPNOTSUPP
@@ -183,18 +171,4 @@ func cfrClone(src, dst *handle, offIn, offOut, ln uint64) (uint32, bool) {
 	d.lastEnd = -1
 	c.stats.cfrClones.Add(1)
 	return uint32(size), true
-}
-
-func (n *localNode) CopyFileRange(ctx context.Context, fhIn fs.FileHandle, offIn uint64, out *fs.Inode, fhOut fs.FileHandle, offOut uint64, ln uint64, flags uint64) (uint32, syscall.Errno) {
-	if _, local := out.Operations().(*localNode); local || !n.c.exp("cfr") || flags != 0 {
-		return n.LoopbackNode.CopyFileRange(ctx, fhIn, offIn, out, fhOut, offOut, ln, flags)
-	}
-	if h, ok := fhOut.(*handle); ok && !h.write {
-		return 0, syscall.EBADF
-	}
-	rd, wr, ok := cfrHandles(fhIn, fhOut)
-	if sz := srcSize(fhIn); !ok || sz < 0 || sz > cfrSmallFile {
-		return 0, syscall.EOPNOTSUPP
-	}
-	return cfrCopy(ctx, rd, offIn, wr, offOut, ln)
 }

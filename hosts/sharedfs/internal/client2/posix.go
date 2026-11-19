@@ -211,14 +211,13 @@ type dirHandle struct {
 // listCache: a dir's sorted listing as last built (listing()). It is keyed
 // by what the build read: the dir's cached dirc and its ver (moved by every
 // change to that dir's entries, from events, own ops or lease ops), the
-// parent served as "..", and this mount's local entries (localGen). A change
+// parent served as "..". A change
 // in one dir never invalidates another dir's listing; a resync or a reload
 // replaces the dirc, so a listing never outlives the dirc it came from.
 type listCache struct {
 	d      *dirc
 	ver    uint64
 	parent uint64
-	lgen   uint64
 	ents   []fuse.DirEntry
 }
 
@@ -253,11 +252,10 @@ func (c *Client) dirSnap(dir uint64) (*dirc, uint64) {
 
 func (n *node) listing() ([]fuse.DirEntry, syscall.Errno) {
 	c := n.c
-	lgen := c.localGen.Load()
 	parent := c.parentOf(n.ino)
 	ok := c.listServable(n.ino)
 	d, ver := c.dirSnap(n.ino)
-	if lc := n.lc.Load(); ok && d != nil && lc != nil && lc.d == d && lc.ver == ver && lc.parent == parent && lc.lgen == lgen {
+	if lc := n.lc.Load(); ok && d != nil && lc != nil && lc.d == d && lc.ver == ver && lc.parent == parent {
 		c.stats.listCacheHits.Add(1)
 		c.lcTouch(n)
 		return lc.ents, 0
@@ -267,9 +265,9 @@ func (n *node) listing() ([]fuse.DirEntry, syscall.Errno) {
 	// cache it if it is exactly the content of a dirc still installed and
 	// unchanged (cached, or installed by this very fetch); a hit is served
 	// only while readdir would answer from that dirc (listServable)
-	if errno == 0 && src != nil && c.localGen.Load() == lgen && c.parentOf(n.ino) == parent {
+	if errno == 0 && src != nil && c.parentOf(n.ino) == parent {
 		if d2, ver2 := c.dirSnap(n.ino); d2 == src && ver2 == sver {
-			n.lc.Store(&listCache{d: src, ver: sver, parent: parent, lgen: lgen, ents: out})
+			n.lc.Store(&listCache{d: src, ver: sver, parent: parent, ents: out})
 			c.lcAdd(n, len(out))
 		}
 	}
@@ -292,12 +290,11 @@ func (n *node) buildListing() (_ []fuse.DirEntry, src *dirc, ver uint64, _ sysca
 		fuse.DirEntry{Name: "..", Ino: parent, Mode: syscall.S_IFDIR, Off: 2})
 	var rest []fuse.DirEntry
 	for _, e := range ents {
-		if c.localClass(n.ino, e.Name) && c.hasLocalEntry(n.ino, e.Name) || isTrashName(e.Name) {
-			continue // shadowed by this mount's local entry (if any); trash is hidden
+		if isTrashName(e.Name) {
+			continue // trash is hidden
 		}
 		rest = append(rest, fuse.DirEntry{Name: e.Name, Ino: e.Ino, Mode: typeMode(e.Type)})
 	}
-	rest = append(rest, c.localEntries(n.ino)...)
 	for i := range rest {
 		rest[i].Off = nameCookie(rest[i].Name)
 	}
@@ -332,13 +329,6 @@ func (d *dirHandle) Lookup(ctx context.Context, name string, out *fuse.EntryOut)
 		probe.SetEntryTimeout(time.Hour)
 		n.traversal(&probe)
 		d.lkHide = probe.EntryValid == 0 && probe.EntryValidNsec == 1
-	}
-	if c.isLocalIn(n.ino, name) {
-		ch, errno := n.localLookup(ctx, name, out)
-		if d.lkHide {
-			out.SetEntryTimeout(time.Nanosecond)
-		}
-		return ch, errno
 	}
 	in, errno := c.lookup(n.ino, name)
 	if errno != 0 {

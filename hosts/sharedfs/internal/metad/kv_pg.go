@@ -120,7 +120,7 @@ var pgPoll = func() time.Duration {
 }()
 
 var pgReadIso = func() string {
-	if os.Getenv("SFS_PG_READ") == "rr" || os.Getenv("SFS_PG_STAMP") == "group" {
+	if os.Getenv("SFS_PG_READ") == "rr" || pgGroup {
 		return "BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY"
 	}
 	return "BEGIN ISOLATION LEVEL SERIALIZABLE READ ONLY"
@@ -217,6 +217,9 @@ func openPgKV(dsn string) (KV, error) {
 	} else {
 		err = pgCheckSchema(ctx, pool)
 	}
+	if err == nil {
+		err = pgCheckMode(ctx, pool)
+	}
 	if err != nil {
 		pool.Close()
 		hi.Close()
@@ -245,6 +248,66 @@ func pgCheckSchema(ctx context.Context, pool *pgxpool.Pool) error {
 		return fmt.Errorf("pg: %v missing from the search path: apply the control plane migrations (bun run db:migrate)", missing)
 	}
 	return nil
+}
+
+// pgModeKey: the stamp mode the store is written in. Outside the tuple key
+// space (tuples start 0x02), so no volume or partition owns it.
+var pgModeKey = []byte("\x01sfs-stamp-mode")
+
+// pgCheckMode refuses to serve a store written in another stamp mode. The
+// modes take stamps from different counters (xid8 vs sfs_stamp_g) and
+// isolate differently (SERIALIZABLE vs the partition lock), so a switch
+// would order new log entries below old ones and let a group-mode and an
+// xid-mode metad commit conflicting writes side by side. A store with data
+// but no record predates the record; its mode is read from what each mode
+// leaves behind: group commits write sfs_heads, group and commit take
+// stamps from sfs_stamp_g, xid touches neither.
+func pgCheckMode(ctx context.Context, pool *pgxpool.Pool) error {
+	mode := pgStampMode
+	switch mode {
+	case "":
+		mode = "group"
+	case "group", "commit", "xid":
+	default:
+		return fmt.Errorf("pg: SFS_PG_STAMP=%q: want group, commit or xid", mode)
+	}
+	for {
+		var have []byte
+		err := pool.QueryRow(ctx, `SELECT v FROM kv WHERE k = $1`, pgModeKey).Scan(&have)
+		if err == nil {
+			if string(have) != mode {
+				return fmt.Errorf("pg: this store is written in stamp mode %q; start metad with SFS_PG_STAMP=%s (this process: %q)", have, have, mode)
+			}
+			return nil
+		}
+		if !errors.Is(err, pgx.ErrNoRows) {
+			return err
+		}
+		var used bool
+		if err := pool.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM kv WHERE k <> $1)`, pgModeKey).Scan(&used); err != nil {
+			return err
+		}
+		rec := mode
+		if used {
+			var heads, seq bool
+			err := pool.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM sfs_heads WHERE s <> 0),
+				(SELECT CASE WHEN is_called THEN last_value ELSE last_value - 1 END > 1000000000 FROM sfs_stamp_g)`).Scan(&heads, &seq)
+			if err != nil {
+				return err
+			}
+			switch {
+			case heads:
+				rec = "group"
+			case seq:
+				rec = "commit"
+			default:
+				rec = "xid"
+			}
+		}
+		if _, err := pool.Exec(ctx, `INSERT INTO kv(k, v) VALUES ($1, $2) ON CONFLICT (k) DO NOTHING`, pgModeKey, []byte(rec)); err != nil {
+			return err
+		}
+	}
 }
 
 // PgCreateSchema creates what the control plane's migration creates, in
@@ -982,7 +1045,7 @@ var pgLockHold, pgLockWait, pgSnapWait tring
 
 // pgTrips: round trips to Postgres (reads inside transactions, commit
 // batches, group starts) and functions run (pgs), for per-op counts
-var pgTrips struct{ read, commit, start, fns atomic.Int64 }
+var pgTrips struct{ read, commit, start, fns, reruns atomic.Int64 }
 
 func pgStatsLogger() {
 	var lastU, lastR, lastS int64
@@ -991,9 +1054,9 @@ func pgStatsLogger() {
 		h, w, sw := pgLockHold.pcts(), pgLockWait.pcts(), pgSnapWait.pcts()
 		c := txStats.commit.pcts()
 		log.Printf("pgstat updates=%d retries=%d ser_fail=%d d_updates=%d d_retries=%d d_serfail=%d deadlock=%d unknown=%d multipart=%d "+
-			"commit_us=%d/%d lockhold_us=%d/%d lockwait_us=%d/%d snapwait_us=%d/%d",
+			"commit_us=%d/%d lockhold_us=%d/%d lockwait_us=%d/%d snapwait_us=%d/%d group_fns=%d group_reruns=%d",
 			u, r, sf, u-lastU, r-lastR, sf-lastS, pgStats.deadlock.Load(), pgStats.unknown.Load(), pgStats.multiPart.Load(),
-			c["p50_us"], c["p99_us"], h["p50_us"], h["p99_us"], w["p50_us"], w["p99_us"], sw["p50_us"], sw["p99_us"])
+			c["p50_us"], c["p99_us"], h["p50_us"], h["p99_us"], w["p50_us"], w["p99_us"], sw["p50_us"], sw["p99_us"], pgTrips.fns.Load(), pgTrips.reruns.Load())
 		lastU, lastR, lastS = u, r, sf
 	}
 }
@@ -1019,12 +1082,27 @@ func lastWins(ops []vsOp) []vsOp {
 
 const sqlStamp = `(SELECT int8send(pg_current_xact_id()::text::bigint) || '\x0000'::bytea AS s)`
 
-// SFS_PG_STAMP=commit: stamps from a sequence taken in commit order (see
-// flushLocked / commit); default xid.
-var pgCommitOrder = os.Getenv("SFS_PG_STAMP") == "commit" || pgGroup
+// SFS_PG_STAMP picks how mutations are ordered and stamped:
+//   - group (the default): per-volume group commit under the volume lock
+//     (kv_pgs.go). No serialization failures: concurrent creates of one
+//     volume do not abort each other.
+//   - commit: SERIALIZABLE transactions, stamps from a sequence taken in
+//     commit order (see flushLocked / commit).
+//   - xid: SERIALIZABLE transactions, the transaction id is the stamp.
+//
+// Under SERIALIZABLE, Postgres tracks reads with page-granular predicate
+// locks on the kv primary key. A create reads its dentry, its new inode and
+// its idempotency record as absent and then inserts them; concurrent
+// creates do the same on neighbouring keys (one dir's dentries, consecutive
+// inode numbers, one client's op records) on the same index pages, so each
+// read is invalidated by another's insert and SSI aborts one of every pair.
+//
+// The modes stamp differently: a store is run in one mode for its life.
+var pgStampMode = os.Getenv("SFS_PG_STAMP")
 
-// SFS_PG_STAMP=group: per-volume group commit under the volume lock (kv_pgs.go)
-var pgGroup = os.Getenv("SFS_PG_STAMP") == "group"
+var pgCommitOrder = pgStampMode == "commit" || pgGroup
+
+var pgGroup = pgStampMode == "" || pgStampMode == "group"
 
 // encHead: a head value; pgs heads cover a whole group (batch order 0xffff)
 func encHead(x uint64) []byte {
@@ -1469,6 +1547,9 @@ func (k *pgKV) ReadAt(notBefore int64, fn func(Tx) (any, error)) (any, int64, er
 }
 
 // ReadVersion: xmin of a current snapshot (NOT a clock: xids, not ≈1e6/s).
+// StampAtAge treats versions as ≈1e6/s, so on Postgres an age-based GC
+// cutoff comes out 0 for any age past a few minutes: age GC keeps
+// everything (safe, not working).
 func (k *pgKV) ReadVersion() (int64, error) {
 	var x int64
 	q := sqlXmin

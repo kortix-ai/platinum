@@ -70,8 +70,6 @@ type Config struct {
 	// change (conditional publish of the whole file, rebase on ESTALE,
 	// one publish per close under the file lock). A/B only.
 	AppendPublish bool
-	LocalGlobs    string // node/box class: "" = DefaultLocalGlobs, "none" = off
-	Stores        string // extra package store roots, always shared (stores.go); "none" = no defaults either
 
 	// Exp: kernel-interface experiments (fastfuse branch only), a comma list
 	// of names (see exps.go). MaxWrite/MaxBackground: FUSE init knobs.
@@ -196,10 +194,6 @@ type Client struct {
 	lostMu    sync.Mutex
 	lostNames map[nameKey]uint64
 
-	localGlobs      []string
-	localMatch      globSet
-	localGen        atomic.Uint64 // bumped on every change to this mount's local entries (local.go, dflink.go)
-	localDir        string
 	dl              *deleg
 	testNoRenew     bool // tests: simulate a holder that stops renewing
 	testNoFence     bool
@@ -228,10 +222,6 @@ type Client struct {
 	lockTTL atomic.Int64 // metad's lock lease (ns), from lock replies
 	locks   lockTable    // advisory locks held through metad (locks.go)
 	exps    expSet       // fastfuse experiments (exps.go)
-
-	stores    *storeSet // package stores: always shared (stores.go)
-	localDirs sync.Map  // shared dir ino -> its local backing dir exists (local.go)
-	cow       cowLinks  // local files that share their inode with a cache file (dflink.go)
 
 	reclaimOnce sync.Once
 	reclaimQ    chan deadFile // dead cache files deleted off the op path (memfile.go)
@@ -298,10 +288,6 @@ type stats struct {
 	listCacheHits  atomic.Int64
 	listCacheMiss  atomic.Int64
 	cfrClones      atomic.Int64
-	dflinks        atomic.Int64 // dflink.go: local names made as a link of a cache file
-	dflinkWrites   atomic.Int64 // ... made by writing the cached bytes once
-	dflinkBreaks   atomic.Int64 // local changes that moved the shared side away first
-	dflinkCopies   atomic.Int64 // cache files copied before a change (either side)
 	cacheDirOpens  atomic.Int64
 	coalesced      atomic.Int64
 	salvaged       atomic.Int64 // ops before a rejected one in a batch, committed again as their own batch
@@ -394,24 +380,12 @@ func New(cfg Config) (*Client, error) {
 	}
 	c.dl = newDeleg()
 	c.initBudgets()
-	c.localDir = filepath.Join(cfg.Cache, "local") // persists: this mount's node_modules etc.
-	c.scanLocalDirs()
-	switch cfg.Stores {
-	case "none":
-		c.stores = newStoreSet("")
-	case "":
-		c.stores = newStoreSet(DefaultStores)
-	default:
-		c.stores = newStoreSet(DefaultStores + "," + cfg.Stores)
+	// <cache>/local held this mount's private node_modules & co before
+	// every name became shared: tool caches, rebuilt on the volume
+	if old := filepath.Join(cfg.Cache, "local"); dirExists(old) {
+		c.logf("removing %s: names kept local to this mount are shared now (rebuild them on the volume)", old)
+		go os.RemoveAll(old)
 	}
-	switch cfg.LocalGlobs {
-	case "":
-		c.localGlobs = parseGlobs(DefaultLocalGlobs)
-	case "none":
-	default:
-		c.localGlobs = parseGlobs(cfg.LocalGlobs)
-	}
-	c.localMatch = newGlobSet(c.localGlobs)
 	c.k = newConn(c)
 	c.notif = newNotifier(c)
 	return c, nil
@@ -470,6 +444,36 @@ func (c *Client) deadline() time.Time { return time.Now().Add(c.cfg.ReqTimeout) 
 func (c *Client) reqCtx() (context.Context, context.CancelFunc) {
 	return context.WithTimeout(context.Background(), c.cfg.ReqTimeout)
 }
+
+// progressCtx: the context of a transfer made of many chunk PUTs (a
+// file's upload). It ends when no chunk PUT of this client has succeeded
+// for ReqTimeout, not after a fixed time. The client's PUTs share one
+// connection pool, so a large upload behind the write-behind's queue (or a
+// busy store) takes as long as its bytes take while chunks keep landing;
+// a stalled store still fails it.
+func (c *Client) progressCtx() (ctx context.Context, stop func()) {
+	ctx, cancel := context.WithCancelCause(context.Background())
+	start := time.Now().UnixNano()
+	done := make(chan struct{})
+	go func() {
+		t := time.NewTicker(c.cfg.ReqTimeout / 8)
+		defer t.Stop()
+		for {
+			select {
+			case <-done:
+				return
+			case now := <-t.C:
+				last := max(start, c.st.lastPut.Load())
+				if now.UnixNano()-last > int64(c.cfg.ReqTimeout) {
+					cancel(fmt.Errorf("no chunk stored for %v: %w", c.cfg.ReqTimeout, context.DeadlineExceeded))
+					return
+				}
+			}
+		}
+	}()
+	return ctx, func() { close(done); cancel(nil) }
+}
+
 func (c *Client) vlogf(f string, a ...any) {
 	if c.cfg.Verbose {
 		c.log.Printf(f, a...)
@@ -1027,4 +1031,9 @@ func (c *Client) takeLostName(parent uint64, name string) uint64 {
 	ino := c.lostNames[k]
 	delete(c.lostNames, k)
 	return ino
+}
+
+func dirExists(p string) bool {
+	st, err := os.Stat(p)
+	return err == nil && st.IsDir()
 }

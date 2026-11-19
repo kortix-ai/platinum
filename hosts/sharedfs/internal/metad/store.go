@@ -40,6 +40,7 @@ import (
 //     chunks are ever evicted.
 type ChunkStore struct {
 	dir    string
+	disk   diskState
 	fsync  bool
 	peer   string
 	client *http.Client
@@ -94,6 +95,20 @@ var ErrNotFound = errors.New("not found")
 func NewChunkStore(dir string, fsync bool, peer string) (*ChunkStore, error) {
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return nil, err
+	}
+	// the real path: the startup scan walks it, and a walk does not
+	// descend into a symlinked root (its chunks would be neither counted
+	// nor re-queued for upload)
+	real, err := filepath.EvalSymlinks(dir)
+	if err != nil {
+		return nil, err
+	}
+	if real != dir {
+		log.Printf("metad chunks: %s is %s", dir, real)
+	}
+	dir = real
+	if free, total, err := statfsDir(dir); err == nil {
+		log.Printf("metad chunks: dir %s, %s free of %s (new chunks refused below %s)", dir, gib(free), gib(total), gib(diskReserve(total)))
 	}
 	d := "node"
 	if peer != "" {
@@ -342,6 +357,7 @@ func (s *ChunkStore) housekeeper(quit <-chan struct{}) {
 		if s.cacheMax > 0 {
 			s.evict(s.cacheMax * 9 / 10)
 		}
+		s.relieveDisk()
 		if n%60 == 59 {
 			var redo []string
 			s.mu.Lock()
@@ -426,9 +442,10 @@ func (s *ChunkStore) GetRaw(sha string) ([]byte, error) {
 	return dedupe.Verify(sha, b)
 }
 
-// putRaw stores raw bytes (encoded) with full durability.
+// putRaw stores raw bytes (encoded) with full durability: metad's own
+// chunks (truncate tails, inline-to-chunk), allowed into the reserve.
 func (s *ChunkStore) putRaw(sha string, raw []byte) error {
-	return s.putReplicated(sha, dedupe.Encode(raw))
+	return s.putReplicatedR(sha, dedupe.Encode(raw), true)
 }
 
 func shaHex(b []byte) string {
@@ -483,6 +500,13 @@ func (s *ChunkStore) failedDir(dir string) error {
 func (s *ChunkStore) putLocal(sha string, data []byte) error { return s.putLocalC(sha, data, false) }
 
 func (s *ChunkStore) putLocalC(sha string, data []byte, confirmed bool) error {
+	return s.putLocalR(sha, data, confirmed, false)
+}
+
+// putLocalR: inReserve lets the write use the free-space reserve (metad's
+// own small chunks, e.g. the tail of a truncate: refusing those fails the
+// very ops that free space).
+func (s *ChunkStore) putLocalR(sha string, data []byte, confirmed, inReserve bool) error {
 	if !validSha(sha) {
 		return fmt.Errorf("bad sha %q", sha)
 	}
@@ -493,6 +517,9 @@ func (s *ChunkStore) putLocalC(sha string, data []byte, confirmed bool) error {
 	}
 	if _, err := os.Stat(p); err == nil {
 		return nil
+	}
+	if !inReserve && s.diskLow() {
+		return ErrDiskLow
 	}
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return err
@@ -558,7 +585,11 @@ func (s *ChunkStore) putLocalC(sha string, data []byte, confirmed bool) error {
 // putReplicated stores locally, on the peer, and (durability s3) in S3,
 // before returning.
 func (s *ChunkStore) putReplicated(sha string, data []byte) error {
-	if err := s.putLocal(sha, data); err != nil {
+	return s.putReplicatedR(sha, data, false)
+}
+
+func (s *ChunkStore) putReplicatedR(sha string, data []byte, inReserve bool) error {
+	if err := s.putLocalR(sha, data, false, inReserve); err != nil {
 		return err
 	}
 	if s.peer != "" {
@@ -571,6 +602,10 @@ func (s *ChunkStore) putReplicated(sha string, data []byte) error {
 		}
 		io.Copy(io.Discard, resp.Body)
 		resp.Body.Close()
+		if resp.StatusCode == http.StatusInsufficientStorage {
+			s.peerFails.Add(1)
+			return fmt.Errorf("peer put: %w", ErrDiskLow)
+		}
 		if resp.StatusCode/100 != 2 {
 			s.peerFails.Add(1)
 			return fmt.Errorf("peer put: %s", resp.Status)
@@ -652,6 +687,6 @@ func (s *ChunkStore) Stats() map[string]int64 {
 	return map[string]int64{"puts": s.puts.Load(), "peer_puts": s.peerPuts.Load(), "peer_fails": s.peerFails.Load(),
 		"peer_gets": s.peerGets.Load(), "local_gets": s.gets.Load(), "local_bytes": used, "local_chunks": n,
 		"cache_max": s.cacheMax, "s3_pending": s.pending.Load(), "s3_stuck": s.stuck.Load(), "s3_puts": s.s3Puts.Load(), "s3_put_bytes": s.s3PutBytes.Load(),
-		"s3_retries": s.s3Retries.Load(), "s3_errors": s.s3Errs.Load(), "s3_gets": s.s3Gets.Load(),
+		"s3_retries": s.s3Retries.Load(), "s3_hedges": s3Hedges.Load(), "s3_errors": s.s3Errs.Load(), "s3_gets": s.s3Gets.Load(),
 		"s3_get_bytes": s.s3GetBytes.Load(), "evictions": s.evicts.Load()}
 }
