@@ -4,6 +4,8 @@
 
 import { Hono } from 'hono';
 import { z } from 'zod';
+import { browserProfilesRoute } from './browserProfiles';
+import { profileLoader } from '../browsers/profiles';
 import { audit } from '../audit';
 import { browsersEnabled } from '../config';
 import type { AuthCtx } from '../auth';
@@ -19,6 +21,7 @@ const CreateBody = z.object({
   name: z.string().min(1).max(64).optional(),
   idle_timeout_minutes: z.number().int().min(0).max(43200).optional(),
   region: z.string().min(1).max(64).optional(),
+  profile_id: z.string().min(1).max(64).optional(),
 }).strict();
 
 const CdpBody = z.object({
@@ -60,6 +63,9 @@ export const browsersGate = (c: any, next: () => Promise<void>) => {
 };
 
 export const browsersRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
+  // First, so /profiles is never read as a browser id.
+  .route('/', browserProfilesRoute)
+
   .post('/', async (c) => {
     const auth = c.get('auth');
     const idemKey = c.req.header('idempotency-key')?.trim() || null;
@@ -69,7 +75,10 @@ export const browsersRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const parsed = CreateBody.safeParse(await c.req.json().catch(() => ({})));
     if (!parsed.success) return bad(c, parsed.error);
     try {
-      const out = await held(c, () => createBrowser(auth, parsed.data, idemKey));
+      // A profile is checked before any sandbox exists; its state loads once Chromium answers.
+      const { profile_id, ...input } = parsed.data;
+      const prepare = profile_id ? await profileLoader(auth, profile_id) : undefined;
+      const out = await held(c, () => createBrowser(auth, { ...input, prepare }, idemKey));
       await audit(c, 'browser.create', on(out.body.id, true));
       return c.json(out.body, out.status);
     } catch (e) {

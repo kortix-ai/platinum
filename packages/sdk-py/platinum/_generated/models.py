@@ -45,6 +45,55 @@ class BrowserWithCdpUrl(Browser):
     cdp_url_expires_at: str
 
 
+class BrowserProfile(BaseModel):
+    """
+    A saved profile: a browser's cookies and localStorage under a name. Reads show counts and origins, never values.
+    """
+    id: str = Field(..., description='bpf_<ulid>')
+    name: str
+    cookie_count: int
+    origins: list[str] = Field(..., description='Origins whose localStorage the profile holds.')
+    state_bytes: int = Field(..., description='Size of the stored state JSON.')
+    saved_at: str | None = Field(..., description='Last save or upload; null until the first.')
+    created_at: str
+    updated_at: str
+
+
+class SameSite(Enum):
+    Strict = 'Strict'
+    Lax = 'Lax'
+    None_ = 'None'
+
+
+class Cookie(BaseModel):
+    name: str
+    value: str
+    domain: str
+    path: str | None = None
+    expires: float | None = Field(None, description='Unix seconds; -1 = a session cookie.')
+    httpOnly: bool | None = None
+    secure: bool | None = None
+    sameSite: SameSite | None = None
+
+
+class LocalStorageItem(BaseModel):
+    name: str
+    value: str
+
+
+class Origin(BaseModel):
+    origin: str = Field(..., description='e.g. https://example.com')
+    localStorage: list[LocalStorageItem]
+
+
+class BrowserStorageState(BaseModel):
+    """
+    Playwright's storageState JSON: what `context.storageState()` writes and `newContext({ storageState })` reads. Cookies and localStorage only.
+    """
+    cookies: list[Cookie] | None = None
+    origins: list[Origin] | None = None
+
+
 class Object(Enum):
     model = 'model'
 

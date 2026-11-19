@@ -262,11 +262,14 @@ pw = p.chromium.connect_over_cdp(browser["cdp_url"])
 
 | `client.browsers` | |
 |---|---|
-| `create(name=, idle_timeout_minutes=, region=, idempotency_key=)` | Create a browser; returns it with `cdp_url` and `cdp_url_expires_at` |
+| `create(name=, idle_timeout_minutes=, region=, idempotency_key=, profile_id=)` | Create a browser, signed in from a saved profile when `profile_id` is given; returns it with `cdp_url` and `cdp_url_expires_at` |
 | `list(limit=, offset=)` / `get(browser_id)` | One page `{rows, total, has_more}` / one browser; neither returns a CDP URL |
 | `pause(browser_id)` / `resume(browser_id)` | Pause (closes every CDP connection) / resume with a fresh `cdp_url` |
 | `cdp_url(browser_id, ttl_seconds=, rotate=)` | Mint `{cdp_url, expires_at}`; `rotate` invalidates every earlier URL |
 | `delete(browser_id)` | Delete the browser and its profile permanently |
+| `save_profile(browser_id, profile_id)` | Overwrite a saved profile with this running browser's cookies and localStorage |
+| `profiles.create(name)` / `profiles.list(limit=, offset=)` / `profiles.get(profile_id)` / `profiles.delete(profile_id)` | Manage [saved profiles](../browsers.md#saved-profiles); reads carry counts and origins, never values |
+| `profiles.upload(profile_id, state)` / `profiles.download(profile_id)` | Replace or read the state as Playwright `storageState` JSON |
 
 ## Templates
 

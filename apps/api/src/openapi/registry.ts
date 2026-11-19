@@ -73,6 +73,54 @@ export const COMPONENTS: Record<string, JSON> = {
       required: ['cdp_url', 'cdp_url_expires_at'],
     }],
   },
+  BrowserProfile: {
+    type: 'object',
+    description: 'A saved profile: a browser\'s cookies and localStorage under a name. Reads show counts and origins, never values.',
+    properties: {
+      id: { type: 'string', description: 'bpf_<ulid>' },
+      name: { type: 'string' },
+      cookie_count: { type: 'integer' },
+      origins: { type: 'array', items: { type: 'string' }, description: 'Origins whose localStorage the profile holds.' },
+      state_bytes: { type: 'integer', description: 'Size of the stored state JSON.' },
+      saved_at: { type: ['string', 'null'], description: 'Last save or upload; null until the first.' },
+      created_at: { type: 'string' },
+      updated_at: { type: 'string' },
+    },
+    required: ['id', 'name', 'cookie_count', 'origins', 'state_bytes', 'saved_at', 'created_at', 'updated_at'],
+  },
+  BrowserStorageState: {
+    type: 'object',
+    description: 'Playwright\'s storageState JSON: what `context.storageState()` writes and `newContext({ storageState })` reads. Cookies and localStorage only.',
+    properties: {
+      cookies: {
+        type: 'array',
+        items: {
+          type: 'object',
+          properties: {
+            name: { type: 'string' }, value: { type: 'string' }, domain: { type: 'string' }, path: { type: 'string' },
+            expires: { type: 'number', description: 'Unix seconds; -1 = a session cookie.' },
+            httpOnly: { type: 'boolean' }, secure: { type: 'boolean' },
+            sameSite: { type: 'string', enum: ['Strict', 'Lax', 'None'] },
+          },
+          required: ['name', 'value', 'domain'],
+        },
+      },
+      origins: {
+        type: 'array',
+        items: {
+          type: 'object',
+          properties: {
+            origin: { type: 'string', description: 'e.g. https://example.com' },
+            localStorage: {
+              type: 'array',
+              items: { type: 'object', properties: { name: { type: 'string' }, value: { type: 'string' } }, required: ['name', 'value'] },
+            },
+          },
+          required: ['origin', 'localStorage'],
+        },
+      },
+    },
+  },
   // ── Inference (OpenAI-compatible, /v1/inference) ──
   InferenceModel: {
     type: 'object',
@@ -1144,7 +1192,19 @@ export const REQUEST_BODIES: Record<string, JSON> = {
       name: { type: 'string', minLength: 1, maxLength: 64 },
       idle_timeout_minutes: { type: 'integer', minimum: 0, maximum: 43200, default: 0, description: 'Pause after this many idle minutes; 0 = never. Open CDP traffic is not counted as activity.' },
       region: { type: 'string', description: 'Public region, as GET /v1/regions lists them.' },
+      profile_id: { type: 'string', description: 'A saved profile (bpf_…) to start from: its cookies and localStorage are loaded before the browser is returned.' },
     },
+  },
+  'POST /v1/browsers/profiles': {
+    type: 'object',
+    properties: { name: { type: 'string', minLength: 1, maxLength: 64, description: 'Unique in the org.' } },
+    required: ['name'],
+  },
+  'PUT /v1/browsers/profiles/{id}/state': ref('BrowserStorageState'),
+  'POST /v1/browsers/{id}/save-profile': {
+    type: 'object',
+    properties: { profile_id: { type: 'string', description: 'The profile to overwrite with this running browser\'s cookies and localStorage.' } },
+    required: ['profile_id'],
   },
   'POST /v1/browsers/{id}/cdp-url': {
     type: 'object',
@@ -1468,6 +1528,25 @@ export const RESPONSES: Record<string, Record<string, JSON>> = {
   'POST /v1/browsers/{id}/pause': { '200': ref('Browser') },
   'POST /v1/browsers/{id}/resume': { '200': ref('BrowserWithCdpUrl') },
   'POST /v1/browsers/{id}/cdp-url': { '200': ref('BrowserCdpUrl') },
+  'POST /v1/browsers/{id}/save-profile': { '200': ref('BrowserProfile') },
+  'POST /v1/browsers/profiles': { '201': ref('BrowserProfile') },
+  'GET /v1/browsers/profiles': {
+    '200': {
+      type: 'object',
+      properties: { rows: { type: 'array', items: ref('BrowserProfile') }, total: { type: 'integer' }, has_more: { type: 'boolean' } },
+      required: ['rows', 'total', 'has_more'],
+    },
+  },
+  'GET /v1/browsers/profiles/{id}': { '200': ref('BrowserProfile') },
+  'DELETE /v1/browsers/profiles/{id}': {
+    '200': {
+      type: 'object',
+      properties: { id: { type: 'string' }, deleted: { type: 'boolean', enum: [true] } },
+      required: ['id', 'deleted'],
+    },
+  },
+  'PUT /v1/browsers/profiles/{id}/state': { '200': ref('BrowserProfile') },
+  'GET /v1/browsers/profiles/{id}/state': { '200': ref('BrowserStorageState') },
   'DELETE /v1/browsers/{id}': {
     '200': {
       type: 'object',
@@ -1928,6 +2007,7 @@ const putFileMode = q('mode', 'string', false, {
 
 export const QUERY_PARAMS: Record<string, JSON[]> = {
   'GET /v1/browsers': [q('limit', 'integer', false, { minimum: 1, maximum: 200, description: 'Default 50.' }), q('offset', 'integer', false, { minimum: 0 })],
+  'GET /v1/browsers/profiles': [q('limit', 'integer', false, { minimum: 1, maximum: 200, description: 'Default 50.' }), q('offset', 'integer', false, { minimum: 0 })],
   'GET /v1/inference/usage': [q('hours', 'integer', false, { minimum: 1, maximum: 2160, description: 'Window in hours (default 720 = 30 days).' })],
   'GET /v1/billing/events': [
     q('cursor', 'string', false, { description: 'The `cursor` of the last event you processed.' }),

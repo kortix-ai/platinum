@@ -2445,3 +2445,64 @@ def test_browsers_namespace_routes_and_idempotency_header():
     assert seen[0][4] == "key-12345"
     assert seen[1][2] == "limit=2&offset=4"
     assert json.loads(seen[5][3]) == {"ttl_seconds": 120, "rotate": True}
+
+
+def test_browser_profiles_routes_and_bodies():
+    seen = []
+
+    def handler(req):
+        seen.append((req.method, req.url.path, req.url.query.decode(), req.content))
+        return httpx.Response(200, json={"id": "bpf_1"})
+
+    dn = make_client(handler)
+    state = {"cookies": [{"name": "a", "value": "b", "domain": "x.test"}], "origins": []}
+    dn.browsers.profiles.create("work")
+    dn.browsers.profiles.list(limit=3)
+    dn.browsers.profiles.get("bpf_1")
+    dn.browsers.profiles.upload("bpf_1", state)
+    dn.browsers.profiles.download("bpf_1")
+    dn.browsers.save_profile("brw_1", "bpf_1")
+    dn.browsers.create(profile_id="bpf_1")
+    dn.browsers.profiles.delete("bpf_1")
+    assert [(m, p) for m, p, *_ in seen] == [
+        ("POST", "/v1/browsers/profiles"), ("GET", "/v1/browsers/profiles"), ("GET", "/v1/browsers/profiles/bpf_1"),
+        ("PUT", "/v1/browsers/profiles/bpf_1/state"), ("GET", "/v1/browsers/profiles/bpf_1/state"),
+        ("POST", "/v1/browsers/brw_1/save-profile"), ("POST", "/v1/browsers"), ("DELETE", "/v1/browsers/profiles/bpf_1"),
+    ]
+    assert json.loads(seen[0][3]) == {"name": "work"}
+    assert seen[1][2] == "limit=3"
+    assert json.loads(seen[3][3]) == state
+    assert json.loads(seen[5][3]) == {"profile_id": "bpf_1"}
+    assert json.loads(seen[6][3]) == {"profile_id": "bpf_1"}
+    with pytest.raises(ValidationError) as error:
+        dn.browsers.profiles.get("../x")
+    assert error.value.code == "invalid_resource_id"
+    assert len(seen) == 8
+
+
+def test_async_browser_profiles_routes():
+    seen = []
+
+    def handler(req):
+        seen.append((req.method, req.url.path, req.content))
+        return httpx.Response(200, json={"id": "bpf_1"})
+
+    async def go():
+        async with make_async_client(handler) as dn:
+            await dn.browsers.profiles.create("work")
+            await dn.browsers.profiles.list()
+            await dn.browsers.profiles.get("bpf_1")
+            await dn.browsers.profiles.upload("bpf_1", {"cookies": [], "origins": []})
+            await dn.browsers.profiles.download("bpf_1")
+            await dn.browsers.save_profile("brw_1", "bpf_1")
+            await dn.browsers.create(profile_id="bpf_1")
+            await dn.browsers.profiles.delete("bpf_1")
+
+    run(go())
+    assert [(m, p) for m, p, _ in seen] == [
+        ("POST", "/v1/browsers/profiles"), ("GET", "/v1/browsers/profiles"), ("GET", "/v1/browsers/profiles/bpf_1"),
+        ("PUT", "/v1/browsers/profiles/bpf_1/state"), ("GET", "/v1/browsers/profiles/bpf_1/state"),
+        ("POST", "/v1/browsers/brw_1/save-profile"), ("POST", "/v1/browsers"), ("DELETE", "/v1/browsers/profiles/bpf_1"),
+    ]
+    assert json.loads(seen[5][2]) == {"profile_id": "bpf_1"}
+    assert json.loads(seen[6][2]) == {"profile_id": "bpf_1"}

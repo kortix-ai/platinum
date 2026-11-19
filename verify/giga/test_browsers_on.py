@@ -46,6 +46,16 @@ class BrowsersOn(unittest.TestCase):
         self.assertTrue(spec.serial)
         self.assertEqual(spec.kind, "correctness")
 
+    def test_profiles_runs_under_browsers_on(self):
+        self.assertTrue(REGISTRY["browsers.profiles"].serial)
+        ctx, puts, state = fake_ctx(on=False)
+        ran = []
+        with patch.object(c, "_operator_key", return_value="op"), \
+                patch.object(c, "_profiles", side_effect=lambda _: ran.append(state["on"])):
+            REGISTRY["browsers.profiles"].fn(ctx)
+        self.assertEqual(ran, [True])
+        self.assertEqual(puts, [True, False])
+
     def test_off_without_operator_credential_skips_and_changes_nothing(self):
         ctx, puts, _ = fake_ctx(on=False)
         with patch.object(c, "_operator_key", return_value=None), self.assertRaises(Skip) as e:

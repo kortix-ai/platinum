@@ -52,6 +52,7 @@ const ICONS = {
   play: ['M6 3l14 9-14 9z'],
   trash: ['M3 6h18', 'M19 6v14c0 1-1 2-2 2H7c-1 0-2-1-2-2V6', 'M8 6V4c0-1 1-2 2-2h4c1 0 2 1 2 2v2'],
   check: ['M20 6 9 17l-5-5'],
+  save: ['M15.2 3a2 2 0 0 1 1.4.6l3.8 3.8a2 2 0 0 1 .6 1.4V19a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2z', 'M17 21v-7a1 1 0 0 0-1-1H8a1 1 0 0 0-1 1v7', 'M7 3v4a1 1 0 0 0 1 1h7'],
 };
 function Svg({ n, s = 14 }) {
   return h('svg', { width: s, height: s, viewBox: '0 0 24 24', fill: 'none', stroke: 'currentColor', strokeWidth: 1.75,
@@ -483,6 +484,7 @@ function BrowserDrawer({ api, ui, id, onClose, onChanged, act, pending }) {
   const [err, setErr] = useState('');
   const [tick, setTick] = useState(0);
   const [big, setBig] = useState(false);
+  const [saving, setSaving] = useState(false);
 
   useEffect(() => {
     let cancelled = false;
@@ -517,6 +519,7 @@ function BrowserDrawer({ api, ui, id, onClose, onChanged, act, pending }) {
     h('span', null, b ? label(b) : 'Browser'),
     b && h('span', { className: 'badge ' + badgeClass(b.status) }, status));
   const actions = b && h(React.Fragment, null,
+    b.status === 'running' && h('button', { className: 'icon-btn', title: 'Save to profile', 'aria-label': 'save to profile', disabled: !!busy, onClick: () => setSaving(true) }, h(Svg, { n: 'save', s: 15 })),
     b.status === 'running' && h('button', { className: 'icon-btn', title: 'Pause', 'aria-label': 'pause', disabled: !!busy, onClick: () => act(b, 'pause') }, h(Svg, { n: 'pause', s: 15 })),
     b.status === 'paused' && h('button', { className: 'icon-btn', title: 'Resume', 'aria-label': 'resume', disabled: !!busy, onClick: () => act(b, 'resume') }, h(Svg, { n: 'play', s: 15 })),
     h('button', { className: 'icon-btn danger', title: 'Delete', 'aria-label': 'delete', disabled: !!busy, onClick: async () => { if (await act(b, 'delete')) onClose(); } }, h(Svg, { n: 'trash', s: 15 })));
@@ -543,7 +546,63 @@ function BrowserDrawer({ api, ui, id, onClose, onChanged, act, pending }) {
         h('button', { title: 'copy browser id', onClick: () => copyId('Browser id', b.id) }, h('span', null, b.id), h(Svg, { n: 'copy', s: 12 })),
         b.sandbox_id && h('button', { title: 'copy sandbox id', onClick: () => copyId('Sandbox id', b.sandbox_id) }, h('span', null, b.sandbox_id), h(Svg, { n: 'copy', s: 12 }))),
       big && h(LiveWindow, { live, browser: b, onClose: () => setBig(false) }),
+      saving && h(SaveProfileModal, { api, ui, browser: b, onClose: () => setSaving(false) }),
     ),
+  );
+}
+
+// ── saved profiles ──────────────────────────────────────────────────────────
+// The org's profiles for a picker; an empty list while they load or if the call fails.
+function useProfiles(api) {
+  const [profiles, setProfiles] = useState([]);
+  useEffect(() => {
+    let cancelled = false;
+    api.get('/v1/browsers/profiles?limit=200', { quiet: true })
+      .then((r) => { if (!cancelled) setProfiles(r.rows || []); }).catch(() => {});
+    return () => { cancelled = true; };
+  }, [api]);
+  return profiles;
+}
+
+// Saves the browser's cookies and localStorage into an existing profile, or a new one by name.
+function SaveProfileModal({ api, ui, browser, onClose }) {
+  const { Modal, Field, toast } = ui;
+  const profiles = useProfiles(api);
+  const [target, setTarget] = useState('');
+  const [name, setName] = useState('');
+  const [busy, setBusy] = useState(false);
+  const [err, setErr] = useState('');
+  const isNew = target === '';
+
+  const save = async () => {
+    if (isNew && !name.trim()) { setErr('Name the new profile.'); return; }
+    setBusy(true); setErr('');
+    try {
+      const pid = isNew ? (await api.post('/v1/browsers/profiles', { name: name.trim() }, { quiet: true })).id : target;
+      const p = await api.post(`/v1/browsers/${browser.id}/save-profile`, { profile_id: pid }, { quiet: true });
+      toast.success(`saved ${p.cookie_count} cookies to ${p.name}`);
+      onClose();
+    } catch (e) { setErr(errText(e)); setBusy(false); }
+  };
+
+  return h(Modal, {
+    title: 'Save to profile',
+    onClose: busy ? () => {} : onClose,
+    footer: h(React.Fragment, null,
+      h('button', { className: 'btn-ghost', disabled: busy, onClick: onClose }, 'Cancel'),
+      h('button', { className: 'btn-primary', disabled: busy, onClick: save }, h(BusyLabel, { busy, idle: 'Save', working: 'Saving…' })),
+    ),
+  },
+    h(Field, { label: 'Profile' },
+      h('select', { className: 'input w-full', value: target, disabled: busy, onChange: (e) => setTarget(e.target.value) },
+        h('option', { value: '' }, 'New profile'),
+        profiles.map((p) => h('option', { key: p.id, value: p.id }, p.name)))),
+    isNew && h(Field, { label: 'Name' },
+      h('input', { className: 'input w-full', value: name, disabled: busy, maxLength: 64, autoFocus: true,
+        placeholder: 'work', onChange: (e) => setName(e.target.value),
+        onKeyDown: (e) => { if (e.key === 'Enter' && !busy) save(); } })),
+    h('div', { className: 'text-[12px] text-zinc-500' }, 'Saves cookies and localStorage, replacing what the profile held. A profile signs in without a password: keep it private.'),
+    h(InlineError, { msg: err, busy, className: 'text-[12px] text-red-300 mt-2' }),
   );
 }
 
@@ -551,13 +610,15 @@ function BrowserDrawer({ api, ui, id, onClose, onChanged, act, pending }) {
 function NewBrowserModal({ api, ui, onClose, onCreated }) {
   const { Modal, Field, toast } = ui;
   const [name, setName] = useState('');
+  const profiles = useProfiles(api);
+  const [profile, setProfile] = useState('');
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState('');
 
   const create = async () => {
     setBusy(true); setErr('');
     try {
-      const body = name.trim() ? { name: name.trim() } : {};
+      const body = { ...(name.trim() ? { name: name.trim() } : {}), ...(profile ? { profile_id: profile } : {}) };
       // Creation waits server-side (up to ~90 s) for Chromium to be reachable.
       const r = await api.post('/v1/browsers', body, { quiet: true });
       toast.success('browser ready');
@@ -577,6 +638,10 @@ function NewBrowserModal({ api, ui, onClose, onCreated }) {
       h('input', { className: 'input w-full', value: name, disabled: busy, maxLength: 64, autoFocus: true,
         placeholder: 'checkout-bot', onChange: (e) => setName(e.target.value),
         onKeyDown: (e) => { if (e.key === 'Enter' && !busy) create(); } })),
+    profiles.length > 0 && h(Field, { label: 'Start from profile' },
+      h('select', { className: 'input w-full', value: profile, disabled: busy, onChange: (e) => setProfile(e.target.value) },
+        h('option', { value: '' }, 'None'),
+        profiles.map((p) => h('option', { key: p.id, value: p.id }, p.name)))),
     // Always shown: a hint that mounted only while busy snapped the modal open and shut.
     h('div', { className: 'text-[12px] text-zinc-500' }, 'Starting a browser can take up to a minute and a half.'),
     h(InlineError, { msg: err, busy, className: 'text-[12px] text-red-300 mt-2' }),

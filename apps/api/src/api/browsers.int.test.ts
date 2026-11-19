@@ -14,6 +14,9 @@ import { dbTest, intPg, DB_READY } from '../test/integration';
 import { makeOrg, makeTemplate, makeSandbox, cleanupOrg } from '../test/factories';
 import { STEEL_TEMPLATE, STEEL_TEMPLATE_BUILD } from '../browsers/steel';
 
+// Profiles are sealed under secrets.ts's key.
+process.env.PT_SECRETS_KEY ??= '5e'.repeat(32);
+
 const pg = intPg();
 type Call = { orgId: string; method: string; path: string; body?: any };
 const calls: Call[] = [];
@@ -54,15 +57,32 @@ mock.module('../compat/core/dispatch', () => ({
     return { status: 404, body: { error: 'not faked', code: 'not_found' } };
   },
 }));
+// The guest as the profile steps see it: the capture script answers with
+// `guestState`, the load script with `loadAnswer`; every other exec is the CDP probe.
+let guestState: unknown = { cookies: [], origins: [] };
+let loadAnswer = '{"ok":true,"cookies":0,"origins":0}';
+const guestCalls: { op: string; sandboxId: string; argv?: string[]; path?: string; body?: string }[] = [];
 const realInvm = await import('../invmAgent');
 mock.module('../invmAgent', () => ({
   ...realInvm,
-  execInvm: async () => {
+  execInvm: async (sandboxId: string, cmd: string[]) => {
+    if (cmd[0] === 'node' && cmd[3] === 'capture') {
+      guestCalls.push({ op: 'capture', sandboxId, argv: cmd });
+      return { ok: true, exit_code: 0, stdout: JSON.stringify({ ok: true, state: guestState }) + '\n' };
+    }
+    if (cmd[0] === 'node' && cmd[3] === 'load') {
+      guestCalls.push({ op: 'load', sandboxId, argv: cmd });
+      return { ok: true, exit_code: loadAnswer.includes('"ok":true') ? 0 : 1, stdout: loadAnswer + '\n' };
+    }
     probes++;
     return cdpUp
       ? { ok: true, exit_code: 0, stdout: '{"Browser":"Chrome/131","webSocketDebuggerUrl":"ws://127.0.0.1:9222/devtools/browser/x"}' }
       : { ok: true, exit_code: 7, stdout: '', stderr: 'curl: (7) Failed to connect to 127.0.0.1 port 9222' };
   },
+  writeFile: async (sandboxId: string, path: string, body: Uint8Array) => {
+    guestCalls.push({ op: 'write', sandboxId, path, body: new TextDecoder().decode(body) });
+  },
+  deletePath: async (sandboxId: string, path: string) => { guestCalls.push({ op: 'delete', sandboxId, path }); return { ok: true }; },
 }));
 mock.module('../api/templates', () => {
   const { Hono: H } = require('hono');
@@ -80,16 +100,16 @@ mock.module('../api/templates', () => {
 const { browsersRoute, browsersGate } = await import('./browsers');
 const { K, loadConfig, setConfig } = await import('../config');
 
-function appAs(orgId: string) {
+function appAs(orgId: string, scopes?: string[]) {
   const app = new Hono<any>();
-  app.use('*', async (c, next) => { c.set('auth', { orgId, apiKeyId: null, role: 'org' }); await next(); });
+  app.use('*', async (c, next) => { c.set('auth', { orgId, apiKeyId: null, role: 'org', ...(scopes ? { scopes } : {}) }); await next(); });
   app.use('/v1/browsers', browsersGate);
   app.use('/v1/browsers/*', browsersGate);
   app.route('/v1/browsers', browsersRoute);
   return app;
 }
-const call = async (orgId: string, method: string, path: string, body?: unknown) => {
-  const res = await appAs(orgId).request(path, {
+const call = async (orgId: string, method: string, path: string, body?: unknown, scopes?: string[]) => {
+  const res = await appAs(orgId, scopes).request(path, {
     method, headers: { 'content-type': 'application/json' }, ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
   });
   return { status: res.status, headers: res.headers, body: await res.json() as any };
@@ -110,6 +130,7 @@ afterAll(async () => {
   await setFlag(false);
   for (const org of [orgA, orgB]) {
     await pg`DELETE FROM browsers WHERE org_id = ${org}`;
+    await pg`DELETE FROM browser_profiles WHERE org_id = ${org}`;
     await pg`DELETE FROM sandbox_billing_watermark WHERE sandbox_id IN (SELECT id FROM sandboxes WHERE org_id = ${org})`;
     await pg`DELETE FROM sandboxes WHERE org_id = ${org}`;
     await cleanupOrg(pg, org);
@@ -120,7 +141,8 @@ afterAll(async () => {
 
 dbTest('off: every /v1/browsers route is a 404 before any handler runs', async () => {
   await setFlag(false);
-  for (const [m, p] of [['GET', '/v1/browsers'], ['POST', '/v1/browsers'], ['GET', '/v1/browsers/brw_x']] as const) {
+  for (const [m, p] of [['GET', '/v1/browsers'], ['POST', '/v1/browsers'], ['GET', '/v1/browsers/brw_x'],
+    ['GET', '/v1/browsers/profiles'], ['POST', '/v1/browsers/profiles']] as const) {
     const r = await call(orgA, m, p, m === 'POST' ? {} : undefined);
     expect(r.status).toBe(404);
     expect(r.body).toEqual({ error: 'no such route', code: 'not_found' });
@@ -276,3 +298,142 @@ dbTest('after an upgrade changes the recipe, creates use the previous template a
     await pg`UPDATE templates SET name = ${STEEL_TEMPLATE} WHERE id = ${templateId}`;
   }
 }, 20_000);
+
+
+// ── saved profiles ──────────────────────────────────────────────────────────
+
+// What Playwright's storageState() writes.
+const PW_STATE = {
+  cookies: [
+    { name: 'sid', value: 'secret-session-value', domain: 'app.example.com', path: '/', expires: -1, httpOnly: true, secure: true, sameSite: 'Lax' },
+    { name: 'pref', value: 'dark', domain: '.example.com', path: '/', expires: 1893456000, httpOnly: false, secure: false, sameSite: 'Strict' },
+  ],
+  origins: [{ origin: 'https://app.example.com', localStorage: [{ name: 'token', value: 'secret-ls-value' }] }],
+};
+
+dbTest('a profile round-trips a Playwright storage state, sealed at rest and invisible to another org', async () => {
+  await setFlag(true);
+  const made = await call(orgA, 'POST', '/v1/browsers/profiles', { name: 'work' });
+  expect(made.status).toBe(201);
+  expect(made.body.id).toMatch(/^bpf_/);
+  expect(made.body.saved_at).toBeNull();
+  const pid = made.body.id;
+  expect((await call(orgA, 'POST', '/v1/browsers/profiles', { name: 'work' })).body.code).toBe('name_taken');
+
+  const put = await call(orgA, 'PUT', `/v1/browsers/profiles/${pid}/state`, PW_STATE);
+  expect(put.status).toBe(200);
+  expect(put.body).toMatchObject({ cookie_count: 2, origins: ['https://app.example.com'] });
+  expect(put.body.saved_at).not.toBeNull();
+  expect(JSON.stringify(put.body)).not.toContain('secret-');
+
+  const got = await call(orgA, 'GET', `/v1/browsers/profiles/${pid}`);
+  expect(got.body).toMatchObject({ id: pid, name: 'work', cookie_count: 2 });
+  expect(JSON.stringify(got.body)).not.toContain('secret-');
+  expect((await call(orgA, 'GET', '/v1/browsers/profiles')).body.total).toBe(1);
+
+  const down = await call(orgA, 'GET', `/v1/browsers/profiles/${pid}/state`);
+  expect(down.status).toBe(200);
+  expect(down.body).toEqual(PW_STATE);
+
+  const [row] = await pg`SELECT state_enc::text AS enc FROM browser_profiles WHERE id = ${pid}`;
+  expect(row.enc).not.toContain('secret-');
+
+  // A read-only key sees the metadata, never the state.
+  expect((await call(orgA, 'GET', `/v1/browsers/profiles/${pid}`, undefined, ['browsers:read'])).status).toBe(200);
+  expect((await call(orgA, 'GET', `/v1/browsers/profiles/${pid}/state`, undefined, ['browsers:read'])).status).toBe(403);
+
+  for (const [m, p, b] of [['GET', `/v1/browsers/profiles/${pid}`], ['GET', `/v1/browsers/profiles/${pid}/state`],
+    ['PUT', `/v1/browsers/profiles/${pid}/state`, PW_STATE], ['DELETE', `/v1/browsers/profiles/${pid}`]] as const) {
+    expect((await call(orgB, m, p, b)).status).toBe(404);
+  }
+  expect((await call(orgB, 'GET', '/v1/browsers/profiles')).body.total).toBe(0);
+  calls.length = 0;
+  const foreign = await call(orgB, 'POST', '/v1/browsers', { profile_id: pid });
+  expect(foreign.status).toBe(404);
+  expect(calls).toEqual([]);
+
+  expect((await call(orgA, 'DELETE', `/v1/browsers/profiles/${pid}`)).status).toBe(200);
+  expect((await call(orgA, 'GET', `/v1/browsers/profiles/${pid}`)).status).toBe(404);
+}, 20_000);
+
+dbTest('a state over the cap or not in the format is refused', async () => {
+  await setFlag(true);
+  const { body: { id: pid } } = await call(orgA, 'POST', '/v1/browsers/profiles', { name: 'caps' });
+  const huge = { cookies: [], origins: [{ origin: 'https://a.example', localStorage: [{ name: 'k', value: 'x'.repeat(5 * 1024 * 1024) }] }] };
+  const over = await call(orgA, 'PUT', `/v1/browsers/profiles/${pid}/state`, huge);
+  expect(over.status).toBe(413);
+  expect(over.body.code).toBe('payload_too_large');
+  const bad = await call(orgA, 'PUT', `/v1/browsers/profiles/${pid}/state`, { cookies: [{ name: 'a', value: 'b' }] });
+  expect(bad.status).toBe(400);
+  const badOrigin = await call(orgA, 'PUT', `/v1/browsers/profiles/${pid}/state`, { origins: [{ origin: 'https://a.example/path', localStorage: [] }] });
+  expect(badOrigin.status).toBe(400);
+});
+
+dbTest('a create with a missing profile is a 404 before any sandbox is made', async () => {
+  await setFlag(true);
+  calls.length = 0;
+  const r = await call(orgA, 'POST', '/v1/browsers', { profile_id: 'bpf_missing' });
+  expect(r.status).toBe(404);
+  expect(r.body.code).toBe('not_found');
+  expect(calls).toEqual([]);
+});
+
+dbTest('save-profile captures a running browser; a create with the profile loads it before answering', async () => {
+  await setFlag(true);
+  bootState = 'running';
+  const { body: { id: pid } } = await call(orgA, 'POST', '/v1/browsers/profiles', { name: 'captured' });
+  const source = await call(orgA, 'POST', '/v1/browsers', { name: 'source' });
+  expect(source.status).toBe(201);
+
+  guestState = PW_STATE;
+  guestCalls.length = 0;
+  const saved = await call(orgA, 'POST', `/v1/browsers/${source.body.id}/save-profile`, { profile_id: pid });
+  expect(saved.status).toBe(200);
+  expect(saved.body).toMatchObject({ id: pid, cookie_count: 2, origins: ['https://app.example.com'] });
+  expect(JSON.stringify(saved.body)).not.toContain('secret-');
+  expect(guestCalls.map((g) => [g.op, g.sandboxId])).toEqual([['capture', source.body.sandbox_id]]);
+  expect(guestCalls[0].argv![4]).toBe('/var/lib/platinum-browser/profile');
+  expect((await call(orgA, 'GET', `/v1/browsers/profiles/${pid}/state`)).body).toEqual(PW_STATE);
+
+  // A browser whose Chromium is not answering is refused before any capture; the profile keeps its state.
+  cdpUp = false;
+  guestCalls.length = 0;
+  try {
+    const refused = await call(orgA, 'POST', `/v1/browsers/${source.body.id}/save-profile`, { profile_id: pid });
+    expect(refused.status).toBe(409);
+    expect(refused.body.code).toBe('browser_not_running');
+    expect(guestCalls).toEqual([]);
+  } finally { cdpUp = true; }
+  expect((await call(orgA, 'GET', `/v1/browsers/profiles/${pid}/state`)).body).toEqual(PW_STATE);
+
+  // Another org cannot save into the profile, nor save from this browser.
+  expect((await call(orgB, 'POST', `/v1/browsers/${source.body.id}/save-profile`, { profile_id: pid })).status).toBe(404);
+
+  guestCalls.length = 0;
+  loadAnswer = '{"ok":true,"cookies":2,"origins":1}';
+  const started = await call(orgA, 'POST', '/v1/browsers', { name: 'signed-in', profile_id: pid });
+  expect(started.status).toBe(201);
+  expect(started.body.status).toBe('running');
+  const [write, load] = guestCalls;
+  expect(write.op).toBe('write');
+  expect(write.sandboxId).toBe(started.body.sandbox_id);
+  expect(JSON.parse(write.body!)).toEqual(PW_STATE);
+  expect(load.op).toBe('load');
+  expect(load.argv![4]).toBe(write.path!);
+
+  // A load the guest refuses fails the create cleanly: the browser ends failed, its sandbox deleted.
+  loadAnswer = '{"ok":false,"error":"could not open a page of https://app.example.com"}';
+  calls.length = 0;
+  const failed = await call(orgA, 'POST', '/v1/browsers', { name: 'load-fails', profile_id: pid });
+  expect(failed.status).toBe(502);
+  expect(failed.body.code).toBe('browser_profile_load_failed');
+  const sid = lastSandbox;
+  expect(calls.some((c) => c.method === 'DELETE' && c.path === `/${sid}`)).toBe(true);
+  const [b] = await pg`SELECT failed_at FROM browsers WHERE sandbox_id = ${sid}`;
+  expect(b.failed_at).not.toBeNull();
+  loadAnswer = '{"ok":true,"cookies":0,"origins":0}';
+
+  // Deleting the profile leaves the browsers started from it alone.
+  expect((await call(orgA, 'DELETE', `/v1/browsers/profiles/${pid}`)).status).toBe(200);
+  expect((await call(orgA, 'GET', `/v1/browsers/${started.body.id}`)).body.status).toBe('running');
+}, 30_000);
