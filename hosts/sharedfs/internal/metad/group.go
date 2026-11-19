@@ -205,6 +205,18 @@ func (v *Volume) groupRunner(cb *combiner) {
 
 var errGroupRetry = errors.New("group: a batch failed; rerun without it")
 
+// groupExclude: the attempt found batch g failing; the runner reruns the
+// group without it. The failure travels in the error, not in a map the
+// attempt writes: an attempt the store discards (a retry, or a run whose
+// reads went stale) must leave no trace.
+type groupExclude struct {
+	g  *gbatch
+	rl *wire2.RespL
+}
+
+func (e *groupExclude) Error() string { return errGroupRetry.Error() }
+func (e *groupExclude) Unwrap() error { return errGroupRetry }
+
 type groupPanic struct{ err error }
 
 func (g *groupPanic) Error() string { return g.err.Error() }
@@ -265,7 +277,9 @@ func (v *Volume) runGroup(all []*gbatch) {
 		for _, g := range gs {
 			g.attempts += n
 		}
-		if errors.Is(err, errGroupRetry) {
+		var ge *groupExclude
+		if errors.As(err, &ge) {
+			excluded[ge.g] = ge.rl
 			continue
 		}
 		var gp *groupPanic
@@ -380,8 +394,7 @@ func (v *Volume) groupTxn(rtx Tx, gs []*gbatch, excluded map[*gbatch]*wire2.Resp
 				if errors.As(err, &ee) && ee.r.Errno != 0 {
 					rl := &wire2.RespL{Resp: *ee.r, FailAt: i, FailOutside: ee.outside}
 					rl.Detail = fmt.Sprintf("batch op %d (%s %s): %s", i, c.req.Op, c.req.Name, ee.r.Detail)
-					excluded[g] = rl
-					return nil, errGroupRetry
+					return nil, &groupExclude{g, rl}
 				}
 				if errors.As(err, &ee) { // no-op success (e.g. rename onto itself)
 					out.Results = append(out.Results, *ee.r)

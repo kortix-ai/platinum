@@ -1,6 +1,7 @@
 package metad
 
 import (
+	"context"
 	"fmt"
 	"os"
 	"sync"
@@ -212,5 +213,32 @@ func TestPgGroupRmdirVsCreate(t *testing.T) {
 	}
 	if both > 0 {
 		t.Fatalf("%d dirs removed with a file created in them", both)
+	}
+}
+
+// TestPgModeGuard: a store records its stamp mode; a process in another
+// mode refuses it.
+func TestPgModeGuard(t *testing.T) {
+	if os.Getenv("SFS_PG") == "" {
+		t.Skip("needs SFS_PG")
+	}
+	kv, _ := testKV(t)
+	pk := kv.(*pgKV)
+	ctx := context.Background()
+	if err := pgCheckMode(ctx, pk.pool); err != nil {
+		t.Fatal(err)
+	}
+	var have []byte
+	if err := pk.pool.QueryRow(ctx, `SELECT v FROM kv WHERE k = $1`, pgModeKey).Scan(&have); err != nil {
+		t.Fatal(err)
+	}
+	saved := pgStampMode
+	defer func() { pgStampMode = saved }()
+	pgStampMode = "xid"
+	if string(have) == "xid" {
+		pgStampMode = "group"
+	}
+	if err := pgCheckMode(ctx, pk.pool); err == nil {
+		t.Fatalf("store in mode %q served in mode %q", have, pgStampMode)
 	}
 }

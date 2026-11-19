@@ -217,6 +217,9 @@ func openPgKV(dsn string) (KV, error) {
 	} else {
 		err = pgCheckSchema(ctx, pool)
 	}
+	if err == nil {
+		err = pgCheckMode(ctx, pool)
+	}
 	if err != nil {
 		pool.Close()
 		hi.Close()
@@ -245,6 +248,47 @@ func pgCheckSchema(ctx context.Context, pool *pgxpool.Pool) error {
 		return fmt.Errorf("pg: %v missing from the search path: apply the control plane migrations (bun run db:migrate)", missing)
 	}
 	return nil
+}
+
+// pgModeKey: the stamp mode the store is written in. Outside the tuple key
+// space (tuples start 0x02), so no volume or partition owns it.
+var pgModeKey = []byte("\x01sfs-stamp-mode")
+
+// pgCheckMode refuses to serve a store written in another stamp mode. The
+// modes take stamps from different counters (xid8 vs sfs_stamp_g) and
+// isolate differently (SERIALIZABLE vs the partition lock), so a switch
+// would order new log entries below old ones and let a group-mode and an
+// xid-mode metad commit conflicting writes side by side. A store with data
+// but no record predates the record and ran the default of that time, xid.
+func pgCheckMode(ctx context.Context, pool *pgxpool.Pool) error {
+	mode := pgStampMode
+	if mode == "" {
+		mode = "group"
+	}
+	for {
+		var have []byte
+		err := pool.QueryRow(ctx, `SELECT v FROM kv WHERE k = $1`, pgModeKey).Scan(&have)
+		if err == nil {
+			if string(have) != mode {
+				return fmt.Errorf("pg: this store is written in stamp mode %q; start metad with SFS_PG_STAMP=%s (this process: %q)", have, have, mode)
+			}
+			return nil
+		}
+		if !errors.Is(err, pgx.ErrNoRows) {
+			return err
+		}
+		var used bool
+		if err := pool.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM kv WHERE k <> $1)`, pgModeKey).Scan(&used); err != nil {
+			return err
+		}
+		rec := mode
+		if used {
+			rec = "xid"
+		}
+		if _, err := pool.Exec(ctx, `INSERT INTO kv(k, v) VALUES ($1, $2) ON CONFLICT (k) DO NOTHING`, pgModeKey, []byte(rec)); err != nil {
+			return err
+		}
+	}
 }
 
 // PgCreateSchema creates what the control plane's migration creates, in
@@ -991,9 +1035,9 @@ func pgStatsLogger() {
 		h, w, sw := pgLockHold.pcts(), pgLockWait.pcts(), pgSnapWait.pcts()
 		c := txStats.commit.pcts()
 		log.Printf("pgstat updates=%d retries=%d ser_fail=%d d_updates=%d d_retries=%d d_serfail=%d deadlock=%d unknown=%d multipart=%d "+
-			"commit_us=%d/%d lockhold_us=%d/%d lockwait_us=%d/%d snapwait_us=%d/%d",
+			"commit_us=%d/%d lockhold_us=%d/%d lockwait_us=%d/%d snapwait_us=%d/%d group_fns=%d group_reruns=%d",
 			u, r, sf, u-lastU, r-lastR, sf-lastS, pgStats.deadlock.Load(), pgStats.unknown.Load(), pgStats.multiPart.Load(),
-			c["p50_us"], c["p99_us"], h["p50_us"], h["p99_us"], w["p50_us"], w["p99_us"], sw["p50_us"], sw["p99_us"])
+			c["p50_us"], c["p99_us"], h["p50_us"], h["p99_us"], w["p50_us"], w["p99_us"], sw["p50_us"], sw["p99_us"], pgTrips.fns.Load(), pgTrips.reruns.Load())
 		lastU, lastR, lastS = u, r, sf
 	}
 }

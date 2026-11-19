@@ -32,7 +32,8 @@ import (
 	"github.com/jackc/pgx/v5"
 )
 
-var pgsGroupMax = pgEnvInt("SFS_PG_GROUP", 256)
+// at most 0xfffe: fn i's stamp is (S, i), and 0xffff marks a reader's head
+var pgsGroupMax = min(pgEnvInt("SFS_PG_GROUP", 256), 0xfffe)
 
 var pgsGroupSize tring // ops per group transaction
 
@@ -454,7 +455,19 @@ func (c *pgsTx) readRange(b, e []byte) {
 // groupWrites: the keys and ranges the accepted fns of a group wrote.
 type groupWrites struct {
 	keys   map[string]bool
+	sorted []string // keys, in order (range reads search it)
 	ranges [][2][]byte
+}
+
+func (w *groupWrites) addKey(k string) {
+	if w.keys[k] {
+		return
+	}
+	w.keys[k] = true
+	i := sort.SearchStrings(w.sorted, k)
+	w.sorted = append(w.sorted, "")
+	copy(w.sorted[i+1:], w.sorted[i:])
+	w.sorted[i] = k
 }
 
 func (w *groupWrites) add(c *pgsTx, st []byte) {
@@ -468,9 +481,9 @@ func (w *groupWrites) add(c *pgsTx, st []byte) {
 		case 'k':
 			k := append([]byte(nil), o.key...)
 			copy(k[o.off:o.off+stampLen], st)
-			w.keys[string(k)] = true
+			w.addKey(string(k))
 		default: // s c a v
-			w.keys[string(o.key)] = true
+			w.addKey(string(o.key))
 		}
 	}
 }
@@ -492,10 +505,8 @@ func (w *groupWrites) stale(c *pgsTx) bool {
 				return true
 			}
 		}
-		for k := range w.keys {
-			if k >= string(r[0]) && k < string(r[1]) {
-				return true
-			}
+		if i := sort.SearchStrings(w.sorted, string(r[0])); i < len(w.sorted) && w.sorted[i] < string(r[1]) {
+			return true
 		}
 	}
 	return false
@@ -545,9 +556,10 @@ func (c *pgsTx) get(key []byte) Future {
 	}
 	c.mu.Lock()
 	own := c.w[string(key)]
+	ownDecides := own != nil && own.base != 0
 	o, cl := c.lookup(key)
 	c.mu.Unlock()
-	if own == nil || own.base == 0 {
+	if !ownDecides {
 		c.read(key) // not decided by this fn's own write
 	}
 	if o != nil {
