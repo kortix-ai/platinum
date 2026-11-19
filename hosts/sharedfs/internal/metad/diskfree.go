@@ -13,7 +13,8 @@ import (
 // Disk pressure. The chunk dir usually shares a disk with other things (the
 // host's root, the metadata database). Filling it took Postgres down with
 // it, and then every op failed. So the store keeps a reserve free: below
-// it a new chunk is refused (HTTP 507, the client retries), a chunk read
+// it a new chunk is refused (HTTP 507: the client's write fails ENOSPC; a
+// lease publish keeps retrying), a chunk read
 // back from S3 is served without being cached, and the housekeeper evicts
 // chunks S3 already holds until twice the reserve is free again.
 
@@ -21,16 +22,15 @@ import (
 var ErrDiskLow = errors.New("chunk store: disk almost full")
 
 // diskReserve: the free space kept on the chunk dir's disk: 5% of it,
-// at least 1 GiB, at most 20 GiB.
+// at least 1 GiB (but never more than 10% of a small disk), at most 20 GiB.
 func diskReserve(total uint64) uint64 {
-	return min(max(total/20, 1<<30), 20<<30)
+	return min(max(total/20, min(1<<30, total/10)), 20<<30)
 }
 
 type diskState struct {
 	at          atomic.Int64 // unix ns of the last statfs
 	free, total atomic.Uint64
 	low         atomic.Bool
-	lowLogged   atomic.Bool
 	statfs      func(dir string) (free, total uint64, err error) // tests
 }
 
@@ -56,13 +56,11 @@ func (s *ChunkStore) diskLow() bool {
 			d.free.Store(free)
 			d.total.Store(total)
 			low := free < diskReserve(total)
-			if low && !d.lowLogged.Swap(true) {
+			if was := d.low.Swap(low); low && !was {
 				log.Printf("metad chunks: %s has %s free of %s, below the %s reserve: refusing new chunks", s.dir, gib(free), gib(total), gib(diskReserve(total)))
-			} else if !low && d.low.Load() {
-				d.lowLogged.Store(false)
+			} else if !low && was {
 				log.Printf("metad chunks: %s back to %s free: accepting chunks", s.dir, gib(free))
 			}
-			d.low.Store(low)
 		}
 	}
 	return d.low.Load()

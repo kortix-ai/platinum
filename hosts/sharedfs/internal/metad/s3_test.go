@@ -324,15 +324,15 @@ func TestS3RefusedChunkStaysQueued(t *testing.T) {
 }
 
 // TestS3StalledPutIsRetried: a chunk PUT the store holds without answering
-// is abandoned after s3ChunkAttempt and retried; the durable ack does not
+// is abandoned after s3Stall without progress and retried; the durable ack does not
 // wait out the stall.
 func TestS3StalledPutIsRetried(t *testing.T) {
 	f, url := newFakeS3(t)
 	cs, quit := s3Store(t, t.TempDir(), url, "s3", 0)
 	defer close(quit)
-	saved := s3ChunkAttempt
-	s3ChunkAttempt = 300 * time.Millisecond
-	defer func() { s3ChunkAttempt = saved }()
+	saved := s3Stall.Load()
+	s3Stall.Store(int64(300 * time.Millisecond))
+	defer s3Stall.Store(saved)
 	b := randChunk(1000)
 	f.hang.Store(2)
 	t0 := time.Now()

@@ -442,9 +442,10 @@ func (s *ChunkStore) GetRaw(sha string) ([]byte, error) {
 	return dedupe.Verify(sha, b)
 }
 
-// putRaw stores raw bytes (encoded) with full durability.
+// putRaw stores raw bytes (encoded) with full durability: metad's own
+// chunks (truncate tails, inline-to-chunk), allowed into the reserve.
 func (s *ChunkStore) putRaw(sha string, raw []byte) error {
-	return s.putReplicated(sha, dedupe.Encode(raw))
+	return s.putReplicatedR(sha, dedupe.Encode(raw), true)
 }
 
 func shaHex(b []byte) string {
@@ -499,6 +500,13 @@ func (s *ChunkStore) failedDir(dir string) error {
 func (s *ChunkStore) putLocal(sha string, data []byte) error { return s.putLocalC(sha, data, false) }
 
 func (s *ChunkStore) putLocalC(sha string, data []byte, confirmed bool) error {
+	return s.putLocalR(sha, data, confirmed, false)
+}
+
+// putLocalR: inReserve lets the write use the free-space reserve (metad's
+// own small chunks, e.g. the tail of a truncate: refusing those fails the
+// very ops that free space).
+func (s *ChunkStore) putLocalR(sha string, data []byte, confirmed, inReserve bool) error {
 	if !validSha(sha) {
 		return fmt.Errorf("bad sha %q", sha)
 	}
@@ -510,7 +518,7 @@ func (s *ChunkStore) putLocalC(sha string, data []byte, confirmed bool) error {
 	if _, err := os.Stat(p); err == nil {
 		return nil
 	}
-	if s.diskLow() {
+	if !inReserve && s.diskLow() {
 		return ErrDiskLow
 	}
 	if err := os.MkdirAll(dir, 0o755); err != nil {
@@ -577,7 +585,11 @@ func (s *ChunkStore) putLocalC(sha string, data []byte, confirmed bool) error {
 // putReplicated stores locally, on the peer, and (durability s3) in S3,
 // before returning.
 func (s *ChunkStore) putReplicated(sha string, data []byte) error {
-	if err := s.putLocal(sha, data); err != nil {
+	return s.putReplicatedR(sha, data, false)
+}
+
+func (s *ChunkStore) putReplicatedR(sha string, data []byte, inReserve bool) error {
+	if err := s.putLocalR(sha, data, false, inReserve); err != nil {
 		return err
 	}
 	if s.peer != "" {
@@ -590,6 +602,10 @@ func (s *ChunkStore) putReplicated(sha string, data []byte) error {
 		}
 		io.Copy(io.Discard, resp.Body)
 		resp.Body.Close()
+		if resp.StatusCode == http.StatusInsufficientStorage {
+			s.peerFails.Add(1)
+			return fmt.Errorf("peer put: %w", ErrDiskLow)
+		}
 		if resp.StatusCode/100 != 2 {
 			s.peerFails.Add(1)
 			return fmt.Errorf("peer put: %s", resp.Status)

@@ -14,6 +14,7 @@ import (
 	"net/url"
 	"sort"
 	"strings"
+	"sync/atomic"
 	"time"
 )
 
@@ -127,18 +128,68 @@ func (s *S3) sign(req *http.Request, payloadSha string) {
 
 const emptySha = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
 
-// s3ChunkAttempt bounds one chunk request (≤ 1 MiB stored form) including
-// its body. Healthy ones take well under a second; the store sometimes
-// holds one for 30 s, and the callers retry (uploadRetry, getAny) on a
-// fresh connection instead of waiting it out while every PUT ack behind it
-// waits too.
-var s3ChunkAttempt = 10 * time.Second
+// s3Stall: a chunk request (PUT, GET, HEAD) is abandoned once no byte of it
+// has moved, sent or received, for this long. The store sometimes holds a
+// request for 30 s; the callers retry (uploadRetry, getAny) on a fresh
+// connection instead of waiting it out while every PUT ack behind it waits
+// too. A stall timeout, not a deadline: on a slow uplink with many chunks
+// in flight a healthy request is slow but keeps moving bytes.
+var s3Stall atomic.Int64 // ns
 
-func (s *S3) do(method, key string, body []byte, bodySha string, hdr map[string]string) (*http.Response, error) {
-	return s.doCtx(context.Background(), method, key, body, bodySha, hdr)
+func init() { s3Stall.Store(int64(10 * time.Second)) }
+
+var errS3Stalled = errors.New("s3: request stalled")
+
+// stallWatch: the activity clock of one request and its watchdog.
+type stallWatch struct{ last atomic.Int64 }
+
+func (w *stallWatch) touch() { w.last.Store(time.Now().UnixNano()) }
+
+// stallCtx returns a context cancelled (errS3Stalled) once w has not been
+// touched for s3Stall; stop ends the watch.
+func stallCtx() (context.Context, *stallWatch, func()) {
+	ctx, cancel := context.WithCancelCause(context.Background())
+	w := &stallWatch{}
+	w.touch()
+	done := make(chan struct{})
+	go func() {
+		limit := time.Duration(s3Stall.Load())
+		t := time.NewTicker(max(limit/8, time.Millisecond))
+		defer t.Stop()
+		for {
+			select {
+			case <-done:
+				return
+			case now := <-t.C:
+				if now.UnixNano()-w.last.Load() > int64(limit) {
+					cancel(errS3Stalled)
+					return
+				}
+			}
+		}
+	}()
+	return ctx, w, func() { close(done); cancel(nil) }
 }
 
-func (s *S3) doCtx(ctx context.Context, method, key string, body []byte, bodySha string, hdr map[string]string) (*http.Response, error) {
+// touchReader touches w on every read that moves bytes.
+type touchReader struct {
+	r io.Reader
+	w *stallWatch
+}
+
+func (t touchReader) Read(p []byte) (int, error) {
+	n, err := t.r.Read(p)
+	if n > 0 {
+		t.w.touch()
+	}
+	return n, err
+}
+
+func (s *S3) do(method, key string, body []byte, bodySha string, hdr map[string]string) (*http.Response, error) {
+	return s.doCtx(context.Background(), nil, method, key, body, bodySha, hdr)
+}
+
+func (s *S3) doCtx(ctx context.Context, w *stallWatch, method, key string, body []byte, bodySha string, hdr map[string]string) (*http.Response, error) {
 	u := s.Endpoint + "/" + s.Bucket
 	if key != "" {
 		u += "/" + key
@@ -147,7 +198,11 @@ func (s *S3) doCtx(ctx context.Context, method, key string, body []byte, bodySha
 	if err != nil {
 		return nil, err
 	}
-	req, err := http.NewRequestWithContext(ctx, method, pu.String(), bytes.NewReader(body))
+	var rd io.Reader = bytes.NewReader(body)
+	if w != nil {
+		rd = touchReader{rd, w}
+	}
+	req, err := http.NewRequestWithContext(ctx, method, pu.String(), rd)
 	if err != nil {
 		return nil, err
 	}
@@ -177,9 +232,9 @@ func drainErr(resp *http.Response) error {
 // sha256 of the raw bytes): those differ for every encoded chunk and S3
 // answers 400 XAmzContentSHA256Mismatch.
 func (s *S3) PutChunk(sha string, data []byte) error {
-	ctx, cancel := context.WithTimeout(context.Background(), s3ChunkAttempt)
-	defer cancel()
-	resp, err := s.doCtx(ctx, http.MethodPut, s.chunkKey(sha), data, "", map[string]string{"If-None-Match": "*"})
+	ctx, w, stop := stallCtx()
+	defer stop()
+	resp, err := s.doCtx(ctx, w, http.MethodPut, s.chunkKey(sha), data, "", map[string]string{"If-None-Match": "*"})
 	if err != nil {
 		return err
 	}
@@ -192,9 +247,9 @@ func (s *S3) PutChunk(sha string, data []byte) error {
 }
 
 func (s *S3) GetChunk(sha string) ([]byte, error) {
-	ctx, cancel := context.WithTimeout(context.Background(), s3ChunkAttempt)
-	defer cancel()
-	resp, err := s.doCtx(ctx, http.MethodGet, s.chunkKey(sha), nil, "", nil)
+	ctx, w, stop := stallCtx()
+	defer stop()
+	resp, err := s.doCtx(ctx, w, http.MethodGet, s.chunkKey(sha), nil, "", nil)
 	if err != nil {
 		return nil, err
 	}
@@ -206,13 +261,13 @@ func (s *S3) GetChunk(sha string) ([]byte, error) {
 		return nil, drainErr(resp)
 	}
 	defer resp.Body.Close()
-	return io.ReadAll(io.LimitReader(resp.Body, 64<<20))
+	return io.ReadAll(io.LimitReader(touchReader{resp.Body, w}, 64<<20))
 }
 
 func (s *S3) HasChunk(sha string) (bool, error) {
-	ctx, cancel := context.WithTimeout(context.Background(), s3ChunkAttempt)
-	defer cancel()
-	resp, err := s.doCtx(ctx, http.MethodHead, s.chunkKey(sha), nil, "", nil)
+	ctx, w, stop := stallCtx()
+	defer stop()
+	resp, err := s.doCtx(ctx, w, http.MethodHead, s.chunkKey(sha), nil, "", nil)
 	if err != nil {
 		return false, err
 	}

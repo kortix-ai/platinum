@@ -1,6 +1,7 @@
 package client2
 
 import (
+	"context"
 	"sync"
 	"syscall"
 	"time"
@@ -435,7 +436,10 @@ func (c *Client) uploadSnap(snap map[string][]byte) error {
 				wg.Add(1)
 				go func(s string) {
 					defer func() { <-sem; wg.Done() }()
-					if e := c.st.putChunk(pctx, s, snap[s]); e != nil {
+					cctx, cancel := context.WithTimeout(pctx, putMax(c))
+					e := c.st.putChunk(cctx, s, snap[s])
+					cancel()
+					if e != nil {
 						emu.Lock()
 						err = e
 						emu.Unlock()

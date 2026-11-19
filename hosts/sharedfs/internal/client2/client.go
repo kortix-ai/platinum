@@ -380,6 +380,12 @@ func New(cfg Config) (*Client, error) {
 	}
 	c.dl = newDeleg()
 	c.initBudgets()
+	// <cache>/local held this mount's private node_modules & co before
+	// every name became shared: tool caches, rebuilt on the volume
+	if old := filepath.Join(cfg.Cache, "local"); dirExists(old) {
+		c.logf("removing %s: names kept local to this mount are shared now (rebuild them on the volume)", old)
+		go os.RemoveAll(old)
+	}
 	c.k = newConn(c)
 	c.notif = newNotifier(c)
 	return c, nil
@@ -1024,4 +1030,9 @@ func (c *Client) takeLostName(parent uint64, name string) uint64 {
 	ino := c.lostNames[k]
 	delete(c.lostNames, k)
 	return ino
+}
+
+func dirExists(p string) bool {
+	st, err := os.Stat(p)
+	return err == nil && st.IsDir()
 }
