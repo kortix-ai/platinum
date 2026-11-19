@@ -88,6 +88,18 @@ func (c *Client) setlk(ctx context.Context, ino, owner uint64, lk *fuse.FileLock
 	kind, space := lockKind(flags)
 	start, ln := lockRange(lk)
 	if lk.Typ == fUnlck {
+		// what was written under the lock is published before the lock is
+		// gone, so the next holder (on any mount) reads it (lockBarrier)
+		if fd := c.fileIf(ino); fd != nil {
+			fd.mu.Lock()
+			dirty := fd.isDirty()
+			fd.mu.Unlock()
+			if dirty {
+				if errno := fd.publish(); errno != 0 {
+					return errno
+				}
+			}
+		}
 		_, errno := c.callL(wire2.ReqL{Req: wire2.Req{Op: wire2.OUnlock, Ino: ino}, LockKind: kind, LockStart: start, LockLen: ln, LockOwner: owner})
 		if errno == 0 && start == 0 && ln == 0 {
 			c.noteLock(ino, owner, space, false)
@@ -112,6 +124,7 @@ func (c *Client) setlk(ctx context.Context, ino, owner uint64, lk *fuse.FileLock
 				}
 			}
 			c.noteLock(ino, owner, space, true)
+			c.lockBarrier(ino)
 			return 0
 		}
 		if errno != syscall.EAGAIN || !wait {
@@ -124,6 +137,38 @@ func (c *Client) setlk(ctx context.Context, ino, owner uint64, lk *fuse.FileLock
 		case <-ctx.Done():
 			return syscall.EINTR
 		default:
+		}
+	}
+}
+
+// lockBarrier makes a granted lock a cache barrier, as NFS revalidates a
+// file when a lock is taken. The last holder published what it wrote
+// before it unlocked, but metad's event of that publish may still be on its
+// way here, and until it is applied this mount serves the version it
+// cached: a read-modify-write under the lock (an SQLite commit) then writes
+// back over the other mount's change and drops it. So ask metad for the
+// inode now and, if it is newer than what this mount holds, adopt it and
+// drop the kernel's pages before the lock is returned.
+func (c *Client) lockBarrier(ino uint64) {
+	fd := c.fileIf(ino)
+	if fd == nil {
+		return // not open here: the next open reads the current version
+	}
+	in, errno := c.getattr(ino, true) // observes it into fd
+	if errno != 0 {
+		return
+	}
+	fd.mu.Lock()
+	stale := fd.have && in.Ver > fd.ver && !fd.isDirty()
+	if stale {
+		if err := fd.ensureCurrent(); err != nil {
+			c.logf("lock ino=%d: adopt ver %d: %v", ino, in.Ver, err)
+		}
+	}
+	fd.mu.Unlock()
+	if stale {
+		if kn := c.knode(ino); kn != nil {
+			kn.NotifyContent(0, 0) // synchronous: no stale page outlives the grant
 		}
 	}
 }

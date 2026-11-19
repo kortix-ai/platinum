@@ -36,6 +36,8 @@ type node struct {
 	// cache validates what this session's guest caches of the object
 	// across opens (cache_linux.go).
 	cache cacheState
+	// lock does the same at every lock the guest is granted (cache_linux.go).
+	lock lockCache
 }
 
 var (
