@@ -214,10 +214,19 @@ func sharedfsAlive(volumeID string) int {
 		return 0
 	}
 	// The pid may have been reused: it must be our binary.
-	if exe, err := os.Readlink(fmt.Sprintf("/proc/%d/exe", pid)); err != nil || filepath.Base(exe) != filepath.Base(sharedfsBin) {
+	if exe, err := os.Readlink(fmt.Sprintf("/proc/%d/exe", pid)); err != nil || !sharedfsIsClientExe(exe) {
 		return 0
 	}
 	return pid
+}
+
+// sharedfsIsClientExe reports whether a /proc/<pid>/exe target is the client
+// binary. Upgrading the binary replaces the file under a running client, and
+// the kernel then shows its exe as "<path> (deleted)": that client is still
+// alive and still owns its mount and cache, so it must count, or a second
+// client starts on the same cache.
+func sharedfsIsClientExe(exe string) bool {
+	return filepath.Base(strings.TrimSuffix(exe, " (deleted)")) == filepath.Base(sharedfsBin)
 }
 
 // sharedfsStop ends the hub's sessions on the volume's root, then stops its
