@@ -65,7 +65,8 @@ echo "uptime" | pt sandbox ssh sbx_123   # pipe stdin to run a script
 ```
 
 ```curl
-# curl cannot upgrade to WebSocket — use a WS client: wscat -c "wss://api.platinum.dev/v1/sandboxes/$ID/terminal" -H "Authorization: Bearer $PT_TOKEN"
+# curl cannot upgrade to WebSocket. Use a raw byte client, such as the TS or Python sample above, or pt sandbox ssh.
+# wscat connects, but it sends each line without a newline, so the shell never runs it.
 ```
 
 Output is the raw shell stream. Feed it straight to an xterm. When the socket closes, the shell dies. When the shell exits, the socket closes.

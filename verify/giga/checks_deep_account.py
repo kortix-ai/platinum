@@ -1267,6 +1267,47 @@ def workers_celld_internal_port(ctx):
         refusal(code, b, 400, f"a cell create exposing {ports}", "celld_internal_port")
 
 
+@check("workers.cell_no_guest_access", "workers")
+def workers_cell_no_guest_access(ctx):
+    """A cell is a node of a Worker, not a shell. For every caller: a background process in it
+    and SSH keys installed in it are 501 runtime_capability_unsupported (exec, files), and a
+    cell create carrying ssh_keys is 400 before anything is created. Its log, the Worker's
+    console output, needs a full-access key as /v1/workers does: a sandboxes:read key gets 403
+    insufficient_scope. Before #3440, POST /:id/processes ran commands as root inside the
+    runner, where celld's operator token is in its environment."""
+    require_workers(ctx)
+    mutating(ctx)  # a regression would run a command inside a real cell
+    key = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl giga"
+    with Undo(ctx) as undo:
+        code, b, _ = call(ctx, "POST", "/v1/sandboxes", {"runtime": "cell", "worker": "giga-guest-probe",
+                                                         "template": "pt-celld", "ssh_keys": [key]})
+        if code in (200, 201) and isinstance(b, dict) and b.get("id"):
+            call(ctx, "DELETE", f"/v1/sandboxes/{b['id']}", record=False)
+        refusal(code, b, 400, "a cell create with ssh_keys", "runtime_capability_unsupported")
+        # The gates read the row, so the cell need not finish booting.
+        code, c, _ = call(ctx, "POST", "/v1/sandboxes", {"runtime": "cell", "worker": "giga-guest-probe", "template": "pt-celld"})
+        if code == 503:
+            raise Skip(f"no room for a cell here: {show(c)}")
+        # The load lane turns Workers on but has no pt-celld runner (2026-11-18: 404 here
+        # failed #3583's lane run). The ssh_keys refusal above is proven by then.
+        if code == 404 and has_code(c) and c["code"] == "template_not_found":
+            raise Skip(f"no pt-celld runner here (ssh_keys refusal checked): {show(c)}")
+        if code not in (200, 201) or not isinstance(c, dict) or not c.get("id"):
+            raise Fail(f"a cell create -> HTTP {code}: {show(c)}")
+        sid = c["id"]
+        undo.add(f"delete {sid}", lambda: call(ctx, "DELETE", f"/v1/sandboxes/{sid}", record=False))
+        for path, body, cap in (("processes", {"cmd": ["cat", "/proc/1/environ"]}, "exec"),
+                                ("ssh-keys", {"keys": [key]}, "files")):
+            code, r, _ = call(ctx, "POST", f"/v1/sandboxes/{sid}/{path}", body)
+            # 501 like every runtime capability refusal, so not refusal(): it reads any 5xx as a server error.
+            expect(code, r, 501, f"POST /v1/sandboxes/<cell>/{path}")
+            if not has_code(r) or r["code"] != "runtime_capability_unsupported" or r.get("capability") != cap:
+                raise Fail(f"POST /v1/sandboxes/<cell>/{path} -> 501 but {show(r)}, wanted runtime_capability_unsupported / {cap}")
+        _, tok, _, _ = mint(ctx, undo, "cell-log", scopes=["sandboxes:read"])
+        code, r, _ = call(ctx, "GET", f"/v1/sandboxes/{sid}/logs", key=tok)
+        refusal(code, r, 403, "a sandboxes:read key reading a cell's log", "insufficient_scope")
+
+
 @check("workers.cell_recreate_contract", "workers")
 def workers_cell_recreate(ctx):
     """POST /v1/sandboxes/:id/recreate boots a stopped CELL again from the runner template a

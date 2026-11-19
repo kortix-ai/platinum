@@ -477,3 +477,32 @@ func TestAdoptedFoldersLastUntilACommitSettlesThem(t *testing.T) {
 		t.Fatalf("settled folder still listed: %+v", got)
 	}
 }
+
+// goLoop runs one of the daemon's background loops (flushedLoop, fastAckLoop) for a test and stops it before
+// the test's temp dir goes: the cleanup cancels the daemon, waits for the loop to return, then for every
+// behind run still writing (d.behindRuns). Left running, they wrote into the data directory while
+// t.TempDir removed it: TestBehindIndexPagesUploadBesideThePins failed the Dev host roll for 50f4cae9c
+// (2026-11-18 18:57, run 44374396931) with "TempDir RemoveAll cleanup: ... maps: directory not empty".
+// Call it after the mount is made, so this cleanup runs before the temp dir's.
+func goLoop(t testing.TB, d *Daemon, loop func()) {
+	t.Helper()
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		loop()
+	}()
+	t.Cleanup(func() {
+		d.cancel()
+		wg.Wait()
+		// A run a test holds on purpose (a gated chunker) may never return: bounded, it logs instead of
+		// hanging the package to its 18-minute timeout.
+		done := make(chan struct{})
+		go func() { d.behindRuns.Wait(); close(done) }()
+		select {
+		case <-done:
+		case <-time.After(10 * time.Second):
+			t.Logf("goLoop cleanup: a behind run still running 10 s after the daemon stopped")
+		}
+	})
+}

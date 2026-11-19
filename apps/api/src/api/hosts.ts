@@ -3170,7 +3170,7 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
   .get('/:id/vol/mounts/:mountId/head', async (c) => {
     const id = c.req.param('id');
     const guard = hostSelfGuard(c, id); if (guard) return guard;
-    const r = await hostMountHead(id, c.req.param('mountId'), { afterJob: c.req.query('afterJob'), waitMs: c.req.query('waitMs'), settled: c.req.query('settled'), from: c.req.query('from') });
+    const r = await hostMountHead(id, c.req.param('mountId'), { afterJob: c.req.query('afterJob'), waitMs: c.req.query('waitMs'), settled: c.req.query('settled'), from: c.req.query('from'), fromLanded: c.req.query('fromLanded') });
     return c.json(r.body, r.status as any);
   })
   // The same long-poll as a POST, for an agent helper that only posts.
@@ -3793,6 +3793,9 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // lazily, and no lazy module load runs while the transaction holds the
     // command row.
     let snapshotRow: typeof snapshots.$inferInsert | null = null;
+    // Set inside the finalize transaction when its insert really wrote that
+    // row (RETURNING gave it back), read after the commit for snapshot.created.
+    let snapshotInserted = false;
     if (origCmd?.op === 'sandbox.snapshot' && origCmd.sandboxId && body.status === 'done') {
       const payload = (origCmd.payload ?? {}) as any;
       const snapId = payload.snapshotId as string | undefined;
@@ -3850,6 +3853,7 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       // out together — one round trip instead of two on every completion. A
       // duplicate completion locks the row for a moment and returns; the
       // transaction ends and releases it.
+      snapshotInserted = false;   // a re-run transaction reports its own insert
       const lockSandboxId = body.sandboxStateUpdate?.sandboxId ?? null;
       const [finalized, lockedRows] = await Promise.all([
         finalize(tx),
@@ -3955,7 +3959,15 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       // so this is one statement on `tx`. Its foreign key takes the sandbox
       // row after the command row, the order the backup above uses. A losing
       // duplicate completion returned above and writes nothing.
-      if (snapshotRow) await tx.insert(snapshots).values(snapshotRow).onConflictDoNothing();
+      //
+      // RETURNING says whether this statement wrote the row: snapshot.created
+      // fires after the commit only then. POST's and fork's fallback inserts
+      // of the same id fire on the same condition, so one snapshot fires once.
+      if (snapshotRow) {
+        const inserted = await tx.insert(snapshots).values(snapshotRow).onConflictDoNothing()
+          .returning({ id: snapshots.id });
+        snapshotInserted = inserted.length > 0;
+      }
 
       // Lifecycle routes take the sandbox lock before touching attachment
       // rows. Preserve that global order here too: completion used to update
@@ -4699,6 +4711,18 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // the notes there: the 2026-08-29 duplicate-claim window and the
     // 2026-11-12 deleted snapshot that came back, both opened by writing a
     // command's result in a second commit after its done.
+    //
+    // Only the webhook for that row fires here, after the commit, and only
+    // when the transaction's insert wrote it. A losing duplicate completion
+    // returned before the insert, so a replay fires nothing.
+    if (snapshotInserted && snapshotRow && origCmd) {
+      const created = {
+        snapshotId: snapshotRow.id, sandboxId: snapshotRow.sandboxId, sizeBytes: snapshotRow.sizeBytes,
+      };
+      const payload = origCmd.payload;
+      import('../snapshotWebhooks').then(({ fireSnapshotCreated, snapshotViaFromPayload }) =>
+        fireSnapshotCreated({ ...created, via: snapshotViaFromPayload(payload) })).catch(() => {});
+    }
     if (origCmd?.op === 'sandbox.grow_disk' && origCmd.sandboxId) {
       const { settleDiskGrow } = await import('../diskGrow');
       await settleDiskGrow(origCmd as any, body.status, body.errorMessage, body.result)

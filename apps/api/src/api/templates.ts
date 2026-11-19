@@ -37,6 +37,7 @@ import { GENERAL_POOL } from '../hostPools';
 import { lineageAvoidHosts } from '../buildScheduler';
 import { PT_REGION, PT_HOME_REGION } from '../cpRegion';
 import { inlineTemplateName } from '../inlineTemplateName';
+import { FLOATING_TAGS, floatingImageRefusal } from '../imageTag';
 import { specSteps, templateCmd, TEMPLATE_CMD_MAX, TEMPLATE_VERSION_MAX, captureCondition, captureEnv } from './templateSpecSteps';
 // ready_cmd / entrypoint cap (templateSpecSteps.ts), re-exported for callers of this route module.
 export { TEMPLATE_CMD_MAX, templateCmd };
@@ -72,10 +73,10 @@ import { imageRefZ } from '../imageRef';
 // the template, and the scheduler's disk over-provision guard reserves against that
 // ceiling — so a tier bump here consumes host disk headroom proportionally.
 
-// Tags that mean "give me whatever's current" — they re-resolve over time and
-// destroy build reproducibility. We reject both the template version and the
-// image tag (whichever follows the last `:`) against this set.
-const FLOATING_TAGS = new Set(['latest', 'lts', 'stable', 'main', 'master', 'edge', 'rolling']);
+// Tags that mean "give me whatever's current" (FLOATING_TAGS, imageTag.ts):
+// they re-resolve over time and destroy build reproducibility. We reject both
+// the template version and the image's tag against that set, and an untagged
+// image is `latest`.
 
 // A template delete asks every ready host for a cas.gc so the dead template's
 // chunks leave the disk promptly. A host that already had one enqueued this
@@ -347,14 +348,8 @@ async function pickBuildHost(
   if (FLOATING_TAGS.has(args.version.toLowerCase())) {
     return Response.json({ error: 'pin a specific version like "1.0.0"', code: 'floating_tag_rejected', rejected: args.version }, { status: 400 });
   }
-  const tagPart = args.image.includes('@sha256:') ? null : args.image.split(':')[1];
-  if (tagPart && FLOATING_TAGS.has(tagPart.toLowerCase())) {
-    return Response.json({
-      error: 'image tag must be pinned (no :latest, :lts, :stable). Use an explicit version or @sha256:...',
-      code: 'floating_tag_rejected',
-      rejected: args.image,
-    }, { status: 400 });
-  }
+  const floating = floatingImageRefusal(args.image);
+  if (floating) return Response.json(floating, { status: 400 });
   // Resolve a PUBLIC region (e.g. eu-west) to its datacenter codes, exactly like
   // the scheduler — hosts store DC codes (nl-ams), so a literal `region = 'eu-west'`
   // match finds nothing and 503s. null region = build anywhere. Delegates to
@@ -667,12 +662,18 @@ async function buildInlineTemplate(
       state?: string;
       existing?: boolean;
     } = {};
-    try { responseBody = JSON.parse(responseText); } catch { /* Preserve the original error below. */ }
+    let jsonBody = false;
+    try { responseBody = JSON.parse(responseText); jsonBody = !!responseBody && typeof responseBody === 'object'; } catch { /* Preserve the original error below. */ }
     if (responseBody.existing && responseBody.id) {
       if (responseBody.state === 'ready') {
         return { templateId: responseBody.id, built: false, hash };
       }
       if (responseBody.state === 'building') return waitFor(responseBody.id);
+    }
+    // A 4xx is pickBuildHost refusing the spec (a floating tag, a size over the
+    // org cap): the caller's to fix, so it keeps its status and body.
+    if (hostOrErr.status >= 400 && hostOrErr.status < 500 && jsonBody) {
+      throw new InlineSpecRejectedError(hostOrErr.status, responseBody as Record<string, unknown>);
     }
     throw new Error(`No build host: ${responseText}`);
   }
@@ -736,6 +737,22 @@ async function buildInlineTemplate(
   });
 
   return waitFor(tplId);
+}
+
+/**
+ * pickBuildHost refused the spec before any build started, with a 4xx and a
+ * JSON body (400 floating_tag_rejected with `rejected`, 400
+ * template_size_cap_exceeded with `max_size_mb`). The create answers with that
+ * status and body. It used to become a plain Error, and the create answered
+ * 502, which Cloudflare replaces with its own "error code: 502" page (prod
+ * 2026-11-17, `{"image":{"base_image":"alpine:latest"}}`). A 503 (no healthy
+ * host) or an admission refusal is not this.
+ */
+export class InlineSpecRejectedError extends Error {
+  constructor(readonly status: number, readonly body: Record<string, unknown>) {
+    super(`inline image spec rejected (${status}): ${typeof body.error === 'string' ? body.error : JSON.stringify(body)}`);
+    this.name = 'InlineSpecRejectedError';
+  }
 }
 
 /** A failed build's error carries at most this much of the end of its log, so

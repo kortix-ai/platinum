@@ -5,7 +5,7 @@
 // webhook: the caller is `celld`, which signs with SigV4 and has never heard of
 // a bearer token. The signature IS the authentication.
 import {
-  WORKER_STORAGE_PATH, verifyWorkerStorageSignature, parseWorkerStorageTarget, operationAllowed,
+  WORKER_STORAGE_PATH, verifyWorkerStorageSignature, parseWorkerStorageTarget, operationAllowed, queryRefusal,
   forwardRequestHeaders, forwardResponseHeaders, isProtocolXml, scopeWorkerKey, scopeWorkerPrefix,
   unscopeWorkerXml, scopeDeleteBody, workerRoot, awsEncode, apiKeyIsLive, DELETE_BODY_MAX,
   type WorkerStorageGrant,
@@ -174,6 +174,13 @@ async function serveWorkerStorage(req: Request): Promise<Response> {
   // failed). Through it, the CP decodes a stored Content-Encoding itself and
   // sends the exact length; a direct caller gets the bytes as stored.
   const viaCloudflare = req.headers.has('cf-ray');
+  // A sub-resource (?acl, ?retention, ?policy …) is refused with the same answer
+  // as any other denial, as the host gateway does; the operator gets the name.
+  const badQuery = queryRefusal(q);
+  if (badQuery) {
+    console.warn(`[worker-storage] refused ${req.method} ${target.key} for ${grant.orgId}/${grant.worker}: query parameter ${JSON.stringify(badQuery.slice(0, 64))} is not forwarded`);
+    return denied();
+  }
   const why = operationAllowed(req.method, target.key, q);
   if (why) return s3Error(501, 'NotImplemented', why);
   const headers = forwardRequestHeaders(req.headers);

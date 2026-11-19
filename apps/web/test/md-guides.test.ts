@@ -50,6 +50,7 @@ test('a guide whose file is missing logs the failure instead of passing off the 
 
 test('app/md/[...slug]/route.ts writes the guides at build and never revalidates', () => {
   const src = readFileSync(resolve(import.meta.dirname, '../app/md/[...slug]/route.ts'), 'utf8');
-  assert.match(src, /export function generateStaticParams\(\) \{\s*return guideParams\(source\.getPages\(\)\);/);
+  // The guides, then the blog posts' twins (/md/blog/<slug>): both are files only the build machine has.
+  assert.match(src, /export function generateStaticParams\(\) \{\s*return \[\.\.\.guideParams\(source\.getPages\(\)\), \.\.\.posts\.map/);
   assert.match(src, /export const revalidate = false;/);
 });

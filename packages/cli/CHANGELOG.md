@@ -1,8 +1,14 @@
 # @platinum-dev/cli changelog
 
-## Unreleased
+## 0.8.2
 
 ### Fixed
+- `pt sandbox network <id> --no-internet` did nothing: the CLI's flag parser reads `--no-x` as `x: false`, so the flag never
+  reached the request and the CLI sent an empty policy, which clears it and leaves the sandbox open. It now sends
+  `allow_internet_access: false`. `pt login --no-browser`, `pt init --no-browser` and the global `--no-input` had the same bug.
+- `pt sandbox stop|start|pause|resume` printed `stopped` (or `started`) while the sandbox was still on its way there. They now
+  wait for the target state, as `create` does (`--no-wait` and `--timeout` work the same), and print the state reached.
+- `pt sandbox create` showed `-` for cpu, ram_mb and template; it now shows what the sandbox got.
 - A command that hit the organization's rate limit failed at once with `429 too many write requests`. The CLI now
   retries a 429 up to 3 times, waiting as long as the server's `Retry-After` says (at most 10 s) or 0.5 s, 1 s, 2 s,
   like the SDKs. The limiter refuses before running anything, so a retried write runs once.

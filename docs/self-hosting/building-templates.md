@@ -38,7 +38,7 @@ To build from the SDKs, the CLI or a spec, see [Templates](../templates.md) and 
 
 ## Follow the image rules
 
-- Pin the tag. `latest`, `lts`, `stable`, `main`, `master`, `edge` and `rolling` return `400 floating_tag_rejected`. A version or an `@sha256:` digest works.
+- Pin the tag. `latest`, `lts`, `stable`, `main`, `master`, `edge` and `rolling` return `400 floating_tag_rejected`, and so does an image with no tag, which means `latest`. A version or an `@sha256:` digest works.
 - A name with no registry resolves to Docker Hub.
 - Without [object storage](object-storage.md), a template exists only on the host that built it, and all its sandboxes land there.
 

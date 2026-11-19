@@ -573,7 +573,124 @@ func (g *cellS3Gateway) writeResponse(w http.ResponseWriter, r *http.Request, re
 		w.Header().Set("Content-Length", resp.Header.Get("Content-Length"))
 	}
 	w.WriteHeader(resp.StatusCode)
-	_, _ = io.Copy(w, body)
+	copyCellS3Body(w, body)
+}
+
+// cellS3WriteStall is how long one write of a response body may make no
+// progress. The server has no WriteTimeout (an object download may rightly take
+// minutes), and the admission slot is held until the handler returns, so a
+// guest that stopped reading (a zero TCP window) held its slot for as long as
+// it kept the connection: three orgs at the per-org and reserve caps took all
+// 256 slots of the host and every other cell got 503 (2026-11-18 review).
+var cellS3WriteStall = 30 * time.Second
+
+// copyCellS3Body streams the body with a write deadline renewed on every
+// chunk: a slow reader is fine, a stalled one ends the request.
+func copyCellS3Body(w http.ResponseWriter, body io.Reader) {
+	rc := http.NewResponseController(w)
+	// The deadline is the connection's: clear it, or it would fire on the next
+	// request this keep-alive connection carries.
+	defer func() { _ = rc.SetWriteDeadline(time.Time{}) }()
+	buf := make([]byte, 64<<10)
+	for {
+		n, rerr := body.Read(buf)
+		if n > 0 {
+			_ = rc.SetWriteDeadline(time.Now().Add(cellS3WriteStall))
+			if _, werr := w.Write(buf[:n]); werr != nil {
+				return
+			}
+		}
+		if rerr != nil {
+			return
+		}
+	}
+}
+
+// cellS3MaxConnsPerSource caps the connections one guest address holds open.
+// A cell's celld needs at most what admission lets it have in flight (128 per
+// sandbox) plus idle keep-alives; this is four times that.
+var cellS3MaxConnsPerSource = 512
+
+// cellS3SourceListener hands the HTTP server only connections from an address
+// a cell holds, and at most cellS3MaxConnsPerSource of them per address.
+//
+// The guest-input chain admits port 18051 from every guest, microVMs included
+// (l2iso/guestinput.go). A microVM gets a 403 for any request, but each
+// connection it kept alive cost the agent a goroutine and ~17 KiB, with no cap:
+// 64k connections per guest, and 16 guests reached the agent's LimitNOFILE,
+// after which every file, socket and exec in the agent failed (2026-11-18
+// review). A connection refused here is closed before any goroutine serves it.
+type cellS3SourceListener struct {
+	net.Listener
+	perSource int
+	mu        sync.Mutex
+	open      map[string]int
+}
+
+func newCellS3SourceListener(ln net.Listener) *cellS3SourceListener {
+	return &cellS3SourceListener{Listener: ln, perSource: cellS3MaxConnsPerSource, open: map[string]int{}}
+}
+
+func (l *cellS3SourceListener) Accept() (net.Conn, error) {
+	for {
+		c, err := l.Listener.Accept()
+		if err != nil {
+			return nil, err
+		}
+		ip := cellS3HostOnly(c.RemoteAddr().String())
+		if !cellS3SourceIsCell(ip) {
+			_ = c.Close()
+			continue
+		}
+		l.mu.Lock()
+		if l.open[ip] >= l.perSource {
+			l.mu.Unlock()
+			_ = c.Close()
+			continue
+		}
+		l.open[ip]++
+		l.mu.Unlock()
+		return &cellS3SourceConn{Conn: c, release: func() {
+			l.mu.Lock()
+			if l.open[ip]--; l.open[ip] <= 0 {
+				delete(l.open, ip)
+			}
+			l.mu.Unlock()
+		}}, nil
+	}
+}
+
+type cellS3SourceConn struct {
+	net.Conn
+	once    sync.Once
+	release func()
+}
+
+func (c *cellS3SourceConn) Close() error {
+	err := c.Conn.Close()
+	c.once.Do(c.release)
+	return err
+}
+
+func cellS3HostOnly(addr string) string {
+	if h, _, err := net.SplitHostPort(addr); err == nil {
+		return h
+	}
+	return addr
+}
+
+// cellS3SourceIsCell reports whether a cell on this host holds the address. An
+// identity not yet bound (minted at sandbox.create, bound before its VM starts)
+// admits any source, as authentication does for it.
+func cellS3SourceIsCell(ip string) bool {
+	cellS3Mu.RLock()
+	defer cellS3Mu.RUnlock()
+	for _, id := range cellS3BySandbox {
+		if id.GuestIP == ip || id.GuestIP == "" {
+			return true
+		}
+	}
+	return false
 }
 
 // isCellS3XMLKeyResponse reports whether this body is S3 PROTOCOL XML — which
@@ -604,14 +721,16 @@ func isCellS3XMLKeyResponse(r *http.Request, resp *http.Response) bool {
 	if _, key := splitCellS3Path(r.URL.Path); key == "" {
 		return true
 	}
-	// Multipart and version results name keys too, and they hang off these.
+	// An object-level request answers with protocol XML only for multipart:
+	// CreateMultipartUpload (POST ?uploads), ListParts (GET ?uploadId) and
+	// CompleteMultipartUpload (POST ?uploadId). Nothing else: S3 ignores
+	// `list-type` on an object GET and hands back the object, so it once let a
+	// guest have its OWN stored XML buffered and rewritten here, 8 MiB of nested
+	// elements per request, 2.2 s of CPU and 1.5 GiB allocated each, at up to
+	// 160 in flight (2026-11-18 review). `versions`, `acl` and `tagging` are not
+	// forwarded at all (cellS3AllowedQuery).
 	q := r.URL.Query()
-	for _, p := range []string{"uploads", "uploadId", "list-type", "versions", "acl", "tagging"} {
-		if q.Has(p) {
-			return true
-		}
-	}
-	return false
+	return q.Has("uploads") || q.Has("uploadId")
 }
 
 // splitCellS3Path takes `/bucket/some/key` apart. Path-style only: the guest is
@@ -966,9 +1085,10 @@ func startCellS3Gateway(cfg cellS3Config) error {
 		MaxHeaderBytes:    32 << 10,
 	}
 	cellS3Server = srv
+	sources := newCellS3SourceListener(ln)
 	log.Printf("[cell-s3] gateway listening on %s (bucket=%s region=%s)", addr, cfg.Bucket, cfg.Region)
 	go func() {
-		if serr := srv.Serve(ln); serr != nil && serr != http.ErrServerClosed {
+		if serr := srv.Serve(sources); serr != nil && serr != http.ErrServerClosed {
 			log.Printf("[cell-s3] serve stopped: %v", serr)
 		}
 	}()

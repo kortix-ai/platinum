@@ -1264,7 +1264,11 @@ _pt_export_env_file /etc/pt-image-env
 # user the agent and the entrypoint start as, unless the image or the
 # create-time env set HOME. Without it `~`, `git config --global` and
 # `pip install --user` wrote to / (giga exec.deep.home_is_users_home).
-if [ "${HOME:-/}" = / ] && ! grep -qs '^HOME=' "${PT_VM_ROOT:-}/etc/pt-image-env" "${PT_VM_ROOT:-}/etc/environment"; then
+# /etc/environment counts only when this boot seeded it with the create-time env
+# (_pt_env_seeded): otherwise it is the image's own file, which pt-init no longer
+# exports, so a HOME line there must not stop the fix.
+if [ "${HOME:-/}" = / ] && ! grep -qs '^HOME=' "${PT_VM_ROOT:-}/etc/pt-image-env" \
+   && { [ -z "${_pt_env_seeded:-}" ] || ! grep -qs '^HOME=' "${PT_VM_ROOT:-}/etc/environment"; }; then
   while IFS=: read -r _pu _px _puid _pgid _pg _ph _ps; do
     [ "$_puid" = 0 ] || continue
     [ -n "$_ph" ] && export HOME="$_ph"
