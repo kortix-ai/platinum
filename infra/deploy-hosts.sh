@@ -242,6 +242,17 @@ for H in "${HOSTS[@]}"; do
       echo \"    GATE FAIL: host inbound firewall (re-apply infra/scripts/setup-vsock-rpc.sh)\"; exit 33
     fi
     echo \"    \$fw_out\"
+    # Every NIC the host's netplan addresses is matched by MAC, not by its kernel
+    # name: a renamed NIC (provider migration, firmware, kernel naming) would come
+    # back unconfigured on the next boot. prod us-east 2026-11-19: the CP's
+    # private NIC came back as ens4 instead of ens8 and the region could place
+    # nothing for three hours. Read-only (renders into a scratch root), before
+    # anything changes.
+    if ! nic_out=\$(sudo bash /tmp/pt-staging/infra/scripts/verify-nic-pinned.sh 2>&1); then
+      echo \"    \$nic_out\"
+      echo \"    GATE FAIL: a NIC is matched by kernel name (pin it by MAC: see the message above)\"; exit 34
+    fi
+    echo \"    \$nic_out\"
     # Install the Bun the synced apps require BEFORE the synced source lands in
     # /opt/platinum. Every gate below can exit the roll; anything that restarts
     # the edge afterwards (reboot, restart-edge-proxy.sh, a crash) must find a

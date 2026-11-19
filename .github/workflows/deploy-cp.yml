@@ -59,6 +59,7 @@ on:
       - 'packages/**'
       - 'infra/deploy-bundle.sh'
       - 'infra/cp-swap.sh'
+      - 'infra/scripts/verify-nic-pinned.sh'
       - 'infra/cp-tree.sh'
       - 'infra/caddy/**'
       # env.sh renders /etc/platinum.env during the deploy, so a change to it
@@ -211,6 +212,25 @@ jobs:
               "sudo -n env PT_MAINT_MODE=predeploy PT_MAINT_MIN_FREE_MB=$MIN_FREE_MB bash -s" \
               < infra/scripts/cp-disk-maintenance.sh
             echo "::endgroup::"
+          done
+
+      # Every NIC a CP's netplan addresses is matched by MAC, not by its kernel
+      # name. prod us-east 2026-11-19: a provider VPS migration brought the CP's
+      # private NIC back as ens4 instead of ens8; its name-matched netplan
+      # configured nothing, the CP could not reach its host on :18048 and the
+      # region placed nothing for three hours. Read-only (renders into a scratch
+      # root), and before anything is written, so a refused node is untouched.
+      - name: NIC naming preflight (netplan pinned by MAC)
+        run: |
+          set -euo pipefail
+          for pair in ${{ steps.target.outputs.hosts }}; do
+            alias="${pair%%=*}"
+            if ! out=$(ssh -o BatchMode=yes -o ConnectTimeout=15 "$alias" "sudo -n bash -s" < infra/scripts/verify-nic-pinned.sh 2>&1); then
+              echo "$out"
+              echo "::error title=$alias NIC matched by kernel name::$out"
+              exit 1
+            fi
+            echo "$alias: $out"
           done
 
       # infra/env.sh (called by deploy-bundle.sh) needs a JS runtime for
