@@ -437,6 +437,36 @@ func (c *Client) deadline() time.Time { return time.Now().Add(c.cfg.ReqTimeout) 
 func (c *Client) reqCtx() (context.Context, context.CancelFunc) {
 	return context.WithTimeout(context.Background(), c.cfg.ReqTimeout)
 }
+
+// progressCtx: the context of a transfer made of many chunk PUTs (a
+// file's upload). It ends when no chunk PUT of this client has succeeded
+// for ReqTimeout, not after a fixed time. The client's PUTs share one
+// connection pool, so a large upload behind the write-behind's queue (or a
+// busy store) takes as long as its bytes take while chunks keep landing;
+// a stalled store still fails it.
+func (c *Client) progressCtx() (ctx context.Context, stop func()) {
+	ctx, cancel := context.WithCancelCause(context.Background())
+	start := time.Now().UnixNano()
+	done := make(chan struct{})
+	go func() {
+		t := time.NewTicker(c.cfg.ReqTimeout / 8)
+		defer t.Stop()
+		for {
+			select {
+			case <-done:
+				return
+			case now := <-t.C:
+				last := max(start, c.st.lastPut.Load())
+				if now.UnixNano()-last > int64(c.cfg.ReqTimeout) {
+					cancel(fmt.Errorf("no chunk stored for %v: %w", c.cfg.ReqTimeout, context.DeadlineExceeded))
+					return
+				}
+			}
+		}
+	}()
+	return ctx, func() { close(done); cancel(nil) }
+}
+
 func (c *Client) vlogf(f string, a ...any) {
 	if c.cfg.Verbose {
 		c.log.Printf(f, a...)

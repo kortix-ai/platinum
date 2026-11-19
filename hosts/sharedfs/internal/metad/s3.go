@@ -2,6 +2,7 @@ package metad
 
 import (
 	"bytes"
+	"context"
 	"crypto/hmac"
 	"crypto/sha256"
 	"encoding/hex"
@@ -126,7 +127,18 @@ func (s *S3) sign(req *http.Request, payloadSha string) {
 
 const emptySha = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
 
+// s3ChunkAttempt bounds one chunk request (≤ 1 MiB stored form) including
+// its body. Healthy ones take well under a second; the store sometimes
+// holds one for 30 s, and the callers retry (uploadRetry, getAny) on a
+// fresh connection instead of waiting it out while every PUT ack behind it
+// waits too.
+var s3ChunkAttempt = 10 * time.Second
+
 func (s *S3) do(method, key string, body []byte, bodySha string, hdr map[string]string) (*http.Response, error) {
+	return s.doCtx(context.Background(), method, key, body, bodySha, hdr)
+}
+
+func (s *S3) doCtx(ctx context.Context, method, key string, body []byte, bodySha string, hdr map[string]string) (*http.Response, error) {
 	u := s.Endpoint + "/" + s.Bucket
 	if key != "" {
 		u += "/" + key
@@ -135,7 +147,7 @@ func (s *S3) do(method, key string, body []byte, bodySha string, hdr map[string]
 	if err != nil {
 		return nil, err
 	}
-	req, err := http.NewRequest(method, pu.String(), bytes.NewReader(body))
+	req, err := http.NewRequestWithContext(ctx, method, pu.String(), bytes.NewReader(body))
 	if err != nil {
 		return nil, err
 	}
@@ -165,7 +177,9 @@ func drainErr(resp *http.Response) error {
 // sha256 of the raw bytes): those differ for every encoded chunk and S3
 // answers 400 XAmzContentSHA256Mismatch.
 func (s *S3) PutChunk(sha string, data []byte) error {
-	resp, err := s.do(http.MethodPut, s.chunkKey(sha), data, "", map[string]string{"If-None-Match": "*"})
+	ctx, cancel := context.WithTimeout(context.Background(), s3ChunkAttempt)
+	defer cancel()
+	resp, err := s.doCtx(ctx, http.MethodPut, s.chunkKey(sha), data, "", map[string]string{"If-None-Match": "*"})
 	if err != nil {
 		return err
 	}
@@ -178,7 +192,9 @@ func (s *S3) PutChunk(sha string, data []byte) error {
 }
 
 func (s *S3) GetChunk(sha string) ([]byte, error) {
-	resp, err := s.do(http.MethodGet, s.chunkKey(sha), nil, "", nil)
+	ctx, cancel := context.WithTimeout(context.Background(), s3ChunkAttempt)
+	defer cancel()
+	resp, err := s.doCtx(ctx, http.MethodGet, s.chunkKey(sha), nil, "", nil)
 	if err != nil {
 		return nil, err
 	}
@@ -194,7 +210,9 @@ func (s *S3) GetChunk(sha string) ([]byte, error) {
 }
 
 func (s *S3) HasChunk(sha string) (bool, error) {
-	resp, err := s.do(http.MethodHead, s.chunkKey(sha), nil, "", nil)
+	ctx, cancel := context.WithTimeout(context.Background(), s3ChunkAttempt)
+	defer cancel()
+	resp, err := s.doCtx(ctx, http.MethodHead, s.chunkKey(sha), nil, "", nil)
 	if err != nil {
 		return false, err
 	}

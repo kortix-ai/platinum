@@ -30,6 +30,7 @@ type store struct {
 	chunksFetched atomic.Int64
 	bytesSent     atomic.Int64
 	treesFetched  atomic.Int64
+	lastPut       atomic.Int64 // unix ns of the last chunk PUT that succeeded (progressCtx)
 }
 
 func newStore(addr, vol string) *store {
@@ -174,6 +175,7 @@ func (s *store) putChunkAt(ctx context.Context, base, sha string, data []byte) e
 			resp.Body.Close()
 			if resp.StatusCode/100 == 2 {
 				s.bytesSent.Add(int64(len(data)))
+				s.lastPut.Store(time.Now().UnixNano())
 				return nil
 			}
 			err = fmt.Errorf("PUT chunk %s: HTTP %d", sha, resp.StatusCode)

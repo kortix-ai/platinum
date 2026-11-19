@@ -424,6 +424,8 @@ func (c *Client) uploadSnap(snap map[string][]byte) error {
 			list = append(list, s)
 		}
 		miss, err := c.st.missing(ctx, list)
+		pctx, stop := c.progressCtx()
+		defer stop()
 		if err == nil {
 			sem := make(chan struct{}, 8)
 			var wg sync.WaitGroup
@@ -433,7 +435,7 @@ func (c *Client) uploadSnap(snap map[string][]byte) error {
 				wg.Add(1)
 				go func(s string) {
 					defer func() { <-sem; wg.Done() }()
-					if e := c.st.putChunk(ctx, s, snap[s]); e != nil {
+					if e := c.st.putChunk(pctx, s, snap[s]); e != nil {
 						emu.Lock()
 						err = e
 						emu.Unlock()

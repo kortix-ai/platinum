@@ -1494,9 +1494,11 @@ func detail(r *wire2.Resp) string {
 
 // upload PUTs the chunks metad lacks (8-wide), re-reading them from the file.
 //
-// Every request has its own ReqTimeout (a missing-check per 4096 names, a
-// PUT per chunk), never one for the whole upload: a publish of many GiB
-// takes as long as its bytes take, and each step still times out.
+// Each missing-check (4096 names) has its own ReqTimeout; the PUTs share a
+// progress deadline (progressCtx), never one for the whole upload nor one
+// per PUT: a PUT may queue behind the store's other uploads for longer than
+// ReqTimeout while chunks keep landing, and a publish of many GiB takes as
+// long as its bytes take.
 func (fd *fileData) upload(shas []string, idx []int) error {
 	list := make([]string, 0, len(idx))
 	for _, i := range idx {
@@ -1515,6 +1517,8 @@ func (fd *fileData) upload(shas []string, idx []int) error {
 		}
 	}
 	f := fd.fh()
+	ctx, stop := fd.c.progressCtx()
+	defer stop()
 	var wg sync.WaitGroup
 	var emu sync.Mutex
 	var first error
@@ -1538,9 +1542,7 @@ func (fd *fileData) upload(shas []string, idx []int) error {
 				err = nil
 			}
 			if err == nil {
-				ctx, cancel := fd.c.reqCtx()
 				err = fd.c.st.putChunk(ctx, shas[i], b)
-				cancel()
 			}
 			if err != nil {
 				emu.Lock()
