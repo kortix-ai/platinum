@@ -129,8 +129,8 @@ p = sbx.process.start(["npm", "run", "dev"], cwd="/app")
 for ev in p.stream():
     if ev.type in ("stdout", "stderr"):
         print(ev.data, end="")
-    if ev.type == "exit":
-        break
+    if ev.type == "stdout" and "ready" in ev.data.lower():
+        break                                    # the server is up
 
 p.signal("SIGTERM")
 ```
@@ -366,7 +366,7 @@ Every SDK exception subclasses `PlatinumError`. It carries `.status`, `.body`, a
 
 Volume calls raise subclasses keyed on `.code`: `VolumeNotFoundError` (a `NotFoundError`), `VolumeExistsError`, `VolumeBusyError` (with `.holders` and `.mounts`), `ReadOnlyMountError` (all `ConflictError`), `QuotaExceededError` (a `ForbiddenError`, with `.limit` and `.max`), and `CommitFailedError` (a `ServerError`, always safe to retry). See [volume errors](../volumes.md#errors).
 
-The SDK does not retry. Handle `RateLimitError` yourself.
+The SDK retries a `429` or `503` (and a `502` or `504` on a GET or DELETE) up to 3 times with backoff, honoring `Retry-After`; `Platinum(retries=0)` turns that off. A `RateLimitError` means those retries ran out.
 
 ```python
 import time

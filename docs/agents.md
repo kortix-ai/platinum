@@ -75,6 +75,8 @@ Tune the grant on the `pt mcp start` line:
 
 `sandbox_id` is optional on every file and exec tool. Omit it, and the server reuses or creates a small default sandbox. A read never creates one. Every result names the sandbox it ran on.
 
+The default `pt-base` template has Python 3.12, but no Node or git. For `run_code` in another language, use `template_list` and `sandbox_create` to select a template with that runtime. See [Sandboxes](sandboxes.md), [Exec](exec.md), [Filesystem](filesystem.md), and [Networking](networking.md) for what each tool does.
+
 ### Drive a browser
 
 When [browsers](browsers.md) are on, an agent can create a browser and drive it without writing CDP or Playwright code. Grant `manage` so it can create and delete one:
@@ -86,8 +88,6 @@ When [browsers](browsers.md) are on, an agent can create a browser and drive it 
 5. `browser_pause` stops billing. `browser_delete` removes the browser and its profile.
 
 The tools never show a CDP URL. The server mints a short-lived URL when it needs one. It keeps the connection for the session, and reconnects after a drop or when the URL expires. A page tool wakes a paused browser. When browsers are off, every browser tool returns one message that says so.
-
-The default `pt-base` template contains only busybox: no Python, Node, or git. For `run_code`, use `template_list` and `sandbox_create` to select a template with a runtime. See [Sandboxes](sandboxes.md), [Exec](exec.md), [Filesystem](filesystem.md), and [Networking](networking.md) for what each tool does.
 
 ## Install the agent skill
 
