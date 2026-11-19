@@ -11,9 +11,6 @@
 
 import { sql } from 'drizzle-orm';
 
-/** Every value a current writer puts in host_commands.status. */
-export const HOST_COMMAND_STATUSES = ['pending', 'in_progress', 'done', 'failed'] as const;
-export type HostCommandStatus = (typeof HOST_COMMAND_STATUSES)[number];
 
 /**
  * Statuses that end a command, for READERS. 'timeout' and 'cancelled' are no
@@ -21,7 +18,7 @@ export type HostCommandStatus = (typeof HOST_COMMAND_STATUSES)[number];
  * there is no migration rewriting those rows, so readers keep treating them as
  * terminal. Writers must use HOST_COMMAND_STATUSES.
  */
-export const HOST_COMMAND_TERMINAL_STATUSES = ['done', 'failed', 'timeout', 'cancelled'] as const;
+const HOST_COMMAND_TERMINAL_STATUSES = ['done', 'failed', 'timeout', 'cancelled'] as const;
 
 /** `('done','failed','timeout','cancelled')`, for `status IN ${...}`. */
 export const HOST_COMMAND_TERMINAL_SQL = sql.raw(`(${HOST_COMMAND_TERMINAL_STATUSES.map((s) => `'${s}'`).join(',')})`);

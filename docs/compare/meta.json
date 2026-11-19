@@ -1,6 +1,9 @@
 {
   "title": "Compare",
   "pages": [
-    "daytona-alternative"
+    "daytona-alternative",
+    "e2b-alternative",
+    "modal-alternative",
+    "agent-sandboxes"
   ]
 }

@@ -67,7 +67,10 @@ func fixLoginEnv() {
 // bootEnvFiles are the KEY=VALUE files pt-init exports before starting the
 // agent: the image's Config.Env, then the create-time env. A volume root's
 // create-time env is in /run/pt/env instead (runenv.go), read first.
-var bootEnvFiles = []string{"/etc/pt-image-env", "/etc/environment"}
+// /etc/pt-env, not /etc/environment: pt-init exports /etc/environment only when it
+// seeded it from /etc/pt-env this boot; otherwise it is the image's own pam_env file,
+// which is not the agent's env, so a HOME there must not stop fixLoginEnv.
+var bootEnvFiles = []string{"/etc/pt-image-env", "/etc/pt-env"}
 
 func envFilesSet(key string) bool {
 	for _, p := range append([]string{runEnvFile()}, bootEnvFiles...) {

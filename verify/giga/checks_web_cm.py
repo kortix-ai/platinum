@@ -218,7 +218,8 @@ def _built(repo: pathlib.Path, note=lambda msg: None) -> pathlib.Path:
                     (top / d).parent.mkdir(parents=True, exist_ok=True); shutil.copy2(s, top / d)
                 elif s.exists():
                     shutil.copytree(s, top / d, ignore=shutil.ignore_patterns(*SKIP_DIRS))
-            failed = _install_and_build(web, _node_env(top))
+            # The copy has no .git: the docs' last-modified dates (apps/web/scripts/docs-lastmod.mjs) come from the checkout's.
+            failed = _install_and_build(web, {**_node_env(top), "PT_LASTMOD_GIT_DIR": str(repo)})
             if not failed:
                 break
             step, out = failed

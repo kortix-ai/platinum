@@ -8508,7 +8508,7 @@ function ApiKeys({ api, me, authedAt }) {
             { key: 'revoked', label: 'Revoked' + (revoked.length ? ' · ' + revoked.length : '') },
           ],
         }),
-        h('a', { href: '/docs/auth', target: '_blank', rel: 'noopener', className: 'text-[11px] text-zinc-500 hover:text-zinc-300 transition-colors' }, 'API key docs ↗'),
+        h('a', { href: '/docs/api-keys', target: '_blank', rel: 'noopener', className: 'text-[11px] text-zinc-500 hover:text-zinc-300 transition-colors' }, 'API key docs ↗'),
       ),
       keys === null
         // Still fetching — quiet placeholder, never the empty-state animation

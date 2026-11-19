@@ -12,7 +12,7 @@ Read `AGENTS.md` (this folder) for routes and the landing's history; this file i
 
 | Surface | Routes | Root | Tokens | Primitives |
 |---|---|---|---|---|
-| **Site** (the brand) | `/`, `/design-system`, `/contact`, `/privacy`, `/terms`, `/cm/<id>`, 404 | `<div className="landing-root">` | `--pt-*` in `app/_landing/landing.css` | `.pt-*` classes in `landing.css` (+ `app/cm/[id]/cm.css`, `app/contact/contact.css`) |
+| **Site** (the brand) | `/`, `/design-system`, `/contact`, `/privacy`, `/terms`, `/cm/<id>`, `/blog`, 404 | `<div className="landing-root">` | `--pt-*` in `app/_landing/landing.css` | `.pt-*` classes in `landing.css` (+ `app/cm/[id]/cm.css`, `app/contact/contact.css`) |
 | **Product** | `/dashboard`, `/_admin`, `/tabs`, `/cli-auth` | none (global) | Tailwind `zinc-*`/`brand-*` remapped in `app/globals.css`; light = `.pt-light` | `.btn-*`, `.input`, `.frame`, `.badge`, `.seg-on` in `globals.css`; `components/*` |
 | **Docs** | `/docs/**` | Fumadocs layout | `--color-fd-*` + `--pt-accent` in `app/docs/(guides)/docs.css` | Fumadocs UI |
 
@@ -67,8 +67,12 @@ Fumadocs `--color-fd-*` (HSL) for "showroom" (light) and "night shift" (dark), p
 
 ## 3. Type
 
-Loaded in `app/layout.tsx`: JetBrains Mono via `next/font/google` (`--font-jetbrains`, weights 300–600) and
-Inter via `next/font/local` (`--font-inter`, 400–600): one face per script from `app/fonts/inter.ts` (generated from `app/fonts/inter/Inter.woff2` by `scripts/build-inter-subsets.py`); a Latin page downloads only the Latin file.
+Loaded in `app/layout.tsx`, all through `next/font/local` (no font is fetched from Google at build): JetBrains Mono
+from `app/fonts/jetbrains-mono.ts` (`--font-jetbrains`, weights 300–600, one face per script stacked in the
+variable) and Inter from `app/fonts/inter.ts` (`--font-inter`, 400–600, one face per script generated from
+`app/fonts/inter/Inter.woff2` by `scripts/build-inter-subsets.py`; a Latin page downloads only the Latin file). The
+docs shell adds IBM Plex Sans from `app/fonts/ibm-plex-sans.ts` (`--font-plex`, 400–600).
+`test/self-hosted-fonts.test.ts` refuses a `next/font/google` import.
 
 | Role (site) | How | Spec |
 |---|---|---|
@@ -197,6 +201,7 @@ app/
   page.tsx              landing (server) + app/_landing/* (its CSS, components, 3D journey)
   design-system/        brand + design system page, islands.tsx, design-system.css
   contact/  cm/[id]/    site pages on landing.css
+  blog/                 the blog (posts are blog/<slug>.md at the app root), blog.css, shell.tsx
   dashboard/  admin/    product SPAs (@ts-nocheck ports)
   docs/(guides)/        Fumadocs, docs.css
 components/             shared React (pt-logo, brand-menu, selects, modals, tabs/)

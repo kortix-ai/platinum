@@ -9,7 +9,7 @@ import { SECRETS_WIRE_VERSION } from './orgSecrets/lease';
 import { MAX_MOUNTS_PER_SANDBOX } from './vol/mounts';
 
 const { envVars: _env, ...columns } = getTableColumns(sandboxes);
-export function residentStartFacts(tx: typeof db, id: string) {
+function residentStartFacts(tx: typeof db, id: string) {
   return tx.select({
     taken: columns,
     minSecretPolicyV: sql<number>`CASE WHEN EXISTS (SELECT 1 FROM ${sandboxSecretBindings} b WHERE b.sandbox_id = ${sql.raw('"sandboxes"."id"')} AND b.revoked_at IS NULL) THEN ${SECRETS_WIRE_VERSION} ELSE 0 END`.mapWith(Number),
@@ -29,7 +29,7 @@ export function residentStartFacts(tx: typeof db, id: string) {
       AND n.state IN ('running', 'starting', 'resuming', 'restoring', 'stopping', 'migrating'))`,
   }).from(sandboxes).where(eq(sandboxes.id, id)).limit(1);
 }
-export type ResidentStartFacts = Awaited<ReturnType<typeof residentStartFacts>>[number];
+type ResidentStartFacts = Awaited<ReturnType<typeof residentStartFacts>>[number];
 
 // No application work runs between claim and read. Errors in either statement
 // roll back both; the caller registers its claim guard immediately on return.

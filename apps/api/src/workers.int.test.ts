@@ -16,7 +16,8 @@ if (S3) {
   process.env.PT_S3_SECRET_KEY = process.env.PT_INT_S3_SECRET_KEY ?? '';
   process.env.PT_S3_REGION = process.env.PT_INT_S3_REGION ?? 'us-east-1';
 }
-const { workersRoute, forgetWorkerList } = await import('./api/workers');
+const { workersRoute, forgetWorkerList, __setWorkerUploadsClient } = await import('./api/workers');
+import type { UploadsClient, WorkerUpload } from './workerUploads';
 const { s3Cfg, makeClient } = await import('./s3');
 const s3Test = S3 ? dbTest : ((name: string, _fn: any) => test.skip(`SKIP: PT_INT_S3_ENDPOINT not set — ${name}`, () => {}));
 
@@ -72,6 +73,21 @@ s3Test('a version upload writes the bundle and celld\'s manifest under deploy/<s
   expect(m).toMatchObject({ schema_version: 1, version, script_name: 'ptagent', main_module: 'index.js', do_classes: ['AgentCell'], sqlite_classes: ['AgentCell'] });
   expect(m.modules).toEqual([{ name: 'index.js', bytes: bundle.byteLength, sha256: digest }]);
   expect(m.raw_metadata.bindings[0].class_name).toBe('AgentCell');
+});
+
+s3Test('a manifest\'s limits (cpu_ms, subrequests) are stored as celld deploy writes them; a bad one is refused, not run at the default', async () => {
+  const withLimits = (limits: unknown) => ({ ...manifest, raw_metadata: { ...manifest.raw_metadata, limits } });
+  const code = new TextEncoder().encode('export default { fetch() { return new Response("cpu") } }\n');
+  const ok = await upload(app, 'cpu-limits', withLimits({ cpu_ms: 120000, subrequests: 50 }), code);
+  expect(ok.status).toBe(201);
+  const v = (await ok.json() as any).version;
+  const m = JSON.parse(await makeClient(s3Cfg()!).file(key('cpu-limits', `deploy/ptagent/${v}/manifest.json`)).text());
+  expect(m.raw_metadata.limits).toEqual({ cpu_ms: 120000, subrequests: 50 });
+  for (const bad of [{ cpu_ms: 0 }, { cpu_ms: 300001 }, { cpu_ms: 1.5 }, { subrequests: 0 }, { subrequests: 10_000_001 }, { memory_mb: 128 }, 5]) {
+    const r = await upload(app, 'cpu-limits', withLimits(bad), new TextEncoder().encode(`export default {} // ${JSON.stringify(bad)}\n`));
+    expect(r.status).toBe(400);
+    expect((await r.json() as any).error).toContain('limits takes cpu_ms');
+  }
 });
 
 s3Test('the same bundle is the same version; a different bundle is a different one', async () => {
@@ -383,6 +399,67 @@ s3Test('delete of a Worker that does not exist is a 404, and another org cannot 
   expect((await other.request('/mine', { method: 'DELETE' })).status).toBe(404);
   expect((await keysUnder(key('mine', ''))).length).toBeGreaterThan(0);
   expect((await app.request('/Bad..Name', { method: 'DELETE' })).status).toBe(400);
+});
+
+// Unfinished multipart uploads are not objects: the object loop above never
+// saw them, so a deleted Worker's parts stayed in the bucket for good (2026-11-16
+// abuse audit). MinIO lists uploads for an exact key only, so the store's
+// prefix listing is stood in for here; the real client is workerUploads.int.test.ts.
+function uploadStore(uploads: WorkerUpload[], opts: { failList?: boolean } = {}): UploadsClient & { live: WorkerUpload[]; asked: string[] } {
+  const live = [...uploads];
+  const asked: string[] = [];
+  return {
+    live, asked,
+    async list(prefix) {
+      asked.push(prefix);
+      if (opts.failList) throw new Error('ListMultipartUploads HTTP 503');
+      return { uploads: live.filter((u) => u.key.startsWith(prefix)) };
+    },
+    async partBytes() { return 1; },
+    async abort(key, uploadId) { const i = live.findIndex((u) => u.key === key && u.uploadId === uploadId); if (i >= 0) live.splice(i, 1); },
+  };
+}
+
+s3Test('delete aborts every unfinished upload in the folder, whatever its age, and none of a neighbour\'s', async () => {
+  const store = uploadStore([
+    { key: key('parts', 'r2/big.bin'), uploadId: 'a', initiated: Date.now() },
+    { key: key('parts', 'r2/big.bin'), uploadId: 'b', initiated: Date.now() - 30 * 86_400_000 },
+    { key: key('parts-too', 'r2/x'), uploadId: 'neighbour', initiated: 0 },
+  ]);
+  __setWorkerUploadsClient(store);
+  try {
+    expect((await upload(app, 'parts')).status).toBe(201);
+    const res = await app.request('/parts', { method: 'DELETE' });
+    const body = await res.json() as any;
+    expect(res.status, JSON.stringify(body)).toBe(200);
+    expect(body.aborted_uploads).toBe(2);
+    expect(store.live.map((u) => u.uploadId)).toEqual(['neighbour']);
+    expect(store.asked).toEqual([key('parts', '')]);
+  } finally { __setWorkerUploadsClient(null); }
+});
+
+s3Test('a Worker whose folder holds nothing but unfinished uploads is deleted, not a 404', async () => {
+  const store = uploadStore([{ key: key('only-parts', 'r2/x'), uploadId: 'u', initiated: Date.now() }]);
+  __setWorkerUploadsClient(store);
+  try {
+    const res = await app.request('/only-parts', { method: 'DELETE' });
+    expect(res.status, await res.clone().text()).toBe(200);
+    expect(await res.json()).toMatchObject({ deleted_objects: 0, aborted_uploads: 1 });
+    expect(store.live).toEqual([]);
+    // And with nothing at all, still a 404.
+    expect((await app.request('/only-parts', { method: 'DELETE' })).status).toBe(404);
+  } finally { __setWorkerUploadsClient(null); }
+});
+
+s3Test('an upload listing that fails does not fail the delete: the objects go, and the meter aborts the rest within seven days', async () => {
+  __setWorkerUploadsClient(uploadStore([], { failList: true }));
+  try {
+    expect((await upload(app, 'flaky')).status).toBe(201);
+    const res = await app.request('/flaky', { method: 'DELETE' });
+    expect(res.status, await res.clone().text()).toBe(200);
+    expect(await res.json()).toMatchObject({ aborted_uploads: 0 });
+    expect(await keysUnder(key('flaky', ''))).toEqual([]);
+  } finally { __setWorkerUploadsClient(null); }
 });
 
 // The endpoint a credential names. Through Cloudflare a request body is capped

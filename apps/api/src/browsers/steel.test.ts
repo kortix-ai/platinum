@@ -1,0 +1,27 @@
+// The browser template's entrypoint reaches the guest through two shells: the
+// build writes it into /sbin/pt-app inside an unquoted heredoc, as
+// `exec sh -c "<entrypoint>"` (infra/scripts/template-from-docker.sh), and the
+// guest's sh reads that line at boot. This replays both steps and checks that
+// the supervisor script arrives byte for byte and parses.
+
+import { expect, test } from 'bun:test';
+import { mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { STEEL_SUPERVISOR, STEEL_TEMPLATE_BUILD } from './steel';
+
+test('the supervisor reaches the guest unchanged through the build heredoc and sh -c', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'steel-ep-'));
+  const ptApp = join(dir, 'pt-app');
+  // The build step, as template-from-docker.sh writes an explicit entrypoint.
+  const build = Bun.spawnSync(['bash', '-c', `cat > "$OUT" << EOF\n#!/bin/sh\nexec sh -c "$ENTRYPOINT_MODE"\nEOF`], {
+    env: { ...process.env, OUT: ptApp, ENTRYPOINT_MODE: STEEL_TEMPLATE_BUILD.entrypoint },
+  });
+  expect(build.exitCode).toBe(0);
+  // The boot step, with the program sh -c would run printed instead of run.
+  const printed = join(dir, 'pt-app.print');
+  writeFileSync(printed, readFileSync(ptApp, 'utf8').replace('exec sh -c ', 'printf %s '));
+  const boot = Bun.spawnSync(['sh', printed]);
+  expect(boot.stdout.toString()).toBe(STEEL_SUPERVISOR);
+  expect(Bun.spawnSync(['sh', '-n', '-c', STEEL_SUPERVISOR]).exitCode).toBe(0);
+});

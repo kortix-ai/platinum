@@ -37,9 +37,9 @@ export const SCAN_DEVICES: ReadonlySet<string> = new Set([
 // What a person clicked on the page: book a call, email us, start on their own.
 // A record without one is an open of the page.
 export const SCAN_CHOICES: ReadonlySet<string> = new Set(['book', 'email', 'self']);
-export type ScanAction = 'open' | 'book' | 'email' | 'self';
+type ScanAction = 'open' | 'book' | 'email' | 'self';
 
-export type ScanFields = { action: ScanAction; device: string; city: string | null; country: string | null };
+type ScanFields = { action: ScanAction; device: string; city: string | null; country: string | null };
 
 /**
  * The scan record's fields, coarse by construction. The device is one of a

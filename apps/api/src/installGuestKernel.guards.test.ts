@@ -8,7 +8,7 @@
 // one guest kernel; the installer must install it with its module set, pin it
 // for get-vmlinux.sh, and never silently overwrite what was there.
 import { test, expect } from 'bun:test';
-import { chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { cpSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 

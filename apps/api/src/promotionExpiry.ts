@@ -28,12 +28,12 @@ import { renderBalanceEmail } from './email/templates/balance';
 // Usage that ran before expires_at settles in batches, a little after it. The
 // sweep waits this long so that usage is already on the ledger and counts as
 // promotion spend, not as cash owed after the take-back.
-export const EXPIRY_GRACE_MS = 15 * 60_000;
+const EXPIRY_GRACE_MS = 15 * 60_000;
 const SWEEP_EVERY_MS = 5 * 60_000;
 const BATCH = 200;
 /** The warning goes out this long before the end, for credit that lived longer than the minimum. */
-export const WARN_BEFORE_SECONDS = 24 * 3600;
-export const WARN_MIN_LIFE_SECONDS = 2 * 86_400;
+const WARN_BEFORE_SECONDS = 24 * 3600;
+const WARN_MIN_LIFE_SECONDS = 2 * 86_400;
 
 /** What is left of a promotion grant, as the take-back counts it (see the header). */
 export function unspentPromoMicros(creditMicros: number, usageSinceMicros: number, balanceMicros: number): number {

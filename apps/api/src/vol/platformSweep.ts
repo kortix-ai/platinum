@@ -46,12 +46,12 @@ import { mapSegmentRaw, parseImageJson, parseIndexRoot } from './format';
 import type { ParsedRoot, SweepIO, SweepListed, SweepProgress, SweepRoot, SweepVolume } from './sweep';
 
 /** The pseudo-volume that holds the seeds' and the empty images' roots. */
-export const PLATFORM_ROOTS_VOLUME = PLATFORM_ORG;
+const PLATFORM_ROOTS_VOLUME = PLATFORM_ORG;
 
 /** A volume as the _platform sweep walks it: the org it belongs to, none for the platform's own roots. */
 type PlatformVolume = SweepVolume & { org?: string };
 
-export type PlatformSweepDeps = {
+type PlatformSweepDeps = {
   /** Every org that has (or had) volumes. */
   orgs(): Promise<string[]>;
   /** That org's sweep IO (gc.ts orgSweepIO): its volumes, their retained roots, and how its walk reads them. */

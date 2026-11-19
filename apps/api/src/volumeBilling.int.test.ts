@@ -464,6 +464,100 @@ dbTest('a compressible upload is billed at what the sweep measured, from when it
   expect(billed).toBeCloseTo(256 * ((end - landed) / HOUR), 3);
 }, 60_000);
 
+// ── a catch-up read in windows (recordSweep windowed) ─────────────────────
+// A volume whose catch-up is too long to read in one statement is read six
+// hours of commits a statement (prod 2026-11-18: 13 days of commits, past
+// statement_timeout on every try). It must bill exactly what the whole read bills.
+
+/** A commit that uploaded `bytes` and landed at `at` (text: exact to the microsecond). */
+async function commitAtText(vol: string, bytes: number, at: string, kind = 'fast'): Promise<void> {
+  const id = `c_${vol}_${Math.random().toString(36).slice(2, 10)}`;
+  await pg!`INSERT INTO volume_commits (id, volume_id, org_id, kind, author_kind, image_sha, index_sha, size_bytes, stats, created_at)
+            VALUES (${id}, ${vol}, ${ORG}, ${kind}, 'mount', 'x', 'x', ${bytes},
+                    ${pg!.json(kind === 'fork' ? {} : { uploadedBytes: bytes })}, ${at}::text::timestamptz)`;
+}
+
+/** What a sweep billed back for `vol`, exact: each catch-up slice's bytes, start and end. */
+const catchUps = async (vol: string) => (await pg!`
+  SELECT billable_bytes::text AS bytes, started_at::text AS from_at, ended_at::text AS to_at FROM volume_billing_intervals
+   WHERE resource_id = ${vol} AND ended_at IS NOT NULL AND billable_bytes > 0 ORDER BY started_at, billable_bytes` as any[])
+  .map((r) => ({ bytes: r.bytes as string, from_at: r.from_at as string, to_at: r.to_at as string }));
+const starts = (xs: Array<{ bytes: string; from_at: string }>) => xs.map(({ bytes, from_at }) => ({ bytes, from_at }));
+
+/** `setup` applied to two new volumes; one recorded whole, one in windows, at `sweptAt` measuring `bytes`. */
+async function bothWays(make: () => Promise<string>, setup: (vol: string) => Promise<void>, bytes: number, sweptAt: Date) {
+  const { recordSweep } = await import('./vol/service');
+  const whole = await make();
+  const windowed = await make();
+  for (const v of [whole, windowed]) await setup(v);
+  expect(await recordSweep([{ id: whole, bytes }], sweptAt)).toEqual([]);
+  expect(await recordSweep([{ id: windowed, bytes }], sweptAt, { windowed: true })).toEqual([]);
+  return { whole, windowed, w: await catchUps(whole), d: await catchUps(windowed) };
+}
+
+dbTest('a catch-up read in windows bills exactly what the whole read bills', async () => {
+  const { recordSweep } = await import('./vol/service');
+  const sweptAt = new Date('2026-10-03T06:00:00Z');
+  const commits: Array<[number, string]> = [
+    [7 * GIB, '2026-10-01 09:00:00+00'],              // before the last sweep: not this catch-up
+    [3 * GIB, '2026-10-01 12:00:00.123456+00'],
+    [GIB, '2026-10-01 23:59:59.999999+00'],           // a day's last microsecond
+    [2 * GIB, '2026-10-02 00:00:00+00'],              // the next day's first
+    [GIB, '2026-10-02 06:00:00+00'],                  // on a window's edge: read once
+    [0, '2026-10-02 08:00:00+00'],                    // uploaded nothing: no weight
+    [5 * GIB + 7, '2026-10-03 05:00:00.5+00'],
+    [9 * GIB, '2026-10-03 07:00:00+00'],              // after the sweep's clock
+  ];
+  // 12 GiB + 7 uploaded, 6 GiB measured: the rise is shared out and rounded down.
+  const { windowed, w, d } = await bothWays(() => sweptVolume(0, new Date('2026-10-01T10:00:00Z')),
+    async (v) => { for (const [b, at] of commits) await commitAtText(v, b, at); }, 6 * GIB, sweptAt);
+  expect(w.length).toBeGreaterThanOrEqual(3);   // a slice a UTC day at least
+  expect(starts(d)).toEqual(starts(w));
+  expect(w.reduce((a, x) => a + Number(x.bytes), 0)).toBeLessThanOrEqual(6 * GIB);
+  expect(await billedBytes(windowed)).toBe(6 * GIB);
+  // Recorded at this clock: the same run again bills nothing more.
+  const n = await intervals(windowed);
+  expect(await recordSweep([{ id: windowed, bytes: 6 * GIB }], sweptAt, { windowed: true })).toEqual([]);
+  expect(await intervals(windowed)).toBe(n);
+}, 60_000);
+
+dbTest('in windows: a never-swept fork lands its inherited bytes where the whole read does', async () => {
+  const sweptAt = new Date('2026-10-06T00:30:00Z');
+  const gone = await sweptVolume(GIB, new Date('2026-10-01T00:00:00Z'));
+  await pg!`UPDATE volumes SET deleted_at = '2026-10-03 13:14:15.161718+00'::text::timestamptz WHERE id = ${gone}`;
+  for (const parent of [gone, null]) {
+    const fork = async () => {
+      await billVolumes();
+      const vol = `vol_vb_${RUN}_${VOLS.length}`;
+      VOLS.push(vol);
+      await pg!`INSERT INTO volumes (id, org_id, name, size_gb, state, type, driver, unique_bytes, swept_bytes, forked_from_volume_id, created_at)
+                VALUES (${vol}, ${ORG}, ${'fork-' + vol.slice(-12)}, 10, 'available', 'vol', 'vold', 0, 0, ${parent}, '2026-10-02 10:00:00+00')`;
+      return vol;
+    };
+    const { w, d } = await bothWays(fork, async (v) => {
+      await commitAtText(v, GIB, '2026-10-02 10:00:00+00', 'fork');
+      await commitAtText(v, GIB, '2026-10-04 01:00:00+00');
+      await commitAtText(v, GIB / 2, '2026-10-05 22:00:00.000001+00');
+    }, 2 * GIB, sweptAt);
+    expect(w.length).toBeGreaterThanOrEqual(3);
+    expect(starts(d)).toEqual(starts(w));
+    // From the parent's delete when it had one, else from the fork itself.
+    expect(w.some((x) => x.from_at.startsWith(parent ? '2026-10-03' : '2026-10-02'))).toBe(true);
+  }
+}, 60_000);
+
+dbTest('in windows: a volume deleted between sweeps is billed to its delete, as by the whole read', async () => {
+  const { w, d } = await bothWays(() => sweptVolume(0, new Date('2026-10-01T00:00:00Z')), async (v) => {
+    await commitAtText(v, GIB, '2026-10-01 06:00:00+00');
+    await commitAtText(v, 2 * GIB, '2026-10-02 06:00:00+00');
+    await commitAtText(v, 4 * GIB, '2026-10-03 06:00:00+00');   // after its delete: not billed
+    await pg!`UPDATE volumes SET deleted_at = '2026-10-02 15:00:00.25+00'::text::timestamptz WHERE id = ${v}`;
+  }, 2 * GIB, new Date('2026-10-04T00:00:00Z'));
+  expect(w.length).toBe(2);
+  expect(w.every((x) => x.to_at.startsWith('2026-10-02 15:00:00.25'))).toBe(true);
+  expect(d).toEqual(w);
+}, 60_000);
+
 // ── through the real sweep ────────────────────────────────────────────────
 
 /** An in-process S3 holding `store`, enough for the block sweep. */

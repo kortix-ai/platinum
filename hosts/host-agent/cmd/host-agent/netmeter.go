@@ -447,7 +447,7 @@ func meterBindLocked(sandboxID, tapName, ip string, steal bool) {
 	if b.ip6 != "" {
 		script += fmt.Sprintf("add element %s m6 { %s : \"%s\" }\n", t, b.ip6, name)
 	}
-	out, err := meterNft(script, "-f", "-")
+	out, err := meterBindTransaction(b, script)
 	if err != nil && steal {
 		// EEXIST: the address still maps to someone else's counter. Drop those
 		// elements and retry once.

@@ -94,7 +94,7 @@ Snapshots, clones, and forks cover the sandbox's own disk, not its [volumes](vol
 
 `backup` copies a **running** sandbox's root filesystem off-host. It pauses the sandbox for the copy, then resumes it. The tar and upload run in the background.
 
-`restore-from-backup` **cold-boots** the latest backup. Files as of the backup survive. Process state does not.
+`restore-from-backup` **cold-boots** the latest completed backup, and answers `409` until one has completed. Files as of the backup survive. Process state does not.
 
 ```ts
 const b = await sbx.backup();

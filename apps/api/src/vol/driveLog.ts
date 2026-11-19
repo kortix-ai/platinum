@@ -91,7 +91,7 @@ import type { HostReply } from './hostApi';
 type Tx = any;
 
 /** Hosts from this vol_v on run volume.logapply. */
-export const DRIVE_LOG_MIN_VOL_V = VOL_V_DRIVE_LOG;
+const DRIVE_LOG_MIN_VOL_V = VOL_V_DRIVE_LOG;
 export const DRIVE_LOG_MAX_ENTRIES = 2000;
 /**
  * The conflict check reads every entry path and each of its parent folders,
@@ -106,7 +106,7 @@ export const DRIVE_LOG_MAX_PATH_BYTES = 8 << 20;
 /** Paths per conflict query: two IN lists of this many stay far under the bind-parameter limit. */
 const PATH_QUERY_CHUNK = 5000;
 const DIR_QUERY_CHUNK = 1000;
-export const DRIVE_LOG_READ_DEFAULT = 500;
+const DRIVE_LOG_READ_DEFAULT = 500;
 /** An inline file's bytes, at most. */
 export const DRIVE_LOG_INLINE_MAX = 64 << 10;
 /** Inline bytes one append carries, at most (413 past it). */
@@ -117,14 +117,14 @@ export const DRIVE_LOG_APPEND_INLINE_MAX = 8 << 20;
  */
 export const DRIVE_LOG_PAGE_INLINE_MAX = 4 << 20;
 /** Rows older than this are compacted (the newest row of a volume stays). */
-export const DRIVE_LOG_TTL_MIN = 30;
+const DRIVE_LOG_TTL_MIN = 30;
 const MAX_VID = 256;
 
 const ok = (body: Record<string, unknown>): HostReply => ({ status: 200, body });
 const bad = (msg: string): HostReply => ({ status: 400, body: { error: msg, code: 'invalid_request' } });
 const deny = (msg: string): HostReply => ({ status: 403, body: { error: msg, code: 'forbidden' } });
 
-export type DriveLogOp = 'put' | 'del' | 'mv' | 'mkdir' | 'rmdir';
+type DriveLogOp = 'put' | 'del' | 'mv' | 'mkdir' | 'rmdir';
 const LOG_OPS: readonly string[] = ['put', 'del', 'mv', 'mkdir', 'rmdir'];
 /**
  * One change. put/mkdir: vid is the new version, baseVid the path's version
@@ -149,17 +149,17 @@ export type DriveLogEntryIn = {
   opId?: string;
 };
 /** mtimeNs is a decimal string: nanoseconds run past 2^53. */
-export type InlineMeta = { mode: number; uid: number; gid: number; mtimeNs: string; holes: boolean };
+type InlineMeta = { mode: number; uid: number; gid: number; mtimeNs: string; holes: boolean };
 
 /** A receiver applies the entry without the writer's commit. */
-export function selfContained(e: DriveLogEntryIn): boolean {
+function selfContained(e: DriveLogEntryIn): boolean {
   return e.op === 'del' || e.op === 'rmdir' || ((e.op === 'put' || e.op === 'mkdir') && !!e.inline);
 }
 
 const U32 = 0xffff_ffff;
 const BASE64 = /^[A-Za-z0-9+/]*={0,2}$/;
 const u32 = (v: unknown) => v === undefined || (Number.isSafeInteger(v) && (v as number) >= 0 && (v as number) <= U32);
-export type DriveLogCommit = { commitId: string; imageSha: string; indexSha: string; sizeBytes: number };
+type DriveLogCommit = { commitId: string; imageSha: string; indexSha: string; sizeBytes: number };
 
 /** A path as the log keys it: relative, no leading slash, no '.' or '..' parts. */
 export function validLogPath(p: unknown): p is string {
@@ -336,7 +336,7 @@ export function applyServed(paths: Map<string, PathState>, mountId: string,
  * (removed, or a file now), or, for an rmdir, inside the folder (something
  * another mount logged there is still present).
  */
-export function contestedBy(paths: Map<string, PathState>, mountId: string, e: DriveLogEntryIn): boolean {
+function contestedBy(paths: Map<string, PathState>, mountId: string, e: DriveLogEntryIn): boolean {
   const other = (st: PathState | undefined) => !!st && [...st.writers].some((w) => w !== mountId);
   const at = (p: string, base: string) => {
     const st = paths.get(p);
@@ -358,7 +358,7 @@ export function contestedBy(paths: Map<string, PathState>, mountId: string, e: D
   return false;
 }
 
-export type PlannedRow = { seq: number; opId: string; entry: DriveLogEntryIn; contested: boolean };
+type PlannedRow = { seq: number; opId: string; entry: DriveLogEntryIn; contested: boolean };
 
 /**
  * The append decision, pure. `existing` maps op ids already in the log to
@@ -387,7 +387,7 @@ export function planAppend(args: {
   return { seqs, rows };
 }
 
-export async function ownMount(hostId: string, mountId: string) {
+async function ownMount(hostId: string, mountId: string) {
   if (mountId.startsWith('vnr_')) return ownReplica(hostId, mountId);
   const [row] = await db.select({ m: volumeMounts, v: volumes }).from(volumeMounts).innerJoin(volumes, eq(volumes.id, volumeMounts.volumeId))
     .where(and(eq(volumeMounts.id, mountId), eq(volumeMounts.hostId, hostId))).limit(1);
@@ -412,7 +412,7 @@ export function appendGeneration(body: unknown): number | null {
 }
 
 /** The writer's row as an append's fence reads it. */
-export type FenceRow = { replica: boolean; generation: number; closed: boolean };
+type FenceRow = { replica: boolean; generation: number; closed: boolean };
 
 /**
  * The fence of one append, pure. A replica must be live and at the append's
@@ -570,8 +570,8 @@ export const appendStats = { oneTrip: 0 };
 export function forgetMountFacts(id?: string): void { if (id) mountFacts.delete(id); else mountFacts.clear(); }
 
 /** A volume.logapply carries its append's rows inline up to these bounds (else the receiver reads them). */
-export const LOG_APPLY_INLINE_MAX_ENTRIES = 256;
-export const LOG_APPLY_INLINE_MAX_BYTES = 256 << 10;
+const LOG_APPLY_INLINE_MAX_ENTRIES = 256;
+const LOG_APPLY_INLINE_MAX_BYTES = 256 << 10;
 /** One append's carried rows, summed over its receivers' commands, at most (the rest get plain commands). */
 export const LOG_APPLY_INLINE_TOTAL_MAX = 4 << 20;
 
@@ -1086,14 +1086,14 @@ export async function eachLimited<T>(items: T[], limit: number, fn: (x: T) => Pr
   await Promise.all(Array.from({ length: Math.min(limit, items.length) }, worker));
 }
 
-export type ReplicaTarget = { id: string; hostId: string; orgId: string; epoch: number; appliedSeq: number | null; streams?: boolean };
+type ReplicaTarget = { id: string; hostId: string; orgId: string; epoch: number; appliedSeq: number | null; streams?: boolean };
 
 /**
  * The open node replicas of a drive volume, other than the writer, that take
  * volume.logapply: on a host at VOL_V_REPLICA_SYNC, for an org with
  * volNodeShareXnode, and with none already waiting.
  */
-export async function replicaLogTargets(volumeId: string, writerMountId: string): Promise<ReplicaTarget[]> {
+async function replicaLogTargets(volumeId: string, writerMountId: string): Promise<ReplicaTarget[]> {
   const rows = await db.execute(sql`
     SELECT r.id, r.host_id, r.org_id, r.epoch, r.applied_seq, h.vol_v FROM volume_node_replicas r
       JOIN volumes v ON v.id = r.volume_id
@@ -1201,7 +1201,7 @@ export async function hostReadDriveLog(hostId: string, mountId: string, q: { aft
  * way are never in it; a commit of `heads` that is not on this volume's head
  * counts for nothing.
  */
-export async function commitsHeadHeld(volumeId: string, heads: string[], ids: string[]): Promise<Set<string>> {
+async function commitsHeadHeld(volumeId: string, heads: string[], ids: string[]): Promise<Set<string>> {
   const want = [...new Set(ids.filter((id) => id !== ''))];
   if (!want.length || !heads.length) return new Set();
   const rows = await db.execute(sql`

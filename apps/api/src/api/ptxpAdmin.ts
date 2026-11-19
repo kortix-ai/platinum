@@ -30,7 +30,7 @@ import type { AuthCtx } from '../auth';
 /** Where server.ts mounts this route, and the prefix it hides from /openapi.json. */
 export const PTXP_ADMIN_PATH = '/internal/admin/ptxp';
 
-export type PtxpOrg = {
+type PtxpOrg = {
   id: string;
   name: string | null;
   slug: string | null;
@@ -64,7 +64,7 @@ function enabledIds(): string[] {
 }
 
 /** The orgs an id, slug or member email names (several only for an email). */
-export async function resolvePtxpOrgs(ref: string): Promise<PtxpOrg[]> {
+async function resolvePtxpOrgs(ref: string): Promise<PtxpOrg[]> {
   const q = ref.trim();
   if (!q) return [];
   const rows = q.includes('@')
