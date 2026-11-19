@@ -21,8 +21,8 @@ import { publicRegionForDatacenter } from '../regions';
 import { getAdminOrgId, type AuthCtx } from '../auth';
 import {
   STEEL_TEMPLATE, STEEL_TEMPLATE_BUILD, STEEL_PORT, STEEL_SANDBOX, STEEL_ENV,
-  CDP_PROBE_CMD, cdpProbeOk, CDP_PROBE_EXEC_TIMEOUT_MS, CDP_PROBE_INTERVAL_MS,
-  CDP_READY_TIMEOUT_MS, SANDBOX_RUNNING_TIMEOUT_MS,
+  cdpProbeCmd, cdpProbeOk, CDP_PROBE_WAIT_MS, CDP_PROBE_EXEC_SLACK_MS, CDP_PROBE_INTERVAL_MS,
+  CDP_READY_TIMEOUT_MS, SANDBOX_RUNNING_TIMEOUT_MS, SANDBOX_RUNNING_POLL_MS,
 } from './steel';
 import { STEEL_TEMPLATE_PREFIX, oneCdpProbe } from './steel';
 
@@ -187,6 +187,8 @@ export async function buildTemplate(auth: AuthCtx): Promise<{ status: number; bo
 
 // ── readiness ───────────────────────────────────────────────────────────────
 
+// The create and resume calls already hold until the box is running (up to 60 s).
+// Only a box their hold did not see get there is read again here.
 async function waitRunning(sandboxId: string, deadline: number): Promise<void> {
   for (;;) {
     const [s] = await db.select({ state: sandboxes.state, deletedAt: sandboxes.deletedAt }).from(sandboxes)
@@ -195,17 +197,29 @@ async function waitRunning(sandboxId: string, deadline: number): Promise<void> {
     if (s.state === 'running') return;
     if (s.state === 'failed-start') throw new Error('the browser sandbox failed to start');
     if (Date.now() > deadline) throw new Error(`the browser sandbox did not reach running (state ${s.state})`);
-    await Bun.sleep(1000);
+    await Bun.sleep(SANDBOX_RUNNING_POLL_MS);
   }
 }
 
+// Each probe waits inside the guest (cdpProbeCmd), never past the deadline, so
+// readiness is seen within one in-guest poll and the request stays inside its
+// budget. Only an exec that failed outright is retried after a pause.
 async function waitCdp(sandboxId: string, deadline: number): Promise<void> {
   for (;;) {
-    try { if (cdpProbeOk(await execInvm(sandboxId, CDP_PROBE_CMD, CDP_PROBE_EXEC_TIMEOUT_MS))) return; }
+    const waitMs = Math.min(CDP_PROBE_WAIT_MS, Math.max(1000, deadline - Date.now()));
+    try { if (cdpProbeOk(await execInvm(sandboxId, cdpProbeCmd(waitMs / 1000), waitMs + CDP_PROBE_EXEC_SLACK_MS))) return; }
     catch { /* guest not answering yet */ }
-    if (Date.now() > deadline) throw new Error('Chromium did not answer on its CDP endpoint in time');
+    if (Date.now() >= deadline) throw new Error('Chromium did not answer on its CDP endpoint in time');
     await Bun.sleep(CDP_PROBE_INTERVAL_MS);
   }
+}
+
+/** Ready to hand out: the sandbox is running and Chromium answers. `answered` is the
+ *  state the create/resume call returned; `onRunning` runs once the box is running. */
+async function waitReady(sandboxId: string, answered: unknown, runningDeadline: number, onRunning?: () => Promise<void>): Promise<void> {
+  if (answered !== 'running') await waitRunning(sandboxId, runningDeadline);
+  await onRunning?.();
+  await waitCdp(sandboxId, Date.now() + CDP_READY_TIMEOUT_MS);
 }
 
 // ── CDP URL ─────────────────────────────────────────────────────────────────
@@ -323,11 +337,14 @@ async function initialize(auth: AuthCtx, id: string, templateId: string, input: 
       if (!kept.length && await cleanIfDeleted(auth, id)) throw deletedWhileStarting();
     }
     if (res.status >= 400 || !sandboxId) throw new Error(`sandbox create answered ${res.status}: ${res.body?.error ?? 'no sandbox id'}`);
-    await waitRunning(sandboxId, t0 + SANDBOX_RUNNING_TIMEOUT_MS);
-    // Create only exposes once the box is running inside its own 60 s hold.
-    const ex = await sbxCall(auth, 'POST', `/${sandboxId}/expose`, { port: STEEL_PORT, public: false });
-    if (ex.status >= 400) throw new Error(`exposing port ${STEEL_PORT} answered ${ex.status}: ${ex.body?.error ?? ''}`);
-    await waitCdp(sandboxId, Date.now() + CDP_READY_TIMEOUT_MS);
+    // Create exposes the port itself when its 60 s hold saw the box running, and
+    // says so in `exposed`. Only a create whose hold ran out needs the call here.
+    const exposed = res.status === 201 && Array.isArray(res.body?.exposed)
+      && res.body.exposed.some((x: any) => x?.port === STEEL_PORT);
+    await waitReady(sandboxId, res.status === 201 ? res.body?.state : undefined, t0 + SANDBOX_RUNNING_TIMEOUT_MS, exposed ? undefined : async () => {
+      const ex = await sbxCall(auth, 'POST', `/${sandboxId}/expose`, { port: STEEL_PORT, public: false });
+      if (ex.status >= 400) throw new Error(`exposing port ${STEEL_PORT} answered ${ex.status}: ${ex.body?.error ?? ''}`);
+    });
     const now = new Date();
     await db.update(browsers).set({ readyAt: now, updatedAt: now })
       .where(and(eq(browsers.id, id), isNull(browsers.deletedAt), isNull(browsers.failedAt)));
@@ -408,8 +425,7 @@ export async function resumeBrowser(auth: AuthCtx, id: string) {
   // A resumed box is not ready until Chromium answers again. It is left
   // running on a timeout: the profile is the customer's, never ours to drop.
   try {
-    await waitRunning(sid, t0 + SANDBOX_RUNNING_TIMEOUT_MS);
-    await waitCdp(sid, Date.now() + CDP_READY_TIMEOUT_MS);
+    await waitReady(sid, res.status === 200 ? res.body?.state : undefined, t0 + SANDBOX_RUNNING_TIMEOUT_MS);
   } catch (e) {
     throw new BrowserError(504, 'browser_not_ready', `browser resumed but is not ready: ${(e as Error).message}`);
   }

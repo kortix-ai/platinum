@@ -43,7 +43,8 @@ mock.module('../compat/core/dispatch', () => ({
                  metadata = ${pg.json({ ...body.metadata, exposures: { 3000: { public: false, has_token: true, generation: 0 } } })}
                WHERE id = ${id}`;
       lastSandbox = id;
-      return { status: 201, body: { id, state: bootState } };
+      // A create whose hold saw the box running exposes the port and says so.
+      return { status: 201, body: { id, state: bootState, ...(bootState === 'running' ? { exposed: [{ port: 3000, public: false }] } : {}) } };
     }
     if (method === 'POST' && path.endsWith('/expose')) return { status: 200, body: {} };
     if (method === 'DELETE' && !path.includes('/expose/')) {
@@ -129,10 +130,13 @@ dbTest('off: every /v1/browsers route is a 404 before any handler runs', async (
 dbTest('another org cannot read, pause, mint for or delete a browser', async () => {
   await setFlag(true);
   bootState = 'running';
+  calls.length = 0;
   const created = await call(orgA, 'POST', '/v1/browsers', { name: 'mine' });
   expect(created.status).toBe(201);
   expect(created.body.status).toBe('running');
   expect(created.body.cdp_url).toMatch(/^wss?:\/\/3000-.*\?t=.+/);
+  // The create exposed the port while running: no second round trip for it.
+  expect(calls.map((c) => `${c.method} ${c.path}`)).toEqual(['POST /']);
   const id = created.body.id;
 
   calls.length = 0;

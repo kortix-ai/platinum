@@ -30,8 +30,16 @@ def fake_ctx(on=False):
 
 
 class BrowsersOn(unittest.TestCase):
-    def test_survive_is_serial(self):
+    def test_flag_flipping_checks_are_serial(self):
         self.assertTrue(REGISTRY["browsers.survive"].serial)
+        self.assertTrue(REGISTRY["browsers.lifecycle"].serial)
+
+    def test_lifecycle_off_without_operator_credential_asserts_off_contract(self):
+        ctx, puts, _ = fake_ctx(on=False)
+        with patch.object(c, "_operator_key", return_value=None):
+            c.browsers_lifecycle(ctx)
+        self.assertEqual(puts, [])
+        ctx.metric.assert_called_with("browsers_enabled", False)
 
     def test_mcp_browser_tools_is_a_serial_correctness_check(self):
         spec = REGISTRY["mcp.browser_tools"]
