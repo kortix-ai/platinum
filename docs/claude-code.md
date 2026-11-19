@@ -98,3 +98,4 @@ See [Clone or fork a sandbox](snapshots.md#clone-or-fork-a-sandbox).
 - [Run Codex in a cloud sandbox](codex.md)
 - [Develop inside a sandbox](dev-sandbox.md)
 - [Secrets](secrets.md) and [Networking](networking.md)
+- [Run Docker in a sandbox](docker.md): let the agent build and run containers

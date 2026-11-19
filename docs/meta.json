@@ -13,6 +13,7 @@
     "snapshots",
     "volumes",
     "browsers",
+    "docker",
     "---Work inside---",
     "exec",
     "processes",
