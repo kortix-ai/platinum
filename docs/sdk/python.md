@@ -397,4 +397,5 @@ Optional extras run other frameworks' agent tools in Platinum sandboxes:
 | OpenAI Agents SDK | `pip install 'platinum-sdk[openai-agents]'` | [OpenAI Agents SDK](openai-agents.md) |
 | LangChain Deep Agents | `pip install 'platinum-sdk[deepagents]'` | [LangChain Deep Agents](deepagents.md) |
 | Pydantic AI | `pip install 'platinum-sdk[pydantic-ai]' pydantic-ai-harness` | [Pydantic AI](pydantic-ai.md) |
+| Google ADK | `pip install 'platinum-sdk[adk]'` | [Google ADK](adk.md) |
 
