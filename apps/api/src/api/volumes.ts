@@ -706,6 +706,7 @@ export const volumesRoute = new Hono<Env>()
   // waits on that id (GET .../wait) until its mount shows it.
   .post('/:v/commit', wrap(async (c) => {
     const vol = await loadVolume(c);
+    if (isSharedfs(vol)) return err(c, 422, 'sharedfs_unsupported', SHAREDFS_NO_COMMITS);
     const body = await jsonObjectBody(c.req);
     // A client that sends `Prefer: respond-async` gets 202 with the command
     // ids while a commit is still running and polls with them; one that does
@@ -880,6 +881,7 @@ export const volumesRoute = new Hono<Env>()
 
   .put('/:v/tags/:tag', wrap(async (c) => {
     const vol = await loadVolume(c);
+    if (isSharedfs(vol)) return err(c, 422, 'sharedfs_unsupported', SHAREDFS_NO_COMMITS);
     const body = await jsonObjectBody(c.req);
     if (!validTagName(c.req.param('tag'))) return err(c, 400, 'bad_request', TAG_NAME_RULE, { tag: c.req.param('tag') });
     const found = await resolveOr404(vol, refField(body.commit, 'commit', 'head'));
@@ -900,6 +902,7 @@ export const volumesRoute = new Hono<Env>()
   .post('/:v/restore', wrap(async (c) => {
     const auth = c.get('auth');
     const vol = await loadVolume(c);
+    if (isSharedfs(vol)) return err(c, 422, 'sharedfs_unsupported', SHAREDFS_NO_COMMITS);
     const body = await jsonObjectBody(c.req);
     if (typeof body.to !== 'string' || !body.to) return err(c, 400, 'bad_request', 'to is required (a commit id, a tag or head)');
     const to = await pinnable(vol, await resolveOr404(vol, body.to), { auth, paced: true });
@@ -911,6 +914,7 @@ export const volumesRoute = new Hono<Env>()
   .post('/:v/fork', wrap(async (c) => {
     const auth = c.get('auth');
     let vol = await loadVolume(c);
+    if (isSharedfs(vol)) return err(c, 422, 'sharedfs_unsupported', SHAREDFS_NO_COMMITS);
     const blocked = await volumeSpendGate(c);
     if (blocked) return blocked;
     const body = await jsonObjectBody(c.req);
@@ -1317,6 +1321,25 @@ const SHAREDFS_PUT_MAX_BYTES = MAX_REQUEST_BODY_BYTES;
 
 /** Routes a shared volume answers 422 on: they work on block commits. */
 const SHAREDFS_BLOCK_ONLY = 'this works on block volumes only; on a shared volume write files with PUT /files/content and create folders with POST /files/folder';
+
+/**
+ * Commit, pull, tag, restore and fork on a shared volume. The host's volume
+ * daemon holds no writer for a shared mount, so a commit sent there would
+ * come back as a detached mount (404), and the rest found no commit "head"
+ * (404); the answer is given here instead.
+ */
+const SHAREDFS_NO_COMMITS = 'a shared volume has no commits: every write is live on every mount, so there is nothing to commit, pull, tag, restore or fork';
+
+/**
+ * A mount of a shared volume. Such a mount is node-shared with no replica of
+ * its own (SHAREDFS_SHARE_COLUMNS); only then is the volume read, so a block
+ * mount's commit costs no extra query.
+ */
+async function isSharedfsMount(m: { volumeId: string; shareEffective: string | null; replicaId: string | null }): Promise<boolean> {
+  if (m.shareEffective !== 'node' || m.replicaId) return false;
+  const [v] = await db.select({ fsType: volumes.fsType }).from(volumes).where(eq(volumes.id, m.volumeId)).limit(1);
+  return isSharedfs(v);
+}
 
 /**
  * The answer to a held request whose commit (or pull) is still running: not a
@@ -1974,6 +1997,7 @@ export const sandboxVolumesRoute = new Hono<Env>()
     const [sbx, m] = await Promise.all([loadSandbox(c), findSandboxMount(c.req.param('id'), mountParam(c))]);
     if (!m) return err(c, 404, 'mount_not_found', `sandbox ${sbx.id} has no volume mount ${JSON.stringify(mountParam(c))}`);
     if (m.readOnly) return err(c, 409, 'read_only_mount', 'a read-only mount has nothing to commit');
+    if (await isSharedfsMount(m)) return err(c, 422, 'sharedfs_unsupported', SHAREDFS_NO_COMMITS);
     const body = await jsonObjectBody(c.req);
     const wait = boolField(body.wait, 'wait', true);
     // A node attachment commits through its replica: the one writer every
@@ -2020,6 +2044,7 @@ export const sandboxVolumesRoute = new Hono<Env>()
     const sbx = await loadSandbox(c);
     const m = await findSandboxMount(sbx.id, mountParam(c));
     if (!m) return err(c, 404, 'mount_not_found', `sandbox ${sbx.id} has no volume mount ${JSON.stringify(mountParam(c))}`);
+    if (await isSharedfsMount(m)) return err(c, 422, 'sharedfs_unsupported', SHAREDFS_NO_COMMITS);
     const body = await jsonObjectBody(c.req);
     // A client that sends `Prefer: respond-async` gets 202 with the command id
     // while the pull is still running and polls with it; one that does not is
