@@ -16,9 +16,9 @@ const row = (over: Record<string, unknown> = {}) => ({
   last_error: null, created_at: '2026-11-18T00:00:00Z', updated_at: '2026-11-18T00:00:00Z', ...over,
 });
 
-async function server(routes: Route[], opts: { permissions?: any; confinedSandboxId?: string } = {}) {
+async function server(routes: Route[], opts: { permissions?: any; confinedSandboxId?: string; retries?: number } = {}) {
   const m = routeMock(routes);
-  const c = await connectServer(new Platinum({ token: 'x', apiUrl: 'http://mock', fetch: m.fetch, retries: 0 }),
+  const c = await connectServer(new Platinum({ token: 'x', apiUrl: 'http://mock', fetch: m.fetch, retries: opts.retries ?? 0 }),
     { permissions: opts.permissions ?? ALL_PERMISSIONS, confinedSandboxId: opts.confinedSandboxId, browserPool: new BrowserPool({ connectTimeoutMs: 2_000 }) });
   return { m, c, call: async (name: string, args: Record<string, unknown>) => {
     const r = await callTool(c.client, name, args);
@@ -54,7 +54,7 @@ describe('browser lifecycle tools', () => {
     await c.close();
   });
 
-  it('browser_list pages with next_offset; browser_get shows a status it does not know', async () => {
+  it('browser_list pages with next_offset; browser_get shows unresponsive and says what it means', async () => {
     const { c, call } = await server([
       { method: 'GET', path: '/v1/browsers', respond: ({ query }) => ({ json: { rows: [row({ id: `brw_${query.offset}` })], total: 3, has_more: Number(query.offset) < 2 } }) },
       { method: 'GET', path: '/v1/browsers/brw_u', respond: () => ({ json: row({ id: 'brw_u', status: 'unresponsive' }) }) },
@@ -65,10 +65,12 @@ describe('browser lifecycle tools', () => {
     const g = await call('browser_get', { browser_id: 'brw_u' });
     expect(g.isError).toBeFalsy();
     expect(g.structuredContent.status).toBe('unresponsive');
+    const tools = Object.fromEntries((await c.client.listTools()).tools.map((t) => [t.name, t]));
+    expect(tools.browser_get.description).toMatch(/unresponsive/);
     await c.close();
   });
 
-  it('a page tool on a failed browser explains instead of connecting; on an unknown status it tries and says what it saw', async () => {
+  it('a page tool on a failed browser explains instead of connecting; on an unresponsive one it tries and says what it saw', async () => {
     const { m, c, call } = await server([
       { method: 'GET', path: '/v1/browsers/brw_f', respond: () => ({ json: row({ id: 'brw_f', status: 'failed', last_error: 'chromium crashed' }) }) },
       { method: 'GET', path: '/v1/browsers/brw_u', respond: () => ({ json: row({ id: 'brw_u', status: 'unresponsive' }) }) },
@@ -80,7 +82,7 @@ describe('browser lifecycle tools', () => {
     expect(m.countPath('POST', '/cdp-url')).toBe(0);
     const u = await call('browser_navigate', { browser_id: 'brw_u', url: 'https://example.com' });
     expect(u.isError).toBe(true);
-    expect(u.text).toMatch(/Could not open a CDP connection to browser brw_u \(status unresponsive\).*browser_get/);
+    expect(u.text).toMatch(/Could not open a CDP connection to browser brw_u \(status unresponsive\).*pause and resume/);
     await c.close();
   });
 
@@ -91,7 +93,23 @@ describe('browser lifecycle tools', () => {
     ]);
     const r = await call('browser_screenshot', { browser_id: 'brw_1' });
     expect(r.isError).toBe(true);
-    expect(r.text).toMatch(/not ready to take a connection yet \(503\)/);
+    expect(r.text).toMatch(/not ready to take a connection yet \(503\).*unresponsive/);
+    await c.close();
+  });
+
+  it('an unresponsive browser: the 503 browser_not_ready mint is retried after its Retry-After, then connects', async () => {
+    const { m, c, call } = await server([
+      { method: 'GET', path: '/v1/browsers/brw_u', respond: () => ({ json: row({ id: 'brw_u', status: 'unresponsive', last_error: 'Chromium is not answering' }) }) },
+      { method: 'POST', path: '/v1/browsers/brw_u/cdp-url', respond: ({ hit }) => hit === 0
+        ? { status: 503, json: { error: 'Chromium is not answering', code: 'browser_not_ready' }, headers: { 'retry-after': '1' } }
+        : { json: { cdp_url: 'ws://127.0.0.1:9/?t=SECRET-cdp-token-123', expires_at: '2099-01-01T00:00:00Z' } } },
+    ], { retries: 2 });
+    const t0 = Date.now();
+    const r = await call('browser_read_page', { browser_id: 'brw_u' });
+    expect(Date.now() - t0).toBeGreaterThanOrEqual(900);
+    expect(m.countPath('POST', '/cdp-url')).toBe(2);
+    // The second mint got a URL; nothing listens on it here, so the connect fails with the status it saw.
+    expect(r.text).toMatch(/Could not open a CDP connection to browser brw_u \(status unresponsive\)/);
     await c.close();
   });
 

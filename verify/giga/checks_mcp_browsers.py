@@ -3,8 +3,9 @@
 One check runs this checkout's MCP server (packages/mcp/index.ts under bun, stdio) against the target
 with every tool group granted, and walks what an agent does: create a browser, open a page, read it,
 click, take a screenshot, evaluate, pause it, wake it by reading the page again (connecting wakes a
-paused browser), and delete it. Every tool result is searched for a CDP URL or token. Where browsers
-are switched off the check asserts the one off message instead.
+paused browser), and delete it. Every tool result is searched for a CDP URL or token. Browsers are off
+by default: where the target gives an operator credential, browsers_on() switches them on for the
+check (so it is serial), and puts them back after.
 
 Needs bun on the runner. The first run installs packages/sdk-ts (and builds it) and packages/mcp from
 their lockfiles if their node_modules are missing.
@@ -16,6 +17,7 @@ import shutil
 import subprocess
 import time
 
+from checks_browsers import browsers_on
 from core import Fail, Skip, check, clock
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -95,10 +97,15 @@ def _ok(name, res):
     return res.get("structuredContent") or {}
 
 
-@check("mcp.browser_tools", "browsers", kind="correctness", cost="heavy")
+@check("mcp.browser_tools", "browsers", kind="correctness", cost="heavy", serial=True)
 def mcp_browser_tools(ctx):
+    """An agent drives a browser end to end through the MCP server's browser tools."""
     _prepare()
-    code, b, _ = ctx.req("GET", "/v1/browsers?limit=1")
+    with browsers_on(ctx):
+        _drive(ctx)
+
+
+def _drive(ctx):
     m = _Mcp(ctx)
     bid = None
     try:
@@ -109,23 +116,13 @@ def mcp_browser_tools(ctx):
         missing = BROWSER_TOOLS - names
         if missing:
             raise Fail(f"tools/list lacks {sorted(missing)}")
-        if code == 404:
-            res = m.call("browser_list", {})
-            if not res.get("isError") or "Browsers are not enabled" not in _text(res):
-                raise Fail(f"browsers are off, but browser_list said: {_text(res)[:200]}")
-            ctx.metric("browsers_enabled", False)
-            ctx.note("browsers are switched off on this target: asserted the off message only")
-            return
-        if code != 200:
-            raise Fail(f"GET /v1/browsers -> {code}: {str(b)[:200]}")
-        ctx.metric("browsers_enabled", True)
+        listed = _ok("browser_list", m.call("browser_list", {}))
+        if not isinstance(listed.get("browsers"), list):
+            raise Fail(f"browser_list -> {str(listed)[:200]}")
 
         ctx.reserve()
         t0 = clock()
-        res = m.call("browser_create", {"name": f"giga-mcp-{os.urandom(3).hex()}"})
-        if res.get("isError") and "image is still being built" in _text(res):
-            raise Skip("the browser template is not built on this target")
-        bid = _ok("browser_create", res).get("id")
+        bid = _ok("browser_create", m.call("browser_create", {"name": f"giga-mcp-{os.urandom(3).hex()}"})).get("id")
         ctx.time("mcp_browser_create", (clock() - t0) * 1000)
         code, row, _ = ctx.req("GET", f"/v1/browsers/{bid}")
         if code == 200 and isinstance(row, dict) and row.get("sandbox_id"):

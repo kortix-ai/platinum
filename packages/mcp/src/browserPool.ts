@@ -226,11 +226,16 @@ export class BrowserPool {
     const waking = status === 'paused' || status === 'resuming' || status === 'starting';
     // 3. Mint a short-lived URL and connect. 4xx/5xx from the mint propagate (the
     //    tool error mapper explains browser_not_ready, browser_not_running, 404).
+    //    An unresponsive browser (Chromium not answering; its server restarts by
+    //    itself) is minted for anyway: the mint answers 503 browser_not_ready with
+    //    Retry-After until it answers, and the client's own retries honour that,
+    //    so a quick restart is waited out and a long one ends in that 503.
     const minted = await client.browsers.cdpUrl(id, { ttlSeconds: this.urlTtlSeconds });
     try {
       const conn = await CdpConnection.connect(minted.cdp_url, waking ? this.wakeTimeoutMs : this.connectTimeoutMs);
       e.connExpiresAt = Date.parse(minted.expires_at) || Date.now() + this.urlTtlSeconds * 1000;
       if (status === 'paused') notes.push(`browser ${id} was paused; connecting woke it (it bills again while running)`);
+      else if (status === 'unresponsive') notes.push(`browser ${id} was unresponsive and its browser server restarted; tabs open before are gone`);
       else if (status !== 'running') notes.push(`browser ${id} was ${status}; connected`);
       return conn;
     } catch (err) {
@@ -239,7 +244,7 @@ export class BrowserPool {
       const why = err instanceof Error ? err.message : 'connection failed';
       const next = now === 'paused' || now === 'pausing'
         ? 'Call browser_resume, then retry.'
-        : now === 'running'
+        : now === 'running' || now === 'unresponsive'
           ? 'Retry in a few seconds; if it keeps failing, pause and resume the browser.'
           : `Check it with browser_get; if it stays ${now}, pause and resume it or delete it.`;
       throw new BrowserToolError(`Could not open a CDP connection to browser ${id} (status ${now}): ${why}. ${next}`);

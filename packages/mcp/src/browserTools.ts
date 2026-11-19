@@ -91,8 +91,9 @@ function browserErrorText(e: unknown, browserId?: string): string {
       return `A create with the same idempotency key is still running. Wait a few seconds, then check browser_list. ${e.message}`;
     }
     if (e.code === 'browser_not_ready' || (e.status === 503 && /browser/.test(e.message) && e.code !== 'browser_template_unavailable')) {
-      return `Browser${b} is not ready to take a connection yet (503). Wait a few seconds and call again; `
-        + `if it persists, check browser_get. ${e.message}`;
+      // The client already retried this as long as the server's Retry-After said to.
+      return `Browser${b} is not ready to take a connection yet (${e.status}): Chromium is starting or restarting `
+        + `(browser_get then reads unresponsive). Wait a few seconds and call again; if it persists, pause and resume it. ${e.message}`;
     }
     if (e.code === 'browser_template_unavailable') {
       return `The browser image is still being built on this server (503). Wait a minute and create again. ${e.message}`;
@@ -513,7 +514,8 @@ export function registerBrowserTools(
       pool.remember(client, b.id, b.cdp_url, b.cdp_url_expires_at);
       const r = row(b);
       const idle = r.idle_timeout_minutes ? `pauses itself after ${r.idle_timeout_minutes}m idle` : 'never pauses by itself';
-      return out([], [`created browser ${r.id} (${r.status})${r.region ? ` in ${r.region}` : ''}`,
+      const hint = r.status === 'unresponsive' ? ['Chromium is not answering yet; it restarts by itself and page tools wait for it'] : [];
+      return out(hint, [`created browser ${r.id} (${r.status})${r.region ? ` in ${r.region}` : ''}`,
         `[bills while running; ${idle}. browser_pause to stop billing, browser_delete when done]`], r);
     } catch (e) {
       return fail(e);
@@ -549,8 +551,9 @@ export function registerBrowserTools(
 
   if (can('read')) server.registerTool('browser_get', {
     title: 'Get browser',
-    description: 'Show one browser: status (starting, running, pausing, paused, resuming, failed, deleted, or a newer one), '
-      + 'idle timeout, and the last error of a failed browser.',
+    description: 'Show one browser: status (starting, running, unresponsive, pausing, paused, resuming, failed, deleted, or a newer one), '
+      + 'idle timeout, and the last error of a failed or unresponsive browser. Unresponsive: the sandbox runs but Chromium '
+      + 'is not answering; its server restarts by itself within seconds (open tabs are lost), and page tools wait for it.',
     inputSchema: { browser_id: browserId },
     outputSchema: { ...rowShape },
     annotations: { readOnlyHint: true, idempotentHint: true },

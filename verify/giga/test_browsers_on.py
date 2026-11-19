@@ -3,6 +3,7 @@ import unittest
 from unittest.mock import Mock, patch
 
 import checks_browsers as c
+import checks_mcp_browsers  # noqa: F401  registers mcp.browser_tools
 from core import REGISTRY, Skip
 
 READY = [{"name": "steel-browser-9ba1a6d6-54d2f983", "state": "ready"}]
@@ -31,6 +32,11 @@ def fake_ctx(on=False):
 class BrowsersOn(unittest.TestCase):
     def test_survive_is_serial(self):
         self.assertTrue(REGISTRY["browsers.survive"].serial)
+
+    def test_mcp_browser_tools_is_a_serial_correctness_check(self):
+        spec = REGISTRY["mcp.browser_tools"]
+        self.assertTrue(spec.serial)
+        self.assertEqual(spec.kind, "correctness")
 
     def test_off_without_operator_credential_skips_and_changes_nothing(self):
         ctx, puts, _ = fake_ctx(on=False)
