@@ -10,31 +10,43 @@ A volume is stored durably, apart from any one sandbox, so any sandbox in your o
 
 ## Create or open a volume
 
-`open` returns the volume with that name and creates it when it does not exist. `create` fails with `volume_exists` when the name is taken.
+A volume has one of two types, fixed when it is created:
+
+- **`sharedfs`** (the default): one live file system. Every mount reads and writes it at once and sees the others' changes within moments, with no commits. History, tags, restore, fork and exclusive mounts do not apply.
+- **`block`**: each mount works on its own copy, shared through commits. Everything under [Commit and pull](#commit-and-pull) and [Browse history, tag, restore, and fork](#browse-history-tag-restore-and-fork) applies to block volumes. Ask for one with `type: "block"`.
+
+`create` makes a `sharedfs` volume unless you pass a type, and fails with `volume_exists` when the name is taken. `open` returns the volume with that name and creates a `block` volume when it does not exist.
 
 ```ts
 import { Platinum } from "@platinum-dev/sdk";
 
 const client = new Platinum({ url: process.env.PT_API_URL, token: process.env.PT_TOKEN });
-const vol = await client.volumes.open("data");        // get or create
-const fresh = await client.volumes.create("models");  // must be new
+const shared = await client.volumes.create("models");                     // sharedfs
+const disk = await client.volumes.create("builds", { type: "block" });    // block
+const vol = await client.volumes.open("data");                            // get, or create a block volume
 ```
 ```python
 import os
 from platinum import Platinum
 
 client = Platinum(token=os.environ["PT_TOKEN"], api_url=os.environ["PT_API_URL"])
-vol = client.volumes.open("data")        # get or create
-fresh = client.volumes.create("models")  # must be new
+shared = client.volumes.create("models")                  # sharedfs
+disk = client.volumes.create("builds", type="block")      # block
+vol = client.volumes.open("data")                         # get, or create a block volume
 ```
 ```bash
 pt vol create models
+pt vol create builds --type block
 ```
 ```curl
-curl -X PUT "$PT_API_URL/v1/volumes/data" -H "Authorization: Bearer $PT_TOKEN"
 curl -X POST "$PT_API_URL/v1/volumes" -H "Authorization: Bearer $PT_TOKEN" \
   -H "Content-Type: application/json" -d '{"name": "models"}'
+curl -X POST "$PT_API_URL/v1/volumes" -H "Authorization: Bearer $PT_TOKEN" \
+  -H "Content-Type: application/json" -d '{"name": "builds", "type": "block"}'
+curl -X PUT "$PT_API_URL/v1/volumes/data" -H "Authorization: Bearer $PT_TOKEN"
 ```
+
+When no host can serve shared volumes, creating one answers `503 sharedfs_unavailable`; a volume is never made `block` in its place. A create that sets `sync_mode` without a type makes a `block` volume, since `sync_mode` applies only to block volumes.
 
 ### Use a temporary volume
 
@@ -589,6 +601,8 @@ Volume errors carry one of these `code` values. The SDKs raise a matching class 
 |---|---|---|---|
 | `volume_not_found` | 404 | No volume has that name or id in this organization. | Check the name, or use `open` to create it. |
 | `volume_exists` | 409 | The name is taken (names ignore case). | Pick another name, or use `open`. |
+| `sharedfs_unsupported` | 422 | A commit, pull, tag, restore, fork, copy or upload on a `sharedfs` volume: it has no commits, and every write is live. | Write files with the files API or in a mount; use a `block` volume for history and fork. |
+| `sharedfs_unavailable` | 503 | No host serves shared volumes right now, so a `sharedfs` volume was not created. | Retry, or create it with `type: "block"`. |
 | `volume_busy` | 409 | A pull or detach found processes using the mount (`holders`), a delete found live mounts (`mounts`), or a clone or fork found mounted volumes. | Close the files and `cd /` for a pull or detach. Detach every mount before deleting, cloning, or forking. |
 | `quota_exceeded` | 403 | A limit was hit. `limit` names it: `volumes`, `bytes`, `stored_bytes`, `tags`, `mounts` (private mounts), or `total_mounts`. | Delete volumes, files, or tags, or raise your tier. |
 | `read_only_mount` | 409 | You asked a read-only mount to commit. | Mount it read/write, or write through `vol.files`. |
