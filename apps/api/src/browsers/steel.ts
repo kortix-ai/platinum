@@ -82,14 +82,14 @@ export const STEEL_TEMPLATE = `${STEEL_TEMPLATE_PREFIX}${STEEL_IMAGE.split('@sha
 /** Body for POST /v1/templates/from-image (global, admin only). */
 export const STEEL_TEMPLATE_BUILD = { global: true, name: STEEL_TEMPLATE, ...STEEL_RECIPE } as const;
 
-/** One look, no waiting: does Chromium answer right now? What a read of a running
- *  browser asks the guest (browsers/service.ts checkedView). */
+/** One look, no waiting: does a CDP client get through right now? What a read of a
+ *  running browser asks the guest (browsers/service.ts checkedView). */
 export function oneCdpProbe(): { cmd: string[]; timeoutMs: number } {
   return { cmd: cdpProbeCmd(1), timeoutMs: 1_000 + CDP_PROBE_EXEC_SLACK_MS };
 }
 
-/** How often the guest asks Chromium while it waits. A refused local connect costs
- *  a few milliseconds, so this is cheap even while Steel's server is still booting. */
+/** How often the guest asks while it waits. A refused local connect costs a few
+ *  milliseconds, so this is cheap even while Steel's server is still booting. */
 export const CDP_PROBE_POLL_MS = 100;
 /** The longest one probe exec waits inside the guest before answering "not yet". */
 export const CDP_PROBE_WAIT_MS = 15_000;
@@ -98,32 +98,32 @@ export const CDP_PROBE_EXEC_SLACK_MS = 5_000;
 /** Between probe execs that failed outright (the guest agent not answering yet). */
 export const CDP_PROBE_INTERVAL_MS = 250;
 
-/** Chromium's own DevTools endpoint, asked from inside the guest. Steel's /v1/health
- *  can answer ok before Chromium is up, so it is not the readiness signal. One exec
- *  waits in the guest, asking every CDP_PROBE_POLL_MS until Chromium answers or
- *  `waitS` seconds pass, so readiness is seen within a poll of Chromium coming up
- *  rather than one exec round trip per check. curl when the image has it, else one
- *  node process that loops on fetch (the image always has node). Prints the version
- *  object and exits 0 once Chromium answers; exits 1 when the wait runs out. */
+/** What a client does, from inside the guest: a CDP WebSocket through Steel's port
+ *  that asks Browser.getVersion. Chromium's own 9222 answers before Steel's proxy on
+ *  STEEL_PORT has its target (Steel sets that only after its post-launch setup, and
+ *  refuses upgrades until then), and Steel's /v1/health answers before Chromium is
+ *  up, so neither is the readiness signal. One node process (the image always has
+ *  node, with WebSocket built in) waits in the guest, trying every CDP_PROBE_POLL_MS
+ *  until a client gets through or `waitS` seconds pass, so readiness is seen within
+ *  a poll rather than one exec round trip per check. Prints the version object and
+ *  exits 0 once one does; exits 1 when the wait runs out. */
 export function cdpProbeCmd(waitS: number): string[] {
   const s = Math.max(1, Math.ceil(waitS));
-  const poll = CDP_PROBE_POLL_MS / 1000;
-  const url = 'http://127.0.0.1:9222/json/version';
   return ['sh', '-c',
-    `end=$(( $(date +%s) + ${s} )); `
-    + 'if command -v curl >/dev/null 2>&1; then while :; do '
-    + `curl -fs --max-time 2 ${url} && exit 0; `
-    + '[ "$(date +%s)" -lt "$end" ] || exit 1; '
-    + `sleep ${poll} 2>/dev/null || sleep 1; done; fi; `
-    + `exec node -e "const end=Date.now()+${s * 1000};`
-    + `const f=()=>fetch('${url}',{signal:AbortSignal.timeout(2000)})`
-    + '.then(r=>r.ok?r.text():Promise.reject(r.status))'
-    + `.then(t=>console.log(t),()=>Date.now()<end?setTimeout(f,${CDP_PROBE_POLL_MS}):process.exit(1));f()"`];
+    `exec node -e "const end=Date.now()+${s * 1000};`
+    + 'const f=()=>{let done=0;'
+    + `const w=new WebSocket('ws://127.0.0.1:${STEEL_PORT}/');`
+    + 'const fin=(t)=>{if(done)return;done=1;clearTimeout(k);try{w.close()}catch{}'
+    + `if(t){console.log(t);process.exit(0)}Date.now()<end?setTimeout(f,${CDP_PROBE_POLL_MS}):process.exit(1)};`
+    + 'const k=setTimeout(()=>fin(),2000);'
+    + "w.onopen=()=>w.send(JSON.stringify({id:1,method:'Browser.getVersion'}));"
+    + 'w.onmessage=(m)=>{let r;try{r=JSON.parse(m.data)}catch{}if(r&&r.id===1)fin(r.result&&JSON.stringify(r.result))};'
+    + 'w.onerror=w.onclose=()=>fin()};f()"'];
 }
 
-/** A probe answered when it exited 0 and printed Chromium's version object. */
+/** A probe answered when it exited 0 and printed the browser's version object. */
 export function cdpProbeOk(r: { exit_code?: number; stdout?: string } | null | undefined): boolean {
-  return !!r && (r.exit_code ?? 1) === 0 && /"webSocketDebuggerUrl"|"Browser"/.test(r.stdout ?? '');
+  return !!r && (r.exit_code ?? 1) === 0 && /"product"/.test(r.stdout ?? '');
 }
 
 /** Chromium after a cold boot or a resume. */
