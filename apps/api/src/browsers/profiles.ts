@@ -196,7 +196,13 @@ export async function saveProfile(auth: AuthCtx, browserId: string, profileId: s
   if (b.status !== 'running' || !b.sandbox_id) {
     throw new BrowserError(409, 'browser_not_running', `browser is ${b.status}; a profile is saved from a running browser`);
   }
-  const answer = guestAnswer(await execInvm(b.sandbox_id, captureCmd(STEEL_ENV.CHROME_USER_DATA_DIR), GUEST_STEP_TIMEOUT_MS));
+  let answer: ReturnType<typeof guestAnswer>;
+  try {
+    answer = guestAnswer(await execInvm(b.sandbox_id, captureCmd(STEEL_ENV.CHROME_USER_DATA_DIR), GUEST_STEP_TIMEOUT_MS));
+  } catch (e) {
+    // An unreachable guest or a reply over the RPC frame cap: the profile is left as it was.
+    answer = { ok: false, error: (e as Error).message };
+  }
   if (!answer.ok) throw new BrowserError(502, 'browser_profile_save_failed', `the browser's state could not be read: ${answer.error}`);
   const { state, json } = normalize(answer.state);
   return store(row, state, json);

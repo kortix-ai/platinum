@@ -391,6 +391,17 @@ dbTest('save-profile captures a running browser; a create with the profile loads
   expect(guestCalls[0].argv![4]).toBe('/var/lib/platinum-browser/profile');
   expect((await call(orgA, 'GET', `/v1/browsers/profiles/${pid}/state`)).body).toEqual(PW_STATE);
 
+  // A browser whose Chromium is not answering is refused before any capture; the profile keeps its state.
+  cdpUp = false;
+  guestCalls.length = 0;
+  try {
+    const refused = await call(orgA, 'POST', `/v1/browsers/${source.body.id}/save-profile`, { profile_id: pid });
+    expect(refused.status).toBe(409);
+    expect(refused.body.code).toBe('browser_not_running');
+    expect(guestCalls).toEqual([]);
+  } finally { cdpUp = true; }
+  expect((await call(orgA, 'GET', `/v1/browsers/profiles/${pid}/state`)).body).toEqual(PW_STATE);
+
   // Another org cannot save into the profile, nor save from this browser.
   expect((await call(orgB, 'POST', `/v1/browsers/${source.body.id}/save-profile`, { profile_id: pid })).status).toBe(404);
 
