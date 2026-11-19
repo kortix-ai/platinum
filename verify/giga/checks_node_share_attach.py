@@ -12,38 +12,30 @@ from __future__ import annotations
 import os
 from concurrent.futures import ThreadPoolExecutor
 
-from checks_deep_volumes import _VOL, Vols, mount_of, must_put, shared_template
-from core import Fail, Skip, check, clock
-
-# Node share off for the org, or a host/guest that cannot serve it: nothing to measure.
-_UNAVAILABLE = {"flag_off", "draining", "not_drive", "host_too_old", "guest_lacks_nodefs", "not_implemented"}
+from checks_deep_volumes import _VOL, Vols, _node_shared_sandbox, mount_of, must_put
+from core import Fail, check, clock
 
 
 @check("volume.node_share.parallel_attach", "volume", kind="correctness", cost="heavy", needs=("fleet",))
 def parallel_attach(ctx):
     """N creates joining an open node replica at once: all running, none 503 volume_locked,
-    the ones on the replica's host run node and read the volume's bytes."""
+    the ones on the replica's host run node and read the volume's bytes. The sandboxes run the
+    default template, whose guest reports nodefs (a fresh from-image template's does not:
+    guest_lacks_nodefs)."""
     n = int(os.environ.get("GIGA_NODE_SHARE_N", "8"))
-    _, tpl = shared_template(ctx)
     with _VOL:
         vols = Vols(ctx)
         try:
             v, _ = vols.make("node-par", sync_mode="drive")
             must_put(ctx, v, "/seed.txt", b"node-share-parallel-7")
             spec = {"/shared": {"volume": v, "share": "node", "share_fallback": "private"}}
-            first, _ = ctx.create(template=tpl, volumes=spec)
-            m = mount_of(ctx, first, "/shared") or {}
-            if m.get("share_effective") != "node":
-                why = m.get("share_fallback_reason")
-                if why in _UNAVAILABLE:
-                    raise Skip(f"node share is not available here ({why})")
-                raise Fail(f"first node mount runs {m.get('share_effective')}: {why}")
+            first = _node_shared_sandbox(ctx, v)
             code, sb, _ = ctx.req("GET", f"/v1/sandboxes/{first}")
             replica_host = (sb or {}).get("host_id")
             ctx.reserve(n)
 
             def one(_i):
-                body = ctx.create_body(template=tpl, volumes=spec)
+                body = ctx.create_body(volumes=spec)
                 t0 = clock()
                 code, b, _ = ctx.req("POST", "/v1/sandboxes", body, timeout=180, retry_503=False)
                 return code, b, (clock() - t0) * 1000
