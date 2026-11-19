@@ -59,7 +59,6 @@ on:
       - 'packages/**'
       - 'infra/deploy-bundle.sh'
       - 'infra/cp-swap.sh'
-      - 'infra/scripts/verify-nic-pinned.sh'
       - 'infra/cp-tree.sh'
       - 'infra/caddy/**'
       # env.sh renders /etc/platinum.env during the deploy, so a change to it
