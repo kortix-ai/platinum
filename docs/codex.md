@@ -14,6 +14,8 @@ Store your OpenAI key as an organization [secret](secrets.md). The egress proxy 
 printf 'Bearer %s' "$OPENAI_API_KEY" | pt secret create openai --allow api.openai.com --header authorization
 ```
 
+![Codex in the sandbox sends the placeholder key unused. The egress proxy on the host writes the stored secret into the authorization header, only for api.openai.com, and refuses WebSocket upgrades there, so Codex uses HTTPS and the sandbox never holds the key.](/docs-media/codex/key-route.svg)
+
 ## Create a sandbox
 
 `pt-base` is Debian 13 with Python and no Node. Attach the secret and give the agent room. Codex reads `CODEX_API_KEY` at startup: `unused` satisfies it, and the proxy overwrites the header on every request.

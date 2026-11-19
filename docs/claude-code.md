@@ -16,6 +16,8 @@ Store your Anthropic key as an organization [secret](secrets.md). The egress pro
 printf '%s' "$ANTHROPIC_API_KEY" | pt secret create anthropic --allow api.anthropic.com --header x-api-key
 ```
 
+![Claude Code in the sandbox sends the placeholder key unused. The egress proxy on the host writes the stored secret into x-api-key, only for api.anthropic.com, so the API receives the real key and the sandbox never holds it.](/docs-media/claude-code/key-route.svg)
+
 ## Create a sandbox
 
 `pt-base` is Debian 13 with Python and no Node. Attach the secret and give the agent room. Claude Code wants a key to start: `unused` satisfies it, and the proxy overwrites the header on every request.
