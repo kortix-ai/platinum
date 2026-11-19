@@ -120,7 +120,7 @@ var pgPoll = func() time.Duration {
 }()
 
 var pgReadIso = func() string {
-	if os.Getenv("SFS_PG_READ") == "rr" || os.Getenv("SFS_PG_STAMP") == "group" {
+	if os.Getenv("SFS_PG_READ") == "rr" || pgGroup {
 		return "BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY"
 	}
 	return "BEGIN ISOLATION LEVEL SERIALIZABLE READ ONLY"
@@ -982,7 +982,7 @@ var pgLockHold, pgLockWait, pgSnapWait tring
 
 // pgTrips: round trips to Postgres (reads inside transactions, commit
 // batches, group starts) and functions run (pgs), for per-op counts
-var pgTrips struct{ read, commit, start, fns atomic.Int64 }
+var pgTrips struct{ read, commit, start, fns, reruns atomic.Int64 }
 
 func pgStatsLogger() {
 	var lastU, lastR, lastS int64
@@ -1019,12 +1019,27 @@ func lastWins(ops []vsOp) []vsOp {
 
 const sqlStamp = `(SELECT int8send(pg_current_xact_id()::text::bigint) || '\x0000'::bytea AS s)`
 
-// SFS_PG_STAMP=commit: stamps from a sequence taken in commit order (see
-// flushLocked / commit); default xid.
-var pgCommitOrder = os.Getenv("SFS_PG_STAMP") == "commit" || pgGroup
+// SFS_PG_STAMP picks how mutations are ordered and stamped:
+//   - group (the default): per-volume group commit under the volume lock
+//     (kv_pgs.go). No serialization failures: concurrent creates of one
+//     volume do not abort each other.
+//   - commit: SERIALIZABLE transactions, stamps from a sequence taken in
+//     commit order (see flushLocked / commit).
+//   - xid: SERIALIZABLE transactions, the transaction id is the stamp.
+//
+// Under SERIALIZABLE, Postgres tracks reads with page-granular predicate
+// locks on the kv primary key. A create reads its dentry, its new inode and
+// its idempotency record as absent and then inserts them; concurrent
+// creates do the same on neighbouring keys (one dir's dentries, consecutive
+// inode numbers, one client's op records) on the same index pages, so each
+// read is invalidated by another's insert and SSI aborts one of every pair.
+//
+// The modes stamp differently: a store is run in one mode for its life.
+var pgStampMode = os.Getenv("SFS_PG_STAMP")
 
-// SFS_PG_STAMP=group: per-volume group commit under the volume lock (kv_pgs.go)
-var pgGroup = os.Getenv("SFS_PG_STAMP") == "group"
+var pgCommitOrder = pgStampMode == "commit" || pgGroup
+
+var pgGroup = pgStampMode == "" || pgStampMode == "group"
 
 // encHead: a head value; pgs heads cover a whole group (batch order 0xffff)
 func encHead(x uint64) []byte {
