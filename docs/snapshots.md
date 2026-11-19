@@ -149,4 +149,5 @@ Only `stop`/`start` and `archive` keep memory and running processes. The other o
 - **[Sandboxes](sandboxes.md)** — stop/start, archive, `auto_archive_days`, lifecycle states
 - **[Templates](templates.md)** — build routes, stateful capture, warm spawns
 - **[Volumes](volumes.md)** — persistent, versioned disks shared across sandboxes
+- **[RL environments, cloned per rollout](/blog/rl-environments-fork)** — snapshot a prepared environment once, clone a sandbox per rollout
 - **[API reference](/docs/api)** — full request/response shapes
