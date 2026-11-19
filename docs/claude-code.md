@@ -8,39 +8,37 @@ Run Claude Code in a Platinum sandbox to give every task its own microVM. The ag
 
 For an agent that lives in a sandbox as your development machine, see [Develop inside a sandbox](dev-sandbox.md).
 
-## Create a sandbox
-
-`pt-base` is Debian 13 with Python and no Node. Give the agent room:
-
-```bash
-SBX=$(pt sandbox create -t pt-base --name claude-task --cpu 2 --ram 4096 --disk 10 -q)
-```
-
-## Install Claude Code
-
-`pt sandbox exec` waits 30 seconds by default and about 85 seconds at most. Run installs as a [managed process](processes.md):
-
-```bash
-pt api POST /v1/sandboxes/$SBX/processes -d '{"cmd": "sh -c \"apt-get update && apt-get install -y curl git nodejs npm && npm install -g @anthropic-ai/claude-code > /root/install.log 2>&1\""}'
-pt sandbox exec $SBX 'claude --version'
-```
-
-The install takes a minute or two. To skip it on every task, build the same steps into a [template](templates.md) once, as in [Build the template](dev-sandbox.md#build-the-template).
-
-## Keep the API key out of the sandbox
+## Store the API key outside the sandbox
 
 Store your Anthropic key as an organization [secret](secrets.md). The egress proxy writes it into the `x-api-key` header of requests to `api.anthropic.com`. The sandbox never holds the value, so code the agent runs cannot print it.
 
 ```bash
 printf '%s' "$ANTHROPIC_API_KEY" | pt secret create anthropic --allow api.anthropic.com --header x-api-key
-SBX=$(pt sandbox create -t pt-base --secret anthropic --env ANTHROPIC_API_KEY=unused --cpu 2 --ram 4096 --disk 10 -q)
 ```
 
-Claude Code wants a key to start. `unused` satisfies it; the proxy overwrites the header. Secrets carry HTTP/1.1 only, so check the route before a long run:
+## Create a sandbox
+
+`pt-base` is Debian 13 with Python and no Node. Attach the secret and give the agent room. Claude Code wants a key to start: `unused` satisfies it, and the proxy overwrites the header on every request.
 
 ```bash
-pt sandbox exec $SBX --timeout 80 'claude -p "Reply with OK"'
+SBX=$(pt sandbox create -t pt-base --name claude-task --secret anthropic --env ANTHROPIC_API_KEY=unused --cpu 2 --ram 4096 --disk 10 -q)
 ```
+
+## Install Claude Code
+
+`pt sandbox exec` waits 30 seconds by default and about 85 seconds at most. Run the install as a [managed process](processes.md); it takes a minute or two:
+
+```bash
+pt api POST /v1/sandboxes/$SBX/processes -d '{"cmd": "sh -c \"apt-get update && apt-get install -y curl git nodejs npm && npm install -g @anthropic-ai/claude-code > /root/install.log 2>&1\""}'
+```
+
+Then confirm the agent reaches the API through the proxy:
+
+```bash
+pt sandbox exec $SBX --timeout 80 'IS_SANDBOX=1 claude -p "Reply with OK"'
+```
+
+To skip the install on every task, build the same steps into a [template](templates.md) once, as in [Build the template](dev-sandbox.md#build-the-template).
 
 ## Run a task
 

@@ -1,51 +1,56 @@
 ---
 icon: Bot
 title: Run Codex in a cloud sandbox
-description: Run the Codex CLI headless in a Platinum sandbox, one microVM per task, with the OpenAI key kept outside the VM where your client allows it.
+description: Run the Codex CLI headless in a Platinum sandbox, one microVM per task, with the OpenAI key held outside the VM and a stop that keeps the agent running.
 ---
 
 Run the Codex CLI in a Platinum sandbox to give every task its own microVM. Codex edits, builds and tests there with no approval prompts, because the VM is the boundary. A stop pauses it with its processes intact.
 
-## Create a sandbox
+## Store the API key outside the sandbox
 
-`pt-base` is Debian 13 with Python and no Node. Give the agent room:
+Store your OpenAI key as an organization [secret](secrets.md). The egress proxy writes `Authorization: Bearer …` into requests to `api.openai.com`, so the sandbox never holds the key.
 
 ```bash
-SBX=$(pt sandbox create -t pt-base --name codex-task --cpu 2 --ram 4096 --disk 10 -q)
+printf 'Bearer %s' "$OPENAI_API_KEY" | pt secret create openai --allow api.openai.com --header authorization
+```
+
+## Create a sandbox
+
+`pt-base` is Debian 13 with Python and no Node. Attach the secret and give the agent room. Codex reads `CODEX_API_KEY` at startup: `unused` satisfies it, and the proxy overwrites the header on every request.
+
+```bash
+SBX=$(pt sandbox create -t pt-base --name codex-task --secret openai --env CODEX_API_KEY=unused --cpu 2 --ram 4096 --disk 10 -q)
 ```
 
 ## Install Codex
 
-`pt sandbox exec` waits 30 seconds by default and about 85 seconds at most. Run installs as a [managed process](processes.md):
+`pt sandbox exec` waits 30 seconds by default and about 85 seconds at most. Run the install as a [managed process](processes.md); it takes a minute or two:
 
 ```bash
 pt api POST /v1/sandboxes/$SBX/processes -d '{"cmd": "sh -c \"apt-get update && apt-get install -y curl git nodejs npm && npm install -g @openai/codex > /root/install.log 2>&1\""}'
-pt sandbox exec $SBX 'codex --version'
 ```
 
-To skip the install on every task, build the same steps into a [template](templates.md) once.
+## Use HTTPS, not WebSocket
 
-## Give Codex a key
-
-Codex reads `CODEX_API_KEY`. Two ways to provide it:
-
-| Option | The key lives | Use it when |
-|---|---|---|
-| An organization [secret](secrets.md) | In Platinum; the egress proxy writes the header | The route check below passes |
-| `codex login --with-api-key` inside the sandbox | On the sandbox disk, in `~/.codex` | The route check fails; combine it with a network allowlist |
-
-With a secret, the proxy writes `Authorization: Bearer …` into requests to `api.openai.com`. `unused` satisfies Codex at startup:
+Codex opens a WebSocket first. The proxy refuses WebSocket upgrades to a host it writes a secret for, so Codex retries for about 8 seconds before it falls back to HTTPS. Point it at HTTPS from the start, then confirm the route:
 
 ```bash
-printf 'Bearer %s' "$OPENAI_API_KEY" | pt secret create openai --allow api.openai.com --header authorization
-SBX=$(pt sandbox create -t pt-base --secret openai --env CODEX_API_KEY=unused --cpu 2 --ram 4096 --disk 10 -q)
-```
+cat > config.toml <<'EOF'
+model_provider = "openai-https"
 
-Secrets carry HTTP/1.1 only. Check the route before a long run:
-
-```bash
+[model_providers.openai-https]
+name = "OpenAI over HTTPS"
+base_url = "https://api.openai.com/v1"
+env_key = "CODEX_API_KEY"
+wire_api = "responses"
+supports_websockets = false
+EOF
+pt sandbox exec $SBX 'mkdir -p /root/.codex'
+pt sandbox cp config.toml $SBX:/root/.codex/config.toml
 pt sandbox exec $SBX --timeout 80 'codex exec --skip-git-repo-check "Reply with OK"'
 ```
+
+To skip the install and config on every task, build them into a [template](templates.md) once.
 
 ## Run a task
 
@@ -75,7 +80,7 @@ Allow only the hosts the task needs. A secret's host stays reachable:
 pt sandbox network $SBX --allow-out github.com,*.github.com,registry.npmjs.org --deny-out all
 ```
 
-With `codex login` instead of a secret, add `api.openai.com` to the list. See [Allow only some destinations](networking.md#allow-only-some-destinations).
+See [Allow only some destinations](networking.md#allow-only-some-destinations).
 
 ## Pause it, keep the session
 
