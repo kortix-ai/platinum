@@ -3,6 +3,7 @@ package client2
 import (
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"github.com/kortix-ai/platinum/hosts/sharedfs/internal/clist"
 	"io"
@@ -264,9 +265,37 @@ func (fd *fileData) localAttr(in *wire2.Inode) {
 	fd.mu.Unlock()
 }
 
+// reopenIdle opens the cache file closeIdle closed, before anything reads
+// it. If the file is gone from the local disk (removed to free a full disk,
+// a cleanup of the cache directory), what this mount knew of its bytes is
+// forgotten and the version is adopted and fetched again: reopening the path
+// would create an empty file the presence map still calls filled, and reads
+// would answer zeros or EOF. closeIdle only closes a clean file, so nothing
+// unpublished is lost. fd.mu held.
+func (fd *fileData) reopenIdle() {
+	if fd.f != nil || !fd.onDisk || fd.isDirty() {
+		return
+	}
+	f, err := os.OpenFile(fd.path, os.O_RDWR, 0)
+	if err == nil {
+		fd.f = f
+		return
+	}
+	if !errors.Is(err, os.ErrNotExist) {
+		return // fh() reports it on use
+	}
+	fd.c.logf("cache file ino=%d: gone from the local disk; fetching again", fd.ino)
+	fd.onDisk, fd.have, fd.ver = false, false, 0
+	fd.size, fd.nbase, fd.baseInline = 0, 0, false
+	fd.shas, fd.shasKnown, fd.oldShas = nil, false, nil
+	fd.leaves, fd.oldLeaves = nil, nil
+	fd.present, fd.pre, fd.spec = nil, nil, nil
+}
+
 // ensureCurrent adopts a newer observed version unless we hold dirty data
 // (our publish will be the newer one: last publish wins). fd.mu held.
 func (fd *fileData) ensureCurrent() error {
+	fd.reopenIdle()
 	fd.tmu.Lock()
 	t := fd.target
 	fd.target = nil
