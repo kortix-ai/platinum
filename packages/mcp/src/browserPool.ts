@@ -17,10 +17,17 @@
 // explicit resume. A connection is dropped and re-made when its URL expires, so
 // a long session re-authorizes with the API every few minutes; a dropped
 // socket is re-made on the next call.
+//
+// Where the socket goes: a CDP URL names the browser's public preview host. A
+// pool built with `nearRoute` (the hosted /mcp endpoint, which runs inside the
+// control plane that serves those hosts) dials that route first, so the control
+// plane does not leave the machine, resolve its own public name and verify its
+// own certificate just to reach itself. A refused near route falls back to the
+// URL as given.
 
 import { createHash } from 'node:crypto';
 import type { Platinum } from '@platinum-dev/sdk';
-import { CdpConnection } from './cdp.js';
+import { CdpClosedError, CdpConnection } from './cdp.js';
 
 /** Lifetime of the CDP URLs the pool mints, and so of one connection. */
 export const CDP_URL_TTL_SECONDS = 600;
@@ -71,6 +78,15 @@ export interface BrowserPoolOpts {
   urlTtlSeconds?: number;
   connectTimeoutMs?: number;
   wakeTimeoutMs?: number;
+  /** A nearer way to the socket a CDP URL names (same path and token), tried
+   *  before the URL itself; undefined means dial the URL as given. */
+  nearRoute?: (cdpUrl: string) => CdpRoute | undefined;
+}
+
+/** Where to dial for a CDP URL, and the headers the upgrade carries (Host). */
+export interface CdpRoute {
+  url: string;
+  headers?: Record<string, string>;
 }
 
 export class BrowserPool {
@@ -81,6 +97,7 @@ export class BrowserPool {
   readonly urlTtlSeconds: number;
   private readonly connectTimeoutMs: number;
   private readonly wakeTimeoutMs: number;
+  private readonly nearRoute?: (cdpUrl: string) => CdpRoute | undefined;
 
   constructor(opts: BrowserPoolOpts = {}) {
     this.maxEntries = opts.maxEntries ?? 64;
@@ -88,6 +105,7 @@ export class BrowserPool {
     this.urlTtlSeconds = opts.urlTtlSeconds ?? CDP_URL_TTL_SECONDS;
     this.connectTimeoutMs = opts.connectTimeoutMs ?? CONNECT_TIMEOUT_MS;
     this.wakeTimeoutMs = opts.wakeTimeoutMs ?? WAKE_TIMEOUT_MS;
+    this.nearRoute = opts.nearRoute;
   }
 
   /** Keep a URL the API just returned (create/resume) for the next connect. */
@@ -184,6 +202,22 @@ export class BrowserPool {
 
   private touch(e: Entry) { e.lastUsed = Date.now(); }
 
+  /** The near route when there is one, else (or when it refuses) the URL itself.
+   *  A near route that times out is not retried the far way: both reach the
+   *  same browser, so the far way would only wait as long again. */
+  private async dial(url: string, timeoutMs: number): Promise<CdpConnection> {
+    let near: CdpRoute | undefined;
+    try { near = this.nearRoute?.(url); } catch { near = undefined; }
+    if (near) {
+      try {
+        return await CdpConnection.connect(near.url, timeoutMs, near.headers);
+      } catch (err) {
+        if (!(err instanceof CdpClosedError)) throw err;
+      }
+    }
+    return CdpConnection.connect(url, timeoutMs);
+  }
+
   private startSweeper() {
     if (this.sweeper) return;
     this.sweeper = setInterval(() => {
@@ -202,7 +236,7 @@ export class BrowserPool {
     if (e.url && (e.urlExpiresAt ?? 0) - Date.now() > URL_MIN_REMAINING_MS) {
       const url = e.url;
       try {
-        const conn = await CdpConnection.connect(url, this.connectTimeoutMs);
+        const conn = await this.dial(url, this.connectTimeoutMs);
         e.connExpiresAt = e.urlExpiresAt;
         return conn;
       } catch {
@@ -232,7 +266,7 @@ export class BrowserPool {
     //    so a quick restart is waited out and a long one ends in that 503.
     const minted = await client.browsers.cdpUrl(id, { ttlSeconds: this.urlTtlSeconds });
     try {
-      const conn = await CdpConnection.connect(minted.cdp_url, waking ? this.wakeTimeoutMs : this.connectTimeoutMs);
+      const conn = await this.dial(minted.cdp_url, waking ? this.wakeTimeoutMs : this.connectTimeoutMs);
       e.connExpiresAt = Date.parse(minted.expires_at) || Date.now() + this.urlTtlSeconds * 1000;
       if (status === 'paused') notes.push(`browser ${id} was paused; connecting woke it (it bills again while running)`);
       else if (status === 'unresponsive') notes.push(`browser ${id} was unresponsive and its browser server restarted; tabs open before are gone`);

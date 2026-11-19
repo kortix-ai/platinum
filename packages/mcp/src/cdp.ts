@@ -72,9 +72,10 @@ export class CdpConnection {
   get closed(): boolean { return this._closed; }
 
   /** Open the socket. Rejects with CdpClosedError if the upgrade is refused or
-   *  the socket drops before opening, CdpTimeoutError after timeoutMs. */
-  static connect(url: string, timeoutMs: number): Promise<CdpConnection> {
-    const WS = (globalThis as { WebSocket?: new (url: string) => WsLike }).WebSocket;
+   *  the socket drops before opening, CdpTimeoutError after timeoutMs.
+   *  `headers` go on the upgrade request (Bun's WebSocket honours them, Host included). */
+  static connect(url: string, timeoutMs: number, headers?: Record<string, string>): Promise<CdpConnection> {
+    const WS = (globalThis as { WebSocket?: new (url: string, opts?: { headers: Record<string, string> }) => WsLike }).WebSocket;
     if (!WS) {
       return Promise.reject(new CdpClosedError(
         'this runtime has no built-in WebSocket; the browser tools need Node.js 22 or later (or Bun)'));
@@ -82,7 +83,7 @@ export class CdpConnection {
     return new Promise((resolve, reject) => {
       let ws: WsLike;
       try {
-        ws = new WS(url);
+        ws = headers ? new WS(url, { headers }) : new WS(url);
       } catch {
         // Never echo the constructor's message: it can quote the URL.
         reject(new CdpClosedError('the CDP URL was rejected by the WebSocket client'));

@@ -49,9 +49,25 @@
       "without_change": "with origin/main's src/server.ts the lifecycle tests fail (tool not found); only the redact unit test and the confinement test pass"
     },
     {
+      "id": "packages/mcp/test/browsers.test.ts::BrowserPool nearRoute",
+      "kind": "unit",
+      "command": "cd packages/mcp && bun test test/browsers.test.ts: the pool dials the near route first with the CDP URL's Host, path and token, and falls back to the URL as given when the near route is refused",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "Before this commit the pool dialled every CDP URL as given: BrowserPoolOpts had no nearRoute and the near server saw no upgrade."
+    },
+    {
+      "id": "apps/api/src/mcpHttp.cdpRoute.test.ts",
+      "kind": "unit",
+      "command": "cd apps/api && bun test src/mcpHttp.cdpRoute.test.ts src/mcpHttp.method.test.ts src/mcpTransport.test.ts: 8 pass",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "loopbackCdpRoute did not exist: the hosted endpoint dialled the wss preview URL (port-id.PT_SBX_DOMAIN) through the public name and its certificate."
+    },
+    {
       "id": "packages/mcp full suite",
       "kind": "unit",
-      "command": "cd packages/mcp && bun install && bun test: 255 pass, 0 fail (the tests.yml mcp job command)",
+      "command": "cd packages/mcp && bun install && bun test: 257 pass, 0 fail (the tests.yml mcp job command)",
       "result": "pass",
       "fails_without_change": false
     }
@@ -74,8 +90,8 @@
   ],
   "not_measured": [
     {
-      "what": "mcp.browser_tools against a real control plane and data plane",
-      "why": "Run only against a local stand-in. The first lane run (36e332a8b) was ERROR in 2 ms: the check then ran packages/mcp under bun, which the lane does not stage. The real /mcp, the CP reaching CDP, real pause/wake and browsers_on run first on the lane."
+      "what": "mcp.browser_tools against a real control plane and data plane, after the loopback CDP route",
+      "why": "Lane run of 99b40fb06 FAILED (6.2 s; tools/list right, no navigate timing): inferred, the CP dialled its own sslip.io preview name whose cert is from the lane Caddy local CA, which Bun's WebSocket rejects. The loopback route has not run on the lane yet."
     }
   ],
   "rollback": "git revert of this PR; the browser tools disappear from the MCP server, nothing else reads them and there is no migration or config",

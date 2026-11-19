@@ -12,6 +12,7 @@ mock.module('../../../packages/mcp/src/server.ts', () => ({
   buildServer: () => { built++; return { connect: async () => {} }; },
   mcpFetch: () => fetch,
   Platinum: class { constructor(_: unknown) {} },
+  BrowserPool: class { constructor(_: unknown) {} },
 }));
 const { handleMcpHttp } = await import('./mcpHttp');
 

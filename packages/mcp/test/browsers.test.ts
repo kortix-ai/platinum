@@ -141,3 +141,49 @@ describe('browser lifecycle tools', () => {
     expect(redact('https://x.example/path?a=1&t=abc.def')).toBe('https://x.example/path?a=1&t=[redacted]');
   });
 });
+
+describe('BrowserPool nearRoute', () => {
+  // A WebSocket server that records the Host of each upgrade it accepts.
+  const wsServer = () => {
+    const hosts: string[] = [];
+    const s = Bun.serve({
+      port: 0, hostname: '127.0.0.1',
+      fetch(req, srv) { hosts.push(req.headers.get('host') ?? ''); return srv.upgrade(req) ? undefined : new Response('no', { status: 400 }); },
+      websocket: { message(ws, m) { const { id } = JSON.parse(String(m)); ws.send(JSON.stringify({ id, result: {} })); } },
+    });
+    return { port: s.port, hosts, stop: () => s.stop(true) };
+  };
+  const client = { apiUrl: 'http://api', token: 'k' } as unknown as Platinum;
+  const FAR = 'wss://3000-abc.preview.example/devtools/browser?t=tok';
+  const later = new Date(Date.now() + 600_000).toISOString();
+
+  it('dials the near route first, with the far URL\'s Host, path and token', async () => {
+    const near = wsServer();
+    const seen: string[] = [];
+    const pool = new BrowserPool({ connectTimeoutMs: 2_000, nearRoute: (u) => {
+      seen.push(u);
+      const x = new URL(u);
+      return { url: `ws://127.0.0.1:${near.port}${x.pathname}${x.search}`, headers: { Host: x.host } };
+    } });
+    try {
+      pool.remember(client, 'brw_n', FAR, later);
+      const link = await pool.link(client, 'brw_n', []);
+      expect(link.conn.closed).toBe(false);
+      expect(seen).toEqual([FAR]);
+      expect(near.hosts).toEqual(['3000-abc.preview.example']);
+    } finally { pool.closeAll(); near.stop(); }
+  });
+
+  it('falls back to the URL as given when the near route is refused', async () => {
+    const far = wsServer();
+    const closed = wsServer(); closed.stop();   // a port nothing listens on
+    const pool = new BrowserPool({ connectTimeoutMs: 2_000,
+      nearRoute: () => ({ url: `ws://127.0.0.1:${closed.port}/`, headers: { Host: 'x' } }) });
+    try {
+      pool.remember(client, 'brw_f', `ws://127.0.0.1:${far.port}/devtools/browser?t=tok`, later);
+      const link = await pool.link(client, 'brw_f', []);
+      expect(link.conn.closed).toBe(false);
+      expect(far.hosts).toEqual([`127.0.0.1:${far.port}`]);
+    } finally { pool.closeAll(); far.stop(); }
+  });
+});

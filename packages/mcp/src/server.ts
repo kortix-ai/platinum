@@ -33,6 +33,7 @@ import {
 import { registerBrowserTools } from './browserTools.js';
 import { BrowserPool, defaultBrowserPool } from './browserPool.js';
 export { BrowserPool };
+export type { CdpRoute } from './browserPool.js';
 
 export const VERSION = '0.3.0';
 
