@@ -1,6 +1,6 @@
 # platinum-sdk changelog
 
-## Unreleased
+## 0.8.0
 
 ### Added
 - `platinum.adk`: Google Agent Development Kit (`google-adk` 2.14 or later 2.x) tools that run in a Platinum sandbox,
@@ -10,10 +10,6 @@
   the runner of an `App(plugins=[plugin])` deletes it. `PlatinumEnvironment` implements ADK's `BaseEnvironment`, so
   ADK's `EnvironmentToolset` runs in a sandbox too. Commands: one `POST /exec` up to 80 s, a managed process beyond
   that or without a timeout. `import platinum` does not import it. Guide: https://platinum.dev/docs/sdk/adk
-
-## 0.8.0
-
-### Added
 - `platinum.openai_agents`: a sandbox provider for the OpenAI Agents SDK (`openai-agents` 0.25.x), installed with
   the `openai-agents` extra. `PlatinumSandboxClient`, `PlatinumSandboxClientOptions`, `PlatinumSandboxSession` and
   `PlatinumSandboxSessionState` run `SandboxAgent`s on Platinum's own API: exec (one `POST /exec` up to 80 s, a
