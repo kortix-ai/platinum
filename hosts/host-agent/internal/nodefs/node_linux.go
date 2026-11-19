@@ -110,7 +110,7 @@ func (n *node) withFdNote(note bool, fn func(fd int, st *syscall.Stat_t) syscall
 		// recreate, or a recycled inode number). The guest's node is
 		// stale, not missing.
 		if note {
-			n.s.noteStale(n, "re-walk mismatch", 0)
+			n.s.noteStale(nil, n, "re-walk mismatch", 0)
 		}
 		return syscall.ESTALE
 	}
@@ -176,7 +176,7 @@ func (n *node) lookupAt(ctx context.Context, dfd int, name string, out *fuse.Ent
 	}
 	if err != nil {
 		if err == unix.ESTALE {
-			n.s.noteStale(n, "passthrough from the host file system (lookup of "+name+")", 0)
+			n.s.noteStale(ctx, n, "passthrough from the host file system (lookup of "+name+")", 0)
 		}
 		return nil, fs.ToErrno(err)
 	}
@@ -406,7 +406,7 @@ func (n *node) Open(ctx context.Context, flags uint32) (fs.FileHandle, uint32, s
 		})
 		if !again || try >= openRetries {
 			if again {
-				n.s.noteStale(n, "host open of the resolved file failed every try", 0)
+				n.s.noteStale(ctx, n, "host open of the resolved file failed every try", 0)
 			}
 			break
 		}
@@ -414,7 +414,7 @@ func (n *node) Open(ctx context.Context, flags uint32) (fs.FileHandle, uint32, s
 	if errno != 0 {
 		return nil, 0, errno
 	}
-	n.s.staleDone(ctx)
+	n.s.staleDone(ctx, n.rel())
 	if !n.s.addFile(fh) {
 		fh.close()
 		return nil, 0, syscall.EIO
@@ -492,12 +492,12 @@ func (n *node) withNamed(ctx context.Context, fn func(fd int, st *syscall.Stat_t
 	id := n.StableAttr()
 	replaced := st.Ino != id.Ino || generation(fd) != id.Gen
 	if replaced && (id.Mode != syscall.S_IFREG || st.Mode&syscall.S_IFMT != syscall.S_IFREG) {
-		n.s.noteStale(n, "re-walk mismatch (not a file)", 0)
+		n.s.noteStale(ctx, n, "re-walk mismatch (not a file)", 0)
 		return syscall.ESTALE
 	}
 	if replaced {
 		if retry, why, age := n.s.secondStale(ctx, n.rel()); !retry {
-			n.s.noteStale(n, why, age)
+			n.s.noteStale(ctx, n, why, age)
 			return syscall.ESTALE // the guest looks the name up again
 		}
 	}
@@ -507,10 +507,11 @@ func (n *node) withNamed(ctx context.Context, fn func(fd int, st *syscall.Stat_t
 // staleDone ends the calling thread's retry window: its open went through
 // (Open calls it once the host file is open, so an open that resolves the
 // name again inside one request keeps the window).
-func (s *Session) staleDone(ctx context.Context) {
+func (s *Session) staleDone(ctx context.Context, path string) {
 	if c, ok := fuse.FromContext(ctx); ok && c.Pid != 0 {
 		s.staleArms.Delete(c.Pid)
 	}
+	s.stalePaths.Delete(path)
 }
 
 // staleRetryBound is how long after an ESTALE for a replaced file a request
@@ -551,7 +552,14 @@ func (s *Session) secondStale(ctx context.Context, path string) (retry bool, why
 			why = "re-walk mismatch (thread armed for another path)"
 		}
 	}
+	// The path is armed as well, for any thread of this guest: an open
+	// whose syscall already spent its one retry on an ESTALE this session
+	// could not tie to its thread must not get a second one.
+	if v, ok := s.stalePaths.Load(path); ok && now.Sub(v.(time.Time)) < staleRetryBound {
+		return true, "", now.Sub(v.(time.Time))
+	}
 	s.staleArms.Store(c.Pid, staleArm{path: path, at: now})
+	s.stalePaths.Store(path, now)
 	return false, why, age
 }
 
@@ -565,7 +573,7 @@ func (s *Session) staleWalk(n *node, err error) syscall.Errno {
 		if err == unix.ESTALE {
 			why = "passthrough from the host file system"
 		}
-		s.noteStale(n, why, 0)
+		s.noteStale(nil, n, why, 0)
 	}
 	return e
 }
@@ -575,7 +583,13 @@ func (s *Session) staleWalk(n *node, err error) syscall.Errno {
 // of its arm, to the agent's log (Options.Logger is unset in the agent).
 // At most staleLogPerSec lines a second per session; the count
 // of the rest is in the next line.
-func (s *Session) noteStale(n *node, why string, age time.Duration) {
+func (s *Session) noteStale(ctx context.Context, n *node, why string, age time.Duration) {
+	var pid uint32
+	if ctx != nil {
+		if c, ok := fuse.FromContext(ctx); ok {
+			pid = c.Pid
+		}
+	}
 	sec := time.Now().Unix()
 	if s.staleLogSec.Swap(sec) != sec {
 		s.staleLogN.Store(0)
@@ -584,8 +598,8 @@ func (s *Session) noteStale(n *node, why string, age time.Duration) {
 		s.staleLogDropped.Add(1)
 		return
 	}
-	log.Printf("[host-agent] nodefs %s: ESTALE to the guest: %s op=%s path=%q arm_age=%v (suppressed before: %d)",
-		s.attachID, why, staleOp(), n.rel(), age.Round(time.Microsecond), s.staleLogDropped.Swap(0))
+	log.Printf("[host-agent] nodefs %s: ESTALE to the guest: %s op=%s path=%q pid=%d arm_age=%v (suppressed before: %d)",
+		s.attachID, why, staleOp(), n.rel(), pid, age.Round(time.Microsecond), s.staleLogDropped.Swap(0))
 }
 
 const staleLogPerSec = 20
